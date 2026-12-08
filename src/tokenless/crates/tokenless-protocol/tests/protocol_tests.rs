@@ -173,6 +173,7 @@ fn content_operations_have_stable_wire_names() {
         (AppliedOperation::TabularCompaction, "tabular_compaction"),
         (AppliedOperation::SearchPathSharing, "search_path_sharing"),
         (AppliedOperation::DiffReduction, "diff_reduction"),
+        (AppliedOperation::VcsStatusReduction, "vcs_status_reduction"),
         (AppliedOperation::HtmlExtraction, "html_extraction"),
         (
             AppliedOperation::BrowserSnapshotReduction,
@@ -201,6 +202,17 @@ fn browser_snapshot_content_type_has_a_stable_wire_name() {
     assert_eq!(
         serde_json::from_str::<ContentType>(&serialized).unwrap(),
         ContentType::BrowserSnapshot
+    );
+}
+
+#[test]
+fn vcs_status_content_type_has_a_stable_wire_name() {
+    let serialized = serde_json::to_string(&ContentType::VcsStatus).unwrap();
+    assert_eq!(serialized, "\"vcs_status\"");
+    assert_eq!(ContentType::VcsStatus.wire_str(), "vcs_status");
+    assert_eq!(
+        serde_json::from_str::<ContentType>(&serialized).unwrap(),
+        ContentType::VcsStatus
     );
 }
 

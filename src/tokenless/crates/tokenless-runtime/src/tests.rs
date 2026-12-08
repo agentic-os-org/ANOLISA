@@ -858,6 +858,7 @@ fn runtime_entry_options() -> EntryOptions {
         compression_enabled: config.compression_enabled,
         search_path_sharing_enabled: config.search_path_sharing_enabled,
         diff_compression_enabled: config.diff_compression_enabled,
+        vcs_status_enabled: config.vcs_status_enabled,
         html_extraction_enabled: config.html_extraction_enabled,
         browser_snapshot_enabled: config.browser_snapshot_enabled,
         mixed_content_enabled: config.mixed_content_enabled,
@@ -874,6 +875,7 @@ fn html_rendering_and_diff_cropping_are_on_by_default() {
     let config = RuntimeConfig::default();
     assert!(config.html_extraction_enabled);
     assert!(config.diff_compression_enabled);
+    assert!(config.vcs_status_enabled);
     assert!(config.browser_snapshot_enabled);
 }
 
@@ -1542,6 +1544,13 @@ fn artifact_kind_maps_each_stash_producing_operation_and_skips_lossless_prefixes
         artifact_kind_for_operations(&[AppliedOperation::Toon]),
         "toon"
     );
+    assert!(!is_stash_producing_operation(
+        AppliedOperation::VcsStatusReduction
+    ));
+    assert_eq!(
+        artifact_kind_for_operations(&[AppliedOperation::VcsStatusReduction]),
+        "vcs_status_reduction"
+    );
     assert_eq!(artifact_kind_for_operations(&[]), "unknown");
 }
 
@@ -1782,4 +1791,90 @@ fn runtime_records_accurate_artifact_kind_for_each_stash_domain() {
             "session {session_id}: expected {expected_kind}, got {kinds:?}"
         );
     }
+}
+
+#[test]
+fn runtime_vcs_status_applies_losslessly_and_kill_switch_gates_wire_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let enabled = TokenlessRuntime::new(RuntimeConfig {
+        data_dir: Some(directory.path().to_path_buf()),
+        stats_enabled: true,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let disabled = TokenlessRuntime::new(RuntimeConfig {
+        data_dir: Some(directory.path().to_path_buf()),
+        stats_enabled: false,
+        vcs_status_enabled: false,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+
+    let status = "\
+On branch main
+Your branch is ahead of 'origin/main' by 1 commit.
+  (use \"git push\" to publish your local commits)
+
+Changes not staged for commit:
+  (use \"git add <file>...\" to update what will be committed)
+  (use \"git restore <file>...\" to discard changes in working directory)
+\tmodified:   crates/tokenless-runtime/src/entry.rs
+\tmodified:   crates/tokenless-runtime/src/lib.rs
+\tmodified:   crates/tokenless-runtime/src/tests.rs
+
+no changes added to commit (use \"git add\" and/or \"git commit -a\")
+";
+    let request = PostToolRequest {
+        result_kind: ResultKind::Tool,
+        tool_name: "Bash".to_owned(),
+        content: status.to_owned(),
+        status: ToolResultStatus::Success,
+        content_origin: ContentOrigin::CommandOutput,
+        command: Some("git status".to_owned()),
+        output_optimization: OutputOptimization::None,
+        capabilities: PostToolCapabilities {
+            replace_output: true,
+            recovery: tokenless_protocol::RecoveryMethod::None,
+            replace_with_text: true,
+        },
+        exit_code: None,
+        stderr: None,
+        original_command: None,
+        cwd: None,
+    };
+    let attribution = ProtocolAttribution {
+        agent_id: "runtime-test".to_owned(),
+        session_id: Some("vcs-status-runtime".to_owned()),
+        tool_use_id: Some("call-vcs-status".to_owned()),
+    };
+
+    let applied = enabled.post_tool(&request, &attribution).unwrap();
+    assert_eq!(applied.disposition, Disposition::Applied);
+    assert_eq!(
+        applied.content_type,
+        Some(tokenless_protocol::ContentType::VcsStatus)
+    );
+    assert_eq!(
+        applied.applied_operations,
+        [AppliedOperation::VcsStatusReduction]
+    );
+    assert_eq!(
+        applied.recoverability,
+        tokenless_protocol::Recoverability::Lossless
+    );
+    assert!(applied.stash_keys.is_empty());
+    assert!(
+        applied
+            .output
+            .contains("M crates/tokenless-runtime/src/{entry.rs,lib.rs,tests.rs}")
+    );
+
+    let gated = disabled.post_tool(&request, &attribution).unwrap();
+    assert_eq!(gated.disposition, Disposition::Passthrough);
+    assert_eq!(
+        gated.content_type,
+        Some(tokenless_protocol::ContentType::PlainText)
+    );
+    assert!(gated.applied_operations.is_empty());
+    assert_eq!(gated.output, status);
 }

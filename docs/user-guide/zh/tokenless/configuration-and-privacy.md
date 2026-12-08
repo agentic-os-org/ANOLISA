@@ -303,6 +303,31 @@ YAML aria 树）无障碍快照，例如 MCP 浏览器工具返回的快照。�
 完整原文经 Stash 可取回，故管线整体无损。开关关闭时，快照内容标注为 `plain_text` 并透传，
 响应不携带新协议值。
 
+## VCS 状态压缩
+
+无损 `git status` 压缩默认开启。在 Tokenless 或其宿主 Agent 继承的环境中设置
+`TOKENLESS_VCS_STATUS_ENABLED=0` 关闭。未设置或为空时保持开启，`1`、`true`、`yes`
+（不区分大小写）同样开启，其他非空值关闭。该开关独立于压缩总开关，不是 `config.json`
+字段。
+
+生命周期 `TokenlessConfig` 继承该环境默认值；显式
+`TokenlessConfig(vcs_status_enabled=False)` 参数优先。直接 `TokenlessRuntime` API
+保持显式构造配置：Rust 调用方设置 `RuntimeConfig.vcs_status_enabled` 为 `false`，
+Python 调用方传入同名原生关键字参数。
+
+压缩器处理在宿主支持文本替换时作为成功命令输出收到的标准英文 `git status` 列表。由于
+Stage 1 压紧完全无损且不写 Stash，因此在无恢复通路环境（如 `lossless_only` 宿主）中
+同样生效。文件读取、API 响应、错误输出、`--short` / `--porcelain`、非英文 Locale、
+`git status -v` 以及包含未识别尾行的输出均原样透传。
+
+Stage 1 剥离 ANSI SGR 帧、Git CLI 用法提示行与冗余尾提醒，同时逐字保留分支、detached HEAD、
+上游追踪、rebase/merge/cherry-pick/revert/bisect 状态、Submodule 注释、Stash 计数以及
+`Unmerged paths` 的完整英文冲突描述。`Staged:` 与 `Unstaged:` 条目使用单字母状态码
+（`M`、`A`、`D`、`R`、`C`、`T`），同区块同状态码下 3 个及以上共享目录的普通路径仅在严格
+缩小字节数时使用 Shell 花括号语法（`dir/{a,b,c}`）合并（引号转义、重命名/复制、Submodule、
+冲突及含特殊字符的路径不合并）。开关关闭时，状态输出标注为 `plain_text` 并透传，响应不携带
+新协议值。
+
 ## 可选混合内容区域压缩
 
 混合内容区域压缩默认关闭。在 Tokenless 或宿主 Agent 继承的环境中设置
@@ -347,6 +372,7 @@ token 仲裁；没有区域发生变化、未产生暂存 Stash 写入且没有 
 | `TOKENLESS_STASH_DB` | 覆盖 Stash 数据库路径 | 必须位于真实用户 home 或选定的数据目录下 |
 | `TOKENLESS_SLS_PATH` | 覆盖 SLS JSONL 路径 | 必须位于 `/var/log/` 或 `/tmp/` 下 |
 | `TOKENLESS_DIFF_COMPRESSION_ENABLED` | 启用 Git Diff 压缩（Stage 1 无损 ANSI 清理与 Stage 2 上下文裁剪／单文件折叠） | 默认开启；`0` 关闭；显式 SDK 参数优先 |
+| `TOKENLESS_VCS_STATUS_ENABLED` | 无损英文 `git status` 压缩开关 | 默认开启；`1`、`true`、`yes` 开启，其他非空值关闭；不覆盖 SDK 参数 |
 | `TOKENLESS_HTML_EXTRACTION_ENABLED` | HTML 页面转写开关，包括 JSON 值中的 HTML | 默认开启；`1`、`true`、`yes` 开启，其他非空值关闭；不覆盖 SDK 参数 |
 | `TOKENLESS_BROWSER_SNAPSHOT_ENABLED` | 浏览器快照重编码开关（Playwright MCP 快照；chrome-devtools-mcp 快照仅识别并直通） | 默认开启；`1`、`true`、`yes` 开启，其他非空值关闭；不覆盖 SDK 参数 |
 | `TOKENLESS_MIXED_CONTENT_ENABLED` | 混合内容区域压缩开关 | 默认关闭；`1`、`true`、`yes` 启用；不覆盖 SDK 参数 |

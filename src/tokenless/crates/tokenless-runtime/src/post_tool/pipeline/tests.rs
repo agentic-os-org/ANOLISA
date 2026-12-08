@@ -11,6 +11,7 @@ mod html;
 mod mixed_content;
 mod path_list;
 mod tabular;
+mod vcs_status;
 
 use path_list::path_list_input;
 use tabular::tabular_input;
@@ -381,6 +382,7 @@ fn config(timeout: Duration, truncate_arrays_at: usize) -> PostToolPipelineConfi
         compression_enabled: true,
         search_path_sharing_enabled: true,
         diff_compression_enabled: false,
+        vcs_status_enabled: false,
         html_extraction_enabled: false,
         browser_snapshot_enabled: false,
         stash_enabled: true,

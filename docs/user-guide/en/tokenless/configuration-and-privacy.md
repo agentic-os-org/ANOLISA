@@ -385,6 +385,38 @@ original stays retrievable through Stash, so the pipeline is lossless. With the 
 disabled, snapshot content is labeled `plain_text` and passes through, so responses
 carry no new protocol values.
 
+## VCS status compression
+
+Lossless `git status` compression is enabled by default. Set
+`TOKENLESS_VCS_STATUS_ENABLED=0` in the environment inherited by Tokenless or its
+host agent to disable it. When unset or empty it stays enabled; `1`, `true`, and `yes`
+also enable it (case-insensitively), and any other value disables it. This option is
+independent of the general compression switch and is not a `config.json` field.
+
+The lifecycle `TokenlessConfig` inherits this environment default; an explicit
+`TokenlessConfig(vcs_status_enabled=False)` argument overrides it. The direct
+`TokenlessRuntime` API keeps its explicit constructor configuration: Rust callers set
+`RuntimeConfig.vcs_status_enabled` to `false`, and Python callers pass the native
+keyword of the same name.
+
+The compressor handles standard English `git status` listings received as successful
+command output when the host can replace output with text. Because Stage 1 compaction
+is purely lossless and writes no Stash entries, it also runs without recovery (such as
+on `lossless_only` hosts). File reads, API responses, error outputs, `--short` /
+`--porcelain`, non-English locales, `git status -v`, and outputs with unrecognized
+trailing lines pass through unchanged.
+
+Stage 1 strips ANSI SGR framing, Git CLI usage advice lines, and redundant trailing
+reminders while preserving branch, detached-HEAD, upstream tracking, rebase/merge/
+cherry-pick/revert/bisect, submodule annotations, stash counts, and full English
+`Unmerged paths` conflict descriptions verbatim. Section entries in `Staged:` and
+`Unstaged:` use single-letter status codes (`M`, `A`, `D`, `R`, `C`, `T`), and three
+or more plain paths sharing a directory and status code are grouped with shell brace
+syntax (`dir/{a,b,c}`) only when that strictly reduces bytes (quoted, renamed,
+submodule, conflict, and special-character paths stay ungrouped). With the switch
+disabled, status output is labeled `plain_text` and passes through, so responses carry
+no new protocol values.
+
 ## Optional mixed-content region compression
 
 Mixed-content region compression is disabled by default. Set
@@ -440,6 +472,7 @@ Local region compression and reconstruction have been verified on finite samples
 | `TOKENLESS_STASH_DB` | Override the Stash database | Must be under the real user home or selected data directory |
 | `TOKENLESS_SLS_PATH` | Override the SLS JSONL path | Must be under `/var/log/` or `/tmp/` |
 | `TOKENLESS_DIFF_COMPRESSION_ENABLED` | Enable Git Diff compression (Stage 1 lossless ANSI cleanup and Stage 2 context cropping / per-file folding) | On by default; `0` disables; explicit SDK options take precedence |
+| `TOKENLESS_VCS_STATUS_ENABLED` | Switch lossless English `git status` compression | On by default; `1`, `true`, or `yes` enables, any other non-empty value disables; does not override SDK options |
 | `TOKENLESS_HTML_EXTRACTION_ENABLED` | Switch HTML page rendering, including HTML inside JSON values | On by default; `1`, `true`, or `yes` enables, any other non-empty value disables; does not override SDK options |
 | `TOKENLESS_BROWSER_SNAPSHOT_ENABLED` | Switch browser-snapshot re-encoding (Playwright MCP snapshots; chrome-devtools-mcp snapshots are recognized and passed through) | On by default; `1`, `true`, or `yes` enables, any other non-empty value disables; does not override SDK options |
 | `TOKENLESS_MIXED_CONTENT_ENABLED` | Enable mixed-content region compression | Off by default; `1`, `true`, or `yes` enables; does not override SDK options |
