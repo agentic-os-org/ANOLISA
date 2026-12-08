@@ -8,7 +8,7 @@
 
 ```bash
 # 1. 克隆 anolisa 单仓并进入本 runner
-git clone <anolisa-repo-url>
+git clone https://github.com/agentic-os-org/ANOLISA.git anolisa
 cd anolisa/benchmark/claweval-runner
 
 # 2. 一键环境搭建(下文说明它做了什么)。
