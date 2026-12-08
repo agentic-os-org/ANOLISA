@@ -153,7 +153,7 @@ pub(crate) fn collect_host(builder: &mut HealthReportBuilder) {
             );
         }
     }
-    if let Ok(content) = fs::read_to_string("/etc/os-release") {
+    if let Some(content) = read_os_release() {
         if let Some(pretty_name) = parse_os_release_pretty_name(&content) {
             builder.add_fact(
                 HealthFactCategory::Host,
@@ -272,6 +272,31 @@ fn record_configured_service_output(
 
 fn service_timeout_for_remaining(remaining: Duration) -> Option<Duration> {
     (!remaining.is_zero()).then_some(remaining.min(SERVICE_COMMAND_TIMEOUT))
+}
+
+/// Read os-release(5) the way the spec orders it: `/etc/os-release` is used
+/// exclusively whenever it exists, and the vendor copy `/usr/lib/os-release`
+/// is consulted only when it does not. Matches `cosh_platform::Distro::detect`
+/// and the cosh-core telemetry distro lookup, so every cosh-ng surface names
+/// the same distro on hosts that ship only the vendor file.
+pub(crate) fn read_os_release() -> Option<String> {
+    read_os_release_from(
+        Path::new("/etc/os-release"),
+        Path::new("/usr/lib/os-release"),
+    )
+}
+
+/// [`read_os_release`] with injectable paths. Any primary read error other
+/// than "not found" yields `None`: an unreadable host file is not a reason to
+/// report the vendor distro instead.
+pub(crate) fn read_os_release_from(primary: &Path, vendor: &Path) -> Option<String> {
+    match fs::read_to_string(primary) {
+        Ok(content) => Some(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::read_to_string(vendor).ok()
+        }
+        Err(_) => None,
+    }
 }
 
 pub(crate) fn parse_os_release_pretty_name(content: &str) -> Option<String> {

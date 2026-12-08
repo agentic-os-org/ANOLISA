@@ -118,7 +118,7 @@ Platform facts make the report self-sufficient for triage. Every probe is
 fail-quiet — a field is simply absent when its source is unavailable:
 
 - `kernel` — `/proc/sys/kernel/osrelease` on Linux, `uname -r` on macOS
-- `distro` — `PRETTY_NAME` from `/etc/os-release`, reusing the existing
+- `distro` — `PRETTY_NAME` from `/etc/os-release`, falling back to the vendor copy `/usr/lib/os-release` when the former is absent (os-release(5) order), reusing the existing
   health-collector parser (`parse_os_release_pretty_name`)
 - `libc` — the compile-time target env (`gnu`/`musl`); a constant, not a probe
 - `shell` — the wrapped shell kind (`RawShellKind`: bash/zsh) and integration
@@ -231,8 +231,8 @@ listed under Verification.
   package name-version. Redaction is by omission, before encoding, so
   nothing sensitive can reach the query string.
 - The platform probes are read-only: two file reads
-  (`/proc/sys/kernel/osrelease`, `/etc/os-release`), one compile-time
-  constant, shell-host state, and one read-only `rpm -qf` query. No user
+  (`/proc/sys/kernel/osrelease`, `/etc/os-release` or its `/usr/lib/os-release`
+  fallback), one compile-time constant, shell-host state, and one read-only `rpm -qf` query. No user
   data is read.
 - The command itself performs no network I/O, writes no files, and reads no
   logs; its only outward actions are printing the URL and handing it to the
