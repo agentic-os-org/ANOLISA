@@ -177,8 +177,20 @@ def main() -> None:
     findings = scan_result.get("findings", [])
     verdict = scan_result.get("verdict", "pass")
 
+    # A malformed verdict (number/bool/null/list) is not a real "warn"/"deny":
+    # coerce it to "pass" so a bad CLI response fails open instead of blocking
+    # (same isinstance coercion as the prompt scanner hook).
+    if not isinstance(verdict, str):
+        verdict = "pass"
+
     if verdict in ("pass", "error"):
         return  # allow (fail-open for error)
+
+    # A malformed findings field (not a list, or carrying non-object elements)
+    # cannot be described to the user and would crash ``_block`` on ``.get``;
+    # fail open rather than blocking on a garbled/empty list or raising.
+    if not isinstance(findings, list) or not all(isinstance(f, dict) for f in findings):
+        return
 
     # verdict is "warn" or "deny":
     # - agent-sec-cli 返回 warn 表示有风险但不严重
