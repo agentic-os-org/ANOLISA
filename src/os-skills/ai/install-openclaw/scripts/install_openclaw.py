@@ -13,6 +13,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -584,17 +585,67 @@ def preflight_model_call(args, metadata):
 def restrict_to_owner(path):
     """Best-effort owner-only mode for a credential file.
 
-    Everything this installer writes under the OpenClaw state directory can hold
-    a cleartext API key or an operator token. A plain open()/write_bytes()
-    inherits the caller's umask (0644 under the default 022), and os.replace()
-    publishes the temp inode's mode, so the mode has to be pinned on the temp
-    file before the replace. Filesystems without POSIX modes must not fail the
-    install, hence the swallowed OSError.
+    Filesystems without POSIX modes must not fail the install, hence the
+    swallowed OSError.
     """
     try:
         os.chmod(path, 0o600)
     except OSError:
         pass
+
+
+def _write_private_file(target_path, mode, writer):
+    """Atomically publish a private (0600-from-creation) file via mkstemp + replace.
+
+    Everything this installer writes under the OpenClaw state directory can hold
+    a cleartext API key or an operator token. Creating the staging inode via
+    ``tempfile.mkstemp`` (``O_CREAT | O_EXCL | 0600``) avoids both a pre-chmod
+    world-readable window and following/clobbering a predictable ``<name>.tmp``
+    file or symlink, and ``os.replace`` atomically swaps the target (or replaces
+    a symlinked backup path instead of writing secrets through it).
+    """
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd = None
+    staging = None
+    try:
+        fd, staging = tempfile.mkstemp(
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+        )
+        open_kwargs = {"encoding": "utf-8"} if "b" not in mode else {}
+        with os.fdopen(fd, mode, **open_kwargs) as fh:
+            fd = None
+            writer(fh)
+        os.replace(staging, target)
+        staging = None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if staging is not None:
+            try:
+                os.unlink(staging)
+            except OSError:
+                pass
+
+
+def write_private_bytes(target_path, payload):
+    """Atomically write ``payload`` bytes to ``target_path`` with mode 0600."""
+    _write_private_file(target_path, "wb", lambda fh: fh.write(payload))
+
+
+def write_private_json(target_path, data):
+    """Atomically serialize ``data`` as UTF-8 JSON to ``target_path`` with mode 0600."""
+
+    def _dump(fh):
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+
+    _write_private_file(target_path, "w", _dump)
 
 
 def apply_config(config, config_path, *, dry_run=False):
@@ -606,10 +657,11 @@ def apply_config(config, config_path, *, dry_run=False):
         return
 
     existing = {}
+    raw_existing = None
     if config_path.exists():
         try:
-            with config_path.open("r", encoding="utf-8") as fh:
-                existing = json.load(fh)
+            raw_existing = config_path.read_bytes()
+            existing = json.loads(raw_existing.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise SystemExit(f"Invalid JSON in {config_path}: {exc}") from exc
         if not isinstance(existing, dict):
@@ -627,20 +679,12 @@ def apply_config(config, config_path, *, dry_run=False):
     merged = merge_plugin_allow(existing, merged)
 
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    if config_path.exists():
+    if raw_existing is not None:
         backup_path = config_path.with_name(config_path.name + ".bak")
-        backup_path.write_bytes(config_path.read_bytes())
         # The backup keeps the previous API key in cleartext.
-        restrict_to_owner(backup_path)
+        write_private_bytes(backup_path, raw_existing)
 
-    tmp_path = config_path.with_name(config_path.name + ".tmp")
-    with tmp_path.open("w", encoding="utf-8") as fh:
-        # Pin the mode before the first secret byte lands; os.replace() then
-        # publishes this inode, so a re-run cannot downgrade a hardened config.
-        restrict_to_owner(tmp_path)
-        json.dump(merged, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
-    os.replace(tmp_path, config_path)
+    write_private_json(config_path, merged)
 
     for key in config:
         print(f"  [OK] {key}")
@@ -1229,14 +1273,9 @@ def clear_read_only_operator_pairings(args):
             changed = True
 
     if changed:
-        tmp_path = path.with_name(path.name + ".tmp")
-        with tmp_path.open("w", encoding="utf-8") as fh:
-            # A retained pairing entry carries its operator token: pin the mode
-            # before writing, exactly like the device-auth rewrite below.
-            restrict_to_owner(tmp_path)
-            json.dump(data, fh, indent=2, ensure_ascii=False)
-            fh.write("\n")
-        os.replace(tmp_path, path)
+        # A retained pairing entry carries its operator token: stage private
+        # from creation and publish atomically.
+        write_private_json(path, data)
         print(f"  cleared read-only operator pairing: {path}")
 
 
@@ -1264,12 +1303,15 @@ def clear_cached_operator_device_auth(args):
     if not path.exists():
         return
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raw = path.read_bytes()
+    except OSError:
+        return
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
         backup = path.with_name(path.name + ".bak")
-        backup.write_bytes(path.read_bytes())
         # The unreadable-but-retained bytes still carry the operator tokens.
-        restrict_to_owner(backup)
+        write_private_bytes(backup, raw)
         path.unlink()
         print(f"  cleared unreadable cached device auth: {path}")
         return
@@ -1284,13 +1326,8 @@ def clear_cached_operator_device_auth(args):
         return
 
     if changed:
-        tmp_path = path.with_name(path.name + ".tmp")
-        with tmp_path.open("w", encoding="utf-8") as fh:
-            # Device auth holds operator tokens: pin the mode before writing.
-            restrict_to_owner(tmp_path)
-            json.dump(data, fh, indent=2, ensure_ascii=False)
-            fh.write("\n")
-        os.replace(tmp_path, path)
+        # Device auth holds operator tokens: stage private from creation.
+        write_private_json(path, data)
         print(f"  cleared cached operator device auth: {path}")
 
 
