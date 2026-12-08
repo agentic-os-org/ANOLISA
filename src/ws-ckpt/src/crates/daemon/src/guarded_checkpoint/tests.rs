@@ -18,8 +18,8 @@ use ws_ckpt_common::{
 };
 
 use super::{
-    checkpoint, checkpoint_evidence, index_with_evidence_slot, rollback, rollback_diff_digest,
-    rollback_evidence, rollback_preview, workspace_identity,
+    checkpoint, checkpoint_evidence, index_with_evidence_slot, index_with_rollback_slot, rollback,
+    rollback_diff_digest, rollback_evidence, rollback_preview, workspace_identity,
 };
 use crate::dispatcher;
 use crate::state::DaemonState;
@@ -781,6 +781,265 @@ fn evidence_limit_evicts_skipped_or_confirmed_missing_records() {
             .governed_evidence
             .len(),
         GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2 - 1
+    );
+}
+
+fn rollback_receipt(
+    index: usize,
+    outcome: GuardedRollbackOutcomeV2,
+) -> (String, ws_ckpt_common::GuardedRollbackEvidenceV2) {
+    let operation_id = format!("old-switch-{index:03}");
+    (
+        operation_id.clone(),
+        ws_ckpt_common::GuardedRollbackEvidenceV2 {
+            ws_id: WS_ID.to_string(),
+            registered_path: "/workspace".to_string(),
+            expected_generation: WorkspaceGenerationTokenV2::from_bytes([1; 32]),
+            target_snapshot_id: TARGET_ID.to_string(),
+            expected_diff_digest: [0; 32],
+            operation_id,
+            operation_digest: [index as u8; 32],
+            caller_uid: 1000,
+            outcome,
+        },
+    )
+}
+
+#[test]
+fn rollback_limit_evicts_only_superseded_succeeded_receipts() {
+    let live = WorkspaceGenerationTokenV2::from_bytes([7; 32]);
+    let superseded = WorkspaceGenerationTokenV2::from_bytes([8; 32]);
+    let mut index = SnapshotIndex::new(PathBuf::from("/workspace"));
+    for slot in 0..GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2 {
+        let outcome = match slot % 3 {
+            0 => GuardedRollbackOutcomeV2::Started,
+            1 => GuardedRollbackOutcomeV2::Unknown {
+                reason: "unproven".to_string(),
+            },
+            _ => GuardedRollbackOutcomeV2::Succeeded {
+                resulting_generation: live,
+            },
+        };
+        let (id, evidence) = rollback_receipt(slot, outcome);
+        index.guarded_rollbacks.insert(id, evidence);
+    }
+    assert!(
+        index_with_rollback_slot(&index, &live).is_none(),
+        "started, unknown and current-generation receipts must be kept"
+    );
+
+    let (id, evidence) = rollback_receipt(
+        0,
+        GuardedRollbackOutcomeV2::Succeeded {
+            resulting_generation: superseded,
+        },
+    );
+    index.guarded_rollbacks.insert(id.clone(), evidence);
+    let with_slot = index_with_rollback_slot(&index, &live).expect("superseded receipt");
+    assert_eq!(
+        with_slot.guarded_rollbacks.len(),
+        GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2 - 1
+    );
+    assert!(!with_slot.guarded_rollbacks.contains_key(&id));
+}
+
+async fn fill_rollback_receipts(fixture: &Fixture, outcome: GuardedRollbackOutcomeV2) {
+    let workspace = fixture.state.get_by_wsid(WS_ID).expect("registered");
+    let mut workspace = workspace.write().await;
+    for slot in 0..GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2 {
+        let (id, evidence) = rollback_receipt(slot, outcome.clone());
+        workspace.index.guarded_rollbacks.insert(id, evidence);
+    }
+}
+
+#[tokio::test]
+async fn guarded_rollback_reuses_slots_of_superseded_receipts() {
+    let fixture = Fixture::new(true);
+    fixture.add_target_snapshot().await;
+    fill_rollback_receipts(
+        &fixture,
+        GuardedRollbackOutcomeV2::Succeeded {
+            resulting_generation: WorkspaceGenerationTokenV2::from_bytes([8; 32]),
+        },
+    )
+    .await;
+    let digest = preview_digest(&fixture, 1000).await;
+
+    assert!(matches!(
+        switch(&fixture, 1000, digest).await,
+        Response::GuardedRollbackV2Ok { .. }
+    ));
+    assert_eq!(fixture.backend.rollback_calls.load(Ordering::SeqCst), 1);
+    let workspace = fixture.state.get_by_wsid(WS_ID).expect("registered");
+    let index = &workspace.read().await.index;
+    assert_eq!(
+        index.guarded_rollbacks.len(),
+        GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2
+    );
+    assert!(index.guarded_rollbacks.contains_key(OPERATION_ID));
+}
+
+async fn old_receipt_evidence(fixture: &Fixture) -> Response {
+    // rollback_receipt(0, ..) records operation id old-switch-000 with digest [0; 32].
+    rollback_evidence(&fixture.state, Some(1000), WS_ID, "old-switch-000", [0; 32]).await
+}
+
+#[tokio::test]
+async fn evicted_rollback_receipt_reads_null_and_its_replay_is_rejected() {
+    let fixture = Fixture::new(true);
+    fixture.add_target_snapshot().await;
+    fill_rollback_receipts(
+        &fixture,
+        GuardedRollbackOutcomeV2::Succeeded {
+            resulting_generation: WorkspaceGenerationTokenV2::from_bytes([8; 32]),
+        },
+    )
+    .await;
+    assert!(matches!(
+        old_receipt_evidence(&fixture).await,
+        Response::GuardedRollbackEvidenceV2Ok { evidence: Some(_) }
+    ));
+    let digest = preview_digest(&fixture, 1000).await;
+    assert!(matches!(
+        switch(&fixture, 1000, digest).await,
+        Response::GuardedRollbackV2Ok { .. }
+    ));
+
+    // The smallest superseded operation id was evicted to admit the new one.
+    assert!(matches!(
+        old_receipt_evidence(&fixture).await,
+        Response::GuardedRollbackEvidenceV2Ok { evidence: None }
+    ));
+    // Replaying the evicted request carries its pre-rollback generation, so it
+    // fails the generation check before any backend work.
+    assert_rollback_rejected(
+        rollback(
+            &fixture.state,
+            Some(1000),
+            fixture.workspace_path.to_str().expect("utf8 path"),
+            WS_ID,
+            WorkspaceGenerationTokenV2::from_bytes([1; 32]),
+            TARGET_ID,
+            [0; 32],
+            "old-switch-000",
+            [0; 32],
+        )
+        .await,
+        GuardedRollbackRejectionCodeV2::GenerationMismatch,
+    );
+    assert_eq!(fixture.backend.rollback_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn guarded_rollback_capacity_still_rejects_unresolved_receipts() {
+    let fixture = Fixture::new(true);
+    fixture.add_target_snapshot().await;
+    fill_rollback_receipts(&fixture, GuardedRollbackOutcomeV2::Started).await;
+    let digest = preview_digest(&fixture, 1000).await;
+
+    assert_rollback_rejected(
+        switch(&fixture, 1000, digest).await,
+        GuardedRollbackRejectionCodeV2::EvidenceCapacityReached,
+    );
+    assert_eq!(fixture.backend.rollback_calls.load(Ordering::SeqCst), 0);
+}
+
+async fn index_rollback_ids(fixture: &Fixture) -> (usize, bool, bool) {
+    let workspace = fixture.state.get_by_wsid(WS_ID).expect("registered");
+    let index = &workspace.read().await.index;
+    (
+        index.guarded_rollbacks.len(),
+        index.guarded_rollbacks.contains_key("old-switch-000"),
+        index.guarded_rollbacks.contains_key(OPERATION_ID),
+    )
+}
+
+#[tokio::test]
+async fn aborted_guarded_rollback_restores_evicted_receipt() {
+    let fixture = Fixture::new(true);
+    fixture.add_target_snapshot().await;
+    fill_rollback_receipts(
+        &fixture,
+        GuardedRollbackOutcomeV2::Succeeded {
+            resulting_generation: WorkspaceGenerationTokenV2::from_bytes([8; 32]),
+        },
+    )
+    .await;
+    let digest = preview_digest(&fixture, 1000).await;
+
+    // A refused space admission aborts after the reservation (and its
+    // eviction) was persisted, but before the backend rolls anything back.
+    fixture
+        .backend
+        .admission_refused
+        .store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert_rollback_rejected(
+            switch(&fixture, 1000, digest).await,
+            GuardedRollbackRejectionCodeV2::InsufficientSpace,
+        );
+    }
+    assert_eq!(fixture.backend.rollback_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        index_rollback_ids(&fixture).await,
+        (GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2, true, false),
+        "failed attempts must not consume rollback receipts"
+    );
+    assert!(matches!(
+        old_receipt_evidence(&fixture).await,
+        Response::GuardedRollbackEvidenceV2Ok { evidence: Some(_) }
+    ));
+    let durable = crate::index_store::load(&fixture.state.index_dir(WS_ID))
+        .await
+        .expect("durable index");
+    assert_eq!(
+        durable.guarded_rollbacks.len(),
+        GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2
+    );
+    assert!(durable.guarded_rollbacks.contains_key("old-switch-000"));
+    assert!(!durable.guarded_rollbacks.contains_key(OPERATION_ID));
+
+    // A rollback that does run still evicts the superseded receipt.
+    fixture
+        .backend
+        .admission_refused
+        .store(false, Ordering::SeqCst);
+    assert!(matches!(
+        switch(&fixture, 1000, digest).await,
+        Response::GuardedRollbackV2Ok { .. }
+    ));
+    assert_eq!(
+        index_rollback_ids(&fixture).await,
+        (GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2, false, true)
+    );
+}
+
+#[tokio::test]
+async fn diff_mismatch_after_reservation_restores_evicted_receipt() {
+    let fixture = Fixture::new(true);
+    fixture.add_target_snapshot().await;
+    fill_rollback_receipts(
+        &fixture,
+        GuardedRollbackOutcomeV2::Succeeded {
+            resulting_generation: WorkspaceGenerationTokenV2::from_bytes([8; 32]),
+        },
+    )
+    .await;
+    *fixture.backend.diff_after_first.lock().unwrap() = Some(vec![DiffEntry {
+        path: "2.txt".to_string(),
+        change_type: ChangeType::Added,
+        detail: Some("mutated after preview".to_string()),
+    }]);
+    let digest = preview_digest(&fixture, 1000).await;
+
+    assert_rollback_rejected(
+        switch(&fixture, 1000, digest).await,
+        GuardedRollbackRejectionCodeV2::DiffMismatch,
+    );
+    assert_eq!(fixture.backend.rollback_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        index_rollback_ids(&fixture).await,
+        (GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2, true, false)
     );
 }
 

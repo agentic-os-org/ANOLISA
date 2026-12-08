@@ -213,6 +213,13 @@ ID，另外返回 `ws_id`、`registered_path`、`generation` 和 `diff_digest`�
 `diff_digest`、`operation_id` 和 `operation_digest`。传入 `--result -w <ws_id>`
 和同一份 stdin JSON 即可查询持久化结果。结果含 `status: "result"` 和
 `evidence`，后者可能为 `null`。
+`evidence` 为 `null` 不能证明该回滚没有执行。每个工作区最多保留 256 条回滚
+receipt；新的 guarded 回滚需要空位时，daemon 会淘汰结果 generation 已不是当前
+generation 的成功 receipt，因此早已被后续回滚取代的旧操作之后可能查询为 `null`。
+重放这条原始请求会以 `GenerationMismatch` 拒绝，同样不能据此判断原结果。
+Started 和 Unknown receipt 不会被淘汰；只剩它们和产生当前 generation 的 receipt
+时，新的 guarded 回滚以 `EvidenceCapacityReached` 拒绝。详见
+`src/ws-ckpt/docs/design/guarded-checkpoint-v2_zh.md` 的「保留与持久化」。
 
 ### cleanup 中断后的快照恢复
 

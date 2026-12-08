@@ -80,6 +80,29 @@ This bound prevents the world-writable socket from growing the root-owned index
 without limit; visible snapshots remain governed by the existing cleanup and
 pin policies.
 
+Guarded rollback receipts are kept separately under the same 256-record
+bound. A receipt lets a retried operation ID return its recorded outcome.
+When a new guarded rollback is admitted at capacity, after its generation
+check passes, the daemon evicts `Succeeded` receipts whose
+`resulting_generation` is no longer the live workspace generation, smallest
+operation ID first. `Started` and `Unknown` receipts and the receipt that
+produced the live generation are never evicted; if only those remain, the
+request is rejected with `EvidenceCapacityReached` before the backend runs.
+If an admitted rollback is then rejected before the backend rolls anything
+back (for example `DiffMismatch`, `GenerationMismatch` on revalidation, or
+`InsufficientSpace`), the evicted receipts are written back in the same
+durable save that drops the reservation, so a failed attempt consumes no
+receipt.
+
+After eviction, a `--result` query for that operation returns
+`evidence: null`. This only means that no receipt is held: it cannot be told
+apart from an operation that was never recorded, and it does not show that
+the rollback did not run. Replaying the original request is rejected with
+`GenerationMismatch`, because it carries the generation from before that
+rollback, so it can never roll back twice; this rejection does not reveal the
+original outcome either. Eviction deletes the receipt from the index, and
+running an older daemon does not restore it.
+
 `GuardedCheckpointV2Rejected` means the backend did not run and therefore the
 checkpoint had no side effect. An error after backend execution begins uses the
 legacy `Response::Error`; the caller must treat it as uncertain and query
