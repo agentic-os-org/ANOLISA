@@ -1151,7 +1151,7 @@ fn pinned_engine_present_inner(
         tracepoint_holder_owned_by_current_process(paths, allow_current_tracepoint_holder)?;
     for spec in TRACEPOINTS {
         let exists = paths.link(spec.name).try_exists()?;
-        let expected = tracepoint_needed(spec, budget);
+        let expected = tracepoint_attached(spec, budget);
         if expected && !exists && !tracepoints_held {
             return Ok(false);
         }
@@ -2215,6 +2215,38 @@ fn rename_compat_needed_for_arity(budget: HookBudget, arity: u32) -> bool {
 
 fn rename_compat_needed(budget: HookBudget) -> bool {
     path_rename_arity().is_ok_and(|arity| rename_compat_needed_for_arity(budget, arity))
+}
+
+/// Syscall tracepoints for legacy, non-`*at` syscalls. arm64 uses the
+/// generic syscall table (`include/uapi/asm-generic/unistd.h`), which has no
+/// `open`, `creat`, `pipe`, `unlink`, `rename` or `dup2`, so the kernel never
+/// registers these events there and attaching any of them fails the whole
+/// load. libc reaches those operations through `openat`, `pipe2`,
+/// `unlinkat`, `renameat` and `dup3` on arm64, which stay attached.
+const LEGACY_SYSCALL_TRACEPOINTS: &[&str] = &[
+    "sys_enter_open",
+    "sys_exit_open",
+    "sys_enter_creat",
+    "sys_exit_creat",
+    "sys_enter_pipe",
+    "sys_exit_pipe",
+    "sys_enter_unlink",
+    "sys_enter_rename",
+    "sys_exit_rename",
+    "sys_enter_dup2",
+    "sys_exit_dup2",
+];
+
+/// Whether the kernel ABI of `arch` provides this tracepoint at all.
+fn tracepoint_exists_on_arch(spec: &TracepointSpec, arch: &str) -> bool {
+    !(arch == "aarch64"
+        && spec.category == "syscalls"
+        && LEGACY_SYSCALL_TRACEPOINTS.contains(&spec.event))
+}
+
+/// Tracepoints the loader attaches (and expects pinned) on this machine.
+fn tracepoint_attached(spec: &TracepointSpec, budget: HookBudget) -> bool {
+    tracepoint_needed(spec, budget) && tracepoint_exists_on_arch(spec, std::env::consts::ARCH)
 }
 
 fn tracepoint_needed(spec: &TracepointSpec, budget: HookBudget) -> bool {
@@ -3540,7 +3572,7 @@ impl Loader {
         // Attach only the tracepoints required by this loaded hook set, then LSM
         // programs only when BPF LSM is active.
         for spec in TRACEPOINTS {
-            if !tracepoint_needed(spec, hook_budget) {
+            if !tracepoint_attached(spec, hook_budget) {
                 continue;
             }
             let p: &mut TracePoint = bpf
@@ -4908,6 +4940,59 @@ mod tests {
                 String::from_utf8_lossy(name)
             );
         }
+    }
+
+    #[test]
+    fn arm64_attach_plan_skips_legacy_syscall_tracepoints() {
+        // Absent from /sys/kernel/tracing/events/syscalls on arm64 (checked on
+        // a Debian 6.12 arm64 kernel); attaching any of them fails the load.
+        const ARM64_ABSENT: &[&str] = &[
+            "sys_enter_open",
+            "sys_exit_open",
+            "sys_enter_creat",
+            "sys_exit_creat",
+            "sys_enter_pipe",
+            "sys_exit_pipe",
+            "sys_enter_unlink",
+            "sys_exit_unlink",
+            "sys_enter_rename",
+            "sys_exit_rename",
+            "sys_enter_dup2",
+            "sys_exit_dup2",
+        ];
+        let full = HookBudget::for_pinned_reserve(HookReserve::full_profile());
+        let plan = |arch: &str| -> Vec<&'static str> {
+            TRACEPOINTS
+                .iter()
+                .filter(|s| tracepoint_needed(s, full) && tracepoint_exists_on_arch(s, arch))
+                .map(|s| s.event)
+                .collect()
+        };
+
+        let arm64 = plan("aarch64");
+        let absent: Vec<_> = arm64.iter().filter(|e| ARM64_ABSENT.contains(e)).collect();
+        assert!(
+            absent.is_empty(),
+            "arm64 would attach missing tracepoints: {absent:?}"
+        );
+        for kept in [
+            "sys_enter_openat",
+            "sys_enter_openat2",
+            "sys_enter_pipe2",
+            "sys_enter_unlinkat",
+            "sys_enter_renameat",
+            "sys_enter_renameat2",
+            "sys_enter_dup3",
+        ] {
+            assert!(arm64.contains(&kept), "arm64 must keep {kept}");
+        }
+
+        let needed: Vec<_> = TRACEPOINTS
+            .iter()
+            .filter(|s| tracepoint_needed(s, full))
+            .map(|s| s.event)
+            .collect();
+        assert_eq!(plan("x86_64"), needed, "x86_64 plan must be unchanged");
     }
 
     #[test]
@@ -6593,7 +6678,7 @@ os.execv({hit:?}, [{hit:?}])
             }
             let budget = HookBudget::for_pinned_reserve(reserve);
             for spec in TRACEPOINTS {
-                if tracepoint_needed(spec, budget) {
+                if tracepoint_attached(spec, budget) {
                     std::fs::write(paths.link(spec.name), b"").expect("tracepoint pin");
                 }
             }
