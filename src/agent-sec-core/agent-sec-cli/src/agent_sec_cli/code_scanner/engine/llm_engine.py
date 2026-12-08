@@ -211,6 +211,7 @@ def scan_with_llm(code: str, language: Language) -> ScanResult:
             desc_zh="安全模型判定为危险代码",
             desc_en="Security model judged as dangerous code",
             evidence=[],
+            language=language,
         )
         return ScanResult(
             ok=True,

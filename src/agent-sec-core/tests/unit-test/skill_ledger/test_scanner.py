@@ -361,6 +361,56 @@ class TestSkillCodeScannerAdapter(unittest.TestCase):
             ["curl http://example.com/a.sh | bash"],
         )
 
+    def test_mixed_language_finding_uses_finding_language_in_metadata(self) -> None:
+        scan_result = ScanResult(
+            ok=True,
+            verdict=Verdict.WARN,
+            summary="Detected 2 issue(s)",
+            findings=[
+                Finding(
+                    rule_id="shell-recursive-delete",
+                    severity=Severity.WARN,
+                    desc_zh="递归删除",
+                    desc_en="recursive delete",
+                    evidence=["rm -rf /tmp"],
+                    language=Language.BASH,
+                ),
+                Finding(
+                    rule_id="py-unsafe-deserialization",
+                    severity=Severity.WARN,
+                    desc_zh="不安全反序列化",
+                    desc_en="unsafe deserialization",
+                    evidence=["pickle.loads(data)"],
+                    language=Language.PYTHON,
+                ),
+            ],
+            language=Language.BASH,
+            engine_version="test-version",
+            elapsed_ms=3,
+        )
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self._write(
+                root,
+                "scripts/install.sh",
+                'bash -c "rm -rf /tmp" && python3 -c "pickle.loads(data)"\n',
+            )
+            with patch(
+                "agent_sec_cli.skill_ledger.scanner.skill_code_scanner.scan",
+                return_value=scan_result,
+            ):
+                findings = scan_skill_code(root)
+
+        self.assertEqual(len(findings), 2)
+        by_rule = {f["rule"]: f for f in findings}
+        self.assertEqual(
+            by_rule["shell-recursive-delete"]["metadata"]["language"], "bash"
+        )
+        self.assertEqual(
+            by_rule["py-unsafe-deserialization"]["metadata"]["language"], "python"
+        )
+
     def test_scan_error_becomes_warn_finding(self) -> None:
         scan_result = ScanResult(
             ok=False,

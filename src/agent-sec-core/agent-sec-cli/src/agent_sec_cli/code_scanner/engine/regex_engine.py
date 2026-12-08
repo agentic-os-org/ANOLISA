@@ -148,6 +148,7 @@ def run_regex_rules(
                     desc_zh=rule.desc_zh,
                     desc_en=rule.desc_en,
                     evidence=evidence,
+                    language=language,
                 )
             )
         else:
@@ -165,6 +166,7 @@ def run_regex_rules(
                     desc_zh=rule.desc_zh,
                     desc_en=rule.desc_en,
                     evidence=[m.group() for m in matches],
+                    language=language,
                 )
             )
     return findings
