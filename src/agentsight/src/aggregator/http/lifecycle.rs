@@ -215,6 +215,7 @@ impl HttpConnectionAggregator {
         self.idle_snapshotted.pop(key);
         self.sse_errors.pop(key);
         self.request_chunks.pop(key);
+        self.pipelined.remove(key);
         continuation
     }
 
@@ -244,6 +245,7 @@ impl HttpConnectionAggregator {
                 None
             }
         });
+        self.abandon_pipelined(key, reason);
         let continuation = self.cleanup(key).filter(|_| !reason.metadata_only());
         if matches!(
             reason,
@@ -568,11 +570,13 @@ impl HttpConnectionAggregator {
     pub(crate) fn cleanup_completed(&mut self, id: &ConnectionId) {
         if !self.connections.contains(id) {
             let tracked = self.last_activity.contains(id);
+            let queued = self.pipelined.remove(id).unwrap_or_default();
             self.cleanup(id);
             self.sse_streams.pop(id);
             if tracked {
                 self.recently_completed.put(*id, Instant::now());
             }
+            self.replay_pipelined(queued);
         }
     }
 
@@ -593,6 +597,10 @@ impl HttpConnectionAggregator {
             ),
             _ => return,
         };
+        // 内层完成已经重放了下一条请求时，外层包装器不能再次记账。
+        if self.connections.contains(&id) {
+            return;
+        }
         if self.last_activity.contains(&id) {
             metrics::counter!("agentsight_http_conn_removed_total", "reason" => "completed", "state" => state).increment(1);
         }

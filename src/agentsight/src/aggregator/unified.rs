@@ -165,7 +165,8 @@ impl Aggregator {
         let handled = capture_event.and_then(|event| {
             if self.http.discard_retired_sse(event) {
                 Some(None)
-            } else if self.http.accepts_request_header_bytes(event)
+            } else if self.http.accepts_pipelined_request_bytes(event)
+                || self.http.accepts_request_header_bytes(event)
                 || self.http.accepts_response_bytes(event)
                 || self.http.accepts_compact_sse_bytes(event)
                 || self.http.accepts_compressed_sse_bytes(event)
@@ -186,8 +187,8 @@ impl Aggregator {
             }
         });
         if let Some(completed) = handled {
-            let mut results = self.http.take_ready();
-            results.extend(completed);
+            let mut results: Vec<_> = completed.into_iter().collect();
+            results.extend(self.http.take_ready());
             self.enforce_bytes_budget();
             results.extend(self.http.take_ready());
             results.extend(self.http2.take_ready());
@@ -216,8 +217,8 @@ impl Aggregator {
                     self.http.cleanup_completed(&id);
                 }
             }
-            results.extend(self.http.take_ready());
             results.extend(completed);
+            results.extend(self.http.take_ready());
             self.enforce_bytes_budget();
             results.extend(self.http.take_ready());
             results.extend(self.http2.take_ready());
@@ -259,9 +260,9 @@ impl Aggregator {
         let complete = self.http.process_raw_body_data(event);
         self.enforce_bytes_budget();
         self.publish_connection_metrics();
-        let mut results = self.http.take_ready();
+        let mut results: Vec<_> = complete.into_iter().collect();
+        results.extend(self.http.take_ready());
         results.extend(self.http2.take_ready());
-        results.extend(complete);
         for result in &results {
             export_trace_events(result);
         }
