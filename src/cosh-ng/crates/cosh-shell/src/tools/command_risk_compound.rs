@@ -119,9 +119,11 @@ pub(super) fn assess_stripped_compound(
     // the same "sensitive-path" reason from its per-segment assessments —
     // so the evidence grant must honor the same gate: a sensitive read
     // anywhere in the compound keeps the whole compound on the approval
-    // path instead of auto-executing it.
+    // path instead of auto-executing it. Any other High segment (for
+    // example a `sensitive-search` grep) fails closed the same way: the
+    // readonly allowlist proves only the argv shape, not the payload.
     let sensitive_path = reasons.contains(&"sensitive-path");
-    let auto_allow = if sensitive_path {
+    let auto_allow = if sensitive_path || impact == RiskImpact::High {
         None
     } else {
         compound_readonly_evidence(command).filter(|_| policy.auto_mode)
