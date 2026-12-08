@@ -268,12 +268,17 @@ readable.
 
 ## Verify sidecar restart
 
+The Pod may still report its old `Ready` condition just after the signal.
+First wait for the named init container's restart count to increase by one,
+then wait for the Pod to become ready again:
+
 ```bash
-kubectl -n "$NS" exec "$POD" -c skillfs -- \
-  /bin/bash -c 'kill -TERM 1'
-kubectl -n "$NS" wait \
-  --for=condition=Ready pod/skillfs-sidecar-example \
-  --timeout=300s
+count='{.status.initContainerStatuses[?(@.name=="skillfs")].restartCount}'
+before=$(kubectl -n "$NS" get pod "$POD" -o "jsonpath=$count") &&
+  [[ $before =~ ^[0-9]+$ ]] &&
+  kubectl -n "$NS" exec "$POD" -c skillfs -- /bin/bash -c 'kill -TERM 1' &&
+  kubectl -n "$NS" wait "pod/$POD" --for="jsonpath=$count=$((before + 1))" --timeout=300s &&
+  kubectl -n "$NS" wait "pod/$POD" --for=condition=Ready --timeout=300s
 ```
 
 Run the mounted-view commands again after the Pod returns to Ready.
