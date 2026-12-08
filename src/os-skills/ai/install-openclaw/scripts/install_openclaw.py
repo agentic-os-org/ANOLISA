@@ -860,6 +860,15 @@ def dependency_precheck(args):
 
     if args.skip_install_openclaw:
         print("  install_openclaw=skipped")
+        if (
+            not args.dry_run
+            and (not args.skip_gateway or args.install_dingtalk_plugin)
+            and not command_exists("openclaw")
+        ):
+            issues.append(
+                "OpenClaw is required for Gateway or DingTalk plugin setup, "
+                "but --skip-install-openclaw was passed and no CLI was found."
+            )
     else:
         if node_ok and npm_ok:
             print("  node_npm=ok")
