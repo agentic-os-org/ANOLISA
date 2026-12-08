@@ -223,6 +223,8 @@ fn ordinary_chat_creation_still_records_usage() {
         "/v1/chat/completions",
         "/chat/completions",
         "/compatible-mode/v1/chat/completions?fixture=1",
+        "/v1/chat/completions?next=/v1/responses/resp_fixture",
+        "/compatible-mode/v1/chat/completions?next=/v1/responses/resp_fixture",
     ] {
         let analysis = Analyzer::new().analyze_aggregated(&exchange(
             "POST",
@@ -231,6 +233,12 @@ fn ordinary_chat_creation_still_records_usage() {
             false,
         ));
         assert!(analysis.iter().any(|r| matches!(r, AnalysisResult::Token(token) if token.input_tokens == 50 && token.output_tokens == 10)));
+        assert!(
+            analysis
+                .iter()
+                .any(|r| matches!(r, AnalysisResult::Audit(_))),
+            "{path}"
+        );
         let (output, _) = GenAIBuilder::new().build_with_pending(
             &analysis,
             &ResponseSessionMapper::new(),

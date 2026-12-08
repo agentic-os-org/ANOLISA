@@ -78,14 +78,17 @@ pub fn is_dashscope_native_path(path: &str) -> bool {
 /// Retrieval returns the stored response object, including its original usage;
 /// consumers must not count that usage as a second call.
 pub fn is_responses_sub_endpoint(path: &str) -> bool {
-    path.contains("/v1/responses/")
+    path.split('?')
+        .next()
+        .unwrap_or(path)
+        .contains("/v1/responses/")
 }
 
 /// Stored completion reads, metadata updates and deletion reuse original usage.
 /// An empty method leaves collection classification to the path-only callers.
 pub(crate) fn is_non_inference_operation(method: &str, path: &str) -> bool {
     let endpoint = path.split('?').next().unwrap_or(path).trim_end_matches('/');
-    is_responses_sub_endpoint(path)
+    is_responses_sub_endpoint(endpoint)
         || endpoint.contains("/chat/completions/")
         || (endpoint.ends_with("/chat/completions") && !method.is_empty() && method != "POST")
 }
@@ -96,6 +99,7 @@ pub(crate) fn is_non_inference_operation(method: &str, path: &str) -> bool {
 /// set of paths that create a row and the set that is audited cannot drift
 /// apart again.
 pub fn is_llm_api_path(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
     if is_non_inference_operation("", path) {
         return false;
     }
@@ -421,6 +425,27 @@ fn extract_system_text(system: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_strings_do_not_change_inference_classification() {
+        for path in [
+            "/v1/chat/completions?next=/v1/responses/resp_fixture",
+            "/v1/responses?next=/v1/responses/resp_fixture",
+            "/v1/messages?next=/v1/messages/count_tokens",
+        ] {
+            assert!(is_llm_api_path(path), "{path}");
+            assert!(!is_non_inference_operation("POST", path), "{path}");
+            assert!(!is_responses_sub_endpoint(path), "{path}");
+        }
+        assert!(is_responses_sub_endpoint(
+            "/v1/responses/resp_fixture?next=/v1/chat/completions"
+        ));
+        assert!(!is_llm_api_path("/health?next=/v1/chat/completions"));
+        assert!(!is_llm_api_path("/health?next=/v1/responses"));
+        assert!(!is_llm_api_path(
+            "/v1/responses/resp_fixture?next=/v1/responses"
+        ));
+    }
 
     #[test]
     fn test_is_llm_api_path() {
