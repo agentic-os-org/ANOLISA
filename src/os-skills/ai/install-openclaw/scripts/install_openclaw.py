@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 
 
-DEFAULT_CONFIG_PATH = Path("~/.openclaw/openclaw.json").expanduser()
+DEFAULT_CONFIG_PATH = Path("~/.openclaw/openclaw.json")
 
 # OpenClaw reads its configuration override from this variable; the installer
 # stamps it into every child command so the children use the selected config.
@@ -698,7 +698,32 @@ def resolved_config_path(args):
     ``~`` is expanded but the spelling is otherwise kept as given, so a symlinked
     config path stays the path the user selected and matches what apply_config writes.
     """
-    return Path(args.config).expanduser()
+    return expand_config_path(args.config)
+
+
+def expand_config_path(value):
+    """Expand a current-user ``~`` path, preferring an absolute ``HOME``.
+
+    Since Python 3.8, ``os.path.expanduser`` on Windows does not consult
+    ``HOME``. It uses ``USERPROFILE``, then ``HOMEDRIVE`` + ``HOMEPATH``.
+    An isolated absolute ``HOME`` would otherwise be ignored, and this
+    installer would write OpenClaw files into the interactive profile.
+    A missing or relative ``HOME``, and any ``~other`` path, keep that
+    platform result.
+    """
+    text = os.fspath(value)
+    home = os.environ.get("HOME", "")
+    home_path = Path(home)
+    if home and home_path.is_absolute() and _is_current_user_tilde(text):
+        relative = text[2:].replace("\\", "/").lstrip("/")
+        if not relative:
+            return home_path
+        return home_path.joinpath(*relative.split("/"))
+    return Path(os.path.expanduser(text))
+
+
+def _is_current_user_tilde(text):
+    return text == "~" or (len(text) > 1 and text[0] == "~" and text[1] in "/\\")
 
 
 def openclaw_env(args, *, base=None):
@@ -1185,7 +1210,7 @@ def print_gateway_logs(args):
     except (FileNotFoundError, subprocess.TimeoutExpired):
         pass
 
-    log_path = Path(args.gateway_log).expanduser()
+    log_path = expand_config_path(args.gateway_log)
     if log_path.exists():
         print(tail_file(log_path))
 
@@ -1441,7 +1466,7 @@ def find_tokenless_adapter_dir():
     candidates = [
         os.environ.get("ANOLISA_TOKENLESS_ADAPTER_DIR", ""),
         "/usr/share/anolisa/adapters/tokenless",
-        os.path.expanduser("~/.local/share/anolisa/adapters/tokenless"),
+        str(expand_config_path("~/.local/share/anolisa/adapters/tokenless")),
     ]
     # Also try relative to the script's own location (source tree layout)
     script_dir = Path(__file__).resolve().parent
@@ -1637,7 +1662,7 @@ def parse_args():
     )
     parser.add_argument(
         "--gateway-log",
-        default=str(Path("~/.openclaw/setup-gateway-start.log").expanduser()),
+        default=str(Path("~/.openclaw/setup-gateway-start.log")),
     )
     parser.add_argument("--doctor-fix", action="store_true")
     parser.add_argument(
