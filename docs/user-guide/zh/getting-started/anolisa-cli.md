@@ -134,6 +134,10 @@ anolisa status
 anolisa status <component>
 ```
 
+直接用 `dnf` 更新后，RPM 包仍然装着，但版本或架构可能与 ANOLISA 的安装记录
+不同。这些标为 `drifted` 的组件仍会出现在 `anolisa list --installed` 中，并保留
+该标记；标为 `missing` 的组件不会出现在此列表中。
+
 user view 中两个 scope 都有同名组件时，user record 为 active，system record
 仍作为 shadowed state 可见。system-mode view 只读取 system root，不枚举其他
 用户的 state。
