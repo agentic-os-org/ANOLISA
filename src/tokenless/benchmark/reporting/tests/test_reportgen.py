@@ -20,6 +20,123 @@ from reportgen.semantic import attach
 from reportgen.statistics import summary
 
 
+@pytest.mark.parametrize(
+    ("l1_rate", "l2_rate", "expected_rates"),
+    [
+        pytest.param(60.0, 0.4, [0.6, 0.4], id="finite-rates"),
+        pytest.param(10**400, 0.4, [None, 0.4], id="l1-overflow"),
+        pytest.param(60.0, 10**400, [0.6, None], id="l2-overflow"),
+        pytest.param(None, None, [None, None], id="missing-rates"),
+    ],
+)
+def test_legacy_rates_distinguish_overflow_from_missing(tmp_path, l1_rate, l2_rate, expected_rates):
+    l1_file = save(tmp_path / "l1.json", {"canonical": {"response": {"savings_pct": l1_rate}}})
+    measurements = {"compression_mean": l2_rate, "retention_passed": 2, "retention_total": 3}
+    l2_file = save(
+        tmp_path / "l2.json",
+        {"categories": [{"category": "json", "tokenless": measurements}]},
+    )
+    rows = l1(l1_file) + l2(l2_file)
+    assert [row.source_aggregate["rate"] for row in rows] == expected_rates
+    assert rows[1].source_aggregate["facts"] == (2, 3)
+    assert summary(rows)["measured"] == 0
+    for row, raw in zip(rows, [l1_rate, l2_rate], strict=True):
+        assert ("源节省率超出可表示范围" in report([row])) == (raw == 10**400)
+
+
+@pytest.mark.parametrize(
+    ("seconds", "fallback_ms", "expected_ms"),
+    [
+        pytest.param(10**400, None, [], id="integer-outside-float-range"),
+        pytest.param(10**308, None, [], id="integer-overflows-millisecond-range"),
+        pytest.param(1e308, None, [], id="float-overflows-millisecond-range"),
+        pytest.param(1e308, 2.75, [2.75], id="preserves-valid-fallback"),
+        pytest.param(0.0, None, [0.0], id="keeps-measured-zero"),
+    ],
+)
+def test_l1_report_keeps_token_results_with_out_of_range_latency(
+    tmp_path, monkeypatch, seconds, fallback_ms, expected_ms
+):
+    source = save(
+        tmp_path / "l1.json",
+        {
+            "rows": [
+                {
+                    "case": {"id": "timing-sample", "domain": "json"},
+                    "tokens_before": 100,
+                    "tokens_after": 50,
+                    "latency_s": seconds,
+                    "latency_ms": {"p50": fallback_ms},
+                }
+            ]
+        },
+    )
+    destination = tmp_path / "report"
+    cli = Path(__file__).resolve().parents[1] / "generate_report.py"
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    result = subprocess.run(
+        [sys.executable, str(cli), "--l1", str(source), "--out", str(destination)],
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    [row] = l1(source)
+    assert row.latency_ms == expected_ms
+    measurements = summary([row])
+    assert measurements["measured"] == 1
+    assert measurements["weighted"] == 0.5
+    text = (destination / "tokenless-report_zh.md").read_text(encoding="utf-8")
+    assert "50.0%" in text
+    assert "inf ms" not in text
+    assert (destination / "comparison-report_zh.md").is_file()
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected_ms"),
+    [(10**400, []), (1e308, []), (0.0, [0.0]), (0.125, [125.0])],
+)
+def test_l2_overflow_only_discards_the_unusable_latency(tmp_path, seconds, expected_ms):
+    source = data(tmp_path)["l2"]
+    doc = json.loads(source.read_text(encoding="utf-8"))
+    doc["rows"][0]["row"]["latency_s"] = seconds
+    [row] = l2(save(source, doc))
+    assert (row.before, row.after) == (10, 5)
+    assert row.latency_ms == expected_ms
+
+
+@pytest.mark.parametrize(
+    ("rate", "milliseconds", "expected_after", "expected_ms"),
+    [
+        pytest.param(10**400, 2.75, None, [2.75], id="rate-overflow"),
+        pytest.param(0.5, 10**400, 50, [], id="milliseconds-overflow"),
+        pytest.param(0.5, 10**308, 50, [10**308], id="large-finite-milliseconds"),
+    ],
+)
+def test_l3_independently_keeps_finite_rate_and_latency(
+    tmp_path, rate, milliseconds, expected_after, expected_ms
+):
+    source = save(
+        tmp_path / "l3.json",
+        {
+            "scenarios": [
+                {
+                    "scenario": "timing-sample",
+                    "tokens_before": 100,
+                    "tokenless_rate": rate,
+                    "tokenless_ms": milliseconds,
+                }
+            ]
+        },
+    )
+    [row] = [row for row in l3(source) if row.side == "tokenless"]
+    assert row.before == 100
+    assert row.after == expected_after
+    assert row.latency_ms == expected_ms
+    assert ("源节省率超出可表示范围" in report([row])) == (rate == 10**400)
+
+
 def test_source_aggregate_contracts_do_not_invent_row_measurements(tmp_path):
     l1_file = save(
         tmp_path / "legacy-l1.json",
