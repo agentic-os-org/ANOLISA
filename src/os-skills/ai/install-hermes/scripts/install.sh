@@ -1163,13 +1163,27 @@ copy_config_templates() {
     # Create ~/.hermes directory structure (config at top level, code in subdir)
     mkdir -p "$HERMES_HOME"/{cron,sessions,logs,pairing,hooks,image_cache,audio_cache,memories,skills}
 
-    # Create .env at ~/.hermes/.env (top level, easy to find)
-    if [ ! -f "$HERMES_HOME/.env" ]; then
+    # Create .env at ~/.hermes/.env (top level, easy to find) privately (0600)
+    # via umask 077 + mktemp + mv -f so secrets later written to .env are never
+    # world-readable and a dangling symlink at .env cannot be followed.
+    if [ ! -e "$HERMES_HOME/.env" ]; then
+        local env_tmp
+        env_tmp="$(umask 077 && mktemp "$HERMES_HOME/.env.XXXXXX")"
         if [ -f "$INSTALL_DIR/.env.example" ]; then
-            cp "$INSTALL_DIR/.env.example" "$HERMES_HOME/.env"
+            if ! cat "$INSTALL_DIR/.env.example" > "$env_tmp"; then
+                rm -f "$env_tmp"
+                return 1
+            fi
+            if ! chmod 600 "$env_tmp" || ! mv -f "$env_tmp" "$HERMES_HOME/.env"; then
+                rm -f "$env_tmp"
+                return 1
+            fi
             log_success "Created ~/.hermes/.env from template"
         else
-            touch "$HERMES_HOME/.env"
+            if ! chmod 600 "$env_tmp" || ! mv -f "$env_tmp" "$HERMES_HOME/.env"; then
+                rm -f "$env_tmp"
+                return 1
+            fi
             log_success "Created ~/.hermes/.env"
         fi
     else
