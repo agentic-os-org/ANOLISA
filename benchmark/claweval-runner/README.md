@@ -268,7 +268,7 @@ Core logic: `src/ce_runner/tool_injector.py`
 | `scripts/list_tasks.py` | List tasks grouped by prefix (T/M/C) and difficulty |
 | `scripts/debug_task.py` | Single-task interactive debug with verbose output |
 | `scripts/analyze.py` | Analyze batch trace artifacts |
-| `scripts/summarize_results.py` | Summarize batch results across runs |
+| `scripts/summarize_results.py` | Summarize batch results. With `--config`, a relative `defaults.trace_dir` (default: `traces`) is relative to the YAML file's directory. Use `--input` to select a specific results file instead. |
 | `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals; report missing archives as `missing_session` and missing traces as `missing_trace` while streaming JSONL records |
 | `scripts/generate_trial_reports.py` | Generate per-trial detailed reports |
 | `scripts/prompt_task.py` | Send a prompt to a task agent and print its reply |
