@@ -121,8 +121,25 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertEqual(
             captured[1:],
-            ["--billing", "coding", "--", "--apikey=literal", "--provider=literal"],
+            ["--billing", "coding", "--apikey=literal", "--provider=literal"],
         )
+
+    def test_bare_end_of_options_marker_invokes_python_cleanly(self) -> None:
+        proc, captured = self._run_with_stub_python(["--"])
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(captured[1:], [])
+
+    def test_real_python_accepts_help_after_end_of_options_marker(self) -> None:
+        proc = subprocess.run(
+            [self.bash, str(WRAPPER_SH), "--", "--help"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("--billing", proc.stdout)
 
     def test_real_python_accepts_translated_equals_args_with_help(self) -> None:
         proc = subprocess.run(

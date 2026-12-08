@@ -25,6 +25,7 @@ args=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --)
+      shift
       args+=("$@")
       break
       ;;
