@@ -617,6 +617,10 @@ class TestCaptureCtestDeadline(unittest.TestCase):
             self.assertEqual(
                 record["sha256"]["observed"], hashlib.sha256(observed).hexdigest()
             )
+            stderr_bytes = (root / "capture" / "stderr.txt").read_bytes()
+            self.assertEqual(
+                record["sha256"]["stderr"], hashlib.sha256(stderr_bytes).hexdigest()
+            )
 
 
 if __name__ == "__main__":
