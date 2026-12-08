@@ -20,7 +20,7 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use asc_daemon_protocol::{DaemonRequest, DaemonResponse, SecQueryParams, method};
+use asc_daemon_protocol::{DaemonRequest, DaemonResponse, SecQueryParams, error_code, method};
 use clap::Args;
 use serde_json::{Map, Value, json};
 
@@ -381,6 +381,16 @@ impl EventsCommand {
     /// cannot leave a truncated "complete" report behind. The returned code
     /// is `1` when a page failed (the failure wording already went to
     /// stderr), and the collected rows are then unusable by contract.
+    ///
+    /// The daemon bounds each response by the protocol's business frame, not
+    /// by row count, so a page that is legal by `limit` can still be rejected
+    /// once a few large records (audit events store the full scanned payload)
+    /// accumulate. When a page is rejected with `resource_exhausted`, the same
+    /// cursor is retried with half as many rows until the page fits; a single
+    /// row always fits the frame for the record sizes the write path admits.
+    /// These reads are idempotent and each attempt opens a fresh connection, so
+    /// retrying cannot duplicate or lose rows. Once a page size fits it is kept
+    /// for the remaining pages of the same traversal.
     fn fetch_pages(
         transport: &mut dyn EventsTransport,
         template: &SecQueryParams,
@@ -392,19 +402,37 @@ impl EventsCommand {
         let mut collected: Vec<Value> = Vec::new();
         let mut cursor = start_offset;
         let mut total = 0_u64;
+        let mut page_cap = PAGE_LIMIT;
         loop {
             let remaining = max_rows.saturating_sub(collected.len());
             if remaining == 0 {
                 break;
             }
-            let page = u64::try_from(remaining).unwrap_or(u64::MAX).min(PAGE_LIMIT);
+            let page = u64::try_from(remaining).unwrap_or(u64::MAX).min(page_cap);
             let mut params = template.clone();
             params.limit = Some(page);
             params.offset = Some(cursor);
             params.include_details = Some(include_details);
             let response = Self::request(transport, method::SEC_EVENTS_LIST, &params)?;
-            let Some(result) = response_result(&response, stderr) else {
-                return Ok((Vec::new(), 0, 1));
+            let result = match &response {
+                DaemonResponse::Success(success) => &success.result,
+                DaemonResponse::Error(error) => {
+                    // A page above one row can outgrow the response frame while
+                    // a smaller page of the same cursor fits, so shrink and
+                    // reissue instead of failing the whole read.
+                    if error.error.code.as_str() == error_code::RESOURCE_EXHAUSTED && page > 1 {
+                        page_cap = (page / 2).max(1);
+                        continue;
+                    }
+                    writeln!(
+                        stderr,
+                        "agent-sec-cli: events query failed: {} ({})",
+                        error.error.message(),
+                        error.error.code
+                    )
+                    .ok();
+                    return Ok((Vec::new(), 0, 1));
+                }
             };
             total = result["total"].as_u64().unwrap_or_default();
             let items = result["items"].as_array().cloned().unwrap_or_default();
@@ -1019,6 +1047,115 @@ mod tests {
         );
         let stderr = String::from_utf8(err).expect("text");
         assert!(stderr.contains("events query failed"), "{stderr}");
+    }
+
+    #[test]
+    fn an_oversized_page_is_retried_with_fewer_rows() {
+        // The daemon bounds a page by the response frame, not by row count, so
+        // a full page of large records (audit events carry the whole scanned
+        // payload) is rejected even at a legal `--limit`. The CLI must retry
+        // the same cursor with fewer rows rather than fail the whole read.
+        let events = command(&["--output", "json", "--limit", "100"]);
+        let mut transport = Scripted::new(vec![
+            DaemonResponse::error(
+                request_id(),
+                asc_daemon_protocol::error_code::RESOURCE_EXHAUSTED,
+                "response frame exceeds the configured limit",
+            ),
+            page(
+                &json!([
+                    event("e1", "exec"),
+                    event("e2", "exec"),
+                    event("e3", "exec")
+                ]),
+                3,
+                None,
+            ),
+        ]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = events
+            .run_with(&mut transport, &mut out, &mut err)
+            .expect("run");
+        assert_eq!(
+            code,
+            0,
+            "the read recovers: {}",
+            String::from_utf8_lossy(&err)
+        );
+        let parsed: Value = serde_json::from_slice(&out).expect("json array");
+        assert_eq!(parsed.as_array().expect("array").len(), 3);
+        assert_eq!(
+            transport.requests.len(),
+            2,
+            "one rejection then one fitting page"
+        );
+        let first: SecQueryParams =
+            serde_json::from_value(transport.requests[0].params.clone()).expect("params");
+        let second: SecQueryParams =
+            serde_json::from_value(transport.requests[1].params.clone()).expect("params");
+        assert_eq!(first.limit, Some(100));
+        assert_eq!(second.limit, Some(50), "the retried page halves the rows");
+        assert_eq!(second.offset, first.offset, "the same cursor is retried");
+    }
+
+    #[test]
+    fn summary_reads_through_an_oversized_first_page() {
+        // `--summary` carries full details to aggregate verdicts, so it hits
+        // the same frame limit as `-o json`; the adaptive page must let it read
+        // through rather than reporting the store as permanently unreadable.
+        let events = command(&["--summary"]);
+        let mut prompt = event("e1", "prompt_scan");
+        prompt["result"] = json!("succeeded");
+        prompt["details"] = json!({"result": {"verdict": "pass"}});
+        let mut transport = Scripted::new(vec![
+            DaemonResponse::error(
+                request_id(),
+                asc_daemon_protocol::error_code::RESOURCE_EXHAUSTED,
+                "response frame exceeds the configured limit",
+            ),
+            page(&json!([prompt]), 1, None),
+        ]);
+        let mut out = Vec::new();
+        let code = events
+            .run_with(&mut transport, &mut out, &mut Vec::new())
+            .expect("run");
+        assert_eq!(code, 0);
+        let text = String::from_utf8(out).expect("text");
+        assert!(text.contains("Security Posture Summary"), "{text}");
+        assert_eq!(transport.requests.len(), 2);
+        let first: SecQueryParams =
+            serde_json::from_value(transport.requests[0].params.clone()).expect("params");
+        let second: SecQueryParams =
+            serde_json::from_value(transport.requests[1].params.clone()).expect("params");
+        assert_eq!(first.limit, Some(PAGE_LIMIT));
+        assert_eq!(second.limit, Some(PAGE_LIMIT / 2));
+    }
+
+    #[test]
+    fn a_single_row_that_still_exceeds_the_frame_fails_cleanly() {
+        // A lone record larger than the frame cannot be shrunk away; the CLI
+        // must surface the daemon error and print no partial report.
+        let events = command(&["--output", "json", "--limit", "1"]);
+        let mut transport = Scripted::new(vec![DaemonResponse::error(
+            request_id(),
+            asc_daemon_protocol::error_code::RESOURCE_EXHAUSTED,
+            "response frame exceeds the configured limit",
+        )]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = events
+            .run_with(&mut transport, &mut out, &mut err)
+            .expect("run");
+        assert_eq!(code, 1);
+        assert!(out.is_empty(), "no partial report on failure");
+        assert_eq!(
+            transport.requests.len(),
+            1,
+            "a single row cannot shrink further"
+        );
+        let stderr = String::from_utf8(err).expect("text");
+        assert!(stderr.contains("resource_exhausted"), "{stderr}");
     }
 
     #[test]
