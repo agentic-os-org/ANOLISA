@@ -4,7 +4,7 @@ use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
-use fuser::{FileAttr, FileType, ReplyAttr, ReplyEntry, Request};
+use fuser::{FileType, ReplyAttr, ReplyEntry, Request};
 use tracing::{debug, warn};
 
 use super::super::SkillFs;
@@ -1358,36 +1358,24 @@ impl SkillFs {
         // syscall (lchown / lutimes / fchmodat2 with AT_SYMLINK_NOFOLLOW).
         // chown(2) and utimensat(..., 0) would follow the link and mutate
         // whatever it points at — possibly outside the skill tree — instead
-        // of the link itself. Detect the link once and use the no-follow
-        // syscall/flag for every branch below. A physical path beyond
-        // PATH_MAX defeats path-based typing; fall back to the parent-fd
-        // leaf stat so such a file is still typed no-follow and routed
-        // through the *at syscalls below, while any other stat error
-        // keeps its errno.
-        let long_path;
-        let is_symlink = match std::fs::symlink_metadata(&physical) {
-            Ok(m) => {
-                long_path = false;
-                m.file_type().is_symlink()
-            }
-            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                match self.open_parent_dir_for(&path) {
-                    Ok((parent_fd, leaf)) => match fstatat_leaf(&parent_fd, &leaf, false) {
-                        Ok(st) => {
-                            long_path = true;
-                            st.st_mode & libc::S_IFMT == libc::S_IFLNK
-                        }
-                        Err(e2) => {
-                            reply.error(errno(&e2));
-                            return;
-                        }
-                    },
-                    Err(_) => {
-                        reply.error(errno(&e));
-                        return;
-                    }
-                }
-            }
+        // of the link itself. If PATH_MAX prevents typing the leaf by its
+        // full path, walk from the backing root and keep the parent pinned
+        // for the mutation and attribute reply.
+        let typed = match std::fs::symlink_metadata(&physical) {
+            Ok(m) => Ok((m.file_type().is_symlink(), None)),
+            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => self
+                .open_backing_parent(&physical)
+                .and_then(|(parent, leaf)| {
+                    let st = fstatat_leaf(&parent, &leaf, false)?;
+                    Ok((
+                        st.st_mode & libc::S_IFMT == libc::S_IFLNK,
+                        Some((parent, leaf)),
+                    ))
+                }),
+            Err(e) => Err(e),
+        };
+        let (is_symlink, long_parent) = match typed {
+            Ok(typed) => typed,
             Err(e) => {
                 reply.error(errno(&e));
                 return;
@@ -1518,13 +1506,8 @@ impl SkillFs {
                 reply.error(libc::EOPNOTSUPP);
                 return;
             }
-            let chmod_result = if long_path {
-                match self.open_parent_dir_for(&path) {
-                    Ok((parent_fd, leaf)) => {
-                        fchmodat_leaf(&parent_fd, &leaf, new_mode as libc::mode_t)
-                    }
-                    Err(e) => Err(std::io::Error::from_raw_os_error(e)),
-                }
+            let chmod_result = if let Some((parent, leaf)) = &long_parent {
+                fchmodat_leaf(parent, leaf, new_mode as libc::mode_t)
             } else {
                 std::fs::set_permissions(&physical, std::fs::Permissions::from_mode(new_mode))
             };
@@ -1548,16 +1531,8 @@ impl SkillFs {
             // -1 means "don't change" — on Linux (uid_t)-1 == u32::MAX
             let new_uid = uid.map(|u| u as libc::uid_t).unwrap_or(u32::MAX);
             let new_gid = gid.map(|g| g as libc::gid_t).unwrap_or(u32::MAX);
-            let chown_result = if long_path {
-                // chown(2)/lchown(2) cannot name a path beyond PATH_MAX;
-                // reach the leaf through the open parent directory,
-                // preserving the no-follow choice above.
-                match self.open_parent_dir_for(&path) {
-                    Ok((parent_fd, leaf)) => {
-                        fchownat_leaf(&parent_fd, &leaf, new_uid, new_gid, !is_symlink).map(|_| 0)
-                    }
-                    Err(e) => Err(std::io::Error::from_raw_os_error(e)),
-                }
+            let chown_result = if let Some((parent, leaf)) = &long_parent {
+                fchownat_leaf(parent, leaf, new_uid, new_gid, !is_symlink)
             } else {
                 let ret = if is_symlink {
                     unsafe { libc::lchown(c_path.as_ptr(), new_uid, new_gid) }
@@ -1567,7 +1542,7 @@ impl SkillFs {
                 if ret != 0 {
                     Err(std::io::Error::last_os_error())
                 } else {
-                    Ok(0)
+                    Ok(())
                 }
             };
             if let Err(e) = chown_result {
@@ -1591,14 +1566,8 @@ impl SkillFs {
             let mtime_spec = timespec_from_time_or_now(mtime);
 
             let times = [atime_spec, mtime_spec];
-            let utimensat_result = if long_path {
-                // utimensat cannot name a path beyond PATH_MAX; reach the
-                // leaf through the open parent directory, preserving the
-                // no-follow choice.
-                match self.open_parent_dir_for(&path) {
-                    Ok((parent_fd, leaf)) => utimensat_leaf(&parent_fd, &leaf, &times, is_symlink),
-                    Err(e) => Err(std::io::Error::from_raw_os_error(e)),
-                }
+            let utimensat_result = if let Some((parent, leaf)) = &long_parent {
+                utimensat_leaf(parent, leaf, &times, is_symlink)
             } else {
                 // Same as chown above: times set through a no-follow syscall
                 // belong to the link, not to its target.
@@ -1622,30 +1591,16 @@ impl SkillFs {
             }
         }
 
-        // 5. Return updated attributes. Long-path fallback mirrors the
-        // truncate branch above: if the absolute physical path exceeds
-        // `PATH_MAX`, refetch via `fstatat` against the parent fd.
-        // Without this, a successful truncate (which already changed the
-        // on-disk size via openat fallback) would still reply with
-        // `ENAMETOOLONG` here, and the kernel would surface that errno to
-        // the caller while keeping the stale attr cache (`stat` after the
-        // failed reply would still report the pre-truncate size).
-        let final_attr: std::io::Result<FileAttr> = match if is_symlink {
-            std::fs::symlink_metadata(&physical)
+        // 5. Return updated attributes using the same parent on long paths.
+        let final_attr = if let Some((parent, leaf)) = &long_parent {
+            fstatat_leaf(parent, leaf, !is_symlink).map(|st| file_attr_from_stat(&st))
         } else {
-            std::fs::metadata(&physical)
-        } {
-            Ok(meta) => Ok(file_attr_from_metadata(&meta)),
-            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                match self.open_parent_dir_for(&path) {
-                    Ok((parent_fd, leaf)) => match fstatat_leaf(&parent_fd, &leaf, !is_symlink) {
-                        Ok(st) => Ok(file_attr_from_stat(&st)),
-                        Err(e2) => Err(e2),
-                    },
-                    Err(_) => Err(e),
-                }
+            if is_symlink {
+                std::fs::symlink_metadata(&physical)
+            } else {
+                std::fs::metadata(&physical)
             }
-            Err(e) => Err(e),
+            .map(|meta| file_attr_from_metadata(&meta))
         };
         match final_attr {
             Ok(mut attr) => {
