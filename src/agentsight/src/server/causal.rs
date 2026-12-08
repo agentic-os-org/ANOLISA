@@ -399,14 +399,23 @@ pub async fn run_causal_attribution(
     );
     // Hard source failures must surface as errors rather than qualifying prior
     // cached entries for purge-time retention.
-    let source_confirmed_missing = matches!(loaded, Err(LoadError::NotFound(_)));
+    let source_state = match &loaded {
+        Ok(_) => cache_source::SourceState::Loaded(source_hash.as_deref()),
+        Err(LoadError::NotFound(_)) => cache_source::SourceState::ConfirmedMissing,
+        Err(LoadError::Failed(_)) => cache_source::SourceState::LoadFailed,
+    };
     if !req.force {
         if let Ok(mut guard) = causal_cache().lock() {
             if let Some(entry) = guard.get_mut(&cache_key) {
-                if entry.complaint == req.complaint
-                    && (source_confirmed_missing
-                        || (source_hash.is_some() && entry.source_hash == source_hash))
-                {
+                let source_matches = match source_state {
+                    cache_source::SourceState::ConfirmedMissing => true,
+                    cache_source::SourceState::Loaded(Some(hash)) => {
+                        entry.source_hash.as_deref() == Some(hash)
+                    }
+                    cache_source::SourceState::Loaded(None)
+                    | cache_source::SourceState::LoadFailed => false,
+                };
+                if entry.complaint == req.complaint && source_matches {
                     entry.last_used = next_cache_tick();
                     log::info!(
                         "Causal attribution: cache hit for {}='{}' round={:?}, returning prior case",
@@ -434,11 +443,9 @@ pub async fn run_causal_attribution(
                 Ok(Some(case_json)) => {
                     match serde_json::from_str::<serde_json::Value>(&case_json) {
                         Ok(case_value) => {
-                            if let Some(case_value) = cache_source::restored_case(
-                                case_value,
-                                source_hash.as_deref(),
-                                !source_confirmed_missing,
-                            ) {
+                            if let Some(case_value) =
+                                cache_source::restored_case(case_value, source_state)
+                            {
                                 log::info!(
                                     "Causal attribution: restored case for {} round={:?} from causal.db",
                                     resolved_session_id,
@@ -1544,6 +1551,94 @@ fn select_session_column(columns: &[(String, String)]) -> (Option<usize>, bool) 
     (None, false)
 }
 
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Probe a single sibling table in one pass for a typed ATIF document owned by `session_id`.
+fn probe_atif_table(
+    conn: &rusqlite::Connection,
+    raw_table: &str,
+    session_id: &str,
+) -> Result<Option<AtifTrajectory>, String> {
+    let table = quote_ident(raw_table);
+    let info_sql = format!("PRAGMA table_info({table})");
+    let mut info = conn.prepare(&info_sql).map_err(|e| e.to_string())?;
+    let mut info_rows = info.query([]).map_err(|e| e.to_string())?;
+    let mut columns: Vec<(String, String)> = Vec::new();
+    while let Some(row) = info_rows.next().map_err(|e| e.to_string())? {
+        let name: String = row.get(1).map_err(|e| e.to_string())?;
+        let ty: String = row.get(2).map_err(|e| e.to_string())?;
+        columns.push((name, ty));
+    }
+
+    let (session_col_idx, authoritative_session_col) = select_session_column(&columns);
+    let candidate_cols: Vec<String> = columns
+        .iter()
+        .enumerate()
+        .filter(|&(idx, (_, ty))| {
+            Some(idx) != session_col_idx && !ty.to_ascii_uppercase().contains("BLOB")
+        })
+        .map(|(_, (name, _))| quote_ident(name))
+        .collect();
+    if candidate_cols.is_empty() {
+        return Ok(None);
+    }
+
+    let projection = candidate_cols.join(", ");
+    let (rows_sql, candidate_offset) = match session_col_idx {
+        Some(idx) => {
+            let key_col = quote_ident(&columns[idx].0);
+            (
+                format!("SELECT {key_col}, {projection} FROM {table} WHERE {key_col} = ?1"),
+                1usize,
+            )
+        }
+        None => (format!("SELECT {projection} FROM {table}"), 0usize),
+    };
+    let mut rows = conn.prepare(&rows_sql).map_err(|e| e.to_string())?;
+    let mut values = if session_col_idx.is_some() {
+        rows.query([session_id]).map_err(|e| e.to_string())?
+    } else {
+        rows.query([]).map_err(|e| e.to_string())?
+    };
+    while let Some(row) = values.next().map_err(|e| e.to_string())? {
+        if session_col_idx.is_some() {
+            // Verify exact UTF-8 byte equality so COLLATE NOCASE/RTRIM or
+            // numeric coercions cannot accept a foreign session row.
+            let Ok(rusqlite::types::ValueRef::Text(key_bytes)) = row.get_ref(0) else {
+                continue;
+            };
+            if key_bytes != session_id.as_bytes() {
+                continue;
+            }
+        }
+        for offset in candidate_offset..(candidate_offset + candidate_cols.len()) {
+            let Ok(rusqlite::types::ValueRef::Text(value)) = row.get_ref(offset) else {
+                continue;
+            };
+            // Skip ordinary text cheaply without letting one row rule out the column.
+            if !value.trim_ascii_start().starts_with(b"{") {
+                continue;
+            }
+            let Ok(doc) = serde_json::from_slice::<AtifTrajectory>(value) else {
+                continue;
+            };
+            if doc
+                .session_id
+                .as_deref()
+                .map_or(authoritative_session_col && !session_id.is_empty(), |id| {
+                    id == session_id
+                })
+            {
+                return Ok(Some(doc));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 /// Scan sibling tables in one pass per table for a typed ATIF document owned by `session_id`.
 fn probe_atif_column(
     db_path: &std::path::Path,
@@ -1566,84 +1661,24 @@ fn probe_atif_column(
         tables.push(row.get::<_, String>(0).map_err(|e| e.to_string())?);
     }
 
-    let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
-    for table in tables {
-        let table = quote(&table);
-        let info_sql = format!("PRAGMA table_info({table})");
-        let mut info = conn.prepare(&info_sql).map_err(|e| e.to_string())?;
-        let mut info_rows = info.query([]).map_err(|e| e.to_string())?;
-        let mut columns: Vec<(String, String)> = Vec::new();
-        while let Some(row) = info_rows.next().map_err(|e| e.to_string())? {
-            let name: String = row.get(1).map_err(|e| e.to_string())?;
-            let ty: String = row.get(2).map_err(|e| e.to_string())?;
-            columns.push((name, ty));
-        }
-
-        let (session_col_idx, authoritative_session_col) = select_session_column(&columns);
-        let candidate_cols: Vec<String> = columns
-            .iter()
-            .enumerate()
-            .filter(|&(idx, (_, ty))| {
-                Some(idx) != session_col_idx && !ty.to_ascii_uppercase().contains("BLOB")
-            })
-            .map(|(_, (name, _))| quote(name))
-            .collect();
-        if candidate_cols.is_empty() {
-            continue;
-        }
-
-        let projection = candidate_cols.join(", ");
-        let (rows_sql, candidate_offset) = match session_col_idx {
-            Some(idx) => {
-                let key_col = quote(&columns[idx].0);
-                (
-                    format!("SELECT {key_col}, {projection} FROM {table} WHERE {key_col} = ?1"),
-                    1usize,
-                )
-            }
-            None => (format!("SELECT {projection} FROM {table}"), 0usize),
-        };
-        let mut rows = conn.prepare(&rows_sql).map_err(|e| e.to_string())?;
-        let mut values = if session_col_idx.is_some() {
-            rows.query([session_id]).map_err(|e| e.to_string())?
-        } else {
-            rows.query([]).map_err(|e| e.to_string())?
-        };
-        while let Some(row) = values.next().map_err(|e| e.to_string())? {
-            if session_col_idx.is_some() {
-                // Verify exact UTF-8 byte equality so COLLATE NOCASE/RTRIM or
-                // numeric coercions cannot accept a foreign session row.
-                let Ok(rusqlite::types::ValueRef::Text(key_bytes)) = row.get_ref(0) else {
-                    continue;
-                };
-                if key_bytes != session_id.as_bytes() {
-                    continue;
-                }
-            }
-            for offset in candidate_offset..(candidate_offset + candidate_cols.len()) {
-                let Ok(rusqlite::types::ValueRef::Text(value)) = row.get_ref(offset) else {
-                    continue;
-                };
-                // Skip ordinary text cheaply without letting one row rule out the column.
-                if !value.trim_ascii_start().starts_with(b"{") {
-                    continue;
-                }
-                let Ok(doc) = serde_json::from_slice::<AtifTrajectory>(value) else {
-                    continue;
-                };
-                if doc
-                    .session_id
-                    .as_deref()
-                    .map_or(authoritative_session_col && !session_id.is_empty(), |id| {
-                        id == session_id
-                    })
-                {
-                    return Ok(Some(doc));
+    let mut first_table_error: Option<String> = None;
+    for raw_table in tables {
+        match probe_atif_table(&conn, &raw_table, session_id) {
+            Ok(Some(doc)) => return Ok(Some(doc)),
+            Ok(None) => {}
+            Err(err) => {
+                let msg = format!("table {raw_table:?}: {err}");
+                log::warn!("Causal attribution: skipping unreadable table in {db_path:?}: {msg}");
+                if first_table_error.is_none() {
+                    first_table_error = Some(msg);
                 }
             }
         }
     }
 
+    if let Some(err) = first_table_error {
+        return Err(err);
+    }
     Ok(None)
 }
 
