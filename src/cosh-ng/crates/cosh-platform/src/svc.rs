@@ -118,6 +118,18 @@ pub fn svc_list(state_filter: Option<&str>) -> Result<SvcListResult, CoshError> 
 
     let output = run_command(Command::new("systemctl").args(&args), SVC_TIMEOUT, "svc")?;
 
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = if stderr.trim().is_empty() {
+            format!("systemctl list-units failed with {}", output.status)
+        } else {
+            format!("systemctl list-units failed: {}", stderr.trim())
+        };
+        return Err(CoshError::new(ErrorCode::Unknown, message, "svc")
+            .recoverable(true)
+            .with_hint("Check the systemd service manager and D-Bus connection."));
+    }
+
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut services = Vec::new();
 
