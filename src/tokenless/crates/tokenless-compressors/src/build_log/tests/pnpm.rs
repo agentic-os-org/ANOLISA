@@ -318,6 +318,39 @@ fn layout_and_progress_share_one_reduction_label_after_sgr_cleanup() {
 }
 
 #[test]
+fn colon_coloured_layout_matches_semicolon_form_after_sgr_cleanup() {
+    // Colon-form SGR must reach the same layout route as the `;`-form: before
+    // this PR the surviving ESC byte forced the pnpm plan opaque and the lines
+    // to `LineRole::Summary`, so the log never compacted.
+    let semicolon = LIVE
+        .split_inclusive('\n')
+        .map(|line| format!("\x1b[1;32m{}\x1b[0m\n", line.strip_suffix('\n').unwrap()))
+        .collect::<String>();
+    let colon = LIVE
+        .split_inclusive('\n')
+        .map(|line| {
+            format!(
+                "\x1b[38:2::0:255:0m{}\x1b[0m\n",
+                line.strip_suffix('\n').unwrap()
+            )
+        })
+        .collect::<String>();
+    for method in [RecoveryMethod::None, RecoveryMethod::Shell] {
+        let store = RecordingStore::new(None);
+        let semicolon_outcome =
+            BuildLogCompressor.compress_with_recovery(&semicolon, Some(&store), &method);
+        let store = RecordingStore::new(None);
+        let outcome = BuildLogCompressor.compress_with_recovery(&colon, Some(&store), &method);
+        assert_eq!(outcome.output, semicolon_outcome.output);
+        assert_eq!(outcome.operations, semicolon_outcome.operations);
+        assert_eq!(
+            outcome.metrics.omitted_blocks,
+            semicolon_outcome.metrics.omitted_blocks
+        );
+    }
+}
+
+#[test]
 fn second_pass_is_identical_without_any_additional_stash_writes() {
     for method in [
         RecoveryMethod::None,

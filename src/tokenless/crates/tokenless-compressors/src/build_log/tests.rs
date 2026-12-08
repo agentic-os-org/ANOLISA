@@ -326,6 +326,37 @@ fn colored_progress_continues_to_recoverable_reduction() {
 }
 
 #[test]
+fn colon_coloured_progress_continues_to_recoverable_reduction() {
+    // A colon-form recolour must reach the same route as the `;`-form one.
+    // Before this PR the surviving ESC byte tripped the build-log guards
+    // (`pnpm::plan` opaque plan, `LineRole::Summary` forcing, BuildSteps
+    // counter-step gating), so the log fell back to cleanup-only and the
+    // compaction that `;`-coloured logs already got never switched on.
+    let semicolon = cargo_log(30).replace("   Compiling", "   \x1b[1m\x1b[32mCompiling\x1b[0m");
+    let colon = cargo_log(30).replace(
+        "   Compiling",
+        "   \x1b[1m\x1b[38:2::0:255:0mCompiling\x1b[0m",
+    );
+    let store = InMemoryStore::new();
+    let semicolon_outcome = BuildLogCompressor.compress(&semicolon, Some(&store));
+    let store = InMemoryStore::new();
+    let outcome = BuildLogCompressor.compress(&colon, Some(&store));
+
+    assert_eq!(
+        outcome.operations,
+        [
+            BuildLogOperation::TerminalCleanup,
+            BuildLogOperation::Reduction,
+        ]
+    );
+    assert_eq!(outcome.recoverability, crate::Recoverability::Retrievable);
+    assert!(!outcome.output.contains('\x1b'));
+    assert_eq!(outcome.metrics.omitted_blocks, 1);
+    assert_eq!(outcome.stash_writes.len(), 1);
+    assert_eq!(outcome.output, semicolon_outcome.output);
+}
+
+#[test]
 fn reduction_keeps_edges_diagnostics_summary_and_unknown_lines() {
     let mut input = cargo_log(30);
     input.insert_str(

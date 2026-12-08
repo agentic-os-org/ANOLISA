@@ -20,6 +20,9 @@ pub(super) enum DiffProducer {
 }
 
 /// Byte length of one ANSI SGR sequence (`ESC [ <digits/;>* m`) at the start of `s`.
+/// Deliberately `;`-only, unlike `terminal_cleanup`: the diff path keeps the
+/// narrower grammar so a literal colon-form sequence in file content never
+/// trips the residual-SGR gate (`contains_sgr`) or the framing cleanup.
 pub(super) fn sgr_prefix_len(s: &str) -> Option<usize> {
     let body = s.strip_prefix("\x1b[")?;
     let params = body
@@ -220,6 +223,8 @@ fn find_hunk_marker_end(line: &str, at_count: usize) -> Option<usize> {
 /// custom `color.diff.*` framing, `--ws-error-highlight=*` framing, or literal
 /// file bytes, so Stage 1 (`Lossless`, no Stash) and public `render()` pass the
 /// diff through intact instead of emitting a half-cleaned patch.
+/// Deliberately `;`-only for the same reason as `sgr_prefix_len` above: a
+/// literal colon-form sequence in file content must not trip this gate.
 pub(super) fn contains_sgr(mut s: &str) -> bool {
     while let Some(pos) = s.find('\x1b') {
         let tail = &s[pos..];

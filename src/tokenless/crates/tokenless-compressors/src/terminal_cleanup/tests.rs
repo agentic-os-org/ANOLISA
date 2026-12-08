@@ -18,6 +18,34 @@ fn strips_sgr_colour_and_style() {
 }
 
 #[test]
+fn strips_colon_subparameter_sgr() {
+    // ECMA-48 / ITU-T T.416 sub-parameters: truecolour, 256-colour, curly
+    // underline and underline colour are still colour and style only.
+    assert_eq!(
+        clean_terminal("\u{1b}[38:2::255:0:0mred\u{1b}[0m\n"),
+        "red\n"
+    );
+    assert_eq!(
+        clean_terminal("\u{1b}[1;38:5:196merror\u{1b}[m: boom\n"),
+        "error: boom\n"
+    );
+    assert_eq!(
+        clean_terminal("\u{1b}[4:3m\u{1b}[58:2::0:255:0mtypo\u{1b}[4:0;59m ok\n"),
+        "typo ok\n"
+    );
+}
+
+#[test]
+fn keeps_private_marker_csi_m_verbatim() {
+    // A private marker makes the final `m` a different control: xterm's
+    // modifyOtherKeys is `CSI > 4 ; 2 m`, not a colour change.
+    let keys = "\u{1b}[>4;2mkeys\n";
+    assert_eq!(clean_terminal(keys), keys);
+    let query = "\u{1b}[?1mq\n";
+    assert_eq!(clean_terminal(query), query);
+}
+
+#[test]
 fn keeps_carriage_return_redraws_verbatim() {
     // Rendering these means deciding what the screen held; the overwritten
     // tail is sometimes the message (a crate name and version) and sometimes
@@ -71,6 +99,13 @@ fn keeps_non_sgr_escape_sequences_verbatim() {
     assert_eq!(clean_terminal("\u{1b}[12\nkept\n"), "\u{1b}[12\nkept\n");
     // A CSI with a non-SGR final byte stays whole.
     assert_eq!(clean_terminal("\u{1b}[2K\nkept\n"), "\u{1b}[2K\nkept\n");
+    // An unterminated colon-form CSI is not SGR either — no final `m` ever arrives.
+    assert_eq!(
+        clean_terminal("\u{1b}[38:2::255:0:0\nkept\n"),
+        "\u{1b}[38:2::255:0:0\nkept\n"
+    );
+    // A private marker still disqualifies the sequence even with `:` params.
+    assert_eq!(clean_terminal("\u{1b}[>4:2mkeys\n"), "\u{1b}[>4:2mkeys\n");
 }
 
 #[test]
@@ -95,12 +130,12 @@ fn last_line_without_newline_is_preserved() {
 
 #[test]
 fn is_idempotent() {
-    let messy = "\u{1b}[1mBuild\u{1b}[0m\nstep 1\rstep 2\r\n⠙\n█░░\n\u{1b}]0;t\u{7}tail\nplain\n";
+    let messy = "\u{1b}[1mBuild\u{1b}[0m\n\u{1b}[38:2::255:0:0mred\u{1b}[0m\nstep 1\rstep 2\r\n⠙\n█░░\n\u{1b}]0;t\u{7}tail\nplain\n";
     let once = clean_terminal(messy);
     assert_eq!(clean_terminal(&once), once);
     // Only colour left: everything else survived the first pass.
     assert_eq!(
         once,
-        "Build\nstep 1\rstep 2\r\n⠙\n█░░\n\u{1b}]0;t\u{7}tail\nplain\n"
+        "Build\nred\nstep 1\rstep 2\r\n⠙\n█░░\n\u{1b}]0;t\u{7}tail\nplain\n"
     );
 }
