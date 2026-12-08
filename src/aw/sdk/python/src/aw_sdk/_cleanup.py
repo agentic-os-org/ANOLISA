@@ -95,6 +95,11 @@ async def retry_pending_releases(instance: "Instance") -> None:
                 if instance.closed or not instance._releases:
                     break
                 task = next(iter(instance._releases))
+                if task.closed or task.connection.get("released"):
+                    task.closed = True
+                    instance.tasks.discard(task)
+                    instance._releases.pop(task, None)
+                    continue
                 identity = task.connection["identity"]
                 if (
                     instance.connection is not None
@@ -110,9 +115,18 @@ async def retry_pending_releases(instance: "Instance") -> None:
                         instance.endpoint, None, {"method": "status"}, instance.timeout_ms
                     )
                 except AwError:
-                    instance._releases.pop(task, None)
-                    instance._releases[task] = None
+                    if not task.closed and not task.connection.get("released") and task in instance._releases:
+                        instance._releases.pop(task, None)
+                        instance._releases[task] = None
+                    else:
+                        instance._releases.pop(task, None)
                     break
+                if task.closed or task.connection.get("released") or task not in instance._releases:
+                    if task.connection.get("released"):
+                        task.closed = True
+                        instance.tasks.discard(task)
+                    instance._releases.pop(task, None)
+                    continue
                 if not same_identity(discovery["identity"], identity):
                     if task.connection is instance.connection:
                         instance.lost(task.connection, AwError("stale_service"))

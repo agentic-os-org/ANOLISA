@@ -642,6 +642,8 @@ class Task:
 
     async def close(self) -> None:
         if self.closed:
+            self.instance.tasks.discard(self)
+            self.instance._releases.pop(self, None)
             return
         self._acknowledged = False
         if self._closing is None:

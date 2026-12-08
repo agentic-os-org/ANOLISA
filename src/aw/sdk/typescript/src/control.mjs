@@ -256,7 +256,7 @@ export function retireIfDrained(instance, connection) {
 
 export async function releaseTask(task) {
   const connection = task.connection;
-  if (!task.binding || connection?.released) {
+  if (task.closed || !task.binding || connection?.released) {
     task.finalizeRelease();
     return;
   }
@@ -318,7 +318,7 @@ export async function releaseTask(task) {
   }
   const firstFailure = !task.instance.releases.has(task);
   task.instance.tasks.delete(task);
-  if (!confirmedGone && !connection.released) {
+  if (!confirmedGone && !connection.released && !task.closed) {
     if (firstFailure) task.instance.releasePaused = false;
     task.environment = {};
     task.pendingReleaseError = failure;

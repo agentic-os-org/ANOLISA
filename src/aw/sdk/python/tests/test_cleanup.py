@@ -309,6 +309,56 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await self.instance.stop()
 
+    async def test_late_status_timeout_does_not_requeue_already_closed_task(self) -> None:
+        import os
+
+        self.instance.reconnect_ms = 80
+        sibling = await self.instance.task()
+        with patch("aw_sdk.client.rpc", side_effect=AwError("ETIMEDOUT", unavailable=True)):
+            await self.task.close_attachment()
+        await self.instance.stop()
+        self.assertIn(self.task, self.instance._releases)
+
+        status_started = asyncio.Event()
+        release_status = asyncio.Event()
+        status_calls = 0
+
+        async def delayed_status(endpoint, identity, operation, timeout_ms):
+            nonlocal status_calls
+            if operation["method"] == "status" and identity is None:
+                status_calls += 1
+                if status_calls == 1:
+                    status_started.set()
+                    await release_status.wait()
+                    raise AwError("ETIMEDOUT", unavailable=True)
+            return await rpc(endpoint, identity, operation, timeout_ms)
+
+        with patch("aw_sdk.client.rpc", delayed_status):
+            retrying = asyncio.create_task(self.instance.retry_release())
+            await status_started.wait()
+            await self.task.close()
+            self.assertTrue(self.task.closed)
+            self.assertFalse(self.instance._releases)
+
+            release_status.set()
+            await retrying
+            self.assertTrue(self.task.closed)
+            self.assertFalse(self.instance._releases)
+
+            self.instance.start()
+            try:
+                await asyncio.sleep(0.22)
+            finally:
+                await self.instance.stop()
+        self.assertEqual(status_calls, 1)
+        self.assertFalse(self.instance._releases)
+        hook = sibling.routes["hooks"][0]
+        code, _, _ = await sibling.invoke_native(
+            hook, {**test_client.FIXTURE["native_before"], "cwd": os.getcwd()}
+        )
+        self.assertEqual(code, 0)
+        await sibling.close()
+
     async def test_fenced_task_repeated_failures_retain_zero_requests_or_tracebacks(self) -> None:
         import gc
         import os
