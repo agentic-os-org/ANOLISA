@@ -545,6 +545,15 @@ agent-sec-cli skill-ledger backups /path/to/skill --remove rollback-<64 hex>
 全部保留副本（`backups` 与 `unrecognized` 划分不变），并将 `liveBackup` 置为 `null`、
 附带 `intentError` 诊断；在修复或移除该意图前，`--remove` 保持拒绝，因为无法确认活跃副本。
 
+重复名称按实际删除次数计数：同一个 `rollback-<64 hex>` 名称传入多次时，仅删除那一份保留副本，
+`removed` 只报告一条记录，其它未涉及的副本仍列在 `backups` 中；副本删除后再重复该名称不会
+产生新的删除记录。
+
+```bash
+# 同一保留副本传入两次：removed 只有一条，其它副本保留
+agent-sec-cli skill-ledger backups /path/to/skill --remove rollback-<64 hex> --remove rollback-<64 hex>
+```
+
 注意：hook 的 `ask` 确认只允许本次宿主操作继续，不等价于 Skill Ledger 的 `allow`。只有 `decide` 会改变后续 activation target。
 
 ### Agent 驱动深度扫描
