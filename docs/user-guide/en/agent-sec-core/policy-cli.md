@@ -446,6 +446,7 @@ the command alone does not establish their file type. PDP evaluates the request 
 
 For simple `rm`, `rmdir`, and `unlink` commands with literal targets, Intent
 uses local parsing to request write access to each target's parent directory.
+This includes names beginning with `-` after a leading `--`, such as `rm -- -weird`.
 PDP evaluates the requested scope against PAP.
 
 For cosh-ng, these are the fields this hook point carries today, and only `command` and

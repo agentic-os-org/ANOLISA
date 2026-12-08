@@ -85,7 +85,7 @@ pub(crate) fn file_request(words: &[Word], cwd: &str) -> Option<(String, Vec<Str
                 return None;
             }
             for input_word in inputs {
-                let source = path(cwd, &input_word.text)?;
+                let source = path(cwd, &input_word.text, false)?;
                 if input_word.glob {
                     let (dir, name) = source.rsplit_once('/')?;
                     if dir.is_empty() || dir.contains(['*', '?']) || !name.contains(['*', '?']) {
@@ -100,7 +100,7 @@ pub(crate) fn file_request(words: &[Word], cwd: &str) -> Option<(String, Vec<Str
                 if output.glob {
                     return None;
                 }
-                spec.allow_write.push(path(cwd, &output.text)?);
+                spec.allow_write.push(path(cwd, &output.text, false)?);
             }
             "Bash expands the pattern at execution. The requested read scope covers its containing directory."
         }
@@ -136,9 +136,9 @@ pub(crate) fn file_request(words: &[Word], cwd: &str) -> Option<(String, Vec<Str
 /// Handles literal entry removal. Options that change which entries are affected
 /// and shell expansions stay on the model path.
 fn deletion(program: &str, args: &[Word], cwd: &str, spec: &mut IntentSpec) -> Option<()> {
-    let args = match args {
-        [first, rest @ ..] if first.text == "--" => rest,
-        _ => args,
+    let (args, options_terminated) = match args {
+        [first, rest @ ..] if first.text == "--" => (rest, true),
+        _ => (args, false),
     };
     let unlink = program.rsplit('/').next()? == "unlink";
     if args.is_empty() || (unlink && args.len() != 1) {
@@ -152,7 +152,7 @@ fn deletion(program: &str, args: &[Word], cwd: &str, spec: &mut IntentSpec) -> O
         {
             return None;
         }
-        let target = path(cwd, &arg.text)?;
+        let target = path(cwd, &arg.text, options_terminated)?;
         let parent = Path::new(&target).parent()?.to_str()?;
         if parent == "/" {
             return None;
@@ -186,7 +186,7 @@ fn archive(args: &[Word], cwd: &str, spec: &mut IntentSpec) -> Option<()> {
                 }
                 "--gzip" | "-z" => continue,
                 "-C" | "--directory" => {
-                    base = Some(path(base.as_deref().unwrap_or(cwd), args.next()?)?);
+                    base = Some(path(base.as_deref().unwrap_or(cwd), args.next()?, false)?);
                     continue;
                 }
                 "-cf" | "-czf" | "-zcf" => {
@@ -203,7 +203,7 @@ fn archive(args: &[Word], cwd: &str, spec: &mut IntentSpec) -> Option<()> {
             {
                 return None;
             }
-            output = Some(path(cwd, file)?);
+            output = Some(path(cwd, file, false)?);
         } else if arg == "." {
             let directory = base.as_deref()?;
             spec.allow_read
@@ -231,8 +231,8 @@ fn archive(args: &[Word], cwd: &str, spec: &mut IntentSpec) -> Option<()> {
     Some(())
 }
 
-fn path(cwd: &str, value: &str) -> Option<String> {
-    if value.is_empty() || value.starts_with('-') || value == ">" {
+fn path(cwd: &str, value: &str, options_terminated: bool) -> Option<String> {
+    if value.is_empty() || (!options_terminated && value.starts_with('-')) || value == ">" {
         return None;
     }
     let full = Path::new(cwd).join(value);
