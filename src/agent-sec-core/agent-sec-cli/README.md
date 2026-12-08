@@ -99,8 +99,8 @@ agent-sec-cli verify
 agent-sec-cli verify --skill /path/to/skill
 
 # Security event summary
-agent-sec-cli summary --hours 24 --format text
-agent-sec-cli summary --hours 72 --format json
+agent-sec-cli events --summary --last-hours 24
+agent-sec-cli events --last-hours 72 --count-by category   # grouped counts as JSON
 
 # Observability record ingestion
 agent-sec-cli observability record --format json --stdin < record.json
