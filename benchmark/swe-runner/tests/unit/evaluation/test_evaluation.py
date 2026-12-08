@@ -211,10 +211,10 @@ def test_run_evaluation_empty_predictions(tmp_path: Path, mocker: MockerFixture)
     mock_swebench.assert_called_once()
     call_kwargs = mock_swebench.call_args[1]
     assert call_kwargs["instance_ids"] == []
-    # The harness sees the normalized (here: empty) file, not the original
-    normalized = (tmp_path / "output").resolve() / "predictions.normalized.json"
-    assert call_kwargs["predictions_path"] == str(normalized)
-    assert json.loads(Path(call_kwargs["predictions_path"]).read_text()) == {}
+    snapshot = Path(call_kwargs["predictions_path"])
+    assert snapshot.parent == output_dir.resolve() / "prediction-inputs"
+    assert json.loads(snapshot.read_text()) == {}
+    assert json.loads((output_dir / "predictions.normalized.json").read_text()) == {}
 
 
 def test_run_evaluation_calls_swebench(tmp_path: Path, mocker: MockerFixture) -> None:

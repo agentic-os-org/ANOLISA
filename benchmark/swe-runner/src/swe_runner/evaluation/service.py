@@ -16,11 +16,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import logging
 import os
 import tarfile
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from io import BytesIO, StringIO
@@ -109,6 +111,24 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
             continue
         normalized[iid] = pred
     return normalized
+
+
+def _save_normalized_predictions(output_dir: Path, predictions: dict[str, dict]) -> Path:
+    """Keep the harness input stable while other runs publish their predictions."""
+    payload = json.dumps(predictions, indent=2).encode("utf-8")
+    snapshots = output_dir / "prediction-inputs"
+    snapshots.mkdir(parents=True, exist_ok=True)
+    snapshot = snapshots / f"{hashlib.sha256(payload).hexdigest()}.json"
+    # Stage on the same filesystem. Readers of either name must only see a
+    # complete JSON document. The public latest copy can be edited independently.
+    with tempfile.TemporaryDirectory(dir=snapshots) as staging:
+        pending = Path(staging) / "predictions.json"
+        if not snapshot.exists():
+            pending.write_bytes(payload)
+            pending.replace(snapshot)
+        pending.write_bytes(payload)
+        pending.replace(output_dir / "predictions.normalized.json")
+    return snapshot
 
 
 # ---------------------------------------------------------------------------
@@ -212,11 +232,8 @@ def run_evaluation(
     if not instance_ids:
         logger.warning("EVAL_NO_VALID_PREDICTIONS preds_path=%s", preds_path)
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    normalized_path = output_dir / "predictions.normalized.json"
-    normalized_path.write_text(
-        json.dumps(predictions, indent=2), encoding="utf-8"
-    )
+    normalized_path = _save_normalized_predictions(output_dir, predictions)
+    logger.info("EVAL_PREDICTIONS_SNAPSHOT run_id=%s path=%s", run_id, normalized_path)
 
     # run/dataset.py passes custom subset paths straight through; the
     # evaluator must resolve the same way so a dataset the run command
