@@ -177,17 +177,17 @@ ws-ckpt checkpoint -w /home/user/projects/my-project -s snap-001 -m "before refa
 # List checkpoints
 ws-ckpt list -w /home/user/projects/my-project
 
-# Diff between two snapshots
-ws-ckpt diff -w /home/user/projects/my-project -f snap-001 -t snap-002
-
-# Rollback to a specific checkpoint
-ws-ckpt rollback -w /home/user/projects/my-project -s snap-001
+# Compare the checkpoint above with the current workspace after making edits
+ws-ckpt diff -w /home/user/projects/my-project -f snap-001
 
 # Preview rollback without applying
 ws-ckpt rollback -w /home/user/projects/my-project -s snap-001 --preview
 
 # Preview rollback with JSON output
 ws-ckpt rollback -w /home/user/projects/my-project -s snap-001 --preview --json
+
+# If you want to apply the previewed rollback:
+# ws-ckpt rollback -w /home/user/projects/my-project -s snap-001
 
 # Cleanup old checkpoints, keep last 20
 ws-ckpt cleanup -w /home/user/projects/my-project --keep 20

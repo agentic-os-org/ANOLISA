@@ -165,17 +165,17 @@ ws-ckpt checkpoint -w /home/user/projects/my-project -s snap-001 -m "before refa
 # 列出检查点
 ws-ckpt list -w /home/user/projects/my-project
 
-# 比较两个快照的差异
-ws-ckpt diff -w /home/user/projects/my-project -f snap-001 -t snap-002
-
-# 回滚到指定检查点
-ws-ckpt rollback -w /home/user/projects/my-project -s snap-001
+# 修改工作区后，与上面创建的检查点比较
+ws-ckpt diff -w /home/user/projects/my-project -f snap-001
 
 # 预览回滚（不实际执行）
 ws-ckpt rollback -w /home/user/projects/my-project -s snap-001 --preview
 
 # 以 JSON 格式预览回滚
 ws-ckpt rollback -w /home/user/projects/my-project -s snap-001 --preview --json
+
+# 如需执行预览中的回滚，再运行：
+# ws-ckpt rollback -w /home/user/projects/my-project -s snap-001
 
 # 清理旧检查点，保留最近 20 个
 ws-ckpt cleanup -w /home/user/projects/my-project --keep 20
