@@ -159,10 +159,9 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 f"cannot bind evaluation to current predictions: {path}; supply --runs, "
                 "or --allow-legacy for explicitly unverified historical reports"
             )
-        host = "unknown"
-        hm = re.search(r"(host\d)", path)
-        if hm:
-            host = hm.group(1)
+        host_dir = os.path.dirname(cell_root)
+        if os.path.basename(host_dir) == "eval":
+            host_dir = os.path.dirname(host_dir)
         try:
             doc = json.load(open(path))
         except (OSError, json.JSONDecodeError):
@@ -188,7 +187,7 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         seen_runs.add(run_key)
         out.append(
             {
-                "host": host,
+                "host": os.path.basename(host_dir),
                 "evaluation_status": "scored",
                 "unscored": [],
                 "selected": len(selected) if selected is not None else None,
@@ -206,6 +205,24 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             }
         )
     out.extend(unscored_cells(evals, runs, seen_runs))
+    # Keep machine names until both scored reports and pending selections have
+    # contributed. Only then is it safe to pool by fleet slot.
+    machines = collections.defaultdict(set)
+    for cell in out:
+        name = cell["host"]
+        slot = name.split("-", 1)[0]
+        if re.fullmatch(r"host[0-9]+", slot):
+            machines[slot].add(name)
+        else:
+            slot = "unknown"
+        if cell["evaluation_status"] == "scored":
+            cell["host"] = slot
+    for slot, names in sorted(machines.items()):
+        if len(names) > 1:
+            raise SystemExit(
+                f"ambiguous fleet slot {slot}: {', '.join(sorted(names))}; "
+                "select a single fleet collection"
+            )
     return out
 
 
