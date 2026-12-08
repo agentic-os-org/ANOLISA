@@ -981,6 +981,22 @@ def test_l4_zero_prediction_tasks_stay_in_denominator(tmp_path):
     assert "计量不完整" in text
 
 
+@pytest.mark.parametrize(
+    ("capture", "display"),
+    [
+        ({}, "未记录"),
+        ({"changed_results": 0}, "0"),
+        ({"changed_results": 0, "unpaired_tool_results": 2}, "0（另有 2 条未配对）"),
+    ],
+)
+def test_l4_reports_distinguish_unpaired_tool_results(tmp_path, capture, display):
+    root = data(tmp_path)["l4"]
+    save(root / "out/repeat-1/arm-b/tool-results.json", capture)
+    args = parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "out")])
+    for text in generate(args).values():
+        assert f"| 模型测题未运行 | {display} |" in text
+
+
 def test_l4_scoring_binds_to_current_predictions_and_keeps_timeout(tmp_path):
     inputs = data(tmp_path)
     root = inputs["l4"]

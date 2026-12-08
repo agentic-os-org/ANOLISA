@@ -9,8 +9,10 @@ Two sources, one output shape:
   压缩前后文本；没有实际恢复载荷来源时，`retrieval` 为 null，不伪造空恢复集。
 - arms C-F (headroom): the proxy's JSONL log, which with `--log-messages`
   records every request's messages before (`request_messages`) and after
-  (`compressed_messages`) compression; tool messages are paired by
-  `tool_call_id`, or by position when a request carries no ids.
+  (`compressed_messages`) compression. Tool messages are paired by a
+  `tool_call_id` that appears once in each list. Equal-length tool message
+  lists with no ids on either side are paired by position. The proxy capture
+  counts unpaired original tool-message occurrences before thinning.
 
 Only results the side actually changed are kept, deduplicated (a conversation
 resends earlier tool results on every turn) and thinned evenly to `--max-rows`.
@@ -32,6 +34,7 @@ import json
 import re
 import sqlite3
 import sys
+from collections import Counter
 from pathlib import Path
 
 INSTANCE = re.compile(
@@ -185,7 +188,7 @@ def from_stats(
     return out
 
 
-def tool_messages(messages: list) -> list[tuple[str | None, str | None]]:
+def tool_messages(messages: list) -> list[tuple[object, str | None]]:
     return [
         (message.get("tool_call_id"), text_of(message.get("content")))
         for message in messages
@@ -193,28 +196,41 @@ def tool_messages(messages: list) -> list[tuple[str | None, str | None]]:
     ]
 
 
-def pair_tool_results(before: list, after: list) -> list[tuple[str | None, str, str]]:
-    """(call id, original, compressed) for every tool message the proxy changed."""
+def pair_tool_results(
+    before: list, after: list
+) -> tuple[list[tuple[str | None, str, str]], int]:
+    """Return changed pairs and the count of unpaired original tool messages."""
     original, compressed = tool_messages(before), tool_messages(after)
-    by_id = {call: text for call, text in compressed if call}
     pairs = []
-    if by_id:
-        for call, text in original:
-            if call in by_id:
-                pairs.append((call, text, by_id[call]))
+    # An invalid id still makes positional matching ambiguous.
+    if any(call not in (None, "") for group in (original, compressed) for call, _ in group):
+        original_ids = Counter(
+            call for call, _ in original if isinstance(call, str) and call
+        )
+        compressed_ids = Counter(
+            call for call, _ in compressed if isinstance(call, str) and call
+        )
+        by_id = {call: text for call, text in compressed if isinstance(call, str) and call}
+        pairs = [
+            (call, text, by_id[call])
+            for call, text in original
+            if isinstance(call, str) and original_ids[call] == compressed_ids[call] == 1
+        ]
     elif len(original) == len(compressed):
-        pairs = [(call, o, c) for (call, o), (_, c) in zip(original, compressed)]
-    return [
+        pairs = [(None, o, c) for (_, o), (_, c) in zip(original, compressed)]
+    changed = [
         (call, o, c)
         for call, o, c in pairs
         if o is not None and c is not None and o != c
     ]
+    return changed, len(original) - len(pairs)
 
 
 def from_proxy_log(
     path: Path, since: datetime.datetime, arm: str, attribution: Attribution
-) -> list[dict]:
+) -> tuple[list[dict], int]:
     out = []
+    unpaired = 0
     for line in path.read_text(errors="replace").splitlines():
         try:
             entry = json.loads(line)
@@ -242,9 +258,11 @@ def from_proxy_log(
             for call in (
                 (message.get("tool_calls") or []) if isinstance(message, dict) else []
             ):
-                if isinstance(call, dict) and call.get("id"):
-                    names[call["id"]] = (call.get("function") or {}).get("name")
-        for call_id, original, compressed in pair_tool_results(before, after):
+                if isinstance(call, dict) and isinstance(call_id := call.get("id"), str):
+                    names[call_id] = (call.get("function") or {}).get("name")
+        pairs, skipped = pair_tool_results(before, after)
+        unpaired += skipped
+        for call_id, original, compressed in pairs:
             out.append(
                 {
                     "instance": attribution.instance_of_call(call_id),
@@ -259,7 +277,7 @@ def from_proxy_log(
                     "recovery_observation": "unobservable",
                 }
             )
-    return out
+    return out, unpaired
 
 
 def thin(rows: list[dict], maximum: int, min_chars: int) -> list[dict]:
@@ -311,6 +329,7 @@ def main() -> int:
             if line.strip()
         ]
     attribution = Attribution(known, args.profiles_dir)
+    unpaired = None
     if args.stats_db:
         if not args.stats_db.exists():
             print(f"[capture] arm {args.arm}: no stats store at {args.stats_db}")
@@ -323,29 +342,27 @@ def main() -> int:
         if not args.proxy_log.exists():
             print(f"[capture] arm {args.arm}: no proxy log at {args.proxy_log}")
             return 1
-        rows = from_proxy_log(args.proxy_log, since, args.arm, attribution)
+        rows, unpaired = from_proxy_log(args.proxy_log, since, args.arm, attribution)
         origin = "headroom proxy --log-messages (request_messages/compressed_messages)"
     kept = thin(rows, args.max_rows, args.min_chars)
+    capture = {
+        "schema_version": 1,
+        "arm": args.arm,
+        "source": origin,
+        "since": args.since,
+        "changed_results": len(rows),
+        "rows": kept,
+    }
+    pairing_note = ""
+    if unpaired is not None:
+        capture["unpaired_tool_results"] = unpaired
+        pairing_note = f", {unpaired} original tool results unpaired"
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "arm": args.arm,
-                "source": origin,
-                "since": args.since,
-                "changed_results": len(rows),
-                "rows": kept,
-            },
-            ensure_ascii=False,
-            indent=1,
-        )
-        + "\n"
-    )
+    args.output.write_text(json.dumps(capture, ensure_ascii=False, indent=1) + "\n")
     unattributed = sum(1 for row in kept if row["instance"] == "unknown")
     print(
         f"[capture] arm {args.arm}: {len(rows)} changed tool results, {len(kept)} kept "
-        f"({unattributed} without an instance) -> {args.output}"
+        f"({unattributed} without an instance){pairing_note} -> {args.output}"
     )
     return 0
 

@@ -204,6 +204,11 @@ def l4_rows(rows):
     for row in rows:
         value = row.task
         selected, resolved = value.get("selected"), value.get("resolved")
+        changed = value.get("changed_results")
+        unpaired = value.get("unpaired_tool_results")
+        captured_changes = str(changed) if changed is not None else "未记录"
+        if unpaired:
+            captured_changes += f"（另有 {unpaired} 条未配对）"
         lines.append(
             [
                 anonymous(row.sample)
@@ -216,9 +221,7 @@ def l4_rows(rows):
                 pct(resolved / selected if selected and resolved is not None else None),
                 "压缩效果未认证",
                 "模型测题未运行",
-                value.get("changed_results")
-                if value.get("changed_results") is not None
-                else "未记录",
+                captured_changes,
                 value.get("prompt_tokens")
                 if value.get("prompt_tokens") is not None
                 else "计量不完整",
