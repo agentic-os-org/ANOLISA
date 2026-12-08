@@ -19,10 +19,36 @@ from typing import Any
 
 Captured = dict[str, list[tuple[str, int | None]]]
 
+logger = logging.getLogger(__name__)
 
-CAPACITY_REJECTED_PATTERN = re.compile(
-    r"^agentsight_http_conn_removed_total\{([^}]*)\}\s+(\S+)(?:\s+\S+)?$"
+
+_CAPACITY_COUNTER = "agentsight_http_conn_removed_total"
+_CAPACITY_SAMPLE_START = re.compile(
+    rf'^(?:{_CAPACITY_COUNTER}\s*\{{|\{{\s*"{_CAPACITY_COUNTER}"\s*,)'
 )
+_LABEL_PAIR = re.compile(
+    r'\s*([a-zA-Z_][a-zA-Z_0-9]*|"(?:\\["\\n]|[^"\\])+")\s*=\s*'
+    r'"((?:\\["\\n]|[^"\\])*)"\s*(?:,|$)'
+)
+
+
+def _capacity_labels(text: str) -> dict[str, str] | None:
+    """Read the entire label set so a partial match cannot change series identity."""
+    labels: dict[str, str] = {}
+    pos = 0
+    text = text.strip()
+    while pos < len(text):
+        pair = _LABEL_PAIR.match(text, pos)
+        if pair is None:
+            return None
+        name, value = pair.groups()
+        if name.startswith('"'):
+            name = name[1:-1]
+        if name in labels:
+            return None
+        labels[name] = value
+        pos = pair.end()
+    return labels
 
 
 def _capacity_rejected_series(path: Path | None) -> dict[tuple[tuple[str, str], ...], int] | None:
@@ -31,24 +57,50 @@ def _capacity_rejected_series(path: Path | None) -> dict[tuple[tuple[str, str], 
         return None
     series: dict[tuple[tuple[str, str], ...], int] = {}
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8").split("\n")
+    except UnicodeDecodeError:
+        logger.warning(
+            "Capacity rejection snapshot %s contains invalid UTF-8. "
+            "Run attribution is unavailable.",
+            path,
+        )
+        return None
     except OSError:
         return None
     for line in lines:
-        match = CAPACITY_REJECTED_PATTERN.match(line.strip())
+        line = line.strip()
+        match = _CAPACITY_SAMPLE_START.match(line)
         if not match:
             continue
-        labels = dict(re.findall(r'(\w+)="((?:\\.|[^"\\])*)"', match.group(1)))
+        # A brace inside a quoted value belongs to the label. A truncated
+        # baseline must not turn a cumulative count into a run delta.
+        raw_labels, closing, sample = line[match.end() :].rpartition("}")
+        labels = _capacity_labels(raw_labels) if closing else None
+        fields = sample.split(maxsplit=2)
+        if labels is None or len(fields) not in (1, 2):
+            logger.warning(
+                "Invalid counter sample in %s. Run attribution is unavailable.", path
+            )
+            return None
         if labels.get("reason") != "capacity_rejected":
             continue
         try:
-            value = float(match.group(2))
+            value = float(fields[0])
         except ValueError:
             return None
         if not value.is_integer() or value < 0:
             return None
-        key = tuple(sorted(labels.items()))
-        series[key] = series.get(key, 0) + int(value)
+        # Prometheus treats an empty label value as an absent label.
+        key = tuple(sorted((k, v) for k, v in labels.items() if v))
+        if key in series:
+            logger.warning(
+                "Capacity rejection snapshot %s repeats series %s. "
+                "Run attribution is unavailable.",
+                path,
+                dict(key),
+            )
+            return None
+        series[key] = int(value)
     return series
 
 
