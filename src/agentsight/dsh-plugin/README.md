@@ -22,7 +22,9 @@ dsh --profile web --patch ./src/agentsight/dsh-plugin/cordis.patch.yml
 
 | Tool | Description |
 |------|-------------|
-| `agentsight_status` | Report plugin status and version |
+| `agentsight_status` | Report plugin load status and version |
+
+The `active` field describes whether the plugin is loaded. Collector health is unchecked.
 
 ## Development
 
