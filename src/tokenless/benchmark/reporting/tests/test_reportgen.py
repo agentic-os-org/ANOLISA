@@ -100,6 +100,161 @@ def test_output_file_never_overwrites_source_json(tmp_path, name):
     assert destination.read_bytes() == original
 
 
+@pytest.mark.parametrize(("blocked", "verbose"), [(0, False), (1, False), (2, False), (1, True)])
+def test_failed_report_write_cleans_up_staged_files(
+    tmp_path, monkeypatch, capsys, blocked, verbose
+):
+    import errno
+    import os
+    import tempfile
+    from contextlib import contextmanager
+
+    source = data(tmp_path / "input")["l1"]
+    destination = tmp_path / "report"
+    destination.mkdir()
+    originals = {
+        "tokenless-report_zh.md": b"previous report\n",
+        "comparison-report_zh.md": b"previous comparison\n",
+    }
+    for name, content in originals.items():
+        (destination / name).write_bytes(content)
+    args = parser().parse_args(["--l1", str(source), "--out", str(destination)])
+
+    args.verbose = verbose
+    fdopen = os.fdopen
+    mkstemp = tempfile.mkstemp
+    unlink = Path.unlink
+    staged = []
+
+    def track_staging(*args, **kwargs):
+        descriptor, path = mkstemp(*args, **kwargs)
+        staged.append((descriptor, Path(path)))
+        return descriptor, path
+
+    @contextmanager
+    def fail_second_write(descriptor, *args, **kwargs):
+        with fdopen(descriptor, *args, **kwargs) as stream:
+            if len(staged) == 2 and descriptor == staged[1][0]:
+                stream.write("partially written report")
+                raise OSError(errno.ENOSPC, "simulated report write failure")
+            yield stream
+
+    def unlink_unless_blocked(path, *args, **kwargs):
+        if any(path == item for _, item in staged[:blocked]):
+            raise PermissionError(errno.EACCES, "simulated cleanup failure", path)
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tempfile, "mkstemp", track_staging)
+        patch.setattr(os, "fdopen", fail_second_write)
+        patch.setattr(Path, "unlink", unlink_unless_blocked)
+        with pytest.raises(OSError, match="simulated report write failure") as failure:
+            generate(args)
+    assert failure.value.errno == errno.ENOSPC
+    assert len(staged) == 2
+    remaining = [path for _, path in staged[:blocked]]
+    assert [path for _, path in staged if path.exists()] == remaining
+    expected = [f"警告：{blocked} 个临时报表未能清理。"] if blocked else []
+    if verbose:
+        expected.extend(f"未清理：{str(path)!r}" for path in remaining)
+    assert capsys.readouterr().err.splitlines() == expected
+    for path in remaining:
+        path.unlink()
+    assert {path.name: path.read_bytes() for path in destination.iterdir()} == originals
+
+    written = generate(args)
+    assert {path.name for path in destination.iterdir()} == set(written) == set(originals)
+    for name, content in written.items():
+        assert (destination / name).read_text(encoding="utf-8") == content.rstrip() + "\n"
+
+
+@pytest.mark.parametrize("error", [BrokenPipeError, ValueError, None])
+def test_unwritable_stderr_preserves_staging_error(tmp_path, monkeypatch, capsys, error):
+    import errno
+    import os
+    from contextlib import redirect_stderr
+
+    source = data(tmp_path / "input")["l1"]
+    argv = ["--l1", str(source), "--out", str(tmp_path / "report"), "--verbose"]
+    unlink = Path.unlink
+
+    class Unwritable:
+        def write(self, text):
+            raise error("stderr unavailable")
+
+    def fail_write(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "report staging failed")
+
+    def deny_cleanup(path, *args, **kwargs):
+        if path.name.startswith(".report-"):
+            raise PermissionError("cleanup blocked")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "fdopen", fail_write)
+    monkeypatch.setattr(Path, "unlink", deny_cleanup)
+    with redirect_stderr(Unwritable() if error else None):
+        with pytest.raises(OSError, match="report staging failed") as failure:
+            generate(parser().parse_args(argv))
+        assert failure.value.errno == errno.ENOSPC
+        assert main(argv) == 2
+    assert not capsys.readouterr().out
+
+
+def test_successful_report_generation_closes_staging_descriptors(tmp_path, monkeypatch):
+    import os
+    import tempfile
+
+    source = data(tmp_path / "input")["l1"]
+    args = parser().parse_args(["--l1", str(source), "--out", str(tmp_path / "report")])
+    mkstemp, close = tempfile.mkstemp, os.close
+    opened, closed = [], []
+
+    def track_staging(*args, **kwargs):
+        descriptor, path = mkstemp(*args, **kwargs)
+        opened.append(descriptor)
+        return descriptor, path
+
+    def track_close(descriptor):
+        if descriptor in opened:
+            closed.append(descriptor)
+        close(descriptor)
+
+    monkeypatch.setattr(tempfile, "mkstemp", track_staging)
+    monkeypatch.setattr(os, "close", track_close)
+    generate(args)
+    assert len(opened) == 2
+    assert sorted(closed) == sorted(opened)
+
+
+def test_report_wrapper_failure_closes_the_descriptor(tmp_path, monkeypatch):
+    import errno
+    import os
+    from contextlib import suppress
+
+    source = data(tmp_path / "input")["l1"]
+    destination = tmp_path / "report"
+    args = parser().parse_args(["--l1", str(source), "--out", str(destination)])
+    opened = []
+
+    def fail_fdopen(descriptor, *args, **kwargs):
+        opened.append(descriptor)
+        raise OSError(errno.EIO, "simulated stream creation failure")
+
+    monkeypatch.setattr(os, "fdopen", fail_fdopen)
+    try:
+        with pytest.raises(OSError, match="simulated stream creation failure"):
+            generate(args)
+        [descriptor] = opened
+        with pytest.raises(OSError) as closed:
+            os.fstat(descriptor)
+        assert closed.value.errno == errno.EBADF
+        assert not list(destination.iterdir())
+    finally:
+        for descriptor in opened:
+            with suppress(OSError):
+                os.close(descriptor)
+
+
 @pytest.mark.parametrize("alias", ["symlink", "hardlink"])
 def test_l3_companion_alias_cannot_be_overwritten(tmp_path, alias):
     import os

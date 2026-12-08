@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import traceback
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from . import l4
@@ -103,19 +104,43 @@ def generate(args):
     for text in documents.values():
         check_output(text, args.forbid)
     args.out.mkdir(parents=True, exist_ok=True)
+    with _staged_reports(args.out, documents, args.verbose) as pending:
+        for temporary, destination in pending:
+            os.replace(temporary, destination)
+    return documents
+
+
+@contextmanager
+def _staged_reports(out_dir, documents, verbose):
+    """Stage both files and keep cleanup errors from masking the write failure."""
     pending = []
     try:
         for name, text in documents.items():
-            descriptor, temporary = tempfile.mkstemp(prefix=".report-", dir=args.out)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                stream.write(text.rstrip() + "\n")
-            pending.append((Path(temporary), args.out / name))
-        for temporary, destination in pending:
-            os.replace(temporary, destination)
+            descriptor, temporary = tempfile.mkstemp(prefix=".report-", dir=out_dir)
+            pending.append((Path(temporary), out_dir / name))
+            try:
+                with os.fdopen(descriptor, "w", encoding="utf-8", closefd=False) as stream:
+                    stream.write(text.rstrip() + "\n")
+            except BaseException:
+                with suppress(OSError):
+                    os.close(descriptor)
+                raise
+            else:
+                os.close(descriptor)
+        yield pending
     finally:
+        remaining = []
         for temporary, _ in pending:
-            temporary.unlink(missing_ok=True)
-    return documents
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                remaining.append(temporary)
+        if remaining and sys.stderr is not None:
+            with suppress(OSError, ValueError):
+                print(f"警告：{len(remaining)} 个临时报表未能清理。", file=sys.stderr)
+                if verbose:
+                    for path in remaining:
+                        print(f"未清理：{str(path)!r}", file=sys.stderr)
 
 
 def main(argv=None):
@@ -128,9 +153,11 @@ def main(argv=None):
             if isinstance(error, ReportError)
             else f"输入处理失败：{type(error).__name__}"
         )
-        print(message, file=sys.stderr)
-        if args.verbose:
-            traceback.print_exc(file=sys.stderr)
+        if sys.stderr is not None:
+            with suppress(OSError, ValueError):
+                print(message, file=sys.stderr)
+                if args.verbose:
+                    traceback.print_exc(file=sys.stderr)
         return 2
     print("已生成独立结果报告；未知值和未运行层保留为未测。")
     return 0
