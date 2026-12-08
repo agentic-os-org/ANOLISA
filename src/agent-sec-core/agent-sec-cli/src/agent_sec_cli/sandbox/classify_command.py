@@ -15,6 +15,7 @@
     python3 classify_command.py --json "rm -rf /"
 """
 
+import argparse
 import json
 import re
 import shlex
@@ -252,6 +253,139 @@ def _extract_subcommand(cmd: str, args: List[str]) -> Optional[str]:
     return None
 
 
+_RM_LONG_OPTIONS = (
+    "context",
+    "dir",
+    "force",
+    "help",
+    "interactive",
+    "no-preserve-root",
+    "one-file-system",
+    "preserve-root",
+    "recursive",
+    "verbose",
+    "version",
+)
+
+
+def _resolve_unique_long_option(name: str, options: Tuple[str, ...]) -> Optional[str]:
+    """Resolve a long-option abbreviation only when it is unambiguous."""
+    if not name:
+        return None
+    matches = [option for option in options if option.startswith(name)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _normalize_rm_args(args: List[str]) -> List[str]:
+    """Normalize rm force/recursive flags for the existing policy rules."""
+    force = False
+    recursive = False
+    operands: List[str] = []
+    after_terminator: List[str] = []
+    options_enabled = True
+
+    for arg in args:
+        if not options_enabled:
+            after_terminator.append(arg)
+            continue
+        if arg == "--":
+            options_enabled = False
+            continue
+        if arg.startswith("--"):
+            name = arg[2:].split("=", 1)[0]
+            option = _resolve_unique_long_option(name, _RM_LONG_OPTIONS)
+            force = force or option == "force"
+            recursive = recursive or option == "recursive"
+            continue
+        if arg.startswith("-") and arg != "-":
+            for flag in arg[1:]:
+                force = force or flag == "f"
+                recursive = recursive or flag in ("r", "R")
+                if flag == "Z":
+                    # GNU rm accepts an optional attached SELinux context.
+                    break
+            continue
+        operands.append(arg)
+
+    normalized: List[str] = []
+    if force and recursive:
+        normalized.append("-rf")
+    elif force:
+        normalized.append("-f")
+    elif recursive:
+        normalized.append("-r")
+    normalized.extend(operands)
+    if not options_enabled:
+        normalized.append("--")
+        normalized.extend(after_terminator)
+    return normalized
+
+
+def _is_sigkill(signal_name: Optional[str]) -> bool:
+    """Return whether a kill signal token denotes SIGKILL."""
+    if signal_name is None:
+        return False
+    normalized = signal_name.upper()
+    if normalized in ("KILL", "SIGKILL"):
+        return True
+    try:
+        return int(normalized) == 9
+    except ValueError:
+        return False
+
+
+def _normalize_kill_args(args: List[str]) -> List[str]:
+    """Canonicalize SIGKILL sent to process group -1 for the policy rules."""
+    signal_name: Optional[str] = None
+    targets: List[str] = []
+    options_enabled = True
+    index = 0
+
+    while index < len(args):
+        arg = args[index]
+        if not options_enabled:
+            targets.append(arg)
+            index += 1
+            continue
+        if arg == "--":
+            options_enabled = False
+            index += 1
+            continue
+        if arg in ("-s", "--signal", "-n"):
+            if index + 1 < len(args):
+                signal_name = args[index + 1]
+                index += 2
+            else:
+                index += 1
+            continue
+        if arg.startswith("--signal="):
+            signal_name = arg.split("=", 1)[1]
+            index += 1
+            continue
+        if arg.startswith("-s") and len(arg) > 2:
+            signal_name = arg[2:]
+            index += 1
+            continue
+        if arg.startswith("-n") and len(arg) > 2:
+            signal_name = arg[2:]
+            index += 1
+            continue
+        if arg.startswith("-") and len(arg) > 1:
+            candidate = arg[1:]
+            if candidate.isalpha() or (candidate.isdecimal() and candidate != "1"):
+                signal_name = candidate
+            else:
+                targets.append(arg)
+            index += 1
+            continue
+        targets.append(arg)
+        index += 1
+
+    if _is_sigkill(signal_name) and "-1" in targets:
+        return ["-KILL", "-1"]
+    return args
+
+
 class RuleEngine:
     """统一规则匹配引擎 - 支持 rules.py 中所有 Match Schema 字段"""
 
@@ -267,6 +401,12 @@ class RuleEngine:
         cmd = PurePath(parts[0]).name
         args = parts[1:]
         reason = rule.get("reason", "")
+
+        argument_normalizer = rule.get("argument_normalizer")
+        if argument_normalizer == "rm" and cmd == "rm":
+            args = _normalize_rm_args(args)
+        elif argument_normalizer == "kill" and cmd == "kill":
+            args = _normalize_kill_args(args)
 
         # OS 限制
         if "os" in rule and sys.platform != rule["os"]:
@@ -306,7 +446,10 @@ class RuleEngine:
 
         # flags: 含这些 flag 才命中（OR 逻辑）
         if "flags" in rule:
-            if not any(arg in rule["flags"] for arg in args):
+            option_args = args
+            if rule.get("argument_normalizer") == "rm" and "--" in args:
+                option_args = args[: args.index("--")]
+            if not any(arg in rule["flags"] for arg in option_args):
                 return False, ""
 
         # subcommands: 子命令匹配（第一个非 flag 参数，跳过取值 flag 的值）
@@ -565,9 +708,7 @@ class CommandClassifier:
         }
 
 
-def main():
-    import argparse
-
+def main() -> None:
     parser = argparse.ArgumentParser(description="命令安全分类器（四层分类）")
     parser.add_argument("command", help="要分类的命令")
     parser.add_argument("--json", action="store_true", help="输出 JSON 格式")
