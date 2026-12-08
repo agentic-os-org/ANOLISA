@@ -545,8 +545,9 @@ configured dispatch deadline. Requests are never retried automatically. A respon
 returns `ResponseTooLarge` with `operationMayHaveCommitted=true`; no data is silently truncated and
 no committed mutation is undone. Findings import is bounded to 2 MiB.
 
-`v2/fixtures/skillsec/consumer.json` records normal, risk, uninitialized, timeout, execution-error
-and incomplete-activation examples. CLI rendering tests consume these examples; runtime and real
+`v2/fixtures/skillsec/consumer.json` records normal, risk, uninitialized, timeout, execution-error,
+incomplete-activation, degraded backup listing for corrupt or foreign rollback intents, and the
+corresponding removal refusal examples. CLI rendering tests consume these examples; runtime and real
 CLI tests independently exercise execution, caller identity, unsupported rotation and safe audit. They do not
 establish Agent Hook integration or SkillFS effects. Historical batch-five acceptance (before the current alignment) passed strict
 workspace Clippy, all workspace tests and rustdoc. The cross-UID CLI workflow runs with normal

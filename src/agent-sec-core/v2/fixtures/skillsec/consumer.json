@@ -63,6 +63,24 @@
       "exitCode": 0, "stderrContains": ""
     },
     {
+      "name": "backups-degraded-corrupt-intent",
+      "request": {"method": "action.skill_sec", "params": {"command": "backups", "skillDir": "/srv/skills/example"}},
+      "response": {"requestId": "fixture", "result": {"success": true, "exitCode": 0, "error": null, "errorType": "", "data": {"command": "backups", "canonicalSkillDir": "/srv/skills/example", "skillName": "example", "backups": ["rollback-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"], "removed": [], "liveBackup": null, "intentError": "invalid SkillSec metadata: EOF while parsing an object at line 1 column 11"}}},
+      "exitCode": 0, "stderrContains": ""
+    },
+    {
+      "name": "backups-degraded-foreign-intent",
+      "request": {"method": "action.skill_sec", "params": {"command": "backups", "skillDir": "/srv/skills/example"}},
+      "response": {"requestId": "fixture", "result": {"success": true, "exitCode": 0, "error": null, "errorType": "", "data": {"command": "backups", "canonicalSkillDir": "/srv/skills/example", "skillName": "example", "backups": ["rollback-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"], "removed": [], "liveBackup": null, "intentError": "SkillSec integrity check failed: rollback intent does not match the resolved Skill"}}},
+      "exitCode": 0, "stderrContains": ""
+    },
+    {
+      "name": "backups-removal-refused-damaged-intent",
+      "request": {"method": "action.skill_sec", "params": {"command": "backups", "skillDir": "/srv/skills/example", "remove": ["rollback-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]}},
+      "response": {"requestId": "fixture", "result": {"success": false, "exitCode": 1, "error": "invalid SkillSec metadata: EOF while parsing an object at line 1 column 11", "errorType": "ValueError", "data": {"status": "error", "error": "invalid SkillSec metadata: EOF while parsing an object at line 1 column 11"}}},
+      "exitCode": 1, "stderrContains": "invalid SkillSec metadata"
+    },
+    {
       "name": "transport-dispatch-timeout",
       "request": {"method": "action.skill_sec", "params": {"command": "scan", "skillDir": "/srv/skills/example"}},
       "response": {"requestId": "fixture", "error": {"code": "deadline_exceeded", "message": "request dispatch deadline expired"}},

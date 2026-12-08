@@ -969,7 +969,12 @@ HMAC/notify 单独在适配层保留，不扩大通用解析器接受字段。
 `params.command` 为封闭枚举：init/check/analyze/scan/certify/status/audit/list-scanners/
 decide/show/export/activate/backups/rotate-keys。未知 command、未知字段和伪造 uid/ioDir 拒绝解析。
 `backups` 列出保留的回滚备份，仅删除 `remove` 中逐个给出的 `rollback-<64 hex>` 名称，
-拒绝活跃恢复意图引用的副本；不提供按数量或时间的自动清理。
+拒绝活跃恢复意图引用的副本；不提供按数量或时间的自动清理。没有回滚意图与意图不可读或
+不可验证（损坏、未知字段、外来 Skill、非法备份名）都可能返回 `liveBackup:null`，但只有
+后者附加 `intentError` 诊断；`liveBackup:null` 不能当作删除安全的证明，只有 `intentError`
+缺席且副本未被活跃意图引用时才允许删除。只读列表在意图不可读或不可验证时降级为成功业务
+结果：保留完整清单与 `removed:[]`，CLI/RPC envelope 与退出码投影不变；显式 `remove` 请求
+仍是失败业务结果，Timeout 与备份/账本枚举失败不会降级为成功。
 每个方法按内核 peer credentials 鉴别本地用户；换钥和 forceKeys 进一步要求 UID 0，PAP 的
 policy-admin-uid 不赋予换钥权限。正常用户可操作全部受管 Skill，用户隔离留在领域配置 TODO。
 
@@ -981,7 +986,8 @@ ResponseTooLarge，注明 operationMayHaveCommitted；完整版本可用 export 
 
 可执行合同：`v2/fixtures/skillsec/consumer.json`、`v2/apps/asc-cli/tests/skill_sec.rs`、
 `v2/crates/asc-daemon-handler/src/skill_sec.rs` 测试。样例覆盖正常、风险、未初始化、超时、
-执行失败与激活未完成，不能作为 Agent Hook 或真实 FUSE 联调证据。
+执行失败、激活未完成，以及损坏或外来意图下的备份降级列表与删除拒绝，不能作为 Agent Hook
+或真实 FUSE 联调证据。
 
 ### SkillSec 第一阶段的 SkillFS 兼容实现
 
