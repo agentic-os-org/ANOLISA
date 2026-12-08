@@ -653,6 +653,7 @@ def test_proxy_capture_pairs_tool_results_by_call_id(tmp_path: Path) -> None:
             "tool_calls": [
                 {"id": "call_keep", "function": {"name": "exec"}},
                 {"id": "call_same", "function": {"name": "read"}},
+                {"id": {"invalid": True}, "function": {"name": "read"}},
             ],
         },
         {
@@ -736,6 +737,98 @@ def test_proxy_capture_pairs_tool_results_by_call_id(tmp_path: Path) -> None:
     ]
     assert rows[0]["original"] == original and "omitted" in rows[0]["compressed"]
     assert rows[0]["transforms_applied"] == ["smart_crusher"]
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected", "unpaired"),
+    [
+        (
+            [("shared", "same"), ("shared", "another"), ("unique", "full")],
+            [("unique", "short"), ("shared", "same")],
+            [("full", "short")],
+            2,
+        ),
+        (
+            [("shared", "same"), ("unique", "full")],
+            [("unique", "short"), ("shared", "same"), ("shared", "another")],
+            [("full", "short")],
+            1,
+        ),
+        (
+            [("shared", "first"), ("unique", "full"), ("shared", "second")],
+            [("unique", "short"), ("shared", "first"), ("shared", "second")],
+            [("full", "short")],
+            2,
+        ),
+        ([("unique", "full")], [(None, "short")], [], 1),
+        ([(None, "full")], [("unique", "short")], [], 1),
+        ([(None, "full")], [(None, "short")], [("full", "short")], 0),
+        ([({"invalid": True}, "full")], [(None, "short")], [], 1),
+        (
+            [(None, "ambiguous"), ("unique", "full")],
+            [(["invalid"], "unrelated"), ("unique", "short")],
+            [("full", "short")],
+            1,
+        ),
+        ([(None, "first"), (None, "second")], [(None, "short")], [], 2),
+    ],
+    ids=[
+        "duplicate-in-request",
+        "duplicate-in-compressed",
+        "duplicate-in-both",
+        "request-id-only",
+        "compressed-id-only",
+        "positional-without-ids",
+        "malformed-request-id",
+        "malformed-compressed-id-with-valid-pair",
+        "unequal-lengths-without-ids",
+    ],
+)
+def test_proxy_capture_requires_unambiguous_tool_result_pairs(
+    tmp_path: Path,
+    before: list[tuple[object, str]],
+    after: list[tuple[object, str]],
+    expected: list[tuple[str, str]],
+    unpaired: int,
+) -> None:
+    def messages(entries: list[tuple[object, str]]) -> list[dict]:
+        return [
+            {"role": "tool", "tool_call_id": call_id, "content": text}
+            for call_id, text in entries
+        ]
+
+    log = tmp_path / "proxy.jsonl"
+    log.write_text(
+        json.dumps(
+            {
+                "timestamp": "2027-01-15T08:01:00Z",
+                "request_messages": messages(before),
+                "compressed_messages": messages(after),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "tool-results.json"
+    result = run_capture(
+        "--arm",
+        "c",
+        "--since",
+        "2027-01-15T08:00:00Z",
+        "--output",
+        str(output),
+        "--proxy-log",
+        str(log),
+        "--min-chars",
+        "0",
+    )
+    assert result.returncode == 0, result.stderr
+    captured = json.loads(output.read_text(encoding="utf-8"))
+    pairs = [(row["original"], row["compressed"]) for row in captured["rows"]]
+    assert pairs == expected
+    assert captured["changed_results"] == len(expected)
+    assert captured["unpaired_tool_results"] == unpaired
+    assert f"{unpaired} original tool results unpaired" in result.stdout
 
 
 def test_capture_reports_a_missing_source_instead_of_an_empty_sample(
