@@ -90,12 +90,18 @@ if [ "${1:-}" = "plugins" ] && [ "${2:-}" = "install" ]; then
 fi
 
 if [ "${1:-}" = "plugins" ] && [ "${2:-}" = "list" ] && [ "${3:-}" = "--json" ]; then
+    if [ "${QODER_STUB_INVENTORY_CASE:-}" = "large-inventory" ]; then
+        echo "qodercli: update available" >&2
+    fi
     if [ ! -f "$marker" ]; then
         echo '[]'
+    elif [ "${QODER_STUB_INVENTORY_CASE:-}" = invalid-utf8 ]; then
+        printf '\377\n'
     elif [ -n "${QODER_STUB_INVENTORY_CASE:-}" ]; then
         python3 - <<'PYEOF'
 import json
 import os
+import sys
 
 user = {
     "id": "tokenless@local",
@@ -111,12 +117,21 @@ cases = {
     "user-and-local": [user, local],
     "wrapped-mixed-scopes": {"plugins": [project, local, user]},
     "user-and-unrelated": [user, {**user, "id": "foreign@local"}],
+    "large-inventory": [user] + [
+        {**project, "id": f"plugin-{i}@local"} for i in range(2048)
+    ],
     "project-only": [project],
     "duplicate-user": [user, project, user],
     "disabled-user-and-project": [{**user, "enabled": False}, project],
     "hookless-user-and-project": [{**user, "resources": {"hooks": []}}, project],
 }
-print(json.dumps(cases[os.environ["QODER_STUB_INVENTORY_CASE"]]))
+scenario = os.environ["QODER_STUB_INVENTORY_CASE"]
+if scenario == "large-inventory":
+    user["description"] = "\u63d2\u4ef6\u5e93"
+payload = json.dumps(cases[scenario], ensure_ascii=False).encode("utf-8")
+if scenario == "large-inventory":
+    assert len(payload) > 131072, "fixture must exceed 32 pages on 4 KiB-page Linux"
+sys.stdout.buffer.write(payload)
 PYEOF
     elif [ "${QODER_STUB_NO_HOOKS:-0}" = "1" ]; then
         echo '[{"id":"tokenless@local","scope":"user","enabled":true,"resources":{"hooks":[]}}]'
@@ -198,9 +213,12 @@ else
     fail "installer modified settings.json"
 fi
 
-if HOME="$FAKE_HOME" ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" bash "$INSTALL_SH" >/dev/null; then
-    pass "native plugin reinstallation is idempotent"
+# Exercise non-UTF-8 Python streams without requiring an installed GBK locale.
+if HOME="$FAKE_HOME" ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" PYTHONIOENCODING=gbk:strict \
+        QODER_STUB_INVENTORY_CASE=large-inventory bash "$INSTALL_SH" >"$SANDBOX/install.log" 2>&1; then
+    pass "native plugin reinstallation verifies UTF-8 inventory under GBK"
 else
+    cat "$SANDBOX/install.log" >&2
     fail "native plugin reinstallation failed"
 fi
 
@@ -225,6 +243,8 @@ project-and-user|0|installed and activated.
 user-and-local|0|installed and activated.
 wrapped-mixed-scopes|0|installed and activated.
 user-and-unrelated|0|installed and activated.
+large-inventory|0|installed and activated.
+invalid-utf8|1|invalid UTF-8 from qodercli plugins list at byte
 project-only|1|found 0
 duplicate-user|1|found 2
 disabled-user-and-project|1|is not enabled
@@ -245,9 +265,22 @@ else
     pass "detect rejects an incomplete plugin lifecycle"
 fi
 
-if HOME="$FAKE_HOME" ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" bash "$UNINSTALL_SH" >/dev/null; then
-    pass "native plugin uninstallation succeeds"
+if invalid_out="$(HOME="$FAKE_HOME" ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" \
+        QODER_STUB_INVENTORY_CASE=invalid-utf8 bash "$UNINSTALL_SH" 2>&1)"; then
+    fail "uninstaller accepted invalid UTF-8"
+elif [[ "$invalid_out" == *"invalid UTF-8 from qodercli plugins list at byte"* && \
+        "$invalid_out" != *Traceback* && -f "$FAKE_HOME/.qoder/native-tokenless-installed" ]]; then
+    pass "uninstaller diagnoses malformed bytes before removing the registration"
 else
+    fail "uninstaller did not preserve the registration and diagnose malformed bytes"
+    printf '%s\n' "$invalid_out" >&2
+fi
+
+if HOME="$FAKE_HOME" ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" PYTHONIOENCODING=gbk:strict \
+        QODER_STUB_INVENTORY_CASE=large-inventory bash "$UNINSTALL_SH" >"$SANDBOX/uninstall.log" 2>&1; then
+    pass "native plugin uninstallation succeeds with a large inventory"
+else
+    cat "$SANDBOX/uninstall.log" >&2
     fail "native plugin uninstallation failed"
 fi
 
