@@ -1262,6 +1262,71 @@ def test_same_input_aliases_preserve_rows_but_count_once():
     assert result["latency_ms"]["median"] == 2
 
 
+def test_report_keeps_finite_latency_aggregates(tmp_path):
+    source = save(
+        tmp_path / "large-latencies.json",
+        {
+            "rows": [
+                {
+                    "case": {"id": f"sample-{index}", "domain": "json"},
+                    "tokens_before": 10,
+                    "tokens_after": 5,
+                    "latency_ms": {"p50": latency},
+                }
+                for index, latency in enumerate((1e308, 1.4e308))
+            ],
+        },
+    )
+    output = tmp_path / "report"
+    generate(parser().parse_args(["--l1", str(source), "--out", str(output)]))
+
+    latency = summary(l1(source))["latency_ms"]
+    assert latency["n"] == 2
+    assert latency["mean"] == pytest.approx(1.2e308)
+    assert latency["median"] == pytest.approx(1.2e308)
+    assert latency["ci95"] == pytest.approx([1e308, 1.4e308])
+
+
+def test_same_input_repeats_keep_a_finite_latency_median():
+    first, second = alias_rows()[:2]
+    first.latency_ms = [1e308]
+    second.latency_ms = [1.4e308]
+
+    result = summary(combine([first, second]))
+
+    assert result["measured"] == 1
+    assert result["latency_ms"]["n"] == 1
+    assert result["latency_ms"]["median"] == pytest.approx(1.2e308)
+
+
+def test_both_reports_render_a_finite_median_for_repeated_timings(tmp_path):
+    source = tmp_path / "l1-repeated-timings.json"
+    case = {"id": "same-sample", "domain": "json", "input": "payload", "output": "short"}
+    save(
+        source,
+        {
+            "rows": [
+                {
+                    "case": case,
+                    "tokens_before": 10,
+                    "tokens_after": 5,
+                    "latency_ms": {"p50": latency},
+                }
+                for latency in (1e308, 1.4e308)
+            ],
+        },
+    )
+
+    output = tmp_path / "report"
+    generate(parser().parse_args(["--l1", str(source), "--out", str(output)]))
+
+    for name in ("tokenless-report_zh.md", "comparison-report_zh.md"):
+        text = (output / name).read_text(encoding="utf-8")
+        assert f"| {1.2e308:.3f} ms |" in text
+        assert "inf ms" not in text
+        assert "nan ms" not in text
+
+
 def test_aliases_with_different_outputs_are_not_stable_observations():
     rows = alias_rows()
     rows[1].output_hash = digest("changed result")
