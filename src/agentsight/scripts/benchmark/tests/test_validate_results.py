@@ -362,6 +362,79 @@ def test_validation_rejects_conflicting_capture_evidence() -> None:
     assert not validate_results._validation_passed(report, 0.999)
 
 
+@pytest.mark.parametrize("streaming", [False, True], ids=["snapshot", "streaming"])
+@pytest.mark.parametrize(
+    ("totals", "conflicts", "correct", "captured_total", "exit_code"),
+    [
+        pytest.param((3, 20), 1, 0, None, 1, id="expected-last"),
+        pytest.param((20, 3), 1, 0, None, 1, id="expected-first"),
+        pytest.param((20, 20), 0, 1, 20, 0, id="identical-duplicates"),
+        pytest.param((None, 20), 0, 1, 20, 0, id="unknown-and-correct"),
+        pytest.param((3, 3), 0, 0, 3, 1, id="identical-incorrect"),
+    ],
+)
+def test_cli_reports_conflicting_completed_totals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    streaming: bool,
+    totals: tuple[int | None, int | None],
+    conflicts: int,
+    correct: int,
+    captured_total: int | None,
+    exit_code: int,
+) -> None:
+    db_path = tmp_path / "agentsight.db"
+    with closing(sqlite3.connect(db_path)) as connection, connection:
+        connection.execute("""
+            CREATE TABLE genai_events (
+                id INTEGER PRIMARY KEY,
+                call_id TEXT,
+                trace_id TEXT,
+                status TEXT,
+                total_tokens INTEGER
+            )
+            """)
+        connection.executemany(
+            "INSERT INTO genai_events VALUES (?, ?, 'bench-1', 'complete', ?)",
+            [(index, f"capture-{index}", total) for index, total in enumerate(totals, 1)],
+        )
+    load_results = tmp_path / "load.jsonl"
+    load_results.write_text('{"request_id":"bench-1","http_status":200}\n', encoding="utf-8")
+    output = tmp_path / "report.json"
+    arguments = [
+        "validate_results.py",
+        "--load-results",
+        str(load_results),
+        "--request-log",
+        str(load_results),
+        "--db",
+        str(db_path),
+        "--prefix",
+        "bench-",
+        "--expected-total-tokens",
+        "20",
+        "--min-completeness",
+        "1",
+        "--output",
+        str(output),
+    ]
+    if streaming:
+        marker = tmp_path / "done"
+        marker.touch()
+        arguments.extend(["--completion-marker", str(marker)])
+    monkeypatch.setattr(sys, "argv", arguments)
+
+    result = validate_results.main()
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["complete"] == 1
+    assert report["conflicts"] == conflicts
+    assert report["token_correct"] == correct
+    assert report["token_accuracy"] == float(correct)
+    assert report["captured_total_tokens"] == captured_total
+    assert result == exit_code
+
+
 def test_apply_capacity_rejected_metrics_defaults_missing_request_id_count() -> None:
     report = {"sent": 8, "complete": 6, "rejected": 0}
 

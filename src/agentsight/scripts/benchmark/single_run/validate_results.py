@@ -397,12 +397,16 @@ def load_captured_incremental(
     token_after_rowid: int,
     pending_genai_ids: set[int],
     expected_total_tokens: int | None = None,
+    *,
+    pending_captures: dict[int, Captured] | None = None,
 ) -> tuple[Captured, int, int, set[int]]:
-    """Read newly inserted records and refresh GenAI rows still pending."""
+    """Read new records and replace observations for GenAI rows still changing."""
     captured: Captured = {}
     next_genai_id = genai_after_id
     next_token_rowid = token_after_rowid
     next_pending_ids = set(pending_genai_ids)
+    retired_genai_ids: set[int] = set()
+    refreshed_captures: dict[int, Captured] = {}
     uri = db_path.resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as connection:
         tables = {
@@ -475,6 +479,7 @@ def load_captured_incremental(
                             missing.discard(row[0])
                             yield row
                         # Retention-deleted rows cannot receive a later completion.
+                        retired_genai_ids.update(missing)
                         next_pending_ids.difference_update(missing)
 
                 for row in rows():
@@ -492,30 +497,38 @@ def load_captured_incremental(
                             pass
                     db_status = str(record.get("status") or "complete")
                     status = capture_status_from_event(db_status, event)
-                    for request_id in identifiers:
-                        if not prefix or request_id.startswith(prefix):
-                            merge_capture(
-                                captured,
-                                request_id,
-                                status,
-                                record.get("total_tokens"),
-                            )
+                    total = record.get("total_tokens")
+                    matching = {
+                        identifier
+                        for identifier in identifiers
+                        if not prefix or identifier.startswith(prefix)
+                    }
+                    evidence = captured
                     if row_id is not None:
                         # GenAI rows may receive their final token totals after
                         # becoming complete; keep refreshing requested evidence.
                         if db_status == "pending" or (
                             db_status == "complete"
                             and expected_total_tokens is not None
-                            and record.get("total_tokens") != expected_total_tokens
-                            and any(
-                                not prefix or identifier.startswith(prefix)
-                                for identifier in identifiers
-                            )
+                            and total != expected_total_tokens
+                            and matching
                         ):
                             next_pending_ids.add(row_id)
+                            if pending_captures is not None:
+                                # This row can still be corrected in place, so
+                                # keep its latest observation separate.
+                                evidence = refreshed_captures.setdefault(row_id, {})
                         else:
                             next_pending_ids.discard(row_id)
                         next_genai_id = max(next_genai_id, row_id)
+                    for request_id in matching:
+                        merge_capture(evidence, request_id, status, total)
+    if pending_captures is not None:
+        for row_id in pending_genai_ids - next_pending_ids:
+            previous = pending_captures.pop(row_id, None)
+            if row_id in retired_genai_ids and previous is not None:
+                merge_captured(captured, previous)
+        pending_captures.update(refreshed_captures)
     return (
         captured,
         next_genai_id,
@@ -580,45 +593,30 @@ def make_report(
     }
     conflicts = {
         request_id
-        for request_id in matched
-        if any(status == "complete" for status, _ in captured[request_id])
-        and any(
+        for request_id in complete
+        if any(
             status.startswith(("rejected:", "incomplete:")) or status == "interrupted"
             for status, _ in captured[request_id]
         )
     }
     admitted_sent = len(expected) - len(rejected)
-    token_correct = set()
+    token_correct: set[str] = set()
     captured_token_totals: list[int] = []
-    if expected_total_tokens is not None:
-        token_correct = {
-            request_id
-            for request_id in matched
-            if any(
-                status == "complete" and total == expected_total_tokens
-                for status, total in captured[request_id]
-            )
-        }
     for request_id in complete:
-        total = next(
-            (
-                total
-                for status, total in captured[request_id]
-                if status == "complete" and total == expected_total_tokens
-            ),
-            None,
-        )
-        if total is None:
-            total = next(
-                (
-                    total
-                    for status, total in captured[request_id]
-                    if status == "complete" and total is not None
-                ),
-                None,
-            )
-        if total is not None:
+        totals = {
+            total
+            for status, total in captured[request_id]
+            if status == "complete" and total is not None
+        }
+        # Count identical observations once. Disagreeing totals provide no
+        # usable token measurement for this request.
+        if len(totals) > 1:
+            conflicts.add(request_id)
+        elif totals:
+            (total,) = totals
             captured_token_totals.append(total)
+            if total == expected_total_tokens:
+                token_correct.add(request_id)
     report = {
         "sent": len(expected),
         "http_success": len(successful),
@@ -742,6 +740,7 @@ def wait_for_streaming_report(
     genai_after_id = 0
     token_after_rowid = 0
     pending_genai_ids: set[int] = set()
+    pending_captures: dict[int, Captured] = {}
     completion_deadline: float | None = None
     ffi_offset = 0
     while True:
@@ -760,6 +759,7 @@ def wait_for_streaming_report(
                         token_after_rowid,
                         pending_genai_ids,
                         expected_total_tokens=expected_total_tokens,
+                        pending_captures=pending_captures,
                     )
                 )
         except sqlite3.OperationalError as error:
@@ -777,7 +777,16 @@ def wait_for_streaming_report(
                 if request_log is not None
                 else load_expected(load_results)
             )
-            report = make_report(expected, successful, captured, expected_total_tokens)
+            current = captured
+            if pending_captures:
+                pending: Captured = {}
+                for observations in pending_captures.values():
+                    merge_captured(pending, observations)
+                current = captured | {
+                    request_id: captured.get(request_id, []) + observations
+                    for request_id, observations in pending.items()
+                }
+            report = make_report(expected, successful, current, expected_total_tokens)
             report["validation_mode"] = "streaming_incremental"
             report["retention_safe"] = True
             report["capture_source"] = "ffi_callbacks" if ffi_events is not None else "sqlite"

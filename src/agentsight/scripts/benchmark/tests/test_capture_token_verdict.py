@@ -62,6 +62,8 @@ def test_polling_waits_for_async_token_correction(
     report = poll(db, ledger, marker, streaming, 20)
     assert sleeps
     assert report["completeness_ratio"] == report["token_accuracy"] == 1
+    assert report["conflicts"] == 0
+    assert report["captured_total_tokens"] == 20
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -146,22 +148,46 @@ def test_token_refresh_does_not_retain_unrelated_run_rows(tmp_path: Path) -> Non
     assert not pending
 
 
-def test_incremental_token_refresh_preserves_earlier_pruned_evidence(tmp_path: Path) -> None:
-    db, _, _ = capture_fixture(tmp_path, 20)
+def test_incremental_token_refresh_preserves_earlier_pruned_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, ledger, marker = capture_fixture(tmp_path, 20)
     with sqlite3.connect(db) as connection:
         connection.execute("INSERT INTO genai_events VALUES (2, 'bench-two', 'complete', 3)")
-    first, cursor, token_cursor, pending = validate_results.load_captured_incremental(
-        db, "bench-", None, 0, 0, set(), expected_total_tokens=20
-    )
-    with sqlite3.connect(db) as connection:
-        connection.execute("DELETE FROM genai_events WHERE id=1")
-        connection.execute("UPDATE genai_events SET total_tokens=20 WHERE id=2")
-    second, _, _, pending = validate_results.load_captured_incremental(
-        db, "bench-", None, cursor, token_cursor, pending, expected_total_tokens=20
-    )
-    validate_results.merge_captured(first, second)
-    report = validate_results.make_report(
-        {"bench-one", "bench-two"}, {"bench-one", "bench-two"}, first, 20
-    )
+    with ledger.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"request_id": "bench-two", "http_status": 200}) + "\n")
+
+    def correct(_: float) -> None:
+        with sqlite3.connect(db) as connection:
+            connection.execute("DELETE FROM genai_events WHERE id=1")
+            connection.execute("UPDATE genai_events SET total_tokens=20 WHERE id=2")
+        monkeypatch.setattr(validate_results.time, "sleep", lambda _: pytest.fail("extra poll"))
+
+    monkeypatch.setattr(validate_results.time, "sleep", correct)
+    report = poll(db, ledger, marker, True, 20)
+
     assert report["token_accuracy"] == 1
-    assert not pending
+    assert report["conflicts"] == 0
+    assert report["captured_total_tokens"] == 40
+
+
+def test_streaming_pruning_keeps_a_conflicting_completed_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db, ledger, marker = capture_fixture(tmp_path)
+    now = [0.0]
+    monkeypatch.setattr(validate_results.time, "monotonic", lambda: now[0])
+
+    def replace_with_later_capture(seconds: float) -> None:
+        with sqlite3.connect(db) as connection:
+            connection.execute("DELETE FROM genai_events WHERE id=1")
+            connection.execute("INSERT INTO genai_events VALUES (2, 'bench-one', 'complete', 20)")
+        now[0] += seconds
+
+    monkeypatch.setattr(validate_results.time, "sleep", replace_with_later_capture)
+    report = poll(db, ledger, marker, True, 20, interval=1)
+
+    assert report["complete"] == 1
+    assert report["conflicts"] == 1
+    assert report["token_accuracy"] == 0
+    assert report["captured_total_tokens"] is None
