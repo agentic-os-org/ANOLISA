@@ -114,15 +114,22 @@ def _scan_code(input_data: dict[str, Any], command: str) -> dict[str, Any] | Non
     return scan if isinstance(scan, dict) else None
 
 
-def _format_message(scan: dict[str, Any], final_message: str) -> str:
-    findings = [item for item in scan.get("findings", []) if isinstance(item, dict)]
+def _typed_findings(scan: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_findings = scan.get("findings")
+    if not isinstance(raw_findings, list):
+        return []
+    return [item for item in raw_findings if isinstance(item, dict)]
+
+
+def _format_message(findings: list[dict[str, Any]], final_message: str) -> str:
     lines = [
         f"[code-scanner] Detected {len(findings)} risk finding(s) in this shell command."
     ]
     for finding in findings[:_MAX_FINDINGS_DISPLAY]:
-        rule_id = finding.get("rule_id") or "unknown"
+        rule_id = finding.get("rule_id")
+        rule_label = rule_id if isinstance(rule_id, str) and rule_id else "unknown"
         desc = finding.get("desc_zh") or finding.get("desc_en") or ""
-        line = f"- {rule_id}"
+        line = f"- {rule_label}"
         if isinstance(desc, str) and desc:
             line += f": {_compact_text(desc)}"
         lines.append(line)
@@ -147,20 +154,20 @@ def _decision(decision: str, reason: str) -> str:
 
 def _format_decision(scan: dict[str, Any]) -> str | None:
     verdict = scan.get("verdict", "pass")
-    findings = scan.get("findings", [])
-    if verdict in {"pass", "error"} or not findings:
+    if not isinstance(verdict, str) or verdict not in {"warn", "deny"}:
         return None
-    if verdict not in {"warn", "deny"}:
+    findings = _typed_findings(scan)
+    if not findings:
         return None
     if _MODE == "ask":
         return _decision(
             "ask",
-            _format_message(scan, "Review this command before execution."),
+            _format_message(findings, "Review this command before execution."),
         )
     if _MODE == "block":
         return _decision(
             "deny",
-            _format_message(scan, "This command was denied before execution."),
+            _format_message(findings, "This command was denied before execution."),
         )
     return None
 
