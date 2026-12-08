@@ -775,6 +775,85 @@ fn primary_http_database_is_not_a_trajectory_source() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn probe_payload(session_id: Option<&str>, message: &str) -> String {
+    serde_json::json!({
+        "agent": {"name": "test", "version": "0"},
+        "session_id": session_id,
+        "steps": [{"step_id": 1, "source": "user", "message": message}]
+    })
+    .to_string()
+}
+
+#[test]
+fn resolve_requested_id_preserves_explicit_session_and_conversation_kinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("genai_events.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE genai_events(session_id TEXT, trace_id TEXT, conversation_id TEXT);
+         INSERT INTO genai_events VALUES ('A', 'trace-a', 'conv-a'), ('B', 'A', 'conv-b');",
+    )
+    .unwrap();
+
+    assert_eq!(resolve_requested_id(&db, "A", Some("session")), "A");
+    assert_eq!(resolve_requested_id(&db, "A", Some("conversation")), "A");
+    assert_eq!(resolve_requested_id(&db, "A", None), "B");
+}
+
+#[test]
+fn load_trajectory_conversation_scope_does_not_probe_sibling_collected_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("genai_events.db");
+    let conn = rusqlite::Connection::open(dir.path().join("collected.db")).unwrap();
+    conn.execute_batch(r#"CREATE TABLE "ar""chive"("local""session_id" TEXT, "pay""load" TEXT)"#)
+        .unwrap();
+    conn.execute(
+        r#"INSERT INTO "ar""chive" VALUES ('C', ?1)"#,
+        [probe_payload(None, "SESSION TASK")],
+    )
+    .unwrap();
+
+    assert_eq!(
+        load_trajectory(&db, "C", None, None, Some("conversation")).unwrap_err(),
+        LoadError::NotFound("未找到该 Conversation：C".to_string())
+    );
+    for kind in [Some("session"), None] {
+        let trajectory = load_trajectory(&db, "C", None, None, kind).unwrap();
+        assert_eq!(extract_task(&trajectory.steps), "SESSION TASK");
+    }
+}
+
+#[test]
+fn probe_atif_column_skips_non_atif_json_columns_and_enforces_session_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("collected.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        r#"CREATE TABLE archive(session_id TEXT, meta TEXT, payload TEXT);
+        INSERT INTO archive VALUES ('C', '0', 'ordinary text'), ('D', '0', '{"not":"atif"}');"#,
+    )
+    .unwrap();
+    let insert = "INSERT INTO archive VALUES ('C', '0', ?1)";
+    conn.execute(insert, [probe_payload(Some("other"), "OTHER TASK")])
+        .unwrap();
+    conn.execute(insert, [probe_payload(Some("C"), "PAYLOAD TASK")])
+        .unwrap();
+    let doc = probe_atif_column(&db, "C").unwrap().unwrap();
+    assert_eq!(extract_task(&doc.steps), "PAYLOAD TASK");
+    assert!(probe_atif_column(&db, "D").unwrap().is_none());
+
+    conn.execute_batch("DELETE FROM archive; CREATE TABLE unscoped(payload TEXT);")
+        .unwrap();
+    for id in [Some("other"), None] {
+        conn.execute(
+            "INSERT INTO unscoped VALUES (?1)",
+            [probe_payload(id, "OTHER TASK")],
+        )
+        .unwrap();
+    }
+    assert!(probe_atif_column(&db, "C").unwrap().is_none());
+}
+
 #[test]
 fn probe_requires_a_session_match_in_an_unscoped_table() {
     // The sibling table has no session_id column, so the probe scans it
@@ -794,15 +873,16 @@ fn probe_requires_a_session_match_in_an_unscoped_table() {
         conn.execute_batch("CREATE TABLE t(payload TEXT)")
             .expect("create table");
         let insert = "INSERT INTO t(payload) VALUES (?1)";
-        conn.execute(insert, [r#"{"steps": []}"#])
+        conn.execute(insert, [probe_payload(None, "OTHER TASK")])
             .expect("insert session-less ATIF doc");
-        conn.execute(insert, [r#"{"session_id": "sess-atif", "steps": []}"#])
+        conn.execute(insert, [probe_payload(Some("sess-atif"), "TASK")])
             .expect("insert scoped ATIF doc");
     }
 
-    assert_eq!(
-        probe_atif_column(&path, "different-session").unwrap(),
-        None,
+    assert!(
+        probe_atif_column(&path, "different-session")
+            .unwrap()
+            .is_none(),
         "an unscoped row without session_id must not match another session"
     );
     // Positive guard: a document that does carry the requested session_id is
@@ -1642,4 +1722,392 @@ fn injected_only_user_step_is_not_mistaken_for_task_or_contra_intent() {
     assert_eq!(case_.task, "(未找到用户指令)");
     assert!(case_.nodes.iter().all(|n| n.step != Some(1)));
     assert!(case_.contra.is_none());
+}
+
+#[test]
+fn probe_atif_column_handles_varchar_untyped_parent_session_id_and_collate_nocase() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("collected.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        r#"CREATE TABLE archive(
+               parent_session_id TEXT,
+               session_id TEXT COLLATE NOCASE,
+               payload VARCHAR(4096)
+           );"#,
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO archive VALUES (?1, ?2, ?3)",
+        rusqlite::params!["P", "C", probe_payload(None, "EXACT SESSION")],
+    )
+    .unwrap();
+
+    // Parent column must not satisfy or block row ownership, and SQLite
+    // COLLATE NOCASE must not match `"c"` against stored `"C"`.
+    assert!(probe_atif_column(&db, "P").unwrap().is_none());
+    assert!(probe_atif_column(&db, "c").unwrap().is_none());
+    let doc = probe_atif_column(&db, "C").unwrap().unwrap();
+    assert_eq!(extract_task(&doc.steps), "EXACT SESSION");
+
+    // Untyped payload column with only relational parent_session_id: rely on
+    // embedded ATIF `session_id` rather than trusting `parent_session_id`.
+    conn.execute_batch(
+        r#"DROP TABLE archive;
+           CREATE TABLE child_runs(parent_session_id TEXT, payload);"#,
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO child_runs VALUES ('R', ?1), ('R', ?2)",
+        rusqlite::params![
+            probe_payload(None, "SESSIONLESS"),
+            probe_payload(Some("child-1"), "CHILD SESSION"),
+        ],
+    )
+    .unwrap();
+    assert!(probe_atif_column(&db, "R").unwrap().is_none());
+    let child_doc = probe_atif_column(&db, "child-1").unwrap().unwrap();
+    assert_eq!(extract_task(&child_doc.steps), "CHILD SESSION");
+}
+
+#[actix_web::test]
+async fn conversation_scope_ignores_pre_patch_conv_cache_and_skips_trajectory_store_open() {
+    use actix_web::http::StatusCode;
+    use actix_web::{App, test as awtest, web};
+    use agentsight_trajectory_collector::{TrajectoryRecord, TrajectoryStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let conv_id = format!("conv-scope-{}", uuid::Uuid::new_v4());
+    let genai_db = dir.path().join("genai_events.db");
+    let genai_store = Arc::new(
+        GenAISqliteStore::new_with_path(&genai_db, crate::config::PeriodicStoragePolicy::default())
+            .unwrap(),
+    );
+
+    // Populate a whole-session trajectory with the same ID on disk so we verify
+    // conversation scope neither falls back to it nor lazily opens `trajectories.db`.
+    let traj_store = TrajectoryStore::new_with_path(&dir.path().join("trajectories.db")).unwrap();
+    let mut session_doc = partial_move_trajectory();
+    session_doc.session_id = Some(conv_id.clone());
+    traj_store
+        .upsert_trajectory(&TrajectoryRecord {
+            session_id: conv_id.clone(),
+            schema_version: session_doc.schema_version.clone(),
+            agent_name: "fixture".into(),
+            model_name: None,
+            num_steps: session_doc.steps.len() as i64,
+            total_prompt_tokens: None,
+            total_completion_tokens: None,
+            start_time: None,
+            end_time: None,
+            first_user_message: None,
+            last_user_message: None,
+            atif_json: serde_json::to_string(&session_doc).unwrap(),
+            project: "fixture".into(),
+            source: "fixture".into(),
+            is_subagent: false,
+            file_path: String::new(),
+            file_size: 0,
+            file_mtime_ns: 0,
+        })
+        .unwrap();
+    drop(traj_store);
+
+    let endpoint = responding_llm_sequence(vec![
+        combined_response(),
+        attribution_response("已把甲和乙移到归档目录"),
+    ]);
+    std::fs::write(
+        dir.path().join("optimization_config.json"),
+        serde_json::json!({
+            "base_url": endpoint,
+            "api_key": "fixture-key",
+            "model": "test-model",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let causal_store = Arc::new(causal_store::CausalCaseStore::open_private(dir.path()).unwrap());
+    let pre_patch_key = format!("conv:{conv_id}");
+    let mut pre_patch_case = failing_case();
+    pre_patch_case.task = "PRE-PATCH SESSION CASE".into();
+    let pre_patch_json = serde_json::to_string(&pre_patch_case).unwrap();
+    causal_cache().lock().unwrap().insert(
+        (pre_patch_key.clone(), None),
+        CausalCacheEntry {
+            complaint: "请核对结果".into(),
+            source_hash: None,
+            case: pre_patch_case,
+            last_used: 1,
+        },
+    );
+    causal_store
+        .put(
+            causal_store::CaseKey {
+                session_key: &pre_patch_key,
+                round: None,
+                complaint: "请核对结果",
+            },
+            &pre_patch_json,
+        )
+        .unwrap();
+
+    let mut state = test_app_state().into_inner();
+    let state_mut = Arc::get_mut(&mut state).unwrap();
+    state_mut.storage_path = genai_db.clone();
+    state_mut.genai_store = Some(Arc::clone(&genai_store));
+    state_mut.causal_store = Some(causal_store);
+    state_mut.optimize = Some(crate::server::optimize::OptimizeState::init(
+        dir.path(),
+        None,
+    ));
+    let state = web::Data::from(state);
+
+    let app = awtest::init_service(
+        App::new()
+            .app_data(state.clone())
+            .service(run_causal_attribution),
+    )
+    .await;
+
+    let req = || {
+        awtest::TestRequest::post()
+            .uri("/causal-attribution")
+            .set_json(serde_json::json!({
+                "session_id": conv_id,
+                "id_kind": "conversation",
+                "complaint": "请核对结果",
+            }))
+            .to_request()
+    };
+
+    // 1. Without live conversation events, pre-patch `conv:` cache entries must
+    // be ignored (404) and `trajectories.db` must remain unopened.
+    let resp = awtest::call_service(&app, req()).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(
+        state.trajectory_store.read().unwrap().is_none(),
+        "conversation scope must never lazily open trajectories.db"
+    );
+
+    // 2. Write a live conversation event into GenAISqliteStore -> 200 & persists
+    // under `conv:v2:`.
+    let mut call = crate::genai::semantic::LLMCall::new(
+        "conv-call-1".into(),
+        1_700_000_000_000_000_000,
+        "openai".into(),
+        "gpt-4".into(),
+        crate::genai::semantic::LLMRequest {
+            messages: vec![crate::genai::semantic::InputMessage {
+                role: "user".into(),
+                parts: vec![crate::genai::semantic::MessagePart::Text {
+                    content: "把甲、乙、丙三个文件移到归档目录".into(),
+                }],
+                name: None,
+            }],
+            temperature: None,
+            max_tokens: None,
+            frequency_penalty: None,
+            presence_penalty: None,
+            top_p: None,
+            top_k: None,
+            seed: None,
+            stop_sequences: None,
+            stream: false,
+            tools: None,
+            raw_body: None,
+        },
+        42,
+        "test-agent".into(),
+    );
+    call.set_response(
+        crate::genai::semantic::LLMResponse {
+            messages: vec![crate::genai::semantic::OutputMessage {
+                role: "assistant".into(),
+                parts: vec![crate::genai::semantic::MessagePart::Text {
+                    content: "已把甲和乙移到归档目录；丙在源目录里不存在，无法移动，请确认文件名。"
+                        .into(),
+                }],
+                name: None,
+                finish_reason: Some("stop".into()),
+            }],
+            streamed: false,
+            raw_body: None,
+        },
+        1_700_000_001_000_000_000,
+    );
+    call.metadata
+        .insert("conversation_id".into(), conv_id.clone());
+    call.metadata
+        .insert("session_id".into(), format!("sess-for-{conv_id}"));
+    crate::genai::exporter::GenAIExporter::export(
+        genai_store.as_ref(),
+        &[crate::genai::semantic::GenAISemanticEvent::LLMCall(call)],
+    );
+    genai_store.flush();
+
+    let live: serde_json::Value = awtest::call_and_read_body_json(&app, req()).await;
+    assert_eq!(live["cached"], false, "{live}");
+    assert_eq!(live["case"]["task"], "把甲、乙、丙三个文件移到归档目录");
+    assert!(state.trajectory_store.read().unwrap().is_none());
+
+    // 3. After conversation events are purged, verified `conv:v2:` remains
+    // reusable from both memory and durable `causal.db`.
+    state_mut_drop_conv_events(&genai_db);
+    let mem_retained: serde_json::Value = awtest::call_and_read_body_json(&app, req()).await;
+    assert_eq!(mem_retained["cached"], true, "{mem_retained}");
+    assert_eq!(mem_retained["case"], live["case"]);
+
+    causal_cache()
+        .lock()
+        .unwrap()
+        .remove(&(format!("conv:v2:{conv_id}"), None));
+    let disk_retained: serde_json::Value = awtest::call_and_read_body_json(&app, req()).await;
+    assert_eq!(disk_retained["cached"], true, "{disk_retained}");
+    assert_eq!(disk_retained["case"], live["case"]);
+}
+
+fn state_mut_drop_conv_events(genai_db: &std::path::Path) {
+    let conn = rusqlite::Connection::open(genai_db).unwrap();
+    conn.execute_batch("DELETE FROM genai_events;").unwrap();
+}
+
+#[actix_web::test]
+async fn load_trajectory_falls_through_corrupt_source_and_surfaces_hard_failure_as_500() {
+    use actix_web::http::StatusCode;
+    use actix_web::{App, test as awtest, web};
+    use agentsight_trajectory_collector::{TrajectoryRecord, TrajectoryStore};
+
+    // Part A: malformed ATIF in `TrajectoryStore` must fall through to a valid
+    // sibling `collected.db`.
+    let dir = tempfile::tempdir().unwrap();
+    let session = format!("corrupt-fallback-{}", uuid::Uuid::new_v4());
+    let genai_db = dir.path().join("genai_events.db");
+    let traj_store =
+        Arc::new(TrajectoryStore::new_with_path(&dir.path().join("trajectories.db")).unwrap());
+    traj_store
+        .upsert_trajectory(&TrajectoryRecord {
+            session_id: session.clone(),
+            schema_version: "ATIF-v1.7".into(),
+            agent_name: "fixture".into(),
+            model_name: None,
+            num_steps: 1,
+            total_prompt_tokens: None,
+            total_completion_tokens: None,
+            start_time: None,
+            end_time: None,
+            first_user_message: None,
+            last_user_message: None,
+            atif_json: "{".into(),
+            project: "fixture".into(),
+            source: "fixture".into(),
+            is_subagent: false,
+            file_path: String::new(),
+            file_size: 0,
+            file_mtime_ns: 0,
+        })
+        .unwrap();
+
+    let collected = rusqlite::Connection::open(dir.path().join("collected.db")).unwrap();
+    collected
+        .execute_batch("CREATE TABLE backup_runs(session_id TEXT, payload TEXT);")
+        .unwrap();
+    collected
+        .execute(
+            "INSERT INTO backup_runs VALUES (?1, ?2)",
+            rusqlite::params![
+                &session,
+                serde_json::to_string(&partial_move_trajectory()).unwrap()
+            ],
+        )
+        .unwrap();
+    drop(collected);
+
+    let loaded = load_trajectory(
+        &genai_db,
+        &session,
+        None,
+        Some(&traj_store),
+        Some("session"),
+    )
+    .expect("valid collected.db must rescue malformed trajectories.db row");
+    assert_eq!(
+        extract_task(&loaded.steps),
+        "把甲、乙、丙三个文件移到归档目录"
+    );
+
+    // Part B: when every source fails to read (corrupt collected.db and no valid
+    // fallback), HTTP must return 500 without serving stale cached cases.
+    let err_dir = tempfile::tempdir().unwrap();
+    let err_session = format!("hard-err-{}", uuid::Uuid::new_v4());
+    std::fs::write(err_dir.path().join("collected.db"), b"not sqlite bytes").unwrap();
+
+    let endpoint = responding_llm_sequence(vec![combined_response()]);
+    std::fs::write(
+        err_dir.path().join("optimization_config.json"),
+        serde_json::json!({
+            "base_url": endpoint,
+            "api_key": "fixture-key",
+            "model": "test-model",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let causal_store =
+        Arc::new(causal_store::CausalCaseStore::open_private(err_dir.path()).unwrap());
+    let stale_key = format!("sess:{err_session}");
+    let mut stale_case = failing_case();
+    stale_case.task = "STALE TASK".into();
+    let stale_json = serde_json::to_string(&stale_case).unwrap();
+    causal_cache().lock().unwrap().insert(
+        (stale_key.clone(), None),
+        CausalCacheEntry {
+            complaint: "请核对结果".into(),
+            source_hash: None,
+            case: stale_case,
+            last_used: 1,
+        },
+    );
+    causal_store
+        .put(
+            causal_store::CaseKey {
+                session_key: &stale_key,
+                round: None,
+                complaint: "请核对结果",
+            },
+            &stale_json,
+        )
+        .unwrap();
+
+    let mut state = test_app_state().into_inner();
+    let state_mut = Arc::get_mut(&mut state).unwrap();
+    state_mut.storage_path = err_dir.path().join("genai_events.db");
+    state_mut.causal_store = Some(causal_store);
+    state_mut.optimize = Some(crate::server::optimize::OptimizeState::init(
+        err_dir.path(),
+        None,
+    ));
+    let app = awtest::init_service(
+        App::new()
+            .app_data(web::Data::from(state))
+            .service(run_causal_attribution),
+    )
+    .await;
+
+    let resp = awtest::call_service(
+        &app,
+        awtest::TestRequest::post()
+            .uri("/causal-attribution")
+            .set_json(serde_json::json!({
+                "session_id": err_session,
+                "id_kind": "session",
+                "complaint": "请核对结果",
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body: serde_json::Value = awtest::read_body_json(resp).await;
+    assert_eq!(body["error"], "trajectory_load_failed");
 }
