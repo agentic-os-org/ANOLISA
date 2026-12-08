@@ -158,6 +158,150 @@ class ConfigEnvTestCase(unittest.TestCase):
             env = installer.openclaw_env(args)
         self.assertEqual(env[CONFIG_ENV_VAR], str(home / ".openclaw" / "openclaw.json"))
 
+    def test_tilde_prefers_absolute_home_over_userprofile(self):
+        home = self.tmpdir / "isolated home"
+        profile = self.tmpdir / "profile"
+        home.mkdir()
+        profile.mkdir()
+        env = {"HOME": str(home), "USERPROFILE": str(profile)}
+        with patch.dict(os.environ, env):
+            selected = make_args("--config", "~/.openclaw/openclaw.json")
+            default = make_args()
+            log_args = make_args()
+            self.assertEqual(
+                installer.openclaw_env(selected)[CONFIG_ENV_VAR],
+                str(home / ".openclaw" / "openclaw.json"),
+            )
+            self.assertEqual(
+                str(installer.resolved_config_path(default)),
+                str(home / ".openclaw" / "openclaw.json"),
+            )
+            self.assertEqual(
+                str(installer.expand_config_path(log_args.gateway_log)),
+                str(home / ".openclaw" / "setup-gateway-start.log"),
+            )
+            adapter = home / ".local" / "share" / "anolisa" / "adapters" / "tokenless"
+            self.assertEqual(
+                installer.expand_config_path(
+                    "~/.local/share/anolisa/adapters/tokenless"
+                ),
+                adapter,
+            )
+            adapter.mkdir(parents=True)
+            (adapter / "manifest.json").write_text("{}", encoding="utf-8")
+            os.environ.pop("ANOLISA_TOKENLESS_ADAPTER_DIR", None)
+            self.assertEqual(installer.find_tokenless_adapter_dir(), adapter)
+
+    def test_missing_or_relative_home_keeps_platform_expansion(self):
+        profile = self.tmpdir / "profile"
+        profile.mkdir()
+        samples = (
+            "~/.openclaw/openclaw.json",
+            "~/.openclaw/setup-gateway-start.log",
+            "~/.local/share/anolisa/adapters/tokenless",
+            "~",
+        )
+
+        def assert_platform():
+            for sample in samples:
+                self.assertEqual(
+                    installer.expand_config_path(sample),
+                    Path(os.path.expanduser(sample)),
+                    sample,
+                )
+
+        with patch.dict(os.environ, {"USERPROFILE": str(profile)}, clear=False):
+            os.environ.pop("HOME", None)
+            assert_platform()
+            if os.name == "nt":
+                self.assertEqual(
+                    installer.expand_config_path("~/.openclaw/openclaw.json"),
+                    profile / ".openclaw" / "openclaw.json",
+                )
+
+        with patch.dict(
+            os.environ,
+            {"HOME": "relative-home", "USERPROFILE": str(profile)},
+            clear=False,
+        ):
+            assert_platform()
+            if os.name == "nt":
+                selected = installer.expand_config_path("~/.openclaw/openclaw.json")
+                self.assertNotEqual(
+                    selected, Path("relative-home") / ".openclaw" / "openclaw.json"
+                )
+                self.assertEqual(selected, profile / ".openclaw" / "openclaw.json")
+
+        if os.name != "nt":
+            return
+        drive = profile.drive
+        tail = str(profile)[len(drive):]
+        with patch.dict(
+            os.environ, {"HOMEDRIVE": drive, "HOMEPATH": tail}, clear=False
+        ):
+            os.environ.pop("HOME", None)
+            os.environ.pop("USERPROFILE", None)
+            assert_platform()
+            self.assertEqual(
+                installer.expand_config_path("~/.openclaw/openclaw.json"),
+                profile / ".openclaw" / "openclaw.json",
+            )
+            self.assertEqual(
+                installer.expand_config_path("~/.openclaw/setup-gateway-start.log"),
+                profile / ".openclaw" / "setup-gateway-start.log",
+            )
+            self.assertEqual(
+                installer.expand_config_path(
+                    "~/.local/share/anolisa/adapters/tokenless"
+                ),
+                profile / ".local" / "share" / "anolisa" / "adapters" / "tokenless",
+            )
+
+    def test_other_user_tilde_is_not_rewritten_to_home(self):
+        home = self.tmpdir / "isolated home"
+        profile = self.tmpdir / "alice"
+        home.mkdir()
+        profile.mkdir()
+        samples = ("~bob/openclaw.json", "~otheruser/openclaw.json")
+
+        def assert_not_home():
+            for sample in samples:
+                result = installer.expand_config_path(sample)
+                self.assertEqual(result, Path(os.path.expanduser(sample)), sample)
+                self.assertFalse(str(result).startswith(str(home)), sample)
+
+        with patch.dict(
+            os.environ,
+            {
+                "HOME": str(home),
+                "USERPROFILE": str(profile),
+                "USERNAME": "alice",
+            },
+            clear=False,
+        ):
+            assert_not_home()
+            if os.name == "nt":
+                self.assertEqual(
+                    installer.expand_config_path("~bob/openclaw.json"),
+                    profile.parent / "bob" / "openclaw.json",
+                )
+
+        with patch.dict(
+            os.environ,
+            {
+                "HOME": str(home),
+                "USERPROFILE": str(profile),
+                "USERNAME": "not-alice",
+            },
+            clear=False,
+        ):
+            assert_not_home()
+            if os.name == "nt":
+                self.assertEqual(
+                    installer.expand_config_path("~otheruser/openclaw.json"),
+                    Path("~otheruser/openclaw.json"),
+                )
+
     def test_env_keeps_the_symlink_spelling_of_the_config_path(self):
         real = self.tmpdir / "real-openclaw.json"
         real.write_text("{}", encoding="utf-8")
