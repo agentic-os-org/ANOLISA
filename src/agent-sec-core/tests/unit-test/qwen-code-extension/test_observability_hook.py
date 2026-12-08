@@ -307,7 +307,10 @@ def test_main_redacts_payload_and_emits_no_decision(monkeypatch, capsys):
     assert "alice@example.com" not in payload_text
     assert "a***@example.com" in payload_text
     assert calls[-1][0] == observability_hook._OBSERVABILITY_COMMAND
-    pii_call = next(call for call in calls if "scan-pii" in call[0])
+    pii_calls = [call for call in calls if "scan-pii" in call[0]]
+    assert len(pii_calls) == 1
+    assert payload["metrics"]["prompt"] == payload["metrics"]["user_input"]
+    pii_call = pii_calls[0]
     assert pii_call[0] == [
         "agent-sec-cli",
         "--trace-context",
@@ -381,8 +384,11 @@ def test_main_records_user_prompts_from_each_session(monkeypatch, capsys):
 
 
 def test_redaction_failure_drops_sensitive_fields_but_keeps_hash(monkeypatch):
+    scans = []
+
     def fake_run(cmd, **_kwargs):
         if "scan-pii" in cmd:
+            scans.append(cmd)
             return SimpleNamespace(returncode=1, stdout="", stderr="failed")
         raise AssertionError("record command is invoked separately")
 
@@ -394,6 +400,60 @@ def test_redaction_failure_drops_sensitive_fields_but_keeps_hash(monkeypatch):
     assert "prompt" not in redacted["metrics"]
     assert "user_input" not in redacted["metrics"]
     assert redacted["metrics"]["pii_scan_input_sha256"]
+    assert len(scans) == 1
+
+
+@pytest.mark.parametrize(
+    ("event", "input_field", "metric"),
+    [
+        ("PreToolUse", "tool_input", "parameters"),
+        ("PostToolUse", "tool_response", "result"),
+        ("PostToolUseFailure", "error", "error"),
+        ("Stop", "last_assistant_message", "response"),
+    ],
+)
+def test_redaction_preserves_null_metrics_without_scanning(
+    monkeypatch, event, input_field, metric
+):
+    def unexpected_scan(_text, _trace_input):
+        pytest.fail("an explicit null must not be scanned")
+
+    monkeypatch.setattr(observability_hook, "_redact_text", unexpected_scan)
+    record = _record(_base(event, tool_call_id="tool-123", **{input_field: None}))
+
+    redacted = observability_hook._redact_observability_record(record)
+    assert redacted["metrics"][metric] is None
+
+
+def test_redaction_caches_distinct_typed_values_only_within_a_record(monkeypatch):
+    scans = []
+
+    def echo_scan(text, trace_input):
+        scans.append((trace_input["session_id"], text))
+        return text
+
+    monkeypatch.setattr(observability_hook, "_redact_text", echo_scan)
+    metrics = {
+        "prompt": "7",
+        "result": 7,
+        "parameters": 7,
+        "nested": [
+            {"response": "7"},
+            {"result": {"b": 2, "a": 1}, "parameters": {"a": 1, "b": 2}},
+        ],
+    }
+
+    session_ids = ("session-a", "session-a", "session-b")
+    for session_id in session_ids:
+        record = {"metadata": {"sessionId": session_id}, "metrics": metrics}
+        redacted = observability_hook._redact_observability_record(record)
+        assert redacted["metrics"] == metrics
+
+    assert scans == [
+        (session_id, text)
+        for session_id in session_ids
+        for text in ("7", "7", '{"a":1,"b":2}')
+    ]
 
 
 def test_unexpected_processing_error_is_diagnosed_and_fail_open(monkeypatch, capsys):
