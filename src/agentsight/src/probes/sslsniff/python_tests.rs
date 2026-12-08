@@ -1,5 +1,168 @@
 use super::*;
 
+fn tap_fixture_key(path: &Path) -> FileKey {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(path).unwrap();
+    (stat_dev_to_key(metadata.dev()), metadata.ino())
+}
+
+#[test]
+fn explicit_tap_uses_a_pinned_inode_after_the_discovery_path_disappears() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("cosh-core");
+    let path = dir.path().join("exe");
+    fs::write(&image, COSH_TAP_SYMBOL.as_bytes()).unwrap();
+    symlink(&image, &path).unwrap();
+    let file = tap_fixture_key(&image);
+    let mut pinned = String::new();
+    let outcome = attach_explicit_tap(
+        4242,
+        file,
+        path.to_str().unwrap(),
+        "cosh-core",
+        false,
+        |target| {
+            fs::remove_file(&path).unwrap();
+            assert_eq!(fs::read(target).unwrap(), COSH_TAP_SYMBOL.as_bytes());
+            pinned = target.to_string();
+            Ok(Vec::new())
+        },
+    );
+    let AttachOutcome::Attached(attachment) = outcome else {
+        panic!("发现路径消失后应仍可挂载同一 inode");
+    };
+    assert!(attachment._target.is_some());
+    assert!(fs::metadata(&pinned).is_ok());
+    drop(attachment);
+    assert!(
+        fs::metadata(pinned).is_err(),
+        "链接回收后也应关闭文件描述符"
+    );
+}
+
+#[test]
+fn explicit_tap_keeps_absence_distinct_from_transient_and_identity_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("cosh-core");
+    fs::write(&image, b"without the tap").unwrap();
+    let file = tap_fixture_key(&image);
+    let path = image.to_str().unwrap();
+    assert!(matches!(
+        attach_explicit_tap(4242, file, path, "cosh-core", false, |_| panic!(
+            "缺少符号不能挂载"
+        )),
+        AttachOutcome::Untraceable
+    ));
+    assert!(matches!(
+        attach_explicit_tap(
+            4242,
+            (file.0, file.1 + 1),
+            path,
+            "cosh-core",
+            true,
+            |_| panic!("错误 inode 不能挂载")
+        ),
+        AttachOutcome::Failed
+    ));
+    fs::write(&image, COSH_TAP_SYMBOL.as_bytes()).unwrap();
+    assert!(matches!(
+        attach_explicit_tap(4242, file, path, "cosh-core", false, |_| Err(
+            anyhow::anyhow!("瞬时挂载失败")
+        )),
+        AttachOutcome::Failed
+    ));
+    assert!(matches!(
+        attach_explicit_tap(4242, file, path, "cosh-core", false, |_| Ok(Vec::new())),
+        AttachOutcome::Attached(_)
+    ));
+    fs::remove_file(&image).unwrap();
+    assert!(matches!(
+        attach_explicit_tap(4242, file, path, "cosh-core", true, |_| panic!(
+            "无法打开目标不能挂载"
+        )),
+        AttachOutcome::Failed
+    ));
+}
+
+#[test]
+#[ignore = "需要 CAP_BPF/CAP_PERFMON 及 C 编译器；仅使用隔离的合成 tap 进程"]
+fn explicit_tap_capture_survives_discovery_owner_exit() {
+    use libbpf_rs::MapFlags;
+    use std::process::Command;
+    let guard = super::tests::LEARNED_PATH_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("fixture.c");
+    let executable = dir.path().join("cosh-core");
+    fs::write(&source, r#"
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+__attribute__((noinline, visibility("default")))
+void cosh_llm_plaintext_tap(uint32_t dir, const char *buf, size_t len) {
+    __asm__ volatile("" : : "r"(dir), "r"(buf), "r"(len) : "memory");
+}
+int main(void) {
+    puts("ready"); fflush(stdout); getchar();
+    const char *request = "POST /v1/chat/completions HTTP/1.1\r\nX-Churn-Test: tap-retry\r\nContent-Length: 0\r\n\r\n";
+    const char *response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+    cosh_llm_plaintext_tap(1, request, strlen(request));
+    cosh_llm_plaintext_tap(0, response, strlen(response));
+    return 0;
+}
+"#).unwrap();
+    let output = Command::new("cc")
+        .args(["-O0", "-Wl,--export-dynamic"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let launcher = "import os, sys; os.execv(sys.argv[1], [sys.argv[1]])";
+    let mut owner = TlsChild::spawn(launcher, &[executable.to_str().unwrap()]);
+    assert_eq!(owner.line(), "ready");
+    let owner_pid = owner.child.id();
+    let file = tap_fixture_key(&executable);
+    let path = proc_pid_entry(owner_pid as i32, "exe");
+    let mut sniffer = super::tests::sniffer_with_isolated_learned_cache(&guard, &dir);
+    let _poller = sniffer.run().unwrap();
+    let outcome = attach_explicit_tap(
+        owner_pid as i32,
+        file,
+        path.to_str().unwrap(),
+        "cosh-core",
+        false,
+        |target| {
+            owner.signal();
+            assert!(owner.child.wait().unwrap().success());
+            assert!(fs::metadata(&path).is_err());
+            attach_cosh_tap(&mut sniffer.skel, target, -1)
+        },
+    );
+    let AttachOutcome::Attached(attachment) = outcome else {
+        panic!("发现进程退出后仍应创建全局 tap 探针");
+    };
+    sniffer.record_attach(file, attachment);
+    sniffer.traced_files.insert(file);
+    let mut client = TlsChild::spawn(launcher, &[executable.to_str().unwrap()]);
+    assert_eq!(client.line(), "ready");
+    let pid = client.child.id();
+    sniffer
+        .skel
+        .maps()
+        .traced_processes()
+        .update(&pid.to_ne_bytes(), &1u32.to_ne_bytes(), MapFlags::ANY)
+        .unwrap();
+    client.signal();
+    assert!(client.child.wait().unwrap().success());
+    assert_tls_directions(&sniffer, pid, "tap-retry");
+}
+
 #[test]
 fn null_probe_attach_error_carries_errno_without_overwriting_known_errors() {
     use std::io;
