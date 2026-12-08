@@ -481,4 +481,44 @@ mod tests {
             "unexpected layout: {json}"
         );
     }
+
+    #[test]
+    fn large_python_input_keeps_deserialization_finding() {
+        // Regression for #11853: appending benign padding pushed a Python scan
+        // past a ~104 KiB extractor backtracking cliff, which failed the whole
+        // scan (`verdict=error`, `findings=[]`). The head hit must survive at the
+        // reported byte sizes, which straddle the failure point and both budget
+        // tiers.
+        let filler = "value = evaluate(expression)\nprint(result)\ntotal = sum(items)\n";
+        let hit = "pickle.loads(blob)\n";
+        for reps in [1674usize, 1675, 3000, 10000] {
+            let code = format!("{hit}{}", filler.repeat(reps));
+            let result = scan(&code, Language::Python, None, "regex");
+            assert!(
+                result.ok,
+                "reps={reps} len={} summary={}",
+                code.len(),
+                result.summary
+            );
+            assert_eq!(
+                result.verdict,
+                Verdict::Warn,
+                "reps={reps} len={}",
+                code.len()
+            );
+            assert!(
+                result
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == "py-unsafe-deserialization"),
+                "reps={reps} len={} findings={:?}",
+                code.len(),
+                result
+                    .findings
+                    .iter()
+                    .map(|finding| &finding.rule_id)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
 }
