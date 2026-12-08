@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy.exc import SQLAlchemyError
+
+from agent_sec_cli.observability.correlation import ZERO_RUN_ID
 from agent_sec_cli.observability.models import (
     OBSERVABILITY_SQLITE_SCHEMA_VERSION,
     ORM_MODELS,
@@ -25,7 +28,6 @@ from agent_sec_cli.observability.repositories import (
 from agent_sec_cli.observability.schema import validate_observability_record
 from agent_sec_cli.observability.sqlite_writer import ObservabilitySqliteWriter
 from agent_sec_cli.security_events.orm_store import SqliteStore
-from sqlalchemy.exc import SQLAlchemyError
 
 
 def _payload(
@@ -183,6 +185,106 @@ def test_list_sessions_orders_by_last_seen_desc(
     old = sessions[1]
     assert old.turn_count == 1
     assert old.event_count == 1
+
+
+def test_list_sessions_counts_hermes_placeholder_turns(
+    writer: ObservabilitySqliteWriter, db_path: str
+) -> None:
+    # Multi-turn Hermes session (ZERO_RUN_ID): 1 before window + 2 in window + child
+    _seed(
+        writer,
+        session_id="placeholder",
+        run_id=ZERO_RUN_ID,
+        hook="before_agent_run",
+        observed_at="2026-05-15T23:00:00Z",
+    )
+    _seed(
+        writer,
+        session_id="placeholder",
+        run_id=ZERO_RUN_ID,
+        hook="before_agent_run",
+        observed_at="2026-05-16T01:00:00Z",
+    )
+    _seed(
+        writer,
+        session_id="placeholder",
+        run_id=ZERO_RUN_ID,
+        hook="after_agent_run",
+        observed_at="2026-05-16T02:00:00Z",
+        metrics={"duration_ms": 10},
+    )
+    _seed(
+        writer,
+        session_id="placeholder",
+        run_id=ZERO_RUN_ID,
+        hook="before_agent_run",
+        observed_at="2026-05-16T03:00:00Z",
+    )
+    # Mixed session: 2 placeholder starts + 1 distinct real run_id => 3 turns
+    _seed(
+        writer,
+        session_id="mixed",
+        run_id=ZERO_RUN_ID,
+        hook="before_agent_run",
+        observed_at="2026-05-16T04:00:00Z",
+    )
+    _seed(
+        writer,
+        session_id="mixed",
+        run_id=ZERO_RUN_ID,
+        hook="before_agent_run",
+        observed_at="2026-05-16T05:00:00Z",
+    )
+    _seed(
+        writer,
+        session_id="mixed",
+        run_id="real-1",
+        hook="before_agent_run",
+        observed_at="2026-05-16T06:00:00Z",
+    )
+    # Single-turn placeholder session => 1 turn
+    _seed(
+        writer,
+        session_id="single",
+        run_id=ZERO_RUN_ID,
+        hook="before_agent_run",
+        observed_at="2026-05-16T07:00:00Z",
+    )
+    # Child-only placeholder session (no before_agent_run) => retains floor of 1
+    _seed(
+        writer,
+        session_id="no-start",
+        run_id=ZERO_RUN_ID,
+        hook="after_agent_run",
+        observed_at="2026-05-16T08:00:00Z",
+        metrics={"duration_ms": 5},
+    )
+    writer.close()
+
+    store, repo = _open_repository(db_path)
+    try:
+        unfiltered = {s.session_id: s for s in repo.list_sessions()}
+        # Window covers 2026-05-16T00:00:00Z .. 2026-05-17T00:00:00Z
+        start_epoch = 1778889600.0
+        end_epoch = 1778976000.0
+        windowed = {
+            s.session_id: s
+            for s in repo.list_sessions(start_epoch=start_epoch, end_epoch=end_epoch)
+        }
+    finally:
+        store.close()
+
+    assert unfiltered["placeholder"].turn_count == 3
+    assert unfiltered["placeholder"].event_count == 4
+    assert unfiltered["mixed"].turn_count == 3
+    assert unfiltered["single"].turn_count == 1
+    assert unfiltered["no-start"].turn_count == 1
+
+    assert windowed["placeholder"].turn_count == 2
+    assert windowed["placeholder"].event_count == 3
+    assert windowed["mixed"].turn_count == 3
+    assert windowed["single"].turn_count == 1
+    assert windowed["no-start"].turn_count == 1
 
 
 # ---------------------------------------------------------------------------
