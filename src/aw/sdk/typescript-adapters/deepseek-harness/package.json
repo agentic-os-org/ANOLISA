@@ -1,6 +1,6 @@
 {
   "name": "@anolisa/aw-sdk-deepseek-harness",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Cooperative Cordis Bridge integration for DeepSeek Harness",
   "license": "Apache-2.0",
   "type": "module",
@@ -23,7 +23,7 @@
   },
   "peerDependencies": {
     "@agentclientprotocol/sdk": "1.4.0",
-    "@anolisa/aw-sdk": "0.2.3",
+    "@anolisa/aw-sdk": "0.2.4",
     "@deepseek-ai/cordis": "4.0.5"
   },
   "files": [

@@ -2,6 +2,90 @@
 
 [中文版](CHANGELOG_zh.md)
 
+## [0.2.4] - 2026-12-08
+
+### Added
+
+- **AW**: Updated to v0.2.4, broker single-use `permission.request` and
+  `tool.before` `ask` approvals across Python and TypeScript SDKs, QwenPaw,
+  Qoder SDK, Pi, DeepSeek Harness, Codex workers, Hermes, resident Claude SDK,
+  OpenClaw Gateway (`@anolisa/aw-sdk-openclaw`, upgrading the release-matched
+  candidate bundle to `aw-sdk-candidate/v4` with eight SDK packages), and
+  AgentScope (`anolisa-aw-sdk-agentscope`), so operators and applications can
+  approve or deny individual tool executions without widening standing
+  permissions
+  ([#11184](https://github.com/agentic-os-org/ANOLISA/pull/11184),
+  [#11202](https://github.com/agentic-os-org/ANOLISA/pull/11202),
+  [#11203](https://github.com/agentic-os-org/ANOLISA/pull/11203),
+  [#11211](https://github.com/agentic-os-org/ANOLISA/pull/11211),
+  [#11213](https://github.com/agentic-os-org/ANOLISA/pull/11213),
+  [#11214](https://github.com/agentic-os-org/ANOLISA/pull/11214),
+  [#11221](https://github.com/agentic-os-org/ANOLISA/pull/11221),
+  [#11224](https://github.com/agentic-os-org/ANOLISA/pull/11224),
+  [#11225](https://github.com/agentic-os-org/ANOLISA/pull/11225),
+  [#11226](https://github.com/agentic-os-org/ANOLISA/pull/11226)).
+- **AW**: Updated to v0.2.4, attach standard DeepSeek Harness `0.2.1-rc.5` ACP
+  turns cooperatively by PID and observe acknowledged ACP `1.4.0` `session.end`
+  closures so native ACP hosts can connect via `aw connect --sdk-pid`, deliver
+  redacted or compressed Bash outputs to follow-up model requests, and audit
+  session completion
+  ([#11158](https://github.com/agentic-os-org/ANOLISA/pull/11158),
+  [#11159](https://github.com/agentic-os-org/ANOLISA/pull/11159)).
+- **AW**: Updated to v0.2.4, support release-mapped method fingerprints in
+  `mcp.client.python` across PyPI `mcp` `1.26.0`, `1.29.1`, `1.30.0`, and
+  `2.3.0` on CPython 3.11 and add opt-in session attribution for custom Python
+  and Node.js SDK tools (`aw_sdk.tid_carrier`, `@anolisa/aw-sdk/tid-carrier`)
+  so applications pinned to `mcp` 1.x or running custom multi-session tools can
+  enforce tool policies and per-session attribution without modifying framework
+  code
+  ([#11210](https://github.com/agentic-os-org/ANOLISA/pull/11210),
+  [#11294](https://github.com/agentic-os-org/ANOLISA/pull/11294)).
+- **AW**: Updated to v0.2.4, define `model.before_request`, `compact.before`,
+  and `compact.after` metadata gates in `spec.events` and `aw-provider/v1alpha1`
+  and emit `config_revision` (plus `candidate_config_revision` and
+  `baseline_config_revision` with `--against`) in `aw config validate --json`
+  so integrators can validate model-send and compaction policies uniformly and
+  pin exact configuration digests before deployment
+  ([#11147](https://github.com/agentic-os-org/ANOLISA/pull/11147),
+  [#11686](https://github.com/agentic-os-org/ANOLISA/pull/11686)).
+
+### Fixed
+
+- **AW**: Updated to v0.2.4, isolate QwenPaw waiter cancellation after
+  completed foreground drain or reply-stream teardown and scope pre-dispatch
+  argument checks when only `tool.after` is configured so repeated
+  cancellations no longer fence healthy workers from answering subsequent runs
+  and application middleware can prepare unselected tool arguments or return a
+  single tool error without aborting the reply
+  ([#11460](https://github.com/agentic-os-org/ANOLISA/pull/11460)).
+- **AW**: Updated to v0.2.4, match tool selectors before copying payloads or
+  enforcing event size and observation quotas, contain optional observer or
+  native callback faults to the single invocation, and suppress unchecked tool
+  outputs on audited post-tool replacement failures across QwenPaw, Qoder SDK,
+  Pi, DeepSeek Harness, Codex, and Hermes so unrelated large tool calls proceed
+  undisturbed and transient protection or Service faults do not leak raw output
+  or poison subsequent sessions
+  ([#11489](https://github.com/agentic-os-org/ANOLISA/pull/11489),
+  [#11524](https://github.com/agentic-os-org/ANOLISA/pull/11524)).
+- **AW**: Updated to v0.2.4, retain unconfirmed SDK child-scope release records
+  across transient endpoint checks and `instance_release_timeout`, verify peer
+  Service generation before background retries off the `Controller` poll loop,
+  and clear cached error frames on closed `Task` instances in Python and
+  TypeScript SDKs so long-lived workers converge pending releases safely
+  without delaying control polling or retaining historical request frames
+  ([#11524](https://github.com/agentic-os-org/ANOLISA/pull/11524),
+  [#11794](https://github.com/agentic-os-org/ANOLISA/pull/11794)).
+- **AW**: Updated to v0.2.4, deliver `session.start` and `session.end`
+  observations on pre-installed Qoder CLI startup hooks, align `session.start`,
+  `turn.stop`, and `session.end` boundaries across managed, native, and SDK
+  Hermes `0.23.1` Gateways, and unlock resident Claude synchronous streams
+  before request drain while isolating blocked pre-tool checks so session
+  observers and attached Claude sessions complete reliably
+  ([#11212](https://github.com/agentic-os-org/ANOLISA/pull/11212),
+  [#11217](https://github.com/agentic-os-org/ANOLISA/pull/11217),
+  [#11218](https://github.com/agentic-os-org/ANOLISA/pull/11218),
+  [#11417](https://github.com/agentic-os-org/ANOLISA/pull/11417)).
+
 ## [0.2.3] - 2026-12-02
 
 ### Added
