@@ -368,7 +368,14 @@ def _protocol_status(status: Any, result: str, *, is_shell: bool = True) -> str 
     return "error" if exit_code is not None and exit_code != 0 else "success"
 
 
-def _content_origin(tool_name: str, args: Any) -> str:
+def _optional_str(value: Any) -> str:
+    """Return *value* when it is a string, otherwise an empty string."""
+    return value if isinstance(value, str) else ""
+
+
+def _content_origin(tool_name: Any, args: Any) -> str:
+    if not isinstance(tool_name, str):
+        return "api_response"
     if tool_name in _SKIP_TOOLS:
         return "file_content"
     if tool_name in _SHELL_TOOLS:
@@ -420,9 +427,9 @@ def _output_optimization(args: Any) -> str:
 
 def on_session_start(**kwargs: Any) -> None:
     """Record session mapping for stats context."""
-    session_id = kwargs.get("session_id", "")
+    session_id = _optional_str(kwargs.get("session_id"))
     if session_id:
-        os.environ["TOKENLESS_SESSION_ID"] = str(session_id)
+        os.environ["TOKENLESS_SESSION_ID"] = session_id
         logger.debug("tokenless: session_start session_id=%s", session_id)
 
 
@@ -446,7 +453,11 @@ def on_pre_tool_call(
     """Ask Core for an RTK rewrite and translate it to a Hermes block."""
     if not _pre_tool_rtk_enabled():
         return None
-    if tool_name not in _SHELL_TOOLS or not isinstance(args, dict):
+    if (
+        not isinstance(tool_name, str)
+        or tool_name not in _SHELL_TOOLS
+        or not isinstance(args, dict)
+    ):
         return None
     tokenless_bin = _resolve_binary("tokenless", _TOKENLESS_FALLBACK)
     if not tokenless_bin:
@@ -456,8 +467,8 @@ def on_pre_tool_call(
         AGENT_ID,
         tool_name,
         "command",
-        str(session_id),
-        str(tool_call_id),
+        _optional_str(session_id),
+        _optional_str(tool_call_id),
         replace_arguments=False,
         block_and_suggest=True,
     )
@@ -494,14 +505,17 @@ def on_transform_tool_result(
     """Send one final Hermes result to Core and apply its disposition."""
     if not isinstance(result, str):
         return None
-    protocol_status = _protocol_status(status, result, is_shell=tool_name in _SHELL_TOOLS)
+    normalized_tool = tool_name if isinstance(tool_name, str) else "unknown"
+    protocol_status = _protocol_status(
+        status, result, is_shell=normalized_tool in _SHELL_TOOLS
+    )
     if protocol_status is None:
         return None
     tokenless_bin = _resolve_binary("tokenless", _TOKENLESS_FALLBACK)
     if not tokenless_bin:
         return None
     output_optimization = _output_optimization(args)
-    is_retrieve_cmd = is_tokenless_retrieve_command(tool_name, args)
+    is_retrieve_cmd = is_tokenless_retrieve_command(normalized_tool, args)
     retrieve_result = protocol_status == "success" and is_retrieve_cmd
 
     # Hermes's terminal tool returns a JSON envelope whose `output` field is
@@ -513,13 +527,13 @@ def on_transform_tool_result(
     content = result
     exit_code: int | None = None
     replace_output = True
-    content_origin = _content_origin(tool_name, args)
+    content_origin = _content_origin(normalized_tool, args)
     # Core reports a plain file print (`cat page.html`) as file_read from the
     # command line, so the page stays verbatim while data still compresses.
     command = None
     if isinstance(args, dict) and content_origin == "command_output":
         command = args.get("command")
-    if protocol_status in ("success", "error") and tool_name in _SHELL_TOOLS:
+    if protocol_status in ("success", "error") and normalized_tool in _SHELL_TOOLS:
         try:
             parsed_result = json.loads(result)
         except json.JSONDecodeError:
@@ -541,7 +555,7 @@ def on_transform_tool_result(
     request = build_post_tool_request(
         content,
         AGENT_ID,
-        tool_name,
+        normalized_tool,
         protocol_status,
         content_origin,
         output_optimization,
@@ -562,8 +576,8 @@ def on_transform_tool_result(
                 else "none"
             )
         },
-        session_id=str(session_id),
-        tool_use_id=str(tool_call_id),
+        session_id=_optional_str(session_id),
+        tool_use_id=_optional_str(tool_call_id),
         replace_output=replace_output,
         replace_with_text=replace_output,
         command=command if isinstance(command, str) else None,
@@ -577,7 +591,7 @@ def on_transform_tool_result(
     if response.get("disposition") == "applied":
         output = response.get("output")
         if isinstance(output, str):
-            logger.info("tokenless: Core optimized %s", tool_name)
+            logger.info("tokenless: Core optimized %s", normalized_tool)
             if shell_envelope is not None:
                 shell_envelope["output"] = output
                 return json.dumps(shell_envelope, ensure_ascii=False)

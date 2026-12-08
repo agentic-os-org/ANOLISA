@@ -21,6 +21,7 @@ from hook_utils import (
     _TOKENLESS_LOCAL_LIB,
     _TOKENLESS_LOCAL_SHARE,
     build_before_model_request,
+    optional_str,
     resolve_binary,
     run_compress,
     secure_write_text,
@@ -97,14 +98,16 @@ def _marker_lock():
 # -- helpers -----------------------------------------------------------------
 
 
-def _session_warn_key(session_id: str) -> str:
+def _session_warn_key(session_id: object) -> str:
     """Normalize the session ID into the dedup key for the no-tools warning.
 
     Hosts that omit a session ID share one key, so the warning still appears
     at most once for them instead of on every turn.
     """
-    key = (session_id or "").strip()
-    return key or "<no-session>"
+    key = optional_str(session_id).strip()
+    if not key:
+        return "<no-session>"
+    return key.replace("\r", "\\r").replace("\n", "\\n")
 
 
 def _read_warned_sessions() -> list:
@@ -122,7 +125,7 @@ def _read_warned_sessions() -> list:
         return []  # corrupt marker — rebuild it on the next warning
 
 
-def _should_warn_no_tools(session_id: str) -> bool:
+def _should_warn_no_tools(session_id: object) -> bool:
     """Return True if the no-tools warning has not been emitted for this
     session yet, and record that it is being emitted now.
 
@@ -196,26 +199,30 @@ def before_model(adapter: ModuleType, agent_id: str) -> None:
             )
         skip()
 
-    # 3. Extract tools array.
+    # 3. Extract caller context and tools array.
+    session_id = optional_str(input_data.get("session_id"))
+    tool_use_id = optional_str(adapter.tool_call_id(input_data))
     tools, tools_declared, visible_context = adapter.schema_input(input_data)
-    if not tools:
-        # A host that declares no tools for this turn (empty canonical array)
-        # skips silently — that is a normal request. But a BeforeModel event
-        # with no tools field at any known position means there is nothing
-        # for schema compression to work on. That skip used to be silent, so
-        # "0 schema records" could not be told apart from "hook never ran";
-        # warn once per session instead.
-        if not tools_declared and _should_warn_no_tools(
-            str(input_data.get("session_id", ""))
-        ):
+    if not isinstance(tools, list) or not tools:
+        if tools_declared and tools is not None and not isinstance(tools, list):
+            if _should_warn_no_tools(session_id):
+                _skip_with_message(
+                    adapter,
+                    "BeforeModel tool declarations are not a JSON array. "
+                    "Passing through unchanged (warned once per session).",
+                )
+            skip()
+        # A host that declares no tools for this turn (empty canonical array
+        # or explicit null) skips silently — that is a normal request. But a
+        # BeforeModel event with no tools field at any known position means
+        # there is nothing for schema compression to work on. That skip used
+        # to be silent, so "0 schema records" could not be told apart from
+        # "hook never ran"; warn once per session instead.
+        if not tools_declared and _should_warn_no_tools(session_id):
             _skip_with_message(adapter, adapter.schema_missing_message(input_data))
         skip()
 
-    # 4. Extract caller context
-    session_id = input_data.get("session_id", "")
-    tool_use_id = adapter.tool_call_id(input_data)
-
-    # 5. Compress schemas via the unified entry point (one subprocess).
+    # 4. Compress schemas via the unified entry point (one subprocess).
     request = build_before_model_request(
         tools,
         visible_context,

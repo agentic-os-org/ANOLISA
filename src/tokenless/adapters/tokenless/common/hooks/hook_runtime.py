@@ -12,6 +12,7 @@ from hook_utils import (
     build_pre_tool_request,
     consume_output_optimization,
     mark_rtk_optimized,
+    optional_str,
     resolve_binary,
     run_compress,
     skip,
@@ -64,12 +65,18 @@ def pre_tool(
     if not isinstance(command, str) or not command:
         skip()
 
-    session_id = input_data.get("session_id", "")
-    tool_use_id = adapter.tool_call_id(input_data)
+    session_id = optional_str(input_data.get("session_id"))
+    tool_use_id = optional_str(adapter.tool_call_id(input_data))
     if not tool_use_id:
         skip()
 
-    tool_name, recovery_input = adapter.pre_tool_input(input_data)
+    pre_input_data = (
+        input_data
+        if isinstance(input_data.get("tool_name"), str)
+        else {**input_data, "tool_name": ""}
+    )
+    tool_name, recovery_input = adapter.pre_tool_input(pre_input_data)
+    tool_name = optional_str(tool_name)
     if recovery_input is not None:
         print(json.dumps(adapter.pre_tool_output(recovery_input)))
         return
@@ -120,8 +127,8 @@ def post_tool(adapter: ModuleType, agent_id: str) -> None:
         warn("PostToolUse payload is not a JSON object. Passing through unchanged.")
         skip()
     data = adapter.prepare_input(data)
-    session_id = data.get("session_id", "")
-    call_id = adapter.tool_call_id(data)
+    session_id = optional_str(data.get("session_id"))
+    call_id = optional_str(adapter.tool_call_id(data))
     try:
         optimization = consume_output_optimization(agent_id, session_id, call_id)
     except OSError as error:
@@ -136,8 +143,11 @@ def post_tool(adapter: ModuleType, agent_id: str) -> None:
     raw = data.get("tool_response", "")
     if not raw or raw == "{}":
         skip()
+    raw_tool = data.get("tool_name")
+    tool_name = raw_tool if isinstance(raw_tool, str) else "unknown"
+    if raw_tool is not tool_name:
+        data = {**data, "tool_name": tool_name}
     result = adapter.response(data)
-    tool_name = data.get("tool_name", "unknown")
     is_retrieve_cmd = adapter.is_retrieve_result(tool_name, data.get("tool_input"))
     retrieve = result.status == "success" and is_retrieve_cmd
     content, exit_code, replace_output = post_tool_payload_fields(result, data)
