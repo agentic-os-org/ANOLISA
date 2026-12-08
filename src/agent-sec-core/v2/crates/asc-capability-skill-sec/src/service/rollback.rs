@@ -311,10 +311,12 @@ impl SkillSecService {
                         if retained.contains(name) {
                             backups.remove_child(name, deadline)?;
                             removed.push(name.clone());
+                            // Drop the name as soon as it is deleted so a repeated
+                            // request cannot report a second removal for one copy.
+                            retained.retain(|retained_name| retained_name != name);
                         }
                     }
                 }
-                retained.retain(|name| !removed.contains(name));
             }
             let mut result = json!({
                 "command": "backups",
@@ -945,6 +947,78 @@ mod tests {
         assert_eq!(cleaned["removed"], json!([name]));
         assert_eq!(cleaned["backups"], json!([]));
         assert!(!backup.exists());
+    }
+
+    #[test]
+    fn explicit_cleanup_reports_a_repeated_name_once_per_deletion() {
+        for copies in 1..=3 {
+            let (_temp, service, root) = fixture();
+            service
+                .certify(&root, "fixture", None, &json!([]), deadline())
+                .unwrap();
+            fs::write(root.io_dir.join("run.sh"), "edited before rollback\n").unwrap();
+            let result = service
+                .decide(
+                    &root,
+                    DecisionAction::Rollback,
+                    Some("v000001"),
+                    None,
+                    deadline(),
+                )
+                .unwrap();
+            let backup = PathBuf::from(result["rollbackBackup"].as_str().unwrap());
+            let name = backup.file_name().unwrap().to_str().unwrap().to_owned();
+            let requested = vec![name.clone(); copies];
+
+            let cleaned = service.backups(&root, &requested, deadline()).unwrap();
+            assert_eq!(
+                cleaned["removed"],
+                json!([name.clone()]),
+                "{copies} duplicate request(s) must report one removal"
+            );
+            assert_eq!(cleaned["backups"], json!([]));
+            assert!(!backup.exists());
+        }
+    }
+
+    #[test]
+    fn explicit_cleanup_keeps_request_order_and_untouched_copies() {
+        let (_temp, service, root) = fixture();
+        service
+            .certify(&root, "fixture", None, &json!([]), deadline())
+            .unwrap();
+        fs::write(root.io_dir.join("run.sh"), "edited before rollback\n").unwrap();
+        let result = service
+            .decide(
+                &root,
+                DecisionAction::Rollback,
+                Some("v000001"),
+                None,
+                deadline(),
+            )
+            .unwrap();
+        let backup = PathBuf::from(result["rollbackBackup"].as_str().unwrap());
+        let real = backup.file_name().unwrap().to_str().unwrap().to_owned();
+        let directory = Directory::open(&root.io_dir).unwrap();
+        let ledger = required_ledger(&directory).unwrap();
+        let backups = ledger.meta.child("backups", false).unwrap();
+        let synthetic = format!("rollback-{}", "1".repeat(64));
+        let untouched = format!("rollback-{}", "2".repeat(64));
+        backups.fresh_child(&synthetic).unwrap();
+        backups.fresh_child(&untouched).unwrap();
+
+        let cleaned = service
+            .backups(
+                &root,
+                &[real.clone(), synthetic.clone(), real.clone()],
+                deadline(),
+            )
+            .unwrap();
+        assert_eq!(cleaned["removed"], json!([real.clone(), synthetic.clone()]));
+        assert_eq!(cleaned["backups"], json!([untouched.clone()]));
+        assert!(!backup.exists());
+        assert!(!backups.path.join(&synthetic).exists());
+        assert!(backups.path.join(&untouched).exists());
     }
 
     #[test]

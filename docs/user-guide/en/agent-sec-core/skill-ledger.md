@@ -589,6 +589,17 @@ retained copy (both `backups` and `unrecognized`) with `liveBackup: null` and an
 `intentError` diagnostic; `--remove` stays refused until that intent is repaired
 or removed, since the live copy cannot be identified.
 
+Repeated names are accounted per deletion: if the same `rollback-<64 hex>` name
+is passed more than once, the single retained copy is removed once and
+`removed` reports one entry, while unrelated retained copies stay listed in
+`backups`. Repeating a name after its copy is already gone adds no further
+removal entry.
+
+```bash
+# One retained copy named twice: one removed entry, other copies kept
+agent-sec-cli skill-ledger backups /path/to/skill --remove rollback-<64 hex> --remove rollback-<64 hex>
+```
+
 Note: a hook's `ask` confirmation only lets the current host operation continue — it is not equivalent to a Skill Ledger `allow`. Only `decide` changes the subsequent activation target.
 
 ### Agent-Driven Deep Scan
