@@ -214,11 +214,12 @@ export async function handleListCheckpoints(): Promise<{
   text: string;
   isError: boolean;
 }> {
-  if (!pluginState.manager || !pluginState.environmentReady) {
-    return { text: UNAVAILABLE_MSG, isError: true };
+  const workspaceError = defaultWorkspaceError();
+  if (workspaceError) {
+    return { text: workspaceError, isError: true };
   }
   try {
-    const checkpoints = await pluginState.manager.listCheckpoints();
+    const checkpoints = await pluginState.manager!.listCheckpoints();
     if (checkpoints.length === 0) {
       return {
         text: "No checkpoints found. The workspace is active and daemon is responding — there are simply no snapshots yet.",
@@ -302,15 +303,20 @@ export async function handleDiff(
       isError: true,
     };
   }
+  const workspaceError = defaultWorkspaceError();
+  if (workspaceError) {
+    return { text: workspaceError, isError: true };
+  }
   const result = await pluginState.manager.execDiffRaw(fromArg, toArg);
   return { text: result.text, isError: !result.success };
 }
 
 export async function handleStatus(): Promise<{ text: string; isError: boolean }> {
-  if (!pluginState.manager || !pluginState.environmentReady) {
-    return { text: UNAVAILABLE_MSG, isError: true };
+  const workspaceError = defaultWorkspaceError();
+  if (workspaceError) {
+    return { text: workspaceError, isError: true };
   }
-  const result = await pluginState.manager.getStatus();
+  const result = await pluginState.manager!.getStatus();
   const statusText = result.success
     ? `${result.message}\n(This is the complete daemon status report.)`
     : result.message;

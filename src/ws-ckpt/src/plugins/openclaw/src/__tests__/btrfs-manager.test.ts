@@ -683,4 +683,200 @@ describe("BtrfsManager with mocked executor", () => {
 
     await expect(mgr.listCheckpoints()).rejects.toThrow("expected an array");
   });
+
+  function listWith(snapshot: string): CommandOutput {
+    return ok(JSON.stringify([{ snapshot, created_at: "2026-10-05T12:00:00Z" }]));
+  }
+
+  it("ensureWorkspace clears previous workspace and cache when switching fails", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = mgr["executor"];
+    const failure = fail("setup failed");
+    vi.spyOn(exec, "status").mockImplementation(async (workspace?: string) => (workspace === "/ws-a" ? ok() : failure));
+    vi.spyOn(exec, "init").mockResolvedValue(failure);
+    vi.spyOn(exec, "list").mockResolvedValue(listWith("previous"));
+    const checkpoint = vi.spyOn(exec, "checkpoint").mockResolvedValue(ok());
+
+    expect(await mgr.ensureWorkspace("/ws-a")).toBe(true);
+    expect(mgr.getWorkspacePath()).toBe("/ws-a");
+    expect(mgr.getStore().count).toBe(1);
+
+    expect(await mgr.ensureWorkspace("/ws-b")).toBe(false);
+    expect(mgr.getWorkspacePath()).toBeNull();
+    expect(mgr.getStore().count).toBe(0);
+    const cp = await mgr.createCheckpoint({ id: "s1" });
+    expect(cp.success).toBe(false);
+    expect(checkpoint).not.toHaveBeenCalled();
+  });
+
+  it("retires the previous workspace during a switch and leaves an empty cache if listing fails", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn()
+      .mockResolvedValueOnce(listWith("previous"))
+      .mockResolvedValueOnce(fail("list unavailable"));
+    await mgr.initialize("/ws-a");
+    expect(mgr.getStore().count).toBe(1);
+
+    const switching = mgr.initialize("/ws-b");
+    expect(mgr.getWorkspacePath()).toBeNull();
+    expect(mgr.getStore().count).toBe(0);
+    expect(await switching).toBe(true);
+    expect(mgr.getWorkspacePath()).toBe("/ws-b");
+    expect(mgr.getStore().count).toBe(0);
+    expect(exec.list).toHaveBeenLastCalledWith("/ws-b", "json");
+  });
+
+  it("keeps the newer workspace and cache when an older cross-workspace setup completes last", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    let finishOlderInit!: (output: CommandOutput) => void;
+    const olderInit = new Promise<CommandOutput>((resolve) => { finishOlderInit = resolve; });
+    exec.init = vi.fn().mockReturnValueOnce(olderInit).mockResolvedValueOnce(ok());
+    exec.list = vi.fn().mockResolvedValue(listWith("newer"));
+
+    const older = mgr.initialize("/ws-a");
+    expect(await mgr.initialize("/ws-b")).toBe(true);
+    finishOlderInit(ok());
+    expect(await older).toBe(false);
+    expect(mgr.getWorkspacePath()).toBe("/ws-b");
+    expect(mgr.getStore().getAll().map((item) => item.snapshot)).toEqual(["newer"]);
+  });
+
+  it("keeps the newer cache when an older switch's refresh completes last", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    let finishList!: (output: CommandOutput) => void;
+    const olderList = new Promise<CommandOutput>((resolve) => { finishList = resolve; });
+    exec.status = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockReturnValueOnce(olderList).mockResolvedValueOnce(listWith("newer"));
+
+    const older = mgr.ensureWorkspace("/ws-a");
+    await Promise.resolve();
+    expect(exec.list).toHaveBeenCalledWith("/ws-a", "json");
+    expect(await mgr.ensureWorkspace("/ws-b")).toBe(true);
+    finishList(listWith("older"));
+    expect(await older).toBe(false);
+    expect(mgr.getWorkspacePath()).toBe("/ws-b");
+    expect(mgr.getStore().getAll().map((item) => item.snapshot)).toEqual(["newer"]);
+  });
+
+  it("does not fail concurrent same-path setup calls from unbound or bound states", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    let finishFirstStatus!: (output: CommandOutput) => void;
+    const firstStatus = new Promise<CommandOutput>((resolve) => { finishFirstStatus = resolve; });
+    exec.status = vi.fn().mockReturnValueOnce(firstStatus).mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(listWith("s1"));
+
+    // Concurrent same-path setup from initial unbound state
+    const first = mgr.ensureWorkspace("/ws");
+    const second = mgr.ensureWorkspace("/ws");
+    expect(await second).toBe(true);
+    finishFirstStatus(ok());
+    expect(await first).toBe(true);
+    expect(mgr.getWorkspacePath()).toBe("/ws");
+    expect(mgr.getStore().getAll().map((item) => item.snapshot)).toEqual(["s1"]);
+
+    // Concurrent same-path setup when already bound
+    let finishThirdRefresh!: (output: CommandOutput) => void;
+    const thirdRefresh = new Promise<CommandOutput>((resolve) => { finishThirdRefresh = resolve; });
+    exec.list = vi.fn()
+      .mockReturnValueOnce(thirdRefresh)
+      .mockResolvedValueOnce(listWith("s2"));
+    const third = mgr.ensureWorkspace("/ws");
+    await Promise.resolve();
+    expect(await mgr.ensureWorkspace("/ws")).toBe(true);
+    finishThirdRefresh(listWith("stale"));
+    expect(await third).toBe(true);
+    expect(mgr.getWorkspacePath()).toBe("/ws");
+    expect(mgr.getStore().getAll().map((item) => item.snapshot)).toEqual(["s2"]);
+  });
+
+  it("preserves a newer list result when same-workspace setup refreshes last", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    let finishRefresh!: (output: CommandOutput) => void;
+    const refresh = new Promise<CommandOutput>((resolve) => { finishRefresh = resolve; });
+    vi.spyOn(exec, "status").mockResolvedValue(ok());
+    const list = vi.spyOn(exec, "list")
+      .mockResolvedValueOnce(listWith("initial"))
+      .mockReturnValueOnce(refresh)
+      .mockResolvedValueOnce(listWith("latest"));
+
+    expect(await mgr.ensureWorkspace("/ws")).toBe(true);
+    const setup = mgr.ensureWorkspace("/ws");
+    await Promise.resolve();
+    expect(list).toHaveBeenCalledTimes(2);
+
+    await mgr.listCheckpoints();
+    finishRefresh(listWith("stale"));
+    expect(await setup).toBe(true);
+    expect(mgr.getStore().getAll().map((item) => item.snapshot)).toEqual(["latest"]);
+  });
+
+  it("keeps in-flight checkpoint, list, rollback, and cleanup from polluting a newer workspace", async () => {
+    // 1. In-flight createCheckpoint
+    const mgr1 = new BtrfsManager(cfg);
+    const exec1 = (mgr1 as any).executor;
+    let finishCp!: (output: CommandOutput) => void;
+    exec1.status = vi.fn().mockResolvedValue(ok());
+    exec1.list = vi.fn().mockResolvedValueOnce(listWith("old")).mockResolvedValueOnce(listWith("new"));
+    exec1.checkpoint = vi.fn().mockReturnValue(new Promise<CommandOutput>((r) => { finishCp = r; }));
+
+    expect(await mgr1.ensureWorkspace("/ws-a")).toBe(true);
+    const cp = mgr1.createCheckpoint({ id: "daily" });
+    expect(await mgr1.ensureWorkspace("/ws-b")).toBe(true);
+    finishCp(ok());
+    expect((await cp).success).toBe(true);
+    expect(mgr1.getStore().getAll().map((item) => item.snapshot)).toEqual(["new"]);
+
+    // 2. In-flight listCheckpoints rejects after workspace switch
+    const mgr2 = new BtrfsManager(cfg);
+    const exec2 = (mgr2 as any).executor;
+    let finishList!: (output: CommandOutput) => void;
+    exec2.status = vi.fn().mockResolvedValue(ok());
+    exec2.list = vi.fn()
+      .mockResolvedValueOnce(listWith("old"))
+      .mockReturnValueOnce(new Promise<CommandOutput>((r) => { finishList = r; }))
+      .mockResolvedValueOnce(listWith("new"));
+
+    expect(await mgr2.ensureWorkspace("/ws-a")).toBe(true);
+    const listing = mgr2.listCheckpoints();
+    expect(await mgr2.ensureWorkspace("/ws-b")).toBe(true);
+    finishList(listWith("stale-a"));
+    await expect(listing).rejects.toThrow("Workspace changed while listing checkpoints");
+    expect(mgr2.getStore().getAll().map((item) => item.snapshot)).toEqual(["new"]);
+
+    // 3. In-flight rollback refresh does not overwrite new workspace cache
+    const mgr3 = new BtrfsManager(cfg);
+    const exec3 = (mgr3 as any).executor;
+    let finishRollback!: (output: CommandOutput) => void;
+    exec3.status = vi.fn().mockResolvedValue(ok());
+    exec3.list = vi.fn().mockResolvedValueOnce(listWith("old")).mockResolvedValueOnce(listWith("new"));
+    exec3.rollback = vi.fn().mockReturnValue(new Promise<CommandOutput>((r) => { finishRollback = r; }));
+
+    expect(await mgr3.ensureWorkspace("/ws-a")).toBe(true);
+    const rb = mgr3.rollback("old");
+    expect(await mgr3.ensureWorkspace("/ws-b")).toBe(true);
+    finishRollback(ok());
+    expect((await rb).success).toBe(true);
+    expect(mgr3.getStore().getAll().map((item) => item.snapshot)).toEqual(["new"]);
+
+    // 4. In-flight cleanup refresh does not overwrite new workspace cache
+    const mgr4 = new BtrfsManager(cfg);
+    const exec4 = (mgr4 as any).executor;
+    let finishCleanup!: (output: CommandOutput) => void;
+    exec4.status = vi.fn().mockResolvedValue(ok());
+    exec4.list = vi.fn().mockResolvedValueOnce(listWith("old")).mockResolvedValueOnce(listWith("new"));
+    exec4.cleanup = vi.fn().mockReturnValue(new Promise<CommandOutput>((r) => { finishCleanup = r; }));
+
+    expect(await mgr4.ensureWorkspace("/ws-a")).toBe(true);
+    const cl = mgr4.cleanup(5);
+    expect(await mgr4.ensureWorkspace("/ws-b")).toBe(true);
+    finishCleanup(ok());
+    expect((await cl).success).toBe(true);
+    expect(mgr4.getStore().getAll().map((item) => item.snapshot)).toEqual(["new"]);
+  });
 });
