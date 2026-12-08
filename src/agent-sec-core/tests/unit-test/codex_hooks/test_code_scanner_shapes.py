@@ -103,3 +103,33 @@ def test_object_scan_result_still_scans(mock_cli):
     out = json.loads(proc.stdout)
     assert out["decision"] == "block"
     assert "rm -rf" in out["reason"]
+
+
+@pytest.mark.parametrize(
+    "verdict",
+    [5, None, True, ["deny"]],
+    ids=["number", "null", "boolean", "array"],
+)
+def test_non_string_verdict_fails_open(mock_cli, verdict):
+    """A non-string verdict must coerce to pass, not block with 0 findings."""
+    proc = mock_cli(
+        {"tool_input": {"command": "echo hi"}},
+        json.dumps({"verdict": verdict, "findings": []}),
+        extra_env={"CODE_SCANNER_MODE": "block"},
+    )
+    _assert_allow(proc)
+
+
+@pytest.mark.parametrize(
+    "findings",
+    [None, 5, True, "x", {}, [1, 2]],
+    ids=["null", "number", "boolean", "string", "object", "non-dict-list"],
+)
+def test_malformed_findings_fails_open(mock_cli, findings):
+    """Malformed findings under a deny verdict must fail open, never crash."""
+    proc = mock_cli(
+        {"tool_input": {"command": "rm -rf /tmp/x"}},
+        json.dumps({"verdict": "deny", "findings": findings}),
+        extra_env={"CODE_SCANNER_MODE": "block"},
+    )
+    _assert_allow(proc)
