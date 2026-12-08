@@ -68,6 +68,22 @@ type Window = (Option<u64>, Option<u64>);
 /// into a thousand.
 const NANOS_PER_HOUR: f64 = 3_600_000_000_000.0;
 
+/// Converts `hours` into a nanosecond span no larger than `now_ns`.
+///
+/// The clamp runs in integer space so the span can never exceed `now_ns`. The
+/// previous version compared against `now_ns as f64`, whose rounding could make
+/// the "clamped" span slightly larger than `now_ns`, underflow the following
+/// subtraction, and panic on extreme `--last-hours` values (#11863).
+fn clamped_span_ns(hours: f64, now_ns: u128) -> u128 {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let requested_ns = (hours * NANOS_PER_HOUR) as u128;
+    requested_ns.min(now_ns)
+}
+
 /// Queries security events visible to the caller through `asc-daemon`.
 #[derive(Debug, Args)]
 pub struct EventsCommand {
@@ -491,15 +507,7 @@ impl EventsCommand {
                     .duration_since(std::time::UNIX_EPOCH)
                     .expect("the system clock is after the epoch");
                 let now_ns = now.as_nanos();
-                // The span is clamped to the epoch, so the window start never
-                // underflows; the float multiply is bounded by the same
-                // clamp, which keeps the cast exact.
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    clippy::cast_precision_loss
-                )]
-                let span_ns = (hours * NANOS_PER_HOUR).min(now_ns as f64) as u128;
+                let span_ns = clamped_span_ns(hours, now_ns);
                 (
                     Some(u64::try_from(now_ns - span_ns).expect("fits u64")),
                     Some(u64::try_from(now_ns).expect("fits u64")),
@@ -519,12 +527,7 @@ impl EventsCommand {
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("the system clock is after the epoch");
             let now_ns = now.as_nanos();
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                clippy::cast_precision_loss
-            )]
-            let span_ns = (24.0_f64 * NANOS_PER_HOUR).min(now_ns as f64) as u128;
+            let span_ns = clamped_span_ns(24.0, now_ns);
             return (
                 (
                     Some(u64::try_from(now_ns - span_ns).expect("fits u64")),
@@ -885,6 +888,47 @@ mod tests {
             span >= 3_599_000_000_000_u64,
             "one hour window, got {span} ns"
         );
+    }
+
+    #[test]
+    fn clamp_never_lets_the_span_exceed_now_ns() {
+        // Fixtures on both sides of the f64 rounding boundary: the first two
+        // values round down, `u64::MAX` and the `...129` value round up past
+        // the integer, where the old `now_ns as f64` clamp underflowed.
+        for now_ns in [
+            1_700_000_000_000_000_001_u128,
+            1_700_000_000_000_000_003_u128,
+            1_700_000_000_000_000_129_u128,
+            u128::from(u64::MAX),
+        ] {
+            assert_eq!(clamped_span_ns(f64::MAX, now_ns), now_ns);
+            assert_eq!(clamped_span_ns(1e300, now_ns), now_ns);
+            assert_eq!(clamped_span_ns(1.0, now_ns), 3_600_000_000_000);
+        }
+    }
+
+    #[test]
+    fn extreme_last_hours_clamps_to_epoch_without_panicking() {
+        // Regression for #11863: a huge window used to clamp via a rounded
+        // f64 bound, underflowing `now_ns - span_ns` and panicking on about
+        // half of all calls. Sampling repeatedly varies now_ns' low bits.
+        for arg in ["99999999999999", "1000000", "1e30"] {
+            let events = command(&["--last-hours", arg]);
+            for _ in 0..256 {
+                let (start, end) = events.window();
+                let (start, end) = (start.expect("start"), end.expect("end"));
+                assert!(
+                    start <= end,
+                    "--last-hours {arg}: start {start} > end {end}"
+                );
+            }
+            let (window, _) = events.summary_window();
+            let (start, end) = (window.0.expect("start"), window.1.expect("end"));
+            assert!(start <= end, "--summary --last-hours {arg}");
+            // These windows are far longer than the Unix epoch, so the start
+            // clamps all the way to 0 rather than underflowing.
+            assert_eq!(start, 0, "--last-hours {arg} should clamp to the epoch");
+        }
     }
 
     #[test]
