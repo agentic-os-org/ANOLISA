@@ -129,7 +129,12 @@ Directory diagnostics identify the failing path, actual UID/GID/mode and require
 permissions. Conflicts identify both database paths and require restoring the
 previous directory configuration or an explicit offline migration. Existing data
 is never automatically moved, deleted or rebuilt. Unreadable paths and orphaned
-SQLite sidecars are errors, not proof that the database is absent.
+SQLite sidecars are errors, not proof that the database is absent. An orphaned
+sidecar is a `-wal`, `-shm` or `-journal` file beside a missing main database:
+either default candidate rejects it before leaf-directory permission repair,
+policy lock acquisition or database creation, and the sidecar is preserved. A
+`-journal` beside an existing main database is ordinary rollback material and
+stays with SQLite recovery instead of being rejected as orphaned.
 
 A nonempty `AGENT_SEC_DATA_DIR` in the daemon's environment selects a fixed data
 directory, without default A/B discovery or fallback. Keep it private (`0700`,
@@ -137,8 +142,10 @@ owned by the daemon UID); database and auxiliary files must be `0600`. Ancestors
 must be owned by root or the daemon UID and must not be group/other writable,
 except for root-owned sticky directories. No path component may be a symlink.
 Without a second candidate, an orphaned SQLite sidecar is still rejected before
-initialization, so an interrupted database is never rebuilt over the only
-remaining copy of its state.
+directory repair, lock acquisition and initialization, so an interrupted
+database is never rebuilt over the only remaining copy of its state; a
+`-journal` beside an existing main database remains available to SQLite
+rollback recovery.
 
 ## Correlate local logs
 

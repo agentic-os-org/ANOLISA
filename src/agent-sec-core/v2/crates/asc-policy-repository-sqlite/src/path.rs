@@ -204,7 +204,12 @@ fn database_exists(path: &Path) -> Result<bool, RepositoryError> {
         Err(rustix::io::Errno::NOENT) => {}
         Err(error) => return Err(path_io(path, error)),
     }
-    for name in ["policy-state.db-wal", "policy-state.db-shm"] {
+    // A rollback journal proves the database was present just like WAL files.
+    for name in [
+        "policy-state.db-wal",
+        "policy-state.db-shm",
+        "policy-state.db-journal",
+    ] {
         let sidecar = path.with_file_name(name);
         match statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(_) => {

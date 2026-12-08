@@ -95,14 +95,18 @@ A 为 `/var/log/agent-sec/policy-state.db`，B 为
 
 目录诊断包含失败路径、实际 UID/GID/mode 和权限要求；冲突诊断列出两处数据库路径，
 要求恢复原目录配置或显式执行离线迁移。不自动移动、删除或重建已有状态。
-路径不可读取或仅剩 SQLite sidecar 均报错，不能当成数据库不存在。
+路径不可读取或仅剩 SQLite sidecar 均报错，不能当成数据库不存在。孤儿 sidecar 指主库缺失时
+同目录残留的 `-wal`、`-shm` 或 `-journal`：任一处默认候选出现时，daemon 在修复叶目录权限、
+取得 Policy 锁和创建数据库之前就拒绝启动并保留 sidecar。主库存在时其 `-journal` 属于正常
+回滚材料，由 SQLite 恢复流程处理，不按孤儿拒绝。
 
 在 daemon 环境中显式设置非空 `AGENT_SEC_DATA_DIR` 时，使用该固定数据目录，
 不参与默认 A/B 发现或回退。数据目录必须由 daemon UID 拥有且为 `0700`，
 数据库及辅助文件为 `0600`。祖先必须归 root 或 daemon UID 所有且不可组写或其他用户写，
 root 所有的 sticky 目录除外。路径中的目录不能是 symlink。
-显式路径没有回退候选，但主库缺失而 `-wal`/`-shm` 存在时同样在初始化前拒绝启动，
-不会用新库覆盖中断写入仅存的 sidecar。
+显式路径没有回退候选，但主库缺失而 `-wal`/`-shm`/`-journal` 存在时同样在目录修复、加锁和
+初始化前拒绝启动，不会用新库覆盖中断写入仅存的 sidecar；主库存在时的 `-journal` 仍交给
+SQLite 回滚恢复。
 
 ## 关联本地日志
 
