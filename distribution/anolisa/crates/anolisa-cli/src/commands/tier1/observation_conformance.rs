@@ -17,6 +17,7 @@ use tempfile::tempdir;
 
 use super::{component_observation, doctor, status, update};
 use crate::commands::state_view::{ScopedInstalledObject, ScopedStateRoot, StateScope, StateView};
+use crate::resolution::ComponentIndex;
 
 const OBSERVED_AT: &str = "2026-09-02T00:00:00Z";
 const COMPONENT: &str = "tokenless";
@@ -637,4 +638,62 @@ fn unavailable_owned_files_and_multiple_native_versions_remain_typed() {
             .iter()
             .any(|code| code == "rpm_missing")
     );
+}
+
+/// An RPM installed outside ANOLISA state is one fact with two projections:
+/// `status` and `doctor` must agree on its installedness (#11851).
+#[test]
+fn observed_rpm_absent_from_state_projects_consistently() {
+    let temp = tempdir().expect("tempdir");
+    let layout = FsLayout::system(Some(temp.path().join("system")));
+    let view = state_view(vec![state_root(
+        StateScope::System,
+        layout,
+        true,
+        Vec::new(),
+    )]);
+    assert!(
+        component_observation::select_visible_components(
+            &view,
+            Some(COMPONENT),
+            component_observation::AggregateSelection::ActiveOnly,
+        )
+        .is_empty()
+    );
+    let index = ComponentIndex::from_toml_str(
+        r#"
+schema_version = 2
+
+[[components]]
+name = "tokenless"
+targets = [{ os = "linux", arch = "x86_64" }]
+
+[[components.backends]]
+kind = "rpm"
+package = "tokenless-runtime"
+"#,
+        "components.toml",
+    )
+    .expect("component index");
+    let query = ScriptedQuery(InstalledReply::Matching);
+
+    let observed = component_observation::observed_rpm(COMPONENT, None, Some(&index), &query)
+        .expect("observed RPM");
+    let status_record = status::observed_record(COMPONENT, None, Some(&index), &query)
+        .expect("status observed row");
+    let doctor_record = doctor::observed_projection_for_conformance(&observed, StateScope::System);
+
+    assert_eq!(status_record.name, doctor_record.name);
+    assert_eq!(status_record.status, doctor_record.state_status.unwrap());
+    assert_eq!(status_record.scope, doctor_record.scope);
+    assert_eq!(status_record.active, doctor_record.active);
+    assert_eq!(
+        status_record.mutable_by_current_invocation,
+        doctor_record.mutable_by_current_invocation
+    );
+    assert_eq!(status_record.state_path, doctor_record.state_path);
+    assert_eq!(status_record.version, doctor_record.version);
+    assert_eq!(status_record.rpm_package.as_deref(), Some(PACKAGE));
+    assert_eq!(doctor_record.status, "ok");
+    assert!(doctor_record.finding_codes.is_empty());
 }

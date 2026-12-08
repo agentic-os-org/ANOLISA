@@ -163,6 +163,12 @@ system root 时，它会在修复建议中补全
 `sudo anolisa --install-mode system`。`--fix` 在当前版本中仍为保留参数；请
 显式执行输出的 `fix_plan`。
 
+在 system mode 下，`doctor <component>` 会把绕过 ANOLISA 安装的 RPM 报告为
+`observed`，依据的是与 `status` 相同的 rpmdb 事实和 package resolver。该组件
+已经安装，因此不会被报告为缺失，也不会建议 `install`；如需纳管请执行 `adopt`。
+若同名记录处于 quarantine 状态，doctor 仍会给出 finding 与 `repair`/`forget`
+建议；只有在没有 finding 时才显示 `adopt` 提示。
+
 对于 raw 安装，`status` 和 `doctor` 允许修改声明为 `type = "config"` 的文件
 内容。文件缺失、不安全路径、意外符号链接、权限或 capability 偏移仍会检查失败；
 普通 data 和 executable 文件仍需通过 SHA-256 校验。旧安装记录会从保存的

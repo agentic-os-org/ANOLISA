@@ -421,10 +421,23 @@ pub(crate) fn lookup_component_name_in_store(
     ctx: &CliContext,
     command: &str,
 ) -> Result<String, CliError> {
+    lookup_component_name_with_identity(input, store, || {
+        component_identity_from_repo_index(input, ctx, command, None)
+    })
+}
+
+/// Store-record precedence for callers that resolve the repo-side identity
+/// themselves, so an invocation that already loaded the component index can
+/// reuse it instead of fetching it again.
+pub(crate) fn lookup_component_name_with_identity(
+    input: &str,
+    store: &anolisa_core::state_store::StateStore,
+    identity_from_index: impl FnOnce() -> Result<String, CliError>,
+) -> Result<String, CliError> {
     if store.contains_record(ObjectKind::Component, input) {
         return Ok(input.to_string());
     }
-    component_identity_from_repo_index(input, ctx, command, None)
+    identity_from_index()
 }
 
 /// Step 2 of component-name resolution: establish the identity through the
@@ -451,7 +464,17 @@ fn component_identity_from_repo_index(
         }
     };
 
-    match crate::resolution::resolve_index_identity(input, component_index.as_ref()) {
+    component_identity_from_index(input, component_index.as_ref(), command)
+}
+
+/// Identity verdict over an index the caller already holds, so a named query
+/// that loaded one for another purpose does not fetch it a second time.
+pub(crate) fn component_identity_from_index(
+    input: &str,
+    component_index: Option<&crate::resolution::ComponentIndex>,
+    command: &str,
+) -> Result<String, CliError> {
+    match crate::resolution::resolve_index_identity(input, component_index) {
         crate::resolution::IndexIdentity::Resolved(component) => Ok(component),
         crate::resolution::IndexIdentity::Unsupported => {
             Err(unsupported_component_error(command, input))

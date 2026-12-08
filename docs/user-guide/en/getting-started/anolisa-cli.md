@@ -178,6 +178,13 @@ system root. It qualifies system repair suggestions with
 that root. `--fix` is reserved in this release; follow the reported `fix_plan`
 explicitly.
 
+In system mode, `doctor <component>` reports an RPM installed outside ANOLISA
+as `observed`, from the same rpmdb fact and package resolver `status` uses.
+Such a component is installed, so it is not reported as missing and `install`
+is not suggested; run `adopt` to record it. A quarantined state record for the
+same name is still reported as a finding with `repair`/`forget` guidance, and
+the `adopt` hint only appears when the observation has no findings.
+
 For raw installations, `status` and `doctor` allow content edits to files
 declared as `type = "config"`. Missing files, unsafe paths, unexpected symlinks,
 and permission or capability drift still fail checks; ordinary data and
