@@ -33,9 +33,6 @@ struct iov_iter___ubuf {
     u8 iter_type;
 };
 
-// ITER_UBUF = 5 in kernel 6.0+ (ITER_IOVEC=0, ITER_KVEC=1, ITER_BVEC=2, ...)
-#define ITER_UBUF_TYPE 5
-
 // Result of extracting user buffer from msghdr
 struct msg_buf_info {
     void *buf;   // user-space buffer pointer
@@ -56,7 +53,7 @@ static __always_inline struct msg_buf_info get_msg_buf_info(struct msghdr *msg)
     struct iov_iter___ubuf *ubuf_iter = (void *)iter;
     if (bpf_core_field_exists(ubuf_iter->ubuf)) {
         u8 type = BPF_CORE_READ(ubuf_iter, iter_type);
-        if (type == ITER_UBUF_TYPE) {
+        if (iov_iter_type_is_ubuf(type)) {
             info.buf = BPF_CORE_READ(ubuf_iter, ubuf);
             info.len = BPF_CORE_READ(iter, count);
             return info;
@@ -319,7 +316,7 @@ int BPF_PROG(trace_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size
     struct iov_iter___ubuf *ubuf_iter = (void *)iter;
     if (bpf_core_field_exists(ubuf_iter->ubuf)) {
         u8 type = BPF_CORE_READ(ubuf_iter, iter_type);
-        if (type == ITER_UBUF_TYPE) {
+        if (iov_iter_type_is_ubuf(type)) {
             void *ubuf = BPF_CORE_READ(ubuf_iter, ubuf);
             u32 count = (u32)BPF_CORE_READ(iter, count);
             if (count > (u32)size)

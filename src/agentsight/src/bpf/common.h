@@ -5,6 +5,24 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_core_read.h>
 
+// enum iter_type is numbered differently across kernels: ITER_UBUF is 6 on
+// 6.0-6.4, 5 on 6.5-6.6 and 0 from 6.7 on (the enum was reordered).  Resolve
+// it from the running kernel's BTF with a CO-RE enum relocation instead of
+// hard-coding one release's value.  The ___agentsight flavor keeps this local
+// enum from clashing with vmlinux.h, which may predate ITER_UBUF.
+enum iter_type___agentsight {
+    ITER_UBUF___agentsight = 0,
+};
+
+static __always_inline bool iov_iter_type_is_ubuf(u8 type)
+{
+    if (!bpf_core_enum_value_exists(enum iter_type___agentsight,
+                                    ITER_UBUF___agentsight))
+        return false;
+    return type == bpf_core_enum_value(enum iter_type___agentsight,
+                                       ITER_UBUF___agentsight);
+}
+
 #ifndef RING_BUFFER_SIZE
 #define RING_BUFFER_SIZE (32 * 1024 * 1024)
 #endif
