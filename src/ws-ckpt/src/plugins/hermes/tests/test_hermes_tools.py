@@ -1013,3 +1013,24 @@ class TestWorkspaceLineBreakGuard:
         assert "single-line" in result["error"]
         mgr.set_workspace.assert_not_called()
         _migrate.assert_not_called()
+
+
+def test_rollback_schema_describes_num_ancestors_like_the_cli():
+    # `ws-ckpt rollback -n 1` selects HEAD itself (see SnapshotIndex::ancestor),
+    # and the handler passes num_ancestors through unchanged. With
+    # autoCheckpoint on, HEAD is the snapshot taken when the previous turn
+    # finished, so `1` does not undo that turn. The schema the LLM reads must
+    # not promise "1 = undo last turn".
+    from hermes.tools import WS_CKPT_ROLLBACK_SCHEMA
+
+    description = WS_CKPT_ROLLBACK_SCHEMA["parameters"]["properties"][
+        "num_ancestors"
+    ]["description"]
+    assert "undo last turn" not in description
+    assert "1 = the latest checkpoint (HEAD)" in description
+    assert "N+1" in description
+    # A manual checkpoint inside a turn adds a link to the chain, so N+1 only
+    # holds with one end-of-turn checkpoint per turn; keep that qualification.
+    assert "including manual ones" in description
+    assert "only when" in description
+    assert "verified target" in description
