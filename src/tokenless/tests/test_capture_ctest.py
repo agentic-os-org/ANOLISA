@@ -573,6 +573,10 @@ class TestCaptureCtestDeadline(unittest.TestCase):
             self.assertEqual((capture_dir / "stdout.txt").read_bytes(), b"")
             self.assertEqual((capture_dir / "stderr.txt").read_bytes(), b"")
             self.assertTrue((capture_dir / "capture.json").exists())
+            self.assertEqual(
+                json.loads((capture_dir / "capture.json").read_text(encoding="utf-8")),
+                record,
+            )
             raw = json.loads(
                 (capture_dir / "raw_bytes.json").read_text(encoding="utf-8")
             )
@@ -606,6 +610,13 @@ class TestCaptureCtestDeadline(unittest.TestCase):
             stdout = (root / "capture" / "stdout.txt").read_bytes()
             self.assertEqual(stdout, b"hello world")
             self.assertTrue((root / "capture" / "capture.json").exists())
+            self.assertEqual(
+                record["sha256"]["stdout"], hashlib.sha256(stdout).hexdigest()
+            )
+            observed = (root / "capture" / "observed.txt").read_bytes()
+            self.assertEqual(
+                record["sha256"]["observed"], hashlib.sha256(observed).hexdigest()
+            )
 
 
 if __name__ == "__main__":
