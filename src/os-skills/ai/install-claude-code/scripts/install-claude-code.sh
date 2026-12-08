@@ -311,14 +311,18 @@ write_config() {
     fi
     local escaped_key
     escaped_key="$(printf '%s' "$api_key" | sed 's/[\"]/\\&/g')"
-    # The cleartext token lands in this file and no python helper is around
-    # to set its mode here, so create it owner-only before writing: a plain
-    # `cat >` leaves it at the umask default (0644 under 022), readable by
-    # every local user. Tightening the empty file first means the key is
-    # never exposed, and the redirect keeps the mode of the file it opens.
-    : > "$settings_file"
-    chmod 600 "$settings_file" 2>/dev/null || true
-    cat > "$settings_file" <<JSONEOF
+    # Stage privately (umask 077 + mktemp) and rename into place so the
+    # cleartext token is never created world-readable, never written through a
+    # dangling symlink at settings.json, and never left half-written.
+    local tmp_settings=""
+    if ! tmp_settings="$(umask 077 && mktemp "$HOME/.claude/.settings.json.XXXXXX")"; then
+      CONFIG_WRITE_FAILED=true
+      err "Failed to update $settings_file"
+      return 0
+    fi
+    if ! (
+      umask 077
+      cat > "$tmp_settings" <<JSONEOF
 {
   "env": {
     "ANTHROPIC_BASE_URL": "https://dashscope.aliyuncs.com/apps/anthropic",
@@ -328,6 +332,12 @@ write_config() {
   }
 }
 JSONEOF
+    ) || ! mv -f "$tmp_settings" "$settings_file"; then
+      rm -f "$tmp_settings"
+      CONFIG_WRITE_FAILED=true
+      err "Failed to update $settings_file"
+      return 0
+    fi
     ok "Configuration written to $settings_file"
     return 0
   fi
@@ -343,9 +353,9 @@ JSONEOF
   CLAUDE_SETTINGS_API_KEY="$api_key" python3 - "$settings_file" "$backup" <<'PYEOF' || merge_rc=$?
 import json
 import os
-import shutil
 import stat
 import sys
+import tempfile
 
 path = sys.argv[1]
 backup = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -354,10 +364,46 @@ backup = sys.argv[2] if len(sys.argv) > 2 else ""
 api_key = os.environ["CLAUDE_SETTINGS_API_KEY"]
 
 
-def merge():
+def write_staged(target, mode, writer, final_mode=0o600):
+    target_dir = os.path.dirname(target) or "."
+    fd = None
+    staging = None
     try:
-        with open(path, "r", encoding="utf-8") as handle:
-            document = json.load(handle)
+        fd, staging = tempfile.mkstemp(
+            dir=target_dir,
+            prefix=f".{os.path.basename(target)}.",
+            suffix=".tmp",
+        )
+        open_kwargs = {"encoding": "utf-8"} if "b" not in mode else {}
+        with os.fdopen(fd, mode, **open_kwargs) as handle:
+            fd = None
+            writer(handle)
+        if final_mode != 0o600:
+            try:
+                os.chmod(staging, final_mode)
+            except OSError:
+                pass
+        os.replace(staging, target)
+        staging = None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if staging is not None:
+            try:
+                os.unlink(staging)
+            except OSError:
+                pass
+
+
+def merge():
+    raw_existing = None
+    try:
+        with open(path, "rb") as handle:
+            raw_existing = handle.read()
+        document = json.loads(raw_existing.decode("utf-8"))
     except FileNotFoundError:
         document = {}
     except (OSError, ValueError) as error:
@@ -378,37 +424,27 @@ def merge():
     env["ANTHROPIC_SMALL_FAST_MODEL"] = "qwen3-coder-plus"
 
     # Same file, atomically: a half-written settings.json is a broken Claude Code
-    # on the next start.
-    tmp = f"{path}.tmp"
+    # on the next start. The token lives in this file, so keep the mode the user
+    # chose for it (0600 is common); a fresh file starts private (0600 from
+    # creation via mkstemp) instead of umask-default.
     try:
-        # The token lives in this file, so keep the mode the user chose for it
-        # (0600 is common); a fresh file starts private instead of umask-default.
-        try:
-            keep_mode = stat.S_IMODE(os.stat(path).st_mode)
-        except FileNotFoundError:
-            keep_mode = 0o600
-        if backup:
-            shutil.copy2(path, backup)
-            # copy2 carries over the mode of the file it copied, but this
-            # backup is our artifact rather than one the user chose a mode
-            # for, and it keeps the rotated key in cleartext: owner-only
-            # whatever the original was. Best effort - a filesystem without
-            # POSIX modes must not fail the install.
-            try:
-                os.chmod(backup, 0o600)
-            except OSError:
-                pass
-            print(f"Existing settings backed up to {backup}")
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(document, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
-        os.chmod(tmp, keep_mode)
-        os.replace(tmp, path)
-    finally:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
+        keep_mode = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        keep_mode = 0o600
+    if backup and raw_existing is not None:
+        # This backup is our artifact holding the rotated key in cleartext:
+        # stage privately (0600 from creation) and swap atomically so it never
+        # exposes a pre-chmod window or follows a pre-existing symlink.
+        write_staged(
+            backup, "wb", lambda handle: handle.write(raw_existing), final_mode=0o600
+        )
+        print(f"Existing settings backed up to {backup}")
+
+    def dump_settings(handle):
+        json.dump(document, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+
+    write_staged(path, "w", dump_settings, final_mode=keep_mode)
     print(f"merged the DashScope env block into {path}")
 
 
