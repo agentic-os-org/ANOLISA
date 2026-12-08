@@ -144,6 +144,95 @@ fn scan_code_matches_the_v1_parameters_and_rejects_empty_input() {
 }
 
 #[test]
+fn scan_code_reads_a_file_source_and_rejects_conflicting_channels() {
+    let directory = tempfile::tempdir().expect("create the temporary directory");
+    let source = directory.path().join("source.py");
+    let code = format!(
+        "pickle.loads(blob)\n{}",
+        "value = evaluate(expression)\n".repeat(9_000)
+    );
+    std::fs::write(&source, &code).expect("write the source file");
+
+    let cli = Cli::parse_from([
+        "agent-sec-cli",
+        "--socket",
+        "/run/asc.sock",
+        "scan-code",
+        "--code-file",
+        source.to_str().expect("utf-8 path"),
+        "--language",
+        "python",
+    ])
+    .unwrap();
+    let request = cli.request().unwrap();
+    assert_eq!(request.params["code"], code.as_str());
+    assert_eq!(request.params["language"], "python");
+
+    // A second source is a usage error instead of a silent override.
+    let conflict = Cli::parse_from([
+        "agent-sec-cli",
+        "--socket",
+        "/run/asc.sock",
+        "scan-code",
+        "--code",
+        "echo hi",
+        "--stdin",
+    ])
+    .unwrap();
+    assert!(matches!(
+        conflict.request(),
+        Err(InputError::CodeSourceConflict)
+    ));
+
+    let missing = Cli::parse_from([
+        "agent-sec-cli",
+        "--socket",
+        "/run/asc.sock",
+        "scan-code",
+        "--code-file",
+        directory
+            .path()
+            .join("absent.py")
+            .to_str()
+            .expect("utf-8 path"),
+    ])
+    .unwrap();
+    assert!(matches!(missing.request(), Err(InputError::CodeRead(_))));
+
+    // Larger than the daemon frame is rejected locally, naming the limit.
+    let oversized = directory.path().join("huge.py");
+    std::fs::write(
+        &oversized,
+        vec![b'a'; asc_daemon_client::MAX_FRAME_BYTES + 1],
+    )
+    .expect("write the oversized file");
+    let too_large = Cli::parse_from([
+        "agent-sec-cli",
+        "--socket",
+        "/run/asc.sock",
+        "scan-code",
+        "--code-file",
+        oversized.to_str().expect("utf-8 path"),
+    ])
+    .unwrap();
+    assert!(matches!(too_large.request(), Err(InputError::CodeTooLarge)));
+
+    // Non-UTF-8 bytes are reported, never lossily repaired.
+    let invalid = directory.path().join("invalid.py");
+    std::fs::write(&invalid, [0xff_u8]).expect("write the invalid file");
+    let non_utf8 = Cli::parse_from([
+        "agent-sec-cli",
+        "--socket",
+        "/run/asc.sock",
+        "scan-code",
+        "--code-file",
+        invalid.to_str().expect("utf-8 path"),
+    ])
+    .unwrap();
+    assert!(matches!(non_utf8.request(), Err(InputError::CodeUtf8)));
+}
+
+#[test]
 fn invalid_and_ambiguous_options_are_usage_errors() {
     let cases = [
         vec!["policy", "get", "--policy-id", "p"],
