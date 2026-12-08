@@ -28,6 +28,8 @@ Usage:
     python scripts/prompt_task.py T002_calendar_query --prompt "今天的日程是什么"
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -53,6 +55,25 @@ from ce_runner.infra import (configure_tools, cleanup_mock_services,
 DEFAULT_TASK = "T001zh_email_triage"
 DEFAULT_PROMPT = "查看邮件列表"
 DEFAULT_TIMEOUT = 300
+
+_INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
+
+
+def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
+    """Resolve openclaw.json path: explicit arg > patched global > env > default."""
+    if config_path is not None:
+        if isinstance(config_path, str):
+            stripped = config_path.strip()
+            if stripped:
+                return Path(stripped).expanduser()
+        else:
+            return Path(config_path).expanduser()
+    if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
+        return Path(OPENCLAW_CONFIG).expanduser()
+    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
+    if env_config:
+        return Path(env_config).expanduser()
+    return Path.home() / ".openclaw" / "openclaw.json"
 
 
 def _parse_assistant_response(session_file: str) -> str:
@@ -89,11 +110,17 @@ def _parse_assistant_response(session_file: str) -> str:
     return last_text
 
 
-def _send_prompt(prompt: str, agent_id: str, timeout: int) -> str:
+def _send_prompt(
+    prompt: str,
+    agent_id: str,
+    timeout: int,
+    config_path: str | Path | None = None,
+) -> str:
     """Send a prompt via HTTP API and return the session file path."""
     import httpx
 
-    with open(OPENCLAW_CONFIG) as f:
+    resolved_config = resolve_openclaw_config_path(config_path)
+    with open(resolved_config, encoding="utf-8") as f:
         oc_config = json.load(f)
 
     gateway_port = oc_config["gateway"]["port"]
@@ -128,9 +155,7 @@ def _send_prompt(prompt: str, agent_id: str, timeout: int) -> str:
         return ""
 
     # Locate the session file created by this request
-    from ce_runner._common import _agent_sessions_dir
-    sessions_dir = _agent_sessions_dir(agent_id)
-    sdir = Path(sessions_dir)
+    sdir = resolved_config.parent / "agents" / agent_id.lower() / "sessions"
     sessions = [p for p in sdir.glob("*.jsonl")
                 if not p.name.endswith(".trajectory.jsonl")]
     if sessions:
@@ -180,8 +205,10 @@ def main():
     log(f"  Prompt:      {prompt}")
     log("=" * 60)
 
+    openclaw_config = resolve_openclaw_config_path()
+
     # Phase 1: Check gateway
-    gateway_port = check_gateway(OPENCLAW_CONFIG)
+    gateway_port = check_gateway(str(openclaw_config))
     if not gateway_port:
         log("[ERROR] openclaw gateway is not running")
         sys.exit(1)
@@ -212,7 +239,11 @@ def main():
         log(f"  Files:      {n_injected}/{expected} injected")
 
         # Phase 3: Configure MCP
-        agent_id, _injector, ctx = configure_tools(task_yaml, sandbox_url=sandbox_url)
+        agent_id, _injector, ctx = configure_tools(
+            task_yaml,
+            sandbox_url=sandbox_url,
+            config_path=str(openclaw_config),
+        )
         log(f"  Agent ID:   {agent_id}")
 
         # Phase 4: Start mock services
@@ -222,14 +253,16 @@ def main():
         log("  Mock services: started")
 
         # Phase 5: Restart gateway
-        if not restart_gateway(OPENCLAW_CONFIG, gateway_port):
+        if not restart_gateway(str(openclaw_config), gateway_port):
             log("[ERROR] Gateway restart timed out")
             sys.exit(1)
         log("  Gateway:      restarted")
 
         # Phase 6: Send prompt and collect response
         log("\n  Sending prompt to agent...")
-        session_file = _send_prompt(prompt, agent_id, timeout)
+        session_file = _send_prompt(
+            prompt, agent_id, timeout, config_path=openclaw_config
+        )
 
         response = ""
         if session_file:

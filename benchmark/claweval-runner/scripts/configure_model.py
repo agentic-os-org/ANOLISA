@@ -27,9 +27,13 @@ Usage:
     python3 scripts/configure_model.py --api-key sk-xxx
 """
 
+from __future__ import annotations
+
 import argparse
 import os
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 try:
@@ -57,15 +61,49 @@ CONFIG_FILES = [
 
 
 def load_yaml(path: Path) -> dict:
-    if not path.exists():
+    target = Path(path).expanduser()
+    if not target.exists():
         return {}
-    with open(path) as f:
+    with open(target, encoding="utf-8") as f:
         return yaml.safe_load(f) or {}
 
 
-def save_yaml(path: Path, data: dict):
-    with open(path, "w") as f:
-        yaml.dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+def save_yaml(path: Path, data: dict) -> None:
+    target = Path(path).expanduser().resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode: int | None = None
+    if target.exists():
+        existing_mode = stat.S_IMODE(target.stat().st_mode)
+    fd: int | None
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = None
+            yaml.dump(
+                data,
+                f,
+                default_flow_style=False,
+                allow_unicode=True,
+                sort_keys=False,
+            )
+            f.flush()
+            os.fsync(f.fileno())
+        if existing_mode is not None:
+            os.chmod(tmp_name, existing_mode)
+        os.replace(tmp_name, target)
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def prompt_input(label: str, default: str = "", hide_default: bool = False) -> str:
@@ -128,6 +166,7 @@ def update_config_file(path: Path, model: dict, judge: dict,
 
 def run_interactive(config_dir: Path, api_key: str = None):
     """Run interactive configuration."""
+    config_dir = Path(config_dir).expanduser()
     print("=" * 60)
     print(" claw-eval Model Configuration")
     print("=" * 60)
@@ -187,7 +226,7 @@ def run_interactive(config_dir: Path, api_key: str = None):
 
 def run_cli(args):
     """Run CLI-based configuration."""
-    config_dir = Path(args.config_dir)
+    config_dir = Path(args.config_dir).expanduser()
 
     if not args.api_key:
         print("Error: --api-key is required in CLI mode", file=sys.stderr)
@@ -267,7 +306,7 @@ Examples:
     if has_cli_args:
         run_cli(args)
     else:
-        run_interactive(Path(args.config_dir), api_key=args.api_key)
+        run_interactive(Path(args.config_dir).expanduser(), api_key=args.api_key)
 
 
 if __name__ == "__main__":

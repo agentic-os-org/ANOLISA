@@ -28,32 +28,68 @@ Sets:
   9. gateway.port = 18789 (if not configured)
 """
 
+from __future__ import annotations
+
+import argparse
 import json
 import os
 import stat
 import tempfile
 from pathlib import Path
 
-OPENCLAW_CONFIG = Path.home() / ".openclaw" / "openclaw.json"
+
+def _initial_openclaw_config() -> Path:
+    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
+    if env_config:
+        return Path(env_config).expanduser()
+    return Path.home() / ".openclaw" / "openclaw.json"
+
+
+_INITIAL_OPENCLAW_CONFIG = _initial_openclaw_config()
+OPENCLAW_CONFIG = _INITIAL_OPENCLAW_CONFIG
 
 _ALLOWED_IMAGE_MIMES = ["image/jpeg", "image/png", "image/gif", "image/webp"]
 
 
-def write_config_atomically(config: dict, config_path: Path) -> None:
+def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
+    """Resolve openclaw.json path: explicit arg > patched global > env > default."""
+    if config_path is not None:
+        if isinstance(config_path, str):
+            stripped = config_path.strip()
+            if stripped:
+                return Path(stripped).expanduser()
+        else:
+            return Path(config_path).expanduser()
+    if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
+        return Path(OPENCLAW_CONFIG).expanduser()
+    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
+    if env_config:
+        return Path(env_config).expanduser()
+    return Path.home() / ".openclaw" / "openclaw.json"
+
+
+def write_config_atomically(config: dict, config_path: str | Path) -> None:
     """Publish a complete config without truncating the current file first."""
-    target = config_path.resolve()
+    target = Path(config_path).expanduser().resolve()
     mode = stat.S_IMODE(target.stat().st_mode)
+    fd: int | None
     fd, temporary_path = tempfile.mkstemp(
         prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as temporary_file:
+            fd = None
             json.dump(config, temporary_file, indent=2, ensure_ascii=False)
             temporary_file.flush()
             os.fsync(temporary_file.fileno())
         os.chmod(temporary_path, mode)
         os.replace(temporary_path, target)
     except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(temporary_path)
         except OSError:
@@ -61,8 +97,9 @@ def write_config_atomically(config: dict, config_path: Path) -> None:
         raise
 
 
-def main() -> None:
-    with open(OPENCLAW_CONFIG) as f:
+def main(config_path: str | Path | None = None) -> None:
+    resolved_config = resolve_openclaw_config_path(config_path)
+    with open(resolved_config, encoding="utf-8") as f:
         config = json.load(f)
 
     changes: list[str] = []
@@ -158,12 +195,22 @@ def main() -> None:
 
     # Publish only after the full serialization succeeds; OpenClaw may read
     # this file while the gateway is running.
-    write_config_atomically(config, OPENCLAW_CONFIG)
+    write_config_atomically(config, resolved_config)
 
-    print(f"Updated {OPENCLAW_CONFIG}:")
+    print(f"Updated {resolved_config}:")
     for c in changes:
         print(c)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(
+        description="Configure openclaw settings for ce-runner.",
+    )
+    parser.add_argument(
+        "--config",
+        "-c",
+        default=None,
+        help="Path to openclaw.json (default: $OPENCLAW_CONFIG or ~/.openclaw/openclaw.json)",
+    )
+    args = parser.parse_args()
+    main(args.config)
