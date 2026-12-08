@@ -449,6 +449,51 @@ def crawl_all_docs(reference_dir):
     
     return summary
 
+def _can_write_or_create_dir(path: Path) -> bool:
+    """Return True if path is a writable dir or can be created under a writable ancestor."""
+    candidate = path
+    while True:
+        try:
+            is_link = candidate.is_symlink()
+            exists = candidate.exists()
+        except OSError:
+            return False
+        if is_link and not exists:
+            return False
+        if exists:
+            try:
+                return candidate.is_dir() and os.access(candidate, os.W_OK)
+            except OSError:
+                return False
+        parent = candidate.parent
+        if parent == candidate:
+            return False
+        candidate = parent
+
+
+def _resolve_default_output_dir(
+    cache_dir: Optional[Path] = None,
+    static_dir: Optional[Path] = None,
+    script_dir: Optional[Path] = None,
+) -> Path:
+    """Select the default output directory, preferring a writable/creatable user cache."""
+    if cache_dir is None:
+        cache_dir = Path.home() / ".cache" / "anolisa" / "skills" / "anolisa-guide" / "reference"
+    if static_dir is None:
+        static_dir = Path("/usr/share/anolisa/skills/anolisa-guide/reference")
+    if script_dir is None:
+        script_dir = Path(__file__).parent
+
+    # 优先使用用户缓存目录（已存在且可写，或可从最近已存在的可写祖先目录创建）
+    if _can_write_or_create_dir(cache_dir):
+        return cache_dir
+    if static_dir.is_dir() and os.access(static_dir, os.W_OK):
+        # 缓存目录不可写，尝试静态目录（开发环境）
+        return static_dir
+    # 使用相对路径（开发环境）
+    return script_dir.parent / 'reference'
+
+
 def main(argv=None):
     """主函数"""
     import argparse
@@ -462,20 +507,7 @@ def main(argv=None):
         # 用户指定输出目录
         reference_dir = Path(args.output_dir)
     else:
-        # 默认使用用户缓存目录
-        cache_dir = Path.home() / ".cache" / "anolisa" / "skills" / "anolisa-guide" / "reference"
-        static_dir = Path("/usr/share/anolisa/skills/anolisa-guide/reference")
-        
-        # 优先使用用户缓存目录（用户权限可写）
-        if cache_dir.exists() or os.access(cache_dir.parent, os.W_OK):
-            reference_dir = cache_dir
-        elif static_dir.exists() and os.access(static_dir, os.W_OK):
-            # 缓存目录不可写，尝试静态目录（开发环境）
-            reference_dir = static_dir
-        else:
-            # 使用相对路径（开发环境）
-            script_dir = Path(__file__).parent
-            reference_dir = script_dir.parent / 'reference'
+        reference_dir = _resolve_default_output_dir()
     
     # 确保 reference 目录存在
     reference_dir.mkdir(parents=True, exist_ok=True)
