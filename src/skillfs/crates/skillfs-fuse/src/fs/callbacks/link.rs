@@ -378,17 +378,23 @@ impl SkillFs {
             }
         };
 
-        match std::os::unix::fs::symlink(target, &physical) {
-            Ok(()) => {
+        let result = self
+            .backing_leaf_path(&physical)
+            .and_then(|(_parent, path)| {
+                std::os::unix::fs::symlink(target, &path)?;
+                Ok(std::fs::symlink_metadata(&path).ok())
+            });
+        match result {
+            Ok(metadata) => {
                 let ino = self.inodes.allocate(&path_str, FileType::Symlink, parent);
                 self.inodes.remember(ino);
-                let attr = match std::fs::symlink_metadata(&physical) {
-                    Ok(meta) => {
+                let attr = match metadata {
+                    Some(meta) => {
                         let mut a = file_attr_from_metadata(&meta);
                         a.ino = ino;
                         a
                     }
-                    Err(_) => {
+                    None => {
                         let mut a = self.virtual_file_attr(0);
                         a.kind = FileType::Symlink;
                         a.ino = ino;
@@ -666,10 +672,14 @@ impl SkillFs {
         // operators can tell the rejection apart from an unimplemented
         // surface.  `ENOENT` and other stat errors fall through to a
         // `Failed` event preserving the underlying errno.
-        match std::fs::symlink_metadata(&src_physical) {
-            Ok(meta) if meta.file_type().is_file() => {
-                // OK — proceed to `hard_link` below.
-            }
+        let source = self
+            .backing_leaf_path(&src_physical)
+            .and_then(|(parent, path)| {
+                let meta = std::fs::symlink_metadata(&path)?;
+                Ok((parent, path, meta))
+            });
+        let (_source_parent, source_path) = match source {
+            Ok((parent, path, meta)) if meta.is_file() => (parent, path),
             Ok(_) => {
                 warn!(
                     op = "link",
@@ -709,21 +719,27 @@ impl SkillFs {
                 reply.error(err);
                 return;
             }
-        }
+        };
 
-        match std::fs::hard_link(&src_physical, &dst_physical) {
-            Ok(()) => {
+        let result = self
+            .backing_leaf_path(&dst_physical)
+            .and_then(|(_parent, path)| {
+                std::fs::hard_link(&source_path, &path)?;
+                Ok(std::fs::symlink_metadata(&path).ok())
+            });
+        match result {
+            Ok(metadata) => {
                 let dst_ino = self
                     .inodes
                     .allocate(&new_path_str, FileType::RegularFile, newparent);
                 self.inodes.remember(dst_ino);
-                let attr = match std::fs::symlink_metadata(&dst_physical) {
-                    Ok(meta) => {
+                let attr = match metadata {
+                    Some(meta) => {
                         let mut a = file_attr_from_metadata(&meta);
                         a.ino = dst_ino;
                         a
                     }
-                    Err(_) => {
+                    None => {
                         let mut a = self.virtual_file_attr(0);
                         a.ino = dst_ino;
                         a

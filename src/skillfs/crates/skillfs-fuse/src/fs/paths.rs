@@ -7,6 +7,7 @@
 //! downstream resolver naturally bypasses the FUSE over-mount.
 
 use skillfs_core::{SharedSkillStore, backing::BackingPath};
+use std::borrow::Cow;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -18,7 +19,6 @@ use crate::security::{
     inbox::{is_inbox_dir_name, is_valid_inbox_skill_name},
     lifecycle::is_reserved_lifecycle_name,
 };
-use crate::sys::{errno, open_dir_path};
 
 /// Selects whether installer-authorized live I/O targets a loaded skill or a
 /// source-root candidate that has not entered the store yet.
@@ -83,6 +83,30 @@ impl SkillFs {
         mode: u32,
     ) -> std::io::Result<std::fs::File> {
         BackingPath::new(&self.backing_root(path)?, path).open(flags, mode)
+    }
+
+    /// Pin the parent of an already resolved backing path for leaf operations.
+    pub(super) fn open_backing_parent(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<(std::fs::File, std::ffi::OsString)> {
+        let root = self.backing_root(path)?;
+        let (parent, leaf) = BackingPath::new(&root, path).open_parent()?;
+        Ok((parent, leaf.to_owned()))
+    }
+
+    /// Make an overlong backing pathname usable by path-based filesystem calls.
+    /// The caller keeps the returned parent fd alive while using its alias.
+    pub(super) fn backing_leaf_path<'a>(
+        &self,
+        path: &'a Path,
+    ) -> std::io::Result<(Option<std::fs::File>, Cow<'a, Path>)> {
+        if path.as_os_str().len() < libc::PATH_MAX as usize {
+            return Ok((None, Cow::Borrowed(path)));
+        }
+        let (parent, leaf) = self.open_backing_parent(path)?;
+        let alias = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd())).join(leaf);
+        Ok((Some(parent), Cow::Owned(alias)))
     }
 
     pub(super) fn backing_metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
@@ -334,79 +358,6 @@ impl SkillFs {
             ),
             _ => None,
         }
-    }
-
-    /// Open the physical parent directory of `fuse_path` and return both the
-    /// open fd and the leaf name suitable for an `*at` syscall. Used to
-    /// sidestep `PATH_MAX` on absolute physical paths whose total length
-    /// exceeds the kernel's userspace path-name limit: the parent itself
-    /// stays within `PATH_MAX` for any reachable leaf (because the leaf
-    /// component is at least one byte), so opening the parent succeeds and
-    /// the `*at` syscall only needs the short leaf component.
-    ///
-    /// Returns the FUSE-side errno on failure (parent unresolvable, parent
-    /// open failed, or leaf missing).
-    pub(super) fn open_parent_dir_for(
-        &self,
-        fuse_path: &str,
-    ) -> Result<(std::fs::File, std::ffi::OsString), i32> {
-        let path = Path::new(fuse_path);
-        let leaf = path
-            .file_name()
-            .map(|n| n.to_os_string())
-            .ok_or(libc::EINVAL)?;
-        let parent_fuse = path.parent().ok_or(libc::EINVAL)?;
-        let parent_physical = match self.parse_fuse_path(parent_fuse) {
-            PathType::SkillDir { skill_name } => self.skill_physical_dir(&skill_name),
-            PathType::InboxSkillDir { skill_name } => self.inbox_skill_dir(&skill_name),
-            PathType::SkillMd { skill_name } => {
-                self.skill_physical_dir(&skill_name).join("SKILL.md")
-            }
-            PathType::Passthrough {
-                skill_name,
-                relative_path,
-            } => self.skill_physical_dir(&skill_name).join(&relative_path),
-            PathType::InboxPassthrough {
-                skill_name,
-                relative_path,
-            } => self.inbox_skill_dir(&skill_name).join(&relative_path),
-            PathType::HermesMeta { name } => self.source_base().join(&name),
-            PathType::HermesMetaChild {
-                name,
-                relative_path,
-            }
-            | PathType::CategoryPassthrough {
-                name,
-                relative_path,
-            } => self.source_base().join(&name).join(&relative_path),
-            PathType::CategoryDir { category } => self.source_base().join(&category),
-            PathType::NestedSkillDir {
-                category,
-                skill_name,
-            } => self.source_base().join(&category).join(&skill_name),
-            PathType::NestedSkillMd {
-                category,
-                skill_name,
-            } => self
-                .source_base()
-                .join(&category)
-                .join(&skill_name)
-                .join("SKILL.md"),
-            PathType::NestedPassthrough {
-                category,
-                skill_name,
-                relative_path,
-            } => self
-                .source_base()
-                .join(&category)
-                .join(&skill_name)
-                .join(&relative_path),
-            PathType::SkillsDir | PathType::Root | PathType::InboxDir => self.source_base(),
-            PathType::Invalid => return Err(libc::ENOTDIR),
-        };
-        open_dir_path(&parent_physical)
-            .map(|f| (f, leaf))
-            .map_err(|e| errno(&e))
     }
 
     pub(super) fn is_staging_skill_root(&self, skill_name: &str) -> bool {
@@ -772,8 +723,11 @@ mod tests {
             source.path().join("demo")
         );
 
+        let backing = fs
+            .resolve_physical_path("/skills/demo/notes.txt")
+            .expect("resolve categorized backing path");
         let (parent, leaf) = fs
-            .open_parent_dir_for("/skills/demo/notes.txt")
+            .open_backing_parent(&backing)
             .expect("open categorized parent");
         assert_eq!(leaf, "notes.txt");
         let fd_path = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()));
