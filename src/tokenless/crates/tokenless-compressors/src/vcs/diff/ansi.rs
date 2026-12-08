@@ -73,9 +73,17 @@ fn split_line_ending(line: &str) -> (&str, &str) {
         (body, "\r\n")
     } else if let Some(body) = line.strip_suffix('\n') {
         (body, "\n")
+    } else if let Some(body) = line.strip_suffix('\r') {
+        (body, "\r")
     } else {
         (line, "")
     }
+}
+
+/// Returns true when `raw` (ignoring an optional trailing `\r`) ends with an ANSI SGR reset.
+pub(super) fn ends_with_reset_sgr(raw: &str) -> bool {
+    let (body, _) = split_line_ending(raw);
+    strip_one_trailing_reset(body).1
 }
 
 /// Strips at most one trailing SGR reset (`\x1b[m`, `\x1b[0m`, `\x1b[00m`).

@@ -404,12 +404,21 @@ fn is_format_patch_base_line(line: &str, at_eof: bool) -> bool {
     })
 }
 
+/// Parsed `diff --cc` or `diff --combined` section with Stage 1/2 metadata.
+pub(super) struct CombinedSection<'a> {
+    pub(super) end: usize,
+    pub(super) lines: Vec<Cow<'a, str>>,
+    pub(super) had_ansi: bool,
+    pub(super) ambiguous: bool,
+    pub(super) has_unterminated_eof: bool,
+}
+
 /// Validates and preserves one `diff --cc` or `diff --combined` section,
-/// stripping only framing SGR sequences. Returns `(end, cleaned, any_ansi, ambiguous_stage1)`.
+/// stripping only framing SGR sequences.
 pub(super) fn parse_combined_section<'a>(
     lines: &[&'a str],
     start: usize,
-) -> Option<(usize, Vec<Cow<'a, str>>, bool, bool)> {
+) -> Option<CombinedSection<'a>> {
     let raw_start = *lines.get(start)?;
     if !raw_start.ends_with('\n') || !is_combined_diff_start(raw_start) {
         return None;
@@ -436,7 +445,13 @@ pub(super) fn parse_combined_section<'a>(
             cleaned.push(line);
             cursor += 1;
             let residual = section_colored && cleaned.iter().any(|l| ansi::contains_sgr(l));
-            return Some((cursor, cleaned, any_ansi, residual));
+            return Some(CombinedSection {
+                end: cursor,
+                lines: cleaned,
+                had_ansi: any_ansi,
+                ambiguous: residual,
+                has_unterminated_eof: false,
+            });
         }
         if is_combined_meta_line(&line) {
             section_colored |= line_colored;
@@ -465,7 +480,13 @@ pub(super) fn parse_combined_section<'a>(
             return None;
         }
         let residual = section_colored && cleaned.iter().any(|l| ansi::contains_sgr(l));
-        return Some((cursor, cleaned, any_ansi, residual));
+        return Some(CombinedSection {
+            end: cursor,
+            lines: cleaned,
+            had_ansi: any_ansi,
+            ambiguous: residual,
+            has_unterminated_eof: false,
+        });
     }
 
     let first_hunk_at = count_leading_ats(ansi::strip_leading_sgr(lines[cursor]))?;
@@ -478,20 +499,22 @@ pub(super) fn parse_combined_section<'a>(
     }
 
     let mut saw_residual_sgr = cleaned.iter().any(|l| ansi::contains_sgr(l));
+    let mut has_unterminated_eof = false;
     while cursor < lines.len() && ansi::strip_leading_sgr(lines[cursor]).starts_with("@@@") {
-        let (next, hunk_lines, hunk_ansi, hunk_residual_sgr) =
-            parse_combined_hunk(lines, cursor, &mut section_colored)?;
-        any_ansi |= hunk_ansi;
-        saw_residual_sgr |= hunk_residual_sgr;
-        cleaned.extend(hunk_lines);
-        cursor = next;
+        let hunk = parse_combined_hunk(lines, cursor, &mut section_colored)?;
+        any_ansi |= hunk.had_ansi;
+        saw_residual_sgr |= hunk.ambiguous;
+        has_unterminated_eof |= hunk.has_unterminated_eof;
+        cleaned.extend(hunk.lines);
+        cursor = hunk.end;
     }
-    Some((
-        cursor,
-        cleaned,
-        any_ansi,
-        section_colored && saw_residual_sgr,
-    ))
+    Some(CombinedSection {
+        end: cursor,
+        lines: cleaned,
+        had_ansi: any_ansi,
+        ambiguous: section_colored && saw_residual_sgr,
+        has_unterminated_eof,
+    })
 }
 
 /// Validates a bare `diff -u` / `diff -ru` command header line.
@@ -672,11 +695,58 @@ fn find_combined_closing(text: &str, at_count: usize) -> Option<usize> {
         .find(|&i| bytes[i] == b' ' && bytes[i + 1..i + needed].iter().all(|&b| b == b'@'))
 }
 
+fn record_combined_prefix(
+    prefix: &[u8],
+    parent_actual: &mut [usize],
+    parent_counts: &[usize],
+    result_actual: &mut usize,
+    result_count: usize,
+) -> Option<bool> {
+    let mut saw_minus = false;
+    let mut saw_plus = false;
+    for &byte in prefix {
+        match byte {
+            b' ' => {}
+            b'-' => saw_minus = true,
+            b'+' => saw_plus = true,
+            _ => return None,
+        }
+    }
+    if saw_minus && saw_plus {
+        return None;
+    }
+    // Git combined diffs place `-` only for parents containing a deleted line;
+    // retained/added lines belong to the result and to parents marked with ` `.
+    if saw_minus {
+        for (actual, &byte) in parent_actual.iter_mut().zip(prefix) {
+            if byte == b'-' {
+                *actual += 1;
+            }
+        }
+    } else {
+        *result_actual += 1;
+        for (actual, &byte) in parent_actual.iter_mut().zip(prefix) {
+            if byte == b' ' {
+                *actual += 1;
+            }
+        }
+    }
+    if *result_actual > result_count
+        || parent_actual
+            .iter()
+            .zip(parent_counts)
+            .any(|(actual, expected)| actual > expected)
+    {
+        return None;
+    }
+    Some(saw_minus || saw_plus)
+}
+
 fn parse_combined_hunk<'a>(
     lines: &[&'a str],
     start: usize,
     section_colored: &mut bool,
-) -> Option<(usize, Vec<Cow<'a, str>>, bool, bool)> {
+) -> Option<CombinedSection<'a>> {
     let raw_header = *lines.get(start)?;
     let at_count = count_leading_ats(ansi::strip_leading_sgr(raw_header))?;
     let (cleaned_header, header_colored) = ansi::clean_hunk_header_line(raw_header, at_count);
@@ -692,9 +762,19 @@ fn parse_combined_hunk<'a>(
     let mut has_change = false;
     let mut last_had_content = false;
     let mut last_had_eof_marker = false;
+    let mut has_unterminated_eof = false;
 
     while parent_actual != parent_counts || result_actual != result_count {
         let raw = *lines.get(cursor)?;
+        let is_unterminated_eof = cursor + 1 == lines.len() && !raw.ends_with('\n');
+        if is_unterminated_eof
+            && (*section_colored || ansi::has_leading_sgr(raw))
+            && !ansi::ends_with_reset_sgr(raw)
+        {
+            // In a colored Git combined hunk, every complete line closes with an
+            // SGR reset; an unclosed final line is mid-line truncated.
+            return None;
+        }
         let (line, line_colored) =
             ansi::clean_hunk_body_line(raw, parents, *section_colored, ansi::DiffProducer::Git);
         *section_colored |= line_colored;
@@ -729,48 +809,43 @@ fn parse_combined_hunk<'a>(
             cursor += 1;
             continue;
         }
+        if is_unterminated_eof {
+            let trimmed_cr = line.strip_suffix('\r').unwrap_or(&line);
+            if trimmed_cr.len() < parents {
+                return None;
+            }
+            let prefix = &trimmed_cr.as_bytes()[..parents];
+            let is_change = record_combined_prefix(
+                prefix,
+                &mut parent_actual,
+                &parent_counts,
+                &mut result_actual,
+                result_count,
+            )?;
+            // Reject colored changed EOF lines whose payload is empty after
+            // stripping framing (e.g. truncation right after `\x1b[32m +\x1b[m`).
+            if *section_colored && is_change && trimmed_cr.len() == parents {
+                return None;
+            }
+            has_change |= is_change;
+            last_had_content = true;
+            last_had_eof_marker = false;
+            has_unterminated_eof = true;
+            out.push(line);
+            cursor += 1;
+            continue;
+        }
         if !line.ends_with('\n') || line.len() <= parents {
             return None;
         }
-        let prefix = &line.as_bytes()[..parents];
-        let mut saw_minus = false;
-        let mut saw_plus = false;
-        for &byte in prefix {
-            match byte {
-                b' ' => {}
-                b'-' => saw_minus = true,
-                b'+' => saw_plus = true,
-                _ => return None,
-            }
-        }
-        if saw_minus && saw_plus {
-            return None;
-        }
-        has_change |= saw_minus || saw_plus;
-        // Git combined diffs place `-` only for parents containing a deleted line;
-        // retained/added lines belong to the result and to parents marked with ` `.
-        if saw_minus {
-            for (actual, &byte) in parent_actual.iter_mut().zip(prefix) {
-                if byte == b'-' {
-                    *actual += 1;
-                }
-            }
-        } else {
-            result_actual += 1;
-            for (actual, &byte) in parent_actual.iter_mut().zip(prefix) {
-                if byte == b' ' {
-                    *actual += 1;
-                }
-            }
-        }
-        if result_actual > result_count
-            || parent_actual
-                .iter()
-                .zip(&parent_counts)
-                .any(|(actual, expected)| actual > expected)
-        {
-            return None;
-        }
+        let is_change = record_combined_prefix(
+            &line.as_bytes()[..parents],
+            &mut parent_actual,
+            &parent_counts,
+            &mut result_actual,
+            result_count,
+        )?;
+        has_change |= is_change;
         last_had_content = true;
         last_had_eof_marker = false;
         out.push(line);
@@ -794,5 +869,11 @@ fn parse_combined_hunk<'a>(
             cursor += 1;
         }
     }
-    has_change.then_some((cursor, out, any_ansi, saw_residual_sgr))
+    has_change.then_some(CombinedSection {
+        end: cursor,
+        lines: out,
+        had_ansi: any_ansi,
+        ambiguous: saw_residual_sgr,
+        has_unterminated_eof,
+    })
 }

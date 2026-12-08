@@ -96,6 +96,14 @@ impl DiffCompressor {
     ///
     /// When recovery or Stash is unavailable, only Stage 1 lossless cleanup runs
     /// with zero Stash writes. Invalid or incomplete diffs fail open unchanged.
+    /// When only the final hunk content line at EOF lacks a trailing newline
+    /// (for example when a host trims trailing `\n` from `Bash` stdout), Stage 1
+    /// stays strict and fails open while retrievable Stage 2 (with the untouched
+    /// original saved in Stash) retains the trailing suffix after the last change
+    /// contiguously and omits `[End diff]`. Colored EOF lines still enforce the
+    /// full Stage 2 zero-residual-SGR guard and fail open unless closed by a
+    /// framing reset with non-empty payload on changed lines (so truncation after
+    /// an internal reset such as `\x1b[32m+\x1b[m` always fails open).
     #[must_use]
     pub fn compress_with_recovery(
         &self,
@@ -106,7 +114,9 @@ impl DiffCompressor {
         let Some(parsed) = parse_and_render(input, true) else {
             return unchanged_outcome(input, 0);
         };
-        let stage1_eligible = parsed.ansi_stripped && !parsed.has_ambiguous_git_section;
+        let stage1_eligible = parsed.ansi_stripped
+            && !parsed.has_ambiguous_git_section
+            && !parsed.has_unterminated_eof;
         let cleaned = if stage1_eligible {
             parsed.stage1
         } else {
@@ -120,8 +130,8 @@ impl DiffCompressor {
             return stage1_or_unchanged(input, cleaned, lossless_ops, 0);
         } else if let Some(cropped) = parsed.cropped {
             (cropped, true)
-        } else if let Some(sign_split_clean) = parsed.stage2_sign_split_only {
-            (sign_split_clean, false)
+        } else if let Some(cleanup_only) = parsed.stage2_cleanup_only {
+            (cleanup_only, false)
         } else {
             return stage1_or_unchanged(input, cleaned, lossless_ops, 0);
         };
@@ -178,12 +188,13 @@ impl DiffCompressor {
 /// recovery key, it returns `None` when a colored Git section retains any
 /// unexplained SGR sequence after outer framing cleanup (such as `+`
 /// sign-split, custom `color.diff.*`, whitespace highlighting, or literal
-/// escapes inside a colored Git diff), when the input is not a supported diff,
-/// or when cropping does not shrink it.
+/// escapes inside a colored Git diff), when the final hunk content line lacks a
+/// trailing newline, when the input is not a supported diff, or when cropping
+/// does not shrink it.
 #[must_use]
 pub fn render(input: &str) -> Option<String> {
     let parsed = parse_and_render(input, true)?;
-    (!parsed.has_ambiguous_git_section)
+    (!parsed.has_ambiguous_git_section && !parsed.has_unterminated_eof)
         .then_some(parsed.cropped)
         .flatten()
 }
@@ -193,8 +204,9 @@ struct ParsedDiff {
     ansi_stripped: bool,
     has_ambiguous_git_section: bool,
     has_ambiguous_stage2_git: bool,
+    has_unterminated_eof: bool,
     cropped: Option<String>,
-    stage2_sign_split_only: Option<String>,
+    stage2_cleanup_only: Option<String>,
 }
 
 fn unchanged_outcome(input: &str, stash_errors: usize) -> DiffOutcome {
@@ -310,6 +322,7 @@ struct RenderState {
     stage2_sign_split_stripped: bool,
     has_ambiguous_git_section: bool,
     has_ambiguous_stage2_git: bool,
+    has_unterminated_eof: bool,
     baseline: String,
     output: String,
     baseline_cost: cost::Metrics,
@@ -327,6 +340,7 @@ impl RenderState {
             stage2_sign_split_stripped: false,
             has_ambiguous_git_section: false,
             has_ambiguous_stage2_git: false,
+            has_unterminated_eof: false,
             baseline: String::new(),
             output: String::new(),
             baseline_cost: cost::Metrics::measure(BASELINE_NOTICE),
@@ -354,25 +368,35 @@ impl RenderState {
     }
 
     fn finish(self) -> ParsedDiff {
+        // Never stamp a completion footer onto an input whose final hunk line
+        // lacked a trailing newline.
+        let footer = if self.has_unterminated_eof {
+            ""
+        } else {
+            "\n[End diff]"
+        };
         let cropped = if !self.optimize {
             self.baseline_changed
-                .then(|| format!("{BASELINE_NOTICE}\n{}\n[End diff]", self.baseline))
+                .then(|| format!("{BASELINE_NOTICE}\n{}{footer}", self.baseline))
         } else if !self.changed {
             None
         } else if self.output_cost.no_larger_than(self.baseline_cost) {
-            Some(format!("{OPTIMIZED_NOTICE}\n{}\n[End diff]", self.output))
+            Some(format!("{OPTIMIZED_NOTICE}\n{}{footer}", self.output))
         } else {
-            Some(format!("{BASELINE_NOTICE}\n{}\n[End diff]", self.baseline))
+            Some(format!("{BASELINE_NOTICE}\n{}{footer}", self.baseline))
         };
-        let stage2_sign_split_only =
-            (cropped.is_none() && self.stage2_sign_split_stripped).then_some(self.output);
+        let stage2_cleanup_only = (cropped.is_none()
+            && (self.stage2_sign_split_stripped
+                || (self.ansi_stripped && self.has_unterminated_eof)))
+            .then_some(self.output);
         ParsedDiff {
             stage1: self.stage1,
             ansi_stripped: self.ansi_stripped,
             has_ambiguous_git_section: self.has_ambiguous_git_section,
             has_ambiguous_stage2_git: self.has_ambiguous_stage2_git,
+            has_unterminated_eof: self.has_unterminated_eof,
             cropped,
-            stage2_sign_split_only,
+            stage2_cleanup_only,
         }
     }
 
@@ -577,55 +601,130 @@ impl RenderState {
             // header, followed by each validated body line and optional EOF marker.
             let mut hunk_lines: Vec<Cow<'_, str>> = vec![cleaned_header];
             // Store each physical content line with its optional EOF marker.
-            let mut units: Vec<(usize, usize)> = Vec::new();
+            let mut units: Vec<cost::HunkUnit> = Vec::new();
             let mut old_actual = 0usize;
             let mut new_actual = 0usize;
+            let mut unterminated_eof = false;
             cursor += 1;
             let body_start = cursor;
 
             while old_actual < old_count || new_actual < new_count {
                 let raw = *lines.get(cursor)?;
-                let (line, line_colored) =
-                    ansi::clean_hunk_body_line(raw, 1, *section_colored, producer);
-                *section_colored |= line_colored;
-                self.ansi_stripped |= line_colored;
-                residual_sgr.stage1 |= ansi::contains_sgr(&line);
-
                 let idx = hunk_lines.len();
-                if parse::is_blank_context(&line) {
-                    old_actual += 1;
-                    new_actual += 1;
-                    units.push((idx, idx + 1));
-                    hunk_lines.push(line);
-                } else {
-                    match line.as_bytes().first() {
-                        // Patch content lines always end with a newline; a missing
-                        // final newline in the source is encoded on the next line.
-                        Some(b' ') if line.ends_with('\n') => {
+                let is_unterminated_eof = cursor + 1 == lines.len() && !raw.ends_with('\n');
+                if is_unterminated_eof {
+                    // For colored diffs whose final `\n` was trimmed by a host,
+                    // require the final colored line to close with a framing SGR
+                    // reset so mid-line colored truncation fails open before
+                    // cleanup. Uncolored context lines in bare unified diffs
+                    // carry no SGR framing and stay verbatim.
+                    let needs_closing_reset = match producer {
+                        ansi::DiffProducer::Git => *section_colored || ansi::has_leading_sgr(raw),
+                        ansi::DiffProducer::BareUnified => ansi::has_leading_sgr(raw),
+                    };
+                    if needs_closing_reset && !ansi::ends_with_reset_sgr(raw) {
+                        return None;
+                    }
+                    let (line, line_colored) =
+                        ansi::clean_hunk_body_line(raw, 1, *section_colored, producer);
+                    *section_colored |= line_colored;
+                    self.ansi_stripped |= line_colored;
+                    residual_sgr.stage1 |= ansi::contains_sgr(&line);
+
+                    let trimmed_cr = line.strip_suffix('\r').unwrap_or(&line);
+                    let kind = match trimmed_cr.as_bytes().first() {
+                        Some(b' ') => {
                             old_actual += 1;
                             new_actual += 1;
-                            units.push((idx, idx + 1));
-                            hunk_lines.push(line);
+                            cost::LineKind::Context
                         }
-                        Some(b'-') if line.ends_with('\n') => {
-                            old_actual += 1;
-                            units.push((idx, idx + 1));
-                            hunk_lines.push(line);
-                        }
-                        Some(b'+') if line.ends_with('\n') => {
-                            new_actual += 1;
-                            units.push((idx, idx + 1));
-                            hunk_lines.push(line);
-                        }
-                        Some(b'\\') if parse::is_eof_marker(&line) => {
-                            let last = units.last_mut()?;
-                            if last.1 != last.0 + 1 {
+                        Some(b'-') => {
+                            // Reject empty-payload colored `-` at EOF so
+                            // truncation after an internal reset fails open.
+                            if *section_colored && trimmed_cr.len() == 1 {
                                 return None;
                             }
-                            last.1 = idx + 1;
-                            hunk_lines.push(line);
+                            old_actual += 1;
+                            cost::LineKind::Deleted
+                        }
+                        Some(b'+') => {
+                            // Reject empty-payload colored `+` at EOF so
+                            // truncation right after `\x1b[32m+\x1b[m` always
+                            // fails open instead of rendering a lone `+`.
+                            if *section_colored && trimmed_cr.len() == 1 {
+                                return None;
+                            }
+                            new_actual += 1;
+                            cost::LineKind::Added
                         }
                         _ => return None,
+                    };
+                    units.push(cost::HunkUnit {
+                        start: idx,
+                        end: idx + 1,
+                        kind,
+                    });
+                    hunk_lines.push(line);
+                    unterminated_eof = true;
+                    self.has_unterminated_eof = true;
+                } else {
+                    let (line, line_colored) =
+                        ansi::clean_hunk_body_line(raw, 1, *section_colored, producer);
+                    *section_colored |= line_colored;
+                    self.ansi_stripped |= line_colored;
+                    residual_sgr.stage1 |= ansi::contains_sgr(&line);
+
+                    if parse::is_blank_context(&line) {
+                        old_actual += 1;
+                        new_actual += 1;
+                        units.push(cost::HunkUnit {
+                            start: idx,
+                            end: idx + 1,
+                            kind: cost::LineKind::Context,
+                        });
+                        hunk_lines.push(line);
+                    } else {
+                        match line.as_bytes().first() {
+                            // Patch content lines always end with a newline; a missing
+                            // final newline in the source is encoded on the next line.
+                            Some(b' ') if line.ends_with('\n') => {
+                                old_actual += 1;
+                                new_actual += 1;
+                                units.push(cost::HunkUnit {
+                                    start: idx,
+                                    end: idx + 1,
+                                    kind: cost::LineKind::Context,
+                                });
+                                hunk_lines.push(line);
+                            }
+                            Some(b'-') if line.ends_with('\n') => {
+                                old_actual += 1;
+                                units.push(cost::HunkUnit {
+                                    start: idx,
+                                    end: idx + 1,
+                                    kind: cost::LineKind::Deleted,
+                                });
+                                hunk_lines.push(line);
+                            }
+                            Some(b'+') if line.ends_with('\n') => {
+                                new_actual += 1;
+                                units.push(cost::HunkUnit {
+                                    start: idx,
+                                    end: idx + 1,
+                                    kind: cost::LineKind::Added,
+                                });
+                                hunk_lines.push(line);
+                            }
+                            Some(b'\\') if parse::is_eof_marker(&line) => {
+                                let last = units.last_mut()?;
+                                if last.end != last.start + 1 {
+                                    return None;
+                                }
+                                last.end = idx + 1;
+                                hunk_lines.push(line);
+                            }
+                            _ => return None,
+                        }
                     }
                 }
                 if old_actual > old_count || new_actual > new_count {
@@ -639,13 +738,13 @@ impl RenderState {
                     ansi::clean_hunk_body_line(lines[cursor], 1, *section_colored, producer);
                 if parse::is_eof_marker(&candidate_eof) {
                     let last = units.last_mut()?;
-                    if last.1 != last.0 + 1 {
+                    if last.end != last.start + 1 {
                         return None;
                     }
                     *section_colored |= eof_colored;
                     self.ansi_stripped |= eof_colored;
                     let idx = hunk_lines.len();
-                    last.1 = idx + 1;
+                    last.end = idx + 1;
                     hunk_lines.push(candidate_eof);
                     cursor += 1;
                 }
@@ -653,7 +752,7 @@ impl RenderState {
 
             if !units
                 .iter()
-                .any(|(i, _)| hunk_lines[*i].starts_with(['+', '-']))
+                .any(|unit| unit.kind != cost::LineKind::Context)
             {
                 return None;
             }
@@ -691,17 +790,41 @@ impl RenderState {
                     .collect()
             };
             let hunk_strs: Vec<&str> = stage2_lines.iter().map(Cow::as_ref).collect();
+            if unterminated_eof
+                && *section_colored
+                && units
+                    .last()
+                    .is_some_and(|unit| unit.kind != cost::LineKind::Context)
+                && hunk_strs
+                    .last()
+                    .is_some_and(|last| last.strip_suffix('\r').unwrap_or(last).len() <= 1)
+            {
+                return None;
+            }
             if hunk_strs[1..].iter().any(|l| ansi::contains_sgr(l)) {
                 residual_sgr.stage2 = true;
             }
 
-            let keep: Vec<_> = (0..units.len())
+            let mut keep: Vec<_> = (0..units.len())
                 .map(|i| {
                     units[i.saturating_sub(2)..(i + 3).min(units.len())]
                         .iter()
-                        .any(|(j, _)| hunk_strs[*j].starts_with(['+', '-']))
+                        .any(|unit| unit.kind != cost::LineKind::Context)
                 })
                 .collect();
+            // Pin the trailing suffix from the final change through an
+            // unterminated EOF line so the tail is never cropped away and
+            // splitting never produces a change-less hunk that `git apply`
+            // rejects as corrupt.
+            if unterminated_eof
+                && let Some(last_change) = units
+                    .iter()
+                    .rposition(|unit| unit.kind != cost::LineKind::Context)
+            {
+                for flag in &mut keep[last_change..] {
+                    *flag = true;
+                }
+            }
             if !eligible || keep.iter().all(|v| *v) {
                 for line in &hunk_strs {
                     self.baseline.push_str(line);
@@ -726,9 +849,11 @@ impl RenderState {
                 let new_begin = new_pos;
                 let retained = keep[i];
                 while i < units.len() && keep[i] == retained {
-                    let line = hunk_strs[units[i].0];
-                    old_pos = old_pos.checked_add(usize::from(!line.starts_with('+')))?;
-                    new_pos = new_pos.checked_add(usize::from(!line.starts_with('-')))?;
+                    let unit = units[i];
+                    old_pos =
+                        old_pos.checked_add(usize::from(unit.kind != cost::LineKind::Added))?;
+                    new_pos =
+                        new_pos.checked_add(usize::from(unit.kind != cost::LineKind::Deleted))?;
                     i += 1;
                 }
                 if retained {
@@ -741,7 +866,7 @@ impl RenderState {
                     legacy_cost =
                         legacy_cost + cost::Metrics::measure(&head) + (costs[i] - costs[a]);
                     legacy.push_str(&head);
-                    legacy.extend(hunk_strs[units[a].0..units[i - 1].1].iter().copied());
+                    legacy.extend(hunk_strs[units[a].start..units[i - 1].end].iter().copied());
                 }
             }
             self.baseline.push_str(&legacy);
@@ -806,11 +931,12 @@ fn parse_git_document(lines: &[&str], state: &mut RenderState, header: &Regex) -
             cursor = state.process_git_section(lines, cursor, header)?;
             has_diff_section = true;
         } else if parse::is_combined_diff_start(line) {
-            let (end, cleaned, had_ansi, ambiguous) = parse::parse_combined_section(lines, cursor)?;
-            state.has_ambiguous_git_section |= ambiguous;
-            state.has_ambiguous_stage2_git |= ambiguous;
-            state.push_verbatim_cows(&cleaned, had_ansi);
-            cursor = end;
+            let combined = parse::parse_combined_section(lines, cursor)?;
+            state.has_ambiguous_git_section |= combined.ambiguous;
+            state.has_ambiguous_stage2_git |= combined.ambiguous;
+            state.has_unterminated_eof |= combined.has_unterminated_eof;
+            state.push_verbatim_cows(&combined.lines, combined.had_ansi);
+            cursor = combined.end;
             has_diff_section = true;
         } else if parse::is_submodule_notice(line) {
             let (cleaned, had_ansi) = ansi::clean_framing_line(line);
