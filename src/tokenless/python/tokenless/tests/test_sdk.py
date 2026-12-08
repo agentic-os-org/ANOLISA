@@ -140,7 +140,12 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
             AppliedOperation("browser_snapshot_reduction"),
             AppliedOperation.BROWSER_SNAPSHOT_REDUCTION,
         )
+        self.assertEqual(
+            AppliedOperation("vcs_status_reduction"),
+            AppliedOperation.VCS_STATUS_REDUCTION,
+        )
         self.assertEqual(ContentType("browser_snapshot"), ContentType.BROWSER_SNAPSHOT)
+        self.assertEqual(ContentType("vcs_status"), ContentType.VCS_STATUS)
         with self.assertRaises(ValueError):
             AppliedOperation("unknown_operation")
 
@@ -256,6 +261,7 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
                 "html_extraction_enabled",
                 "compression_enabled",
                 "browser_snapshot_enabled",
+                "vcs_status_enabled",
                 "rtk_rollout",
                 "exclude_commands",
             },
@@ -287,13 +293,16 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
                 "TOKENLESS_SEARCH_PATH_SHARING_ENABLED": "false",
                 "TOKENLESS_DIFF_COMPRESSION_ENABLED": "yes",
                 "TOKENLESS_HTML_EXTRACTION_ENABLED": "0",
+                "TOKENLESS_VCS_STATUS_ENABLED": "0",
             },
         ):
             sdk = self.sdk(rtk_enabled=False)
-            active = self.sdk(rtk_enabled=False, compression_enabled=True)
+            active = self.sdk(rtk_enabled=False, compression_enabled=True, vcs_status_enabled=True)
         self.assertFalse(sdk.config.search_path_sharing_enabled)
         self.assertTrue(sdk.config.diff_compression_enabled)
         self.assertFalse(sdk.config.html_extraction_enabled)
+        self.assertFalse(sdk.config.vcs_status_enabled)
+        self.assertTrue(active.config.vcs_status_enabled)
         content = json.dumps([{"id": i, "name": "record " * 20} for i in range(10)], indent=4)
         request = PostToolRequest(
             result_kind=ResultKind.TOOL,
@@ -326,6 +335,51 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
             TokenlessConfig(retrieve_tool_name="tenant-retrieve_2").retrieve_tool_name,
             "tenant-retrieve_2",
         )
+
+    async def test_vcs_status_is_lossless_and_kill_switch_gates_wire_values(self) -> None:
+        status_output = (
+            "On branch main\n"
+            "Your branch is ahead of 'origin/main' by 1 commit.\n"
+            '  (use "git push" to publish your local commits)\n\n'
+            "Changes not staged for commit:\n"
+            '  (use "git add <file>..." to update what will be committed)\n'
+            '  (use "git restore <file>..." to discard changes in working directory)\n'
+            "\tmodified:   crates/tokenless-runtime/src/entry.rs\n"
+            "\tmodified:   crates/tokenless-runtime/src/lib.rs\n"
+            "\tmodified:   crates/tokenless-runtime/src/tests.rs\n\n"
+            'no changes added to commit (use "git add" and/or "git commit -a")\n'
+        )
+        request = PostToolRequest(
+            result_kind=ResultKind.TOOL,
+            tool_name="Bash",
+            content=status_output,
+            status=ToolResultStatus.SUCCESS,
+            content_origin=ContentOrigin.COMMAND_OUTPUT,
+            output_optimization=OutputOptimization.NONE,
+            capabilities=PostToolCapabilities(
+                replace_output=True,
+                replace_with_text=True,
+                recovery=RecoveryMethod(),
+            ),
+            attribution=Attribution("test-agent", "vcs-status-session", "vcs-status-call"),
+            command="git status",
+        )
+        enabled_sdk = self.sdk(rtk_enabled=False)
+        disabled_sdk = self.sdk(rtk_enabled=False, vcs_status_enabled=False)
+
+        applied = await enabled_sdk.post_tool(request)
+        self.assertEqual(applied.disposition.value, "applied")
+        self.assertEqual(applied.content_type, ContentType.VCS_STATUS)
+        self.assertEqual(applied.applied_operations, (AppliedOperation.VCS_STATUS_REDUCTION,))
+        self.assertEqual(applied.recoverability.value, "lossless")
+        self.assertEqual(applied.stash_keys, ())
+        self.assertIn("M crates/tokenless-runtime/src/{entry.rs,lib.rs,tests.rs}", applied.output)
+
+        gated = await disabled_sdk.post_tool(request)
+        self.assertEqual(gated.disposition.value, "passthrough")
+        self.assertEqual(gated.content_type, ContentType.PLAIN_TEXT)
+        self.assertEqual(gated.applied_operations, ())
+        self.assertEqual(gated.output, status_output)
 
     async def test_mixed_content_environment_default_and_explicit_override(self) -> None:
         body = json.dumps([{"id": i, "name": "record " * 20} for i in range(10)], indent=4)

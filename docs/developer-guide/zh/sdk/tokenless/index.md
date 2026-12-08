@@ -312,6 +312,7 @@ config = TokenlessConfig(
 | `search_path_sharing_enabled` | `TOKENLESS_SEARCH_PATH_SHARING_ENABLED` | `True` |
 | `html_extraction_enabled` | `TOKENLESS_HTML_EXTRACTION_ENABLED` | `True` |
 | `diff_compression_enabled` | `TOKENLESS_DIFF_COMPRESSION_ENABLED` | `True` |
+| `vcs_status_enabled` | `TOKENLESS_VCS_STATUS_ENABLED` | `True` |
 | `mixed_content_enabled` | `TOKENLESS_MIXED_CONTENT_ENABLED` | `False` |
 | `browser_snapshot_enabled` | `TOKENLESS_BROWSER_SNAPSHOT_ENABLED` | `True` |
 | `rtk_rollout` *（自 `0.9.8` 起）* | `~/.tokenless/config.json` / `TOKENLESS_RTK_ROLLOUT` | `RtkRolloutConfig()`（`search`/`build_test`：`posttool_native`；`vcs`/`lint`/`cloud_net`：`pretool_rtk`） |

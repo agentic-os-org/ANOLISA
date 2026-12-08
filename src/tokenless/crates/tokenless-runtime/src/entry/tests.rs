@@ -122,6 +122,7 @@ fn options() -> EntryOptions {
         compression_enabled: true,
         search_path_sharing_enabled: true,
         diff_compression_enabled: false,
+        vcs_status_enabled: false,
         html_extraction_enabled: false,
         browser_snapshot_enabled: false,
         mixed_content_enabled: false,

@@ -112,13 +112,26 @@ class HookParity(unittest.TestCase):
             "diff_reduction": "diff --git a/f b/f\nindex 123..456 100644\n--- a/f\n+++ b/f\n"
             + "@@ -1,12 +1,12 @@\n" + (" " + "unchanged context " * 20 + "\n") * 10
             + "-old\n+new\n tail\n",
+            "vcs_status_reduction": (
+                "On branch feat/vcs-status\n"
+                "Your branch is ahead of 'origin/main' by 2 commits.\n"
+                '  (use "git push" to publish your local commits)\n\n'
+                "Changes not staged for commit:\n"
+                '  (use "git add <file>..." to update what will be committed)\n'
+                '  (use "git restore <file>..." to discard changes in working directory)\n'
+                "\tmodified:   crates/tokenless-runtime/src/entry.rs\n"
+                "\tmodified:   crates/tokenless-runtime/src/lib.rs\n"
+                "\tmodified:   crates/tokenless-runtime/src/tests.rs\n\n"
+                'no changes added to commit (use "git add" and/or "git commit -a")\n'
+            ),
         }
         agents = {**corpus.RESPONSE_AGENTS, "qwenwork": {"TOKENLESS_AGENT_ID": "qwenwork"},
                   "codex": {"TOKENLESS_AGENT_ID": "codex"}}
         with tempfile.TemporaryDirectory() as data:
             env = {**os.environ, "TOKENLESS_DATA_DIR": data, "TOKENLESS_COMPRESSION_ENABLED": "1",
                    "TOKENLESS_STATS_ENABLED": "0", "TOKENLESS_SLS_ENABLED": "0",
-                   "TOKENLESS_DIFF_COMPRESSION_ENABLED": "", "TOKENLESS_HTML_EXTRACTION_ENABLED": "1",
+                   "TOKENLESS_DIFF_COMPRESSION_ENABLED": "", "TOKENLESS_VCS_STATUS_ENABLED": "",
+                   "TOKENLESS_HTML_EXTRACTION_ENABLED": "1",
                    "TOKENLESS_SEARCH_PATH_SHARING_ENABLED": "1"}
             env.pop("TOKENLESS_STASH_DB", None)
             env.pop("TOKENLESS_STATS_DB", None)
