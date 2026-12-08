@@ -598,8 +598,12 @@ install_system_packages() {
         desc_parts+=("ffmpeg for TTS voice messages")
         pkgs+=("ffmpeg")
     fi
-    local description
-    description=$(IFS=" and "; echo "${desc_parts[*]}")
+    # "${arr[*]}" joins with only the first IFS character, so join by hand.
+    local description="${desc_parts[0]}"
+    local part
+    for part in "${desc_parts[@]:1}"; do
+        description+=" and $part"
+    done
 
     # ── macOS: brew ──
     if [ "$OS" = "macos" ]; then
