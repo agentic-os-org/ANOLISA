@@ -17,8 +17,8 @@ pub(crate) use collectors::{
     collect_configured_services, collect_cpu, collect_host, collect_kernel_signals, parse_df_p,
     parse_kernel_signals, parse_os_release_pretty_name, parse_proc_loadavg, parse_proc_meminfo,
     parse_proc_stat_cpu_cores, parse_proc_uptime_seconds, parse_systemctl_is_active,
-    run_health_command, CpuLoadFacts, DiskFacts, HealthCommandConfig, HealthCommandError,
-    HealthCommandOutput, KernelSignalFacts, MemoryFacts, ServiceStatusFact,
+    read_os_release, run_health_command, CpuLoadFacts, DiskFacts, HealthCommandConfig,
+    HealthCommandError, HealthCommandOutput, KernelSignalFacts, MemoryFacts, ServiceStatusFact,
 };
 pub(crate) use context::health_context_hint;
 pub(crate) use model::{
