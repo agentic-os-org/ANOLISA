@@ -83,5 +83,66 @@ class TestCrawlTimeoutBudget(unittest.TestCase):
         self.assertGreater(check_docs.TIMEOUT, worst_case)
 
 
+class TestMainFallbackBehavior(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name)
+        self.static_dir = self.root / "static"
+        self.cache_dir = self.root / "cache" / "reference"
+        write_cache(self.static_dir, datetime.now() - timedelta(days=30))
+
+    def test_stale_cache_crawl_failure_is_not_retried_twice(self):
+        write_cache(self.cache_dir, datetime.now() - timedelta(days=30))
+
+        with (
+            mock.patch.object(check_docs, "STATIC_DIR", self.static_dir),
+            mock.patch.object(check_docs, "CACHE_DIR", self.cache_dir),
+            mock.patch.object(check_docs, "run_crawl", return_value=False) as crawl_mock,
+        ):
+            rc = check_docs.main()
+
+        self.assertEqual(rc, 0)
+        crawl_mock.assert_called_once_with(self.cache_dir)
+
+    def test_uncreatable_cache_dir_falls_back_to_static_docs(self):
+        blocker = self.root / "cache"
+        blocker.write_text("not a directory", encoding="utf-8")
+
+        with (
+            mock.patch.object(check_docs, "STATIC_DIR", self.static_dir),
+            mock.patch.object(check_docs, "CACHE_DIR", self.cache_dir),
+            mock.patch.object(check_docs, "run_crawl", return_value=False) as crawl_mock,
+        ):
+            rc = check_docs.main()
+
+        self.assertEqual(rc, 0)
+        crawl_mock.assert_not_called()
+
+    def test_setup_env_force_unlinks_symlink_without_touching_target(self):
+        import setup_env
+
+        target_dir = self.root / "real_target"
+        target_dir.mkdir()
+        sentinel = target_dir / "keep.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        venv_link = self.root / "venv_link"
+        venv_link.symlink_to(target_dir)
+
+        with (
+            mock.patch.object(setup_env, "VENV_DIR", venv_link),
+            mock.patch.object(setup_env, "check_venv", return_value=False),
+            mock.patch.object(setup_env, "create_venv", return_value=True),
+            mock.patch.object(setup_env, "install_dependencies", return_value=True),
+            mock.patch.object(sys, "argv", ["setup_env.py", "--force"]),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                setup_env.main()
+
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertFalse(venv_link.is_symlink())
+        self.assertTrue(sentinel.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
