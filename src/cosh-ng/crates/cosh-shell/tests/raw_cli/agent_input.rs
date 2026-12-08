@@ -93,6 +93,49 @@ fn raw_cli_redacts_cjk_adjacent_secret_in_path_prompt_notice() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn raw_cli_path_prompt_notice_owns_fresh_line_across_pty_timing() {
+    use super::support::terminal_screen::TerminalSession;
+
+    let prompt = "打开./nonexistent-cosh-8760";
+    for delay in [
+        Duration::ZERO,
+        Duration::from_millis(1),
+        Duration::from_millis(20),
+    ] {
+        let mut session = TerminalSession::spawn("enhanced", 100);
+        if delay.is_zero() {
+            session.send(format!("{prompt}\n").as_bytes());
+        } else {
+            session.send(prompt.as_bytes());
+            std::thread::sleep(delay);
+            session.send(b"\n");
+        }
+        session.wait_screen("path prompt notice", |screen| {
+            screen.contents().contains("Agent input:")
+        });
+
+        let contents = session.screen().contents();
+        let raw = session.raw_output();
+        let rows = contents.lines().collect::<Vec<_>>();
+        let notice_row = rows
+            .iter()
+            .position(|row| row.contains("AI request"))
+            .unwrap_or_else(|| panic!("missing notice: {contents:?}"));
+        let echo_row = rows[..notice_row]
+            .iter()
+            .rposition(|row| row.trim_end() == "screen$")
+            .unwrap_or_else(|| panic!("missing submit prompt: {contents:?}; raw={raw:?}"));
+        assert_eq!(notice_row, echo_row + 1, "delay={delay:?}: {contents:?}");
+        assert!(
+            rows[notice_row].starts_with("╭ · AI request"),
+            "delay={delay:?}: notice must start at column zero: {contents:?}"
+        );
+        session.finish();
+    }
+}
+
+#[test]
 fn raw_cli_routes_slash_leading_path_prompt_in_one_input_batch() {
     let prompt = "/nonexistent-cosh-2913/SKILL.md 帮我读一下";
     let mut submission = prompt.as_bytes().to_vec();

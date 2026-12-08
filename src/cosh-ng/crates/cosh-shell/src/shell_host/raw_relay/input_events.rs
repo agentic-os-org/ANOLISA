@@ -353,17 +353,27 @@ pub(super) fn drain_raw_input_events<W: Write>(
                 input,
                 cwd,
                 sensitive,
+                hold_until_prompt_boundary,
             } => {
-                let session_id = parser.session_id.clone();
-                parser.push_intercept_event_with_routing(
-                    &session_id,
-                    input,
-                    Some(cwd),
-                    "path_prompt",
-                    None,
-                    false,
-                    sensitive,
-                )
+                if let Some(prompt_epoch) = hold_until_prompt_boundary {
+                    parser.push_path_prompt_intercept_at_prompt(
+                        input,
+                        cwd,
+                        sensitive,
+                        prompt_epoch,
+                    );
+                } else {
+                    let session_id = parser.session_id.clone();
+                    parser.push_intercept_event_with_routing(
+                        &session_id,
+                        input,
+                        Some(cwd),
+                        "path_prompt",
+                        None,
+                        false,
+                        sensitive,
+                    );
+                }
             }
             RawInputEvent::UserInterceptAtPrompt {
                 input,
