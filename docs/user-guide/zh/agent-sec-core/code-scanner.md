@@ -47,6 +47,8 @@ Daemon 读取 `AGENT_SEC_OLLAMA_MODEL`（默认 `warden`）及共享的
 `--timeout-ms` 可以主动缩短 client deadline。
 
 模型缺失、推理失败或输出不可解析时，会返回可解析的 `error` 结果并使 CLI 以非零状态退出。
+200 响应解析后的 JSON body 不是 chat 回复（数组、标量或缺少 `message.content` 的对象）时
+同样返回 `error` 结果，summary 会指明 body 形态，例如 `non-object chat response body: array`。
 模型返回 `DENY` 时，扫描成功并返回带有 `llm-judge` finding 的 `warn` 结果。
 
 ## 环境变量

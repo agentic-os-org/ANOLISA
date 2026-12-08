@@ -51,8 +51,11 @@ The CLI waits for the maximum legal daemon budget by default, while an explicit
 `--timeout-ms` can intentionally shorten the client deadline.
 
 A missing model, inference failure, or unparsable output returns a parseable
-`error` result and nonzero CLI exit. A model `DENY` verdict returns a successful
-`warn` result with the `llm-judge` finding.
+`error` result and nonzero CLI exit. A 200 response whose parsed JSON body is not
+a chat reply (an array, a scalar, or an object without `message.content`) is also
+an `error` result, and its summary names the body shape, for example
+`non-object chat response body: array`. A model `DENY` verdict returns a
+successful `warn` result with the `llm-judge` finding.
 
 ## Environment Variables
 

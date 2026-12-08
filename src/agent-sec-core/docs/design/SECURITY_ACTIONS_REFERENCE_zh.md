@@ -362,6 +362,16 @@ service backend/base URL/timeout 使用共享 model-service 配置。LLM mode �
 个字符的原始输出上下文。模型不可用或请求失败同样是 `error` verdict，不是 daemon
 protocol error。
 
+HTTP 200 的响应体还必须是已解析的 JSON chat 信封：顶层为对象、`message` 为对象、
+`message.content` 为字符串。响应体不是对象、缺少 `message` 或 `message` 不是对象、
+缺少 `content` 或 `content` 不是字符串时，同样产生 `error` verdict，但 summary 只
+报告信封中缺失或类型不符的部分及其 JSON 类型（例如
+`non-object chat response body: array`），不包含原始响应内容，也不会回退为空 summary。
+信封校验先于 verdict 解析，因此响应中出现 `PASS` 文本也不代表成功扫描。合法的字符串
+`content` 无法判定 verdict 时，仍保留最多 120 个字符的原始输出上下文。以上所有
+`error` 情况都沿用 success 为 false、exit_code 为 1、error_type 为 `CodeScanError`
+的 error 行，daemon RPC 信封本身仍成功返回；PASS/DENY 映射不变。
+
 ## 8. `prompt_scan`
 
 ### 8.1 Params
