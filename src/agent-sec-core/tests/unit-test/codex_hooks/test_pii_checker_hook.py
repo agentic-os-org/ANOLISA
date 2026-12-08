@@ -1142,3 +1142,25 @@ class TestFormatWarningMessage:
         assert "工具已经执行" in message
         assert "原始工具结果仍会进入模型上下文" in message
         assert "外部副作用不会撤销" in message
+
+
+def test_non_object_findings_fail_open(monkeypatch, capsys):
+    payload = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "hello"})
+    monkeypatch.setattr(pii_checker_hook, "_HOOK_ENABLED", True)
+    monkeypatch.setattr(pii_checker_hook, "_effective_policy", lambda: "block")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=json.dumps({"verdict": "deny", "findings": ["bad", 123, None]}),
+            stderr="",
+        ),
+    )
+
+    pii_checker_hook.main()
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
