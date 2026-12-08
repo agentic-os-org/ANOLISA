@@ -50,17 +50,19 @@ def _candidate_lines(summary: object) -> list[str] | None:
         return None
     rows: list[str] = []
     for target in targets:
-        rows.extend(
-            textwrap.wrap(
-                _display(target),
-                width=MAX_POLICY_WIDTH,
-                initial_indent=POLICY_INDENT if rows else "Requested permissions: ",
-                subsequent_indent=POLICY_INDENT,
-                break_long_words=False,
-                break_on_hyphens=False,
-            )
-        )
-    return rows if rows and all(len(row) <= MAX_POLICY_WIDTH for row in rows) else None
+        for row in textwrap.wrap(
+            _display(target),
+            width=MAX_POLICY_WIDTH,
+            initial_indent=POLICY_INDENT if rows else "Requested permissions: ",
+            subsequent_indent=POLICY_INDENT,
+            break_long_words=False,
+            break_on_hyphens=False,
+        ):
+            if len(row) > MAX_POLICY_WIDTH:
+                suffix = "…," if row.endswith(",") else "…"
+                row = row[: MAX_POLICY_WIDTH - len(suffix)] + suffix
+            rows.append(row)
+    return rows or None
 
 
 def _candidate_notice(policy: str, summary: object) -> str:
@@ -255,11 +257,11 @@ def prepare_authorized(input_data: dict[str, Any], command: str) -> dict[str, An
         projected = {
             key: output[key] for key in ("decision", "reason", "systemMessage")
         }
-        if source == "command" and output["decision"] != "ask":
-            projected["systemMessage"] += "\n" + _candidate_notice(
-                proposal["policy"], proposal.get("summary")
-            )
         if output["decision"] != "block":
+            if source == "command":
+                projected["systemMessage"] += "\n" + _candidate_notice(
+                    proposal["policy"], proposal.get("summary")
+                )
             specific = output.get("hookSpecificOutput")
             tool_input = (
                 specific.get("tool_input") if isinstance(specific, dict) else None
