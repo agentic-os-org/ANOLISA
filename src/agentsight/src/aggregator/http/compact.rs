@@ -61,7 +61,7 @@ impl HttpConnectionAggregator {
             .content_encoding()
             .is_some_and(|value| value.contains(','));
         let legacy_limit = super::MAX_COMPRESSED_SSE_BUFFER.min(self.max_sse_retained_bytes);
-        if !self.compact_sse && !qoder && !stacked {
+        if !self.compact_sse && !qoder && !stacked && !self.pipelined.contains_key(&id) {
             return Self::sse_entry_state_with_limit(response, legacy_limit);
         }
         match SseStream::new(response, self.max_sse_retained_bytes.max(1024)) {
