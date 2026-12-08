@@ -610,16 +610,17 @@ The Hook checks JSON `outcome`, independently of the exit code:
   block execution without a fixed-permission or unsandboxed fallback. Unknown
   script internals remain caveats and never automatically increase permissions.
 
-Cosh shows a `Requested permissions` summary with the governance notification
-when the sandbox does not ask for native approval. The summary shows paths,
+Cosh shows a `Requested permissions` summary in the governance notification
+when the sandbox allows the command. The approval prompt shows the final
+command. Open its details to review the summary and the PDP confirmation
+message. A blocked request shows the PDP message. The summary shows paths,
 programs, explicit forbids, and supported write-operation and working-directory
 conditions from the candidate. Paths under the command's working directory
-appear relative to it. If the summary cannot represent the candidate, the
-notification reports that the summary is unavailable. The sandbox approval
-prompt shows the final command and the PDP confirmation requirements. For a
-separate diagnostic invocation, use `--format cedar` with
-[`agent-sec-cli intent propose-command`](policy-cli.md) to inspect its Cedar and
-caveats.
+appear relative to it. An ellipsis marks a truncated path while the other
+targets remain visible. If the candidate cannot be summarized, the notification
+reports that the summary is unavailable. For a separate diagnostic invocation,
+run [`agent-sec-cli intent propose-command`](policy-cli.md) with `--format cedar`
+to inspect its Cedar and caveats.
 
 Candidates are requests, never PAP writes. PDP determines `effective_permissions`
 from the active policy set, bounded by the requested permissions. The Cedar mapping
