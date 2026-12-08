@@ -9,7 +9,7 @@ use std::path::Path;
 /// # Errors
 /// Returns errors before spawn or for malformed helper output.
 pub fn run(helper: &Path, spec: &ExecutionSpec) -> Result<ExecutionResult, PepError> {
-    run_with_options(helper, spec, LinuxSandboxOptions::default())
+    run_with_options(helper, spec, LinuxSandboxOptions::default(), false)
 }
 
 #[cfg(target_os = "linux")]
@@ -17,8 +17,9 @@ pub(crate) fn run_with_options(
     helper: &Path,
     spec: &ExecutionSpec,
     options: LinuxSandboxOptions,
+    bridge_socket_stdio: bool,
 ) -> Result<ExecutionResult, PepError> {
-    linux::run(helper, spec, options, false)
+    linux::run(helper, spec, options, false, bridge_socket_stdio)
 }
 
 #[cfg(target_os = "linux")]
@@ -27,7 +28,7 @@ pub(crate) fn preflight_landlock(
     spec: &ExecutionSpec,
     options: LinuxSandboxOptions,
 ) -> Result<(), PepError> {
-    let result = linux::run(helper, spec, options, true)?;
+    let result = linux::run(helper, spec, options, true, false)?;
     if let Some(error) = result.error {
         return Err(PepError::Unsupported(format!(
             "Landlock required preflight failed: {error}"
@@ -45,6 +46,7 @@ pub(crate) fn run_with_options(
     _helper: &Path,
     _spec: &ExecutionSpec,
     _options: LinuxSandboxOptions,
+    _bridge_socket_stdio: bool,
 ) -> Result<ExecutionResult, PepError> {
     Err(PepError::Unsupported("linux-sandbox requires Linux".into()))
 }
@@ -53,11 +55,12 @@ pub(crate) fn run_with_options(
 mod linux {
     use super::{ExecutionResult, ExecutionSpec, LinuxSandboxOptions, Path, PepError};
     use asc_sandbox_types::BackendStatus;
-    use rustix::fs::{MemfdFlags, SealFlags};
+    use rustix::fs::{FileType, MemfdFlags, SealFlags, fstat};
+    use rustix::net::{SocketAddrAny, SocketAddrUnix, getpeername, getsockname};
     use rustix::process::{Pid, Signal, kill_process, kill_process_group};
     use std::fs::File;
     use std::io::{BufRead as _, BufReader, IsTerminal as _, Read as _, Seek as _, Write as _};
-    use std::os::fd::AsRawFd as _;
+    use std::os::fd::{AsFd, AsRawFd as _};
     use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::sync::mpsc;
@@ -110,12 +113,7 @@ mod linux {
         }
     }
 
-    pub(super) fn run(
-        helper: &Path,
-        spec: &ExecutionSpec,
-        options: LinuxSandboxOptions,
-        preflight: bool,
-    ) -> Result<ExecutionResult, PepError> {
+    fn sealed_spec(spec: &ExecutionSpec, options: LinuxSandboxOptions) -> Result<File, PepError> {
         let fd = rustix::fs::memfd_create(
             "asc-execution",
             MemfdFlags::ALLOW_SEALING | MemfdFlags::CLOEXEC,
@@ -134,6 +132,17 @@ mod linux {
             SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
         )
         .map_err(io)?;
+        Ok(input)
+    }
+
+    pub(super) fn run(
+        helper: &Path,
+        spec: &ExecutionSpec,
+        options: LinuxSandboxOptions,
+        preflight: bool,
+        bridge_socket_stdio: bool,
+    ) -> Result<ExecutionResult, PepError> {
+        let input = sealed_spec(spec, options)?;
         let (read_fd, write_fd) =
             rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(io)?;
         // A foreground terminal must stay usable by interactive agents. We never
@@ -151,10 +160,18 @@ mod linux {
             .arg("--execution-spec-fd")
             .arg(input.as_raw_fd().to_string())
             .arg("--status-fd")
-            .arg(write_fd.as_raw_fd().to_string())
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
+            .arg(write_fd.as_raw_fd().to_string());
+        if bridge_socket_stdio {
+            if is_socket_pair(std::io::stdin())? {
+                command.stdin(Stdio::null());
+            }
+            if is_socket_pair(std::io::stdout())? {
+                command.stdout(Stdio::piped());
+            }
+            if is_socket_pair(std::io::stderr())? {
+                command.stderr(Stdio::piped());
+            }
+        }
         if !terminal {
             command.process_group(0);
         }
@@ -164,6 +181,14 @@ mod linux {
         )?;
         drop(input);
         drop(write_fd);
+        let stdout = child
+            .stdout
+            .take()
+            .map(|pipe| forward(pipe, std::io::stdout()));
+        let stderr = child
+            .stderr
+            .take()
+            .map(|pipe| forward(pipe, std::io::stderr()));
         let pid = i32::try_from(child.id())
             .ok()
             .and_then(Pid::from_raw)
@@ -184,6 +209,17 @@ mod linux {
         for message in receiver.try_iter() {
             handshake.accept(message);
         }
+        for output in [stdout, stderr].into_iter().flatten() {
+            if let Err(error) = output
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("sandbox output relay stopped")))
+            {
+                handshake
+                    .result
+                    .error
+                    .get_or_insert_with(|| format!("sandbox output relay failed: {error}"));
+            }
+        }
         let monitor = outcome?;
         if preflight {
             if handshake.result.error.is_none()
@@ -203,6 +239,63 @@ mod linux {
             }
         }
         Ok(handshake.result)
+    }
+
+    fn is_socket_pair(fd: impl AsFd) -> std::io::Result<bool> {
+        let fd = fd.as_fd();
+        match fstat(fd) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Socket => {}
+            Ok(_) | Err(rustix::io::Errno::BADF) => return Ok(false),
+            Err(error) => return Err(io(error)),
+        }
+        // Compare the kernel address directly. Converting an unnamed address to
+        // SocketAddrUnix can normalize it to an empty pathname in rustix.
+        let unnamed = SocketAddrAny::from(SocketAddrUnix::new_unnamed());
+        if getsockname(fd).map_err(io)? == unnamed
+            && getpeername(fd).map_err(io)?.as_ref() == Some(&unnamed)
+        {
+            Ok(true)
+        } else {
+            Err(std::io::Error::other(
+                "sandbox stdio socket is not an anonymous Unix socket pair",
+            ))
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn stdio_bridge_accepts_socket_pairs_and_preserves_ordinary_pipes() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (pipe, _writer) = rustix::pipe::pipe().unwrap();
+        let network = rustix::net::socket(
+            rustix::net::AddressFamily::INET,
+            rustix::net::SocketType::STREAM,
+            None,
+        )
+        .unwrap();
+        assert!(is_socket_pair(socket).unwrap());
+        assert!(!is_socket_pair(pipe).unwrap());
+        assert!(is_socket_pair(network).is_err());
+    }
+
+    fn forward(
+        mut input: impl std::io::Read + Send + 'static,
+        mut output: impl std::io::Write + Send + 'static,
+    ) -> std::thread::JoinHandle<std::io::Result<()>> {
+        std::thread::spawn(move || {
+            let mut buffer = [0; 8192];
+            loop {
+                let bytes = match input.read(&mut buffer) {
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                };
+                if bytes == 0 {
+                    return Ok(());
+                }
+                output.write_all(&buffer[..bytes])?;
+                output.flush()?;
+            }
+        })
     }
 
     fn read_status(file: File, sender: &mpsc::Sender<Result<BackendStatus, String>>) {

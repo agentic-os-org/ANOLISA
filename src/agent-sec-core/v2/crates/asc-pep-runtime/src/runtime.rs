@@ -183,6 +183,7 @@ impl PreparedInvocation {
             uuid::Uuid::new_v4().to_string(),
             asc_daemon_protocol::authorization::OsAuthorizationContext {
                 execution_id: uuid::Uuid::new_v4().to_string(),
+                shell_handoff: false,
                 agent: principal.clone(),
                 launch: CommandRequest::from(&launch),
                 requested_permissions: permissions.clone(),
@@ -247,9 +248,22 @@ impl PepRuntime {
         client: &dyn AuthorizationClient,
     ) -> Result<(PreparedInvocation, Decision), PepError> {
         let prepared = PreparedInvocation::new(principal, launch, provider)?;
+        let decision = self.authorize_prepared(&prepared, client)?;
+        Ok((prepared, decision))
+    }
+
+    /// Evaluates a pinned request, including its caller-supplied correlation ID if set.
+    /// # Errors
+    /// Rejects invalid requests, transport errors and decisions that do not bind the request.
+    pub fn authorize_prepared(
+        &self,
+        prepared: &PreparedInvocation,
+        client: &dyn AuthorizationClient,
+    ) -> Result<Decision, PepError> {
+        prepared.request.validate()?;
         let decision = client.evaluate(&prepared.request)?;
         verify_binding(&prepared.request, &decision, now()?)?;
-        Ok((prepared, decision))
+        Ok(decision)
     }
 
     /// Pins any new policy boundaries before handing the decision to an approval host.

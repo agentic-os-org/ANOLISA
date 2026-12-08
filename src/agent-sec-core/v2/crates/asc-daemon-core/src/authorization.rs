@@ -11,6 +11,9 @@ use asc_security_events::{EventResult, SecurityEvent};
 
 use crate::PeerCredentials;
 
+mod shell;
+use shell::ShellExecutor;
+
 const MAX_PENDING_DECISIONS: usize = 4096;
 const MAX_PENDING_PER_UID: usize = 128;
 // Receipts can arrive after the acceptance deadline because targets may run for hours.
@@ -43,6 +46,7 @@ struct PendingDecision {
     request: OsAuthorizationRequest,
     decision: Decision,
     accepted_at: Option<u64>,
+    shell_executor: Option<ShellExecutor>,
     execution: Option<ExecutionPlan>,
     // Retain the requirement after the one-time transfer consumes execution.
     accepted_backend: Option<BackendSelection>,
@@ -54,13 +58,22 @@ struct PendingDecision {
 
 impl PendingDecision {
     fn accept(&mut self, claim: &DecisionClaim, now: u64) -> Result<(), AuthorizationError> {
-        if self.accepted_at.is_some() || self.decision.expires_at <= now {
+        if self.accepted_at.is_some()
+            || self.decision.expires_at <= now
+            || (claim.phase == ClaimPhase::AcceptShell) != self.request.context.shell_handoff
+        {
             return Err(AuthorizationError::Conflict);
         }
         let execution = claim
             .execution
             .as_ref()
             .ok_or(AuthorizationError::InvalidArgument)?;
+        if claim.phase == ClaimPhase::AcceptShell
+            && (self.decision.verdict == DecisionVerdict::StepUp
+                || !execution.spec.launch.env.is_empty())
+        {
+            return Err(AuthorizationError::Conflict);
+        }
         self.decision
             .validate_execution(&execution.spec)
             .map_err(|_| AuthorizationError::Conflict)?;
@@ -69,6 +82,37 @@ impl PendingDecision {
         self.run_id.clone_from(&claim.run_id);
         self.accepted_at = Some(now);
         Ok(())
+    }
+
+    fn unclaimed_expired(&self, now: u64) -> bool {
+        self.request.context.shell_handoff
+            && !self.claimed
+            && !self.reporting
+            && self.failed_receipt.is_none()
+            && self.decision.expires_at <= now
+    }
+
+    fn execute(
+        &mut self,
+        peer: PeerCredentials,
+        phase: ClaimPhase,
+    ) -> Result<AcceptedAuthorization, AuthorizationError> {
+        if self.claimed || (phase == ClaimPhase::ExecuteShell) != self.request.context.shell_handoff
+        {
+            return Err(AuthorizationError::Conflict);
+        }
+        let accepted_at = self.accepted_at.ok_or(AuthorizationError::Conflict)?;
+        if self.request.context.shell_handoff {
+            self.shell_executor = Some(ShellExecutor::pin(peer)?);
+        }
+        let execution = self.execution.take().ok_or(AuthorizationError::Conflict)?;
+        self.claimed = true;
+        Ok(AcceptedAuthorization {
+            execution,
+            request: self.request.clone(),
+            decision: self.decision.clone(),
+            accepted_at,
+        })
     }
 }
 
@@ -111,6 +155,9 @@ impl AuthorizationService {
                 .lock()
                 .map_err(|_| AuthorizationError::Internal)?;
             pending.retain(|_, item| {
+                if item.request.context.shell_handoff {
+                    return !item.unclaimed_expired(now);
+                }
                 item.reporting
                     || item.accepted_at.is_some()
                     || item
@@ -147,6 +194,7 @@ impl AuthorizationService {
                 request: request.clone(),
                 decision: decision.clone(),
                 accepted_at: None,
+                shell_executor: None,
                 claimed: false,
                 run_id: None,
                 reporting: false,
@@ -168,12 +216,13 @@ impl AuthorizationService {
         claim: &DecisionClaim,
         now: u64,
     ) -> Result<ClaimResponse, AuthorizationError> {
+        let accepting = matches!(claim.phase, ClaimPhase::Accept | ClaimPhase::AcceptShell);
         if claim
             .run_id
             .as_ref()
             .is_some_and(|id| id.is_empty() || id.len() > 128)
             || claim.decision_id.len() > 256
-            || (claim.phase != ClaimPhase::Accept && claim.execution.is_some())
+            || (!accepting && claim.execution.is_some())
             || (!matches!(claim.phase, ClaimPhase::Accept | ClaimPhase::FinishRun)
                 && claim.run_id.is_some())
             || (claim.phase == ClaimPhase::FinishRun) != claim.decision_id.is_empty()
@@ -213,6 +262,14 @@ impl AuthorizationService {
         if item.owner != peer.uid() {
             return Err(AuthorizationError::Forbidden);
         }
+        if item.unclaimed_expired(now) {
+            pending.remove(&id);
+            return if finish {
+                Ok(response)
+            } else {
+                Err(AuthorizationError::Conflict)
+            };
+        }
         if finish && item.reporting {
             return Ok(response);
         }
@@ -225,7 +282,7 @@ impl AuthorizationService {
         {
             return Err(AuthorizationError::Conflict);
         }
-        if claim.phase == ClaimPhase::Accept {
+        if accepting {
             item.accept(claim, now)?;
             return Ok(response);
         }
@@ -244,19 +301,8 @@ impl AuthorizationService {
             self.record_terminal(&id, event)?;
             return Ok(response);
         }
-        if item.claimed {
-            return Err(AuthorizationError::Conflict);
-        }
-        let accepted_at = item.accepted_at.ok_or(AuthorizationError::Conflict)?;
-        let execution = item.execution.take().ok_or(AuthorizationError::Conflict)?;
-        item.claimed = true;
         let mut response = response;
-        response.authorization = Some(AcceptedAuthorization {
-            execution,
-            request: item.request.clone(),
-            decision: item.decision.clone(),
-            accepted_at,
-        });
+        response.authorization = Some(item.execute(peer, claim.phase)?);
         Ok(response)
     }
 
@@ -352,12 +398,18 @@ fn ensure_capacity(
     pending: &BTreeMap<String, PendingDecision>,
     owner: u32,
 ) -> Result<(), AuthorizationError> {
+    // Keep a bounded reserve for undelivered shell receipts, separately from live calls.
+    let (mut active, mut retained) = (0, 0);
+    for item in pending.values().filter(|item| item.owner == owner) {
+        if item.request.context.shell_handoff && (item.reporting || item.failed_receipt.is_some()) {
+            retained += 1;
+        } else {
+            active += 1;
+        }
+    }
     if pending.len() >= MAX_PENDING_DECISIONS
-        || pending
-            .values()
-            .filter(|entry| entry.owner == owner)
-            .count()
-            >= MAX_PENDING_PER_UID
+        || active >= MAX_PENDING_PER_UID
+        || active + retained >= 2 * MAX_PENDING_PER_UID
     {
         return Err(AuthorizationError::ResourceExhausted);
     }
@@ -626,6 +678,8 @@ mod tests {
         // New requests and cleanup cannot invalidate an invocation already waiting for approval.
         service.evaluate(peer(1000), &request, 200_000).unwrap();
         claim.execution = None;
+        claim.phase = ClaimPhase::ExecuteShell;
+        assert!(service.claim(peer(1000), &claim, 200_001).is_err());
         claim.phase = ClaimPhase::Execute;
         let accepted = service
             .claim(peer(1000), &claim, 200_001)
@@ -682,6 +736,232 @@ mod tests {
                 assert!(service.claim(peer(1000), &claim, 101).is_err());
             }
         }
+    }
+
+    fn shell_request() -> OsAuthorizationRequest {
+        let mut request = request();
+        request.context.shell_handoff = true;
+        request
+    }
+
+    #[test]
+    fn idle_sweep_releases_interrupted_and_unclaimed_shells_at_expiry() {
+        let (service, _, _) = setup(DecisionVerdict::Allow);
+        let peer = peer(1000);
+        // A direct PEP may still be running after the decision expires.
+        let direct = service.evaluate(peer, &request(), 100).unwrap();
+        for i in 1..MAX_PENDING_PER_UID {
+            let decision = service.evaluate(peer, &shell_request(), 100).unwrap();
+            if i % 2 == 0 {
+                let mut plan = execution(&decision);
+                plan.spec.launch.env.clear();
+                let claim = DecisionClaim {
+                    phase: ClaimPhase::AcceptShell,
+                    decision_id: decision.decision_id,
+                    execution: Some(plan),
+                    run_id: None,
+                };
+                service.claim(peer, &claim, 101).unwrap();
+            }
+        }
+        assert!(matches!(
+            service.evaluate(peer, &shell_request(), 159),
+            Err(AuthorizationError::ResourceExhausted)
+        ));
+        service.reap_shell_receipts(159).unwrap();
+        assert_eq!(service.pending.lock().unwrap().len(), MAX_PENDING_PER_UID);
+        service.reap_shell_receipts(160).unwrap();
+        assert_eq!(service.pending.lock().unwrap().len(), 1);
+        let mut late = receipt(&direct);
+        late.recorded_at = 161;
+        assert!(service.report(peer, &late).unwrap().recorded);
+        service.evaluate(peer, &shell_request(), 161).unwrap();
+    }
+
+    #[test]
+    fn idle_sweep_retries_a_preparation_failure_even_after_expiry() {
+        let (service, _, sink) = setup(DecisionVerdict::Allow);
+        let peer = peer(1000);
+        let decision = service.evaluate(peer, &shell_request(), 100).unwrap();
+        let mut failed = receipt(&decision);
+        failed.result = ExecutionResult {
+            error: Some("preflight failed".into()),
+            ..Default::default()
+        };
+        sink.fails.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            service.report(peer, &failed),
+            Err(AuthorizationError::Storage)
+        ));
+        sink.fails.store(false, Ordering::SeqCst);
+        service.reap_shell_receipts(decision.expires_at).unwrap();
+        assert!(service.pending.lock().unwrap().is_empty());
+        assert_eq!(
+            sink.events.lock().unwrap()[0].details["result"]["error"],
+            "preflight failed"
+        );
+    }
+
+    #[test]
+    fn expiring_handoffs_require_an_executable_decision_and_release_capacity() {
+        let (service, _, _) = setup(DecisionVerdict::StepUp);
+        let decision = service.evaluate(peer(1000), &shell_request(), 100).unwrap();
+        let mut plan = execution(&decision);
+        plan.spec.launch.env.clear();
+        let mut claim = DecisionClaim {
+            decision_id: decision.decision_id.clone(),
+            run_id: None,
+            phase: ClaimPhase::AcceptShell,
+            execution: Some(plan),
+        };
+        assert!(service.claim(peer(1000), &claim, 101).is_err());
+
+        let (service, _, _) = setup(DecisionVerdict::Allow);
+        let mut last = None;
+        for _ in 0..MAX_PENDING_PER_UID {
+            let decision = service.evaluate(peer(1000), &shell_request(), 100).unwrap();
+            claim.decision_id.clone_from(&decision.decision_id);
+            let mut plan = execution(&decision);
+            plan.spec.launch.env.clear();
+            claim.execution = Some(plan);
+            service.claim(peer(1000), &claim, 101).unwrap();
+            last = Some(decision);
+        }
+        assert!(service.evaluate(peer(1000), &request(), 159).is_err());
+        let decision = last.unwrap();
+        claim.execution = None;
+        claim.phase = ClaimPhase::Execute;
+        assert!(service.claim(peer(1000), &claim, 159).is_err());
+        claim.phase = ClaimPhase::ExecuteShell;
+        assert!(
+            service
+                .claim(peer(1000), &claim, decision.expires_at)
+                .is_err()
+        );
+        service
+            .evaluate(peer(1000), &request(), decision.expires_at)
+            .unwrap();
+        assert_eq!(service.pending.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn shell_handoff_leaves_environment_to_the_one_time_launcher() {
+        let (service, _, _) = setup(DecisionVerdict::Allow);
+        let launcher = PeerCredentials::new(1000, 1000, std::process::id());
+        let decision = service.evaluate(launcher, &shell_request(), 100).unwrap();
+        let mut claim = DecisionClaim {
+            decision_id: decision.decision_id.clone(),
+            run_id: None,
+            phase: ClaimPhase::AcceptShell,
+            execution: Some(execution(&decision)),
+        };
+        assert!(service.claim(peer(1000), &claim, 101).is_err());
+        claim.execution.as_mut().unwrap().spec.launch.env.clear();
+        claim.phase = ClaimPhase::Accept;
+        assert!(service.claim(peer(1000), &claim, 101).is_err());
+        claim.phase = ClaimPhase::AcceptShell;
+        service.claim(peer(1000), &claim, 101).unwrap();
+        claim.execution = None;
+        claim.phase = ClaimPhase::ExecuteShell;
+        let accepted = service
+            .claim(launcher, &claim, 102)
+            .unwrap()
+            .authorization
+            .unwrap();
+        assert!(accepted.execution.spec.launch.env.is_empty());
+        assert!(service.claim(peer(1000), &claim, 103).is_err());
+    }
+
+    fn claim_shell(service: &AuthorizationService, launcher: PeerCredentials) -> Decision {
+        let decision = service.evaluate(launcher, &shell_request(), 100).unwrap();
+        let mut plan = execution(&decision);
+        plan.spec.launch.env.clear();
+        let mut claim = DecisionClaim {
+            decision_id: decision.decision_id.clone(),
+            phase: ClaimPhase::AcceptShell,
+            execution: Some(plan),
+            run_id: None,
+        };
+        service.claim(launcher, &claim, 101).unwrap();
+        claim.phase = ClaimPhase::ExecuteShell;
+        claim.execution = None;
+        service.claim(launcher, &claim, 102).unwrap();
+        decision
+    }
+
+    #[test]
+    fn exited_shell_releases_quota_and_live_shell_outlives_decision_expiry() {
+        let (service, _, sink) = setup(DecisionVerdict::Allow);
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let launcher = PeerCredentials::new(1000, 1000, child.id());
+        let decisions: Vec<_> = (0..MAX_PENDING_PER_UID)
+            .map(|_| claim_shell(&service, launcher))
+            .collect();
+        service.reap_shell_receipts(100_000).unwrap();
+        assert!(sink.events.lock().unwrap().is_empty());
+        assert!(matches!(
+            service.evaluate(launcher, &request(), 100_000),
+            Err(AuthorizationError::ResourceExhausted)
+        ));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        service.reap_shell_receipts(100_001).unwrap();
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), MAX_PENDING_PER_UID);
+        assert!(events.iter().all(|event| {
+            event.pid == launcher.pid() && event.details["execution_outcome"] == "unknown"
+        }));
+        drop(events);
+        assert!(service.evaluate(launcher, &request(), 100_002).is_ok());
+        let replay = DecisionClaim {
+            decision_id: decisions[0].decision_id.clone(),
+            phase: ClaimPhase::ExecuteShell,
+            execution: None,
+            run_id: None,
+        };
+        assert!(service.claim(launcher, &replay, 100_002).is_err());
+    }
+
+    #[test]
+    fn failed_shell_receipts_release_active_quota_and_retry_the_exact_event() {
+        let (service, _, sink) = setup(DecisionVerdict::Allow);
+        let launcher = PeerCredentials::new(1000, 1000, std::process::id());
+        let mut decisions = Vec::new();
+        for _ in 0..MAX_PENDING_PER_UID {
+            decisions.push(claim_shell(&service, launcher));
+        }
+        sink.fails.store(true, Ordering::SeqCst);
+        for decision in &decisions {
+            assert!(matches!(
+                service.report(launcher, &receipt(decision)),
+                Err(AuthorizationError::Storage)
+            ));
+        }
+        let saved = service.pending.lock().unwrap()[&decisions[0].decision_id]
+            .failed_receipt
+            .clone()
+            .unwrap();
+        assert!(matches!(
+            service.reap_shell_receipts(200),
+            Err(AuthorizationError::Storage)
+        ));
+        assert!(service.evaluate(launcher, &request(), 201).is_ok());
+        let replay = DecisionClaim {
+            decision_id: decisions[0].decision_id.clone(),
+            phase: ClaimPhase::ExecuteShell,
+            execution: None,
+            run_id: None,
+        };
+        assert!(service.claim(launcher, &replay, 201).is_err());
+        sink.fails.store(false, Ordering::SeqCst);
+        service.reap_shell_receipts(202).unwrap();
+        service.reap_shell_receipts(203).unwrap();
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), MAX_PENDING_PER_UID);
+        assert!(events.contains(&saved));
     }
 
     #[test]

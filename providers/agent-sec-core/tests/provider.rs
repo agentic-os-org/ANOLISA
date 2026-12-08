@@ -19,6 +19,9 @@ mod user_pii;
 #[path = "provider/startup.rs"]
 mod startup;
 
+#[path = "provider/sandbox.rs"]
+mod sandbox;
+
 fn config() -> Value {
     json!({"version":1,"mode":"block","tools":{
         "shell":{"language":"bash","input_pointer":"/command"}
@@ -368,7 +371,8 @@ fn offline_methods_and_after_observation_do_not_need_the_daemon() {
             {"name":"scan_tool_input","events":["tool.before"],"effects":["observe","block"]},
             {"name":"scan_tool_output","events":["tool.after"],"effects":["observe","replace_result"]},
             {"name":"check_final_tool_output","events":["security.violation"],"effects":["observe","block"]},
-            {"name":"bind_session","events":["session.start","session.end"],"effects":["observe"]}
+            {"name":"bind_session","events":["session.start","session.end"],"effects":["observe"]},
+            {"name":"sandbox_bash","events":["tool.before"],"effects":["replace_input","block"]}
         ])
     );
     let validated = run(

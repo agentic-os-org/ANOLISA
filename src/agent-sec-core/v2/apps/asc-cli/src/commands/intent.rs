@@ -3,6 +3,7 @@
 mod command;
 mod credential;
 mod drift;
+pub(crate) use command::propose_shell_policy;
 mod render;
 
 use std::io::{self, Read as _, Write as _};

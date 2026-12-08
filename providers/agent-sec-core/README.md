@@ -7,6 +7,10 @@ the bridge; the corresponding component supplies the backend.
 
 The optional **bind_session** operation assigns durable session slots for Linux tool-thread attribution. [Session registry contract](../../docs/developer-guide/en/aw/providers/sec-core.md#bind-linux-tool-sessions).
 
+The `sandbox_bash` operation prepares per-call Bash permissions through AgentSecCore and
+returns an AW `replace_input` effect. See the [Bash sandbox guide](../../docs/user-guide/en/agent-sec-core/sandbox.md#sandbox-aw-bash-calls)
+for the Linux setup and Hermes and Pi example configurations.
+
 Select code tools with each Hook step's `match.tools`, using standard names such
 as `bash` or exact `native:<adapter>:<name>` selectors. Provider `config.tools`
 maps normalized `event.tool.name` values to inputs.
@@ -40,7 +44,7 @@ Pass `--transport daemon` (default `cli`) on `aw-provider-sec-core` to execute
 `scan_code`, `scan_prompt`, `scan_user_input`, `scan_tool_input`,
 `scan_tool_output`, and `check_final_tool_output` directly over `--socket`
 without spawning `agent-sec-cli`
-(`--cli` is optional unless `check_skill` is used; switch back to `--transport cli`
+(`--cli` is optional unless `check_skill` or `sandbox_bash` is used; switch back to `--transport cli`
 to roll back). See [Configuration and operation](../../docs/developer-guide/en/aw/providers/sec-core.md).
 
 Use [the tool PII example](examples/aw.tool-pii.yaml) for Qoder SDK or QwenPaw.

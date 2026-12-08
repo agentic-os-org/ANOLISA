@@ -29,6 +29,7 @@ pub use self::events::{EventsCommand, EventsRunError, EventsTransport};
 pub(crate) use self::gateway::GatewayCommand;
 pub(crate) use self::inject_credential::InjectCredentialCommand;
 pub use self::intent::IntentFailure;
+pub(crate) use self::intent::propose_shell_policy;
 pub use self::key::KeyCommand;
 pub use self::policy::DefaultPolicy;
 use self::policy::PolicyCommand;

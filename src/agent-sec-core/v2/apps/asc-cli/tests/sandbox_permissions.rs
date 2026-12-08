@@ -3,6 +3,9 @@
 
 use std::process::Command;
 
+#[path = "sandbox_permissions/shell_denial.rs"]
+mod shell_denial;
+
 #[test]
 fn json_and_cedar_reach_the_direct_backend_without_a_daemon() {
     run_script(DIRECT);

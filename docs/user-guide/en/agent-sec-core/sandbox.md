@@ -697,3 +697,79 @@ executor receipt arrived, the daemon records an unknown outcome and releases its
 Daemon restart invalidates in-memory handoffs. Abrupt termination can leave incomplete
 handoffs subject to the existing per-UID capacity limit. Receipt failure never reruns a
 completed target. Other Gateway/ACP execution paths are outside this integration.
+
+## Sandbox AW Bash calls
+
+One sec-core Provider can sandbox local Shell calls across harnesses. The tool must accept
+a string `command` argument, and the AW adapter must support replacing the input of that
+same call in `tool.before`.
+
+| Harness and tested version | Native tool | Sandbox coverage |
+| --- | --- | --- |
+| Hermes 0.23.1, local chat | [`terminal`](../../../../providers/agent-sec-core/examples/aw.hermes-bash-sandbox.yaml) | Eight Linux cases at `129c3a70c`. Native rules that match the original command text can miss it. |
+| Pi 1.3.0, SDK worker | [`bash`](../../../../providers/agent-sec-core/examples/aw.pi-bash-sandbox.yaml) | Same Provider and eight cases at `129c3a70c`. The current example runs the built-in tool's native before callback on the original command before contacting the Provider. |
+| Qoder CLI 1.1.64 | `Bash` | Ran in two working directories with an earlier Provider build |
+| Qoder Agent SDK 1.0.56, worker 1.1.78 | `Bash` | Ran in two working directories with that earlier build |
+| Claude Agent SDK for Python 0.2.88, bundled Claude Code 2.1.161 | `Bash` | Ran in two working directories with that earlier build |
+| AgentScope 2.0.6 | `Bash` | Ran in two working directories with that earlier build |
+| QwenPaw 2.2.2.post1 | `execute_shell_command` | Ran in two working directories with that earlier build |
+| OpenClaw, Codex, DeepSeek Harness | Local Shell | Unavailable through this integration. These AW adapters lack same-call input replacement |
+
+The December 8, 2026 Hermes and Pi runs used AW 0.2.4 and AgentSecCore 1.4.0. They covered policy denial,
+required approval (blocked), daemon outage, preparation timeout, sandbox startup failure,
+cancellation before claim, concurrent permission isolation and expired decisions.
+At `26bbe7798`, CLI and Provider tests also distinguished a confirmed denial receipt from a
+failed receipt acknowledgement. See the [PR validation record](https://github.com/agentic-os-org/ANOLISA/pull/11762).
+
+Build AW with same-call input replacement and use matched AgentSecCore daemon, CLI and Provider builds.
+Run the Provider and tool in the same Linux environment and Unix UID. AW starts the Provider in
+the bound working directory. The Provider uses that directory to authorize relative paths.
+The same Provider configuration can be used from another project. An explicit tool `workdir` must be
+an absolute path that resolves to the bound directory. The launcher checks its actual directory
+before execution. For Hermes 0.23.1 `chat --oneshot`, set `terminal.cwd` to the literal
+`${PWD}` in the Hermes profile and launch AW with `PWD` exported from the project directory.
+The internal Gateway resolves this value at startup. If a running Gateway is still bound to
+the previous project, AW rejects the session before the tool call.
+
+Enable the daemon's [command intent service](policy-cli.md), and publish policies permitting the
+selected adapter type and intended resources. The CLI requests permissions from the original command.
+The daemon retains the authorized launch and gives it to the caller once before the decision expires.
+The launcher passes the environment it receives from the native tool to the sandboxed Bash.
+This preserves the tool's PATH and credential filtering. The executable and its dependencies
+must still be accessible under the granted policy. Policy refusal, a required approval or a
+preparation failure stops the call. If a blocked call's receipt cannot be confirmed,
+`prepare-shell` exits with status 74 and the Provider returns `shell_denial_receipt_failed`
+to the AW Host. The AW Service journal groups Provider errors under `failure: provider`.
+
+For an integration, `agent-sec-cli sandbox prepare-shell` reads a JSON object on stdin containing
+`command`, absolute `cwd`, `agent_type` and a 64-digit hex `invocation_id`. A successful response
+contains `decision_id`. Run `agent-sec-cli sandbox execute-shell <decision_id>` with the same
+daemon socket and UID from the authorized working directory.
+If preparation is interrupted after authorization, or the native tool cancels before claiming the
+decision, the daemon automatically releases the unclaimed slot at expiry on its next maintenance pass.
+Once the launcher claims the decision, a running command can finish after the decision expires.
+The daemon tracks the launcher through Linux procfs. If it exits before reporting, the daemon
+records an unknown outcome and releases the execution slot. If receipt storage fails, the daemon
+keeps the original receipt in memory and retries delivery. A prolonged storage outage can fill
+the bounded receipt backlog and prevent new authorizations. The consumed decision cannot start a second execution.
+For launchers such as Pi that use Unix socket pairs for standard output, the supervisor relays
+stdout and stderr through ordinary pipes. The sandbox never inherits these sockets.
+The tool result can include sandbox diagnostics on stderr, such as the hardlink warning
+when specific paths are writable.
+
+List the Shell tools once in the step's `match.tools`. Give that list the YAML anchor
+`&shell_tools` and reference it in the Provider with `bash_sandbox: *shell_tools`, as in the
+examples. Use exact selectors. Empty lists and wildcards fail Provider validation.
+Set `on_error: block` on every applicable AW `tool.before` step. For Pi's built-in
+`bash`, put `sandbox_bash` last with `effects: [replace_input, block]`. A native
+before callback can veto the original command before the Provider prepares a decision.
+Put any original-input scans before this handoff. For Hermes, use `sandbox_bash` first
+with `effects: [replace_input]`. Subsequent steps receive the launcher command.
+
+- **Native command rules.** Hermes 0.23.1 local `terminal` checks the launcher command after
+  AW replaces the input. A rule that would deny the original command or require approval
+  based on its text can therefore miss it. Deployments that depend on these rules should leave
+  this step disabled for Hermes. [AW handoff tracking](https://github.com/agentic-os-org/ANOLISA/issues/10744)
+- **Hermes tool input PII checks.** A subsequent AW `scan_tool_input` step receives the rewritten
+  input. Personal data present only in the original `command` is outside that scan, even
+  with `pii.input_mode: block`.

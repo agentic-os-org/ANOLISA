@@ -225,6 +225,7 @@ test-sandbox-cli-coverage: ## Run the VM-only CLI cases, including the root Hook
 			jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable'); \
 		test -n "$$binary"; \
 		sudo env LLVM_PROFILE_FILE="$$LLVM_PROFILE_FILE" "$$binary" --exact hook_rereads_cedar_for_each_authorization_request; \
+		sudo env LLVM_PROFILE_FILE="$$LLVM_PROFILE_FILE" "$$binary" --ignored --exact shell_denial::blocked_shell_reports_unconfirmed_receipt_and_never_returns_a_launcher; \
 		sudo chown "$$(id -u):$$(id -g)" "$$CARGO_LLVM_COV_TARGET_DIR"/*.profraw; \
 		cp "$(abspath $(ASC_SANDBOX_HELPER))" "$$CARGO_LLVM_COV_TARGET_DIR/debug/linux-sandbox"; \
 		python3 ../tests/e2e/linux-sandbox/strict_cli.py "$$CARGO_LLVM_COV_TARGET_DIR/debug/agent-sec-cli"

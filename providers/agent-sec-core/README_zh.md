@@ -6,6 +6,10 @@
 
 可选的 **bind_session** 操作为 Linux 工具线程归属分配持久会话槽号。 [会话注册表约定](../../docs/developer-guide/zh/aw/providers/sec-core.md#绑定-linux-工具会话)。
 
+`sandbox_bash` 操作通过 AgentSecCore 为单次 Bash 调用准备沙箱权限，并返回 AW
+`replace_input` 效果。Linux 部署和 Hermes、Pi 示例配置见
+[AW Bash 沙箱指南](../../docs/user-guide/zh/agent-sec-core/sandbox.md#为-aw-的-bash-调用启用沙箱)。
+
 通过 Hook 步骤的 `match.tools` 选择代码工具，使用 `bash` 等标准名称或精确的
 `native:<adapter>:<name>` 选择器。Provider `config.tools` 按规范化的
 `event.tool.name` 映射输入。
@@ -31,7 +35,7 @@ Pi Coding Agent 常驻 worker 在 `input.submit` 复用 `check_skill` 校验本�
 
 在 `aw-provider-sec-core` 中传入 `--transport daemon`（默认 `cli`），即可不启动
 `agent-sec-cli` 子进程而直接经 `--socket` 执行 `scan_code`、`scan_prompt`、
-`scan_user_input`、`scan_tool_input` `scan_tool_output` 和 `check_final_tool_output`（仅在使用 `check_skill`
+`scan_user_input`、`scan_tool_input` `scan_tool_output` 和 `check_final_tool_output`（在使用 `check_skill` 或 `sandbox_bash`
 时仍需 `--cli`；切回 `--transport cli` 即可回退）。详见
 [配置与运行](../../docs/developer-guide/zh/aw/providers/sec-core.md)。
 

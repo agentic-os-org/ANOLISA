@@ -393,10 +393,11 @@ async fn run(
     if let Some(gateway) = gateway {
         dispatcher = dispatcher.with_gateway(gateway);
     }
-    let dispatcher = dispatcher.with_authorization(asc_daemon_core::AuthorizationService::new(
+    let authorization = Arc::new(asc_daemon_core::AuthorizationService::new(
         Arc::new(authorization),
         Arc::new(EventSinkAdapter::new(Arc::clone(&durable_sinks.security))),
     ));
+    let dispatcher = dispatcher.with_authorization(Arc::clone(&authorization));
     let dispatcher = Arc::new(asc_daemon::skillfs::SkillFsDispatcher::new(
         dispatcher,
         skillfs.clone(),
@@ -418,6 +419,7 @@ async fn run(
         shutdown.clone(),
     )
     .await;
+    let receipt_task = tokio::spawn(reap_shell_receipts(authorization, shutdown.clone()));
     let result = if admitted {
         report_startup("transport", startup_started);
         Some(
@@ -425,7 +427,7 @@ async fn run(
                 cli.bootstrap,
                 dispatcher,
                 Arc::new(JsonRejectionEncoder),
-                shutdown,
+                shutdown.clone(),
             )
             .await,
         )
@@ -435,6 +437,7 @@ async fn run(
         );
         None
     };
+    shutdown.request();
     signal_task.abort();
     health_task.abort();
     // Cancellation plus terminal join, concurrent with the worker drains
@@ -447,9 +450,10 @@ async fn run(
     // `abort()` cannot guarantee that: the blocking closure keeps running
     // past the abort.
     let stop = tokio::time::Instant::now() + RUNTIME_DRAIN_BUDGET;
-    let (retention_joined, runtimes_drained) = tokio::join!(
+    let (retention_joined, runtimes_drained, receipt_join) = tokio::join!(
         retention_task.shutdown_by(stop),
         drain_runtimes(skill_worker, discovery_registry, policy_runtime, stop),
+        tokio::time::timeout_at(stop, receipt_task),
     );
     // A retention join timeout degrades both final passes: the retention
     // task's blocking attempt covers both stores, so an orphaned pass may
@@ -469,9 +473,10 @@ async fn run(
         telemetry.report("asc-daemon: background worker drain failed or timed out");
         ExitCode::FAILURE
     };
-    if !retention_joined {
+    let stores_drained = retention_joined && matches!(receipt_join, Ok(Ok(())));
+    if !stores_drained {
         telemetry.report(
-            "asc-daemon: retention task did not terminate within the shared drain budget; skipping the final retention passes",
+            "agent-sec-daemon: store maintenance did not drain cleanly; skipping the final retention passes",
         );
         exit_code = ExitCode::FAILURE;
     }
@@ -483,10 +488,38 @@ async fn run(
         exit_code,
         Some(sinks::ShutdownPlan::new(
             durable_sinks,
-            retention_joined,
+            stores_drained,
             Some(final_pass_deadline.into_std()),
         )),
     )
+}
+
+async fn reap_shell_receipts(
+    service: Arc<asc_daemon_core::AuthorizationService>,
+    shutdown: ShutdownToken,
+) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
+        let service = Arc::clone(&service);
+        let result = tokio::task::spawn_blocking(move || {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| asc_daemon_core::AuthorizationError::Internal)?;
+            service.reap_shell_receipts(now.as_secs())
+        })
+        .await;
+        delay = if matches!(result, Ok(Ok(()))) {
+            Duration::from_secs(1)
+        } else {
+            tracing::warn!(?result, "failed to recover shell receipts");
+            Duration::from_secs(5)
+        };
+    }
 }
 
 /// Builds the production retention pass and starts its lifecycle, with the
