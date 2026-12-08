@@ -4,6 +4,7 @@
 
 import itertools
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -91,15 +92,21 @@ def test_output_file_never_overwrites_source_json(tmp_path, name):
 
 @pytest.mark.parametrize("alias", ["symlink", "hardlink"])
 def test_l3_companion_alias_cannot_be_overwritten(tmp_path, alias):
-    import os
-
     source = data(tmp_path)["l3"]
     destination = tmp_path / "tokenless-report_zh.md"
     save(destination, {"rows": []})
     original = destination.read_bytes()
     companion = source.with_name("lifecycle.json")
     if alias == "symlink":
-        companion.symlink_to(destination)
+        privilege_not_held = 1314
+        try:
+            companion.symlink_to(destination)
+        except OSError as error:
+            if getattr(error, "winerror", None) == privilege_not_held:
+                pytest.skip(
+                    f"Windows account cannot create symbolic links (error {error.winerror})"
+                )
+            raise
     else:
         os.link(destination, companion)
     args = parser().parse_args(["--l3", str(source), "--out", str(tmp_path)])
@@ -497,12 +504,7 @@ def test_multiple_l3_runs_attach_only_their_own_scores(tmp_path, reverse, score_
         "tokenless-report_zh.md"
     ]
     assert "75.0%" in text and ("25.0%" in text) is (score_count == 2)
-    script = Path(__file__).resolve().parents[1] / "generate_report.py"
-    result = subprocess.run(
-        [sys.executable, str(script), *arguments, "--out", str(tmp_path / "cli")],
-        capture_output=True,
-        text=True,
-    )
+    result = run_report_cli([*arguments, "--out", str(tmp_path / "cli")])
     assert result.returncode == 0, result.stderr
 
 
@@ -676,7 +678,6 @@ def score_import_fixture(tmp_path, wrong_source=False, empty=False):
 def test_mixed_score_directories_keep_scored_rows_and_directory_limits(
     tmp_path, reverse, unused_kind
 ):
-    import os
     from copy import deepcopy
 
     path, matching = score_import_fixture(tmp_path)
@@ -734,15 +735,10 @@ def test_mixed_score_directories_keep_scored_rows_and_directory_limits(
             row for row in rows if row.side == "tokenless" and row.sample == "scenario/other"
         )
         assert "模型测题来源运行与本报告不一致；不绑定或发布成绩" in unscored.notes
-    script = Path(__file__).resolve().parents[1] / "generate_report.py"
-    arguments = [sys.executable, str(script), "--l3", str(path), "--out", str(tmp_path / "cli")]
+    arguments = ["--l3", str(path), "--out", str(tmp_path / "cli")]
     for layer, directory in directories:
         arguments.extend(["--llm", f"{layer}={directory}"])
-    env = {
-        key: value for key, value in os.environ.items() if key in ("PATH", "HOME", "LANG", "TMPDIR")
-    }
-    env["REPORTGEN_SALT"] = "fixture-only-labels"
-    result = subprocess.run(arguments, env=env, text=True, capture_output=True, timeout=30)
+    result = run_report_cli(arguments, label_salt="fixture-only-labels")
     assert result.returncode == 0, result.stderr
     unused_index = 1 if reverse else 2
     assert f"L3 模型目录 {unused_index}" in result.stderr
@@ -783,15 +779,10 @@ def test_empty_l4_evidence_identifies_input_root_and_arm_without_paths(tmp_path)
 
 @pytest.mark.parametrize("empty", [False, True])
 def test_unused_score_directory_is_visible_in_cli_and_reports(tmp_path, empty):
-    import os
-
     path, scores = score_import_fixture(tmp_path, wrong_source=True, empty=empty)
-    script = Path(__file__).resolve().parents[1] / "generate_report.py"
     outputs = []
     for supplied in (False, True):
         arguments = [
-            sys.executable,
-            str(script),
             "--l3",
             str(path),
             "--out",
@@ -799,16 +790,11 @@ def test_unused_score_directory_is_visible_in_cli_and_reports(tmp_path, empty):
         ]
         if supplied:
             arguments.extend(["--llm", f"l3={scores}"])
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if key in ("PATH", "HOME", "LANG", "TMPDIR")
-        }
-        env["REPORTGEN_SALT"] = "fixture-only-labels"
-        result = subprocess.run(arguments, env=env, text=True, capture_output=True)
+        result = run_report_cli(arguments, label_salt="fixture-only-labels")
         assert result.returncode == 0, result.stderr
         assert ("未绑定" in result.stderr) is supplied
-        text = (tmp_path / str(supplied) / "tokenless-report_zh.md").read_text()
+        report_path = tmp_path / str(supplied) / "tokenless-report_zh.md"
+        text = report_path.read_text(encoding="utf-8")
         assert "91.0%" not in text
         assert ("显式提供的模型测题证据未绑定" in text) is supplied
         assert str(scores) not in result.stderr + text
@@ -828,20 +814,15 @@ def test_empty_score_rows_still_validate_directory_provenance(tmp_path, plan_sou
         save(scores / f"{name}.json", doc)
     with pytest.raises(ReportError, match="source_run"):
         attach(l3(path), [("l3", scores)])
-    script = Path(__file__).resolve().parents[1] / "generate_report.py"
-    result = subprocess.run(
+    result = run_report_cli(
         [
-            sys.executable,
-            str(script),
             "--l3",
             str(path),
             "--llm",
             f"l3={scores}",
             "--out",
             str(tmp_path / "cli"),
-        ],
-        capture_output=True,
-        text=True,
+        ]
     )
     assert result.returncode == 2 and "source_run" in result.stderr
 
@@ -870,6 +851,26 @@ def test_explicit_null_run_id_uses_recorded_id(tmp_path):
     save(metadata, {"run_id": None, "id": "recorded"})
     assert load(root)[0].source_run == digest("recorded")
     assert not any("运行标识未记录" in note for note in load(root)[0].notes)
+
+
+def run_report_cli(arguments, *, cwd=None, label_salt=None):
+    script = Path(__file__).resolve().parents[1] / "generate_report.py"
+    child_env = os.environ.copy()
+    if label_salt is not None:
+        inherited = {"PATH", "HOME", "LANG", "TMPDIR"}
+        if os.name == "nt":
+            inherited.update(("SYSTEMROOT", "TEMP", "TMP", "USERPROFILE"))
+        child_env = {key: value for key, value in child_env.items() if key in inherited}
+        child_env["REPORTGEN_SALT"] = label_salt
+    child_env["PYTHONIOENCODING"] = "utf-8"
+    return subprocess.run(
+        [sys.executable, str(script), *arguments],
+        cwd=cwd,
+        env=child_env,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=30,
+    )
 
 
 def save(path, document):
@@ -1200,19 +1201,14 @@ def test_matching_semantic_output_required(tmp_path, changed):
 
 def test_script_runs_outside_its_source_directory(tmp_path):
     inputs = data(tmp_path)
-    script = Path(__file__).resolve().parents[1] / "generate_report.py"
-    result = subprocess.run(
+    result = run_report_cli(
         [
-            sys.executable,
-            str(script),
             "--l1",
             str(inputs["l1"]),
             "--out",
             str(tmp_path / "output"),
         ],
         cwd=tmp_path,
-        capture_output=True,
-        text=True,
     )
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "output" / "tokenless-report_zh.md").is_file()
