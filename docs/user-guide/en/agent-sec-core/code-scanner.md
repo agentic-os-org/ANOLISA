@@ -54,6 +54,16 @@ A missing model, inference failure, or unparsable output returns a parseable
 `error` result and nonzero CLI exit. A model `DENY` verdict returns a successful
 `warn` result with the `llm-judge` finding.
 
+When the model reply is free text instead of JSON, the fallback only accepts
+`PASS` or `DENY` as standalone ASCII words, where a word character is
+`[A-Za-z0-9_]`. A reply that only embeds the token inside an underscore-joined
+fragment such as `PASS_` or `DENY_FLAG` is unparsable and returns the `error`
+result with a nonzero CLI exit. CJK text adjacent to the token is
+boundary-neutral and matches the Python CLI, so `PASS中文` still reads as
+`PASS`. The `error` result reports that the scanner could not decide; Agent
+hooks may still allow scanner failures, so it does not guarantee that every
+hook blocks execution.
+
 ## Environment Variables
 
 | Agent plugin | `CODE_SCANNER_HOOK_ENABLED` | `CODE_SCANNER_MODE` | `CODE_SCANNER_TIMEOUT` |

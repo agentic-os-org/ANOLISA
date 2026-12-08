@@ -49,6 +49,12 @@ Daemon 读取 `AGENT_SEC_OLLAMA_MODEL`（默认 `warden`）及共享的
 模型缺失、推理失败或输出不可解析时，会返回可解析的 `error` 结果并使 CLI 以非零状态退出。
 模型返回 `DENY` 时，扫描成功并返回带有 `llm-judge` finding 的 `warn` 结果。
 
+当模型回复为自由文本而非 JSON 时，回退解析只把 `PASS` 或 `DENY` 作为独立 ASCII 词元采纳，
+词字符为 `[A-Za-z0-9_]`。仅出现在 `PASS_`、`DENY_FLAG` 这类下划线连接片段中的词元不可解析，
+会返回 `error` 结果并使 CLI 以非零状态退出。与词元相邻的中文属于边界中性，行为与 Python CLI
+一致，`PASS中文` 仍按 `PASS` 处理。`error` 结果表示扫描器无法判定；Agent hook 仍可能放行
+扫描器故障，因此不保证所有 hook 都会阻断执行。
+
 ## 环境变量
 
 | Agent 插件 | `CODE_SCANNER_HOOK_ENABLED` | `CODE_SCANNER_MODE` | `CODE_SCANNER_TIMEOUT` |
