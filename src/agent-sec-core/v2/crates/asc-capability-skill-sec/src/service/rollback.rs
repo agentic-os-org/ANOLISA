@@ -274,7 +274,9 @@ impl SkillSecService {
                 for name in remove {
                     if !valid_backup_name(name) {
                         return Err(SkillSecError::Invalid(
-                            "rollback backup names must be rollback-<64 hex digits>".into(),
+                            "rollback backup names must be rollback-<64 lowercase hex digits>, \
+                             exactly as listed"
+                                .into(),
                         ));
                     }
                 }
@@ -388,8 +390,15 @@ fn intent_name(root: &SkillRoot) -> String {
 }
 
 fn valid_backup_name(name: &str) -> bool {
-    name.strip_prefix("rollback-")
-        .is_some_and(|suffix| suffix.len() == 64 && suffix.bytes().all(|c| c.is_ascii_hexdigit()))
+    // Copies are written with the lowercase hex digest, so an uppercase
+    // spelling could never match a listed name; reject it instead of
+    // validating it and then silently removing nothing.
+    name.strip_prefix("rollback-").is_some_and(|suffix| {
+        suffix.len() == 64
+            && suffix
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    })
 }
 
 fn replace_root(
@@ -915,6 +924,52 @@ mod tests {
     }
 
     #[test]
+    fn explicit_cleanup_rejects_uppercase_backup_names() {
+        // An uppercase spelling of a listed name must fail loudly: matching it
+        // case-sensitively would return success, removed=[], and leave the copy
+        // on disk, which an operator would read as a completed cleanup.
+        let (_temp, service, root) = fixture();
+        service
+            .certify(&root, "fixture", None, &json!([]), deadline())
+            .unwrap();
+        fs::write(root.io_dir.join("run.sh"), "edited before rollback\n").unwrap();
+        let result = service
+            .decide(
+                &root,
+                DecisionAction::Rollback,
+                Some("v000001"),
+                None,
+                deadline(),
+            )
+            .unwrap();
+        let backup = PathBuf::from(result["rollbackBackup"].as_str().unwrap());
+        let name = backup.file_name().unwrap().to_str().unwrap().to_owned();
+        let uppercase = format!(
+            "rollback-{}",
+            name.strip_prefix("rollback-").unwrap().to_ascii_uppercase()
+        );
+        assert_ne!(uppercase, name);
+
+        let refused = service
+            .backups(&root, std::slice::from_ref(&uppercase), deadline())
+            .unwrap_err();
+        assert!(
+            matches!(&refused, SkillSecError::Invalid(message) if message.contains("lowercase")),
+            "{refused:?}"
+        );
+        assert!(
+            backup.join("run.sh").exists(),
+            "the copy must remain on disk"
+        );
+
+        let cleaned = service
+            .backups(&root, std::slice::from_ref(&name), deadline())
+            .unwrap();
+        assert_eq!(cleaned["removed"], json!([name]));
+        assert!(!backup.exists());
+    }
+
+    #[test]
     fn explicit_cleanup_refuses_live_intent_and_unexpected_names() {
         let (_temp, service, root) = fixture();
         service
@@ -956,6 +1011,24 @@ mod tests {
                 "{name}"
             );
         }
+        let uppercase_live = format!(
+            "rollback-{}",
+            intent
+                .backup_name
+                .strip_prefix("rollback-")
+                .unwrap()
+                .to_ascii_uppercase()
+        );
+        assert!(
+            service
+                .backups(&root, std::slice::from_ref(&uppercase_live), deadline())
+                .is_err(),
+            "an uppercase spelling cannot be used to bypass the live-intent refusal"
+        );
+        assert!(
+            backups.path.join(&intent.backup_name).exists(),
+            "the live intent's copy survives the rejected uppercase spelling"
+        );
 
         // An older, unreferenced copy can be removed even while recovery state exists.
         let older = format!("rollback-{}", "0".repeat(64));

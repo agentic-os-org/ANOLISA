@@ -537,8 +537,8 @@ agent-sec-cli skill-ledger backups /path/to/skill
 agent-sec-cli skill-ledger backups /path/to/skill --remove rollback-<64 hex>
 ```
 
-`--remove` 只接受列表输出的确切 `rollback-<64 hex>` 名称；活跃回滚意图引用的副本会被拒绝，
-删除不可撤销。
+`--remove` 只接受列表输出的确切小写 `rollback-<64 hex>` 名称（大写 hex 会被明确拒绝，
+不会静默无操作）；活跃回滚意图引用的副本会被拒绝，删除不可撤销。
 
 注意：hook 的 `ask` 确认只允许本次宿主操作继续，不等价于 Skill Ledger 的 `allow`。只有 `decide` 会改变后续 activation target。
 
