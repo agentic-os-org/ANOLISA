@@ -1429,17 +1429,23 @@ fn make_snippet(body: &str, needle: &str, radius: usize) -> String {
     s
 }
 
-/// Normalize raw query terms, retaining dots in filenames and version numbers.
-/// The returned terms must be quoted before use in an FTS5 MATCH expression.
-/// `-` is dropped because FTS5 interprets a leading `-` as the NOT
-/// operator, so naïvely keeping it would silently invert match intent
-/// (`hello-world` → match docs containing "hello" but NOT "world").
+/// Normalize raw query terms, retaining dots in filenames and version numbers
+/// and hyphens inside a term (`hello-world`, `v1.2.3-rc1`).
+/// The returned terms must be quoted before use in an FTS5 MATCH expression:
+/// inside a quoted literal `-` is plain text, not the NOT operator, and the
+/// trigram index stores it like any other character. Leading and trailing
+/// hyphens are trimmed as a query-intent policy: someone typing `-foo` usually
+/// means negation, not a literal edge hyphen. The trimmed term is a substring
+/// of the untrimmed one, so the trim never loses a match; it only gives up
+/// the ability to require an edge hyphen.
 fn sanitize_fts_query(q: &str) -> String {
     q.split_whitespace()
         .map(|t| {
             t.chars()
-                .filter(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
+                .filter(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
                 .collect::<String>()
+                .trim_matches('-')
+                .to_string()
         })
         .filter(|t| !t.is_empty())
         .collect::<Vec<_>>()
@@ -1592,6 +1598,87 @@ mod tests {
             assert_eq!(hits.len(), 1, "existing memory must match {query:?}");
             assert_eq!(hits[0].path, "notes/deployment.md");
         }
+    }
+
+    #[test]
+    fn literal_search_recalls_hyphenated_terms() {
+        let mut store = BM25Store::open_in_memory().unwrap();
+        store
+            .upsert(
+                "notes/release.md",
+                100,
+                80,
+                "deploy hello-world and v1.2.3-rc1 today",
+                None,
+            )
+            .unwrap();
+        store
+            .upsert("notes/other.md", 100, 80, "hello there, small world", None)
+            .unwrap();
+        for query in ["hello-world", "v1.2.3-rc1"] {
+            let hits = store.search(query, 10, true).unwrap();
+            assert_eq!(
+                hits.iter().map(|hit| hit.path.as_str()).collect::<Vec<_>>(),
+                vec!["notes/release.md"],
+                "a hyphenated term must match only the literal text {query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_search_does_not_treat_hyphens_as_operators() {
+        let mut store = BM25Store::open_in_memory().unwrap();
+        store
+            .upsert("a.md", 100, 40, "rust-lang ownership", None)
+            .unwrap();
+        store
+            .upsert("apart.md", 100, 40, "rust and lang appear apart", None)
+            .unwrap();
+        // A hyphen inside a quoted literal must not act as the FTS5 NOT
+        // operator, and the term must not be split into `rust` AND `lang`.
+        let hits = store.search("rust-lang", 10, true).unwrap();
+        assert_eq!(
+            hits.iter().map(|hit| hit.path.as_str()).collect::<Vec<_>>(),
+            vec!["a.md"]
+        );
+        // Edge hyphens are trimmed, so these still match the plain term.
+        for query in ["-ownership", "ownership-"] {
+            let hits = store.search(query, 10, true).unwrap();
+            assert_eq!(hits.len(), 1, "query {query:?} must match a.md");
+        }
+    }
+
+    #[test]
+    fn sanitize_fts_query_keeps_interior_hyphens_only() {
+        assert_eq!(sanitize_fts_query("a-b -c d-"), "a-b c d");
+        assert_eq!(sanitize_fts_query("a--b"), "a--b");
+        assert_eq!(sanitize_fts_query("-foo- bar"), "foo bar");
+        assert_eq!(sanitize_fts_query("v1.2.3-rc1"), "v1.2.3-rc1");
+        // Hyphen-only input normalizes to nothing, which search_scoped turns
+        // into an empty result instead of an empty literal reaching MATCH.
+        assert_eq!(sanitize_fts_query("-"), "");
+        assert_eq!(sanitize_fts_query("-- -"), "");
+    }
+
+    #[test]
+    fn detect_conflicts_recalls_hyphenated_terms() {
+        let mut s = BM25Store::open_in_memory_with(0.01, 0.3, true).unwrap();
+        s.upsert(
+            "release.md",
+            100,
+            50,
+            "deploy hello-world and v1.2.3-rc1 today",
+            None,
+        )
+        .unwrap();
+        // Both parts present but apart: a split-on-hyphen query would match.
+        s.upsert("split.md", 100, 50, "release v1.2.3 and rc1 notes", None)
+            .unwrap();
+        let conflicts = s.detect_conflicts("v1.2.3-rc1", -2.0).unwrap();
+        assert_eq!(
+            conflicts.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+            vec!["release.md"]
+        );
     }
 
     #[test]
