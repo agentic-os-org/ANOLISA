@@ -65,6 +65,9 @@ operation ID 时返回已记录的结果。达到上限时，新的 guarded roll
 workspace generation 的 `Succeeded` receipt。`Started`、`Unknown` receipt 以及产生
 当前 generation 的 receipt 不会被淘汰；只剩这些时，请求在 backend 运行前以
 `EvidenceCapacityReached` 拒绝。
+已准入的回滚如果在 backend 真正回滚之前被拒绝（例如 `DiffMismatch`、复核时的
+`GenerationMismatch` 或 `InsufficientSpace`），被淘汰的 receipt 会在撤销预留的同一次
+持久化写入中写回，失败的尝试不会消耗 receipt。
 
 被淘汰后，该操作的 `--result` 查询返回 `evidence: null`。这只表示 daemon 不再持有
 receipt：它与从未记录无法区分，也不能证明回滚没有执行。重放原始请求会以

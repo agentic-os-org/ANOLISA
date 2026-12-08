@@ -88,6 +88,11 @@ check passes, the daemon evicts `Succeeded` receipts whose
 operation ID first. `Started` and `Unknown` receipts and the receipt that
 produced the live generation are never evicted; if only those remain, the
 request is rejected with `EvidenceCapacityReached` before the backend runs.
+If an admitted rollback is then rejected before the backend rolls anything
+back (for example `DiffMismatch`, `GenerationMismatch` on revalidation, or
+`InsufficientSpace`), the evicted receipts are written back in the same
+durable save that drops the reservation, so a failed attempt consumes no
+receipt.
 
 After eviction, a `--result` query for that operation returns
 `evidence: null`. This only means that no receipt is held: it cannot be told

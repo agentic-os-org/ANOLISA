@@ -534,6 +534,16 @@ pub(crate) async fn rollback(
         caller_uid,
         outcome: GuardedRollbackOutcomeV2::Started,
     };
+    // Receipts evicted to make room go back into the index if the rollback is
+    // aborted before the backend runs: nothing was rolled back, so a failed
+    // attempt must not consume history.
+    let evicted: Vec<_> = workspace
+        .index
+        .guarded_rollbacks
+        .iter()
+        .filter(|(id, _)| !started_index.guarded_rollbacks.contains_key(*id))
+        .map(|(id, evidence)| (id.clone(), evidence.clone()))
+        .collect();
     started_index
         .guarded_rollbacks
         .insert(operation_id.to_string(), evidence.clone());
@@ -556,7 +566,14 @@ pub(crate) async fn rollback(
                 GuardedRollbackRejectionCodeV2::WriteLockConflict,
                 format!("failed to detach the old write watcher: {error:#}"),
             );
-            return abort_reserved_rollback(state, &mut workspace, operation_id, response).await;
+            return abort_reserved_rollback(
+                state,
+                &mut workspace,
+                operation_id,
+                &evicted,
+                response,
+            )
+            .await;
         }
     };
 
@@ -573,7 +590,8 @@ pub(crate) async fn rollback(
     )
     .await
     {
-        return abort_reserved_rollback(state, &mut workspace, operation_id, *response).await;
+        return abort_reserved_rollback(state, &mut workspace, operation_id, &evicted, *response)
+            .await;
     }
     let generation = match state.backend.live_generation(ws_id).await {
         Ok(generation) => generation,
@@ -582,7 +600,14 @@ pub(crate) async fn rollback(
                 GuardedRollbackRejectionCodeV2::DaemonNotReady,
                 format!("failed to revalidate live workspace generation: {error:#}"),
             );
-            return abort_reserved_rollback(state, &mut workspace, operation_id, response).await;
+            return abort_reserved_rollback(
+                state,
+                &mut workspace,
+                operation_id,
+                &evicted,
+                response,
+            )
+            .await;
         }
     };
     if generation != expected_generation {
@@ -590,14 +615,22 @@ pub(crate) async fn rollback(
             GuardedRollbackRejectionCodeV2::GenerationMismatch,
             "workspace generation changed while reserving the rollback operation",
         );
-        return abort_reserved_rollback(state, &mut workspace, operation_id, response).await;
+        return abort_reserved_rollback(state, &mut workspace, operation_id, &evicted, response)
+            .await;
     }
     let changes = match state.backend.diff(ws_id, target_snapshot_id, None).await {
         Ok(changes) => changes,
         Err(error) => {
             let response =
                 rollback_diff_rejected(error, "failed to recompute guarded rollback diff");
-            return abort_reserved_rollback(state, &mut workspace, operation_id, response).await;
+            return abort_reserved_rollback(
+                state,
+                &mut workspace,
+                operation_id,
+                &evicted,
+                response,
+            )
+            .await;
         }
     };
     if rollback_diff_digest(&changes) != expected_diff_digest {
@@ -605,7 +638,8 @@ pub(crate) async fn rollback(
             GuardedRollbackRejectionCodeV2::DiffMismatch,
             "live workspace changes no longer match the guarded rollback preview",
         );
-        return abort_reserved_rollback(state, &mut workspace, operation_id, response).await;
+        return abort_reserved_rollback(state, &mut workspace, operation_id, &evicted, response)
+            .await;
     }
 
     if let Err(error) = state
@@ -619,7 +653,14 @@ pub(crate) async fn rollback(
                 GuardedRollbackRejectionCodeV2::InsufficientSpace,
                 format!("{error:#}"),
             );
-            return abort_reserved_rollback(state, &mut workspace, operation_id, response).await;
+            return abort_reserved_rollback(
+                state,
+                &mut workspace,
+                operation_id,
+                &evicted,
+                response,
+            )
+            .await;
         }
         return mark_rollback_unknown(
             state,
@@ -871,10 +912,12 @@ async fn abort_reserved_rollback(
     state: &DaemonState,
     workspace: &mut crate::state::WorkspaceState,
     operation_id: &str,
+    evicted: &[(String, GuardedRollbackEvidenceV2)],
     rejection: Response,
 ) -> Response {
     let mut aborted = workspace.index.clone();
     aborted.guarded_rollbacks.remove(operation_id);
+    aborted.guarded_rollbacks.extend(evicted.iter().cloned());
     match crate::index_store::save_durable(&state.index_dir(&workspace.ws_id), &aborted).await {
         Ok(()) => {
             // Only guarded_rollbacks changed; snapshot membership and ordering are unchanged.
