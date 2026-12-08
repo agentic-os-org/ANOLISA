@@ -60,19 +60,17 @@ def install(source, config):
     accelerate_paths(config.get("native_version"))
     load = PluginLoader.load_all_plugins
 
-    module = None
+    plugin = None
     guarded_build = None
     native_build = AgentBuilder.build
 
     @wraps(load)
     async def load_managed(self, configs=None, types=None):
-        nonlocal module, guarded_build
-        if module is None:
+        nonlocal plugin, guarded_build
+        if plugin is None:
             try:
-                module = load_runtime(source, config)
-                guarded_build = importlib.import_module(
-                    module.__name__ + ".aw_native"
-                ).install_guard(build=native_build)
+                plugin, native = load_runtime(source, config)
+                guarded_build = native.install_guard(build=native_build)
             except Exception as error:
                 # App catches plugin failures; an absent admission guard must stop it.
                 raise SystemExit("AW managed runtime initialization failed") from error
@@ -92,7 +90,7 @@ def install(source, config):
                     api.set_registry(registry)
                     registry.register_plugin_manifest(config["plugin_id"], manifest)
                     try:
-                        module.plugin.register(api)
+                        plugin.register(api)
                     except BaseException:
                         registry.unregister_plugin(config["plugin_id"])
                         raise
@@ -130,24 +128,18 @@ def load_runtime(source, config):
     namespace = "aw_managed_" + config["ready_token"].replace("-", "_")
     if namespace in sys.modules:
         raise RuntimeError("AW runtime namespace already exists")
-    spec = importlib.util.spec_from_file_location(
-        namespace,
-        source / "plugin.py",
-        submodule_search_locations=[str(source)],
-    )
-    if spec is None or spec.loader is None:
-        raise RuntimeError("AW runtime module cannot be loaded")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[namespace] = module
+    # Keep plugin.py a single sibling module even when the guard imports .plugin.
+    spec = importlib.util.spec_from_loader(namespace, loader=None, is_package=True)
+    spec.submodule_search_locations = [str(source)]
+    sys.modules[namespace] = importlib.util.module_from_spec(spec)
     try:
-        spec.loader.exec_module(module)
+        entry = importlib.import_module(".plugin", namespace)
+        return entry.plugin, importlib.import_module(".aw_native", namespace)
     except BaseException:
         for name in list(sys.modules):
             if name == namespace or name.startswith(namespace + "."):
                 sys.modules.pop(name, None)
         raise
-
-    return module
 
 
 def main():
