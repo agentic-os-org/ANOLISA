@@ -292,10 +292,11 @@ const ID_KINDS: [&str; 2] = ["session", "conversation"];
 /// fell back to session scope: an attribution then covered the whole session
 /// while the caller believed it had asked for one conversation, with no error
 /// to notice.
-fn parse_id_kind(id_kind: Option<&str>) -> Result<Option<&str>, HttpResponse> {
+fn parse_id_kind(id_kind: Option<&str>) -> Result<Option<&'static str>, HttpResponse> {
     match id_kind {
         None => Ok(None),
-        Some(kind) if ID_KINDS.contains(&kind) => Ok(Some(kind)),
+        Some("session") => Ok(Some("session")),
+        Some("conversation") => Ok(Some("conversation")),
         Some(kind) => Err(HttpResponse::BadRequest().json(serde_json::json!({
             "error": "invalid_id_kind",
             "message": format!(
@@ -343,44 +344,52 @@ pub async fn run_causal_attribution(
         }
     };
 
-    let genai_store = state.genai_store.as_ref().map(Arc::clone);
-    let trajectory_store = state.trajectory_store();
-
-    // Scope resolution: "conversation" means the frontend is asking us to
-    // attribute only the events under a specific conversation_id; we keep
-    // that id verbatim and pass it to load_trajectory. Any other scope
-    // goes through the legacy resolver (32 hex → session UUID fallback).
     let is_conversation_scope = id_kind == Some("conversation");
-    let resolved_session_id = if is_conversation_scope {
-        log::info!(
-            "Causal attribution: conversation scope — using '{}' as conversation_id directly",
-            req.session_id,
+    let state_for_load = state.clone();
+    let incoming_session_id = req.session_id.clone();
+    let round_index = req.round_index;
+    // Read and fingerprint off the Actix worker so SQLite queries and archive
+    // probes cannot stall async request threads.
+    let (resolved_session_id, loaded, source_hash) = match web::block(move || {
+        let genai_store = state_for_load.genai_store.as_ref().map(Arc::clone);
+        // Conversation scope only inspects live GenAI events; skip opening `trajectories.db`.
+        let trajectory_store = (!is_conversation_scope)
+            .then(|| state_for_load.trajectory_store())
+            .flatten();
+        let resolved_session_id =
+            resolve_requested_id(&state_for_load.storage_path, &incoming_session_id, id_kind);
+        let loaded = load_trajectory(
+            &state_for_load.storage_path,
+            &resolved_session_id,
+            genai_store.as_deref(),
+            trajectory_store.as_deref(),
+            id_kind,
         );
-        req.session_id.clone()
-    } else {
-        let resolved = resolve_to_session_id(&state.storage_path, &req.session_id)
-            .unwrap_or_else(|| req.session_id.clone());
-        if resolved != req.session_id {
-            log::info!(
-                "Causal attribution: resolved incoming id '{}' → session_id '{}'",
-                req.session_id,
-                resolved,
-            );
-        } else {
-            log::info!(
-                "Causal attribution: incoming id '{}' unchanged (no mapping found)",
-                req.session_id,
-            );
+        let source_hash = loaded.as_ref().ok().and_then(|trajectory| {
+            let round = slice_round(trajectory, round_index).ok()?;
+            cache_source::fingerprint(trajectory, round).ok()
+        });
+        (resolved_session_id, loaded, source_hash)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "trajectory_load_failed",
+                "message": format!("blocking trajectory load failed: {error}"),
+            }));
         }
-        resolved
     };
 
     // Cache lookup: (scope, id, round) → prior case, hit only when the
     // complaint text matches and the user didn't ask for a forced rerun.
     // The scope is part of the key because the same id under session vs
     // conversation scope produces genuinely different cases.
+    // Conversation keys carry `:v2` so pre-patch unverified `"conv:{id}"`
+    // rows from session archives cannot leak after upgrade.
     let scope_tag = if is_conversation_scope {
-        "conv"
+        "conv:v2"
     } else {
         "sess"
     };
@@ -388,25 +397,14 @@ pub async fn run_causal_attribution(
         format!("{scope_tag}:{resolved_session_id}"),
         req.round_index,
     );
-    // Read first so an appended or corrected trajectory cannot reuse an old
-    // case. A missing source can still serve the paid, retained analysis.
-    let loaded = load_trajectory(
-        &state.storage_path,
-        &resolved_session_id,
-        genai_store.as_deref(),
-        trajectory_store.as_deref(),
-        id_kind,
-    );
-    let source_hash = loaded.as_ref().ok().and_then(|trajectory| {
-        let round = slice_round(trajectory, req.round_index).ok()?;
-        cache_source::fingerprint(trajectory, round).ok()
-    });
-    let source_available = loaded.is_ok();
+    // Hard source failures must surface as errors rather than qualifying prior
+    // cached entries for purge-time retention.
+    let source_confirmed_missing = matches!(loaded, Err(LoadError::NotFound(_)));
     if !req.force {
         if let Ok(mut guard) = causal_cache().lock() {
             if let Some(entry) = guard.get_mut(&cache_key) {
                 if entry.complaint == req.complaint
-                    && (!source_available
+                    && (source_confirmed_missing
                         || (source_hash.is_some() && entry.source_hash == source_hash))
                 {
                     entry.last_used = next_cache_tick();
@@ -439,7 +437,7 @@ pub async fn run_causal_attribution(
                             if let Some(case_value) = cache_source::restored_case(
                                 case_value,
                                 source_hash.as_deref(),
-                                source_available,
+                                !source_confirmed_missing,
                             ) {
                                 log::info!(
                                     "Causal attribution: restored case for {} round={:?} from causal.db",
@@ -477,9 +475,15 @@ pub async fn run_causal_attribution(
 
     let trajectory = match loaded {
         Ok(t) => t,
-        Err(e) => {
+        Err(LoadError::NotFound(e)) => {
             return HttpResponse::NotFound().json(serde_json::json!({
                 "error": "trajectory_not_found",
+                "message": e,
+            }));
+        }
+        Err(LoadError::Failed(e)) => {
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": "trajectory_load_failed",
                 "message": e,
             }));
         }
@@ -1297,6 +1301,29 @@ fn open_existing_read_only(
     })
 }
 
+/// Explicit scopes identify the lookup key. Only legacy requests can supply an alias.
+fn resolve_requested_id(
+    storage_path: &std::path::Path,
+    incoming_id: &str,
+    id_kind: Option<&str>,
+) -> String {
+    if let Some(kind) = id_kind {
+        log::info!(
+            "Causal attribution: {kind} scope — using '{incoming_id}' as {kind}_id directly"
+        );
+        return incoming_id.to_string();
+    }
+
+    if let Some(resolved) = resolve_to_session_id(storage_path, incoming_id) {
+        log::info!(
+            "Causal attribution: resolved incoming id '{incoming_id}' → session_id '{resolved}'"
+        );
+        return resolved;
+    }
+    log::info!("Causal attribution: incoming id '{incoming_id}' unchanged (no mapping found)");
+    incoming_id.to_string()
+}
+
 /// Map a user-supplied identifier to the `session_id` the trajectory loaders
 /// understand. The dashboard may hand us one of three shapes:
 ///
@@ -1358,6 +1385,22 @@ fn resolve_to_session_id(db_path: &std::path::Path, incoming: &str) -> Option<St
     None
 }
 
+/// Distinguishes a confirmed missing trajectory (`404` + purge-time cache reuse)
+/// from a hard storage/decode failure (`500` without serving stale cache).
+#[derive(Debug, PartialEq, Eq)]
+enum LoadError {
+    NotFound(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(msg) | Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// Load a session's ATIF trajectory, trying every data source the deployment
 /// exposes in order: eBPF genai events first (richest signal, already
 /// normalized), then the collector's `trajectories.db`, then compatible
@@ -1368,7 +1411,15 @@ fn load_trajectory(
     genai_store: Option<&GenAISqliteStore>,
     trajectory_store: Option<&agentsight_trajectory_collector::TrajectoryStore>,
     id_kind: Option<&str>,
-) -> Result<AtifTrajectory, String> {
+) -> Result<AtifTrajectory, LoadError> {
+    let mut hard_error: Option<String> = None;
+    let mut record_error = |msg: String| {
+        log::warn!("Causal attribution: {msg}");
+        if hard_error.is_none() {
+            hard_error = Some(msg);
+        }
+    };
+
     // Path 1 — eBPF genai events (already normalized by `convert_*_to_atif`).
     // Scope is determined by `id_kind`: "conversation" queries by
     // conversation_id (sub-conversation scope), anything else queries by
@@ -1378,37 +1429,47 @@ fn load_trajectory(
             Some("conversation") => store.get_events_by_conversation(session_id),
             _ => store.get_events_by_session(session_id),
         };
-        if let Ok(events) = events_result {
-            if !events.is_empty() {
-                let doc = match id_kind {
+        match events_result {
+            Ok(events) if !events.is_empty() => {
+                let converted = match id_kind {
                     Some("conversation") => {
                         crate::atif::converter::convert_trace_to_atif(session_id, events)
                     }
                     _ => crate::atif::converter::convert_session_to_atif(session_id, events),
+                };
+                match converted {
+                    Ok(doc) => return Ok(doc),
+                    Err(e) => record_error(format!("convert to ATIF: {e}")),
                 }
-                .map_err(|e| format!("convert to ATIF: {e}"))?;
-
-                return Ok(doc);
             }
+            Ok(_) => {}
+            Err(e) => record_error(format!("query genai events for {session_id}: {e}")),
         }
     }
 
-    // Path 2 — collector's trajectories.db (ATIF JSON stored verbatim). Only
-    // meaningful for session scope; conversations don't have their own
-    // collected entries.
-    if id_kind != Some("conversation") {
-        if let Some(store) = trajectory_store {
-            if let Ok(Some(atif_json)) = store.get_atif_json(session_id) {
-                return serde_json::from_str::<AtifTrajectory>(&atif_json)
-                    .map_err(|e| format!("parse collected ATIF: {e}"));
-            }
+    // Collector stores identify whole sessions, even when the same id names a conversation.
+    if id_kind == Some("conversation") {
+        return Err(hard_error.map_or_else(
+            || LoadError::NotFound(format!("未找到该 Conversation：{session_id}")),
+            LoadError::Failed,
+        ));
+    }
+    if let Some(store) = trajectory_store {
+        match store.get_atif_json(session_id) {
+            Ok(Some(atif_json)) => match serde_json::from_str::<AtifTrajectory>(&atif_json) {
+                Ok(doc) => return Ok(doc),
+                Err(e) => record_error(format!("parse collected ATIF: {e}")),
+            },
+            Ok(None) => {}
+            Err(e) => record_error(format!("query trajectory store for {session_id}: {e}")),
         }
     }
 
-    // Path 3 — probe sibling DBs for an ATIF-shaped TEXT column. This
+    // Path 3 — probe sibling DBs for an ATIF-shaped text column. This
     // handles the §2.1 "don't assume fixed table/column names" requirement:
-    // we enumerate tables, enumerate TEXT columns, and take the first row
-    // whose value parses as ATIF JSON for the requested session.
+    // we enumerate tables, inspect all non-BLOB columns in a single table
+    // pass, and take the first row whose text payload parses as ATIF JSON
+    // for the requested session.
     let candidate_files = ["trajectories.db", "collected.db"];
     let base_dir = db_path
         .parent()
@@ -1418,141 +1479,172 @@ fn load_trajectory(
         if !candidate.exists() {
             continue;
         }
-        if let Ok(Some(json)) = probe_atif_column(&candidate, session_id) {
-            return serde_json::from_str::<AtifTrajectory>(&json)
-                .map_err(|e| format!("parse probed ATIF ({filename}): {e}"));
+        match probe_atif_column(&candidate, session_id) {
+            Ok(Some(trajectory)) => return Ok(trajectory),
+            Ok(None) => {}
+            Err(e) => record_error(format!("probe {filename}: {e}")),
         }
     }
 
-    Err(format!("未找到该 Session：{session_id}"))
+    Err(hard_error.map_or_else(
+        || LoadError::NotFound(format!("未找到该 Session：{session_id}")),
+        LoadError::Failed,
+    ))
 }
 
-/// Resolve the (table, column) pair holding ATIF JSON in an arbitrary SQLite
-/// database by walking `sqlite_master` + `PRAGMA table_info` and attempting a
-/// JSON parse on the first non-null TEXT value per column. Returns the parsed
-/// JSON string for `session_id` on success, `None` when the schema has no
-/// ATIF-shaped payload, and `Err` on hard I/O or schema failures.
+fn is_relational_session_column(lower_name: &str) -> bool {
+    [
+        "parent",
+        "child",
+        "root",
+        "source",
+        "origin",
+        "caller",
+        "prev",
+        "continued",
+        "subagent",
+        "target",
+        "related",
+        "other",
+    ]
+    .iter()
+    .any(|prefix| lower_name.contains(prefix))
+}
+
+/// Choose a table's session key column for SQL filtering.
+///
+/// Returns `(column_index, authoritative)` where `authoritative` is `true` only
+/// when the column is an exact `session_id` column or the table's sole
+/// non-relational `*session_id*` column (so an ATIF document missing `session_id`
+/// may rely on the verified SQLite row key).
+fn select_session_column(columns: &[(String, String)]) -> (Option<usize>, bool) {
+    if let Some(idx) = columns
+        .iter()
+        .position(|(name, _)| name.eq_ignore_ascii_case("session_id"))
+    {
+        return (Some(idx), true);
+    }
+    let all_session_cols: Vec<usize> = columns
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (name, _))| {
+            name.to_ascii_lowercase()
+                .contains("session_id")
+                .then_some(idx)
+        })
+        .collect();
+    let non_relational: Vec<usize> = all_session_cols
+        .iter()
+        .copied()
+        .filter(|&idx| !is_relational_session_column(&columns[idx].0.to_ascii_lowercase()))
+        .collect();
+    if non_relational.len() == 1 {
+        return (Some(non_relational[0]), all_session_cols.len() == 1);
+    }
+    (None, false)
+}
+
+/// Scan sibling tables in one pass per table for a typed ATIF document owned by `session_id`.
 fn probe_atif_column(
     db_path: &std::path::Path,
     session_id: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<AtifTrajectory>, String> {
     let conn = open_existing_read_only(DatabaseId::Trajectories, db_path)
         .map_err(|e| format!("open {db_path:?}: {e}"))?;
 
     let mut stmt = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .prepare(
+            "SELECT name FROM sqlite_master \
+             WHERE type='table' \
+               AND name NOT LIKE 'sqlite_%' \
+               AND COALESCE(sql, '') NOT LIKE 'CREATE VIRTUAL TABLE%'",
+        )
         .map_err(|e| e.to_string())?;
-    let tables: Vec<String> = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(|e| e.to_string())?
-        .filter_map(|r| r.ok())
-        .collect();
+    let mut table_rows = stmt.query([]).map_err(|e| e.to_string())?;
+    let mut tables = Vec::new();
+    while let Some(row) = table_rows.next().map_err(|e| e.to_string())? {
+        tables.push(row.get::<_, String>(0).map_err(|e| e.to_string())?);
+    }
 
+    let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
     for table in tables {
-        let info_sql = format!("PRAGMA table_info(\"{table}\")");
-        let mut info = match conn.prepare(&info_sql) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let text_columns: Vec<String> = info
-            .query_map([], |r| {
-                let name: String = r.get(1)?;
-                let ty: String = r.get(2)?;
-                Ok((name, ty))
+        let table = quote(&table);
+        let info_sql = format!("PRAGMA table_info({table})");
+        let mut info = conn.prepare(&info_sql).map_err(|e| e.to_string())?;
+        let mut info_rows = info.query([]).map_err(|e| e.to_string())?;
+        let mut columns: Vec<(String, String)> = Vec::new();
+        while let Some(row) = info_rows.next().map_err(|e| e.to_string())? {
+            let name: String = row.get(1).map_err(|e| e.to_string())?;
+            let ty: String = row.get(2).map_err(|e| e.to_string())?;
+            columns.push((name, ty));
+        }
+
+        let (session_col_idx, authoritative_session_col) = select_session_column(&columns);
+        let candidate_cols: Vec<String> = columns
+            .iter()
+            .enumerate()
+            .filter(|&(idx, (_, ty))| {
+                Some(idx) != session_col_idx && !ty.to_ascii_uppercase().contains("BLOB")
             })
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(|r| r.ok())
-            .filter(|(_, ty)| ty.to_uppercase().contains("TEXT"))
-            .map(|(name, _)| name)
+            .map(|(_, (name, _))| quote(name))
             .collect();
+        if candidate_cols.is_empty() {
+            continue;
+        }
 
-        for column in text_columns {
-            let sample_sql = format!(
-                "SELECT \"{column}\" FROM \"{table}\" WHERE \"{column}\" IS NOT NULL LIMIT 1",
-            );
-            let sample: Option<String> = conn
-                .query_row(&sample_sql, [], |r| r.get::<_, String>(0))
-                .ok();
-            let Some(sample) = sample else { continue };
-            if serde_json::from_str::<serde_json::Value>(&sample).is_err() {
-                continue;
+        let projection = candidate_cols.join(", ");
+        let (rows_sql, candidate_offset) = match session_col_idx {
+            Some(idx) => {
+                let key_col = quote(&columns[idx].0);
+                (
+                    format!("SELECT {key_col}, {projection} FROM {table} WHERE {key_col} = ?1"),
+                    1usize,
+                )
             }
-
-            // The sample parses as JSON — assume this column holds ATIF.
-            // Prefer equality lookup on a session_id column when one exists;
-            // otherwise inspect rows one at a time so a large TEXT column
-            // cannot accumulate in memory.
-            let session_column = find_session_column(&conn, &table)?;
-            let rows_sql = match session_column.as_deref() {
-                Some(col) => format!("SELECT \"{column}\" FROM \"{table}\" WHERE \"{col}\" = ?1",),
-                None => format!("SELECT \"{column}\" FROM \"{table}\"",),
-            };
-            let mut rows = match conn.prepare(&rows_sql) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let query_result = if session_column.is_some() {
-                rows.query([session_id])
-            } else {
-                rows.query([])
-            };
-            let mut values = match query_result {
-                Ok(values) => values,
-                Err(_) => continue,
-            };
-            while let Some(row) = values.next().map_err(|e| e.to_string())? {
-                let Ok(value) = row.get::<_, String>(0) else {
+            None => (format!("SELECT {projection} FROM {table}"), 0usize),
+        };
+        let mut rows = conn.prepare(&rows_sql).map_err(|e| e.to_string())?;
+        let mut values = if session_col_idx.is_some() {
+            rows.query([session_id]).map_err(|e| e.to_string())?
+        } else {
+            rows.query([]).map_err(|e| e.to_string())?
+        };
+        while let Some(row) = values.next().map_err(|e| e.to_string())? {
+            if session_col_idx.is_some() {
+                // Verify exact UTF-8 byte equality so COLLATE NOCASE/RTRIM or
+                // numeric coercions cannot accept a foreign session row.
+                let Ok(rusqlite::types::ValueRef::Text(key_bytes)) = row.get_ref(0) else {
                     continue;
                 };
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&value) {
-                    // `scoped`: the SQL above filtered by the session column,
-                    // so a document without a session_id field is still known
-                    // to belong to the requested session. In the unscoped
-                    // branch the whole table was scanned, and a row without
-                    // session_id must not be attributed to every caller.
-                    if session_matches(&parsed, session_id, session_column.is_some()) {
-                        return Ok(Some(value));
-                    }
+                if key_bytes != session_id.as_bytes() {
+                    continue;
+                }
+            }
+            for offset in candidate_offset..(candidate_offset + candidate_cols.len()) {
+                let Ok(rusqlite::types::ValueRef::Text(value)) = row.get_ref(offset) else {
+                    continue;
+                };
+                // Skip ordinary text cheaply without letting one row rule out the column.
+                if !value.trim_ascii_start().starts_with(b"{") {
+                    continue;
+                }
+                let Ok(doc) = serde_json::from_slice::<AtifTrajectory>(value) else {
+                    continue;
+                };
+                if doc
+                    .session_id
+                    .as_deref()
+                    .map_or(authoritative_session_col && !session_id.is_empty(), |id| {
+                        id == session_id
+                    })
+                {
+                    return Ok(Some(doc));
                 }
             }
         }
     }
 
     Ok(None)
-}
-
-/// Locate the column most likely holding the session identifier on `table`.
-/// Heuristic: first column whose name contains `session_id` (case-insensitive).
-fn find_session_column(conn: &rusqlite::Connection, table: &str) -> Result<Option<String>, String> {
-    let info_sql = format!("PRAGMA table_info(\"{table}\")");
-    let mut info = match conn.prepare(&info_sql) {
-        Ok(s) => s,
-        Err(e) => return Err(e.to_string()),
-    };
-    let names: Vec<String> = info
-        .query_map([], |r| r.get::<_, String>(1))
-        .map_err(|e| e.to_string())?
-        .filter_map(|r| r.ok())
-        .collect();
-    Ok(names
-        .into_iter()
-        .find(|n| n == "session_id" || n.to_lowercase().contains("session_id")))
-}
-
-/// Best-effort check that a parsed ATIF document belongs to the requested
-/// session.
-///
-/// `scoped` says whether the SQL query that produced the document already
-/// filtered on a session column. A document without a top-level `session_id`
-/// is only acceptable in that case: during an unscoped full-table scan
-/// accepting it would return an arbitrary row for any requested session.
-fn session_matches(doc: &serde_json::Value, session_id: &str, scoped: bool) -> bool {
-    match doc.get("session_id").and_then(|v| v.as_str()) {
-        Some(s) => s == session_id,
-        None => scoped,
-    }
 }
 
 /// Slice the trajectory to a single user-turn round. A round starts at each
