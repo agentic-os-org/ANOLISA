@@ -1,9 +1,11 @@
 //! Server-owned query authorization and observability application operations.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
 use asc_security_events::CorrelationCandidate;
+use asc_security_events::timestamp::stored_order_key;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -101,12 +103,40 @@ impl QueryControl {
 }
 
 /// Normalized half-open UTC epoch interval.
+///
+/// The ranks pair with their epochs inside the shared leap-second bucket: an
+/// ordinary final microsecond and every leap instant of a day share one coarse
+/// epoch, and the rank decides which side of a bound each falls on.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct QueryWindow {
     /// Inclusive lower bound.
     pub since: Option<f64>,
+    /// Rank paired with [`Self::since`].
+    pub since_rank: Option<i64>,
     /// Exclusive upper bound.
     pub until: Option<f64>,
+    /// Rank paired with [`Self::until`].
+    pub until_rank: Option<i64>,
+}
+
+impl QueryWindow {
+    /// Returns whether the lower bound is ordered after the upper bound.
+    ///
+    /// Ranks participate only when the epochs tie, which is exactly when the
+    /// coarse index alone cannot decide the order.
+    #[must_use]
+    pub fn is_inverted(&self) -> bool {
+        match (self.since, self.until) {
+            (Some(since), Some(until)) => match since.partial_cmp(&until) {
+                Some(Ordering::Greater) => true,
+                Some(Ordering::Equal) => {
+                    self.since_rank.unwrap_or(0) > self.until_rank.unwrap_or(0)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
 }
 
 /// Validated bounded pagination, retaining `SQLite`'s signed 64-bit offset range.
@@ -434,11 +464,14 @@ impl ObservabilityQueryService {
             }
             push_bounded(&mut items, item, &mut bytes)?;
         }
+        // Merge observations and correlated security items on the authoritative
+        // chronological index, not the coarse epoch alone: an ordinary final
+        // microsecond and every leap instant share one epoch bucket.
         items.sort_by(|a, b| {
-            a["timestamp_epoch"]
-                .as_f64()
-                .unwrap_or_default()
-                .total_cmp(&b["timestamp_epoch"].as_f64().unwrap_or_default())
+            let (ae, ar) = timeline_order(a);
+            let (be, br) = timeline_order(b);
+            ae.total_cmp(&be)
+                .then_with(|| ar.cmp(&br))
                 .then_with(|| a["kind"].as_str().cmp(&b["kind"].as_str()))
         });
         let mut value = paged(items, result.total, page);
@@ -452,6 +485,18 @@ impl ObservabilityQueryService {
         control.check()?;
         Ok(value)
     }
+}
+
+/// Ordering key for one timeline item: effective epoch plus within-bucket rank.
+///
+/// Derived from the stored text so pre-transition leap rows (indexed at the
+/// following midnight) and current bucket rows order alike. The stored epoch is
+/// only a fallback for a row this version cannot parse.
+fn timeline_order(item: &Value) -> (f64, i64) {
+    item["timestamp"]
+        .as_str()
+        .and_then(|text| stored_order_key(text, "timestamp").ok())
+        .unwrap_or_else(|| (item["timestamp_epoch"].as_f64().unwrap_or_default(), 0))
 }
 
 fn paged(items: Vec<Value>, total: u64, page: QueryPage) -> Value {

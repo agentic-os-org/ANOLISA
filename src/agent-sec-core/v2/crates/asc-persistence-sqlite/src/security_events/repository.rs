@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 
 use asc_security_events::query::QueryScope;
 pub use asc_security_events::query::{EventFilters, GroupCounts, VALID_GROUP_FIELDS};
-use asc_security_events::timestamp::utc_iso_to_epoch;
+use asc_security_events::timestamp::{stored_order_key, utc_iso_to_epoch};
 use asc_security_events::{
     CorrelationCandidate, EventResult, SecurityEvent, SecurityEventsSummary, extract_verdict,
 };
@@ -27,12 +27,53 @@ use rusqlite::{Connection, Row};
 use serde_json::Value;
 
 use crate::security_events::table::SECURITY_EVENTS_TABLES;
+use crate::time_index::{
+    TimeBound, effective_epoch_sql, posix_micros_sql, push_time_bound, rank_sql,
+};
+
+/// Effective query epoch derived from the authoritative timestamp text.
+///
+/// `timestamp_epoch` is the coarse compatibility column; deriving the leap
+/// bucket from the text keeps every persisted encoding in one index space.
+fn timestamp_epoch() -> String {
+    effective_epoch_sql("timestamp_epoch", "timestamp")
+}
+
+/// Within-bucket tie-breaker derived from the stored timestamp text.
+fn timestamp_rank() -> String {
+    rank_sql("timestamp")
+}
+
+/// Newest-first order used by every paged or counted list.
+fn newest_first() -> String {
+    format!(
+        "{} DESC, {} DESC, event_id DESC",
+        timestamp_epoch(),
+        timestamp_rank()
+    )
+}
+
+/// Oldest-first order used by correlation candidates.
+fn oldest_first() -> String {
+    format!(
+        "{} ASC, {} ASC, event_id ASC",
+        timestamp_epoch(),
+        timestamp_rank()
+    )
+}
 
 /// Hard cap on rows returned to observability correlation (v1
 /// `_CORRELATION_CANDIDATE_LIMIT`).
 pub const CORRELATION_CANDIDATE_LIMIT: u32 = 1000;
 
 const CORRELATION_CANDIDATE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Inclusive correlation duration tolerance in POSIX microseconds.
+///
+/// The candidate query applies this to the exact instant projection before
+/// `LIMIT` and the payload budget, so rows outside the window never consume
+/// either. The reducer applies the same tolerance to the same projection.
+const CORRELATION_TOLERANCE_MICROS: i64 = 10_000_000;
 
 /// Hard cap on the buckets one `count_by` may collect.
 ///
@@ -84,8 +125,21 @@ pub struct CorrelationRequest<'a> {
     pub tool_call_ids: Option<&'a [String]>,
     /// Inclusive lower bound on `timestamp_epoch`.
     pub since_epoch: Option<f64>,
+    /// Rank paired with [`Self::since_epoch`].
+    pub since_rank: Option<i64>,
     /// Inclusive upper bound on `timestamp_epoch`.
     pub until_epoch: Option<f64>,
+    /// Rank paired with [`Self::until_epoch`].
+    pub until_rank: Option<i64>,
+    /// Exact observation instant in POSIX microseconds.
+    ///
+    /// When set, a row must project to within
+    /// [`CORRELATION_TOLERANCE_MICROS`] of this instant to be returned. The
+    /// test runs in SQL before the candidate `LIMIT` and payload budget, so a
+    /// dense band of out-of-window rows cannot displace a valid candidate.
+    /// The caller pairs it with a widened `since`/`until` prefilter that only
+    /// keeps the range index usable.
+    pub instant_micros: Option<i64>,
 }
 
 /// Reads and writes security events.
@@ -155,8 +209,9 @@ impl SecurityEventRepository {
         params.push(SqlValue::Integer(offset));
         let sql = format!(
             "SELECT {} FROM security_events{where_clause} \
-             ORDER BY timestamp_epoch DESC, event_id DESC LIMIT ?{} OFFSET ?{}",
+             ORDER BY {} LIMIT ?{} OFFSET ?{}",
             select_columns(*scope),
+            newest_first(),
             params.len() - 1,
             params.len()
         );
@@ -205,7 +260,10 @@ impl SecurityEventRepository {
     ///
     /// Ordered ascending by `(timestamp_epoch, event_id)` so the caller sees a
     /// stable chronological sequence. An empty `categories` or an all-empty
-    /// `tool_call_ids` short-circuits to no candidates, as in v1. Malformed
+    /// `tool_call_ids` short-circuits to no candidates, as in v1. When
+    /// [`CorrelationRequest::instant_micros`] is set, exact time membership is
+    /// tested in SQL before the `LIMIT` and payload budget, so dense
+    /// out-of-window rows cannot crowd out a valid candidate. Malformed
     /// candidates are skipped; the collected payload is bounded to 4 MiB.
     ///
     /// # Errors
@@ -245,18 +303,51 @@ impl SecurityEventRepository {
             clauses.push(format!("tool_call_id IN ({placeholders})"));
         }
         if let Some(since) = request.since_epoch {
-            params.push(SqlValue::Real(since));
-            clauses.push(format!("timestamp_epoch >= ?{}", params.len()));
+            let epoch = timestamp_epoch();
+            push_time_bound(
+                &mut clauses,
+                &mut params,
+                &TimeBound {
+                    epoch_column: &epoch,
+                    text_column: "timestamp",
+                    raw_epoch_column: Some("timestamp_epoch"),
+                    epoch: since,
+                    rank: request.since_rank,
+                },
+                false,
+                true,
+            );
         }
         if let Some(until) = request.until_epoch {
-            params.push(SqlValue::Real(until));
-            clauses.push(format!("timestamp_epoch <= ?{}", params.len()));
+            let epoch = timestamp_epoch();
+            push_time_bound(
+                &mut clauses,
+                &mut params,
+                &TimeBound {
+                    epoch_column: &epoch,
+                    text_column: "timestamp",
+                    raw_epoch_column: Some("timestamp_epoch"),
+                    epoch: until,
+                    rank: request.until_rank,
+                },
+                true,
+                true,
+            );
+        }
+        if let Some(observation_micros) = request.instant_micros {
+            let instant = posix_micros_sql("timestamp_epoch", "timestamp");
+            params.push(SqlValue::Integer(observation_micros));
+            clauses.push(format!(
+                "ABS({instant} - ?{}) <= {CORRELATION_TOLERANCE_MICROS}",
+                params.len()
+            ));
         }
 
         let sql = format!(
             "SELECT {SELECT_COLUMNS} FROM security_events WHERE {} \
-             ORDER BY timestamp_epoch ASC, event_id ASC LIMIT {CORRELATION_CANDIDATE_LIMIT}",
-            clauses.join(" AND ")
+             ORDER BY {} LIMIT {CORRELATION_CANDIDATE_LIMIT}",
+            clauses.join(" AND "),
+            oldest_first(),
         );
 
         let mut statement = conn.prepare(&sql)?;
@@ -307,7 +398,8 @@ impl SecurityEventRepository {
             params.push(SqlValue::Integer(offset));
             format!(
                 "SELECT COUNT(*) FROM (SELECT event_id FROM security_events{where_clause} \
-                 ORDER BY timestamp_epoch DESC, event_id DESC LIMIT -1 OFFSET ?{})",
+                 ORDER BY {} LIMIT -1 OFFSET ?{})",
+                newest_first(),
                 params.len()
             )
         } else {
@@ -362,8 +454,9 @@ impl SecurityEventRepository {
             format!(
                 "SELECT group_value, COUNT(*) FROM \
                  (SELECT {column} AS group_value FROM security_events{where_clause} \
-                 ORDER BY timestamp_epoch DESC, event_id DESC LIMIT -1 OFFSET ?{}) \
+                 ORDER BY {} LIMIT -1 OFFSET ?{}) \
                  GROUP BY group_value",
+                newest_first(),
                 params.len()
             )
         } else {
@@ -423,7 +516,12 @@ impl SecurityEventRepository {
         for _ in 0..branches.len() {
             group_params.extend(params.iter().cloned());
         }
-        let group_sql = renumber_placeholders(&branches.join(" UNION ALL "), params.len());
+        let group_sql = branches
+            .iter()
+            .enumerate()
+            .map(|(index, branch)| shift_placeholders(branch, index * params.len()))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
 
         let mut groups: Vec<(&str, GroupCounts)> = SUMMARY_GROUP_FIELDS
             .iter()
@@ -498,12 +596,36 @@ fn build_filters(filters: &EventFilters, scope: QueryScope) -> (String, Vec<SqlV
         }
     }
     if let Some(since) = filters.since_epoch {
-        params.push(SqlValue::Real(since));
-        clauses.push(format!("timestamp_epoch >= ?{}", params.len()));
+        let epoch = timestamp_epoch();
+        push_time_bound(
+            &mut clauses,
+            &mut params,
+            &TimeBound {
+                epoch_column: &epoch,
+                text_column: "timestamp",
+                raw_epoch_column: Some("timestamp_epoch"),
+                epoch: since,
+                rank: filters.since_rank,
+            },
+            false,
+            true,
+        );
     }
     if let Some(until) = filters.until_epoch {
-        params.push(SqlValue::Real(until));
-        clauses.push(format!("timestamp_epoch < ?{}", params.len()));
+        let epoch = timestamp_epoch();
+        push_time_bound(
+            &mut clauses,
+            &mut params,
+            &TimeBound {
+                epoch_column: &epoch,
+                text_column: "timestamp",
+                raw_epoch_column: Some("timestamp_epoch"),
+                epoch: until,
+                rank: filters.until_rank,
+            },
+            true,
+            false,
+        );
     }
 
     if clauses.is_empty() {
@@ -542,21 +664,23 @@ fn push_in_list(params: &mut Vec<SqlValue>, values: &[String]) -> String {
         .join(", ")
 }
 
-/// Rewrites `?1..?n` per branch into a single ascending sequence.
+/// Offsets the `?1..?n` numbers of one `UNION ALL` branch by `base`.
 ///
-/// The `UNION ALL` branches are generated from one template, so they all carry
-/// `?1..?n`; `SQLite` numbers parameters per statement, not per branch.
+/// The branches are generated from one template, so they all carry `?1..?n`;
+/// `SQLite` numbers parameters per statement, not per branch. Repeated
+/// references inside a branch (for example the equality arm of a leap-aware
+/// time bound) must keep pointing at the same slot, so this shifts each
+/// original number instead of assigning a fresh one per occurrence.
 ///
 /// Only `?` followed by at least one digit is treated as a placeholder. A bare
 /// `?` — or one inside a string literal such as `LIKE '%?%'` — is copied through
-/// untouched, so this stays correct if it is ever reused for another template.
-fn renumber_placeholders(sql: &str, per_branch: usize) -> String {
-    if per_branch == 0 {
+/// untouched.
+fn shift_placeholders(sql: &str, base: usize) -> String {
+    if base == 0 {
         return sql.to_owned();
     }
     let mut out = String::with_capacity(sql.len());
     let mut rest = sql;
-    let mut next = 1;
     while let Some(index) = rest.find('?') {
         out.push_str(&rest[..index]);
         let digits: String = rest[index + 1..]
@@ -568,8 +692,8 @@ fn renumber_placeholders(sql: &str, per_branch: usize) -> String {
             rest = &rest[index + 1..];
             continue;
         }
-        let _ = write!(out, "?{next}");
-        next += 1;
+        let number = digits.parse::<usize>().unwrap_or_default();
+        let _ = write!(out, "?{}", number + base);
         rest = &rest[index + 1 + digits.len()..];
     }
     out.push_str(rest);
@@ -670,10 +794,16 @@ fn row_to_candidate(row: &Row<'_>) -> Result<Option<CorrelationCandidate>, Kerne
     // Correlation skips invalid identities instead of applying the legacy reader's zero fallback.
     row.get::<_, u32>("pid")?;
     row.get::<_, u32>("uid")?;
-    let timestamp_epoch = row.get("timestamp_epoch")?;
-    Ok(row_to_event(row)?.map(|event| CorrelationCandidate {
-        event,
-        timestamp_epoch,
+    let stored_epoch = row.get("timestamp_epoch")?;
+    Ok(row_to_event(row)?.map(|event| {
+        // The text is authoritative; deriving the effective epoch there keeps
+        // pre-transition leap rows and current bucket rows in one index space.
+        let timestamp_epoch = stored_order_key(&event.timestamp, "timestamp")
+            .map_or(stored_epoch, |(epoch, _)| epoch);
+        CorrelationCandidate {
+            event,
+            timestamp_epoch,
+        }
     }))
 }
 
@@ -687,19 +817,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn placeholders_are_renumbered_across_branches() {
-        let template =
-            "SELECT a WHERE x = ?1 AND y = ?2 UNION ALL SELECT b WHERE x = ?1 AND y = ?2";
+    fn placeholders_are_shifted_per_branch() {
+        let template = "SELECT a WHERE x = ?1 AND y = ?2";
+        let sql = [0, 2]
+            .iter()
+            .map(|base| shift_placeholders(template, *base))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
         assert_eq!(
-            renumber_placeholders(template, 2),
-            "SELECT a WHERE x = ?1 AND y = ?2 UNION ALL SELECT b WHERE x = ?3 AND y = ?4"
+            sql,
+            "SELECT a WHERE x = ?1 AND y = ?2 UNION ALL \
+             SELECT a WHERE x = ?3 AND y = ?4"
+        );
+    }
+
+    #[test]
+    fn repeated_placeholders_inside_a_branch_keep_one_slot() {
+        // The leap-aware time bound repeats its epoch placeholder; shifting
+        // must not split that reference into two new bindings.
+        let template = "SELECT a WHERE epoch > ?2 OR (epoch = ?2 AND rank >= ?3)";
+        assert_eq!(
+            shift_placeholders(template, 3),
+            "SELECT a WHERE epoch > ?5 OR (epoch = ?5 AND rank >= ?6)"
         );
     }
 
     #[test]
     fn a_template_without_parameters_is_untouched() {
         let template = "SELECT a UNION ALL SELECT b";
-        assert_eq!(renumber_placeholders(template, 0), template);
+        assert_eq!(shift_placeholders(template, 0), template);
     }
 
     #[test]
@@ -708,15 +854,15 @@ mod tests {
         // numbered placeholder.
         let template = "SELECT a WHERE x = ?1 AND note LIKE '%?%' AND y = ?";
         assert_eq!(
-            renumber_placeholders(template, 1),
-            "SELECT a WHERE x = ?1 AND note LIKE '%?%' AND y = ?"
+            shift_placeholders(template, 2),
+            "SELECT a WHERE x = ?3 AND note LIKE '%?%' AND y = ?"
         );
     }
 
     #[test]
     fn double_digit_placeholders_are_consumed_whole() {
         let template = "VALUES (?10, ?11)";
-        assert_eq!(renumber_placeholders(template, 2), "VALUES (?1, ?2)");
+        assert_eq!(shift_placeholders(template, 2), "VALUES (?12, ?13)");
     }
 
     #[test]
@@ -770,7 +916,31 @@ mod tests {
         let (clause, params) = build_filters(&filters, QueryScope::Owner(1000));
         assert_eq!(
             clause,
-            " WHERE uid = ?1 AND category = ?2 AND verdict = ?3 AND timestamp_epoch >= ?4"
+            format!(
+                " WHERE uid = ?1 AND category = ?2 AND verdict = ?3 AND \
+                 timestamp_epoch >= ?4 AND {} >= ?5",
+                effective_epoch_sql("timestamp_epoch", "timestamp")
+            )
+        );
+        assert_eq!(params.len(), 5);
+    }
+
+    #[test]
+    fn a_ranked_bound_reuses_its_epoch_placeholder_and_keeps_the_coarse_prefilter() {
+        let filters = EventFilters {
+            since_epoch: Some(1.0),
+            since_rank: Some(1),
+            ..EventFilters::default()
+        };
+        let (clause, params) = build_filters(&filters, QueryScope::Owner(1000));
+        let epoch = effective_epoch_sql("timestamp_epoch", "timestamp");
+        let rank = rank_sql("timestamp");
+        assert_eq!(
+            clause,
+            format!(
+                " WHERE uid = ?1 AND timestamp_epoch >= ?2 AND \
+                 ({epoch} > ?3 OR ({epoch} = ?3 AND {rank} >= ?4))"
+            )
         );
         assert_eq!(params.len(), 4);
     }

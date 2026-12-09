@@ -8,12 +8,42 @@ use asc_daemon_core::query::{
     ZERO_RUN_ID,
 };
 use asc_security_events::CorrelationCandidate;
+use asc_security_events::timestamp::stored_order_key;
 use asc_sqlite_kernel::KernelError;
 use rusqlite::{Connection, OptionalExtension, Row, params_from_iter, types::Value as SqlValue};
 use serde_json::Value;
 
 use crate::observability::repository::session_turn_count_sql;
 use crate::security_events::repository::{CorrelationRequest, SecurityEventRepository};
+use crate::time_index::{TimeBound, effective_epoch_sql, push_time_bound, rank_sql};
+
+/// Effective query epoch for `observedAt` rows, derived from stored text.
+fn observed_at_effective_epoch() -> String {
+    effective_epoch_sql("observed_at_epoch", "observed_at")
+}
+
+/// Within-bucket tie-breaker for `observedAt` rows.
+fn observed_at_rank() -> String {
+    rank_sql("observed_at")
+}
+
+/// Derives the POSIX microsecond instant used by the correlation reducer.
+///
+/// A leap second is projected onto the instant that begins at the following
+/// second, exactly as the reducer does, so retrieval and the +/-10 s duration
+/// test share one time space. Ordinary rows keep their stored epoch.
+fn correlation_instant_micros(record: &QueryObservation) -> i64 {
+    if record.timestamp.len() >= 19
+        && &record.timestamp[17..19] == "60"
+        && let Ok(micros) =
+            asc_security_events::timestamp::stored_timestamp_micros(&record.timestamp, "timestamp")
+    {
+        return micros;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let micros = (record.timestamp_epoch * 1_000_000.0).round() as i64;
+    micros
+}
 
 const ROW_BUDGET: i32 = 4 * 1024 * 1024;
 const PAGE_BUDGET: usize = 4 * 1024 * 1024;
@@ -87,7 +117,14 @@ struct Filter {
 }
 
 impl Filter {
-    fn new(scope: QueryScope, column: &str, window: QueryWindow, time: &str) -> Self {
+    fn new(
+        scope: QueryScope,
+        column: &str,
+        window: QueryWindow,
+        time: &str,
+        text_time: &str,
+        raw_time: Option<&str>,
+    ) -> Self {
         let mut filter = Self {
             clauses: vec!["1=1".into()],
             values: Vec::new(),
@@ -98,10 +135,34 @@ impl Filter {
             QueryScope::Unknown => filter.clauses.push(format!("{column} IS NULL")),
         }
         if let Some(value) = window.since {
-            filter.add(time, ">=", SqlValue::Real(value));
+            push_time_bound(
+                &mut filter.clauses,
+                &mut filter.values,
+                &TimeBound {
+                    epoch_column: time,
+                    text_column: text_time,
+                    raw_epoch_column: raw_time,
+                    epoch: value,
+                    rank: window.since_rank,
+                },
+                false,
+                true,
+            );
         }
         if let Some(value) = window.until {
-            filter.add(time, "<", SqlValue::Real(value));
+            push_time_bound(
+                &mut filter.clauses,
+                &mut filter.values,
+                &TimeBound {
+                    epoch_column: time,
+                    text_column: text_time,
+                    raw_epoch_column: raw_time,
+                    epoch: value,
+                    rank: window.until_rank,
+                },
+                true,
+                false,
+            );
         }
         filter
     }
@@ -181,7 +242,15 @@ impl ObservabilityQueries for SqliteObservabilityQueries {
             None
         };
         let filtered_scope = resolved.as_ref().map_or(scope, |(scope, _)| *scope);
-        let mut filter = Filter::new(filtered_scope, "uid", window, "observed_at_epoch");
+        let epoch = observed_at_effective_epoch();
+        let mut filter = Filter::new(
+            filtered_scope,
+            "uid",
+            window,
+            &epoch,
+            "observed_at",
+            Some("observed_at_epoch"),
+        );
         let session = resolved.as_ref().map(|(_, id)| id.as_str()).or(session);
         if let Some(session) = session {
             filter.text("session_id", session);
@@ -261,7 +330,15 @@ impl ObservabilityQueries for SqliteObservabilityQueries {
             asc_observability::OBSERVABILITY_SQLITE_SCHEMA_VERSION,
             control,
         )?;
-        let mut filter = Filter::new(scope, "uid", window, "observed_at_epoch");
+        let epoch = observed_at_effective_epoch();
+        let mut filter = Filter::new(
+            scope,
+            "uid",
+            window,
+            &epoch,
+            "observed_at",
+            Some("observed_at_epoch"),
+        );
         filter.text("session_id", session);
         let grouped = format!(
             " FROM observability_events{} GROUP BY uid,session_id,run_id",
@@ -288,18 +365,23 @@ impl ObservabilityQueries for SqliteObservabilityQueries {
         })?;
         for item in &mut items {
             control.check()?;
+            let epoch = observed_at_effective_epoch();
             let mut preview = Filter::new(
                 QueryScope::for_owner(item.uid),
                 "uid",
                 window,
-                "observed_at_epoch",
+                &epoch,
+                "observed_at",
+                Some("observed_at_epoch"),
             );
             preview.text("session_id", session);
             preview.text("run_id", &item.run_id);
             preview.text("hook", "before_agent_run");
             let sql = format!(
-                "SELECT metrics_json FROM observability_events{} ORDER BY observed_at_epoch,id LIMIT 1",
-                preview.sql()
+                "SELECT metrics_json FROM observability_events{} ORDER BY {}, {}, id LIMIT 1",
+                preview.sql(),
+                observed_at_effective_epoch(),
+                observed_at_rank()
             );
             let raw: Option<String> = conn
                 .query_row(&sql, params_from_iter(&preview.values), |r| r.get(0))
@@ -332,7 +414,15 @@ impl ObservabilityQueries for SqliteObservabilityQueries {
             asc_observability::OBSERVABILITY_SQLITE_SCHEMA_VERSION,
             control,
         )?;
-        let mut filter = Filter::new(scope, "uid", window, "observed_at_epoch");
+        let epoch = observed_at_effective_epoch();
+        let mut filter = Filter::new(
+            scope,
+            "uid",
+            window,
+            &epoch,
+            "observed_at",
+            Some("observed_at_epoch"),
+        );
         filter.text("session_id", session);
         filter.text("run_id", run);
         let total = count(
@@ -341,17 +431,22 @@ impl ObservabilityQueries for SqliteObservabilityQueries {
             &filter,
         )?;
         let sql = format!(
-            "SELECT id,uid,hook,observed_at,observed_at_epoch,session_id,run_id,call_id,tool_call_id,metadata_json,metrics_json FROM observability_events{} ORDER BY observed_at_epoch,id{}",
+            "SELECT id,uid,hook,observed_at,{epoch} AS effective_epoch,session_id,run_id,call_id,tool_call_id,metadata_json,metrics_json FROM observability_events{} ORDER BY {epoch},{},id{}",
             filter.sql(),
+            observed_at_rank(),
             filter.pagination(page)
         );
         let items = collect(&conn, &sql, &filter, |row| {
+            let timestamp: String = row.get(3)?;
+            let stored_epoch: f64 = row.get(4)?;
+            let timestamp_epoch = stored_order_key(&timestamp, "observed_at")
+                .map_or(stored_epoch, |(epoch, _)| epoch);
             Ok(QueryObservation {
                 id: row.get(0)?,
                 uid: row.get(1)?,
                 hook: row.get(2)?,
-                timestamp: row.get(3)?,
-                timestamp_epoch: row.get(4)?,
+                timestamp,
+                timestamp_epoch,
                 session_id: row.get(5)?,
                 run_id: row.get(6)?,
                 call_id: row.get(7)?,
@@ -394,7 +489,15 @@ impl SecurityQueries for SqliteSecurityQueries {
             asc_security_events::SECURITY_EVENTS_SQLITE_SCHEMA_VERSION,
             control,
         )?;
-        let mut filter = Filter::new(scope, "uid", window, "timestamp_epoch");
+        let epoch = effective_epoch_sql("timestamp_epoch", "timestamp");
+        let mut filter = Filter::new(
+            scope,
+            "uid",
+            window,
+            &epoch,
+            "timestamp",
+            Some("timestamp_epoch"),
+        );
         filter.text("session_id", session);
         if let Some(run) = run {
             filter.text("run_id", run);
@@ -474,13 +577,29 @@ impl SecurityQueries for SqliteSecurityQueries {
                 .filter(|_| exact)
                 .map(|tool| vec![tool.clone()]);
             let timed = !(exact || real_run && record.hook == "before_agent_run");
+            // The reducer tests +/-10 s on projected microseconds; a leap
+            // candidate's bucket sits up to one second below that projection.
+            // An eleven-second effective-epoch window is a conservative
+            // superset, and the exact duration test decides membership.
+            #[allow(clippy::cast_precision_loss)]
+            let window = timed.then(|| {
+                let centre = correlation_instant_micros(record) as f64 / 1_000_000.0;
+                (centre - 11.0, centre + 11.0)
+            });
+            // The reducer's +/-10 s membership test needs the exact projection,
+            // not the coarse bucket; applying it in SQL keeps out-of-window rows
+            // from consuming the candidate cap or payload budget.
+            let instant_micros = timed.then(|| correlation_instant_micros(record));
             let request = CorrelationRequest {
                 session_id: &record.session_id,
                 categories: &categories,
                 run_id: real_run.then_some(record.run_id.as_str()),
                 tool_call_ids: tool_call_ids.as_deref(),
-                since_epoch: timed.then_some(record.timestamp_epoch - 10.0),
-                until_epoch: timed.then_some(record.timestamp_epoch + 10.0),
+                since_epoch: window.map(|(since, _)| since),
+                since_rank: None,
+                until_epoch: window.map(|(_, until)| until),
+                until_rank: None,
+                instant_micros,
             };
             let candidates = SecurityEventRepository
                 .query_correlation_candidates(
