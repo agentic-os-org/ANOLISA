@@ -4,6 +4,7 @@ import gzip
 import json
 import os
 import socket
+import subprocess
 import sys
 import threading
 from collections.abc import Callable
@@ -75,6 +76,7 @@ def test_h2load_summary_preserves_protocol_specific_measurements(
         "finished in 1.10s, 90.83 req/s, 10.65KB/s\n"
         "requests: 100 total, 100 started, 100 done, 98 succeeded, 2 failed, "
         "1 errored, 1 timeout\n"
+        "status codes: 98 2xx, 0 3xx, 1 4xx, 0 5xx\n"
         "time for request: 120us 1.20s 12.50ms 2.00ms\n",
         encoding="utf-8",
     )
@@ -88,6 +90,173 @@ def test_h2load_summary_preserves_protocol_specific_measurements(
     assert load["latency"]["max"] == 1200
     assert all(load["latency"][key] is None for key in ("p50", "p95", "p99"))
     assert h2load_stats.duration_ms("bad") is None
+
+
+@pytest.mark.parametrize(
+    ("requests", "statuses", "started", "successes"),
+    [
+        pytest.param(
+            "8 total, 5 started, 5 done, 4 succeeded, 4 failed, 3 errored, 0 timeout",
+            "2 2xx, 2 3xx, 1 4xx, 0 5xx", 5, 2, id="planned-versus-started",
+        ),
+        pytest.param(
+            "4 total, 4 started, 4 done, 4 succeeded, 0 failed, 0 errored, 0 timeout",
+            "0 2xx, 4 3xx, 0 4xx, 0 5xx", 4, 0, id="redirects",
+        ),
+        pytest.param(
+            "3 total, 3 started, 3 done, 2 succeeded, 1 failed, 1 errored, 0 timeout",
+            "3 2xx, 0 3xx, 0 4xx, 0 5xx", 3, 2, id="2xx-header-before-reset",
+        ),
+        pytest.param(
+            "5 total, 5 started, 5 done, 3 succeeded, 2 failed, 2 errored, 0 timeout",
+            "2 2xx, 2 3xx, 0 4xx, 0 5xx", 5, None, id="ambiguous-completions",
+        ),
+        pytest.param(
+            "3 total, 3 started, 3 done, 3 succeeded, 0 failed, 0 errored, 0 timeout",
+            None, 3, None, id="missing-status-breakdown",
+        ),
+        pytest.param(
+            "6 total, 0 started, 0 done, 0 succeeded, 6 failed, 6 errored, 0 timeout",
+            "0 2xx, 0 3xx, 0 4xx, 0 5xx", 0, 0, id="unstarted",
+        ),
+        pytest.param(
+            "3 total, 3 started, 3 done, 3 succeeded, 0 failed, 0 errored, 0 timeout",
+            "3 2xx, 0 3xx, 0 4xx, 0 5xx", 3, 3, id="all-2xx",
+        ),
+        pytest.param(
+            "5 total, 5 started, 5 done, 5 succeeded, 0 failed, 0 errored, 0 timeout",
+            "5 2xx, 0 3xx, 1 4xx, 0 5xx", 5, None, id="extra-client-error",
+        ),
+        pytest.param(
+            "5 total, 5 started, 5 done, 5 succeeded, 0 failed, 0 errored, 0 timeout",
+            "5 2xx, 0 3xx, 0 4xx, 1 5xx", 5, None, id="extra-server-error",
+        ),
+        pytest.param(
+            "8 total, 5 started, 5 done, 5 succeeded, 3 failed, 3 errored, 0 timeout",
+            "5 2xx, 0 3xx, 0 4xx, 0 5xx", 5, 5, id="all-started-succeeded",
+        ),
+        pytest.param(
+            "5 total, 5 started, 4 done, 5 succeeded, 0 failed, 0 errored, 0 timeout",
+            "5 2xx, 0 3xx, 0 4xx, 0 5xx", None, None, id="contradictory-report",
+        ),
+    ],
+)
+def test_h2load_reports_started_requests_and_completed_2xx(
+    tmp_path: Path,
+    requests: str,
+    statuses: str | None,
+    started: int | None,
+    successes: int | None,
+) -> None:
+    output = tmp_path / "h2load.txt"
+    text = f"requests: {requests}\n"
+    if statuses is not None:
+        text += f"status codes: {statuses}\n"
+    output.write_text(text, encoding="utf-8")
+    report = tmp_path / "report.md"
+    summary_path = tmp_path / "summary.json"
+    subprocess.run(
+        [
+            sys.executable, str(BENCHMARK_DIR / "single_run/render_report.py"),
+            "--protocol", "h2", "--qps", "8", "--duration", "1",
+            "--load-log", str(output), "--output", str(report),
+            "--summary-output", str(summary_path),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=15,
+    )
+    measured = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert measured["sent_requests"] == started
+    assert measured["successful_http_requests"] == successes
+    rate = successes / started if successes is not None and started else None
+    assert measured["http_success_rate"] == rate
+    if successes is None:
+        control = summary()
+        control["http_success_rate"] = measured["http_success_rate"]
+        verdict = campaign.evaluate(control, thresholds())
+        assert verdict["verdict"] == "INCONCLUSIVE"
+        assert verdict["missing"] == ["http_success_rate"]
+    if started is None:
+        assert measured["http_error_rate"] is None
+        assert measured["timeout_rate"] is None
+        assert "No load summary" in report.read_text(encoding="utf-8")
+        return
+    errors = started - successes if successes is not None else None
+    assert measured["http_error_rate"] == (errors / started if errors is not None and started else None)
+
+    success_cell = "—" if successes is None else str(successes)
+    error_cell = "—" if errors is None else str(errors)
+    rate_cell = "—" if rate is None else f"{rate * 100:.2f}%"
+    markdown = report.read_text(encoding="utf-8")
+    assert f"| {started} | {success_cell} | {error_cell} | 0 | {rate_cell} |" in markdown
+
+
+@pytest.mark.parametrize(
+    ("total", "started", "timeouts"),
+    [
+        pytest.param("8", "9", 0, id="more-than-planned"),
+        pytest.param("8", "5", 2, id="more-than-started"),
+        pytest.param("8", "9" * 5000, 0, id="oversized-started"),
+        pytest.param("9" * 400, "9" * 400, 0, id="rate-overflow"),
+    ],
+)
+def test_bad_started_counts_preserve_other_measurements(
+    tmp_path: Path, total: str, started: str, timeouts: int
+) -> None:
+    output = tmp_path / "h2load.txt"
+    output.write_text(
+        "finished in 1s, 5 req/s, 1KB/s\n"
+        f"requests: {total} total, {started} started, 4 done, 4 succeeded, "
+        f"4 failed, 4 errored, {timeouts} timeout\n"
+        "time for request: 1ms 3ms 2ms 1ms\n",
+        encoding="utf-8",
+    )
+    load = h2load_stats.summarize_h2load(output)
+    assert load["available"] is False
+    assert load["throughput"] == 5.0
+    assert load["latency"]["avg"] == 2.0
+
+
+@pytest.mark.parametrize(
+    "counters",
+    [
+        "5 total, 5 started, 4 done, 5 succeeded, 0 failed, 0 errored, 0 timeout",
+        "8 total, 5 started, 6 done, 5 succeeded, 3 failed, 3 errored, 0 timeout",
+        "5 total, 5 started, 5 done, 5 succeeded, 1 failed, 0 errored, 0 timeout",
+        "5 total, 5 started, 5 done, 5 succeeded, 0 failed, 1 errored, 0 timeout",
+        "5 total, 5 started, 4 done, 4 succeeded, 1 failed, 0 errored, 1 timeout",
+    ],
+    ids=["excess-successes", "excess-completions", "excess-failures", "excess-errors", "timeout"],
+)
+def test_rejects_conflicting_h2load_totals(tmp_path: Path, counters: str) -> None:
+    output = tmp_path / "h2load.txt"
+    output.write_text(
+        "finished in 1s, 5 req/s, 1KB/s\n"
+        f"requests: {counters}\n"
+        "status codes: 5 2xx, 0 3xx, 0 4xx, 0 5xx\n"
+        "time for request: 1ms 3ms 2ms 1ms\n",
+        encoding="utf-8",
+    )
+    load = h2load_stats.summarize_h2load(output)
+    assert load["available"] is False
+    assert load["throughput"] == 5.0
+    assert load["latency"]["avg"] == 2.0
+
+
+@pytest.mark.parametrize("headers", ["9" * 5000, "6", "1"], ids=["oversized", "too-many", "too-few"])
+def test_bad_status_breakdown_preserves_request_count(tmp_path: Path, headers: str) -> None:
+    output = tmp_path / "h2load.txt"
+    output.write_text(
+        "requests: 8 total, 5 started, 4 done, 4 succeeded, 4 failed, 4 errored, 1 timeout\n"
+        f"status codes: {headers} 2xx, 0 3xx, 0 4xx, 0 5xx\n",
+        encoding="utf-8",
+    )
+    load = h2load_stats.summarize_h2load(output)
+    assert load["available"] is True
+    assert load["requests"] == 5
+    assert load["timeouts"] == 1
+    assert load["http_success"] is None
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
