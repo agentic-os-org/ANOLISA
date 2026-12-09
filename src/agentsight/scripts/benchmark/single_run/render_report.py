@@ -282,7 +282,7 @@ def build_summary(
     """Build the machine-readable summary consumed by campaign reporting."""
     seconds = numeric(duration)
     requests = int(load["requests"])
-    successes = int(load["http_success"])
+    successes = load["http_success"]
     timeouts = int(load.get("timeouts", 0))
     alive = resources["process_alive"]
     internal_drop_rate = (
@@ -329,8 +329,12 @@ def build_summary(
                 else None
             ),
         },
-        "http_success_rate": successes / requests if requests else None,
-        "http_error_rate": (requests - successes) / requests if requests else None,
+        "http_success_rate": (
+            successes / requests if requests and successes is not None else None
+        ),
+        "http_error_rate": (
+            (requests - successes) / requests if requests and successes is not None else None
+        ),
         "timeout_rate": timeouts / requests if requests else None,
         "latency_ms": load["latency"],
         "resources": resources,
@@ -400,13 +404,14 @@ def render_markdown(
     requests = load["requests"]
     success = load["http_success"]
     timeouts = int(load.get("timeouts", 0))
-    success_rate = success / requests * 100 if requests else None
+    errors = requests - success if success is not None else None
+    success_rate = success / requests * 100 if requests and success is not None else None
     seconds = numeric(duration)
     throughput = _load_throughput(load, duration)
     latency = load["latency"]
     if load["available"]:
         lines.append(
-            f"| {requests} | {success} | {requests - success} | {timeouts} | "
+            f"| {requests} | {display(success)} | {display(errors)} | {timeouts} | "
             f"{display(success_rate, '%')} | "
             f"{display(throughput, ' req/s')} | "
             f"{load['latency_label']} | {display(latency['avg'], ' ms')} | "
