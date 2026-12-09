@@ -166,19 +166,7 @@ pub fn run_with_recovery(
     tk: &Tokenizers,
     recovery_available: bool,
 ) -> Result<TokenlessResult, L3Error> {
-    let default = RuntimeConfig::default();
-    let options = EntryOptions {
-        compression_enabled: default.compression_enabled,
-        search_path_sharing_enabled: default.search_path_sharing_enabled,
-        diff_compression_enabled: default.diff_compression_enabled,
-        vcs_status_enabled: default.vcs_status_enabled,
-        html_extraction_enabled: default.html_extraction_enabled,
-        browser_snapshot_enabled: default.browser_snapshot_enabled,
-        mixed_content_enabled: default.mixed_content_enabled,
-        stash_enabled: recovery_available,
-        rtk_launcher: None,
-        rtk_data_dir: None,
-    };
+    let options = runtime_options(recovery_available);
     let store: Arc<dyn StashStore> = Arc::new(InMemoryStore::new());
     let attached = recovery_available.then_some(&store);
     let recovery = if recovery_available {
@@ -215,6 +203,10 @@ pub fn run_with_recovery(
                     replace_with_text: true,
                     recovery: recovery.clone(),
                 },
+                exit_code: None,
+                stderr: None,
+                original_command: None,
+                cwd: None,
             };
             let start = Instant::now();
             let outcome = dispatch_with_store(
@@ -362,6 +354,25 @@ pub fn run_with_recovery(
         recovered_references,
         stash,
     })
+}
+
+fn runtime_options(stash_enabled: bool) -> EntryOptions {
+    let config = RuntimeConfig::default();
+    EntryOptions {
+        compression_enabled: config.compression_enabled,
+        search_path_sharing_enabled: config.search_path_sharing_enabled,
+        diff_compression_enabled: config.diff_compression_enabled,
+        vcs_status_enabled: config.vcs_status_enabled,
+        html_extraction_enabled: config.html_extraction_enabled,
+        browser_snapshot_enabled: config.browser_snapshot_enabled,
+        mixed_content_enabled: config.mixed_content_enabled,
+        stash_enabled,
+        rtk_launcher: None,
+        rtk_data_dir: None,
+        // RuntimeConfig has no rollout override for these replays.
+        rtk_rollout: Default::default(),
+        exclude_commands: config.exclude_commands,
+    }
 }
 
 fn runtime_evidence(outcome: &tokenless_runtime::EntryOutcome) -> Result<Value, L3Error> {
@@ -556,19 +567,7 @@ mod tests {
         );
         assert!(!with.stash.is_empty());
         let store: Arc<dyn StashStore> = Arc::new(InMemoryStore::new());
-        let config = RuntimeConfig::default();
-        let options = EntryOptions {
-            compression_enabled: config.compression_enabled,
-            search_path_sharing_enabled: config.search_path_sharing_enabled,
-            diff_compression_enabled: config.diff_compression_enabled,
-            vcs_status_enabled: config.vcs_status_enabled,
-            html_extraction_enabled: config.html_extraction_enabled,
-            browser_snapshot_enabled: config.browser_snapshot_enabled,
-            mixed_content_enabled: config.mixed_content_enabled,
-            stash_enabled: true,
-            rtk_launcher: None,
-            rtk_data_dir: None,
-        };
+        let options = runtime_options(true);
         let outcome = dispatch_with_store(
             &RequestEnvelope {
                 attribution: Attribution::new("l3-recovery-contract-test"),
