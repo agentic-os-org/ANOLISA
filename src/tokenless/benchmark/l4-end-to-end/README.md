@@ -121,6 +121,13 @@ use the slot (for example, `host1`) to identify a shard. If both `host1-east`
 and `host1-west` contributed data, point `--runs` and, for the solve-rate
 report, `--evals` at the intended collection before generating the report.
 
+For each host, repeat, and arm they read, the run and reproducibility
+analyzers count equivalent result copies once. The reproducibility analyzer
+skips ineligible cells before reading their results. If copies for an
+instance disagree, the analyzer reports both paths and leaves any existing
+report untouched. Keep both files for inspection and move the extra copy
+out of `run/results/` before rerunning.
+
 `remote_setup.sh` is safe to re-run: output checks resume completed steps, but
 Tokenless is rebuilt incrementally and a changed Headroom revision or constraints
 fingerprint recreates its venv. The resolved dependency freeze is recorded.
