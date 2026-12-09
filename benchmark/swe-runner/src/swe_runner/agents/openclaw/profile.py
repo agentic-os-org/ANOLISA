@@ -21,7 +21,7 @@ import json
 import logging
 import shutil
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from swe_runner.agents import AgentEnvironmentError
@@ -40,6 +40,7 @@ class OpenClawCaseProfile:
     directory: Path
     config_path: Path
     link_path: Path
+    created_link: bool = field(default=False, compare=False)
 
 
 def _safe_profile_component(value: str) -> str:
@@ -74,7 +75,7 @@ class OpenClawCaseProfileManager:
         link_path = self._profile_link_root / f".openclaw-{profile_name}"
         config_path = profile_dir / "openclaw.json"
 
-        self._install_profile(profile_dir, link_path)
+        created_link = self._install_profile(profile_dir, link_path)
 
         logger.info(
             "OPENCLAW_PROFILE_READY instance=%s profile=%s dir=%s link=%s",
@@ -88,6 +89,7 @@ class OpenClawCaseProfileManager:
             directory=profile_dir,
             config_path=config_path,
             link_path=link_path,
+            created_link=created_link,
         )
 
     def cleanup_link(self, profile: OpenClawCaseProfile) -> None:
@@ -99,7 +101,7 @@ class OpenClawCaseProfileManager:
         link_path.unlink()
         logger.info("OPENCLAW_PROFILE_LINK_REMOVED profile=%s link=%s", profile.name, link_path)
 
-    def _install_profile(self, profile_dir: Path, link_path: Path) -> None:
+    def _install_profile(self, profile_dir: Path, link_path: Path) -> bool:
         profile_dir.parent.mkdir(parents=True, exist_ok=True)
         # Keep transients outside openclaw-profiles, which is enumerated by
         # trace and usage readers. All renames stay on the output filesystem.
@@ -135,6 +137,7 @@ class OpenClawCaseProfileManager:
                     shutil.rmtree(scratch)
                 except OSError:
                     logger.warning("Could not remove OpenClaw staging directory %s", scratch, exc_info=True)
+        return created_link
 
     def _copy_base_config(self, target_config_path: Path) -> None:
         source_config_path = resolve_openclaw_config_path(self._base_config_path)

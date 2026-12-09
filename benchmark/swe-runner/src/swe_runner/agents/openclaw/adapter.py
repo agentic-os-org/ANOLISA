@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import shutil
 import threading
@@ -129,58 +130,87 @@ class OpenClawAdapter(AgentAdapter):
         image_name = get_docker_image_name(instance)
         workspace_root = default_workspace_root(instance.instance_id)
         openclaw_workspace_root = workspace_root / "openclaw-workspace"
-        clean_openclaw_workspace_root(workspace_root)
-        work_dir = prepare_workspace_from_image(
-            image_name,
-            instance_id=instance.instance_id,
-            work_dir=workspace_root / "repo",
-            pull_registry=settings.agent.docker_pull_registry,
-        )
-        base_revision = get_git_revision(work_dir)
         prompt = build_openclaw_prompt(
             instance,
             use_per_case_prompt=settings.agent.per_case_prompt,
             prompts_dir=settings.agent.prompts_dir,
         )
         injection_mode, agents_text = _resolve_openclaw_agents_text(settings)
+        runtime_agent_id = build_openclaw_agent_id(instance.instance_id)
+        session_id = build_openclaw_session_id(instance.instance_id)
 
         profile_manager = OpenClawCaseProfileManager(
             output_dir=settings.output.output_dir,
             base_config_path=settings.agent.base_config or self._base_config_path,
             profile_link_root=self._profile_link_root,
         )
-        profile = profile_manager.prepare(instance.instance_id)
-        runtime_agent_id = build_openclaw_agent_id(instance.instance_id)
-
-        sandbox_manager = OpenClawSandboxManager(
-            config_path=profile.config_path,
-            profile=profile.name,
-            cli_path=self._cli_path,
-            tokenless=settings.agent.tokenless,
-            headroom=settings.agent.headroom,
-            temperature=settings.agent.temperature,
-            seed=settings.agent.seed,
-        )
-        sandbox_manager.configure(
-            OpenClawSandboxSpec(
-                agent_id=runtime_agent_id,
-                image_name=image_name,
-                workspace_root=openclaw_workspace_root,
-                testbed_dir=work_dir,
-                agents_text=agents_text,
-            )
-        )
-        session_id = build_openclaw_session_id(instance.instance_id)
-
-        def remove_profile_link() -> None:
-            profile_manager.cleanup_link(profile)
-
-        def remove_sandbox() -> None:
-            sandbox_manager.remove_agent_containers(runtime_agent_id)
+        clean_openclaw_workspace_root(workspace_root)
+        profile = None
+        created_profile_link = False
+        sandbox_manager: OpenClawSandboxManager | None = None
+        sandbox_acquired = False
 
         def remove_workspace() -> None:
             if workspace_root.exists():
                 shutil.rmtree(workspace_root, ignore_errors=True)
+
+        try:
+            work_dir = prepare_workspace_from_image(
+                image_name,
+                instance_id=instance.instance_id,
+                work_dir=workspace_root / "repo",
+                pull_registry=settings.agent.docker_pull_registry,
+            )
+            base_revision = get_git_revision(work_dir)
+            profile = profile_manager.prepare(instance.instance_id)
+            created_profile_link = bool(getattr(profile, "created_link", False))
+            sandbox_manager = OpenClawSandboxManager(
+                config_path=profile.config_path,
+                profile=profile.name,
+                cli_path=self._cli_path,
+                tokenless=settings.agent.tokenless,
+                headroom=settings.agent.headroom,
+                temperature=settings.agent.temperature,
+                seed=settings.agent.seed,
+            )
+            sandbox_manager.configure(
+                OpenClawSandboxSpec(
+                    agent_id=runtime_agent_id,
+                    image_name=image_name,
+                    workspace_root=openclaw_workspace_root,
+                    testbed_dir=work_dir,
+                    agents_text=agents_text,
+                )
+            )
+            sandbox_acquired = True
+        except BaseException:
+            if sandbox_manager is not None and (
+                sandbox_acquired or getattr(sandbox_manager, "sandbox_acquired", False) is True
+            ):
+                try:
+                    sandbox_manager.remove_agent_containers(runtime_agent_id)
+                except BaseException:
+                    with contextlib.suppress(BaseException):
+                        logger.exception("OPENCLAW_PREPARE_SANDBOX_CLEANUP_FAILED instance=%s", instance.instance_id)
+            if profile is not None and created_profile_link:
+                try:
+                    profile_manager.cleanup_link(profile)
+                except BaseException:
+                    with contextlib.suppress(BaseException):
+                        logger.exception("OPENCLAW_PREPARE_PROFILE_CLEANUP_FAILED instance=%s", instance.instance_id)
+            try:
+                remove_workspace()
+            except BaseException:
+                with contextlib.suppress(BaseException):
+                    logger.exception("OPENCLAW_PREPARE_WORKSPACE_CLEANUP_FAILED instance=%s", instance.instance_id)
+            raise
+
+        def remove_profile_link() -> None:
+            if created_profile_link:
+                profile_manager.cleanup_link(profile)
+
+        def remove_sandbox() -> None:
+            sandbox_manager.remove_agent_containers(runtime_agent_id)
 
         run_artifacts = RunArtifacts(
             agent_id=runtime_agent_id,

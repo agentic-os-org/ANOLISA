@@ -14,11 +14,15 @@
 
 """Adapter for the cosh CLI tool."""
 
+from __future__ import annotations
+
 import contextlib
 import logging
+import shlex
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 from swe_runner.agents import (
     AgentAdapter,
@@ -39,6 +43,17 @@ from swe_runner.run.workspace.git import get_git_revision
 logger = logging.getLogger(__name__)
 
 STEP_LIMIT_EXIT_CODE = 53
+_DEFAULT_CONTAINER_TIMEOUT = "2h"
+_DEFAULT_CONTAINER_TIMEOUT_SECONDS = 7200
+_CONTAINER_TIMEOUT_BUFFER_SECONDS = 600
+
+
+def _container_timeout_for_agent(agent_timeout: int) -> str:
+    """Ensure the Docker container sleep timeout outlives the configured agent timeout."""
+    required_seconds = agent_timeout + _CONTAINER_TIMEOUT_BUFFER_SECONDS
+    if required_seconds <= _DEFAULT_CONTAINER_TIMEOUT_SECONDS:
+        return _DEFAULT_CONTAINER_TIMEOUT
+    return str(required_seconds)
 
 
 class CoshAdapter(AgentAdapter):
@@ -56,6 +71,7 @@ class CoshAdapter(AgentAdapter):
         docker = DockerManager(
             image_name,
             instance_id=instance.instance_id,
+            container_timeout=_container_timeout_for_agent(settings.agent.timeout),
             pull_registry=settings.agent.docker_pull_registry,
         )
         work_dir = docker.start()
@@ -98,9 +114,10 @@ class CoshAdapter(AgentAdapter):
         instance_id = prepared.instance.instance_id
         thread_name = threading.current_thread().name
 
-        cmd = [self._cosh_path, "--yolo", prompt]
+        cmd = [self._cosh_path, "--yolo"]
         if max_turns > 0:
             cmd.extend(["--max-session-turns", str(max_turns)])
+        cmd.append(prompt)
 
         logger.info(
             "COSH_AGENT_START instance=%s thread=%s cwd=%s timeout=%ss max_turns=%s",
@@ -110,7 +127,7 @@ class CoshAdapter(AgentAdapter):
             timeout,
             max_turns,
         )
-        logger.debug("COSH_AGENT_COMMAND instance=%s cmd=%s", instance_id, " ".join(cmd))
+        logger.debug("COSH_AGENT_COMMAND instance=%s cmd=%s", instance_id, shlex.join(cmd))
 
         start_time = time.monotonic()
         try:
@@ -123,7 +140,13 @@ class CoshAdapter(AgentAdapter):
             )
         except subprocess.TimeoutExpired:
             raise AgentTimeoutError(f"Agent timed out after {timeout}s") from None
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            if (
+                isinstance(exc.filename, str | Path)
+                and Path(exc.filename) == work_dir
+                and str(exc.filename) != self._cosh_path
+            ):
+                raise FileNotFoundError(f"Working directory not found: {work_dir}") from exc
             raise AgentNotFoundError(f"'{self._cosh_path}' not found in PATH") from None
 
         duration = time.monotonic() - start_time
