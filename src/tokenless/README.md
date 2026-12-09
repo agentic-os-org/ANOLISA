@@ -914,10 +914,12 @@ make qwenpaw-install
 ```
 
 The installer runs `qwenpaw plugin install <bundle> --force`; QwenPaw copies the
-bundle into `<working dir>/plugins/tokenless/` (`QWENPAW_WORKING_DIR`, else
-`COPAW_WORKING_DIR`, else an existing `~/.copaw`, else `~/.qwenpaw`) and installs
+bundle into `<working dir>/plugins/tokenless/` and installs
 the `anolisa_tokenless` wheel listed in `requirements.txt` from the matching
-GitHub Release. Records are written under `<workspace>/.tokenless` by default;
+GitHub Release. The installer uses `QWENPAW_WORKING_DIR`, then `COPAW_WORKING_DIR`
+if set. With an absolute `HOME`, it falls back to an existing `~/.copaw` or
+`~/.qwenpaw`. Set a working-directory override when `HOME` is unavailable or
+relative. Records are written under `<workspace>/.tokenless` by default;
 set an absolute `TOKENLESS_DATA_DIR` in QwenPaw's environment to override it.
 
 Before the bundle is handed over, the installer probes that pinned wheel URL and

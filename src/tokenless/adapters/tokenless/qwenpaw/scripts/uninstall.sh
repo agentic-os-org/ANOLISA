@@ -4,18 +4,21 @@ set -euo pipefail
 
 AGENT="${ANOLISA_TARGET:-qwenpaw}"
 COMPONENT="${ANOLISA_COMPONENT:-tokenless}"
-# Resolve the working directory like QwenPaw: QWENPAW_WORKING_DIR, else
-# COPAW_WORKING_DIR, else a legacy ~/.copaw, else ~/.qwenpaw.
+# Resolve implicit workspace and PATH defaults only under an absolute HOME.
 PLUGIN_ID="tokenless"
 HOME_DIR="${HOME:-}"
+case "$HOME_DIR" in
+    /*) ;;
+    *) HOME_DIR="" ;;
+esac
 QWENPAW_WORKING_DIR="${QWENPAW_WORKING_DIR:-${COPAW_WORKING_DIR:-}}"
 if [ -z "$QWENPAW_WORKING_DIR" ] && [ -n "$HOME_DIR" ]; then
-    if [ -d "$HOME_DIR/.copaw" ]; then
-        QWENPAW_WORKING_DIR="$HOME_DIR/.copaw"
-        other="$HOME_DIR/.qwenpaw"
+    if [ -d "${HOME_DIR%/}/.copaw" ]; then
+        QWENPAW_WORKING_DIR="${HOME_DIR%/}/.copaw"
+        other="${HOME_DIR%/}/.qwenpaw"
     else
-        QWENPAW_WORKING_DIR="$HOME_DIR/.qwenpaw"
-        other="$HOME_DIR/.copaw"
+        QWENPAW_WORKING_DIR="${HOME_DIR%/}/.qwenpaw"
+        other="${HOME_DIR%/}/.copaw"
     fi
     # ~/.copaw may have appeared or vanished since the plugin was installed:
     # prefer the default location that actually holds it.
@@ -24,13 +27,13 @@ if [ -z "$QWENPAW_WORKING_DIR" ] && [ -n "$HOME_DIR" ]; then
     fi
 fi
 if [ -z "$QWENPAW_WORKING_DIR" ]; then
-    echo "[${COMPONENT}] QwenPaw working directory is unresolved (HOME is unset). Set QWENPAW_WORKING_DIR, COPAW_WORKING_DIR, or HOME." >&2
+    echo "[${COMPONENT}] QwenPaw working directory is unresolved. Set QWENPAW_WORKING_DIR, COPAW_WORKING_DIR, or an absolute HOME." >&2
     exit 1
 fi
 QWENPAW_BIN="${QWENPAW_BIN:-}"
 DRY_RUN="${ANOLISA_DRY_RUN:-0}"
-QWENPAW_HOME_DIR="${QWENPAW_HOME:-${HOME_DIR:+$HOME_DIR/.qwenpaw}}"
-USER_LOCAL_BIN="${HOME_DIR:+$HOME_DIR/.local/bin:}"
+QWENPAW_HOME_DIR="${QWENPAW_HOME:-${HOME_DIR:+${HOME_DIR%/}/.qwenpaw}}"
+USER_LOCAL_BIN="${HOME_DIR:+${HOME_DIR%/}/.local/bin:}"
 export PATH="${QWENPAW_HOME_DIR:+${QWENPAW_HOME_DIR%/}/bin:}${USER_LOCAL_BIN}/usr/local/bin${PATH:+:$PATH}"
 
 PLUGIN_DST="${QWENPAW_WORKING_DIR%/}/plugins/${PLUGIN_ID}"
