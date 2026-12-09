@@ -743,11 +743,34 @@ fn git_section_path(header: &str, old: &str, new: &str, mode: fold::FileMode) ->
     let new = new[4..].trim_end_matches(['\r', '\n']);
     let old = old.strip_suffix('\t').unwrap_or(old);
     let new = new.strip_suffix('\t').unwrap_or(new);
-    let header_trimmed = header.trim_end_matches(['\r', '\n']);
+    let header_paths = header
+        .trim_end_matches(['\r', '\n'])
+        .strip_prefix("diff --git ")?;
+    let matches_header = |old: &str, new: &str| {
+        header_paths
+            .strip_prefix(old)
+            .and_then(|rest| rest.strip_prefix(' '))
+            == Some(new)
+    };
+
+    // With no prefixes, Git lists the same path twice in the diff header,
+    // including when one of the file headers is /dev/null.
+    let unprefixed = match mode {
+        fold::FileMode::Modified if old == new => Some(old),
+        fold::FileMode::New if old == "/dev/null" => Some(new),
+        fold::FileMode::Deleted if new == "/dev/null" => Some(old),
+        _ => None,
+    };
+    if let Some(path) = unprefixed
+        && matches_header(path, path)
+    {
+        let path = decode_git_path(path)?;
+        return (!path.is_empty() && !path.starts_with(b"/")).then_some(path);
+    }
 
     match mode {
         fold::FileMode::Modified => {
-            if header_trimmed != format!("diff --git {old} {new}") {
+            if !matches_header(old, new) {
                 return None;
             }
             let (old_dec, new_dec) = (decode_git_path(old)?, decode_git_path(new)?);
@@ -760,7 +783,7 @@ fn git_section_path(header: &str, old: &str, new: &str, mode: fold::FileMode) ->
                 return None;
             }
             let expected_old = swap_git_path_side(new, 'b', 'a')?;
-            if header_trimmed != format!("diff --git {expected_old} {new}") {
+            if !matches_header(&expected_old, new) {
                 return None;
             }
             let new_dec = decode_git_path(new)?;
@@ -772,7 +795,7 @@ fn git_section_path(header: &str, old: &str, new: &str, mode: fold::FileMode) ->
                 return None;
             }
             let expected_new = swap_git_path_side(old, 'a', 'b')?;
-            if header_trimmed != format!("diff --git {old} {expected_new}") {
+            if !matches_header(old, &expected_new) {
                 return None;
             }
             let old_dec = decode_git_path(old)?;

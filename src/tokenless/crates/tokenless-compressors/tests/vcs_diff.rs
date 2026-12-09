@@ -1721,6 +1721,73 @@ impl StashStore for FailOnNthStore {
 }
 
 #[test]
+fn no_prefix_git_sections_fold_and_recover_exact_bytes() {
+    let lines: Vec<String> = (1..=160)
+        .map(|i| format!("entry_{i:03} = \"{}\"", "v".repeat(40)))
+        .collect();
+    for (template_path, path, default_diff, folded_label) in [
+        (
+            "lock/Cargo.lock",
+            "lock/Cargo.lock",
+            synthetic_modified_file_section("lock/Cargo.lock", 24),
+            "[Folded lockfile:",
+        ),
+        (
+            "pnpm-lock.yaml",
+            r#""new space/\345\233\272/pnpm-lock.yaml""#,
+            synthetic_new_file_section("pnpm-lock.yaml", &lines[..32]),
+            "[Folded lockfile:",
+        ),
+        (
+            "gone.rs",
+            "gone.rs",
+            synthetic_deleted_file_section("gone.rs", &lines),
+            "[Folded deleted file:",
+        ),
+    ] {
+        let input = default_diff
+            .replace(&format!("a/{template_path}"), path)
+            .replace(&format!("b/{template_path}"), path);
+        let store = InMemoryStore::new();
+
+        let without_recovery =
+            DiffCompressor.compress_with_recovery(&input, Some(&store), &RecoveryMethod::None);
+        assert_eq!(without_recovery.output, input, "{path}");
+        assert!(without_recovery.stash_writes.is_empty(), "{path}");
+
+        let result = DiffCompressor.compress(&input, Some(&store));
+        assert_eq!(result.operations, [DiffOperation::Reduction], "{path}");
+        assert_eq!(result.recoverability, Recoverability::Retrievable, "{path}");
+        assert!(result.output.contains(folded_label), "{path}");
+        assert_eq!(result.stash_writes.len(), 1, "{path}");
+        let key = &result.stash_writes[0].key;
+        assert_eq!(
+            tokenless_ccr::recovery_hashes(&result.output, &RecoveryMethod::Shell),
+            [key.as_str()],
+            "{path}"
+        );
+        assert_eq!(
+            store.retrieve(key).unwrap().as_deref(),
+            Some(input.as_str()),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn no_prefix_git_sections_can_crop_ordinary_code_context() {
+    let head = GIT_HEAD
+        .replace("a/src/lib.rs", "src/lib.rs")
+        .replace("b/src/lib.rs", "src/lib.rs");
+    let input = format!("{head}{}", croppable_hunk(80));
+    let rendered = vcs::diff::render(&input).expect("croppable git --no-prefix output");
+    assert!(rendered.len() < input.len());
+    assert!(rendered.contains(&head));
+    assert!(rendered.contains("-old_value\n+new_value\n"));
+    assert!(!rendered.contains("[Folded "));
+}
+
+#[test]
 fn tier1_lockfiles_codegen_and_minified_fold_while_exclusions_and_short_files_do_not() {
     let store = InMemoryStore::new();
     let long_lines: Vec<String> = (1..=35)
