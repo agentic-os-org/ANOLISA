@@ -148,9 +148,9 @@ swe-runner
 
 | Alias | HuggingFace dataset |
 |---|---|
-| `lite` | `princeton-nlp/SWE-bench_Lite` |
-| `verified` | `princeton-nlp/SWE-bench_Verified` |
-| `full` | `princeton-nlp/SWE-bench` |
+| `lite` | `SWE-bench/SWE-bench_Lite` |
+| `verified` | `SWE-bench/SWE-bench_Verified` |
+| `full` | `SWE-bench/SWE-bench` |
 | `multilingual` | `SWE-bench/SWE-bench_Multilingual` |
 
 You can also pass a custom HuggingFace dataset path:
@@ -415,8 +415,9 @@ swe-runner evaluate \
   --workers 4
 ```
 
-`evaluate --subset` accepts only the built-in aliases: `lite`, `verified`,
-`full`, and `multilingual`.
+For datasets on the Hugging Face Hub, pass the same `--subset` to `run`
+and `evaluate`. Use a built-in alias or a dataset ID such as
+`your-org/your-swe-dataset`.
 
 To build evaluation images locally:
 
@@ -429,7 +430,7 @@ swe-runner evaluate --namespace none
 | Option | Default | Description |
 |---|---:|---|
 | `--predictions, -p` | `./output/run/preds.json` | Predictions file |
-| `--subset, -s` | `lite` | Evaluation dataset: `lite`, `verified`, `full`, or `multilingual` |
+| `--subset, -s` | `lite` | Built-in alias, custom dataset ID, or dataset path |
 | `--split` | `test` | Dataset split |
 | `--output, -o` | `./output` | Output root; evaluation artifacts go under `evaluate/` |
 | `--workers, -w` | `4` | SWE-bench evaluation workers |

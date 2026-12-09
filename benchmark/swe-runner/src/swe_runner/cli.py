@@ -180,7 +180,12 @@ def run(
 @app.command()
 def evaluate(
     predictions: Path = typer.Option("./output/run/preds.json", "--predictions", "-p", help="Path to preds.json file"),
-    subset: str = typer.Option("lite", "--subset", "-s", help="Dataset subset (lite/verified/full/multilingual)"),
+    subset: str = typer.Option(
+        "lite",
+        "--subset",
+        "-s",
+        help="Dataset alias (lite/verified/full/multilingual), custom dataset ID, or dataset path",
+    ),
     split: str = typer.Option("test", "--split", help="Dataset split"),
     output: Path = typer.Option("./output", "--output", "-o", help="Output root directory"),
     workers: int = typer.Option(4, "--workers", "-w", help="Number of parallel workers"),

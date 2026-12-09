@@ -144,9 +144,9 @@ swe-runner
 
 | 别名 | HuggingFace 数据集 |
 |---|---|
-| `lite` | `princeton-nlp/SWE-bench_Lite` |
-| `verified` | `princeton-nlp/SWE-bench_Verified` |
-| `full` | `princeton-nlp/SWE-bench` |
+| `lite` | `SWE-bench/SWE-bench_Lite` |
+| `verified` | `SWE-bench/SWE-bench_Verified` |
+| `full` | `SWE-bench/SWE-bench` |
 | `multilingual` | `SWE-bench/SWE-bench_Multilingual` |
 
 也可以传入自定义 HuggingFace dataset path：
@@ -401,8 +401,8 @@ swe-runner evaluate \
   --workers 4
 ```
 
-`evaluate` 的 `--subset` 只接受 `lite`、`verified`、`full`、`multilingual`
-四个内置别名。
+使用 Hugging Face Hub 上的数据集时，给 `run` 和 `evaluate` 传入相同的
+`--subset`。可以使用内置别名或数据集 ID，例如 `your-org/your-swe-dataset`。
 
 如果要本地构建 evaluation 镜像，使用：
 
@@ -415,7 +415,7 @@ swe-runner evaluate --namespace none
 | 参数 | 默认值 | 说明 |
 |---|---:|---|
 | `--predictions, -p` | `./output/run/preds.json` | 预测文件 |
-| `--subset, -s` | `lite` | 评估数据集：`lite` / `verified` / `full` / `multilingual` |
+| `--subset, -s` | `lite` | 内置别名、自定义数据集 ID 或数据集路径 |
 | `--split` | `test` | 数据集 split |
 | `--output, -o` | `./output` | 输出根目录，评估结果写入其 `evaluate/` 子目录 |
 | `--workers, -w` | `4` | SWE-bench evaluation 并发数 |
