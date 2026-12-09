@@ -191,6 +191,7 @@ test-tokenless:
 	cargo test --workspace --test '*'
 	cargo test --workspace --examples --no-run
 	cargo test --workspace --doc
+	cargo check --manifest-path benchmark/l3-scenario/Cargo.toml --locked --all-targets
 
 # Declared separately from the .PHONY list at the top of this file on purpose:
 # that list is extended by other components' targets as well, and a shared line
