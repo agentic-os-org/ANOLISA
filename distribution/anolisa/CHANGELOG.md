@@ -9,6 +9,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-09
+
+### Changed
+
+- Update the component catalog to AgentSight `0.18.0`, cosh-ng `0.31.0`,
+  OS Skills `0.9.0`, and SkillFS `0.6.1`. OS Skills `0.9.0` also registers the
+  `docker-admin`, `mysql-admin`, `redis-admin`, `install-tokenless`, and
+  `ktuner` Skills for the OpenClaw and Hermes adapters
+  ([#11667](https://github.com/agentic-os-org/ANOLISA/pull/11667)).
+
+### Fixed
+
+- Keep installed RPM components in `anolisa list --installed` when their
+  installed version or architecture drifted from the saved record, instead of
+  omitting them
+  ([#11952](https://github.com/agentic-os-org/ANOLISA/pull/11952)).
+- Report an RPM installed outside ANOLISA state as `observed` and healthy in
+  `anolisa doctor <component>` on system-mode hosts, matching what
+  `anolisa status` already reported. The command no longer suggests `install`
+  and exits 0. A quarantined record for the same name keeps the observed
+  lifecycle and now reports a `component_quarantined` error with `repair` and
+  `forget` guidance and exit code 2
+  ([#11923](https://github.com/agentic-os-org/ANOLISA/pull/11923)).
+- Address quarantined legacy records by name. `anolisa forget <name>` drops
+  every record under the name, `anolisa repair <name>` points at `forget` for
+  a record kind it no longer manages instead of reporting it as not installed,
+  and `anolisa status <name>` hints only the exits that record kind has
+  ([#11912](https://github.com/agentic-os-org/ANOLISA/pull/11912)).
+
 ## [0.5.0] - 2026-12-06
 
 ### Changed
