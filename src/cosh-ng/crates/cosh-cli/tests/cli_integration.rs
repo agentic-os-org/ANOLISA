@@ -1885,6 +1885,19 @@ fn svc_list_with_systemctl_fixture(
     exit_code: u8,
     state: Option<&str>,
 ) -> (Output, Option<String>) {
+    let mut args = vec!["list"];
+    if let Some(state) = state {
+        args.extend(["--state", state]);
+    }
+    svc_with_systemctl_fixture(&args, stdout, stderr, exit_code)
+}
+
+fn svc_with_systemctl_fixture(
+    args: &[&str],
+    stdout: &str,
+    stderr: &str,
+    exit_code: u8,
+) -> (Output, Option<String>) {
     use std::os::unix::fs::PermissionsExt;
 
     let directory = tempfile::tempdir().unwrap();
@@ -1903,16 +1916,14 @@ fn svc_list_with_systemctl_fixture(
 
     let mut command = cosh_bin();
     command
-        .args(["svc", "list"])
+        .arg("svc")
+        .args(args)
         .env("HOME", directory.path())
         .env("PATH", directory.path())
         .env("COSH_TEST_SYSTEMCTL_ARGS", &arguments)
         .env("COSH_TEST_SYSTEMCTL_STDOUT", stdout)
         .env("COSH_TEST_SYSTEMCTL_STDERR", stderr)
         .env("COSH_TEST_SYSTEMCTL_EXIT", exit_code.to_string());
-    if let Some(state) = state {
-        command.args(["--state", state]);
-    }
     let output = command.output().unwrap();
     let recorded_arguments = match std::fs::read_to_string(arguments) {
         Ok(arguments) => Some(arguments),
@@ -2084,6 +2095,35 @@ fn test_svc_status_nonexistent_service() {
     assert_eq!(json["ok"], false);
     assert_eq!(json["error"]["code"], "SvcNotFound");
     assert_eq!(json["meta"]["subsystem"], "svc");
+}
+
+#[test]
+fn test_svc_status_uptime_requires_an_active_service() {
+    for (active_state, expected_state) in [
+        ("inactive", "Stopped"),
+        ("failed", "Failed"),
+        ("active", "Running"),
+    ] {
+        let props = format!(
+            "LoadState=loaded\nActiveState={active_state}\nActiveEnterTimestampMonotonic=1\n"
+        );
+        let (output, arguments) =
+            svc_with_systemctl_fixture(&["status", "demo.service"], &props, "", 0);
+        assert_eq!(
+            arguments.as_deref(),
+            Some("show\ndemo.service\n--no-pager\n")
+        );
+        assert!(output.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["data"]["state"], expected_state);
+        let uptime = json["data"].get("uptime_secs").unwrap();
+        if active_state == "active" {
+            assert!(uptime.is_u64(), "active service: {json}");
+        } else {
+            assert!(uptime.is_null(), "{active_state} service: {json}");
+        }
+    }
 }
 
 // --- svc: dry-run ---
