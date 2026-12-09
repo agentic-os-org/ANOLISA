@@ -41,7 +41,9 @@ aw doctor --prefix "$AW_PREFIX" --json
 | `warnings` | 检查资源路径并完成剩余清理；已提交卸载可能带警告退出 0 |
 | `changed: false` | 编辑未改变配置字节 |
 | `policy_update_scope: true` | 候选通过离线修改范围检查；随后仍须执行 `aw update` |
-| `result.config_revision` | `config validate` 成功后返回候选配置原始字节（含空白字符）的 SHA-256 小写十六进制值，可与同一文件的 `aw inspect --json` 结果对照。 |
+| `result.config_revision` | `config validate` 成功后，v1alpha1 返回候选原始字节（含空白字符）的 SHA-256 小写十六进制值。已绑定的 v1alpha2 返回确定性展开 JSON 的 revision；未绑定短策略只报告原文摘要。 |
+| `result.policy_source_sha256`、`result.policy_mapping_sha256` | 短策略分别标识用户原文和实际应用的 Adapter／目标映射；没有绑定时不包含映射摘要。 |
+| `result.provider_versions` | 按已启用短策略能力记录部署选择的 Provider 版本；空对象不输出。 |
 | `result.candidate_config_revision`、`result.baseline_config_revision` | 使用 `config validate --against` 时分别标识候选与基线修订值。候选修订值等于 `result.config_revision`。 |
 
 语法错误在 stderr 输出文本，stdout 为空，退出 1。I/O 失败可能发生在文件发布之后，重试前先查询状态。

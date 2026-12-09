@@ -164,6 +164,21 @@ signing stay with the backend administrator. The Adapter pins or refreshes the
 actual native object and rejects source changes across checking. See the
 [Skill integration contract](../../../../../docs/developer-guide/en/aw/providers/sec-core.md#validate-skills-before-loading).
 
+### Short-policy expansion
+
+`aw-config` parses the user-owned `aw/v1alpha2` capability document and the
+separate `aw-deployment/v1alpha1` binding, then deterministically emits existing
+`aw/v1alpha1` execution JSON. `aw-adapter` owns native Shell selectors, Provider
+input mappings and authorized result slots. `aw-cli` combines them at
+configuration, startup, attachment and update boundaries; Service, Core and Host
+continue to consume one validated snapshot without framework-specific branches
+or per-call YAML parsing.
+
+The user-source digest, Adapter mapping digest and effective execution revision
+remain distinct. A binding supplies target argv, Provider protocol/programs and
+backend locations without adding them to the user policy. Custom Hooks remain in
+`aw/v1alpha1`; the short compiler handles only registered capabilities.
+
 ### Explicit policy updates
 
 Supported resident factories and prepared native startup install Adapter update

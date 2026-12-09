@@ -19,6 +19,70 @@ Hooks without a startup receipt.
 See [verified combinations](native-agents.md) for the native test baselines.
 For a working four-framework example, start with the [integration walkthrough](integration.md).
 
+## Short capability policy (opt-in)
+
+Use `aw config init --short` to create an `aw/v1alpha2` user policy and its
+separate deployment binding. The user-owned file accepts only this shape:
+
+```yaml
+apiVersion: aw/v1alpha2
+policies:
+  shell_scan: enforce
+  tool_output_compression: best_effort
+```
+
+Either policy may be omitted. `policies: {}` creates no Hook steps. Unknown
+fields and unsupported policy values are errors. Custom Providers and custom
+Hooks retain the complete `aw/v1alpha1` document below; the short compiler does
+not infer their semantics.
+
+The generated binding defaults to the policy filename with the extension
+replaced by `.deployment.json`, such as `aw.deployment.json` beside `aw.yaml`.
+Use `--binding FILE` when a deployment stores it elsewhere. The binding schema is
+[aw-deployment/v1alpha1](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/deployment-v1alpha1.schema.json),
+with these fields:
+
+| Field | Contract |
+| --- | --- |
+| `configuration` | Complete bound `aw/v1alpha1` configuration containing target argv, Provider transports and backend locations; its `spec.events` must be empty |
+| `capabilities.shell_scan` | `{provider, version}` selecting the Provider that implements the versioned `scan_code`/`observe_tool` Shell capability |
+| `capabilities.tool_output_compression` | `{provider, version}` selecting the Provider that implements `post_tool` |
+| `targets.<id>.shell_tools` | Application- or entrypoint-bound `{native_name, provider_name, input_pointer}` list; accepted only by Adapters that explicitly permit target mappings, currently AgentScope, Codex and generic `sdk` |
+
+The Adapter catalog supplies default Shell mappings and authorized result slots.
+The same declarations drive native selectors, Provider command extraction and
+native result projection. AgentScope applications bind their actual Toolkit
+Shell tool once. Codex deployments select string `/command` or cooperative `/cmd`
+through the target binding; command arrays and `apply_patch` are not silently
+classified as Shell commands.
+
+For a generic SDK target, bind the name passed to the two tool callbacks.
+For example, a tool named `run_shell` with input `{"command":"pwd"}` uses
+`{native_name: run_shell, provider_name: run_shell, input_pointer: /command}`.
+The current target-bound dialects pass that name unchanged to the Provider.
+Several targets can share an Adapter and bind different Shell tools.
+A LanguageSource using output compression must opt into result replacement
+(`replace_result=True` in Python or `replaceResult: true` in JavaScript).
+A ProfileSource must declare that effect on its tool-after seam.
+
+Expansion produces deterministic `aw/v1alpha1` JSON. `shell_scan` emits required
+`scan_code` with `observe`/`block` and `on_error: block`, followed by tool-after
+observation. `tool_output_compression` emits `post_tool` with `replace_result`,
+`on_error: report` and Provider configuration `best_effort: true`. If the
+compressor fails, times out or returns unusable output, the Provider returns
+an empty effect list and the application receives the original result. Existing
+Core, Service, Host, native Adapter and SDK registration paths consume that
+expanded snapshot. YAML parsing and expansion occur at configuration, instance
+preparation and update boundaries, not in the tool-call hot path.
+
+`aw config validate` validates the user document without a binding. When the
+default or explicit binding is present, it also validates expansion and reports
+`policy_source_sha256`, `policy_mapping_sha256`, `provider_versions` and the
+`config_revision` of the effective JSON. `aw config show --agent TARGET` reports
+the target's projected Hook requirements and effective revision. Descriptor and
+service revisions use the expanded bytes; the original four-line digest remains
+separate. Legacy documents retain their original raw-byte revision.
+
 ## Document fields
 
 The only accepted envelope is `apiVersion: aw/v1alpha1`,

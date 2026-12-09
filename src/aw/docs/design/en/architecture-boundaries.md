@@ -114,6 +114,12 @@ bundled Rust implementations retain the `aw-provider-sec-core` and
 `aw-provider-tokenless` package and binary names. AW has neither normal nor
 development dependencies on them.
 
+Short-policy parsing and deterministic expansion belong to `aw-config`; native
+Shell/result declarations belong to `aw-adapter`; `aw-cli` combines them with a
+generated deployment binding. Concrete Provider versions, programs and backend
+locations remain distribution or deployment inputs, so framework crates do not
+depend on Provider implementations.
+
 ## Adapter and service interfaces
 
 `aw-cli` owns the unified `aw` command. The standalone `aw-package` executable

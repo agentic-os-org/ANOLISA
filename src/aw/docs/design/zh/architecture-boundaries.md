@@ -87,6 +87,10 @@ ANOLISA/
 两个收录的 Rust 实现保留 `aw-provider-sec-core`、`aw-provider-tokenless` 包名和二进制名。
 AW workspace 的普通依赖和测试依赖均不引用它们。
 
+短策略解析与确定性展开归 `aw-config`，原生 Shell／结果声明归 `aw-adapter`，
+`aw-cli` 将二者与生成的部署绑定组合。具体 Provider 版本、程序和 backend 位置
+仍由发行或部署提供，框架 crate 不依赖具体 Provider 实现。
+
 ## Adapter 与服务之间传什么
 
 `aw-cli` 提供统一 `aw` 命令；独立 `aw-package` 可执行文件已删除，Rust crate 保留。
