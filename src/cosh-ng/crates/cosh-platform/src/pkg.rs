@@ -284,6 +284,25 @@ pub fn pkg_list(distro: &Distro, installed_only: bool) -> Result<PkgListResult, 
 
     let output = run_command(Command::new(cmd).args(&args), PKG_TIMEOUT, "pkg")?;
 
+    // Zypper search completes with 104 (no match) or 106 (repositories skipped).
+    // Installed packages still come from the local @System repository.
+    let completed_search =
+        mgr == PkgManager::Zypper && matches!(output.status.code(), Some(104 | 106));
+    if !output.status.success() && !completed_search {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut message = format!(
+            "{cmd} failed to list installed packages ({})",
+            output.status
+        );
+        if !stderr.trim().is_empty() {
+            message.push_str(": ");
+            message.push_str(stderr.trim());
+        }
+        return Err(CoshError::new(ErrorCode::PkgBackendError, message, "pkg")
+            .recoverable(true)
+            .with_hint("Check the package manager and its local package database."));
+    }
+
     let stdout = String::from_utf8_lossy(&output.stdout);
     let packages = match mgr {
         PkgManager::Dnf => parse_dnf_list_output(&stdout),
