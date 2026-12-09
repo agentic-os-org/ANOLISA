@@ -148,7 +148,12 @@ if [ $1 -eq 0 ]; then
 fi
 
 %changelog
-* Sun Dec 06 2026 Shangyuxin <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+* Wed Dec 09 2026 Shangyuxin <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+- Keep drifted installed components in list output.
+- Report observed RPMs in doctor and address legacy records by name.
+- Refresh component catalog versions.
+
+* Sun Dec 06 2026 Shangyuxin <jiawa.syx@alibaba-inc.com> - 0.5.0-1
 - Remove the osbase and system commands and bundled privileged helper support.
 - Prevent malformed telemetry records from blocking subsequent uploads.
 - Refresh component catalog versions.
