@@ -27,7 +27,7 @@ authoritative; `*_zh.md` companions aid review.
 | Spec | Purpose | Routed from |
 |---|---|---|
 | [`contributor-onboarding-guide.md`](contributor-onboarding-guide.md) | AI-agent onboarding playbook, component quick map, read-only `gh` queries, and governance links | `AGENTS.md` §0 |
-| [`issue-claim-and-pr-lifecycle.md`](issue-claim-and-pr-lifecycle.md) ([中文](issue-claim-and-pr-lifecycle_zh.md)) | Ownership-signal precedence, `/claim` × Draft PR semantics, inactivity cadence, and competing PR closure | `AGENTS.md` §15 |
+| [`issue-claim-and-pr-lifecycle.md`](issue-claim-and-pr-lifecycle.md) ([中文](issue-claim-and-pr-lifecycle_zh.md)) | Ownership-signal precedence, `/claim` × Draft PR semantics, inactivity cadence, unaddressed review feedback and maintainer fix commits, and competing PR closure | `AGENTS.md` §15 |
 
 ## Component-Specific Suites (Legacy / Scoped)
 
