@@ -1860,7 +1860,7 @@ mod tests {
                 .unwrap();
             assert!(index.snapshots.is_empty());
             assert!(matches!(
-                crate::snapshot_mgr::list_snapshot_page(&state, Some("ws-del-absent"), 10, None, false).await.unwrap(),
+                crate::snapshot_mgr::list_snapshot_page(&state, Some("ws-del-absent"), 10, None, false, false).await.unwrap(),
                 Response::ListPageOk { snapshots, next_cursor: None } if snapshots.is_empty()
             ));
         }

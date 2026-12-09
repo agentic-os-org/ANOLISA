@@ -243,6 +243,10 @@ enum Commands {
         /// Opaque continuation token returned by a previous page
         #[arg(long)]
         cursor: Option<String>,
+
+        /// List newest snapshots first. Repeat this option with a reverse cursor.
+        #[arg(long)]
+        reverse: bool,
     },
 
     /// Show diff between two snapshots, or between a snapshot and the current workspace
@@ -588,30 +592,37 @@ async fn run(cli: Cli) -> Result<()> {
             orphans,
             limit,
             cursor,
+            reverse,
         } => {
             let workspace = workspace.as_deref().map(resolve_workspace_arg);
             let explicit_page = limit.is_some() || cursor.is_some();
             let page_limit = limit.unwrap_or(DEFAULT_LIST_PAGE_LIMIT);
+            let request_page = |cursor| {
+                if reverse {
+                    Request::ListPageReverse {
+                        orphans_only: orphans,
+                        workspace: workspace.clone(),
+                        limit: page_limit,
+                        cursor,
+                    }
+                } else {
+                    Request::ListPage {
+                        orphans_only: orphans,
+                        workspace: workspace.clone(),
+                        limit: page_limit,
+                        cursor,
+                    }
+                }
+            };
             if explicit_page {
-                let request = Request::ListPage {
-                    orphans_only: orphans,
-                    workspace,
-                    limit: page_limit,
-                    cursor,
-                };
-                let response = send_request_to_daemon(&request).await?;
+                let response = send_request_to_daemon(&request_page(cursor)).await?;
                 handle_list_page_response(response, &format, true)?;
             } else {
                 let mut all = Vec::new();
                 let mut next_cursor = None;
                 loop {
-                    let request = Request::ListPage {
-                        orphans_only: orphans,
-                        workspace: workspace.clone(),
-                        limit: page_limit,
-                        cursor: next_cursor.take(),
-                    };
-                    let response = send_request_to_daemon(&request).await?;
+                    let response =
+                        send_request_to_daemon(&request_page(next_cursor.take())).await?;
                     next_cursor = accept_list_page(&mut all, response)?;
                     if next_cursor.is_none() {
                         break;
@@ -4198,13 +4209,36 @@ mod tests {
         let cli = Cli::try_parse_from(["ws-ckpt", "list"]).unwrap();
         match cli.command {
             Commands::List {
-                workspace, format, ..
+                workspace,
+                format,
+                reverse,
+                ..
             } => {
                 assert!(workspace.is_none());
                 assert_eq!(format, "table");
+                assert!(!reverse);
             }
             _ => panic!("expected List"),
         }
+    }
+
+    #[test]
+    fn list_parses_reverse_with_a_continuation() {
+        let command = Cli::try_parse_from([
+            "ws-ckpt",
+            "list",
+            "--reverse",
+            "--limit",
+            "20",
+            "--cursor",
+            "opaque",
+        ])
+        .unwrap();
+        assert!(matches!(
+            command.command,
+            Commands::List { reverse: true, limit: Some(20), cursor: Some(cursor), .. }
+                if cursor == "opaque"
+        ));
     }
 
     #[test]

@@ -122,7 +122,7 @@ ws-ckpt delete -s old-snap --force
 ### list — 列出快照
 
 ```bash
-ws-ckpt list [-w <workspace>] [--format table|json] [--limit N] [--cursor TOKEN]
+ws-ckpt list [-w <workspace>] [--reverse] [--format table|json] [--limit N] [--cursor TOKEN]
 ```
 
 - 省略 `-w` 列出所有工作区的快照
@@ -134,7 +134,8 @@ ws-ckpt list --format json
 ```
 
 默认命令会自动读取全部游标页，JSON 仍输出单个数组。仅当用户明确要求分页时使用
-`--limit N`；响应中的 `next_cursor` 可通过 `--cursor '<token>'` 继续读取。游标是不透明
+`--limit N`；响应中的 `next_cursor` 可通过 `--cursor '<token>'` 继续读取。用户要先看
+最新快照时加 `--reverse`，用倒序游标续翻时也要加这个参数。游标是不透明
 且绑定查询范围的，不要解析或修改。若记录包含 `detail: "summary"` / `omitted_fields`，
 必须明确告知用户该记录因超大 `message`/`metadata` 只返回摘要，但快照 ID 仍可用于
 rollback、diff、delete 等操作。摘要保留的 `created_at`、`pinned`、`missing` 仍在

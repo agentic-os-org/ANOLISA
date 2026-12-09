@@ -617,6 +617,7 @@ pub async fn list_all_snapshots(
 }
 
 const LIST_CURSOR_VERSION: u8 = 1;
+const REVERSE_LIST_CURSOR_VERSION: u8 = 2;
 const MAX_CURSOR_LEN: usize = 16 * 1024;
 const TARGET_LIST_PAGE_SIZE: u64 = 1024 * 1024;
 
@@ -637,22 +638,41 @@ struct ListCursor {
     scope: Option<String>,
     orphans_only: bool,
     after: ListKey,
-    upper: ListKey,
+    // Preserve the original cursor field name. Reverse pages use a lower bound.
+    #[serde(rename = "upper")]
+    boundary: ListKey,
+}
+
+fn cursor_version(reverse: bool) -> u8 {
+    if reverse {
+        REVERSE_LIST_CURSOR_VERSION
+    } else {
+        LIST_CURSOR_VERSION
+    }
+}
+
+fn list_precedes(left: &ListKey, right: &ListKey, reverse: bool) -> bool {
+    if reverse {
+        left > right
+    } else {
+        left < right
+    }
 }
 
 fn encode_list_cursor(
     scope: Option<String>,
     after: ListKey,
-    upper: ListKey,
+    boundary: ListKey,
     orphans_only: bool,
+    reverse: bool,
 ) -> String {
     hex::encode(
         serde_json::to_vec(&ListCursor {
-            version: LIST_CURSOR_VERSION,
+            version: cursor_version(reverse),
             scope,
             orphans_only,
             after,
-            upper,
+            boundary,
         })
         .expect("list cursor fields are serializable"),
     )
@@ -662,6 +682,7 @@ fn decode_list_cursor(
     raw: &str,
     scope: &Option<String>,
     orphans_only: bool,
+    reverse: bool,
 ) -> Result<ListCursor, String> {
     if raw.len() > MAX_CURSOR_LEN {
         return Err("list cursor is too long".to_string());
@@ -669,13 +690,13 @@ fn decode_list_cursor(
     let bytes = hex::decode(raw).map_err(|_| "list cursor is not valid".to_string())?;
     let cursor: ListCursor =
         serde_json::from_slice(&bytes).map_err(|_| "list cursor is not valid".to_string())?;
-    if cursor.version != LIST_CURSOR_VERSION {
-        return Err("list cursor version is not supported".to_string());
+    if cursor.version != cursor_version(reverse) {
+        return Err("list cursor version or sort direction does not match the request".to_string());
     }
     if &cursor.scope != scope || cursor.orphans_only != orphans_only {
         return Err("list cursor does not match the requested workspace scope".to_string());
     }
-    if cursor.after > cursor.upper {
+    if list_precedes(&cursor.boundary, &cursor.after, reverse) {
         return Err("list cursor bounds are invalid".to_string());
     }
     Ok(cursor)
@@ -699,6 +720,7 @@ pub async fn list_snapshot_page(
     limit: usize,
     raw_cursor: Option<&str>,
     orphans_only: bool,
+    reverse: bool,
 ) -> anyhow::Result<Response> {
     let arcs = if let Some(workspace) = workspace {
         let Some(arc) = state.resolve_workspace(workspace).await else {
@@ -719,19 +741,30 @@ pub async fn list_snapshot_page(
         None
     };
     let decoded = match raw_cursor {
-        Some(raw) => match decode_list_cursor(raw, &scope, orphans_only) {
+        Some(raw) => match decode_list_cursor(raw, &scope, orphans_only, reverse) {
             Ok(cursor) => Some(cursor),
             Err(message) => return Ok(page_error(message)),
         },
         None => None,
     };
     let after = decoded.as_ref().map(|cursor| &cursor.after);
-    let cursor_upper = decoded.as_ref().map(|cursor| &cursor.upper);
+    let cursor_boundary = decoded.as_ref().map(|cursor| &cursor.boundary);
+    let bounds = if reverse {
+        (
+            cursor_boundary.map_or(Unbounded, Included),
+            after.map_or(Unbounded, Excluded),
+        )
+    } else {
+        (
+            after.map_or(Unbounded, Excluded),
+            cursor_boundary.map_or(Unbounded, Included),
+        )
+    };
     // Seek directly past the cursor in each workspace's runtime order. Keep
     // only limit + 1 identities globally; metadata is cloned during assembly.
     let candidate_cap = limit.saturating_add(1);
     let mut candidates: BTreeMap<ListKey, Arc<RwLock<WorkspaceState>>> = BTreeMap::new();
-    let mut observed_upper: Option<ListKey> = None;
+    let mut observed_boundary: Option<ListKey> = None;
     for arc in arcs {
         let ws = arc.read().await;
         if orphans_only && ws.index.recovered_orphans.is_empty() {
@@ -739,64 +772,88 @@ pub async fn list_snapshot_page(
         }
         let eligible =
             |key: &&ListKey| !orphans_only || ws.index.recovered_orphans.contains(&key.snapshot_id);
-        // Existing timestamps may lie ahead of the wall clock after a clock
-        // correction. Preserve the first page's maximum observed key.
-        if cursor_upper.is_none() {
-            if let Some(key) = ws.snapshot_keys().iter().rev().find(eligible) {
-                if observed_upper.as_ref().is_none_or(|current| key > current) {
-                    observed_upper = Some(key.clone());
+        // Record the last key in this direction from the actual index. Wall
+        // clock time cannot bound existing snapshots after a clock correction.
+        if cursor_boundary.is_none() {
+            let mut keys = ws.snapshot_keys().iter();
+            let boundary = if reverse {
+                keys.find(eligible)
+            } else {
+                keys.rev().find(eligible)
+            };
+            if let Some(key) = boundary {
+                if observed_boundary
+                    .as_ref()
+                    .is_none_or(|current| list_precedes(current, key, reverse))
+                {
+                    observed_boundary = Some(key.clone());
                 }
             }
         }
-        let bounds = (
-            after.map_or(Unbounded, Excluded),
-            cursor_upper.map_or(Unbounded, Included),
-        );
-        for key in ws.snapshot_keys().range(bounds) {
-            if candidates.len() == candidate_cap
-                && candidates
-                    .last_key_value()
-                    .is_some_and(|(last, _)| key >= last)
-            {
-                // The remaining keys from this workspace are later still.
-                break;
+        let mut range = ws.snapshot_keys().range(bounds);
+        for key in std::iter::from_fn(|| {
+            if reverse {
+                range.next_back()
+            } else {
+                range.next()
+            }
+        }) {
+            if candidates.len() == candidate_cap {
+                let last = if reverse {
+                    candidates.first_key_value()
+                } else {
+                    candidates.last_key_value()
+                };
+                if last.is_some_and(|(last, _)| !list_precedes(key, last, reverse)) {
+                    break;
+                }
             }
             if orphans_only && !ws.index.recovered_orphans.contains(&key.snapshot_id) {
                 continue;
             }
             candidates.insert(key.clone(), Arc::clone(&arc));
             if candidates.len() > candidate_cap {
-                candidates.pop_last();
+                if reverse {
+                    candidates.pop_first();
+                } else {
+                    candidates.pop_last();
+                }
             }
         }
     }
 
-    let Some(upper) = cursor_upper.cloned().or(observed_upper) else {
+    let Some(boundary) = cursor_boundary.cloned().or(observed_boundary) else {
         return Ok(Response::ListPageOk {
             snapshots: vec![],
             next_cursor: None,
         });
     };
 
-    build_list_page(scope, upper, limit, candidates, orphans_only).await
+    build_list_page(scope, boundary, limit, candidates, orphans_only, reverse).await
 }
 
 async fn build_list_page(
     scope: Option<String>,
-    upper: ListKey,
+    boundary: ListKey,
     limit: usize,
     candidates: BTreeMap<ListKey, Arc<RwLock<WorkspaceState>>>,
     orphans_only: bool,
+    reverse: bool,
 ) -> anyhow::Result<Response> {
     let candidate_count = candidates.len();
     let mut snapshots = Vec::new();
     let mut serialized_items_size = 0_u64;
     let mut last_examined = None;
     let mut stopped_for_budget = false;
-    for (index, (key, arc)) in candidates.into_iter().enumerate() {
-        if index >= limit {
-            break;
+    let mut candidates = candidates.into_iter();
+    let entries = std::iter::from_fn(|| {
+        if reverse {
+            candidates.next_back()
+        } else {
+            candidates.next()
         }
+    });
+    for (key, arc) in entries.take(limit) {
         let ws = arc.read().await;
         let meta = ws
             .index
@@ -817,8 +874,13 @@ async fn build_list_page(
             workspace: workspace.clone(),
             meta: meta.clone(),
         });
-        let continuation =
-            encode_list_cursor(scope.clone(), key.clone(), upper.clone(), orphans_only);
+        let continuation = encode_list_cursor(
+            scope.clone(),
+            key.clone(),
+            boundary.clone(),
+            orphans_only,
+            reverse,
+        );
         let base_size = encoded_size(&Response::ListPageOk {
             snapshots: vec![],
             next_cursor: Some(continuation),
@@ -870,7 +932,7 @@ async fn build_list_page(
 
     let has_more = stopped_for_budget || candidate_count > limit;
     let next_cursor = if has_more {
-        last_examined.map(|after| encode_list_cursor(scope, after, upper, orphans_only))
+        last_examined.map(|after| encode_list_cursor(scope, after, boundary, orphans_only, reverse))
     } else {
         None
     };
@@ -1111,7 +1173,7 @@ mod tests {
                 }
                 ws.index.recovered_orphans.extend(["a".into(), "c".into()]);
             }
-            let first = list_snapshot_page(&fx.state, workspace, 1, None, true)
+            let first = list_snapshot_page(&fx.state, workspace, 1, None, true, false)
                 .await
                 .unwrap();
             let Response::ListPageOk {
@@ -1124,20 +1186,20 @@ mod tests {
             assert!(
                 matches!(snapshots.as_slice(), [SnapshotListItem::Full(entry)] if entry.id == "a")
             );
-            let mismatch = list_snapshot_page(&fx.state, workspace, 1, Some(&cursor), false)
+            let mismatch = list_snapshot_page(&fx.state, workspace, 1, Some(&cursor), false, false)
                 .await
                 .unwrap();
             assert!(
                 matches!(mismatch, Response::Error { message, .. } if message.contains("scope"))
             );
-            let second = list_snapshot_page(&fx.state, workspace, 10, Some(&cursor), true)
+            let second = list_snapshot_page(&fx.state, workspace, 10, Some(&cursor), true, false)
                 .await
                 .unwrap();
             assert!(
                 matches!(second, Response::ListPageOk { snapshots, next_cursor: None }
                 if matches!(snapshots.as_slice(), [SnapshotListItem::Full(entry)] if entry.id == "c"))
             );
-            let all = list_snapshot_page(&fx.state, workspace, 10, None, false)
+            let all = list_snapshot_page(&fx.state, workspace, 10, None, false, false)
                 .await
                 .unwrap();
             assert!(
@@ -1170,7 +1232,7 @@ mod tests {
                     );
                 }
             }
-            let first = list_snapshot_page(&fx.state, workspace, 1, None, false)
+            let first = list_snapshot_page(&fx.state, workspace, 1, None, false, false)
                 .await
                 .unwrap();
             let Response::ListPageOk {
@@ -1187,9 +1249,9 @@ mod tests {
             );
             let scope = workspace.map(str::to_string);
             assert_eq!(
-                decode_list_cursor(&cursor, &scope, false)
+                decode_list_cursor(&cursor, &scope, false, false)
                     .unwrap()
-                    .upper
+                    .boundary
                     .snapshot_id,
                 "b"
             );
@@ -1197,7 +1259,7 @@ mod tests {
                 "c".into(),
                 make_snapshot_meta_at(false, future + Duration::seconds(2)),
             );
-            let second = list_snapshot_page(&fx.state, workspace, 10, Some(&cursor), false)
+            let second = list_snapshot_page(&fx.state, workspace, 10, Some(&cursor), false, false)
                 .await
                 .unwrap();
             assert!(
@@ -1222,7 +1284,8 @@ mod tests {
             let skipped = key(format!("b{}", "x".repeat(100)));
             let upper = key("c".into());
             let scope = None;
-            let cursor = encode_list_cursor(scope.clone(), first.clone(), upper.clone(), false);
+            let cursor =
+                encode_list_cursor(scope.clone(), first.clone(), upper.clone(), false, false);
             let mut entry = SnapshotEntry {
                 id: first.snapshot_id.clone(),
                 workspace: fx.ws_link.to_string_lossy().into_owned(),
@@ -1255,7 +1318,7 @@ mod tests {
                 .into_iter()
                 .map(|key| (key, arc.clone()))
                 .collect();
-            let response = build_list_page(scope.clone(), upper, 2, candidates, false)
+            let response = build_list_page(scope.clone(), upper, 2, candidates, false, false)
                 .await
                 .unwrap();
             assert!(
@@ -1273,10 +1336,12 @@ mod tests {
                 matches!(snapshots.as_slice(), [SnapshotListItem::Full(entry)] if entry.id == "a")
             );
             assert_eq!(
-                decode_list_cursor(&cursor, &scope, false).unwrap().after,
+                decode_list_cursor(&cursor, &scope, false, false)
+                    .unwrap()
+                    .after,
                 first
             );
-            let next = list_snapshot_page(&fx.state, None, 2, Some(&cursor), false)
+            let next = list_snapshot_page(&fx.state, None, 2, Some(&cursor), false, false)
                 .await
                 .unwrap();
             assert!(
@@ -1891,7 +1956,7 @@ mod tests {
             "the corrected retry must reach the backend exactly once"
         );
         assert!(matches!(
-            list_snapshot_page(&state, Some(ws_id), 10, None, false).await.unwrap(),
+            list_snapshot_page(&state, Some(ws_id), 10, None, false, false).await.unwrap(),
             Response::ListPageOk { snapshots, next_cursor: None }
                 if matches!(snapshots.as_slice(), [SnapshotListItem::Full(entry)] if entry.id == "snap-1")
         ));
@@ -2794,7 +2859,7 @@ mod tests {
         assert!(on_disk.governed_evidence.contains_key("snap-3"));
         drop(ws);
         assert!(matches!(
-            list_snapshot_page(&state, Some("ws-partial"), 10, None, false).await.unwrap(),
+            list_snapshot_page(&state, Some("ws-partial"), 10, None, false, false).await.unwrap(),
             Response::ListPageOk { snapshots, next_cursor: None }
                 if matches!(snapshots.as_slice(), [SnapshotListItem::Full(entry)] if entry.id == "snap-3")
         ));
@@ -2978,7 +3043,7 @@ mod tests {
             for orphans_only in [false, true] {
                 let expected_count = if orphans_only { 3 } else { 6 };
                 assert!(matches!(
-                    list_snapshot_page(&restarted, Some(&fx.ws_id), 10, None, orphans_only).await.unwrap(),
+                    list_snapshot_page(&restarted, Some(&fx.ws_id), 10, None, orphans_only, false).await.unwrap(),
                     Response::ListPageOk { snapshots, next_cursor: None } if snapshots.len() == expected_count
                 ));
             }
