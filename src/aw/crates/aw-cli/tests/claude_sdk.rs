@@ -42,7 +42,7 @@ fn final_runtime_gate_checks_owned_bytes_and_native_identity() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("# pass 30"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("# pass 41\n"));
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn final_factory_rejects_uncovered_delivery_paths() {
         .finish_with_timeout(std::time::Duration::from_secs(45));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success() && stderr.contains("Ran 6 tests") && stderr.contains("\nOK\n"),
+        output.status.success() && stderr.contains("Ran 7 tests") && stderr.contains("\nOK\n"),
         "{stderr}"
     );
 }

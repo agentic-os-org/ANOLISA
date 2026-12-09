@@ -42,14 +42,15 @@ function resultDigest(block) {
 
 export function createToolGate(records, invoke) {
   const receipts = new Map();
-  return async (body, signal) => {
+  return async (body, signal, budget = {}, initialIdentities) => {
     if (Buffer.byteLength(body) > 16 * 1024 * 1024) throw Error('AW model request exceeds limit');
     const request = JSON.parse(body);
     const session = JSON.parse(request.metadata?.user_id ?? '{}').session_id;
     if (typeof session !== 'string' || !session || !Array.isArray(request.messages)) {
       throw Error('AW final gate requires native session and messages');
     }
-    const identities = records(signal);
+    const identities = initialIdentities ?? await records(signal, budget);
+    signal?.throwIfAborted();
     const calls = new Map();
     const seen = new Set();
     const checked = [];
@@ -106,7 +107,8 @@ export function createToolGate(records, invoke) {
         });
       }
     }
-    const current = records(signal);
+    const current = await records(signal, budget);
+    signal?.throwIfAborted();
     for (const { block, id, nativeDigest } of checked) {
       if (digest(current[id]) !== nativeDigest) block.content = WITHHELD;
     }

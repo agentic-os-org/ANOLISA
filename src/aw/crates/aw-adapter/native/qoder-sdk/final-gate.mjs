@@ -13,6 +13,7 @@ export function createQoderGate(records, invoke) {
         request.agent_id !== 'agent_common' || request.chat_task !== 'FREE_INPUT') {
       throw Error('AW Qoder final gate requires a foreground legacy request');
     }
+    const budget = {};
     // Reject notification/compaction turns: only this Query's original context
     // can accompany final results on the verified foreground path.
     const prefix = request.messages.filter(message => ['system', 'user'].includes(message.role));
@@ -38,6 +39,8 @@ export function createQoderGate(records, invoke) {
       if (changed.length) throw Error(`AW Qoder foreground context changed: ${changed.join(',')}`);
     }
     contextDigests ??= digests;
+    const identities = await records(signal, budget);
+    signal?.throwIfAborted();
     const messages = [], results = [];
     for (const message of request.messages) {
       if (!['system', 'user', 'assistant', 'tool'].includes(message.role)) {
@@ -55,7 +58,7 @@ export function createQoderGate(records, invoke) {
         if (Object.keys(message).some(key => !['role', 'content', 'tool_call_id', 'is_error'].includes(key)) ||
             typeof message.content !== 'string' ||
             (message.is_error !== undefined && typeof message.is_error !== 'boolean')) throw Error('AW unsupported Qoder result envelope');
-        const native = records(signal)[message.tool_call_id];
+        const native = identities[message.tool_call_id];
         if (native && (message.is_error === true) !== native.is_error) {
           throw Error('AW Qoder result error state differs from native Post');
         }
@@ -67,7 +70,7 @@ export function createQoderGate(records, invoke) {
     }
     const checked = JSON.parse(await gate(JSON.stringify({
       metadata: { user_id: JSON.stringify({ session_id: request.session_id }) }, messages,
-    }), signal));
+    }), signal, budget, identities));
     if (signal?.aborted) throw signal.reason;
     for (const { message, index } of results) message.content = checked.messages[index].content[0].content;
     return JSON.stringify(request);

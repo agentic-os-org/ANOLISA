@@ -48,9 +48,11 @@ export async function checkFinalResult(root, adapter, id, input, allowed, create
   const claude = adapter === 'claude';
   const { signal } = new AbortController();
   let calls = 0;
-  const gate = createGate(received => {
+  const budgets = [];
+  const gate = createGate((received, budget) => {
     assert.equal(received, signal);
-    return readFinalRecords(root, adapter, true, { signal: received });
+    budgets.push(budget);
+    return readFinalRecords(root, adapter, true, { signal: received, budget });
   }, () => { calls++; return true; });
   const body = claude ? {
     metadata: { user_id: JSON.stringify({ session_id: 'session' }) },
@@ -70,6 +72,9 @@ export async function checkFinalResult(root, adapter, id, input, allowed, create
   const last = JSON.parse(await gate(JSON.stringify(body), signal)).messages.at(-1);
   assert.equal(claude ? last.content[0].content : last.content, allowed ? 'protected output' : WITHHELD);
   assert.equal(calls, Number(allowed));
+  assert.equal(budgets.length, 2);
+  assert.ok(budgets[0]);
+  assert.ok(budgets.every(budget => budget === budgets[0]));
 }
 
 export async function checkCallbacks(root, adapter, mode, options, log, createGate) {
