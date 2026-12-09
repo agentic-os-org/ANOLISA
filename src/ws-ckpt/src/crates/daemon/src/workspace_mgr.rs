@@ -595,8 +595,50 @@ pub(crate) async fn init_authorized(
         }
     }
 
+    let verified_target = match authorized {
+        Some(InitAuthorization::Pinned(target)) => {
+            Some(ws_ckpt_common::backend::VerifiedInitTarget {
+                peer_uid: target.peer_uid,
+                target_dev: target.target_dev,
+                target_ino: target.target_ino,
+                parent_dev: target.parent_dev,
+                parent_ino: target.parent_ino,
+            })
+        }
+        Some(InitAuthorization::NonRootUnseen { peer_uid }) => {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::symlink_metadata(&abs_path).map_err(|e| {
+                anyhow::anyhow!(
+                    "permission denied: cannot inspect workspace {}: {e}",
+                    abs_path.display()
+                )
+            })?;
+            let (parent_dev, parent_ino) = abs_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .and_then(|p| std::fs::symlink_metadata(p).ok())
+                .map(|m| (Some(m.dev()), Some(m.ino())))
+                .unwrap_or((None, None));
+            Some(ws_ckpt_common::backend::VerifiedInitTarget {
+                peer_uid: *peer_uid,
+                target_dev: meta.dev(),
+                target_ino: meta.ino(),
+                parent_dev,
+                parent_ino,
+            })
+        }
+        None => None,
+    };
+
     // Steps 4-11 via backend, with cleanup handled internally
-    if let Err(e) = state.backend.init_workspace(&abs_path_str, &ws_id).await {
+    if let Err(e) = state
+        .backend
+        .init_workspace_verified(&abs_path_str, &ws_id, verified_target.as_ref())
+        .await
+    {
+        if e.to_string().contains("permission denied:") {
+            return Ok(error_resp(ErrorCode::PermissionDenied, e.to_string()));
+        }
         error!("init failed: {:#}", e);
         return Err(e);
     }

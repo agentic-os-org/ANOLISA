@@ -112,7 +112,7 @@ pub(crate) async fn dispatch_with_context(
         }
     }
 
-    let init_auth = match (&request, ctx.peer_uid) {
+    let init_auth = match (&request, context.peer_uid) {
         (Request::Init { workspace }, Some(peer_uid))
         | (Request::Checkpoint { workspace, .. }, Some(peer_uid))
             if peer_uid != 0 && state.resolve_workspace(workspace).await.is_none() =>

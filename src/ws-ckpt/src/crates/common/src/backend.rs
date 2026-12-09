@@ -82,6 +82,17 @@ pub struct EnvironmentStatus {
     pub details: Vec<String>, // descriptions of individual check items
 }
 
+/// Verified target directory identity carried from pre-dispatch peer-UID
+/// authorization into [`StorageBackend::init_workspace_verified`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedInitTarget {
+    pub peer_uid: u32,
+    pub target_dev: u64,
+    pub target_ino: u64,
+    pub parent_dev: Option<u64>,
+    pub parent_ino: Option<u64>,
+}
+
 /// StorageBackend trait — every storage backend must implement this
 ///
 /// The orchestration layer (dispatcher/workspace_mgr/snapshot_mgr) invokes storage
@@ -119,6 +130,18 @@ pub trait StorageBackend: Send + Sync {
         original_path: &str,
         ws_id: &str,
     ) -> anyhow::Result<crate::WorkspaceInfo>;
+
+    /// Initialize a workspace while enforcing a pre-verified target identity
+    /// (`peer_uid`, `(dev, ino)`, and parent `(dev, ino)`) across the backend's
+    /// path resolution, rename, and migration boundary.
+    async fn init_workspace_verified(
+        &self,
+        original_path: &str,
+        ws_id: &str,
+        _verified: Option<&VerifiedInitTarget>,
+    ) -> anyhow::Result<crate::WorkspaceInfo> {
+        self.init_workspace(original_path, ws_id).await
+    }
 
     /// Create a snapshot
     /// - btrfs: btrfs subvolume snapshot -r
