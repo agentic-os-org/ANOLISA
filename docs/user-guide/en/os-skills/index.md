@@ -121,6 +121,22 @@ remain available without the CLI.
 
 ---
 
+## Kernel development setup
+
+From a source checkout on Alinux4, run the kernel development setup script:
+
+```bash
+sudo bash src/os-skills/devops/kernel-dev/scripts/setup.sh
+```
+
+If the common dependency installation fails, setup writes an error to stderr
+and exits with status 1. It skips the kernel-package installation and does not
+report a ready development environment, even if GCC and the kernel build tree
+already exist. Resolve the package installation failure before rerunning the
+script; packages installed before the failure are not automatically rolled back.
+
+---
+
 ## Skill Categories
 
 ### System Administration
