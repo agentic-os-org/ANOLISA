@@ -23,6 +23,7 @@ sha256sum -c SHA256SUMS
 aw/
 ├── build.sh, build.py             # 编译选定的 AW/Provider 工作区
 ├── package.py                    # 装配独立归档和 SHA256SUMS
+├── rpm_source.py                 # 生成确定性的 RPM Source0/Source1 与匹配 SDK
 ├── common.py                     # 有界子进程、取消与复制
 ├── core.Makefile                 # 归档安装入口，复用 AW install.mk
 ├── build-integration.sh          # 验收时显式构建后端的入口
@@ -77,3 +78,18 @@ python3 distribution/packaging/aw/sdk_candidate.py verify \
 版本、release、架构必须一致。RPM 来源记录属于声明，需另存受控断网构建日志及源码、vendor 摘要。
 本检查不证明二进制可复现、安装行为、原生采用或业务性能；交付前在实际候选上完成
 对应验收，旧包保留为明确标注的历史产物。
+
+## RPM 打包
+
+从干净的 Git commit 离线构建携带同源 `/usr/share/aw/sdk/` 离线 SDK、
+`sdk-candidate.json` 收据与 `source.json` 的核心及 Provider 桥接 RPM
+（`aw`、`aw-provider-sec-core`、`aw-provider-tokenless`）：
+
+```bash
+./scripts/rpm-build.sh aw
+```
+
+`rpm_source.py` 直接从候选提交读取已准入的 `src/aw` 与配套 Provider 工作区，将同一
+提交生成的 SDK 制品打包入 `Source0`（`aw-<version>.tar.gz`），并跨所选工作区统一
+收敛 Cargo 离线依赖生成 `Source1`（`aw-<version>-vendor.tar.gz`），由
+`src/aw/packaging/rpm/aw.spec.in` 在 `rpmbuild` 阶段纯断网完成构建与契约自检。

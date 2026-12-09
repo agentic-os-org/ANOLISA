@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Collection
 import json
 from pathlib import Path
 import re
@@ -14,7 +15,162 @@ import zipfile
 from common import Cancellation, digest, run
 from package import publish
 
-PACKAGES = {"aw", "aw-provider-sec-core", "aw-provider-tokenless"}
+DEFAULT_PACKAGES = frozenset({"aw", "aw-provider-sec-core", "aw-provider-tokenless"})
+PACKAGES = set(DEFAULT_PACKAGES)
+SPEC_NAME_RE = re.compile(r"^Name:\s*(\S+)\s*$", re.MULTILINE)
+SPEC_SUBPACKAGE_RE = re.compile(r"^%package\s+(-n\s+)?(\S+)\s*$", re.MULTILINE)
+SPEC_FILES_RE = re.compile(r"^%files(?:\s+(.*))?$", re.MULTILINE)
+SPEC_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+BUNDLED_MACRO_RE = re.compile(
+    r"(?:%\{\!\?aw_bundled_providers:%global\s+aw_bundled_providers\s+([^}]+)\}"
+    r"|^%global\s+aw_bundled_providers\s+(.+)$)",
+    re.MULTILINE,
+)
+
+
+def parse_spec_bundled_providers(spec_text: str) -> list[tuple[str, str]]:
+    """Extract <provider_dir>:<role> entries from the spec's aw_bundled_providers macro."""
+    match = BUNDLED_MACRO_RE.search(spec_text)
+    if match is None:
+        raise ValueError("RPM spec is missing aw_bundled_providers macro")
+    raw_entries = (match.group(1) or match.group(2) or "").split()
+    if not raw_entries:
+        raise ValueError("RPM spec aw_bundled_providers macro must not be empty")
+    entries: list[tuple[str, str]] = []
+    seen_dirs: set[str] = set()
+    seen_roles: set[str] = set()
+    for item in raw_entries:
+        if item.count(":") != 1:
+            raise ValueError(f"invalid aw_bundled_providers entry {item!r}; expected <dir>:<role>")
+        dir_name, role = item.split(":", 1)
+        if not SPEC_TOKEN_RE.fullmatch(dir_name) or not SPEC_TOKEN_RE.fullmatch(role):
+            raise ValueError(f"invalid aw_bundled_providers entry {item!r}")
+        if dir_name in seen_dirs or role in seen_roles:
+            raise ValueError(f"duplicate aw_bundled_providers entry {item!r}")
+        seen_dirs.add(dir_name)
+        seen_roles.add(role)
+        entries.append((dir_name, role))
+    return entries
+
+
+def check_spec_provider_bijection(
+    spec_text: str,
+    package_name: str,
+    staged_entries: list[tuple[str, str]],
+) -> None:
+    """Require 1:1 parity across staged workspaces, aw_bundled_providers, %package, and %files."""
+    spec_base = parse_spec_base_name(spec_text)
+    if spec_base != package_name:
+        raise ValueError(
+            f"requested package name {package_name!r} does not match spec Name {spec_base!r}"
+        )
+    staged_packages = {
+        package_name,
+        *(f"{package_name}-provider-{role}" for _, role in staged_entries),
+    }
+    spec_packages = parse_spec_packages(spec_text)
+    if unconfigured := sorted(staged_packages - spec_packages):
+        raise ValueError(
+            "staged Provider packages have no matching %package in RPM spec: "
+            + ", ".join(unconfigured)
+        )
+    if missing_sources := sorted(spec_packages - staged_packages):
+        raise ValueError(
+            "RPM spec declares subpackages missing from staged components: "
+            + ", ".join(missing_sources)
+        )
+    files_packages = parse_spec_files_packages(spec_text)
+    if files_packages != spec_packages:
+        raise ValueError(
+            f"RPM spec %files sections ({sorted(files_packages)}) do not match "
+            f"%package declarations ({sorted(spec_packages)})"
+        )
+    macro_entries = parse_spec_bundled_providers(spec_text)
+    if set(macro_entries) != set(staged_entries):
+        actual_str = " ".join(f"{d}:{r}" for d, r in sorted(macro_entries))
+        expected_str = " ".join(f"{d}:{r}" for d, r in sorted(staged_entries))
+        raise ValueError(
+            f"RPM spec aw_bundled_providers ({actual_str!r}) does not match "
+            f"staged Provider workspaces ({expected_str!r})"
+        )
+
+
+def parse_spec_base_name(spec_text: str) -> str:
+    """Extract the base Name header from an RPM spec or spec template."""
+    name_match = SPEC_NAME_RE.search(spec_text)
+    if name_match is None:
+        raise ValueError("RPM spec is missing Name header")
+    return name_match.group(1).strip()
+
+
+def parse_spec_packages(spec_text: str) -> set[str]:
+    """Extract declared binary RPM names from an RPM spec or spec template."""
+    base_name = parse_spec_base_name(spec_text)
+    packages = {base_name}
+    for match in SPEC_SUBPACKAGE_RE.finditer(spec_text):
+        explicit_name = bool(match.group(1))
+        expanded = match.group(2).replace("%{name}", base_name)
+        packages.add(expanded if explicit_name else f"{base_name}-{expanded}")
+    return packages
+
+
+def parse_spec_files_packages(spec_text: str) -> set[str]:
+    """Extract binary RPM names owning a %files section in an RPM spec."""
+    base_name = parse_spec_base_name(spec_text)
+    packages: set[str] = set()
+    for match in SPEC_FILES_RE.finditer(spec_text):
+        tokens = (match.group(1) or "").split()
+        idx = 0
+        explicit_name = False
+        subpkg: str | None = None
+        while idx < len(tokens):
+            token = tokens[idx]
+            if token == "-f":
+                idx += 2
+                continue
+            if token == "-n" and idx + 1 < len(tokens):
+                explicit_name = True
+                subpkg = tokens[idx + 1]
+                idx += 2
+                continue
+            subpkg = token
+            idx += 1
+        if subpkg is None:
+            packages.add(base_name)
+        else:
+            expanded = subpkg.replace("%{name}", base_name)
+            packages.add(expanded if explicit_name else f"{base_name}-{expanded}")
+    return packages
+
+
+def expected_rpm_packages(
+    repo: Path | None = None,
+    candidate: str | None = None,
+    cancel: Cancellation | None = None,
+) -> set[str]:
+    """Resolve expected RPM names from the candidate commit rather than worktree files."""
+    if repo is not None and candidate is not None:
+        active_cancel = cancel or Cancellation()
+        spec_rel = "src/aw/packaging/rpm/aw.spec.in"
+        present = (
+            run(
+                ["git", "ls-tree", "--name-only", candidate, "--", spec_rel],
+                repo,
+                active_cancel,
+                30,
+            )
+            .decode()
+            .splitlines()
+        )
+        if spec_rel in present:
+            spec_text = run(
+                ["git", "show", f"{candidate}:{spec_rel}"],
+                repo,
+                active_cancel,
+                30,
+            ).decode("utf-8")
+            return parse_spec_packages(spec_text)
+    return set(DEFAULT_PACKAGES)
 SDK_PACKAGES = (
     ("npm", "core", "src/aw/sdk/typescript"),
     ("npm", "qoder", "src/aw/sdk/typescript-adapters/qoder"),
@@ -286,8 +442,11 @@ def verify_sdk(
     return {"commit": candidate, "sdk_payloads": "match-candidate-rebuild"}
 
 
-def rpm_declaration(path: Path, cancel: Cancellation) -> dict:
+def rpm_declaration(
+    path: Path, cancel: Cancellation, packages: Collection[str] | None = None
+) -> dict:
     """Inspect actual RPM metadata and its embedded source record without install."""
+    allowed = set(PACKAGES if packages is None else packages)
     fields = (
         run(
             [
@@ -304,9 +463,39 @@ def rpm_declaration(path: Path, cancel: Cancellation) -> dict:
         .decode()
         .split("\t")
     )
-    if len(fields) != 4 or fields[0] not in PACKAGES:
+    if len(fields) != 4 or fields[0] not in allowed:
         raise ValueError("unexpected RPM package: " + path.name)
     name, version, release, arch = fields
+    toc = (
+        run(
+            [
+                "bash",
+                "-o",
+                "pipefail",
+                "-c",
+                'rpm2cpio "$1" | cpio --quiet -t',
+                "aw-rpm-toc",
+                str(path),
+            ],
+            path.parent,
+            cancel,
+            30,
+        )
+        .decode("utf-8")
+        .splitlines()
+    )
+    doc_pattern = re.compile(
+        rf"^([A-Za-z0-9._/-]+/share/(?:[A-Za-z0-9_.-]+/)?doc)/{re.escape(name)}/source\.json$"
+    )
+    matches: list[tuple[str, str]] = []
+    for raw_entry in toc:
+        normalized = re.sub(r"^(?:\./|/)+", "", raw_entry)
+        hit = doc_pattern.fullmatch(normalized)
+        if hit is not None:
+            matches.append((raw_entry, "/" + hit.group(1)))
+    if len(matches) != 1:
+        raise ValueError("RPM must ship exactly one doc source.json: " + path.name)
+    member_entry, doc_root = matches[0]
     # Fixed shell text preserves pipeline failures; filenames stay positional data.
     raw = run(
         [
@@ -314,11 +503,10 @@ def rpm_declaration(path: Path, cancel: Cancellation) -> dict:
             "-o",
             "pipefail",
             "-c",
-            'rpm2cpio "$1" | cpio --quiet -i --to-stdout "$2" "$3"',
+            'rpm2cpio "$1" | cpio --quiet -i --to-stdout "$2"',
             "aw-rpm-source",
             str(path),
-            "./usr/share/doc/" + name + "/source.json",
-            "usr/share/doc/" + name + "/source.json",
+            member_entry,
         ],
         path.parent,
         cancel,
@@ -341,21 +529,27 @@ def rpm_declaration(path: Path, cancel: Cancellation) -> dict:
         "release": release,
         "arch": arch,
         "commit": commit,
+        "doc_root": doc_root,
         "file": path.name,
         "sha256": digest(path, cancel),
     }
 
 
-def check_rpm_set(records: list[dict], candidate: str) -> None:
+def check_rpm_set(
+    records: list[dict], candidate: str, packages: Collection[str] | None = None
+) -> None:
     """Reject incomplete, stale or mixed RPM combinations."""
-    if len(records) != 3 or {row["name"] for row in records} != PACKAGES:
-        raise ValueError(
-            "require exactly aw, aw-provider-sec-core and aw-provider-tokenless"
-        )
+    expected = set(PACKAGES if packages is None else packages)
+    if len(records) != len(expected) or {row["name"] for row in records} != expected:
+        names = ", ".join(sorted(expected))
+        raise ValueError(f"require complete matching RPM set: {names}")
     if any(row["commit"] != candidate for row in records):
         raise ValueError("RPM declared source does not match candidate")
     if len({(row["version"], row["release"], row["arch"]) for row in records}) != 1:
         raise ValueError("RPM version, release and architecture must match")
+    doc_roots = {row["doc_root"] for row in records if "doc_root" in row}
+    if len(doc_roots) > 1:
+        raise ValueError("RPM documentation roots must match across package set")
 
 
 def main() -> None:
@@ -388,8 +582,12 @@ def main() -> None:
                 repo, args.candidate, args.receipt.resolve(), args.python, cancel
             )
             if args.rpm:
-                records = [rpm_declaration(path.resolve(), cancel) for path in args.rpm]
-                check_rpm_set(records, args.candidate)
+                packages = expected_rpm_packages(repo, args.candidate, cancel)
+                records = [
+                    rpm_declaration(path.resolve(), cancel, packages)
+                    for path in args.rpm
+                ]
+                check_rpm_set(records, args.candidate, packages)
                 report["rpms"] = records
                 report["rpm_provenance"] = (
                     "declared-source-only; require controlled offline build evidence"

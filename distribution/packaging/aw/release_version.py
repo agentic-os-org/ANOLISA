@@ -6,14 +6,21 @@ import tomllib
 
 from sdk_candidate import SDK_PACKAGES
 
+BUNDLED_PROVIDER_DIRS = (
+    "providers/agent-sec-core",
+    "providers/tokenless",
+)
+
 
 def release_version(repo: Path) -> str:
     versions = {}
-    for manifest in [
-        *sorted((repo / "src/aw/crates").glob("*/Cargo.toml")),
-        repo / "providers/agent-sec-core/Cargo.toml",
-        repo / "providers/tokenless/Cargo.toml",
-    ]:
+    crate_manifests = sorted((repo / "src/aw/crates").glob("*/Cargo.toml"))
+    if not crate_manifests:
+        raise ValueError("missing AW crate Cargo.toml manifests")
+    provider_manifests = [
+        repo / directory / "Cargo.toml" for directory in BUNDLED_PROVIDER_DIRS
+    ]
+    for manifest in [*crate_manifests, *provider_manifests]:
         package = tomllib.loads(manifest.read_text())["package"]
         versions[str(manifest.relative_to(repo))] = package["version"]
     for kind, _, directory in SDK_PACKAGES:
