@@ -243,6 +243,18 @@ pub enum Request {
     /// positionally, so inserting a field would break older clients and
     /// the cosh-ng mirror of the status layout.
     WatcherHealth,
+    /// Read a page in descending (created_at, workspace ID, snapshot ID) order.
+    /// Keep this variant appended so existing bincode request layouts stay valid.
+    ListPageReverse {
+        /// Restrict the page to recovered orphan snapshots.
+        orphans_only: bool,
+        /// Workspace path or ID; absent means all registered workspaces.
+        workspace: Option<String>,
+        /// Maximum entries to return; must be greater than zero.
+        limit: u32,
+        /// Opaque continuation token returned by the previous reverse page.
+        cursor: Option<String>,
+    },
 }
 
 /// Field-level patch op: `Unchanged` (default) / `Set(v)`.
@@ -2765,6 +2777,18 @@ mod tests {
             orphans_only: false,
             workspace: Some(ws), limit: 10, cursor: Some(cursor),
         } if ws == "/ws" && cursor == "opaque"));
+        let reverse = Request::ListPageReverse {
+            orphans_only: false,
+            workspace: Some("/ws".into()),
+            limit: 20,
+            cursor: Some("reverse".into()),
+        };
+        assert!(
+            matches!(round_trip_request(&reverse), Request::ListPageReverse {
+            orphans_only: false,
+            workspace: Some(ws), limit: 20, cursor: Some(cursor),
+        } if ws == "/ws" && cursor == "reverse")
+        );
 
         // A bincode string has an eight-byte length prefix.
         let mut payload = "x".repeat(MAX_FRAME_SIZE as usize - 8);

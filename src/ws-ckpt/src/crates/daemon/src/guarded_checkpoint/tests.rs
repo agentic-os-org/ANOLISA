@@ -296,9 +296,10 @@ async fn create_checkpoint(fixture: &Fixture, caller_uid: u32) -> Response {
 
 async fn assert_snapshot_page(state: &Arc<DaemonState>, expected: &[&str]) {
     for scope in [None, Some(WS_ID)] {
-        let response = crate::snapshot_mgr::list_snapshot_page(state, scope, 10, None, false)
-            .await
-            .expect("snapshot page");
+        let response =
+            crate::snapshot_mgr::list_snapshot_page(state, scope, 10, None, false, false)
+                .await
+                .expect("snapshot page");
         let Response::ListPageOk {
             snapshots,
             next_cursor,
