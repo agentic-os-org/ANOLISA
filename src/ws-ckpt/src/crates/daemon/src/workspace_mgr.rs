@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -89,10 +90,14 @@ async fn adopt_existing_subvol(
     index.workspace_path = registered_path.clone();
     let owner_backfilled = if index.owner_uid.is_none() {
         use std::os::unix::fs::MetadataExt;
-        index.owner_uid = std::fs::metadata(&registered_path)
-            .ok()
-            .map(|meta| meta.uid());
-        index.owner_uid.is_some()
+        let meta = tokio::fs::metadata(&registered_path).await.with_context(|| {
+            format!(
+                "failed to inspect owner UID for adopted workspace {:?}",
+                registered_path
+            )
+        })?;
+        index.owner_uid = Some(meta.uid());
+        true
     } else {
         false
     };
@@ -113,10 +118,18 @@ async fn adopt_existing_subvol(
                     ws_id
                 );
                 index = rebuilt;
-                // A failed save leaves the recovered metadata only in
-                // memory, so the same recovery repeats on every re-adoption
-                // — surface it instead of dropping it silently.
+                // A failed save leaves recovered metadata or backfilled
+                // owner_uid only in memory; propagate when owner_uid had to be
+                // persisted so restart cannot lock out the legitimate owner.
                 if let Err(error) = index_store::save(&snap_dir, &index).await {
+                    if owner_backfilled {
+                        return Err(error).with_context(|| {
+                            format!(
+                                "failed to persist backfilled owner_uid for adopted workspace {}",
+                                ws_id
+                            )
+                        });
+                    }
                     warn!(
                         "Failed to persist recovered index for {}: {error:#}; \
                          recovery will repeat on next re-adoption",
@@ -129,12 +142,12 @@ async fn adopt_existing_subvol(
         }
     }
     if owner_backfilled && !index_saved {
-        if let Err(error) = index_store::save(&snap_dir, &index).await {
-            warn!(
-                "Failed to persist backfilled owner_uid for {}: {error:#}",
+        index_store::save(&snap_dir, &index).await.with_context(|| {
+            format!(
+                "failed to persist backfilled owner_uid for adopted workspace {}",
                 ws_id
-            );
-        }
+            )
+        })?;
     }
     // Re-adoption must honor any pre-existing per-ws policy.toml; shared
     // fail-safe helper means missing→inherit, on read error→auto_cleanup=false
@@ -215,7 +228,110 @@ async fn orphan_storage_paths(
 
 // ── init ──
 
+/// Verified target identity captured during pre-dispatch authorization for
+/// non-root unregistered `init` / auto-init requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuthorizedInitTarget {
+    pub(crate) peer_uid: u32,
+    pub(crate) canonical_path: PathBuf,
+    pub(crate) target_dev: u64,
+    pub(crate) target_ino: u64,
+    pub(crate) parent_dev: Option<u64>,
+    pub(crate) parent_ino: Option<u64>,
+}
+
+/// Authorization binding carried from `dispatcher` into `workspace_mgr::init_authorized`
+/// so a post-check symlink or directory swap cannot redirect initialization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InitAuthorization {
+    Pinned(AuthorizedInitTarget),
+    NonRootUnseen { peer_uid: u32 },
+}
+
+impl InitAuthorization {
+    pub(crate) fn peer_uid(&self) -> u32 {
+        match self {
+            Self::Pinned(target) => target.peer_uid,
+            Self::NonRootUnseen { peer_uid } => *peer_uid,
+        }
+    }
+
+    pub(crate) fn verify_target(&self, raw_workspace: &str) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        let raw_path = Path::new(raw_workspace);
+        let raw_meta = match std::fs::symlink_metadata(raw_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return match self {
+                    Self::NonRootUnseen { .. } => Ok(()),
+                    Self::Pinned(_) => Err(format!(
+                        "workspace path {raw_workspace:?} disappeared after authorization"
+                    )),
+                };
+            }
+            Err(e) => return Err(format!("cannot inspect workspace path {raw_workspace:?}: {e}")),
+        };
+        if raw_meta.file_type().is_symlink() {
+            return Err(format!(
+                "non-root caller uid {} may not use symlink workspace path {raw_workspace:?}",
+                self.peer_uid()
+            ));
+        }
+        let canonical = std::fs::canonicalize(raw_path)
+            .map_err(|e| format!("cannot canonicalize workspace path {raw_workspace:?}: {e}"))?;
+        let canon_meta = std::fs::symlink_metadata(&canonical)
+            .map_err(|e| format!("cannot inspect canonical workspace {canonical:?}: {e}"))?;
+        let peer_uid = self.peer_uid();
+        if canon_meta.file_type().is_symlink() || canon_meta.uid() != peer_uid {
+            return Err(format!(
+                "caller uid {peer_uid} does not own canonical workspace {canonical:?}"
+            ));
+        }
+        if let Some(canon_parent) = canonical
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            let parent_meta = std::fs::symlink_metadata(canon_parent).map_err(|e| {
+                format!("cannot inspect canonical parent directory of {canonical:?}: {e}")
+            })?;
+            if parent_meta.uid() != peer_uid {
+                return Err(format!(
+                    "caller uid {peer_uid} does not own canonical parent directory of {canonical:?}"
+                ));
+            }
+            if let Self::Pinned(target) = self {
+                if let (Some(exp_dev), Some(exp_ino)) = (target.parent_dev, target.parent_ino) {
+                    if parent_meta.dev() != exp_dev || parent_meta.ino() != exp_ino {
+                        return Err(format!(
+                            "parent directory of {canonical:?} changed inode after authorization"
+                        ));
+                    }
+                }
+            }
+        }
+        if let Self::Pinned(target) = self {
+            if canonical != target.canonical_path
+                || canon_meta.dev() != target.target_dev
+                || canon_meta.ino() != target.target_ino
+            {
+                return Err(format!(
+                    "workspace {raw_workspace:?} changed identity after authorization"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<Response> {
+    init_authorized(state, workspace, None).await
+}
+
+pub(crate) async fn init_authorized(
+    state: &Arc<DaemonState>,
+    workspace: &str,
+    authorized: Option<&InitAuthorization>,
+) -> anyhow::Result<Response> {
     if workspace.trim().is_empty() {
         return Ok(error_resp(
             ErrorCode::InvalidPath,
@@ -234,6 +350,14 @@ pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<R
         return Ok(Response::InitOk {
             ws_id: existing.read().await.ws_id.clone(),
         });
+    }
+    if let Some(auth) = authorized {
+        if let Err(reason) = auth.verify_target(workspace) {
+            return Ok(error_resp(
+                ErrorCode::PermissionDenied,
+                format!("permission denied: {reason}"),
+            ));
+        }
     }
     if let Some(original) = orphan_workspace_path(workspace).await? {
         if state.registration_path_is_internal(&original)? || original == std::path::Path::new("/")
@@ -453,6 +577,15 @@ pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<R
     };
 
     let abs_path_str = abs_path.to_string_lossy().to_string();
+
+    if let Some(auth) = authorized {
+        if let Err(reason) = auth.verify_target(&abs_path_str) {
+            return Ok(error_resp(
+                ErrorCode::PermissionDenied,
+                format!("permission denied: {reason}"),
+            ));
+        }
+    }
 
     // Steps 4-11 via backend, with cleanup handled internally
     if let Err(e) = state.backend.init_workspace(&abs_path_str, &ws_id).await {
@@ -2903,5 +3036,98 @@ mod tests {
         async fn get_usage(&self) -> anyhow::Result<(u64, u64)> {
             unimplemented!()
         }
+    }
+
+    #[tokio::test]
+    async fn init_authorized_rejects_post_check_target_swap() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            dir.path().join("data"),
+            dir.path().join("test.img"),
+        ));
+        let state = Arc::new(DaemonState::new(
+            ws_ckpt_common::DaemonConfig::default(),
+            backend,
+            dir.path().join("state"),
+        ));
+
+        let parent = dir.path().join("user-home");
+        let ws = parent.join("project");
+        std::fs::create_dir_all(&ws).unwrap();
+        let canon = std::fs::canonicalize(&ws).unwrap();
+        let meta = std::fs::symlink_metadata(&canon).unwrap();
+        let parent_meta = std::fs::symlink_metadata(canon.parent().unwrap()).unwrap();
+        let auth = InitAuthorization::Pinned(AuthorizedInitTarget {
+            peer_uid: meta.uid(),
+            canonical_path: canon.clone(),
+            target_dev: meta.dev(),
+            target_ino: meta.ino(),
+            parent_dev: Some(parent_meta.dev()),
+            parent_ino: Some(parent_meta.ino()),
+        });
+
+        // Swap the directory after pre-dispatch authorization with a symlink to a different dir.
+        let other = dir.path().join("other-dir");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::remove_dir(&ws).unwrap();
+        std::os::unix::fs::symlink(&other, &ws).unwrap();
+
+        let resp = init_authorized(&state, &ws.to_string_lossy(), Some(&auth))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                resp,
+                Response::Error {
+                    code: ErrorCode::PermissionDenied,
+                    ..
+                }
+            ),
+            "post-check symlink swap must be rejected with PermissionDenied, got {resp:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn adopt_existing_subvol_propagates_owner_backfill_save_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            data_root.clone(),
+            dir.path().join("test.img"),
+        ));
+        let state = Arc::new(DaemonState::new(
+            ws_ckpt_common::DaemonConfig::default(),
+            backend,
+            dir.path().join("state"),
+        ));
+
+        let ws_id = "ws-adopt-fail";
+        let live = state.backend.data_root().join(ws_id);
+        let snap_bucket = state.backend.snapshots_root().join(ws_id);
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&snap_bucket).unwrap();
+
+        let reg_link = dir.path().join("user-ws");
+        std::os::unix::fs::symlink(&live, &reg_link).unwrap();
+
+        // Block `index_store::save(&snap_dir, &index)` by placing a directory at
+        // `<INDEX_FILE>.tmp` (works identically for both root and non-root).
+        let snap_dir = state.index_dir(ws_id);
+        std::fs::create_dir_all(snap_dir.join(format!("{}.tmp", ws_ckpt_common::INDEX_FILE)))
+            .unwrap();
+
+        let err = adopt_existing_subvol(&state, ws_id, reg_link)
+            .await
+            .expect_err("backfill save failure must propagate instead of returning InitOk");
+        assert!(
+            err.to_string().contains("owner_uid"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            state.get_by_wsid(ws_id).is_none(),
+            "workspace must not be registered when owner_uid backfill fails to persist"
+        );
     }
 }

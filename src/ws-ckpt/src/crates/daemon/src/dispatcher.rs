@@ -112,10 +112,25 @@ pub(crate) async fn dispatch_with_context(
         }
     }
 
+    let init_auth = match (&request, ctx.peer_uid) {
+        (Request::Init { workspace }, Some(peer_uid))
+        | (Request::Checkpoint { workspace, .. }, Some(peer_uid))
+            if peer_uid != 0 && state.resolve_workspace(workspace).await.is_none() =>
+        {
+            match capture_init_authorization(workspace, peer_uid) {
+                Ok(auth) => Some(auth),
+                Err(reason) => return permission_denied_for_request(&request, reason),
+            }
+        }
+        _ => None,
+    };
+
     let result = match request {
         Request::Init { workspace } => match state.ensure_bootstrapped().await {
             Err(e) => Err(e),
-            Ok(()) => crate::workspace_mgr::init(state, &workspace).await,
+            Ok(()) => {
+                crate::workspace_mgr::init_authorized(state, &workspace, init_auth.as_ref()).await
+            }
         },
         Request::Checkpoint {
             workspace,
@@ -125,7 +140,7 @@ pub(crate) async fn dispatch_with_context(
             pin,
         } => match state.ensure_bootstrapped().await {
             Err(e) => Err(e),
-            Ok(()) => match auto_init_workspace(state, &workspace).await {
+            Ok(()) => match auto_init_workspace(state, &workspace, init_auth.as_ref()).await {
                 Ok(Some(err_resp)) => return err_resp,
                 Err(e) => Err(e),
                 Ok(None) => {
@@ -799,12 +814,73 @@ async fn filter_unscoped_response(
     }
 }
 
+fn capture_init_authorization(
+    workspace: &str,
+    peer_uid: u32,
+) -> Result<crate::workspace_mgr::InitAuthorization, String> {
+    use std::os::unix::fs::MetadataExt;
+    let path = std::path::Path::new(workspace);
+    let target_meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(crate::workspace_mgr::InitAuthorization::NonRootUnseen { peer_uid });
+        }
+        Err(err) => return Err(format!("cannot inspect workspace path {workspace:?}: {err}")),
+    };
+    if target_meta.file_type().is_symlink() {
+        return Err(format!(
+            "non-root caller uid {peer_uid} may not use symlink workspace path {workspace:?}"
+        ));
+    }
+    if target_meta.uid() != peer_uid {
+        return Err(format!(
+            "caller uid {peer_uid} does not own workspace {workspace:?}"
+        ));
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|err| format!("cannot canonicalize workspace path {workspace:?}: {err}"))?;
+    let canon_meta = std::fs::symlink_metadata(&canonical)
+        .map_err(|err| format!("cannot inspect canonical workspace {canonical:?}: {err}"))?;
+    if canon_meta.file_type().is_symlink() || canon_meta.uid() != peer_uid {
+        return Err(format!(
+            "caller uid {peer_uid} does not own canonical workspace {canonical:?}"
+        ));
+    }
+    let (parent_dev, parent_ino) = if let Some(canon_parent) = canonical
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        let parent_meta = std::fs::symlink_metadata(canon_parent).map_err(|err| {
+            format!("cannot inspect canonical parent directory of {canonical:?}: {err}")
+        })?;
+        if parent_meta.uid() != peer_uid {
+            return Err(format!(
+                "caller uid {peer_uid} does not own canonical parent directory of {canonical:?}"
+            ));
+        }
+        (Some(parent_meta.dev()), Some(parent_meta.ino()))
+    } else {
+        (None, None)
+    };
+    Ok(crate::workspace_mgr::InitAuthorization::Pinned(
+        crate::workspace_mgr::AuthorizedInitTarget {
+            peer_uid,
+            canonical_path: canonical,
+            target_dev: canon_meta.dev(),
+            target_ino: canon_meta.ino(),
+            parent_dev,
+            parent_ino,
+        },
+    ))
+}
+
 /// Auto-initialize a workspace if it is not yet registered.
 /// Returns `Ok(None)` if the workspace is ready (already existed or was just initialized).
 /// Returns `Ok(Some(Response))` with an error response if auto-init fails in a user-facing way.
 async fn auto_init_workspace(
     state: &Arc<DaemonState>,
     workspace: &str,
+    authorized: Option<&crate::workspace_mgr::InitAuthorization>,
 ) -> anyhow::Result<Option<Response>> {
     if state.resolve_workspace(workspace).await.is_some() {
         return Ok(None); // already initialized
@@ -813,7 +889,7 @@ async fn auto_init_workspace(
         "workspace not initialized, auto-initializing: {}",
         workspace
     );
-    let resp = crate::workspace_mgr::init(state, workspace).await?;
+    let resp = crate::workspace_mgr::init_authorized(state, workspace, authorized).await?;
     match resp {
         Response::InitOk { ws_id } => {
             tracing::info!("auto-init completed: ws_id={}", ws_id);
