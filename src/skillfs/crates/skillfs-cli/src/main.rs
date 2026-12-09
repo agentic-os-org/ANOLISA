@@ -187,6 +187,19 @@ struct Cli {
     log_file: Option<PathBuf>,
 }
 
+/// Log filter for the process logger.
+///
+/// `--verbose` selects `debug`. Otherwise `RUST_LOG` is honored, as the
+/// container entrypoint and Kubernetes manifest document; when it is unset
+/// or cannot be parsed the level stays `info`.
+fn log_filter(verbose: bool) -> tracing_subscriber::EnvFilter {
+    use tracing_subscriber::EnvFilter;
+    if verbose {
+        return EnvFilter::new("debug");
+    }
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
@@ -313,11 +326,7 @@ async fn main() {
         Commands::Explain { .. } | Commands::Stop { .. } | Commands::Supervise { .. } => None,
     };
 
-    let max_level = if cli.verbose {
-        tracing::Level::DEBUG
-    } else {
-        tracing::Level::INFO
-    };
+    let verbose = cli.verbose;
 
     // Initialize logging — to a file if --log-file was given, otherwise stderr.
     if let Some(ref log_path_template) = cli.log_file {
@@ -335,7 +344,7 @@ async fn main() {
         {
             Ok(file) => {
                 let subscriber = tracing_subscriber::fmt()
-                    .with_max_level(max_level)
+                    .with_env_filter(log_filter(verbose))
                     .with_ansi(false) // no ANSI colour codes in log files
                     .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
                     .with_writer(std::sync::Mutex::new(file))
@@ -347,7 +356,7 @@ async fn main() {
             Err(e) => {
                 // Fall back to stderr and warn.
                 let subscriber = tracing_subscriber::fmt()
-                    .with_max_level(max_level)
+                    .with_env_filter(log_filter(verbose))
                     .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
                     .with_writer(std::io::stderr)
                     .finish();
@@ -361,7 +370,7 @@ async fn main() {
         }
     } else {
         let subscriber = tracing_subscriber::fmt()
-            .with_max_level(max_level)
+            .with_env_filter(log_filter(verbose))
             .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
             .with_writer(std::io::stderr)
             .finish();
