@@ -1627,6 +1627,119 @@ fn test_apt_pkg_search_glob_returns_only_matching_names() {
 
 // --- pkg list: JSON envelope ---
 
+fn pkg_list_with_backend_fixture(
+    stdout: &str,
+    stderr: &str,
+    exit_code: u8,
+    installed: bool,
+) -> Output {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    for program in ["brew", "dnf", "dpkg-query", "zypper"] {
+        let path = directory.path().join(program);
+        std::fs::write(
+            &path,
+            "#!/bin/sh\n\
+             printf '%s' \"$COSH_TEST_PKG_STDOUT\"\n\
+             printf '%s' \"$COSH_TEST_PKG_STDERR\" >&2\n\
+             exit \"$COSH_TEST_PKG_EXIT\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let version = directory.path().join("sw_vers");
+    std::fs::write(&version, "#!/bin/sh\nprintf '15.0\\n'\n").unwrap();
+    std::fs::set_permissions(version, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut command = cosh_bin();
+    command
+        .args(["pkg", "list"])
+        .env("HOME", directory.path())
+        .env("PATH", directory.path())
+        .env("COSH_TEST_PKG_STDOUT", stdout)
+        .env("COSH_TEST_PKG_STDERR", stderr)
+        .env("COSH_TEST_PKG_EXIT", exit_code.to_string());
+    if installed {
+        command.arg("--installed");
+    }
+    command.output().unwrap()
+}
+
+fn pkg_list_fixture_row() -> &'static str {
+    use cosh_platform::detect::{Distro, PkgManager};
+
+    match Distro::detect().pkg_manager() {
+        PkgManager::Dnf => "Installed Packages\ndemo.x86_64 1.2.3 @fixture\n",
+        PkgManager::Apt => "demo\t1.2.3\tii \n",
+        PkgManager::Zypper => {
+            "S | Name | Type | Version | Arch | Repository\n\
+             --+------+------+---------+------+-----------\n\
+             i | demo | package | 1.2.3 | x86_64 | fixture\n"
+        }
+        PkgManager::Brew => "demo 1.2.3\n",
+        PkgManager::Unknown => panic!("package-list fixtures require a supported distro"),
+    }
+}
+
+#[test]
+fn test_pkg_list_fixture_reports_backend_failure() {
+    for installed in [false, true] {
+        for stdout in ["", pkg_list_fixture_row()] {
+            let output = pkg_list_with_backend_fixture(
+                stdout,
+                "fixture package database unavailable",
+                2,
+                installed,
+            );
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(output.status.code(), Some(1), "{json}");
+            assert_eq!(json["ok"], false);
+            assert_eq!(json["error"]["code"], "PkgBackendError");
+            assert_eq!(json["error"]["subsystem"], "pkg");
+            assert!(json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("fixture package database unavailable"));
+            assert!(json.get("data").is_none());
+            assert_eq!(json["meta"]["subsystem"], "pkg");
+        }
+    }
+}
+
+#[test]
+fn test_pkg_list_fixture_reports_exit_status_without_diagnostic() {
+    for stderr in ["", " \t\n"] {
+        let output = pkg_list_with_backend_fixture("", stderr, 42, true);
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{json}");
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["error"]["code"], "PkgBackendError");
+        assert!(json["error"]["message"].as_str().unwrap().contains("42"));
+        assert!(json.get("data").is_none());
+    }
+}
+
+#[test]
+fn test_pkg_list_fixture_preserves_successful_inventories() {
+    for installed in [false, true] {
+        for stdout in ["", pkg_list_fixture_row()] {
+            let output = pkg_list_with_backend_fixture(stdout, "fixture warning", 0, installed);
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(output.status.code(), Some(0), "{json}");
+            assert_eq!(json["ok"], true);
+            let expected_total = usize::from(!stdout.is_empty());
+            assert_eq!(json["data"]["total"], expected_total);
+            let packages = json["data"]["packages"].as_array().unwrap();
+            assert_eq!(packages.len(), expected_total);
+            if expected_total != 0 {
+                assert_eq!(packages[0]["name"], "demo");
+                assert_eq!(packages[0]["version"], "1.2.3");
+            }
+        }
+    }
+}
+
 #[test]
 fn test_pkg_list_json_envelope() {
     let output = cosh_bin()
