@@ -283,6 +283,23 @@ if [ -f "$state_dir/state" ]; then
 fi
 
 %changelog
+* Wed Dec 09 2026 ziqi02 <ziqi02@alibaba-inc.com> - 0.7.6-1
+- Required OpenClaw >= 2026.4.24 for plugin installation; granted conversation hook access and verified the running gateway before restart
+- Rejected workspace recovery through symlinked parents or when parent paths or staging directories change during recovery
+- Reclaimed superseded successful guarded rollback receipts at capacity, protecting pending, unknown and current-generation receipts. Missing evidence does not prove a rollback never ran
+- Applied the daemon's seccomp restrictions to all existing daemon threads
+- Resolved standalone `-w .` and `-w ..` relative to the CLI caller's physical working directory
+- Included files overwritten by reflink copies in diff and rollback previews; guarded rollback rejects a changed diff when such a write occurs after preview
+- Rejected OpenClaw default checkpoint, rollback, preview and deletion requests while the configured workspace is unready, and skipped automatic checkpoints. Workspace setup supports registered IDs; concurrent configuration updates report retryable errors instead of using a stale workspace
+- Cleared the previous OpenClaw workspace binding and snapshot cache during a switch; list, diff and status report an unready default workspace when setup fails or is still running
+- Preserved the active OpenClaw snapshot cache when deleting a snapshot in another workspace; a later cache lookup failure no longer turns a successful deletion into an error
+- Preserved custom checkpoint cron jobs for the same workspace when synchronizing or removing OpenClaw and Hermes schedules
+- Applied OpenClaw cron updates in request order so a workspace move cannot overwrite newer schedules or recreate disabled jobs
+- Escaped `%` in scheduled workspace paths. Paths containing a backslash immediately before `%` reject new schedules but still allow removal; schedules containing line breaks or `%` are rejected. Previously installed unescaped `%` jobs remain for manual cleanup
+- Preserved the existing OpenClaw configuration file on permission and I/O read errors
+- Honored quoted Hermes `autoCheckpoint` opt-outs such as `"false"`
+- Scoped Hermes turn-end checkpoint messages to their originating session; missing or consumed messages use the existing default turn note
+
 * Thu Dec 03 2026 Yuanhong Peng <yummypeng@linux.alibaba.com> - 0.7.5-1
 - fix(ckpt): guard auto-cleanup sleep overflow
 - fix(ckpt): include subpath bind-mount aliases

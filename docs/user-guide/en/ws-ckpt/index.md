@@ -514,10 +514,10 @@ the configuration shows the new target. Until that workspace is ready,
 checkpoint, rollback, rollback preview, and snapshot deletion return an error
 when no workspace is specified. The plugin skips automatic checkpoints.
 Operations with an explicit `workspace` still use the specified target.
-If the plugin remains available and still has a workspace bound,
-`ws-ckpt-list`, `ws-ckpt-diff`, and `ws-ckpt-status` continue to query the last
-successfully bound workspace. If plugin registration or environment checks
-fail, these tools report that the plugin is unavailable.
+While workspace setup is in progress or has failed, `ws-ckpt-list`,
+`ws-ckpt-diff`, and `ws-ckpt-status` also report that the configured default
+workspace is not ready. If plugin registration or environment checks fail,
+these tools report that the plugin is unavailable.
 
 After fixing the reported problem, ask the Agent from a session outside the
 target directory to set the default workspace to the same path or ID again.

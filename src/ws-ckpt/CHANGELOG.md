@@ -2,6 +2,27 @@
 
 [中文版](CHANGELOG_zh.md)
 
+## 0.7.6
+
+### Changed
+- Required OpenClaw >= 2026.4.24 for plugin installation; granted conversation hook access and verified the running gateway before restart (#11982)
+- Rejected workspace recovery through symlinked parents or when parent paths or staging directories change during recovery (#11599)
+- Reclaimed superseded successful guarded rollback receipts at capacity, protecting pending, unknown and current-generation receipts. Missing evidence does not prove a rollback never ran (#11839)
+
+### Fixed
+- Applied the daemon's seccomp restrictions to all existing daemon threads (#11280)
+- Resolved standalone `-w .` and `-w ..` relative to the CLI caller's physical working directory (#11316)
+- Included files overwritten by reflink copies in diff and rollback previews; guarded rollback rejects a changed diff when such a write occurs after preview (#11838)
+- Rejected OpenClaw default checkpoint, rollback, preview and deletion requests while the configured workspace is unready, and skipped automatic checkpoints. Workspace setup supports registered IDs; concurrent configuration updates report retryable errors instead of using a stale workspace (#10840)
+- Cleared the previous OpenClaw workspace binding and snapshot cache during a switch; list, diff and status report an unready default workspace when setup fails or is still running (#11888)
+- Preserved the active OpenClaw snapshot cache when deleting a snapshot in another workspace; a later cache lookup failure no longer turns a successful deletion into an error (#12033)
+- Preserved custom checkpoint cron jobs for the same workspace when synchronizing or removing OpenClaw and Hermes schedules (#11323)
+- Applied OpenClaw cron updates in request order so a workspace move cannot overwrite newer schedules or recreate disabled jobs (#11805)
+- Escaped `%` in scheduled workspace paths. Paths containing a backslash immediately before `%` reject new schedules but still allow removal; schedules containing line breaks or `%` are rejected. Previously installed unescaped `%` jobs remain for manual cleanup (#11837)
+- Preserved the existing OpenClaw configuration file on permission and I/O read errors (#11753)
+- Honored quoted Hermes `autoCheckpoint` opt-outs such as `"false"` (#11431)
+- Scoped Hermes turn-end checkpoint messages to their originating session; missing or consumed messages use the existing default turn note (#11778)
+
 ## 0.7.5
 
 ### Fixed
