@@ -86,6 +86,31 @@ def assert_target_cells(cells: dict[str, dict[str, object]]) -> None:
 
 
 @pytest.mark.parametrize(
+    "evals_path",
+    [
+        pytest.param(Path("logs"), id="logs-root"),
+        pytest.param(Path("logs") / "collected [ab]", id="logs-ancestor"),
+    ],
+)
+@pytest.mark.parametrize("explicit_runs", [False, True], ids=["inferred", "explicit"])
+def test_solve_rate_skips_only_logs_inside_the_requested_tree(
+    tmp_path: Path, evals_path: Path, explicit_runs: bool
+) -> None:
+    evals = tmp_path / evals_path
+    runs = tmp_path / "separate runs" if explicit_runs else evals
+    seed_run_tree(evals, runs, "target")
+
+    # A stale report under the collected host logs must never be evaluated.
+    copied_report = (
+        evals / "host1" / "logs" / "repeat-9-arm-a" / "evaluate" / "log-copy.json"
+    )
+    write_json(copied_report, {"resolved_ids": ["copied-instance-result"]})
+
+    cells = solve_rate_cells(tmp_path, str(evals), str(runs) if explicit_runs else None)
+    assert_target_cells(cells)
+
+
+@pytest.mark.parametrize(
     ("evals", "runs"),
     [
         pytest.param("evals", "runs", id="plain"),

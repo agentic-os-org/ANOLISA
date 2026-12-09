@@ -118,7 +118,8 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             recursive=True,
         )
     ):
-        if f"{os.sep}logs{os.sep}" in path:
+        # Only a logs directory inside the requested eval tree marks a copy.
+        if "logs" in os.path.relpath(path, evals).split(os.sep):
             continue
         cell_root = os.path.dirname(os.path.dirname(path))
         marker_path = os.path.join(cell_root, ".eval-complete")
