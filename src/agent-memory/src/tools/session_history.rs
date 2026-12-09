@@ -400,7 +400,12 @@ fn quantified_after(tail: &str) -> Option<usize> {
         }
     }
     let t = t.trim_start_matches([':', '：']).trim_start();
-    number_at(t, 0)?.count
+    let NumberToken { count, end } = number_at(t, 0)?;
+    // The 个 classifier counts tools. Continue with the total patterns.
+    if t[end..].trim_start().starts_with('个') {
+        return None;
+    }
+    count
 }
 
 /// A "total N times" pattern ("共 42 次") anywhere in `text`.
@@ -438,15 +443,6 @@ fn total_scan(text: &str) -> Option<usize> {
         rest = after;
     }
     None
-}
-
-/// True when the digits right after the keyword quantify *tools*, not calls
-/// ("调用 3 个工具"). Such a run is a weaker candidate than a real total, so
-/// the 共 N 次 scans get priority over it.
-fn tool_measure_after(tail: &str) -> bool {
-    let t = tail.trim_start();
-    let n = t.chars().take_while(char::is_ascii_digit).count();
-    n > 0 && t[n..].trim_start().starts_with('个')
 }
 
 /// Bytes of context a needle hit's scans may look at. A count and its
@@ -586,11 +582,8 @@ fn parse_count_from_body(body: &str) -> usize {
                 if let Some(count) = quantified_back(back) {
                     return count;
                 }
-                let weak = tool_measure_after(tail);
-                if !weak {
-                    if let Some(count) = quantified_after(tail) {
-                        return count;
-                    }
+                if let Some(count) = quantified_after(tail) {
+                    return count;
                 }
                 if let Some(count) = total_scan(tail) {
                     return count;
@@ -702,9 +695,10 @@ fn parenthetical_tool_count_start(rest: &str) -> Option<usize> {
             continue;
         };
         let count = count.trim_start();
-        let digit_len = count.bytes().take_while(u8::is_ascii_digit).count();
-        if digit_len > 0
-            && count[digit_len..].trim_start().starts_with('次')
+        let Some(NumberToken { end, .. }) = number_at(count, 0) else {
+            continue;
+        };
+        if count[end..].trim_start().starts_with('次')
             && !continuation.trim_start().starts_with(['`', '\''])
         {
             return Some(start);
@@ -1094,6 +1088,32 @@ mod tests {
             parse_count_from_body("42 99999999999999999999999999 次工具调用"),
             42
         );
+    }
+
+    #[test]
+    fn tool_quantity_does_not_mask_a_reported_call_total() {
+        for (body, expected) in [
+            ("调用 1234 个工具，共 2,345 次", 2345),
+            ("调用 1,234 个工具，共 2,345 次", 2345),
+            ("工具调用: 1,234 个工具，共 2,345 次", 2345),
+            ("调用 12.0 个工具，共 42 次", 42),
+            ("调用 1,234 个工具", 0),
+            ("工具调用总数: 1,234 次", 1234),
+        ] {
+            assert_eq!(parse_count_from_body(body), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn tool_list_stops_before_grouped_or_decimal_count() {
+        for annotation in ["（共 1,234 次）", "(共 12.0 次)"] {
+            let body = format!("使用工具类型: mem_read, mem_write{annotation}");
+            assert_eq!(
+                parse_list_from_body(&body, "tools:"),
+                ["mem_read", "mem_write"],
+                "{body}"
+            );
+        }
     }
 
     /// A decimal is one number. The integer part is the count; the
