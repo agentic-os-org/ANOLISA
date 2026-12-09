@@ -1,0 +1,405 @@
+{
+  "version": 1,
+  "baseline": "d2d8dc4998b2a90c0a14a3a99edb56ba9553c7ae",
+  "policy_fixture": "fixtures/aw.v1alpha2.yaml",
+  "policy_sha256": "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8",
+  "providers": {
+    "sec-core": {
+      "package": "aw-provider-sec-core",
+      "version": "0.2.4",
+      "protocol": "aw-provider/v1alpha2",
+      "program": "libexec/aw/providers/sec-core/aw-provider-sec-core",
+      "backend": {
+        "version": "1.4.0",
+        "program": "agent-sec-cli",
+        "socket_required": true
+      },
+      "operations": {
+        "shell_scan": "scan_code",
+        "observe": "observe_tool"
+      },
+      "effects": {
+        "shell_scan": ["observe", "block"],
+        "observe": ["observe"]
+      },
+      "failure_action": "block",
+      "config": {
+        "version": 1,
+        "mode": "block",
+        "unmapped_tool": "error"
+      },
+      "sources": [
+        "providers/agent-sec-core/Cargo.toml",
+        "providers/agent-sec-core/src/lib.rs",
+        "providers/agent-sec-core/src/config.rs",
+        "providers/agent-sec-core/src/scan.rs"
+      ]
+    },
+    "tokenless": {
+      "package": "aw-provider-tokenless",
+      "version": "0.2.4",
+      "protocol": "aw-provider/v1alpha2",
+      "program": "libexec/aw/providers/tokenless/aw-provider-tokenless",
+      "backend": {
+        "version": "0.9.9",
+        "program": "tokenless",
+        "data_dir_required": true
+      },
+      "operations": {
+        "pre_tool": "pre_tool",
+        "tool_output_compression": "post_tool"
+      },
+      "effects": {
+        "pre_tool": ["block", "replace_input"],
+        "tool_output_compression": ["replace_result"]
+      },
+      "failure_action": "report",
+      "config": {
+        "version": 1
+      },
+      "short_config": {
+        "enabled_operations": ["post_tool"],
+        "excluded_operations": ["pre_tool"]
+      },
+      "sources": [
+        "providers/tokenless/Cargo.toml",
+        "providers/tokenless/src/lib.rs",
+        "providers/tokenless/src/protocol.rs",
+        "distribution/packaging/aw/templates/sec-core-tokenless.json"
+      ]
+    }
+  },
+  "adapters": {
+    "qoder": {
+      "versions": {"qoder-cli": "1.1.64"},
+      "entrypoint": "print",
+      "native_case": "sec-core",
+      "shell_tools": [
+        {
+          "native_name": "Bash",
+          "provider_name": "Bash",
+          "command_pointers": ["/command"]
+        }
+      ],
+      "compression": {
+        "result_pointers": ["", "/content/0/text", "/llmContent", "/stdout", "/output"],
+        "consumer": "PostToolUse.updatedToolOutput at the native print-mode Hook boundary",
+        "limitations": ["TUI lifecycle and model delivery require separate acceptance"]
+      },
+      "late_mutation": "No post-permission replacement; sequential rewrite chains are unsupported.",
+      "acceptance": {
+        "shell_allowed": "pending",
+        "shell_denied": "pending",
+        "shell_required_failure": "pending",
+        "shell_changed_after_check": "pending",
+        "compression_adopted": "pending",
+        "compression_recoverable_failure": "pending"
+      },
+      "sources": [
+        "src/aw/crates/aw-adapter/src/qoder.rs",
+        "src/aw/crates/aw-adapter/src/projection.rs",
+        "src/aw/tests/native-matrix.json"
+      ]
+    },
+    "qoder-sdk": {
+      "versions": {"qoder-sdk": "1.0.56", "qoder-worker": "1.1.78"},
+      "entrypoint": "sdk-worker",
+      "native_case": "strict-post",
+      "shell_tools": [
+        {
+          "native_name": "Bash",
+          "provider_name": "bash",
+          "command_pointers": ["/command"]
+        }
+      ],
+      "compression": {
+        "result_pointers": ["", "/content/0/text", "/llmContent", "/stdout", "/output", "/file/content"],
+        "consumer": "user/tool_result delivered by the resident Query to the hosted model",
+        "limitations": ["Ordinary resident Query only; reloadable and foreground-final-worker modes have different boundaries"]
+      },
+      "late_mutation": "Later native input rewrites need rejection or the foreground final-gate entrypoint; a public PreTool check alone is insufficient.",
+      "acceptance": {
+        "shell_allowed": "pending",
+        "shell_denied": "pending",
+        "shell_required_failure": "pending",
+        "shell_changed_after_check": "pending",
+        "compression_adopted": "pending",
+        "compression_recoverable_failure": "pending"
+      },
+      "sources": [
+        "src/aw/crates/aw-adapter/src/adapters/qoder_sdk.rs",
+        "src/aw/crates/aw-adapter/src/adapters/sdk_tools/native.rs",
+        "src/aw/crates/aw-cli/tests/fixtures/qoder_sdk/post-native.mjs",
+        "src/aw/tests/native-matrix.json"
+      ]
+    },
+    "openclaw": {
+      "versions": {"openclaw": "2026.9.6"},
+      "entrypoint": "gateway",
+      "native_case": "native-start",
+      "shell_tools": [
+        {
+          "native_name": "exec",
+          "provider_name": "exec",
+          "command_pointers": ["/command"]
+        }
+      ],
+      "compression": {
+        "result_pointers": ["/content/0/text"],
+        "consumer": "registerAgentToolResultMiddleware result in the OpenClaw Agent/model pipeline",
+        "limitations": ["A later middleware needs a final gate when it can replace the AW-reviewed result"]
+      },
+      "late_mutation": "No replace_input in the default profile; approval/finalizer combinations that change the checked input must be rejected.",
+      "acceptance": {
+        "shell_allowed": "pending",
+        "shell_denied": "pending",
+        "shell_required_failure": "pending",
+        "shell_changed_after_check": "pending",
+        "compression_adopted": "pending",
+        "compression_recoverable_failure": "pending"
+      },
+      "sources": [
+        "src/aw/crates/aw-adapter/src/adapters/openclaw.rs",
+        "src/aw/crates/aw-adapter/native/openclaw/hooks.mjs",
+        "src/aw/crates/aw-cli/tests/openclaw_gateway.py",
+        "src/aw/tests/native-matrix.json"
+      ]
+    },
+    "qwenpaw": {
+      "versions": {"qwenpaw": "2.2.2.post1", "agentscope": "2.0.10"},
+      "entrypoint": "app",
+      "native_case": "sec-core",
+      "shell_tools": [
+        {
+          "native_name": "execute_shell_command",
+          "provider_name": "execute_shell_command",
+          "command_pointers": ["/command"]
+        }
+      ],
+      "compression": {
+        "result_pointers": ["/content/0/text"],
+        "consumer": "terminal ToolResponse delivered after native stream closure to the App/model",
+        "limitations": ["Successful single-text ToolResponse results; strict withholding follows the resident contract"]
+      },
+      "late_mutation": "Native permissions precede AW; post-permission replacement is disabled and changed input must be rejected or checked again.",
+      "acceptance": {
+        "shell_allowed": "pending",
+        "shell_denied": "pending",
+        "shell_required_failure": "pending",
+        "shell_changed_after_check": "pending",
+        "compression_adopted": "pending",
+        "compression_recoverable_failure": "pending"
+      },
+      "sources": [
+        "src/aw/crates/aw-adapter/src/adapters/qwenpaw.rs",
+        "src/aw/crates/aw-adapter/native/qwenpaw/aw_resident.py",
+        "src/aw/crates/aw-cli/tests/fixtures/sec_core/native.py",
+        "src/aw/tests/native-matrix.json"
+      ]
+    },
+    "agentscope": {
+      "versions": {"agentscope": "2.0.6"},
+      "entrypoint": "factory",
+      "native_case": "lifecycle",
+      "binding": "The application factory binds its actual Toolkit Shell tool; the selected fixture declares exec with /command.",
+      "shell_tools": [
+        {
+          "native_name": "exec",
+          "provider_name": "exec",
+          "command_pointers": ["/command"],
+          "scope": "selected acceptance application, not a universal AgentScope built-in"
+        }
+      ],
+      "compression": {
+        "result_pointers": ["/content/0/text"],
+        "consumer": "checked final ToolResponse emitted to native stream consumers and model context",
+        "limitations": ["Other Toolkit tools require their own application-bound identity and command pointer"]
+      },
+      "late_mutation": "Trusted application middleware must precede AW; later middleware that changes arguments is outside the checked boundary and must be excluded.",
+      "acceptance": {
+        "shell_allowed": "pending",
+        "shell_denied": "pending",
+        "shell_required_failure": "pending",
+        "shell_changed_after_check": "pending",
+        "compression_adopted": "pending",
+        "compression_recoverable_failure": "pending"
+      },
+      "sources": [
+        "src/aw/crates/aw-adapter/src/adapters/agentscope.rs",
+        "src/aw/crates/aw-adapter/native/agentscope/aw_agentscope.py",
+        "src/aw/crates/aw-cli/tests/fixtures/agentscope/lifecycle.py",
+        "src/aw/tests/native-matrix.json"
+      ]
+    },
+    "claude-sdk": {
+      "versions": {"claude-agent-sdk": "0.2.88", "claude-cli": "2.1.161"},
+      "entrypoint": "sdk-worker",
+      "native_case": "sdk-cli",
+      "shell_tools": [
+        {
+          "native_name": "Bash",
+          "provider_name": "bash",
+          "command_pointers": ["/command"]
+        }
+      ],
+      "compression": {
+        "result_pointers": ["/stdout"],
+        "consumer": "updatedToolOutput in subsequent SDK tool_result blocks and model requests",
+        "limitations": ["Python factory/resident Bash results only; TypeScript foreground Query is Post observation only"]
+      },
+      "late_mutation": "Application updatedInput is rejected with AW before checks; CLI-loaded rewrites and later Post rewrites need exclusion or a final gate.",
+      "acceptance": {
+        "shell_allowed": "pending",
+        "shell_denied": "pending",
+        "shell_required_failure": "pending",
+        "shell_changed_after_check": "pending",
+        "compression_adopted": "pending",
+        "compression_recoverable_failure": "pending"
+      },
+      "sources": [
+        "src/aw/crates/aw-adapter/native/claude-sdk/aw_claude.py",
+        "src/aw/crates/aw-cli/tests/fixtures/claude-sdk/native_worker.py",
+        "src/aw/tests/test_claude_sdk_native.py",
+        "src/aw/tests/native-matrix.json"
+      ]
+    },
+    "pi": {
+      "versions": {"pi-coding-agent": "1.3.0"},
+      "entrypoint": "sdk",
+      "native_case": "strict-output",
+      "shell_tools": [
+        {
+          "native_name": "bash",
+          "provider_name": "bash",
+          "command_pointers": ["/command"]
+        }
+      ],
+      "compression": {
+        "result_pointers": ["/content/0/text", "/structuredContent/output"],
+        "paired_result_pointers": [["/content/0/text", "/structuredContent/output"]],
+        "consumer": "checked final Agent event before subscribers and modelToolResults consumption",
+        "limitations": ["Paired slots are replaced atomically only when their original text is identical"]
+      },
+      "late_mutation": "The sdk entrypoint supports verified post-permission handoff; SDK/extension executor overrides are rejected.",
+      "acceptance": {
+        "shell_allowed": "pending",
+        "shell_denied": "pending",
+        "shell_required_failure": "pending",
+        "shell_changed_after_check": "pending",
+        "compression_adopted": "pending",
+        "compression_recoverable_failure": "pending"
+      },
+      "sources": [
+        "src/aw/crates/aw-adapter/src/adapters/pi.rs",
+        "src/aw/crates/aw-adapter/native/pi/bridge.mjs",
+        "src/aw/crates/aw-cli/tests/fixtures/pi/tokenless-smoke.py",
+        "src/aw/tests/native-matrix.json"
+      ]
+    },
+    "hermes": {
+      "versions": {"hermes": "0.23.1", "source_revision": "3b421578588243f920886e6fe79a6faa87ea026e"},
+      "entrypoint": "chat",
+      "native_case": "gateway-live",
+      "shell_tools": [
+        {
+          "native_name": "terminal",
+          "provider_name": "terminal",
+          "command_pointers": ["/command"]
+        }
+      ],
+      "compression": {
+        "result_pointers": ["/output"],
+        "consumer": "JSON-encoded result installed by _commit_tool_result before model-bound history persistence",
+        "limitations": ["The encoded envelope is replaced as one string at the pinned source revision"]
+      },
+      "late_mutation": "Terminal post-permission handoff is rejected; later native Hook or middleware argument changes are denied before dispatch.",
+      "acceptance": {
+        "shell_allowed": "pending",
+        "shell_denied": "pending",
+        "shell_required_failure": "pending",
+        "shell_changed_after_check": "pending",
+        "compression_adopted": "pending",
+        "compression_recoverable_failure": "pending"
+      },
+      "sources": [
+        "src/aw/crates/aw-adapter/native/hermes/aw_result.py",
+        "src/aw/crates/aw-cli/tests/fixtures/hermes/gateway_live.py",
+        "src/aw/tests/native-matrix.json"
+      ]
+    },
+    "codex": {
+      "versions": {"codex-cli": "0.166.0"},
+      "entrypoint": "exec",
+      "native_case": "native-cli",
+      "shell_tools": [
+        {
+          "native_name": "Bash",
+          "provider_name": "Bash",
+          "command_pointers": ["/command"]
+        }
+      ],
+      "compression": {
+        "result_pointers": [""],
+        "consumer": "PostToolUse continue:false reason delivered as subsequent Responses function_call_output",
+        "limitations": [
+          "String /command is certified for the selected direct Hook; command arrays need separate normalization",
+          "apply_patch carries patch text and is not a Shell mapping",
+          "Cooperative Responses exec_command uses Bash with /cmd and requires an entrypoint-specific expansion"
+        ]
+      },
+      "late_mutation": "Required input checks reject peer PreTool rewrites; the default profile has no replace_input or post-permission handoff.",
+      "acceptance": {
+        "shell_allowed": "pending",
+        "shell_denied": "pending",
+        "shell_required_failure": "pending",
+        "shell_changed_after_check": "pending",
+        "compression_adopted": "pending",
+        "compression_recoverable_failure": "pending"
+      },
+      "sources": [
+        "src/aw/crates/aw-adapter/src/adapters/codex.rs",
+        "src/aw/sdk/typescript/src/codex-worker-approval.mjs",
+        "src/aw/tests/test_codex_native.py",
+        "src/aw/tests/native-matrix.json"
+      ]
+    },
+    "deepseek-harness": {
+      "versions": {"deepseek-harness": "0.2.1-rc.5"},
+      "entrypoint": "headless",
+      "native_case": "headless",
+      "shell_tools": [
+        {
+          "native_name": "bash",
+          "provider_name": "bash",
+          "command_pointers": ["/command"]
+        },
+        {
+          "native_name": "execute_shell_command",
+          "provider_name": "execute_shell_command",
+          "command_pointers": ["/command"]
+        }
+      ],
+      "compression": {
+        "result_pointers": ["/content/0/text", "/value/stdout/text"],
+        "paired_result_pointers": [["/content/0/text", "/value/stdout/text"]],
+        "consumer": "rc.5 publication gate before Session, model and CLI delivery",
+        "limitations": ["Nested, multiblock, background, divergent and error results are ineligible; early observers can retain raw content"]
+      },
+      "late_mutation": "Native approval freezes the execution snapshot; finalizer-aware acceptance uses the publication gate or security.violation.",
+      "acceptance": {
+        "shell_allowed": "pending",
+        "shell_denied": "pending",
+        "shell_required_failure": "pending",
+        "shell_changed_after_check": "pending",
+        "compression_adopted": "pending",
+        "compression_recoverable_failure": "pending"
+      },
+      "sources": [
+        "src/aw/crates/aw-adapter/src/adapters/deepseek.rs",
+        "src/aw/crates/aw-adapter/native/deepseek-harness/result-preload.mjs",
+        "src/aw/crates/aw-cli/tests/fixtures/deepseek-harness/native.py",
+        "src/aw/tests/native-matrix.json"
+      ]
+    }
+  }
+}
