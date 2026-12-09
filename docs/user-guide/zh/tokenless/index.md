@@ -602,6 +602,19 @@ SGR 控制字符、位于 Markdown 代码围栏内，或无法同时减少字符
 若没有可应用的 CTest 布局编辑，带命令或退出码锚点的日志在 Stash 与恢复通道可用时仍可使用既有的
 `retrievable` 通用进度缩减。除非宿主显式传入 `exit_code`（进入 Level E1 透传或经事实守卫的 Level E2 压缩），否则 `Tool Error` 继续保持原文；PreTool RTK 命令改写行为不变。
 
+### MSBuild 控制台输出
+
+Tokenless 通过 PostTool 的 `build_log_reduction` 操作压缩 MSBuild 控制台输出中完全相同的
+重复诊断，报告 `lossless`。适用于精简日志中的相同诊断块，以及完整的英文或简体中文构建汇总，
+含宿主追加的一行退出状态时也可压缩。引用按前文符合格式的诊断从 1 开始编号，诊断行须使用英文
+`warning` 或 `error` 标记、由大写字母和数字组成的诊断编号，以及以 `proj` 或 `.sln` 结尾的方括号
+路径，消息正文可以本地化。展开时复制每条引用的原始换行符，并按记录恢复缩进。
+诊断计数、耗时、退出状态，以及含有无法匹配诊断的汇总保持原文。
+
+遇到 `[MSBuild repeats diagnostic lines 1,3 with 2 leading spaces.]` 时，从前文带诊断编号和项目后缀的
+告警与错误记录中依次复制第 1、3 条。将每条的行首空格改为两个，并保留原始换行符，即可还原 SGR 清理后的
+输入，无需 Stash。MSBuild 未产生压紧结果时，其他已识别格式仍可按原有规则压缩。
+
 ### CMake 与 Ninja 构建输出
 
 已识别的成功 Ninja（`[k/N] <action>`）与非冗长 CMake Unix Makefiles（`[PPP%] <action>`）构建进度输出会通过现有 PostTool 内容路由压紧连续的编译、链接、符号链接、目标完成、代码生成及 Qt AutoMOC/UIC/RCC 进度行，沿用 `build_log_reduction` 操作并报告 `lossless`，无需恢复能力且不写入 Stash。压缩块以 `CMake/Ninja templates (id<TAB>fields; interleave with literals): ` 与包含模板字面量及行数的 JSON 头部开始；将后续每行的步数/百分比字段及目标短名按模板编号与字面量交错拼接，即可在既有 SGR 颜色清理后按原顺序逐字还原每条步数、动态 `/total`、空格对齐百分比、目标路径与扩展名后缀。

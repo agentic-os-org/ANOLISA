@@ -7,6 +7,7 @@ mod classify;
 mod ctest;
 mod gradle;
 mod maven;
+mod msbuild;
 mod pnpm;
 mod scope;
 mod template;
@@ -112,7 +113,8 @@ impl BuildLogCompressor {
     /// outcome under `BuildLogMode::DiagnosticFailure`, where generic templates are disabled.
     #[must_use]
     pub fn detect(input: &str) -> bool {
-        detect_log(input).route.is_some()
+        let detected = detect_log(input);
+        detected.route.is_some() || msbuild::detect(&detected.sample)
     }
 
     /// Builds the smallest valid build-log candidate under the recovery policy.
@@ -149,6 +151,16 @@ impl BuildLogCompressor {
             .collect::<Vec<_>>();
         let store = stash.filter(|_| recovery.is_available());
         let detected = detect_log_with_mode(&cleaned, mode);
+        if msbuild::detect(&detected.sample) {
+            let lines = cleaned.split_inclusive('\n').collect::<Vec<_>>();
+            // Every replacement refers to a verified earlier copy of the diagnostic.
+            let layouts = msbuild::plan(&lines);
+            let output = render_reduced(&lines, &[], &[], recovery, &layouts);
+            if saves_both(&cleaned, &output) {
+                lossless_operations.push(BuildLogOperation::Reduction);
+                return lossless_outcome(output, lossless_operations, Vec::new(), 0);
+            }
+        }
         let Some(route) = detected.route else {
             return lossless_outcome(cleaned, lossless_operations, Vec::new(), 0);
         };

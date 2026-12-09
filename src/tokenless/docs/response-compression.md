@@ -58,7 +58,7 @@ compress_value(value, depth)
 
 ### Build Log 领域
 
-`BuildLogCompressor` 识别 Cargo/rustc、pytest、unittest/Django、npm/Jest、Vitest、pnpm、Go、Make/C，
+`BuildLogCompressor` 识别 Cargo/rustc、pytest、unittest/Django、npm/Jest、Vitest、pnpm、Go、MSBuild、Make/C，
 以及具有明确 Shell 边界、带编号进度词和稳定重复模板的通用日志。检测只采样首尾各 100 行、
 每端最多 32 KiB，不依赖请求中的 command；证据不足时透传。pnpm 需要完整完成行加配套进度、
 完整通知或依赖区段，或者至少三条完整进度加 `Packages:` 行；孤立关键词、加号或框线不足以识别。
@@ -70,7 +70,9 @@ compress_value(value, depth)
 | 操作 | 内容 | 恢复要求 |
 |---|---|---|
 | `terminal_cleanup` | 清理已有契约允许的 SGR 颜色序列 | `lossless`，无需 Stash |
-| `build_log_reduction` | pnpm 已识别通知、依赖清单和装饰条的布局压紧，以及连续常规进度中间部分的省略 | 仅布局为语义 `lossless`，无需 Stash/恢复提示，不保证全文字节可逆；包含进度省略时为 `retrievable`，要求 Stash 与恢复路径均可用 |
+| `build_log_reduction` | 已识别构建日志的布局压紧，以及连续常规进度中间部分的省略 | 纯布局为 `lossless`，无需 Stash 或恢复提示；字节还原规则以对应格式为准，MSBuild 诊断引用可逐字节还原终端清理后的输入；包含进度省略时为 `retrievable`，要求 Stash 与恢复路径均可用 |
+
+MSBuild 仅压紧可引用前文原始记录的重复诊断。引用按符合格式的诊断从 1 开始编号，展开时保留每条引用自己的换行符。完整汇总之后的宿主退出状态也保留原文。未产生压紧结果时，其他已识别构建日志格式仍按原有规则处理。
 
 pnpm 只处理完整 LF 记录。CRLF、裸 CR、TAB、OSC、光标控制或残缺 ESC 会停用 pnpm 新转换，
 只保留既有 SGR cleanup-only 行为。进度和依赖行必须位于原始顶层列；不把脚本、引用、代码围栏
