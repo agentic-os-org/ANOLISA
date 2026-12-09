@@ -1,6 +1,6 @@
 [component]
 name = "ws-ckpt"
-version = "0.7.5"
+version = "0.7.6"
 layer = "runtime"
 domain = "state"
 display_name = "Workspace Checkpoint"
@@ -112,7 +112,7 @@ dest = "{datadir}/plugins/ws-ckpt/openclaw/"
 detect = { binary = "openclaw" }
 
 [adapters.compat]
-framework_version = ">=2026.2.13"
+framework_version = ">=2026.4.24"
 
 [adapters.bundle]
 schema = 1
