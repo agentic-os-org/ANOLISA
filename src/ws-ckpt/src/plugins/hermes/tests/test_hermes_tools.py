@@ -532,6 +532,16 @@ class TestRejectIfCwdInsideWorkspace:
         result = _reject_if_cwd_inside_workspace("/ws")
         assert result is None
 
+    @pytest.mark.parametrize("exc", [ValueError("embedded null"), OSError("EACCES"), RuntimeError("loop")])
+    def test_resolution_error_refuses(self, exc):
+        with patch("hermes.tools.cwd_inside_workspace", side_effect=exc):
+            result = _reject_if_cwd_inside_workspace("/ws")
+        assert result is not None
+        parsed = json.loads(result)
+        assert parsed["success"] is False
+        assert parsed["retryable"] is False
+        assert "Refused" in parsed["error"]
+
 
 # ---------------------------------------------------------------------------
 # handle_ws_ckpt_config
@@ -564,6 +574,40 @@ class TestHandleWsCkptConfig:
     def test_view_no_workspace(self, _):
         result = json.loads(handle_ws_ckpt_config({"action": "view"}))
         assert result["success"] is False
+
+    @pytest.mark.parametrize(
+        ("configured", "effective", "workspace"),
+        [(True, False, "/ws"), (False, False, "/ws"), (True, False, "")],
+    )
+    def test_view_reports_runtime_auto_checkpoint_without_daemon(
+        self, configured, effective, workspace
+    ):
+        from hermes.checkpoint_manager import CheckpointManager
+        from hermes.config import HermesPluginConfig
+
+        saved = HermesPluginConfig(workspace=workspace, auto_checkpoint=configured)
+        manager = CheckpointManager(
+            HermesPluginConfig(workspace=workspace, auto_checkpoint=configured)
+        )
+        manager.set_auto_checkpoint(effective)
+        with (
+            patch("hermes.tools.load_config", return_value=saved),
+            patch("hermes.tools.get_manager", return_value=manager),
+            patch("hermes.tools._run_ws_ckpt_cmd", return_value=(False, "daemon down")) as cmd,
+        ):
+            result = json.loads(handle_ws_ckpt_config({"action": "view"}))
+
+        assert result["success"] is bool(workspace)
+        output = result["output"]
+        assert f"autoCheckpoint: {configured}" in output
+        assert f"autoCheckpointRuntime: {effective}" in output
+        assert ("disabled at runtime" in output) is (configured and not effective)
+        if workspace:
+            assert "daemon down" in output
+            cmd.assert_called_once()
+        else:
+            assert "No workspace configured" in result["error"]
+            cmd.assert_not_called()
 
     # --- unknown action ---
     def test_unknown_action(self):
@@ -734,6 +778,68 @@ class TestHandleWsCkptConfig:
         mock_mgr.return_value.set_workspace.assert_not_called()
         mock_migrate.assert_not_called()
         _persist.assert_not_called()
+
+    @pytest.mark.parametrize("ws_val", ["   ", "\t\n ", ""])
+    @patch("hermes.cron.CrontabManager.migrate", return_value=[])
+    @patch("hermes.tools._persist_plugin_yaml", return_value="")
+    @patch("hermes.tools.get_manager")
+    def test_workspace_whitespace_only_rejected(self, mock_mgr, _persist, mock_migrate, ws_val):
+        mgr = MagicMock()
+        mgr.config.workspace = "/old"
+        mgr.config.cron_schedules = ["0 * * * *"]
+        mock_mgr.return_value = mgr
+        result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "workspace", "value": ws_val}))
+        assert result["success"] is False
+        assert "requires a path value" in result["error"]
+        _persist.assert_not_called()
+        mgr.set_workspace.assert_not_called()
+        mock_migrate.assert_not_called()
+
+    @pytest.mark.parametrize("ws_val", [True, False, 123, ["/a"], {"path": "/a"}, None])
+    @patch("hermes.cron.CrontabManager.migrate", return_value=[])
+    @patch("hermes.tools._persist_plugin_yaml", return_value="")
+    @patch("hermes.tools.get_manager")
+    def test_workspace_non_string_rejected_no_side_effects(self, mock_mgr, _persist, mock_migrate, ws_val):
+        mgr = MagicMock()
+        mgr.config.workspace = "/old"
+        mgr.config.cron_schedules = ["0 * * * *"]
+        mock_mgr.return_value = mgr
+        result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "workspace", "value": ws_val}))
+        assert result["success"] is False
+        assert "requires" in result["error"] or "string" in result["error"]
+        _persist.assert_not_called()
+        mgr.set_workspace.assert_not_called()
+        mock_migrate.assert_not_called()
+
+    @pytest.mark.parametrize("ws_val", ["/tmp/a\x00b", "\x00", "/tmp/a\x07b", "/tmp/a\x7fb"])
+    @patch("hermes.cron.CrontabManager.migrate", return_value=[])
+    @patch("hermes.tools._persist_plugin_yaml", return_value="")
+    @patch("hermes.tools.get_manager")
+    def test_workspace_nul_and_control_chars_rejected_no_side_effects(self, mock_mgr, _persist, mock_migrate, ws_val):
+        mgr = MagicMock()
+        mgr.config.workspace = "/old"
+        mgr.config.cron_schedules = ["0 * * * *"]
+        mock_mgr.return_value = mgr
+        result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "workspace", "value": ws_val}))
+        assert result["success"] is False
+        assert "control" in result["error"] or "NUL" in result["error"]
+        _persist.assert_not_called()
+        mgr.set_workspace.assert_not_called()
+        mock_migrate.assert_not_called()
+
+    @patch("hermes.cron.CrontabManager.migrate", return_value=[])
+    @patch("hermes.tools._persist_plugin_yaml", return_value="")
+    @patch("hermes.tools.get_manager")
+    def test_workspace_valid_path_migrates_once(self, mock_mgr, _persist, mock_migrate):
+        mgr = MagicMock()
+        mgr.config.workspace = "/old"
+        mgr.config.cron_schedules = ["0 * * * *"]
+        mock_mgr.return_value = mgr
+        result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "workspace", "value": "  /new  "}))
+        assert result["success"] is True
+        _persist.assert_called_once_with(workspace="/new", cronSchedules=["0 * * * *"])
+        mgr.set_workspace.assert_called_once_with("/new")
+        mock_migrate.assert_called_once_with("/old", "/new", ["0 * * * *"])
 
     # --- cronSchedules ---
     def test_cronSchedules_no_value(self):

@@ -2,7 +2,7 @@
 
 import os
 from dataclasses import dataclass, field
-from typing import List
+from typing import Any, List
 
 # Message truncation length, hardcoded at 80 characters.
 MSG_TRUNCATE_LEN = 80
@@ -35,6 +35,25 @@ def _read_yaml_config() -> dict:
         return {}
 
 
+def _parse_workspace(raw: Any) -> str:
+    """Return a stripped workspace path from YAML, ignoring non-path values."""
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, os.PathLike):
+        path = os.fspath(raw)
+        return path.strip() if isinstance(path, str) else ""
+    return ""
+
+
+def _parse_auto_checkpoint(raw: Any) -> bool:
+    """Parse an autoCheckpoint value without coercing composite containers."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (str, int)):
+        return str(raw).strip().lower() in ("true", "1", "yes", "on")
+    return False
+
+
 def load_config() -> HermesPluginConfig:
     """Load plugin config. Priority: env vars > config.yaml > defaults.
 
@@ -51,22 +70,39 @@ def load_config() -> HermesPluginConfig:
     yaml_cfg = _read_yaml_config()
 
     # workspace: env > yaml > empty (no fallback — caller must handle absence)
-    env_ws = os.environ.get("WS_CKPT_WORKSPACE", "").strip()
-    yaml_ws = str(yaml_cfg.get("workspace", "")).strip() if yaml_cfg.get("workspace") else ""
+    env_ws_raw = os.environ.get("WS_CKPT_WORKSPACE", "")
+    env_ws = env_ws_raw.strip() if isinstance(env_ws_raw, str) else ""
+    yaml_ws = _parse_workspace(yaml_cfg.get("workspace"))
     workspace = env_ws or yaml_ws
+    if "\x00" in workspace:
+        print(
+            "[ws-ckpt] Ignoring invalid workspace configuration containing NUL character",
+            flush=True,
+        )
+        workspace = ""
 
     # autoCheckpoint: env > yaml > False
     env_auto = os.environ.get("WS_CKPT_AUTO_CHECKPOINT", "").strip()
     raw_auto = env_auto or yaml_cfg.get("autoCheckpoint", False)
-    auto_checkpoint = str(raw_auto).strip().lower() in ("true", "1", "yes", "on")
+    auto_checkpoint = _parse_auto_checkpoint(raw_auto)
 
     # cronSchedules: yaml only (no env override)
     from .cron import validate_cron_expr
     raw_cron = yaml_cfg.get("cronSchedules")
     cron_schedules: List[str] = []
     if isinstance(raw_cron, list):
-        valid = [str(e) for e in raw_cron if e and validate_cron_expr(str(e))]
-        skipped = [str(e) for e in raw_cron if e and not validate_cron_expr(str(e))]
+        valid: List[str] = []
+        skipped: List[Any] = []
+        for entry in raw_cron:
+            if isinstance(entry, str):
+                if not entry:
+                    continue
+                if validate_cron_expr(entry):
+                    valid.append(entry)
+                else:
+                    skipped.append(entry)
+            elif entry is not None:
+                skipped.append(entry)
         if skipped:
             print(f"[ws-ckpt] Ignoring invalid cron expression(s): {skipped}", flush=True)
         cron_schedules = valid
