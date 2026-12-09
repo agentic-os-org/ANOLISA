@@ -211,3 +211,31 @@ def test_metadata_only_shard_reports_invalid_predictions(
     assert result.returncode == 1
     assert result.stderr.strip() == f"invalid predictions document: {predictions}"
     assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("exit_field", "scored"),
+    [
+        pytest.param({"attempt_exit": 1}, False, id="failed-arm"),
+        pytest.param({"attempt_exit": False}, False, id="invalid-boolean-status"),
+        pytest.param({"attempt_exit": 0}, True, id="successful-arm"),
+        pytest.param({}, True, id="legacy-selection"),
+    ],
+)
+def test_no_predictions_respects_arm_exit(tmp_path, exit_field, scored):
+    arm = tmp_path / "host1/out/repeat-1/arm-a"
+    write_json(
+        arm / "run/run_metadata.json",
+        {"instance_ids": ["previous-attempt"], "ended_at": "2026-12-01T00:00:00Z"},
+    )
+    write_json(
+        arm / "selection.json",
+        {"instance_ids": ["current-case"], "attempt_complete": True, **exit_field},
+    )
+
+    cell = solve_rate_cells(tmp_path, str(tmp_path))["repeat1-arma"]
+    assert cell["selected"] == 1
+    assert cell["resolved"] == 0
+    assert cell["evaluation_complete"] is scored
+    assert cell["solve_rate_pct"] == (0.0 if scored else None)
+    assert cell["unscored_ids"] == ([] if scored else ["current-case"])

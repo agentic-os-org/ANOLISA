@@ -41,11 +41,17 @@ def selected_tasks(run_dir):
             if finished is None:
                 # The sweep's selection describes its current attempt. Only fall
                 # back to the runner's end time in a metadata-only collection.
-                finished = (
-                    evidence.get("attempt_complete") is True
-                    if os.path.basename(path) == "selection.json"
-                    else bool(evidence.get("ended_at"))
-                )
+                if os.path.basename(path) == "selection.json":
+                    # Older selections recorded completion without an exit status.
+                    exit_status = evidence.get("attempt_exit", 0)
+                    finished = (
+                        evidence.get("attempt_complete") is True
+                        and isinstance(exit_status, int)
+                        and not isinstance(exit_status, bool)
+                        and exit_status == 0
+                    )
+                else:
+                    finished = bool(evidence.get("ended_at"))
             ids = evidence.get("instance_ids")
             if (
                 isinstance(ids, list)

@@ -1363,3 +1363,31 @@ def test_repeated_evaluation_compares_task_verdicts(tmp_path, conflict, unscored
             documents = generate(options)
             assert "66.7%" in documents["tokenless-report_zh.md"]
             assert all("task-two" not in text for text in documents.values())
+
+
+@pytest.mark.parametrize(
+    ("exit_field", "scored"),
+    [
+        pytest.param({"attempt_exit": 1}, False, id="failed-arm"),
+        pytest.param({"attempt_exit": False}, False, id="invalid-boolean-status"),
+        pytest.param({"attempt_exit": 0}, True, id="successful-arm"),
+        pytest.param({}, True, id="legacy-selection"),
+    ],
+)
+def test_l4_no_predictions_respects_arm_exit(tmp_path, exit_field, scored):
+    from reportgen.l4 import load
+
+    arm = tmp_path / "out/repeat-1/arm-b"
+    save(
+        arm / "run/run_metadata.json",
+        {"instance_ids": ["previous-attempt"], "ended_at": "2026-12-01T00:00:00Z"},
+    )
+    save(
+        arm / "selection.json",
+        {"instance_ids": ["current-case"], "attempt_complete": True, **exit_field},
+    )
+
+    (row,) = load(tmp_path)
+    assert row.task["selected"] == 1
+    assert row.task["resolved"] == (0 if scored else None)
+    assert row.task["status"] == ("completed_no_predictions" if scored else "unscored")
