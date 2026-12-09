@@ -23,6 +23,7 @@ import stat
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from io import StringIO
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -90,6 +91,101 @@ def test_resume_finds_saved_namespaced_instance(tmp_path: Path, success: bool) -
     resumed = RunOutputStore(tmp_path)
     assert resumed.load_attempted_instance_ids() == {name}
     assert resumed.load_attempted_instance_ids(successful_only=True) == ({name} if success else set())
+
+
+def test_prediction_updates_preserve_json_without_dumping_the_entire_map(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path)
+    first = Prediction(instance_id="one", model_name_or_path="cosh", model_patch="\u4e2d\n+new")
+    second = Prediction(instance_id="two", model_name_or_path="cosh", model_patch="next")
+
+    with patch.object(json, "dumps", side_effect=AssertionError("materialized a complete JSON string")):
+        store.write_prediction(first)
+        store.write_prediction(second)
+
+    expected = {"one": first.model_dump(), "two": second.model_dump()}
+    assert store.predictions_path.read_text(encoding="utf-8") == json.dumps(expected, indent=2)
+
+
+def test_large_prediction_updates_decode_one_entry_at_a_time(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path)
+    payload = {
+        f"case-{i}": {"instance_id": f"case-{i}", "model_patch": "记" * 65536, "model_name_or_path": "cosh"}
+        for i in range(4)
+    }
+    original = json.dumps(payload, indent=2)
+    store.predictions_path.write_text(original, encoding="utf-8")
+    new = Prediction(instance_id="new", model_name_or_path="cosh", model_patch="patch")
+    loads = json.loads
+    sizes: list[int] = []
+
+    def measure(text: str) -> object:
+        sizes.append(len(text))
+        return loads(text)
+
+    with patch.object(json, "loads", measure):
+        store.write_prediction(new)
+        store._remove_prediction("case-2")
+
+    assert sizes and max(sizes) < len(original) // 2
+    payload["new"] = new.model_dump()
+    del payload["case-2"]
+    assert store.predictions_path.read_text(encoding="utf-8") == json.dumps(payload, indent=2)
+
+
+@pytest.mark.parametrize("ending", ["", "\n", "\r\n"])
+def test_large_prediction_maps_accept_other_json_layouts(tmp_path: Path, ending: str) -> None:
+    store = RunOutputStore(tmp_path)
+    # An inner object may end at the runner's usual record indentation.
+    data = '{\n  "one": {"nested": {\n  },\n  "text": "value"\n  },\n  "two": {"patch": "'
+    data += "x" * (1024 * 1024) + '"}\n}' + ending
+    store.predictions_path.write_bytes(data.encode())
+    assert store._load_predictions() == json.loads(data)
+
+
+@pytest.mark.parametrize("tail", ["", "}", '"next": {', '"next": {\n  }\n} trailing'])
+def test_large_incomplete_prediction_map_never_returns_a_valid_prefix(tmp_path: Path, tail: str) -> None:
+    store = RunOutputStore(tmp_path)
+    data = '{\n  "one": {\n    "patch": "' + "x" * (1024 * 1024) + '"\n  },\n' + tail
+    store.predictions_path.write_text(data, encoding="utf-8")
+    assert store._load_predictions() == {}
+    assert store.predictions_path.read_text(encoding="utf-8") == data
+
+
+def test_prediction_read_error_after_first_record_preserves_file(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path)
+    data = json.dumps({"one": {"patch": "old"}, "two": {"patch": "x" * (1024 * 1024)}}, indent=2)
+    store.predictions_path.write_bytes(data.encode())
+
+    class InterruptedStream(StringIO):
+        def __next__(self) -> str:
+            line = super().__next__()
+            if line.startswith('  "two":'):
+                raise OSError("interrupted read")
+            return line
+
+    with (
+        patch.object(Path, "open", return_value=InterruptedStream(data)),
+        pytest.raises(OSError, match="interrupted read"),
+    ):
+        store._remove_prediction("one")
+
+    assert store.predictions_path.read_bytes() == data.encode()
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_prediction_updates_validate_before_staging(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path)
+    prediction = Prediction(instance_id="one", model_name_or_path="cosh", model_patch="patch")
+
+    with (
+        patch.object(store, "_load_predictions", return_value={"bad": object()}),
+        patch("swe_runner.run.io.output_store.tempfile.mkstemp") as stage,
+        pytest.raises(TypeError),
+    ):
+        store.write_prediction(prediction)
+
+    stage.assert_not_called()
+    assert not store.predictions_path.exists()
 
 
 def test_load_attempted_instance_ids_ignores_invalid_result_files(tmp_path: Path) -> None:

@@ -25,7 +25,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from swe_runner.common.models import InstanceResult, Prediction
 from swe_runner.run.io.instance_result_summary import build_instance_result_summary
@@ -40,9 +40,55 @@ _predictions_lock = threading.Lock()
 _run_metadata_lock = threading.Lock()
 
 
-def _write_json_atomic(path: Path, payload: Any) -> None:
+def _read_indented_predictions(stream: TextIO) -> dict[str, Any] | None:
+    """Read the writer's indent=2 map one record at a time, or request a full parse."""
+    if stream.readline(3) != "{\n":
+        return None
+
+    predictions: dict[str, Any] = {}
+    lines: list[str] = []
+    for line in stream:
+        if line not in ("  },\n", "  }\n"):
+            lines.append(line)
+            continue
+        # A different indentation style can put an inner brace here. Only
+        # accept a boundary if the entire member parses as a complete object.
+        lines.append(line.rstrip(",\n"))
+        try:
+            member = json.loads("{" + "".join(lines) + "}")
+        except json.JSONDecodeError:
+            return None
+        predictions.update(member)
+        lines.clear()
+        if line == "  }\n":
+            # Do not return a valid prefix of a truncated or concatenated file.
+            return predictions if stream.read(3) in ("}", "}\n") else None
+    return None
+
+
+def _read_predictions(path: Path) -> object:
+    # Keep one decoder call for small batches. Large escaped patches can make
+    # the JSON text several times larger than all the decoded predictions.
+    if path.stat().st_size < 1024 * 1024:
+        return json.loads(path.read_text(encoding="utf-8"))
+    with path.open(encoding="utf-8") as stream:
+        predictions = _read_indented_predictions(stream)
+        if predictions is not None:
+            return predictions
+        stream.seek(0)
+        return json.load(stream)
+
+
+def _write_json_atomic(path: Path, payload: Any, *, stream_predictions: bool = False) -> None:
     """Replace *path* with *payload* without leaving a truncated or temp file behind."""
-    serialized = json.dumps(payload, indent=2)
+    if stream_predictions:
+        # Validate before creating a staging file, without retaining the encoded
+        # map. Both passes read a private snapshot under the predictions lock.
+        for _ in json.JSONEncoder(indent=2).iterencode(payload):
+            pass
+        serialized: str | None = None
+    else:
+        serialized = json.dumps(payload, indent=2)
     path.parent.mkdir(parents=True, exist_ok=True)
     previous_mode: int | None = None
     with suppress(OSError):
@@ -57,8 +103,11 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
         tmp_path = Path(raw_tmp)
         os.close(fd)
         fd_closed = True
-        # Keep Path.write_text() so tests patching Path.write_text still intercept staging writes.
-        tmp_path.write_text(serialized, encoding="utf-8")
+        if serialized is None:
+            with tmp_path.open("w", encoding="utf-8") as stream:
+                json.dump(payload, stream, indent=2)
+        else:
+            tmp_path.write_text(serialized, encoding="utf-8")
         if previous_mode is not None:
             os.chmod(tmp_path, previous_mode)
         os.replace(tmp_path, path)
@@ -119,7 +168,7 @@ class RunOutputStore:
         with _predictions_lock:
             predictions = self._load_predictions()
             predictions[prediction.instance_id] = prediction.model_dump()
-            _write_json_atomic(self.predictions_path, predictions)
+            _write_json_atomic(self.predictions_path, predictions, stream_predictions=True)
 
         logger.info(
             "OUTPUT_WRITE_PREDICTION_END instance=%s total_predictions=%s",
@@ -130,7 +179,7 @@ class RunOutputStore:
     def _load_predictions(self) -> dict[str, Any]:
         """Load ``preds.json``, ignoring a file a previous run left incomplete."""
         try:
-            loaded = json.loads(self.predictions_path.read_text(encoding="utf-8"))
+            loaded = _read_predictions(self.predictions_path)
         except FileNotFoundError:
             return {}
         except ValueError as exc:
@@ -225,7 +274,7 @@ class RunOutputStore:
             if instance_id not in predictions:
                 return
             del predictions[instance_id]
-            _write_json_atomic(self.predictions_path, predictions)
+            _write_json_atomic(self.predictions_path, predictions, stream_predictions=True)
         logger.info("OUTPUT_REMOVE_PREDICTION instance=%s preds_file=%s", instance_id, self.predictions_path)
 
     def _load_existing_run_metadata(self) -> dict[str, Any] | None:
