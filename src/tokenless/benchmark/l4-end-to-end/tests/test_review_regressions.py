@@ -1206,6 +1206,94 @@ def test_reproducibility_reads_literal_run_paths(
 
 
 
+def test_reproducibility_excludes_invalid_metric_readings(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    readings = {
+        "mixed": ([0, 10, float("nan")], [2, 4, 10**400], [1, 3, float("-inf")]),
+        "stable": ([42] * 3, [None] * 3, [None] * 3),
+        "partial": ([42, 42, None], [None] * 3, [None] * 3),
+        "zero": ([0] * 3, [0] * 3, [0] * 3),
+        "negative": ([-10, -20, -30], [-1, -2, -3], [-1, -2, -3]),
+        "nonfinite": ([float("inf")] * 3, [None] * 3, [None] * 3),
+        "invalid_type": ([["missing"]] * 3, [None] * 3, [None] * 3),
+    }
+    for position, repeat in enumerate((1, 2, 3)):
+        root = runs / "host1" / "out" / f"repeat-{repeat}"
+        arm = root / "arm-a"
+        results = arm / "run" / "results"
+        results.mkdir(parents=True)
+        (root / "sweep-summary.txt").write_text(
+            f"[sweep] sweep repeat={repeat} arms=a instances={len(readings)}\n"
+            "[sweep] all arms produced evidence-backed results\n",
+            encoding="utf-8",
+        )
+        instances = {}
+        for case, (tokens, requests, durations) in readings.items():
+            instances[case] = {
+                "prompt_tokens": tokens[position],
+                "requests": requests[position],
+            }
+            (results / f"{case}.json").write_text(
+                json.dumps(
+                    {
+                        "instance_id": case,
+                        "success": case != "mixed" or repeat != 3,
+                        "patch_produced": True,
+                        "duration_seconds": durations[position],
+                    }
+                ),
+                encoding="utf-8",
+            )
+        (arm / "report.json").write_text(
+            json.dumps({"instances": instances}), encoding="utf-8"
+        )
+
+    output = tmp_path / "reproducibility.json"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS / "analyze_reproducibility.py"),
+            "--runs",
+            str(runs),
+            "--repeats",
+            "1,2,3",
+            "--out",
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(
+        output.read_text(encoding="utf-8"),
+        parse_constant=lambda value: pytest.fail(f"non-finite result: {value}"),
+    )
+    arm = report["by_arm"]["a"]
+    assert arm["instances_compared"] == 7
+    assert arm["instances_bit_identical_prompt_tokens"] == 2
+    assert arm["verdict_flips"] == 1
+    assert arm["prompt_tokens_cv_pct"] == {"median": 0.0, "max": 100.0, "instances": 3}
+    assert arm["requests_cv_pct"] == {"median": 33.33, "max": 33.33, "instances": 1}
+    assert arm["wall_clock_cv_pct"] == {"median": 50.0, "max": 50.0, "instances": 1}
+    assert arm["omitted_readings"] == {"prompt_tokens": 11, "requests": 16, "wall_clock": 16}
+
+
+@pytest.mark.parametrize("error", [OverflowError, AssertionError, None])
+def test_reproducibility_rejects_an_unrepresentable_cv(
+    monkeypatch: pytest.MonkeyPatch, error: type[Exception] | None
+) -> None:
+    repro = load_analysis("analyze_reproducibility")
+
+    def unrepresentable_spread(_values: list[float]) -> float:
+        if error is not None:
+            raise error("spread cannot be represented by statistics")
+        return float("inf")
+
+    monkeypatch.setattr(repro.st, "pstdev", unrepresentable_spread)
+    assert repro.cv([1e308, 1.0]) is None
+
+
 @pytest.mark.parametrize("broken", ["mismatch", "unreadable"])
 def test_pilot_ledger_refuses_unreliable_usage(tmp_path: Path, broken: str) -> None:
     sweep = tmp_path / "out" / "repeat-1"
