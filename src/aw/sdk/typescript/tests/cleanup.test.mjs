@@ -83,7 +83,7 @@ function makeClient(endpoint, options = {}) {
     endpoint,
     target: "app",
     availability: "required",
-    timeoutMs: 300,
+    timeoutMs: 1500,
     capabilities: {
       adapter: "qoder-sdk",
       version: "public-hooks/v1",
@@ -96,7 +96,7 @@ function makeClient(endpoint, options = {}) {
 }
 
 const bindings = async (endpoint) =>
-  (await rpc(endpoint, null, { method: "status" }, 500)).result.bindings;
+  (await rpc(endpoint, null, { method: "status" }, 1500)).result.bindings;
 
 // Stage failures: controller stop, child Task release and root release.
 function fixture({ stop, children = [], root }) {

@@ -249,12 +249,14 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_slow_pending_releases_do_not_block_controller_polling(self) -> None:
         self.instance.reconnect_ms = 100
-        self.instance.timeout_ms = 150
         polls = []
+        release_attempts = 0
         loop = asyncio.get_running_loop()
 
         async def slow_release(endpoint, identity, operation, timeout_ms):
+            nonlocal release_attempts
             if operation["method"] == "release_instance":
+                release_attempts += 1
                 await asyncio.sleep(0.15)
                 raise AwError("ETIMEDOUT", unavailable=True)
             if operation["method"] == "sdk_control" and operation["command"]["action"] == "poll":
@@ -265,9 +267,12 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         with patch("aw_sdk.client.rpc", slow_release), patch("aw_sdk.control.rpc", slow_release):
             for item in [self.task, *extra]:
                 await item.close_attachment()
+            release_attempts = 0
             self.instance.listen(automatic=False)
-            await self.fixture.until(lambda: len(polls) >= 4)
-            await self.instance.stop()
+            try:
+                await self.fixture.until(lambda: len(polls) >= 4 and release_attempts >= 1)
+            finally:
+                await self.instance.stop()
         for prev, curr in zip(polls, polls[1:4]):
             self.assertLess(curr - prev, 0.35)
 

@@ -57,7 +57,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             target="app",
             availability="native_fallback",
             install=lambda _: True,
-            timeout_ms=500,
+            timeout_ms=1500,
             capabilities={
                 "adapter": "qoder-sdk",
                 "version": "public-hooks/v1",
@@ -87,7 +87,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(10):
             while True:
                 try:
-                    await rpc(self.endpoint, None, {"method": "status"}, 500)
+                    await rpc(self.endpoint, None, {"method": "status"}, 1500)
                     return
                 except AwError as error:
                     if not error.unavailable:

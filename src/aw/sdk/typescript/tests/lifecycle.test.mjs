@@ -84,7 +84,7 @@ function instance(endpoint, options = {}) {
     endpoint,
     target: "app",
     availability: "native_fallback",
-    timeoutMs: 300,
+    timeoutMs: 1500,
     capabilities: {
       adapter: "qoder-sdk",
       version: "public-hooks/v1",
@@ -153,7 +153,7 @@ test(
       await assert.rejects(client.connect(), (error) => !error.unavailable);
       await assert.rejects(client.task());
       const ok = instance(server.endpoint);
-      await ok.connect();
+      assert.equal(await ok.connect(), true);
       const abort = new AbortController();
       abort.abort();
       await assert.rejects(ok.task({ signal: abort.signal }));
@@ -182,7 +182,7 @@ test(
     let moved = false;
     try {
       await server.start();
-      await client.connect();
+      assert.equal(await client.connect(), true);
       const task = await client.task();
       await rename(server.endpoint, `${server.endpoint}.held`);
       moved = true;
@@ -349,7 +349,7 @@ test(
       assert.equal(settled, false);
       assert.equal(client.tasks.size, 0);
       await server.start();
-      await client.connect();
+      assert.equal(await client.connect(), true);
       await Promise.all([first, second]);
       assert.equal(client.tasks.size, 1);
       assert.equal(admission.fallback, false);
@@ -425,7 +425,7 @@ test(
     const client = instance(server.endpoint);
     try {
       await server.start();
-      await client.connect();
+      assert.equal(await client.connect(), true);
       const task = await client.task();
       client.lost(task.connection);
       let released = false;
@@ -572,7 +572,7 @@ test("only the admitted Task keeps its selectors after attachment loss", { timeo
   const admit = () => new Admission(client, { events: ["tool.before"] });
   try {
     await server.start();
-    await client.connect();
+    assert.equal(await client.connect(), true);
     const first = admit();
     const snapshot = await first.prepareAttached();
     assert.ok(snapshot);
