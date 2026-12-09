@@ -8,6 +8,9 @@ use std::sync::{
 };
 use tokio::io::BufReader;
 
+#[path = "tests/skill_approval.rs"]
+mod skill_approval;
+
 async fn empty_reader() -> tokio::io::Lines<BufReader<&'static [u8]>> {
     BufReader::new(&b""[..]).lines()
 }

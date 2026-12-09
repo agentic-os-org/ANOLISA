@@ -648,7 +648,9 @@ impl CoshCore {
                 None,
             )?;
             match approval {
-                ApprovalResult::Allowed => { /* user confirmed, continue */ }
+                ApprovalResult::Allowed | ApprovalResult::AllowedAlways => {
+                    // user confirmed, continue
+                }
                 ApprovalResult::Denied(reason) => {
                     self.emit(
                         writer,
@@ -1709,11 +1711,49 @@ impl CoshCore {
                     }
                 };
 
+                // Pin approval and execution to the final post-hook skill snapshot.
+                let skill_snapshot = if tc.name == "skill"
+                    && params
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("invoke")
+                        == "invoke"
+                {
+                    match params.get("name").and_then(|v| v.as_str()) {
+                        Some(name) => self.tools.lookup_skill(name).await,
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let skill_requires_approval = skill_snapshot
+                    .as_ref()
+                    .is_some_and(crate::skill::approval::requires_approval);
+                let outcome = if skill_requires_approval {
+                    Outcome::RequireApproval
+                } else {
+                    outcome
+                };
+                let approved_ctx = skill_snapshot
+                    .as_ref()
+                    .map(|skill| ctx.with_approved_skill(skill.clone()));
+                let ctx = approved_ctx.as_ref().unwrap_or(&ctx);
+
                 let params_for_post_hook = params.clone();
 
                 let mut tool_result_already_emitted = false;
                 let tool_start = Instant::now();
                 let result = match outcome {
+                    Outcome::RequireApproval
+                        if skill_requires_approval
+                            && !self.client_capabilities.can_handle_can_use_tool =>
+                    {
+                        fatal_turn = Some(FatalTurn::new(
+                            "skill approval requires an interactive approval client".to_string(),
+                            "approval_required",
+                        ));
+                        ToolResult::error("skill approval is unavailable; the skill was not loaded")
+                    }
                     Outcome::RequireApproval if self.execution_profile.is_public_headless() => {
                         fatal_turn = Some(FatalTurn::new(
                             format!(
@@ -1729,7 +1769,7 @@ impl CoshCore {
                             .record_tool_execution_started(tool_scope, &tc.name, &tool_data)?;
                         match self.emit_public_tool(&tc.name, None).await {
                             Ok(()) => {
-                                let result = self.execute_tool(&tc.name, params, &ctx).await;
+                                let result = self.execute_tool(&tc.name, params, ctx).await;
                                 self.emit_provider_native_tool_result(writer, &tc.id, &result);
                                 tool_result_already_emitted = true;
                                 result
@@ -1743,6 +1783,9 @@ impl CoshCore {
                     Outcome::RequireApproval => {
                         let hook_requires_approval =
                             matches!(hook_result.decision, HookDecision::Ask);
+                        // Reuse the established no-auto-approval flag for this hard gate.
+                        let requires_explicit_decision =
+                            hook_requires_approval || skill_requires_approval;
                         let request_id = self.next_request_id();
                         let approval_scope = CoreAuditScope::request(
                             &run_id,
@@ -1755,6 +1798,8 @@ impl CoshCore {
                             &tc.name,
                             if hook_requires_approval {
                                 "hook_ask"
+                            } else if skill_requires_approval {
+                                "skill_first_use"
                             } else if self.config.agent.approval_mode == ApprovalMode::Trust {
                                 // In trust mode a non-hook RequireApproval is
                                 // the capable-client shell handoff reroute.
@@ -1764,6 +1809,12 @@ impl CoshCore {
                             },
                             Some(hash_json(&params)),
                         );
+                        let approval_params = match skill_snapshot.as_ref() {
+                            Some(skill) if skill_requires_approval => {
+                                crate::skill::approval::approval_input(skill, &params)
+                            }
+                            _ => params.clone(),
+                        };
                         // Checked, not fire-and-forget: waiting for a decision
                         // on a request that may never have arrived is the silent
                         // permanent hang from #1994.
@@ -1772,9 +1823,9 @@ impl CoshCore {
                             &OutputMessage::can_use_tool_with_audit_ref(
                                 &request_id,
                                 &tc.name,
-                                params.clone(),
+                                approval_params,
                                 &tc.id,
-                                hook_requires_approval,
+                                requires_explicit_decision,
                                 audit_ref,
                             ),
                         ) {
@@ -1834,9 +1885,33 @@ impl CoshCore {
                             self.metrics.approval_wait_ms += approval_wait_ms;
                             self.metrics.approval_count += 1;
                             match approval_result {
-                                ApprovalResult::Allowed => {
+                                approval_result @ (ApprovalResult::Allowed
+                                | ApprovalResult::AllowedAlways) => {
                                     self.metrics.approval_allow += 1;
-                                    if self.execution_profile.is_brokered()
+                                    let trust_error = if skill_requires_approval
+                                        && matches!(approval_result, ApprovalResult::AllowedAlways)
+                                    {
+                                        match skill_snapshot.as_ref() {
+                                            Some(skill) => {
+                                                crate::skill::approval::trust(skill).err()
+                                            }
+                                            None => Some(
+                                                "approved skill snapshot is unavailable"
+                                                    .to_string(),
+                                            ),
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(error) = trust_error {
+                                        fatal_turn = Some(FatalTurn::new(
+                                            format!("failed to persist skill approval: {error}"),
+                                            "skill_trust_persistence_failed",
+                                        ));
+                                        ToolResult::error(format!(
+                                            "skill approval could not be saved; the skill was not loaded: {error}"
+                                        ))
+                                    } else if self.execution_profile.is_brokered()
                                         && accepted_tool_kind == Some(ToolKind::HostedSideEffect)
                                     {
                                         ToolResult::error(
@@ -1846,8 +1921,7 @@ impl CoshCore {
                                         self.audit.record_tool_execution_started(
                                             tool_scope, &tc.name, &tool_data,
                                         )?;
-                                        let result =
-                                            self.execute_tool(&tc.name, params, &ctx).await;
+                                        let result = self.execute_tool(&tc.name, params, ctx).await;
                                         self.emit_provider_native_tool_result(
                                             writer, &tc.id, &result,
                                         );
@@ -2095,7 +2169,7 @@ impl CoshCore {
                             }
 
                             match approval_result {
-                                ApprovalResult::Allowed => {
+                                ApprovalResult::Allowed | ApprovalResult::AllowedAlways => {
                                     self.audit.record_tool_execution_started(
                                         tool_scope, &tc.name, &tool_data,
                                     )?;
@@ -2103,7 +2177,7 @@ impl CoshCore {
                                     let retry_params =
                                         serde_json::json!({"command": &bypass.original_command});
                                     let retry =
-                                        self.execute_tool(&tc.name, retry_params, &ctx).await;
+                                        self.execute_tool(&tc.name, retry_params, ctx).await;
                                     // Re-enable immediately after execute, before any other
                                     // operation. execute_tool returns ToolResult (infallible),
                                     // so this line is always reached.
@@ -2681,7 +2755,7 @@ impl CoshCore {
                         continue;
                     }
                     match response.response.behavior.as_deref() {
-                        Some("allow") => {
+                        Some("allow" | "allow_always") => {
                             if self.execution_profile.is_brokered()
                                 && accepted_tool_kind == Some(ToolKind::HostedSideEffect)
                             {
@@ -2690,7 +2764,12 @@ impl CoshCore {
                                         .to_string(),
                                 ));
                             }
-                            return ApprovalResult::Allowed;
+                            return if response.response.behavior.as_deref() == Some("allow_always")
+                            {
+                                ApprovalResult::AllowedAlways
+                            } else {
+                                ApprovalResult::Allowed
+                            };
                         }
                         Some("deny") => return ApprovalResult::Denied(response.response.message),
                         Some("host_executed_shell") => {
@@ -3007,6 +3086,7 @@ fn validate_bounded_gateway_text(value: &str, max_bytes: usize, field: &str) -> 
 
 enum ApprovalResult {
     Allowed,
+    AllowedAlways,
     Denied(Option<String>),
     HostExecutedShell {
         llm_content: String,
@@ -3098,6 +3178,7 @@ fn hook_outcome(decision: &HookDecision) -> AuditOutcomeStatus {
 fn approval_audit_outcome(approval: &ApprovalResult) -> (AuditOutcomeStatus, &'static str) {
     match approval {
         ApprovalResult::Allowed
+        | ApprovalResult::AllowedAlways
         | ApprovalResult::HostExecutedShell { .. }
         | ApprovalResult::HostExecutedCheckpoint { .. } => (AuditOutcomeStatus::Allowed, "allow"),
         ApprovalResult::Denied(_) => (AuditOutcomeStatus::Denied, "deny"),

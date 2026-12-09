@@ -57,4 +57,6 @@ pub struct SkillConfig {
     pub file_path: PathBuf,
     /// Base directory for relative path resolution inside the skill prompt.
     pub base_dir: PathBuf,
+    /// SHA-256 of the exact source bytes before BOM or line-ending normalization.
+    pub content_sha256: String,
 }

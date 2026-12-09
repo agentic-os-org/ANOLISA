@@ -9,7 +9,7 @@ use crate::approval::panel::{
     redraw_current_approval_request, render_approval_details_scroll,
     render_current_approval_request,
 };
-use crate::approval::provider::{mark_provider_approval_resolved, provider_approval_response};
+use crate::approval::provider::mark_provider_approval_resolved;
 use crate::approval::resolution::{
     apply_approval_decision, apply_batch_consent_decision, approval_outcome_for_request,
     approval_resolution_agent_request, batch_consent_covers_request,
@@ -221,7 +221,7 @@ fn deliver_approval_decision<W: Write>(
     if let Some(ref ctrl_request_id) = decision.request.request_id {
         let outcome = approval_outcome_for_request(state, &decision.request);
         if outcome == ApprovalOutcome::ProviderNativeShellFallback {
-            let response = provider_approval_response(&decision.request, ctrl_request_id);
+            let response = decision.provider_approval_response(ctrl_request_id);
             let delivery = respond_provider_approval_to_owner(state, &decision.request, response);
             if delivery == ProviderApprovalDelivery::Responded {
                 mark_provider_approval_resolved(state);
@@ -266,7 +266,7 @@ fn deliver_approval_decision<W: Write>(
             return Ok(());
         }
 
-        let response = provider_approval_response(&decision.request, ctrl_request_id);
+        let response = decision.provider_approval_response(ctrl_request_id);
         let delivery = respond_provider_approval_to_owner(state, &decision.request, response);
         if decision.request.status == ApprovalRequestStatus::Approved
             && delivery == ProviderApprovalDelivery::Responded

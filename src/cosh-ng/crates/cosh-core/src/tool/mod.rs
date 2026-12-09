@@ -80,12 +80,14 @@ pub enum ToolKind {
     Other,
 }
 
+#[derive(Clone)]
 pub struct ToolContext {
     pub cwd: PathBuf,
     pub session_id: String,
     pub project_root: PathBuf,
     workspace: SessionWorkspace,
     runtime: ToolRuntimeContext,
+    approved_skill: Option<SkillConfig>,
 }
 
 /// Runtime-owned metadata exposed to tools without placing dynamic values in
@@ -232,6 +234,7 @@ impl ToolContext {
             project_root,
             workspace,
             runtime: ToolRuntimeContext::default(),
+            approved_skill: None,
         }
     }
 
@@ -248,7 +251,20 @@ impl ToolContext {
             project_root,
             workspace,
             runtime,
+            approved_skill: None,
         }
+    }
+
+    pub(crate) fn with_approved_skill(&self, skill: SkillConfig) -> Self {
+        let mut context = self.clone();
+        context.approved_skill = Some(skill);
+        context
+    }
+
+    pub(crate) fn approved_skill(&self, name: &str) -> Option<&SkillConfig> {
+        self.approved_skill
+            .as_ref()
+            .filter(|skill| skill.name == name)
     }
 
     fn workspace(&self) -> Result<Arc<workspace_fs::WorkspaceFs>, String> {
