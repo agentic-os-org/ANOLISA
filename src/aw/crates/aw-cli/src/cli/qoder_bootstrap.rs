@@ -98,12 +98,12 @@ fn invoke(args: &Arguments) -> Result<Exit> {
         .ok_or("startup directory missing")?
         .join(format!("owner-{pid}-{ticks}.json"));
     if event == "SessionStart" {
-        let bytes = crate::configuration::load(
+        let configuration_bytes = crate::configuration::load(
             Path::new(configuration),
             descriptor["policy_binding"].as_str().map(Path::new),
         )?
         .bytes;
-        let config = aw_config::Validator::new()?.parse(&bytes)?;
+        let config = aw_config::Validator::new()?.parse(&configuration_bytes)?;
         let agent = &config.as_value()["spec"]["agents"][target];
         if agent["adapter"] != "qoder" {
             return Err("startup target is not Qoder".into());

@@ -138,8 +138,8 @@ if 'scan-pii' in sys.argv:
  sys.exit(0)
 command=sys.argv[sys.argv.index('--code')+1]
 with (pathlib.Path(__file__).parent/'scanned.jsonl').open('a') as output: output.write(json.dumps(command)+'\\n')
-if mode=='security-error': sys.exit(7)
-denied=command=='forbidden' or mode=='native-override' or (mode=='retry-denied' and 'TOKENLESS_AGENT_ID=' in command)
+if mode in ('security-error','shell_required_failure'): sys.exit(7)
+denied=command=='forbidden' or mode in ('native-override','shell_denied') or (mode=='shell_changed_after_check' and 'late.marker' in command) or (mode=='retry-denied' and 'TOKENLESS_AGENT_ID=' in command)
 print(json.dumps({{'ok':True,'verdict':'deny' if denied else 'pass'}}))
 """
     )
@@ -147,11 +147,19 @@ print(json.dumps({{'ok':True,'verdict':'deny' if denied else 'pass'}}))
     wrapper = state / "tokenless-cli"
     wrapper.write_text(
         f"""#!{python}
-import json,pathlib,subprocess,sys
+import json,pathlib,subprocess,sys,os
 raw=sys.stdin.buffer.read()
+request=json.loads(raw)
+mode=os.environ['AW_DSH_TEST_CASE']
+if mode=='compression_recoverable_failure':
+ with (pathlib.Path(__file__).parent/'tokenless.jsonl').open('a') as output:
+  output.write(json.dumps({{'request':request,'code':7}})+'\\n')
+ sys.exit(7)
 result=subprocess.run([{str(args.bin / 'tokenless')!r},*sys.argv[1:]],input=raw,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=20)
+try: response=json.loads(result.stdout)
+except ValueError: response=None
 with (pathlib.Path(__file__).parent/'tokenless.jsonl').open('a') as output:
- output.write(json.dumps({{'request':json.loads(raw),'response':json.loads(result.stdout),'code':result.returncode}})+'\\n')
+ output.write(json.dumps({{'request':request,'response':response,'stdout':result.stdout.decode(),'stderr':result.stderr.decode(),'code':result.returncode}})+'\\n')
 sys.stdout.buffer.write(result.stdout)
 sys.stderr.buffer.write(result.stderr)
 raise SystemExit(result.returncode)
