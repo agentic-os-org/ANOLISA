@@ -42,6 +42,10 @@ Backend-specific regular expressions, shell metacharacters, an empty query, and 
 
 `list --installed` returns package names and versions. Search results also report whether each package is installed; a search result may omit its version, and a package listing may omit architecture or repository when the backend does not provide them.
 
+For Zypper, repository initialization messages and table headings are excluded
+from both list and search results, including when the headings are localized.
+Only package records contribute to the returned total.
+
 If the package manager's list command exits with an error status, `cosh-cli`
 returns `ok: false` with `PkgBackendError` and exits with code `1`. The error includes the backend exit
 status and any diagnostic; partial output is not returned as a successful

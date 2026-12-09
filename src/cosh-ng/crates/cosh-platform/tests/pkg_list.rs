@@ -1,4 +1,4 @@
-//! Public package-list behavior against isolated package-manager fixtures.
+//! Public package queries against isolated package-manager fixtures.
 #![cfg(unix)]
 
 use std::env;
@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use cosh_platform::detect::Distro;
-use cosh_platform::pkg::pkg_list;
+use cosh_platform::pkg::{pkg_list, pkg_search};
 use cosh_types::error::ErrorCode;
 
 struct EnvironmentGuard {
@@ -55,14 +55,13 @@ struct Case<'a> {
     expected: Expected,
 }
 
-fn write_backend(path: &Path, case: &Case<'_>) {
-    let stdout = case.stdout.replace('\'', "'\"'\"'");
-    let stderr = case.stderr.replace('\'', "'\"'\"'");
+fn write_backend(path: &Path, stdout: &str, stderr: &str, exit_code: i32) {
+    let stdout = stdout.replace('\'', "'\"'\"'");
+    let stderr = stderr.replace('\'', "'\"'\"'");
     fs::write(
         path,
         format!(
-            "#!/bin/sh\nprintf '%s' '{stdout}'\nprintf '%s' '{stderr}' >&2\nexit {}\n",
-            case.exit_code
+            "#!/bin/sh\nprintf '%s' '{stdout}'\nprintf '%s' '{stderr}' >&2\nexit {exit_code}\n"
         ),
     )
     .unwrap();
@@ -191,7 +190,7 @@ fn package_list_preserves_backend_failures_and_successful_empty_results() {
         ];
 
         for case in cases {
-            write_backend(&bin.join(backend), &case);
+            write_backend(&bin.join(backend), case.stdout, case.stderr, case.exit_code);
             let result = pkg_list(&distro, true);
             let scenario = format!("{backend}: {}", case.name);
             match case.expected {
@@ -226,5 +225,86 @@ fn package_list_preserves_backend_failures_and_successful_empty_results() {
                 }
             }
         }
+    }
+
+    check_zypper_table_records(&bin);
+}
+
+fn check_zypper_table_records(bin: &Path) {
+    let distro = Distro::OpenSUSE {
+        version: "fixture".to_string(),
+    };
+    // Both Zypper 1.14.93 status formatters can emit these markers.
+    let statuses = [
+        "", "l", "P", "R", "i", "i+", "il", "iP", "iR", "v", "v+", "vl", "vP", "vR", "!", "!l",
+        "!P", "!R",
+    ];
+    let layouts = [
+        ("plain table", "", "Name", "Summary"),
+        (
+            "progress before table",
+            "Loading repository data...\nReading installed packages...\n\n",
+            "Name",
+            "Summary",
+        ),
+        (
+            "localized table with extra progress",
+            "Repository-Daten werden geladen...\nInstallierte Pakete werden gelesen...\n\nWeitere Informationen\n",
+            "Paketname",
+            "Zusammenfassung",
+        ),
+    ];
+
+    for (layout, preamble, name, summary) in layouts {
+        for populated in [true, false] {
+            let mut list_output = format!(
+                "{preamble}S | {name} | Type | Version | Arch | Repository\n\
+                 --+------+-----+---------+------+-----------\n"
+            );
+            let mut search_output = format!(
+                "{preamble}S | {name} | {summary} | Type\n\
+                 --+------+---------+-----\n"
+            );
+            if populated {
+                for (index, status) in statuses.iter().enumerate() {
+                    list_output.push_str(&format!(
+                        "{status} | fixture-{index} | package | 1.2.{index} | x86_64 | @System\n"
+                    ));
+                    search_output.push_str(&format!(
+                        "{status} | fixture-{index} | Fixture {index} | package\n"
+                    ));
+                }
+            }
+
+            write_backend(&bin.join("zypper"), &list_output, "", 0);
+            let list = pkg_list(&distro, true).unwrap();
+            write_backend(&bin.join("zypper"), &search_output, "", 0);
+            let search = pkg_search(&distro, "fixture-*").unwrap();
+            let expected = if populated { statuses.len() } else { 0 };
+            let scenario = format!("{layout}, populated={populated}");
+            assert_eq!(
+                (list.total, search.total),
+                (expected, expected),
+                "{scenario}"
+            );
+            assert_eq!(list.packages.len(), expected, "{scenario}");
+            assert_eq!(search.packages.len(), expected, "{scenario}");
+            for (index, (listed, found)) in list.packages.iter().zip(&search.packages).enumerate() {
+                assert_eq!(listed.name, format!("fixture-{index}"), "{scenario}");
+                assert_eq!(listed.version, format!("1.2.{index}"), "{scenario}");
+                assert_eq!(listed.arch.as_deref(), Some("x86_64"), "{scenario}");
+                assert_eq!(listed.repo.as_deref(), Some("@System"), "{scenario}");
+                assert_eq!(found.name, listed.name, "{scenario}");
+                assert_eq!(found.summary, format!("Fixture {index}"), "{scenario}");
+                assert_eq!(found.version, None, "{scenario}");
+                assert_eq!(found.installed, statuses[index] == "i", "{scenario}");
+            }
+        }
+    }
+
+    for output in ["", "Loading repository data...\nNo matching items found.\n"] {
+        write_backend(&bin.join("zypper"), output, "", 0);
+        assert_eq!(pkg_list(&distro, true).unwrap().total, 0);
+        assert_eq!(pkg_search(&distro, "fixture-*").unwrap().total, 0);
     }
 }
