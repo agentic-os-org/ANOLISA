@@ -34,7 +34,13 @@ fn validate(options: &super::Validate) -> Result<Outcome, ValidationError> {
         &options.config,
         options.against.as_ref().map(|_| "candidate"),
     )?;
-    let candidate_value = aw_config::parse_value(&candidate_bytes).map_err(configuration)?;
+    let candidate_input = options.against.as_ref().map(|_| "candidate");
+    let candidate_value = aw_config::parse_value(&candidate_bytes).map_err(|source| {
+        ValidationError::Configuration {
+            source,
+            input: candidate_input,
+        }
+    })?;
     if candidate_value["apiVersion"] == "aw/v1alpha2"
         && options.binding.is_none()
         && options.against.is_none()

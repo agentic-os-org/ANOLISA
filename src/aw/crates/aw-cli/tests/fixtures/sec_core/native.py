@@ -308,7 +308,7 @@ def run(args, mode, root):
     }
     environment.update(PYTHONDONTWRITEBYTECODE="1", HOME=str(case / "home"))
     wrapper = case / "tokenless-cli"
-    if args.short_policy:
+    if getattr(args, "short_policy", False):
         environment.update(
             TOKENLESS_STATS_ENABLED="0",
             TOKENLESS_SLS_ENABLED="0",
@@ -322,7 +322,7 @@ def run(args, mode, root):
     backend = Backend(case, evidence, processes, args.bin, args.image)
     aw = args.bin / "aw"
     report = {"agent": args.agent, "case": mode, "passed": False}
-    if args.short_policy:
+    if getattr(args, "short_policy", False):
         report.update(
             policy_sha256=digest(),
             provider_versions={name: row["version"] for name, row in CAPABILITIES.items()},
@@ -381,7 +381,7 @@ def run(args, mode, root):
                     }],
                 }]}})
         document = configuration(args.agent, argv, args.bin, state, backend.socket)
-        if args.short_policy:
+        if getattr(args, "short_policy", False):
             document["spec"]["providers"]["tokenless"] = {
                 "protocol": "aw-provider/v1alpha2",
                 "transport": {
@@ -405,7 +405,7 @@ def run(args, mode, root):
         else:
             config = evidence / "aw.json"
             save(config, document)
-        if args.short_policy:
+        if getattr(args, "short_policy", False):
             validated = json.loads(checked(
                 [aw, "config", "validate", "--config", config, "--json"], env=environment
             ).stdout)["result"]
@@ -530,12 +530,12 @@ def main():
                 assert not os.environ.get("GITHUB_ACTIONS"), "CI must use its declared PAT Secret"
             elif not os.environ.get("QODER_PERSONAL_ACCESS_TOKEN"):
                 raise ValueError("Qoder native acceptance requires QODER_PERSONAL_ACCESS_TOKEN")
-        elif args.short_policy:
+        elif getattr(args, "short_policy", False):
             assert checked([args.agent_bin, "--version"]).stdout.strip() == (
                 "QwenPaw, version 2.2.2.post1"
             )
         with tempfile.TemporaryDirectory(prefix="awsec-") as temporary:
-            selected = list(SHORT_CASES if args.short_policy else CASES)
+            selected = list(SHORT_CASES if getattr(args, "short_policy", False) else CASES)
             for mode in selected:
                 result["cases"].append(run(args, mode, Path(temporary)))
         result["runtime_removed"] = not Path(temporary).exists()

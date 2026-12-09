@@ -294,6 +294,69 @@ function registerFinalGate(api, handlers) {
   });
 }
 
+function prepareBeforeGuard(api, handlers, getRunner) {
+  if (!handlers.some(handler => handler.onError === 'block') || typeof getRunner !== 'function') return {};
+  // Gateway and embedded Agent registries share one native runner and binding.
+  const states = globalThis[Symbol.for('aw.openclaw.beforeInputGuard')] ??= new Map();
+  const binding = api.pluginConfig.binding;
+  if (!states.has(binding)) {
+    if (states.size >= 16) throw Error('AW OpenClaw tool guard binding capacity exceeded');
+    states.set(binding, { checks: new Map(), installations: new WeakMap() });
+  }
+  const { checks, installations } = states.get(binding);
+  const identity = (event, context) => {
+    const values = [context?.sessionId, context?.runId ?? event.runId,
+      event.toolCallId ?? context?.toolCallId, event.toolName];
+    return values.every(value => typeof value === 'string' && value && Buffer.byteLength(value) <= 512)
+      ? JSON.stringify(values) : undefined;
+  };
+  const checked = (event, context, reply) => {
+    const key = identity(event, context);
+    if (!key) throw Error('AW cannot bind the checked OpenClaw tool input');
+    if (!checks.has(key) && checks.size >= 1024) throw Error('AW OpenClaw tool guard capacity exceeded');
+    const params = reply?.params !== undefined ? reply.params : checks.get(key)?.params ?? event.params;
+    checks.set(key, { original: event.params, params });
+  };
+  const admit = async () => {
+    const runner = getRunner();
+    if (!runner || typeof runner.runBeforeToolCall !== 'function')
+      throw Error('AW OpenClaw final input guard requires the native hook runner');
+    if (installations.has(runner)) return;
+    const original = runner.runBeforeToolCall;
+    const wrapped = async function(event, context, ...rest) {
+      const key = identity(event, context);
+      try {
+        const result = await Reflect.apply(original, this, [event, context, ...rest]);
+        if (result?.block === true) return result;
+        const approved = key && checks.get(key);
+        const params = result?.params ?? event.params;
+        // An earlier native approval retains the original input; otherwise only
+        // the exact AW result is authorized for subsequent native dispatch.
+        if (!approved || ![approved.original, approved.params]
+          .some(candidate => JSON.stringify(params) === JSON.stringify(candidate))) return {
+          ...result, params, block: true,
+          blockReason: 'Tool input changed after AW policy checks',
+        };
+        return result;
+      } finally {
+        if (key) checks.delete(key);
+      }
+    };
+    runner.runBeforeToolCall = wrapped;
+    installations.set(runner, { original, wrapped });
+  };
+  api.on('gateway_stop', () => {
+    checks.clear();
+    const runner = getRunner();
+    const installed = runner && installations.get(runner);
+    if (installed && runner.runBeforeToolCall === installed.wrapped)
+      runner.runBeforeToolCall = installed.original;
+    if (runner) installations.delete(runner);
+    states.delete(binding);
+  });
+  return { checked, admit };
+}
+
 function ready(api, count, degraded, admit) {
   const receipt = api.pluginConfig.ready;
   const publish = () => {
@@ -311,14 +374,20 @@ function ready(api, count, degraded, admit) {
   api.on('gateway_start', admit ? async () => { await admit(); publish(); } : publish);
 }
 
-export function register(api, sanitizeToolResult) {
+export function register(api, sanitizeToolResult, getRunner) {
   const config = api.pluginConfig;
   if (!config?.binary || !config.binding || !config.ready?.path || !config.ready.token) {
     throw new Error('AW requires a callback binary, binding and readiness receipt');
   }
+  const beforeGuard = prepareBeforeGuard(api,
+    config.reloadable ? [{ onError: 'block' }] : config.hooks.before, getRunner);
   if (config.reloadable) {
     if (config.hooks.final?.length) throw Error('AW final result gate does not cover reloadable Gateway');
-    ready(api, 2, undefined, registerReload(api, invoke));
+    const admit = registerReload(api, invoke, beforeGuard.checked);
+    ready(api, 2, undefined, async () => {
+      await admit();
+      await beforeGuard.admit?.();
+    });
     return;
   }
   let count = 0;
@@ -381,7 +450,11 @@ export function register(api, sanitizeToolResult) {
       // Without replacement, each step retains native scheduling.
       // Before hooks also retain native terminal block short-circuiting.
       if (handler.replaceResult) throw new Error('AW result replacement requires an after hook');
-      api.on(hook, (event, context) => invoke(api, handler, group === 'before', event, context));
+      api.on(hook, async (event, context) => {
+        const reply = await invoke(api, handler, group === 'before', event, context);
+        if (group === 'before') beforeGuard.checked?.(event, context, reply);
+        return reply;
+      });
       count += 1;
     }
   }
@@ -451,5 +524,5 @@ export function register(api, sanitizeToolResult) {
   }
   registerFinalGate(api, config.hooks.final ?? []);
   count += config.hooks.final?.length ?? 0;
-  ready(api, count, degraded);
+  ready(api, count, degraded, beforeGuard.admit);
 }
