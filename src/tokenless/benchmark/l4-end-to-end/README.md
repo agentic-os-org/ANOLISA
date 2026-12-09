@@ -522,6 +522,14 @@ and suppress the pooled rate. Every retry archives the old run tree before
 creating new predictions, results and profiles. A newly started but unfinished
 sweep invalidates its prior clean verdict, report and scoring marker.
 
+The solve-rate analyzer must be able to read each selected evaluation as a
+JSON object, including when using `--allow-legacy`. `resolved_ids` is required.
+An empty array means zero resolutions. Each verdict list must contain unique,
+nonempty task IDs from the selection when available. Optional submission and
+completion counts must be nonnegative integers. If a report cannot be read or
+a verdict field is malformed or repeated, the analyzer names the file and
+leaves the previous solve-rate report untouched.
+
 ## Inputs this repository does not contain
 
 The disclosure audit checks the selected instance list against both the prompt
