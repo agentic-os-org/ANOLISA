@@ -825,7 +825,11 @@ fn capture_init_authorization(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(crate::workspace_mgr::InitAuthorization::NonRootUnseen { peer_uid });
         }
-        Err(err) => return Err(format!("cannot inspect workspace path {workspace:?}: {err}")),
+        Err(err) => {
+            return Err(format!(
+                "cannot inspect workspace path {workspace:?}: {err}"
+            ))
+        }
     };
     if target_meta.file_type().is_symlink() {
         return Err(format!(

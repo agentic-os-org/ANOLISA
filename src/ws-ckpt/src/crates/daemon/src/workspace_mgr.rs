@@ -90,12 +90,14 @@ async fn adopt_existing_subvol(
     index.workspace_path = registered_path.clone();
     let owner_backfilled = if index.owner_uid.is_none() {
         use std::os::unix::fs::MetadataExt;
-        let meta = tokio::fs::metadata(&registered_path).await.with_context(|| {
-            format!(
-                "failed to inspect owner UID for adopted workspace {:?}",
-                registered_path
-            )
-        })?;
+        let meta = tokio::fs::metadata(&registered_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to inspect owner UID for adopted workspace {:?}",
+                    registered_path
+                )
+            })?;
         index.owner_uid = Some(meta.uid());
         true
     } else {
@@ -142,12 +144,14 @@ async fn adopt_existing_subvol(
         }
     }
     if owner_backfilled && !index_saved {
-        index_store::save(&snap_dir, &index).await.with_context(|| {
-            format!(
-                "failed to persist backfilled owner_uid for adopted workspace {}",
-                ws_id
-            )
-        })?;
+        index_store::save(&snap_dir, &index)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to persist backfilled owner_uid for adopted workspace {}",
+                    ws_id
+                )
+            })?;
     }
     // Re-adoption must honor any pre-existing per-ws policy.toml; shared
     // fail-safe helper means missing→inherit, on read error→auto_cleanup=false
@@ -269,7 +273,11 @@ impl InitAuthorization {
                     )),
                 };
             }
-            Err(e) => return Err(format!("cannot inspect workspace path {raw_workspace:?}: {e}")),
+            Err(e) => {
+                return Err(format!(
+                    "cannot inspect workspace path {raw_workspace:?}: {e}"
+                ))
+            }
         };
         if raw_meta.file_type().is_symlink() {
             return Err(format!(
