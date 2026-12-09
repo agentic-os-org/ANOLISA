@@ -509,7 +509,13 @@ comes from `selection.json` or run metadata, not just submitted patches, so
 preparation failures, timeouts and patch-extraction failures remain unresolved.
 A completed attempt with no predictions contributes zero resolved tasks; an
 unfinished attempt or patches lacking a current evaluation remain `unscored`
-and suppress the pooled rate. Every retry archives the old run tree before
+and suppress the pooled rate. Within a current evaluation report, submitted
+patches listed in `error_ids` or omitted from `resolved_ids`, `unresolved_ids`,
+and `empty_patch_ids` also remain `unscored` (marking the cell
+`evaluation_status` as `incomplete`, excluding them from `unresolved_ids` and
+`instances_failing_most_often`, and suppressing the affected repeat and pooled
+solve rates) until a clean re-grading supplies verdicts. Every retry archives
+the old run tree before
 creating new predictions, results and profiles. A newly started but unfinished
 sweep invalidates its prior clean verdict, report and scoring marker.
 
