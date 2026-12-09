@@ -752,8 +752,7 @@ fn parse_search_output(stdout: &str, mgr: PkgManager) -> Vec<PkgSearchEntry> {
             }
         }
         PkgManager::Zypper => {
-            // zypper search output is tabular, skip header
-            for line in stdout.lines().skip(2) {
+            for line in zypper_table_rows(stdout) {
                 let parts: Vec<&str> = line.split('|').collect();
                 if parts.len() >= 3 {
                     results.push(PkgSearchEntry {
@@ -789,6 +788,20 @@ fn parse_search_output(stdout: &str, mgr: PkgManager) -> Vec<PkgSearchEntry> {
     }
 
     results
+}
+
+// Repository progress can precede translated headings. The ASCII table rule
+// identifies the records without depending on either text or line positions.
+fn zypper_table_rows(output: &str) -> impl Iterator<Item = &str> {
+    output
+        .lines()
+        .skip_while(|line| {
+            !line.contains('+')
+                || !line
+                    .chars()
+                    .all(|ch| matches!(ch, '-' | '+') || ch.is_ascii_whitespace())
+        })
+        .skip(1)
 }
 
 /// Parse `dnf list installed -q` output.
@@ -866,11 +879,11 @@ fn parse_apt_list_output(output: &str) -> Vec<PkgListEntry> {
 
 /// Parse `zypper se --installed-only -s` tabular output.
 ///
-/// Skips the first 2 header lines, then parses pipe-separated columns:
+/// Parses pipe-separated columns after the ASCII table rule:
 /// `status | name | type | version | arch | repo`
 fn parse_zypper_list_output(output: &str) -> Vec<PkgListEntry> {
     let mut results = Vec::new();
-    for line in output.lines().skip(2) {
+    for line in zypper_table_rows(output) {
         let parts: Vec<&str> = line.split('|').collect();
         if parts.len() >= 4 {
             let name = parts[1].trim().to_string();
