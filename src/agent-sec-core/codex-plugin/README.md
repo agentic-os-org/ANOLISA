@@ -152,6 +152,10 @@ codex-plugin/
 | `skill_ledger_hook.py` | UserPromptSubmit | (all) | 解析 prompt 中的 $skill-name，验证 skill 文件完整性和签名 |
 | `observability_hook.py` | UserPromptSubmit + PreToolUse + PostToolUse + Stop | (all) | 记录 Turn/Tool 生命周期；不改变 Codex 决策 |
 
+### Skill 完整性校验范围
+
+`skill_ledger_hook.py` 只解析其枚举的 Codex 默认 Skill root 子集：项目根到 `cwd` 各级的 `.agents/skills/`、`$CODEX_HOME/skills/`（默认 `~/.codex/skills/`）、`~/.agents/skills/` 和 `/etc/codex/skills/`。`/usr/share/anolisa/skills/`、`/usr/local/share/anolisa/skills/` 和 `$XDG_DATA_HOME/anolisa/skills/` 不会被作为默认 root 独立加入，因此其中的 Skill 不会因 `$skill-name` 提及而进入此 hook。该范围是默认发现子集而非全部上游来源：显式设置 `CODEX_HOME`（例如指向某个 ANOLISA 数据目录）或把某个 root 配置为指向这些目录的符号链接时，对应目录会按该 root 被发现；上游 Codex 的 plugin Skill 和额外配置的 root 不在本 hook 枚举范围内，需按具体 Codex 版本与配置确认。这些 ANOLISA 目录的完整性状态由 skill-ledger 的 V1 CLI 默认发现和 V2 daemon 默认 scope（从本机账户 home 推导 `.local/share/anolisa/skills/*` 等目录）等其它入口管理；识别不等于阻断。需要在 Codex 侧阻断时，请将 Skill 安装到上述默认 Codex 目录。
+
 ## 可观测能力
 
 Codex Hook 与 `agent-sec-cli observability` 的映射如下：

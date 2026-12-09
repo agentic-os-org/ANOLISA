@@ -47,13 +47,13 @@ _HOOK_SCRIPT = os.path.join(_HOOKS_DIR, "skill_ledger_hook.py")
 # ---------------------------------------------------------------------------
 
 
-def _run_hook(input_data, *, env_override=None):
-    """Run skill_ledger_hook.py as subprocess and return parsed JSON output."""
+def _run_hook_raw(input_data, *, env_override=None):
+    """Run skill_ledger_hook.py as subprocess and return the CompletedProcess."""
     env = os.environ.copy()
     if env_override:
         env.update(env_override)
     stdin_text = json.dumps(input_data) if isinstance(input_data, dict) else input_data
-    proc = subprocess.run(
+    return subprocess.run(
         [sys.executable, _HOOK_SCRIPT],
         input=stdin_text,
         capture_output=True,
@@ -62,6 +62,11 @@ def _run_hook(input_data, *, env_override=None):
         timeout=15,
         env=env,
     )
+
+
+def _run_hook(input_data, *, env_override=None):
+    """Run skill_ledger_hook.py as subprocess and return parsed JSON output."""
+    proc = _run_hook_raw(input_data, env_override=env_override)
     assert proc.returncode == 0, f"Hook crashed: stderr={proc.stderr}"
     if not proc.stdout.strip():
         return {}
@@ -70,6 +75,10 @@ def _run_hook(input_data, *, env_override=None):
 
 _MOCK_CLI_SCRIPT = f"#!{sys.executable}\n" + textwrap.dedent("""\
     import os, sys
+    log = os.environ.get("_MOCK_CLI_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(" ".join(sys.argv[1:]) + "\\n")
     if "init" in sys.argv:
         sys.exit(0)
     output = os.environ.get("_MOCK_CLI_OUTPUT", "")
@@ -438,6 +447,57 @@ class TestSkillRootsWalkUp:
         monkeypatch.setenv("CODEX_HOME", str(codex_home))
         roots = skill_ledger_hook._skill_roots(str(tmp_path))
         assert (codex_home / "skills") in roots
+
+
+class TestAnolisaDatadirScope:
+    """ANOLISA data dirs are not Codex roots, so the hook must not check them."""
+
+    def test_anolisa_system_roots_are_not_codex_roots(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+        roots = skill_ledger_hook._skill_roots(str(tmp_path))
+        assert Path("/usr/share/anolisa/skills") not in roots
+        assert Path("/usr/local/share/anolisa/skills") not in roots
+
+    def test_datadir_skill_is_not_cataloged_or_checked(
+        self, tmp_path, mock_cli, monkeypatch
+    ):
+        xdg_data_home = tmp_path / "xdg"
+        datadir_skill = xdg_data_home / "anolisa" / "skills" / "datadir-skill"
+        datadir_skill.mkdir(parents=True)
+        (datadir_skill / "SKILL.md").write_text(
+            "---\nname: datadir-skill\ndescription: Test\n---\n# Datadir\n"
+        )
+        codex_home = tmp_path / ".codex"
+        monkeypatch.setenv("CODEX_HOME", str(codex_home))
+        monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data_home))
+
+        catalog = skill_ledger_hook._build_skill_catalog(str(tmp_path))
+        assert "datadir-skill" not in catalog
+
+        cli_log = tmp_path / "cli.log"
+        env = mock_cli(
+            output=_TAMPERED_CHECK,
+            rc=1,
+            extra={
+                "SKILL_LEDGER_HOOK_ENABLED": "true",
+                "SKILL_LEDGER_MODE": "deny",
+                "CODEX_HOME": str(codex_home),
+                "XDG_DATA_HOME": str(xdg_data_home),
+                "_MOCK_CLI_LOG": str(cli_log),
+            },
+        )
+        proc = _run_hook_raw(
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": "$datadir-skill do something",
+                "cwd": str(tmp_path),
+            },
+            env_override=env,
+        )
+        assert proc.returncode == 0, f"Hook crashed: stderr={proc.stderr}"
+        # Empty stdout means "allow"; a JSON "{}" would mask a wiring bug.
+        assert proc.stdout.strip() == ""
+        assert not cli_log.exists(), cli_log.read_text()
 
 
 # ---------------------------------------------------------------------------
