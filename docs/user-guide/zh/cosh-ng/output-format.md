@@ -28,7 +28,7 @@
     "code": "PkgNotFound",
     "message": "package 'nginx-extra' not found",
     "recoverable": false,
-    "hint": "Try 'cosh pkg search nginx' to check availability",
+    "hint": "Try 'cosh-cli pkg search nginx' to check availability",
     "subsystem": "pkg"
   },
   "meta": {

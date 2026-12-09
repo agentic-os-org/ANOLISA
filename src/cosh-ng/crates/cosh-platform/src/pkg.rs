@@ -45,10 +45,7 @@ pub fn pkg_install(
                 format!("package '{}' not found in any enabled repository", package),
                 "pkg",
             )
-            .with_hint(format!(
-                "Try 'cosh pkg search {}' to check availability",
-                package
-            )));
+            .with_hint(pkg_search_hint(package)));
         }
         return Ok(PkgInstallResult {
             package: package.to_string(),
@@ -98,10 +95,7 @@ pub fn pkg_install(
                 format!("package '{}' not found in any enabled repository", package),
                 "pkg",
             )
-            .with_hint(format!(
-                "Try 'cosh pkg search {}' to check availability",
-                package
-            )))
+            .with_hint(pkg_search_hint(package)))
         } else if dry_run && mgr == PkgManager::Dnf && is_dnf_dry_run_abort(&stderr, &stdout) {
             // dnf exits 1 once it declines the resolved transaction, so the
             // simulation succeeded: the package is installable.
@@ -129,10 +123,7 @@ pub fn pkg_install(
                 "pkg",
             )
             .recoverable(true)
-            .with_hint(format!(
-                "Try 'cosh pkg search {}' to check availability",
-                package
-            )))
+            .with_hint(pkg_search_hint(package)))
         }
     }
 }
@@ -323,7 +314,7 @@ pub fn pkg_remove(
                 format!("package '{}' is not installed", package),
                 "pkg",
             )
-            .with_hint("Check installed packages with 'cosh pkg list --installed'"));
+            .with_hint(PKG_LIST_INSTALLED_HINT));
         }
         return Ok(PkgRemoveResult {
             package: package.to_string(),
@@ -359,7 +350,7 @@ pub fn pkg_remove(
                     format!("package '{}' is not installed", package),
                     "pkg",
                 )
-                .with_hint("Check installed packages with 'cosh pkg list --installed'"))
+                .with_hint(PKG_LIST_INSTALLED_HINT))
             } else {
                 // Regular remove: preserve PkgBackendError for backward compat
                 Err(CoshError::new(
@@ -368,7 +359,7 @@ pub fn pkg_remove(
                     "pkg",
                 )
                 .recoverable(true)
-                .with_hint("Check installed packages with 'cosh pkg list --installed'"))
+                .with_hint(PKG_LIST_INSTALLED_HINT))
             }
         } else {
             Ok(PkgRemoveResult {
@@ -391,7 +382,7 @@ pub fn pkg_remove(
                     format!("package '{}' is not installed", package),
                     "pkg",
                 )
-                .with_hint("Check installed packages with 'cosh pkg list --installed'"))
+                .with_hint(PKG_LIST_INSTALLED_HINT))
             } else {
                 Err(CoshError::new(
                     ErrorCode::PkgBackendError,
@@ -399,7 +390,7 @@ pub fn pkg_remove(
                     "pkg",
                 )
                 .recoverable(true)
-                .with_hint("Check installed packages with 'cosh pkg list --installed'"))
+                .with_hint(PKG_LIST_INSTALLED_HINT))
             }
         } else if dry_run && mgr == PkgManager::Dnf && is_dnf_dry_run_abort(&stderr, &stdout) {
             // dnf exits 1 once it declines the resolved transaction, so the
@@ -915,9 +906,28 @@ fn parse_brew_list_output(output: &str) -> Vec<PkgListEntry> {
     results
 }
 
+// Recovery hints name the `cosh-cli` binary. `cosh` is the interactive shell
+// entry and hands an unknown first word such as `pkg` to bash as a script
+// path, so `cosh pkg ...` fails with "No such file or directory".
+fn pkg_search_hint(package: &str) -> String {
+    format!("Try 'cosh-cli pkg search {package}' to check availability")
+}
+
+const PKG_LIST_INSTALLED_HINT: &str =
+    "Check installed packages with 'cosh-cli pkg list --installed'";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_pkg_hints_name_the_cosh_cli_binary() {
+        assert_eq!(
+            pkg_search_hint("nginx"),
+            "Try 'cosh-cli pkg search nginx' to check availability"
+        );
+        assert!(PKG_LIST_INSTALLED_HINT.contains("'cosh-cli pkg list --installed'"));
+    }
     use crate::detect::{Distro, PkgManager};
 
     // --- parse_installed_version tests ---
