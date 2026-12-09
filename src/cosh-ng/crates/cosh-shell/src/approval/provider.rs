@@ -1,6 +1,7 @@
 use crate::approval::approved_tool::request_is_executable_bash_tool;
 use crate::approval::broker::{
-    provider_deny_response, provider_status_response, ProviderApprovalStatus, ProviderResponseInput,
+    provider_allow_always_response, provider_deny_response, provider_status_response,
+    ProviderApprovalStatus, ProviderResponseInput,
 };
 use crate::approval::handoff::{
     shell_handoff_command_from_request, shell_handoff_validation_error,
@@ -10,6 +11,7 @@ use crate::runtime::prelude::*;
 pub(crate) fn provider_approval_response(
     request: &RuntimeApprovalRequest,
     ctrl_request_id: &str,
+    persist_skill_trust: bool,
 ) -> ApprovalResponse {
     let input = ProviderResponseInput {
         request_id: ctrl_request_id,
@@ -21,6 +23,9 @@ pub(crate) fn provider_approval_response(
         if let Some(message) = actionable_handoff_block_message(request) {
             return provider_deny_response(input, message);
         }
+    }
+    if status == ProviderApprovalStatus::Approved && persist_skill_trust {
+        return provider_allow_always_response(input);
     }
     provider_status_response(input, status)
 }

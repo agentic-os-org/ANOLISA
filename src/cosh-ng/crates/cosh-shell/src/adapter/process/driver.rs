@@ -351,7 +351,9 @@ pub(crate) fn start_control_protocol_provider_process<S: ProviderDriverSpec>(
                         | ApprovalChannelMessage::EcsTrialControl { .. },
                     ) => continue,
                     Ok(ApprovalChannelMessage::Response(response)) => match &response.decision {
-                        ApprovalDecision::Allow => S::serialize_allow(&response),
+                        ApprovalDecision::Allow | ApprovalDecision::AllowAlways => {
+                            S::serialize_allow(&response)
+                        }
                         ApprovalDecision::Deny { message } => {
                             control_protocol::serialize_deny(&response.request_id, message)
                         }

@@ -14,9 +14,10 @@ use auth::parse_auth_provider;
 pub(crate) use serialization::serialize_approval_receipt;
 pub use serialization::{
     serialize_answer, serialize_auth_response, serialize_claude_allow, serialize_co_allow,
-    serialize_cosh_core_initialize, serialize_deny, serialize_host_executed_shell_result,
-    serialize_initialize, serialize_shell_evidence_result, serialize_user_message,
-    HostExecutedInputWait, HostExecutedShellMetadata, HostExecutedShellResult,
+    serialize_co_allow_always, serialize_cosh_core_initialize, serialize_deny,
+    serialize_host_executed_shell_result, serialize_initialize, serialize_shell_evidence_result,
+    serialize_user_message, HostExecutedInputWait, HostExecutedShellMetadata,
+    HostExecutedShellResult,
 };
 pub(crate) use serialization::{
     serialize_cosh_core_user_message, serialize_initialize_without_session_start,
@@ -693,6 +694,7 @@ pub(crate) enum ApprovalChannelMessage {
 #[derive(Debug, Clone)]
 pub enum ApprovalDecision {
     Allow,
+    AllowAlways,
     Deny {
         message: String,
     },

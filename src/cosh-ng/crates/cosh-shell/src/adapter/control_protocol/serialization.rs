@@ -144,6 +144,20 @@ pub fn serialize_co_allow(request_id: &str) -> String {
     .to_string()
 }
 
+pub fn serialize_co_allow_always(request_id: &str) -> String {
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": {
+                "behavior": "allow_always"
+            }
+        }
+    })
+    .to_string()
+}
+
 /// #1940 receipt protocol: emitted as soon as a control approval request
 /// reaches the shell main thread. A core that announced
 /// `can_handle_approval_receipt` disarms its residual timeout for this
