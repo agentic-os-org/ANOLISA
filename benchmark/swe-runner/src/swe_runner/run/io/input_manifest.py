@@ -18,6 +18,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
+from collections.abc import Mapping
+from contextlib import suppress
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -67,6 +71,33 @@ def _manifest_path(output_dir: Path, instance_id: str) -> Path:
     return output_dir / _INPUT_MANIFESTS_DIR / component / "input_manifest.json"
 
 
+def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically write *payload* as UTF-8 JSON via a sibling temp file."""
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    encoded = serialized.encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            written_path = Path(handle.name)
+            tmp_path = written_path
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(written_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            with suppress(OSError):
+                tmp_path.unlink()
+        raise
+
+
 def build_input_manifest(*, agent_name: str, prepared: PreparedAgentRun, manifest_path: Path) -> dict[str, Any]:
     """Build the input manifest payload for one prepared instance."""
     instance = prepared.instance
@@ -86,7 +117,13 @@ def build_input_manifest(*, agent_name: str, prepared: PreparedAgentRun, manifes
         if settings.agent.use_skill
         else {"path": None, "exists": False},
     }
+    colliding_files = sorted(set(agent_manifest.files) & set(files))
+    if colliding_files:
+        joined = ", ".join(colliding_files)
+        raise ValueError(f"Agent input manifest files collide with core file keys: {joined}")
     files.update(agent_manifest.files)
+
+    docker_image_name = (artifacts.docker_image_name or "").strip() or get_docker_image_name(instance)
 
     manifest: dict[str, Any] = {
         "schema_version": _INPUT_MANIFEST_SCHEMA_VERSION,
@@ -109,25 +146,27 @@ def build_input_manifest(*, agent_name: str, prepared: PreparedAgentRun, manifes
         "runtime": {
             "work_dir": str(prepared.work_dir),
             "base_revision": prepared.base_revision,
-            "docker_image_name": artifacts.docker_image_name or get_docker_image_name(instance),
+            "docker_image_name": docker_image_name,
             "timeout": prepared.timeout,
             "max_turns": prepared.max_turns,
         },
         "prompt": text_record(prepared.prompt),
         "files": files,
         "metadata": metadata,
-        "runner": _runner_git_info(),
+        "runner": dict(_runner_git_info()),
     }
+    colliding_sections = sorted(set(agent_manifest.sections) & set(manifest))
+    if colliding_sections:
+        joined = ", ".join(colliding_sections)
+        raise ValueError(f"Agent input manifest sections collide with core manifest keys: {joined}")
     manifest.update(agent_manifest.sections)
     return manifest
 
 
 def write_input_manifest(output_dir: Path, *, agent_name: str, prepared: PreparedAgentRun) -> Path:
-    """Write ``input-manifests/<instance_id>.json`` and return its path."""
-    output_dir.mkdir(parents=True, exist_ok=True)
+    """Write ``input-manifests/instance-<prefix>--<sha256>/input_manifest.json`` atomically and return its path."""
     path = _manifest_path(output_dir, prepared.instance.instance_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = build_input_manifest(agent_name=agent_name, prepared=prepared, manifest_path=path)
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_json_atomic(path, payload)
     logger.info("INPUT_MANIFEST_WRITE instance=%s file=%s", prepared.instance.instance_id, path)
     return path

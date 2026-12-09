@@ -16,12 +16,13 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any
 
 from swe_runner.agents.lifecycle import PreparedAgentRun
-from swe_runner.agents.registry import iter_input_manifest_collectors
+from swe_runner.agents.registry import _dedupe, iter_input_manifest_collectors
 
 
 @dataclass(frozen=True)
@@ -49,18 +50,38 @@ def register_input_manifest_collector(collector: InputManifestCollector) -> None
 
 def collect_input_manifest(prepared: PreparedAgentRun, metadata: Mapping[str, object]) -> CollectedInputManifest:
     """Collect agent-specific input manifest files and sections."""
-    collected_items = [
-        cast(InputManifestCollector, collector)(prepared, metadata)
-        for collector in iter_input_manifest_collectors()
+    all_collectors: list[Callable[[PreparedAgentRun, Mapping[str, object]], object]] = [
+        *iter_input_manifest_collectors(),
+        *_LEGACY_REGISTERED_COLLECTORS,
     ]
-    collected_items.extend(collector(prepared, metadata) for collector in _LEGACY_REGISTERED_COLLECTORS)
+    collected_items: list[CollectedInputManifest] = []
+    for collector in _dedupe(all_collectors):
+        collected = collector(prepared, dict(metadata))
+        if not isinstance(collected, CollectedInputManifest):
+            raise TypeError(
+                f"Input manifest collector {collector!r} must return CollectedInputManifest, "
+                f"got {type(collected).__name__}"
+            )
+        collected_items.append(collected)
     return _merge_collected_input_manifests(collected_items)
+
+
+def _merge_nested_dicts(target: dict[str, Any], incoming: Mapping[str, Any]) -> None:
+    for key, value in incoming.items():
+        if isinstance(value, Mapping):
+            existing = target.get(key)
+            merged_child: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+            _merge_nested_dicts(merged_child, value)
+            target[key] = merged_child
+        else:
+            target[key] = copy.deepcopy(value)
 
 
 def _merge_collected_input_manifests(items: list[CollectedInputManifest]) -> CollectedInputManifest:
     files: dict[str, Any] = {}
     sections: dict[str, Any] = {}
     for item in items:
-        files.update(item.files)
-        sections.update(item.sections)
+        for file_key, record in item.files.items():
+            files[file_key] = copy.deepcopy(record)
+        _merge_nested_dicts(sections, item.sections)
     return CollectedInputManifest(files=files, sections=sections)
