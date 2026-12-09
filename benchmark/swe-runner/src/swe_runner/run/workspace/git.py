@@ -119,6 +119,19 @@ def cached_diff(
         args.append(base_revision)
     args.extend(["--", ".", *pathspecs])
     result = run_git(
-        args, work_dir=work_dir, config=(("core.quotepath", "off"),), check=True, preserve_newlines=True
+        args,
+        work_dir=work_dir,
+        config=(
+            ("core.quotepath", "off"),
+            # Submitted patches must keep the ``a/`` and ``b/`` prefixes that
+            # ``patch -p1`` expects. A user's ``diff.noprefix`` or
+            # ``diff.mnemonicPrefix`` setting would otherwise leak into the
+            # prediction and make it unappliable, or hide the path the patch
+            # policy reads when it drops temporary root helper scripts.
+            ("diff.noprefix", "false"),
+            ("diff.mnemonicPrefix", "false"),
+        ),
+        check=True,
+        preserve_newlines=True,
     )
     return result.stdout
