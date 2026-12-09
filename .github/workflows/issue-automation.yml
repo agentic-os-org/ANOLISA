@@ -6,8 +6,7 @@
 # Actions is the only writer: it validates the decision against repository
 # metadata, applies the component label, optionally assigns owners for
 # allowlisted reporters, comments as github-actions[bot], and notifies the
-# component owners in the same run. Applied routes also call the component-gated
-# source analysis workflow to review the Issue and publish its result.
+# component owners in the same run.
 ###############################################################################
 
 name: Automation / Issue Router
@@ -63,7 +62,6 @@ jobs:
     name: Validate and apply triage
     runs-on: anolisa-k8s-general-ci-x64
     outputs:
-      mutated: ${{ steps.triage.outputs.mutated }}
       component_label: ${{ steps.triage.outputs.component_label }}
     env:
       AUTOMATION_MODE: ${{ vars.COMMUNITY_AUTOMATION_MODE || 'apply' }}
@@ -152,24 +150,3 @@ jobs:
               commentId: process.env.TRIAGE_COMMENT_ID,
               decisionId: process.env.DECISION_ID,
             });
-
-  issue-analysis:
-    name: Analyze the routed issue
-    needs: triage
-    if: >-
-      !cancelled() &&
-      github.repository_id == '1195873793' &&
-      needs.triage.outputs.mutated == 'true'
-    permissions:
-      contents: read
-      issues: write
-      actions: read
-    uses: ./.github/workflows/issue-analysis.yml
-    with:
-      issue_number: ${{ fromJSON(inputs.issue_number) }}
-      target_ref: main
-      publish: true
-    secrets:
-      QODER_PERSONAL_ACCESS_TOKEN: ${{ secrets.QODER_PERSONAL_ACCESS_TOKEN }}
-      DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
-      DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
