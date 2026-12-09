@@ -231,7 +231,9 @@ plugins:
 ## 实现细节
 
 - **Reload 安全**：`register()` 可重入，`pluginState` 模块级单例 + 原地更新引用，老 hook closure 不会引用陈旧对象
-- **OpenClaw tool allowlist 兜底**：OpenClaw 最低支持版本为 2026.2.13；这是 config 写入路径首次避免固化 runtime defaults，并在写盘前恢复未修改 `${VAR}` 引用的版本。`config set` 从 `$include` 和环境变量解析后的 `snapshot.resolved` 构造变更。`install-openclaw.sh` 在 `plugins install` 之前经 `openclaw config set`（官方 config mutation 通道）合并写入；已有非空 `tools.allow` 时沿用该字段，否则使用 `tools.alsoAllow`。OpenClaw ≥ 2026.9.1 必须使用条件写；2026.2.13 ≤ version < 2026.9.1 仅在根配置不含 `$include` 时使用 JSON 模式。版本或写入能力不可验证、legacy 配置含 `$include`、条件写失败时，安装会 fail closed；卸载则告警并继续清理本地文件。`register()` 只做缺失检测并告警，绝不直写 `openclaw.json`（OpenClaw ≥ 2026.9.2 的 config 快照哈希守卫会把外部直写判为 "config changed since last load"）。Hermes 不需要（toolset 直接注册）
+- **OpenClaw tool allowlist 兜底**：插件安装下限为 OpenClaw 2026.4.24，卸载的配置安全写入下限为 2026.2.13。后者是 config 写入路径首次避免固化 runtime defaults，并在写盘前恢复未修改 `${VAR}` 引用的版本。`config set` 从 `$include` 和环境变量解析后的 `snapshot.resolved` 构造变更。`install-openclaw.sh` 在 `plugins install` 之前经 `openclaw config set`（官方 config mutation 通道）合并写入；已有非空 `tools.allow` 时沿用该字段，否则使用 `tools.alsoAllow`。OpenClaw ≥ 2026.9.1 必须使用条件写；2026.2.13 ≤ version < 2026.9.1 仅在根配置不含 `$include` 时使用 JSON 模式。版本或写入能力不可验证、legacy 配置含 `$include`、条件写失败时，安装会 fail closed；卸载则告警并继续清理本地文件。`register()` 只做缺失检测并告警，绝不直写 `openclaw.json`（OpenClaw ≥ 2026.9.2 的 config 快照哈希守卫会把外部直写判为 "config changed since last load"）。Hermes 不需要（toolset 直接注册）
+
+- **OpenClaw 会话 Hook 授权**：独立安装器和 ANOLISA adapter 分别通过官方配置命令设置 `plugins.entries.ws-ckpt.hooks.allowConversationAccess`，让插件能在回合结束时创建快照。ANOLISA 从发行、Raw 或 RPM manifest 读取授权项。
 
 ---
 
@@ -249,7 +251,7 @@ plugins:
 ## 前提条件
 
 - 已执行提供 plugin 注册安装脚本(Hermes / OpenClaw)
-- OpenClaw plugin 使用 OpenClaw >= 2026.2.13
+- 安装 OpenClaw 插件需要 OpenClaw >= 2026.4.24
 - ws-ckpt CLI 已安装
 - ws-ckpt daemon 在线(`ws-ckpt status` 返回 0)
 - 启动 Agent 时 cwd 在工作区**外**——否则 CWD 守卫会自动禁用 `autoCheckpoint`,用户需手工 cd 出来再重启

@@ -92,6 +92,26 @@ class WsCkptPackagingTests(unittest.TestCase):
     def artifact(self, registry: str = "registry") -> Path:
         return self.root / registry / f"ws-ckpt-{self.version}-linux-{self.arch}.tar.gz"
 
+    def test_openclaw_adapter_grants_turn_end_hook_access(self) -> None:
+        manifests = (
+            COMPONENT.parents[1]
+            / "distribution/anolisa/manifests/components/ws-ckpt/component.toml",
+            CONTRACT,
+            COMPONENT / "packaging/anolisa/rpm/component.toml",
+        )
+        hook_key = "plugins.entries.ws-ckpt.hooks.allowConversationAccess"
+        for manifest in manifests:
+            with self.subTest(manifest=manifest):
+                adapters = tomllib.loads(manifest.read_text())["adapters"]
+                openclaw = next(adapter for adapter in adapters if adapter["framework"] == "openclaw")
+                minimum = openclaw["compat"]["framework_version"]
+                self.assertEqual(minimum, ">=2026.4.24")
+                entries = openclaw["openclaw"].get("config", [])
+                self.assertEqual(
+                    [entry for entry in entries if entry["key"] == hook_key],
+                    [{"key": hook_key, "value": True, "framework_version": minimum}],
+                )
+
     def test_payload_satisfies_contract_and_runtime_discovery(self) -> None:
         self.pack()
         payload = self.root / "payload"
