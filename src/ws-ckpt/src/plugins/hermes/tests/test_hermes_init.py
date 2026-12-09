@@ -55,6 +55,43 @@ class TestCwdInsideWorkspace:
         assert inside is False
         assert cwd == ""
 
+    @pytest.mark.parametrize("workspace", ["", "   ", "\t\n"])
+    def test_empty_or_whitespace_workspace_is_not_inside(self, workspace):
+        from hermes.checkpoint_manager import cwd_inside_workspace
+
+        with patch("hermes.checkpoint_manager.os.getcwd", return_value="/ws/subdir"):
+            inside, cwd = cwd_inside_workspace(workspace)
+        assert inside is False
+        assert cwd == "/ws/subdir"
+
+    @pytest.mark.parametrize("workspace", ["", "   "])
+    def test_resolve_workspace_path_rejects_empty_and_whitespace(self, workspace):
+        from hermes.checkpoint_manager import resolve_workspace_path
+
+        with patch("hermes.checkpoint_manager.get_manager") as mock_get_mgr:
+            with pytest.raises(ValueError, match="empty"):
+                resolve_workspace_path(workspace)
+            mock_get_mgr.assert_not_called()
+
+    def test_resolve_workspace_path_rejects_nul_character(self):
+        from hermes.checkpoint_manager import resolve_workspace_path
+
+        with patch("hermes.checkpoint_manager.get_manager") as mock_get_mgr:
+            with pytest.raises(ValueError, match="NUL"):
+                resolve_workspace_path("/tmp/a\x00b")
+            mock_get_mgr.assert_not_called()
+
+    @pytest.mark.parametrize("exc", [ValueError("embedded null"), OSError("EACCES"), RuntimeError("loop")])
+    def test_cwd_inside_workspace_does_not_swallow_resolution_errors(self, exc):
+        from hermes.checkpoint_manager import cwd_inside_workspace
+
+        with patch("hermes.checkpoint_manager.os.getcwd", return_value="/other"), patch(
+            "hermes.checkpoint_manager.Path.resolve",
+            side_effect=[MagicMock(), exc],
+        ):
+            with pytest.raises(type(exc)):
+                cwd_inside_workspace("/ws")
+
 
 class TestCwdInsideWorkspaceReason:
     def test_format(self):
@@ -187,6 +224,111 @@ class TestOnSessionEnd:
             call.kwargs["message"] for call in manager.create_checkpoint.call_args_list
         ] == ["agent turn", "B message"]
 
+    @pytest.mark.parametrize("workspace", ["", "   "])
+    def test_skips_when_workspace_empty_or_whitespace(
+        self, manager: MagicMock, workspace: str
+    ) -> None:
+        manager.config.workspace = workspace
+        h._on_pre_llm_call(user_message="pending A", session_id="a")
+        h._on_pre_llm_call(user_message="pending B", session_id="b")
+
+        h._on_session_end(session_id="a")
+
+        manager.set_auto_checkpoint.assert_not_called()
+        manager.advance_turn.assert_not_called()
+        manager.create_checkpoint.assert_not_called()
+        manager.take_rollback_workspaces.assert_called_once_with("a")
+        assert h._last_user_message == {"b": "pending B"}
+
+    def test_skips_when_cwd_inside_workspace(self, manager: MagicMock) -> None:
+        h._on_pre_llm_call(user_message="pending A", session_id="a")
+
+        with patch("hermes.checkpoint_manager.os.getcwd", return_value="/ws/sub"):
+            h._on_session_end(session_id="a")
+
+        manager.set_auto_checkpoint.assert_not_called()
+        manager.advance_turn.assert_not_called()
+        manager.create_checkpoint.assert_not_called()
+        assert h._last_user_message == {}
+
+    def test_skips_when_cwd_inside_resolved_bare_workspace(
+        self, manager: MagicMock
+    ) -> None:
+        manager.config.workspace = "ws-default"
+        with patch("hermes.checkpoint_manager.os.getcwd", return_value="/ws/sub"), patch(
+            "hermes.resolve_workspace_path", return_value="/ws"
+        ) as mock_resolve:
+            h._on_session_end(session_id="a")
+
+        mock_resolve.assert_called_once_with("ws-default")
+        manager.set_auto_checkpoint.assert_not_called()
+        manager.advance_turn.assert_not_called()
+        manager.create_checkpoint.assert_not_called()
+
+    @pytest.mark.parametrize("with_rollback", [False, True])
+    def test_skips_when_bare_workspace_lookup_fails(
+        self, manager: MagicMock, capsys: pytest.CaptureFixture[str], with_rollback: bool
+    ) -> None:
+        manager.config.workspace = "ws-default"
+        manager.take_rollback_workspaces.return_value = {"/ws"} if with_rollback else set()
+        h._on_pre_llm_call(user_message="pending A", session_id="a")
+
+        with patch("hermes.checkpoint_manager.os.getcwd", return_value="/ws/sub"), patch(
+            "hermes.resolve_workspace_path",
+            side_effect=ValueError("daemon down"),
+        ):
+            h._on_session_end(session_id="a")
+
+        out = capsys.readouterr().out
+        assert "daemon down" in out
+        assert "Automatic checkpoint skipped" in out
+        assert "ws-ckpt-config view" in out
+        manager.set_auto_checkpoint.assert_not_called()
+        manager.advance_turn.assert_not_called()
+        manager.create_checkpoint.assert_not_called()
+        assert h._last_user_message == {}
+
+    @pytest.mark.parametrize("exc", [ValueError("embedded null"), OSError("EACCES"), RuntimeError("loop")])
+    def test_skips_when_cwd_check_raises_resolution_error(
+        self, manager: MagicMock, capsys: pytest.CaptureFixture[str], exc: Exception
+    ) -> None:
+        with patch("hermes.cwd_inside_workspace", side_effect=exc):
+            h._on_session_end(session_id="a")
+
+        assert "Automatic checkpoint skipped" in capsys.readouterr().out
+        manager.set_auto_checkpoint.assert_not_called()
+        manager.advance_turn.assert_not_called()
+        manager.create_checkpoint.assert_not_called()
+
+
+@pytest.mark.parametrize("hook", [h._on_session_start, h._on_session_end])
+def test_workspace_lookup_failure_recovers_on_next_operation(hook, capsys):
+    manager = CheckpointManager(
+        HermesPluginConfig(workspace="ws-default", auto_checkpoint=True)
+    )
+    with (
+        patch("hermes.get_manager", return_value=manager),
+        patch(
+            "hermes.resolve_workspace_path",
+            side_effect=[ValueError("status unavailable"), "/ws"],
+        ) as resolve,
+        patch("hermes.cwd_inside_workspace", return_value=(False, "/other")),
+        patch.object(
+            manager, "init_workspace", return_value=CommandOutput(0, "", "")
+        ),
+        patch.object(manager, "create_checkpoint") as checkpoint,
+    ):
+        hook(session_id="first")
+        checkpoint.assert_not_called()
+        assert manager.config.auto_checkpoint is True
+        assert manager.config.workspace == "ws-default"
+
+        hook(session_id="next")
+        assert resolve.call_count == 2
+        checkpoint.assert_called_once()
+
+    assert "status unavailable" in capsys.readouterr().out
+
 
 # ---------------------------------------------------------------------------
 # _on_session_start
@@ -206,7 +348,7 @@ class TestOnSessionStart:
         mgr.init_workspace.assert_not_called()
 
     @patch("hermes.get_manager")
-    def test_disables_when_no_workspace(self, mock_get_mgr):
+    def test_skips_when_no_workspace(self, mock_get_mgr):
         cfg = HermesPluginConfig(workspace="", auto_checkpoint=True)
         mgr = MagicMock(spec=CheckpointManager)
         type(mgr).config = PropertyMock(return_value=cfg)
@@ -214,11 +356,124 @@ class TestOnSessionStart:
         import hermes as h
 
         h._on_session_start()
-        mgr.set_auto_checkpoint.assert_called_once_with(False)
+        mgr.set_auto_checkpoint.assert_not_called()
+
+    @patch("hermes.CrontabManager.sync_with_retry")
+    @patch("hermes.get_manager")
+    def test_skips_when_whitespace_workspace(self, mock_get_mgr, mock_sync):
+        cfg = HermesPluginConfig(
+            workspace="   ", auto_checkpoint=True, cron_schedules=["0 * * * *"]
+        )
+        mgr = MagicMock(spec=CheckpointManager)
+        type(mgr).config = PropertyMock(return_value=cfg)
+        mock_get_mgr.return_value = mgr
+
+        h._on_session_start()
+        mock_sync.assert_not_called()
+        mgr.set_auto_checkpoint.assert_not_called()
+        mgr.init_workspace.assert_not_called()
 
     @patch("hermes.checkpoint_manager.os.getcwd", return_value="/ws/sub")
     @patch("hermes.get_manager")
-    def test_disables_when_cwd_inside_workspace(self, mock_get_mgr, _):
+    def test_skips_when_cwd_inside_resolved_bare_workspace(self, mock_get_mgr, _):
+        cfg = HermesPluginConfig(workspace="ws-default", auto_checkpoint=True)
+        mgr = MagicMock(spec=CheckpointManager)
+        type(mgr).config = PropertyMock(return_value=cfg)
+        mock_get_mgr.return_value = mgr
+
+        with patch("hermes.resolve_workspace_path", return_value="/ws") as mock_resolve:
+            h._on_session_start()
+
+        mock_resolve.assert_called_once_with("ws-default")
+        mgr.set_auto_checkpoint.assert_not_called()
+        mgr.init_workspace.assert_not_called()
+        mgr.create_checkpoint.assert_not_called()
+
+    def test_skips_when_bare_workspace_resolution_fails(
+        self, capsys: pytest.CaptureFixture[str]
+    ):
+        cfg = HermesPluginConfig(workspace="ws-missing", auto_checkpoint=True)
+        mgr = CheckpointManager(cfg)
+
+        with patch("hermes.get_manager", return_value=mgr), patch(
+            "hermes.resolve_workspace_path",
+            side_effect=ValueError("status unavailable"),
+        ), patch.object(mgr, "init_workspace") as mock_init, patch.object(
+            mgr, "create_checkpoint"
+        ) as mock_ckpt:
+            h._on_session_start()
+
+        out = capsys.readouterr().out
+        assert "status unavailable" in out
+        assert "Automatic checkpoint skipped" in out
+        assert "ws-ckpt-config view" in out
+        assert mgr.config.auto_checkpoint is True
+        mock_init.assert_not_called()
+        mock_ckpt.assert_not_called()
+
+    @pytest.mark.parametrize("ws_value", ["/tmp/bad\x00ws", "  /tmp/bad\x00ws  "])
+    @patch("hermes.CrontabManager.sync_with_retry")
+    def test_skips_cron_and_snapshot_when_workspace_has_nul(
+        self, mock_sync: MagicMock, ws_value: str
+    ) -> None:
+        cfg = HermesPluginConfig(
+            workspace=ws_value, auto_checkpoint=True, cron_schedules=["0 * * * *"]
+        )
+        mgr = CheckpointManager(cfg)
+        with patch("hermes.get_manager", return_value=mgr), patch.object(
+            mgr, "init_workspace"
+        ) as mock_init, patch.object(mgr, "create_checkpoint") as mock_ckpt:
+            h._on_session_start()
+
+        mock_sync.assert_not_called()
+        assert mgr.config.auto_checkpoint is True
+        mock_init.assert_not_called()
+        mock_ckpt.assert_not_called()
+
+    def test_sibling_prefix_directory_does_not_falsely_refuse(self) -> None:
+        cfg = HermesPluginConfig(workspace="ws-default", auto_checkpoint=True)
+        mgr = MagicMock(spec=CheckpointManager)
+        type(mgr).config = PropertyMock(return_value=cfg)
+        mgr.init_workspace.return_value = CommandOutput(
+            exit_code=0, stdout="ok", stderr=""
+        )
+        mgr.create_checkpoint.return_value = CheckpointResult(
+            success=True, message="ok", snapshot="s1"
+        )
+
+        with patch("hermes.get_manager", return_value=mgr), patch(
+            "hermes.checkpoint_manager.os.getcwd", return_value="/ws-other"
+        ), patch("hermes.resolve_workspace_path", return_value="/ws"):
+            h._on_session_start()
+
+        mgr.set_auto_checkpoint.assert_not_called()
+        mgr.init_workspace.assert_called_once_with(workspace="/ws")
+        mgr.create_checkpoint.assert_called_once()
+
+    def test_proceeds_when_resolved_bare_workspace_outside_cwd(self):
+        cfg = HermesPluginConfig(workspace="ws-default", auto_checkpoint=True)
+        mgr = MagicMock(spec=CheckpointManager)
+        type(mgr).config = PropertyMock(return_value=cfg)
+        mgr.init_workspace.return_value = CommandOutput(
+            exit_code=0, stdout="ok", stderr=""
+        )
+        mgr.create_checkpoint.return_value = CheckpointResult(
+            success=True, message="ok", snapshot="s1"
+        )
+
+        with patch("hermes.get_manager", return_value=mgr), patch(
+            "hermes.checkpoint_manager.os.getcwd", return_value="/other"
+        ), patch("hermes.resolve_workspace_path", return_value="/ws") as mock_resolve:
+            h._on_session_start()
+
+        mock_resolve.assert_called_once_with("ws-default")
+        mgr.set_auto_checkpoint.assert_not_called()
+        mgr.init_workspace.assert_called_once_with(workspace="/ws")
+        mgr.create_checkpoint.assert_called_once()
+
+    @patch("hermes.checkpoint_manager.os.getcwd", return_value="/ws/sub")
+    @patch("hermes.get_manager")
+    def test_skips_when_cwd_inside_workspace(self, mock_get_mgr, _):
         cfg = HermesPluginConfig(workspace="/ws", auto_checkpoint=True)
         mgr = MagicMock(spec=CheckpointManager)
         type(mgr).config = PropertyMock(return_value=cfg)
@@ -226,7 +481,25 @@ class TestOnSessionStart:
         import hermes as h
 
         h._on_session_start()
-        mgr.set_auto_checkpoint.assert_called_once_with(False)
+        mgr.set_auto_checkpoint.assert_not_called()
+
+    @pytest.mark.parametrize("exc", [ValueError("embedded null"), OSError("EACCES"), RuntimeError("loop")])
+    def test_skips_when_cwd_check_raises_resolution_error(
+        self, exc: Exception, capsys: pytest.CaptureFixture[str]
+    ):
+        cfg = HermesPluginConfig(workspace="/ws", auto_checkpoint=True)
+        mgr = MagicMock(spec=CheckpointManager)
+        type(mgr).config = PropertyMock(return_value=cfg)
+
+        with patch("hermes.get_manager", return_value=mgr), patch(
+            "hermes.cwd_inside_workspace", side_effect=exc
+        ):
+            h._on_session_start()
+
+        assert "Automatic checkpoint skipped" in capsys.readouterr().out
+        mgr.set_auto_checkpoint.assert_not_called()
+        mgr.init_workspace.assert_not_called()
+        mgr.create_checkpoint.assert_not_called()
 
     @patch("hermes.checkpoint_manager.os.getcwd", return_value="/other")
     @patch("hermes.get_manager")

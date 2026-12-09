@@ -1,6 +1,7 @@
 """Tests for hermes plugin config module."""
 
 import os
+from pathlib import Path
 import sys
 import types
 from unittest.mock import patch
@@ -191,3 +192,104 @@ class TestLoadConfig:
         with patch.dict(os.environ, {}, clear=True):
             cfg = load_config()
         assert cfg.cron_schedules == []
+
+    def test_workspace_accepts_pathlike(self):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"workspace": Path("/yaml/ws")},
+        ), patch.dict(os.environ, {}, clear=True):
+            cfg = load_config()
+        assert cfg.workspace == "/yaml/ws"
+
+    @pytest.mark.parametrize(
+        "value",
+        [True, False, ["/a", "/b"], {"path": "/a"}, ("/a",), 123, 3.14],
+    )
+    def test_workspace_ignores_bool_numeric_and_composite_values(self, value):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"workspace": value},
+        ), patch.dict(os.environ, {}, clear=True):
+            cfg = load_config()
+        assert cfg.workspace == ""
+
+    def test_env_workspace_overrides_invalid_yaml_workspace(self):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"workspace": ["bad"]},
+        ), patch.dict(os.environ, {"WS_CKPT_WORKSPACE": "/env/ws"}, clear=True):
+            cfg = load_config()
+        assert cfg.workspace == "/env/ws"
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (1, True),
+            (0, False),
+            (2, False),
+            (["true"], False),
+            ({"enabled": True}, False),
+            (None, False),
+        ],
+    )
+    def test_auto_checkpoint_accepts_int_scalars_and_rejects_composites(
+        self, value, expected
+    ):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"autoCheckpoint": value},
+        ), patch.dict(os.environ, {}, clear=True):
+            assert load_config().auto_checkpoint is expected
+
+    @patch("builtins.print")
+    def test_cron_schedules_rejects_non_string_entries(self, mock_print):
+        entries = [
+            "0 * * * *",
+            ["0", "*", "*", "*", "*"],
+            {"a": "1 2", "b": 3},
+            True,
+            False,
+            123,
+            None,
+            "",
+        ]
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"cronSchedules": entries},
+        ), patch.dict(os.environ, {}, clear=True):
+            cfg = load_config()
+        assert cfg.cron_schedules == ["0 * * * *"]
+        mock_print.assert_called_once()
+        printed = mock_print.call_args[0][0]
+        assert "['0', '*', '*', '*', '*']" in printed
+        assert "True" in printed
+
+    @patch("builtins.print")
+    def test_env_nul_workspace_does_not_fallback_to_yaml_or_cwd(self, mock_print):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"workspace": "/valid/yaml/ws"},
+        ), patch("hermes.config.os.environ", {"WS_CKPT_WORKSPACE": "/bad\x00env"}):
+            cfg = load_config()
+        assert cfg.workspace == ""
+        assert any("NUL" in call.args[0] for call in mock_print.call_args_list)
+
+    @pytest.mark.parametrize("bad_ws", ["/bad\x00yaml", "\x00", Path("/bad\x00path")])
+    @patch("builtins.print")
+    def test_yaml_nul_workspace_treated_as_unusable(self, mock_print, bad_ws):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"workspace": bad_ws},
+        ), patch.dict(os.environ, {}, clear=True):
+            cfg = load_config()
+        assert cfg.workspace == ""
+        assert any("NUL" in call.args[0] for call in mock_print.call_args_list)
+
+    @pytest.mark.parametrize("valid_ws", ["./relative-ws", "ws-default", Path("/abs/ws")])
+    def test_valid_workspace_formats_preserved(self, valid_ws):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"workspace": valid_ws},
+        ), patch.dict(os.environ, {}, clear=True):
+            cfg = load_config()
+        assert cfg.workspace == str(valid_ws)

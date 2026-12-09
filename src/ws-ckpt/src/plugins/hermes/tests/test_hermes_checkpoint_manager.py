@@ -181,6 +181,15 @@ class TestCheckpointManager:
         assert args == ["ws-ckpt", "init", "--workspace", "/my/workspace"]
 
     @patch("hermes.checkpoint_manager.subprocess.run")
+    def test_init_workspace_explicit_path_override(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        mgr = self._make("ws-default")
+        mgr.init_workspace(workspace="/resolved/ws")
+        args = mock_run.call_args[0][0]
+        assert args == ["ws-ckpt", "init", "--workspace", "/resolved/ws"]
+        assert mgr.config.workspace == "ws-default"
+
+    @patch("hermes.checkpoint_manager.subprocess.run")
     def test_create_checkpoint_success(self, mock_run):
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
         mgr = self._make("/ws")

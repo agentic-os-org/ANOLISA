@@ -187,12 +187,13 @@ class CheckpointManager:
     # High-level operations
     # ------------------------------------------------------------------
 
-    def init_workspace(self) -> CommandOutput:
+    def init_workspace(self, workspace: Optional[str] = None) -> CommandOutput:
         """Initialize a workspace for ws-ckpt management.
 
         Equivalent to: ws-ckpt init --workspace <ws>
         """
-        return self._run(["init", "--workspace", self._config.workspace])
+        target = workspace if workspace is not None else self._config.workspace
+        return self._run(["init", "--workspace", target])
 
     def create_checkpoint(
         self,
@@ -266,6 +267,14 @@ def get_manager() -> CheckpointManager:
 
 def resolve_workspace_path(workspace: str) -> str:
     """Resolve bare selectors through the daemon, preserving its registered path."""
+    if not isinstance(workspace, str) or not workspace.strip():
+        raise ValueError(
+            f"Cannot resolve workspace {workspace!r}: workspace path is empty."
+        )
+    if "\x00" in workspace:
+        raise ValueError(
+            f"Cannot resolve workspace {workspace!r}: workspace path contains NUL character."
+        )
     if workspace in (".", "..") or "/" in workspace or "\\" in workspace:
         return workspace
     try:
@@ -274,16 +283,24 @@ def resolve_workspace_path(workspace: str) -> str:
             raise ValueError(output.stderr or output.stdout)
         report = json.loads(output.stdout)
         entries = report.get("workspaces") if isinstance(report, dict) else None
+        resolved_path = (
+            entries[0].get("path")
+            if isinstance(entries, list)
+            and len(entries) == 1
+            and isinstance(entries[0], dict)
+            else None
+        )
         if (
-            not isinstance(entries, list)
-            or len(entries) != 1
-            or not isinstance(entries[0], dict)
-            or not isinstance(entries[0].get("path"), str)
-            or not Path(entries[0]["path"]).is_absolute()
+            not isinstance(resolved_path, str)
+            or not resolved_path.strip()
+            or "\x00" in resolved_path
+            or "\n" in resolved_path
+            or "\r" in resolved_path
+            or not Path(resolved_path).is_absolute()
         ):
             raise ValueError("expected one registered workspace with an absolute path")
-        return entries[0]["path"]
-    except (ValueError, TypeError) as error:
+        return resolved_path
+    except (OSError, ValueError, TypeError) as error:
         raise ValueError(
             f"Cannot resolve workspace {workspace!r}: {error}. "
             "Check daemon status or use the registered absolute path."
@@ -312,10 +329,13 @@ def cwd_inside_workspace(workspace: str) -> tuple[bool, str]:
         cwd = Path(os.getcwd()).resolve()
     except (FileNotFoundError, OSError):
         return False, ""
-    try:
-        ws_path = Path(workspace).resolve()
-    except (FileNotFoundError, OSError):
+    if not isinstance(workspace, str) or not workspace.strip():
         return False, str(cwd)
+    if "\x00" in workspace:
+        raise ValueError(
+            f"Cannot check workspace {workspace!r}: path contains NUL character."
+        )
+    ws_path = Path(workspace).resolve()
     return cwd == ws_path or ws_path in cwd.parents, str(cwd)
 
 

@@ -593,9 +593,9 @@ You can address a rollback by workspace ID or registered path. A bare selector
 If that lookup fails, the plugin skips the rollback. Check daemon status or
 use the registered absolute path.
 
-Hermes resolves the configured workspace ID at turn end only when automatic
-checkpoints are enabled and rollback suppression is pending. If the lookup
-fails, Hermes logs the error and still attempts that turn's checkpoint.
+When automatic checkpoints are enabled, Hermes resolves the configured workspace at session start and on each turn end. If the workspace is missing, cannot be resolved, or contains the current working directory, Hermes skips that snapshot and logs the reason. It treats a bare workspace ID as an ID throughout. On the next hook, Hermes checks again. Once the daemon can resolve the workspace and the current directory is outside it, snapshots resume without restarting Hermes.
+
+The classic CLI can show the skip diagnostic in its terminal. Gateway users can inspect the gateway logs and use `ws-ckpt-config view` to check whether automatic checkpoints are enabled in the running process. An explicit `autoCheckpoint: false` stays disabled.
 
 Using a registered path bypasses workspace ID lookups. The lookup and the operation
 are separate daemon requests. A workspace can be unregistered or
