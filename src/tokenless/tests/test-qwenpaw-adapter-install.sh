@@ -33,7 +33,7 @@ cat > "$QWENPAW_STUB" <<'STUBEOF'
 # Mimics `qwenpaw plugin ...`: copies the bundle, prompts on uninstall, and
 # exits 0 even on failure, exactly like the real CLI.
 set -euo pipefail
-log="$HOME/.qwenpaw/stub.log"
+log="${QWENPAW_STUB_LOG:-$HOME/.qwenpaw/stub.log}"
 printf '%s\n' "$*" >> "$log"
 printf 'WORKING_DIR=%s\n' "${QWENPAW_WORKING_DIR:-unset}" >> "$log"
 plugins="${QWENPAW_WORKING_DIR:-$HOME/.qwenpaw}/plugins"
@@ -104,6 +104,62 @@ run_probe() {
     HOME="$FAKE_HOME" QWENPAW_HOME="$FAKE_HOME/.qwenpaw" \
         ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" ANOLISA_SKIP_WHEEL_PREFLIGHT=0 "$@"
 }
+
+# Keep the host's HOME and adapter overrides out of these lifecycle cases.
+run_without_home() {
+    env -i PATH="$PATH" ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" ANOLISA_SKIP_WHEEL_PREFLIGHT=1 "$@"
+}
+
+for lifecycle in "$INSTALL_SH" "$UNINSTALL_SH"; do
+    for home_state in unset empty relative; do
+        home_env=()
+        case "$home_state" in
+            empty) home_env=(HOME=) ;;
+            relative) home_env=(HOME=relative) ;;
+        esac
+        status=0
+        report="$(cd "$SANDBOX" && run_without_home "${home_env[@]}" \
+            QWENPAW_BIN="$QWENPAW_STUB" ANOLISA_DRY_RUN=1 bash "$lifecycle" 2>&1)" || status=$?
+        if [ "$status" -eq 1 ] &&
+                [[ "$report" == *'Set QWENPAW_WORKING_DIR or COPAW_WORKING_DIR'*'absolute HOME'* ]] &&
+                [[ "$report" != *'DRY-RUN:'* && "$report" != *'unbound variable'* ]]; then
+            pass "${lifecycle##*/} explains how to proceed with $home_state HOME"
+        else
+            fail "${lifecycle##*/} mishandled $home_state HOME (exit $status): $report"
+        fi
+    done
+done
+
+for override in QWENPAW_WORKING_DIR COPAW_WORKING_DIR; do
+    working="$SANDBOX/$override work"
+    copied="$working/plugins/tokenless"
+    log="$SANDBOX/$override.log"
+    options=("$override=$working" "QWENPAW_STUB_LOG=$log")
+    if [ "$override" = QWENPAW_WORKING_DIR ]; then
+        options+=("COPAW_WORKING_DIR=$SANDBOX/ignored work" "QWENPAW_BIN=$QWENPAW_STUB")
+    else
+        options+=("QWENPAW_HOME=$FAKE_HOME/.qwenpaw")
+    fi
+    if run_without_home "${options[@]}" bash "$INSTALL_SH" >"$SANDBOX/$override-install.out" 2>&1 &&
+            cmp -s "$ADAPTER_DIR/qwenpaw/plugin.json" "$copied/plugin.json" &&
+            grep -Fqx "WORKING_DIR=$working" "$log"; then
+        pass "install uses $override with HOME unset"
+    else
+        fail "install did not use $override with HOME unset: $(cat "$SANDBOX/$override-install.out")"
+    fi
+
+    # Seed the uninstall case independently if installation failed.
+    if [ ! -e "$copied" ]; then
+        mkdir -p "$working/plugins"
+        cp -R "$ADAPTER_DIR/qwenpaw" "$copied"
+    fi
+    if run_without_home "${options[@]}" bash "$UNINSTALL_SH" >"$SANDBOX/$override-uninstall.out" 2>&1 &&
+            [ ! -e "$copied" ] && grep -Fqx 'plugin uninstall tokenless' "$log"; then
+        pass "uninstall uses $override with HOME unset"
+    else
+        fail "uninstall did not use $override with HOME unset: $(cat "$SANDBOX/$override-uninstall.out")"
+    fi
+done
 
 run bash "$DETECT_SH" >/dev/null 2>&1
 if [ "$?" -eq 1 ]; then

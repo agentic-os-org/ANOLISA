@@ -14,13 +14,28 @@ COMPONENT="${ANOLISA_COMPONENT:-tokenless}"
 ADAPTER_DIR="${ANOLISA_ADAPTER_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
 # Resolve the working directory like QwenPaw: QWENPAW_WORKING_DIR, else
 # COPAW_WORKING_DIR, else a legacy ~/.copaw, else ~/.qwenpaw.
+USER_HOME="${HOME:-}"
+case "$USER_HOME" in
+    /*) ;;
+    *) USER_HOME="" ;;
+esac
 QWENPAW_WORKING_DIR="${QWENPAW_WORKING_DIR:-${COPAW_WORKING_DIR:-}}"
 if [ -z "$QWENPAW_WORKING_DIR" ]; then
-    if [ -d "$HOME/.copaw" ]; then QWENPAW_WORKING_DIR="$HOME/.copaw"; else QWENPAW_WORKING_DIR="$HOME/.qwenpaw"; fi
+    if [ -z "$USER_HOME" ]; then
+        printf '[%s] ERROR: Set QWENPAW_WORKING_DIR or COPAW_WORKING_DIR, or provide an absolute HOME.\n' \
+            "$COMPONENT" >&2
+        exit 1
+    fi
+    if [ -d "$USER_HOME/.copaw" ]; then
+        QWENPAW_WORKING_DIR="$USER_HOME/.copaw"
+    else
+        QWENPAW_WORKING_DIR="$USER_HOME/.qwenpaw"
+    fi
 fi
 QWENPAW_BIN="${QWENPAW_BIN:-}"
 DRY_RUN="${ANOLISA_DRY_RUN:-0}"
-export PATH="${QWENPAW_HOME:-$HOME/.qwenpaw}/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+QWENPAW_HOME_DIR="${QWENPAW_HOME:-${USER_HOME:+$USER_HOME/.qwenpaw}}"
+export PATH="${QWENPAW_HOME_DIR:+$QWENPAW_HOME_DIR/bin:}${USER_HOME:+$USER_HOME/.local/bin:}/usr/local/bin:$PATH"
 
 PLUGIN_ID="tokenless"
 PLUGIN_SRC="$ADAPTER_DIR/qwenpaw"

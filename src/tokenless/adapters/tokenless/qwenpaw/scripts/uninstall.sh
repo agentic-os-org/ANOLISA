@@ -7,9 +7,25 @@ COMPONENT="${ANOLISA_COMPONENT:-tokenless}"
 # Resolve the working directory like QwenPaw: QWENPAW_WORKING_DIR, else
 # COPAW_WORKING_DIR, else a legacy ~/.copaw, else ~/.qwenpaw.
 PLUGIN_ID="tokenless"
+USER_HOME="${HOME:-}"
+case "$USER_HOME" in
+    /*) ;;
+    *) USER_HOME="" ;;
+esac
 QWENPAW_WORKING_DIR="${QWENPAW_WORKING_DIR:-${COPAW_WORKING_DIR:-}}"
 if [ -z "$QWENPAW_WORKING_DIR" ]; then
-    if [ -d "$HOME/.copaw" ]; then QWENPAW_WORKING_DIR="$HOME/.copaw"; other="$HOME/.qwenpaw"; else QWENPAW_WORKING_DIR="$HOME/.qwenpaw"; other="$HOME/.copaw"; fi
+    if [ -z "$USER_HOME" ]; then
+        printf '[%s] ERROR: Set QWENPAW_WORKING_DIR or COPAW_WORKING_DIR, or provide an absolute HOME.\n' \
+            "$COMPONENT" >&2
+        exit 1
+    fi
+    if [ -d "$USER_HOME/.copaw" ]; then
+        QWENPAW_WORKING_DIR="$USER_HOME/.copaw"
+        other="$USER_HOME/.qwenpaw"
+    else
+        QWENPAW_WORKING_DIR="$USER_HOME/.qwenpaw"
+        other="$USER_HOME/.copaw"
+    fi
     # ~/.copaw may have appeared or vanished since the plugin was installed:
     # prefer the default location that actually holds it.
     if [ ! -d "$QWENPAW_WORKING_DIR/plugins/$PLUGIN_ID" ] && [ -d "$other/plugins/$PLUGIN_ID" ]; then
@@ -18,7 +34,8 @@ if [ -z "$QWENPAW_WORKING_DIR" ]; then
 fi
 QWENPAW_BIN="${QWENPAW_BIN:-}"
 DRY_RUN="${ANOLISA_DRY_RUN:-0}"
-export PATH="${QWENPAW_HOME:-$HOME/.qwenpaw}/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+QWENPAW_HOME_DIR="${QWENPAW_HOME:-${USER_HOME:+$USER_HOME/.qwenpaw}}"
+export PATH="${QWENPAW_HOME_DIR:+$QWENPAW_HOME_DIR/bin:}${USER_HOME:+$USER_HOME/.local/bin:}/usr/local/bin:$PATH"
 
 PLUGIN_DST="${QWENPAW_WORKING_DIR%/}/plugins/${PLUGIN_ID}"
 PLUGIN_SRC="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
