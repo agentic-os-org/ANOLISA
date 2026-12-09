@@ -247,6 +247,7 @@ test-hooks: test-hook-scripts
 test-detect-scripts:
 	@echo "==> Testing tokenless adapter detectors (no external dependencies)..."
 	bash tests/test-detect-unset-home.sh
+	bash tests/test-openclaw-adapter-detect.sh
 
 test-claude-code-detect:
 	@echo "==> Testing claude-code detect.sh first-run retry..."
@@ -619,7 +620,7 @@ cosh-extension-uninstall: validate-adapter-layout
 
 openclaw-install: validate-adapter-layout
 	@echo "==> Installing tokenless OpenClaw plugin..."
-	@$(ADAPTER_ENV) ANOLISA_TARGET=openclaw bash "$(TOKENLESS_ADAPTER_DIR)/openclaw/scripts/detect.sh"
+	@$(ADAPTER_ENV) ANOLISA_TARGET=openclaw bash "$(TOKENLESS_ADAPTER_DIR)/openclaw/scripts/detect.sh" || test $$? -eq 1
 	@$(ADAPTER_ENV) ANOLISA_TARGET=openclaw bash "$(TOKENLESS_ADAPTER_DIR)/openclaw/scripts/install.sh"
 
 openclaw-uninstall: validate-adapter-layout
