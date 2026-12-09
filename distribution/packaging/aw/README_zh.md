@@ -93,3 +93,6 @@ python3 distribution/packaging/aw/sdk_candidate.py verify \
 提交生成的 SDK 制品打包入 `Source0`（`aw-<version>.tar.gz`），并跨所选工作区统一
 收敛 Cargo 离线依赖生成 `Source1`（`aw-<version>-vendor.tar.gz`），由
 `src/aw/packaging/rpm/aw.spec.in` 在 `rpmbuild` 阶段纯断网完成构建与契约自检。
+
+暂存工具先校验 spec，再发布源码归档、依赖归档、可选的校验清单和 spec。
+发布失败时会恢复上一套输出文件，可用相同参数重试。
