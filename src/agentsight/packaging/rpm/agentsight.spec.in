@@ -117,6 +117,14 @@ fi
 %{_datadir}/agentsight/adapters/dsh/
 
 %changelog
+* Wed Dec 09 2026 liyuqing <liyuqing@alibaba-inc.com> - 0.18.1-1
+- Preserve target credentials on agent restart and reject symlinks in trajectory scans
+- Reassemble split HTTP request headers and retain bounded pipelined exchanges
+- Retry failed tap reattachments and preserve Qoder sessions and wrapped SSE
+- Read historical session schemas and correct skill metrics and tool evidence
+- Keep overflow captures during graceful shutdown and retire stale UI reads
+- See CHANGELOG.md for the remaining fixes
+
 * Mon Dec 07 2026 liyuqing <liyuqing@alibaba-inc.com> - 0.18.0-1
 - Add trajectory match navigation, activity windows and collected subagent grouping
 - Preserve streamed tools, usage, completion times and terminal Responses output
