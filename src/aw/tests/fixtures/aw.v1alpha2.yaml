@@ -1,0 +1,4 @@
+apiVersion: aw/v1alpha2
+policies:
+  shell_scan: enforce
+  tool_output_compression: best_effort
