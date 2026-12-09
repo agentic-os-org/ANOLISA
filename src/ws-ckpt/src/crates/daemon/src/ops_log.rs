@@ -36,7 +36,7 @@ pub fn ops_name_from_request(req: &Request) -> Option<&'static str> {
         Request::Diff { .. } => Some("diff"),
         Request::List { .. } | Request::ListOrphans { .. } => Some("list"),
         // Each page is a daemon request, not the outcome of a complete CLI list.
-        Request::ListPage { .. } => Some("list_page"),
+        Request::ListPage { .. } | Request::ListPageReverse { .. } => Some("list_page"),
         Request::Config
         | Request::ReloadConfig
         | Request::ReloadGlobalConfig

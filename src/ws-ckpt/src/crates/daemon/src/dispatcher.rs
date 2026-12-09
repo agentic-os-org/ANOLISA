@@ -106,6 +106,7 @@ pub(crate) async fn dispatch_with_context(
         }
     }
 
+    let reverse_list = matches!(request, Request::ListPageReverse { .. });
     let result = match request {
         Request::Init { workspace } => match state.ensure_bootstrapped().await {
             Err(e) => Err(e),
@@ -217,6 +218,12 @@ pub(crate) async fn dispatch_with_context(
             workspace,
             limit,
             cursor,
+        }
+        | Request::ListPageReverse {
+            orphans_only,
+            workspace,
+            limit,
+            cursor,
         } => {
             if limit == 0 || limit > MAX_LIST_PAGE_ITEMS {
                 return Response::Error {
@@ -230,6 +237,7 @@ pub(crate) async fn dispatch_with_context(
                 limit as usize,
                 cursor.as_deref(),
                 orphans_only,
+                reverse_list,
             )
             .await
         }
