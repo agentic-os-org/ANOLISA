@@ -2,7 +2,6 @@
 
 use crate::{parse_value, Configuration, Error, ShortPolicy, Validator};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -156,7 +155,7 @@ impl ExpandedPolicy {
 
     /// SHA-256 of the expanded JSON bytes, equal to the effective runtime revision.
     pub fn effective_revision(&self) -> String {
-        format!("{:x}", Sha256::digest(&self.bytes))
+        aw_contracts::canonical::digest(&self.bytes)
     }
 
     /// Provider versions selected by the deployment for enabled capabilities.
@@ -302,7 +301,7 @@ impl ShortPolicy {
             configuration,
             bytes,
             source_sha256: self.source_sha256(),
-            mapping_sha256: format!("{:x}", Sha256::digest(mapping_bytes)),
+            mapping_sha256: aw_contracts::canonical::digest(&mapping_bytes),
             provider_versions,
         })
     }

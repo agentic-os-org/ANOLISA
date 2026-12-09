@@ -55,6 +55,19 @@ Choose your integration path:
   application natively, and attach with `aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID`
   ([Deployment Descriptor](#deployment-descriptor)).
 
+For an `aw/v1alpha2` policy, add `--write-config /absolute/aw-effective.json` to
+`aw config descriptor`. After admission succeeds, AW writes the exact expanded
+JSON as a new private file. Pass that file as the SDK's `configFile` /
+`config_file`; its bytes match `configuration_sha256`, including Provider private
+configuration required by registration. Keep it private and regenerate it with
+the descriptor. The Descriptor itself still omits Provider parameters.
+
+```bash
+aw config descriptor --config /absolute/aw.yaml --agent pi \
+  --profile pi-worker-hooks --write-config /absolute/aw-effective.json \
+  > /absolute/aw-pi.descriptor.json
+```
+
 ## Configuration-driven Qoder integration
 
 Install `@anolisa/aw-sdk` together with the optional `@anolisa/aw-sdk-qoder`

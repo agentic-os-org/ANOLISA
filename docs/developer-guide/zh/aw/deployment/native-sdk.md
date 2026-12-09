@@ -183,6 +183,18 @@ Qoder bridge 和[配置式 QwenPaw 插件](python-sdk.md#安装与接入)复用�
 通用 `adapter: sdk` 目标未配置内置 Profile 时，运行 `aw config descriptor`
 并指定 `--profile application-hooks`，使用公共 `aw-hook-source/v1` 应用能力上限。
 
+对于 `aw/v1alpha2` 策略，在 `aw config descriptor` 中加入
+`--write-config /absolute/aw-effective.json`。准入成功后，AW 将精确展开 JSON
+写为新的私有文件。SDK 的 `configFile`／`config_file` 使用该文件，其字节与
+`configuration_sha256` 一致，并携带注册所需的 Provider 私有配置。请私有保存，
+并与 Descriptor 一起重新生成。Descriptor 本身仍不包含 Provider 参数。
+
+```bash
+aw config descriptor --config /absolute/aw.yaml --agent pi \
+  --profile pi-worker-hooks --write-config /absolute/aw-effective.json \
+  > /absolute/aw-pi.descriptor.json
+```
+
 ## 内置插桩 Profile
 
 已有 MCP 客户端可通过内置 Profile 接入工具策略，无需修改应用调用点。在应用环境中安装
