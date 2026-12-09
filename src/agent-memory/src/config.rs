@@ -60,10 +60,9 @@ pub struct MemoryConfig {
     /// Consolidation: auto-extract facts from session audit logs on shutdown.
     #[serde(default)]
     pub consolidation: ConsolidationConfig,
-    /// Snapshot artefact reclaim: at mount open, remove orphaned snapshot
-    /// artefacts (stale `*.partial`, sidecar-less `*.tar.gz`, orphan
-    /// `*.json`) older than `min_artifact_age_secs`. The age guard keeps
-    /// an in-flight snapshot from another process out of the sweep.
+    /// At mount open, reclaim orphaned snapshot artefacts and atomic-write
+    /// staging files older than `min_artifact_age_secs`. The age guard
+    /// protects recent staging files from other processes.
     #[serde(default)]
     pub snapshot_reclaim: SnapshotReclaimConfig,
     /// Agent memory scope: "shared" (default, all agents see all memories),
@@ -213,8 +212,8 @@ pub struct SnapshotReclaimConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Minimum artefact age before it is eligible for removal, in seconds.
-    /// Default: 86400 (24 h) — an in-flight snapshot in another process is
-    /// never older than this while its writer is alive.
+    /// Default: 86400 (24 h). This gives snapshot and atomic-write staging
+    /// files time to be published before another process can reclaim them.
     #[serde(default = "default_reclaim_min_age_secs")]
     pub min_artifact_age_secs: u64,
 }
@@ -233,10 +232,9 @@ fn default_reclaim_min_age_secs() -> u64 {
 }
 
 /// Hard floor for `[memory.snapshot_reclaim].min_artifact_age_secs`. The
-/// age guard is the only protection an in-flight snapshot in another
-/// process has — there is no lock or pid file on the snapshot write — so
-/// a value below one minute must never reach the sweeper. TOML rejects it
-/// at startup (`validate`); the env override ignores it with a warning.
+/// age guard protects in-flight snapshots and atomic writes from another
+/// process's sweep. TOML rejects values below one minute at startup
+/// (`validate`), and the environment override ignores them with a warning.
 /// Single source of truth for both paths and for the docs' "60 s floor".
 pub const MIN_ARTIFACT_AGE_FLOOR: u64 = 60;
 
