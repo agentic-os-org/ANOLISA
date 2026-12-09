@@ -122,6 +122,69 @@ def test_solve_rate_infers_the_literal_run_root(
     assert_target_cells(solve_rate_cells(tmp_path, str(collected / evals_suffix)))
 
 
+@pytest.mark.parametrize(
+    ("exit_field", "scored"),
+    [
+        pytest.param({"attempt_exit": 1}, False, id="failed-arm"),
+        pytest.param({"attempt_exit": False}, False, id="invalid-boolean-status"),
+        pytest.param({"attempt_exit": None}, False, id="null-status"),
+        pytest.param({"attempt_exit": "0"}, False, id="string-status"),
+        pytest.param({"attempt_exit": -1}, False, id="negative-status"),
+        pytest.param({"attempt_exit": 0.0}, False, id="float-status"),
+        pytest.param({"attempt_exit": 0}, True, id="successful-arm"),
+        pytest.param({}, True, id="legacy-selection"),
+    ],
+)
+def test_no_predictions_respects_arm_exit(tmp_path, exit_field, scored):
+    arm = tmp_path / "host1/out/repeat-1/arm-a"
+    write_json(
+        arm / "run/run_metadata.json",
+        {"instance_ids": ["previous-attempt"], "ended_at": "2026-12-01T00:00:00Z"},
+    )
+    write_json(
+        arm / "selection.json",
+        {"instance_ids": ["current-case"], "attempt_complete": True, **exit_field},
+    )
+
+    cell = solve_rate_cells(tmp_path, str(tmp_path))["repeat1-arma"]
+    assert cell["selected"] == 1
+    assert cell["resolved"] == 0
+    assert cell["evaluation_complete"] is scored
+    assert cell["solve_rate_pct"] == (0.0 if scored else None)
+    assert cell["unscored_ids"] == ([] if scored else ["current-case"])
+
+
+@pytest.mark.parametrize("exit_status", [0, 1])
+def test_verified_score_takes_precedence_over_arm_exit(tmp_path, exit_status):
+    seed_run_tree(tmp_path, tmp_path, "target")
+    write_json(
+        tmp_path / "host1/out/repeat-1/arm-a/selection.json",
+        {
+            "instance_ids": ["target-solved", "target-timeout"],
+            "attempt_complete": True,
+            "attempt_exit": exit_status,
+        },
+    )
+
+    cells = solve_rate_cells(tmp_path, str(tmp_path))
+    assert_target_cells(cells)
+    assert cells["repeat1-arma"]["hosts_scored"] == 1
+    assert cells["repeat1-arma"]["evaluation_complete"] is True
+
+
+@pytest.mark.parametrize("ended_at", [None, "2026-12-01T00:00:00Z"])
+def test_metadata_only_completion_uses_end_time(tmp_path, ended_at):
+    metadata = {"instance_ids": ["current-case"], "attempt_complete": True}
+    if ended_at:
+        metadata["ended_at"] = ended_at
+    write_json(tmp_path / "host1/out/repeat-1/arm-a/run/run_metadata.json", metadata)
+
+    cell = solve_rate_cells(tmp_path, str(tmp_path))["repeat1-arma"]
+    assert cell["selected"] == 1
+    assert cell["evaluation_complete"] is bool(ended_at)
+    assert cell["solve_rate_pct"] == (0.0 if ended_at else None)
+
+
 @pytest.mark.parametrize("layout", ["collected", "separate"])
 @pytest.mark.parametrize("other", ["awaiting-score", "no-predictions", "newer-selection"])
 def test_run_metadata_keeps_unscored_shards_in_the_pooled_rate(tmp_path, layout, other):
