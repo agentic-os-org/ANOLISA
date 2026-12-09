@@ -371,7 +371,7 @@ fn is_spinner(line: &str) -> bool {
             .all(|character| ('\u{2800}'..='\u{28ff}').contains(&character))
 }
 
-fn is_pytest_summary(line: &str, lower: &str) -> bool {
+pub(super) fn is_pytest_summary(line: &str, lower: &str) -> bool {
     lower.contains(" in ")
         && [
             " passed", " failed", " skipped", " xfailed", " xpassed", " error",

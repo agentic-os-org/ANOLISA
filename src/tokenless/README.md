@@ -48,6 +48,9 @@ prefixes without Stash while preserving failed tasks, warnings, and record order
 [Gradle build output](../../docs/user-guide/en/tokenless/index.md#gradle-build-output)
 for scope boundaries, output reconstruction, and validation limits.
 
+Verbose pytest output reaching PostTool can share repeated test module paths when Stash is unavailable.
+See [pytest verbose output](../../docs/user-guide/en/tokenless/index.md#pytest-verbose-output) for the lossless format and supported host output.
+
 CTest output reaching PostTool can share repeated `/` and `::` test-name prefixes and
 dot-leader padding across both serial `Start`/result blocks and `-j` parallel interleaved
 streams without Stash while preserving failing tests, diagnostics, summaries, and record

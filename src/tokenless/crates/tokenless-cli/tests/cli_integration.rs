@@ -2695,6 +2695,82 @@ fn compress_post_tool_reduces_and_restores_build_logs() {
 }
 
 #[test]
+fn pytest_post_tool_respects_recovery_capabilities_on_captured_output() {
+    let fixture = TempDataDir::new().unwrap();
+    let captures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tokenless-compressors/tests/fixtures/build_logs/pytest_verbose");
+    let native = std::fs::read_to_string(captures.join("passing-verbose.txt")).unwrap();
+    let golden = std::fs::read_to_string(captures.join("passing-verbose.expected.txt")).unwrap();
+    let command = "python -m pytest -vv --color=no";
+    let content = format!("$ {command}\n{native}Exit code: 0");
+    let expected = format!("$ {command}\n{golden}Exit code: 0");
+    for recovery in ["none", "shell"] {
+        let mut request: serde_json::Value =
+            serde_json::from_str(&build_log_request(&content, "success", "pytest-verbose"))
+                .unwrap();
+        request["input"]["command"] = serde_json::json!(command);
+        request["input"]["exit_code"] = serde_json::json!(0);
+        request["input"]["capabilities"]["recovery"] = serde_json::json!({"kind": recovery});
+        let output = spawn_with_stdin(
+            fixture
+                .command()
+                .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+                .env("TOKENLESS_STATS_ENABLED", "0")
+                .env("TOKENLESS_SLS_ENABLED", "0"),
+            &["compress"],
+            &request.to_string(),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let result = &response["result"];
+        assert_eq!(result["disposition"], "applied");
+        assert_eq!(result["content_type"], "build_log");
+        assert_eq!(
+            result["applied_operations"],
+            serde_json::json!(["build_log_reduction"])
+        );
+        let compact = result["output"].as_str().unwrap();
+        if recovery == "none" {
+            assert_eq!(result["recoverability"], "lossless");
+            assert_eq!(result["stash_keys"], serde_json::json!([]));
+            assert_eq!(compact, expected);
+            continue;
+        }
+        assert_eq!(result["recoverability"], "retrievable");
+        let keys = result["stash_keys"].as_array().unwrap();
+        assert!(!keys.is_empty());
+        assert!(!compact.contains("Pytest PASSED records"));
+        let mut recovered = String::new();
+        for line in compact.split_inclusive('\n') {
+            if let Some(key) = extract_hash(line) {
+                let retrieve = serde_json::json!({
+                    "protocol_version": 2,
+                    "operation": "retrieve",
+                    "attribution": request["attribution"],
+                    "input": { "hash_or_marker": key, "visible_markers": keys },
+                });
+                let response =
+                    spawn_with_stdin(&mut fixture.command(), &["compress"], &retrieve.to_string());
+                assert!(
+                    response.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&response.stderr)
+                );
+                let restored: serde_json::Value = serde_json::from_slice(&response.stdout).unwrap();
+                recovered.push_str(restored["result"]["payload"].as_str().unwrap());
+            } else {
+                recovered.push_str(line);
+            }
+        }
+        assert_eq!(recovered, content);
+    }
+}
+
+#[test]
 fn compress_post_tool_unittest_logs_preserve_summary_and_recover_original() {
     let fixture = TempDataDir::new().unwrap();
     let mut content = (0..83)
