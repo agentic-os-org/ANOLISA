@@ -1539,6 +1539,114 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
             rejected_with_context["hookSpecificOutput"]["additionalContext"], heavy_context
         )
 
+    def test_qwenwork_data_sourced_exit_code_classifies_as_error(self):
+        # Issue #11551: a non-zero exit code reported on the top-level host
+        # payload (`data`) rather than inside `tool_response` must classify
+        # the result as an error instead of success.
+        adapters_dir = os.path.normpath(
+            os.path.join(os.path.dirname(__file__), os.pardir, "adapters", "tokenless")
+        )
+        hooks_dir = os.path.join(adapters_dir, "common", "hooks")
+        sys.path.insert(0, hooks_dir)
+        sys.path.insert(0, adapters_dir)
+        try:
+            import hook_dispatch
+            import result_utils
+
+            qwenwork = hook_dispatch.load_adapter("qwenwork")
+        finally:
+            sys.path.remove(adapters_dir)
+            sys.path.remove(hooks_dir)
+
+        for payload in (
+            {"tool_name": "Shell", "tool_response": "plain stdout", "returncode": 7},
+            {"tool_name": "Shell", "tool_response": {"stdout": "ok"}, "returncode": 7},
+        ):
+            res = qwenwork.response(payload)
+            _, code, _ = result_utils.post_tool_payload_fields(res, payload)
+            self.assertEqual((res.status, res.exit_code, code), ("error", 7, 7))
+
+        # Host data is authoritative over a JSON-like string stdout: a data
+        # code of 0 beats a decoded 7, and a data code of 7 beats a decoded 0.
+        res = qwenwork.response(
+            {
+                "tool_name": "Shell",
+                "tool_response": json.dumps({"exit_code": 7, "stdout": "x"}),
+                "exit_code": 0,
+            }
+        )
+        self.assertEqual((res.status, res.exit_code), ("success", 0))
+        res = qwenwork.response(
+            {
+                "tool_name": "Shell",
+                "tool_response": json.dumps({"exit_code": 0, "stdout": "x"}),
+                "returncode": 7,
+            }
+        )
+        self.assertEqual((res.status, res.exit_code), ("error", 7))
+
+        # Non-shell tools stay isolated from data-sourced exit codes, and
+        # interrupted/denied precedence is untouched.
+        res = qwenwork.response(
+            {"tool_name": "Read", "tool_response": "text", "returncode": 7}
+        )
+        self.assertEqual((res.status, res.exit_code), ("success", None))
+        for host_status in ("interrupted", "denied"):
+            res = qwenwork.response(
+                {
+                    "tool_name": "Shell",
+                    "tool_response": "x",
+                    "status": host_status,
+                    "returncode": 7,
+                }
+            )
+            self.assertEqual(res.status, host_status)
+
+        # A string exit code inside the decoded process still classifies as
+        # an error, as before.
+        res = qwenwork.response(
+            {"tool_name": "Shell", "tool_response": {"exit_code": "1", "stdout": "x"}}
+        )
+        self.assertEqual(res.status, "error")
+
+    def test_qwenwork_returncode_aliases_keep_text_slot(self):
+        adapters_dir = os.path.normpath(
+            os.path.join(os.path.dirname(__file__), os.pardir, "adapters", "tokenless")
+        )
+        hooks_dir = os.path.join(adapters_dir, "common", "hooks")
+        sys.path.insert(0, hooks_dir)
+        sys.path.insert(0, adapters_dir)
+        try:
+            import hook_dispatch
+
+            qwenwork = hook_dispatch.load_adapter("qwenwork")
+        finally:
+            sys.path.remove(adapters_dir)
+            sys.path.remove(hooks_dir)
+
+        long_out = "x" * 300
+        # Envelopes using the returncode aliases are replaceable like the
+        # documented exit_code/exitCode spellings.
+        for key in ("returncode", "return_code"):
+            slot = qwenwork._replaceable_shell_slot(
+                {"stdout": long_out, "stderr": "", key: 0}, "success"
+            )
+            self.assertEqual(slot, ("stdout", long_out))
+        # Conflicting exit-code values and non-string sibling streams are
+        # not replaceable.
+        self.assertIsNone(
+            qwenwork._replaceable_shell_slot(
+                {"stdout": long_out, "stderr": "", "exitCode": 0, "returncode": 7},
+                "error",
+            )
+        )
+        self.assertIsNone(
+            qwenwork._replaceable_shell_slot(
+                {"stdout": long_out, "stderr": {"lines": []}, "exitCode": 0},
+                "success",
+            )
+        )
+
     def test_qwenwork_unfaithful_envelopes_and_errors_preserve_native_output(self):
         long_out = "build output line\n" * 30
         with tempfile.TemporaryDirectory() as force_dir:
