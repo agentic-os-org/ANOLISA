@@ -1,0 +1,250 @@
+TAP version 13
+# Subtest: serializes job state and keeps item order 01
+ok 1 - serializes job state and keeps item order 01
+  ---
+  duration_ms: 2.037
+  ...
+# Subtest: serializes job state and keeps item order 02
+ok 2 - serializes job state and keeps item order 02
+  ---
+  duration_ms: 0.2054
+  ...
+# Subtest: serializes job state and keeps item order 03
+ok 3 - serializes job state and keeps item order 03
+  ---
+  duration_ms: 0.1604
+  ...
+# Subtest: serializes job state and keeps item order 04
+ok 4 - serializes job state and keeps item order 04
+  ---
+  duration_ms: 0.1324
+  ...
+# Subtest: serializes job state and keeps item order 05
+ok 5 - serializes job state and keeps item order 05
+  ---
+  duration_ms: 0.1467
+  ...
+# Subtest: serializes job state and keeps item order 06
+ok 6 - serializes job state and keeps item order 06
+  ---
+  duration_ms: 0.1376
+  ...
+# Subtest: serializes job state and keeps item order 07
+ok 7 - serializes job state and keeps item order 07
+  ---
+  duration_ms: 0.2011
+  ...
+# Subtest: serializes job state and keeps item order 08
+ok 8 - serializes job state and keeps item order 08
+  ---
+  duration_ms: 1.1528
+  ...
+# Subtest: serializes job state and keeps item order 09
+ok 9 - serializes job state and keeps item order 09
+  ---
+  duration_ms: 0.3093
+  ...
+# Subtest: serializes job state and keeps item order 10
+ok 10 - serializes job state and keeps item order 10
+  ---
+  duration_ms: 0.2525
+  ...
+# Subtest: serializes job state and keeps item order 11
+ok 11 - serializes job state and keeps item order 11
+  ---
+  duration_ms: 0.1468
+  ...
+# Subtest: serializes job state and keeps item order 12
+ok 12 - serializes job state and keeps item order 12
+  ---
+  duration_ms: 0.12
+  ...
+# Subtest: serializes job state and keeps item order 13
+ok 13 - serializes job state and keeps item order 13
+  ---
+  duration_ms: 0.108
+  ...
+# Subtest: serializes job state and keeps item order 14
+ok 14 - serializes job state and keeps item order 14
+  ---
+  duration_ms: 0.2428
+  ...
+# Subtest: serializes job state and keeps item order 15
+ok 15 - serializes job state and keeps item order 15
+  ---
+  duration_ms: 0.1918
+  ...
+# Subtest: serializes job state and keeps item order 16
+ok 16 - serializes job state and keeps item order 16
+  ---
+  duration_ms: 0.2337
+  ...
+# Subtest: serializes job state and keeps item order 17
+ok 17 - serializes job state and keeps item order 17
+  ---
+  duration_ms: 0.1721
+  ...
+# Subtest: serializes job state and keeps item order 18
+ok 18 - serializes job state and keeps item order 18
+  ---
+  duration_ms: 0.2223
+  ...
+# Subtest: serializes job state and keeps item order 19
+ok 19 - serializes job state and keeps item order 19
+  ---
+  duration_ms: 0.1511
+  ...
+# Subtest: serializes job state and keeps item order 20
+ok 20 - serializes job state and keeps item order 20
+  ---
+  duration_ms: 0.1818
+  ...
+# Subtest: serializes job state and keeps item order 21
+ok 21 - serializes job state and keeps item order 21
+  ---
+  duration_ms: 0.1166
+  ...
+# Subtest: serializes job state and keeps item order 22
+ok 22 - serializes job state and keeps item order 22
+  ---
+  duration_ms: 0.0971
+  ...
+# Subtest: serializes job state and keeps item order 23
+ok 23 - serializes job state and keeps item order 23
+  ---
+  duration_ms: 0.0891
+  ...
+# Subtest: serializes job state and keeps item order 24
+ok 24 - serializes job state and keeps item order 24
+  ---
+  duration_ms: 0.106
+  ...
+# Subtest: serializes job state and keeps item order 25
+ok 25 - serializes job state and keeps item order 25
+  ---
+  duration_ms: 0.084
+  ...
+# Subtest: serializes job state and keeps item order 26
+ok 26 - serializes job state and keeps item order 26
+  ---
+  duration_ms: 0.1019
+  ...
+# Subtest: serializes job state and keeps item order 27
+ok 27 - serializes job state and keeps item order 27
+  ---
+  duration_ms: 0.0845
+  ...
+# Subtest: serializes job state and keeps item order 28
+ok 28 - serializes job state and keeps item order 28
+  ---
+  duration_ms: 0.1032
+  ...
+# Subtest: serializes job state and keeps item order 29
+ok 29 - serializes job state and keeps item order 29
+  ---
+  duration_ms: 0.0989
+  ...
+# Subtest: serializes job state and keeps item order 30
+ok 30 - serializes job state and keeps item order 30
+  ---
+  duration_ms: 0.2187
+  ...
+# Subtest: serializes job state and keeps item order 31
+ok 31 - serializes job state and keeps item order 31
+  ---
+  duration_ms: 0.0875
+  ...
+# Subtest: serializes job state and keeps item order 32
+ok 32 - serializes job state and keeps item order 32
+  ---
+  duration_ms: 0.0871
+  ...
+# Subtest: serializes job state and keeps item order 33
+ok 33 - serializes job state and keeps item order 33
+  ---
+  duration_ms: 0.1846
+  ...
+# Subtest: serializes job state and keeps item order 34
+ok 34 - serializes job state and keeps item order 34
+  ---
+  duration_ms: 0.0884
+  ...
+# Subtest: serializes job state and keeps item order 35
+ok 35 - serializes job state and keeps item order 35
+  ---
+  duration_ms: 0.0813
+  ...
+# Subtest: serializes job state and keeps item order 36
+ok 36 - serializes job state and keeps item order 36
+  ---
+  duration_ms: 0.0816
+  ...
+# Subtest: serializes job state and keeps item order 37
+ok 37 - serializes job state and keeps item order 37
+  ---
+  duration_ms: 0.0905
+  ...
+# Subtest: serializes job state and keeps item order 38
+ok 38 - serializes job state and keeps item order 38
+  ---
+  duration_ms: 0.0873
+  ...
+# Subtest: serializes job state and keeps item order 39
+ok 39 - serializes job state and keeps item order 39
+  ---
+  duration_ms: 0.0784
+  ...
+# Subtest: serializes job state and keeps item order 40
+ok 40 - serializes job state and keeps item order 40
+  ---
+  duration_ms: 0.0783
+  ...
+# Subtest: serializes job state and keeps item order 41
+ok 41 - serializes job state and keeps item order 41
+  ---
+  duration_ms: 0.0763
+  ...
+# Subtest: serializes job state and keeps item order 42
+ok 42 - serializes job state and keeps item order 42
+  ---
+  duration_ms: 0.6071
+  ...
+# Subtest: serializes job state and keeps item order 43
+ok 43 - serializes job state and keeps item order 43
+  ---
+  duration_ms: 0.1028
+  ...
+# Subtest: serializes job state and keeps item order 44
+ok 44 - serializes job state and keeps item order 44
+  ---
+  duration_ms: 0.1511
+  ...
+# Subtest: serializes job state and keeps item order 45
+ok 45 - serializes job state and keeps item order 45
+  ---
+  duration_ms: 0.1573
+  ...
+# Subtest: serializes job state and keeps item order 46
+ok 46 - serializes job state and keeps item order 46
+  ---
+  duration_ms: 0.1051
+  ...
+# Subtest: serializes job state and keeps item order 47
+ok 47 - serializes job state and keeps item order 47
+  ---
+  duration_ms: 0.0829
+  ...
+# Subtest: serializes job state and keeps item order 48
+ok 48 - serializes job state and keeps item order 48
+  ---
+  duration_ms: 0.0995
+  ...
+1..48
+# tests 48
+# suites 0
+# pass 48
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 170.0791

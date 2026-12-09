@@ -587,6 +587,27 @@ token 数的输出保持原样；若没有可应用的 Gradle 布局编辑，带
 与恢复通道可用时仍可使用既有的 `retrievable` 通用进度缩减。除非宿主显式传入 `exit_code`（进入 Level E1 透传或经事实守卫的 Level E2 压缩），否则 `Tool Error` 继续保持原文；
 PreTool RTK 命令改写行为不变。
 
+### Node.js TAP 测试输出
+
+Tokenless 通过 PostTool 的 `build_log_reduction` 操作压缩 Node.js TAP 日志中连续通过的测试。
+对于符合内置报告器格式的完整日志，压缩后的每条 JSON 记录保留测试编号、原始 `duration_ms`
+文本和名称。展开每条记录时，将保存的字段填入下方模板，并使用压缩块的换行符。
+块头末尾的 `{"rows":N}` 表示只需展开紧随其后的 N 行。压缩保留前置命令回显、TAP 摘要后的文本、
+以及原始输出是否以换行符结尾。
+
+```text
+# Subtest: NAME
+ok NUMBER - NAME
+  ---
+  duration_ms: DURATION
+  type: 'test'
+  ...
+```
+
+如果压缩块以 `Node TAP passing tests without type lines` 开头，耗时行后直接接 `...`。
+
+失败诊断、嵌套结果、跳过和 TODO 标记以及 TAP 汇总会原样保留，恢复等级为 `lossless`。
+
 ### CTest 测试输出
 
 已识别的成功原生 CTest 输出会通过现有 PostTool 内容路由压紧连续的非失败测试进度段，沿用

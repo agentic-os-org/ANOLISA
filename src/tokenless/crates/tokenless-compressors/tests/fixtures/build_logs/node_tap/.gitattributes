@@ -1,0 +1,2 @@
+*.txt text eol=lf whitespace=-blank-at-eol
+*.mjs text eol=lf

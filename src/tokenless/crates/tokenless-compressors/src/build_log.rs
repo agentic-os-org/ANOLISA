@@ -7,6 +7,7 @@ mod classify;
 mod ctest;
 mod gradle;
 mod maven;
+mod node_tap;
 mod pnpm;
 mod scope;
 mod template;
@@ -414,6 +415,7 @@ fn render_marker(
 
 #[derive(Debug, Clone, Copy)]
 enum Stage1Selection {
+    NodeTap,
     Pnpm,
     Maven,
     Gradle,
@@ -542,6 +544,10 @@ fn plan_stage1(
             };
             Stage1Plan { layouts, residual }
         }
+        DetectedRoute::Stage1(Stage1Selection::NodeTap) => Stage1Plan {
+            layouts: node_tap::plan(lines, diagnostic_mask),
+            residual: ResidualPolicy::KeepResidual,
+        },
         DetectedRoute::Stage1(Stage1Selection::Vitest) => {
             let plan = vitest::plan(lines, mode);
             Stage1Plan {
@@ -713,7 +719,9 @@ fn detect_log_with_mode(input: &str, mode: BuildLogMode) -> DetectedLog {
             line.pop();
         }
     }
-    let route = if pnpm::detect(&sample) {
+    let route = if node_tap::detect(&sample) {
+        Some(DetectedRoute::Stage1(Stage1Selection::NodeTap))
+    } else if pnpm::detect(&sample) {
         Some(DetectedRoute::Stage1(Stage1Selection::Pnpm))
     } else if maven {
         Some(DetectedRoute::Stage1(Stage1Selection::Maven))
