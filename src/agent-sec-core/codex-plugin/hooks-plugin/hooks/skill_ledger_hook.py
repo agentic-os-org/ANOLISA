@@ -168,10 +168,16 @@ def _find_project_root(cwd: Path) -> Path:
 def _skill_roots(cwd: str) -> list[Path]:
     """Return known Codex skill root directories.
 
-    Mirrors Codex's skill_roots logic (loader.rs):
+    Mirrors Codex's default skill_roots logic (loader.rs):
     - Repo level: every .agents/skills/ from project root down to cwd
     - User level: $CODEX_HOME/skills/ and $HOME/.agents/skills/
     - System level: /etc/codex/skills/
+
+    This is the default subset, not every upstream discovery source: plugin
+    skills and extra configured roots are not enumerated here. ANOLISA data
+    roots (/usr/share/anolisa/skills, /usr/local/share/anolisa/skills,
+    $XDG_DATA_HOME/anolisa/skills) are not added as default roots, though an
+    explicit $CODEX_HOME or a symlinked root can still make one discoverable.
     """
     cwd_path = Path(cwd).resolve()
     project_root = _find_project_root(cwd_path)
