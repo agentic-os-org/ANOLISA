@@ -144,7 +144,7 @@ pub(super) fn launch(
     mut command: CommandSpec,
     shutdown_grace: Duration,
 ) -> Result<Exit> {
-    args.check(&["--config", "--agent"], true)?;
+    args.check(&["--config", "--agent", "--binding"], true)?;
     let deployment = compile(input)?;
     let descriptor = &deployment.descriptor;
     let configuration = Path::new(args.required("--config")?);

@@ -70,13 +70,16 @@ fn native_plans_preserve_qoder_parallelism_and_qwenpaw_onion_order() {
             .collect::<Vec<_>>(),
         ["observe", "user", "compress"]
     );
-    assert!(plan(
+    let qoder = plan(
         &document("qoder"),
         "target",
         &steps("tool.after", true),
-        "tool.after"
+        "tool.after",
     )
-    .is_err());
+    .unwrap();
+    assert!(qoder.replacement);
+    assert_eq!(qoder.groups.len(), 3);
+    assert!(qoder.groups.iter().all(|group| group.len() == 1));
 }
 
 #[test]

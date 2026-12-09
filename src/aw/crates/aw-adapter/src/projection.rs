@@ -60,9 +60,21 @@ fn result<'a>(adapter: &str, native: &'a Value) -> &'a Value {
     }
 }
 
+fn text_slot<'a>(
+    adapter: &str,
+    native: &Value,
+    result: &'a Value,
+) -> Option<(&'static str, &'a str)> {
+    let (pointer, text) = candidate_text_slot(adapter, native, result)?;
+    super::adapter::catalog::policy(adapter)?
+        .result_pointers
+        .contains(&pointer)
+        .then_some((pointer, text))
+}
+
 // Only one text block is replaceable: media and multiple blocks retain their
 // native structure and ordering. Qoder/Hermes also expose whole string slots.
-fn text_slot<'a>(
+fn candidate_text_slot<'a>(
     adapter: &str,
     native: &Value,
     result: &'a Value,

@@ -55,13 +55,79 @@ pub enum Policy<'a> {
 /// No template executes user commands or starts a Provider during generation.
 /// Native compatibility is checked by `aw run`; configuration creation never invokes a model.
 pub fn configure(settings: &Settings<'_>) -> Result<()> {
-    configure_using(settings, paths::write_private)
+    configure_using(settings, paths::write_private, false)
+}
+
+/// Create a short user policy and its generated deployment binding.
+///
+/// The existing template still supplies target argv, Provider programs and backend
+/// locations. Only versioned capabilities declared by that template are enabled.
+pub fn configure_short(settings: &Settings<'_>) -> Result<()> {
+    let binding_path = settings.config.with_extension("deployment.json");
+    let capabilities = match &settings.policy {
+        Policy::None => Value::Object(Default::default()),
+        Policy::Template { definition, .. } => definition
+            .get("capabilities")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Default::default())),
+        Policy::Command { .. } => {
+            return Err(crate::Error::Invalid(
+                "custom command Hooks retain aw/v1alpha1 configuration".into(),
+            ));
+        }
+    };
+    let shell = capabilities.get("shell_scan").is_some();
+    let compression = capabilities.get("tool_output_compression").is_some();
+    configure_using(
+        settings,
+        |config, yaml| {
+            let mut bound = aw_config::parse_value(yaml)
+                .map_err(|error| crate::Error::Invalid(error.to_string()))?;
+            require(
+                capabilities.as_object().is_some_and(|capabilities| {
+                    !capabilities.is_empty() || bound["spec"]["events"] == serde_json::json!({})
+                }),
+                "short policy templates must declare their enabled capabilities",
+            )?;
+            bound["spec"]["events"] = Value::Object(Default::default());
+            let deployment = serde_json::json!({
+                "apiVersion":"aw-deployment/v1alpha1",
+                "configuration":bound,
+                "capabilities":capabilities,
+            });
+            let mut deployment_bytes = serde_json::to_vec_pretty(&deployment)?;
+            deployment_bytes.push(b'\n');
+            aw_config::Deployment::parse(&deployment_bytes)
+                .map_err(|error| crate::Error::Invalid(error.to_string()))?;
+            let mut policy = if shell || compression {
+                b"apiVersion: aw/v1alpha2\npolicies:\n".to_vec()
+            } else {
+                b"apiVersion: aw/v1alpha2\npolicies: {}\n".to_vec()
+            };
+            if shell {
+                policy.extend_from_slice(b"  shell_scan: enforce\n");
+            }
+            if compression {
+                policy.extend_from_slice(b"  tool_output_compression: best_effort\n");
+            }
+            aw_config::ShortPolicy::parse(&policy)
+                .map_err(|error| crate::Error::Invalid(error.to_string()))?;
+            paths::write_private(&binding_path, &deployment_bytes)?;
+            if let Err(error) = paths::write_private(config, &policy) {
+                let _ = std::fs::remove_file(&binding_path);
+                return Err(error);
+            }
+            Ok(())
+        },
+        true,
+    )
 }
 
 /// Hold package read ownership through configuration validation and publication.
 pub(crate) fn configure_using(
     settings: &Settings<'_>,
     publish: impl FnOnce(&Path, &[u8]) -> Result<()>,
+    short_policy: bool,
 ) -> Result<()> {
     let Settings {
         prefix,
@@ -130,8 +196,15 @@ pub(crate) fn configure_using(
     }
     let value = templates::document(settings, Some(&selection.packages))?;
     let yaml = serde_yaml_ng::to_string(&value)?;
+    let checked = if short_policy {
+        let mut binding = value.clone();
+        binding["spec"]["events"] = Value::Object(Default::default());
+        serde_yaml_ng::to_string(&binding)?.into_bytes()
+    } else {
+        yaml.clone().into_bytes()
+    };
     aw_config::Validator::new()
-        .and_then(|validator| validator.parse(yaml.as_bytes()))
+        .and_then(|validator| validator.parse(&checked))
         .map_err(|error| crate::Error::Invalid(error.to_string()))?;
     selection.verify(prefix)?;
     publish(config, yaml.as_bytes())

@@ -1,5 +1,9 @@
 {
   "format": 1,
+  "capabilities": {
+    "shell_scan": {"provider": "security", "version": "0.2.4"},
+    "tool_output_compression": {"provider": "tokenless", "version": "0.2.4"}
+  },
   "packages": [],
   "constraints": [
     {

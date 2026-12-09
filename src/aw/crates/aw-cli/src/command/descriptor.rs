@@ -13,14 +13,18 @@ pub(super) struct Options {
     /// Target name declared in the configuration
     #[arg(long, value_name = "TARGET")]
     agent: String,
+    /// Generated target and Provider binding for an aw/v1alpha2 policy
+    #[arg(long, value_name = "FILE")]
+    binding: Option<std::path::PathBuf>,
     /// Installed SDK integration whose capability ceiling must admit the policy
     #[arg(long, value_parser = PossibleValuesParser::new(aw_adapter::deployment::profile_names()))]
     profile: Option<String>,
 }
 
 pub(super) fn run(options: Options) -> crate::cli::Result<crate::cli::Exit> {
-    let bytes =
-        aw_package::config_edit::read_configuration_bytes(std::path::Path::new(&options.config))?;
+    let path = std::path::Path::new(&options.config);
+    let bytes = aw_package::config_edit::read_configuration_bytes(path)?;
+    let bytes = crate::configuration::from_bytes(path, bytes, options.binding.as_deref())?.bytes;
     let input = aw_core::admission::AdmissionEngine::new()?.load(&bytes, &options.agent)?;
     let profile = options.profile.as_deref();
     let descriptor = if !input.profiles().is_empty() {

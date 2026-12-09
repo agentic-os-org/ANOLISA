@@ -17,6 +17,7 @@ pub(super) fn run(args: &Arguments) -> Result<Exit> {
         &[
             "--action",
             "--config",
+            "--binding",
             "--socket",
             "--application",
             "--sdk-pid",
@@ -42,7 +43,16 @@ pub(super) fn run(args: &Arguments) -> Result<Exit> {
         .transpose()?;
     let _service = if process.is_some() && !args.flags.contains_key("--socket") {
         let config = Path::new(args.required("--config")?);
-        let bytes = super::read_file(config, aw_config::MAX_DOCUMENT_BYTES)?;
+        let raw = super::read_file(config, aw_config::MAX_DOCUMENT_BYTES)?;
+        // Preserve legacy mismatch reporting before validating edited input.
+        let short = aw_config::parse_value(&raw)
+            .ok()
+            .is_some_and(|value| value["apiVersion"] == "aw/v1alpha2");
+        let bytes = if short {
+            crate::configuration::load(config, args.flags.get("--binding").map(Path::new))?.bytes
+        } else {
+            raw
+        };
         if let Some((client, socket)) = super::connection::selected(config, deadline, true)? {
             if client.identity().config_revision != config_revision(&bytes) {
                 return Err("service configuration does not match the supplied file; use aw update for active instances or stop the service before attaching the edited configuration".into());

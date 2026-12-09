@@ -115,7 +115,11 @@ pub(crate) fn connect_service(args: &Arguments, deadline: Instant) -> Result<aw_
         if let Some(client) = connection::connect(Path::new(config), deadline)? {
             return Ok(client);
         }
-        let bytes = read_file(config, aw_config::MAX_DOCUMENT_BYTES)?;
+        let bytes = crate::configuration::load(
+            Path::new(config),
+            args.flags.get("--binding").map(Path::new),
+        )?
+        .bytes;
         let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty());
         Some(aw_service::launch_service::resolve(
             &bytes,
