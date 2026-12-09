@@ -86,7 +86,7 @@ def scan(
         return _error_result(language, 0, ErrInputEmpty())
 
     # LLM mode: delegate to LLM engine, bypass regex rules entirely.
-    if mode == "llm":
+    if isinstance(mode, str) and mode.strip().lower() == "llm":
         return scan_with_llm(code, language)
 
     try:

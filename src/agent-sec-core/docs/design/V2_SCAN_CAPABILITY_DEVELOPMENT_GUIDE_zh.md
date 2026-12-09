@@ -295,12 +295,17 @@ evidence、顺序和结果投影，而非只比较最终 verdict。
 | 项目 | Prompt Scan | Code Scan |
 | --- | --- | --- |
 | 输入 | `text`、`mode`、`source`、`model`；多轮还包含 `history`、`assistant_response` | `code`、`language`、`mode` |
-| 默认模式 | `standard`；模式不区分大小写 | `regex`；仅恰好 `llm` 进入 LLM 路径 |
+| 默认模式 | `standard`；模式不区分大小写 | `regex`；`llm` 大小写/首尾空白不敏感（`strip().lower()`）进入 LLM 路径，其它值走 regex 兼容路径 |
 | 模式/语言 | `fast/standard/strict/multi_turn` | language 恰好 `bash/python`；当前其它 mode 值走 regex 兼容路径 |
 | 未知 Action 字段 | 当前忽略 | 当前忽略 |
 | 正常 verdict | `pass/warn/deny`，Action 执行成功、退出码 0 | `pass/warn/deny`，正常扫描执行成功、退出码 0 |
 | `data.ok` | 表示是否无 threat；正常 deny 可以为 false | 表示扫描执行是否成功；正常 deny 可以为 true |
 | 执行失败 | 空输入、非法 mode、引擎/模型错误分别投影 | 空输入、非法 language、规则/模型错误分别投影 |
+
+> 兼容性分类：Code Scan 的 `mode` 归一（`llm` 大小写/首尾空白不敏感，`strip().lower()`）属于
+> `[CURRENT]` V1 可观察行为；未知/其它值保留 regex 兼容路径。V2 Rust 执行器
+> （`v2/crates/asc-capability-code-scan/src/executor.rs:76-88`）当前仍按精确 `llm` 比较，
+> 属既有 V2 行为，归一化修正另行跟踪，不在本次变更范围。
 
 不要直接使用 `data.ok` 作为两个能力共享的执行成功判断，也不要把 `deny` 投影成 daemon
 internal error。`verdict=error` 表示扫描执行失败，不能解释为已经检测到高风险或扫描安全。
