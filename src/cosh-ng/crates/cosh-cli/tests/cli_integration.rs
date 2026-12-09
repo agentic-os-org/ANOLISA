@@ -2648,6 +2648,56 @@ fn test_svc_status_nonexistent_service() {
     assert_eq!(json["meta"]["subsystem"], "svc");
 }
 
+#[test]
+fn test_svc_status_uptime_requires_an_active_service() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let systemctl = directory.path().join("systemctl");
+    std::fs::write(
+        &systemctl,
+        r##"#!/bin/sh
+[ "$#" = 3 ] && [ "$1" = show ] && [ "$2" = demo.service ] && [ "$3" = --no-pager ] || exit 1
+printf '%s' "$COSH_TEST_PROPERTIES"
+"##,
+    )
+    .unwrap();
+    std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (active_state, expected_state, timestamp) in [
+        ("inactive", "Stopped", "1"),
+        ("failed", "Failed", "1"),
+        ("activating", "Activating", "1"),
+        ("deactivating", "Deactivating", "1"),
+        ("active", "Running", "0"),
+        ("active", "Running", "n/a"),
+        ("active", "Running", "1"),
+    ] {
+        let props = format!(
+            "LoadState=loaded\nActiveState={active_state}\nActiveEnterTimestampMonotonic={timestamp}\n"
+        );
+        let output = cosh_bin()
+            .args(["svc", "status", "demo.service"])
+            .env("HOME", directory.path())
+            .env("PATH", directory.path())
+            .env("COSH_TEST_PROPERTIES", props)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["ok"], true);
+        let data = &json["data"];
+        assert_eq!(data["state"], expected_state);
+        assert_eq!(data["active"], active_state == "active");
+        let uptime = data.get("uptime_secs").unwrap();
+        if active_state == "active" && timestamp == "1" {
+            assert!(uptime.is_u64(), "{json}");
+        } else {
+            assert!(uptime.is_null(), "{active_state} with {timestamp}: {json}");
+        }
+    }
+}
+
 // --- svc: dry-run ---
 
 #[test]
