@@ -141,6 +141,42 @@ fn pw_orphan_url_and_bad_indent_reject_whole_snapshot() {
 }
 
 #[test]
+fn pw_rejects_blank_url_properties_before_compaction() {
+    let links = (1..=32)
+        .map(|i| {
+            format!(
+                "- link \"Product details for item number {i}\" [ref=e{i}] [cursor=pointer]:\n  - /url: https://example.com/products/{i}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        BrowserSnapshotCompressor
+            .compress(&pw_input(&links))
+            .is_some()
+    );
+
+    for blank in ["", "   ", "\t", "\u{a0}"] {
+        let tree = links.replacen("https://example.com/products/1\n", &format!("{blank}\n"), 1);
+        let input = pw_input(&tree);
+        assert!(
+            super::pw::parse(&input).is_none(),
+            "snapshot accepted a lone blank URL property: {blank:?}"
+        );
+        assert!(
+            BrowserSnapshotCompressor.compress(&input).is_none(),
+            "snapshot compressed a lone blank URL property: {blank:?}"
+        );
+    }
+}
+
+#[test]
+fn pw_rejects_blank_url_before_a_second_url() {
+    let input = pw_input("- link \"Home\" [ref=e1]:\n  - /url: \n  - /url: /home");
+    assert!(super::pw::parse(&input).is_none());
+}
+
+#[test]
 fn pw_trailer_after_fence_is_preserved() {
     let input = format!(
         "{PW_WRAP}```yaml\n- link \"Home\" [ref=e2]\n```\n### Events\n- New console entries: file.log#L1-L2"
@@ -387,6 +423,29 @@ fn pw_find_matches(count: usize) -> String {
         ));
     }
     format!("### Result\n{}", blocks.join("\n----\n"))
+}
+
+#[test]
+fn browser_find_rejects_blank_url_properties_before_compaction() {
+    let matches = pw_find_matches(30);
+    assert!(super::find::parse(&matches).is_some());
+    assert!(BrowserSnapshotCompressor.compress(&matches).is_some());
+
+    for blank in ["", "   ", "\t", "\u{a0}"] {
+        let input = matches.replacen(
+            "https://news.example.com/item?id=0\n",
+            &format!("{blank}\n"),
+            1,
+        );
+        assert!(
+            super::find::parse(&input).is_none(),
+            "browser_find accepted a lone blank URL property: {blank:?}"
+        );
+        assert!(
+            BrowserSnapshotCompressor.compress(&input).is_none(),
+            "browser_find compressed a lone blank URL property: {blank:?}"
+        );
+    }
 }
 
 #[test]
