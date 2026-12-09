@@ -633,9 +633,10 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
             '{"arguments":{"command":"x"},"action":"passthrough",'
             '"output_optimization":"none"}}'
         )
+        child_diagnostic = "pre-tool fixture child diagnostic"
         sdk = self.sdk()
         sdk._rtk_launcher = self.stub_launcher(
-            f"cat >/dev/null\necho '[rtk] noise' >&2\necho '{response}'"
+            f"cat >/dev/null\necho '{child_diagnostic}' >&2\necho '{response}'"
         )
         with tempfile.TemporaryFile() as captured:
             host_stderr = os.dup(2)
@@ -646,7 +647,8 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
                 os.dup2(host_stderr, 2)
                 os.close(host_stderr)
             captured.seek(0)
-            self.assertEqual(captured.read(), b"")
+            # Host logs such as asyncio slow-task warnings can also reach fd 2.
+            self.assertNotIn(child_diagnostic.encode(), captured.read())
         self.assertEqual(result.arguments, {"command": "x"})
 
     def test_timeout_kills_the_windows_tree_with_taskkill(self) -> None:
