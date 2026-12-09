@@ -61,7 +61,13 @@ from aw_final import FinalGate
 root, _, count = sys.argv[1:]
 store = FinalGate({"ready_path": str(Path(root) / "ready")})
 records = {"call-0": {"tool_name": "Bash"}}
-store._publish(records)
+if count == "deep":
+    tool_input = None
+    for i in range(450):
+        tool_input = {"value": [tool_input]}
+    store.record({"tool_use_id": "deep", "tool_name": "Example", "tool_input": tool_input})
+else:
+    store._publish(records)
 print("ready")
 for command in sys.stdin:
     if command.strip() == "pause":
@@ -75,6 +81,10 @@ for command in sys.stdin:
         Path.replace = pause_before_rename
         store._publish({**records, "other": {}})
         break
+    if command.strip() == "append":
+        store.record({"tool_use_id": "call-1", "tool_name": "Bash", "tool_input": {"command": "true"}})
+        print("published")
+        continue
     if command.strip() != "publish":
         break
     for i in range(1, int(count) + 1):
@@ -85,11 +95,11 @@ for command in sys.stdin:
 store.close()
 `;
 
-function startWriter(t, name, python) {
+function startWriter(t, name, python, count = publications) {
   const root = mkdtempSync(join(tmpdir(), 'aw-final-records-'));
   const [executable, args] = python ? ['python3', ['-B', '-u', '-c', pythonWriter]] :
     [process.execPath, ['--input-type=module', '-e', jsWriter]];
-  const writer = spawn(executable, [...args, root, name, String(publications)]);
+  const writer = spawn(executable, [...args, root, name, String(count)]);
   const exited = once(writer, 'close');
   const lines = createInterface({ input: writer.stdout })[Symbol.asyncIterator]();
   writer.stderr.pipe(process.stderr);
@@ -101,6 +111,18 @@ function startWriter(t, name, python) {
   return { writer, exited, lines, read: () => readFinalRecords(root, name, true) };
 }
 
+test('Claude Python can append an identity after a deeply nested tool input', { timeout: 5000 }, async t => {
+  const { writer, lines, read } = startWriter(t, 'claude', true, 'deep');
+  assert.equal((await lines.next()).value, 'ready');
+  const before = await read();
+  assert.ok(before.deep);
+  writer.stdin.write('append\n');
+  assert.equal((await lines.next()).value, 'published');
+  const after = await read();
+  assert.deepEqual(after.deep, before.deep);
+  assert.equal(after['call-1'].tool_name, 'Bash');
+});
+
 for (const [sdk, name, python] of [
   ['Claude TypeScript', 'claude', false], ['Qoder SDK', 'qoder', false],
   ['Claude Python', 'claude', true],
@@ -108,11 +130,11 @@ for (const [sdk, name, python] of [
   test(`${sdk}: unrelated publications keep the stable identity readable`, { timeout: 10000 }, async t => {
     const { writer, lines, read } = startWriter(t, name, python);
     assert.equal((await lines.next()).value, 'ready');
-    assert.deepEqual(read()['call-0'], { tool_name: 'Bash' });
+    assert.deepEqual((await read())['call-0'], { tool_name: 'Bash' });
     writer.stdin.write('publish\n');
     let empty = 0, sawIntermediate = false;
     for (let i = 0; i < reads; i++) {
-      const records = read();
+      const records = await read();
       const count = Object.keys(records).length;
       sawIntermediate ||= count > 1 && count <= publications;
       if (!records['call-0']) empty++;
@@ -120,7 +142,7 @@ for (const [sdk, name, python] of [
       await delay(1, undefined, { signal: t.signal });
     }
     assert.equal((await lines.next()).value, 'published');
-    const final = read();
+    const final = await read();
     assert.equal(Object.keys(final).length, publications + 1);
     assert.deepEqual(final['call-0'], { tool_name: 'Bash' });
     t.diagnostic(`${empty}/${reads} empty reads during ${publications} publications`);
@@ -136,9 +158,9 @@ for (const [sdk, name, python] of [
     while (!/^State:\s+T/m.test(readFileSync(`/proc/${writer.pid}/status`, 'utf8'))) {
       await delay(1, undefined, { signal: t.signal });
     }
-    assert.deepEqual(read(), { 'call-0': { tool_name: 'Bash' } });
+    assert.deepEqual(await read(), { 'call-0': { tool_name: 'Bash' } });
     assert.equal(writer.kill('SIGKILL'), true);
     assert.deepEqual(await exited, [null, 'SIGKILL']);
-    assert.deepEqual(read(), {});
+    assert.deepEqual(await read(), {});
   });
 }
