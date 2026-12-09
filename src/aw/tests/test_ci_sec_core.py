@@ -97,6 +97,17 @@ class SecurityEvidenceTests(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaises(AssertionError):
                 NATIVE.verify_outcome(report)
 
+    def test_qwenpaw_changed_input_observes_rejection_and_both_scan_verdicts(self):
+        report = self.evidence("allow")
+        report.update(agent="qwenpaw", case="shell_changed_after_check",
+                      tools=["execute_shell_command"], marker_exists=False, rule_hits=1)
+        for verdicts in (["warn", "pass"], ["pass", "warn"]):
+            report["sec_verdicts"] = verdicts
+            NATIVE.verify_outcome(report)
+        for override in ({"after": 0}, {"rule_hits": 0}, {"sec_verdicts": ["pass", "pass"]}):
+            with self.assertRaises(AssertionError):
+                NATIVE.verify_outcome({**report, **override})
+
     def test_qwenpaw_blocked_calls_require_native_after(self):
         for mode in NATIVE.CASES:
             report = self.evidence(mode)
