@@ -27,6 +27,7 @@ from swe_runner.cli_commands import (
     evaluate_patches_command,
     run_instances_command,
 )
+from swe_runner.common.dataset_registry import DATASET_MAPPING
 from swe_runner.run.execution.orchestrator import DuplicateInstanceError
 from swe_runner.trace_extraction import ExtractionError, SqliteUsageError, build_usage_report
 
@@ -35,6 +36,8 @@ app = typer.Typer(
     help="Unified SWE-bench runner with pluggable agents",
 )
 console = Console()
+
+_DATASET_SUBSET_HELP = f"Hugging Face dataset ID or alias ({', '.join(DATASET_MAPPING)})"
 
 
 def _agent_help() -> str:
@@ -49,12 +52,7 @@ def main() -> None:
 @app.command()
 def run(
     agent: str = typer.Option(..., "--agent", "-a", help=_agent_help()),
-    subset: str = typer.Option(
-        "lite",
-        "--subset",
-        "-s",
-        help="Dataset subset (lite/verified/full/multilingual or custom path)",
-    ),
+    subset: str = typer.Option("lite", "--subset", "-s", help=_DATASET_SUBSET_HELP),
     split: str = typer.Option("test", "--split", help="Dataset split"),
     output: Path = typer.Option("./output", "--output", "-o", help="Output root directory"),
     timeout: int = typer.Option(1200, "--timeout", help="Agent timeout in seconds"),
@@ -180,7 +178,7 @@ def run(
 @app.command()
 def evaluate(
     predictions: Path = typer.Option("./output/run/preds.json", "--predictions", "-p", help="Path to preds.json file"),
-    subset: str = typer.Option("lite", "--subset", "-s", help="Dataset subset (lite/verified/full/multilingual)"),
+    subset: str = typer.Option("lite", "--subset", "-s", help=_DATASET_SUBSET_HELP),
     split: str = typer.Option("test", "--split", help="Dataset split"),
     output: Path = typer.Option("./output", "--output", "-o", help="Output root directory"),
     workers: int = typer.Option(4, "--workers", "-w", help="Number of parallel workers"),
