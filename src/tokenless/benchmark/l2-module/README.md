@@ -101,6 +101,13 @@ degradation in the report:
 * semantic score **S < 0.85** ⇒ flagged
 * p99 over budget ⇒ flagged (json < 2 ms, code < 5 ms, command/grep/diff < 10 ms, each on its own basis)
 
+The Markdown report shows evaluated and unavailable counts for each check.
+A paired gap uses one measurement per category. Semantic score and p99 latency
+use one measurement per category and side. The report reserves an all-passed
+conclusion for a run with complete quality measurements and no findings.
+In `report.json`, `quality_gate` lists findings and `quality_gate_coverage`
+contains the evaluated and unavailable counts for each check.
+
 ## Security note
 
 > The remote scripts authenticate non-interactive SSH/rsync with
