@@ -517,6 +517,14 @@ fn authorize_unregistered_path(
             ));
         }
     };
+    if target_meta.file_type().is_symlink() {
+        return Some(permission_denied_for_request(
+            request,
+            format!(
+                "non-root caller uid {peer_uid} may not use symlink workspace path {workspace:?}"
+            ),
+        ));
+    }
     if target_meta.uid() != peer_uid {
         return Some(permission_denied_for_request(
             request,
@@ -539,6 +547,54 @@ fn authorize_unregistered_path(
                 return Some(permission_denied_for_request(
                     request,
                     format!("cannot inspect parent directory of {workspace:?}: {err}"),
+                ));
+            }
+        }
+    }
+    // Also verify the canonical target and its canonical parent so an ancestor
+    // symlink cannot redirect an unregistered operation onto another UID's tree.
+    let canonical = match std::fs::canonicalize(path) {
+        Ok(c) => c,
+        Err(err) => {
+            return Some(permission_denied_for_request(
+                request,
+                format!("cannot canonicalize workspace path {workspace:?}: {err}"),
+            ));
+        }
+    };
+    match std::fs::symlink_metadata(&canonical) {
+        Ok(canon_meta) if canon_meta.uid() != peer_uid => {
+            return Some(permission_denied_for_request(
+                request,
+                format!("caller uid {peer_uid} does not own canonical workspace {canonical:?}"),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return Some(permission_denied_for_request(
+                request,
+                format!("cannot inspect canonical workspace {canonical:?}: {err}"),
+            ));
+        }
+    }
+    if let Some(canon_parent) = canonical
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        match std::fs::symlink_metadata(canon_parent) {
+            Ok(parent_meta) if parent_meta.uid() != peer_uid => {
+                return Some(permission_denied_for_request(
+                    request,
+                    format!(
+                        "caller uid {peer_uid} does not own canonical parent directory of {canonical:?}"
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return Some(permission_denied_for_request(
+                    request,
+                    format!("cannot inspect canonical parent directory of {canonical:?}: {err}"),
                 ));
             }
         }
@@ -3658,8 +3714,9 @@ mod tests {
         let mut idx_persisted = ws_ckpt_common::SnapshotIndex::new(ws_persisted.clone());
         idx_persisted.owner_uid = Some(other_uid);
 
-        // Case 2: Upgraded registration (`owner_uid: None`) with a dangling symlink
-        // skips the symlink's own UID and falls back to the parent directory's UID.
+        // Case 2: Legacy upgraded registration (`owner_uid: None`) with a dangling
+        // symlink fails closed (`None`) for non-root callers instead of guessing
+        // ownership from `path.parent()`, while root (UID 0) retains admin access.
         let ws_upgraded = temp.path().join("ws-upgraded");
         symlink(temp.path().join("missing-subvol-2"), &ws_upgraded).unwrap();
         let idx_upgraded = ws_ckpt_common::SnapshotIndex::new(ws_upgraded.clone());
@@ -3679,10 +3736,31 @@ mod tests {
         let p_arc = state.get_by_wsid("ws-p").unwrap();
         assert_eq!(workspace_owner_uid(&p_arc).await, Some(other_uid));
         let u_arc = state.get_by_wsid("ws-u").unwrap();
-        assert_eq!(workspace_owner_uid(&u_arc).await, Some(owner_uid));
+        assert_eq!(workspace_owner_uid(&u_arc).await, None);
 
-        // Authorized owner is NOT rejected with permission denied on RecoverPreview or Unregister.
-        let owner_preview = dispatch_with_context(
+        // Case 1: Persisted owner (`other_uid`) is NOT denied RecoverPreview when live is missing.
+        let persisted_owner_preview = dispatch_with_context(
+            &state,
+            Request::RecoverPreview {
+                workspace: ws_persisted.to_string_lossy().to_string(),
+            },
+            DispatchContext::new(Some(other_uid)),
+        )
+        .await;
+        assert!(
+            !matches!(
+                &persisted_owner_preview,
+                Response::Error {
+                    code: ErrorCode::PermissionDenied,
+                    ..
+                }
+            ),
+            "persisted owner must not be denied RecoverPreview when live target is missing: {persisted_owner_preview:?}"
+        );
+
+        // Case 2: Legacy missing-owner dangling symlink denies non-root callers (fail-closed)
+        // and allows root (UID 0) recovery/unregister.
+        let non_root_preview = dispatch_with_context(
             &state,
             Request::RecoverPreview {
                 workspace: ws_upgraded.to_string_lossy().to_string(),
@@ -3690,14 +3768,15 @@ mod tests {
             DispatchContext::new(Some(owner_uid)),
         )
         .await;
-        assert!(
-            !matches!(
-                &owner_preview,
-                Response::Error { message, .. } if message.contains("permission denied")
-            ),
-            "owner must not be denied RecoverPreview when live target is missing: {owner_preview:?}"
-        );
-
+        if owner_uid != 0 {
+            assert!(matches!(
+                non_root_preview,
+                Response::Error {
+                    code: ErrorCode::PermissionDenied,
+                    message,
+                } if message.contains("permission denied")
+            ));
+        }
         let non_owner_unreg = dispatch_with_context(
             &state,
             Request::Unregister {
@@ -3713,6 +3792,62 @@ mod tests {
                 message,
             } if message.contains("permission denied")
         ));
+        let root_preview = dispatch_with_context(
+            &state,
+            Request::RecoverPreview {
+                workspace: ws_upgraded.to_string_lossy().to_string(),
+            },
+            DispatchContext::new(Some(0)),
+        )
+        .await;
+        assert!(
+            !matches!(
+                &root_preview,
+                Response::Error {
+                    code: ErrorCode::PermissionDenied,
+                    ..
+                }
+            ),
+            "root must retain admin access on legacy missing-owner workspace: {root_preview:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unregistered_symlink_path_is_denied_for_non_root_init() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("victim-dir");
+        std::fs::create_dir(&target).unwrap();
+        let link = temp.path().join("attacker-link");
+        symlink(&target, &link).unwrap();
+
+        let owner_uid = live_or_real_path_owner_uid(&target).unwrap();
+        let caller_uid = if owner_uid == 0 { 1000 } else { owner_uid };
+
+        let state = Arc::new(DaemonState::new(
+            test_config(),
+            test_backend(),
+            temp.path().join("state"),
+        ));
+        let resp = dispatch_with_context(
+            &state,
+            Request::Init {
+                workspace: link.to_string_lossy().to_string(),
+            },
+            DispatchContext::new(Some(caller_uid)),
+        )
+        .await;
+        assert!(
+            matches!(
+                resp,
+                Response::Error {
+                    code: ErrorCode::PermissionDenied,
+                    ..
+                }
+            ),
+            "non-root init through unregistered symlink must be denied with PermissionDenied, got {resp:?}"
+        );
     }
 
     #[tokio::test]

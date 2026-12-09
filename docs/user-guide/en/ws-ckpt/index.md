@@ -125,12 +125,15 @@ and cannot reload global daemon configuration (`ReloadConfig` /
 non-root users for diagnostics, while unscoped queries (`list`, `--orphans`,
 paginated lists, and `status`) are filtered to caller-owned workspaces. For
 unregistered paths (`init`, auto-init `checkpoint`, and unregistered `recover`),
-non-root callers must own both the workspace directory and its immediate parent
-directory (for workspaces placed directly under a shared root-owned parent such
-as `/tmp` or `/srv`, create a user-owned parent directory or initialize as root).
-Registered workspaces persist their owner UID so owners retain `recover` and
-`unregister` access even if the live subvolume target is missing after an
-upgrade or failure.
+non-root callers may not pass symlink paths and must own both the workspace
+directory and its immediate parent directory (for workspaces placed directly
+under a shared root-owned parent such as `/tmp` or `/srv`, create a user-owned
+parent directory or initialize as root). Registered workspaces persist their
+owner UID on initialization so owners retain `recover` and `unregister` access
+even if the live subvolume target is missing after a restart or failure; legacy
+pre-upgrade indexes without a persisted `owner_uid` fail closed when the live
+subvolume is also missing and must be recovered or unregistered by root. Upgrade
+the daemon, CLI, and `cosh` together for `ErrorCode::PermissionDenied`.
 
 New checkpoint IDs must not contain control characters (such as newline or tab).
 Existing snapshots with those IDs remain available for deletion, rollback and diff.

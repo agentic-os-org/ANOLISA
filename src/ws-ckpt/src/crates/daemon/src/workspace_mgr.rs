@@ -87,6 +87,16 @@ async fn adopt_existing_subvol(
     }
     let mut index = existing_index.unwrap_or_else(|| SnapshotIndex::new(registered_path.clone()));
     index.workspace_path = registered_path.clone();
+    let owner_backfilled = if index.owner_uid.is_none() {
+        use std::os::unix::fs::MetadataExt;
+        index.owner_uid = std::fs::metadata(&registered_path)
+            .ok()
+            .map(|meta| meta.uid());
+        index.owner_uid.is_some()
+    } else {
+        false
+    };
+    let mut index_saved = false;
     if index.snapshots.is_empty() {
         if let Ok(mut rebuilt) =
             index_store::rebuild_from_fs(&btrfs_snap_dir, registered_path.clone()).await
@@ -94,6 +104,7 @@ async fn adopt_existing_subvol(
             if !rebuilt.snapshots.is_empty() {
                 // Re-adoption may recover orphan snapshot metadata, but it
                 // must not discard guarded receipts loaded from index.json.
+                rebuilt.owner_uid = index.owner_uid;
                 rebuilt.governed_evidence = index.governed_evidence.clone();
                 rebuilt.guarded_rollbacks = index.guarded_rollbacks.clone();
                 info!(
@@ -111,8 +122,18 @@ async fn adopt_existing_subvol(
                          recovery will repeat on next re-adoption",
                         ws_id
                     );
+                } else {
+                    index_saved = true;
                 }
             }
+        }
+    }
+    if owner_backfilled && !index_saved {
+        if let Err(error) = index_store::save(&snap_dir, &index).await {
+            warn!(
+                "Failed to persist backfilled owner_uid for {}: {error:#}",
+                ws_id
+            );
         }
     }
     // Re-adoption must honor any pre-existing per-ws policy.toml; shared
@@ -448,7 +469,7 @@ pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<R
     // Note: rebuild_from_fs scans the btrfs snapshot directory (backend snapshots_root),
     //       not the index directory
     let snapshots_ws_dir = state.backend.snapshots_root().join(&ws_id);
-    let index = if let Ok(rebuilt) =
+    let mut index = if let Ok(rebuilt) =
         index_store::rebuild_from_fs(&snapshots_ws_dir, abs_path.clone()).await
     {
         if !rebuilt.snapshots.is_empty() {
@@ -464,6 +485,10 @@ pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<R
     } else {
         SnapshotIndex::new(abs_path.clone())
     };
+    if index.owner_uid.is_none() {
+        use std::os::unix::fs::MetadataExt;
+        index.owner_uid = std::fs::metadata(&abs_path).ok().map(|meta| meta.uid());
+    }
     index_store::save(&snap_dir, &index).await?;
 
     // 12a. Pick up any pre-existing per-ws policy.toml before registering.

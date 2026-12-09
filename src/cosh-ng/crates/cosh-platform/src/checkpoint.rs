@@ -1120,6 +1120,10 @@ fn ws_error_to_cosh(code: WsCkptErrorCode, message: String) -> CoshError {
             ErrorCode::CheckpointRestoreFailed,
             Some("This is not retryable until the filename is fixed. Inspect the operation and escaped path token in the diagnostic and use a valid UTF-8 filename."),
         ),
+        WsCkptErrorCode::PermissionDenied => (
+            ErrorCode::PermissionDenied,
+            Some("Ensure you own the workspace or run with root privileges"),
+        ),
     };
 
     let mut err = CoshError::new(error_code, message, "checkpoint");
@@ -2155,6 +2159,7 @@ mod tests {
             WsCkptErrorCode::CwdOccupied,
             WsCkptErrorCode::CwdScanFailed,
             WsCkptErrorCode::UnsupportedWorkspacePath,
+            WsCkptErrorCode::PermissionDenied,
         ] {
             let daemon_message = format!(
                 "/secret/workspace\n\u{1b}[31m{}",
@@ -2618,6 +2623,13 @@ mod tests {
         let err = ws_error_to_cosh(WsCkptErrorCode::DiskSpaceInsufficient, "no space".into());
         assert_eq!(err.code, ErrorCode::CheckpointCreateFailed);
         assert!(err.hint.unwrap().contains("cleanup"));
+
+        let err = ws_error_to_cosh(
+            WsCkptErrorCode::PermissionDenied,
+            "permission denied".into(),
+        );
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert!(err.hint.is_some());
     }
 
     #[test]

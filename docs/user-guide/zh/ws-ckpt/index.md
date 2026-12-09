@@ -121,10 +121,13 @@ OpenClaw 插件要求 OpenClaw >= 2026.2.13；这是 config 写入路径首次�
 `Config` 与 `ConfigOverview`）对本地非 root 用户保持可读以便诊断；未指定工作区的
 聚合查询（`list`、`--orphans`、分页列表与 `status`）均自动过滤为仅返回当前调用者
 属主的工作区。对于尚未注册的路径（`init`、自动初始化 `checkpoint` 及未注册
-`recover`），非 root 调用者必须同时拥有工作区目录及其直接父目录的所有权（若工作区
-位于 `/tmp`、`/srv` 等 root 属主共享父目录下，请先建立用户属主的父目录或以 root
-执行初始化）。已注册工作区会持久化记录属主 UID，即使升级或故障后 live 子卷缺失，
-原属主仍可执行 `recover` 与 `unregister`。
+`recover`），非 root 调用者不能传入符号链接路径，且必须同时拥有工作区目录及其
+直接父目录的所有权（若工作区位于 `/tmp`、`/srv` 等 root 属主共享父目录下，请先
+建立用户属主的父目录或以 root 执行初始化）。已注册工作区在初始化落盘时即持久化
+记录属主 UID，即使重启或故障后 live 子卷缺失，原属主仍可执行 `recover` 与
+`unregister`；升级前尚未记录 `owner_uid` 的旧索引在 live 子卷同时缺失时会默认
+拒绝非 root 访问，需由 root 管理员执行恢复或注销。请同步升级 daemon、CLI 与
+`cosh` 以兼容 `ErrorCode::PermissionDenied`。
 
 新建 checkpoint 的 ID 不得包含控制字符（例如换行或制表符）。已有此类 ID 的快照
 仍可删除、回滚或 diff。`list` 表格会转义快照 ID、工作区路径和备注中的控制字符及
