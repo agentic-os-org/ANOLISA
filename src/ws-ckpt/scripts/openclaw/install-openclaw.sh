@@ -35,20 +35,25 @@ fi
 if PLUGIN_SRC=$(find_plugin_src openclaw); then
     if [ "$DRY_RUN" = "1" ]; then
         echo "DRY-RUN: probe '$OPENCLAW_BIN --version' and require OpenClaw >=$OPENCLAW_MIN_VERSION"
+        echo "DRY-RUN: reject OpenClaw 2026.4.23 (including beta builds) before any writes because its config schema cannot grant conversation access"
         echo "DRY-RUN: probe '$OPENCLAW_BIN plugins install --help' for --accept-capabilities"
         echo "DRY-RUN: read effective tools.allow and tools.alsoAllow via '$OPENCLAW_BIN config get <path> --json'"
         echo "DRY-RUN: write the merged active allowlist via '$OPENCLAW_BIN config set <path> <merged-json>' (conditional on >=$OPENCLAW_CONDITIONAL_CONFIG_VERSION; plain JSON only without \$include on older supported versions)"
         echo "DRY-RUN: env -u OPENCLAW_HOME OPENCLAW_STATE_DIR=$OPENCLAW_STATE_DIR $OPENCLAW_BIN plugins install $PLUGIN_SRC --force [--accept-capabilities when supported]"
         echo "DRY-RUN: env -u OPENCLAW_HOME OPENCLAW_STATE_DIR=$OPENCLAW_STATE_DIR $OPENCLAW_BIN plugins enable ws-ckpt"
-        echo "DRY-RUN: require OpenClaw >=$OPENCLAW_CONVERSATION_ACCESS_VERSION for turn-end auto-checkpoints before installing the plugin"
-        echo "DRY-RUN: read and set plugins.entries.ws-ckpt.hooks.allowConversationAccess=true via the official config CLI"
-        echo "DRY-RUN: verify the selected gateway service uses $OPENCLAW_CONFIG via '$OPENCLAW_BIN gateway status --json --no-probe' before restarting with the same state dir and config; otherwise require a manual restart of the corresponding instance"
-        echo "DRY-RUN: skip restart if status confirms no running gateway; saved authorization applies at the next start and offline --local is ready"
-        echo "DRY-RUN: gateway restart interrupts active Agent turns; install or update while idle"
+        echo "DRY-RUN: from OpenClaw $OPENCLAW_MIN_VERSION through 2026.4.22, skip conversation hook authorization, gateway checks, and explicit restart"
+        echo "DRY-RUN: for OpenClaw $OPENCLAW_CONVERSATION_ACCESS_VERSION builds (including beta) and later, continue after enabling the plugin"
+        echo "DRY-RUN:   set plugins.entries.ws-ckpt.hooks.allowConversationAccess=true via the official config CLI"
+        echo "DRY-RUN:   verify the gateway uses $OPENCLAW_CONFIG via '$OPENCLAW_BIN gateway status --json --no-probe' before restarting with the same state dir and config"
+        echo "DRY-RUN:   if a gateway is running or its state is uncertain and the restart target cannot be verified, restart the matching instance manually"
+        echo "DRY-RUN:   if no gateway is running, skip restart. Offline --local auto-checkpoints are ready, and saved authorization applies at the next start"
+        echo "DRY-RUN:   install or update while idle because a gateway restart interrupts active Agent turns"
         exit 0
     fi
 
-    if ! openclaw_version_ge_release "$OPENCLAW_VERSION" "$OPENCLAW_CONVERSATION_ACCESS_VERSION"; then
+    # The 2026.4.23 builds gate agent_end but cannot configure the required opt-in.
+    openclaw_release_date="${OPENCLAW_VERSION%%[-+]*}"
+    if [[ "$openclaw_release_date" =~ ^2026\.0*4\.0*23$ ]]; then
         echo "ERROR: turn-end auto-checkpoints are unavailable on OpenClaw $OPENCLAW_VERSION. Upgrade to $OPENCLAW_CONVERSATION_ACCESS_VERSION or later, then reinstall the plugin. No plugin or config changes were made." >&2
         exit 1
     fi
@@ -151,6 +156,13 @@ try {
         "$OPENCLAW_BIN" plugins enable ws-ckpt; then
         echo "ERROR: could not enable ws-ckpt; plugin installation is incomplete" >&2
         exit 1
+    fi
+
+    # The 2026.4.24 beta already supports the permission key. Earlier supported
+    # releases can use the hook without changing conversation access settings.
+    if ! openclaw_version_ge_release "$openclaw_release_date" "$OPENCLAW_CONVERSATION_ACCESS_VERSION"; then
+        echo "openclaw ws-ckpt plugin installed and enabled successfully (from $PLUGIN_SRC)"
+        exit 0
     fi
 
     access_key="plugins.entries.ws-ckpt.hooks.allowConversationAccess"

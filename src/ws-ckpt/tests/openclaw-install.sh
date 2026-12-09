@@ -691,24 +691,34 @@ assert_hook_calls() {
         "plugins enable ws-ckpt" "$@"
 }
 
-for version in 2026.2.13 2026.4.10 2026.4.23 2026.4.24-beta.1; do
+for version in 2026.2.13 2026.4.10 2026.4.14 2026.4.15 2026.4.22; do
+    setup_config simple
+    CASE_VERSION_OUTPUT="$version" run_case modern value "$ALL_TOOLS_JSON"
+    assert_hook_calls "legacy version installs without conversation access or gateway calls ($version)"
+    [ -e "$ENABLED_PLUGIN" ]
+    [ ! -e "$WRITTEN_ACCESS" ]
+    [ ! -e "$RESTART_ATTEMPT" ]
+done
+
+for version in 2026.4.23 2026.4.23-beta.1 2026.4.23+build.1; do
     setup_config simple
     CASE_VERSION_OUTPUT="$version" CASE_EXPECTED_RC=1 run_case modern value "$ALL_TOOLS_JSON"
-    assert_calls "old version rejects installation before mutation" "--version"
+    assert_calls "2026.4.23 rejects installation before mutation" "--version"
     grep -Fq "turn-end auto-checkpoints are unavailable on OpenClaw $version" "$STDERR_LOG"
     grep -Fq "Upgrade to 2026.4.24 or later, then reinstall" "$STDERR_LOG"
     if [ -e "$ENABLED_PLUGIN" ] || [ -e "$WRITTEN_ACCESS" ] || [ -e "$WRITTEN_ALLOW" ]; then
-        echo "FAIL: old version mutated the integration" >&2
+        echo "FAIL: OpenClaw 2026.4.23 mutated the integration" >&2
         exit 1
     fi
 done
 
-setup_config simple
-CASE_VERSION_OUTPUT=2026.4.24 CASE_SUPPORTS_EXPECT=0 \
-    run_case modern value "$ALL_TOOLS_JSON"
-assert_hook_calls "schema release grants permission in JSON mode" \
-    "config get $ACCESS_KEY --json" "config set --help" \
-    "config set $ACCESS_KEY true --json" "gateway status --json --no-probe" "gateway restart"
+for version in 2026.4.24-beta.1 2026.4.24; do
+    setup_config simple
+    CASE_VERSION_OUTPUT="$version" CASE_SUPPORTS_EXPECT=0 run_case modern value "$ALL_TOOLS_JSON"
+    assert_hook_calls "schema release grants permission in JSON mode ($version)" \
+        "config get $ACCESS_KEY --json" "config set --help" \
+        "config set $ACCESS_KEY true --json" "gateway status --json --no-probe" "gateway restart"
+done
 
 for permission in true false; do
     setup_config simple
