@@ -509,6 +509,7 @@ def _run_in_group(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         start_new_session=True,
     ) as child:
         try:
@@ -530,7 +531,7 @@ def _run_in_group(
 def run(
     args: list[str], input_data: str, timeout: int | float = 3, *, isolated: bool = False
 ) -> subprocess.CompletedProcess | None:
-    """Run a subprocess with input data, returning None on failure."""
+    """Run the UTF-8 Core transport, returning None on failure."""
     try:
         if isolated:
             proc = _run_in_group(args, input_data, timeout)
@@ -540,8 +541,12 @@ def run(
                 input=input_data,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 timeout=timeout,
             )
+        # On Windows a pipe reader can fail decoding and leave its stream unset.
+        if proc.stdout is None or proc.stderr is None:
+            return None
         forward_stderr(proc)
         return proc
     except Exception:
@@ -728,3 +733,14 @@ def parse_version(version_str: str) -> tuple | None:
     if m:
         return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
     return None
+
+
+def read_hook_input() -> object:
+    """Read UTF-8 host JSON without changing the interpreter's stream settings.
+
+    A host may replace stdin with a text-only stream; its text is already decoded.
+    """
+    raw = getattr(sys.stdin, "buffer", sys.stdin).read()
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+    return json.loads(raw)
