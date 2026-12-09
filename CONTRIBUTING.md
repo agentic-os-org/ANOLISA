@@ -315,8 +315,37 @@ for formal review and merge gates:
   ready-for-review PRs are closed with a courtesy note linking the resolution;
   unconverted Draft PRs do not block issue closure.
 
-The full normative lifecycle matrix and automation rules are defined in
-[`specs/issue-claim-and-pr-lifecycle.md`](specs/issue-claim-and-pr-lifecycle.md).
+### Unaddressed review feedback
+
+A PR is not treated as abandoned when its findings go unanswered. The process
+runs in three layers:
+
+- **Reminder**: after 7 calendar days, maintainers or coordination agents may
+  post one status check that lists the outstanding findings, explains the
+  status-only reply limit, and states that, without activity from you that
+  restarts the window, the remaining work may be taken over from
+  the 14th calendar day when the branch accepts maintainer writes, or continued
+  in a relay PR from the 28th calendar day when it does not.
+- **Takeover**: after 14 calendar days, when your branch accepts maintainer
+  writes, maintainers may add a fix commit to it. They do not rewrite, squash,
+  or force-push existing commits on your branch, do not change the approach,
+  and keep CI green afterwards.
+- **Your call**: your comments, commits, and Draft changes restart the window
+  and end a takeover, subject to the lifecycle rules below. Status-only replies
+  may do so at most twice without a new commit while findings remain unresolved;
+  further such replies do neither. Substantive review replies are not subject
+  to that limit. Fix commits already pushed stay on the branch. Closing the PR
+  yourself is always acceptable and never needs to be explained. If the branch
+  does not allow maintainer edits — organization-owned forks cannot
+  enable it — push the fixes yourself. After 28 calendar days from the silence
+  baseline with no activity from you that restarts the window, work may continue
+  in a relay PR that preserves your commits where possible and credits you with
+  `Co-authored-by` when they must be rewritten in the relay branch. Saying you
+  cannot continue and agreeing to hand over starts that relay without waiting.
+
+The full rules — including the silence baseline, takeover limits, the
+lifecycle matrix, and the automation rules — are in
+[`specs/issue-claim-and-pr-lifecycle.md`](specs/issue-claim-and-pr-lifecycle.md#6-unaddressed-review-feedback-on-a-ready-pr).
 
 ### Maintainer assistance
 
@@ -366,6 +395,11 @@ git -c rebase.updateRefs=false rebase --onto <new-head> <old-head>
 Maintainers describe what they changed in the PR. If CI still fails after the
 retry, a conflict involves an implementation choice, or the PR branch cannot be
 updated, the author handles it.
+
+When the author stops responding, a different allowance applies: maintainers
+may push fix commits that address the outstanding findings. See
+[Unaddressed review feedback](#unaddressed-review-feedback) for the window, the
+limits, and how the author can opt out.
 
 ## Documentation synchronization
 
