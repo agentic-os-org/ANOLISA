@@ -487,6 +487,12 @@ snapshot, not a cached model/cost constant; use `analyze_runs.py --configs-dir
 recorded in the sweep summary; missing historical runtime values remain unknown.
 
 
+To analyze a single host, pass `--evals eval` from its directory or `--evals .`
+from inside `eval/`. Without `--runs`, the analyzer checks the adjacent `out/`
+for pending selections. You can store the entire collection under
+`logs/`. Copies in nested `logs/` directories within a selected tree are skipped
+for both evaluations and run manifests.
+
 Run `python -m pytest src/tokenless/benchmark/l4-end-to-end/tests -q` from the
 repository root. The checks use synthetic run trees and stub build/evaluation
 commands; they do not connect to a host, invoke Docker or call a model.
