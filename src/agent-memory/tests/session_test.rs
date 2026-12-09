@@ -7,6 +7,7 @@ use agent_memory::config::AppConfig;
 use agent_memory::error::MemoryError;
 use agent_memory::service::MemoryService;
 use agent_memory::session::{EndAction, SessionId, SessionLogService};
+use agent_memory::tools::session_context::memory_session_context;
 
 fn setup_service() -> (tempfile::TempDir, tempfile::TempDir, MemoryService) {
     let store_tmp = tempdir().unwrap();
@@ -18,6 +19,112 @@ fn setup_service() -> (tempfile::TempDir, tempfile::TempDir, MemoryService) {
     cfg.memory.mount.strategy = agent_memory::mount::MountStrategyKind::Userland;
     let svc = MemoryService::new(cfg).unwrap();
     (store_tmp, session_tmp, svc)
+}
+
+fn write_context_fact(
+    svc: &MemoryService,
+    category: &str,
+    id: &str,
+    title: &str,
+    created_at: &str,
+    confidence: f64,
+) {
+    let dir = svc.mount.root.join("facts").join(category);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{id}.md")),
+        format!(
+            "---\ncategory: {category}\ntitle: {title}\nsession_id: {id}\n\
+             created_at: {created_at}\nconfidence: {confidence}\n---\n\nPreview.\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn session_context_counts_headings_in_the_byte_budget() {
+    let (_store, _sessions, svc) = setup_service();
+    let created = "2026-12-08T12:00:00Z";
+    let heading = "# Recent Sessions\n\n## ";
+    let rest = format!("\n_session: exact | created: {created}_\n\nPreview.\n\n");
+    let title_bytes = 8192 - heading.len() - rest.len();
+    let title = format!(
+        "{}{}",
+        "数".repeat(title_bytes / 3),
+        "x".repeat(title_bytes % 3)
+    );
+    write_context_fact(&svc, "summary", "exact", &title, created, 0.9);
+    write_context_fact(&svc, "project", "extra", "Extra fact", created, 0.95);
+
+    let context = memory_session_context(&svc, None).unwrap();
+    assert_eq!(context.len(), 8192);
+    assert_eq!(context, format!("{heading}{title}{rest}"));
+}
+
+#[test]
+fn session_context_uses_limit_for_complete_summaries() {
+    let (_store, _sessions, svc) = setup_service();
+    for (id, title, time) in [
+        ("newest", "oversized ".repeat(1000), "2026-12-08T12:00:00Z"),
+        (
+            "previous",
+            "Previous usable session".into(),
+            "2026-12-07T12:00:00Z",
+        ),
+        (
+            "older",
+            "Older usable session".into(),
+            "2026-12-06T12:00:00Z",
+        ),
+    ] {
+        write_context_fact(&svc, "summary", id, &title, time, 0.9);
+    }
+
+    let context = memory_session_context(&svc, Some(1)).unwrap();
+    assert!(
+        context.contains("## Previous usable session\n"),
+        "{context:?}"
+    );
+    assert_eq!(
+        context
+            .lines()
+            .filter(|line| line.starts_with("## "))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn session_context_omits_groups_without_a_complete_entry() {
+    let (_store, _sessions, svc) = setup_service();
+    let created = "2026-12-08T12:00:00Z";
+    let oversized = "oversized ".repeat(1000);
+    write_context_fact(&svc, "summary", "large-summary", &oversized, created, 0.9);
+    write_context_fact(&svc, "project", "large-fact", &oversized, created, 1.0);
+
+    assert_eq!(
+        memory_session_context(&svc, Some(1)).unwrap(),
+        "(no historical context available yet)"
+    );
+
+    write_context_fact(&svc, "project", "fit", "Useful project fact", created, 0.95);
+    write_context_fact(
+        &svc,
+        "project",
+        "other",
+        "Another project fact",
+        created,
+        0.85,
+    );
+    let context = memory_session_context(&svc, Some(1)).unwrap();
+    assert!(context.starts_with("# Key Memories\n\n## [project] Useful project fact\n"));
+    assert_eq!(
+        context
+            .lines()
+            .filter(|line| line.starts_with("## "))
+            .count(),
+        1
+    );
 }
 
 // ---------- SessionLogService unit-style ----------
