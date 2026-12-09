@@ -99,3 +99,11 @@ make -C distribution aw-integration-backends BACKENDS='sec-core tokenless'
 ```
 
 `rpm_source.py` 直接从候选提交读取已准入的 AW 与配套 Provider 工作区，将匹配的 SDK 制品打入 `Source0`（`aw-<version>.tar.gz`），并将 Cargo 依赖离线打包到 `Source1`（`aw-<version>-vendor.tar.gz`），供 `rpmbuild` 按 `src/aw/packaging/rpm/aw.spec.in` 全程断网构建。
+
+暂存工具先渲染 spec 并检查所有选定的目标文件，再开始替换。若其他发布进程持有输出目录锁，
+工具会立即报出被占用的目录并退出。请等目录解锁后重试。
+
+每次重命名只替换一个文件。`SOURCES/` 和 `SPECS/` 可能位于不同的文件系统，
+整套文件无法原子切换，也没有读隔离。发布期间，读取者可能同时读到新旧文件。
+遇到可捕获的写入错误时，工具会尝试按相反顺序撤销已完成的替换。若恢复失败，
+请先检查报错中列出的恢复目录，再重试。这些目录位于相应输出目录下，名称为 `.aw-rpm-stage-*`。
