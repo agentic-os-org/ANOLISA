@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.18.1
+
+### Security
+- Restart agents with their original UID, GID, supplementary groups, working directory and environment instead of inheriting a privileged server's root identity. Reject missing or inconsistent credentials and cross-user restarts from an unprivileged server.
+- Reject symlinked directories and metadata files during trajectory scans, preventing private files outside the intended roots from being read through symlinks.
+
+### Fixes
+- Reassemble split initial HTTP/1 request headers, including method-token fragments, and correlate them with their responses. Keep HTTP/2 continuations out of the HTTP/1 prefix gate.
+- Retain subsequent Content-Length-delimited pipelined HTTP/1 requests and replay them in response order within existing budgets; chunked pipelines and independently captured concurrent requests are not covered.
+- Retry failed plaintext-tap reattachments while retaining potentially valid old links, and use a verified inode descriptor for tap discovery and attachment when the original process exits.
+- Preserve Qoder wire session IDs and deliver explicitly resolved calls without waiting for PID fallback; decode wrapped SSE results, object tool arguments, model_config models, trace IDs and tool IDs on live and drained paths.
+- Classify inference paths without query parameters so token, audit and GenAI gates agree, while stored-operation subpaths remain excluded and raw HTTP paths are preserved.
+- Read local JSONL session headers as JSON instead of substring markers, supporting alternate spacing and Unicode escapes and preserving authoritative metadata session IDs.
+- Query historical pre-v10 GenAI session schemas read-only without requiring migrations, retaining cache-inclusive billing and excluding unmigrated auxiliary rows. Skill metrics exclude pending/auxiliary calls, normalize suite-prefixed names and compute hotness only across consecutive buckets.
+- Resolve grounding observations by call identity with exact IDs preferred, keeping parallel sibling calls isolated and rejecting ambiguous aliases or blank echoes.
+- Trust structured grader tool outcomes instead of treating successful results, assistant prose or tool arguments as failure text; preserve populated structured errors.
+- Treat blank accuracy tool-call IDs as unanchored so unrelated calls do not share evidence or deduplication keys. Requirement checks exclude failed writes and retain every Codex apply_patch file target.
+- Normalize preference categories and exclusive keys across case/whitespace variants, keep corroborated conflicts visible, and compare full values before display truncation.
+- Keep injected user steps out of idle-gap detection and unreplayed trailing prompts out of waste candidates; avoid false crash attribution across clean and crashed sibling PIDs.
+- Drain SQLite retry overflow during graceful shutdown when the database is writable or unlocks within the bounded shutdown window, instead of dropping completed captures immediately.
+- Clear stale agent-health results on errors and retire obsolete token-savings responses. Preserve containment dialog input and submission state across locale changes and stop timers for terminal actions.
+- Preserve the requested time cutoff in unprefixed streaming validation; harden metric socket scans, proc-stat parsing, h2load summaries and statistical calculations against races, unreadable inputs and non-finite values.
+
+### Compatibility
+- Configuration schema remains 6, C FFI signatures and event layouts are unchanged, and the three-RPM layout with optional plugin weak dependency is retained.
+- A restarted agent keeps its own identity rather than root privileges; restarts that cannot safely recover target credentials now fail instead of escalating privileges.
+
 ## 0.18.0
 
 ### Features
