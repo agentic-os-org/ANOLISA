@@ -24,6 +24,8 @@ import re
 import statistics as st
 from datetime import datetime, timezone
 
+from l4_run_results import load_instance_results
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 L4 = os.path.normpath(os.path.join(HERE, "..", ".."))
 ARMS = ["a", "b", "c", "d"]
@@ -93,11 +95,7 @@ def load_arm(runs, hosts_map, host, arm):
     """Return the arm's token report and its per-instance result documents."""
     d = arm_dir(runs, hosts_map, host, arm)
     rep = json.load(open(f"{d}/report.json"))
-    res = {}
-    for f in glob_under(d, "run/results/*.json"):
-        o = json.load(open(f))
-        res[o["instance_id"]] = o
-    return rep, res
+    return rep, load_instance_results(d)
 
 
 # Markers that mean an arm's *activation* evidence failed, i.e. the arm may not have
