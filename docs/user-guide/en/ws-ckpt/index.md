@@ -19,7 +19,7 @@ When AI Agents modify code, configurations, or data files, mistakes can be costl
 
 - Linux (x86_64 or aarch64)
 - btrfs filesystem on the workspace volume (for native COW snapshots), or any filesystem (ws-ckpt will create a btrfs loop image automatically)
-- Agent runtime: OpenClaw (>= 2026.2.13) or Hermes (for plugin mode)
+- Agent runtime: OpenClaw (>= 2026.4.24) or Hermes (for plugin mode)
 
 ---
 
@@ -88,7 +88,9 @@ For Hermes, each `plugins enable` or `plugins disable` call has a 30-second time
 
 The OpenClaw plugin requires OpenClaw >= 2026.4.24. On versions from 2026.2.13 to <2026.4.24, turn-end auto-checkpoints are unavailable; installation exits non-zero before changing the plugin or configuration. Upgrade to 2026.4.24 or later, then reinstall. The config write safety minimum remains 2026.2.13 for uninstall. OpenClaw >= 2026.9.1 uses conditional config writes. Supported versions before 2026.9.1 use plain JSON writes only when the root config does not contain `$include`; otherwise installation stops before installing the plugin and requires an OpenClaw upgrade. An unparseable version, missing write capability, or failed allowlist update also aborts installation rather than leaving a partial integration. Uninstall remains best-effort: it removes local plugin files but warns and skips plugin unregister and allowlist cleanup when no safe config write is available.
 
-Installation or update grants conversation hook access through `openclaw config set plugins.entries.ws-ckpt.hooks.allowConversationAccess true`. Before restarting a running gateway, the installer checks that the CLI and daemon config paths resolve to the installation config; service environment fields are optional supplementary checks. Restarting may interrupt active Agent turns; install or update while idle. If no gateway is running, installation succeeds without a restart: authorization is saved for the next start using that config, and offline `--local` auto-checkpoints are ready. An active or unverified gateway whose restart target cannot be confirmed requires a manual restart of the matching instance; the error identifies the missing or mismatched field and configuration path.
+For a ws-ckpt package managed by ANOLISA, `anolisa adapter enable ws-ckpt openclaw` also sets the conversation hook permission for end-of-turn auto-checkpoints.
+
+The standalone installer grants conversation hook access through `openclaw config set plugins.entries.ws-ckpt.hooks.allowConversationAccess true`. Before restarting a running gateway, the installer checks that the CLI and daemon config paths resolve to the installation config; service environment fields are optional supplementary checks. Restarting may interrupt active Agent turns; install or update while idle. If no gateway is running, installation succeeds without a restart: authorization is saved for the next start using that config, and offline `--local` auto-checkpoints are ready. An active or unverified gateway whose restart target cannot be confirmed requires a manual restart of the matching instance; the error identifies the missing or mismatched field and configuration path.
 
 If restart fails after authorization was saved, the installer checks the gateway state again. If the service has stopped or been removed and no gateway is listening, installation succeeds with the same next-start notice. Invalid configuration, health-check timeouts, or an unverified gateway state still cause a non-zero exit; the plugin remains enabled and the permission remains on disk. Restore the gateway service, then rerun `ws-ckpt plugin install --runtime openclaw` while idle with the same `OPENCLAW_STATE_DIR` and `OPENCLAW_CONFIG_PATH` settings. Reinstallation reads the saved permission and retries the restart.
 

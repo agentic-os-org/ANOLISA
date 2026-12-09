@@ -212,7 +212,7 @@ ws-ckpt reload
 | `unregister` | 仅在子卷丢失时解除注册，保留快照和备份 |
 | `plugin` | 安装/卸载 ws-ckpt Agent runtime（openclaw/hermes）插件 |
 
-OpenClaw adapter 要求 OpenClaw >= 2026.2.13。若检测到的版本或配置能力无法安全更新工具 allowlist，安装会中止，避免留下不完整的集成。
+安装 ws-ckpt 插件需要 OpenClaw >= 2026.4.24，以支持回合结束自动快照。独立安装器无法安全更新工具 allowlist 时会中止安装。卸载时，OpenClaw >= 2026.2.13 且具备安全写入能力即可清理配置。
 
 Hermes 插件启用和禁用调用设有超时，避免运行时无响应导致本地安装或清理一直阻塞；恢复步骤见[插件安装](../../docs/user-guide/zh/ws-ckpt/index.md#插件安装)。
 

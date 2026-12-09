@@ -19,7 +19,7 @@ AI Agent 修改代码、配置或数据文件时，误操作代价高昂。ws-ck
 
 - Linux（x86_64 或 aarch64）
 - 工作区所在卷使用 btrfs 文件系统（用于原生 COW 快照），或任意文件系统（ws-ckpt 会自动创建 btrfs loop image）
-- Agent 运行时：OpenClaw（>= 2026.2.13）或 Hermes（Plugin 模式）
+- Agent 运行时：OpenClaw（>= 2026.4.24）或 Hermes（Plugin 模式）
 
 ---
 
@@ -87,7 +87,9 @@ ws-ckpt plugin uninstall --runtime openclaw
 
 OpenClaw 插件要求 OpenClaw >= 2026.4.24。在 2026.2.13 到 <2026.4.24 的版本上，回合结束自动快照不可用；安装会在修改插件或配置前以非零状态退出。请升级到 2026.4.24 或更高版本后重新安装。卸载的配置安全写入下限仍为 2026.2.13。OpenClaw >= 2026.9.1 使用条件配置写入；受支持且低于 2026.9.1 的版本仅在根配置不含 `$include` 时使用普通 JSON 写入，否则安装会在安装插件前中止，并要求升级 OpenClaw。版本无法解析、缺少写入能力或 allowlist 更新失败时，安装同样会中止，避免留下不完整的集成。卸载仍采用 best-effort：本地插件文件会被删除；若不存在安全的配置写入路径，则跳过 plugin unregister 和 allowlist 清理并输出告警。
 
-安装或更新会通过 `openclaw config set plugins.entries.ws-ckpt.hooks.allowConversationAccess true` 授予会话 hook 访问权限。重启运行中的 gateway 前，安装器会核对 CLI 和 daemon 配置路径均解析到安装目标配置；服务环境字段仅作可选的补充检查。重启可能打断正在执行的 Agent 回合，请在空闲时安装或更新。没有 gateway 运行时，安装会跳过重启并成功退出：授权已保存，下次使用此配置启动时生效，离线 `--local` 自动快照已就绪。若 gateway 正在运行或状态未核实，且无法确认重启目标，则需要手动重启对应实例；错误信息会指出缺失或不匹配的字段及配置路径。
+如果通过 ANOLISA 管理 ws-ckpt 软件包，`anolisa adapter enable ws-ckpt openclaw` 也会为回合结束自动快照设置会话 hook 权限。
+
+独立安装器会通过 `openclaw config set plugins.entries.ws-ckpt.hooks.allowConversationAccess true` 授予会话 hook 访问权限。重启运行中的 gateway 前，安装器会核对 CLI 和 daemon 配置路径均解析到安装目标配置；服务环境字段仅作可选的补充检查。重启可能打断正在执行的 Agent 回合，请在空闲时安装或更新。没有 gateway 运行时，安装会跳过重启并成功退出：授权已保存，下次使用此配置启动时生效，离线 `--local` 自动快照已就绪。若 gateway 正在运行或状态未核实，且无法确认重启目标，则需要手动重启对应实例；错误信息会指出缺失或不匹配的字段及配置路径。
 
 若授权保存后重启失败，安装器会再次检查 gateway 状态。服务已停止或被移除，且没有 gateway 监听时，安装仍会成功退出并提示下次启动生效。配置非法、健康检查超时或 gateway 状态无法核实仍会导致非零退出；插件保持启用，权限也保留在磁盘上。恢复 gateway 服务后，请在空闲时使用相同的 `OPENCLAW_STATE_DIR` 和 `OPENCLAW_CONFIG_PATH` 设置，重新运行 `ws-ckpt plugin install --runtime openclaw`。重装会读取已保存的权限并重试重启。
 

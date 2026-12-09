@@ -122,6 +122,11 @@ entry = "openclaw.plugin.json"
 schema = 1
 entry = "openclaw.plugin.json"
 
+[[adapters.openclaw.config]]
+key = "plugins.entries.ws-ckpt.hooks.allowConversationAccess"
+value = true
+framework_version = ">=2026.4.24"
+
 [adapters.backends.rpm]
 resource_root = "/usr/share/anolisa/plugins/ws-ckpt/openclaw/"
 managed_packages = ["ws-ckpt-plugins"]
