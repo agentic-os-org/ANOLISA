@@ -968,13 +968,16 @@ HMAC/notify 单独在适配层保留，不扩大通用解析器接受字段。
 
 `params.command` 为封闭枚举：init/check/analyze/scan/certify/status/audit/list-scanners/
 decide/show/export/activate/backups/rotate-keys。未知 command、未知字段和伪造 uid/ioDir 拒绝解析。
-`backups` 列出保留的回滚备份，仅删除 `remove` 中逐个给出的 `rollback-<64 hex>` 名称，
-拒绝活跃恢复意图引用的副本；不提供按数量或时间的自动清理。没有回滚意图与意图不可读或
-不可验证（损坏、未知字段、外来 Skill、非法备份名）都可能返回 `liveBackup:null`，但只有
-后者附加 `intentError` 诊断；`liveBackup:null` 不能当作删除安全的证明，只有 `intentError`
-缺席且副本未被活跃意图引用时才允许删除。只读列表在意图不可读或不可验证时降级为成功业务
-结果：保留完整清单与 `removed:[]`，CLI/RPC envelope 与退出码投影不变；显式 `remove` 请求
-仍是失败业务结果，Timeout 与备份/账本枚举失败不会降级为成功。
+`backups` 的 `data.backups` 只列名称合规（小写 `rollback-<64 hex>`）的回滚备份，按名称升序；
+`data.unrecognized` 列出同目录内不合规条目（外部工具写入、崩溃残留或手工创建）供诊断，
+不可经本命令删除。`remove` 仅删除逐个给出的合规小写名称，大小写不匹配直接拒绝，活跃恢复
+意图引用的副本即使列在 `backups` 中也会被拒绝；不提供按数量或时间的自动清理。两字段均为
+数组，无条目时为 `[]`。没有回滚意图与意图不可读或不可验证（损坏、未知字段、外来 Skill、
+非法备份名）都可能返回 `liveBackup:null`，但只有后者附加 `intentError` 诊断；
+`liveBackup:null` 不能当作删除安全的证明，只有 `intentError` 缺席且副本未被活跃意图引用
+时才允许删除。只读列表在意图不可读或不可验证时降级为成功业务结果：仍返回完整清单
+（`backups` 与 `unrecognized` 的划分不变）与 `removed:[]`，CLI/RPC envelope 与退出码投影
+不变；显式 `remove` 请求仍是失败业务结果，Timeout 与备份/账本枚举失败不会降级为成功。
 每个方法按内核 peer credentials 鉴别本地用户；换钥和 forceKeys 进一步要求 UID 0，PAP 的
 policy-admin-uid 不赋予换钥权限。正常用户可操作全部受管 Skill，用户隔离留在领域配置 TODO。
 
