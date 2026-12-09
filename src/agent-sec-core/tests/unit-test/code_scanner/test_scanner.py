@@ -314,3 +314,25 @@ def test_scan_python_wrapper_clean_source_passes() -> None:
     assert result.language == Language.PYTHON
     assert result.verdict == Verdict.PASS
     assert result.findings == []
+
+
+# -- Engine-mode dispatch (issue #6038) --
+
+
+@patch("agent_sec_cli.code_scanner.scanner.scan_with_llm")
+def test_scan_llm_mode_case_and_whitespace_insensitive(mock_scan_with_llm) -> None:
+    """Any case/whitespace variant of "llm" must select the LLM engine."""
+    mock_scan_with_llm.return_value = "llm-result"
+    for mode in ("llm", "LLM", "Llm", " llm ", "\tLLM\n"):
+        mock_scan_with_llm.reset_mock()
+        result = scan("echo hello", Language.BASH, mode=mode)
+        assert result == "llm-result", mode
+        mock_scan_with_llm.assert_called_once_with("echo hello", Language.BASH)
+
+
+@patch("agent_sec_cli.code_scanner.scanner.scan_with_llm")
+def test_scan_regex_mode_does_not_use_llm(mock_scan_with_llm) -> None:
+    """The default regex engine must not delegate to the LLM engine."""
+    result = scan("echo hello", Language.BASH)
+    assert result.ok is True
+    mock_scan_with_llm.assert_not_called()
