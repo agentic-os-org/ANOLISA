@@ -17,6 +17,7 @@
 import errno
 import json
 from pathlib import Path
+from typing import TextIO
 
 import pytest
 
@@ -92,15 +93,14 @@ def test_interrupted_removal_preserves_other_predictions_on_retry(
     previous_predictions = store.predictions_path.read_bytes()
     result_path = store.results_dir / f"{sample_instance.instance_id}.json"
     previous_result = result_path.read_bytes()
-    write_text = Path.write_text
 
-    def interrupted_write(path: Path, data: str, *, encoding: str) -> int:
-        write_text(path, data[:8], encoding=encoding)
+    def interrupted_dump(payload: object, stream: TextIO, *, indent: int) -> None:
+        stream.write(json.dumps(payload, indent=indent)[:8])
         raise OSError(errno.ENOSPC, "simulated full output disk")
 
     failed = _result(sample_instance, success=False)
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "write_text", interrupted_write)
+        patch.setattr(json, "dump", interrupted_dump)
         with pytest.raises(OSError) as exc:
             store.save_instance_result(failed)
     assert exc.value.errno == errno.ENOSPC
