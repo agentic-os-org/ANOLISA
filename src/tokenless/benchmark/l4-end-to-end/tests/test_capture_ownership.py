@@ -49,6 +49,7 @@ def test_shared_call_ids_and_unlisted_profiles_have_no_claim_to_an_instance(
     log.write_text(
         json.dumps(
             {
+                "timestamp": "2026-01-01T00:00:01Z",
                 "request_messages": messages("original "),
                 "compressed_messages": messages("short "),
             }
