@@ -709,9 +709,12 @@ run_isolated() {
         ANOLISA_SKIP_WHEEL_PREFLIGHT=1 "$@"
 }
 
-for home in unset empty; do
-    home_env=()
-    if [ "$home" = empty ]; then home_env=(HOME=); fi
+for home in unset empty relative; do
+    case "$home" in
+        unset) home_env=() ;;
+        empty) home_env=(HOME=) ;;
+        relative) home_env=(HOME=./relative-home) ;;
+    esac
     output="$SANDBOX/detect-home-$home.out"
     run_isolated "${home_env[@]}" QWENPAW_BIN="$SANDBOX/no-cli" bash "$DETECT_SH" >"$output" 2>&1
     if [ "$?" -eq 2 ] \
@@ -723,12 +726,21 @@ for home in unset empty; do
         fail "detect did not report unresolved prerequisites with $home HOME"
     fi
 
+    output="$SANDBOX/install-no-cli-home-$home.out"
+    if run_isolated "${home_env[@]}" QWENPAW_BIN="$SANDBOX/no-cli" bash "$INSTALL_SH" >"$output" 2>&1 \
+        && grep -q 'skipping plugin installation' "$output" \
+        && ! grep -Eq 'unbound variable|working directory is unresolved' "$output"; then
+        pass "install skips an absent qwenpaw CLI with $home HOME"
+    else
+        fail "install did not skip an absent qwenpaw CLI with $home HOME"
+    fi
+
     for operation in install uninstall; do
         output="$SANDBOX/$operation-home-$home.out"
         run_isolated "${home_env[@]}" ANOLISA_DRY_RUN=1 QWENPAW_BIN="$QWENPAW_STUB" \
             bash "$ADAPTER_DIR/qwenpaw/scripts/$operation.sh" >"$output" 2>&1
         if [ "$?" -eq 1 ] \
-            && grep -q 'Set QWENPAW_WORKING_DIR, COPAW_WORKING_DIR, or HOME' "$output" \
+            && grep -q 'Set QWENPAW_WORKING_DIR, COPAW_WORKING_DIR' "$output" \
             && ! grep -Eq 'unbound variable|^DRY-RUN:' "$output"; then
             pass "$operation rejects an unresolved workspace with $home HOME"
         else

@@ -12,30 +12,20 @@ set -euo pipefail
 AGENT="${ANOLISA_TARGET:-qwenpaw}"
 COMPONENT="${ANOLISA_COMPONENT:-tokenless}"
 ADAPTER_DIR="${ANOLISA_ADAPTER_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
-# Resolve the working directory like QwenPaw: QWENPAW_WORKING_DIR, else
-# COPAW_WORKING_DIR, else a legacy ~/.copaw, else ~/.qwenpaw.
+# Only an absolute HOME can supply implicit user paths.
 HOME_DIR="${HOME:-}"
-QWENPAW_WORKING_DIR="${QWENPAW_WORKING_DIR:-${COPAW_WORKING_DIR:-}}"
-if [ -z "$QWENPAW_WORKING_DIR" ] && [ -n "$HOME_DIR" ]; then
-    if [ -d "$HOME_DIR/.copaw" ]; then
-        QWENPAW_WORKING_DIR="$HOME_DIR/.copaw"
-    else
-        QWENPAW_WORKING_DIR="$HOME_DIR/.qwenpaw"
-    fi
-fi
-if [ -z "$QWENPAW_WORKING_DIR" ]; then
-    echo "[${COMPONENT}] QwenPaw working directory is unresolved (HOME is unset). Set QWENPAW_WORKING_DIR, COPAW_WORKING_DIR, or HOME." >&2
-    exit 1
-fi
+case "$HOME_DIR" in
+    /*) ;;
+    *) HOME_DIR="" ;;
+esac
 QWENPAW_BIN="${QWENPAW_BIN:-}"
 DRY_RUN="${ANOLISA_DRY_RUN:-0}"
-QWENPAW_HOME_DIR="${QWENPAW_HOME:-${HOME_DIR:+$HOME_DIR/.qwenpaw}}"
-USER_LOCAL_BIN="${HOME_DIR:+$HOME_DIR/.local/bin:}"
+QWENPAW_HOME_DIR="${QWENPAW_HOME:-${HOME_DIR:+${HOME_DIR%/}/.qwenpaw}}"
+USER_LOCAL_BIN="${HOME_DIR:+${HOME_DIR%/}/.local/bin:}"
 export PATH="${QWENPAW_HOME_DIR:+${QWENPAW_HOME_DIR%/}/bin:}${USER_LOCAL_BIN}/usr/local/bin${PATH:+:$PATH}"
 
 PLUGIN_ID="tokenless"
 PLUGIN_SRC="$ADAPTER_DIR/qwenpaw"
-PLUGIN_DST="${QWENPAW_WORKING_DIR%/}/plugins/${PLUGIN_ID}"
 
 # QwenPaw installs requirements.txt with its own interpreter (the CLI's
 # shebang). On a platform without a matching wheel pip installs nothing and
@@ -250,6 +240,21 @@ if [ -z "$QWENPAW_BIN" ] || [ ! -x "$QWENPAW_BIN" ]; then
     echo "[${COMPONENT}] Install QwenPaw first (https://qwenpaw.agentscope.io/), then run this script again."
     exit 0
 fi
+
+# Setup skips an absent CLI, so only require a destination for an install.
+QWENPAW_WORKING_DIR="${QWENPAW_WORKING_DIR:-${COPAW_WORKING_DIR:-}}"
+if [ -z "$QWENPAW_WORKING_DIR" ]; then
+    if [ -z "$HOME_DIR" ]; then
+        echo "[${COMPONENT}] QwenPaw working directory is unresolved. Set QWENPAW_WORKING_DIR, COPAW_WORKING_DIR, or an absolute HOME." >&2
+        exit 1
+    fi
+    if [ -d "${HOME_DIR%/}/.copaw" ]; then
+        QWENPAW_WORKING_DIR="${HOME_DIR%/}/.copaw"
+    else
+        QWENPAW_WORKING_DIR="${HOME_DIR%/}/.qwenpaw"
+    fi
+fi
+PLUGIN_DST="${QWENPAW_WORKING_DIR%/}/plugins/${PLUGIN_ID}"
 
 if [ "$DRY_RUN" = "1" ]; then
     echo "DRY-RUN: QWENPAW_WORKING_DIR=${QWENPAW_WORKING_DIR%/} $QWENPAW_BIN plugin install $PLUGIN_SRC --force"
