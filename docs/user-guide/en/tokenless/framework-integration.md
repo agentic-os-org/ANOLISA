@@ -692,6 +692,11 @@ tool call and inspect `tokenless stats list`.
 
 ### Qwen Code
 
+The standalone adapter scripts accept `QWEN_BIN` as an executable name on `PATH`
+or an executable file path. Keep the same value for installation, detection,
+and removal. With `ANOLISA_DRY_RUN=1`, installation and removal only preview
+their actions and do not invoke the Qwen CLI.
+
 The extension loads in a new Qwen Code session. Restart and run one tool call to verify it.
 
 ### QwenPaw

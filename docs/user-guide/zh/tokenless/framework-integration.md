@@ -610,6 +610,10 @@ anolisa adapter enable tokenless opencode
 
 ### Qwen Code
 
+独立 Adapter 脚本的 `QWEN_BIN` 可指定 `PATH` 中的命令名或可执行文件路径。
+安装、检测与卸载时应保持相同取值。设置 `ANOLISA_DRY_RUN=1` 后，安装和卸载只输出
+操作预览，不会调用 Qwen CLI。
+
 Extension 在新的 Qwen Code 会话中加载。重启后执行一次工具调用验证。
 
 ### QwenPaw

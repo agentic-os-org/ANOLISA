@@ -22,7 +22,7 @@ fi
 # extension and the manual fallback deletes the extension directory —
 # a dry run must leave both in place.
 if [ "$DRY_RUN" = "1" ]; then
-    if [ -n "$QWEN_BIN" ] && [ -x "$QWEN_BIN" ]; then
+    if [ -n "$QWEN_BIN" ] && command -v "$QWEN_BIN" &>/dev/null; then
         echo "DRY-RUN: $QWEN_BIN extensions uninstall $EXTENSION_NAME"
     fi
     echo "DRY-RUN: rm -rf ${HOME}/.qwen/extensions/${EXTENSION_NAME} (manual fallback)"
@@ -30,7 +30,7 @@ if [ "$DRY_RUN" = "1" ]; then
     exit 0
 fi
 
-if [ -n "$QWEN_BIN" ] && [ -x "$QWEN_BIN" ]; then
+if [ -n "$QWEN_BIN" ] && command -v "$QWEN_BIN" &>/dev/null; then
     "$QWEN_BIN" extensions uninstall "$EXTENSION_NAME" 2>&1 || true
     # Verify rather than trust: the status above is swallowed because "was not
     # installed" and "refused" are indistinguishable by exit code alone, and the

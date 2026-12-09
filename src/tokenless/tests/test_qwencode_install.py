@@ -18,6 +18,10 @@ UNINSTALLER = (
     Path(__file__).resolve().parents[1]
     / "adapters/tokenless/qwencode/scripts/uninstall.sh"
 )
+DETECTOR = (
+    Path(__file__).resolve().parents[1]
+    / "adapters/tokenless/qwencode/scripts/detect.sh"
+)
 PUBLIC_UNINSTALLER = Path(__file__).resolve().parents[1] / "scripts/uninstall.sh"
 
 
@@ -49,12 +53,16 @@ class QwenCodeInstallTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        self.cli = self.root / "qwen"
+        self.cli = self.home / ".local/bin/qwen"
+        self.cli.parent.mkdir(parents=True)
         self.cli.write_text(
             """#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\\n' "$*" >> "$QWEN_TEST_ROOT/qwen.log"
 case "${1:-} ${2:-}" in
+    '--version ')
+        echo 0.17.0
+        ;;
     'extensions list')
         if [ -f "$QWEN_TEST_ROOT/installed" ]; then echo tokenless; fi
         ;;
@@ -66,6 +74,9 @@ case "${1:-} ${2:-}" in
     'extensions link')
         [ -f "$3/qwen-extension.json" ]
         printf '%s\\n' "$3" > "$QWEN_TEST_ROOT/installed"
+        mkdir -p "$HOME/.qwen/extensions/tokenless"
+        printf '{"source":"%s","type":"link"}\\n' "$3" \\
+            > "$HOME/.qwen/extensions/tokenless/.qwen-extension-install.json"
         ;;
     *) exit 2 ;;
 esac
@@ -73,6 +84,125 @@ esac
             encoding="utf-8",
         )
         self.cli.chmod(0o755)
+
+    def prepare_detector(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        hooks = self.plugin / "hooks"
+        hooks.mkdir()
+        (hooks / "run-hook.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        shared = self.home / ".local/share/anolisa/adapters/tokenless/common/hooks"
+        shared.mkdir(parents=True)
+        runtime = self.cli.parent / "tokenless"
+        runtime.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        runtime.chmod(0o755)
+
+    def run_adapter_script(
+        self, script: Path, qwen_bin: str | None, *, dry_run: bool = False
+    ) -> subprocess.CompletedProcess[str]:
+        env = {
+            **os.environ,
+            "HOME": str(self.home),
+            "QWEN_TEST_ROOT": str(self.root),
+            "ANOLISA_ADAPTER_DIR": str(self.plugin.parent),
+            "ANOLISA_DRY_RUN": "1" if dry_run else "0",
+            "ANOLISA_COMPONENT": "tokenless",
+            "ANOLISA_TARGET": "qwencode",
+        }
+        if qwen_bin is None:
+            env.pop("QWEN_BIN", None)
+        else:
+            env["QWEN_BIN"] = qwen_bin
+        return subprocess.run(
+            ["bash", str(script)],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+
+    def test_lookup_modes_support_install_detect_and_uninstall(self) -> None:
+        self.prepare_detector()
+        for name, qwen_bin in (
+            ("command name", "qwen"),
+            ("absolute path", str(self.cli)),
+            ("automatic lookup", None),
+        ):
+            with self.subTest(lookup=name):
+                self.log.unlink(missing_ok=True)
+                installed = self.run_adapter_script(INSTALLER, qwen_bin)
+                self.assertEqual(installed.returncode, 0, installed.stderr)
+                self.assertEqual(self.installed.read_text().strip(), str(self.plugin))
+                metadata = self.home / (
+                    ".qwen/extensions/tokenless/.qwen-extension-install.json"
+                )
+                self.assertTrue(metadata.is_file())
+
+                detected = self.run_adapter_script(DETECTOR, qwen_bin)
+                calls_before_uninstall = self.log.read_text()
+                removed = self.run_adapter_script(UNINSTALLER, qwen_bin)
+
+                with self.subTest(operation="detect"):
+                    self.assertEqual(
+                        detected.returncode, 0, detected.stdout + detected.stderr
+                    )
+                    self.assertIn("qwencode: ready", detected.stdout)
+                with self.subTest(operation="uninstall"):
+                    self.assertEqual(removed.returncode, 0, removed.stderr)
+                    self.assertEqual(
+                        self.log.read_text(),
+                        calls_before_uninstall + "extensions uninstall tokenless\n",
+                    )
+                    self.assertFalse(self.installed.exists())
+                    self.assertFalse(metadata.parent.exists())
+
+    def test_missing_command_override_does_not_use_another_cli(self) -> None:
+        self.prepare_detector()
+        metadata = self.create_link_registration()
+        before = metadata.read_bytes(), self.manifest.read_bytes()
+        missing = self.root.name + "-missing-qwen"
+
+        for script, expected_status in ((DETECTOR, 2), (UNINSTALLER, 1)):
+            with self.subTest(script=script.name):
+                result = self.run_adapter_script(script, missing)
+
+                self.assertEqual(result.returncode, expected_status, result.stderr)
+                self.assertEqual(
+                    (metadata.read_bytes(), self.manifest.read_bytes()), before
+                )
+                self.assertFalse(self.log.exists(), "used another Qwen CLI")
+
+    def test_lookup_modes_preserve_uninstall_dry_run(self) -> None:
+        metadata = self.create_link_registration()
+        self.installed.write_text("registration", encoding="utf-8")
+        before = {
+            path: None if path.is_dir() else path.read_bytes()
+            for path in self.home.rglob("*")
+        }
+        for name, qwen_bin in (
+            ("command name", "qwen"),
+            ("absolute path", str(self.cli)),
+            ("automatic lookup", None),
+        ):
+            with self.subTest(lookup=name):
+                result = self.run_adapter_script(UNINSTALLER, qwen_bin, dry_run=True)
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(
+                    f"DRY-RUN: {qwen_bin or self.cli} extensions uninstall tokenless",
+                    result.stdout,
+                )
+                self.assertEqual(
+                    {
+                        path: None if path.is_dir() else path.read_bytes()
+                        for path in self.home.rglob("*")
+                    },
+                    before,
+                )
+                self.assertTrue(metadata.is_file())
+                self.assertEqual(self.installed.read_text(), "registration")
+                self.assertFalse(self.log.exists(), "dry-run invoked the Qwen CLI")
 
     def run_install(self, dry_run: bool) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -283,7 +413,9 @@ esac
             },
         )
 
-    def test_install_preserves_malformed_settings_bytes_without_matching_hooks(self) -> None:
+    def test_install_preserves_malformed_settings_bytes_without_matching_hooks(
+        self,
+    ) -> None:
         self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
         cases = [
             '{ "theme": "dark", "hooks": [] }\n',
@@ -301,7 +433,9 @@ esac
                 self.assertEqual(self.installed.read_text().strip(), str(self.plugin))
                 self.assertEqual(self.settings.read_bytes(), before)
 
-    def test_install_preserves_falsy_malformed_events_when_legacy_group_is_removed(self) -> None:
+    def test_install_preserves_falsy_malformed_events_when_legacy_group_is_removed(
+        self,
+    ) -> None:
         self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
         for malformed in (None, False, "", {}):
             with self.subTest(malformed=malformed):
@@ -319,7 +453,10 @@ esac
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(
                     json.loads(self.settings.read_text()),
-                    {"theme": "dark", "hooks": {"PostToolUse": [], "OtherEvent": malformed}},
+                    {
+                        "theme": "dark",
+                        "hooks": {"PostToolUse": [], "OtherEvent": malformed},
+                    },
                 )
 
     def test_install_without_tokenless_hooks_preserves_settings_bytes(self) -> None:
