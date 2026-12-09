@@ -242,8 +242,8 @@ const COUNT_NEEDLES: &[&str] = &["次工具调用", "tool calls", "工具调用"
 /// previous one ("耗时 15 分钟，调用 mem_read", "耗时 15 分钟: 工具调用 42
 /// 次") cannot be picked up. The ASCII colon joins the set because it is
 /// the common separator before a count in mixed-language bodies.
-const CLAUSE_DELIMS: [char; 13] = [
-    '，', '。', '；', '、', '：', ',', ';', '.', '!', '?', ':', '（', '）',
+const CLAUSE_DELIMS: [char; 15] = [
+    '，', '。', '；', '！', '？', '、', '：', ',', ';', '.', '!', '?', ':', '（', '）',
 ];
 
 /// Whether the `CLAUSE_DELIMS` candidate at byte `i` of `s` really
@@ -377,7 +377,13 @@ fn clause_after(tail: &str) -> &str {
 /// distractor (a version number, a retry count, a duration). Byte offsets
 /// into an ASCII-digit run are char-aligned, so the slices are safe.
 fn quantified_forward(tail: &str) -> Option<usize> {
+    // Leave parenthesized totals to total_scan, which checks their
+    // subject. Otherwise the loose 调用 match can undo that decision.
     let clause = clause_after(tail);
+    let clause = clause
+        .match_indices('(')
+        .find(|(i, _)| clause[i + 1..].trim_start().starts_with('共'))
+        .map_or(clause, |(i, _)| &clause[..i]);
     let bytes = clause.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -411,20 +417,51 @@ fn quantified_forward(tail: &str) -> Option<usize> {
     None
 }
 
-/// Digits directly after the keyword, allowing whitespace, one quantifier
-/// noun and one colon: accepts "… 42 次", "…次数: 42", "…总数 42", "…: 42";
-/// rejects "…: 无数据，耗时 15 分钟" and "…（成功 40，失败 2）共 42 次".
+/// Strip the same count label before either a number or an annotation.
 /// The noun list is longest-first because only one noun is stripped.
-fn quantified_after(tail: &str) -> Option<usize> {
-    let mut t = tail.trim_start();
+fn after_count_label(tail: &str) -> &str {
+    let mut t = tail
+        .trim_start()
+        .trim_start_matches([':', '：'])
+        .trim_start();
     for noun in ["总次数", "总数", "次数", "合计", "数", "次"] {
         if let Some(rest) = t.strip_prefix(noun) {
             t = rest.trim_start();
             break;
         }
     }
-    let t = t.trim_start_matches([':', '：']).trim_start();
-    number_at(t, 0)?.count
+    t.trim_start_matches([':', '：']).trim_start()
+}
+
+/// Digits directly after the keyword, allowing whitespace, one quantifier
+/// noun and colons: accepts "… 42 次", "…次数: 42", "…: 合计 42", "…: 42";
+/// rejects "…: 无数据，耗时 15 分钟" and "…（成功 40，失败 2）共 42 次".
+fn quantified_after(tail: &str) -> Option<usize> {
+    let t = after_count_label(tail);
+    let NumberToken { count, end } = number_at(t, 0)?;
+    // The 个 classifier counts tools. Continue with the total patterns.
+    if t[end..].trim_start().starts_with('个') {
+        return None;
+    }
+    count
+}
+
+// A suffix such as 重试(共 7 次) counts retries even on a line that
+// mentions tools. Accept annotations on the call itself, its quantity
+// or its tool list. A later clause is outside that list.
+fn call_annotation_subject(prefix: &str) -> bool {
+    let prefix = prefix.trim_end();
+    // In 调用工具 mem_read (共 8 次) the subject is a single tool.
+    let name = after_count_label(prefix.strip_prefix("工具").unwrap_or(prefix));
+    let name = name.trim_matches(['`', '\'']);
+    name.is_empty()
+        || name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        || prefix.ends_with("个工具")
+        || prefix
+            .rsplit_once("使用工具类型:")
+            .is_some_and(|(_, list)| !list.contains(['，', '。', '；', ';', '\n']))
 }
 
 /// A "total N times" pattern ("共 42 次") anywhere in `text`.
@@ -439,7 +476,7 @@ fn quantified_after(tail: &str) -> Option<usize> {
 /// the quantified 次 to close the clause ("…共 42 次" / "…共 42 次，…")
 /// keeps "共 3 次重试" — a total of *retries* — from being read as a
 /// call count, on either side.
-fn total_scan(text: &str) -> Option<usize> {
+fn total_scan(text: &str, allow_annotation: bool) -> Option<usize> {
     let mut rest = text;
     while let Some(rel) = rest.find('共') {
         let after = &rest[rel + '共'.len_utf8()..];
@@ -453,7 +490,23 @@ fn total_scan(text: &str) -> Option<usize> {
                 .trim_start()
                 .strip_prefix('次')
                 .is_some_and(|behind| {
-                    behind.trim_start().is_empty() || behind.trim_start().starts_with(CLAUSE_DELIMS)
+                    let behind = behind.trim_start();
+                    let prefix = rest[..rel].trim_end();
+                    let pair = prefix
+                        .strip_suffix('(')
+                        .map(|s| (s, ')'))
+                        .or_else(|| prefix.strip_suffix('（').map(|s| (s, '）')));
+                    if let Some((subject, close)) = pair {
+                        if !allow_annotation || !call_annotation_subject(subject) {
+                            return false;
+                        }
+                        if let Some(tail) = behind.strip_prefix(close) {
+                            let tail = tail.trim_start();
+                            return tail.is_empty() || tail.starts_with(CLAUSE_DELIMS);
+                        }
+                        return behind.starts_with([',', '，']);
+                    }
+                    behind.is_empty() || behind.starts_with(CLAUSE_DELIMS)
                 });
             if closes_clause {
                 return Some(count);
@@ -462,15 +515,6 @@ fn total_scan(text: &str) -> Option<usize> {
         rest = after;
     }
     None
-}
-
-/// True when the digits right after the keyword quantify *tools*, not calls
-/// ("调用 3 个工具"). Such a run is a weaker candidate than a real total, so
-/// the 共 N 次 scans get priority over it.
-fn tool_measure_after(tail: &str) -> bool {
-    let t = tail.trim_start();
-    let n = t.chars().take_while(char::is_ascii_digit).count();
-    n > 0 && t[n..].trim_start().starts_with('个')
 }
 
 /// Bytes of context a needle hit's scans may look at. A count and its
@@ -545,6 +589,8 @@ fn hit_is_negated(line: &str, pos: usize, hit_len: usize) -> bool {
         || back.ends_with("没有")
         || back.ends_with("无工具")
         || back.ends_with("没有工具")
+        || back.ends_with("未记录")
+        || back.ends_with("未记录工具")
         || tail.starts_with("未记录")
         || tail.starts_with("无记录")
         || tail.starts_with("耗时")
@@ -552,6 +598,8 @@ fn hit_is_negated(line: &str, pos: usize, hit_len: usize) -> bool {
 }
 
 fn parse_count_from_body(body: &str) -> usize {
+    let scan = mask_quoted_tools(body);
+    let body = scan.as_ref();
     // The count is anchored to a call-count keyword, not "first number on
     // the line": the summary generator writes the duration before the
     // count ("Session 持续约 15 分钟，共 42 次工具调用（…）"), so a
@@ -610,17 +658,14 @@ fn parse_count_from_body(body: &str) -> usize {
                 if let Some(count) = quantified_back(back) {
                     return count;
                 }
-                let weak = tool_measure_after(tail);
-                if !weak {
-                    if let Some(count) = quantified_after(tail) {
-                        return count;
-                    }
+                if let Some(count) = quantified_after(tail) {
+                    return count;
                 }
-                if let Some(count) = total_scan(tail) {
+                if let Some(count) = total_scan(tail, !suppressed) {
                     return count;
                 }
                 if !suppressed {
-                    if let Some(count) = total_scan(back) {
+                    if let Some(count) = total_scan(back, true) {
                         return count;
                     }
                 }
@@ -645,7 +690,7 @@ fn parse_count_from_body(body: &str) -> usize {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        if let Some(count) = total_scan(&eligible) {
+        if let Some(count) = total_scan(&eligible, true) {
             return count;
         }
     }
@@ -718,7 +763,7 @@ fn quantified_back(head: &str) -> Option<usize> {
 /// a tool name.
 fn parenthetical_tool_count_start(rest: &str) -> Option<usize> {
     for (start, open) in rest.match_indices(['(', '（']) {
-        let Some(after_label) = rest[start + open.len()..].strip_prefix('共') else {
+        let Some(after_label) = rest[start + open.len()..].trim_start().strip_prefix('共') else {
             continue;
         };
         let close = if open == "(" { ')' } else { '）' };
@@ -726,15 +771,74 @@ fn parenthetical_tool_count_start(rest: &str) -> Option<usize> {
             continue;
         };
         let count = count.trim_start();
-        let digit_len = count.bytes().take_while(u8::is_ascii_digit).count();
-        if digit_len > 0
-            && count[digit_len..].trim_start().starts_with('次')
+        let Some(NumberToken { end, .. }) = number_at(count, 0) else {
+            continue;
+        };
+        if count[end..].trim_start().starts_with('次')
             && !continuation.trim_start().starts_with(['`', '\''])
         {
             return Some(start);
         }
     }
     None
+}
+
+fn quoted_tool(text: &str) -> Option<(&str, &str)> {
+    let quote @ ('`' | '\'') = text.chars().next()? else {
+        return None;
+    };
+    let (name, tail) = text[1..].split_once(quote)?;
+    Some((name, tail.trim_start()))
+}
+
+// Keep byte offsets so a boundary found in the scan still slices the original
+// list. A quoted name may itself contain commas, call keywords or (共 N 次).
+fn mask_quoted_tools(body: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+
+    let mut scan = Cow::Borrowed(body);
+    if !body.contains(['`', '\'']) {
+        return scan;
+    }
+    let mut offset = 0;
+    for line in body.split_inclusive('\n') {
+        offset += line.len();
+        let Some((_, mut rest)) = line.split_once("使用工具类型:") else {
+            continue;
+        };
+        loop {
+            rest = rest.trim_start();
+            if let Some((name, tail)) = quoted_tool(rest)
+                && (tail.is_empty() || tail.starts_with([',', '，', '(', '（']))
+            {
+                let start = offset - rest.len() + 1;
+                scan.to_mut()
+                    .replace_range(start..start + name.len(), &"x".repeat(name.len()));
+                rest = tail;
+            }
+            let Some((field, next)) = rest.split_once(',') else {
+                break;
+            };
+            if field.contains('，') {
+                break;
+            }
+            rest = next;
+        }
+    }
+    scan
+}
+
+// An unmatched quote must not swallow later names in a hand-edited list.
+fn list_item(text: &str, tools: bool) -> (&str, &str) {
+    let text = text.trim_start();
+    if tools
+        && let Some((name, tail)) = quoted_tool(text)
+        && (tail.is_empty() || tail.starts_with(','))
+    {
+        return (name, tail.trim_start_matches(','));
+    }
+    let (name, tail) = text.split_once(',').unwrap_or((text, ""));
+    (name.trim().trim_matches('`').trim_matches('\''), tail)
 }
 
 fn parse_list_from_body(body: &str, prefix: &str) -> Vec<String> {
@@ -746,10 +850,12 @@ fn parse_list_from_body(body: &str, prefix: &str) -> Vec<String> {
             // The built-in generator separates the list from byte statistics
             // with a full-width comma.
             line.split_once("使用工具类型:").map(|(_, rest)| {
-                let end = rest
+                let scan = mask_quoted_tools(line);
+                let list = &scan[line.len() - rest.len()..];
+                let end = list
                     .find('，')
                     .into_iter()
-                    .chain(parenthetical_tool_count_start(rest))
+                    .chain(parenthetical_tool_count_start(list))
                     .min();
                 &rest[..end.unwrap_or(rest.len())]
             })
@@ -757,12 +863,16 @@ fn parse_list_from_body(body: &str, prefix: &str) -> Vec<String> {
             // Match the list label, not prose such as "across 5 tools".
             lower.find(prefix).map(|pos| &line[pos + prefix.len()..])
         };
-        if let Some(rest) = rest {
-            return rest
-                .split(',')
-                .map(|s| s.trim().trim_matches('`').trim_matches('\'').to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
+        if let Some(mut rest) = rest {
+            let mut items = Vec::new();
+            while !rest.is_empty() {
+                let (item, tail) = list_item(rest, prefix == "tools:");
+                if !item.is_empty() {
+                    items.push(item.to_owned());
+                }
+                rest = tail;
+            }
+            return items;
         }
     }
     Vec::new()
@@ -897,6 +1007,63 @@ mod tests {
             parse_list_from_body("使用工具类型: `mem_read（共 3 次）`, mem_write", "tools:"),
             ["mem_read（共 3 次）", "mem_write"],
         );
+    }
+
+    #[test]
+    fn grouped_counts_do_not_split_tool_names() {
+        for note in ["( 共 1,234 次)", "（\u{3000}共 1,234 次）"] {
+            let body = format!("工具调用: 2 个工具，使用工具类型: mem_read, mem_write {note}");
+            assert_eq!(parse_count_from_body(&body), 1234);
+            assert_eq!(
+                parse_list_from_body(&body, "tools:"),
+                ["mem_read", "mem_write"]
+            );
+        }
+        for quote in ['`', '\''] {
+            let body = format!("使用工具类型: {quote}read(共 1,234 次){quote}, write");
+            assert_eq!(
+                parse_list_from_body(&body, "tools:"),
+                ["read(共 1,234 次)", "write"]
+            );
+        }
+        assert_eq!(
+            parse_list_from_body("Tools: `read, write", "tools:"),
+            ["read", "write"]
+        );
+        assert_eq!(
+            parse_list_from_body("Tools: node's, read", "tools:"),
+            ["node's", "read"]
+        );
+    }
+
+    #[test]
+    fn full_width_clause_breaks_and_labelled_totals() {
+        for stop in ['！', '？'] {
+            for text in ["工具调用: 2 个工具，共 1,234 次", "工具调用（共 1,234 次）"]
+            {
+                assert_eq!(parse_count_from_body(&format!("{text}{stop}")), 1234);
+            }
+            let retry = format!("调用 mem_read{stop}重试 7 次");
+            assert_eq!(parse_count_from_body(&retry), 0);
+        }
+        assert_eq!(parse_count_from_body("工具调用: 合计 1,234 次"), 1234);
+        assert_eq!(
+            parse_count_from_body("工具调用：合计：2 个工具，共 6 次"),
+            6
+        );
+    }
+
+    #[test]
+    fn quoted_annotations_are_literal_even_before_a_suffix() {
+        for quote in ['`', '\''] {
+            for name in ["read(共 1,234 次), preview", "查询，导出（共 8 次） v2"] {
+                let body = format!("工具调用: 2 个工具，使用工具类型: {quote}{name}{quote}, write");
+                assert_eq!(parse_count_from_body(&body), 0);
+                let annotated = format!("{body} (共 9 次)");
+                assert_eq!(parse_count_from_body(&annotated), 9);
+                assert_eq!(parse_list_from_body(&annotated, "tools:"), [name, "write"]);
+            }
+        }
     }
 
     #[test]
@@ -1174,6 +1341,76 @@ mod tests {
             parse_count_from_body("42 99999999999999999999999999 次工具调用"),
             42
         );
+    }
+
+    #[test]
+    fn tool_quantity_does_not_mask_a_reported_call_total() {
+        for (body, expected) in [
+            ("调用 1234 个工具，共 2,345 次", 2345),
+            ("调用 1,234 个工具，共 2,345 次", 2345),
+            ("工具调用: 1,234 个工具，共 2,345 次", 2345),
+            ("调用 12.0 个工具，共 42 次", 42),
+            ("调用 1,234 个工具", 0),
+            ("工具调用总数: 1,234 次", 1234),
+        ] {
+            assert_eq!(parse_count_from_body(body), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn parenthesized_totals_survive_tool_quantity_and_list_parsing() {
+        for annotation in ["(共 2,345 次)", "（共 2,345 次）", "(共 2,345.0 次)"] {
+            let body = format!("工具调用: 3 个工具，使用工具类型: read, write, edit {annotation}");
+            assert_eq!(parse_count_from_body(&body), 2345, "{body}");
+            assert_eq!(
+                parse_list_from_body(&body, "tools:"),
+                ["read", "write", "edit"]
+            );
+        }
+        assert_eq!(parse_count_from_body("(共 42 次)，工具调用全部成功"), 42);
+        for body in [
+            "工具调用: 3 个工具 (共 2 次重试)",
+            "(共 42 次)，无工具调用",
+            "工具调用: 3 个工具，共 42 次)",
+            "工具调用: 3 个工具，使用工具类型: `read(共 42 次)`",
+        ] {
+            assert_eq!(parse_count_from_body(body), 0, "{body}");
+        }
+    }
+
+    #[test]
+    fn parenthesized_totals_belong_to_their_subject() {
+        assert_eq!(parse_count_from_body("调用重试( 共 2 次)"), 0);
+        for note in ["(共 1,234 次)", "（共 1,234 次）"] {
+            for body in [
+                format!("工具调用未记录，重试{note}"),
+                format!("网络错误{note}，工具调用成功"),
+                format!("无工具调用{note}"),
+                format!("未记录工具调用{note}"),
+                format!("工具调用{note}重试"),
+                format!("工具调用: 3 个工具，重试 {note}"),
+            ] {
+                assert_eq!(parse_count_from_body(&body), 0, "{body}");
+            }
+            let body = format!("工具调用: 3 个工具，重试{note}，共 9 次");
+            assert_eq!(parse_count_from_body(&body), 9);
+            for label in ["工具调用", "工具调用总数：", "调用工具 mem_read "] {
+                let body = format!("{label}{note}");
+                assert_eq!(parse_count_from_body(&body), 1234, "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn tool_list_stops_before_grouped_or_decimal_count() {
+        for annotation in ["（共 1,234 次）", "(共 12.0 次)"] {
+            let body = format!("使用工具类型: mem_read, mem_write{annotation}");
+            assert_eq!(
+                parse_list_from_body(&body, "tools:"),
+                ["mem_read", "mem_write"],
+                "{body}"
+            );
+        }
     }
 
     /// A decimal is one number. The integer part is the count; the
