@@ -188,6 +188,12 @@ Tokenless retrieval-event rows, where available, are recorded separately as
 recovery-tool count reads the current session's SQLite transcript when JSONL is
 absent; missing transcript sources yield null rather than zero.
 
+For arms C–F, the `[capture]` line in the sweep summary reports how many
+proxy records had no usable timestamp and how many predated `--since`.
+Zero counts are omitted. A timestamp exactly at the start is in the window.
+The counts apply to JSON objects before tool-message pairing, even when
+other records produce results. They do not change `tool-results.json`.
+
 ## Arms and their configuration
 
 Six arms: A is the reference, B is the component under test, and C is the
