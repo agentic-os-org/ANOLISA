@@ -923,10 +923,13 @@ make qwenpaw-install
 
 The bundled installer prepares the plugin in an isolated profile and publishes
 it to `<working dir>/plugins/tokenless/` (`QWENPAW_WORKING_DIR`, else
-`COPAW_WORKING_DIR`, else an existing `~/.copaw`, else `~/.qwenpaw`). New installs
-carry a `.tokenless-owner` marker. Upgrades retain the old directory, including
-user files, in a printed backup location. An unmarked or foreign directory with
-different files is refused; after inspecting it, set
+`COPAW_WORKING_DIR`, else an existing `~/.copaw`, else `~/.qwenpaw`).
+The defaults require an absolute `HOME`. If it is missing, empty, or relative,
+set a working directory explicitly for detection, installation, and removal.
+New installs carry a `.tokenless-owner` marker. Upgrades retain the old
+directory, including user files, in a printed backup location. The installer
+refuses to replace an unmarked or foreign directory with different files.
+After inspecting it, set
 `ANOLISA_TOKENLESS_FORCE_ADAPTERS=1` to preserve it in a backup and install the
 new bundle. Symlinks and regular files are always refused. An unmarked legacy
 conflict also stops `make setup`. Start or restart QwenPaw to load the plugin.

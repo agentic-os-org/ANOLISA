@@ -768,6 +768,11 @@ ANOLISA_TOKENLESS_FORCE_ADAPTERS=1 make qwenpaw-install
 冻结打包的 QwenPaw 桌面版本尚未验证；若其把
 依赖安装在临时工作目录中，这些依赖可能随临时目录清理而丢失。
 
+适配器脚本仅在 `HOME` 是绝对路径时使用主目录下的默认工作目录。如果 `HOME`
+未设置、为空或为相对路径，请在检测、安装或卸载插件前设置 `QWENPAW_WORKING_DIR`
+或 `COPAW_WORKING_DIR`。三项操作应使用同一个工作目录。非空的
+`QWENPAW_WORKING_DIR` 优先。
+
 卸载脚本会保留其他作者发布的同名插件。移除 ANOLISA 插件前，脚本会借助 Python 读取
 已安装插件的清单，即使 QwenPaw CLI 不可用也会执行这项检查。如果无法读取清单，脚本会
 报错退出，组件卸载器会保留适配器文件以便重试。请检查脚本提示的插件路径，并按提示处理后重试。

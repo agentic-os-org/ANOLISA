@@ -892,6 +892,12 @@ Frozen QwenPaw desktop builds have not
 been validated: versions that install dependencies inside the temporary profile
 could lose them when that profile is removed.
 
+The adapter scripts use home-directory defaults only when `HOME` is
+absolute. If `HOME` is unset, empty, or relative, set `QWENPAW_WORKING_DIR`
+or `COPAW_WORKING_DIR` before detecting, installing, or removing the plugin.
+Use the same workspace for all three operations. A nonempty
+`QWENPAW_WORKING_DIR` takes precedence.
+
 The uninstall script preserves same-name plugins from other authors. It uses
 Python to read the installed manifest before removing an ANOLISA bundle,
 including when the QwenPaw CLI is unavailable. If the script cannot read the
