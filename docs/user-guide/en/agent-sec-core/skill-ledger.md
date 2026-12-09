@@ -576,13 +576,18 @@ agent-sec-cli skill-ledger backups /path/to/skill
 agent-sec-cli skill-ledger backups /path/to/skill --remove rollback-<64 hex>
 ```
 
-`--remove` accepts only exact, lowercase `rollback-<64 hex>` names printed by
-the listing; an uppercase spelling is rejected rather than silently matched, the
-copy referenced by a live rollback intent is refused, and removal is
-irreversible. If the rollback intent metadata is damaged or belongs to another
-Skill, the listing still returns every retained copy with `liveBackup: null`
-and an `intentError` diagnostic; `--remove` stays refused until that intent is
-repaired or removed, since the live copy cannot be identified.
+`--remove` accepts only the exact, lowercase `rollback-<64 hex>` names printed
+by the listing; an uppercase spelling is rejected rather than silently matched,
+the copy referenced by a live rollback intent is refused, and removal is
+irreversible. The listing and `--remove` apply the same name rule: `backups`
+holds only name-valid copies, and the live-intent copy is still listed but
+refused on removal. Any other entry in that directory (written by an external
+tool, left by a crash, or created by hand) is reported under `unrecognized` for
+diagnosis and cannot be deleted through this command. If the rollback intent
+metadata is damaged or belongs to another Skill, the listing still returns every
+retained copy (both `backups` and `unrecognized`) with `liveBackup: null` and an
+`intentError` diagnostic; `--remove` stays refused until that intent is repaired
+or removed, since the live copy cannot be identified.
 
 Note: a hook's `ask` confirmation only lets the current host operation continue — it is not equivalent to a Skill Ledger `allow`. Only `decide` changes the subsequent activation target.
 

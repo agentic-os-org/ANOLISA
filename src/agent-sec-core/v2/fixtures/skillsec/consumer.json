@@ -59,19 +59,25 @@
     {
       "name": "backups-explicit-cleanup",
       "request": {"method": "action.skill_sec", "params": {"command": "backups", "skillDir": "/srv/skills/example", "remove": ["rollback-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]}},
-      "response": {"requestId": "fixture", "result": {"success": true, "exitCode": 0, "error": null, "errorType": "", "data": {"command": "backups", "canonicalSkillDir": "/srv/skills/example", "skillName": "example", "backups": [], "removed": ["rollback-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"], "liveBackup": null}}},
+      "response": {"requestId": "fixture", "result": {"success": true, "exitCode": 0, "error": null, "errorType": "", "data": {"command": "backups", "canonicalSkillDir": "/srv/skills/example", "skillName": "example", "backups": [], "unrecognized": [], "removed": ["rollback-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"], "liveBackup": null}}},
+      "exitCode": 0, "stderrContains": ""
+    },
+    {
+      "name": "backups-stray-entry",
+      "request": {"method": "action.skill_sec", "params": {"command": "backups", "skillDir": "/srv/skills/example"}},
+      "response": {"requestId": "fixture", "result": {"success": true, "exitCode": 0, "error": null, "errorType": "", "data": {"command": "backups", "canonicalSkillDir": "/srv/skills/example", "skillName": "example", "backups": ["rollback-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"], "unrecognized": ["stray.txt"], "removed": [], "liveBackup": null}}},
       "exitCode": 0, "stderrContains": ""
     },
     {
       "name": "backups-degraded-corrupt-intent",
       "request": {"method": "action.skill_sec", "params": {"command": "backups", "skillDir": "/srv/skills/example"}},
-      "response": {"requestId": "fixture", "result": {"success": true, "exitCode": 0, "error": null, "errorType": "", "data": {"command": "backups", "canonicalSkillDir": "/srv/skills/example", "skillName": "example", "backups": ["rollback-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"], "removed": [], "liveBackup": null, "intentError": "invalid SkillSec metadata: EOF while parsing an object at line 1 column 11"}}},
+      "response": {"requestId": "fixture", "result": {"success": true, "exitCode": 0, "error": null, "errorType": "", "data": {"command": "backups", "canonicalSkillDir": "/srv/skills/example", "skillName": "example", "backups": ["rollback-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"], "unrecognized": [], "removed": [], "liveBackup": null, "intentError": "invalid SkillSec metadata: EOF while parsing an object at line 1 column 11"}}},
       "exitCode": 0, "stderrContains": ""
     },
     {
       "name": "backups-degraded-foreign-intent",
       "request": {"method": "action.skill_sec", "params": {"command": "backups", "skillDir": "/srv/skills/example"}},
-      "response": {"requestId": "fixture", "result": {"success": true, "exitCode": 0, "error": null, "errorType": "", "data": {"command": "backups", "canonicalSkillDir": "/srv/skills/example", "skillName": "example", "backups": ["rollback-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"], "removed": [], "liveBackup": null, "intentError": "SkillSec integrity check failed: rollback intent does not match the resolved Skill"}}},
+      "response": {"requestId": "fixture", "result": {"success": true, "exitCode": 0, "error": null, "errorType": "", "data": {"command": "backups", "canonicalSkillDir": "/srv/skills/example", "skillName": "example", "backups": ["rollback-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"], "unrecognized": [], "removed": [], "liveBackup": null, "intentError": "SkillSec integrity check failed: rollback intent does not match the resolved Skill"}}},
       "exitCode": 0, "stderrContains": ""
     },
     {

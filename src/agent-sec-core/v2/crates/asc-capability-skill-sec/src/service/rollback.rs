@@ -245,6 +245,12 @@ impl SkillSecService {
     /// operator passes after inspecting the listing it returns. The backup named
     /// by the live rollback intent is active recovery state and is refused.
     ///
+    /// The listing and the deletion path share one name rule: `backups` holds
+    /// only name-valid `rollback-<64 hex digits>` entries, and the copy named by
+    /// a live rollback intent is still refused when removed. Other directory
+    /// entries (external tools, crash leftovers, hand-made files) are reported
+    /// under `unrecognized` and are not deletable through this command.
+    ///
     /// # Errors
     /// Rejects invalid backup names, ledger I/O failures, and, when removal is
     /// requested, a live intent that cannot be read or does not match this
@@ -268,11 +274,14 @@ impl SkillSecService {
                 },
                 None => None,
             };
-            let mut retained = match &backups {
+            let mut entries = match &backups {
                 Some(backups) => backups.names(deadline)?,
                 None => Vec::new(),
             };
-            retained.sort();
+            entries.sort();
+            let (mut retained, unrecognized): (Vec<String>, Vec<String>) = entries
+                .into_iter()
+                .partition(|name| valid_backup_name(name));
             let (live, intent_error) = match self.live_backup_name(root, deadline) {
                 Ok(live) => (live, None),
                 Err(error @ SkillSecError::Timeout) => return Err(error),
@@ -312,6 +321,7 @@ impl SkillSecService {
                 "canonicalSkillDir": root.identity,
                 "skillName": root.identity.name(),
                 "backups": retained,
+                "unrecognized": unrecognized,
                 "removed": removed,
                 "liveBackup": live,
             });
@@ -935,6 +945,50 @@ mod tests {
         assert_eq!(cleaned["removed"], json!([name]));
         assert_eq!(cleaned["backups"], json!([]));
         assert!(!backup.exists());
+    }
+
+    #[test]
+    fn listing_reports_unrecognized_entries_but_only_removable_names() {
+        // Listing and deletion share one name rule: a stray entry (external
+        // tool, crash leftover, hand-made file) must not be advertised as a
+        // backup the operator can remove, yet it stays visible for diagnosis.
+        let (_temp, service, root) = fixture();
+        service
+            .certify(&root, "fixture", None, &json!([]), deadline())
+            .unwrap();
+        fs::write(root.io_dir.join("run.sh"), "edited before rollback\n").unwrap();
+        let result = service
+            .decide(
+                &root,
+                DecisionAction::Rollback,
+                Some("v000001"),
+                None,
+                deadline(),
+            )
+            .unwrap();
+        let backup = PathBuf::from(result["rollbackBackup"].as_str().unwrap());
+        let name = backup.file_name().unwrap().to_str().unwrap().to_owned();
+        let backups = root.io_dir.join(".skill-meta/backups");
+        fs::write(backups.join("stray.txt"), "x").unwrap();
+
+        let listed = service.backups(&root, &[], deadline()).unwrap();
+        assert_eq!(listed["backups"], json!([name.clone()]));
+        assert_eq!(listed["unrecognized"], json!(["stray.txt"]));
+
+        let refused = service
+            .backups(&root, &["stray.txt".to_owned()], deadline())
+            .unwrap_err();
+        assert!(matches!(refused, SkillSecError::Invalid(_)));
+        assert!(backups.join("stray.txt").exists());
+
+        let cleaned = service
+            .backups(&root, std::slice::from_ref(&name), deadline())
+            .unwrap();
+        assert_eq!(cleaned["removed"], json!([name]));
+        assert_eq!(cleaned["backups"], json!([]));
+        assert_eq!(cleaned["unrecognized"], json!(["stray.txt"]));
+        assert!(!backup.exists());
+        assert!(backups.join("stray.txt").exists());
     }
 
     #[test]
