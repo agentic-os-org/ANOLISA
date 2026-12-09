@@ -1,5 +1,7 @@
 use super::super::{ColumnBinding, ColumnSemantic, ColumnSpec, MemoryUnitFactors, TableSchema};
 
+const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
+
 pub(in crate::hooks::linux_memory) fn split_tokens(line: &str) -> Vec<&str> {
     line.split_whitespace().collect()
 }
@@ -309,11 +311,9 @@ pub(in crate::hooks::linux_memory) fn detect_table_schema(
 }
 
 pub(in crate::hooks::linux_memory) fn free_unit_factors(command: &str) -> MemoryUnitFactors {
-    let mut factors = MemoryUnitFactors {
-        no_suffix: 1.0 / 1024.0,
-        bare_suffix_mib: 1.0,
-        bare_suffix_step: 1024.0,
-    };
+    // Procps applies the unit scale independently of the chosen power.
+    let mut step: f64 = 1024.0;
+    let mut unit_power = 1;
     let mut seen_program = false;
     let mut after_sudo = false;
     let mut skip_next_sudo_arg = false;
@@ -347,43 +347,38 @@ pub(in crate::hooks::linux_memory) fn free_unit_factors(command: &str) -> Memory
             break;
         }
         match token {
-            "--bytes" => factors.no_suffix = 1.0 / (1024.0 * 1024.0),
-            "--kibi" => factors.no_suffix = 1.0 / 1024.0,
-            "--mebi" => factors.no_suffix = 1.0,
-            "--gibi" => factors.no_suffix = 1024.0,
-            "--tebi" => factors.no_suffix = 1024.0 * 1024.0,
-            "--pebi" => factors.no_suffix = 1024.0 * 1024.0 * 1024.0,
-            "--kilo" => factors.no_suffix = 1000.0 / (1024.0 * 1024.0),
-            "--mega" => factors.no_suffix = 1_000_000.0 / (1024.0 * 1024.0),
-            "--giga" => factors.no_suffix = 1_000_000_000.0 / (1024.0 * 1024.0),
-            "--tera" => factors.no_suffix = 1_000_000_000_000.0 / (1024.0 * 1024.0),
-            "--peta" => factors.no_suffix = 1_000_000_000_000_000.0 / (1024.0 * 1024.0),
-            "--si" => {
-                factors.bare_suffix_mib = 1_000_000.0 / (1024.0 * 1024.0);
-                factors.bare_suffix_step = 1000.0;
+            "--bytes" => unit_power = 0,
+            "--kibi" => unit_power = 1,
+            "--mebi" => unit_power = 2,
+            "--gibi" => unit_power = 3,
+            "--tebi" => unit_power = 4,
+            "--pebi" => unit_power = 5,
+            "--kilo" => (step, unit_power) = (1000.0, 1),
+            "--mega" => (step, unit_power) = (1000.0, 2),
+            "--giga" => (step, unit_power) = (1000.0, 3),
+            "--tera" => (step, unit_power) = (1000.0, 4),
+            "--peta" => (step, unit_power) = (1000.0, 5),
+            "--si" => step = 1000.0,
+            short if short.starts_with('-') && !short.starts_with("--") => {
+                for option in short[1..].chars() {
+                    unit_power = match option {
+                        'b' => 0,
+                        'k' => 1,
+                        'm' => 2,
+                        'g' => 3,
+                        _ => unit_power,
+                    };
+                }
             }
             _ => {}
         }
-        if let Some(short_options) = token.strip_prefix('-') {
-            if short_options.starts_with('-') {
-                continue;
-            }
-            if short_options.contains('b') {
-                factors.no_suffix = 1.0 / (1024.0 * 1024.0);
-            }
-            if short_options.contains('k') {
-                factors.no_suffix = 1.0 / 1024.0;
-            }
-            if short_options.contains('m') {
-                factors.no_suffix = 1.0;
-            }
-            if short_options.contains('g') {
-                factors.no_suffix = 1024.0;
-            }
-        }
     }
 
-    factors
+    MemoryUnitFactors {
+        no_suffix: step.powi(unit_power) / BYTES_PER_MIB,
+        bare_suffix_mib: step.powi(2) / BYTES_PER_MIB,
+        bare_suffix_step: step,
+    }
 }
 
 pub(in crate::hooks::linux_memory) fn command_from_tokens(
@@ -431,7 +426,9 @@ pub(in crate::hooks::linux_memory) fn free_output_uses_coarse_no_suffix_units(
     unit_factors: MemoryUnitFactors,
     values: &[&str],
 ) -> bool {
-    unit_factors.no_suffix >= 1024.0 && values.iter().all(|value| is_bare_integer_value(value))
+    // Both integer GB and GiB can round sub-gigabyte availability down to zero.
+    unit_factors.no_suffix >= 1_000_000_000.0 / BYTES_PER_MIB
+        && values.iter().all(|value| is_bare_integer_value(value))
 }
 
 pub(in crate::hooks::linux_memory) fn is_bare_integer_value(value: &str) -> bool {

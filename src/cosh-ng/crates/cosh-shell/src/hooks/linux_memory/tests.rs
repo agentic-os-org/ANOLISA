@@ -457,23 +457,49 @@ Mem:            9000        8500          60           4         440         400
 Swap:           1000         500         500
 ";
     let hook = MemoryPressureHook::new();
-    let decimal = hook
-        .evaluate(&make_input("free --mega", decimal_output))
-        .unwrap();
-    assert_eq!(decimal.severity, FindingSeverity::Critical);
-    assert!(decimal.title.contains("381 MiB / 8583 MiB"));
+    for command in [
+        "free --mega",
+        "free -m --si",
+        "free --si -m",
+        "free --si --mebi",
+        "free -mt --si",
+    ] {
+        let decimal = hook.evaluate(&make_input(command, decimal_output)).unwrap();
+        assert_eq!(decimal.severity, FindingSeverity::Critical, "{command}");
+        assert!(decimal.title.contains("381 MiB / 8583 MiB"), "{command}");
+    }
 
     let si_human_output = "\
                total        used        free      shared  buff/cache   available
 Mem:            9.0G        8.5G         60M        4.0M        440M        400M
 Swap:           1.0G        500M        500M
 ";
-    for command in ["free -h --si", "free --human --si"] {
+    for command in [
+        "free -h --si",
+        "free --human --si",
+        "free --mega -h",
+        "free -h --mega",
+    ] {
         let si_human = hook
             .evaluate(&make_input(command, si_human_output))
             .unwrap();
         assert_eq!(si_human.severity, FindingSeverity::Critical, "{command}");
         assert!(si_human.title.contains("381 MiB / 8583 MiB"), "{command}");
+    }
+}
+
+#[test]
+fn free_si_defaults_to_decimal_kilobytes() {
+    let output = "\
+               total        used        free      shared  buff/cache   available
+Mem:         9000000     8500000       60000        4000      440000      400000
+Swap:        1000000      500000      500000
+";
+    let hook = MemoryPressureHook::new();
+    for command in ["free --si", "free -t --si", "free --kibi --si"] {
+        let finding = hook.evaluate(&make_input(command, output)).unwrap();
+        assert_eq!(finding.severity, FindingSeverity::Critical, "{command}");
+        assert!(finding.title.contains("381 MiB / 8583 MiB"), "{command}");
     }
 }
 
@@ -519,10 +545,18 @@ Mem:               8           7           0           0           0           0
 Swap:              1           0           1
 ";
     let hook = MemoryPressureHook::new();
-    for command in ["free -g", "free --gibi"] {
+    for (command, total_mib) in [
+        ("free -g", 8192),
+        ("free --gibi", 8192),
+        ("free --giga", 7629),
+        ("free --si -g", 7629),
+    ] {
         let finding = hook.evaluate(&make_input(command, output)).unwrap();
         assert_eq!(finding.severity, FindingSeverity::Critical, "{command}");
-        assert!(finding.title.contains("0 MiB / 8192 MiB"), "{command}");
+        assert!(
+            finding.title.contains(&format!("0 MiB / {total_mib} MiB")),
+            "{command}"
+        );
         assert!(
             finding.description.contains("Confidence is lower"),
             "{command}"
