@@ -29,7 +29,9 @@ use asc_daemon_protocol::{
 use asc_security_events::query::{
     EventFilters, GroupCounts, QueryError, QueryScope, SecurityEventQueries, VALID_GROUP_FIELDS,
 };
-use asc_security_events::timestamp::{NaivePolicy, normalize_iso_to_utc_iso, utc_iso_to_epoch};
+use asc_security_events::timestamp::{
+    NaivePolicy, normalize_iso_to_utc_iso, utc_iso_to_epoch_and_rank,
+};
 use asc_security_events::{SecurityEvent, extract_verdict};
 use serde_json::{Map, Value, json};
 
@@ -287,7 +289,7 @@ fn event_filters(params: &SecQueryParams) -> Result<EventFilters, ()> {
     if non_empty(params.result.as_deref()).is_some_and(|result| !EVENT_RESULTS.contains(&result)) {
         return Err(());
     }
-    let (since_epoch, until_epoch) = time_bounds(params)?;
+    let (since, until) = time_bounds(params)?;
     Ok(EventFilters {
         event_type: non_empty(params.event_type.as_deref()).map(str::to_owned),
         category: non_empty(params.category.as_deref()).map(str::to_owned),
@@ -298,32 +300,46 @@ fn event_filters(params: &SecQueryParams) -> Result<EventFilters, ()> {
         call_id: non_empty(params.call_id.as_deref()).map(str::to_owned),
         tool_call_id: non_empty(params.tool_call_id.as_deref()).map(str::to_owned),
         verdict: non_empty(params.verdict.as_deref()).map(str::to_owned),
-        since_epoch,
-        until_epoch,
+        since_epoch: since.map(|(epoch, _)| epoch),
+        since_rank: since.map(|(_, rank)| rank),
+        until_epoch: until.map(|(epoch, _)| epoch),
+        until_rank: until.map(|(_, rank)| rank),
     })
 }
 
-/// Resolves the v1 time-range parameters to epochs.
+/// A bound's coarse index epoch paired with its within-bucket rank.
+type TimeBound = (f64, i64);
+
+/// Resolves the v1 time-range parameters to index points.
 ///
 /// `since`/`until` accept v1's ISO-8601 spellings, including naive local
 /// timestamps, which are normalized to UTC at this boundary exactly as v1's
 /// handlers did. `start_ns`/`end_ns` are absolute epoch nanoseconds and are
-/// mutually exclusive with their ISO counterparts.
-fn time_bounds(params: &SecQueryParams) -> Result<(Option<f64>, Option<f64>), ()> {
+/// mutually exclusive with their ISO counterparts. Both forms return the same
+/// `(epoch, rank)` pair the writer stores, so a bound can never split the
+/// shared leap-second bucket incorrectly.
+fn time_bounds(params: &SecQueryParams) -> Result<(Option<TimeBound>, Option<TimeBound>), ()> {
     if params.since.is_some() && params.start_ns.is_some() {
         return Err(());
     }
     if params.until.is_some() && params.end_ns.is_some() {
         return Err(());
     }
+    // A sub-microsecond remainder keeps its ordering by rounding up the rank,
+    // so an inverted pair is still rejected on the raw nanoseconds.
+    if let (Some(start), Some(end)) = (params.start_ns, params.end_ns)
+        && start > end
+    {
+        return Err(());
+    }
     let since = match (&params.since, params.start_ns) {
-        (Some(raw), _) => Some(iso_to_epoch(raw, "since")?),
-        (None, Some(nanos)) => Some(epoch_of_nanos(nanos)),
+        (Some(raw), _) => Some(iso_to_index(raw, "since")?),
+        (None, Some(nanos)) => Some(index_of_nanos(nanos)),
         (None, None) => None,
     };
     let until = match (&params.until, params.end_ns) {
-        (Some(raw), _) => Some(iso_to_epoch(raw, "until")?),
-        (None, Some(nanos)) => Some(epoch_of_nanos(nanos)),
+        (Some(raw), _) => Some(iso_to_index(raw, "until")?),
+        (None, Some(nanos)) => Some(index_of_nanos(nanos)),
         (None, None) => None,
     };
     if let (Some(since), Some(until)) = (since, until)
@@ -334,25 +350,39 @@ fn time_bounds(params: &SecQueryParams) -> Result<(Option<f64>, Option<f64>), ()
     Ok((since, until))
 }
 
-/// Converts epoch nanoseconds to epoch seconds.
+/// Converts epoch nanoseconds to an index point.
 ///
 /// The split keeps both casts exact for every `u64` input: the seconds part
-/// is at most `u64::MAX / 1e9 < 2^34` and the remainder is below `1e9`, both
-/// far inside `f64`'s 53-bit mantissa.
-#[allow(clippy::cast_precision_loss)]
-fn epoch_of_nanos(nanos: u64) -> f64 {
+/// is at most `u64::MAX / 1e9 < 2^34`, and the microsecond remainder is below
+/// `1e6`. The rank rounds a sub-microsecond remainder up while the epoch keeps
+/// the floored microsecond: with an inclusive lower (`>=`) and an exclusive
+/// upper (`<`), that excludes a stored `.123456` from `...123456900` at the
+/// start and keeps it at the end — the absolute boundary's precision, not a
+/// silent floor.
+fn index_of_nanos(nanos: u64) -> (f64, i64) {
     let seconds = nanos / 1_000_000_000;
     let remainder = nanos % 1_000_000_000;
-    seconds as f64 + remainder as f64 / 1e9
+    let micros = remainder / 1_000;
+    let rank = if remainder.is_multiple_of(1_000) {
+        micros
+    } else {
+        micros + 1
+    };
+    #[allow(clippy::cast_precision_loss)] // Both operands are below 2^53.
+    let epoch = seconds as f64 + micros as f64 / 1e6;
+    (
+        epoch,
+        i64::try_from(rank).expect("remainder is at most one second"),
+    )
 }
 
-/// Normalizes one ISO-8601 bound to an epoch, v1 semantics.
+/// Normalizes one ISO-8601 bound to an index point, v1 semantics.
 ///
 /// Both failure shapes — an unparsable value and a missing timezone — are the
 /// caller's fault and land as the same `invalid_argument` rejection.
-fn iso_to_epoch(raw: &str, field: &str) -> Result<f64, ()> {
+fn iso_to_index(raw: &str, field: &str) -> Result<(f64, i64), ()> {
     let normalized = normalize_iso_to_utc_iso(raw, field, NaivePolicy::Local).map_err(|_| ())?;
-    utc_iso_to_epoch(&normalized, field).map_err(|_| ())
+    utc_iso_to_epoch_and_rank(&normalized, field).map_err(|_| ())
 }
 
 /// Validates one optional positive-integer parameter against v1's bounds.
@@ -1148,6 +1178,56 @@ mod tests {
             json!({"start_ns": start_ns}),
         ));
         assert_eq!(data["total"], json!(2));
+    }
+
+    #[test]
+    fn a_leap_second_bound_lands_on_the_shared_bucket_and_rejects_ordinary_dates() {
+        let last_micro =
+            iso_to_index("2016-12-31T23:59:59.999999Z", "since").expect("last microsecond");
+        let leap = iso_to_index("2016-12-31T23:59:60Z", "since").expect("leap bound");
+        let midnight = iso_to_index("2017-01-01T00:00:00Z", "until").expect("midnight bound");
+        assert_eq!(
+            leap.0.to_bits(),
+            last_micro.0.to_bits(),
+            "the API boundary must reuse the writer's shared bucket"
+        );
+        assert!(last_micro < leap, "the last microsecond precedes the leap");
+        assert_eq!(leap.1, 1_000_000);
+        assert!(leap < midnight, "the leap must bound below midnight");
+        let offset = iso_to_index("2017-01-01T07:59:60+08:00", "since").expect("offset leap");
+        assert_eq!(
+            offset.0.to_bits(),
+            leap.0.to_bits(),
+            "an equivalent explicit offset must normalize to the same bound"
+        );
+        assert_eq!(offset.1, leap.1);
+        assert!(
+            iso_to_index("2016-06-30T23:59:60Z", "since").is_err(),
+            "an ordinary date ending in :60 is not a leap second"
+        );
+    }
+
+    #[test]
+    fn a_sub_microsecond_bound_preserves_absolute_inclusion() {
+        // 2030-01-01T00:00:00.123456900Z. A stored `.123456` is strictly below
+        // it, so the bound must not floor to the stored microsecond.
+        let (epoch, rank) = index_of_nanos(1_893_456_000_123_456_900);
+        let (stored_epoch, stored_rank) = index_of_nanos(1_893_456_000_123_456_000);
+        assert_eq!(
+            epoch.to_bits(),
+            stored_epoch.to_bits(),
+            "the epoch keeps the floored microsecond"
+        );
+        assert_eq!(stored_rank, 123_456);
+        assert_eq!(rank, 123_457, "the rank rounds the remainder up");
+        assert!(
+            (epoch, rank) > (stored_epoch, stored_rank),
+            "an inclusive start excludes the earlier stored microsecond"
+        );
+        assert!(
+            (stored_epoch, stored_rank) < (epoch, rank),
+            "an exclusive end keeps the earlier stored microsecond"
+        );
     }
 
     #[test]

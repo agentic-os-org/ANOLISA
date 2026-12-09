@@ -107,6 +107,35 @@ root 返回中的同名 session 显示为 `UID_session_id`，仅用于区分归�
 
 - 保留 V1 时间解析与非法范围处理的 fixtures，不能静默改变时区解释。
   分页 offset 保留 V1 signed 64-bit 上界，内部 reader 不得截断。
+- [TARGET V2] 闰秒输入是 V2-only 的显式扩展：`timestamp`/`observedAt` 接受已发布
+  闰秒日（如 2016-12-31、2015-06-30）的 `:60[.ffffff]` 及其等价时区偏移，
+  普通日期以 `:60` 结尾仍按非法时间拒绝。V1 普通时间的字节兼容、时区解释与
+  非法范围 fixtures 不变；该扩展不恢复已退役的 V1 运行时。
+- 存储文本是权威时间。`:60` 行由文本派生共享桶 epoch（`:59.999999`）和桶内
+  rank；历史 V2 observability 行按 chrono `timestamp_micros()` 粗 epoch
+  （次午夜加小数）写入的，也在读取时映射到同一桶，无需数据迁移、改写或 schema
+  变更。粗 `*_epoch` 列只用于范围预过滤：上界含时预过滤须保持保守超集，使旧编码
+  落在次午夜 `.999999` 的终值行也能进入精确判定，最终成员关系只由精确谓词决定。
+  `(epoch, rank)` 只是顺序键，不是 POSIX 时长。派生 epoch 与精确投影先按文本中的
+  墙钟时间求 UTC 基准，再减去单独解析的带符号偏移，因此写入端接受的完整
+  `±HH:MM`（含 `+15:00`/`-15:00`）都可用，不依赖 SQLite `strftime` 更窄的偏移上限。
+- `time_delta_seconds` 与关联 ±10 秒判断使用同一 POSIX 微秒投影：`:60.f` 投影到
+  `(base + 1) * 1e6 + f`，普通小数秒先按微秒取整再相减。该投影不是连续、闰秒感知的
+  实际流逝时间：闰秒 `.f` 与次日同一 `.f` 投影到同一值，跨午夜的间隔会少计闰秒；
+  这是保留的语义选择。候选检索先按同一投影放宽到 ±11 秒作为索引预过滤，再在 SQL 中
+  对精确投影执行含端点的 ±10 秒成员判定；该精确判定先于 1000 条候选上限和 4 MiB
+  载荷预算生效，因此窗口外的密集记录不会挤掉窗口内的合法候选。
+- 同一投影瞬间的平局顺序：timeline 按 `(effective epoch, rank, kind)`；关联在
+  rank 与 `|delta|` 相同后按存储文本的 `(桶 epoch, rank)` 定序，最后才用 event id。
+  正常时长仍以投影微秒差表示。
+- 时间条件无论以 ISO 还是绝对纳秒给出，都是下界含、上界不含。纳秒余数不足
+  1 微秒时 rank 向上取整，保持绝对边界在存储精度下的成员关系：例如
+  `...123456900` 在起点排除已存的 `.123456`，在终点包含它，而不是静默向零取整。
+  分组 `MIN/MAX`（session/run 首末时间）仍使用粗 epoch；同一共享桶内多条闰秒行的
+  组间首末顺序不进一步区分，新旧编码混用时组间粗粒度先后也可能反转。组内逐行列表、
+  timeline 与关联不受此限制影响。
+- 旧库升级无需重写，回滚到不支持 `:60` 的旧 V2 版本前应确认其会把这类行按普通
+  时间处理或拒绝；当前契约只保证本版本及之后的读写一致性。
 - 所有列表、total、分组、summary、详情和关联候选查询都先应用服务端授权范围，再执行
   业务过滤、排序、LIMIT/OFFSET 或聚合。禁止先取跨用户结果再在内存中过滤。
 - 安全事件按时间倒序；session 按最近活动倒序；run 和 run 内记录按时间正序。
@@ -136,9 +165,10 @@ root 返回中的同名 session 显示为 `UID_session_id`，仅用于区分归�
 错误不回显原始内容、数据库路径或其他用户记录是否存在。
 身份范围内无记录是成功的空结果；不存在/不可见的 session/run 返回空列表。
 Observability 主数据和安全计数的存储损坏、无权限或不支持的 schema 显式报错。
-Timeline 的可选安全关联恢复 V1 的可用性优先行为：候选查询先按 UID 过滤，再按时间/event_id
-正序最多读取前 1000 条，不检测或报告候选截断；坏记录跳过，关联存储故障返回空关联，
-继续展示 observability 页面并写安全诊断。权限错误和取消/deadline 不降级。
+Timeline 的可选安全关联恢复 V1 的可用性优先行为：候选查询先按 UID 和 ±10 秒精确时间
+成员判定过滤，再按时间/event_id 正序最多读取前 1000 条，不检测或报告候选截断；坏记录
+跳过，关联存储故障返回空关联，继续展示 observability 页面并写安全诊断。权限错误和
+取消/deadline 不降级。
 
 复用现有 blocking dispatch、取消和 deadline 机制，沿用 V1 query 的 5 秒请求预算。
 SQL 执行也必须受有界等待/中断控制，不能只在 handler 入口检查 deadline。
@@ -246,8 +276,8 @@ CLI 的查询调用使用普通函数/闭包，不另设 Transport trait 或 Cli
 | QRY-004 | 上述 CLI UDS fixture；`v2/crates/asc-event-sink/src/configured.rs::observability_tests::both_paths_receive_the_record`；`owned_queries.rs::owned_write_rejects_future_revision_without_inserting` |
 | QRY-005 | `owned_queries.rs::initial_schema_is_revision_two_with_uid`、`schema_allows_legacy_null_but_rejects_out_of_range_uids`、`unknown_rows_stay_isolated_after_reopen`、`legacy_schema_upgrade_preserves_unknown_rows_and_admits_owned_writes`、`upgrading_owned_revision_one_preserves_existing_owners`、`legacy_schema_upgrade_failure_rolls_back_and_can_be_retried`；覆盖本地建库、升级、归属隔离、回滚与重试，不替代安装态验收 |
 | QRY-006 | `v2/apps/asc-cli/src/commands/observability/query.rs::compatibility_tests::report_matches_frozen_v1_json_and_text` 覆盖 obs report；sec 输出由基线 events CLI fixtures 覆盖 |
-| QRY-007 | `owned_queries.rs::totals_and_half_open_time_windows_precede_pagination`、`exact_session_filter_preserves_scope_totals_and_time_window`；上述 CLI UDS fixture 覆盖多页 timeline |
-| QRY-008 | `v2/crates/asc-daemon-core/src/query/correlation.rs::tests::frozen_v1_single_and_batch_matches_agree_with_core`；`owned_queries.rs::correlation_candidates_keep_v1_order_and_limit_without_failing_timeline`、`malformed_candidates_do_not_hide_valid_correlations_or_observations`、`candidate_storage_failures_do_not_fail_the_observation_page`；QRY-003 fixture 验证候选 UID 隔离 |
+| QRY-007 | `owned_queries.rs::totals_and_half_open_time_windows_precede_pagination`、`exact_session_filter_preserves_scope_totals_and_time_window`；`observability_store.rs::large_offset_leap_rows_survive_ingestion_and_bounded_listing` 覆盖 `+15:00`/`-15:00` 闰秒行的写入、无界列表与闰秒窗口；上述 CLI UDS fixture 覆盖多页 timeline |
+| QRY-008 | `v2/crates/asc-daemon-core/src/query/correlation.rs::tests::frozen_v1_single_and_batch_matches_agree_with_core`；`owned_queries.rs::correlation_candidates_keep_v1_order_and_limit_without_failing_timeline`、`malformed_candidates_do_not_hide_valid_correlations_or_observations`、`candidate_storage_failures_do_not_fail_the_observation_page`、`timed_correlation_reaches_across_the_leap_in_both_directions`、`a_dense_out_of_window_band_does_not_hide_a_timed_match`、`a_dense_band_beside_a_leap_does_not_hide_a_timed_match`；`security_events_store.rs::a_dense_out_of_window_band_cannot_displace_a_valid_candidate`、`a_dense_band_beside_a_leap_cannot_displace_the_matching_instants`；QRY-003 fixture 验证候选 UID 隔离 |
 | QRY-009 | 上述 CLI UDS fixture（含 PTY 正常/信号退出）；`query.rs::tests::root_last_preserves_result_attribution_and_named_session_rejects_ambiguity`、`named_session_is_resolved_in_one_filtered_rpc` |
 | QRY-010 | `owned_queries.rs::missing_corrupt_unready_and_malformed_stores_are_not_empty_successes`；上述 CLI UDS fixture 覆盖 daemon 不可用与无本地回退 |
 | QRY-011 | `owned_queries.rs::live_cancellation_interrupts_sql_instead_of_only_checking_ingress`、`oversized_payloads_fail_without_partial_timeline_results`；`query.rs::tests::a_later_page_failure_emits_no_partial_report`；`owned_queries.rs::candidate_fault_tolerance_preserves_scope_and_deadline_errors`；不代表全部分组/传输边界已验收 |
