@@ -165,6 +165,7 @@ fn four_line_policy_runs_through_init_validate_show_and_descriptor() {
         json!({"adapter":"qoder-sdk","argv":["/bin/true"]});
     fs::write(&binding, serde_json::to_vec_pretty(&binding_value).unwrap()).unwrap();
     let checked = validate(&config);
+    let effective = root.path().join("effective.json");
     let output = run(&[
         text("config"),
         text("descriptor"),
@@ -174,6 +175,8 @@ fn four_line_policy_runs_through_init_validate_show_and_descriptor() {
         text("qoder-sdk"),
         text("--profile"),
         text("qoder-public-hooks"),
+        text("--write-config"),
+        effective.to_string_lossy().into_owned(),
     ]);
     let descriptor: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(descriptor["target"], "qoder-sdk");
@@ -182,6 +185,37 @@ fn four_line_policy_runs_through_init_validate_show_and_descriptor() {
         checked["result"]["config_revision"]
     );
     assert_eq!(descriptor["profile"]["adapter"], "qoder-sdk");
+    let effective_bytes = fs::read(&effective).unwrap();
+    assert_eq!(
+        format!("{:x}", sha2::Sha256::digest(&effective_bytes)),
+        descriptor["configuration_sha256"]
+    );
+    assert_eq!(
+        validate(&effective)["result"]["config_revision"],
+        descriptor["configuration_sha256"]
+    );
+}
+
+#[test]
+fn unbound_short_policy_validates_only_the_user_document() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("aw.yaml");
+    fs::write(
+        &config,
+        include_bytes!("../../../tests/fixtures/aw.v1alpha2.yaml"),
+    )
+    .unwrap();
+    let checked = validate(&config);
+    assert_eq!(
+        checked["result"]["config_revision"],
+        "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+    );
+    assert_eq!(
+        checked["result"]["policy_source_sha256"],
+        "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+    );
+    assert!(checked["result"].get("policy_mapping_sha256").is_none());
+    assert!(checked["result"].get("provider_versions").is_none());
 }
 
 #[test]
@@ -197,4 +231,61 @@ fn legacy_init_and_raw_byte_revision_are_unchanged() {
         format!("{:x}", sha2::Sha256::digest(&bytes))
     );
     assert!(checked["result"].get("policy_source_sha256").is_none());
+}
+
+#[test]
+fn sdk_application_and_mcp_profiles_compile_the_same_bound_tool_name() {
+    let root = tempfile::tempdir().unwrap();
+    let config = initialize(root.path(), true);
+    let path = config.with_extension("deployment.json");
+    let mut binding: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    binding["configuration"]["spec"]["agents"] =
+        json!({"app":{"adapter":"sdk","argv":["/bin/true"]}});
+    binding["targets"] = json!({"app":{"shell_tools":[{
+        "native_name":"run_shell","provider_name":"run_shell","input_pointer":"/command"
+    }]}});
+    for profile in [None, Some("mcp.client.python"), Some("mcp.client.ts")] {
+        if let Some(profile) = profile {
+            binding["configuration"]["spec"]["agents"]["app"]["sdk"] =
+                json!({"profiles":[profile]});
+        }
+        fs::write(&path, serde_json::to_vec(&binding).unwrap()).unwrap();
+        let revision = validate(&config)["result"]["config_revision"].clone();
+        let args = [
+            text("--config"),
+            config.display().to_string(),
+            text("--agent"),
+            text("app"),
+        ];
+        let show = run(&[vec![text("config"), text("show")], args.to_vec()].concat());
+        let view: Value = serde_json::from_slice(&show.stdout).unwrap();
+        assert_eq!(view["effective_revision"], revision);
+        if profile.is_some() {
+            let output = run(&[vec![text("plan")], args.to_vec()].concat());
+            let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(plan["hook_plan"]["coverage"]["gaps"], json!([]));
+            assert_eq!(
+                plan["hook_plan"]["hooks"]["tool.before"]["steps"][0]["native"],
+                false
+            );
+        }
+        let effective = root.path().join(profile.unwrap_or("application"));
+        let result = run(&[
+            vec![text("config"), text("descriptor")],
+            args.to_vec(),
+            vec![
+                text("--profile"),
+                text("application-hooks"),
+                text("--write-config"),
+                effective.display().to_string(),
+            ],
+        ]
+        .concat());
+        let descriptor: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(descriptor["configuration_sha256"], revision);
+        assert_eq!(validate(&effective)["result"]["config_revision"], revision);
+        if let Some(profile) = profile {
+            assert!(descriptor["instrumentation_profiles"]["profiles"][profile].is_string());
+        }
+    }
 }

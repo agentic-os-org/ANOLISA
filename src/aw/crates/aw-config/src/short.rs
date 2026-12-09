@@ -2,7 +2,6 @@
 
 use crate::{parse_value, Error};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
 /// Authoritative short-policy shape for offline editor tooling.
@@ -53,7 +52,7 @@ impl ShortPolicy {
 
     /// Return the SHA-256 of the exact user-supplied bytes.
     pub fn source_sha256(&self) -> String {
-        format!("{:x}", Sha256::digest(&self.bytes))
+        aw_contracts::canonical::digest(&self.bytes)
     }
 
     /// Whether enforced Shell scanning is requested.

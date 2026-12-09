@@ -16,6 +16,9 @@ pub(super) struct Options {
     /// Generated target and Provider binding for an aw/v1alpha2 policy
     #[arg(long, value_name = "FILE")]
     binding: Option<std::path::PathBuf>,
+    /// Write the exact expanded JSON snapshot for SDK registration
+    #[arg(long, value_name = "ABS_FILE")]
+    write_config: Option<std::path::PathBuf>,
     /// Installed SDK integration whose capability ceiling must admit the policy
     #[arg(long, value_parser = PossibleValuesParser::new(aw_adapter::deployment::profile_names()))]
     profile: Option<String>,
@@ -72,6 +75,9 @@ pub(super) fn run(options: Options) -> crate::cli::Result<crate::cli::Exit> {
             )?
         }
     };
+    if let Some(path) = &options.write_config {
+        aw_package::config_edit::write_deployment(path, &bytes)?;
+    }
     let mut output = serde_json::to_vec_pretty(&descriptor)?;
     output.push(b'\n');
     std::io::stdout().lock().write_all(&output)?;

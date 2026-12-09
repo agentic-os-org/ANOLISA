@@ -63,7 +63,7 @@ def structure(metadata: dict, root: Path) -> None:
             "rustix", "tempfile",  # Safe profile file opens and private test directories.
             "libc",  # Read-only Journal open flags; Core still forbids unsafe code.
         },
-        "aw-config": {"aw-contracts", "jsonschema", "serde", "serde_json", "serde_yaml_ng", "sha2", "thiserror"},
+        "aw-config": {"aw-contracts", "jsonschema", "serde", "serde_json", "serde_yaml_ng", "thiserror"},
         "aw-provider": {"aw-config", "jsonschema", "serde", "serde_json", "sha2", "thiserror"},
         "aw-exec": {"libc", "thiserror"},
         "aw-host": {
