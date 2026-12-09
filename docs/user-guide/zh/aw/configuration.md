@@ -47,6 +47,51 @@ Profile 中设置 `origin: custom`，并用 `code_sha256` 固定每个目标函�
 `command`。生成器目前支持 Qoder 和 OpenClaw；SDK 应用及其他 Agent
 见[接入指南](../../../developer-guide/zh/aw/native-agents.md)。
 
+### 使用四行能力策略
+
+安装两个 Provider 并准备 sec-core 后，在组合模板初始化命令中加入 `--short`。
+这个显式启用模式只把能力意图写入 `aw.yaml`；目标和 Provider 位置保存在同目录
+生成的 `aw.deployment.json` 中。
+
+```bash
+export AW_QODER="$(command -v qodercli)"
+export AW_SEC_CORE_CLI="$(command -v agent-sec-cli)"
+export AW_TOKENLESS_CLI="$(command -v tokenless)"
+export AW_SEC_CORE_SOCKET="/run/agent-sec-core/daemon.sock"
+aw config init --prefix "$AW_PREFIX" \
+  --config "$AW_HOME/aw.yaml" --state-dir "$AW_HOME/state" \
+  --qoder "$AW_QODER" --short \
+  --template "$AW_TEMPLATE_DIR/sec-core-tokenless.json" \
+  --template-var "PROVIDERS_DIR=$AW_PREFIX/libexec/aw/providers" \
+  --template-var "SEC_CORE_CLI=$AW_SEC_CORE_CLI" \
+  --template-var "TOKENLESS_CLI=$AW_TOKENLESS_CLI" \
+  --template-var "SOCKET=$AW_SEC_CORE_SOCKET"
+```
+
+生成的用户策略为：
+
+```yaml
+apiVersion: aw/v1alpha2
+policies:
+  shell_scan: enforce
+  tool_output_compression: best_effort
+```
+
+使用同一文件校验、查看 Qoder 的有效策略并启动：
+
+```bash
+aw config validate --config "$AW_HOME/aw.yaml"
+aw config show --config "$AW_HOME/aw.yaml" --agent qoder
+cd "$AW_HOME/workspace"
+aw run --config "$AW_HOME/aw.yaml" --agent qoder
+```
+
+该策略扫描受支持的 Shell 命令，必需检查失败时阻断，并以 best-effort 方式压缩
+可采纳的工具输出。它不会启用 Tokenless 命令改写或重试建议。请保持
+`aw.deployment.json` 为私有文件，目标或 Provider 安装变化时重新生成。
+非标准绑定位置使用 `--binding FILE`。自定义 Hook 和自定义 Provider 规则继续使用
+`aw/v1alpha1`。
+
 ## 修改配置
 
 先退出使用这份配置的 Agent，再停止服务并备份。

@@ -13,6 +13,59 @@ Provider 发现与准入，所选 Adapter 在绑定前执行原生准备检查�
 与协议字段。Qoder CLI 使用原生命令 Hook，无启动回执。
 [已验证组合](native-agents.md)列出原生测试基线。四框架可运行示例见[组件接入教程](integration.md)。
 
+## 短能力策略（显式启用）
+
+使用 `aw config init --short` 同时创建 `aw/v1alpha2` 用户策略和独立的部署绑定。
+用户维护的文件只接受以下结构：
+
+```yaml
+apiVersion: aw/v1alpha2
+policies:
+  shell_scan: enforce
+  tool_output_compression: best_effort
+```
+
+两项策略均可省略，`policies: {}` 不生成 Hook 步骤。未知字段和不支持的策略值会报错。
+自定义 Provider 和自定义 Hook 保留下文的完整 `aw/v1alpha1` 文档；短配置编译器不猜测其语义。
+
+生成的绑定默认把策略文件扩展名替换为 `.deployment.json`，例如与 `aw.yaml`
+同目录的 `aw.deployment.json`。部署使用其他位置时传入 `--binding FILE`。
+绑定使用 [aw-deployment/v1alpha1 Schema](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/deployment-v1alpha1.schema.json)：
+
+| 字段 | 合同 |
+| --- | --- |
+| `configuration` | 完整的绑定 `aw/v1alpha1` 配置，包含目标 argv、Provider transport 和 backend 位置；`spec.events` 必须为空 |
+| `capabilities.shell_scan` | `{provider, version}`，选择实现版本化 `scan_code`/`observe_tool` Shell 能力的 Provider |
+| `capabilities.tool_output_compression` | `{provider, version}`，选择实现 `post_tool` 的 Provider |
+| `targets.<id>.shell_tools` | 应用或入口绑定的 `{native_name, provider_name, input_pointer}` 列表；只有显式允许目标映射的 Adapter 接受，目前为 AgentScope、Codex 和通用 `sdk` |
+
+Adapter catalog 提供默认 Shell 映射和获准的结果槽。同一声明驱动原生选择器、
+Provider 命令提取和原生结果投影。AgentScope 应用在接入时绑定一次实际 Toolkit
+Shell 工具。Codex 部署通过目标绑定选择字符串 `/command` 或协作 `/cmd`；
+命令数组和 `apply_patch` 不会被静默归类为 Shell 命令。
+
+通用 SDK 目标绑定两个工具回调上报的名称。例如，`run_shell` 的输入为
+`{"command":"pwd"}` 时，绑定为
+`{native_name: run_shell, provider_name: run_shell, input_pointer: /command}`。
+目前允许目标自定义映射的入口会把工具名原样传给 Provider。多个目标可以共用一个
+Adapter，分别绑定各自的 Shell 工具。LanguageSource 启用输出压缩时，Python
+需要设置 `replace_result=True`，JavaScript 需要设置 `replaceResult: true`。
+ProfileSource 需要在工具执行后的切点声明结果替换能力。
+
+展开结果是确定性的 `aw/v1alpha1` JSON。`shell_scan` 生成必需的 `scan_code`，
+使用 `observe`/`block` 和 `on_error: block`，并生成工具后观察步骤。
+`tool_output_compression` 生成 `post_tool`，配置 `replace_result`、
+`on_error: report` 和 Provider 参数 `best_effort: true`。压缩程序失败、超时或
+返回不可用的输出时，Provider 返回空效果列表，应用收到原始工具结果。
+既有 Core、Service、Host、原生 Adapter 和 SDK 注册路径消费这份展开快照。
+YAML 解析和展开只发生在配置、实例准备和更新边界，工具调用热路径不执行这些工作。
+
+没有绑定时，`aw config validate` 校验用户文档。默认或显式绑定存在时，还会校验
+展开结果，并报告 `policy_source_sha256`、`policy_mapping_sha256`、`provider_versions`
+和有效 JSON 的 `config_revision`。`aw config show --agent TARGET` 显示该目标投影后的
+Hook requirements 和有效 revision。Descriptor 与 Service revision 使用展开后的字节；
+四行原文摘要单独保留。旧文档保留原始字节 revision 语义。
+
 ## 配置字段
 
 唯一接受的外层为 `apiVersion: aw/v1alpha1`、`kind: AWConfiguration`、

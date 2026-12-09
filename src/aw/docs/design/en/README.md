@@ -25,7 +25,7 @@ Read the matching rules before changing the corresponding area.
 
 | Area | Contract |
 | --- | --- |
-| Configuration | [Configuration](configuration/configuration.md) · [Editing and native sources](configuration/configuration-editing.md) |
+| Configuration | [Configuration](configuration/configuration.md) · [Short-policy expansion](architecture.md#short-policy-expansion) · [Editing and native sources](configuration/configuration-editing.md) |
 | Policy admission, Source resolution and routes | [Core admission](core-admission.md) |
 | Native startup ownership | [Registration and task/root bridges](architecture.md#application-owned-native-startup) · [Application integration](../../../../../docs/developer-guide/en/aw/deployment/independent-instances.md) |
 | Native wiring | [Adapter dispatch](adapters/adapter-dispatch.md) |
