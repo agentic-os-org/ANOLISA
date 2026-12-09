@@ -1,6 +1,6 @@
 //! Application-owned startup reuses native preparation and independent registration.
 
-use super::{adapter::HookBinding, read_file, Arguments, Exit, Result};
+use super::{adapter::HookBinding, Arguments, Exit, Result};
 use aw_adapter::{LaunchContext, LaunchFiles, LaunchInput, NativeOptions};
 use aw_exec::{CommandSpec, PackageLeases};
 use aw_service::{
@@ -63,6 +63,7 @@ pub(super) fn prepare_with(
         &[
             "--config",
             "--agent",
+            "--binding",
             "--native-settings",
             "--native-profile",
             "--native-state-dir",
@@ -72,7 +73,9 @@ pub(super) fn prepare_with(
         false,
     )?;
     let configuration = Path::new(args.required("--config")?).canonicalize()?;
-    let bytes = read_file(&configuration, aw_config::MAX_DOCUMENT_BYTES)?;
+    let bytes =
+        crate::configuration::load(&configuration, args.flags.get("--binding").map(Path::new))?
+            .bytes;
     let config = aw_config::Validator::new()?.parse(&bytes)?;
     let target = args.required("--agent")?;
     let agent = &config.as_value()["spec"]["agents"][target];

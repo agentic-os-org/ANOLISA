@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentic-os.sh/schemas/aw/configuration/v1alpha2",
+  "title": "AW capability policy v1alpha2",
+  "description": "User-owned capability intent. Targets, Provider deployments and Adapter mappings are bound separately.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "policies"],
+  "properties": {
+    "apiVersion": {
+      "const": "aw/v1alpha2"
+    },
+    "policies": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "shell_scan": {
+          "const": "enforce"
+        },
+        "tool_output_compression": {
+          "const": "best_effort"
+        }
+      }
+    }
+  }
+}

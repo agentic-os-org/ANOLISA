@@ -85,8 +85,15 @@ fn claim(path: &Path, create: bool) -> Result<File> {
 }
 
 pub(super) fn install(args: &Arguments) -> Result<Exit> {
-    args.check(&["--config", "--agent", "--pid", "--remove"], false)?;
-    let bytes = read_file(args.required("--config")?, aw_config::MAX_DOCUMENT_BYTES)?;
+    args.check(
+        &["--config", "--agent", "--binding", "--pid", "--remove"],
+        false,
+    )?;
+    let bytes = crate::configuration::load(
+        Path::new(args.required("--config")?),
+        args.flags.get("--binding").map(Path::new),
+    )?
+    .bytes;
     let config = aw_config::Validator::new()?.parse(&bytes)?;
     let target = args.required("--agent")?;
     let agent = &config.as_value()["spec"]["agents"][target];

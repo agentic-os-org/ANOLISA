@@ -1,5 +1,8 @@
 {
   "format": 1,
+  "capabilities": {
+    "tool_output_compression": {"provider": "tokenless", "version": "0.2.4"}
+  },
   "packages": [],
   "constraints": [
     {

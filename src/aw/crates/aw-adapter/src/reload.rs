@@ -252,7 +252,12 @@ pub fn plan(document: &Value, target: &str, steps: &[AdmittedStep], event: &str)
         crate::adapters::hermes::validate_reload_submission(document, target)?;
     }
     let order = match adapter {
-        "qoder" if document["spec"]["agents"][target]["qoder"]["sequential"] == true => {
+        "qoder"
+            if document["spec"]["agents"][target]["qoder"]["sequential"] == true
+                || steps
+                    .iter()
+                    .any(|step| step.event == event && step.execution.replaces_result()) =>
+        {
             GroupOrder::Sequential
         }
         "qoder" => GroupOrder::Parallel,

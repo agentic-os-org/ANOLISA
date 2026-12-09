@@ -1,8 +1,15 @@
 //! Public CLI fixtures exercise binding, capabilities, lossless policy and failure boundaries.
 
+use aw_exec::{CommandSpec, Limits};
 use aw_provider::{Protocol, Reply, VERSION};
 use serde_json::{json, Value};
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -29,9 +36,10 @@ assert request['input']['output_optimization'] == 'none'
 assert os.environ['TOKENLESS_DATA_DIR'].endswith('state')
 mode = {mode:?}
 if mode == 'failed': sys.exit(1)
+if mode == 'malformed': print('invalid'); sys.exit(0)
 if mode == 'slow': time.sleep(2)
 if mode == 'overflow': print('x' * (1024 * 1024 + 1)); sys.exit(0)
-disposition = 'applied' if mode not in ('no_savings', 'dry_run') else mode
+disposition = 'applied' if mode not in ('no_savings', 'dry_run', 'timeout', 'tool_error') else mode
 output = request['input']['content'] if disposition != 'applied' else 'compact'
 if mode == 'empty': output = ''
 if mode == 'inflated': output = request['input']['content'] * 2
@@ -186,6 +194,85 @@ fn cli_failures_and_wrong_identity_remain_visible_errors() {
         assert_eq!(reply["status"], "error", "{mode}");
         assert_eq!(reply["error_code"], expected, "{mode}");
         assert!(reply.get("effects").is_none());
+    }
+}
+
+#[test]
+fn best_effort_timeout_replies_inside_the_host_budget() {
+    let fixture = Fixture::new("slow");
+    let mut value = invoke(true);
+    value.as_object_mut().unwrap().remove("input_digest");
+    value["config"]["best_effort"] = json!(true);
+    let protocol = Protocol::new().unwrap();
+    let request = protocol.bind_invocation(value).unwrap();
+    let input = serde_json::to_vec(request.as_value()).unwrap();
+    let command = CommandSpec {
+        program: env!("CARGO_BIN_EXE_aw-provider-tokenless").into(),
+        args: vec![
+            "--cli".into(),
+            fixture.cli.clone().into(),
+            "--data-dir".into(),
+            fixture.state.clone().into(),
+        ],
+        cwd: fixture._root.path().to_path_buf(),
+        environment: Default::default(),
+    };
+    let output = aw_exec::run(
+        &command,
+        &input,
+        Limits {
+            input_bytes: 65536,
+            stdout_bytes: 65536,
+            stderr_bytes: 4096,
+        },
+        Instant::now() + Duration::from_millis(request.as_value()["budget_ms"].as_u64().unwrap()),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(output.status.success());
+    assert!(fixture.cli.with_extension("request").exists());
+    let Reply::Invocation(reply) = protocol
+        .check_response(&protocol.parse_request(&input).unwrap(), &output.stdout)
+        .unwrap()
+    else {
+        panic!("expected invoke reply");
+    };
+    assert_eq!(reply.as_value()["status"], "ok");
+    assert_eq!(reply.as_value()["effects"], json!([]));
+}
+
+#[test]
+fn best_effort_post_returns_no_effect_on_backend_faults() {
+    for mode in [
+        "missing",
+        "failed",
+        "malformed",
+        "wrong_identity",
+        "timeout",
+        "tool_error",
+        "slow",
+        "same_size",
+        "inflated",
+        "empty",
+        "overflow",
+        "applied",
+    ] {
+        let fixture = Fixture::new(mode);
+        if mode == "missing" {
+            fs::remove_file(&fixture.cli).unwrap();
+        }
+        let mut value = invoke(true);
+        value.as_object_mut().unwrap().remove("input_digest");
+        value["config"]["best_effort"] = json!(true);
+        let request = Protocol::new().unwrap().bind_invocation(value).unwrap();
+        let reply = fixture.run(request.as_value().clone(), Duration::from_secs(2));
+        assert_eq!(reply["status"], "ok", "{mode}: {reply}");
+        assert_eq!(reply["input_digest"], request.as_value()["input_digest"]);
+        if mode == "applied" {
+            assert_eq!(reply["effects"][0]["text"], "compact");
+        } else {
+            assert_eq!(reply["effects"], json!([]), "{mode}");
+        }
     }
 }
 

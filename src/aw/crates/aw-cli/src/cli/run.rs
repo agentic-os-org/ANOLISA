@@ -89,13 +89,18 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
             "--reloadable",
             "--config",
             "--agent",
+            "--binding",
             "--native-settings",
             "--native-profile",
             "--native-state-dir",
         ],
         true,
     )?;
-    let bytes = read_file(args.required("--config")?, 4 * 1024 * 1024)?;
+    let bytes = crate::configuration::load(
+        Path::new(args.required("--config")?),
+        args.flags.get("--binding").map(Path::new),
+    )?
+    .bytes;
     let target = args.required("--agent")?;
     let input = aw_core::admission::AdmissionEngine::new()?.load(&bytes, target)?;
     let config = input.configuration();

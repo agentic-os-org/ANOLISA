@@ -18,7 +18,7 @@ pub mod startup;
 mod version;
 
 pub use adapter::{
-    block_reason, coverage_cells, select, Adapter, HookEvent, HookOutput, InstallOptions,
+    block_reason, coverage_cells, policies, select, Adapter, HookEvent, HookOutput, InstallOptions,
     LaunchContext, LaunchFiles, LaunchInput, LaunchPlan, NativeContext, NativeOptions,
     PreparedLaunch, Readiness, OBSERVE_STEP,
 };

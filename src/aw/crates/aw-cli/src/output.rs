@@ -58,6 +58,12 @@ pub(crate) enum Outcome {
         candidate_config_revision: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         baseline_config_revision: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        policy_source_sha256: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        policy_mapping_sha256: Option<String>,
+        #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        provider_versions: std::collections::BTreeMap<String, String>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         projected_out_steps: Vec<projection::ProjectedOutStep>,
     },
@@ -188,6 +194,10 @@ pub(crate) enum ValidationError {
     },
     Configuration {
         source: aw_config::Error,
+        input: Option<&'static str>,
+    },
+    Deployment {
+        source: Box<dyn std::error::Error>,
         input: Option<&'static str>,
     },
     Projection(projection::Error),
@@ -395,6 +405,12 @@ pub(crate) fn complete_validation(
             ValidationError::Configuration { source, input } => (
                 ErrorCode::InvalidConfiguration,
                 "Configuration validation failed",
+                source.to_string(),
+                input,
+            ),
+            ValidationError::Deployment { source, input } => (
+                ErrorCode::InvalidConfiguration,
+                "Configuration deployment expansion failed",
                 source.to_string(),
                 input,
             ),

@@ -22,6 +22,9 @@ struct Endpoint {
         conflicts_with = "agent"
     )]
     socket: Option<String>,
+    /// Generated target and Provider binding for an aw/v1alpha2 policy
+    #[arg(long, value_name = "FILE")]
+    binding: Option<String>,
     /// SDK acknowledgement deadline in milliseconds; default: 5000 (SDK only)
     #[arg(long, requires = "sdk_selection", conflicts_with = "agent", value_parser = clap::value_parser!(u64).range(100..=30000))]
     timeout_ms: Option<u64>,
@@ -87,6 +90,7 @@ fn sdk(
                 endpoint.socket.is_none().then_some(endpoint.config),
             ),
             ("socket", endpoint.socket),
+            ("binding", endpoint.binding),
             ("application", instance),
             ("sdk-pid", pid.map(|pid| pid.to_string())),
             (
@@ -107,6 +111,7 @@ pub(super) fn connect(value: Connect) -> (&'static str, Arguments) {
         options([
             ("config", Some(value.endpoint.config)),
             ("agent", value.agent),
+            ("binding", value.endpoint.binding),
             ("pid", value.pid.map(|pid| pid.to_string())),
             ("native-profile", value.native_profile),
         ]),
@@ -123,6 +128,7 @@ pub(super) fn disconnect(value: Disconnect) -> (&'static str, Arguments) {
         options([
             ("config", Some(value.endpoint.config)),
             ("agent", value.agent),
+            ("binding", value.endpoint.binding),
             ("pid", value.pid.map(|pid| pid.to_string())),
             ("remove", Some("true".into())),
         ]),
