@@ -138,6 +138,9 @@ keys (each storing that section's exact raw received bytes):
 - Large whole-file deletions (`deleted file mode` with more than 150 deleted lines; `-`
   lines inside modified files are never folded).
 
+Text diffs from `git diff --no-prefix` or Git's `diff.noprefix=true` setting use the same
+context cropping and per-file folding when the headers identify the file.
+
 Each folded section must individually shrink bytes and characters and save at least 32
 estimated tokens after accounting for its replacement stub and recovery instruction. When
 Stage 2 also crops or Stage-2-cleans non-folded sections, the top shared Stash stores only
