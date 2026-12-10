@@ -1086,6 +1086,28 @@ fn toon_declines_numbers_it_cannot_retain() {
 }
 
 #[test]
+fn toon_declines_repeated_json_members_even_in_dry_run() {
+    let clean = keyed_records("0.5");
+    assert!(compress_toon(&clean, true, 0).unwrap().applied());
+    let input = clean.replacen(
+        r#""active":true"#,
+        r#""active":false,"\u0061ctive":true"#,
+        1,
+    );
+    for compression_enabled in [false, true] {
+        let result = compress_toon(&input, compression_enabled, 0).unwrap();
+        assert_eq!(result.disposition, Disposition::Passthrough);
+        assert_eq!(result.output, input);
+        assert_eq!(result.compressed_output, input);
+        assert_eq!(result.before_tokens, result.after_tokens);
+    }
+    assert!(matches!(
+        compress_toon(r#"{"code":1,"code":}"#, true, 0),
+        Err(RuntimeError::InvalidJson(_))
+    ));
+}
+
+#[test]
 fn toon_numeric_gate_also_governs_dry_run() {
     // Dry run predicts what an enabled run would emit, so a payload the
     // gate declines must not be booked as a predicted saving either.

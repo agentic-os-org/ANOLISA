@@ -40,8 +40,8 @@ const MAX_CONTAINER_DEPTH: usize = 127;
 /// unification compiles `serde_json` with an `IndexMap`-backed `Map` for every
 /// crate in this workspace: compact serialization has always emitted object
 /// members in source order. The exact tree uses the same map, so retaining
-/// numeric literals cannot quietly reorder objects, and a repeated key keeps its
-/// first position with its last value exactly as `serde_json` does.
+/// numeric literals cannot quietly reorder objects. The scanner rejects
+/// repeated member names because a map would drop an earlier value.
 pub(crate) type ExactMap<'a> = IndexMap<String, ExactValue<'a>>;
 
 /// A JSON document whose numeric literals are retained verbatim.
@@ -122,9 +122,8 @@ impl<'a> ExactValue<'a> {
 
 /// Rejection of a document by [`parse`].
 ///
-/// Carries no message: the caller asks `serde_json` for the authoritative
-/// diagnostic, because this scanner accepts exactly the documents `serde_json`
-/// accepts.
+/// The caller asks `serde_json` for the authoritative syntax diagnostic.
+/// Valid input the scanner cannot represent exactly is passed through.
 #[derive(Debug)]
 pub(crate) struct ScanRejected;
 
@@ -222,8 +221,9 @@ impl<'a> Scanner<'a> {
             self.position += 1;
             self.skip_whitespace();
             let value = self.value(depth + 1)?;
-            // A repeated key keeps its last value, matching `serde_json`.
-            members.insert(key, value);
+            if members.insert(key, value).is_some() {
+                return Err(ScanRejected);
+            }
             self.skip_whitespace();
             match self.peek() {
                 Some(b',') => self.position += 1,
@@ -555,10 +555,9 @@ fn write_string(value: &str, output: &mut String) {
 
 /// Approximates a document as `serde_json::Value` for TOON encoding.
 ///
-/// Numbers lose precision here by construction. The result only drives
-/// `toon_format`; it must never reach compressor output or a Stash payload.
-/// [`matches_exact`] decides whether an encoded candidate may replace the exact
-/// document it was built from.
+/// Numbers can lose precision here. The direct TOON route checks the input
+/// before using this conversion. The PostTool route uses [`matches_exact`]
+/// to verify the decoded candidate against its source document.
 pub(crate) fn to_serde_value(value: &ExactValue<'_>) -> Option<Value> {
     Some(match value {
         ExactValue::Null => Value::Null,

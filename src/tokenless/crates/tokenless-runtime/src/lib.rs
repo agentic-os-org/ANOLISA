@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 use tokenless_ccr::{SqliteStore, StashStore, extract_hash, is_valid_hash};
-use tokenless_compressors::{JsonCompressionConfig, numbers_are_exact};
+use tokenless_compressors::{JsonCompressionConfig, parse_toon_input};
 use tokenless_protocol::{
     AppliedOperation, Attribution as ProtocolAttribution, BeforeModelRequest, BeforeModelResponse,
     ContentOrigin, OutputOptimization, PostToolCapabilities, PostToolRequest, PostToolResponse,
@@ -715,27 +715,16 @@ pub fn compress_toon(
 ) -> Result<CompressResult, RuntimeError> {
     validate_input_size(input)?;
     let before_tokens = estimate_tokens(input);
-    // Parse before the minimum-length gate: invalid JSON must fail with
-    // `RuntimeError::InvalidJson` (CLI exit code 2) regardless of payload
-    // size. The gate only skips TOON encoding; it never exempts input from
-    // JSON validation.
-    let value: serde_json::Value = serde_json::from_str(input)?;
     // Character count, not byte length: the adapter hooks measure the same
     // threshold in Unicode code points, so CJK payloads gate identically.
     if input.chars().count() < min_toon_chars {
+        // The minimum-length gate skips encoding but still validates JSON.
+        serde_json::from_str::<serde_json::Value>(input)?;
         return Ok(toon_passthrough(input, before_tokens));
     }
-    // Numeric fidelity gate, first half: decline the payload before encoding
-    // when a source literal cannot survive a `serde_json` round trip
-    // (`1e-400` underflows, `1.234567890123456789` rounds). This is the very
-    // predicate the PostTool JSON domain applies, shared through
-    // `tokenless_compressors` so the two TOON entries cannot drift apart.
-    // TOON spec v4.4 made keyed object maps and nested record arrays short
-    // enough to win the size comparison, so such payloads now reach this
-    // entry where 0.5.0 left them as JSON.
-    if !numbers_are_exact(input) {
+    let Some(value) = parse_toon_input(input)? else {
         return Ok(toon_passthrough(input, before_tokens));
-    }
+    };
     let compressed_output = toon_format::encode_default(&value)
         .map_err(|error| RuntimeError::ToonEncode(error.to_string()))?
         .trim_end()
@@ -779,7 +768,7 @@ pub fn compress_toon(
 
 /// Original-text result for a TOON attempt the policy declined to encode.
 ///
-/// Both the minimum-length gate and the numeric fidelity gate report
+/// Both the minimum-length gate and the fidelity gate report
 /// [`Disposition::Passthrough`]; callers that need to tell them apart
 /// compare the payload length against the same `min_toon_chars`.
 fn toon_passthrough(input: &str, before_tokens: usize) -> CompressResult {
