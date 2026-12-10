@@ -12,7 +12,7 @@ pub struct Loaded {
     pub source_sha256: Option<String>,
     /// SHA-256 of the applied Adapter catalog and target mappings.
     pub mapping_sha256: Option<String>,
-    /// Selected Provider versions by enabled capability.
+    /// Manifest versions keyed by enabled Provider ID.
     pub provider_versions: BTreeMap<String, String>,
 }
 

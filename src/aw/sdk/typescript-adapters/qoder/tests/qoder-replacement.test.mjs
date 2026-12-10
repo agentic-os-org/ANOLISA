@@ -40,6 +40,23 @@ test("bridge returns the final replacement and preserves the native Post group",
   assert.equal(result_projection.text, rawResult);
 });
 
+test("an explicit before-only bridge requires reinstallation before admitting a new Post hook", async (t) => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const { spec } = f.configuration;
+  spec.execution.explicit_hooks = true;
+  spec.events["tool.before"].steps[0].assurance = "enforce";
+  await writeFile(f.configFile, JSON.stringify(f.configuration));
+  const bridge = await f.bridge();
+
+  await f.configureReplacement();
+  spec.events["tool.after"].required = false;
+  for (const step of spec.events["tool.after"].steps) step.assurance = "best_effort";
+  await writeFile(f.configFile, JSON.stringify(f.configuration));
+  await assert.rejects(f.attach(), error => error.stdout.includes("qoder_bridge_reinstall_required"));
+  assert.equal(bridge.lastError?.code, "qoder_bridge_reinstall_required");
+});
+
 test("a preinstalled native wrapper uses the acknowledged Admission replacement routes", async (t) => {
   const f = await fixture();
   await f.configureReplacement();

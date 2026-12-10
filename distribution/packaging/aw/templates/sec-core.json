@@ -1,7 +1,12 @@
 {
   "format": 1,
   "capabilities": {
-    "shell_scan": {"provider": "security", "version": "0.2.4"}
+    "sec-core": {
+      "provider": "security",
+      "select": {
+        "shell_scan": "enforce"
+      }
+    }
   },
   "packages": [],
   "constraints": [

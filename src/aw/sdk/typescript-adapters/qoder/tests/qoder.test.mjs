@@ -327,3 +327,29 @@ test("Qoder exposes admission errors to the installer and refuses only the unche
   assert(!JSON.stringify(decision).includes(failure.message));
   assert.equal(attached.failure, failure);
 });
+
+test("post-only assurance preserves native pre-hooks across large and repeated calls", async () => {
+  for (const assurance of ["enforce", "best_effort"]) {
+    const task = scope(assert.fail);
+    task.connectionError = true;
+    task.routes = {
+      hooks: [{ ...hook, event: "tool.after", assurance, replace_result: true, on_error: "report" }],
+      events: { "tool.after": { replacement_step: "policy", steps: { policy: "report" } } },
+    };
+    const rewrite = input => ({ hookSpecificOutput: { updatedInput: input.tool_input } });
+    const options = { hooks: { PreToolUse: [{ hooks: [rewrite] }] } };
+    const installed = qoderOptions(task, options).options.hooks;
+    assert.equal(installed.PreToolUse.length, 1);
+    assert.equal(installed.PreToolUse[0].hooks[0], rewrite);
+    const input = { ...payload, tool_input: { text: "x".repeat(1024 * 1024) } };
+    for (let i = 0; i < 257; i++) {
+      const result = await installed.PreToolUse[0].hooks[0](input);
+      assert.equal(result.hookSpecificOutput.updatedInput, input.tool_input);
+    }
+    const result = await installed.PostToolUse[0].hooks[0]({
+      ...payload, hook_event_name: "PostToolUse", tool_response: "original",
+    }, "call");
+    if (assurance === "best_effort") assert.deepEqual(result, {});
+    else assert.match(result.hookSpecificOutput.updatedToolOutput, /withheld/);
+  }
+});

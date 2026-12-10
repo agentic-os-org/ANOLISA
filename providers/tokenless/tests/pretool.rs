@@ -233,10 +233,6 @@ fn pretool_rejects_direct_mutations_and_keeps_execution_errors_visible() {
         assert_eq!(reply["error_code"], code, "{mode}: {reply}");
         assert!(reply.get("effects").is_none());
     }
-    let f = Fixture::new("failed");
-    let mut request = f.request("qoder");
-    request["config"]["best_effort"] = json!(true);
-    assert_eq!(f.run(request)["error_code"], "cli_failed");
     let f = Fixture::new("passthrough");
     assert_eq!(f.run(f.request("qoder"))["effects"], json!([]));
 }

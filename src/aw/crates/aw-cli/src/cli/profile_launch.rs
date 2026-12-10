@@ -29,14 +29,14 @@ pub(crate) struct Deployment {
     candidate: PolicyCandidate,
 }
 
-pub(crate) fn compile(input: AdmissionInput) -> Result<Deployment> {
+pub(crate) fn compile(input: AdmissionInput, availability: Availability) -> Result<Deployment> {
     let source = input
         .profiles()
         .source()
         .ok_or("missing instrumentation profiles")?;
     let capabilities = aw_adapter::deployment::sdk_capabilities(source)?;
     let candidate = input.preflight(capabilities)?;
-    let descriptor = compile_for_service(&candidate, Availability::Required)?;
+    let descriptor = compile_for_service(&candidate, availability)?;
     Ok(Deployment {
         descriptor,
         candidate,
@@ -145,7 +145,7 @@ pub(super) fn launch(
     shutdown_grace: Duration,
 ) -> Result<Exit> {
     args.check(&["--config", "--agent", "--binding"], true)?;
-    let deployment = compile(input)?;
+    let deployment = compile(input, Availability::Required)?;
     let descriptor = &deployment.descriptor;
     let configuration = Path::new(args.required("--config")?);
     let deadline = Instant::now() + Duration::from_secs(30);

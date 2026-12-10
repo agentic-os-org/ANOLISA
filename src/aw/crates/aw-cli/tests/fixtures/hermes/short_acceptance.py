@@ -123,12 +123,16 @@ def verify(
     ]
     assert [row["case"] for row in scans] == list(SCENARIOS), scans
     observations = []
+    optional_faults = []
     for journal in (root / "state").rglob("*.jsonl"):
         for line in journal.read_text().splitlines():
             record = json.loads(line)["record"]
+            if record.get("call", {}).get("step_id") == "tokenless.tool_output_compression.compress-output" and record.get("status") == "error":
+                optional_faults.append((record.get("failure"), record.get("failure_action"), record.get("assurance")))
             if record.get("call", {}).get("step_id") == "shell-observe":
                 observations.append(record["status"])
-    assert observations == ["ok"] * len(SCENARIOS), observations
+    assert not observations, observations
+    assert optional_faults == [("provider", "report", "best_effort")], optional_faults
     for case in SCENARIOS:
         marker = work / f"{case}.marker"
         executed = work / f"{case}.executed"

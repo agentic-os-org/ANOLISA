@@ -6,6 +6,7 @@ import os
 from copy import deepcopy
 
 from aw_sdk import Admission, AwError
+from aw_sdk.admission import startup_tool_hooks
 from .aw_resident import ResidentMiddleware
 from .aw_private import public_execution
 from .aw_submission import SubmissionDenied
@@ -188,7 +189,7 @@ class DeferredResident(ResidentMiddleware):
         occupied = sum(not active.skip_registration for active in self.active.values())
         if selected and occupied < self.scope.invocation_limit:
             return True
-        if mcp or self.checks_input(call) or self.withhold(call):
+        if mcp or self.checks_input(call) or (self.withhold(call) and getattr(self.scope.plugin, "tool_policy", None) is None):
             return False
         if selected:
             logging.getLogger(__name__).warning("AW observation skipped at invocation capacity")
@@ -235,15 +236,24 @@ class DeferredResident(ResidentMiddleware):
         await super().observe_turn_stop(value)
 
     async def on_acting(self, agent, input_kwargs, next_handler):
+        plugin = self.scope.plugin
+        if (getattr(plugin, "tool_policy", None) is not None and
+                plugin.instance.availability == "native_fallback" and
+                plugin.instance.state != "ready" and self.scope.task is None and not self.private):
+            async for item in next_handler(**input_kwargs):
+                yield item
+            return
         try:
             await self.scope.ensure()
         except Exception as error:
             self.check()
             self.scope.degrade("admission", error)
-            denied = unavailable_tool(input_kwargs["tool_call"].id)
-            yield final_chunk(denied)
-            yield denied
-            return
+            if self.private or getattr(plugin, "tool_policy", None) is None:
+                denied = unavailable_tool(input_kwargs["tool_call"].id)
+                yield final_chunk(denied)
+                yield denied
+                return
+            self.config = {**self.root_config, "hooks": startup_tool_hooks(plugin.tool_policy)}
         stream = super().on_acting(agent, input_kwargs, next_handler)
         try:
             async for item in stream:

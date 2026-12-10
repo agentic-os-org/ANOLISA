@@ -75,12 +75,14 @@ export async function runWorker(app, sdk, core, args, {
         { deferAcknowledgement: Boolean(startup.resident_policy_reload) });
       if (startup.resident_policy_reload) {
         const snapshot = await scope.policy();
-        if (!snapshot && scope.unknownPolicy) {
+        if (!snapshot && scope.startupRoutes) {
+          policy = validateRoutes({ ...startup, explicit_hooks: scope.startupRoutes.explicit_hooks, hooks: scope.startupRoutes.hooks, replacement_step: null });
+        } else if (!snapshot && scope.unknownPolicy) {
           policy = startup;
         } else {
           if (!snapshot || !/^[a-f0-9]{64}$/.test(snapshot.policy_revision))
             throw new Error("AW resident policy handoff is malformed");
-          policy = validateRoutes({ ...startup, hooks: snapshot.hooks,
+          policy = validateRoutes({ ...startup, explicit_hooks: snapshot.explicit_hooks, hooks: snapshot.hooks,
             replacement_step: snapshot.events?.["tool.after"]?.replacement_step ?? null });
           if (policy.hooks.some(hook => hook.on_error === "withhold_result") &&
               startup.strict_output_supported !== true)

@@ -59,6 +59,18 @@ fn settings<'a>(
 
 fn configure(root: &std::path::Path, policy: Policy<'_>) {
     let prefix = root.join("prefix");
+    for (name, source) in [("sec-core", "agent-sec-core"), ("tokenless", "tokenless")] {
+        let dest = prefix.join("share/aw/providers").join(name);
+        fs::create_dir_all(&dest).unwrap();
+        fs::copy(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../../providers")
+                .join(source)
+                .join("capabilities.json"),
+            dest.join("capabilities.json"),
+        )
+        .unwrap();
+    }
     let config = root.join("aw.yaml");
     let state = root.join("state");
     aw_package::configure_short(&settings(&prefix, &config, &state, policy)).unwrap();
@@ -82,12 +94,12 @@ fn private_root() -> tempfile::TempDir {
 }
 
 #[test]
-fn short_init_writes_four_user_lines_and_a_validated_binding() {
+fn short_init_writes_provider_selections_and_a_validated_binding() {
     let root = private_root();
     let policy = Policy::Template {
         definition: template(json!({
-            "shell_scan":{"provider":"security","version":"0.2.4"},
-            "tool_output_compression":{"provider":"tokenless","version":"0.2.4"}
+            "sec-core":{"provider":"security","select":{"shell_scan":"enforce"}},
+            "tokenless":{"select":{"tool_output_compression":"best_effort"}}
         })),
         variables: BTreeMap::new(),
     };
@@ -109,30 +121,66 @@ fn short_init_writes_four_user_lines_and_a_validated_binding() {
         .unwrap();
     let value = expanded.configuration().as_value();
     assert_eq!(
-        value["spec"]["events"]["tool.after"]["steps"][1]["operation"],
+        value["spec"]["events"]["tool.after"]["steps"][0]["operation"],
         "post_tool"
     );
     assert!(!serde_json::to_string(value).unwrap().contains("pre_tool"));
 }
 
 #[test]
-fn short_init_rejects_unlabeled_or_custom_command_policies_without_files() {
-    for policy in [
+fn short_init_reads_namespaced_provider_data() {
+    let root = private_root();
+    let data = root.path().join("prefix/share/anolisa/aw/providers");
+    let provider = data.join("tokenless");
+    fs::create_dir_all(&provider).unwrap();
+    fs::write(
+        provider.join("capabilities.json"),
+        include_bytes!("../../../../../providers/tokenless/capabilities.json"),
+    )
+    .unwrap();
+    let policy = Policy::Template {
+        definition: template(
+            json!({"tokenless":{"select":{"tool_output_compression":"best_effort"}}}),
+        ),
+        variables: BTreeMap::from([("CAPABILITIES_DIR".into(), data.display().to_string())]),
+    };
+    assert!(try_configure(root.path(), policy));
+}
+
+#[test]
+fn short_init_rejects_an_unlabeled_template_without_writing_files() {
+    let root = private_root();
+    assert!(!try_configure(
+        root.path(),
         Policy::Template {
             definition: template(json!({})),
             variables: BTreeMap::new(),
-        },
+        }
+    ));
+    assert!(!root.path().join("aw.yaml").exists());
+    assert!(!root.path().join("aw.deployment.json").exists());
+}
+
+#[test]
+fn short_init_compiles_the_same_local_command_contract() {
+    let root = private_root();
+    assert!(try_configure(
+        root.path(),
         Policy::Command {
             argv: &["/bin/true".into()],
             effect: "block",
             reason_code: "test",
-        },
-    ] {
-        let root = private_root();
-        assert!(!try_configure(root.path(), policy));
-        assert!(!root.path().join("aw.yaml").exists());
-        assert!(!root.path().join("aw.deployment.json").exists());
-    }
+        }
+    ));
+    let bytes = fs::read(root.path().join("aw.yaml")).unwrap();
+    let binding_bytes = fs::read(root.path().join("aw.deployment.json")).unwrap();
+    let expanded = ShortPolicy::parse(&bytes)
+        .unwrap()
+        .expand(&Deployment::parse(&binding_bytes).unwrap(), &[QODER])
+        .unwrap();
+    let step = &expanded.configuration().as_value()["spec"]["events"]["tool.before"]["steps"][0];
+    assert_eq!(step["reason_code"], "test");
+    assert_eq!(step["on_error"], "block");
 }
 
 #[test]
@@ -141,7 +189,7 @@ fn short_init_can_create_an_empty_policy_without_providers() {
     configure(root.path(), Policy::None);
     assert_eq!(
         fs::read(root.path().join("aw.yaml")).unwrap(),
-        b"apiVersion: aw/v1alpha2\npolicies: {}\n"
+        b"apiVersion: aw/v1alpha2\nproviders: {}\n"
     );
     let binding = fs::read(root.path().join("aw.deployment.json")).unwrap();
     assert!(Deployment::parse(&binding).is_ok());

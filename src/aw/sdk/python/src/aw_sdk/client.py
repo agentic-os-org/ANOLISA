@@ -471,8 +471,7 @@ class Task:
     ) -> ScopeWatch:
         """Renew native bridge validity until this Task closes after native drain."""
         if (
-            self.instance.availability != "required"
-            or self.fallback
+            self.fallback
             or self.binding is None
             or self.watch is not None
         ):

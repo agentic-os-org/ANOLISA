@@ -114,11 +114,12 @@ def _release(binding: "Binding") -> None:
 
 class Binding:
     def __init__(self, path: str, launch: dict[str, Any], ctx: Any, load: Any,
-                 *, workspace: Path | None = None, scope: str | None = None, lifecycle_hooks=()):
+                 *, workspace: Path | None = None, scope: str | None = None, lifecycle_hooks=(), result_plan=None):
         from agent.shell_hooks import ShellHookSpec
 
         self.path, self.launch, self.ctx, self.load = path, launch, ctx, load
         self.final_result = launch.get("final_result", False)
+        self.result_plan = result_plan
         self.scope = scope or launch["binding"]
         self.identity = ""
         self.request_id = ""
@@ -167,8 +168,7 @@ class Binding:
             observe_command(command, native, timeout)
 
     def evaluate(self, payload):
-        self.check()
-        return aw_result.evaluate(self.launch, self.scope, payload)
+        return aw_result.evaluate(self.launch, self.scope, payload, self.result_plan, check=self.check)
 
     def check(self) -> None:
         current = self.load(self.path)
@@ -327,23 +327,23 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
                 return None
             if binding.replacement is None:
                 return None
-            _, spec = binding.replacement
+            hook, spec = binding.replacement
             binding.check()
             payload = {"hook_event_name": "transform_tool_result", "cwd": binding.cwd,
                        "session_id": values.get("session_id"), "tool_name": values.get("tool_name"),
                        "tool_input": values.get("args"),
-                       "extra": {**values, "result": values.get("result")}}
+                       "extra": values}
             from agent.shell_hooks import _spawn
-            response = _spawn(spec, json.dumps(payload, ensure_ascii=False))
+            response = _spawn(spec, json.dumps(aw_result.project_input(payload, [hook]), ensure_ascii=False))
             if response["returncode"] != 0 or response["error"] or response["timed_out"]:
                 raise ValueError("AW result replacement command failed")
-            return aw_result.replacement(json.loads(response["stdout"]))
+            return aw_result.replacement(json.loads(response["stdout"]), best_effort=hook.get("assurance") == "best_effort")
         except (Exception, SystemExit):
             print("AW Hermes Gateway result replacement failed", file=sys.stderr)
             if binding is None:
                 return aw_result.WITHHELD
             hook, _ = binding.replacement
-            return aw_result.WITHHELD if aw_result.selects(hook, values.get("tool_name")) else None
+            return aw_result.WITHHELD if aw_result.protects_result([hook], values.get("tool_name")) else None
         finally:
             try:
                 key = _identity(values, binding) if binding is not None else None

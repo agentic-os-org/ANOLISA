@@ -22,16 +22,19 @@ class DeferredPlugin:
         cwd: str | None = None,
         input_enabled: bool = False,
         session_start_enabled: bool = False,
+        availability: str = "required",
+        tool_policy: dict | None = None,
     ) -> None:
         if type(attach_timeout_ms) is not int or not 100 <= attach_timeout_ms <= 60000:
             raise AwError("invalid_attach_timeout")
+        self.tool_policy = tool_policy
         self.input_enabled = input_enabled
         self.attach_timeout_ms = attach_timeout_ms
         self.registered = False
         self.instance = Instance(
             endpoint=endpoint,
             target=target,
-            availability="required",
+            availability=availability,
             capabilities={
                 **PROFILE,
                 "events": {

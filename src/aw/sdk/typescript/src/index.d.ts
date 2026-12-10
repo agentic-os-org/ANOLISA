@@ -18,10 +18,12 @@ export interface Hook {
   event_tools?: string[];
   step_tools?: string[];
   shadow?: { event_tools: string[]; step_tools: string[]; only: boolean };
+  assurance?: "enforce" | "best_effort";
   replace_result?: boolean;
   skill_check?: boolean;
 }
 export interface Routes {
+  explicit_hooks?: boolean;
   native_argv?: string[];
   require_final_input?: boolean;
   events: Record<

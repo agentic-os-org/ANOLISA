@@ -166,7 +166,7 @@ def collect(report, case, evidence, state):
             row
             for row in records
             if row.get("kind") == "provider"
-            and row["call"]["step_id"] == ("shell-scan" if short else "scan-code")
+            and row["call"]["step_id"] == ("sec-core.shell_scan.shell-scan" if short else "scan-code")
         ],
     )
     mode = report["case"]
@@ -325,7 +325,7 @@ def run(args, mode, root):
     if getattr(args, "short_policy", False):
         report.update(
             policy_sha256=digest(),
-            provider_versions={name: row["version"] for name, row in CAPABILITIES.items()},
+            provider_versions={"sec-core": "0.2.4", "tokenless": "0.2.4"},
         )
     ports = []
     try:

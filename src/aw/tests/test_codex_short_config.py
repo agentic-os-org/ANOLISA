@@ -28,7 +28,7 @@ CASES = [
     "apply_patch_excluded",
     "responses_cmd_rejected",
 ]
-DIGEST = "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+DIGEST = "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
 
 
 def provider_wrappers(root: Path, args: argparse.Namespace) -> tuple[list[str], list[str]]:

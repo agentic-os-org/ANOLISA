@@ -81,7 +81,7 @@ pub(super) struct Configure {
     /// Explicit distributor or Provider configuration template
     #[arg(long, value_name = "ABS_FILE")]
     pub template: Option<String>,
-    /// Write a four-line capability policy and a separate generated deployment binding
+    /// Write a short capability policy and a separate generated deployment binding
     #[arg(long)]
     pub short: bool,
     /// Literal template variable NAME=VALUE; PREFIX and STATE are supplied by AW
@@ -265,6 +265,11 @@ pub(super) fn show_target(
                 "input_enabled": requirements.iter().any(|event| event.event == "input.submit"),
                 "target_requires_service": requirements.iter().any(|event| event.required),
             });
+            if let Some(policy) =
+                aw_config::requirements::startup_tool_policy(config.as_value(), &requirements)
+            {
+                view["tool_policy"] = policy;
+            }
             if aw_config::direct_model_transport(agent) {
                 view["model_transport"] = serde_json::json!("direct");
             }

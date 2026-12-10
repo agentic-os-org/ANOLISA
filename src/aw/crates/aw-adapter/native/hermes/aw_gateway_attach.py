@@ -335,13 +335,15 @@ class Turn:
             if left <= 0:
                 return
             options = {}
-            if events := launch.get("workspace_lifecycle"):
+            events = launch.get("workspace_lifecycle", [])
+            if events or launch.get("reloadable"):
                 reply = json.loads(self.owner.workspace("activate-lifecycle", self.scope.name, left, events))
                 self.scope.seek(0)
                 self.scope.truncate()
                 self.scope.write(json.dumps(reply["binding"]).encode())
                 self.scope.flush()
                 options["lifecycle_hooks"] = reply["hooks"]
+                options["result_plan"] = reply["result_plan"]
             else:
                 self.owner.workspace("activate", self.scope.name, left)
             binding = make_binding(path, launch, self.owner.ctx, self.owner.load,

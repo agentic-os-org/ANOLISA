@@ -11,7 +11,7 @@ use std::process::{Command, Output};
 use std::time::Instant;
 
 const FULL: &[u8] = include_bytes!("../../../tests/fixtures/aw.v1alpha2.yaml");
-const EMPTY: &[u8] = b"apiVersion: aw/v1alpha2\npolicies: {}\n";
+const EMPTY: &[u8] = b"apiVersion: aw/v1alpha2\nproviders: {}\n";
 
 fn call(service: &Running, operation: Operation) -> Value {
     service
@@ -41,16 +41,16 @@ fn write_files(fixture: &Fixture) -> (PathBuf, PathBuf) {
     fs::write(&policy, FULL).unwrap();
     let mut configuration = fixture.document();
     configuration["spec"]["providers"] = json!({
-        "security":provider(fixture, "security"),
-        "optimizer":provider(fixture, "optimizer")
+        "sec-core":provider(fixture, "security"),
+        "tokenless":provider(fixture, "optimizer")
     });
     configuration["spec"]["events"] = json!({});
     let deployment = json!({
         "apiVersion":"aw-deployment/v1alpha1",
         "configuration":configuration,
         "capabilities":{
-            "shell_scan":{"provider":"security","version":"0.2.4"},
-            "tool_output_compression":{"provider":"optimizer","version":"0.2.4"}
+            "sec-core":serde_json::from_str::<Value>(include_str!("../../../../../providers/agent-sec-core/capabilities.json")).unwrap(),
+            "tokenless":serde_json::from_str::<Value>(include_str!("../../../../../providers/tokenless/capabilities.json")).unwrap()
         }
     });
     fs::write(&binding, serde_json::to_vec(&deployment).unwrap()).unwrap();
@@ -176,7 +176,10 @@ fn short_policy_updates_preserve_revision_preconditions_and_provider_scope() {
     event["tool"]["native_name"] = "Bash".into();
     event["tool"]["input"] = json!({"command":"printf safe"});
     let handle = common::open(&service.client, &binding_id, event);
-    call(&service, common::invoke(&handle, "shell-scan"));
+    call(
+        &service,
+        common::invoke(&handle, "sec-core.shell_scan.shell-scan"),
+    );
     common::close(&service.client, &handle);
 
     let calls = fs::read_to_string(fixture.0.join("short-provider-calls.jsonl")).unwrap();
@@ -226,7 +229,7 @@ fn sdk_sources_execute_only_their_bound_shell_routes() {
         .collect();
     let mut expected = Vec::new();
     for (bound, other) in [("shell", "run"), ("run", "shell")] {
-        for operation in ["scan_code", "observe_tool", "post_tool"] {
+        for operation in ["scan_code", "post_tool"] {
             expected.push((json!(operation), json!(bound)));
         }
         expected.push((json!("post_tool"), json!(other)));

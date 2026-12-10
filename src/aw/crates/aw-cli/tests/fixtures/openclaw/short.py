@@ -1,4 +1,4 @@
-"""Official OpenClaw native-start Gateway acceptance for the four-line policy."""
+"""Official OpenClaw native-start Gateway acceptance for the short policy."""
 
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,7 +27,7 @@ CASES = [
     "compression_adopted",
     "compression_recoverable_failure",
 ]
-DIGEST = "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+DIGEST = "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
 
 
 def rows(path: Path) -> list:

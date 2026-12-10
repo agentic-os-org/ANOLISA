@@ -1,6 +1,7 @@
 """Single-use permission and dispatch checks for the AgentScope 2.0.6 factory."""
 
 import asyncio
+import json
 from contextlib import aclosing, asynccontextmanager
 from contextvars import ContextVar
 from importlib.metadata import version
@@ -315,6 +316,24 @@ async def approval_agent(
     """Build and admit one Agent. tool_cwd reads the actual local tool's directory
     or returns None for a directory-independent tool; raise for an unknown tool.
     """
+    config = load_descriptor(
+        config_file,
+        descriptor_file,
+        _PROFILE,
+        None,
+        requires_service=True,
+        include_configuration=True,
+    )
+    if config["availability"] == "native_fallback" and config.get("tool_policy") is not None:
+        # Expanded short policies are JSON. This approval-only profile cannot
+        # subscribe to a post-tool result, so it needs no attachment in that case.
+        try:
+            events = json.loads(config["configuration"])["spec"]["events"]
+        except (ValueError, KeyError, TypeError):
+            events = None
+        if events is not None and not any(events.get(event, {}).get("enabled") for event in _EVENTS):
+            yield Agent(middlewares=list(middlewares), **agent_options)
+            return
     if (
         version("agentscope") != "2.0.6"
         or type(agent_options.get("toolkit")) is not Toolkit
@@ -328,14 +347,6 @@ async def approval_agent(
         raise AwError("agentscope_approval_dispatch_must_be_owned")
     if not callable(tool_cwd):
         raise AwError("agentscope_tool_cwd_required")
-    config = load_descriptor(
-        config_file,
-        descriptor_file,
-        _PROFILE,
-        None,
-        requires_service=True,
-        include_configuration=True,
-    )
     bridge = _Approvals(tool_cwd)
     agent = _ApprovalAgent(middlewares=[bridge, *middlewares], **agent_options)
     _require_raw_model(agent.model)

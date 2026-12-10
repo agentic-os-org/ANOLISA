@@ -266,6 +266,10 @@ impl PreparedLaunch for Prepared {
         )?;
         for (name, bytes) in [
             (
+                "tool-hooks.mjs",
+                include_bytes!("../../native/shared/tool-hooks.mjs").as_slice(),
+            ),
+            (
                 "skills.mjs",
                 include_bytes!("../../native/qoder-sdk/skills.mjs").as_slice(),
             ),

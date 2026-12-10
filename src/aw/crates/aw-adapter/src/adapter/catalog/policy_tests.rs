@@ -29,12 +29,12 @@ fn deployment(adapters: &[&str], target_tools: bool) -> Deployment {
                 "audit":{"enabled":true,"payload":"metadata_only"},
                 "agents":agents,
                 "providers":{
-                    "security":{
+                    "sec-core":{
                         "protocol":"aw-provider/v1alpha2",
                         "transport":{"type":"stdio","location":"agent","argv":["/security"]},
                         "timeout_ms":2000,"max_output_bytes":4096,"config":{}
                     },
-                    "optimizer":{
+                    "tokenless":{
                         "protocol":"aw-provider/v1alpha2",
                         "transport":{"type":"stdio","location":"agent","argv":["/tokenless"]},
                         "timeout_ms":2000,"max_output_bytes":1048576,"config":{}
@@ -44,8 +44,8 @@ fn deployment(adapters: &[&str], target_tools: bool) -> Deployment {
             }
         },
         "capabilities":{
-            "shell_scan":{"provider":"security","version":"0.2.4"},
-            "tool_output_compression":{"provider":"optimizer","version":"0.2.4"}
+            "sec-core":serde_json::from_str::<Value>(include_str!("../../../../../../../providers/agent-sec-core/capabilities.json")).unwrap(),
+            "tokenless":serde_json::from_str::<Value>(include_str!("../../../../../../../providers/tokenless/capabilities.json")).unwrap()
         }
     });
     if target_tools {
@@ -89,11 +89,11 @@ fn one_raw_policy_expands_for_all_ten_real_adapters() {
                 profile.capabilities(CATALOG_VERSION, CATALOG_ENTRYPOINT),
             )
             .unwrap_or_else(|error| panic!("{}: {error}", profile.name));
-        assert_eq!(candidate.requirements().len(), 3, "{}", profile.name);
+        assert_eq!(candidate.requirements().len(), 2, "{}", profile.name);
         let value = expanded.configuration().as_value();
         assert_eq!(
             expanded.source_sha256(),
-            "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+            "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
         );
         assert_eq!(
             value["spec"]["events"]["tool.before"]["steps"][0]["operation"], "scan_code",
@@ -101,7 +101,7 @@ fn one_raw_policy_expands_for_all_ten_real_adapters() {
             profile.name
         );
         assert_eq!(
-            value["spec"]["events"]["tool.after"]["steps"][1]["operation"], "post_tool",
+            value["spec"]["events"]["tool.after"]["steps"][0]["operation"], "post_tool",
             "{}",
             profile.name
         );
@@ -124,7 +124,7 @@ fn two_frameworks_keep_distinct_native_names_and_provider_keys() {
         json!({"agents":["qoder"],"tools":["native:qoder:Bash"]})
     );
     assert_eq!(
-        value["spec"]["providers"]["security"]["config"]["tools"],
+        value["spec"]["providers"]["sec-core"]["config"]["tools"],
         json!({
             "Bash":{"language":"bash","input_pointer":"/command"},
             "bash":{"language":"bash","input_pointer":"/command"}
@@ -141,7 +141,7 @@ fn generic_sdk_accepts_application_mapping_without_a_native_framework_assumption
         json!(["native:sdk:application_shell"])
     );
     assert_eq!(
-        value["spec"]["providers"]["security"]["config"]["tools"]["application_shell"]
+        value["spec"]["providers"]["sec-core"]["config"]["tools"]["application_shell"]
             ["input_pointer"],
         "/meta/command"
     );

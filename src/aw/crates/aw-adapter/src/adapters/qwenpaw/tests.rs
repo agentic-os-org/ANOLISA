@@ -78,6 +78,7 @@ fn replacement_registers_outermost_so_observers_unwind_first() {
     let steps: Vec<_> = ["observe", "user", "compress"]
         .into_iter()
         .map(|id| AdmittedStep {
+            assurance: None,
             post_permission: false,
             event: "tool.after".into(),
             step_id: id.into(),

@@ -136,7 +136,10 @@ def route_has_strict_after(routes: Mapping[str, Any] | None) -> bool:
     return any(
         isinstance(hook, Mapping)
         and hook.get("event") == "tool.after"
-        and (bool(hook.get("replace_result")) or hook.get("on_error") == "withhold_result")
+        and (
+            hook.get("on_error") == "withhold_result"
+            or (hook.get("replace_result") and hook.get("assurance") != "best_effort")
+        )
         for hook in hooks
     )
 

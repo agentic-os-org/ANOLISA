@@ -14,15 +14,13 @@
 //! ```
 
 mod selection;
-pub use selection::{callback_steps, is_shadow};
+pub use selection::{callback_steps, is_shadow, matches_skill_tool, optional_tool_input};
 
 use crate::admission::{matches_tool_selectors, AdapterCapabilities, AdmittedStep, StepExecution};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 
-/// Synthetic observation step ID emitted when an observed event has no configured steps.
-///
-/// Uses a `$aw.` prefix so it cannot collide with any schema-validated step ID.
+/// Reserved ID for default observation when an event has no admitted steps.
 pub const OBSERVE_STEP: &str = "$aw.observe";
 
 /// Synthetic native permission prompt following the configured checks.
@@ -216,6 +214,8 @@ impl EventRoute {
 /// Immutable per-step registration descriptor emitted in `hooks`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookRoute {
+    optional_tool_input: bool,
+    assurance: Option<String>,
     event: String,
     step: String,
     on_error: String,
@@ -258,6 +258,12 @@ impl HookRoute {
             "on_error": self.on_error,
             "budget_ms": self.budget_ms,
         });
+        if self.optional_tool_input {
+            hook["optional_tool_input"] = json!(true);
+        }
+        if let Some(assurance) = &self.assurance {
+            hook["assurance"] = json!(assurance);
+        }
         if let Some(replace_result) = self.replace_result {
             hook["replace_result"] = json!(replace_result);
         }
@@ -287,6 +293,7 @@ impl HookRoute {
 /// Immutable route snapshot compiled once per Scope/Instance policy revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedRoutes {
+    explicit_hooks: bool,
     native_argv: Option<Vec<String>>,
     require_final_input: bool,
     events: HashMap<String, EventRoute>,
@@ -294,6 +301,11 @@ pub struct PreparedRoutes {
 }
 
 impl PreparedRoutes {
+    /// Whether this snapshot subscribes only to explicitly configured Hooks.
+    pub fn explicit_hooks(&self) -> bool {
+        self.explicit_hooks
+    }
+
     /// Bind human decision budgets to the applicable requirements of this target.
     ///
     /// # Errors
@@ -343,6 +355,8 @@ impl PreparedRoutes {
             if event == "permission.request" {
                 route.steps.insert(PERMISSION_STEP.into(), "block".into());
                 self.hooks.push(HookRoute {
+                    optional_tool_input: false,
+                    assurance: None,
                     event: event.into(),
                     step: PERMISSION_STEP.into(),
                     on_error: "block".into(),
@@ -400,15 +414,17 @@ impl PreparedRoutes {
         &self.hooks
     }
 
-    /// Encodes the sanitized `{"events": ..., "hooks": ...}` Scope policy snapshot.
+    /// Encodes the sanitized Scope policy snapshot, including its subscription mode.
     pub fn to_policy_value(&self) -> Value {
         let events: Map<String, Value> = self
-            .events
-            .iter()
-            .map(|(name, route)| (name.clone(), route.to_value()))
+            .events()
+            .map(|(name, route)| (name.to_owned(), route.to_value()))
             .collect();
         let hooks: Vec<Value> = self.hooks.iter().map(HookRoute::to_value).collect();
         let mut value = json!({"events": Value::Object(events), "hooks": hooks});
+        if self.explicit_hooks {
+            value["explicit_hooks"] = true.into();
+        }
         if let Some(argv) = &self.native_argv {
             value["native_argv"] = json!(argv);
         }
@@ -450,19 +466,6 @@ pub struct EventSchedule {
     pub replacement: bool,
     /// Aggregated `on_error` action for matching Skill checks (`block` overrides `report`).
     pub skill_check: Option<String>,
-}
-
-/// Checks whether a `tool.before` step inspects a specific native Skill tool.
-pub fn matches_skill_tool(step: &AdmittedStep, source_id: &str, tool_name: &str) -> bool {
-    step.event == "tool.before"
-        && matches!(&step.execution, StepExecution::Provider { operation, .. } if operation == "check_skill")
-        && matches_tool_selectors(
-            &step.event_tools,
-            &step.step_tools,
-            Some(source_id),
-            Some(tool_name),
-            Some(tool_name),
-        )
 }
 
 /// Resolves and validates one event's millisecond budget within `1..=max_ms`.
@@ -513,13 +516,14 @@ pub fn compile(
 ) -> Result<PreparedRoutes, RouteError> {
     let mut events = HashMap::new();
     let mut hooks = Vec::new();
+    let explicit_hooks = aw_config::requirements::explicit_hooks(document);
     for &event in options.events {
         if matches!(options.event_filter, EventFilter::Subscribed(allowed) if !allowed.contains_key(event))
         {
             continue;
         }
         let selected = callback_steps(document, steps, event);
-        let observe = options.observe_events.contains(&event);
+        let observe = !explicit_hooks && options.observe_events.contains(&event);
         if selected.is_empty() && !observe {
             continue;
         }
@@ -531,6 +535,8 @@ pub fn compile(
         if selected.is_empty() {
             if retained {
                 hooks.push(HookRoute {
+                    optional_tool_input: false,
+                    assurance: None,
                     event: event.into(),
                     step: OBSERVE_STEP.into(),
                     on_error: "report".into(),
@@ -566,6 +572,7 @@ pub fn compile(
             .include_tool_selectors
             .then(|| selection::shadow_tools(document, steps, selected[0]))
             .flatten();
+        let optional_tool_input = optional_tool_input(document, steps, event);
         for step in registration {
             let skill_check = eval_skill_check(step, options.skill_check)?;
             if !retained {
@@ -573,6 +580,8 @@ pub fn compile(
             }
             let replace_input = options.include_replace_input && step.execution.replaces_input();
             hooks.push(HookRoute {
+                optional_tool_input,
+                assurance: step.assurance.clone(),
                 event: event.into(),
                 step: step.step_id.clone(),
                 on_error: step.on_error.clone(),
@@ -613,6 +622,7 @@ pub fn compile(
         }
     }
     Ok(PreparedRoutes {
+        explicit_hooks,
         events,
         hooks,
         native_argv: None,

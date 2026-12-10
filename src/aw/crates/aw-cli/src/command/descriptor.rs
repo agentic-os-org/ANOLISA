@@ -1,7 +1,7 @@
 //! Compile bounded deployment hints from the same configuration used by Service.
 
 use aw_adapter::deployment::APPLICATION_HOOKS;
-use aw_core::descriptor::{Availability, CompileOptions};
+use aw_core::descriptor::CompileOptions;
 use clap::{builder::PossibleValuesParser, Args};
 use std::io::Write;
 
@@ -29,6 +29,7 @@ pub(super) fn run(options: Options) -> crate::cli::Result<crate::cli::Exit> {
     let bytes = aw_package::config_edit::read_configuration_bytes(path)?;
     let bytes = crate::configuration::from_bytes(path, bytes, options.binding.as_deref())?.bytes;
     let input = aw_core::admission::AdmissionEngine::new()?.load(&bytes, &options.agent)?;
+    let requirements = aw_config::requirements::project(input.configuration(), &options.agent)?;
     let profile = options.profile.as_deref();
     let descriptor = if !input.profiles().is_empty() {
         if profile.is_some_and(|name| name != APPLICATION_HOOKS) {
@@ -36,11 +37,11 @@ pub(super) fn run(options: Options) -> crate::cli::Result<crate::cli::Exit> {
                 "configured instrumentation profiles cannot use a native deployment profile".into(),
             );
         }
-        crate::cli::profile_launch::compile(input)?.descriptor
+        let availability = aw_core::descriptor::availability(&requirements, true);
+        crate::cli::profile_launch::compile(input, availability)?.descriptor
     } else {
         let name =
             profile.ok_or("--profile is required for targets without instrumentation profiles")?;
-        let requirements = aw_config::requirements::project(input.configuration(), &options.agent)?;
         let input_enabled = requirements
             .iter()
             .any(|event| event.event == "input.submit");
@@ -55,12 +56,8 @@ pub(super) fn run(options: Options) -> crate::cli::Result<crate::cli::Exit> {
             aw_adapter::select(&profile.capabilities.adapter)?
                 .validate_approval_scope(&requirements)?;
         }
-        let required = profile.requires_service || requirements.iter().any(|event| event.required);
-        let availability = if required {
-            Availability::Required
-        } else {
-            Availability::NativeFallback
-        };
+        let availability =
+            aw_core::descriptor::availability(&requirements, profile.requires_service);
         let candidate = input.preflight(profile.capabilities)?;
         if name == APPLICATION_HOOKS {
             crate::cli::profile_launch::compile_for_service(&candidate, availability)?

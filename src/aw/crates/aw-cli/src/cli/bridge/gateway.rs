@@ -79,10 +79,19 @@ pub(super) fn scope(mut binding: HookBinding, action: &str) -> Result<Exit> {
                     },
                 );
             }
+            let reply = client.call(
+                Operation::HookPlan {
+                    instance_id,
+                    event: "tool.after".into(),
+                },
+                deadline,
+            )?;
+            let result_plan: aw_adapter::reload::Plan =
+                serde_json::from_value(reply["plan"].clone())?;
             serde_json::to_writer(
                 std::io::stdout().lock(),
                 &serde_json::json!({
-                    "binding":binding, "hooks":hooks,
+                    "binding":binding, "hooks":hooks, "result_plan":result_plan,
                 }),
             )?;
         }

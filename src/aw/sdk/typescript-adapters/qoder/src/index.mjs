@@ -37,6 +37,7 @@ export async function createQoderBridge({
   const {
     inputEnabled,
     sessionStartEnabled,
+    toolPolicy,
     availability: configuredAvailability,
     target: selected,
     endpoint,
@@ -66,7 +67,20 @@ export async function createQoderBridge({
     availability,
     reconnectMs: 100,
     capabilities,
-    install: (routes) => qoderInstallRoutes(routes, inputEnabled, sessionStartEnabled),
+    install(routes) {
+      if (!qoderInstallRoutes(routes, inputEnabled, sessionStartEnabled)) return false;
+      // A Query's native subscriptions and detached guards are fixed at creation.
+      if (toolPolicy) {
+        for (const hook of routes.hooks) {
+          if (!hook.event.startsWith("tool.")) continue;
+          const installed = toolPolicy[hook.event]?.[hook.assurance];
+          if (!installed || !(hook.step_tools ?? ["*"]).every(
+            tool => installed.includes("*") || installed.includes(tool),
+          )) throw new AwError("qoder_bridge_reinstall_required");
+        }
+      }
+      return true;
+    },
   });
   // Preinstall the routes before Query creation; registration stays deployment-owned.
   instance.listen();
@@ -82,6 +96,7 @@ export async function createQoderBridge({
       const options = input.options ?? {};
       const lazy = new Admission(instance, {
         events: supported,
+        toolPolicy,
         timeoutMs: attachTimeoutMs,
         cwd: options.cwd ?? cwd,
         environment: hookEnvironment({ ...clean, ...options.env }),

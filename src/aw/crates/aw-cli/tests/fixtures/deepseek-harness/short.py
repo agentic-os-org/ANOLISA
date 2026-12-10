@@ -1,4 +1,4 @@
-"""Exercise the four-line policy through the pinned real DeepSeek headless runtime."""
+"""Exercise the short policy through the pinned real DeepSeek headless runtime."""
 
 import argparse
 import json
@@ -103,7 +103,7 @@ raise SystemExit(result.returncode)
             "tool_output_compression": {"provider": "tokenless", "version": "0.2.4"},
         }
         config = short_policy.write(document, state, capabilities)
-        assert short_policy.digest() == "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+        assert short_policy.digest() == "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
         env = {
             **os.environ,
             "AW_DSH_TEST_ROOT": str(state),

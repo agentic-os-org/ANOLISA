@@ -1,1 +1,1 @@
-export { callbackFailure, enforcesTool, eventHooks, matchesTool, opensToolEvent, protectsResult, requiresBefore, selectsTool } from "../shared/tool-hooks.mjs";
+export { callbackFailure, enforcesTool, eventHooks, matchesTool, opensToolEvent, protectsResult, requiresBefore, resultInputJson, selectsTool } from "../shared/tool-hooks.mjs";

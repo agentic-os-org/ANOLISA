@@ -5,21 +5,181 @@
   "description": "User-owned capability intent. Targets, Provider deployments and Adapter mappings are bound separately.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["apiVersion", "policies"],
+  "required": [
+    "apiVersion",
+    "providers"
+  ],
   "properties": {
     "apiVersion": {
       "const": "aw/v1alpha2"
     },
-    "policies": {
+    "providers": {
       "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "shell_scan": {
-          "const": "enforce"
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "propertyNames": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
         },
-        "tool_output_compression": {
-          "const": "best_effort"
+        "additionalProperties": {
+          "enum": [
+            "enforce",
+            "best_effort"
+          ]
         }
+      }
+    },
+    "hooks": {
+      "type": "object",
+      "propertyNames": {
+        "enum": [
+          "session.start",
+          "input.submit",
+          "tool.before",
+          "tool.after",
+          "permission.request",
+          "compact.before",
+          "compact.after",
+          "subagent.start",
+          "subagent.stop",
+          "turn.stop",
+          "session.end",
+          "model.before_request",
+          "runtime.observed",
+          "runtime.exited",
+          "security.violation",
+          "coverage.changed"
+        ]
+      },
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+            },
+            "command": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "maxItems": 128
+            },
+            "effect": {
+              "enum": [
+                "observe",
+                "block"
+              ]
+            },
+            "reason_code": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+            },
+            "provider": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+            },
+            "operation": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+            },
+            "effects": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "observe",
+                  "block",
+                  "replace_result",
+                  "replace_input",
+                  "ask"
+                ]
+              },
+              "minItems": 1,
+              "maxItems": 5,
+              "uniqueItems": true
+            },
+            "tools": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1,
+              "maxItems": 128
+            },
+            "mode": {
+              "enum": [
+                "enforce",
+                "best_effort"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "mode"
+          ],
+          "oneOf": [
+            {
+              "required": [
+                "command"
+              ],
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "provider"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "operation"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "effects"
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "required": [
+                "provider",
+                "operation"
+              ],
+              "not": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "command"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "effect"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "reason_code"
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "minItems": 1,
+        "maxItems": 128
       }
     }
   }

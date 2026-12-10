@@ -54,16 +54,4 @@ impl ShortPolicy {
     pub fn source_sha256(&self) -> String {
         aw_contracts::canonical::digest(&self.bytes)
     }
-
-    /// Whether enforced Shell scanning is requested.
-    pub fn shell_scan(&self) -> bool {
-        self.document["policies"].get("shell_scan").is_some()
-    }
-
-    /// Whether best-effort tool-output compression is requested.
-    pub fn tool_output_compression(&self) -> bool {
-        self.document["policies"]
-            .get("tool_output_compression")
-            .is_some()
-    }
 }

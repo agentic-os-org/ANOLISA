@@ -134,6 +134,18 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
                 "configured reason codes belong only to boolean hooks",
             )?;
             validate_step_mode(name, step, protocol, providers, &path)?;
+            if step["assurance"] == "best_effort" {
+                require(
+                    step["on_error"] == "report"
+                        && !step["effects"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|e| e == "block" || e == "ask" || e == "replace_input"),
+                    &path,
+                    "best-effort steps require report and non-blocking effects",
+                )?;
+            }
             require(
                 !native || matches!(name.as_str(), "tool.before" | "tool.after"),
                 &path,
@@ -195,7 +207,7 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
     Ok(())
 }
 
-fn decision_event(name: &str) -> bool {
+pub(crate) fn decision_event(name: &str) -> bool {
     matches!(
         name,
         "input.submit"

@@ -1,8 +1,18 @@
 {
   "format": 1,
   "capabilities": {
-    "shell_scan": {"provider": "security", "version": "0.2.4"},
-    "tool_output_compression": {"provider": "tokenless", "version": "0.2.4"}
+    "sec-core": {
+      "provider": "security",
+      "select": {
+        "shell_scan": "enforce"
+      }
+    },
+    "tokenless": {
+      "provider": "tokenless",
+      "select": {
+        "tool_output_compression": "best_effort"
+      }
+    }
   },
   "packages": [],
   "constraints": [

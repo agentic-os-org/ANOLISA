@@ -50,6 +50,25 @@ pub struct PackageLeases {
     _held: Vec<crate::PackageLock>,
 }
 
+impl CommandSpec {
+    /// Resolve the executable in this command's context and collect its package paths.
+    /// Pass the paths from all runnable commands to [`PackageLeases::for_paths`]
+    /// before executing any of them.
+    ///
+    /// # Errors
+    /// Rejects unavailable executables, invalid contexts and failed path lookups.
+    pub fn package_references(&mut self) -> Result<Vec<PathBuf>, LeaseError> {
+        #[cfg(target_os = "linux")]
+        {
+            linux::references(self)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(LeaseError::UnsupportedPlatform)
+        }
+    }
+}
+
 impl PackageLeases {
     /// Resolve each executable and hold installations referenced by its literal argv.
     ///
@@ -66,15 +85,11 @@ impl PackageLeases {
     pub fn acquire<'a>(
         commands: impl IntoIterator<Item = &'a mut CommandSpec>,
     ) -> Result<Self, LeaseError> {
-        #[cfg(target_os = "linux")]
-        {
-            linux::commands(commands)
+        let mut references = Vec::new();
+        for command in commands {
+            references.extend(command.package_references()?);
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = commands;
-            Err(LeaseError::UnsupportedPlatform)
-        }
+        Self::for_paths(references)
     }
 
     /// Hold known absolute paths, such as the current service executable.

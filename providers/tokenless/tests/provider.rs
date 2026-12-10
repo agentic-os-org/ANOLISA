@@ -198,11 +198,10 @@ fn cli_failures_and_wrong_identity_remain_visible_errors() {
 }
 
 #[test]
-fn best_effort_timeout_replies_inside_the_host_budget() {
+fn cli_timeout_reports_failure_inside_the_host_budget() {
     let fixture = Fixture::new("slow");
     let mut value = invoke(true);
     value.as_object_mut().unwrap().remove("input_digest");
-    value["config"]["best_effort"] = json!(true);
     let protocol = Protocol::new().unwrap();
     let request = protocol.bind_invocation(value).unwrap();
     let input = serde_json::to_vec(request.as_value()).unwrap();
@@ -231,18 +230,13 @@ fn best_effort_timeout_replies_inside_the_host_budget() {
     .unwrap();
     assert!(output.status.success());
     assert!(fixture.cli.with_extension("request").exists());
-    let Reply::Invocation(reply) = protocol
-        .check_response(&protocol.parse_request(&input).unwrap(), &output.stdout)
-        .unwrap()
-    else {
-        panic!("expected invoke reply");
-    };
-    assert_eq!(reply.as_value()["status"], "ok");
-    assert_eq!(reply.as_value()["effects"], json!([]));
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["status"], "error");
+    assert_eq!(reply["error_code"], "deadline_exceeded");
 }
 
 #[test]
-fn best_effort_post_returns_no_effect_on_backend_faults() {
+fn post_reports_backend_faults_without_replacing_results() {
     for mode in [
         "missing",
         "failed",
@@ -263,15 +257,14 @@ fn best_effort_post_returns_no_effect_on_backend_faults() {
         }
         let mut value = invoke(true);
         value.as_object_mut().unwrap().remove("input_digest");
-        value["config"]["best_effort"] = json!(true);
         let request = Protocol::new().unwrap().bind_invocation(value).unwrap();
         let reply = fixture.run(request.as_value().clone(), Duration::from_secs(2));
-        assert_eq!(reply["status"], "ok", "{mode}: {reply}");
-        assert_eq!(reply["input_digest"], request.as_value()["input_digest"]);
+
         if mode == "applied" {
             assert_eq!(reply["effects"][0]["text"], "compact");
         } else {
-            assert_eq!(reply["effects"], json!([]), "{mode}");
+            assert_eq!(reply["status"], "error", "{mode}: {reply}");
+            assert!(reply.get("effects").is_none());
         }
     }
 }

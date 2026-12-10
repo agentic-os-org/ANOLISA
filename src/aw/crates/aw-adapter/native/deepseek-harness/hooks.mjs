@@ -1,5 +1,5 @@
 /** Native Cordis bindings shared by managed launches and cooperative Bridges. */
-import { callbackFailure, enforcesTool, eventHooks, matchesTool, opensToolEvent, protectsResult, requiresBefore, selectsTool } from "./tool-hooks.mjs";
+import { callbackFailure, enforcesTool, eventHooks, matchesTool, opensToolEvent, protectsResult, requiresBefore, resultInputJson, selectsTool } from "./tool-hooks.mjs";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
@@ -79,7 +79,7 @@ function strict(binding, name) {
 function unavailable(binding, name) {
   if (binding.unknown) return true;
   if (!binding.available || binding.available()) return false;
-  return protects(binding, name) || binding.hooks.some(hook =>
+  return binding.hooks.some(hook => !hook.assurance && protectsResult(hook, name, "deepseek-harness", binding.replacement_step)) || binding.hooks.some(hook =>
     requiresBefore(hook, name, "deepseek-harness")) || binding.selected?.(name);
 }
 
@@ -95,10 +95,17 @@ export async function evaluate(binding, event, payload, signal) {
   let withhold = false;
   for (const hook of hooks) {
     try {
-      const directive = await binding.invoke(hook, { ...payload, event }, signal);
+      let native = { ...payload, event };
+      if (event === "tool.after" && hook.optional_tool_input) {
+        const encoded = JSON.stringify(payload.tool_call.input);
+        const bounded = resultInputJson(encoded, hooks);
+        if (bounded !== encoded)
+          native.tool_call = { ...payload.tool_call, input: JSON.parse(bounded) };
+      }
+      const directive = await binding.invoke(hook, native, signal);
       checkCancellation(binding, signal);
       if (event === "tool.after" && directive.block) throw Error("invalid_native_directive");
-      if (directive.aw_withheld) withhold = true;
+      if (directive.aw_withheld && hook.assurance !== "best_effort") withhold = true;
       if (directive.block || directive.aw_replacement)
         return withhold ? { aw_withheld: true } : directive;
     } catch (error) {
@@ -193,12 +200,18 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
     ctx.on(
       "tools/pre-execute",
       async (exec, next) => {
+        const policy = binding(exec.agent?.id);
+        checkCancellation(policy, exec.signal);
         if (active.size >= 512 || active.has(exec.token)) {
+          if (!active.has(exec.token) && policy.explicit_hooks &&
+              !policy.unknown && !policy.selected?.(exec.name) && !policy.hooks.some(hook =>
+                requiresBefore(hook, exec.name, "deepseek-harness"))) {
+            admitted.set(exec, {binding: policy, name: exec.name});
+            return next();
+          }
           if (cooperative) return { kind: "deny", reason: "AW execution capacity exceeded" };
           throw Error("AW execution capacity exceeded");
         }
-        const policy = binding(exec.agent?.id);
-        checkCancellation(policy, exec.signal);
         const record = { binding: policy, name: exec.name, denied: "AW preparation did not complete" };
         active.set(exec.token, record);
         if (resultGate) admitted.set(exec, { binding: policy, name: exec.name });
@@ -258,7 +271,7 @@ export function installTools(ctx, binding, { inputEnabled, resultGate, completed
     ctx.tools.guard(
       (exec) => {
         const record = active.get(exec.token);
-        if (!record) return "AW preparation was bypassed";
+        if (!record) return admitted.get(exec)?.name === exec.name ? undefined : "AW preparation was bypassed";
         checkCancellation(record.binding, exec.signal);
         if (record.denied) return record.denied;
         if (record.name !== exec.name) return "AW tool identity changed";

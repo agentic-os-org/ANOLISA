@@ -516,6 +516,7 @@ mod tests {
         let document = json!({"spec":{"execution":{"default_event_budget_ms":1000},
             "observation":{"enabled":true},"agents":{"qoder":{}},"events":{}}});
         let step = aw_core::admission::AdmittedStep {
+            assurance: None,
             post_permission: false,
             event: "tool.after".into(),
             step_id: "record".into(),
@@ -583,6 +584,7 @@ mod tests {
 
     fn qoder_step(event: &str, step_tools: Vec<&str>, on_error: &str) -> AdmittedStep {
         AdmittedStep {
+            assurance: None,
             post_permission: false,
             event: event.into(),
             step_id: "scan-code".into(),

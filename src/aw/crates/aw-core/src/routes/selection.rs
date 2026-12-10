@@ -1,12 +1,26 @@
 //! Native callbacks and observation selectors for one admitted event.
 
-use crate::admission::AdmittedStep;
+use crate::admission::{matches_tool_selectors, AdmittedStep, StepExecution};
 use serde_json::{json, Value};
 
 /// Whether this admitted step is an observation deferred by the event runtime.
 pub fn is_shadow(document: &Value, step: &AdmittedStep) -> bool {
     aw_config::requirements::configured_step(document, &step.event, &step.step_id)
         .is_some_and(|configured| configured["mode"] == "shadow")
+}
+
+/// An output-only chain may omit oversized arguments when every consumer opts in.
+pub fn optional_tool_input(document: &Value, steps: &[AdmittedStep], event: &str) -> bool {
+    let mut after = steps.iter().filter(|s| s.event == "tool.after").peekable();
+    event == "tool.after"
+        && !steps
+            .iter()
+            .any(|s| matches!(s.event.as_str(), "tool.before" | "permission.request"))
+        && after.peek().is_some()
+        && after.all(|s| {
+            aw_config::requirements::configured_step(document, event, &s.step_id)
+                .is_some_and(|row| row["optional_tool_input"] == true)
+        })
 }
 
 /// Select the native callbacks for an event.
@@ -49,4 +63,17 @@ pub(super) fn shadow_tools(
             "only": is_shadow(document, first),
         })
     })
+}
+
+/// Checks whether a `tool.before` step inspects a specific native Skill tool.
+pub fn matches_skill_tool(step: &AdmittedStep, source_id: &str, tool_name: &str) -> bool {
+    step.event == "tool.before"
+        && matches!(&step.execution, StepExecution::Provider { operation, .. } if operation == "check_skill")
+        && matches_tool_selectors(
+            &step.event_tools,
+            &step.step_tools,
+            Some(source_id),
+            Some(tool_name),
+            Some(tool_name),
+        )
 }

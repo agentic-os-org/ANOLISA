@@ -45,6 +45,28 @@ test("a Pi session start reaches its admitted Scope without a tool", async () =>
   }
 });
 
+test("an explicit empty Pi subscription keeps native callbacks without validating a tool scope", async (t) => {
+  const calls = [];
+  const agent = {
+    subscribe: () => () => {},
+    beforeToolCall() { calls.push("before"); },
+    afterToolCall() { calls.push("after"); },
+  };
+  const scope = {
+    checkExecution() {},
+    async validate() { calls.push("validate"); },
+  };
+  const bridge = installSessionBridge({
+    agent, sessionManager: { getSessionId: () => "session" },
+    extensionRunner: { createContext: () => ({ cwd: "/work" }) },
+  }, "/work", scope, { explicit_hooks: true, hooks: [] });
+  t.after(() => bridge.dispose());
+  const context = { toolCall: { id: "call", name: "read" }, args: {}, result: {} };
+  await agent.beforeToolCall(context);
+  await agent.afterToolCall(context);
+  assert.deepEqual(calls, ["before", "after"]);
+});
+
 test("a worker adopts both text fields from the snapshot sent for masking", async (t) => {
   const raw = "line with a private value";
   const masked = "line with a [mask]";
@@ -61,6 +83,7 @@ test("a worker adopts both text fields from the snapshot sent for masking", asyn
     checkExecution() {}, async register() {}, async validate() {}, async finish() {},
     invocations: new Map(), invocationLimit: 4,
     async invoke(_hook, payload) {
+      assert.deepEqual(payload.tool_call.input, { aw_input_omitted: true });
       // The tool can still write its own objects while the callback is in flight.
       native.content[0].text = "later content";
       native.structuredContent.output = "later output";
@@ -81,7 +104,7 @@ test("a worker adopts both text fields from the snapshot sent for masking", asyn
     extensionRunner: { createContext: () => ({ cwd: "/work" }) },
   }, "/work", scope, {
     replacement_step: "mask",
-    hooks: [{ event: "tool.after", step: "mask", on_error: "report", budget_ms: 1000 }],
+    hooks: [{ event: "tool.after", step: "mask", on_error: "report", budget_ms: 1000, optional_tool_input: true }],
   });
   t.after(() => bridge.dispose());
   const block = { type: "toolCall", id: "call", name: "bash", arguments: {} };
@@ -89,7 +112,8 @@ test("a worker adopts both text fields from the snapshot sent for masking", asyn
     result: async () => ({ content: [block], stopReason: "toolUse" }),
   }));
   const { content: [toolCall] } = await (await stream()).result();
-  const context = { toolCall, args: {}, result: native, isError: false };
+  const args = { content: "x".repeat(1024 * 1024) };
+  const context = { toolCall, args, result: native, isError: false };
   await agent.beforeToolCall(context);
   const result = await agent.afterToolCall(context);
   assert.equal(result.content[0].text, masked);

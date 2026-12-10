@@ -2,14 +2,15 @@
 
 use crate::{
     adapter::{
-        self, Adapter, HookEvent, HookOutput, LaunchContext, LaunchInput, LaunchPlan,
-        NativeContext, PreparedLaunch, Readiness,
+        self, Adapter, HookOutput, LaunchContext, LaunchInput, LaunchPlan, NativeContext,
+        PreparedLaunch, Readiness,
     },
     Exit, Result,
 };
 use aw_core::admission::{AdapterCapabilities as Capabilities, AdmittedStep};
+use aw_core::routes::PreparedRoutes;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, ffi::OsStr, fs, time::Duration};
+use std::{ffi::OsStr, fs, time::Duration};
 
 pub(crate) struct DeepSeek;
 
@@ -238,7 +239,8 @@ impl PreparedLaunch for Prepared {
         routes(&self.input.document, &self.input.target, steps).map(|_| ())
     }
     fn configure(&mut self, context: &LaunchContext<'_>) -> Result<LaunchPlan> {
-        let (events, hooks) = routes(&self.input.document, &self.input.target, context.steps)?;
+        let prepared = routes(&self.input.document, &self.input.target, context.steps)?;
+        let (events, hooks) = super::sdk_tools::convert_routes(&prepared);
         let token = fs::read_to_string("/proc/sys/kernel/random/uuid")?
             .trim()
             .to_owned();
@@ -247,6 +249,7 @@ impl PreparedLaunch for Prepared {
             self.version == RESULT_GATE_RELEASE && steps_need_result_gate(context.steps);
         let config = context.files.write("deepseek-hooks.json", &serde_json::to_vec(&json!({
             "executable":context.executable, "binding":context.binding_path,
+            "explicit_hooks":prepared.explicit_hooks(),
             "result_gate":result_gate, "ready_path":ready, "ready_token":token, "hooks":hooks,
             "replacement_step":events.get("tool.after").and_then(|route| route.replacement_step.as_ref())
         }))?)?;
@@ -403,11 +406,7 @@ fn steps_need_result_gate(steps: &[AdmittedStep]) -> bool {
     })
 }
 
-fn routes(
-    document: &Value,
-    target: &str,
-    steps: &[AdmittedStep],
-) -> Result<(BTreeMap<String, HookEvent>, Vec<Value>)> {
+fn routes(document: &Value, target: &str, steps: &[AdmittedStep]) -> Result<PreparedRoutes> {
     if !steps.iter().any(|step| step.event == "security.violation")
         && aw_config::requirements::project_document(document, target)
             .map_err(|_| "could not project native Hook requirements")?
@@ -417,19 +416,17 @@ fn routes(
         return Err("DeepSeek final security gate requires a Provider step".into());
     }
     let options = route_options("");
-    let prepared =
-        aw_core::routes::compile(document, steps, &options).map_err(|error| match error {
-            aw_core::routes::RouteError::UnsupportedSkillCheck => {
-                "DeepSeek cannot check a resolved Skill object".into()
-            }
-            other => super::sdk_tools::format_route_error(
-                other,
-                "invalid DeepSeek event budget",
-                "DeepSeek event budget must be 1..55000 ms",
-                "DeepSeek event budget must be integer milliseconds in 1..55000 ms",
-            ),
-        })?;
-    Ok(super::sdk_tools::convert_routes(&prepared))
+    aw_core::routes::compile(document, steps, &options).map_err(|error| match error {
+        aw_core::routes::RouteError::UnsupportedSkillCheck => {
+            "DeepSeek cannot check a resolved Skill object".into()
+        }
+        other => super::sdk_tools::format_route_error(
+            other,
+            "invalid DeepSeek event budget",
+            "DeepSeek event budget must be 1..55000 ms",
+            "DeepSeek event budget must be integer milliseconds in 1..55000 ms",
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -551,14 +548,15 @@ mod tests {
                 .unwrap();
             for target in ["dsh-final", "dsh-plain"] {
                 let steps = aw_core::admission::preflight(&config, target, &capabilities).unwrap();
-                let (events, hooks) = routes(config.as_value(), target, &steps).unwrap();
+                let prepared = routes(config.as_value(), target, &steps).unwrap();
+                let hooks = prepared.hooks();
                 if target == "dsh-final" {
-                    assert_eq!(events.len(), 1);
+                    assert_eq!(prepared.events().count(), 1);
                     assert_eq!(hooks.len(), 1);
-                    assert_eq!(hooks[0]["event"], "security.violation");
-                    assert_eq!(hooks[0]["step"], "check");
+                    assert_eq!(hooks[0].event(), "security.violation");
+                    assert_eq!(hooks[0].step(), "check");
                 } else {
-                    assert!(events.is_empty() && hooks.is_empty());
+                    assert!(prepared.events().next().is_none() && hooks.is_empty());
                 }
             }
         }
@@ -594,6 +592,7 @@ mod tests {
             "events":{"tool.before":{"enabled":true,"steps":[]}}}});
         for on_error in ["block", "report"] {
             let step = AdmittedStep {
+                assurance: None,
                 post_permission: false,
                 event: "tool.before".into(),
                 step_id: "skill".into(),
