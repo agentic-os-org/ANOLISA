@@ -264,6 +264,9 @@ macOS builds contain no eBPF. Two commands exist:
 | `agentsight trace` | Trajectory collector only: scans local Agent JSONL session files, converts them to ATIF v1.7, stores them in `trajectories.db` |
 | `agentsight serve` | Dashboard and trajectory viewer over that database |
 
+For [Qwen Code](integrations.md), the default trace and local preview both use
+`~/.qwen/projects` unless `QWEN_RUNTIME_DIR` or `QWEN_HOME` selects another location.
+
 ```bash
 cd src/agentsight && make build-mac
 ./target/release/agentsight trace     # terminal 1
