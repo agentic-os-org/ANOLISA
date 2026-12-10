@@ -25,7 +25,7 @@ def read_json(path: Path) -> dict[str, Any]:
         if not isinstance(value, dict):
             raise ValueError("expected a JSON object")
         return value
-    except (OSError, UnicodeError, ValueError) as error:
+    except (OSError, UnicodeError, ValueError, RecursionError) as error:
         print(f"Cannot read campaign artifact {path}: {error}", file=sys.stderr)
         return {"_artifact_error": str(path)}
 
@@ -510,15 +510,23 @@ def write_fault(
         summary = run.get("summary", {})
         outcomes = fault.get("outcomes")
         outcomes = outcomes if isinstance(outcomes, dict) else {}
-        for name, entry in outcomes.items():
-            total = fault_case_total(entry)
+        if "_artifact_error" in fault or not outcomes:
             lines.append(
-                f"| {version} | {name} | {total if total is not None else '—'} | "
-                f"{fault.get('server_healthy_after')} | {fault.get('process_alive_after')} | "
+                f"| {version} | _artifact_error | — | — | — | "
                 f"{ratio_display(nested(summary, 'http_success_rate'))}/"
                 f"{ratio_display(nested(summary, 'trace_completeness'))} | "
                 f"{outcome['verdict']} |"
             )
+        else:
+            for name, entry in outcomes.items():
+                total = fault_case_total(entry)
+                lines.append(
+                    f"| {version} | {name} | {total if total is not None else '—'} | "
+                    f"{fault.get('server_healthy_after')} | {fault.get('process_alive_after')} | "
+                    f"{ratio_display(nested(summary, 'http_success_rate'))}/"
+                    f"{ratio_display(nested(summary, 'trace_completeness'))} | "
+                    f"{outcome['verdict']} |"
+                )
     if not found:
         lines.append("| — | — | — | — | — | — | NOT EXECUTED |")
     (results / "fault-report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")

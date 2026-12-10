@@ -618,6 +618,26 @@ def load_state(path: Path, mode: str) -> dict[str, Any]:
     return state
 
 
+def _stage_has_corrupt_artifacts(results: Path, version: str, scenario: str) -> bool:
+    """Return True if any run-result.json for the stage is unreadable or has artifact_errors."""
+    stage_dir = results / "runs" / scenario / version
+    if not stage_dir.is_dir():
+        return False
+    for result_path in sorted(stage_dir.glob("**/run-result.json")):
+        try:
+            result = read_json(result_path)
+        except (OSError, ValueError, TypeError, RecursionError):
+            return True
+        if result.get("artifact_errors"):
+            return True
+        evaluation = result.get("evaluation")
+        if not isinstance(result.get("summary"), dict) or not isinstance(evaluation, dict):
+            return True
+        if evaluation.get("verdict") not in ("PASS", "FAIL", "INCONCLUSIVE"):
+            return True
+    return False
+
+
 def execute_stages(
     data: dict[str, Any],
     results: Path,
@@ -634,8 +654,14 @@ def execute_stages(
     for version, scenario in stages:
         stage = f"{version}:{scenario}"
         if stage in completed:
-            print(f"[SKIP] completed stage: {stage}", flush=True)
-            continue
+            if not _stage_has_corrupt_artifacts(results, version, scenario):
+                print(f"[SKIP] completed stage: {stage}", flush=True)
+                continue
+            completed.discard(stage)
+            state["completed_stages"] = sorted(completed)
+            state["updated_at_unix"] = time.time()
+            write_json(state_path, state)
+            print(f"[REVERIFY] stage has corrupt artifacts, re-running: {stage}", flush=True)
         print(f"[RUN] {stage}", flush=True)
         storage = (
             mounted_storage(storage_root / version)
@@ -685,6 +711,13 @@ def execute_stages(
                         campaign.run_scenario(
                             stage_data, results, version, scenario, pid, resume
                         )
+        if _stage_has_corrupt_artifacts(results, version, scenario):
+            completed.discard(stage)
+            state["completed_stages"] = sorted(completed)
+            state["updated_at_unix"] = time.time()
+            write_json(state_path, state)
+            print(f"[INCOMPLETE] {stage}: corrupt or incomplete run artifacts", flush=True)
+            continue
         completed.add(stage)
         state["completed_stages"] = sorted(completed)
         state["updated_at_unix"] = time.time()

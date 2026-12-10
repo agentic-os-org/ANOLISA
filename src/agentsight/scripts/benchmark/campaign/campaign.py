@@ -71,19 +71,48 @@ def read_json(path: Path) -> dict[str, Any]:
     return value
 
 
+def _read_optional_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Read a JSON object when present, returning (None, error) on corrupt files."""
+    if not path.exists() and not path.is_symlink():
+        return None, None
+    try:
+        return read_json(path), None
+    except (OSError, ValueError, TypeError, RecursionError) as error:
+        return None, f"{type(error).__name__}: {error}"
+
+
+def _safety_stop_reason(
+    safety_stop: dict[str, Any] | None, safety_stop_error: str | None
+) -> str:
+    """Describe why the benchmark safety guard stopped a run."""
+    if safety_stop and safety_stop.get("reason"):
+        return str(safety_stop["reason"])
+    if safety_stop_error:
+        return f"unreadable safety-stop.json: {safety_stop_error}"
+    return "unknown"
+
+
 def completed_run(path: Path, identity: dict[str, Any]) -> dict[str, Any] | None:
-    """Reuse only a matching terminal checkpoint, never an interrupted write."""
+    """Reuse only a matching healthy terminal checkpoint, never stopped or corrupt runs."""
     try:
         result = read_json(path)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+    if result.get("artifact_errors"):
         return None
     if any(
         type(result.get(key)) is not type(value) or result[key] != value
         for key, value in identity.items()
     ):
         return None
+    harness_exit_code = result.get("harness_exit_code")
+    if type(harness_exit_code) is not int or harness_exit_code != 0:
+        return None
+    summary = result.get("summary")
     evaluation = result.get("evaluation")
-    if not isinstance(result.get("summary"), dict) or not isinstance(evaluation, dict):
+    if not isinstance(summary, dict) or not isinstance(evaluation, dict):
+        return None
+    if "safety_stop" in summary:
         return None
     if evaluation.get("verdict") not in ("PASS", "FAIL", "INCONCLUSIVE"):
         return None
@@ -239,15 +268,19 @@ def run_once(
             warmup_status = subprocess.run(
                 warmup_command, stdout=log, stderr=subprocess.STDOUT, check=False
             ).returncode
+        warmup_safety_stop_path = warmup_output / "safety-stop.json"
+        if (
+            warmup_status == SAFETY_EXIT_CODE
+            or warmup_safety_stop_path.exists()
+            or warmup_safety_stop_path.is_symlink()
+        ):
+            safety_stop, safety_stop_error = _read_optional_json(warmup_safety_stop_path)
+            reason = _safety_stop_reason(safety_stop, safety_stop_error)
+            raise RuntimeError(
+                f"benchmark safety guard stopped {version_name}:{scenario} "
+                f"during warmup ({reason}); inspect {warmup_safety_stop_path}"
+            )
         if warmup_status != 0:
-            safety_stop_path = warmup_output / "safety-stop.json"
-            if warmup_status == SAFETY_EXIT_CODE or safety_stop_path.exists():
-                safety_stop = read_json(safety_stop_path) if safety_stop_path.exists() else {}
-                reason = safety_stop.get("reason", "unknown")
-                raise RuntimeError(
-                    f"benchmark safety guard stopped {version_name}:{scenario} "
-                    f"during warmup ({reason}); inspect {safety_stop_path}"
-                )
             if not (warmup_output / "run-summary.json").is_file():
                 raise RuntimeError(f"warmup failed; inspect {output / 'warmup.log'}")
             print(
@@ -270,40 +303,67 @@ def run_once(
         status = subprocess.run(
             command, stdout=log, stderr=subprocess.STDOUT, check=False
         ).returncode
-    summary_path = output / "measurement" / "run-summary.json"
-    summary = read_json(summary_path) if summary_path.exists() else {}
     safety_stop_path = output / "measurement" / "safety-stop.json"
-    safety_stop = read_json(safety_stop_path) if safety_stop_path.exists() else None
-    if safety_stop is not None:
-        summary["safety_stop"] = safety_stop
-    runtime_clean, runtime_errors = capture_runtime_log(
-        runtime_log, runtime_log_start, output / "measurement" / "agentsight.log"
+    safety_stop, safety_stop_error = _read_optional_json(safety_stop_path)
+    safety_triggered = (
+        status == SAFETY_EXIT_CODE
+        or safety_stop_path.exists()
+        or safety_stop_path.is_symlink()
     )
-    summary["runtime_clean"] = runtime_clean
-    summary["runtime_errors"] = runtime_errors
-    if summary_path.exists():
-        write_json(summary_path, summary)
-    evaluation = evaluate(summary, campaign["thresholds"], scenario)
-    if status != 0:
-        evaluation["verdict"] = "FAIL"
-        if "harness_exit_code" not in evaluation["failed"]:
-            evaluation["failed"].append("harness_exit_code")
-    result = {
-        **identity,
-        "metrics_enabled": bool(version.get("metrics_file")),
-        "started_at_unix": started,
-        "ended_at_unix": time.time(),
-        "harness_exit_code": status,
-        "process": process_metadata(pid),
-        "summary": summary,
-        "evaluation": evaluation,
-    }
-    write_json(output / "run-result.json", result)
-    if status == SAFETY_EXIT_CODE:
-        reason = safety_stop.get("reason") if safety_stop else "unknown"
+    safety_reason = _safety_stop_reason(safety_stop, safety_stop_error)
+    try:
+        summary_path = output / "measurement" / "run-summary.json"
+        summary_data, summary_error = _read_optional_json(summary_path)
+        summary_readable = summary_data is not None
+        summary = summary_data if summary_data is not None else {}
+        artifact_errors: dict[str, str] = {}
+        if summary_error is not None:
+            artifact_errors["run-summary.json"] = summary_error
+        if safety_stop_error is not None:
+            artifact_errors["safety-stop.json"] = safety_stop_error
+        if safety_stop is not None:
+            summary["safety_stop"] = safety_stop
+        runtime_clean, runtime_errors = capture_runtime_log(
+            runtime_log, runtime_log_start, output / "measurement" / "agentsight.log"
+        )
+        summary["runtime_clean"] = runtime_clean
+        summary["runtime_errors"] = runtime_errors
+        if summary_readable:
+            write_json(summary_path, summary)
+        evaluation = evaluate(summary, campaign["thresholds"], scenario)
+        if artifact_errors:
+            for artifact_name in artifact_errors:
+                if artifact_name not in evaluation["missing"]:
+                    evaluation["missing"].append(artifact_name)
+            evaluation["verdict"] = "INCONCLUSIVE"
+        if status != 0:
+            evaluation["verdict"] = "FAIL"
+            if "harness_exit_code" not in evaluation["failed"]:
+                evaluation["failed"].append("harness_exit_code")
+        result = {
+            **identity,
+            "metrics_enabled": bool(version.get("metrics_file")),
+            "started_at_unix": started,
+            "ended_at_unix": time.time(),
+            "harness_exit_code": status,
+            "process": process_metadata(pid),
+            "summary": summary,
+            "evaluation": evaluation,
+        }
+        if artifact_errors:
+            result["artifact_errors"] = artifact_errors
+        write_json(output / "run-result.json", result)
+    except Exception as error:
+        if safety_triggered:
+            raise RuntimeError(
+                f"benchmark safety guard stopped {version_name}:{scenario} "
+                f"({safety_reason}); inspect {safety_stop_path}"
+            ) from error
+        raise
+    if safety_triggered:
         raise RuntimeError(
             f"benchmark safety guard stopped {version_name}:{scenario} "
-            f"({reason}); inspect {safety_stop_path}"
+            f"({safety_reason}); inspect {safety_stop_path}"
         )
     return result
 
