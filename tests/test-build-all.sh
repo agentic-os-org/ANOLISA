@@ -126,13 +126,20 @@ SH
 }
 
 invoke() {
+    local -a command=(bash "$CASE_ROOT/runner" "$@")
+    local quoted answers=''
+    if [[ -n "${WIZARD_ACTION:-}" ]]; then
+        printf -v quoted '%q ' "${command[@]}"
+        command=(script -q -e -c "$quoted" /dev/null)
+        printf -v answers '%s\ntokenless' "$WIZARD_ACTION"
+    fi
     STATUS=0
-    HOME="$TEST_HOME" PATH="$FAKE_BIN:/usr/bin:/bin" \
+    HOME="$TEST_HOME" PATH="$FAKE_BIN:/usr/bin:/bin" SHELL=/bin/bash \
         FIXTURE_ROOT="$FIXTURE_ROOT" EVENT_LOG="$EVENT_LOG" \
         FAIL_COMPONENT="${FAIL_COMPONENT:-}" FAIL_RUNTIME="${FAIL_RUNTIME:-false}" \
         FAIL_PREPARE="${FAIL_PREPARE:-false}" FAIL_CHECK="${FAIL_CHECK:-false}" \
         NATIVE_MAKE="${NATIVE_MAKE:-}" \
-        bash "$CASE_ROOT/runner" "$@" > "$OUTPUT" 2>&1 || STATUS=$?
+        "${command[@]}" <<< "$answers" > "$OUTPUT" 2>&1 || STATUS=$?
 }
 
 success() {
@@ -792,6 +799,36 @@ test_legacy_usr_option_is_rejected_before_any_changes() {
     if grep -Eq -- '(^|[[:space:]|,])--usr([[:space:]|,]|$)' "$OUTPUT"; then
         fail 'help still advertised --usr'
     fi
+}
+
+test_interactive_validates_dependency_options_before_work() {
+    local action
+    for action in 3 4; do
+        setup_case "wizard-ignore-deps-$action"
+        WIZARD_ACTION="$action" invoke --interactive --dry-run --ignore-deps
+        [[ "$STATUS" -ne 0 ]] || fail "wizard accepted action $action with --ignore-deps"
+        contains "$OUTPUT" '--ignore-deps cannot be combined with --deps-only or --check-deps'
+        [[ ! -s "$EVENT_LOG" ]] || fail 'conflicting wizard action dispatched commands'
+    done
+
+    setup_case wizard-deps-only
+    WIZARD_ACTION=4 invoke --interactive --dry-run --deps-only
+    [[ "$STATUS" -ne 0 ]] || fail 'wizard checked dependencies despite --deps-only'
+    contains "$OUTPUT" '--deps-only and --check-deps cannot be combined'
+    [[ ! -s "$EVENT_LOG" ]] || fail 'conflicting wizard action dispatched commands'
+
+    setup_case wizard-build-only
+    WIZARD_ACTION=2 invoke --interactive --dry-run --ignore-deps
+    success
+    contains "$OUTPUT" 'DRY-RUN:'
+    absent_event prepare
+    absent_event check
+
+    setup_case wizard-prepare
+    WIZARD_ACTION=3 invoke --interactive --dry-run
+    success
+    absent_event check
+    contains "$EVENT_LOG" 'prepare-components|tokenless'
 }
 
 test_runtime_is_checked_once_before_any_host_install() {

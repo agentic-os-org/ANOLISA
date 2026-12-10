@@ -259,6 +259,9 @@ parse_args() {
         esac
     done
     if $INTERACTIVE && $NON_INTERACTIVE; then die '--interactive and --non-interactive cannot be combined'; fi
+    validate_dependency_options
+}
+validate_dependency_options() {
     if $DEPS_ONLY && $CHECK_DEPS_ONLY; then die '--deps-only and --check-deps cannot be combined'; fi
     if { $DEPS_ONLY || $CHECK_DEPS_ONLY; } && ! $INSTALL_DEPS; then
         die '--ignore-deps cannot be combined with --deps-only or --check-deps'
@@ -303,6 +306,7 @@ run_interactive_wizard() {
         1) DO_INSTALL=true ;; 2) DO_INSTALL=false ;;
         3) DEPS_ONLY=true ;; 4) CHECK_DEPS_ONLY=true ;; *) die 'Invalid action' ;;
     esac
+    validate_dependency_options
     read -r -p 'Components (space-separated, Enter for the complete stack): ' selection
     if [[ -n "$selection" ]]; then
         COMPONENTS=()
