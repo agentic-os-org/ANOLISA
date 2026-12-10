@@ -186,12 +186,14 @@ Automation should use `--json` and the versioned management report described in
 
 ### `aw config descriptor`
 
-Requires `--config FILE --agent TARGET --profile PROFILE`. Optional
-`--write-config ABS_FILE` writes the exact effective JSON as a new private file
+Requires `--config FILE --agent TARGET`. Targets without configured
+instrumentation profiles must specify `--profile PROFILE`. Targets with
+configured instrumentation profiles may omit it. Run `aw config descriptor --help`
+for the supported profile list.
+
+Optional `--write-config ABS_FILE` writes the exact effective JSON as a new private file
 for SDK registration; use it as the SDK configuration input for a short policy.
-The supported profiles
-are `qoder-public-hooks`, `qwenpaw-installed-native-hooks`, `hermes-installed-native-hooks`, `claude-resident-hooks`
-and `pi-worker-hooks`. Output is an
+Output is an
 `aw-deployment/v1alpha1` JSON descriptor; no `--json` flag is needed. The input
 uses the same owned-file, path and ACL checks as `aw config show`; pass an absolute
 configuration path and publish the output as an application-user-owned private file.
