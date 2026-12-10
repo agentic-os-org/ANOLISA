@@ -58,7 +58,13 @@ def _allow() -> str:
 
 def _format_cosh(scan_result: dict) -> str:
     """Convert a ScanResult dict into a cosh HookOutput JSON string."""
+    # Version drift can hand this hook a ScanResult that is not an object,
+    # or a verdict that is not a string: fail open instead of crashing.
+    if not isinstance(scan_result, dict):
+        return _allow()
     verdict = scan_result.get("verdict", "pass")
+    if not isinstance(verdict, str):
+        return _allow()
     findings = scan_result.get("findings", [])
 
     if verdict == "pass":
@@ -75,7 +81,9 @@ def _format_cosh(scan_result: dict) -> str:
     ]
     msg = f"[code-scanner] Detected {len(descs)} issue(s):\n" + "\n".join(descs)
 
-    if verdict in {"warn", "deny"} and _MODE == "ask":
+    # A warn/deny verdict with no usable findings describes nothing to ask
+    # about: fail open instead of asking the user about zero issues.
+    if verdict in {"warn", "deny"} and descs and _MODE == "ask":
         return json.dumps({"decision": "ask", "systemMessage": msg}, ensure_ascii=False)
     # error or unknown -> fail-open
     return json.dumps({"decision": "allow"})
@@ -96,9 +104,21 @@ def main() -> None:
         print(_allow())
         return
 
+    # A non-object payload has no tool to scan: fail open like the sibling
+    # pii_checker_hook instead of crashing on .get().
+    if not isinstance(input_data, dict):
+        print(_allow())
+        return
+
     # 2. Extract command from tool_input
     tool_name = input_data.get("tool_name", "")
+    if not isinstance(tool_name, str):
+        print(_allow())
+        return
     tool_input = input_data.get("tool_input", {})
+    if not isinstance(tool_input, dict):
+        print(_allow())
+        return
 
     field = _TOOL_FIELD.get(tool_name)
     if field is None:
