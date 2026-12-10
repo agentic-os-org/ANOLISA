@@ -433,6 +433,7 @@ agentsight audit --last 24 --db /backup/agentsight/agentsight.db
 ```
 FLAGS:
         --list-known    List all known agents and show currently matched PIDs
+        --json          以 JSON 数组格式输出发现结果（包含匹配到的数字 `pids`）
     -v, --verbose       Show detailed output including executable path
 
 OPTIONS:
@@ -464,6 +465,32 @@ $ sudo agentsight discover --list-known | head -12
 `/etc/agentsight/config.json`），因此 `--list-known` 反映的是实际生效的规则——包括你新增的那些。
 文件缺失或无法解析时，会打印提示并回退到内置规则。详见
 [Agent 发现规则](configuration.md#agent-发现规则)。
+
+### JSON 输出（`--json`）
+
+`agentsight discover --json` 与 `agentsight discover --list-known --json` 均输出结构化 JSON 数组，便于下游程序直接读取匹配到的数字 PID，而无需解析本地化文本输出：
+
+- `agentsight discover --json`：仅输出当前至少匹配到一个运行中进程的 Agent（省略无匹配 PID 的规则）。
+- `agentsight discover --list-known --json`：输出全部已知规则；当前有运行中进程匹配时填充 `pids`，无匹配时为空数组 `[]`。
+
+数组中的每个对象包含以下字段：
+
+| 字段 | 说明 |
+| :--- | :--- |
+| `name` | Agent 名称 |
+| `category` | Agent 类别（如 `custom`） |
+| `cmdline_pattern` | 命令行匹配规则 |
+| `pids` | 匹配到的数字 PID 数组（无运行进程匹配时为 `[]`） |
+| `command_line` | 匹配进程的完整命令行（可用时提供） |
+| `executable` | 匹配进程的可执行文件路径（可用时提供） |
+
+```bash
+# 查看当前运行中的 Agent 及其匹配 PID
+$ sudo agentsight discover --json | jq '.[] | {name, pids}'
+
+# 查看全部已知规则及当前匹配到的运行中 PID
+$ sudo agentsight discover --list-known --json | jq '.[] | {name, category, pids}'
+```
 
 ## agentsight metrics
 
