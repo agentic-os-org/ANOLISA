@@ -7,6 +7,94 @@ from agent_sec_cli.code_scanner.models import Finding, Language, RuleDefinition
 _SEGMENT_SPLIT = re.compile(r"[;\n|]|&&")
 
 
+def _normalize_bash_continuations(code: str) -> str:
+    """Remove escaped line endings outside single quotes and comments.
+
+    Deliberate conservative trade-off (preferring false positives over
+    rule-bypass gaps): ``#`` comments stop at the literal newline even when
+    ending with ``\\<newline>``, keeping the following line active so a
+    command cannot hide behind a comment continuation. ANSI-C ``$'...'``
+    quotes are tracked with escape-pair handling so ``\\'`` inside ``$'...'``
+    cannot desynchronize quote state for subsequent commands; the opener is
+    also recognized when ``$`` and ``'`` are separated by removable
+    continuations.
+    """
+    if "\\\n" not in code and "\\\r\n" not in code:
+        return code
+
+    result: list[str] = []
+    quote = ""
+    at_word_start = True
+    index = 0
+    while index < len(code):
+        char = code[index]
+        if quote == "$'":
+            if char == "\\" and index + 1 < len(code):
+                result.append(code[index : index + 2])
+                index += 2
+                continue
+            if char == "'":
+                quote = ""
+            result.append(char)
+            index += 1
+            continue
+
+        if char == "\\" and quote != "'" and index + 1 < len(code):
+            if code[index + 1] == "\n":
+                index += 2
+                continue
+            if code.startswith("\r\n", index + 1):
+                index += 3
+                continue
+            # Consume the escape pair together so its second character stays literal.
+            result.append(code[index : index + 2])
+            at_word_start = False
+            index += 2
+            continue
+
+        if not quote and char == "#" and at_word_start:
+            newline = code.find("\n", index)
+            if newline == -1:
+                result.append(code[index:])
+                break
+            result.append(code[index : newline + 1])
+            at_word_start = True
+            index = newline + 1
+            continue
+
+        if not quote and char == "$":
+            # POSIX removes continuations before tokenization, so the "'"
+            # of a "$'..." opener may be split from the "$" by one or more
+            # removable continuations. Lookahead past them to find it; a
+            # scan stopping at "\" (escaped backslash) or any other
+            # character must not open the quote.
+            lookahead = index + 1
+            while True:
+                if code.startswith("\\\r\n", lookahead):
+                    lookahead += 3
+                elif code.startswith("\\\n", lookahead):
+                    lookahead += 2
+                else:
+                    break
+            if lookahead < len(code) and code[lookahead] == "'":
+                quote = "$'"
+                result.append("$'")
+                at_word_start = False
+                index = lookahead + 1
+                continue
+
+        if char == quote:
+            quote = ""
+        elif not quote:
+            if char in "'\"":
+                quote = char
+            at_word_start = char.isspace() or char in ";|&()"
+        result.append(char)
+        index += 1
+
+    return "".join(result)
+
+
 def _normalize_python_parens(code: str) -> str:
     """Collapse newlines inside parentheses into spaces.
 
@@ -29,7 +117,11 @@ def _normalize_python_parens(code: str) -> str:
 
 
 def _match_with_targets(
-    code: str, rule: RuleDefinition, language: Language
+    code: str,
+    rule: RuleDefinition,
+    language: Language,
+    *,
+    bash_normalized: bool = False,
 ) -> list[str]:
     """Segment-level matching for rules with *target_regexes*.
 
@@ -39,9 +131,13 @@ def _match_with_targets(
 
     For Python code, parenthesised newlines are first collapsed so that
     multi-line function calls stay within a single segment.
+    Bash line continuations are removed before splitting unless the caller
+    has already normalized them.
     """
     if language == Language.PYTHON:
         code = _normalize_python_parens(code)
+    elif language == Language.BASH and not bash_normalized:
+        code = _normalize_bash_continuations(code)
     segments = _SEGMENT_SPLIT.split(code)
     try:
         main_pat = re.compile(rule.regex)
@@ -64,10 +160,13 @@ def run_regex_rules(
     Each rule that matches produces exactly one :class:`Finding` whose
     ``evidence`` list contains every matched substring.
     """
+    if language == Language.BASH:
+        code = _normalize_bash_continuations(code)
+
     findings: List[Finding] = []
     for rule in rules:
         if rule.target_regexes:
-            evidence = _match_with_targets(code, rule, language)
+            evidence = _match_with_targets(code, rule, language, bash_normalized=True)
             if not evidence:
                 continue
             findings.append(
