@@ -10,7 +10,7 @@ def main() -> None:
     role = sys.argv[2]
     request = json.load(sys.stdin)
     reply = {
-        "api_version": "aw-provider/v1alpha2",
+        "api_version": request["api_version"],
         "request_id": request["request_id"],
         "status": "ok",
     }
@@ -32,6 +32,7 @@ def main() -> None:
             "role": role,
             "method": request["method"],
             "operation": request.get("operation"),
+            "tool": request.get("event", {}).get("tool", {}).get("name"),
             "operations": reply.get("operations", []),
         }
         calls.write(json.dumps(record) + "\n")

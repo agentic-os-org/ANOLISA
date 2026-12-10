@@ -397,7 +397,7 @@ def main() -> None:
                     [arg.format_map(values) for arg in case["argv"]],
                     AW,
                     case["timeout_seconds"],
-                    containers=case["name"] == "sec-core",
+                    containers=case["name"] in {"sec-core", "short-config-sec-core"},
                 )
                 verify_case(case, log, work)
                 record.update(

@@ -173,6 +173,49 @@
           ]
         },
         {
+          "name": "short-config-lifecycle",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/agentscope_lifecycle.py",
+            "--aw",
+            "{bin}/aw",
+            "--tokenless",
+            "{bin}/tokenless",
+            "--tokenless-provider",
+            "{bin}/aw-provider-tokenless",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--output",
+            "{output}/short-config",
+            "--short-policy"
+          ],
+          "timeout_seconds": 300,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/short-config/result.json",
+              "cases": {
+                "at": "cases",
+                "key": "case",
+                "names": [
+                  "shell_allowed",
+                  "shell_denied",
+                  "shell_required_failure",
+                  "shell_changed_after_check",
+                  "compression_adopted",
+                  "compression_recoverable_failure"
+                ],
+                "values": {
+                  "passed": true
+                }
+              },
+              "values": {
+                "policy_sha256": "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+              }
+            }
+          ]
+        },
+        {
           "name": "long-calls",
           "argv": [
             "{python}",
@@ -572,6 +615,46 @@
                   "bash-native-rewrite-plugin",
                   "bash-native-rewrite-plugin-deny"
                 ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "short-config-sdk-cli",
+          "argv": [
+            "{python}",
+            "tests/test_claude_sdk_native.py",
+            "--aw",
+            "{bin}/aw",
+            "--tokenless",
+            "{bin}/tokenless",
+            "--tokenless-provider",
+            "{bin}/aw-provider-tokenless",
+            "--output",
+            "{output}/short-config",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--short-policy"
+          ],
+          "timeout_seconds": 1200,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/short-config/results.json",
+              "cases": {
+                "at": "",
+                "key": "mode",
+                "names": [
+                  "shell_allowed",
+                  "shell_denied",
+                  "shell_required_failure",
+                  "shell_changed_after_check",
+                  "compression_adopted",
+                  "compression_recoverable_failure"
+                ],
+                "values": {
+                  "policy_sha256": "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+                }
               }
             }
           ]
@@ -2070,6 +2153,53 @@
           ]
         },
         {
+          "name": "short-config-gateway-live",
+          "argv": [
+            "{python}",
+            "-B",
+            "crates/aw-cli/tests/fixtures/hermes/gateway_live.py",
+            "--aw",
+            "{bin}/aw",
+            "--hermes",
+            "{source}/.venv/bin/hermes",
+            "--output",
+            "{output}/short-config",
+            "--tokenless",
+            "{bin}/tokenless",
+            "--tokenless-provider",
+            "{bin}/aw-provider-tokenless",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--short-policy"
+          ],
+          "timeout_seconds": 600,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/short-config/result.json",
+              "cases": {
+                "at": "cases",
+                "key": "case",
+                "names": [
+                  "shell_allowed",
+                  "shell_denied",
+                  "shell_required_failure",
+                  "shell_changed_after_check",
+                  "compression_adopted",
+                  "compression_recoverable_failure"
+                ],
+                "values": {
+                  "passed": true
+                }
+              },
+              "values": {
+                "observed_completions": 6,
+                "policy_sha256": "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+              }
+            }
+          ]
+        },
+        {
           "name": "gateway-attach",
           "argv": [
             "{python}",
@@ -2971,6 +3101,47 @@
                 ],
                 "values": {
                   "passed": true
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "short-config-tokenless",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/pi/tokenless-smoke.py",
+            "--aw",
+            "{bin}/aw",
+            "--root",
+            "{npm}",
+            "--tokenless-provider",
+            "{bin}/aw-provider-tokenless",
+            "--tokenless-cli",
+            "{bin}/tokenless",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--short-policy"
+          ],
+          "timeout_seconds": 300,
+          "report": "json",
+          "results": [
+            {
+              "file": "npm/tokenless-short-policy-results.json",
+              "cases": {
+                "at": "",
+                "key": "case",
+                "names": [
+                  "shell_allowed",
+                  "shell_denied",
+                  "shell_required_failure",
+                  "shell_changed_after_check",
+                  "compression_adopted",
+                  "compression_recoverable_failure"
+                ],
+                "values": {
+                  "passed": true,
+                  "policy_sha256": "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
                 }
               }
             }
@@ -5972,6 +6143,44 @@
                 ],
                 "values": {
                   "status": "passed"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "short-config-sec-core",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/qoder_sdk/post-native.py",
+            "--aw",
+            "{bin}/aw",
+            "--npm",
+            "{npm}",
+            "--output",
+            "{output}/short-config",
+            "--short-policy"
+          ],
+          "timeout_seconds": 1500,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/short-config/results.json",
+              "cases": {
+                "at": "",
+                "key": "case",
+                "names": [
+                  "shell_allowed",
+                  "shell_denied",
+                  "shell_required_failure",
+                  "shell_changed_after_check",
+                  "compression_adopted",
+                  "compression_recoverable_failure"
+                ],
+                "values": {
+                  "status": "passed",
+                  "policy_sha256": "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8",
+                  "short_policy": true
                 }
               }
             }

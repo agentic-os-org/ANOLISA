@@ -8,8 +8,12 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import short_policy
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--aw", type=Path, required=True)
@@ -17,6 +21,7 @@ parser.add_argument("--root", type=Path, required=True)
 parser.add_argument("--tokenless-provider", type=Path, required=True)
 parser.add_argument("--tokenless-cli", type=Path, required=True)
 parser.add_argument("--sec-core-provider", type=Path, required=True)
+parser.add_argument("--short-policy", action="store_true")
 args = parser.parse_args()
 root = args.root.resolve()
 root.mkdir(parents=True, exist_ok=True)
@@ -28,10 +33,11 @@ node, python = shutil.which("node"), shutil.which("python3")
 assert node and python
 
 
-def call(command, *, env=None, input=None):
-    with subprocess.Popen(command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+def call(command, *, env=None, input=None, cwd=None):
+    actual_cwd = cwd or root
+    with subprocess.Popen(command, cwd=actual_cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, env=env, start_new_session=True) as process:
-        record = {"command": command, "cwd": str(root), "pid": process.pid, "ports": [],
+        record = {"command": command, "cwd": str(actual_cwd), "pid": process.pid, "ports": [],
                   "deadline_seconds": 30, "stop": f"kill -TERM -- -{process.pid}"}
         (root / "tokenless-active-command.json").write_text(json.dumps(record))
         try:
@@ -50,8 +56,52 @@ def provider(argv, config):
             "timeout_ms": 4000, "max_output_bytes": 1048576, "config": config}
 
 
+def check_short(case, result, state, aw, config):
+    allowed = case in {"shell_allowed", "compression_adopted", "compression_recoverable_failure"}
+    tool_results = [message for message in result["messages"] if message["role"] == "toolResult"]
+    assert len(tool_results) == 1, (case, result)
+    assert result["sideEffects"] == (["call-0"] if allowed else []), (case, result)
+    assert result["beforeCalls"] == 1 and result["afterCalls"] == int(allowed), (case, result)
+    scanned_path = state / "scanned.jsonl"
+    scanned = [json.loads(line) for line in scanned_path.read_text().splitlines()] if scanned_path.exists() else []
+    expected_scans = (["printf changed-after-check"] if case == "shell_changed_after_check"
+                      else ["printf " + case] if case.startswith("shell_") else [])
+    assert scanned == expected_scans, (case, scanned)
+    if case == "shell_changed_after_check":
+        assert result["callbackMutations"] == [{"key": "beforeToolCall", "rejected": True}], result
+
+    failure_delivery = None
+    wire_path = state / "tokenless-wire.jsonl"
+    wires = [json.loads(line) for line in wire_path.read_text().splitlines()] if wire_path.exists() else []
+    assert len(wires) == int(allowed), (case, wires)
+    if allowed:
+        wire = wires[0]
+        original = wire["request"]["input"]["content"]
+        output = tool_results[0]["content"][0]["text"]
+        assert result["modelToolResults"][-1]["content"][0]["text"] == output, (case, result)
+        if case == "compression_recoverable_failure":
+            assert wire["code"] == 7 and wire["response"] is None, (case, wire)
+            assert output == original and not tool_results[0].get("isError"), result
+            failure_delivery = "original"
+        else:
+            assert tool_results[0]["details"] == {"native": True, "id": "call-0"}, result
+            assert tool_results[0]["usage"]["totalTokens"] == 0, result
+            assert wire["code"] == 0 and wire["response"]["result"]["disposition"] == "applied", wire
+            assert output == wire["response"]["result"]["output"], (case, wire, result)
+            compressed = wire["response"]["result"]
+            assert compressed["recoverability"] == "lossless" and compressed["content_type"] == "json", wire
+            assert compressed["applied_operations"] == ["toon"], wire
+            assert len(output) < len(original), result
+    checked = json.loads(subprocess.check_output(
+        [aw, "config", "validate", "--config", str(config), "--json"], timeout=5))["result"]
+    assert checked["policy_source_sha256"] == short_policy.digest(), checked
+    return failure_delivery
+
+
 results = []
-for case in ["json-selected-output", "rtk-retry-rescanned-denied", "rtk-retry-allowed-post-neutral", "rtk-same-call-allow", "rtk-same-call-deny", "rtk-same-call-native-deny"]:
+legacy_cases = ["json-selected-output", "rtk-retry-rescanned-denied", "rtk-retry-allowed-post-neutral",
+                "rtk-same-call-allow", "rtk-same-call-deny", "rtk-same-call-native-deny"]
+for case in short_policy.SCENARIOS if args.short_policy else legacy_cases:
     state = Path(tempfile.mkdtemp(prefix="t", dir=root))
     assert len(os.fsencode(state / "state/aw.sock")) < 108, "Choose a shorter --root"
     scanner = state / "scanner"
@@ -59,21 +109,17 @@ for case in ["json-selected-output", "rtk-retry-rescanned-denied", "rtk-retry-al
 import json,sys,pathlib,os
 command=sys.argv[sys.argv.index('--code')+1]
 with (pathlib.Path(__file__).parent/'scanned.jsonl').open('a') as output: output.write(json.dumps(command)+'\\n')
-print(json.dumps({{'ok':True,'verdict':'deny' if os.environ.get('PI_SCAN_RETRY_DENY')=='1' and 'TOKENLESS_AGENT_ID=pi' in command else 'pass'}}))
+short_case=os.environ.get('PI_SHORT_CASE')
+if short_case=='shell_required_failure': sys.exit(7)
+denied=(short_case=='shell_denied' or
+ (short_case=='shell_changed_after_check' and command=='printf changed-after-check') or
+ (os.environ.get('PI_SCAN_RETRY_DENY')=='1' and 'TOKENLESS_AGENT_ID=pi' in command))
+print(json.dumps({{'ok':True,'verdict':'deny' if denied else 'pass'}}))
 ''')
     scanner.chmod(0o700)
-    cli_wrapper = state / "tokenless-cli"
-    cli_wrapper.write_text(f'''#!{python}
-import json,pathlib,subprocess,sys
-raw=sys.stdin.buffer.read()
-result=subprocess.run([{cli!r},*sys.argv[1:]],input=raw,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=20)
-with (pathlib.Path(__file__).parent/'tokenless-wire.jsonl').open('a') as output:
- output.write(json.dumps({{'request':json.loads(raw),'response':json.loads(result.stdout),'exit_code':result.returncode}})+'\\n')
-sys.stdout.buffer.write(result.stdout)
-sys.stderr.buffer.write(result.stderr)
-raise SystemExit(result.returncode)
-''')
-    cli_wrapper.chmod(0o700)
+    cli_wrapper = short_policy.record_tokenless(state, Path(cli))
+    if case == "compression_recoverable_failure":
+        (state / "tokenless-fail").touch()
     document = {"apiVersion": "aw/v1alpha1", "kind": "AWConfiguration", "metadata": {"name": "pi-tokenless"}, "spec": {
         "daemon": {"startup": "on_demand", "endpoint": "auto", "state_dir": str(state / "state")},
         "execution": {"guarantee": "native_hook", "default_event_budget_ms": 10000},
@@ -102,10 +148,24 @@ raise SystemExit(result.returncode)
         document["spec"]["events"]["tool.before"]["steps"].append(
             {"id": "rewrite", "provider": "tokenless", "operation": "pre_tool", "effects": ["block"], "on_error": "report"})
     config = state / "aw.json"
-    config.write_text(json.dumps(document))
+    if args.short_policy:
+        config = short_policy.write(document, state, {
+            "shell_scan": {"provider": "scan", "version": "0.2.4"},
+            "tool_output_compression": {"provider": "tokenless", "version": "0.2.4"},
+        })
+    else:
+        config.write_text(json.dumps(document))
     env = {**os.environ, "PI_TEST_ROOT": str(state), "PI_METADATA": "1", "TOKENLESS_STATS_ENABLED": "0", "TOKENLESS_SLS_ENABLED": "0",
            "PATH": os.pathsep.join(["/usr/bin", "/bin"])}
-    if case == "json-selected-output":
+    if args.short_policy:
+        env.update(PI_SHORT_CASE=case, PI_PRETTY_JSON="1", PI_COMMAND="printf " + case)
+        if case.startswith("shell_"):
+            env["PI_TOOL_NAME"] = "bash"
+        if case == "shell_changed_after_check":
+            # The application rewrite is rechecked; replacing the installed AW
+            # callback to bypass that recheck is explicitly unsupported.
+            env.update(PI_SHORT_CHANGE="1", PI_LATE_CALLBACK="beforeToolCall")
+    elif case == "json-selected-output":
         # The custom test tool records this command and returns controlled JSON.
         env.update(PI_PRETTY_JSON="1", PI_COMMAND="printf fixture")
     else:
@@ -117,13 +177,17 @@ raise SystemExit(result.returncode)
         else:
             env["PI_PRETTY_JSON"] = "1"
     try:
-        code, out, err = call([aw, "run", "--config", str(config), "--agent", "pi"], env=env)
+        code, out, err = call([aw, "run", "--config", str(config), "--agent", "pi"], env=env,
+                              cwd=state)
         (state / "run.stdout").write_text(out)
         (state / "run.stderr").write_text(err)
         assert code == 0, (case, code, err)
         result = json.loads(out)
         tool_results = [message for message in result["messages"] if message["role"] == "toolResult"]
-        if case == "json-selected-output":
+        failure_delivery = None
+        if args.short_policy:
+            failure_delivery = check_short(case, result, state, aw, config)
+        elif case == "json-selected-output":
             assert tool_results[0]["isError"] is False, (case, tool_results[0], err)
             scanned = [json.loads(line) for line in (state / "scanned.jsonl").read_text().splitlines()]
             assert scanned == result["executedCommands"] == [env["PI_COMMAND"]]
@@ -131,7 +195,7 @@ raise SystemExit(result.returncode)
             assert len(output) < len(result["prettyJson"]), (len(output), len(result["prettyJson"]), err)
             wires = [json.loads(line) for line in (state / "tokenless-wire.jsonl").read_text().splitlines()]
             selected = [wire for wire in wires if wire["request"]["operation"] == "post_tool"]
-            assert len(selected) == 1 and selected[0]["exit_code"] == 0
+            assert len(selected) == 1 and selected[0]["code"] == 0
             assert selected[0]["request"]["input"]["content"] == result["prettyJson"]
             assert selected[0]["response"]["result"]["disposition"] == "applied"
             assert output == selected[0]["response"]["result"]["output"]
@@ -174,7 +238,7 @@ raise SystemExit(result.returncode)
                 assert result["modelToolResults"][-1]["content"][0]["text"] == result["prettyJson"]
                 wires = [json.loads(line) for line in (state / "tokenless-wire.jsonl").read_text().splitlines()]
                 selected = [wire for wire in wires if wire["request"]["operation"] == "post_tool"]
-                assert len(selected) == 1 and selected[0]["exit_code"] == 0
+                assert len(selected) == 1 and selected[0]["code"] == 0
                 assert selected[0]["request"]["input"]["output_optimization"] == "rtk"
                 assert selected[0]["request"]["input"]["content"] == result["prettyJson"]
                 assert selected[0]["response"]["result"]["disposition"] == "passthrough"
@@ -194,7 +258,12 @@ raise SystemExit(result.returncode)
             audits.append(audit)
         assert audits
         (state / "verified-audits.json").write_text(json.dumps(audits, indent=2))
-        results.append({"case": case, "passed": True, "artifacts": str(state)})
+        evidence = {"case": case, "passed": True, "artifacts": str(state)}
+        if args.short_policy:
+            evidence["policy_sha256"] = short_policy.digest()
+            if failure_delivery is not None:
+                evidence["failure_delivery"] = failure_delivery
+        results.append(evidence)
     finally:
         code, out, err = call([aw, "service", "stop", "--config", str(config)])
         assert code == 0, err
@@ -202,5 +271,6 @@ raise SystemExit(result.returncode)
         while (state / "state/aw.sock").exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert not (state / "state/aw.sock").exists()
-(root / "tokenless-smoke-results.json").write_text(json.dumps(results, indent=2))
+report_name = "tokenless-short-policy-results.json" if args.short_policy else "tokenless-smoke-results.json"
+(root / report_name).write_text(json.dumps(results, indent=2))
 print(json.dumps(results, indent=2))

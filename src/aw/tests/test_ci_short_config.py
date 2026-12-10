@@ -52,8 +52,14 @@ class ShortConfigInventoryTests(unittest.TestCase):
         self.assertEqual(set(self.inventory["adapters"]), ADAPTERS)
         self.assertNotIn("sdk", self.inventory["adapters"])
         self.assertEqual(set(self.inventory["providers"]), {"sec-core", "tokenless"})
+        native = json.loads((AW / "tests/native-matrix.json").read_bytes())["agents"]
         for name, adapter in self.inventory["adapters"].items():
             with self.subTest(adapter=name):
+                lane = native["hermes-0.23.1" if name == "hermes" else name]
+                case = next(case for case in lane["cases"] if case["name"] == adapter["native_case"])
+                covered = {scenario for result in case["results"]
+                           for scenario in result.get("cases", {}).get("names", [])}
+                self.assertTrue(SCENARIOS <= covered)
                 self.assertTrue(adapter["versions"])
                 self.assertTrue(adapter["entrypoint"])
                 self.assertTrue(adapter["shell_tools"])
