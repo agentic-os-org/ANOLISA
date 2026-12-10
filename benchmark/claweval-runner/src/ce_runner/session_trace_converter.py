@@ -36,11 +36,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -68,7 +70,81 @@ def normalize_timestamp(ts: str) -> str:
     return ts
 
 
-import re
+def _session_timestamp(event: dict) -> str:
+    ts = event.get("timestamp")
+    if not ts and isinstance(event.get("message"), dict):
+        ts = event["message"].get("timestamp")
+    return ts if isinstance(ts, str) else ""
+
+
+_ISO_TIME_AND_TZ_RE = re.compile(
+    r"^\d{4}(?:-\d{2}-\d{2}|\d{4}|-?W\d{2}-?\d)[^\d]([^Zz+-]+)"
+)
+_ZERO_FRACTION = Decimal(0)
+_MIN_UTC = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _event_time(ts: str) -> tuple[datetime, Decimal] | None:
+    """Return a full-precision UTC ordering key for an ISO timestamp.
+
+    Offset-free timestamps are interpreted as UTC, independent of the host.
+    Retains arbitrary fractional-second digits beyond datetime's microsecond
+    truncation so sub-microsecond instants never collapse into ties.
+    """
+    if not ts:
+        return None
+    normalized = normalize_timestamp(ts)
+    try:
+        instant = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+
+    frac = _ZERO_FRACTION
+    match = _ISO_TIME_AND_TZ_RE.match(normalized)
+    if match is not None:
+        time_part = match.group(1)
+        sep_idx = time_part.find(".")
+        if sep_idx == -1:
+            sep_idx = time_part.find(",")
+        if sep_idx != -1:
+            frac = Decimal("0." + time_part[sep_idx + 1 :])
+    elif instant.microsecond:
+        frac = Decimal(instant.microsecond) / Decimal(1_000_000)
+
+    try:
+        if instant.tzinfo is not None:
+            offset = instant.utcoffset() or timedelta(0)
+            whole_offset = timedelta(days=offset.days, seconds=offset.seconds)
+            utc_whole = instant.replace(microsecond=0, tzinfo=timezone.utc) - whole_offset
+            if offset.microseconds:
+                frac -= Decimal(offset.microseconds) / Decimal(1_000_000)
+                if frac < 0:
+                    utc_whole -= timedelta(seconds=1)
+                    frac += Decimal(1)
+        else:
+            utc_whole = instant.replace(microsecond=0, tzinfo=timezone.utc)
+    except OverflowError:
+        return None
+    return utc_whole, frac
+
+
+def _event_sort_key(event: dict) -> tuple[int, datetime, Decimal]:
+    """Order timed events by full-precision UTC instant, untimed events last."""
+    instant = _event_time(event["timestamp"])
+    if instant is None:
+        return (1, _MIN_UTC, _ZERO_FRACTION)
+    return (0, instant[0], instant[1])
+
+
+def _elapsed_seconds(
+    start: tuple[datetime, Decimal],
+    end: tuple[datetime, Decimal],
+) -> float:
+    """Return elapsed seconds between two full-precision UTC keys."""
+    whole_delta = end[0] - start[0]
+    whole_seconds = whole_delta.days * 86400 + whole_delta.seconds
+    return float(Decimal(whole_seconds) + end[1] - start[1])
+
 
 _TIMESTAMP_PREFIX_RE = re.compile(
     r"^\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2} \d{2}:\d{2} GMT[+-]\d+\]\s*"
@@ -278,13 +354,19 @@ def convert_session_to_trace(
                     message["content"] = [{"type": "text", "text": text}] if text else []
                 session_events.append(event)
 
-    # 1. trace_start — use first session event's timestamp as the real start time
+    # 1. Use the same time bounds for trace_start and elapsed time.
     first_ts = now_iso()
+    first = latest = None
     for event in session_events:
-        ts = event.get("timestamp", "") or event.get("message", {}).get("timestamp", "")
-        if ts:
+        ts = _session_timestamp(event)
+        instant = _event_time(ts)
+        if instant is None:
+            continue
+        if first is None or instant < first:
+            first = instant
             first_ts = normalize_timestamp(ts)
-            break
+        if latest is None or instant > latest:
+            latest = instant
 
     # 2. Convert messages — collect into body_events, sort by timestamp later
     # Track tool calls for tool_dispatch events
@@ -387,7 +469,7 @@ def convert_session_to_trace(
         msg = event.get("message", {})
         role = msg.get("role")
         content = msg.get("content", [])
-        timestamp = normalize_timestamp(event.get("timestamp", now_iso()))
+        timestamp = normalize_timestamp(_session_timestamp(event) or now_iso())
 
         if role == "user":
             # Convert user message
@@ -538,7 +620,8 @@ def convert_session_to_trace(
         _append_tool_dispatch(tool_call_id, tc_info)
 
     # Sort body events by timestamp (stable sort preserves original order for ties)
-    body_events.sort(key=lambda e: e["timestamp"])
+    # Keep unparseable events in source order after the timed events.
+    body_events.sort(key=_event_sort_key)
 
     # 3. Build output: trace_start + sorted body + tail (audit + trace_end)
     output_events: list[dict] = [
@@ -594,23 +677,8 @@ def convert_session_to_trace(
 
     # 5. trace_end — compute wall_time from session timestamps when available
     _session_wall = 0.0
-    if session_events:
-        _first_ts = None
-        _last_ts = None
-        for _ev in session_events:
-            _ts = _ev.get("timestamp", "")
-            if _ts:
-                try:
-                    _dt_val = datetime.fromisoformat(normalize_timestamp(_ts))
-                    _epoch = _dt_val.timestamp()
-                except (ValueError, OSError):
-                    continue
-                if _first_ts is None or _epoch < _first_ts:
-                    _first_ts = _epoch
-                if _last_ts is None or _epoch > _last_ts:
-                    _last_ts = _epoch
-        if _first_ts and _last_ts:
-            _session_wall = _last_ts - _first_ts
+    if first is not None and latest is not None:
+        _session_wall = _elapsed_seconds(first, latest)
     wall_time = _session_wall if _session_wall > 0 else (
         (wall_end - wall_start) if wall_start and wall_end else 0.0
     )
