@@ -1,0 +1,268 @@
+=== RUN   TestReader
+=== RUN   TestReader/test.zip
+=== RUN   TestReader/test-trailing-junk.zip
+=== RUN   TestReader/test-prefix.zip
+=== RUN   TestReader/test-baddirsz.zip
+=== RUN   TestReader/test-badbase.zip
+=== RUN   TestReader/r.zip
+=== RUN   TestReader/symlink.zip
+=== RUN   TestReader/readme.zip
+=== RUN   TestReader/readme.notzip
+=== RUN   TestReader/dd.zip
+=== RUN   TestReader/winxp.zip
+=== RUN   TestReader/unix.zip
+=== RUN   TestReader/go-no-datadesc-sig.zip.base64
+=== RUN   TestReader/go-with-datadesc-sig.zip
+=== RUN   TestReader/Bad-CRC32-in-data-descriptor
+=== RUN   TestReader/crc32-not-streamed.zip
+=== RUN   TestReader/crc32-not-streamed.zip#01
+=== RUN   TestReader/zip64.zip
+=== RUN   TestReader/zip64-2.zip
+=== RUN   TestReader/big.zip
+=== RUN   TestReader/utf8-7zip.zip
+=== RUN   TestReader/utf8-infozip.zip
+=== RUN   TestReader/utf8-osx.zip
+=== RUN   TestReader/utf8-winrar.zip
+=== RUN   TestReader/utf8-winzip.zip
+=== RUN   TestReader/time-7zip.zip
+=== RUN   TestReader/time-infozip.zip
+=== RUN   TestReader/time-osx.zip
+=== RUN   TestReader/time-win7.zip
+=== RUN   TestReader/time-winrar.zip
+=== RUN   TestReader/time-winzip.zip
+=== RUN   TestReader/time-go.zip
+=== RUN   TestReader/time-22738.zip
+=== RUN   TestReader/dupdir.zip
+=== RUN   TestReader/comment-truncated.zip
+--- PASS: TestReader (0.10s)
+    --- PASS: TestReader/test.zip (0.00s)
+    --- PASS: TestReader/test-trailing-junk.zip (0.00s)
+    --- PASS: TestReader/test-prefix.zip (0.00s)
+    --- PASS: TestReader/test-baddirsz.zip (0.00s)
+    --- PASS: TestReader/test-badbase.zip (0.00s)
+    --- PASS: TestReader/r.zip (0.00s)
+    --- PASS: TestReader/symlink.zip (0.00s)
+    --- PASS: TestReader/readme.zip (0.00s)
+    --- PASS: TestReader/readme.notzip (0.00s)
+    --- PASS: TestReader/dd.zip (0.00s)
+    --- PASS: TestReader/winxp.zip (0.00s)
+    --- PASS: TestReader/unix.zip (0.00s)
+    --- PASS: TestReader/go-no-datadesc-sig.zip.base64 (0.00s)
+    --- PASS: TestReader/go-with-datadesc-sig.zip (0.00s)
+    --- PASS: TestReader/Bad-CRC32-in-data-descriptor (0.00s)
+    --- PASS: TestReader/crc32-not-streamed.zip (0.00s)
+    --- PASS: TestReader/crc32-not-streamed.zip#01 (0.00s)
+    --- PASS: TestReader/zip64.zip (0.00s)
+    --- PASS: TestReader/zip64-2.zip (0.00s)
+    --- PASS: TestReader/big.zip (0.07s)
+    --- PASS: TestReader/utf8-7zip.zip (0.00s)
+    --- PASS: TestReader/utf8-infozip.zip (0.00s)
+    --- PASS: TestReader/utf8-osx.zip (0.00s)
+    --- PASS: TestReader/utf8-winrar.zip (0.00s)
+    --- PASS: TestReader/utf8-winzip.zip (0.00s)
+    --- PASS: TestReader/time-7zip.zip (0.00s)
+    --- PASS: TestReader/time-infozip.zip (0.00s)
+    --- PASS: TestReader/time-osx.zip (0.00s)
+    --- PASS: TestReader/time-win7.zip (0.00s)
+    --- PASS: TestReader/time-winrar.zip (0.00s)
+    --- PASS: TestReader/time-winzip.zip (0.00s)
+    --- PASS: TestReader/time-go.zip (0.00s)
+    --- PASS: TestReader/time-22738.zip (0.00s)
+    --- PASS: TestReader/dupdir.zip (0.00s)
+    --- PASS: TestReader/comment-truncated.zip (0.00s)
+=== RUN   TestInvalidFiles
+--- PASS: TestInvalidFiles (0.00s)
+=== RUN   TestIssue8186
+--- PASS: TestIssue8186 (0.00s)
+=== RUN   TestIssue10957
+--- PASS: TestIssue10957 (0.00s)
+=== RUN   TestIssue10956
+--- PASS: TestIssue10956 (0.00s)
+=== RUN   TestIssue11146
+--- PASS: TestIssue11146 (0.00s)
+=== RUN   TestIssue12449
+--- PASS: TestIssue12449 (0.00s)
+=== RUN   TestFS
+=== RUN   TestFS/testdata/unix.zip
+=== PAUSE TestFS/testdata/unix.zip
+=== RUN   TestFS/testdata/subdir.zip
+=== PAUSE TestFS/testdata/subdir.zip
+=== CONT  TestFS/testdata/unix.zip
+=== CONT  TestFS/testdata/subdir.zip
+--- PASS: TestFS (0.00s)
+    --- PASS: TestFS/testdata/unix.zip (0.00s)
+    --- PASS: TestFS/testdata/subdir.zip (0.00s)
+=== RUN   TestFSWalk
+=== RUN   TestFSWalk/testdata/unix.zip
+=== PAUSE TestFSWalk/testdata/unix.zip
+=== RUN   TestFSWalk/testdata/subdir.zip
+=== PAUSE TestFSWalk/testdata/subdir.zip
+=== RUN   TestFSWalk/testdata/dupdir.zip
+=== PAUSE TestFSWalk/testdata/dupdir.zip
+=== CONT  TestFSWalk/testdata/unix.zip
+=== CONT  TestFSWalk/testdata/dupdir.zip
+=== CONT  TestFSWalk/testdata/subdir.zip
+--- PASS: TestFSWalk (0.00s)
+    --- PASS: TestFSWalk/testdata/unix.zip (0.00s)
+    --- PASS: TestFSWalk/testdata/dupdir.zip (0.00s)
+    --- PASS: TestFSWalk/testdata/subdir.zip (0.00s)
+=== RUN   TestFSWalkBadFile
+=== PAUSE TestFSWalkBadFile
+=== RUN   TestFSModTime
+=== PAUSE TestFSModTime
+=== RUN   TestCVE202127919
+--- PASS: TestCVE202127919 (0.00s)
+=== RUN   TestOpenReaderInsecurePath
+--- PASS: TestOpenReaderInsecurePath (0.00s)
+=== RUN   TestCVE202133196
+--- PASS: TestCVE202133196 (0.00s)
+=== RUN   TestCVE202139293
+--- PASS: TestCVE202139293 (0.00s)
+=== RUN   TestCVE202141772
+--- PASS: TestCVE202141772 (0.00s)
+=== RUN   TestUnderSize
+=== RUN   TestUnderSize/README
+--- PASS: TestUnderSize (0.00s)
+    --- PASS: TestUnderSize/README (0.00s)
+=== RUN   TestIssue54801
+=== RUN   TestIssue54801/README/
+    reader_test.go:1696: CompressedSize64: 598, Flags: 0x0
+=== RUN   TestIssue54801/filename/
+    reader_test.go:1696: CompressedSize64: 24, Flags: 0x8
+--- PASS: TestIssue54801 (0.00s)
+    --- PASS: TestIssue54801/README/ (0.00s)
+    --- PASS: TestIssue54801/filename/ (0.00s)
+=== RUN   TestInsecurePaths
+--- PASS: TestInsecurePaths (0.00s)
+=== RUN   TestDisableInsecurePathCheck
+--- PASS: TestDisableInsecurePathCheck (0.00s)
+=== RUN   TestCompressedDirectory
+--- PASS: TestCompressedDirectory (0.00s)
+=== RUN   TestBaseOffsetPlusOverflow
+--- PASS: TestBaseOffsetPlusOverflow (0.00s)
+=== RUN   TestWriter
+--- PASS: TestWriter (0.00s)
+=== RUN   TestWriterComment
+--- PASS: TestWriterComment (0.00s)
+=== RUN   TestWriterUTF8
+--- PASS: TestWriterUTF8 (0.00s)
+=== RUN   TestWriterTime
+--- PASS: TestWriterTime (0.00s)
+=== RUN   TestWriterOffset
+--- PASS: TestWriterOffset (0.00s)
+=== RUN   TestWriterFlush
+--- PASS: TestWriterFlush (0.00s)
+=== RUN   TestWriterDir
+--- PASS: TestWriterDir (0.00s)
+=== RUN   TestWriterDirAttributes
+--- PASS: TestWriterDirAttributes (0.00s)
+=== RUN   TestWriterCopy
+--- PASS: TestWriterCopy (0.00s)
+=== RUN   TestWriterCreateRaw
+--- PASS: TestWriterCreateRaw (0.00s)
+=== RUN   TestWriterAddFS
+--- PASS: TestWriterAddFS (0.00s)
+=== RUN   TestIssue61875
+--- PASS: TestIssue61875 (0.00s)
+=== RUN   TestOver65kFiles
+--- PASS: TestOver65kFiles (0.16s)
+=== RUN   TestModTime
+--- PASS: TestModTime (0.00s)
+=== RUN   TestFileHeaderRoundTrip
+--- PASS: TestFileHeaderRoundTrip (0.00s)
+=== RUN   TestFileHeaderRoundTrip64
+--- PASS: TestFileHeaderRoundTrip64 (0.00s)
+=== RUN   TestFileHeaderRoundTripModified
+--- PASS: TestFileHeaderRoundTripModified (0.00s)
+=== RUN   TestFileHeaderRoundTripWithoutModified
+--- PASS: TestFileHeaderRoundTripWithoutModified (0.00s)
+=== RUN   TestRLEBuffer
+--- PASS: TestRLEBuffer (0.00s)
+=== RUN   TestHeaderInvalidTagAndSize
+--- PASS: TestHeaderInvalidTagAndSize (0.00s)
+=== RUN   TestHeaderTooShort
+--- PASS: TestHeaderTooShort (0.00s)
+=== RUN   TestHeaderTooLongErr
+--- PASS: TestHeaderTooLongErr (0.00s)
+=== RUN   TestHeaderIgnoredSize
+--- PASS: TestHeaderIgnoredSize (0.00s)
+=== RUN   TestZeroLengthHeader
+--- PASS: TestZeroLengthHeader (0.00s)
+=== RUN   TestSuffixSaver
+--- PASS: TestSuffixSaver (0.00s)
+=== CONT  TestFSWalkBadFile
+--- PASS: TestFSWalkBadFile (0.00s)
+=== CONT  TestFSModTime
+--- PASS: TestFSModTime (0.00s)
+=== RUN   FuzzReader
+=== RUN   FuzzReader/seed#0
+=== RUN   FuzzReader/seed#1
+=== RUN   FuzzReader/seed#2
+=== RUN   FuzzReader/seed#3
+=== RUN   FuzzReader/seed#4
+=== RUN   FuzzReader/seed#5
+=== RUN   FuzzReader/seed#6
+=== RUN   FuzzReader/seed#7
+=== RUN   FuzzReader/seed#8
+=== RUN   FuzzReader/seed#9
+=== RUN   FuzzReader/seed#10
+=== RUN   FuzzReader/seed#11
+=== RUN   FuzzReader/seed#12
+=== RUN   FuzzReader/seed#13
+=== RUN   FuzzReader/seed#14
+=== RUN   FuzzReader/seed#15
+=== RUN   FuzzReader/seed#16
+=== RUN   FuzzReader/seed#17
+=== RUN   FuzzReader/seed#18
+=== RUN   FuzzReader/seed#19
+=== RUN   FuzzReader/seed#20
+=== RUN   FuzzReader/seed#21
+=== RUN   FuzzReader/seed#22
+=== RUN   FuzzReader/seed#23
+=== RUN   FuzzReader/seed#24
+=== RUN   FuzzReader/seed#25
+=== RUN   FuzzReader/seed#26
+=== RUN   FuzzReader/seed#27
+=== RUN   FuzzReader/seed#28
+=== RUN   FuzzReader/seed#29
+=== RUN   FuzzReader/seed#30
+=== RUN   FuzzReader/seed#31
+=== RUN   FuzzReader/seed#32
+--- PASS: FuzzReader (0.00s)
+    --- PASS: FuzzReader/seed#0 (0.00s)
+    --- PASS: FuzzReader/seed#1 (0.00s)
+    --- PASS: FuzzReader/seed#2 (0.00s)
+    --- PASS: FuzzReader/seed#3 (0.00s)
+    --- PASS: FuzzReader/seed#4 (0.00s)
+    --- PASS: FuzzReader/seed#5 (0.00s)
+    --- PASS: FuzzReader/seed#6 (0.00s)
+    --- PASS: FuzzReader/seed#7 (0.00s)
+    --- PASS: FuzzReader/seed#8 (0.00s)
+    --- PASS: FuzzReader/seed#9 (0.00s)
+    --- PASS: FuzzReader/seed#10 (0.00s)
+    --- PASS: FuzzReader/seed#11 (0.00s)
+    --- PASS: FuzzReader/seed#12 (0.00s)
+    --- PASS: FuzzReader/seed#13 (0.00s)
+    --- PASS: FuzzReader/seed#14 (0.00s)
+    --- PASS: FuzzReader/seed#15 (0.00s)
+    --- PASS: FuzzReader/seed#16 (0.00s)
+    --- PASS: FuzzReader/seed#17 (0.00s)
+    --- PASS: FuzzReader/seed#18 (0.00s)
+    --- PASS: FuzzReader/seed#19 (0.00s)
+    --- PASS: FuzzReader/seed#20 (0.00s)
+    --- PASS: FuzzReader/seed#21 (0.00s)
+    --- PASS: FuzzReader/seed#22 (0.00s)
+    --- PASS: FuzzReader/seed#23 (0.00s)
+    --- PASS: FuzzReader/seed#24 (0.00s)
+    --- PASS: FuzzReader/seed#25 (0.00s)
+    --- PASS: FuzzReader/seed#26 (0.00s)
+    --- PASS: FuzzReader/seed#27 (0.00s)
+    --- PASS: FuzzReader/seed#28 (0.00s)
+    --- PASS: FuzzReader/seed#29 (0.00s)
+    --- PASS: FuzzReader/seed#30 (0.00s)
+    --- PASS: FuzzReader/seed#31 (0.00s)
+    --- PASS: FuzzReader/seed#32 (0.00s)
+=== RUN   ExampleReader
+--- PASS: ExampleReader (0.00s)
+PASS
+ok  	archive/zip	0.285s
