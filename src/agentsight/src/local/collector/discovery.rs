@@ -1,7 +1,7 @@
 //! Cross-platform local agent session file discovery
 //!
 //! Scans well-known directories on the local machine for agent session files
-//! (Claude Code, Qoder, QoderWork, Codex, Cursor, Gemini CLI and Cline),
+//! (Claude Code, Qoder, QoderWork, Codex, Cursor, Gemini CLI, Qwen Code and Cline),
 //! including whole-document JSON conversations.
 //! Uses `dirs::home_dir()` for cross-platform `$HOME` resolution.
 
@@ -12,6 +12,8 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
+use agentsight_trajectory_collector::{discovery as trajectory_discovery, qwen};
+
 /// Layout type for session file storage
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layout {
@@ -21,6 +23,8 @@ enum Layout {
     Flat,
     /// Cline API histories under tasks/<task-id>/.
     ClineTasks,
+    /// Qwen Code projects use the collector's chat and sub-agent layout.
+    QwenProjects,
 }
 
 /// Describes where a particular agent stores its session files
@@ -85,6 +89,14 @@ static SESSION_SOURCES: &[SessionSource] = &[
         scan_subdirs: &["chats"],
     },
     SessionSource {
+        agent_id: qwen::SOURCE,
+        agent_name: "Qwen Code",
+        icon: "",
+        dirs: &[trajectory_discovery::QWEN_PROJECTS],
+        layout: Layout::QwenProjects,
+        scan_subdirs: &[],
+    },
+    SessionSource {
         agent_id: "cline",
         agent_name: "Cline",
         icon: "",
@@ -128,7 +140,11 @@ pub fn discover_local_sessions() -> Vec<LocalSession> {
 
     for source in SESSION_SOURCES {
         for rel_dir in source.dirs {
-            let dir = home.join(rel_dir);
+            let dir = if source.layout == Layout::QwenProjects {
+                trajectory_discovery::qwen_projects_override().unwrap_or_else(|| home.join(rel_dir))
+            } else {
+                home.join(rel_dir)
+            };
             if !dir.exists() {
                 continue;
             }
@@ -155,6 +171,16 @@ fn scan_source(dir: &Path, source: &SessionSource, sessions: &mut Vec<LocalSessi
         }
         Layout::Flat => scan_flat_dir(dir, source, "(default)", sessions),
         Layout::ClineTasks => scan_cline_tasks(dir, source, sessions),
+        Layout::QwenProjects => {
+            for discovered in trajectory_discovery::discover_qwen_projects(dir) {
+                if let Some(mut session) =
+                    parse_session_file(&discovered.path, source, &discovered.project)
+                {
+                    session.session_id = discovered.session_id;
+                    sessions.push(session);
+                }
+            }
+        }
     }
 }
 
@@ -575,7 +601,7 @@ fn parse_session_file(path: &Path, source: &SessionSource, project: &str) -> Opt
         .ok()
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())?;
 
-    if matches!(source.agent_id, "gemini-cli" | "cline") {
+    if matches!(source.agent_id, "gemini-cli" | "cline" | qwen::SOURCE) {
         // Preview the same replayed state as details. Cline conversion needs
         // the path to merge its sibling UI stream.
         let trajectory = if source.agent_id == "cline" {
@@ -596,6 +622,16 @@ fn parse_session_file(path: &Path, source: &SessionSource, project: &str) -> Opt
                 .session_id
                 .filter(|id| !id.is_empty())
                 .unwrap_or_else(|| session_id_for_path(path, source))
+        };
+        let project = if source.agent_id == qwen::SOURCE {
+            trajectory
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.get("project"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(project)
+        } else {
+            project
         };
         return Some(LocalSession {
             session_id,
@@ -899,6 +935,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn qwen_code_preview_uses_the_active_branch_and_working_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let chats = home.path().join(".qwen/projects/-work-docs-demo/chats");
+        fs::create_dir_all(&chats).unwrap();
+        fs::write(chats.join("session.jsonl"), concat!(
+            "{\"uuid\":\"old\",\"parentUuid\":null,\"sessionId\":\"session\",\"type\":\"user\",\"message\":{\"parts\":[{\"text\":\"abandoned request\"}]}}\n",
+            "{\"uuid\":\"new\",\"parentUuid\":null,\"sessionId\":\"session\",\"type\":\"user\",\"cwd\":\"/work/docs+demo\",\"message\":{\"parts\":[{\"text\":\"active request\"}]}}\n",
+            "{\"uuid\":\"reply\",\"parentUuid\":\"new\",\"sessionId\":\"session\",\"type\":\"assistant\",\"message\":{\"parts\":[{\"text\":\"active reply\"}]}}\n",
+        )).unwrap();
+
+        let sessions = discover_test_sessions(home.path());
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "session");
+        assert_eq!(sessions[0].agent_id, "qwen-code");
+        assert_eq!(sessions[0].project, "docs+demo");
+        assert_eq!(sessions[0].first_message, "active request");
+        assert_eq!(sessions[0].message_count, 2);
+    }
 
     #[test]
     fn test_decode_project_dir_with_markers() {

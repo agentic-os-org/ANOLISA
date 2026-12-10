@@ -8,6 +8,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::qwen;
+
 /// Session file storage layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layout {
@@ -16,8 +18,7 @@ enum Layout {
     PerProject,
     /// `<root>/<session>.jsonl`.
     Flat,
-    /// Gemini sessions under `<root>/<project>/chats/`, with sub-agent
-    /// transcripts under `chats/<parent-session>/`; files use `.jsonl` or `.json`.
+    /// Gemini CLI and Qwen Code sessions under `<root>/<project>/chats/`.
     Chats,
     /// Cline API histories under `tasks/<task-id>/`.
     ClineTasks,
@@ -36,6 +37,8 @@ struct SessionRoot {
 /// a broad mount into an unbounded filesystem walk.
 const MAX_CLAUDE_ROOT_DEPTH: usize = 4;
 const MAX_CLAUDE_ROOT_DIRECTORIES: usize = 4096;
+
+pub const QWEN_PROJECTS: &str = ".qwen/projects";
 
 const SESSION_ROOTS: &[SessionRoot] = &[
     SessionRoot {
@@ -77,6 +80,12 @@ const SESSION_ROOTS: &[SessionRoot] = &[
     SessionRoot {
         rel_dir: ".gemini/tmp",
         source: "gemini-cli",
+        layout: Layout::Chats,
+        scan_subdirs: &[],
+    },
+    SessionRoot {
+        rel_dir: QWEN_PROJECTS,
+        source: qwen::SOURCE,
         layout: Layout::Chats,
         scan_subdirs: &[],
     },
@@ -340,7 +349,39 @@ fn default_scan_roots() -> Vec<ScanRoot> {
             roots.push(root);
         }
     }
+    if let Some(projects) = qwen_projects_override() {
+        roots.push(qwen_scan_root(projects));
+    }
     deduplicate_roots(roots)
+}
+
+/// Projects directory below the inherited Qwen Code runtime or home override.
+pub fn qwen_projects_override() -> Option<PathBuf> {
+    let base = ["QWEN_RUNTIME_DIR", "QWEN_HOME"]
+        .into_iter()
+        .find_map(|name| std::env::var_os(name).filter(|path| !path.is_empty()))?;
+    let base = PathBuf::from(base);
+    let base = if let Ok(relative) = base.strip_prefix("~") {
+        dirs::home_dir()?.join(relative)
+    } else {
+        base
+    };
+    Some(std::path::absolute(base).ok()?.join("projects"))
+}
+
+fn qwen_scan_root(dir: PathBuf) -> ScanRoot {
+    ScanRoot {
+        dir,
+        source: qwen::SOURCE.into(),
+        layout: Layout::Chats,
+        scan_subdirs: &[],
+        expected_uid: None,
+    }
+}
+
+/// Discover Qwen Code files below this projects directory for the local viewer.
+pub fn discover_qwen_projects(dir: &Path) -> Vec<DiscoveredSession> {
+    discover_in_chats_dir(&qwen_scan_root(dir.to_path_buf()))
 }
 
 /// Resolves one configured path into concrete session roots.
@@ -352,6 +393,17 @@ fn configured_scan_roots(dir: &Path) -> Vec<ScanRoot> {
     // scan_dirs 可以包含 Hermes 数据库文件，不能将其当作 JSONL 目录反复读取。
     if dir.is_file() {
         return Vec::new();
+    }
+    if dir.ends_with(".qwen") {
+        return vec![qwen_scan_root(dir.join("projects"))];
+    }
+    if dir.ends_with(QWEN_PROJECTS) {
+        return vec![qwen_scan_root(dir.to_path_buf())];
+    }
+    if let (Some(override_dir), Ok(path)) = (qwen_projects_override(), std::path::absolute(dir)) {
+        if path == override_dir || override_dir.parent() == Some(path.as_path()) {
+            return vec![qwen_scan_root(override_dir)];
+        }
     }
     if let Some(projects) = standard_claude_projects_root(dir) {
         return vec![claude_scan_root(projects)];
@@ -659,6 +711,10 @@ fn discover_in_cline_tasks(root: &ScanRoot) -> Vec<DiscoveredSession> {
 /// child (e.g. `bin/`) hold no sessions and are skipped by the join.
 fn discover_in_chats_dir(root: &ScanRoot) -> Vec<DiscoveredSession> {
     let mut sessions = Vec::new();
+    let qwen = root.source == qwen::SOURCE;
+    if qwen && !is_safe_dir_for_owner(&root.dir, root.expected_uid) {
+        return sessions;
+    }
 
     let entries = match std::fs::read_dir(&root.dir) {
         Ok(e) => e,
@@ -677,17 +733,39 @@ fn discover_in_chats_dir(root: &ScanRoot) -> Vec<DiscoveredSession> {
             continue;
         }
         let chats = path.join("chats");
-        if !is_safe_dir_for_owner(&chats, root.expected_uid) {
+        let have_chats = is_safe_dir_for_owner(&chats, root.expected_uid);
+        if !have_chats && !qwen {
             continue;
         }
-        let project = chats_project_name(&path, root.expected_uid)
+        let project = (!qwen)
+            .then(|| chats_project_name(&path, root.expected_uid))
+            .flatten()
             .unwrap_or_else(|| entry.file_name().to_string_lossy().to_string());
-        sessions.extend(discover_in_chats_project(
-            &chats,
-            &project,
-            &root.source,
-            root.expected_uid,
-        ));
+        if have_chats {
+            sessions.extend(discover_in_chats_project(
+                &chats,
+                &project,
+                &root.source,
+                root.expected_uid,
+            ));
+        }
+        if qwen {
+            let subagents = path.join("subagents");
+            if is_safe_dir_for_owner(&subagents, root.expected_uid) {
+                if let Ok(parents) = std::fs::read_dir(subagents) {
+                    for parent in parents.flatten().map(|entry| entry.path()) {
+                        if is_safe_dir_for_owner(&parent, root.expected_uid) {
+                            sessions.extend(discover_chats_subagents(
+                                &parent,
+                                &project,
+                                &root.source,
+                                root.expected_uid,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     sessions
@@ -735,7 +813,7 @@ fn discover_in_chats_project(
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
 
-        if is_safe_dir_for_owner(&path, expected_uid) {
+        if source != qwen::SOURCE && is_safe_dir_for_owner(&path, expected_uid) {
             sessions.extend(discover_chats_subagents(
                 &path,
                 project,
@@ -744,10 +822,7 @@ fn discover_in_chats_project(
             ));
             continue;
         }
-        let Some(stem) = name
-            .strip_suffix(".jsonl")
-            .or_else(|| name.strip_suffix(".json"))
-        else {
+        let Some(stem) = chat_file_stem(&name, source) else {
             continue;
         };
         if stem.is_empty() || !is_safe_file_for_owner(&path, expected_uid) {
@@ -763,6 +838,15 @@ fn discover_in_chats_project(
     }
 
     sessions
+}
+
+fn chat_file_stem<'a>(name: &'a str, source: &str) -> Option<&'a str> {
+    if source == qwen::SOURCE {
+        name.strip_suffix(".jsonl")
+    } else {
+        name.strip_suffix(".jsonl")
+            .or_else(|| name.strip_suffix(".json"))
+    }
 }
 
 /// Discover sub-agent transcripts under `chats/<parent-session>/`.
@@ -787,13 +871,10 @@ fn discover_chats_subagents(
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        let Some(stem) = name
-            .strip_suffix(".jsonl")
-            .or_else(|| name.strip_suffix(".json"))
-        else {
+        let Some(stem) = chat_file_stem(&name, source) else {
             continue;
         };
-        if stem.is_empty() {
+        if stem.is_empty() || (source == qwen::SOURCE && !stem.starts_with("agent-")) {
             continue;
         }
         let path = entry.path();
