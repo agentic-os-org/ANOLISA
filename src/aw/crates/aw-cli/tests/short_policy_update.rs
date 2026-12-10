@@ -184,3 +184,52 @@ fn short_policy_updates_preserve_revision_preconditions_and_provider_scope() {
     assert!(calls.contains("scan_code"));
     assert!(calls.contains("post_tool"));
 }
+
+#[test]
+fn sdk_sources_execute_only_their_bound_shell_routes() {
+    let fixture = Fixture::new();
+    let (policy, binding) = write_files(&fixture);
+    let mut deployment: Value = serde_json::from_slice(&fs::read(&binding).unwrap()).unwrap();
+    deployment["configuration"]["spec"]["daemon"]["state_dir"] = json!(fixture.state());
+    deployment["configuration"]["spec"]["agents"] = json!({});
+    for (target, name) in [("language", "shell"), ("profile", "run")] {
+        deployment["configuration"]["spec"]["agents"][target] =
+            json!({"adapter":"sdk","argv":["/bin/true"]});
+        deployment["targets"][target] = json!({"shell_tools":[{
+            "native_name":name, "provider_name":name, "input_pointer":"/command"
+        }]});
+    }
+    fs::write(&binding, serde_json::to_vec(&deployment).unwrap()).unwrap();
+    let full = expand(FULL, &binding);
+    let service = Running::start(&fixture, full.configuration().as_value());
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/python");
+    let output = Command::new("python3")
+        .arg("-B")
+        .arg(sdk.join("tests/short_policy_consumer.py"))
+        .arg(aw_config::service_paths::semantic_socket(&service.socket))
+        .arg(policy)
+        .arg(env!("CARGO_BIN_EXE_aw"))
+        .env("PYTHONPATH", sdk.join("src"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let calls = fs::read_to_string(fixture.0.join("short-provider-calls.jsonl")).unwrap();
+    let operations: Vec<_> = calls
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["method"] == "invoke")
+        .map(|row| (row["operation"].clone(), row["tool"].clone()))
+        .collect();
+    let mut expected = Vec::new();
+    for (bound, other) in [("shell", "run"), ("run", "shell")] {
+        for operation in ["scan_code", "observe_tool", "post_tool"] {
+            expected.push((json!(operation), json!(bound)));
+        }
+        expected.push((json!("post_tool"), json!(other)));
+    }
+    assert_eq!(operations, expected);
+}

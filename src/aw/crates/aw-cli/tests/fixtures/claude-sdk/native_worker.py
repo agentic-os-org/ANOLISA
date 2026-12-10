@@ -22,7 +22,15 @@ from claude_agent_sdk import (
 
 ROOT = Path.cwd()
 MODE = os.environ.get("CLAUDE_TEST_MODE", "allow")
-BASH = MODE.startswith("bash-")
+SHORT_SCENARIOS = {
+    "shell_allowed",
+    "shell_denied",
+    "shell_required_failure",
+    "shell_changed_after_check",
+    "compression_adopted",
+    "compression_recoverable_failure",
+}
+BASH = MODE.startswith("bash-") or MODE in SHORT_SCENARIOS
 PRETOOL = MODE in {"bash-pretool", "bash-pretool-deny"}
 ORIGINAL = json.dumps({"numbers": list(range(50)), "ok": True}, indent=2)
 REQUESTS: list[dict[str, Any]] = []
@@ -219,11 +227,15 @@ async def pre(
                 "permissionDecisionReason": "original hook veto",
             }
         }
-    if MODE == "rewrite":
+    if MODE in {"rewrite", "shell_changed_after_check"}:
         return {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
-                "updatedInput": {"value": "rewritten"},
+                "updatedInput": (
+                    {"command": "printf changed > rewritten-effect"}
+                    if MODE == "shell_changed_after_check"
+                    else {"value": "rewritten"}
+                ),
             }
         }
     if MODE == "native-allow-aw-deny" or MODE.startswith("native-hook-"):

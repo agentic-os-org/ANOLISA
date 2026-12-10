@@ -73,7 +73,7 @@
     "qoder": {
       "versions": {"qoder-cli": "1.1.64"},
       "entrypoint": "print",
-      "native_case": "sec-core",
+      "native_case": "short-config-sec-core",
       "shell_tools": [
         {
           "native_name": "Bash",
@@ -104,7 +104,7 @@
     "qoder-sdk": {
       "versions": {"qoder-sdk": "1.0.56", "qoder-worker": "1.1.78"},
       "entrypoint": "sdk-worker",
-      "native_case": "strict-post",
+      "native_case": "short-config-sec-core",
       "shell_tools": [
         {
           "native_name": "Bash",
@@ -136,7 +136,7 @@
     "openclaw": {
       "versions": {"openclaw": "2026.9.6"},
       "entrypoint": "gateway",
-      "native_case": "native-start",
+      "native_case": "short-config-native-start",
       "shell_tools": [
         {
           "native_name": "exec",
@@ -168,7 +168,7 @@
     "qwenpaw": {
       "versions": {"qwenpaw": "2.2.2.post1", "agentscope": "2.0.10"},
       "entrypoint": "app",
-      "native_case": "sec-core",
+      "native_case": "short-config-sec-core",
       "shell_tools": [
         {
           "native_name": "execute_shell_command",
@@ -200,7 +200,7 @@
     "agentscope": {
       "versions": {"agentscope": "2.0.6"},
       "entrypoint": "factory",
-      "native_case": "lifecycle",
+      "native_case": "short-config-lifecycle",
       "binding": "The application factory binds its actual Toolkit Shell tool; the selected fixture declares exec with /command.",
       "shell_tools": [
         {
@@ -234,7 +234,7 @@
     "claude-sdk": {
       "versions": {"claude-agent-sdk": "0.2.88", "claude-cli": "2.1.161"},
       "entrypoint": "sdk-worker",
-      "native_case": "sdk-cli",
+      "native_case": "short-config-sdk-cli",
       "shell_tools": [
         {
           "native_name": "Bash",
@@ -266,7 +266,7 @@
     "pi": {
       "versions": {"pi-coding-agent": "1.3.0"},
       "entrypoint": "sdk",
-      "native_case": "strict-output",
+      "native_case": "short-config-tokenless",
       "shell_tools": [
         {
           "native_name": "bash",
@@ -299,7 +299,7 @@
     "hermes": {
       "versions": {"hermes": "0.23.1", "source_revision": "3b421578588243f920886e6fe79a6faa87ea026e"},
       "entrypoint": "chat",
-      "native_case": "gateway-live",
+      "native_case": "short-config-gateway-live",
       "shell_tools": [
         {
           "native_name": "terminal",
@@ -330,7 +330,7 @@
     "codex": {
       "versions": {"codex-cli": "0.166.0"},
       "entrypoint": "exec",
-      "native_case": "native-cli",
+      "native_case": "short-config-native-cli",
       "shell_tools": [
         {
           "native_name": "Bash",
@@ -366,7 +366,7 @@
     "deepseek-harness": {
       "versions": {"deepseek-harness": "0.2.1-rc.5"},
       "entrypoint": "headless",
-      "native_case": "headless",
+      "native_case": "short-config-headless",
       "shell_tools": [
         {
           "native_name": "bash",

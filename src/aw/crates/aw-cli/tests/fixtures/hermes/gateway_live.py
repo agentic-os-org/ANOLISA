@@ -25,7 +25,17 @@ mode.add_argument("--attach", action="store_true")
 mode.add_argument("--sdk", action="store_true", help="use a frozen application-owned Gateway")
 mode.add_argument("--approvals", action="store_true", help="exercise the SDK single-use presenter")
 parser.add_argument("--lifecycle", action="store_true", help="also verify session and turn observers")
+parser.add_argument("--short-policy", action="store_true")
+parser.add_argument("--tokenless", type=Path)
+parser.add_argument("--tokenless-provider", type=Path)
+parser.add_argument("--sec-core-provider", type=Path)
 args = parser.parse_args()
+if args.short_policy:
+    if args.attach or args.sdk or args.approvals or args.lifecycle:
+        parser.error("short-policy acceptance supports only the pinned managed chat boundary")
+    if not args.tokenless or not args.tokenless_provider or not args.sec_core_provider:
+        parser.error("short-policy requires real Tokenless and sec-core Provider executables")
+    import short_acceptance
 args.output.mkdir(parents=True, exist_ok=True)
 requests = []
 deny_marker = None
@@ -46,16 +56,23 @@ class Model(BaseHTTPRequestHandler):
             return
         results = [message.get("content") for message in request.get("messages", [])
                    if message.get("role") == "tool"]
+        short_case = short_acceptance.request_case(request) if args.short_policy else None
         if args.approvals:
             from gateway_approvals import CASES
             case = next(case for case in CASES if f"AW_CASE_{case}." in str(request["messages"]))
             requests.append({"case": case, "results": results})
+        elif args.short_policy:
+            if short_case is not None:
+                requests.append({"case": short_case, "results": results})
         else:
             requests.append(results)
         repeat = args.approvals and case == "rounds" and results and sum(
             row["case"] == case and bool(row["results"]) for row in requests
         ) == 1
-        if results and not repeat:
+        if args.short_policy and short_case is None:
+            # Auxiliary Hermes requests do not belong to one of the six tool cases.
+            delta, finish = {"role": "assistant", "content": "Complete"}, "stop"
+        elif results and not repeat:
             if args.attach and any("AW_PARALLEL" in str(message.get("content"))
                                    for message in request.get("messages", [])
                                    if message.get("role") == "user"):
@@ -66,6 +83,8 @@ class Model(BaseHTTPRequestHandler):
                          for message in request.get("messages", []) if message.get("role") == "user")
             command = (f"printf AW_DENY_TEST > {shlex.quote(str(deny_marker))}" if denied
                        else "printf HERMES_TOOL_OK")
+            if args.short_policy:
+                command = short_acceptance.command(short_case, deny_marker.parent)
             if args.sdk:
                 command += f" | tee -a {shlex.quote(str(deny_marker))}"
             delta = {"role": "assistant", "tool_calls": [{
@@ -265,6 +284,13 @@ def main() -> None:
             }
             if args.approvals:
                 native["approvals"] = {"mode": "manual", "deny": ["*native-denied*"]}
+            if args.short_policy:
+                native_hook = work / "existing-hook"
+                native_hook.write_bytes(Path(__file__).with_name("native_command.py").read_bytes())
+                native_hook.chmod(0o700)
+                native["hooks"] = {"pre_tool_call": [{
+                    "command": f"{shlex.quote(str(native_hook))} hook --step short-modify",
+                    "timeout": 5}]}
             (profile / "config.yaml").write_text(json.dumps(native))
             (profile / "config.yaml").chmod(0o600)
             policy = Path(__file__).with_name("gateway_policy.py").resolve()
@@ -276,7 +302,8 @@ def main() -> None:
                                         "default_event_budget_ms": 5000},
                           "audit": {"enabled": True, "payload": "metadata_only"},
                           "agents": {"hermes": {"adapter": "hermes", "argv": [
-                              str(args.hermes), "chat", "--cli"]}},
+                              str(args.hermes), "chat", "--cli",
+                              *(["--accept-hooks"] if args.short_policy else [])]}},
                           "providers": {"policy": {"protocol": "aw-provider/v1alpha2",
                               "transport": {"type": "stdio", "location": "agent",
                                             "argv": [sys.executable, str(policy), str(root)]},
@@ -305,7 +332,12 @@ def main() -> None:
                 from gateway_approvals import configure
                 configure(config)
             config_path = root / "aw.json"
-            config_path.write_text(json.dumps(config))
+            if args.short_policy:
+                config_path = short_acceptance.bind(
+                    config, root, args.tokenless, args.tokenless_provider, args.sec_core_provider
+                )
+            else:
+                config_path.write_text(json.dumps(config))
             config_path.chmod(0o600)
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith(("HERMES_", "OPENAI_", "AW_HERMES_"))}
@@ -314,6 +346,10 @@ def main() -> None:
                        XDG_CONFIG_HOME=str(home / ".config"),
                        HERMES_SAFE_MODE="0", OPENAI_API_KEY="fixture-key",
                        PYTHONDONTWRITEBYTECODE="1",
+                       AW_HERMES_TRACE=str(root / "native-hooks.jsonl"),
+                       HERMES_SHORT_ROOT=str(root),
+                       TOKENLESS_STATS_ENABLED="0", TOKENLESS_SLS_ENABLED="0",
+                       TOKENLESS_DATA_DIR=str(root / "tokenless"),
                        NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost",
                        GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
             if args.sdk or args.approvals:
@@ -373,28 +409,57 @@ def main() -> None:
             if args.attach:
                 test_attachment(stack, env, root, profile, work, state, config_path)
                 return
-            checked([base[0], "run", *base[1:], "--", "--oneshot", "--quiet",
-                     "--max-turns", "4", "--run-budget", "60", "--toolsets", "terminal",
-                     "--query", "Use the terminal tool once."], "chat", 180)
-            checked([base[0], "run", *base[1:], "--", "--oneshot", "--quiet",
-                     "--max-turns", "4", "--run-budget", "60", "--toolsets", "terminal",
-                     "--query", "Use the terminal tool once for AW_DENY_TEST."], "chat-denied", 180)
+            if args.short_policy:
+                for index, case in enumerate(short_acceptance.SCENARIOS):
+                    # A managed CLI owns its Gateway descendants for this launch only.
+                    if index:
+                        checked([str(args.hermes), "gateway", "stop"], f"stop-before-{case}", 30)
+                    if case == "compression_recoverable_failure":
+                        (root / "tokenless-fail").touch()
+                    checked([base[0], "run", *base[1:], "--", "--oneshot", "--quiet",
+                             "--max-turns", "4", "--run-budget", "60", "--toolsets", "terminal",
+                             "--query", f"Use the terminal tool once for {case}."], case, 180)
+            else:
+                checked([base[0], "run", *base[1:], "--", "--oneshot", "--quiet",
+                         "--max-turns", "4", "--run-budget", "60", "--toolsets", "terminal",
+                         "--query", "Use the terminal tool once."], "chat", 180)
+                checked([base[0], "run", *base[1:], "--", "--oneshot", "--quiet",
+                         "--max-turns", "4", "--run-budget", "60", "--toolsets", "terminal",
+                         "--query", "Use the terminal tool once for AW_DENY_TEST."], "chat-denied", 180)
             (args.output / "model-requests.json").write_text(json.dumps(requests, indent=2))
             for journal in state.rglob("*.jsonl"):
                 (args.output / journal.name).write_bytes(journal.read_bytes())
             for log in profile.rglob("*.log"):
                 (args.output / ("hermes-" + log.name)).write_bytes(log.read_bytes())
-            events = [json.loads(line) for line in (root / "provider.jsonl").read_text().splitlines()]
+            provider_log = root / "provider.jsonl"
+            events = ([json.loads(line) for line in provider_log.read_text().splitlines()]
+                      if provider_log.exists() else [])
             result_text = json.dumps(requests)
-            chat_logs = [(args.output / name).read_text() for name in ("chat.log", "chat-denied.log")]
+            log_names = ([case + ".log" for case in short_acceptance.SCENARIOS]
+                         if args.short_policy else ["chat.log", "chat-denied.log"])
+            chat_logs = [(args.output / name).read_text() for name in log_names]
             policy_blocks = sum(
                 json.loads(line).get("record", {}).get("policy_block") is True
+                for journal in state.rglob("*.jsonl") for line in journal.read_text().splitlines())
+            required_failures = sum(
+                json.loads(line).get("record", {}).get("status") == "error"
+                and json.loads(line).get("record", {}).get("failure_action") == "block"
                 for journal in state.rglob("*.jsonl") for line in journal.read_text().splitlines())
             checked([str(args.hermes), "gateway", "stop"], "gateway-stop", 30)
             checked([base[0], "service", "status", "--config", str(config_path)], "status")
             status = json.loads((args.output / "status.log").read_text())
             checked([base[0], "service", "stop", "--config", str(config_path)], "aw-stop")
             daemon.wait(timeout=10)
+            if args.short_policy:
+                assert all("AW hermes CLI plugin ready" in log
+                           and "AW hermes Gateway callbacks active" in log for log in chat_logs), chat_logs
+                report = short_acceptance.verify(
+                    args.aw, config_path, root, work, requests, status, policy_blocks,
+                    required_failures
+                )
+                (args.output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
+                print(json.dumps(report))
+                return
             report = {"status": "passed", "model_saw_replacement":
                       "MODEL_VISIBLE_REPLACEMENT" in result_text,
                       "model_saw_original": "HERMES_TOOL_OK" in result_text,

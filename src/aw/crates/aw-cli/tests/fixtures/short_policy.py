@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -44,3 +45,22 @@ def write(
 def digest() -> str:
     """Identify the exact user-owned bytes consumed by every native target."""
     return hashlib.sha256(FIXTURE.read_bytes()).hexdigest()
+
+
+SCENARIOS = (
+    "shell_allowed",
+    "shell_denied",
+    "shell_required_failure",
+    "shell_changed_after_check",
+    "compression_adopted",
+    "compression_recoverable_failure",
+)
+
+
+def record_tokenless(directory: Path, cli: Path) -> Path:
+    """Record native requests and responses, with an optional per-case fault marker."""
+    (directory / "tokenless-backend").symlink_to(cli.resolve())
+    wrapper = directory / "tokenless-cli"
+    wrapper.write_text(f"#!{sys.executable}\n" + Path(__file__).with_name("short_tokenless.py").read_text())
+    wrapper.chmod(0o700)
+    return wrapper
