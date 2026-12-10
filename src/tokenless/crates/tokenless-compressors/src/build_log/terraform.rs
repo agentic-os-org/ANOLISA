@@ -1,9 +1,9 @@
-//! Share exact detail paragraphs in complete Terraform source diagnostics.
+//! Share exact first detail paragraphs in complete Terraform source diagnostics.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::{LayoutEdit, scope};
+use super::{LayoutEdit, saves_both, scope};
 use crate::terminal_cleanup::clean_terminal;
 
 const REFERENCE: &str = "[same detail as Terraform diagnostic #";
@@ -64,17 +64,30 @@ fn line_number(value: &str) -> bool {
 }
 
 fn is_snippet(line: &str) -> bool {
-    line.strip_prefix(' ')
-        .and_then(|line| line.trim_start_matches(' ').split_once(':'))
+    line.trim_start_matches(' ')
+        .split_once(':')
         .is_some_and(|(number, _)| line_number(number))
 }
 
+fn is_address(line: &str) -> bool {
+    line.strip_prefix("  with ")
+        .and_then(|address| address.strip_suffix(','))
+        .is_some_and(|address| !address.trim().is_empty())
+}
+
 pub(super) fn detect(sample: &[String], input: &str) -> bool {
-    let signature = sample.windows(3).any(|lines| {
+    let signature = sample.iter().enumerate().any(|(start, title)| {
         [Frame::Plain, Frame::Boxed].into_iter().any(|frame| {
-            frame.body(&lines[0]).is_some_and(is_title)
-                && frame.body(&lines[1]) == Some("")
-                && frame.body(&lines[2]).is_some_and(is_location)
+            if !frame.body(title).is_some_and(is_title) {
+                return false;
+            }
+            let line = |offset: usize| {
+                sample
+                    .get(start + offset)
+                    .and_then(|line| frame.body(line.as_str()))
+            };
+            let location = 2 + usize::from(line(2).is_some_and(is_address));
+            line(1) == Some("") && line(location).is_some_and(is_location)
         })
     });
     if !signature || input.len() > scope::MAX_BYTES {
@@ -123,7 +136,11 @@ fn parse<'a>(lines: &[&'a str]) -> Option<(Frame, Vec<Diagnostic<'a>>)> {
             .iter()
             .map(|line| frame.body(line))
             .collect::<Option<Vec<_>>>()?;
-        let [title, "", location, rest @ ..] = body.as_slice() else {
+        let [title, "", source @ ..] = body.as_slice() else {
+            return None;
+        };
+        let address = usize::from(source.first().is_some_and(|line| is_address(line)));
+        let [location, rest @ ..] = &source[address..] else {
             return None;
         };
         if !is_title(title)
@@ -133,17 +150,37 @@ fn parse<'a>(lines: &[&'a str]) -> Option<(Frame, Vec<Diagnostic<'a>>)> {
             return None;
         }
         let after_snippet = rest.iter().position(|line| !is_snippet(line))?;
-        if !rest[after_snippet].is_empty() {
+        let gap = if rest[after_snippet] == "    ├────────────────"
+        {
+            let values_start = after_snippet + 1;
+            let count = rest[values_start..]
+                .iter()
+                .take_while(|line| line.starts_with("    │ "))
+                .count();
+            if count == 0 {
+                return None;
+            }
+            values_start + count
+        } else {
+            after_snippet
+        };
+        if rest.get(gap) != Some(&"") {
             return None;
         }
-        let detail_start = after_snippet + 1;
-        let detail_end = rest.iter().rposition(|line| !line.is_empty())? + 1;
-        if detail_start >= detail_end || rest[detail_start].is_empty() {
+        let detail_start = gap + 1;
+        // Plain output can carry a following status line or another paragraph.
+        // Only share the first paragraph and retain the suffix at its location.
+        let detail_len = rest[detail_start..]
+            .iter()
+            .take_while(|line| !line.is_empty())
+            .count();
+        if detail_len == 0 {
             return None;
         }
+        let absolute_start = start + 3 + address + detail_start;
         diagnostics.push(Diagnostic {
             title,
-            detail: (start + 3 + detail_start)..(start + 3 + detail_end),
+            detail: absolute_start..absolute_start + detail_len,
         });
 
         cursor = next;
@@ -158,17 +195,18 @@ pub(super) fn plan(lines: &[&str]) -> Vec<LayoutEdit> {
     let Some((frame, diagnostics)) = parse(lines) else {
         return Vec::new();
     };
+    if diagnostics.iter().any(|diagnostic| {
+        lines[diagnostic.detail.start]
+            .strip_prefix(frame.detail_prefix())
+            .is_some_and(|line| line.starts_with(REFERENCE))
+    }) {
+        // A second pass must keep the original ordinal references.
+        return Vec::new();
+    }
     let mut first_use = HashMap::new();
     let mut layouts = Vec::new();
     for (index, diagnostic) in diagnostics.into_iter().enumerate() {
         let detail = &lines[diagnostic.detail.clone()];
-        if detail[0]
-            .strip_prefix(frame.detail_prefix())
-            .is_some_and(|line| line.starts_with(REFERENCE))
-        {
-            // A second pass must keep the original ordinal references.
-            return Vec::new();
-        }
         let first = first_use
             .entry((diagnostic.title, detail))
             .or_insert(index + 1);
@@ -183,11 +221,17 @@ pub(super) fn plan(lines: &[&str]) -> Vec<LayoutEdit> {
         } else {
             ""
         };
-        layouts.push(LayoutEdit {
-            start: diagnostic.detail.start,
-            end: diagnostic.detail.end,
-            replacement: format!("{}{REFERENCE}{first}]{ending}", frame.detail_prefix()),
-        });
+        let replacement = format!("{}{REFERENCE}{first}]{ending}", frame.detail_prefix());
+        if saves_both(&detail.concat(), &replacement) {
+            layouts.push(LayoutEdit {
+                start: diagnostic.detail.start,
+                end: diagnostic.detail.end,
+                replacement,
+            });
+            if layouts.len() == scope::MAX_EDITS {
+                break;
+            }
+        }
     }
     layouts
 }
