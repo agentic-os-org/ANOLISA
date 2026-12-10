@@ -227,3 +227,31 @@ def test_failed_trial_uses_the_session_in_its_response(runner: Any) -> None:
     assert len(commands) == 1
     assert result["session_tokens"]["session_file"] == "fixture-session.jsonl"
     assert result["session_tokens"]["total_tokens"] == 6
+
+
+@pytest.mark.parametrize("meta", [
+    "unavailable",
+    {"agentMeta": ["unexpected"]},
+    {"systemPromptReport": 42},
+])
+def test_optional_metadata_does_not_hide_completion(runner: Any, meta: Any) -> None:
+    reply = {"meta": meta, "payloads": [{"text": "TASK_COMPLETE"}]}
+    result, commands = _run_loop(runner, [_reply("```bash\nprintf done\n```"), (0, json.dumps(reply), "")])
+    context = types.SimpleNamespace()
+    runner.OpenClawExternalAgent()._populate_context(context, result)
+
+    assert len(commands) == 2
+    assert context.metadata["final_message"] == "TASK_COMPLETE"
+    assert context.metadata["openclaw"]["session_id"] is None
+
+
+def test_invalid_payloads_keep_valid_metadata(runner: Any) -> None:
+    reply = {
+        "meta": {"agentMeta": {"sessionId": "abc"}, "finalAssistantVisibleText": "TASK_COMPLETE"},
+        "payloads": 42,
+    }
+    result, _ = _run_loop(runner, [_reply("```bash\nprintf done\n```"), (0, json.dumps(reply), "")])
+    context = types.SimpleNamespace()
+    runner.OpenClawExternalAgent()._populate_context(context, result)
+    assert context.metadata["openclaw"]["session_id"] == "abc"
+    assert context.metadata["final_message"] == "TASK_COMPLETE"
