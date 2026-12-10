@@ -663,8 +663,13 @@ def build_before_model_request(
             "visible_context": visible_context,
             "capabilities": {
                 "replace_tools": True,
-                # A local CLI is not marker-scoped Agent authorization.
-                "recovery": {"kind": "none"},
+                # A local CLI is not marker-scoped Agent authorization unless the
+                # host adapter explicitly registers a recovery tool and opts in.
+                "recovery": (
+                    {"kind": "tool", "name": os.environ["TOKENLESS_SCHEMA_RECOVERY_TOOL"].strip()}
+                    if os.environ.get("TOKENLESS_SCHEMA_RECOVERY_TOOL", "").strip()
+                    else {"kind": "none"}
+                ),
             },
         },
     }
