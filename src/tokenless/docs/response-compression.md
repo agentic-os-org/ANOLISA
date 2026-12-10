@@ -782,6 +782,9 @@ TOON 取代 JSON，但证明方式不同：PostTool JSON 域按 R8 全程携带�
 JSON 域的完整字面量保留已由 R8 落地，与本节互补：R8 保证 JSON 输出保真，这里的闸门保证 TOON
 只在自己也保真时才被采纳。
 
+TOON 的往返校验也逐个比较对象成员的顺序。共用列名的行如果在编码后失去原先的成员顺序，
+PostTool 继续采用已有的 JSON 压紧策略，直接 `compress-toon` 返回原始输入。
+
 **版本兼容性**：`toon-format` 随二进制静态链接，同一个 `tokenless` 进程内编码与解码始终同版本，
 PostTool 自动压缩路径不存在混版问题。混版只出现在 `compress-toon` 的输出被保存后交给另一版本的
 `decompress-toon` 时，实测结论如下：

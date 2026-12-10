@@ -964,6 +964,28 @@ fn before_model_dry_run_without_a_stash_store_is_recorded() {
 }
 
 #[test]
+fn toon_direct_preserves_original_when_a_row_changes_member_order() {
+    let rows: Vec<_> = (0..40)
+        .map(|index| format!(r#"{{"item":"inventory-{index:03}","zone":"A","count":{index}}}"#))
+        .collect();
+    let control = format!("[\n    {}\n]", rows.join(",\n    "));
+    assert!(compress_toon(&control, true, 0).unwrap().applied());
+    let input = control.replacen(
+        &rows[1],
+        r#"{"count":1,"zone":"A","item":"inventory-001"}"#,
+        1,
+    );
+    assert_ne!(input, control);
+    for compression_enabled in [true, false] {
+        let outcome = compress_toon(&input, compression_enabled, 0).unwrap();
+        assert_eq!(outcome.disposition, Disposition::Passthrough);
+        assert_eq!(outcome.output, input);
+        assert_eq!(outcome.compressed_output, input);
+        assert_eq!(outcome.after_tokens, outcome.before_tokens);
+    }
+}
+
+#[test]
 fn toon_uses_only_a_smaller_encoding() {
     let input = serde_json::to_string(&serde_json::json!({
         "items": (0..100)

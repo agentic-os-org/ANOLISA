@@ -740,14 +740,12 @@ pub fn compress_toon(
         .map_err(|error| RuntimeError::ToonEncode(error.to_string()))?
         .trim_end()
         .to_string();
-    // Numeric fidelity gate, second half: a candidate that does not decode
-    // back to the parsed value drops something TOON cannot represent
-    // (`-0.0` loses its sign, `1e3` returns as an integer), so the original
-    // JSON is emitted instead. An empty candidate stays on the no-savings
-    // branch below, which already reports it without claiming an encoding.
+    // Compare decoded values and object member order to keep representations
+    // such as `-0.0` and rows whose field order differs. An empty candidate
+    // follows the no-savings path.
     if !compressed_output.is_empty()
         && !toon_format::decode_default::<serde_json::Value>(&compressed_output)
-            .is_ok_and(|decoded| decoded == value)
+            .is_ok_and(|decoded| json_values_match_in_order(&decoded, &value))
     {
         return Ok(toon_passthrough(input, before_tokens));
     }
@@ -777,9 +775,34 @@ pub fn compress_toon(
     })
 }
 
+/// Checks object member order as well as values throughout a TOON round trip.
+fn json_values_match_in_order(candidate: &serde_json::Value, source: &serde_json::Value) -> bool {
+    use serde_json::Value::{Array, Object};
+
+    match (candidate, source) {
+        (Array(candidate), Array(source)) => {
+            candidate.len() == source.len()
+                && candidate
+                    .iter()
+                    .zip(source)
+                    .all(|(candidate, source)| json_values_match_in_order(candidate, source))
+        }
+        (Object(candidate), Object(source)) => {
+            candidate.len() == source.len()
+                && candidate.iter().zip(source).all(
+                    |((candidate_name, candidate_value), (source_name, source_value))| {
+                        candidate_name == source_name
+                            && json_values_match_in_order(candidate_value, source_value)
+                    },
+                )
+        }
+        _ => candidate == source,
+    }
+}
+
 /// Original-text result for a TOON attempt the policy declined to encode.
 ///
-/// Both the minimum-length gate and the numeric fidelity gate report
+/// Both the minimum-length gate and the fidelity gate report
 /// [`Disposition::Passthrough`]; callers that need to tell them apart
 /// compare the payload length against the same `min_toon_chars`.
 fn toon_passthrough(input: &str, before_tokens: usize) -> CompressResult {

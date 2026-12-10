@@ -384,6 +384,10 @@ Most adapters override these standalone defaults. Their shared shell profile use
 
 ## `compress-toon` and `decompress-toon`
 
+TOON output must preserve the member order of every JSON object. If decoding
+would change that order, `compress-toon` returns the original input and
+PostTool continues with its JSON compaction policy.
+
 JSON to TOON:
 
 ```bash

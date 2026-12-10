@@ -583,8 +583,8 @@ pub(crate) fn to_serde_value(value: &ExactValue<'_>) -> Option<Value> {
 
 /// Whether a decoded candidate retains the exact document it was encoded from.
 ///
-/// Structure, string content, and numeric type must all match. Numbers are
-/// compared by exact decimal value rather than by `f64`, because two
+/// Structure, object member order, strings, and numeric types must match.
+/// Numbers are compared by exact decimal value rather than by `f64`, because two
 /// already-rounded `serde_json` trees agree on `1.234567890123456789` and
 /// `1.2345678901234567` while the literals do not.
 ///
@@ -609,11 +609,11 @@ pub(crate) fn matches_exact(candidate: &Value, expected: &ExactValue<'_>) -> boo
         }
         (Value::Object(candidate), ExactValue::Object(expected)) => {
             candidate.len() == expected.len()
-                && expected.iter().all(|(key, member)| {
-                    candidate
-                        .get(key)
-                        .is_some_and(|value| matches_exact(value, member))
-                })
+                && candidate.iter().zip(expected).all(
+                    |((actual_name, actual_value), (expected_name, expected_value))| {
+                        actual_name == expected_name && matches_exact(actual_value, expected_value)
+                    },
+                )
         }
         _ => false,
     }

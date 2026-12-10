@@ -353,6 +353,9 @@ Stash 会保存 Record Reduction 使用的完整原始数组、被截断的字�
 
 ## `compress-toon` 与 `decompress-toon`
 
+TOON 输出须保留每个 JSON 对象的成员顺序。如果解码后顺序会改变，
+`compress-toon` 原样返回输入，PostTool 则继续采用现有的 JSON 压紧策略。
+
 JSON 转 TOON：
 
 ```bash
