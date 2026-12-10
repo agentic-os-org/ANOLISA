@@ -113,13 +113,27 @@ OpenClaw 插件要求 OpenClaw >= 2026.4.24。在 2026.2.13 到 <2026.4.24 的�
 | `ws-ckpt plugin uninstall --runtime openclaw\|hermes` | 卸载运行时插件 |
 | `ws-ckpt recover (-w <workspace> \| --all) [--force]` | 将工作区恢复为普通目录，或还原中断初始化的备份 |
 | `ws-ckpt unregister -w <workspace> [--force]` | 仅在子卷丢失时解除注册；不恢复数据 |
-| `ws-ckpt reload` | 重载 daemon 配置 |
+| `ws-ckpt reload` | 重载 daemon 配置（需 root 权限） |
 | `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | 启动 daemon 进程 |
 
 在工作区根目录运行 `ws-ckpt diff -w . -f snap-001`，可以比较该快照与当前文件。
 在工作区的直接子目录中，使用 `-w ..` 可指定同一个工作区。两种写法都以 CLI 进程的
 实际工作目录为准。运行 `ws-ckpt rollback --guarded --json --check -w <registered_path>`
 时，请使用完整的注册路径，包括路径末尾用于注册工作区的符号链接。
+
+守护进程在 IPC 套接字上按 Unix 对端 UID 强制鉴权：root（UID 0）拥有全部权限，
+非 root 调用者只能操作自己属主的工作区，且不能重载全局 daemon 配置
+（`ReloadConfig` / `ReloadGlobalConfig`）。只读的全局配置查询（`ws-ckpt config`、
+`Config` 与 `ConfigOverview`）对本地非 root 用户保持可读以便诊断；未指定工作区的
+聚合查询（`list`、`--orphans`、分页列表与 `status`）均自动过滤为仅返回当前调用者
+属主的工作区。对于尚未注册的路径（`init`、自动初始化 `checkpoint` 及未注册
+`recover`），非 root 调用者不能传入符号链接路径，且必须同时拥有工作区目录及其
+直接父目录的所有权（若工作区位于 `/tmp`、`/srv` 等 root 属主共享父目录下，请先
+建立用户属主的父目录或以 root 执行初始化）。已注册工作区在初始化落盘时即持久化
+记录属主 UID，即使重启或故障后 live 子卷缺失，原属主仍可执行 `recover` 与
+`unregister`；升级前尚未记录 `owner_uid` 的旧索引在 live 子卷同时缺失时会默认
+拒绝非 root 访问，需由 root 管理员执行恢复或注销。请同步升级 daemon、CLI 与
+`cosh` 以兼容 `ErrorCode::PermissionDenied`。
 
 新建 checkpoint 的 ID 不得包含控制字符（例如换行或制表符）。已有此类 ID 的快照
 仍可删除、回滚或 diff。`list` 表格会转义快照 ID、工作区路径和备注中的控制字符及

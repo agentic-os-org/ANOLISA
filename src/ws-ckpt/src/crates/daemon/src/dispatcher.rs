@@ -4,10 +4,10 @@ use ws_ckpt_common::backend::{CreateAdmissionRefused, DiffError};
 use ws_ckpt_common::{
     default_auto_cleanup_keep, delete_workspace_policy, load_config_file, save_workspace_policy,
     ConfigReport, DaemonConfig, EffectivePolicy, ErrorCode, FileConfig, GlobalPolicySnapshot,
-    PolicyFieldOp, Request, Response, StatusReport, WorkspaceInfo, WorkspacePolicy,
-    CONFIG_FILE_PATH, DEFAULT_AUTO_CLEANUP, DEFAULT_AUTO_CLEANUP_INTERVAL_SECS,
-    DEFAULT_HEALTH_CHECK_INTERVAL_SECS, DEFAULT_IMG_MAX_PERCENT, DEFAULT_IMG_SIZE_GB,
-    MAX_LIST_PAGE_ITEMS,
+    GuardedCheckpointRejectionCodeV2, GuardedRollbackRejectionCodeV2, PolicyFieldOp, Request,
+    Response, StatusReport, WorkspaceInfo, WorkspacePolicy, CONFIG_FILE_PATH, DEFAULT_AUTO_CLEANUP,
+    DEFAULT_AUTO_CLEANUP_INTERVAL_SECS, DEFAULT_HEALTH_CHECK_INTERVAL_SECS,
+    DEFAULT_IMG_MAX_PERCENT, DEFAULT_IMG_SIZE_GB, MAX_LIST_PAGE_ITEMS,
 };
 
 /// Kernel-derived connection identity available to guarded requests.
@@ -35,6 +35,12 @@ pub(crate) async fn dispatch_with_context(
     request: Request,
     context: DispatchContext,
 ) -> Response {
+    if let Some(peer_uid) = context.peer_uid().filter(|&uid| uid != 0) {
+        if let Some(denied) = authorize_request(state, &request, peer_uid).await {
+            return denied;
+        }
+    }
+
     // Every legacy arm that carries a caller-supplied snapshot id joins that
     // id into a path under the snapshots root and uses it as an index key
     // (#4415). The btrfs backends refuse non-single-component ids at the join
@@ -106,10 +112,25 @@ pub(crate) async fn dispatch_with_context(
         }
     }
 
+    let init_auth = match (&request, context.peer_uid) {
+        (Request::Init { workspace }, Some(peer_uid))
+        | (Request::Checkpoint { workspace, .. }, Some(peer_uid))
+            if peer_uid != 0 && state.resolve_workspace(workspace).await.is_none() =>
+        {
+            match capture_init_authorization(workspace, peer_uid) {
+                Ok(auth) => Some(auth),
+                Err(reason) => return permission_denied_for_request(&request, reason),
+            }
+        }
+        _ => None,
+    };
+
     let result = match request {
         Request::Init { workspace } => match state.ensure_bootstrapped().await {
             Err(e) => Err(e),
-            Ok(()) => crate::workspace_mgr::init(state, &workspace).await,
+            Ok(()) => {
+                crate::workspace_mgr::init_authorized(state, &workspace, init_auth.as_ref()).await
+            }
         },
         Request::Checkpoint {
             workspace,
@@ -119,7 +140,7 @@ pub(crate) async fn dispatch_with_context(
             pin,
         } => match state.ensure_bootstrapped().await {
             Err(e) => Err(e),
-            Ok(()) => match auto_init_workspace(state, &workspace).await {
+            Ok(()) => match auto_init_workspace(state, &workspace, init_auth.as_ref()).await {
                 Ok(Some(err_resp)) => return err_resp,
                 Err(e) => Err(e),
                 Ok(None) => {
@@ -165,41 +186,40 @@ pub(crate) async fn dispatch_with_context(
                     crate::workspace_mgr::delete_snapshot(state, &ws, &snapshot, force).await
                 }
                 None => {
-                    // Global lookup: find snapshot across all workspaces
-                    match state.resolve_snapshot_globally(&snapshot).await {
-                        Some((ws_path, resolved_id)) => {
+                    // Global lookup scoped to workspaces authorized for the caller UID so
+                    // another user's colliding snapshot ID never obscures or hijacks resolution.
+                    let peer_uid = context.peer_uid().filter(|&uid| uid != 0);
+                    let mut matches: Vec<String> = Vec::new();
+                    for entry in state.all_workspaces() {
+                        if let Some(uid) = peer_uid {
+                            if workspace_owner_uid(&entry).await != Some(uid) {
+                                continue;
+                            }
+                        }
+                        let ws = entry.read().await;
+                        if ws.index.snapshots.contains_key(&snapshot) {
+                            matches.push(ws.path.to_string_lossy().to_string());
+                        }
+                    }
+                    match matches.len() {
+                        1 => {
+                            let ws_path = matches.into_iter().next().unwrap();
                             crate::workspace_mgr::delete_snapshot(
-                                state,
-                                &ws_path,
-                                &resolved_id,
-                                force,
+                                state, &ws_path, &snapshot, force,
                             )
                             .await
                         }
-                        None => {
-                            // Check if it's ambiguous or truly not found
-                            let mut match_count = 0usize;
-                            for entry in state.all_workspaces() {
-                                let ws = entry.read().await;
-                                if ws.index.snapshots.contains_key(&snapshot) {
-                                    match_count += 1;
-                                }
-                            }
-                            if match_count > 1 {
-                                Ok(Response::Error {
-                                    code: ErrorCode::SnapshotNotFound,
-                                    message: format!(
-                                        "snapshot '{}' matches in multiple workspaces, please specify --workspace/-w",
-                                        snapshot
-                                    ),
-                                })
-                            } else {
-                                Ok(Response::Error {
-                                    code: ErrorCode::SnapshotNotFound,
-                                    message: format!("snapshot not found: {}", snapshot),
-                                })
-                            }
-                        }
+                        n if n > 1 => Ok(Response::Error {
+                            code: ErrorCode::SnapshotNotFound,
+                            message: format!(
+                                "snapshot '{}' matches in multiple workspaces, please specify --workspace/-w",
+                                snapshot
+                            ),
+                        }),
+                        _ => Ok(Response::Error {
+                            code: ErrorCode::SnapshotNotFound,
+                            message: format!("snapshot not found: {}", snapshot),
+                        }),
                     }
                 }
             },
@@ -224,12 +244,23 @@ pub(crate) async fn dispatch_with_context(
                     message: format!("list page limit must be between 1 and {MAX_LIST_PAGE_ITEMS}"),
                 };
             }
-            crate::snapshot_mgr::list_snapshot_page(
+            let allowed_ws_ids = if workspace.is_none() {
+                if let Some(peer_uid) = context.peer_uid().filter(|&uid| uid != 0) {
+                    let (ids, _paths) = owned_workspace_ids_and_paths(state, peer_uid).await;
+                    Some(ids)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            crate::snapshot_mgr::list_snapshot_page_scoped(
                 state,
                 workspace.as_deref(),
                 limit as usize,
                 cursor.as_deref(),
                 orphans_only,
+                allowed_ws_ids.as_ref(),
             )
             .await
         }
@@ -384,7 +415,7 @@ pub(crate) async fn dispatch_with_context(
         }
     };
 
-    match result {
+    let response = match result {
         Ok(response) => response,
         Err(e) => Response::Error {
             code: match e.downcast_ref::<DiffError>() {
@@ -398,7 +429,453 @@ pub(crate) async fn dispatch_with_context(
             },
             message: format!("{:#}", e),
         },
+    };
+    if let Some(peer_uid) = context.peer_uid().filter(|&uid| uid != 0) {
+        filter_unscoped_response(state, response, peer_uid).await
+    } else {
+        response
     }
+}
+
+fn permission_denied(reason: impl Into<String>) -> Response {
+    Response::Error {
+        code: ErrorCode::PermissionDenied,
+        message: format!("permission denied: {}", reason.into()),
+    }
+}
+
+fn permission_denied_for_request(request: &Request, reason: impl Into<String>) -> Response {
+    let message = format!("permission denied: {}", reason.into());
+    match request {
+        Request::WorkspaceIdentityV2 { .. }
+        | Request::GuardedCheckpointV2 { .. }
+        | Request::CheckpointEvidenceV2 { .. } => Response::GuardedCheckpointV2Rejected {
+            code: GuardedCheckpointRejectionCodeV2::CallerMismatch,
+            message,
+        },
+        Request::GuardedRollbackPreviewV2 { .. }
+        | Request::GuardedRollbackV2 { .. }
+        | Request::GuardedRollbackEvidenceV2 { .. } => Response::GuardedRollbackV2Rejected {
+            code: GuardedRollbackRejectionCodeV2::CallerMismatch,
+            message,
+        },
+        _ => Response::Error {
+            code: ErrorCode::PermissionDenied,
+            message,
+        },
+    }
+}
+
+/// Resolve the Unix owner UID of a live (or non-symlink) filesystem path.
+/// Returns `None` for a dangling symlink (such as a root-owned registration
+/// symlink whose live btrfs subvolume is missing) so callers fail closed
+/// instead of mistaking the root daemon's symlink for a root-owned workspace.
+fn live_or_real_path_owner_uid(path: &std::path::Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(meta) = std::fs::metadata(path) {
+        return Some(meta.uid());
+    }
+    if let Ok(sym) = std::fs::symlink_metadata(path) {
+        if !sym.file_type().is_symlink() {
+            return Some(sym.uid());
+        }
+    }
+    None
+}
+
+async fn workspace_owner_uid(
+    workspace: &Arc<tokio::sync::RwLock<crate::state::WorkspaceState>>,
+) -> Option<u32> {
+    let (path, recorded_owner) = {
+        let ws = workspace.read().await;
+        (ws.path.clone(), ws.index.owner_uid)
+    };
+    if let Some(uid) = recorded_owner {
+        tracing::debug!(
+            path = %path.display(),
+            owner_uid = uid,
+            source = "recorded_index",
+            "resolved workspace owner"
+        );
+        return Some(uid);
+    }
+    if let Some(uid) = live_or_real_path_owner_uid(&path) {
+        tracing::debug!(
+            path = %path.display(),
+            owner_uid = uid,
+            source = "live_path",
+            "resolved workspace owner"
+        );
+        return Some(uid);
+    }
+    tracing::debug!(
+        path = %path.display(),
+        "workspace owner could not be resolved; failing closed"
+    );
+    None
+}
+
+fn authorize_unregistered_path(
+    request: &Request,
+    workspace: &str,
+    peer_uid: u32,
+) -> Option<Response> {
+    use std::os::unix::fs::MetadataExt;
+    let path = std::path::Path::new(workspace);
+    let target_meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            return Some(permission_denied_for_request(
+                request,
+                format!("cannot inspect workspace path {workspace:?}: {err}"),
+            ));
+        }
+    };
+    if target_meta.file_type().is_symlink() {
+        return Some(permission_denied_for_request(
+            request,
+            format!(
+                "non-root caller uid {peer_uid} may not use symlink workspace path {workspace:?}"
+            ),
+        ));
+    }
+    if target_meta.uid() != peer_uid {
+        return Some(permission_denied_for_request(
+            request,
+            format!("caller uid {peer_uid} does not own workspace {workspace:?}"),
+        ));
+    }
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        match std::fs::symlink_metadata(parent) {
+            Ok(parent_meta) if parent_meta.uid() != peer_uid => {
+                return Some(permission_denied_for_request(
+                    request,
+                    format!("caller uid {peer_uid} does not own parent directory of {workspace:?}"),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return Some(permission_denied_for_request(
+                    request,
+                    format!("cannot inspect parent directory of {workspace:?}: {err}"),
+                ));
+            }
+        }
+    }
+    // Also verify the canonical target and its canonical parent so an ancestor
+    // symlink cannot redirect an unregistered operation onto another UID's tree.
+    let canonical = match std::fs::canonicalize(path) {
+        Ok(c) => c,
+        Err(err) => {
+            return Some(permission_denied_for_request(
+                request,
+                format!("cannot canonicalize workspace path {workspace:?}: {err}"),
+            ));
+        }
+    };
+    match std::fs::symlink_metadata(&canonical) {
+        Ok(canon_meta) if canon_meta.uid() != peer_uid => {
+            return Some(permission_denied_for_request(
+                request,
+                format!("caller uid {peer_uid} does not own canonical workspace {canonical:?}"),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return Some(permission_denied_for_request(
+                request,
+                format!("cannot inspect canonical workspace {canonical:?}: {err}"),
+            ));
+        }
+    }
+    if let Some(canon_parent) = canonical
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        match std::fs::symlink_metadata(canon_parent) {
+            Ok(parent_meta) if parent_meta.uid() != peer_uid => {
+                return Some(permission_denied_for_request(
+                    request,
+                    format!(
+                        "caller uid {peer_uid} does not own canonical parent directory of {canonical:?}"
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return Some(permission_denied_for_request(
+                    request,
+                    format!("cannot inspect canonical parent directory of {canonical:?}: {err}"),
+                ));
+            }
+        }
+    }
+    None
+}
+
+async fn authorize_workspace_path(
+    state: &Arc<DaemonState>,
+    request: &Request,
+    workspace: &str,
+    peer_uid: u32,
+    check_unregistered: bool,
+) -> Option<Response> {
+    if let Some(ws_arc) = state.resolve_workspace(workspace).await {
+        if workspace_owner_uid(&ws_arc).await != Some(peer_uid) {
+            return Some(permission_denied_for_request(
+                request,
+                format!("caller uid {peer_uid} is not authorized for workspace {workspace:?}"),
+            ));
+        }
+        return None;
+    }
+    if check_unregistered {
+        return authorize_unregistered_path(request, workspace, peer_uid);
+    }
+    None
+}
+
+async fn authorize_workspace_id(
+    state: &Arc<DaemonState>,
+    request: &Request,
+    ws_id: &str,
+    peer_uid: u32,
+) -> Option<Response> {
+    if let Some(ws_arc) = state.get_by_wsid(ws_id) {
+        if workspace_owner_uid(&ws_arc).await != Some(peer_uid) {
+            return Some(permission_denied_for_request(
+                request,
+                format!("caller uid {peer_uid} is not authorized for workspace {ws_id:?}"),
+            ));
+        }
+    }
+    None
+}
+
+async fn authorize_request(
+    state: &Arc<DaemonState>,
+    request: &Request,
+    peer_uid: u32,
+) -> Option<Response> {
+    match request {
+        Request::ReloadConfig | Request::ReloadGlobalConfig => Some(permission_denied(
+            "reloading daemon configuration requires root privileges",
+        )),
+        Request::Init { workspace }
+        | Request::Checkpoint { workspace, .. }
+        | Request::Recover { workspace }
+        | Request::RecoverPreview { workspace }
+        | Request::WorkspaceIdentityV2 {
+            registration_path: workspace,
+        } => authorize_workspace_path(state, request, workspace, peer_uid, true).await,
+        Request::RecoverConfirmed { preview } => {
+            if let Some(ws_id) = preview.ws_id.as_deref() {
+                if let Some(denied) = authorize_workspace_id(state, request, ws_id, peer_uid).await
+                {
+                    return Some(denied);
+                }
+            }
+            authorize_workspace_path(state, request, &preview.registration_path, peer_uid, true)
+                .await
+        }
+        Request::Rollback { workspace, .. }
+        | Request::RollbackPreview { workspace, .. }
+        | Request::Delete {
+            workspace: Some(workspace),
+            ..
+        }
+        | Request::List {
+            workspace: Some(workspace),
+            ..
+        }
+        | Request::ListOrphans {
+            workspace: Some(workspace),
+        }
+        | Request::ListPage {
+            workspace: Some(workspace),
+            ..
+        }
+        | Request::Diff { workspace, .. }
+        | Request::Status {
+            workspace: Some(workspace),
+        }
+        | Request::Cleanup { workspace, .. }
+        | Request::ReloadWorkspacePolicy { workspace }
+        | Request::GetWorkspacePolicy { workspace }
+        | Request::ResetWorkspacePolicy { workspace }
+        | Request::PatchWorkspacePolicy { workspace, .. }
+        | Request::Unregister { workspace } => {
+            authorize_workspace_path(state, request, workspace, peer_uid, false).await
+        }
+        Request::GuardedCheckpointV2 { ws_id, .. }
+        | Request::CheckpointEvidenceV2 { ws_id, .. }
+        | Request::GuardedRollbackEvidenceV2 { ws_id, .. } => {
+            authorize_workspace_id(state, request, ws_id, peer_uid).await
+        }
+        Request::GuardedRollbackPreviewV2 {
+            registered_path,
+            ws_id,
+            ..
+        }
+        | Request::GuardedRollbackV2 {
+            registered_path,
+            ws_id,
+            ..
+        } => {
+            if let Some(denied) = authorize_workspace_id(state, request, ws_id, peer_uid).await {
+                return Some(denied);
+            }
+            authorize_workspace_path(state, request, registered_path, peer_uid, false).await
+        }
+        Request::Delete {
+            workspace: None, ..
+        }
+        | Request::List {
+            workspace: None, ..
+        }
+        | Request::ListOrphans { workspace: None }
+        | Request::ListPage {
+            workspace: None, ..
+        }
+        | Request::Status { workspace: None }
+        | Request::Config
+        | Request::ConfigOverview
+        | Request::HealthAdvisory
+        | Request::WatcherHealth => None,
+    }
+}
+
+async fn owned_workspace_ids_and_paths(
+    state: &Arc<DaemonState>,
+    peer_uid: u32,
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
+    let mut ids = std::collections::HashSet::new();
+    let mut paths = std::collections::HashSet::new();
+    for entry in state.all_workspaces() {
+        if workspace_owner_uid(&entry).await == Some(peer_uid) {
+            let ws = entry.read().await;
+            ids.insert(ws.ws_id.clone());
+            paths.insert(ws.path.to_string_lossy().to_string());
+        }
+    }
+    (ids, paths)
+}
+
+async fn filter_unscoped_response(
+    state: &Arc<DaemonState>,
+    response: Response,
+    peer_uid: u32,
+) -> Response {
+    match response {
+        Response::ListOk { snapshots } => {
+            let (_ids, paths) = owned_workspace_ids_and_paths(state, peer_uid).await;
+            let filtered = snapshots
+                .into_iter()
+                .filter(|item| paths.contains(&item.workspace))
+                .collect();
+            Response::ListOk {
+                snapshots: filtered,
+            }
+        }
+        Response::ListPageOk {
+            snapshots,
+            next_cursor,
+        } => {
+            let (_ids, paths) = owned_workspace_ids_and_paths(state, peer_uid).await;
+            let filtered = snapshots
+                .into_iter()
+                .filter(|item| match item {
+                    ws_ckpt_common::SnapshotListItem::Full(entry) => {
+                        paths.contains(&entry.workspace)
+                    }
+                    ws_ckpt_common::SnapshotListItem::Summary(summary) => {
+                        paths.contains(&summary.workspace)
+                    }
+                })
+                .collect();
+            Response::ListPageOk {
+                snapshots: filtered,
+                next_cursor,
+            }
+        }
+        Response::StatusOk { mut report } => {
+            let (ids, _paths) = owned_workspace_ids_and_paths(state, peer_uid).await;
+            report.workspaces.retain(|ws| ids.contains(&ws.ws_id));
+            Response::StatusOk { report }
+        }
+        other => other,
+    }
+}
+
+fn capture_init_authorization(
+    workspace: &str,
+    peer_uid: u32,
+) -> Result<crate::workspace_mgr::InitAuthorization, String> {
+    use std::os::unix::fs::MetadataExt;
+    let path = std::path::Path::new(workspace);
+    let target_meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(crate::workspace_mgr::InitAuthorization::NonRootUnseen { peer_uid });
+        }
+        Err(err) => {
+            return Err(format!(
+                "cannot inspect workspace path {workspace:?}: {err}"
+            ))
+        }
+    };
+    if target_meta.file_type().is_symlink() {
+        return Err(format!(
+            "non-root caller uid {peer_uid} may not use symlink workspace path {workspace:?}"
+        ));
+    }
+    if target_meta.uid() != peer_uid {
+        return Err(format!(
+            "caller uid {peer_uid} does not own workspace {workspace:?}"
+        ));
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|err| format!("cannot canonicalize workspace path {workspace:?}: {err}"))?;
+    let canon_meta = std::fs::symlink_metadata(&canonical)
+        .map_err(|err| format!("cannot inspect canonical workspace {canonical:?}: {err}"))?;
+    if canon_meta.file_type().is_symlink() || canon_meta.uid() != peer_uid {
+        return Err(format!(
+            "caller uid {peer_uid} does not own canonical workspace {canonical:?}"
+        ));
+    }
+    let (parent_dev, parent_ino) = if let Some(canon_parent) = canonical
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        let parent_meta = std::fs::symlink_metadata(canon_parent).map_err(|err| {
+            format!("cannot inspect canonical parent directory of {canonical:?}: {err}")
+        })?;
+        if parent_meta.uid() != peer_uid {
+            return Err(format!(
+                "caller uid {peer_uid} does not own canonical parent directory of {canonical:?}"
+            ));
+        }
+        (Some(parent_meta.dev()), Some(parent_meta.ino()))
+    } else {
+        (None, None)
+    };
+    Ok(crate::workspace_mgr::InitAuthorization::Pinned(
+        crate::workspace_mgr::AuthorizedInitTarget {
+            peer_uid,
+            canonical_path: canonical,
+            target_dev: canon_meta.dev(),
+            target_ino: canon_meta.ino(),
+            parent_dev,
+            parent_ino,
+        },
+    ))
 }
 
 /// Auto-initialize a workspace if it is not yet registered.
@@ -407,6 +884,7 @@ pub(crate) async fn dispatch_with_context(
 async fn auto_init_workspace(
     state: &Arc<DaemonState>,
     workspace: &str,
+    authorized: Option<&crate::workspace_mgr::InitAuthorization>,
 ) -> anyhow::Result<Option<Response>> {
     if state.resolve_workspace(workspace).await.is_some() {
         return Ok(None); // already initialized
@@ -415,7 +893,7 @@ async fn auto_init_workspace(
         "workspace not initialized, auto-initializing: {}",
         workspace
     );
-    let resp = crate::workspace_mgr::init(state, workspace).await?;
+    let resp = crate::workspace_mgr::init_authorized(state, workspace, authorized).await?;
     match resp {
         Response::InitOk { ws_id } => {
             tracing::info!("auto-init completed: ws_id={}", ws_id);
@@ -3101,5 +3579,597 @@ mod tests {
 
         let response = dispatch(&state, Request::HealthAdvisory).await;
         assert!(matches!(response, Response::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn non_owner_peer_uid_is_denied_across_v1_v2_and_admin_requests() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws_dir = temp.path().join("owned-ws");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let ws_path = ws_dir.to_string_lossy().to_string();
+        let owner_uid =
+            live_or_real_path_owner_uid(&ws_dir).expect("temp dir should have unix uid");
+        let other_uid = if owner_uid == 65_534 { 65_533 } else { 65_534 };
+
+        let state = Arc::new(DaemonState::new(
+            test_config(),
+            test_backend(),
+            temp.path().join("state"),
+        ));
+        state
+            .register_workspace(
+                "ws-owned".to_string(),
+                ws_dir.clone(),
+                ws_ckpt_common::SnapshotIndex::new(ws_dir.clone()),
+            )
+            .unwrap();
+
+        let other_ctx = DispatchContext::new(Some(other_uid));
+        let denied_v1_requests = vec![
+            Request::ReloadConfig,
+            Request::ReloadGlobalConfig,
+            Request::Init {
+                workspace: ws_path.clone(),
+            },
+            Request::Checkpoint {
+                workspace: ws_path.clone(),
+                id: "snap-1".to_string(),
+                message: None,
+                metadata: None,
+                pin: false,
+            },
+            Request::Rollback {
+                workspace: ws_path.clone(),
+                to: Some("snap-1".to_string()),
+                num_ancestors: None,
+            },
+            Request::Delete {
+                workspace: Some(ws_path.clone()),
+                snapshot: "snap-1".to_string(),
+                force: false,
+            },
+            Request::List {
+                workspace: Some(ws_path.clone()),
+                format: None,
+            },
+            Request::Status {
+                workspace: Some(ws_path.clone()),
+            },
+            Request::PatchWorkspacePolicy {
+                workspace: ws_path.clone(),
+                auto_cleanup: PolicyFieldOp::default(),
+                auto_cleanup_keep: PolicyFieldOp::default(),
+            },
+        ];
+
+        for req in denied_v1_requests {
+            let resp = dispatch_with_context(&state, req, other_ctx).await;
+            assert!(
+                matches!(
+                    &resp,
+                    Response::Error {
+                        code: ErrorCode::PermissionDenied,
+                        message,
+                    } if message.contains("permission denied")
+                ),
+                "expected V1 permission denied for non-owner, got {resp:?}"
+            );
+        }
+
+        // V2 checkpoint/identity/evidence denials stay in the typed V2 rejection contract
+        // so governed adapters classify them as KnownNoEffect rather than PossiblyApplied.
+        let denied_v2_ckpt_requests = vec![
+            Request::WorkspaceIdentityV2 {
+                registration_path: ws_path.clone(),
+            },
+            Request::GuardedCheckpointV2 {
+                ws_id: "ws-owned".to_string(),
+                expected_generation: ws_ckpt_common::WorkspaceGenerationTokenV2::from_bytes(
+                    [0; 32],
+                ),
+                checkpoint_id: "snap-1".to_string(),
+                operation_digest: [0; 32],
+                message: None,
+                metadata: None,
+                pin: false,
+            },
+            Request::CheckpointEvidenceV2 {
+                ws_id: "ws-owned".to_string(),
+                expected_generation: ws_ckpt_common::WorkspaceGenerationTokenV2::from_bytes(
+                    [0; 32],
+                ),
+                checkpoint_id: "snap-1".to_string(),
+                operation_digest: [0; 32],
+            },
+        ];
+        for req in denied_v2_ckpt_requests {
+            let resp = dispatch_with_context(&state, req, other_ctx).await;
+            assert!(
+                matches!(
+                    &resp,
+                    Response::GuardedCheckpointV2Rejected {
+                        code: GuardedCheckpointRejectionCodeV2::CallerMismatch,
+                        message,
+                    } if message.contains("permission denied")
+                ),
+                "expected typed GuardedCheckpointV2Rejected(CallerMismatch), got {resp:?}"
+            );
+        }
+
+        let denied_v2_rollback_requests = vec![
+            Request::GuardedRollbackPreviewV2 {
+                registered_path: ws_path.clone(),
+                ws_id: "ws-owned".to_string(),
+                expected_generation: ws_ckpt_common::WorkspaceGenerationTokenV2::from_bytes(
+                    [0; 32],
+                ),
+                target_snapshot_id: "snap-1".to_string(),
+            },
+            Request::GuardedRollbackV2 {
+                registered_path: ws_path.clone(),
+                ws_id: "ws-owned".to_string(),
+                expected_generation: ws_ckpt_common::WorkspaceGenerationTokenV2::from_bytes(
+                    [0; 32],
+                ),
+                target_snapshot_id: "snap-1".to_string(),
+                expected_diff_digest: [0; 32],
+                operation_id: "op-1".to_string(),
+                operation_digest: [0; 32],
+            },
+            Request::GuardedRollbackEvidenceV2 {
+                ws_id: "ws-owned".to_string(),
+                operation_id: "op-1".to_string(),
+                operation_digest: [0; 32],
+            },
+        ];
+        for req in denied_v2_rollback_requests {
+            let resp = dispatch_with_context(&state, req, other_ctx).await;
+            assert!(
+                matches!(
+                    &resp,
+                    Response::GuardedRollbackV2Rejected {
+                        code: GuardedRollbackRejectionCodeV2::CallerMismatch,
+                        message,
+                    } if message.contains("permission denied")
+                ),
+                "expected typed GuardedRollbackV2Rejected(CallerMismatch), got {resp:?}"
+            );
+        }
+
+        // Unscoped status hides workspaces owned by other UIDs.
+        let unscoped =
+            dispatch_with_context(&state, Request::Status { workspace: None }, other_ctx).await;
+        match unscoped {
+            Response::StatusOk { report } => assert!(report.workspaces.is_empty()),
+            other => panic!("expected StatusOk, got {other:?}"),
+        }
+
+        // Unregistered directory owned by another UID cannot be initialized.
+        let unreg_dir = temp.path().join("unreg-ws");
+        std::fs::create_dir_all(&unreg_dir).unwrap();
+        let unreg_resp = dispatch_with_context(
+            &state,
+            Request::Init {
+                workspace: unreg_dir.to_string_lossy().to_string(),
+            },
+            other_ctx,
+        )
+        .await;
+        assert!(matches!(
+            unreg_resp,
+            Response::Error {
+                code: ErrorCode::PermissionDenied,
+                message,
+            } if message.contains("permission denied")
+        ));
+
+        // Owner UID and root (0) retain access to unscoped status and pass auth on scoped status.
+        for allowed_uid in [owner_uid, 0] {
+            let unscoped_allowed = dispatch_with_context(
+                &state,
+                Request::Status { workspace: None },
+                DispatchContext::new(Some(allowed_uid)),
+            )
+            .await;
+            match unscoped_allowed {
+                Response::StatusOk { report } => assert_eq!(report.workspaces.len(), 1),
+                other => panic!("expected StatusOk for uid {allowed_uid}, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_live_target_dangling_symlink_preserves_owner_access() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let owner_uid =
+            live_or_real_path_owner_uid(temp.path()).expect("temp dir should have unix uid");
+        let other_uid = if owner_uid == 65_534 { 65_533 } else { 65_534 };
+
+        // Case 1: Persisted `owner_uid` survives even if the live subvolume target
+        // is missing and the registration symlink is dangling.
+        let ws_persisted = temp.path().join("ws-persisted");
+        symlink(temp.path().join("missing-subvol-1"), &ws_persisted).unwrap();
+        let mut idx_persisted = ws_ckpt_common::SnapshotIndex::new(ws_persisted.clone());
+        idx_persisted.owner_uid = Some(other_uid);
+
+        // Case 2: Legacy upgraded registration (`owner_uid: None`) with a dangling
+        // symlink fails closed (`None`) for non-root callers instead of guessing
+        // ownership from `path.parent()`, while root (UID 0) retains admin access.
+        let ws_upgraded = temp.path().join("ws-upgraded");
+        symlink(temp.path().join("missing-subvol-2"), &ws_upgraded).unwrap();
+        let idx_upgraded = ws_ckpt_common::SnapshotIndex::new(ws_upgraded.clone());
+
+        let state = Arc::new(DaemonState::new(
+            test_config(),
+            test_backend(),
+            temp.path().join("state"),
+        ));
+        state
+            .register_workspace("ws-p".to_string(), ws_persisted.clone(), idx_persisted)
+            .unwrap();
+        state
+            .register_workspace("ws-u".to_string(), ws_upgraded.clone(), idx_upgraded)
+            .unwrap();
+
+        let p_arc = state.get_by_wsid("ws-p").unwrap();
+        assert_eq!(workspace_owner_uid(&p_arc).await, Some(other_uid));
+        let u_arc = state.get_by_wsid("ws-u").unwrap();
+        assert_eq!(workspace_owner_uid(&u_arc).await, None);
+
+        // Case 1: Persisted owner (`other_uid`) is NOT denied RecoverPreview when live is missing.
+        let persisted_owner_preview = dispatch_with_context(
+            &state,
+            Request::RecoverPreview {
+                workspace: ws_persisted.to_string_lossy().to_string(),
+            },
+            DispatchContext::new(Some(other_uid)),
+        )
+        .await;
+        assert!(
+            !matches!(
+                &persisted_owner_preview,
+                Response::Error {
+                    code: ErrorCode::PermissionDenied,
+                    ..
+                }
+            ),
+            "persisted owner must not be denied RecoverPreview when live target is missing: {persisted_owner_preview:?}"
+        );
+
+        // Case 2: Legacy missing-owner dangling symlink denies non-root callers (fail-closed)
+        // and allows root (UID 0) recovery/unregister.
+        let non_root_preview = dispatch_with_context(
+            &state,
+            Request::RecoverPreview {
+                workspace: ws_upgraded.to_string_lossy().to_string(),
+            },
+            DispatchContext::new(Some(owner_uid)),
+        )
+        .await;
+        if owner_uid != 0 {
+            assert!(matches!(
+                non_root_preview,
+                Response::Error {
+                    code: ErrorCode::PermissionDenied,
+                    message,
+                } if message.contains("permission denied")
+            ));
+        }
+        let non_owner_unreg = dispatch_with_context(
+            &state,
+            Request::Unregister {
+                workspace: ws_upgraded.to_string_lossy().to_string(),
+            },
+            DispatchContext::new(Some(other_uid)),
+        )
+        .await;
+        assert!(matches!(
+            non_owner_unreg,
+            Response::Error {
+                code: ErrorCode::PermissionDenied,
+                message,
+            } if message.contains("permission denied")
+        ));
+        let root_preview = dispatch_with_context(
+            &state,
+            Request::RecoverPreview {
+                workspace: ws_upgraded.to_string_lossy().to_string(),
+            },
+            DispatchContext::new(Some(0)),
+        )
+        .await;
+        assert!(
+            !matches!(
+                &root_preview,
+                Response::Error {
+                    code: ErrorCode::PermissionDenied,
+                    ..
+                }
+            ),
+            "root must retain admin access on legacy missing-owner workspace: {root_preview:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unregistered_symlink_path_is_denied_for_non_root_init() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("victim-dir");
+        std::fs::create_dir(&target).unwrap();
+        let link = temp.path().join("attacker-link");
+        symlink(&target, &link).unwrap();
+
+        let owner_uid = live_or_real_path_owner_uid(&target).unwrap();
+        let caller_uid = if owner_uid == 0 { 1000 } else { owner_uid };
+
+        let state = Arc::new(DaemonState::new(
+            test_config(),
+            test_backend(),
+            temp.path().join("state"),
+        ));
+        let resp = dispatch_with_context(
+            &state,
+            Request::Init {
+                workspace: link.to_string_lossy().to_string(),
+            },
+            DispatchContext::new(Some(caller_uid)),
+        )
+        .await;
+        assert!(
+            matches!(
+                resp,
+                Response::Error {
+                    code: ErrorCode::PermissionDenied,
+                    ..
+                }
+            ),
+            "non-root init through unregistered symlink must be denied with PermissionDenied, got {resp:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unscoped_list_page_scopes_ownership_before_pagination_cursor() {
+        use chrono::{Duration, Utc};
+        use ws_ckpt_common::SnapshotMeta;
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws_a = temp.path().join("ws-a");
+        let ws_b = temp.path().join("ws-b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+
+        let uid_a = 10_001;
+        let uid_b = 10_002;
+        let base = Utc::now();
+        let make_meta = |secs: i64| SnapshotMeta {
+            message: None,
+            metadata: None,
+            pinned: false,
+            created_at: base + Duration::seconds(secs),
+            missing: false,
+            parent_id: None,
+            child_ids: vec![],
+        };
+
+        // Interleave timestamps so UID B has the newest snapshot overall;
+        // if pagination computed upper bounds before filtering, UID A's cursor
+        // would embed UID B's workspace/snapshot metadata.
+        let mut idx_a = ws_ckpt_common::SnapshotIndex::new(ws_a.clone());
+        idx_a.owner_uid = Some(uid_a);
+        idx_a.snapshots.insert("snap-a1".to_string(), make_meta(1));
+        idx_a.snapshots.insert("snap-a2".to_string(), make_meta(3));
+
+        let mut idx_b = ws_ckpt_common::SnapshotIndex::new(ws_b.clone());
+        idx_b.owner_uid = Some(uid_b);
+        idx_b.snapshots.insert("snap-b1".to_string(), make_meta(2));
+        idx_b.snapshots.insert("snap-b2".to_string(), make_meta(4));
+
+        // Remove live dirs so ownership resolves cleanly via persisted `owner_uid`.
+        std::fs::remove_dir(&ws_a).unwrap();
+        std::fs::remove_dir(&ws_b).unwrap();
+
+        let state = Arc::new(DaemonState::new(
+            test_config(),
+            test_backend(),
+            temp.path().join("state"),
+        ));
+        state
+            .register_workspace("ws-a".to_string(), ws_a, idx_a)
+            .unwrap();
+        state
+            .register_workspace("ws-b".to_string(), ws_b, idx_b)
+            .unwrap();
+
+        let ctx_a = DispatchContext::new(Some(uid_a));
+        let page1 = dispatch_with_context(
+            &state,
+            Request::ListPage {
+                orphans_only: false,
+                workspace: None,
+                limit: 1,
+                cursor: None,
+            },
+            ctx_a,
+        )
+        .await;
+        let (items1, cursor1) = match page1 {
+            Response::ListPageOk {
+                snapshots,
+                next_cursor,
+            } => (snapshots, next_cursor),
+            other => panic!("expected ListPageOk, got {other:?}"),
+        };
+        assert_eq!(items1.len(), 1);
+        let cursor1 = cursor1.expect("uid A has a second snapshot so page 1 must emit a cursor");
+        assert!(
+            !cursor1.contains("ws-b") && !cursor1.contains("snap-b"),
+            "cursor must not leak UID B metadata: {cursor1}"
+        );
+
+        let page2 = dispatch_with_context(
+            &state,
+            Request::ListPage {
+                orphans_only: false,
+                workspace: None,
+                limit: 1,
+                cursor: Some(cursor1),
+            },
+            ctx_a,
+        )
+        .await;
+        match page2 {
+            Response::ListPageOk {
+                snapshots,
+                next_cursor,
+            } => {
+                assert_eq!(snapshots.len(), 1);
+                assert!(
+                    next_cursor.is_none(),
+                    "uid A has only 2 snapshots; UID B's snapshots must not extend pagination"
+                );
+            }
+            other => panic!("expected ListPageOk on page 2, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn global_delete_uses_caller_ownership_scope_for_resolution_and_ambiguity() {
+        use chrono::Utc;
+        use ws_ckpt_common::SnapshotMeta;
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws_a1 = temp.path().join("ws-a1");
+        let ws_b1 = temp.path().join("ws-b1");
+        let uid_a = 10_011;
+        let uid_b = 10_012;
+        let meta = SnapshotMeta {
+            message: None,
+            metadata: None,
+            pinned: false,
+            created_at: Utc::now(),
+            missing: false,
+            parent_id: None,
+            child_ids: vec![],
+        };
+
+        let mut idx_a1 = ws_ckpt_common::SnapshotIndex::new(ws_a1.clone());
+        idx_a1.owner_uid = Some(uid_a);
+        idx_a1
+            .snapshots
+            .insert("shared-snap".to_string(), meta.clone());
+
+        let mut idx_b1 = ws_ckpt_common::SnapshotIndex::new(ws_b1.clone());
+        idx_b1.owner_uid = Some(uid_b);
+        idx_b1
+            .snapshots
+            .insert("shared-snap".to_string(), meta.clone());
+
+        let state = Arc::new(DaemonState::new(
+            test_config(),
+            test_backend(),
+            temp.path().join("state"),
+        ));
+        state
+            .register_workspace("ws-a1".to_string(), ws_a1, idx_a1)
+            .unwrap();
+        state
+            .register_workspace("ws-b1".to_string(), ws_b1, idx_b1)
+            .unwrap();
+
+        // Register a second workspace for uid_a with the same snapshot ID -> must report ambiguity.
+        let ws_a2 = temp.path().join("ws-a2");
+        let mut idx_a2 = ws_ckpt_common::SnapshotIndex::new(ws_a2.clone());
+        idx_a2.owner_uid = Some(uid_a);
+        idx_a2.snapshots.insert("shared-snap".to_string(), meta);
+        state
+            .register_workspace("ws-a2".to_string(), ws_a2, idx_a2)
+            .unwrap();
+
+        let ambiguous = dispatch_with_context(
+            &state,
+            Request::Delete {
+                workspace: None,
+                snapshot: "shared-snap".to_string(),
+                force: false,
+            },
+            DispatchContext::new(Some(uid_a)),
+        )
+        .await;
+        assert!(
+            matches!(
+                &ambiguous,
+                Response::Error {
+                    code: ErrorCode::SnapshotNotFound,
+                    message,
+                } if message.contains("multiple workspaces")
+            ),
+            "expected ambiguity error for caller owning two matching workspaces, got {ambiguous:?}"
+        );
+
+        // Meanwhile uid_b owns only ONE workspace with `shared-snap`, so global delete
+        // must NOT fail with "snapshot not found" or "multiple workspaces" due to uid_a's copies.
+        let resp_b = dispatch_with_context(
+            &state,
+            Request::Delete {
+                workspace: None,
+                snapshot: "shared-snap".to_string(),
+                force: false,
+            },
+            DispatchContext::new(Some(uid_b)),
+        )
+        .await;
+        assert!(
+            !matches!(
+                &resp_b,
+                Response::Error { message, .. }
+                    if message.contains("snapshot not found")
+                        || message.contains("multiple workspaces")
+            ),
+            "uid_b's unique snapshot match must resolve cleanly despite uid_a's same-ID snapshots: {resp_b:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_owner_uid_prefers_recorded_owner_and_fails_closed_on_dangling_without_record(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(
+            ws_ckpt_common::DaemonConfig::default(),
+            Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+                dir.path().join("data"),
+                dir.path().join("test.img"),
+            )),
+            dir.path().join("state"),
+        );
+
+        let target = dir.path().join("target-dir");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("ws-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        // 1. Authoritative recorded_owner must take precedence over symlink target ownership.
+        let expected_uid = 424242;
+        let mut idx = ws_ckpt_common::SnapshotIndex::new(link.clone());
+        idx.owner_uid = Some(expected_uid);
+        state
+            .register_workspace("ws-rec".into(), link.clone(), idx)
+            .unwrap();
+        let ws_rec = state.get_by_wsid("ws-rec").unwrap();
+        assert_eq!(workspace_owner_uid(&ws_rec).await, Some(expected_uid));
+
+        // 2. Dangling symlink with no recorded_owner must fail closed (`None`) instead of
+        //    falling back to `path.parent()` ownership.
+        let dangling = dir.path().join("ws-dangling");
+        std::os::unix::fs::symlink(dir.path().join("missing-subvol"), &dangling).unwrap();
+        let mut idx_none = ws_ckpt_common::SnapshotIndex::new(dangling.clone());
+        idx_none.owner_uid = None;
+        state
+            .register_workspace("ws-none".into(), dangling, idx_none)
+            .unwrap();
+        let ws_none = state.get_by_wsid("ws-none").unwrap();
+        assert_eq!(workspace_owner_uid(&ws_none).await, None);
     }
 }

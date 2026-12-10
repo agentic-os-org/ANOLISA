@@ -943,6 +943,10 @@ impl DaemonState {
             anyhow::bail!("workspace registration anchor {path:?} must be a user path outside backend storage");
         }
         index.workspace_path = path.clone();
+        if index.owner_uid.is_none() {
+            use std::os::unix::fs::MetadataExt;
+            index.owner_uid = std::fs::metadata(&path).ok().map(|meta| meta.uid());
+        }
         let mut workspace = WorkspaceState {
             ws_id: ws_id.clone(),
             path: path.clone(),

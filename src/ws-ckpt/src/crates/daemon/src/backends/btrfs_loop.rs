@@ -50,7 +50,12 @@ impl BtrfsLoopBackend {
         subvol_path: &Path,
         snap_dir: &Path,
         backup_owned: &mut bool,
+        verified: Option<&ws_ckpt_common::backend::VerifiedInitTarget>,
     ) -> anyhow::Result<()> {
+        if let Some(expected) = verified {
+            btrfs_common::verify_init_target_identity(Path::new(original_path), expected)?;
+        }
+
         // 1. Create subvolume
         btrfs_common::create_subvolume(subvol_path).await?;
 
@@ -69,10 +74,18 @@ impl BtrfsLoopBackend {
 
         let backup_path = backup_path_for(original_path);
 
+        if let Some(expected) = verified {
+            btrfs_common::verify_init_target_identity(Path::new(original_path), expected)?;
+        }
+
         tokio::fs::rename(original_path, &backup_path)
             .await
             .context("failed to rename original directory to backup")?;
         *backup_owned = true;
+
+        if let Some(expected) = verified {
+            btrfs_common::verify_moved_backup_identity(Path::new(&backup_path), expected)?;
+        }
 
         // 4. rsync migration from backup into subvolume
         let src = format!("{}/", backup_path);
@@ -166,10 +179,26 @@ impl StorageBackend for BtrfsLoopBackend {
         original_path: &str,
         ws_id: &str,
     ) -> anyhow::Result<WorkspaceInfo> {
+        self.init_workspace_verified(original_path, ws_id, None)
+            .await
+    }
+
+    async fn init_workspace_verified(
+        &self,
+        original_path: &str,
+        ws_id: &str,
+        verified: Option<&ws_ckpt_common::backend::VerifiedInitTarget>,
+    ) -> anyhow::Result<WorkspaceInfo> {
+        if let Some(expected) = verified {
+            btrfs_common::verify_init_target_identity(Path::new(original_path), expected)?;
+        }
         recover_orphan_backup(original_path, &self.mount_path.join(ws_id)).await?;
 
         // Resolve symlink to real path to avoid copying the symlink itself
         let resolved = resolve_symlink_path(original_path).await?;
+        if let Some(expected) = verified {
+            btrfs_common::verify_resolved_init_target(&resolved, expected)?;
+        }
         let resolved_str = resolved.to_string_lossy().to_string();
 
         let subvol_path = self.mount_path.join(ws_id);
@@ -185,6 +214,7 @@ impl StorageBackend for BtrfsLoopBackend {
                 &subvol_path,
                 &snap_dir,
                 &mut backup_owned,
+                verified,
             )
             .await
         {

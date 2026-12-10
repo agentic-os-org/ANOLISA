@@ -231,16 +231,28 @@ async fn handle_connection(
     // Decode request
     let request: Request = decode_payload(&payload).context("Failed to decode request")?;
 
-    let peer_cred = stream.peer_cred().ok();
+    let peer_cred = match stream.peer_cred() {
+        Ok(cred) => cred,
+        Err(err) => {
+            let err_resp = Response::Error {
+                code: ErrorCode::IoError,
+                message: format!(
+                    "permission denied: failed to verify Unix peer credentials: {err}"
+                ),
+            };
+            let frame = encode_frame(&err_resp)?;
+            stream.write_all(&frame).await?;
+            anyhow::bail!("Failed to read Unix peer credentials: {err}");
+        }
+    };
     let agent_name = peer_cred
-        .as_ref()
-        .and_then(|cred| cred.pid().map(|p| p as u32))
-        .map(crate::ops_log::detect_agent_name)
+        .pid()
+        .map(|p| crate::ops_log::detect_agent_name(p as u32))
         .unwrap_or_else(|| "user".to_string());
     let ops_name = crate::ops_log::ops_name_from_request(&request);
 
     // Dispatch
-    let context = crate::dispatcher::DispatchContext::new(peer_cred.map(|cred| cred.uid()));
+    let context = crate::dispatcher::DispatchContext::new(Some(peer_cred.uid()));
     let mut response = crate::dispatcher::dispatch_with_context(&state, request, context).await;
 
     let frame = match encode_frame(&response) {
@@ -578,5 +590,112 @@ mod tests {
         )
         .await;
         assert!(matches!(response, Response::Error { message, .. } if message.contains("recover")));
+    }
+
+    #[tokio::test]
+    async fn unix_socket_peer_cred_scopes_unscoped_reads_and_global_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            temp.path().join("data"),
+            temp.path().join("test.img"),
+        ));
+        let state = Arc::new(DaemonState::new(
+            DaemonConfig::default(),
+            backend,
+            temp.path().join("state"),
+        ));
+        let caller_uid = nix::unistd::geteuid().as_raw();
+        let foreign_uid = caller_uid.saturating_add(1000).max(1);
+
+        let own_ws = temp.path().join("ws-own");
+        let foreign_ws = temp.path().join("ws-foreign");
+        std::fs::create_dir(&own_ws).unwrap();
+        std::fs::create_dir(&foreign_ws).unwrap();
+
+        let created_at = chrono::Utc::now();
+        let meta = SnapshotMeta {
+            message: None,
+            metadata: None,
+            pinned: false,
+            created_at,
+            missing: false,
+            parent_id: None,
+            child_ids: vec![],
+        };
+
+        let mut own_index = SnapshotIndex::new(own_ws.clone());
+        own_index.owner_uid = Some(caller_uid);
+        own_index.snapshots.insert("snap-own".into(), meta.clone());
+        state
+            .register_workspace("ws-own".into(), own_ws, own_index)
+            .unwrap();
+
+        let mut foreign_index = SnapshotIndex::new(foreign_ws.clone());
+        foreign_index.owner_uid = Some(foreign_uid);
+        foreign_index
+            .snapshots
+            .insert("snap-foreign".into(), meta.clone());
+        state
+            .register_workspace("ws-foreign".into(), foreign_ws, foreign_index)
+            .unwrap();
+
+        // 1. Read-only global config queries remain accessible over real Unix socket.
+        assert!(matches!(
+            exchange(&state, Request::Config).await,
+            Response::ConfigOk { .. }
+        ));
+        assert!(matches!(
+            exchange(&state, Request::ConfigOverview).await,
+            Response::ConfigOverviewOk { .. }
+        ));
+
+        // 2. Unscoped List and ListOrphans use real peer_cred() to scope non-root callers.
+        let list_resp = exchange(
+            &state,
+            Request::List {
+                workspace: None,
+                format: None,
+            },
+        )
+        .await;
+        let Response::ListOk { snapshots } = list_resp else {
+            panic!("expected ListOk, got {list_resp:?}");
+        };
+        assert!(snapshots.iter().any(|s| s.id == "snap-own"));
+        if caller_uid != 0 {
+            assert!(
+                !snapshots.iter().any(|s| s.id == "snap-foreign"),
+                "non-root peer_cred must exclude foreign snapshots: {snapshots:?}"
+            );
+        }
+
+        let orphans_resp = exchange(&state, Request::ListOrphans { workspace: None }).await;
+        assert!(matches!(orphans_resp, Response::ListOk { .. }));
+
+        if caller_uid != 0 {
+            // 3. Non-root ReloadGlobalConfig and foreign-workspace access return PermissionDenied.
+            let reload_resp = exchange(&state, Request::ReloadGlobalConfig).await;
+            assert!(matches!(
+                reload_resp,
+                Response::Error {
+                    code: ErrorCode::PermissionDenied,
+                    ..
+                }
+            ));
+            let foreign_status = exchange(
+                &state,
+                Request::Status {
+                    workspace: Some("ws-foreign".into()),
+                },
+            )
+            .await;
+            assert!(matches!(
+                foreign_status,
+                Response::Error {
+                    code: ErrorCode::PermissionDenied,
+                    ..
+                }
+            ));
+        }
     }
 }
