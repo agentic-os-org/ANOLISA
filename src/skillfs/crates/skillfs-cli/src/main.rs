@@ -191,13 +191,18 @@ struct Cli {
 ///
 /// `--verbose` selects `debug`. Otherwise `RUST_LOG` is honored, as the
 /// container entrypoint and Kubernetes manifest document; when it is unset
-/// or cannot be parsed the level stays `info`.
+/// or cannot be parsed the level stays `info`. An empty value, or one that
+/// parses to zero directives (e.g. `RUST_LOG=,`), keeps ERROR logs instead
+/// of silencing the logger entirely, so failures stay visible.
 fn log_filter(verbose: bool) -> tracing_subscriber::EnvFilter {
     use tracing_subscriber::EnvFilter;
     if verbose {
         return EnvFilter::new("debug");
     }
-    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
+    EnvFilter::builder()
+        .with_default_directive(tracing_subscriber::filter::LevelFilter::ERROR.into())
+        .try_from_env()
+        .unwrap_or_else(|_| EnvFilter::new("info"))
 }
 
 #[derive(Subcommand)]
@@ -3015,6 +3020,8 @@ async fn cmd_validate(
             }
         }
     }
+
+    debug!(total, success, degraded, failed, "validation finished");
 
     (Ok(()), failed > 0)
 }
