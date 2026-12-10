@@ -54,7 +54,7 @@ pub(crate) fn prompt_counts(
     counts
 }
 
-/// Builds the SDK registration ceiling for a configured builtin profile set.
+/// Builds the SDK registration ceiling for a configured profile set.
 ///
 /// # Errors
 /// Rejects absent profiles or declarations outside the SDK integration surface.
@@ -63,8 +63,21 @@ pub fn instrumentation_capabilities(
 ) -> Result<AdapterCapabilities> {
     let source = instrumentation::source(profiles, catalog::SDK.name)
         .map_err(|error| error.to_string())?
-        .ok_or("SDK target requires configured builtin instrumentation profiles")?;
-    let capabilities = instrumentation::capabilities(&source);
+        .ok_or("SDK target requires configured instrumentation profiles")?;
+    sdk_capabilities(&source)
+}
+
+/// Validate the configured Source against the installed SDK integration.
+///
+/// # Errors
+/// Rejects non-SDK sources and unsupported effects.
+pub fn sdk_capabilities(
+    source: &aw_contracts::source::SourceCapability,
+) -> Result<AdapterCapabilities> {
+    if source.adapter() != catalog::SDK.name {
+        return Err("instrumentation requires the SDK adapter".into());
+    }
+    let capabilities = instrumentation::capabilities(source);
     crate::adapters::sdk::validate_capabilities(&capabilities)?;
     Ok(capabilities)
 }

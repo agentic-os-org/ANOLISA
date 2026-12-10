@@ -4,6 +4,28 @@
 
 `aw.yaml` holds Agent entrypoints, Providers and tool rules. Complete [Quickstart](index.md) first; this page reuses `AW_HOME`, `AW_PREFIX` and `AW_QODER`.
 
+## Pin application tool functions
+
+For an `adapter: sdk` target, declare each custom JSON instrumentation profile
+under `spec.agents.<target>.sdk.profile_files`. Supply an absolute path without
+symlinks and the lowercase SHA-256 of the complete file, including whitespace.
+Keep the regular file at mode `0400` or `0600`, owned by the user running AW,
+and at most 1 MiB. The complete generated bootstrap also has a 1 MiB limit.
+Keep the file available to the CLI and Service for later admissions.
+
+```yaml
+sdk:
+  profile_files:
+    - path: /opt/app/profiles/tools.json
+      sha256: "<output of sha256sum for tools.json>"
+```
+
+Set `origin: custom` in the profile and pin each declared function with
+`code_sha256`. A target accepts up to 16 builtin and custom profiles combined,
+all for one runtime, with distinct IDs and functions. Native framework targets
+retain their own tool hooks. See [SDK deployment](../../../developer-guide/en/aw/deployment/native-sdk.md#custom-function-fingerprints)
+for the fingerprint commands and startup checks.
+
 ## Choose capabilities
 
 Install the selected Provider first. Set `AW_TEMPLATE_DIR` to its unpacked

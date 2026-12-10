@@ -46,6 +46,9 @@ const ERR_REPLACE_RES: &str = "result replacement must be the last applicable en
 /// Pure Hook Source resolution failures without configuration values in diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveError {
+    /// Explicitly configured instrumentation could not be admitted.
+    #[error(transparent)]
+    Profile(AdmissionError),
     /// Desired configuration or target requirement projection failed.
     #[error(transparent)]
     Configuration(#[from] aw_config::Error),
@@ -399,7 +402,8 @@ pub fn resolve_shadow_preflight(
         }
     }
 
-    let source = match crate::instrumentation::admitted_source(agent, target, caps)? {
+    let profiles = crate::instrumentation::Profiles::load(config, target)?;
+    let source = match crate::instrumentation::admitted_source(&profiles, caps)? {
         Some(source) => source,
         None => source_from_adapter(caps).map_err(|_| Reject(ERR_SURF))?,
     };

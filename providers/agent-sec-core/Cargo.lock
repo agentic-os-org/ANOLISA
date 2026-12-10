@@ -95,6 +95,7 @@ dependencies = [
  "aw-contracts",
  "aw-provider",
  "libc",
+ "rustix",
  "serde_json",
  "sha2",
  "thiserror",

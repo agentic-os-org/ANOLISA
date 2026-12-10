@@ -98,6 +98,29 @@ pub fn config_revision(bytes: &[u8]) -> String {
 /// directories. An existing state directory is checked later, before connection.
 pub fn resolve(bytes: &[u8], runtime_dir: Option<&Path>) -> Result<ServicePaths> {
     let configuration = aw_config::Validator::new()?.parse(bytes)?;
+    resolve_paths(&configuration, config_revision(bytes), runtime_dir)
+}
+
+/// Resolve a deployment endpoint from the exact candidate used for its descriptor.
+///
+/// # Errors
+/// Rejects invalid service paths and unsafe runtime directories.
+pub fn resolve_candidate(
+    candidate: &aw_core::admission::PolicyCandidate,
+    runtime_dir: Option<&Path>,
+) -> Result<ServicePaths> {
+    resolve_paths(
+        candidate.configuration(),
+        candidate.revision().into(),
+        runtime_dir,
+    )
+}
+
+fn resolve_paths(
+    configuration: &aw_config::Configuration,
+    revision: String,
+    runtime_dir: Option<&Path>,
+) -> Result<ServicePaths> {
     let daemon = &configuration.as_value()["spec"]["daemon"];
     let field = |name: &str| {
         daemon[name]
@@ -106,7 +129,6 @@ pub fn resolve(bytes: &[u8], runtime_dir: Option<&Path>) -> Result<ServicePaths>
     };
     let state = field("state_dir")?;
     let endpoint = field("endpoint")?;
-    let revision = config_revision(bytes);
     let (state_dir, namespace) = match (state, endpoint) {
         ("auto", "auto") => {
             let namespace = match runtime_dir {

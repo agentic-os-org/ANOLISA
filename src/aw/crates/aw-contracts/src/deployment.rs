@@ -39,7 +39,7 @@ pub fn sdk_effects(event: &str) -> Option<&'static [&'static str]> {
 pub struct InstrumentationBinding {
     /// Language runtime of the process binding.
     pub runtime: Runtime,
-    /// SHA-256 of each profile's canonical JSON bytes, indexed by builtin ID.
+    /// SHA-256 by profile ID, over canonical builtin JSON or the exact custom file bytes.
     pub profiles: BTreeMap<String, String>,
     /// Supported effects per semantic Hook.
     pub events: BTreeMap<String, Vec<String>>,

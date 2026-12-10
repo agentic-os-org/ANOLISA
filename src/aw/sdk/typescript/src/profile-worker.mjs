@@ -1,12 +1,34 @@
 /** The synchronous JS surface blocks the application thread while AW RPC runs here. */
-import { parentPort, workerData } from "node:worker_threads";
+import { once } from "node:events";
+import { MessageChannel, parentPort, workerData } from "node:worker_threads";
 import {
   openProfileConnection,
   packProfileError,
+  unpackProfileError,
 } from "./profile-connection.mjs";
 
 const startup = new AbortController();
-const opening = openProfileConnection(workerData, startup.signal);
+const { options, checks, wake } = workerData;
+function notify() {
+  Atomics.add(wake, 0, 1);
+  Atomics.notify(wake, 0);
+}
+
+async function checkInstalled() {
+  const { port1, port2 } = new MessageChannel();
+  try {
+    checks.postMessage(port2, [port2]);
+    notify();
+    const [error] = await once(port1, "message", {
+      signal: AbortSignal.timeout(options.session.timeoutMs),
+    });
+    if (error) throw unpackProfileError(error);
+  } finally {
+    port1.close();
+  }
+}
+
+const opening = openProfileConnection(options, startup.signal, checkInstalled);
 opening.catch(() => {});
 const requests = new Map();
 const status = (session) => session && {
@@ -47,10 +69,7 @@ parentPort.on("message", async ({ operation, args, port, wait }) => {
   } catch (error) {
     port.postMessage({ error: packProfileError(error) });
   } finally {
-    if (wait) {
-      Atomics.store(wait, 0, 1);
-      Atomics.notify(wait, 0);
-    }
+    if (wait) notify();
     port.close();
   }
 });

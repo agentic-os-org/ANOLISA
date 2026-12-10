@@ -107,6 +107,7 @@ export class Instance {
             key,
             target: o.target,
             capabilities: o.capabilities,
+            ...(o.profileDigests && { profile_digests: o.profileDigests }),
             cwd: this.cwd,
             environment: this.environment,
             ...(o.config === undefined ? {} : { config: o.config }),
@@ -135,6 +136,7 @@ export class Instance {
       this.pending.handle = result.handle;
       if ((await o.install(result.routes)) !== true)
         throw new AwError("ready_not_confirmed");
+      await o.checkInstalled?.();
       if (this.closed) throw new AwError("instance_closed");
       const ready = await call({
         method: "registration",

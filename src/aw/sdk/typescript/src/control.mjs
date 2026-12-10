@@ -165,9 +165,10 @@ export class Controller {
       if (request.intent === "attach") {
         instance.confirmControl = (connection) =>
           this.acknowledge(request, connection.handle);
-        if (instance.state === "ready")
+        if (instance.state === "ready") {
+          await instance.options.checkInstalled?.();
           await this.acknowledge(request, instance.connection.handle);
-        else if (!(await instance.connect())) return;
+        } else if (!(await instance.connect())) return;
         this.enabled = true;
       } else {
         if ([...instance.tasks].some((task) => !task.closed && !task.fallback))

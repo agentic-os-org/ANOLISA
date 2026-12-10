@@ -1,6 +1,6 @@
 //! Offline SDK deployment compilation using existing Hook capability admission.
 
-use crate::admission::{AdapterCapabilities, AdmissionEngine, AdmissionError};
+use crate::admission::{AdapterCapabilities, AdmissionEngine, AdmissionError, PolicyCandidate};
 use aw_contracts::deployment::VERSION;
 pub use aw_contracts::deployment::{Availability, DeploymentDescriptor};
 use serde_json::json;
@@ -71,7 +71,8 @@ pub fn compile_with_options(
     availability: Availability,
     options: CompileOptions,
 ) -> Result<DeploymentDescriptor, DescriptorError> {
-    compile_at(bytes, target, capabilities, availability, options, None)
+    let candidate = AdmissionEngine::new()?.preflight(bytes, target, capabilities)?;
+    from_candidate(&candidate, availability, options, None)
 }
 
 /// Compiles configured SDK profiles for the endpoint already resolved by the launcher.
@@ -85,25 +86,26 @@ pub fn compile_for_endpoint(
     availability: Availability,
     endpoint: &Path,
 ) -> Result<DeploymentDescriptor, DescriptorError> {
-    compile_at(
-        bytes,
-        target,
-        capabilities,
+    let candidate = AdmissionEngine::new()?.preflight(bytes, target, capabilities)?;
+    from_candidate(
+        &candidate,
         availability,
         CompileOptions::default(),
         Some(endpoint),
     )
 }
 
-fn compile_at(
-    bytes: &[u8],
-    target: &str,
-    capabilities: AdapterCapabilities,
+/// Derive deployment hints from the same admission that supplies the SDK payload.
+///
+/// # Errors
+/// Rejects unavailable endpoints, conflicting availability or invalid hints.
+pub fn from_candidate(
+    candidate: &PolicyCandidate,
     availability: Availability,
     options: CompileOptions,
     resolved_endpoint: Option<&Path>,
 ) -> Result<DeploymentDescriptor, DescriptorError> {
-    let candidate = AdmissionEngine::new()?.preflight(bytes, target, capabilities)?;
+    let target = candidate.target();
     let config = candidate.configuration();
     let spec = &config.as_value()["spec"];
     let requirements =
@@ -143,11 +145,8 @@ fn compile_at(
     if aw_config::direct_model_transport(&spec["agents"][target]) {
         value["model_transport"] = serde_json::json!("direct");
     }
-    let configured = aw_config::instrumentation::profiles(target, &spec["agents"][target])
-        .map_err(AdmissionError::Configuration)?;
-    if let Some(source) = crate::instrumentation::source(&configured, &profile.adapter)? {
-        value["instrumentation_profiles"] =
-            json!(crate::instrumentation::binding(&configured, &source)?);
+    if let Some(binding) = candidate.profiles().binding() {
+        value["instrumentation_profiles"] = json!(binding);
     }
     let hosts = aw_config::plaintext_http_hosts(&spec["agents"][target]);
     if !hosts.is_empty() {

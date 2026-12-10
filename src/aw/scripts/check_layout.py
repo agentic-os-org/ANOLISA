@@ -60,6 +60,7 @@ def structure(metadata: dict, root: Path) -> None:
         "aw-contracts": {"jsonschema", "serde", "serde_json", "sha2", "thiserror"},
         "aw-core": {
             "aw-config", "aw-contracts", "aw-provider", "serde_json", "sha2", "thiserror",
+            "rustix", "tempfile",  # Safe profile file opens and private test directories.
             "libc",  # Read-only Journal open flags; Core still forbids unsafe code.
         },
         "aw-config": {"aw-contracts", "jsonschema", "serde", "serde_json", "serde_yaml_ng", "thiserror"},

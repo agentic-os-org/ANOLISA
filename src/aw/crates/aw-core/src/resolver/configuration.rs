@@ -33,9 +33,10 @@ pub fn resolve_configuration(
             validate_boolean_effects(step).map_err(ResolveError::Requirement)?;
         }
     }
-    let configured = aw_config::instrumentation::profiles(target, agent)?;
-    let configured = crate::instrumentation::source(&configured, adapter)?;
-    validate_candidates(adapter, sources, configured.as_ref())?;
+    let configured =
+        crate::instrumentation::Profiles::load(config, target).map_err(ResolveError::Profile)?;
+    let configured = configured.source();
+    validate_candidates(adapter, sources, configured)?;
     let boundary = aw_config::instrumentation::ToolBoundary::for_adapter(adapter)?;
     let candidates: Vec<_> = sources
         .iter()
@@ -44,7 +45,7 @@ pub fn resolve_configuration(
                 || !boundary.owns_client(source.source_id())
         })
         .cloned()
-        .chain(configured)
+        .chain(configured.cloned())
         .collect();
     resolve_candidates(target, adapter, &reqs, &candidates)
 }

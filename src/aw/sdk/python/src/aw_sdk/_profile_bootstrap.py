@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import hashlib
+import stat
 
-from aw_sdk._profile_eval import parse_profile
-from aw_sdk.deployment import SDK_PROFILE, load_descriptor, read_file
+from aw_sdk._profile_eval import MAX_PROFILE_BYTES
+from aw_sdk.deployment import SDK_PROFILE, _read_file, load_descriptor
 from aw_sdk.profile_source import ProfileSource, SessionIdentity
 from aw_sdk.transport import AwError
 
@@ -26,7 +26,7 @@ async def bootstrap_profile(
     target. AW Service supplies the active policy. Wrap the business request
     in `async with profile.request()` or supply its SDK SourceSession to
     `profile.request(session)`. Await teardown before stopping the loop.
-    If required startup fails after installation, stop the application. Its
+    If required activation fails after verification, stop the application. Its
     installed entry points stay guarded until explicit teardown or process exit.
     """
     descriptor = load_descriptor(
@@ -35,18 +35,16 @@ async def bootstrap_profile(
         SDK_PROFILE,
         target,
     )
-    document = read_file(profile_file)
-    if "instrumentation_profiles" in descriptor:
-        profile = parse_profile(document)
-        configured_payload({profile["id"]: document.decode()}, descriptor)
-    source = ProfileSource.probe(
+    document, mode = _read_file(profile_file, MAX_PROFILE_BYTES)
+    binding = descriptor.get("instrumentation_profiles")
+    if binding and stat.S_IMODE(mode) not in (0o400, 0o600):
+        raise AwError("source_profile_binding_mismatch")
+    source = ProfileSource.for_deployment(
         document,
         availability=descriptor["availability"],
         session_id_context=session_id_context,
+        binding=binding,
     )
-    verify_capabilities(source, descriptor)
-    source.install()
-    source.verify()
     await source.activate(
         endpoint=descriptor["endpoint"],
         target=descriptor["target"],
@@ -54,35 +52,3 @@ async def bootstrap_profile(
         timeout_ms=timeout_ms,
     )
     return source
-
-
-def configured_payload(documents: object, descriptor: dict) -> tuple[str, ...]:
-    binding = descriptor.get("instrumentation_profiles")
-    if (
-        not binding
-        or binding["runtime"] != "python"
-        or not isinstance(documents, dict)
-        or documents.keys() != binding["profiles"].keys()
-    ):
-        raise AwError("source_profile_binding_mismatch")
-    for name, document in documents.items():
-        if (
-            not isinstance(document, str)
-            or hashlib.sha256(document.encode()).hexdigest()
-            != binding["profiles"][name]
-        ):
-            raise AwError("source_profile_binding_mismatch")
-        profile = parse_profile(document)
-        if profile["id"] != name or profile["origin"] != "builtin":
-            raise AwError("source_profile_binding_mismatch")
-    return tuple(documents[name] for name in sorted(documents))
-
-
-def verify_capabilities(source: ProfileSource, descriptor: dict) -> None:
-    if binding := descriptor.get("instrumentation_profiles"):
-        for key in ("events", "failure_actions"):
-            if {event: set(effects) for event, effects in binding[key].items()} != {
-                event: set(effects)
-                for event, effects in source._capabilities.get(key, {}).items()
-            }:
-                raise AwError("source_profile_binding_mismatch")

@@ -83,6 +83,7 @@ export class ProfileSource {
     options?: ProfileProbeOptions,
   ): Promise<ProfileSource>;
   install(): this;
+  /** Load custom targets and verify their wrappers. Builtins may load later. */
   verify(): Promise<this>;
   activate(options: ProfileActivationOptions): Promise<this>;
   teardown(timeoutMs?: number): Promise<void>;

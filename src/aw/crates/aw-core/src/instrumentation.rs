@@ -1,4 +1,7 @@
-//! Project a verified builtin profile binding onto the public SDK wire ceiling.
+//! Project a verified profile binding onto the public SDK wire ceiling.
+
+mod files;
+pub use files::Profiles;
 
 use crate::admission::{AdapterCapabilities, AdmissionError};
 use aw_contracts::{
@@ -82,7 +85,7 @@ pub fn source(
                     && !hook.failure_actions.contains(&FailureAction::Block)))
         {
             return Err(Error::Invariant(
-                "Python builtin profile lacks an implied SDK failure action",
+                "Python profile lacks an implied SDK failure action",
             ));
         }
         hook.failure_actions
@@ -136,46 +139,52 @@ pub fn capabilities(source: &SourceCapability) -> AdapterCapabilities {
     }
 }
 
-/// Binds canonical compiled profile digests to the projected SDK surface.
+/// Bind canonical in-memory profiles to their projected Hook surface.
 ///
 /// # Errors
-/// Returns a contract error for invalid canonical profile bytes.
+/// Rejects empty inputs or invalid canonical profile bytes.
 pub fn binding(
     profiles: &[&InstrumentationProfile],
     source: &SourceCapability,
 ) -> Result<InstrumentationBinding, Error> {
+    let runtime = profiles
+        .first()
+        .ok_or(Error::Invariant("empty profile binding"))?
+        .runtime();
+    let digests = profiles
+        .iter()
+        .map(|profile| {
+            Ok((
+                profile.id().to_owned(),
+                format!("{:x}", Sha256::digest(profile.to_canonical_bytes()?)),
+            ))
+        })
+        .collect::<Result<_, Error>>()?;
+    Ok(bind_digests(runtime, digests, source))
+}
+
+fn bind_digests(
+    runtime: Runtime,
+    profiles: BTreeMap<String, String>,
+    source: &SourceCapability,
+) -> InstrumentationBinding {
     let caps = capabilities(source);
-    Ok(InstrumentationBinding {
-        runtime: profiles
-            .first()
-            .ok_or(Error::Invariant("empty profile binding"))?
-            .runtime(),
-        profiles: profiles
-            .iter()
-            .map(|profile| {
-                Ok((
-                    profile.id().to_owned(),
-                    format!("{:x}", Sha256::digest(profile.to_canonical_bytes()?)),
-                ))
-            })
-            .collect::<Result<_, Error>>()?,
+    InstrumentationBinding {
+        runtime,
+        profiles,
         events: caps.events,
         failure_actions: caps.failure_actions,
-    })
+    }
 }
 
 pub(crate) fn admitted_source(
-    agent: &serde_json::Value,
-    target: &str,
+    profiles: &Profiles,
     offered: &AdapterCapabilities,
 ) -> Result<Option<SourceCapability>, AdmissionError> {
-    let profiles = aw_config::instrumentation::profiles(target, agent)?;
-    let Some(source) = source(&profiles, &offered.adapter)
-        .map_err(|_| AdmissionError::Rejected("invalid builtin instrumentation capability"))?
-    else {
+    let Some(source) = profiles.source() else {
         return Ok(None);
     };
-    let ceiling = capabilities(&source);
+    let ceiling = capabilities(source);
     let subset = |values: &BTreeMap<String, Vec<String>>,
                   allowed: &BTreeMap<String, Vec<String>>| {
         values.iter().all(|(event, effects)| {
@@ -184,7 +193,8 @@ pub(crate) fn admitted_source(
                 .is_some_and(|supported| effects.iter().all(|effect| supported.contains(effect)))
         })
     };
-    if offered.version != ceiling.version
+    if offered.adapter != ceiling.adapter
+        || offered.version != ceiling.version
         || offered.entrypoint != ceiling.entrypoint
         || offered.post_permission
         || !subset(&offered.events, &ceiling.events)
