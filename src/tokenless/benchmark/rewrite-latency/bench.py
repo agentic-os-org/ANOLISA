@@ -193,11 +193,35 @@ def fingerprint(plugin: Path) -> dict:
 def benchmark(
     variants: dict[str, Path], cwd: Path, samples: int, warmup: int, seed: int
 ) -> dict:
+    # Child processes resolve relative PATH entries from the benchmark cwd.
+    inherited_path = os.pathsep.join(
+        str(cwd / directory) for directory in os.get_exec_path()
+    )
+    # The shared launcher calls dirname and the macOS launcher calls uname.
+    hook_programs = {
+        name: shutil.which(name, path=inherited_path)
+        for name in ("bash", "python3", "dirname", "uname")
+    }
+    for name in ("bash", "python3"):
+        if hook_programs[name] is None:
+            raise ValueError(f"the Hook benchmark requires {name} on PATH")
+
+    variant_paths = {}
+    for label, plugin in variants.items():
+        variant_path = os.pathsep.join((str(plugin / "bin"), inherited_path))
+        for name, program in hook_programs.items():
+            selected = shutil.which(name, path=variant_path)
+            if selected != program:
+                raise ValueError(
+                    f"{label}: staged bin selects {name} at {selected}, expected {program}"
+                )
+        variant_paths[label] = variant_path
+
     report = {
         "platform": platform.platform(),
         "machine": platform.machine(),
         "python": sys.version,
-        "hook_python": shutil.which("python3"),
+        "hook_python": hook_programs["python3"],
         "cwd": str(cwd),
         "samples": samples,
         "warmup": warmup,
@@ -219,7 +243,7 @@ def benchmark(
             env = {
                 **os.environ,
                 "QODER_PLUGIN_ROOT": str(plugin),
-                "PATH": str(plugin / "bin") + os.pathsep + os.environ.get("PATH", ""),
+                "PATH": variant_paths[label],
                 "TOKENLESS_DATA_DIR": str(state),
                 "TOKENLESS_STATS_DB": str(state / "stats.db"),
                 "TOKENLESS_STASH_DB": str(state / "stash.db"),

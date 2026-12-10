@@ -64,8 +64,10 @@ Statistics are enabled and SLS is disabled. One call ID per case and entrypoint
 keeps state cardinality constant.
 Existing RTK and project configuration is read; a configuration that changes
 the expected actions will make the benchmark fail rather than measure another
-path. The Bash launcher selects `python3` from `PATH`; keep it unchanged across
-variants. The full QwenWork launcher requires macOS.
+path. The benchmark resolves Hook commands on `PATH` from `--cwd` and records
+the selected `python3` in the report. Before sampling, it rejects a staged `bin`
+directory that changes the lookup of `bash`, `python3`, `dirname`, or `uname`.
+The full QwenWork launcher requires macOS.
 
 Warmup invocations are excluded. A seeded shuffle interleaves variants, cases
 and entrypoints to reduce order effects. Reports contain every measured sample,
