@@ -677,6 +677,69 @@ fn compound_secret_field_names_are_detected() {
 }
 
 #[test]
+fn json_serialized_secret_fields_are_detected_and_redacted() {
+    // Hosts pass structured tool input to the scanner as json.dumps() text,
+    // so the field name is quoted and nested values use escaped quotes.
+    let scanner = PiiScanner::new().unwrap();
+    for (input, secret) in [
+        (r#"{"password":"MySuperSecret123!"}"#, "MySuperSecret123!"),
+        (r#"{"password": "MySuperSecret123!"}"#, "MySuperSecret123!"),
+        (
+            r#"{"db_password":"replica-auth-secret9"}"#,
+            "replica-auth-secret9",
+        ),
+        (
+            r#"{"client_secret":"prod_9f86d081884c7d65"}"#,
+            "prod_9f86d081884c7d65",
+        ),
+        (
+            r#"{"content":"password=\"MySuperSecret123!\""}"#,
+            "MySuperSecret123!",
+        ),
+        (
+            r#"{\"auth_token\":\"neutralAlphanumeric12\"}"#,
+            "neutralAlphanumeric12",
+        ),
+        ("{'password': 'MySuperSecret123!'}", "MySuperSecret123!"),
+    ] {
+        let report = scanner
+            .scan(
+                input,
+                &PiiScanOptions {
+                    redact_output: true,
+                    ..PiiScanOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(report.summary.coverage.status, CoverageStatus::Complete);
+        assert_eq!(report.verdict, Verdict::Deny, "{input}");
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.pii_type == "generic_secret_field"),
+            "generic_secret_field: {input}"
+        );
+        assert!(!report.redacted_text.unwrap().contains(secret), "{input}");
+    }
+    for input in [
+        r#"{"password":"","token":null,"secret":false}"#,
+        r#"{"password":"short"}"#,
+        r#"{"token_count":"123456789012345"}"#,
+        r#"{"note":"reset the password","value":"abcdefghijklmnop"}"#,
+    ] {
+        let report = scanner.scan(input, &PiiScanOptions::default()).unwrap();
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.pii_type == "generic_secret_field"),
+            "unexpected secret field: {input}"
+        );
+    }
+}
+
+#[test]
 fn github_pat_candidates_past_the_bounded_tail_keep_full_spans() {
     // The candidate tail is capped so rejected prefixes rescan a bounded
     // span; accepted candidates still extend to the token's word boundary,
