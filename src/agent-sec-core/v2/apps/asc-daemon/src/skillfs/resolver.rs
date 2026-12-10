@@ -27,15 +27,17 @@ pub(super) struct Resolver {
 
 impl Resolver {
     pub fn manages(&self, identity: &SkillIdentity) -> bool {
-        self.mounts.iter().any(|mount| {
-            [&mount.canonical_root, &mount.live_root]
-                .iter()
-                .any(|root| {
-                    identity.path().strip_prefix(root).is_ok_and(|relative| {
-                        relative.as_os_str().is_empty() || validate_relative(relative).is_ok()
-                    })
-                })
-        })
+        self.mounts
+            .iter()
+            .any(|mount| mount_contains(mount, identity))
+    }
+
+    /// The authenticated peer UID owning every Skill exposed by the covering mount.
+    pub fn owner_uid(&self, identity: &SkillIdentity) -> Option<u32> {
+        self.mounts
+            .iter()
+            .find(|mount| mount_contains(mount, identity))
+            .map(|mount| mount.peer_uid)
     }
 
     pub fn resolve(
@@ -99,6 +101,16 @@ impl Resolver {
             "notify path is outside configured mounts",
         ))
     }
+}
+
+fn mount_contains(mount: &Mount, identity: &SkillIdentity) -> bool {
+    [&mount.canonical_root, &mount.live_root]
+        .iter()
+        .any(|root| {
+            identity.path().strip_prefix(root).is_ok_and(|relative| {
+                relative.as_os_str().is_empty() || validate_relative(relative).is_ok()
+            })
+        })
 }
 
 fn validate_relative(path: &Path) -> Result<(), SkillFsError> {

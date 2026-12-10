@@ -603,6 +603,7 @@ mod tests {
         let config = SkillSecConfig {
             state_dir: state,
             managed_skill_dirs: vec![ManagedSkillDir::new(&skill).unwrap()],
+            ownership_isolation: false,
             default_skill_dirs: Vec::new(),
         };
         let service =
