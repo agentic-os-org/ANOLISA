@@ -141,6 +141,9 @@ cargo run -p skillfs -- list /path/to/skills
 # Generate or inspect skillfs-views.toml.
 cargo run -p skillfs -- classify /path/to/skills
 
+# Preview effective view changes against a candidate config.
+cargo run -p skillfs -- classify /path/to/skills --diff /path/to/candidate.toml
+
 # Explain source precedence and views without mounting.
 cargo run -p skillfs -- explain --config /path/to/skillfs-mount.toml
 
