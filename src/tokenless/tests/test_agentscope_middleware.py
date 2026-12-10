@@ -578,6 +578,47 @@ class MiddlewareTest(unittest.IsolatedAsyncioTestCase):
         result = await self.middleware.retrieve_tool.call(marker.upper(), self.agent.state)
         self.assertEqual(result.content[0].text, "payload")
 
+    async def test_retrieve_reports_missing_or_invalid_context(self) -> None:
+        marker = "0123456789abcdef01234567"
+        self.middleware.sdk.retrieve = mock.AsyncMock()
+        contexts = (
+            None,
+            [],
+            {},
+            {"anolisa_tokenless": None},
+            {"anolisa_tokenless": {"visible_markers": [marker]}},
+            {"anolisa_tokenless": {"agent_id": "agent-2", "visible_markers": None}},
+            {"anolisa_tokenless": {"agent_id": "agent-2", "visible_markers": marker}},
+            {"anolisa_tokenless": {"agent_id": "agent-2", "visible_markers": [[]]}},
+        )
+        for context in contexts:
+            with self.subTest(context=context):
+                state = types.SimpleNamespace(session_id="new-session", middle_context=context)
+                result = await self.middleware.retrieve_tool.call(marker, state)
+                self.assertEqual(result.state, _ResultState.ERROR)
+                self.assertIn("Tokenless retrieval context", result.content[0].text)
+        self.middleware.sdk.retrieve.assert_not_awaited()
+
+    async def test_retrieve_keeps_initialized_legacy_session_state(self) -> None:
+        marker = "0123456789abcdef01234567"
+        state = types.SimpleNamespace(session_id="legacy-session")
+        agent = types.SimpleNamespace(name="legacy-agent", state=state)
+        self.middleware.sdk.before_model = mock.AsyncMock(
+            return_value=types.SimpleNamespace(visible_markers=frozenset({marker}), tools=())
+        )
+        self.middleware.sdk.retrieve = mock.AsyncMock(
+            return_value=core.RetrieveResponse(hash=marker, payload="legacy payload")
+        )
+        await self.middleware.on_model_call(
+            agent, {"tools": [], "messages": []}, mock.AsyncMock()
+        )
+
+        result = await self.middleware.retrieve_tool.call(marker, state)
+        request = self.middleware.sdk.retrieve.await_args.args[0]
+        self.assertEqual(request.visible_markers, frozenset({marker}))
+        self.assertEqual(request.attribution, core.Attribution("legacy-agent", "legacy-session"))
+        self.assertEqual(result.content[0].text, "legacy payload")
+
     async def test_retrieve_response_bypasses_post_tool(self) -> None:
         async def post_tool(_request):
             raise AssertionError("Retrieve output reached PostTool")
