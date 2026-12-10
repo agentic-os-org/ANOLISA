@@ -542,6 +542,10 @@ Plugin 在 Hermes 新会话中生效。重启 Hermes 后可执行返回 JSON 或
 信封字段的失败 Shell 命令，Hermes 会转发 `exit_code`，由 Core 执行大体积
 错误日志压缩并保留关键诊断事实。
 
+卸载会禁用插件并移除安装时创建的 `plugin.yaml` 和 `__init__.py` 链接。插件目录里的其他文件会保留。
+如果其中一项已被替换，或失效链接指向另一个安装前缀，卸载会在禁用插件前停止。请检查提示中的路径，
+将需要保留的本地修改移到其他位置后重试。再次启用前，Hermes 的 `plugins.disabled` 中可能仍有 `tokenless`。
+
 ### Qoder
 
 Qoder IDE 和 qodercli 可能缓存 Plugin 配置。启用或升级后应完全重启 IDE。若出现旧 Hook 路径错误，参阅[Qoder Plugin 缓存问题](troubleshooting.md#qoder-plugin-缓存问题)。

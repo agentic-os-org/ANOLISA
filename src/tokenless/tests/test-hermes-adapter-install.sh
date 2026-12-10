@@ -92,7 +92,8 @@ for dry_run in 0 1; do
 done
 rm "$dst/plugin.yaml"
 ln -s missing "$dst/plugin.yaml"
-if bash "$uninstaller"; then exit 1; fi
+if output="$(bash "$uninstaller" 2>&1)"; then exit 1; fi
+[[ "$output" == *"points to missing; expected $src/plugin.yaml"* ]]
 [[ "$(readlink "$dst/plugin.yaml")" == missing && ! -e "$HERMES_HOME/cli-calls" ]]
 rm "$dst/plugin.yaml" "$dst/.notes" "$src/__init__.py"
 # The installer used an absolute symlink. It is still ours if its source vanished.
@@ -102,3 +103,18 @@ HERMES_BIN="$sandbox/no-cli" bash "$uninstaller"
 ln -s "$sandbox/other-plugin" "$dst"
 if bash "$uninstaller"; then exit 1; fi
 [[ -L "$dst" && ! -e "$HERMES_HOME/cli-calls" ]]
+
+# Another writer can keep the directory alive after the last owned link is gone.
+rm "$dst"
+touch "$src/__init__.py"
+bash "$installer"
+mkdir -p "$HOME/.local/bin"
+cat > "$HOME/.local/bin/rmdir" <<'STUB'
+#!/bin/sh
+printf 'late note\n' > "$1/.notes"
+exec /bin/rmdir "$1"
+STUB
+chmod +x "$HOME/.local/bin/rmdir"
+HERMES_BIN="$sandbox/no-cli" bash "$uninstaller"
+[[ ! -L "$dst/plugin.yaml" && ! -L "$dst/__init__.py" ]]
+[[ "$(cat "$dst/.notes")" == 'late note' ]]

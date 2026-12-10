@@ -158,6 +158,8 @@ check_plugin_entries() {
             if [ "$entry" -ef "$expected" ] || { [[ "$expected" = /* ]] && [ "$(readlink "$entry")" = "$expected" ]; }; then
                 continue
             fi
+            echo "[$COMPONENT] ERROR: $entry points to $(readlink "$entry"); expected $expected. Inspect it before retrying." >&2
+            return 1
         elif [ ! -e "$entry" ]; then
             continue
         fi
@@ -236,14 +238,14 @@ check_plugin_entries
 if [ -d "$PLUGIN_DST" ]; then
     for name in __init__.py plugin.yaml; do
         if [ -L "$PLUGIN_DST/$name" ]; then
-            rm "$PLUGIN_DST/$name"
+            if ! rm "$PLUGIN_DST/$name"; then
+                echo "[$COMPONENT] ERROR: registration is disabled, but $PLUGIN_DST/$name could not be removed. Check permissions and retry." >&2
+                exit 1
+            fi
         fi
     done
-    shopt -s nullglob dotglob
-    remaining=("$PLUGIN_DST"/*)
-    if [ "${#remaining[@]}" -eq 0 ]; then
-        rmdir "$PLUGIN_DST"
-    fi
+    # Once both links are gone, keeping the directory is a successful uninstall.
+    rmdir "$PLUGIN_DST" 2>/dev/null || echo "[$COMPONENT] Kept plugin directory: $PLUGIN_DST"
 fi
 
 echo "[${COMPONENT}] ${AGENT} plugin uninstalled."

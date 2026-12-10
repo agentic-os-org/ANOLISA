@@ -169,6 +169,22 @@ class RpmSplitTests(unittest.TestCase):
             )
             self.assertFalse(log.exists(), "Upgrade must not deregister the existing host plugins")
 
+    def test_final_erase_preserves_hermes_files_without_adapter_script(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            plugin = home / ".hermes/plugins/tokenless"
+            plugin.mkdir(parents=True)
+            notes = plugin / ".notes"
+            notes.write_text("local notes", encoding="utf-8")
+            removal = expand(section(self.source, "%preun plugins"), {"_adapterdir_tokenless": str(home / "missing")})
+            result = subprocess.run(
+                ["bash", "-e", "-c", removal, "rpm-preun", "0"],
+                env={"HOME": temporary, "PATH": os.defpath},
+                capture_output=True, text=True, check=True, timeout=10,
+            )
+            self.assertEqual(notes.read_text(encoding="utf-8"), "local notes")
+            self.assertIn(str(plugin), result.stderr)
+
     def test_install_recipe_owns_every_file_once(self) -> None:
         for custom in (False, True):
             with self.subTest(custom_roles=custom), tempfile.TemporaryDirectory() as temporary:
