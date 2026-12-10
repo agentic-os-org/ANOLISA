@@ -127,7 +127,9 @@ non-managed foreground mount is stopped with SIGTERM / Ctrl+C or fusermount3 -u.
 
 pub const CLASSIFY_AFTER_HELP: &str = r#"Example:
   skillfs classify ./skills --primary-count 6
+  skillfs classify ./skills --diff ./proposed-views.toml
 
 The generated skillfs-views.toml controls which skills appear in the default
 agent view. Skills outside the default view can still be discovered through the
-skill-discover virtual skill."#;
+skill-discover virtual skill. Use --diff for a read-only preview of how the
+current and candidate configurations expose the discovered skills."#;
