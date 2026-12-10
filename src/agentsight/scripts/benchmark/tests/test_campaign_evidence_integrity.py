@@ -1617,3 +1617,80 @@ def test_completed_run_rejects_failed_nonzero_malformed_and_safety_stop_checkpoi
     for payload in bad_cases:
         path.write_text(json.dumps(payload), encoding="utf-8")
         assert campaign.completed_run(path, identity) is None
+
+
+@pytest.mark.parametrize("scenario", ["smoke", "metrics_off"])
+@pytest.mark.parametrize(
+    "damage", ["missing", "different-slot", "wrong-identity", "invalid-exit", "stop-marker"]
+)
+def test_completed_single_probe_rechecks_expected_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, damage: str
+) -> None:
+    data, results, _ = _stage_harness(
+        tmp_path, monkeypatch, stages=(("baseline", scenario), ("optimized", scenario))
+    )
+    calls: list[str] = []
+
+    def probe(command: list[str], **_: object) -> SimpleNamespace:
+        output = Path(command[command.index("--output-dir") + 1])
+        output.mkdir(parents=True, exist_ok=True)
+        calls.append(output.parent.parent.parent.name)
+        (output / "run-summary.json").write_text(json.dumps(_summary(10.0)), encoding="utf-8")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(campaign.subprocess, "run", probe)
+    run_campaign.execute_stages(data, results, "quick", False, 1.0)
+    assert calls == ["baseline", "optimized"]
+    stage = results / "runs" / scenario
+    relative = Path("qps-10/rep-1/run-result.json")
+    good = stage / "baseline" / relative
+    expected = stage / "optimized" / relative
+    original = good.read_bytes()
+    if damage == "missing":
+        expected.unlink()
+    elif damage == "different-slot":
+        decoy = stage / "optimized/qps-99/rep-1/run-result.json"
+        decoy.parent.mkdir(parents=True)
+        expected.rename(decoy)
+    else:
+        saved = json.loads(expected.read_text(encoding="utf-8"))
+        if damage == "wrong-identity":
+            saved["version"] = "baseline"
+        elif damage == "invalid-exit":
+            saved["harness_exit_code"] = False
+        else:
+            saved["summary"]["safety_stop"] = {"reason": "disk"}
+        expected.write_text(json.dumps(saved), encoding="utf-8")
+
+    # Explicit resume keeps its previous policy: revisit only the invalid stage.
+    calls.clear()
+    run_campaign.execute_stages(data, results, "quick", True, 1.0)
+    assert calls == ["optimized"]
+    assert good.read_bytes() == original
+    repaired = json.loads(expected.read_text(encoding="utf-8"))
+    assert repaired["version"] == "optimized"
+    assert type(repaired["harness_exit_code"]) is int
+    assert repaired["harness_exit_code"] == 0
+    assert "safety_stop" not in repaired["summary"]
+    calls.clear()
+    run_campaign.execute_stages(data, results, "quick", True, 1.0)
+    assert calls == []
+
+
+def test_nonzero_single_probe_does_not_mark_stage_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data, results, _ = _stage_harness(tmp_path, monkeypatch, stages=(("baseline", "smoke"),))
+
+    def probe(command: list[str], **_: object) -> SimpleNamespace:
+        output = Path(command[command.index("--output-dir") + 1])
+        output.mkdir(parents=True, exist_ok=True)
+        (output / "run-summary.json").write_text(json.dumps(_summary(10.0)), encoding="utf-8")
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(campaign.subprocess, "run", probe)
+    run_campaign.execute_stages(data, results, "quick", False, 1.0)
+    state = json.loads((results / "runner-state.json").read_text(encoding="utf-8"))
+    assert state["completed_stages"] == []
+    recorded = results / "runs/smoke/baseline/qps-10/rep-1/run-result.json"
+    assert json.loads(recorded.read_text(encoding="utf-8"))["harness_exit_code"] == 1

@@ -618,12 +618,24 @@ def load_state(path: Path, mode: str) -> dict[str, Any]:
     return state
 
 
-def _stage_has_corrupt_artifacts(results: Path, version: str, scenario: str) -> bool:
-    """Return True if any run-result.json for the stage is unreadable or has artifact_errors."""
+def _stage_has_corrupt_artifacts(
+    data: dict[str, Any], results: Path, version: str, scenario: str
+) -> bool:
+    """Check stage evidence, including the required checkpoint for a quick run."""
     stage_dir = results / "runs" / scenario / version
+    quick_path = None
+    if scenario in ("smoke", "metrics_off"):
+        params = campaign.quick_run_parameters(data)
+        label, _, _, _, repetition = params
+        quick_path = stage_dir / label / f"rep-{repetition}" / "run-result.json"
+        identity = campaign.run_identity(version, scenario, *params)
+        if campaign.completed_run(quick_path, identity) is None:
+            return True
     if not stage_dir.is_dir():
         return False
     for result_path in sorted(stage_dir.glob("**/run-result.json")):
+        if result_path == quick_path:
+            continue  # Already checked against its full identity and terminal state.
         try:
             result = read_json(result_path)
         except (OSError, ValueError, TypeError, RecursionError):
@@ -654,7 +666,7 @@ def execute_stages(
     for version, scenario in stages:
         stage = f"{version}:{scenario}"
         if stage in completed:
-            if not _stage_has_corrupt_artifacts(results, version, scenario):
+            if not _stage_has_corrupt_artifacts(data, results, version, scenario):
                 print(f"[SKIP] completed stage: {stage}", flush=True)
                 continue
             completed.discard(stage)
@@ -693,17 +705,12 @@ def execute_stages(
                     stage_data["versions"][version], startup_timeout
                 ) as pid:
                     if scenario == "metrics_off":
-                        settings = stage_data["smoke"]
                         campaign.run_once(
                             stage_data,
                             results,
                             version,
                             scenario,
-                            f"qps-{settings['qps']}",
-                            settings["qps"],
-                            settings["duration_seconds"],
-                            0,
-                            1,
+                            *campaign.quick_run_parameters(stage_data),
                             pid,
                             resume=resume,
                         )
@@ -711,7 +718,7 @@ def execute_stages(
                         campaign.run_scenario(
                             stage_data, results, version, scenario, pid, resume
                         )
-        if _stage_has_corrupt_artifacts(results, version, scenario):
+        if _stage_has_corrupt_artifacts(data, results, version, scenario):
             completed.discard(stage)
             state["completed_stages"] = sorted(completed)
             state["updated_at_unix"] = time.time()

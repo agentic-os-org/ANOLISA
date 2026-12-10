@@ -731,6 +731,12 @@ def resolved_qps(campaign: dict[str, Any], results: Path) -> tuple[list[int], in
     return matrix, soak, overload
 
 
+def quick_run_parameters(campaign: dict[str, Any]) -> tuple[str, int, int, int, int]:
+    """Return the label, QPS, duration, warmup and repetition for a quick run."""
+    smoke = campaign["smoke"]
+    return f"qps-{smoke['qps']}", smoke["qps"], smoke["duration_seconds"], 0, 1
+
+
 def run_scenario(
     campaign: dict[str, Any],
     results: Path,
@@ -741,17 +747,12 @@ def run_scenario(
 ) -> None:
     """Run one non-capacity scenario for a selected version."""
     if scenario == "smoke":
-        settings = campaign["smoke"]
         run_once(
             campaign,
             results,
             version,
             scenario,
-            f"qps-{settings['qps']}",
-            settings["qps"],
-            settings["duration_seconds"],
-            0,
-            1,
+            *quick_run_parameters(campaign),
             pid,
             resume=resume,
         )
