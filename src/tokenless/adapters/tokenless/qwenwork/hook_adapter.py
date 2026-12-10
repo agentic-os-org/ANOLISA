@@ -59,6 +59,9 @@ _SHELL_ENVELOPE_KEYS = frozenset(
 _MULTIMODAL_BLOCK_TYPES = frozenset(
     {"image", "audio", "resource", "resource_link", "embedded_resource"}
 )
+_WORKSPACE_SHELL_MARKER = "_qwenwork_workspace_shell"
+_MACOS_BASH_OUTPUT_LIMIT_BYTES = 16 * 1024
+_MACOS_BASH_OUTPUT_LIMIT_LINES = 2_000
 _QWENWORK_RECOVERY: dict[str, str] | None = None
 _QWENWORK_SHELL_RECOVERY = False
 
@@ -206,7 +209,11 @@ def prepare_hook_input(input_data: dict) -> dict:
         warn(f"{error}. Passing through unchanged.")
         skip()
     hook_utils._OPTIMIZATION_STATE_DIR = os.path.join(data_dir, "hook-state")
-    normalized = {**input_data, "tool_name": "Bash"}
+    normalized = {
+        **input_data,
+        "tool_name": "Bash",
+        _WORKSPACE_SHELL_MARKER: True,
+    }
     response = input_data.get("tool_response")
     if isinstance(response, list):
         if not (
@@ -330,6 +337,26 @@ def _replaceable_shell_slot(envelope: dict, status: str) -> tuple[str, str] | No
     return select_text_field(envelope, ("stdout", "stderr"), 200)
 
 
+def _preserve_native_bash_preview(data: dict, value: object) -> bool:
+    """Keep large macOS native Bash previews intact for QwenWork's full-output link."""
+    if (
+        sys.platform != "darwin"
+        or data.get("tool_name") != "Bash"
+        or data.get(_WORKSPACE_SHELL_MARKER) is True
+        or not isinstance(value, dict)
+        or not value.keys() <= _SHELL_ENVELOPE_KEYS
+        or value.get("kind") not in (None, "completed", "shell")
+    ):
+        return False
+    preview = value.get("stdout")
+    if not isinstance(preview, str):
+        return False
+    return (
+        len(preview.encode("utf-8")) >= _MACOS_BASH_OUTPUT_LIMIT_BYTES
+        or len(preview.splitlines()) > _MACOS_BASH_OUTPUT_LIMIT_LINES
+    )
+
+
 def _is_multimodal_block(item: object) -> bool:
     if not isinstance(item, dict):
         return False
@@ -429,6 +456,10 @@ def response(data: dict) -> ToolResult:
         or (exit_code is not None and exit_code != 0),
         process,
     )
+    if _preserve_native_bash_preview(data, raw):
+        # updatedToolOutput cannot carry QwenWork's truncated/outputPath metadata.
+        # Exiting here preserves the original response and avoids creating a Stash record.
+        skip()
     field = None
     can_replace = True
     if is_shell:
