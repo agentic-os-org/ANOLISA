@@ -2808,6 +2808,79 @@ fn exclude_commands_handles_wrappers_attached_redirections_and_windows_paths() {
 }
 
 #[test]
+fn buildkit_plain_progress_uses_native_replacement_for_supported_hosts() {
+    let examples = [
+        (
+            "docker buildx build --network=none --progress=plain --output type=local,dest=/tmp/out .",
+            true,
+        ),
+        ("docker build --progress plain -f Dockerfile -- .", true),
+        (
+            "docker buildx build --provenance mode=max --sbom false --progress=plain .",
+            true,
+        ),
+        ("docker buildx build --progress=plain --provenance .", false),
+        ("docker buildx build --progress=plain . --sbom", false),
+        ("env CI=1 docker buildx build --progress=plain .", true),
+        (
+            "docker buildx build --progress=plain --progress=tty .",
+            false,
+        ),
+        ("docker buildx build --label --progress=plain .", false),
+        ("docker buildx build -- --progress=plain", false),
+        ("docker buildx build --progress=plain --quiet .", false),
+        (
+            "docker buildx build --progress=plain --unknown flag .",
+            false,
+        ),
+        ("docker run --progress=plain example", false),
+        ("docker build .", false),
+    ];
+    for (command, native) in examples {
+        for capability in [
+            PostToolReplacementCapability::None,
+            PostToolReplacementCapability::LosslessOnly,
+            PostToolReplacementCapability::FullRetrievable,
+        ] {
+            let mut request = bash_request(command);
+            request.capabilities.post_tool_replacement = capability;
+            let response = pre_tool_with_options_and_rewriter(
+                &request,
+                &Attribution::new("test"),
+                Some(Path::new("/opt/tokenless/tokenless")),
+                Some(Path::new("/tmp/tokenless-test")),
+                &RtkRolloutConfig::default(),
+                &[],
+                |cmd| rtk::RewriteOutcome::Allow(format!("rtk {cmd}")),
+            )
+            .unwrap();
+            assert_eq!(
+                response.action != PreToolAction::ReplaceArguments,
+                native && capability != PostToolReplacementCapability::None,
+                "{command}, {capability:?}"
+            );
+        }
+    }
+    let request = bash_request("docker buildx build --progress=plain .");
+    let rollout = RtkRolloutConfig {
+        build_test: DomainRolloutMode::PretoolRtk,
+        cloud_net: DomainRolloutMode::PosttoolNative,
+        ..RtkRolloutConfig::default()
+    };
+    let response = pre_tool_with_options_and_rewriter(
+        &request,
+        &Attribution::new("test"),
+        Some(Path::new("/opt/tokenless/tokenless")),
+        Some(Path::new("/tmp/tokenless-test")),
+        &rollout,
+        &[],
+        |cmd| rtk::RewriteOutcome::Allow(format!("rtk {cmd}")),
+    )
+    .unwrap();
+    assert_eq!(response.action, PreToolAction::ReplaceArguments);
+}
+
+#[test]
 fn lint_rollout_covers_npm_and_pnpm_linter_invocations() {
     let lint_native = RtkRolloutConfig {
         lint: DomainRolloutMode::PosttoolNative,
