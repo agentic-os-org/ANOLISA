@@ -366,7 +366,7 @@ substring-search fallback.
 | `memory_observe` | `content` | `hint`, `type` | `observed at notes/observed/<ulid>.md` |
 | `memory_capture` | `content` | `hint`, `type` | observation path, or `automatic capture skipped by consent` |
 | `memory_get_context` | — | `max_tokens` (default 2048) | markdown preview of recently modified files; each entry has `suspicious` |
-| `memory_sessions` | — | `limit` (default 10) | historical session list |
+| `memory_sessions` | — | `limit` (default 10) | historical sessions, newest recorded creation time first, then session ID and summary filename for ties |
 | `memory_timeline` | `session_id` | `limit` (default 50) | tool-call timeline for a specific session |
 | `mem_index_refresh` | — | — | refresh the MEMORY.md directory index |
 
