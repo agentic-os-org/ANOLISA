@@ -160,6 +160,11 @@ def _find_unquoted_heredoc(line: str) -> tuple[str, str, str] | None:
     return None
 
 
+def _dict_or_empty(value: Any) -> dict[str, Any]:
+    """Ignore malformed optional metadata without losing the rest of the reply."""
+    return value if isinstance(value, dict) else {}
+
+
 class OpenClawExternalAgent(BaseAgent):
     """Route between an OpenClaw process on the **host** and a Harbor Docker container.
 
@@ -1333,7 +1338,9 @@ class OpenClawExternalAgent(BaseAgent):
         commands: list[str] = []
 
         # Check payloads for toolCall entries.
-        payloads = parsed.get("payloads") or []
+        payloads = parsed.get("payloads")
+        if not isinstance(payloads, list):
+            payloads = []
         for item in payloads:
             if not isinstance(item, dict):
                 continue
@@ -1350,7 +1357,7 @@ class OpenClawExternalAgent(BaseAgent):
                             commands.append(args["command"])
 
         # Also check meta-level toolCalls.
-        meta = parsed.get("meta") or {}
+        meta = _dict_or_empty(parsed.get("meta"))
         for key in ("toolCalls", "tool_calls"):
             calls = meta.get(key, [])
             if isinstance(calls, list):
@@ -1404,7 +1411,7 @@ class OpenClawExternalAgent(BaseAgent):
         if not data:
             return None
 
-        meta = data.get("meta") or {}
+        meta = _dict_or_empty(data.get("meta"))
         for key in ("finalAssistantVisibleText", "finalAssistantRawText"):
             value = meta.get(key)
             if isinstance(value, str) and value.strip():
@@ -1450,9 +1457,9 @@ class OpenClawExternalAgent(BaseAgent):
 
         parsed = execution.get("parsed_json")
         if isinstance(parsed, dict):
-            meta = parsed.get("meta") or {}
-            agent_meta = meta.get("agentMeta") or {}
-            prompt_report = meta.get("systemPromptReport") or {}
+            meta = _dict_or_empty(parsed.get("meta"))
+            agent_meta = _dict_or_empty(meta.get("agentMeta"))
+            prompt_report = _dict_or_empty(meta.get("systemPromptReport"))
 
             metadata["openclaw"] = {
                 "provider": agent_meta.get("provider"),
