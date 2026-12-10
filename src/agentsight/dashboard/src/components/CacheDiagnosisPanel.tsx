@@ -149,31 +149,52 @@ const GroupRow: React.FC<{ group: CacheGroupDiagnosis }> = ({ group }) => {
   );
 };
 
+interface CacheDiagnosisViewState {
+  rangeMs: number;
+  diagnosis: CacheDiagnosis | null;
+  error: string | null;
+}
+
 /** Prompt-cache hit rates of the selected window against the preceding window of equal length. */
 export const CacheDiagnosisPanel: React.FC<{ rangeMs: number }> = ({ rangeMs }) => {
   const { t } = useI18n();
-  const [diagnosis, setDiagnosis] = useState<CacheDiagnosis | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [viewState, setViewState] = useState<CacheDiagnosisViewState>({
+    rangeMs,
+    diagnosis: null,
+    error: null,
+  });
   const requestIdRef = useRef(0);
 
   const load = useCallback(async () => {
     const requestId = ++requestIdRef.current;
+    setViewState({ rangeMs, diagnosis: null, error: null });
     try {
       const endNs = Date.now() * 1_000_000;
       const data = await fetchCacheDiagnosis(endNs - rangeMs * 1_000_000, endNs);
       if (requestId === requestIdRef.current) {
-        setDiagnosis(data);
-        setError(null);
+        setViewState({ rangeMs, diagnosis: data, error: null });
       }
-    } catch (e: any) {
-      if (requestId === requestIdRef.current) setError(e.message || t('cache.error'));
+    } catch (e: unknown) {
+      if (requestId === requestIdRef.current) {
+        const rawMessage =
+          typeof e === 'object' && e !== null && 'message' in e && typeof (e as { message?: unknown }).message === 'string'
+            ? (e as { message: string }).message
+            : '';
+        setViewState({ rangeMs, diagnosis: null, error: rawMessage.trim() });
+      }
     }
-  }, [rangeMs, t]);
+  }, [rangeMs]);
 
   useEffect(() => {
     void load();
+    return () => {
+      requestIdRef.current += 1;
+    };
   }, [load]);
 
+  const isCurrentRange = viewState.rangeMs === rangeMs;
+  const diagnosis = isCurrentRange ? viewState.diagnosis : null;
+  const error = isCurrentRange ? viewState.error : null;
   const groups = (diagnosis?.groups ?? []).filter(group => group.status !== 'no_usage');
   return (
     <div className="mt-4 bg-white rounded-lg border border-gray-200 px-4 py-3">
@@ -181,10 +202,12 @@ export const CacheDiagnosisPanel: React.FC<{ rangeMs: number }> = ({ rangeMs }) 
         <h3 className="text-sm font-semibold text-gray-800" title={t('cache.titleHint')}>
           {t('cache.title')}
         </h3>
-        {diagnosis?.truncated && <span className="text-[11px] text-yellow-700">{t('cache.truncated')}</span>}
+        {error === null && diagnosis?.truncated && (
+          <span className="text-[11px] text-yellow-700">{t('cache.truncated')}</span>
+        )}
       </div>
       {error !== null ? (
-        <div className="py-3 text-[12px] text-red-400">{error}</div>
+        <div className="py-3 text-[12px] text-red-400">{error || t('cache.error')}</div>
       ) : diagnosis === null ? (
         <div className="py-3 text-[12px] text-gray-400">{t('common.loading')}</div>
       ) : groups.length === 0 ? (
