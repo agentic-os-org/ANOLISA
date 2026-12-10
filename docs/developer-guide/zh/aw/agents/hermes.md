@@ -40,10 +40,9 @@ connect 备份配置后安装 AW 插件，报告 `backup` 和 `displaced` 路径
 before 阻断后，其他原生回调仍可运行；after 可观察失败或被阻断的尝试。
 AW 绑定的 Gateway 轮次内及进程内工具执行期间，强制插件重载会被拒绝。已提交的上下文压缩会延续该轮的 AW 绑定，保护后续工具调用。空策略仍须安装插件，运行时执行的 AW 工具步骤为零。
 Gateway 在认领已准入轮次时建立绑定，原生执行返回后释放，包括自动 unknown 结算。人工处理的 unknown admission 在下一次认领或注销时释放绑定。CLI 退出时，AW 等待 queued、started 和 unknown admission 全部结算且会话关闭，再释放 launch 文件和服务实例。信号或 drain 故障阻止注销时，AW 报告并保留实例与 launch 目录。处理 admission 期间保持 AW 服务和 Hermes Gateway 可用；目录中的私有 `hermes-sessions.json` 列出待对账会话。进程强杀无法完成握手。
-对于 `0.23.1`，连接或升级插件后重启已运行的 Gateway；Gateway 未确认 AW 会话绑定时，
-CLI 会拒绝提交轮次。`transform_tool_result` 在模型收到工具结果前执行替换。
+对于 `0.23.1` 的受管 chat，使用专用 profile，让本次 `aw run` 启动 Gateway。如果同一 profile 留有上次运行的 Gateway，等其会话结束后先停止该进程。新的受管 CLI 无法验证来自旧 Gateway 的工具回调。需要保留常驻 Gateway 时，使用 [Hermes SDK 挂接](../deployment/python-sdk.md#hermes-gateway-工作进程)。Gateway 未确认 AW 会话绑定时，CLI 会拒绝提交轮次。`transform_tool_result` 在模型收到工具结果前执行替换。
 Gateway 确认绑定前会检查原生 Hook 注册表中的七个桥接回调，覆盖工具、上下文压缩与会话生命周期。空策略也执行此检查。
-在固定的 0.23.1 修订上，SDK 和严格 `tool.after` 路由在 Hermes 写入工具历史前检查最终结果，普通 CLI 替换沿用原生结果转换。命中替换步骤后，如果检查失败，`report` 和 `withhold_result` 都向模型返回 `AW result withheld`。工具已经执行，模型可以继续本轮。应用自行启动 API 时可按 PID 挂接，见[Hermes SDK 挂接](../deployment/python-sdk.md#hermes-gateway-工作进程)。
+在固定的 0.23.1 修订上，SDK 和严格 `tool.after` 路由在 Hermes 写入工具历史前检查最终结果，受管策略同时配置观察与替换时，两步在同一位置读取同一份结果。单独的尽力替换沿用原生结果转换。命中替换步骤后，如果检查失败，`report` 和 `withhold_result` 都向模型返回 `AW result withheld`。工具已经执行，模型可以继续本轮。应用自行启动 API 时可按 PID 挂接，见[Hermes SDK 挂接](../deployment/python-sdk.md#hermes-gateway-工作进程)。
 
 ## 观察 Gateway 会话
 
