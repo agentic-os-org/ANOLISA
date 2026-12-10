@@ -597,23 +597,41 @@ pub(crate) async fn init_authorized(
 
     let verified_target = match authorized {
         Some(InitAuthorization::Pinned(target)) => {
+            use std::os::unix::fs::MetadataExt;
+            let (parent_dev, parent_ino) = match (target.parent_dev, target.parent_ino) {
+                (Some(dev), Some(ino)) => (Some(dev), Some(ino)),
+                _ => target
+                    .canonical_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .and_then(|p| std::fs::symlink_metadata(p).ok())
+                    .map(|m| (Some(m.dev()), Some(m.ino())))
+                    .unwrap_or((None, None)),
+            };
             Some(ws_ckpt_common::backend::VerifiedInitTarget {
                 peer_uid: target.peer_uid,
+                canonical_path: target.canonical_path.clone(),
                 target_dev: target.target_dev,
                 target_ino: target.target_ino,
-                parent_dev: target.parent_dev,
-                parent_ino: target.parent_ino,
+                parent_dev,
+                parent_ino,
             })
         }
         Some(InitAuthorization::NonRootUnseen { peer_uid }) => {
             use std::os::unix::fs::MetadataExt;
-            let meta = std::fs::symlink_metadata(&abs_path).map_err(|e| {
-                anyhow::anyhow!(
-                    "permission denied: cannot inspect workspace {}: {e}",
+            let canonical = std::fs::canonicalize(&abs_path).map_err(|e| {
+                ws_ckpt_common::backend::InitPermissionDenied(format!(
+                    "cannot canonicalize workspace {}: {e}",
                     abs_path.display()
-                )
+                ))
             })?;
-            let (parent_dev, parent_ino) = abs_path
+            let meta = std::fs::symlink_metadata(&canonical).map_err(|e| {
+                ws_ckpt_common::backend::InitPermissionDenied(format!(
+                    "cannot inspect workspace {}: {e}",
+                    canonical.display()
+                ))
+            })?;
+            let (parent_dev, parent_ino) = canonical
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .and_then(|p| std::fs::symlink_metadata(p).ok())
@@ -621,6 +639,7 @@ pub(crate) async fn init_authorized(
                 .unwrap_or((None, None));
             Some(ws_ckpt_common::backend::VerifiedInitTarget {
                 peer_uid: *peer_uid,
+                canonical_path: canonical,
                 target_dev: meta.dev(),
                 target_ino: meta.ino(),
                 parent_dev,
@@ -636,8 +655,8 @@ pub(crate) async fn init_authorized(
         .init_workspace_verified(&abs_path_str, &ws_id, verified_target.as_ref())
         .await
     {
-        if e.to_string().contains("permission denied:") {
-            return Ok(error_resp(ErrorCode::PermissionDenied, e.to_string()));
+        if let Some(denied) = e.downcast_ref::<ws_ckpt_common::backend::InitPermissionDenied>() {
+            return Ok(error_resp(ErrorCode::PermissionDenied, denied.to_string()));
         }
         error!("init failed: {:#}", e);
         return Err(e);

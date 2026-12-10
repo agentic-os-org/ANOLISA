@@ -68,6 +68,12 @@ pub enum DiffError {
 #[error("{0}")]
 pub struct CreateAdmissionRefused(pub String);
 
+/// Typed authorization/identity error raised when a backend init target fails
+/// peer-UID, symlink, canonical-path, or inode verification.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct InitPermissionDenied(pub String);
+
 /// GC result (generation cleanup)
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct GcResult {
@@ -87,6 +93,7 @@ pub struct EnvironmentStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedInitTarget {
     pub peer_uid: u32,
+    pub canonical_path: std::path::PathBuf,
     pub target_dev: u64,
     pub target_ino: u64,
     pub parent_dev: Option<u64>,

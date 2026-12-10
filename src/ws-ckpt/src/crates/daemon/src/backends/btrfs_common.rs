@@ -8,65 +8,93 @@ use tokio::fs::File;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tracing::{debug, error, info, warn};
-use ws_ckpt_common::backend::{CreateAdmissionRefused, DiffError, SnapshotDeleteOutcome};
+use ws_ckpt_common::backend::{
+    CreateAdmissionRefused, DiffError, InitPermissionDenied, SnapshotDeleteOutcome,
+};
 use ws_ckpt_common::{ChangeType, DiffEntry};
 
 use crate::util::proc_mounts_in;
 
-/// Verify that `path` (and its immediate parent, when recorded) still refers to
-/// the exact non-symlink directory object authorized for `expected.peer_uid`.
-/// Fails closed with a `"permission denied: ..."` error so callers can surface
-/// `ErrorCode::PermissionDenied`.
+/// Verify that `path` (and its immediate parent) still refers to the exact
+/// non-symlink directory object authorized for `expected.peer_uid`.
+/// Fails closed with a typed [`InitPermissionDenied`] error so callers can
+/// surface `ErrorCode::PermissionDenied` via `downcast_ref`.
 pub fn verify_init_target_identity(
     path: &Path,
     expected: &ws_ckpt_common::backend::VerifiedInitTarget,
 ) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path).map_err(|e| {
-        anyhow::anyhow!(
-            "permission denied: cannot inspect workspace {:?} before migration: {e}",
+        InitPermissionDenied(format!(
+            "cannot inspect workspace {:?} before migration: {e}",
             path
-        )
+        ))
     })?;
     if meta.file_type().is_symlink() {
-        bail!(
-            "permission denied: workspace {:?} became a symlink before migration",
+        return Err(InitPermissionDenied(format!(
+            "workspace {:?} became a symlink before migration",
             path
-        );
+        ))
+        .into());
     }
     if meta.uid() != expected.peer_uid
         || meta.dev() != expected.target_dev
         || meta.ino() != expected.target_ino
     {
-        bail!(
-            "permission denied: workspace {:?} changed ownership or inode before migration",
+        return Err(InitPermissionDenied(format!(
+            "workspace {:?} changed ownership or inode before migration",
             path
-        );
+        ))
+        .into());
     }
-    if let (Some(exp_dev), Some(exp_ino)) = (expected.parent_dev, expected.parent_ino) {
-        let parent = path.parent().ok_or_else(|| {
-            anyhow::anyhow!(
-                "permission denied: workspace {:?} has no parent directory before migration",
-                path
-            )
-        })?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let parent_meta = std::fs::symlink_metadata(parent).map_err(|e| {
-            anyhow::anyhow!(
-                "permission denied: cannot inspect parent directory of {:?} before migration: {e}",
+            InitPermissionDenied(format!(
+                "cannot inspect parent directory of {:?} before migration: {e}",
                 path
-            )
+            ))
         })?;
-        if parent_meta.uid() != expected.peer_uid
-            || parent_meta.dev() != exp_dev
-            || parent_meta.ino() != exp_ino
-        {
-            bail!(
-                "permission denied: parent directory of {:?} changed ownership or inode before migration",
+        if parent_meta.file_type().is_symlink() || parent_meta.uid() != expected.peer_uid {
+            return Err(InitPermissionDenied(format!(
+                "parent directory of {:?} became a symlink or changed ownership before migration",
                 path
-            );
+            ))
+            .into());
         }
+        if let (Some(exp_dev), Some(exp_ino)) = (expected.parent_dev, expected.parent_ino) {
+            if parent_meta.dev() != exp_dev || parent_meta.ino() != exp_ino {
+                return Err(InitPermissionDenied(format!(
+                    "parent directory of {:?} changed inode before migration",
+                    path
+                ))
+                .into());
+            }
+        }
+    } else if expected.parent_dev.is_some() || expected.parent_ino.is_some() {
+        return Err(InitPermissionDenied(format!(
+            "workspace {:?} has no parent directory before migration",
+            path
+        ))
+        .into());
     }
     Ok(())
+}
+
+/// Verify immediately after `resolve_symlink_path()` that the resolved path
+/// still matches the exact authorized canonical path and inode identity before
+/// any subvolume creation or rename occurs.
+pub fn verify_resolved_init_target(
+    resolved: &Path,
+    expected: &ws_ckpt_common::backend::VerifiedInitTarget,
+) -> Result<()> {
+    if resolved != expected.canonical_path {
+        return Err(InitPermissionDenied(format!(
+            "resolved workspace path {:?} diverged from authorized target {:?}",
+            resolved, expected.canonical_path
+        ))
+        .into());
+    }
+    verify_init_target_identity(resolved, expected)
 }
 
 /// Verify immediately after `rename(original, backup)` that the moved backup
@@ -78,20 +106,21 @@ pub fn verify_moved_backup_identity(
 ) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(backup_path).map_err(|e| {
-        anyhow::anyhow!(
-            "permission denied: cannot inspect moved backup {:?} before migration: {e}",
+        InitPermissionDenied(format!(
+            "cannot inspect moved backup {:?} before migration: {e}",
             backup_path
-        )
+        ))
     })?;
     if meta.file_type().is_symlink()
         || meta.uid() != expected.peer_uid
         || meta.dev() != expected.target_dev
         || meta.ino() != expected.target_ino
     {
-        bail!(
-            "permission denied: moved backup {:?} changed ownership or inode before migration",
+        return Err(InitPermissionDenied(format!(
+            "moved backup {:?} changed ownership or inode before migration",
             backup_path
-        );
+        ))
+        .into());
     }
     Ok(())
 }
@@ -5190,54 +5219,75 @@ rootfs / rootfs rw 0 0
         let parent = dir.path().join("owner-parent");
         let ws = parent.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
-        let ws_meta = std::fs::symlink_metadata(&ws).unwrap();
-        let parent_meta = std::fs::symlink_metadata(&parent).unwrap();
+        let ws_canon = std::fs::canonicalize(&ws).unwrap();
+        let ws_meta = std::fs::symlink_metadata(&ws_canon).unwrap();
+        let parent_meta = std::fs::symlink_metadata(ws_canon.parent().unwrap()).unwrap();
         let expected = ws_ckpt_common::backend::VerifiedInitTarget {
             peer_uid: ws_meta.uid(),
+            canonical_path: ws_canon.clone(),
             target_dev: ws_meta.dev(),
             target_ino: ws_meta.ino(),
             parent_dev: Some(parent_meta.dev()),
             parent_ino: Some(parent_meta.ino()),
         };
 
-        assert!(verify_init_target_identity(&ws, &expected).is_ok());
-        assert!(verify_moved_backup_identity(&ws, &expected).is_ok());
+        assert!(verify_init_target_identity(&ws_canon, &expected).is_ok());
+        assert!(verify_resolved_init_target(&ws_canon, &expected).is_ok());
+        assert!(verify_moved_backup_identity(&ws_canon, &expected).is_ok());
 
-        // Swapping to a different directory (different inode) must fail closed at both checks.
+        // Swapping to a different directory (different inode) must fail closed with typed error.
         let replacement = parent.join("replacement");
         std::fs::create_dir(&replacement).unwrap();
         let displaced = parent.join("displaced");
         std::fs::rename(&ws, &displaced).unwrap();
         std::fs::rename(&replacement, &ws).unwrap();
-        assert!(verify_init_target_identity(&ws, &expected)
+        assert!(verify_init_target_identity(&ws_canon, &expected)
             .unwrap_err()
-            .to_string()
-            .contains("permission denied:"));
-        assert!(verify_moved_backup_identity(&ws, &expected)
+            .downcast_ref::<InitPermissionDenied>()
+            .is_some());
+        assert!(verify_moved_backup_identity(&ws_canon, &expected)
             .unwrap_err()
-            .to_string()
-            .contains("permission denied:"));
+            .downcast_ref::<InitPermissionDenied>()
+            .is_some());
 
-        // Swapping to a symlink pointing at the original directory must also fail closed.
+        // Symlink pointing elsewhere + post-resolve canonical mismatch must fail closed before rename.
         std::fs::remove_dir(&ws).unwrap();
         std::os::unix::fs::symlink(&displaced, &ws).unwrap();
+        let resolved_other = std::fs::canonicalize(&ws).unwrap();
+        assert!(verify_init_target_identity(&ws_canon, &expected)
+            .unwrap_err()
+            .downcast_ref::<InitPermissionDenied>()
+            .is_some());
+        assert!(verify_resolved_init_target(&resolved_other, &expected)
+            .unwrap_err()
+            .downcast_ref::<InitPermissionDenied>()
+            .is_some());
+        assert!(verify_moved_backup_identity(&ws_canon, &expected)
+            .unwrap_err()
+            .downcast_ref::<InitPermissionDenied>()
+            .is_some());
+
+        // Swapping the parent directory to a symlink must also fail closed with typed error.
+        let real_parent_backup = dir.path().join("owner-parent-real");
+        std::fs::remove_file(&ws).unwrap();
+        std::fs::rename(&displaced, &ws).unwrap();
+        std::fs::rename(&parent, &real_parent_backup).unwrap();
+        std::os::unix::fs::symlink(&real_parent_backup, &parent).unwrap();
         assert!(verify_init_target_identity(&ws, &expected)
             .unwrap_err()
-            .to_string()
-            .contains("permission denied:"));
-        assert!(verify_moved_backup_identity(&ws, &expected)
-            .unwrap_err()
-            .to_string()
-            .contains("permission denied:"));
+            .downcast_ref::<InitPermissionDenied>()
+            .is_some());
 
         // Wrong peer_uid must fail closed even on the original inode.
         let wrong_uid = ws_ckpt_common::backend::VerifiedInitTarget {
             peer_uid: expected.peer_uid.wrapping_add(1),
             ..expected
         };
-        assert!(verify_init_target_identity(&displaced, &wrong_uid)
-            .unwrap_err()
-            .to_string()
-            .contains("permission denied:"));
+        assert!(
+            verify_init_target_identity(&real_parent_backup.join("ws"), &wrong_uid)
+                .unwrap_err()
+                .downcast_ref::<InitPermissionDenied>()
+                .is_some()
+        );
     }
 }

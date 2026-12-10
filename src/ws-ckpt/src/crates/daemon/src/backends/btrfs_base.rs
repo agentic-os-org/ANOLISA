@@ -232,6 +232,9 @@ impl StorageBackend for BtrfsBaseBackend {
 
         // Resolve symlink to real path to avoid copying the symlink itself
         let resolved = resolve_symlink_path(original_path).await?;
+        if let Some(expected) = verified {
+            btrfs_common::verify_resolved_init_target(&resolved, expected)?;
+        }
         let resolved_str = resolved.to_string_lossy().to_string();
 
         let subvol_path = self.data_root.join(ws_id);
