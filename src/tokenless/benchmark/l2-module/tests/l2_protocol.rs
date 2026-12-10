@@ -18,6 +18,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokenless_l2_bench::l2::L2Error;
 use tokenless_l2_bench::l2::headroom_side::HeadroomWorker;
 use tokenless_l2_bench::l2::rtk_side::{merge_streams, run_paired};
@@ -30,6 +32,45 @@ fn write_script(name: &str, body: &str) -> PathBuf {
     let path = dir.join(format!("{name}.sh"));
     fs::write(&path, body).expect("write fake worker");
     path
+}
+
+#[test]
+fn empty_report_dir_does_not_overwrite_existing_report() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let workdir = std::env::temp_dir().join(format!("l2-report-{}-{stamp}", std::process::id()));
+    fs::create_dir(&workdir).unwrap();
+    let report = workdir.join("report.json");
+    let original = "prior comparison report";
+    fs::write(&report, original).unwrap();
+
+    let outcome = Command::new(env!("CARGO_BIN_EXE_l2_compare"))
+        .args([
+            "--categories",
+            "json",
+            "--n",
+            "1",
+            "--no-probe",
+            "--report-dir",
+            "",
+        ])
+        .current_dir(&workdir)
+        .output();
+    let saved = fs::read_to_string(&report);
+    let files = fs::read_dir(&workdir).unwrap().count();
+    fs::remove_dir_all(&workdir).unwrap();
+
+    let outcome = outcome.unwrap();
+    assert!(!outcome.status.success());
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert!(
+        stderr.contains("--report-dir must not be empty"),
+        "{stderr}"
+    );
+    assert_eq!(saved.unwrap(), original);
+    assert_eq!(files, 1);
 }
 
 const GOOD_WORKER: &str = r#"
