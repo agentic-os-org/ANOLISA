@@ -312,6 +312,50 @@ test('explicit loads and successful imports do not trigger duplicate URL request
   assert.equal(viewer.calls.fetchAtifByConversation.length, 1);
 });
 
+for (const previousType of ['conversation', 'session']) {
+  test(`local ATIF import loads its session ID after a ${previousType} lookup`, async () => {
+    const viewer = renderViewerPage();
+    for (const effect of viewer.rendered.effects) effect();
+    viewer.urlParams.set('type', previousType);
+    viewer.urlParams.set('id', 'prior-target');
+    for (const effect of viewer.render().effects) effect();
+    const previousCall = previousType === 'conversation'
+      ? viewer.calls.fetchAtifByConversation[0]
+      : viewer.calls.fetchAtifBySession[0];
+    previousCall.resolve(atifDoc('prior-export'));
+    await settle();
+
+    const view = viewer.render();
+    const [input] = collectNodes(view.element, (node) => node.type === 'input' && node.props.type === 'file');
+    importFile(input.props.onChange, 'local.json').onload({
+      target: { result: JSON.stringify(atifDoc('imported-session')) },
+    });
+    const imported = viewer.render();
+    for (const effect of imported.effects) effect();
+    assert.equal(viewer.urlParams.get('type'), previousType, 'import keeps the existing remote URL');
+    assert.equal(viewer.urlParams.get('id'), 'prior-target');
+    assert.equal(viewer.calls.fetchAtifBySession.length + viewer.calls.fetchAtifByConversation.length, 1,
+      'import itself does not fetch the session');
+
+    const [idInput] = collectNodes(imported.element, (node) => node.type === 'input' && node.props.type === 'text');
+    const [loadButton] = collectNodes(imported.element, (node) => node.type === 'button' && node.children.includes('atif.load'));
+    assert.equal(idInput.props.value, 'imported-session');
+    const conversationLoads = viewer.calls.fetchAtifByConversation.length;
+    const sessionLoads = viewer.calls.fetchAtifBySession.length;
+
+    const pending = loadButton.props.onClick();
+    assert.equal(viewer.calls.fetchAtifByConversation.length, conversationLoads,
+      'manual Load must not send an imported session ID to the conversation endpoint');
+    assert.equal(viewer.calls.fetchAtifBySession.length, sessionLoads + 1);
+    assert.deepEqual(viewer.calls.fetchAtifBySession.at(-1).args, ['imported-session']);
+    assert.equal(idInput.props.placeholder, 'atif.enterSessionId');
+    assert.equal(viewer.urlParams.get('type'), 'session');
+    assert.equal(viewer.urlParams.get('id'), 'imported-session');
+    viewer.calls.fetchAtifBySession.at(-1).resolve(atifDoc('imported-session'));
+    await pending;
+  });
+}
+
 test('clearing a URL target invalidates its pending response', async () => {
   const viewer = renderViewerPage();
   for (const effect of viewer.rendered.effects) effect();
