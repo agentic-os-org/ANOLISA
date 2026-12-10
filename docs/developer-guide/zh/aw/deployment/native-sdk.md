@@ -698,7 +698,8 @@ aw disconnect --socket "$AW_MANAGEMENT_SOCKET" --sdk-instance "$AW_SDK_INSTANCE"
 Qoder 接线使用公开 `UserPromptSubmit`、`PreToolUse`、`PostToolUse` 和
 `PostToolUseFailure` 回调。AW 保留原 Hook 分组并追加自己的回调。Worker 可以并发调度分组，
 原生观察 Hook 仍可能收到原始结果。其他 Hook 也返回替换时，需验证组合后的实际输出。
-AW 检查收到的回调快照，后续原生改写超出这个接点的覆盖范围。
+工具命中 Before 策略时，公共桥接会拒绝应用 `PreToolUse` Hook 返回的 `updatedInput`。
+原生权限处理仍可能在公共 Hook 之后更改参数。
 SDK 1.0.56／Worker 1.1.78 验收覆盖真实 Bash、原生 Hook 共存、Query 中途 AW 退出、
 新任务恢复接入、工具副作用恰好一次，以及 AW／原生拒绝时无工具副作用。同版 SDK 和 Worker 的
 WarmQuery 在工具事件和后续模型轮次采用了 AW 替换后的 Bash 结果，已有原生 Post Hook 仍收到
