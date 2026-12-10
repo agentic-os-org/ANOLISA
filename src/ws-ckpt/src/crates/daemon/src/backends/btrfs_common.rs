@@ -2011,8 +2011,42 @@ fn parse_btrfs_diff_output(output: &str) -> Result<Vec<DiffEntry>> {
             // prints `from=` raw, so it may not be valid UTF-8.
             let path = resolve_path(rest, &snapshot_prefix, &rename_map, "clone")?;
             insert_dedup(&mut seen, &mut entries, path, ChangeType::Modified, None);
+        } else if let Some((operation, rest)) = ["mknod", "mkfifo", "mksock"]
+            .into_iter()
+            .find_map(|op| line.strip_prefix(op).map(|rest| (op, rest)))
+        {
+            // Special files are created like regular files: a temp inode
+            // that a following `rename` moves into place.
+            let path = resolve_path(rest, &snapshot_prefix, &rename_map, operation)?;
+            insert_dedup(
+                &mut seen,
+                &mut entries,
+                path,
+                ChangeType::Added,
+                Some("special file".to_string()),
+            );
+        } else if let Some((operation, rest)) = ["chmod", "chown", "set_xattr", "remove_xattr"]
+            .into_iter()
+            .find_map(|op| line.strip_prefix(op).map(|rest| (op, rest)))
+        {
+            // Mode, ownership and xattr changes (setuid bits, file
+            // capabilities, ACLs) are undone by a rollback just like content
+            // changes, so they must show up in diff and rollback preview and
+            // feed the guarded rollback digest. For newly created paths the
+            // same commands follow `mkfile`/`mkdir`; the Added entry wins in
+            // `insert_dedup`. Only the path is parsed: xattr names and values
+            // may be raw bytes.
+            let path = resolve_path(rest, &snapshot_prefix, &rename_map, operation)?;
+            insert_dedup(
+                &mut seen,
+                &mut entries,
+                path,
+                ChangeType::Modified,
+                Some("metadata".to_string()),
+            );
         }
-        // Skip metadata-only ops: utimes, chown, chmod, set_xattr, remove_xattr.
+        // Skip `utimes`: btrfs send emits it for every touched inode and its
+        // parent directories, so it carries no change of its own.
     }
 
     Ok(entries)
@@ -3371,6 +3405,13 @@ mod tests {
                 r"clone ./snap/bad\377 offset=0 len=1 from=./snap/src clone_offset=0",
                 "path",
             ),
+            (r"mknod ./snap/bad\377 mode=20644 dev=0x103", "path"),
+            (r"mkfifo ./snap/bad\377", "path"),
+            (r"mksock ./snap/bad\377", "path"),
+            (r"chmod ./snap/bad\377 mode=755", "path"),
+            (r"chown ./snap/bad\377 gid=0 uid=0", "path"),
+            (r"set_xattr ./snap/bad\377 name=user.k data=v len=1", "path"),
+            (r"remove_xattr ./snap/bad\377 name=user.k", "path"),
         ] {
             let output = format!("snapshot ./snap uuid=abc transid=1\n{operation}\n");
             let error = parse_btrfs_diff_bytes(output.as_bytes()).unwrap_err();
@@ -3799,7 +3840,7 @@ Data+Metadata,single: Size: 2000, Used: 1900
 
     #[test]
     fn parse_btrfs_diff_output_unknown_ops_are_skipped() {
-        let output = "mkfile  new.txt\nchown  foo.txt\nxattr  bar.txt\n";
+        let output = "mkfile  new.txt\nutimes  foo.txt\nxattr  bar.txt\n";
         let entries = parse_btrfs_diff_output(output).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].change_type, ChangeType::Added);
@@ -3816,6 +3857,85 @@ Data+Metadata,single: Size: 2000, Used: 1900
         assert_eq!(entries.len(), 1, "entries: {entries:?}");
         assert_eq!(entries[0].path, "data.bin");
         assert_eq!(entries[0].change_type, ChangeType::Modified);
+    }
+
+    #[test]
+    fn parse_btrfs_diff_output_reports_metadata_and_special_files() {
+        // Captured from Linux 6.12 + btrfs-progs 6.14 `btrfs send --no-data -p
+        // s1 s2 | btrfs receive --dump` after chmod/chown/setfattr-only
+        // changes, one content change and a new FIFO (utimes columns trimmed).
+        let output = "\
+snapshot        ./s2                            uuid=9a7111a2-c9f3-7b42-8614-87cb26e2a519 transid=11 parent_uuid=acca6b17-8735-454e-b248-60d5d0edbd5c parent_transid=9
+chmod           ./s2/run.sh                     mode=755
+utimes          ./s2/run.sh                     atime=2026-12-10T03:28:52+0000
+chmod           ./s2/cred.txt                   mode=666
+utimes          ./s2/cred.txt                   atime=2026-12-10T03:28:52+0000
+chown           ./s2/owned.txt                  gid=1000 uid=1000
+utimes          ./s2/owned.txt                  atime=2026-12-10T03:28:52+0000
+chmod           ./s2/tool                       mode=4755
+utimes          ./s2/tool                       atime=2026-12-10T03:28:52+0000
+set_xattr       ./s2/attr.txt                   name=user.k v len=1
+utimes          ./s2/attr.txt                   atime=2026-12-10T03:28:52+0000
+update_extent   ./s2/content.txt                offset=0 len=4
+utimes          ./s2/content.txt                atime=2026-12-10T03:28:52+0000
+chmod           ./s2/keepdir                    mode=700
+utimes          ./s2/keepdir                    atime=2026-12-10T03:28:52+0000
+mkfifo          ./s2/o264-11-0
+rename          ./s2/o264-11-0                  dest=./s2/pipe1
+chown           ./s2/pipe1                      gid=0 uid=0
+chmod           ./s2/pipe1                      mode=644
+utimes          ./s2/pipe1                      atime=2026-12-10T03:28:52+0000
+remove_xattr    ./s2/run.sh                     name=user.gone
+utimes          ./s2/                           atime=2026-12-10T03:28:52+0000
+";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        let got: Vec<(&str, &ChangeType, Option<&str>)> = entries
+            .iter()
+            .map(|e| (e.path.as_str(), &e.change_type, e.detail.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("run.sh", &ChangeType::Modified, Some("metadata")),
+                ("cred.txt", &ChangeType::Modified, Some("metadata")),
+                ("owned.txt", &ChangeType::Modified, Some("metadata")),
+                ("tool", &ChangeType::Modified, Some("metadata")),
+                ("attr.txt", &ChangeType::Modified, Some("metadata")),
+                ("content.txt", &ChangeType::Modified, None),
+                ("keepdir", &ChangeType::Modified, Some("metadata")),
+                ("pipe1", &ChangeType::Added, Some("special file")),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_btrfs_diff_output_new_file_metadata_stays_added() {
+        let output = "\
+snapshot        ./s2                            uuid=a transid=2 parent_uuid=b parent_transid=1
+mkfile          ./s2/o257-2-0
+rename          ./s2/o257-2-0                   dest=./s2/new.sh
+update_extent   ./s2/new.sh                     offset=0 len=4
+chown           ./s2/new.sh                     gid=0 uid=0
+chmod           ./s2/new.sh                     mode=755
+utimes          ./s2/new.sh                     atime=2026-12-10T03:28:52+0000
+mksock          ./s2/o258-2-0
+rename          ./s2/o258-2-0                   dest=./s2/agent.sock
+mknod           ./s2/o259-2-0                   mode=20644 dev=0x103
+rename          ./s2/o259-2-0                   dest=./s2/dev0
+";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        let got: Vec<(&str, &ChangeType, Option<&str>)> = entries
+            .iter()
+            .map(|e| (e.path.as_str(), &e.change_type, e.detail.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("new.sh", &ChangeType::Added, None),
+                ("agent.sock", &ChangeType::Added, Some("special file")),
+                ("dev0", &ChangeType::Added, Some("special file")),
+            ]
+        );
     }
 
     #[test]
