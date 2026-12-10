@@ -61,17 +61,31 @@ def pull_docker_image(
     pull_registry: str | None = None,
     pull_timeout: int = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
 ) -> None:
-    """Pull an image, optionally via an alternate registry, and retag it to *image_name*."""
+    """Use the requested image, allowing an identified local cache when the pull fails."""
     pull_image_name = build_pull_image_name(image_name, pull_registry)
-    run_command(
-        ["docker", "pull", pull_image_name],
-        timeout=pull_timeout,
-    )
-    if pull_image_name != image_name:
-        run_command(
-            ["docker", "tag", pull_image_name, image_name],
-            timeout=30,
-        )
+    pull = run_command(["docker", "pull", pull_image_name], timeout=pull_timeout)
+    source = pull_image_name
+    if pull.returncode:
+        # Offline runs can use either a prepared local tag or the mirror's
+        # cached image. Prefer the canonical tag that the container will run.
+        for ref in dict.fromkeys((image_name, pull_image_name)):
+            cached = run_command(["docker", "image", "inspect", "--format", "{{.Id}}", ref], timeout=30)
+            image_id = cached.stdout.strip()
+            if cached.returncode == 0 and image_id:
+                logger.warning(
+                    "Pull of %s failed (%s); found cached %s (%s)", pull_image_name, pull.stderr.strip(), ref, image_id
+                )
+                if ref == image_name:
+                    return
+                source = image_id
+                break
+        else:
+            raise RuntimeError(f"Cannot pull {pull_image_name} and no usable local image was found: {pull.stderr.strip()}")
+
+    if source != image_name:
+        tag = run_command(["docker", "tag", source, image_name], timeout=30)
+        if tag.returncode:
+            raise RuntimeError(f"Cannot tag {source} as {image_name}: {tag.stderr.strip()}")
 
 
 def prepare_workspace_from_image(
@@ -177,7 +191,7 @@ class DockerManager:
             pull_registry=self.pull_registry,
             pull_timeout=self.pull_timeout,
         )
-        logger.info("DOCKER_PULL_DONE instance=%s image=%s", self.instance_id, self.image_name)
+        logger.info("DOCKER_IMAGE_READY instance=%s image=%s", self.instance_id, self.image_name)
 
         self.work_dir.mkdir(parents=True, exist_ok=True)
 
