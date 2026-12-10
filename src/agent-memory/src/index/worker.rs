@@ -817,7 +817,7 @@ mod tests {
     use crate::index::store::mtime_ms_of;
     use crate::ns::Namespace;
     use async_trait::async_trait;
-    use notify::event::{Flag, ModifyKind};
+    use notify::event::{Flag, ModifyKind, RenameMode};
     use std::fs::{self, FileTimes};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
@@ -1432,6 +1432,35 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         false
+    }
+
+    #[test]
+    fn move_out_event_prunes_indexed_directory_descendants() {
+        let (tmp, mount, store) = setup();
+        for path in ["notes/a.md", "notes/deep/b.md", "keep.md"] {
+            seed_file(&mount, &store, path);
+        }
+        let original = mount.root.join("notes");
+        let moved = tmp.path().join("moved-notes");
+        assert!(!moved.starts_with(&mount.root));
+        fs::rename(&original, &moved).unwrap();
+        assert!(moved.join("deep/b.md").is_file());
+
+        // Moving the directory out supplies a rename-from event at the old path.
+        let mut pending = PendingEvents::default();
+        let event = notify::Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(original);
+        classify(&mount, event, &mut pending.modify, &mut pending.remove);
+        flush_pending(&mount, &store, None, None, &mut pending, Instant::now()).unwrap();
+
+        let store = store.lock().unwrap();
+        assert_eq!(store.known_paths().unwrap(), ["keep.md"]);
+        let keyword = store.search("cobaltzebra", 10, false).unwrap();
+        assert_eq!(keyword.len(), 1);
+        assert_eq!(keyword[0].path, "keep.md");
+        let vectors = store.search_vec(&[1.0, 0.0], 10).unwrap();
+        assert_eq!(vectors.len(), 1);
+        assert_eq!(vectors[0].0, "keep.md");
     }
 
     /// `classify` files an unlink under `pending_remove` and a rename back
