@@ -85,31 +85,27 @@ classify_recent_failure() {
   fi
 }
 
-# --- Normalize a dep spec to object format ---
-# Input: string like "jq" → {binary:"jq",package:"jq",manager:"rpm"}
-# Input: object like {"binary":"jq",...} → pass through
-# Output: JSON object
-
-normalize_dep() {
-  local input="$1"
-  # If starts with {, it's already an object
-  if echo "$input" | jq -e 'type == "object"' >/dev/null 2>&1; then
-    echo "$input"
-    return
-  fi
-  # It's a string — convert to object with defaults
-  # Handle version constraints: "rtk>=0.35" → {binary:"rtk",version:">=0.35",...}
-  local base_name version_constraint
-  base_name=$(echo "$input" | sed 's/[>=<].*//')
-  version_constraint=$(echo "$input" | grep -oE '[>=<]+[0-9.]+' || echo "")
-  if [ -n "$version_constraint" ]; then
-    jq -n --arg bn "$base_name" --arg vc "$version_constraint" --arg pk "$base_name" --arg mgr "$PACKAGE_MANAGER" \
-      '{binary:$bn, version:$vc, package:$pk, manager:$mgr}'
+# --- Shared jq filter: normalize a dep spec to object format ---
+# Input: string like "jq" -> {binary:"jq",package:"jq",manager:$mgr}
+# Input: string like "rtk>=0.35" -> {binary:"rtk",version:">=0.35",package:"rtk",manager:$mgr}
+# Input: object like {"binary":"jq",...} -> pass through
+readonly JQ_NORMALIZE_DEP='
+def normalize_dep($mgr):
+  if type == "string" then
+    if test("[>=<]") then
+      (capture("^(?<bn>[^>=<]+)(?<vc>[>=<]+[0-9.]+)$") // null) as $m |
+      if $m != null then
+        {binary: $m.bn, version: $m.vc, package: $m.bn, manager: $mgr}
+      else
+        {binary: ., package: ., manager: $mgr}
+      end
+    else
+      {binary: ., package: ., manager: $mgr}
+    end
   else
-    jq -n --arg bn "$base_name" --arg pk "$base_name" --arg mgr "$PACKAGE_MANAGER" \
-      '{binary:$bn, package:$pk, manager:$mgr}'
-  fi
-}
+    .
+  end;
+'
 
 # --- Input validation ---
 # Reject names that could be used for command injection or supply-chain attacks.
@@ -487,7 +483,7 @@ fix_dep() {
     if [ -n "$version" ]; then
       local constraint_ver installed_ver
       constraint_ver=$(echo "$version" | sed 's/[>=<]//g')
-      installed_ver=$("$binary" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo "0.0.0")
+      installed_ver=$("$binary" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 || echo "0.0.0")
 
       if [ -n "$installed_ver" ] && [ "$installed_ver" != "0.0.0" ]; then
         # Simple >= check
@@ -619,7 +615,7 @@ fix_tool_from_spec() {
 
   # Collect all dep entries from required + recommended
   local all_deps
-  all_deps=$(echo "$tool_spec" | jq -c --arg mgr "$PACKAGE_MANAGER" '[(.required // []) + (.recommended // []) | .[] | if type == "string" then (if test("[>=<]") then {binary: (split("[>=<]") | .[0]), version: (capture("[>=<]+[0-9.]+"; "g") | .[0]), package: (split("[>=<]") | .[0]), manager: $mgr} else {binary: ., package: ., manager: $mgr} end) else . end]' 2>/dev/null || echo '[]')
+  all_deps=$(echo "$tool_spec" | jq -c --arg mgr "$PACKAGE_MANAGER" "${JQ_NORMALIZE_DEP} [(.required // []) + (.recommended // []) | .[] | normalize_dep(\$mgr)]" 2>/dev/null || echo '[]')
 
   local count
   count=$(echo "$all_deps" | jq 'length' 2>/dev/null || echo 0)
@@ -668,7 +664,7 @@ case "${1:-}" in
       input=$(cat)
     fi
     # Normalize all entries
-    normalized=$(echo "$input" | jq -c --arg mgr "$PACKAGE_MANAGER" '[.[] | if type == "string" then {binary: ., package: ., manager: $mgr} else . end]' 2>/dev/null || echo '[]')
+    normalized=$(echo "$input" | jq -c --arg mgr "$PACKAGE_MANAGER" "${JQ_NORMALIZE_DEP} [.[] | normalize_dep(\$mgr)]" 2>/dev/null || echo '[]')
     count=$(echo "$normalized" | jq 'length' 2>/dev/null || echo 0)
     for i in $(seq 0 $((count - 1))); do
       fix_dep "$(echo "$normalized" | jq -c ".[$i]")" || true
@@ -690,7 +686,7 @@ case "${1:-}" in
     fi
     echo "Auto-fixable dependencies (from spec):"
     # Collect all dep entries across all tools
-    all_deps=$(jq -c --arg mgr "$PACKAGE_MANAGER" '[del(."_comment") | to_entries[] | select(.key != "_meta") | .value | (.required // []) + (.recommended // []) | .[] | if type == "string" then {binary: ., package: ., manager: $mgr} else . end]' "$SPEC_FILE" 2>/dev/null || echo '[]')
+    all_deps=$(jq -c --arg mgr "$PACKAGE_MANAGER" "${JQ_NORMALIZE_DEP} [del(.\"_comment\") | to_entries[] | select(.key != \"_meta\") | .value | (.required // []) + (.recommended // []) | .[] | normalize_dep(\$mgr)]" "$SPEC_FILE" 2>/dev/null || echo '[]')
     count=$(echo "$all_deps" | jq 'length' 2>/dev/null || echo 0)
     dep_json="" binary="" package="" manager="" fb_count=""
     for i in $(seq 0 $((count - 1))); do

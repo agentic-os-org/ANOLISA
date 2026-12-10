@@ -17,7 +17,7 @@ use std::sync::LazyLock;
 // and `jq-1.6` has no whitespace around the version. A targeted regex
 // anchored on digit groups avoids these false matches.
 static VERSION_RE: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"(\d+\.\d+\.\d+)").unwrap());
+    LazyLock::new(|| regex::Regex::new(r"(\d+\.\d+(?:\.\d+)?)").unwrap());
 
 fn tool_ready_hard_bypassed() -> bool {
     // Release builds always bypass Tool Ready. Unit tests retain a test-only
