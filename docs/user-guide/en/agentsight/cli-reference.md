@@ -82,8 +82,12 @@ FLAGS:
 
 OPTIONS:
     -c, --config <config>        Path to JSON configuration file (Linux only) [default: /etc/agentsight/config.json]
-        --pid-file <pid-file>    PID file path for daemon mode (Linux only) [default: /tmp/agentsight.pid]
+        --pid-file <pid-file>    PID file in a trusted runtime directory (Linux only)
 ```
+
+On Linux, a root daemon creates `/run/agentsight` when needed and writes its PID to `/run/agentsight/agentsight.pid`. An unprivileged daemon uses `agentsight.pid` in an absolute `$XDG_RUNTIME_DIR`, or in `/run/user/<uid>` when that variable is unset or relative. If the user runtime directory is unavailable, pass `--pid-file` in an existing directory you own. The daemon rejects shared writable PID directories and symbolic links. Stop any running daemon before migrating scripts that read the old `/tmp/agentsight.pid`.
+
+The daemon now changes its working directory from `/tmp` to `/`. Before upgrading, make paths inside the configuration file absolute (for example, `storage.base_path`) if they need to keep pointing to the same data.
 
 ```bash
 # foreground (stop the packaged service first, only one tracer should run)

@@ -77,8 +77,12 @@ FLAGS:
 
 OPTIONS:
     -c, --config <config>        Path to JSON configuration file (Linux only) [default: /etc/agentsight/config.json]
-        --pid-file <pid-file>    PID file path for daemon mode (Linux only) [default: /tmp/agentsight.pid]
+        --pid-file <pid-file>    PID file in a trusted runtime directory (Linux only)
 ```
+
+在 Linux 上，root 启动的守护进程会按需创建 `/run/agentsight`，并将 PID 写入 `/run/agentsight/agentsight.pid`。普通用户的守护进程将 `agentsight.pid` 写入绝对路径 `$XDG_RUNTIME_DIR`。若该变量未设置或为相对路径，则使用 `/run/user/<uid>`。如果用户运行时目录不可用，可通过 `--pid-file` 指定自己拥有的现有目录。守护进程会拒绝其他用户可写的 PID 目录和符号链接。迁移读取旧路径 `/tmp/agentsight.pid` 的脚本前，请先停止正在运行的守护进程。
+
+守护进程的工作目录已从 `/tmp` 改为 `/`。升级前，如果配置文件里的路径（例如 `storage.base_path`）需要继续指向原有数据，请改用绝对路径。
 
 ```bash
 # 前台运行（先停掉服务，同时只应有一个 tracer）

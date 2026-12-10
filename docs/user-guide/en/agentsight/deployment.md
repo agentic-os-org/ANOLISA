@@ -167,6 +167,8 @@ sudo systemctl enable --now agentsight.service
 
 ## Containers and sidecars
 
+If you run `agentsight trace --daemon` as root in a container, the default PID location requires a physical `/run` directory and space to create `/run/agentsight` if it is missing. If `/run` is absent, read-only, or a symbolic link, pass `--pid-file` with a physical path in a writable root-owned directory.
+
 eBPF probes need capabilities the default container profile does not grant:
 
 ```bash
