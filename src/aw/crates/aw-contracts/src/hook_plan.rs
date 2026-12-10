@@ -303,6 +303,9 @@ impl ResolvedHookPoint {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SatisfiedHookCoverage {
+    /// Optional steps omitted because the dispatch owner lacks their capabilities.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_optional_steps: Vec<String>,
     /// Canonical semantic Hook event name.
     pub event: String,
     /// Whether this Hook point was marked `required: true`.
@@ -442,6 +445,10 @@ impl Coverage {
     /// Returns whether every applicable enabled Hook requirement was satisfied without gaps.
     pub fn is_complete(&self) -> bool {
         self.gaps.is_empty()
+            && self
+                .satisfied
+                .iter()
+                .all(|hook| hook.unavailable_optional_steps.is_empty())
     }
 }
 
@@ -566,6 +573,14 @@ impl ResolvedHookPlan {
                         .as_ref()
                         .map(|owner| owner.source_id.as_str()),
                 "coverage control owner does not match resolved Hook point",
+            )?;
+            let mut names: BTreeSet<_> = point.steps.iter().map(|step| &step.step_id).collect();
+            require(
+                satisfied
+                    .unavailable_optional_steps
+                    .iter()
+                    .all(|step| names.insert(step)),
+                "an omitted optional step must be unique and unassigned",
             )?;
             let expected_observers: Vec<String> = point
                 .observation_sources

@@ -170,7 +170,9 @@ pub(super) fn setup(args: &Arguments) -> Result<Exit> {
     }
     if !input.profiles().is_empty() {
         args.check(&["--config", "--agent", "--binding", "--directory"], false)?;
-        let deployment = super::profile_launch::compile(input)?;
+        let requirements = aw_config::requirements::project(input.configuration(), target)?;
+        let availability = aw_core::descriptor::availability(&requirements, true);
+        let deployment = super::profile_launch::compile(input, availability)?;
         let mut installation = Installation::open(Path::new(args.required("--directory")?), false)?;
         if installation.directory.metadata()?.mode() & 0o777 != 0o700 {
             return Err("instrumentation startup directory must be private (0700)".into());

@@ -210,7 +210,7 @@
                 }
               },
               "values": {
-                "policy_sha256": "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+                "policy_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
               }
             }
           ]
@@ -653,7 +653,7 @@
                   "compression_recoverable_failure"
                 ],
                 "values": {
-                  "policy_sha256": "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+                  "policy_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
                 }
               }
             }
@@ -2193,8 +2193,8 @@
                 }
               },
               "values": {
-                "observed_completions": 6,
-                "policy_sha256": "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+                "observed_completions": 0,
+                "policy_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
               }
             }
           ]
@@ -2369,7 +2369,7 @@
               "file": "fixtures/short-config/results.json",
               "values": {
                 "version": "2026.9.6",
-                "policy_source_sha256": "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+                "policy_source_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
               },
               "cases": {
                 "at": "results",
@@ -3141,7 +3141,7 @@
                 ],
                 "values": {
                   "passed": true,
-                  "policy_sha256": "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+                  "policy_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
                 }
               }
             }
@@ -5020,7 +5020,7 @@
                 ],
                 "values": {
                   "passed": true,
-                  "policy_sha256": "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+                  "policy_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
                 }
               }
             }
@@ -5802,7 +5802,7 @@
                 ],
                 "values": {
                   "passed": true,
-                  "policy_sha256": "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+                  "policy_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
                 }
               }
             }
@@ -6179,7 +6179,7 @@
                 ],
                 "values": {
                   "status": "passed",
-                  "policy_sha256": "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8",
+                  "policy_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64",
                   "short_policy": true
                 }
               }
@@ -7575,7 +7575,7 @@
               "file": "fixtures/short-config/result.json",
               "values": {
                 "version": "codex-cli 0.166.0",
-                "policy_source_sha256": "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+                "policy_source_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
               },
               "cases": {
                 "at": "results",

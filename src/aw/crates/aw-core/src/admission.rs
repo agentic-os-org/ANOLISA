@@ -87,6 +87,8 @@ impl AdapterCapabilities {
 /// binding, budgets, process ownership and adoption remain Host concerns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedStep {
+    /// Explicit lifecycle assurance, absent on legacy steps.
+    pub assurance: Option<String>,
     /// Whether this step adopts execution arguments after native permission checks.
     pub post_permission: bool,
     /// The event that selects this step.
@@ -239,14 +241,15 @@ impl AdmissionEngine {
             target,
             ..
         } = input;
-        rules::admit_requirements(&config, &requirements, &capabilities.adapter, providers)?;
+        let steps =
+            rules::admit_requirements(&config, requirements, &capabilities.adapter, providers)?;
         Ok(AdmittedPolicy {
             config,
             revision,
             target,
             capabilities,
             providers: providers.clone(),
-            steps: requirements,
+            steps,
         })
     }
 }

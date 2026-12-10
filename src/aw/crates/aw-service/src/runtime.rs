@@ -231,7 +231,14 @@ impl Runtime {
                 });
             match host {
                 Ok(host) => {
-                    self.audit.append(key, json!({"phase": "closed", "status": "ok", "calls": host.preparation().iter().map(audit::call).collect::<Vec<_>>()}))?;
+                    let mut result = json!({"phase": "closed", "status": "ok", "calls": host.preparation().iter().map(audit::call).collect::<Vec<_>>()});
+                    if !host.degraded_preparation().is_empty() {
+                        result["status"] = json!("degraded");
+                        result["degraded"] = host.degraded_preparation().iter().map(|failed|
+                            json!({"status":"error", "failure_action":"report", "failure":audit::failure_kind(&failed.failure), "call":audit::call(&failed.record)})
+                        ).collect();
+                    }
+                    self.audit.append(key, result)?;
                     Ok(host)
                 }
                 Err(error) => {

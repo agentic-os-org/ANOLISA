@@ -266,13 +266,7 @@ pub fn project(adapter: &str, native: &Value) -> Option<Value> {
         "codex" => codex_result_status(result(adapter, native), native).unwrap_or("success"),
         "qwenpaw" | "agentscope" => value["state"].as_str()?,
         "openclaw" if openclaw_result_failed(&value) => "error",
-        "hermes" => match native["extra"]["status"].as_str()? {
-            "ok" => "success",
-            "error" => "error",
-            "blocked" => "denied",
-            "interrupted" => "interrupted",
-            _ => return None,
-        },
+        "hermes" => crate::completion::hermes_result_status(native)?,
         _ => {
             if value["isError"] == true
                 || native["event"]["isError"] == true

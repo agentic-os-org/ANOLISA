@@ -318,7 +318,7 @@ pub(super) fn native_steps(
             replaces_result: step.execution.replaces_result(),
         })
         .collect();
-    if selected.is_empty() && observe {
+    if selected.is_empty() && observe && !aw_config::requirements::explicit_hooks(document) {
         selected.push(NativeStep {
             step_id: OBSERVE_STEP.into(),
             on_error: "report".into(),

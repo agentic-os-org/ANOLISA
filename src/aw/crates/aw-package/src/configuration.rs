@@ -70,46 +70,112 @@ pub fn configure_short(settings: &Settings<'_>) -> Result<()> {
             .get("capabilities")
             .cloned()
             .unwrap_or_else(|| Value::Object(Default::default())),
-        Policy::Command { .. } => {
-            return Err(crate::Error::Invalid(
-                "custom command Hooks retain aw/v1alpha1 configuration".into(),
-            ));
-        }
+        Policy::Command { .. } => Value::Object(Default::default()),
     };
-    let shell = capabilities.get("shell_scan").is_some();
-    let compression = capabilities.get("tool_output_compression").is_some();
     configure_using(
         settings,
         |config, yaml| {
             let mut bound = aw_config::parse_value(yaml)
                 .map_err(|error| crate::Error::Invalid(error.to_string()))?;
+            let command = if let Policy::Command {
+                argv,
+                effect,
+                reason_code,
+            } = &settings.policy
+            {
+                bound["spec"]["providers"]
+                    .as_object_mut()
+                    .ok_or(aw_config::Error::InvalidSchema)
+                    .map_err(|e| crate::Error::Invalid(e.to_string()))?
+                    .remove("command");
+                Some(
+                    serde_json::json!({"id":"check-command","command":argv,"effect":effect,
+                    "reason_code":reason_code,"mode":"enforce"}),
+                )
+            } else {
+                None
+            };
             require(
                 capabilities.as_object().is_some_and(|capabilities| {
-                    !capabilities.is_empty() || bound["spec"]["events"] == serde_json::json!({})
+                    command.is_some()
+                        || !capabilities.is_empty()
+                        || bound["spec"]["events"] == serde_json::json!({})
                 }),
                 "short policy templates must declare their enabled capabilities",
             )?;
             bound["spec"]["events"] = Value::Object(Default::default());
+            let default_dir = settings.prefix.join("share/aw/providers");
+            let manifest_dir = match &settings.policy {
+                Policy::Template { variables, .. } => variables
+                    .get("CAPABILITIES_DIR")
+                    .map(Path::new)
+                    .unwrap_or(&default_dir),
+                _ => &default_dir,
+            };
+            paths::absolute(manifest_dir)?;
+            let mut manifests = serde_json::Map::new();
+            let mut providers = serde_json::Map::new();
+            for (id, selection) in capabilities
+                .as_object()
+                .ok_or_else(|| crate::Error::Invalid("invalid capability selection".into()))?
+            {
+                require(
+                    !id.is_empty()
+                        && id != "."
+                        && id != ".."
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')),
+                    "invalid manifest package name",
+                )?;
+                let binding = selection["provider"].as_str().unwrap_or(id);
+                let declarations = bound["spec"]["providers"]
+                    .as_object_mut()
+                    .ok_or_else(|| crate::Error::Invalid("missing Provider bindings".into()))?;
+                if binding != id {
+                    require(!declarations.contains_key(id), "ambiguous Provider binding")?;
+                    let provider = declarations.remove(binding).ok_or_else(|| {
+                        crate::Error::Invalid("unknown template Provider binding".into())
+                    })?;
+                    declarations.insert(id.clone(), provider);
+                }
+                let path = manifest_dir.join(id).join("capabilities.json");
+                let mut bytes = Vec::new();
+                use std::io::Read;
+                std::fs::File::open(&path)
+                    .map_err(|e| crate::Error::Invalid(format!("read {}: {e}", path.display())))?
+                    .take(aw_config::MAX_DOCUMENT_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                let manifest = aw_config::parse_value(&bytes)
+                    .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+                let enabled = selection["select"]
+                    .as_object()
+                    .ok_or_else(|| crate::Error::Invalid("expected capability selection".into()))?;
+                for (key, mode) in enabled {
+                    require(
+                        manifest["capabilities"][key]["modes"]
+                            .as_array()
+                            .is_some_and(|modes| modes.contains(mode)),
+                        format!("unsupported capability or mode: {id}.{key}"),
+                    )?;
+                }
+                manifests.insert(id.clone(), manifest);
+                providers.insert(id.clone(), selection["select"].clone());
+            }
             let deployment = serde_json::json!({
-                "apiVersion":"aw-deployment/v1alpha1",
-                "configuration":bound,
-                "capabilities":capabilities,
+                "apiVersion":"aw-deployment/v1alpha1","configuration":bound,"capabilities":manifests
             });
             let mut deployment_bytes = serde_json::to_vec_pretty(&deployment)?;
             deployment_bytes.push(b'\n');
             aw_config::Deployment::parse(&deployment_bytes)
-                .map_err(|error| crate::Error::Invalid(error.to_string()))?;
-            let mut policy = if shell || compression {
-                b"apiVersion: aw/v1alpha2\npolicies:\n".to_vec()
-            } else {
-                b"apiVersion: aw/v1alpha2\npolicies: {}\n".to_vec()
-            };
-            if shell {
-                policy.extend_from_slice(b"  shell_scan: enforce\n");
+                .map_err(|e| crate::Error::Invalid(e.to_string()))?;
+            let mut policy = serde_json::json!({"apiVersion":"aw/v1alpha2","providers":providers});
+            if let Some(command) = command {
+                policy["hooks"] = serde_json::json!({"tool.before":[command]});
             }
-            if compression {
-                policy.extend_from_slice(b"  tool_output_compression: best_effort\n");
-            }
+            let policy = serde_yaml_ng::to_string(&policy)
+                .map_err(|e| crate::Error::Invalid(e.to_string()))?
+                .into_bytes();
             aw_config::ShortPolicy::parse(&policy)
                 .map_err(|error| crate::Error::Invalid(error.to_string()))?;
             paths::write_private(&binding_path, &deployment_bytes)?;

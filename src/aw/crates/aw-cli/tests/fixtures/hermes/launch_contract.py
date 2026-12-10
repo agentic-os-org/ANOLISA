@@ -54,7 +54,7 @@ class LaunchTests(unittest.TestCase):
         self.context = SimpleNamespace(register_hook=lambda *args: self.hooks.append(args))
 
     def test_report_replacement_keeps_local_faults_on_the_selected_call(self):
-        hook = {"step": "check", "on_error": "report", "timeout": 1,
+        hook = {"event": "tool.after", "step": "check", "replace_result": True, "on_error": "report", "timeout": 1,
                 "step_tools": ["native:hermes:terminal"]}
         callback = self.plugin._replacement_callback(self.data, hook)
         replies = [OSError(), SimpleNamespace(returncode=1), SimpleNamespace(returncode=0, stdout=b"{}"),
@@ -64,6 +64,26 @@ class LaunchTests(unittest.TestCase):
             self.assertIsNone(callback("read_file", result="unrelated"))
             self.assertIsNone(callback("terminal", result="observed"))
             self.assertEqual(callback("terminal", result="next"), "checked")
+
+    def test_output_only_large_input_preserves_small_output_and_optional_fallback(self):
+        from aw_hermes_launch import aw_result
+
+        args = {"content": "x" * (1024 * 1024)}
+        original = "one file written"
+        payload = {"tool_name": "write_file", "tool_input": args, "extra": {"result": original, "args": args}}
+        for mode in ("best_effort", "enforce"):
+            hook = {"event": "tool.after", "step": "check", "on_error": "report", "timeout": 1,
+                    "assurance": mode, "replace_result": True, "optional_tool_input": True}
+            with patch.object(aw_result.subprocess, "run", return_value=SimpleNamespace(stdout=b"{}")) as run:
+                output = aw_result.evaluate({**self.data, "hooks": [hook]}, "binding", payload)
+                self.assertEqual(output, original)
+                frame = json.loads(run.call_args.kwargs["input"])
+                self.assertEqual(frame["tool_input"], {"aw_input_omitted": True})
+                self.assertEqual(frame["extra"], {"result": original})
+            with patch.object(aw_result.subprocess, "run", side_effect=TimeoutError()):
+                output = aw_result.evaluate({**self.data, "hooks": [hook]}, "binding", payload)
+                self.assertEqual(output, original if mode == "best_effort" else aw_result.WITHHELD)
+        self.assertEqual(len(payload["tool_input"]["content"]), 1024 * 1024)
 
     def register(self) -> None:
         self.path.write_text(json.dumps(self.data))

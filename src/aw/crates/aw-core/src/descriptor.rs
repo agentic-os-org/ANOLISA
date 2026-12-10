@@ -59,6 +59,20 @@ pub fn compile(
     )
 }
 
+/// Select offline deployment availability from the target's projected requirements.
+pub fn availability(
+    requirements: &[aw_config::requirements::HookRequirement<'_>],
+    requires_service: bool,
+) -> Availability {
+    let optional_only =
+        !requirements.is_empty() && requirements.iter().all(|event| event.best_effort_only());
+    if requirements.iter().any(|event| event.required) || (requires_service && !optional_only) {
+        Availability::Required
+    } else {
+        Availability::NativeFallback
+    }
+}
+
 /// Compiles deployment hints with explicit profile-declared [`CompileOptions`].
 ///
 /// # Errors
@@ -142,6 +156,11 @@ pub fn from_candidate(
         "wait_for_input_submit": requirements.iter().any(|event| event.event == "input.submit"),
         "availability": availability,
     });
+    if let Some(policy) =
+        aw_config::requirements::startup_tool_policy(config.as_value(), &requirements)
+    {
+        value["tool_policy"] = policy;
+    }
     if aw_config::direct_model_transport(&spec["agents"][target]) {
         value["model_transport"] = serde_json::json!("direct");
     }

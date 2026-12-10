@@ -693,7 +693,7 @@ def scenario(root: Path, runtime: str, custom: bool) -> None:
         if endpoint.exists():
             call(root, env, "service", "stop", "--socket", str(endpoint))
 
-
-for language in ("python", "js"):
-    with tempfile.TemporaryDirectory(prefix=f"aw-p4b-{language}-") as directory:
-        scenario(Path(directory), language, sys.argv[2:] == ["custom"])
+if __name__ == "__main__":
+    for language in ("python", "js"):
+        with tempfile.TemporaryDirectory(prefix=f"aw-p4b-{language}-") as directory:
+            scenario(Path(directory), language, sys.argv[2:] == ["custom"])

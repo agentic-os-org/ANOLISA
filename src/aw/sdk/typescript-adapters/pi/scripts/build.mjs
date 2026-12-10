@@ -31,6 +31,7 @@ for (const [directory, files] of [
       "entrypoint.mjs",
       "resident.mjs",
       "bridge.mjs",
+      "routes.mjs",
       "tool-hooks.mjs",
       "producer.mjs",
       "responses.mjs",

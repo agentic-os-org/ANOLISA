@@ -218,7 +218,9 @@ pub(super) fn invoke_bound(
                                             || step
                                                 .result_policy
                                                 .as_ref()
-                                                .map_or(plan.replacement, |p| p.replaces_result))
+                                                .map_or(plan.replacement, |p| {
+                                                    p.replaces_result && !p.best_effort
+                                                }))
                                     {
                                         output.stdout = br#"{"aw_withheld":true}"#.to_vec();
                                     }
@@ -344,7 +346,10 @@ fn step_output(
         .result_policy
         .as_ref()
         .is_some_and(|p| p.replaces_result);
-    let checked = value["kind"] == "provider" && value["status"] == "ok" && has_projection;
+    let checked = value["kind"] == "provider"
+        && (value["status"] == "ok"
+            || (value["assurance"] == "best_effort" && value["failure_action"] == "report"))
+        && has_projection;
     let mut output = aw_adapter::callback::StepDelivery {
         on_error: &step.on_error,
         replaces_result: replaces,

@@ -1,0 +1,26 @@
+{
+  "apiVersion": "aw-provider-capabilities/v1alpha1",
+  "version": "0.2.4",
+  "config": {
+    "version": 1
+  },
+  "capabilities": {
+    "tool_output_compression": {
+      "modes": [
+        "best_effort"
+      ],
+      "tool_class": "all",
+      "bindings": [
+        {
+          "id": "compress-output",
+          "optional_tool_input": true,
+          "event": "tool.after",
+          "operation": "post_tool",
+          "effects": [
+            "replace_result"
+          ]
+        }
+      ]
+    }
+  }
+}

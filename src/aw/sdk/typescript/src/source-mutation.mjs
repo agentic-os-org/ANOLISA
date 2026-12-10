@@ -37,7 +37,8 @@ export function routeHasStrictAfter(routes) {
     (hook) =>
       hook &&
       hook.event === "tool.after" &&
-      (Boolean(hook.replace_result) || hook.on_error === "withhold_result"),
+      (hook.on_error === "withhold_result" ||
+        (hook.replace_result && hook.assurance !== "best_effort")),
   );
 }
 

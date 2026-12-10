@@ -193,3 +193,43 @@ fn sdk_application_admits_the_selected_mcp_tool_policy() {
         }
     }
 }
+
+#[test]
+fn optional_replacement_does_not_displace_an_admitted_observer() {
+    let mut document = base_document();
+    let mut observer = super::step("inspect", "policy", &["observe"], "withhold_result");
+    observer["assurance"] = json!("enforce");
+    let mut replacement = super::step(
+        "compact",
+        "policy",
+        &["observe", "replace_result"],
+        "report",
+    );
+    replacement["assurance"] = json!("best_effort");
+    document["spec"]["events"] = json!({});
+    enable_event(
+        &mut document,
+        "tool.after",
+        true,
+        json!([observer, replacement]),
+    );
+    let config = parse_config(&document);
+    let mut caps = catalog_capabilities("qoder");
+    caps.events
+        .insert("tool.after".into(), vec!["observe".into()]);
+    caps.failure_actions
+        .insert("tool.after".into(), vec!["withhold_result".into()]);
+    let source = source_from_adapter(&caps).unwrap();
+    let plan = resolve_configuration(&config, "qoder", &[source]).unwrap();
+    assert_eq!(
+        plan.coverage().satisfied[0].unavailable_optional_steps,
+        ["compact"]
+    );
+    assert!(!plan.coverage().is_complete());
+    assert_eq!(plan.hook("tool.after").unwrap().steps[0].step_id, "inspect");
+    let actual = preflight(&config, "qoder", &caps).unwrap();
+    assert_eq!(actual.len(), 1);
+    assert_eq!(actual[0].step_id, "inspect");
+    let (_, shadow) = resolve_shadow_preflight(&config, "qoder", &caps).unwrap();
+    assert_eq!(actual, shadow);
+}

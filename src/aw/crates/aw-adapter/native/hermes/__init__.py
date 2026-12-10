@@ -149,7 +149,8 @@ def register(ctx: Any) -> None:
 
         def final(ids, name, args, result, outcome):
             payload = aw_result.payload(launch["cwd"], ids, name, args, result, outcome)
-            return aw_result.evaluate(launch, launch["binding"], payload)
+            runtime = getattr(session, "reload_runtime", None)
+            return aw_result.evaluate(launch, launch["binding"], payload, runtime.result_plan if runtime else None)
 
         restores = aw_result.install(final)
 
@@ -213,13 +214,13 @@ def _replacement_callback(launch: dict[str, Any], hook: dict[str, Any]) -> Any:
                    "session_id": session_id, "tool_name": tool_name, "tool_input": args,
                    "extra": {**kwargs, "result": result}}
         try:
-            completed = subprocess.run(argv, input=json.dumps(payload).encode(),
+            completed = subprocess.run(argv, input=json.dumps(aw_result.project_input(payload, [hook])).encode(),
                 capture_output=True, timeout=hook["timeout"], check=False)
             if completed.returncode != 0:
                 raise ValueError("AW replacement unavailable")
-            return aw_result.replacement(json.loads(completed.stdout))
+            return aw_result.replacement(json.loads(completed.stdout), best_effort=hook.get("assurance") == "best_effort")
         except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
             print("AW Hermes result replacement failed", file=sys.stderr)
-            return aw_result.WITHHELD if aw_result.selects(hook, tool_name) else None
+            return aw_result.WITHHELD if aw_result.protects_result([hook], tool_name) else None
 
     return callback

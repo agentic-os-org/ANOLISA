@@ -95,6 +95,8 @@ struct Fields {
     model_transport: Option<String>,
     availability: Availability,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_policy: Option<BTreeMap<String, BTreeMap<String, Vec<String>>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     instrumentation_profiles: Option<InstrumentationBinding>,
 }
 
@@ -113,6 +115,16 @@ impl DeploymentDescriptor {
         registry.validate("deployment-descriptor-v1alpha1", &value)?;
         let fields: Fields = serde_json::from_value(value)
             .map_err(|_| Error::SchemaMismatch("deployment-descriptor-v1alpha1".into()))?;
+        if fields.availability == Availability::NativeFallback
+            && fields
+                .tool_policy
+                .as_ref()
+                .is_some_and(|events| events.values().any(|modes| modes.contains_key("enforce")))
+        {
+            return Err(Error::Invariant(
+                "enforced tool policy requires service availability",
+            ));
+        }
         if let Some(binding) = &fields.instrumentation_profiles {
             if fields.profile.adapter != "sdk"
                 || fields.profile.version != SDK_PROTOCOL

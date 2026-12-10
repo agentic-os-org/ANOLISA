@@ -113,11 +113,16 @@ function unavailable(controller, snapshot, name, tool) {
     process.stderr.write(`AW callback unavailable at ${name}\n`);
   }
   if (name === "SessionStart") return {};
-  if (name === "UserPromptSubmit")
+  if (name === "UserPromptSubmit") {
+    const checks = snapshot?.hooks.filter(hook => hook.event === "input.submit");
+    if (snapshot?.nativeFallback || (checks?.length && checks.every(hook => hook.assurance === "best_effort")))
+      return {};
     return { decision: "block", reason: "AW input check failed" };
+  }
   const protectedResult = !snapshot || protectsOutput(snapshot, tool);
   if (name === "PreToolUse") {
-    const blocked = protectedResult || snapshot.hooks.some(
+    const blocked = !snapshot || snapshot.hooks.some(hook => !hook.assurance &&
+      protectsResult(hook, tool, "qoder-sdk", undefined, aliases.get(tool) ?? tool)) || snapshot.hooks.some(
       (hook) => requiresBefore(hook, tool, "qoder-sdk", aliases.get(tool) ?? tool),
     );
     return blocked ? deny("AW tool check failed") : {};
@@ -136,20 +141,24 @@ function unavailable(controller, snapshot, name, tool) {
 function guardInput(task, callback) {
   return async (input, id, context) => {
     const tool = input.tool_name;
+    const normalized = aliases.get(tool) ?? tool;
+    const governs = snapshot => !snapshot || snapshot.hooks.some(hook =>
+      hook.event === "tool.before" && hook.assurance !== "best_effort" &&
+      enforcesTool(hook, tool, "qoder-sdk", normalized));
+    if (!governs(task.routes)) return callback(input, id, context);
     const result = await callback(structuredClone(input), id, context);
     if (result?.hookSpecificOutput?.updatedInput === undefined) return result;
-    let routes;
-    try {
-      routes = task.prepareAttached ? await task.prepareAttached(context?.signal) : task.routes;
-    } catch {
-      context?.signal?.throwIfAborted();
-      task.controller?.signal.throwIfAborted();
+    let routes = task.routes;
+    if (task.prepareAttached) {
+      try { routes = await task.prepareAttached(context?.signal); }
+      catch {
+        context?.signal?.throwIfAborted();
+        task.controller?.signal.throwIfAborted();
+        routes = undefined;
+      }
     }
-    const name = aliases.get(tool) ?? tool;
-    if (!routes || routes.hooks.some(hook =>
-      hook.event === "tool.before" && enforcesTool(hook, tool, "qoder-sdk", name))) {
+    if (governs(routes ?? task.startupRoutes))
       return deny("Tool argument rewriting is unsupported with AW");
-    }
     return result;
   };
 }
@@ -158,10 +167,13 @@ function guardInput(task, callback) {
 export function qoderOptions(task, options = {}) {
   if (options[Symbol.for("aw.sdk.hooks")])
     throw new Error("AW Hooks already installed");
+  const guardRewrites = task.routes.hooks.some(hook =>
+    hook.event === "tool.before" && hook.assurance !== "best_effort") ||
+    (task.fallback && !task.acknowledged && !task.startupRoutes);
   const hooks = Object.fromEntries(
     Object.entries(options.hooks ?? {}).map(([event, groups]) => [
       event,
-      groups.map(group => ({ ...group, hooks: event === "PreToolUse"
+      groups.map(group => ({ ...group, hooks: event === "PreToolUse" && guardRewrites
         ? group.hooks.map(callback => guardInput(task, callback)) : [...group.hooks] })),
     ]),
   );
@@ -169,7 +181,7 @@ export function qoderOptions(task, options = {}) {
   const skill = task.routes.hooks.some((hook) => hook.skill_check);
   // A detached low-level Task has no installed routes. Guard the boundaries
   // its host advertised instead of silently omitting all callbacks.
-  const unknownEvents = task.fallback && !task.acknowledged
+  const unknownEvents = task.fallback && !task.acknowledged && !task.startupRoutes
     ? task.instance?.options.capabilities.events
     : undefined;
   const installsPost = task.routes.hooks.some(
@@ -183,7 +195,7 @@ export function qoderOptions(task, options = {}) {
   for (const [event, names] of Object.entries(boundaries)) {
     const subscribed = task.routes.hooks.filter((hook) => hook.event === event);
     if (!subscribed.length && !unknownEvents?.[event] &&
-        !(event === "tool.before" && (installsPost || unknownEvents?.["tool.after"]))) continue;
+        !(event === "tool.before" && (task.routes.hooks.some(hook => hook.event === "tool.after" && !hook.assurance) || unknownEvents?.["tool.after"]))) continue;
     const callback = (name) => async (input, id, context = {}) => {
       const signal = context.signal;
       const checkCancellation = () => {
@@ -204,12 +216,14 @@ export function qoderOptions(task, options = {}) {
             // Keep deployment errors visible to the installer and out of model feedback.
             if (!controller.failure) process.stderr.write("AW Qoder admission failed\n");
             controller.failure = error;
-            return unavailable(controller, undefined, name);
+            return unavailable(controller, task.attachedRoutes ?? task.startupRoutes, name, input?.tool_name);
           }
         } else {
           await task.prepare?.(signal);
           routesForTask = unknownEvents ? undefined : task.routes;
         }
+        if (!routesForTask && task.startupRoutes)
+          return unavailable(controller, task.attachedRoutes ?? task.startupRoutes, name, input?.tool_name);
         if (
           !validRoutes(routesForTask, allEvents, skill) ||
           (!installsPost && routesForTask.events["tool.after"]?.replacement_step != null)
@@ -233,7 +247,8 @@ export function qoderOptions(task, options = {}) {
         const normalized = aliases.get(tool) ?? tool;
         const routes = eventHooks(snapshot.hooks, event, tool, "qoder-sdk", normalized);
         // A Worker can rethrow tool errors outside Post. Keep its local guard on loss.
-        if (!routes.length && (event !== "tool.before" || !protectsOutput(snapshot, tool))) return {};
+        if (!routes.length && (event !== "tool.before" || !snapshot.hooks.some(hook => !hook.assurance &&
+            protectsResult(hook, tool, "qoder-sdk", undefined, normalized)))) return {};
         if (!available()) return unavailable(controller, snapshot, name, tool);
         if (!routes.length) return {};
         payload = structuredClone(input);
@@ -278,6 +293,12 @@ export function qoderOptions(task, options = {}) {
           }
         }
         checkCancellation();
+        // On a malformed native frame the tool identity is unknown. Only a
+        // wholly optional event can safely pass through without that identity.
+        const frozen = task.attachedRoutes ?? task.startupRoutes ?? task.routes;
+        const optional = frozen?.hooks.filter(hook => hook.event === event);
+        if (!snapshot && optional?.length && optional.every(hook => hook.assurance === "best_effort"))
+          return unavailable(controller, frozen, name, tool);
         return unavailable(controller, snapshot, name, tool);
       }
     };

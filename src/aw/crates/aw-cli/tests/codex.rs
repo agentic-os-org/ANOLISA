@@ -9,7 +9,7 @@ mod audit;
 #[path = "launcher/support.rs"]
 mod support;
 
-use audit::{assert_after_audit, assert_after_audit_unavailable};
+use audit::assert_after_audit;
 
 use serde_json::{json, Value};
 use std::{
@@ -282,7 +282,7 @@ fn native_replacement_returns_feedback_to_codex() {
             assert_after_audit(&f, &result["response"], "success", failure_action);
         } else {
             assert_eq!(result["response"], "original output");
-            assert_after_audit_unavailable(&f);
+            assert_after_audit(&f, &result["response"], "unknown", failure_action);
         }
     }
 }

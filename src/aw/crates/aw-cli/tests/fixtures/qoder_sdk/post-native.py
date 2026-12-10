@@ -33,6 +33,10 @@ CAPABILITIES = {
     "shell_scan": {"provider": "security", "version": "0.2.4"},
     "tool_output_compression": {"provider": "tokenless", "version": "0.2.4"},
 }
+PROVIDER_VERSIONS = {
+    "sec-core": CAPABILITIES["shell_scan"]["version"],
+    "tokenless": CAPABILITIES["tool_output_compression"]["version"],
+}
 SEC_IMAGE = "ubuntu:24.04@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac"
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -155,7 +159,7 @@ for mode in [args.case] if args.case else (SHORT_CASES if args.short_policy else
                 QODER_TOOL_COMMAND=risk_command if mode == "shell_denied" else safe_command,
                 QODER_REWRITE_COMMAND="printf changed > " + shlex.quote(str(case / "work/changed-tool")),
                 QODER_SHORT_POLICY_DIGEST=digest(),
-                QODER_PROVIDER_VERSIONS=json.dumps({name: row["version"] for name, row in CAPABILITIES.items()}),
+                QODER_PROVIDER_VERSIONS=json.dumps(PROVIDER_VERSIONS),
                 TOKENLESS_STATS_ENABLED="0",
                 TOKENLESS_SLS_ENABLED="0",
                 AW_TEST_TOKENLESS_CLI=str(args.bin / "tokenless"),
@@ -170,9 +174,7 @@ for mode in [args.case] if args.case else (SHORT_CASES if args.short_policy else
                 [args.aw, "config", "validate", "--config", config, "--json"], env=environment
             ).stdout)["result"]
             assert validated["policy_source_sha256"] == digest()
-            assert validated["provider_versions"] == {
-                name: row["version"] for name, row in CAPABILITIES.items()
-            }
+            assert validated["provider_versions"] == PROVIDER_VERSIONS
             save(output / "validation.json", validated)
         else:
             config = case / "aw.json"

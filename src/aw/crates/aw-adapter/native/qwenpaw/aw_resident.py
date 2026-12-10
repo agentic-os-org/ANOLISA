@@ -506,7 +506,7 @@ class ResidentMiddleware(MiddlewareBase):
         return len(self.active) < self.scope.invocation_limit
 
     def checks_input(self, call):
-        return any(h["event"] == "tool.before" and enforces_tool(h, call.name) for h in self.config["hooks"])
+        return any(h["event"] == "tool.before" and h.get("assurance") != "best_effort" and enforces_tool(h, call.name) for h in self.config["hooks"])
 
     def accepts_native_input(self, invocation):
         # Private execution and MCP keep their independent argument bindings.
@@ -554,6 +554,7 @@ class ResidentMiddleware(MiddlewareBase):
         # A task-private redactor may need adjacent chunks to recognize a secret.
         # Withhold native/UI chunks and redact the accumulated response instead.
         return self.private or any(h["event"] == "tool.after"
+                                   and h.get("assurance") != "best_effort"
                                    and (h["on_error"] == "withhold_result" or h.get("replace_result", False))
                                    and enforces_tool(h, call.name)
                                    for h in self.config["hooks"])
@@ -562,12 +563,12 @@ class ResidentMiddleware(MiddlewareBase):
         invocation.check()
         hooks = [h for h in self.config["hooks"] if h["event"] == event]
         if invocation.local_only:
-            strict = any(h["event"] == "tool.after" and h["on_error"] == "withhold_result"
-                         and enforces_tool(h, invocation.call.name) for h in self.config["hooks"])
-            if strict and not self.isolated_attachment:
+            legacy_strict = any("assurance" not in h and h["event"] == "tool.after" and h["on_error"] == "withhold_result"
+                                and enforces_tool(h, invocation.call.name) for h in self.config["hooks"])
+            if legacy_strict and not self.isolated_attachment:
                 raise ResidentFailure("AW cannot register a required result check")
             if event == "tool.before" and (
-                strict or self.private or getattr(invocation, "mcp_dispatch", None) is not None
+                legacy_strict or self.private or getattr(invocation, "mcp_dispatch", None) is not None
                 or self.checks_input(invocation.call)
             ):
                 return ToolResponse(id=invocation.call.id, state=ToolResultState.DENIED,

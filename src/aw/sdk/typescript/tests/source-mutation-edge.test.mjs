@@ -277,6 +277,7 @@ test(
         { id: "native", provider: "nh", native: {}, on_error: "report" },
         {
           id: "flt",
+          assurance: "best_effort",
           provider: "p",
           operation: "filter",
           effects: ["observe", "replace_result"],
@@ -297,12 +298,16 @@ test(
           const wEcho = session.wrapTool(async (args) => args.out, {
             name: "echo",
           });
-          const wStream = session.wrapToolStream(
-            async function* (args) {
-              yield args.out;
-            },
-            { name: "echo_stream", bufferStream: true },
-          );
+          async function* echoStream(args) {
+            yield args.out;
+          }
+          const liveStream = session.wrapToolStream(echoStream, { name: "echo_stream" });
+          const chunks = [];
+          for await (const chunk of liveStream({ command: "ok", out: "live" })) chunks.push(chunk);
+          assert.deepEqual(chunks, ["live"]);
+          const wStream = session.wrapToolStream(echoStream, {
+            name: "echo_stream", bufferStream: true,
+          });
 
           // P1-3a: Native hook exiting 0 with plain diagnostic stdout passes cleanly.
           assert.equal(

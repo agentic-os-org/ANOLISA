@@ -660,3 +660,23 @@ with open(result, 'w', encoding='utf-8') as stream:
     }
     Ok(timeout)
 }
+
+pub(super) fn check_submission_args(args: &[OsString]) -> Result<()> {
+    let options: Vec<_> = args
+        .iter()
+        .filter_map(|arg| arg.to_str())
+        .map(|arg| arg.split('=').next().unwrap_or(arg))
+        .collect();
+    if !options
+        .iter()
+        .any(|arg| matches!(*arg, "--query" | "-q" | "--query-file"))
+        || !options.iter().any(|arg| matches!(*arg, "--quiet" | "-Q"))
+        || options.contains(&"--image")
+    {
+        return Err(
+            "Hermes input.submit requires --quiet with --query or --query-file and no --image"
+                .into(),
+        );
+    }
+    Ok(())
+}

@@ -11,6 +11,7 @@ fn steps(event: &str, replacement: bool) -> Vec<AdmittedStep> {
     ["observe", "user", "compress"]
         .into_iter()
         .map(|id| AdmittedStep {
+            assurance: None,
             post_permission: false,
             event: event.into(),
             step_id: id.into(),

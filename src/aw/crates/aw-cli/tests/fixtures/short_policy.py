@@ -23,10 +23,17 @@ def write(
     raw = FIXTURE.read_bytes()
     bound = copy.deepcopy(config)
     bound["spec"]["events"] = {}
+    manifests = {}
+    for package, capability in [("sec-core", "shell_scan"), ("tokenless", "tool_output_compression")]:
+        source = "agent-sec-core" if package == "sec-core" else package
+        path = FIXTURE.parents[4] / "providers" / source / "capabilities.json"
+        manifests[package] = json.loads(path.read_bytes())
+        binding = capabilities[capability]["provider"]
+        bound["spec"]["providers"][package] = bound["spec"]["providers"].pop(binding)
     deployment = {
         "apiVersion": "aw-deployment/v1alpha1",
         "configuration": bound,
-        "capabilities": capabilities,
+        "capabilities": manifests,
     }
     if targets is not None:
         deployment["targets"] = targets

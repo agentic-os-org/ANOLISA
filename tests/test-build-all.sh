@@ -417,6 +417,7 @@ setup_native_aw_case() {
         printf 'fixture documentation\n' > "$directory/README.md"
         printf 'fixture documentation\n' > "$directory/README_zh.md"
         if [[ "$relative" == providers/* ]]; then
+            cp "$SOURCE_ROOT/$relative/capabilities.json" "$directory/capabilities.json"
             mkdir -p "$directory/schemas" "$directory/examples"
             printf '{}\n' > "$directory/schemas/health-v1alpha1.schema.json"
             printf 'fixture\n' > "$directory/examples/aw.yaml"
@@ -448,8 +449,12 @@ SH
 }
 
 assert_native_aw_installation() {
-    local prefix="$1" backend binary installed
+    local prefix="$1" backend binary installed source
     for backend in sec-core tokenless; do
+        source="$backend"
+        if [[ "$backend" == sec-core ]]; then source=agent-sec-core; fi
+        cmp "$SOURCE_ROOT/providers/$source/capabilities.json" \
+            "$prefix/share/anolisa/aw/providers/$backend/capabilities.json" || fail "incorrect $backend capability manifest"
         binary="aw-provider-$backend"
         installed="$prefix/libexec/anolisa/aw/providers/$backend/$binary"
         [[ "$(cat "$installed")" == "fresh $binary" ]] || fail "$binary installed a stale binary"

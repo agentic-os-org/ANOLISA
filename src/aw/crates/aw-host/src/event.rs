@@ -678,6 +678,7 @@ impl<'a> Event<'a> {
                     _ => FailureAction::Report,
                 });
         Ok(Invocation {
+            best_effort: configured["assurance"] == "best_effort",
             record,
             result,
             failure_action,

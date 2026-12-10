@@ -55,9 +55,10 @@ export async function loadConfiguration({
     target: document.target,
     endpoint,
     inputEnabled: document.input_enabled,
+    ...(document.tool_policy ? {toolPolicy: document.tool_policy} : {}),
     ...(document.observe_session_start ? { sessionStartEnabled: true } : {}),
     availability:
-      requiresService || document.target_requires_service
+      (requiresService && !document.tool_policy) || document.target_requires_service
         ? "required"
         : "native_fallback",
   };

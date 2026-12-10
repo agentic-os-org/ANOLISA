@@ -116,18 +116,10 @@ def assert_after_audit(aw, state, mode, callbacks, workspace, environment, evide
             assert response["isError"] is False, response
         else:
             assert isinstance(response, str), response
-    prompts = before = after = gaps = 0
+    prompts = before = after = 0
     for key in inventory["keys"]:
         response = query({"type": "read", "chain_id": key, "cursor": None, "limit": 64}, expected=(0, 1))
         if response["error"] == "unsupported_history":
-            continue
-        if response["error"] == "projection_unavailable":
-            assert response["result"] is None, response
-            with (state / "journal" / f"{key}.jsonl").open() as chain:
-                plan = json.loads(chain.readline())["record"]["plan"]
-            assert plan["event"]["name"] == "tool.after", plan
-            assert plan["publicProjectionGap"] == "aw.native_metadata_unavailable", plan
-            gaps += 1
             continue
         assert response["error"] is None, response
         page = response["result"]
@@ -144,9 +136,9 @@ def assert_after_audit(aw, state, mode, callbacks, workspace, environment, evide
             details = page["event"]["data"]["details"]
             digest = details["resultDigest"]
             assert digest["algorithm"] == "sha256" and re.fullmatch(r"[0-9a-f]{64}", digest["value"]), digest
-            assert details["resultStatus"] == "success", details
+            assert details["resultStatus"] == ("success" if structured else "unknown"), details
     assert (prompts, before) == (1, calls), (prompts, before)
-    assert (after, gaps) == ((calls, 0) if structured else (0, calls)), (after, gaps)
+    assert after == calls, (after, calls)
 
 
 def case(args, mode):

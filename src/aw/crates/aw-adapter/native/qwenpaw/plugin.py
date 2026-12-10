@@ -223,7 +223,7 @@ class AwToolMiddleware(MiddlewareBase):
                 return None
             if self.hook["event"] == "tool.after" and self.hook["on_error"] == "withhold_result":
                 raise CallbackFailure("strict_posttool_failed") from error
-            if self.hook.get("replace_result"):
+            if self.hook.get("replace_result") and self.hook.get("assurance") != "best_effort":
                 # An unconfirmed callback cannot authorize publication of the original.
                 raise CallbackFailure("unconfirmed_result_replacement") from error
             if self.hook["event"] == "tool.before" and self.hook["on_error"] == "block":

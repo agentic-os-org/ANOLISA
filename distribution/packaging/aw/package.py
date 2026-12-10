@@ -133,6 +133,8 @@ def _provider(
         arch,
         cancel,
     )
+    _add(root, f"share/aw/providers/{role}/capabilities.json", source / "capabilities.json",
+         False, files, arch, cancel)
     for resource in ("schemas", "examples"):
         resources = source / resource
         if resources.is_dir():

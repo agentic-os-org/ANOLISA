@@ -33,6 +33,18 @@ fn initialize(root: &Path, short: bool) -> PathBuf {
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
     let prefix = root.join("prefix");
     fs::create_dir(&prefix).unwrap();
+    for (name, source) in [("sec-core", "agent-sec-core"), ("tokenless", "tokenless")] {
+        let dest = prefix.join("share/aw/providers").join(name);
+        fs::create_dir_all(&dest).unwrap();
+        fs::copy(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../../providers")
+                .join(source)
+                .join("capabilities.json"),
+            dest.join("capabilities.json"),
+        )
+        .unwrap();
+    }
     let config = root.join("aw.yaml");
     let template = template();
     let mut args = vec![
@@ -86,7 +98,7 @@ fn validate(config: &Path) -> Value {
 }
 
 #[test]
-fn four_line_policy_runs_through_init_validate_show_and_descriptor() {
+fn short_policy_runs_through_init_validate_show_and_descriptor() {
     let root = tempfile::tempdir().unwrap();
     let config = initialize(root.path(), true);
     assert_eq!(
@@ -98,13 +110,10 @@ fn four_line_policy_runs_through_init_validate_show_and_descriptor() {
     let result = &checked["result"];
     assert_eq!(
         result["policy_source_sha256"],
-        "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+        "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
     );
-    assert_eq!(result["provider_versions"]["shell_scan"], "0.2.4");
-    assert_eq!(
-        result["provider_versions"]["tool_output_compression"],
-        "0.2.4"
-    );
+    assert_eq!(result["provider_versions"]["sec-core"], "0.2.4");
+    assert_eq!(result["provider_versions"]["tokenless"], "0.2.4");
     assert_eq!(result["config_revision"].as_str().unwrap().len(), 64);
 
     let output = run(&[
@@ -208,11 +217,11 @@ fn unbound_short_policy_validates_only_the_user_document() {
     let checked = validate(&config);
     assert_eq!(
         checked["result"]["config_revision"],
-        "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+        "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
     );
     assert_eq!(
         checked["result"]["policy_source_sha256"],
-        "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8"
+        "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
     );
     assert!(checked["result"].get("policy_mapping_sha256").is_none());
     assert!(checked["result"].get("provider_versions").is_none());
@@ -244,6 +253,9 @@ fn sdk_application_and_mcp_profiles_compile_the_same_bound_tool_name() {
     binding["targets"] = json!({"app":{"shell_tools":[{
         "native_name":"run_shell","provider_name":"run_shell","input_pointer":"/command"
     }]}});
+    let optional = root.path().join("optional.yaml");
+    fs::write(&optional, "apiVersion: aw/v1alpha2\nproviders:\n  tokenless:\n    tool_output_compression: best_effort\n").unwrap();
+    fs::set_permissions(&optional, fs::Permissions::from_mode(0o600)).unwrap();
     for profile in [None, Some("mcp.client.python"), Some("mcp.client.ts")] {
         if let Some(profile) = profile {
             binding["configuration"]["spec"]["agents"]["app"]["sdk"] =
@@ -284,8 +296,90 @@ fn sdk_application_and_mcp_profiles_compile_the_same_bound_tool_name() {
         let descriptor: Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(descriptor["configuration_sha256"], revision);
         assert_eq!(validate(&effective)["result"]["config_revision"], revision);
+        assert_eq!(descriptor["availability"], "required");
         if let Some(profile) = profile {
             assert!(descriptor["instrumentation_profiles"]["profiles"][profile].is_string());
         }
+        let result = run(&[
+            "config",
+            "descriptor",
+            "--config",
+            optional.to_str().unwrap(),
+            "--binding",
+            path.to_str().unwrap(),
+            "--agent",
+            "app",
+            "--profile",
+            "application-hooks",
+        ]
+        .map(text));
+        let descriptor: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(descriptor["availability"], "native_fallback");
     }
+}
+
+#[test]
+fn compression_alone_has_only_optional_after_routes() {
+    let root = tempfile::tempdir().unwrap();
+    let config = initialize(root.path(), true);
+    let path = config.with_extension("deployment.json");
+    let mut binding: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    binding["configuration"]["spec"]["agents"] =
+        json!({"app":{"adapter":"qoder-sdk","argv":["/bin/true"]}});
+    fs::write(&path, serde_json::to_vec(&binding).unwrap()).unwrap();
+    let source = "apiVersion: aw/v1alpha2\nproviders:\n  tokenless:\n    tool_output_compression: ";
+    fs::write(&config, format!("{source}enforce\n")).unwrap();
+    let rejected = Command::new(env!("CARGO_BIN_EXE_aw"))
+        .args(["config", "validate", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    fs::write(&config, format!("{source}best_effort\n")).unwrap();
+    let effective = root.path().join("effective.json");
+    let args = [
+        "config",
+        "descriptor",
+        "--config",
+        config.to_str().unwrap(),
+        "--agent",
+        "app",
+        "--profile",
+        "qoder-public-hooks",
+    ];
+    let mut write_args = args.map(text).to_vec();
+    write_args.extend([
+        text("--write-config"),
+        effective.to_string_lossy().into_owned(),
+    ]);
+    let out = run(&write_args);
+    let descriptor: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(descriptor["availability"], "native_fallback");
+    assert_eq!(
+        descriptor["tool_policy"],
+        json!({"tool.after":{"best_effort":["*"]}})
+    );
+    let expanded: Value = serde_json::from_slice(&fs::read(&effective).unwrap()).unwrap();
+    let events = expanded["spec"]["events"].as_object().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events["tool.after"]["required"], false);
+    assert_eq!(events["tool.after"]["steps"][0]["operation"], "post_tool");
+
+    fs::write(&config, "apiVersion: aw/v1alpha2\nproviders: {}\n").unwrap();
+    let empty: Value = serde_json::from_slice(&run(&args.map(text)).stdout).unwrap();
+    assert_eq!(empty["availability"], "native_fallback");
+    assert_eq!(empty["tool_policy"], json!({}));
+
+    let mask = "apiVersion: aw/v1alpha2\nproviders:\n  sec-core:\n    tool_output_mask: ";
+    fs::write(&config, format!("{mask}enforce\n")).unwrap();
+    let rejected = Command::new(env!("CARGO_BIN_EXE_aw"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("failure action is not supported"));
+    fs::write(&config, format!("{mask}best_effort\n")).unwrap();
+    let out = run(&args.map(text));
+    let descriptor: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(descriptor["availability"], "native_fallback");
 }

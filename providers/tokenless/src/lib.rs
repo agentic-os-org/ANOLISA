@@ -18,8 +18,6 @@ use std::{
 #[serde(deny_unknown_fields)]
 struct Config {
     version: u8,
-    #[serde(default)]
-    best_effort: bool,
 }
 
 /// Process one EOF-terminated AW request using a bounded CLI invocation.
@@ -123,11 +121,10 @@ fn dispatch(
     let milliseconds = value["budget_ms"].as_f64().ok_or("invalid_budget")?;
     let budget =
         Duration::try_from_secs_f64(milliseconds / 1000.0).map_err(|_| "invalid_budget")?;
-    // Leave time for CLI startup overhead, cleanup and the neutral Provider reply.
-    let budget = if !before && config.best_effort {
-        budget.saturating_sub(Duration::from_millis(100))
-    } else {
+    let budget = if before {
         budget
+    } else {
+        post_tool_budget(budget)
     };
     let deadline = started
         .checked_add(budget.min(timeout))
@@ -143,9 +140,13 @@ fn dispatch(
             "type":"replace_result","text":output,"reason_code":"tokenless_compressed"
         }]})),
         Ok(None) => Ok(neutral),
-        Err(_) if config.best_effort => Ok(neutral),
         Err(code) => Err(code),
     }
+}
+
+// Reserve time for cleanup and the Provider reply without consuming short requests.
+fn post_tool_budget(budget: Duration) -> Duration {
+    budget - (budget / 10).min(Duration::from_millis(100))
 }
 
 fn replacement(
@@ -191,4 +192,19 @@ pub enum Error {
     /// A response could not be constructed.
     #[error("AW Tokenless Provider response construction failed")]
     Internal,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_tool_reserve_scales_with_short_budgets_and_is_capped() {
+        for (budget, available) in [(10, 9), (100, 90), (2_000, 1_900)] {
+            assert_eq!(
+                post_tool_budget(Duration::from_millis(budget)),
+                Duration::from_millis(available)
+            );
+        }
+    }
 }

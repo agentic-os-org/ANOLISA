@@ -245,6 +245,9 @@
         "guarantee": {
           "const": "native_hook"
         },
+        "explicit_hooks": {
+          "const": true
+        },
         "default_event_budget_ms": {
           "$ref": "#/$defs/positive"
         }
@@ -719,6 +722,8 @@
           "maxItems": 5,
           "uniqueItems": true
         },
+        "assurance": {"enum": ["enforce", "best_effort"]},
+        "optional_tool_input": {"const": true},
         "on_error": {
           "enum": [
             "report",

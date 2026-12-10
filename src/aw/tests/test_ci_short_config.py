@@ -35,13 +35,13 @@ class ShortConfigInventoryTests(unittest.TestCase):
         self.fixture = (AW / "tests" / FIXTURE).read_bytes()
         self.inventory = json.loads((AW / "tests/short-config-matrix.json").read_text())
 
-    def test_shared_fixture_has_only_the_four_user_lines(self) -> None:
+    def test_shared_fixture_has_only_provider_scoped_modes(self) -> None:
         self.assertEqual(
             self.fixture,
             b"apiVersion: aw/v1alpha2\n"
-            b"policies:\n"
-            b"  shell_scan: enforce\n"
-            b"  tool_output_compression: best_effort\n",
+            b"providers:\n  sec-core:\n"
+            b"    shell_scan: enforce\n  tokenless:\n"
+            b"    tool_output_compression: best_effort\n",
         )
         self.assertEqual(self.inventory["policy_fixture"], FIXTURE)
         self.assertEqual(
@@ -77,7 +77,7 @@ class ShortConfigInventoryTests(unittest.TestCase):
     def test_inventory_preserves_current_provider_operation_boundaries(self) -> None:
         providers = self.inventory["providers"]
         self.assertEqual(providers["sec-core"]["operations"]["shell_scan"], "scan_code")
-        self.assertEqual(providers["sec-core"]["operations"]["observe"], "observe_tool")
+        self.assertEqual(providers["sec-core"]["operations"]["tool_output_mask"], "scan_tool_output")
         self.assertEqual(providers["sec-core"]["failure_action"], "block")
         self.assertEqual(
             providers["tokenless"]["operations"]["tool_output_compression"],

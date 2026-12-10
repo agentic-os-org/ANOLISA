@@ -124,7 +124,7 @@ class QwenPawMiddleware(MiddlewareBase):
             return
         # This middleware runs inside native publication. Only the resident
         # plugin can protect streams, stored snapshots and background delivery.
-        if any(h.get("replace_result") or h.get("on_error") == "withhold_result"
+        if any(h.get("assurance") != "best_effort" and (h.get("replace_result") or h.get("on_error") == "withhold_result")
                for h in task.routes["hooks"] if enforces_tool(h, call.name)):
             yield unavailable_tool(call.id)
             return
@@ -155,7 +155,7 @@ class Acting:
         hooks = tool_event(self.config["hooks"], event, call.name)
         if not hooks:
             return response
-        required = response is None and any(enforces_tool(h, call.name) for h in hooks)
+        required = response is None and any(h.get("assurance") != "best_effort" and enforces_tool(h, call.name) for h in hooks)
         if self.task.fallback:
             return unavailable_tool(call.id) if required else response
         started = None
@@ -236,7 +236,7 @@ class QwenPawPlugin:
 
     def ready(self, routes: dict) -> bool:
         validate_hooks(routes)
-        if any(h.get("replace_result") or h.get("on_error") == "withhold_result"
+        if any(h.get("assurance") != "best_effort" and (h.get("replace_result") or h.get("on_error") == "withhold_result")
                for h in routes["hooks"] if active_step(h)):
             raise AwError("qwenpaw_result_protection_requires_resident")
         return self.registered

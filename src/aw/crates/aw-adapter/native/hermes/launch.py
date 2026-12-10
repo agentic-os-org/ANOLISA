@@ -239,6 +239,7 @@ def main() -> None:
             import cli
             from aw_reload import Runtime
             reload_runtime = Runtime(launch, lambda: executing)
+            session.reload_runtime = reload_runtime
             admit_reload = reload_runtime
             original_chat = cli.HermesCLI.chat
             reload_restore = (cli.HermesCLI, original_chat)

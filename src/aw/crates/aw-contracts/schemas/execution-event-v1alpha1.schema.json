@@ -360,6 +360,7 @@
                 },
                 "resultStatus": {
                   "enum": [
+                    "unknown",
                     "success",
                     "error",
                     "interrupted",

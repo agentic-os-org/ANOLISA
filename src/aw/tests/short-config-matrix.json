@@ -2,7 +2,7 @@
   "version": 1,
   "baseline": "d2d8dc4998b2a90c0a14a3a99edb56ba9553c7ae",
   "policy_fixture": "fixtures/aw.v1alpha2.yaml",
-  "policy_sha256": "aef5bb405bf2bb261715c40dc183704ec0b1f4f0c5f63f601d4419be9a152ef8",
+  "policy_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64",
   "providers": {
     "sec-core": {
       "package": "aw-provider-sec-core",
@@ -16,7 +16,7 @@
       },
       "operations": {
         "shell_scan": "scan_code",
-        "observe": "observe_tool"
+        "tool_output_mask": "scan_tool_output"
       },
       "effects": {
         "shell_scan": ["observe", "block"],

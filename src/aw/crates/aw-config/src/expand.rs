@@ -5,6 +5,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
+mod composition;
+
 /// Deployment schema consumed at configuration and instance-preparation boundaries.
 pub const DEPLOYMENT_SCHEMA: &str = include_str!("../schemas/deployment-v1alpha1.schema.json");
 
@@ -67,7 +69,7 @@ impl Deployment {
         if document["configuration"]["spec"]["events"] != json!({}) {
             return Err(deployment_error(
                 "/configuration/spec/events",
-                "deployment bindings contain targets and Providers; custom Hooks remain in aw/v1alpha1",
+                "deployment bindings must have empty events",
             ));
         }
         let configuration =
@@ -89,21 +91,19 @@ impl Deployment {
         let agents = self.configuration.as_value()["spec"]["agents"]
             .as_object()
             .ok_or_else(|| deployment_error("/configuration/spec/agents", "expected an object"))?;
-        for (capability, binding) in self.document["capabilities"]
+        for (provider, manifest) in self.document["capabilities"]
             .as_object()
-            .into_iter()
-            .flatten()
+            .ok_or(Error::InvalidSchema)?
         {
-            let provider = binding["provider"].as_str().unwrap_or_default();
-            if !self.configuration.as_value()["spec"]["providers"]
-                .as_object()
-                .is_some_and(|providers| providers.contains_key(provider))
+            if self.configuration.as_value()["spec"]["providers"][provider]["protocol"]
+                != crate::PROVIDER_PROTOCOL
             {
                 return Err(deployment_error(
-                    format!("/capabilities/{capability}/provider"),
-                    "Provider is not declared by the bound configuration",
+                    format!("/capabilities/{provider}"),
+                    "manifest requires a bound structured Provider",
                 ));
             }
+            composition::validate_manifest(manifest)?;
         }
         for target in self
             .document
@@ -158,7 +158,7 @@ impl ExpandedPolicy {
         aw_contracts::canonical::digest(&self.bytes)
     }
 
-    /// Provider versions selected by the deployment for enabled capabilities.
+    /// Manifest versions keyed by enabled Provider ID.
     pub fn provider_versions(&self) -> &BTreeMap<String, String> {
         &self.provider_versions
     }
@@ -182,6 +182,7 @@ impl ShortPolicy {
     ) -> Result<ExpandedPolicy, Error> {
         let catalog = adapter_map(adapters)?;
         let mut effective = deployment.configuration.as_value().clone();
+        effective["spec"]["execution"]["explicit_hooks"] = json!(true);
         let mut provider_versions = BTreeMap::new();
         let mut mapping_fingerprint = Map::new();
         let catalog_fingerprint = catalog
@@ -200,100 +201,14 @@ impl ShortPolicy {
             })
             .collect::<Vec<_>>();
         mapping_fingerprint.insert("catalog".into(), json!(catalog_fingerprint));
-        let mut before_steps = Vec::new();
-        let mut after_steps = Vec::new();
-        let mut selectors = BTreeMap::new();
-
-        if self.shell_scan() {
-            let binding = capability(deployment, "shell_scan")?;
-            let provider = binding["provider"].as_str().unwrap_or_default().to_owned();
-            provider_versions.insert(
-                "shell_scan".into(),
-                binding["version"].as_str().unwrap_or_default().to_owned(),
-            );
-            let tools = collect_tools(deployment, &catalog, &mut selectors)?;
-            let tool_config = tools
-                .iter()
-                .map(|(name, pointer)| {
-                    (
-                        name.clone(),
-                        json!({"language":"bash", "input_pointer":pointer}),
-                    )
-                })
-                .collect::<Map<_, _>>();
-            let provider_value = &mut effective["spec"]["providers"][&provider];
-            provider_value["config"] = json!({
-                "version":1,
-                "mode":"block",
-                "unmapped_tool":"error",
-                "tools":tool_config,
-            });
-            mapping_fingerprint.insert("selectors".into(), json!(selectors));
-            let mut groups = BTreeMap::<_, Vec<_>>::new();
-            for (target, tools) in selectors {
-                groups.entry(tools).or_default().push(target);
-            }
-            let multiple = groups.len() > 1;
-            for (index, (tools, targets)) in groups.into_iter().enumerate() {
-                let mut selection = json!({"tools":tools});
-                let suffix = if multiple {
-                    selection["agents"] = json!(targets);
-                    format!("-{}", index + 1)
-                } else {
-                    String::new()
-                };
-                before_steps.push(json!({
-                    "id":format!("shell-scan{suffix}"),
-                    "match":selection,
-                    "provider":provider,
-                    "operation":"scan_code",
-                    "effects":["observe","block"],
-                    "on_error":"block"
-                }));
-                after_steps.push(json!({
-                    "id":format!("shell-observe{suffix}"),
-                    "match":selection,
-                    "provider":provider,
-                    "operation":"observe_tool",
-                    "effects":["observe"],
-                    "on_error":"report"
-                }));
-            }
-            mapping_fingerprint.insert("shell_tools".into(), serde_json::to_value(tools)?);
-        }
-
-        if self.tool_output_compression() {
-            let binding = capability(deployment, "tool_output_compression")?;
-            let provider = binding["provider"].as_str().unwrap_or_default().to_owned();
-            provider_versions.insert(
-                "tool_output_compression".into(),
-                binding["version"].as_str().unwrap_or_default().to_owned(),
-            );
-            effective["spec"]["providers"][&provider]["config"] =
-                json!({"version":1, "best_effort":true});
-            after_steps.push(json!({
-                "id":"compress-output",
-                "provider":provider,
-                "operation":"post_tool",
-                "effects":["replace_result"],
-                "on_error":"report"
-            }));
-        }
-
-        if !before_steps.is_empty() {
-            effective["spec"]["events"]["tool.before"] = json!({
-                "enabled":true,
-                "required":true,
-                "steps":before_steps
-            });
-        }
-        if !after_steps.is_empty() {
-            effective["spec"]["events"]["tool.after"] = json!({
-                "enabled":true,
-                "required":true,
-                "steps":after_steps
-            });
-        }
+        composition::compile(
+            self,
+            deployment,
+            &catalog,
+            &mut effective,
+            &mut provider_versions,
+            &mut mapping_fingerprint,
+        )?;
         let bytes = serde_json::to_vec(&effective)?;
         let configuration = Validator::new()?.parse(&bytes)?;
         let mapping_bytes = serde_json::to_vec(&mapping_fingerprint)?;
@@ -320,22 +235,11 @@ fn adapter_map(adapters: &[AdapterPolicy]) -> Result<BTreeMap<&str, &AdapterPoli
     Ok(catalog)
 }
 
-fn capability<'a>(deployment: &'a Deployment, name: &str) -> Result<&'a Value, Error> {
-    deployment.document["capabilities"]
-        .get(name)
-        .ok_or_else(|| {
-            deployment_error(
-                format!("/capabilities/{name}"),
-                "install and bind a Provider for the enabled policy",
-            )
-        })
-}
-
 fn collect_tools(
     deployment: &Deployment,
     catalog: &BTreeMap<&str, &AdapterPolicy>,
     selectors: &mut BTreeMap<String, BTreeSet<String>>,
-) -> Result<BTreeMap<String, String>, Error> {
+) -> Result<BTreeSet<(String, String)>, Error> {
     let agents = deployment.configuration.as_value()["spec"]["agents"]
         .as_object()
         .ok_or_else(|| deployment_error("/configuration/spec/agents", "expected an object"))?;
@@ -343,7 +247,7 @@ fn collect_tools(
         .document
         .get("targets")
         .and_then(Value::as_object);
-    let mut tools = BTreeMap::new();
+    let mut tools = BTreeSet::new();
     for (target, agent) in agents {
         let adapter_name = agent["adapter"].as_str().ok_or_else(|| {
             deployment_error(
@@ -387,7 +291,7 @@ fn collect_tools(
                     tool["native_name"].as_str().unwrap_or_default(),
                     tool["provider_name"].as_str().unwrap_or_default(),
                     tool["input_pointer"].as_str().unwrap_or_default(),
-                )?;
+                );
             }
         } else {
             if adapter.shell_tools.is_empty() {
@@ -404,7 +308,7 @@ fn collect_tools(
                     tool.native_name,
                     tool.provider_name,
                     tool.input_pointer,
-                )?;
+                );
             }
         }
     }
@@ -412,23 +316,15 @@ fn collect_tools(
 }
 
 fn insert_tool(
-    tools: &mut BTreeMap<String, String>,
+    tools: &mut BTreeSet<(String, String)>,
     selectors: &mut BTreeSet<String>,
     adapter: &str,
     native: &str,
     provider: &str,
     pointer: &str,
-) -> Result<(), Error> {
-    if let Some(existing) = tools.insert(provider.to_owned(), pointer.to_owned()) {
-        if existing != pointer {
-            return Err(deployment_error(
-                "/capabilities/shell_scan",
-                format!("Provider tool {provider} has conflicting command pointers"),
-            ));
-        }
-    }
+) {
+    tools.insert((provider.to_owned(), pointer.to_owned()));
     selectors.insert(format!("native:{adapter}:{native}"));
-    Ok(())
 }
 
 fn deployment_error(path: impl Into<String>, reason: impl Into<String>) -> Error {
