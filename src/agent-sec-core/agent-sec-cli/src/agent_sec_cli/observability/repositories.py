@@ -5,11 +5,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy import and_, case, delete, func, select, text
+from sqlalchemy.exc import SQLAlchemyError
+
+from agent_sec_cli.observability.correlation import ZERO_RUN_ID
 from agent_sec_cli.observability.models import ObservabilityEventRecord
 from agent_sec_cli.observability.schema import ObservabilityRecord
 from agent_sec_cli.security_events.orm_store import SqliteStore
-from sqlalchemy import delete, func, select, text
-from sqlalchemy.exc import SQLAlchemyError
 
 _USER_INPUT_PREVIEW_LIMIT = 80
 
@@ -163,6 +165,26 @@ class ObservabilityEventRepository:
         if end_epoch is not None:
             conditions.append(ObservabilityEventRecord.observed_at_epoch < end_epoch)
 
+        # DISTINCT already counts ZERO_RUN_ID once; add only extra starts.
+        placeholder_starts = func.count(
+            case(
+                (
+                    and_(
+                        ObservabilityEventRecord.run_id == ZERO_RUN_ID,
+                        ObservabilityEventRecord.hook == "before_agent_run",
+                    ),
+                    1,
+                ),
+            )
+        )
+        turn_count_expr = (
+            func.count(func.distinct(ObservabilityEventRecord.run_id))
+            + case(
+                (placeholder_starts > 1, placeholder_starts - 1),
+                else_=0,
+            )
+        ).label("turn_count")
+
         stmt = (
             select(
                 ObservabilityEventRecord.session_id,
@@ -170,9 +192,7 @@ class ObservabilityEventRepository:
                     "first_seen"
                 ),
                 func.max(ObservabilityEventRecord.observed_at_epoch).label("last_seen"),
-                func.count(func.distinct(ObservabilityEventRecord.run_id)).label(
-                    "turn_count"
-                ),
+                turn_count_expr,
                 func.count().label("event_count"),
             )
             .where(*conditions)
