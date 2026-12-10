@@ -408,6 +408,7 @@ fn rejected(source: &str, input: &str) -> Result<JsonOutcome, JsonError> {
 ///
 /// The direct TOON entry point validates member names with the exact scanner
 /// and uses this check before converting retained numeric literals.
+/// Both TOON paths also check member order after decoding.
 #[must_use]
 pub fn numbers_are_exact(input: &str) -> bool {
     let bytes = input.as_bytes();
@@ -473,11 +474,10 @@ pub fn parse_toon_input(input: &str) -> Result<Option<Value>, serde_json::Error>
 ///
 /// TOON's numeric domain is narrower than JSON's — `toon-format` stores
 /// `i64`/`u64`/`f64` — so a shorter encoding may only replace the exact JSON
-/// tree when decoding restores every retained value and type. The check runs
-/// against the exact document, not against an approximated `serde_json` tree:
-/// comparing two already-rounded trees would accept silent precision loss. A
-/// candidate that fails keeps the compacted JSON, which already carries the
-/// exact literals.
+/// tree when decoding restores every retained value, type, and object member
+/// order. Comparing two already-rounded `serde_json` trees could accept
+/// precision loss. The check uses the exact document and keeps the compacted
+/// JSON when the candidate fails.
 fn toon_candidate(value: &ExactValue<'_>, compact: &str, min_chars: usize) -> Option<String> {
     if compact.chars().count() < min_chars {
         return None;

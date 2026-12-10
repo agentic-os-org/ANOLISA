@@ -278,11 +278,11 @@ tokenless compress-schema -f request.json
 
 ### TOON 压缩 CLI
 
-`compress-toon` 将 JSON 编码为 TOON 格式（`decompress-toon` 解码回
-JSON）。短于 500 字符的负载默认原样透传（与 Adapter Hook 应用的最小
-长度一致）；传入 `--min-toon-chars 0` 可强制编码。含有 TOON 无法精确
-承载的数值（`1e-400`、`-0.0`、`1e3`，或超出 `f64` 精度的小数）的负载
-同样原样透传，与 PostTool 自动路径的闸门一致：
+`compress-toon` 将 JSON 编码为 TOON 格式，`decompress-toon` 将其解码回
+JSON。CLI 与 Adapter Hook 默认只尝试编码至少 500 字符的负载。设置
+`--min-toon-chars 0` 可取消长度限制。如果编码会改变对象成员顺序，或无法
+精确保留 `1e-400`、`-0.0`、`1e3` 和超出 `f64` 精度的小数等数值，CLI 会
+原样返回 JSON。编码没有 token 收益时也会原样返回。
 
 ```bash
 # TOON 编码（短负载，本次调用关闭最小长度门槛）
