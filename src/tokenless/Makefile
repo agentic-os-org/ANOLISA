@@ -439,6 +439,7 @@ test-adapters: build-openclaw-plugin build-dsh-plugin test-npm-package
 		'node --test tests/test-adapter-core-integration.mjs' \
 		'bash tests/test-dsh-adapter.sh' \
 		'bash tests/test-hermes-adapter-install.sh' \
+		'bash tests/test-hermes-adapter-detect.sh' \
 		'bash tests/test-qoder-adapter-install.sh' \
 		'bash tests/test-claude-code-adapter-install.sh' \
 		'bash tests/test-codex-adapter-install.sh' \

@@ -65,6 +65,10 @@ bash "$installer"
 [[ -f "$HERMES_HOME/enabled" ]]
 
 uninstaller="$(dirname "$installer")/uninstall.sh"
+detector="$(dirname "$installer")/detect.sh"
+mkdir -p "$HOME/.local/bin"
+ln -s /bin/true "$HOME/.local/bin/tokenless"
+bash "$detector"
 cat > "$HERMES_BIN" <<'STUB'
 #!/bin/sh
 echo "$*" >> "$HERMES_HOME/cli-calls"
@@ -76,6 +80,9 @@ ANOLISA_DRY_RUN=1 bash "$uninstaller"
 [[ -L "$dst/plugin.yaml" && ! -e "$HERMES_HOME/cli-calls" ]]
 bash "$uninstaller"
 [[ "$(cat "$dst/.notes")" == 'local notes' ]]
+status=0
+output="$(bash "$detector")" || status=$?
+[[ "$status" -eq 1 && "$output" == *"hermes: not installed"* ]]
 [[ ! -L "$dst/plugin.yaml" && ! -L "$dst/__init__.py" ]]
 [[ "$(head -n 1 "$HERMES_HOME/cli-calls")" == 'plugins disable tokenless' ]]
 ! grep -qx 'plugins remove tokenless' "$HERMES_HOME/cli-calls" || exit 1

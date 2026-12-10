@@ -626,9 +626,6 @@ case "$1 $2" in
       grep -v '^[[:space:]]*-[[:space:]]*tokenless[[:space:]]*$' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"
     fi
     exit 0 ;;
-  "plugins remove")
-    [ "${HERMES_STUB_REFUSE:-0}" = "1" ] && exit 1
-    exit 0 ;;
 esac
 exit 0
 STUB
@@ -3086,7 +3083,6 @@ case "$1 $2" in
   "plugins disable")
     printf 'plugins:\n  enabled: []\n  disabled: [tokenless]\n' > "$HERMES_HOME/config.yaml"
     exit 0 ;;
-  "plugins remove") exit 0 ;;
 esac
 exit 0
 GOODCLI
