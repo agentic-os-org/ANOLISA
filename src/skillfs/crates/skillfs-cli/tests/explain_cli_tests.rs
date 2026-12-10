@@ -574,13 +574,15 @@ fn startup_files_reject_fifos_without_waiting_for_a_peer() {
         "invalid_or_unreadable",
     );
     reject(&["classify", "source"], "could not be read or parsed");
+    fs::write(root.join("valid"), "view = []").unwrap();
+    reject(&["classify", "source", "--diff", "valid"], "Cannot read");
     reject(
         &["mount", "source", "mnt", "--foreground"],
         "cannot read views",
     );
     fs::remove_file(&views).unwrap();
-    fs::write(root.join("valid"), "view = []").unwrap();
     symlink(root.join("valid"), &views).unwrap();
+    reject(&["classify", "source", "--diff", "fifo"], "Cannot read");
     let valid = report(root, &root.join("config"), &[], 0);
     assert_eq!(valid["views"]["status"], "loaded");
 

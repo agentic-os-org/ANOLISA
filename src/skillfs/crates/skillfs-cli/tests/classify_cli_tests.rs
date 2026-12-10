@@ -83,6 +83,50 @@ fn classify_warns_on_load_errors_and_omits_them_from_views() {
 }
 
 #[test]
+fn classify_diff_rejects_a_partial_scan_until_the_skill_loads() {
+    let source = tempfile::tempdir().expect("source tempdir");
+    tree_with_unloadable_skill(source.path());
+    let current = source.path().join("skillfs-views.toml");
+    let candidate = source.path().join("candidate.toml");
+    let old = "view = []\n";
+    let new = "[[view]]\nname = \"tools\"\nskills = [\"big-skill\"]\n";
+    std::fs::write(&current, old).expect("write current config");
+    std::fs::write(&candidate, new).expect("write candidate config");
+    let preview = || {
+        Command::new(bin_path())
+            .arg("classify")
+            .arg(source.path())
+            .arg("--diff")
+            .arg(&candidate)
+            .output()
+            .expect("run classify --diff")
+    };
+
+    // The only membership change concerns the skill that failed to load.
+    let failed = preview();
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert!(failed.stdout.is_empty(), "{failed:?}");
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("big-skill/SKILL.md"), "{stderr}");
+    assert!(stderr.contains("Cannot compare views"), "{stderr}");
+
+    create_skill_dir(
+        source.path(),
+        "big-skill",
+        &VALID_SKILL.replace("good-skill", "big-skill"),
+    );
+    let recovered = preview();
+    assert!(recovered.status.success(), "{recovered:?}");
+    let stdout = String::from_utf8_lossy(&recovered.stdout);
+    assert!(
+        stdout.contains(r#"Default view: - "big-skill""#),
+        "{stdout}"
+    );
+    assert_eq!(std::fs::read_to_string(current).unwrap(), old);
+    assert_eq!(std::fs::read_to_string(candidate).unwrap(), new);
+}
+
+#[test]
 fn classify_on_healthy_tree_is_unchanged() {
     let source = tempfile::tempdir().expect("source tempdir");
     create_skill_dir(source.path(), "good-skill", VALID_SKILL);
