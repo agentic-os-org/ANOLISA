@@ -106,12 +106,13 @@ policies using this registry have drained, including across restarts.
 Local binding works with `--transport daemon --socket /run/agent-sec-core/daemon.sock`
 even before daemon startup. Setting `notify_daemon: true` requires a backend
 implementing the V2 method `session.bind`. Its parameters contain `version`
-(the registry version), `session_id` and the full `binding` with desired
+(the registry version), `session_id` and the wire `binding` with desired
 `active` state. The backend session ID is the stable
 `identity.session.binding_generation`, shared by lifecycle and tool callbacks
-across task scopes. The
-daemon must acknowledge durable application with a V2
-success envelope and accept identical retries. A new slot stays reserved with
+across task scopes. The daemon must durably apply the requested binding
+before returning V2 success and accept identical retries. Queue acceptance
+alone is insufficient. The ordinary Provider checks the success envelope.
+Whether that also confirms enforcement depends on the backend contract. A new slot stays reserved with
 `pending: true, active: false` until acknowledgement. Retirement makes the
 entry inactive before notification. RPC failures follow AW's reporting policy.
 The Provider checks the remaining budget after the RPC and immediately before
@@ -123,6 +124,46 @@ A new application registration receives an independent binding for the same nati
 The native layout and fork/inheritance responsibilities are defined in the
 [ABI header](../../../../../providers/agent-sec-core/include/tid_session_abi.h).
 See the [Python carrier setup](../deployment/python-sdk.md#attribute-native-tool-threads).
+
+### Require explicit confirmation from the execution backend
+
+If your daemon already guarantees enforcement on ordinary success, use
+`notify_daemon: true`. For deployments that need an explicit execution result
+before the first protected tool, also set `session.require_policy_receipt: true`
+(default `false`). Enable this option only with a compatible daemon. The
+backend selects and maintains the applicable policy for each binding.
+
+The Provider adds `require_policy_receipt: true` to the `session.bind` parameters.
+The wire binding contains `slot`, `cwd`, `adapter`, `binding_id`, `instance_id`,
+the optional `session_epoch` and the requested `active` state. After the execution
+backend confirms the operation, the daemon returns these V2 `result` fields.
+
+| Field | Required value |
+|---|---|
+| `status` | `installed` once the complete policy is effective, or `removed` once removal finishes |
+| `session_id` | Backend session generation from this request |
+| `slot` | Integer slot from this request's binding |
+
+A slot identifies one immutable owner and epoch within a private registry and
+is never reassigned. The Provider also records the backend generation as
+`receipt_session_id`. Changing generation or receipt mode on that binding
+returns `session_binding_conflict`. A missing or mismatched receipt in a success
+result returns `session_policy_receipt_mismatch`.
+
+An initial start or pending retry holds the registry writer lock across the RPC.
+Other writers wait within their budgets. Readers can still use published slots.
+Once published, an identical start reuses the active slot locally, including
+after a lost reply. The backend must maintain enforcement across restarts and
+policy changes for the lifetime of the binding.
+
+The lifecycle owner drains tools and descendants before ending the session.
+The Provider retires the slot locally first. With `on_error: report`, the owner
+must check the Provider outcome or reconcile with the backend. Keep the original
+identity and retry an uncertain or failed end until removal is confirmed.
+An inactive row alone records local retirement. Release the binding only after
+confirmation. Keep allocation history. Before switching modes or rolling back
+to a Provider that rejects the added registry field, drain all bindings and
+rules, then start fresh instances with a separate registry.
 
 ### Attribute custom SDK tools
 

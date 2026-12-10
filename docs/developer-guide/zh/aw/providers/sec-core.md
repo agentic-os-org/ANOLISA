@@ -68,9 +68,41 @@ session.start:
 
 写入者通过同目录的 `.lock` 文件互斥，对临时文件执行同步后原子替换注册表。锁和注册表都必须是当前用户所有、权限为 `0600` 的普通文件。每个部署使用私有注册表，应用重启时保留分配历史。待生产者、继承归属的任务和内核策略全部退出后，才能更换注册表。
 
-本地绑定可使用 `--transport daemon --socket /run/agent-sec-core/daemon.sock`，daemon 启动前即可工作。`notify_daemon: true` 需要后端支持 V2 方法 `session.bind`。参数包含注册表版本 `version`、`session_id` 和带目标 `active` 状态的完整 `binding`。后端会话 ID 使用稳定的 `identity.session.binding_generation`，同一原生会话的生命周期与工具回调跨任务 Scope 共用该身份。后端应在持久应用后返回 V2 成功响应，并支持相同请求重试。新分配的槽号在收到确认前保持 `pending: true, active: false`。结束时先停用本地记录，再通知后端。RPC 失败进入 AW 上报流程。Provider 在 RPC 返回后和每次重命名已同步的快照前检查剩余时间。激活前超时的会话尚未入表或仍待确认。若回复在重命名后丢失，使用原归属字段和 epoch 重试同一事件即可确认原槽号。新注册的应用可用相同原生会话 ID 建立独立绑定。SDK 无法解析活跃槽号时拒绝执行工具。
+本地绑定可使用 `--transport daemon --socket /run/agent-sec-core/daemon.sock`，daemon 启动前即可工作。`notify_daemon: true` 需要后端支持 V2 方法 `session.bind`。参数包含注册表版本 `version`、`session_id` 和带目标 `active` 状态的 `binding`。后端会话 ID 使用稳定的 `identity.session.binding_generation`，同一原生会话的生命周期与工具回调跨任务 Scope 共用该身份。后端须持久应用绑定后再返回 V2 成功响应，并支持相同请求重试。仅入队尚未达到完成条件。普通模式下 Provider 检查成功响应，执行端是否已生效取决于后端合同。新分配的槽号在收到确认前保持 `pending: true, active: false`。结束时先停用本地记录，再通知后端。RPC 失败进入 AW 上报流程。Provider 在 RPC 返回后和每次重命名已同步的快照前检查剩余时间。激活前超时的会话尚未入表或仍待确认。若回复在重命名后丢失，使用原归属字段和 epoch 重试同一事件即可确认原槽号。新注册的应用可用相同原生会话 ID 建立独立绑定。SDK 无法解析活跃槽号时拒绝执行工具。
 
 原生布局与子进程继承约定见 [ABI 头文件](../../../../../providers/agent-sec-core/include/tid_session_abi.h)。应用接入见 [Python 线程归属配置](../deployment/python-sdk.md#发布原生工具线程归属)。
+
+### 要求执行端明确确认策略生效
+
+如果 daemon 已保证普通成功响应发出时策略生效，使用 `notify_daemon: true` 即可。
+需要在首个受保护工具前核验执行结果的部署，可在确认 daemon 支持后，额外设置
+`session.require_policy_receipt: true`（默认 `false`）。后端为各绑定选择并持续维护适用策略。
+
+Provider 在 `session.bind` 参数中增加 `require_policy_receipt: true`。
+传输的绑定包含 `slot`、`cwd`、`adapter`、`binding_id`、`instance_id`、
+可选的 `session_epoch` 和目标 `active` 状态。daemon 等执行端确认后，在 V2 成功响应的
+`result` 中返回以下字段。
+
+| 字段 | 要求 |
+|---|---|
+| `status` | 完整策略生效后返回 `installed`，撤销完成后返回 `removed` |
+| `session_id` | 本次请求中的后端会话代次 |
+| `slot` | 本次请求绑定中的整数槽号 |
+
+同一私有注册表内，槽号唯一对应固定的归属和绑定 epoch，退役后不再分配。
+Provider 还将后端代次保存为 `receipt_session_id`。更改该绑定的代次或回执模式会返回
+`session_binding_conflict`。成功响应缺少回执或字段不匹配时返回
+`session_policy_receipt_mismatch`。
+
+首次开始和待确认重试期间，Provider 持注册表写锁等待 RPC。其他写入者在各自预算内等待，
+读取者可继续使用已发布槽号。发布成功后，相同的开始事件直接复用活跃槽号，覆盖回复丢失后的重投。
+后端负责在绑定存续期间持续执行策略，包括重启和策略变更期间。
+
+生命周期管理方先排空工具和后代，再发起结束。Provider 先在本地退役槽号。
+使用 `on_error: report` 时，管理方须检查 Provider 处理结果或向后端核实。
+撤销失败或结果不确定时保留原身份并重试结束。注册表停用只记录本地退役，
+确认远端撤销后才可释放绑定。保留分配历史。切换模式或回滚到拒绝新增字段的旧版 Provider 前，
+先排空全部绑定和规则，再用独立注册表启动新实例。
 
 ### 自定义 SDK 工具的线程归属
 
