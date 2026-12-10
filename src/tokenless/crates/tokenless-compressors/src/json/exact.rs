@@ -592,6 +592,8 @@ pub(crate) fn to_serde_value(value: &ExactValue<'_>) -> Option<Value> {
 /// back as `1.25`, `1e3` may come back as `1000.0`) as long as the decimal
 /// value and the integer/float class are unchanged. Negative zero must keep its
 /// sign, so a candidate that reads `-0` back as `0` is rejected.
+/// Object members are compared in order, as in `tokenless_runtime`'s direct
+/// TOON round-trip check.
 pub(crate) fn matches_exact(candidate: &Value, expected: &ExactValue<'_>) -> bool {
     match (candidate, expected) {
         (Value::Null, ExactValue::Null) => true,

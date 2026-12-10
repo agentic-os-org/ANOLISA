@@ -420,7 +420,7 @@ tokenless decompress-toon --file payload.toon
 `-f` is the short form of `--file`. Without it, the input is read from standard
 input, which is what the examples above use.
 
-`compress-toon` supports `--agent-id`, `--session-id`, `--tool-use-id`, and `--min-toon-chars`. When a payload is below the minimum length, holds a number TOON cannot carry exactly (`1e-400`, `-0.0`, `1e3`, or a decimal longer than an `f64`), or encoding provides no savings, it returns the original JSON and does not record that operation. The exit code is still `0` in these passthrough cases, and the note on stderr is informational only: when scripting, detect whether encoding happened by comparing stdout with the input payload instead of relying on stderr. Passthrough and no-savings runs reproduce the input byte-for-byte on stdout (no trailing newline is added or stripped), so any byte difference means the payload was encoded; checking whether stdout is still valid JSON works as a fallback.
+`compress-toon` supports `--agent-id`, `--session-id`, `--tool-use-id`, and `--min-toon-chars`. It returns the original JSON without recording an operation when the payload is below the minimum length, when encoding would change object member order or a number such as `1e-400`, `-0.0`, `1e3`, or a decimal longer than an `f64` can represent exactly, or when encoding offers no token savings. These cases exit with code `0` and reproduce the input byte-for-byte on stdout, including any trailing newline. Scripts can detect encoding by comparing stdout with the input. They can also check whether stdout is still valid JSON. Any message on stderr is informational.
 
 ## `retrieve`
 

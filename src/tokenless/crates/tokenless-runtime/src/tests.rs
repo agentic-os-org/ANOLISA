@@ -986,6 +986,39 @@ fn toon_direct_preserves_original_when_a_row_changes_member_order() {
 }
 
 #[test]
+fn toon_direct_preserves_member_order_in_nested_and_keyed_rows() {
+    let rows: Vec<_> = (0..40)
+        .map(|index| format!(r#"{{"name":"entry-{index:03}","ok":true}}"#))
+        .collect();
+    let nested = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| format!(r#"{{"id":{index},"meta":{row}}}"#))
+        .collect::<Vec<_>>()
+        .join(",\n    ");
+    let keyed = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| format!(r#""u{index}":{row}"#))
+        .collect::<Vec<_>>()
+        .join(",\n    ");
+    for (shape, control) in [
+        ("nested", format!("[\n    {nested}\n]")),
+        ("keyed", format!("{{\n    {keyed}\n}}")),
+    ] {
+        assert!(
+            compress_toon(&control, true, 0).unwrap().applied(),
+            "{shape}"
+        );
+        let input = control.replacen(&rows[1], r#"{"ok":true,"name":"entry-001"}"#, 1);
+        assert_ne!(input, control);
+        let outcome = compress_toon(&input, true, 0).unwrap();
+        assert_eq!(outcome.disposition, Disposition::Passthrough, "{shape}");
+        assert_eq!(outcome.output, input, "{shape}");
+    }
+}
+
+#[test]
 fn toon_uses_only_a_smaller_encoding() {
     let input = serde_json::to_string(&serde_json::json!({
         "items": (0..100)

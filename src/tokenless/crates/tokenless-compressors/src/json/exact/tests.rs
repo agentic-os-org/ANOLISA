@@ -251,6 +251,16 @@ fn matches_exact_checks_structure_strings_and_types() {
 }
 
 #[test]
+fn matches_exact_rejects_reordered_nested_members() {
+    let source = r#"{"items":[{"name":"first","ok":true}]}"#;
+    let document = parse(source).unwrap();
+    let matching = serde_json::from_str(source).unwrap();
+    let reordered = serde_json::from_str(r#"{"items":[{"ok":true,"name":"first"}]}"#).unwrap();
+    assert!(matches_exact(&matching, &document));
+    assert!(!matches_exact(&reordered, &document));
+}
+
+#[test]
 fn dedup_keys_normalize_spelling_without_touching_output() {
     let verbose = parse(r#"{"v":1.2500,"w":[1e3,-0]}"#).unwrap();
     let short = parse(r#"{"v":1.25,"w":[1000.0,-0.0]}"#).unwrap();

@@ -689,7 +689,7 @@ fn finish_schema_compression(
 }
 
 /// Encode JSON as TOON and apply the shared minimum-length gate,
-/// numeric fidelity gate, no-savings, and dry-run policies.
+/// numeric and member-order checks, no-savings, and dry-run policies.
 ///
 /// Payloads with fewer than `min_toon_chars` characters pass through
 /// unchanged as [`Disposition::Passthrough`] because TOON savings on small
@@ -699,10 +699,9 @@ fn finish_schema_compression(
 /// still validated as JSON, so short invalid payloads fail instead of
 /// passing through.
 ///
-/// A payload whose numbers TOON cannot carry also passes through unchanged
-/// as [`Disposition::Passthrough`], mirroring the two guards the PostTool
-/// JSON domain applies before TOON may replace exact JSON. Size alone never
-/// authorizes a lossy encoding.
+/// A payload also passes through as [`Disposition::Passthrough`] when TOON
+/// cannot preserve a number exactly or would reorder members of any object.
+/// The PostTool JSON domain checks the same properties before accepting TOON.
 ///
 /// # Errors
 ///
@@ -776,6 +775,8 @@ pub fn compress_toon(
 }
 
 /// Checks object member order as well as values throughout a TOON round trip.
+/// Keep this order check aligned with `json::exact::matches_exact` in
+/// `tokenless-compressors`, which also compares original numeric literals.
 fn json_values_match_in_order(candidate: &serde_json::Value, source: &serde_json::Value) -> bool {
     use serde_json::Value::{Array, Object};
 
