@@ -126,7 +126,14 @@ impl SkillSecService {
             // it can be the only copy of unrecorded changes, nested metadata
             // or link text not present in the signed snapshot, and the
             // rollbackBackup path in the result names it for inspection.
-            let activation = refresh_locked(&ledger, directory, key, root, deadline);
+            let activation = refresh_locked(
+                self.central_store(),
+                &ledger,
+                directory,
+                key,
+                root,
+                deadline,
+            );
             let mut result = decision_payload(&manifest, &activation, true);
             result["rollbackBackup"] = json!(
                 root.identity

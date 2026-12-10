@@ -89,6 +89,24 @@ pub enum ActivationError {
     XattrReadError {
         errno: i32,
     },
+    /// B1: a central store document or directory is missing, not a plain
+    /// file, or not a plain directory (symlinks are never followed).
+    CentralStoreInvalid {
+        path: PathBuf,
+        reason: String,
+    },
+    /// B1: a central store document binds a different skill id, canonical
+    /// path, generation, or target shape than the one being resolved.
+    CentralContractInvalid {
+        reason: String,
+    },
+    /// B1: a central store document carries a schemaVersion this consumer
+    /// does not accept. The store requires schema 2; schema 1 is the
+    /// embedded per-skill contract and must never satisfy central mode.
+    CentralSchemaUnsupported {
+        document: String,
+        got: String,
+    },
     /// `skill_dir`, `.skill-meta`, or `activation.json` is a symbolic link or
     /// non-regular file (e.g. FIFO, directory, socket). Rejected deterministically
     /// so poll-based reload transitions to `FailSafeHidden` instead of retrying
@@ -160,6 +178,19 @@ impl std::fmt::Display for ActivationError {
                 write!(
                     f,
                     "activation xattr read failed with unexpected errno {errno}"
+                )
+            }
+            ActivationError::CentralStoreInvalid { path, reason } => {
+                write!(f, "central store invalid at '{}': {reason}", path.display())
+            }
+            ActivationError::CentralContractInvalid { reason } => {
+                write!(f, "central activation contract invalid: {reason}")
+            }
+            ActivationError::CentralSchemaUnsupported { document, got } => {
+                write!(
+                    f,
+                    "{document} schemaVersion '{got}' not supported (expected {})",
+                    super::central::CENTRAL_ACTIVATION_SCHEMA_VERSION
                 )
             }
             ActivationError::UnsafeActivationFile { path, reason } => {
@@ -794,17 +825,21 @@ pub fn fail_safe_hidden(err: &ActivationError) -> ActiveTarget {
 // ActivationMode
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Runtime activation mode. Controls whether SkillFS consumes
-/// `activation.json` at startup.
+/// Runtime activation mode. Controls whether and where SkillFS consumes
+/// the activation contract at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActivationMode {
-    /// Activation file consumption is disabled. The existing
+    /// Activation consumption is disabled. The existing
     /// `--decision-command` path (if any) is the only way to populate the
     /// active-skill resolver. This is the default.
     #[default]
     Off,
-    /// Consume `<skill_dir>/.skill-meta/activation.json` at startup.
+    /// Consume `<skill_dir>/.skill-meta/activation.json` (schema 1) at
+    /// startup.
     File,
+    /// Consume the schema-v2 contract beneath the trusted central ledger
+    /// store root.
+    Central,
 }
 
 impl ActivationMode {
@@ -812,6 +847,7 @@ impl ActivationMode {
         match s {
             "off" => Some(Self::Off),
             "file" => Some(Self::File),
+            "central" => Some(Self::Central),
             _ => None,
         }
     }
@@ -820,7 +856,14 @@ impl ActivationMode {
         match self {
             Self::Off => "off",
             Self::File => "file",
+            Self::Central => "central",
         }
+    }
+
+    /// `true` when this mode reads a daemon-written activation contract
+    /// (the embedded per-skill file or the central store contract).
+    pub fn uses_activation_contract(self) -> bool {
+        !matches!(self, Self::Off)
     }
 }
 
@@ -1243,9 +1286,21 @@ mod tests {
     fn activation_mode_round_trip() {
         assert_eq!(ActivationMode::parse("off"), Some(ActivationMode::Off));
         assert_eq!(ActivationMode::parse("file"), Some(ActivationMode::File));
+        assert_eq!(
+            ActivationMode::parse("central"),
+            Some(ActivationMode::Central)
+        );
         assert_eq!(ActivationMode::parse("bogus"), None);
         assert_eq!(ActivationMode::Off.as_str(), "off");
         assert_eq!(ActivationMode::File.as_str(), "file");
+        assert_eq!(ActivationMode::Central.as_str(), "central");
+    }
+
+    #[test]
+    fn activation_mode_contract_classification() {
+        assert!(!ActivationMode::Off.uses_activation_contract());
+        assert!(ActivationMode::File.uses_activation_contract());
+        assert!(ActivationMode::Central.uses_activation_contract());
     }
 
     #[test]

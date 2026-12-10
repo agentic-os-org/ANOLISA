@@ -704,6 +704,69 @@ Per-version verification: schema → hash integrity → signature validity → s
 
 ---
 
+## Part 3: Central Ledger Store (`central`)
+
+`ledgerStore` is `embedded` (default) or `central`. The embedded store keeps
+signed metadata inside each Skill's `.skill-meta/`; the central store moves
+every durable artifact out of all discovery trees into one trusted root:
+
+```text
+$XDG_DATA_HOME/agent-sec/skill-ledger/store/    # falls back to ~/.local/share/...
+  registry.json
+  skills/<opaque-skill-id>/
+    identity.json
+    generations/<generation-id>/
+      latest.json
+      versions/<version-id>.json
+      snapshots/<version-id>/...
+      activation.json
+```
+
+Switch to the central store:
+
+```bash
+# config.json: {"ledgerStore": "central", "managedSkillDirs": [...]}
+agent-sec-cli skill-ledger store-migrate <skill_dir>   # migrate an existing embedded ledger
+agent-sec-cli skill-ledger scan <skill_dir>            # or establish a central baseline directly
+```
+
+Key semantics:
+
+- `skill-id` is a domain-separated SHA-256 truncation of `canonicalSkillDir`, never
+  the directory name. The canonical path is lexical only (`abspath` + `normpath`)
+  and does not resolve symlinks.
+- Central manifests are signed schema-v2 documents whose `identity` binds
+  `skillId` / `canonicalSkillDir` / `generationId`; replacing the installed
+  directory (a changed `dev:ino` marker) allocates a new generation.
+- `activation.json` is a schema-v2 typed locator:
+  `{"schemaVersion": 2, "skillId", "generationId", "target": {"kind": "snapshot",
+  "versionId"} | null}`; `null` means hidden.
+- The store fails closed: it never reads or writes embedded metadata, and when
+  the store root is unavailable reads report no artifacts and writes raise.
+- Commands: `store-status` for store state, `store-verify` to verify one or all
+  Skill chains in the central store, and `store-migrate` to move an embedded
+  ledger atomically (`--keep-embedded` keeps the old directory).
+
+### SkillFS consuming central activation
+
+`skillfs mount --security --activation-mode central` reads the activation
+contract from the central store: bootstrap, poll reload, and the convergence
+watcher all read `skills/<id>/generations/<g>/activation.json` and resolve
+`snapshots/<versionId>` beneath the trusted store root with no-follow
+semantics. A schema-v1 contract, path escape, symlink, or identity mismatch
+fails safe to hidden. The control socket remains `--activation-mode file`
+only because it writes per-Skill files.
+
+### Hermes
+
+Hermes skill_view still discovers and resolves real directories under
+`~/.hermes/skills` and runs `skill-ledger show <dir>` against the live
+directory. Central store snapshots live under the data directory and never
+appear in Hermes discovery. An unregistered directory returns the unmanaged
+summary with `managed: false` and the hook fails open; a registered Skill's
+status and warnings come from its central generation and v2 activation
+contract.
+
 ## Command Cheat Sheet
 
 | Command | Purpose |
@@ -724,6 +787,9 @@ Per-version verification: schema → hash integrity → signature validity → s
 | `agent-sec-cli skill-ledger audit <dir>` | Deep-verify the version chain |
 | `agent-sec-cli skill-ledger backups <dir> [--remove <rollback-name>...]` | List retained rollback backups and delete only the exact names you pass |
 | `agent-sec-cli skill-ledger list-scanners` | List registered scanners |
+| `agent-sec-cli skill-ledger store-status` | Show central store state |
+| `agent-sec-cli skill-ledger store-verify <dir>` | Verify the Skill's ledger chain in the central store |
+| `agent-sec-cli skill-ledger store-migrate <dir>` | Atomically migrate an embedded `.skill-meta` ledger into the central store |
 
 `activationPolicy` and `show/export --policy` accept `pass_warn_only`. Use
 `list-scanners` to find registered names for `init/scan --scanners` and
@@ -743,3 +809,5 @@ Per-version verification: schema → hash integrity → signature validity → s
 | `~/.config/agent-sec/skill-ledger/config.json` | Configuration file (managedSkillDirs, scanners) |
 | `<skill_dir>/.skill-meta/latest.json` | Current manifest (written by `scan`, `certify`, or the `init` baseline) |
 | `<skill_dir>/.skill-meta/versions/` | Version chain history |
+| `$XDG_DATA_HOME/agent-sec/skill-ledger/store/` | Central store root (with `ledgerStore: central`) |
+| `skills/<id>/generations/<g>/activation.json` | Schema-v2 activation contract (consumed by SkillFS central mode) |

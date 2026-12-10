@@ -6,7 +6,9 @@ use super::{
 };
 use crate::UserDecision;
 use crate::activation::{decision_value, publish, summary};
-use crate::ledger::{Ledger, content::Content, storage::Directory};
+use crate::ledger::Ledger;
+use crate::ledger::central::CentralPublisher;
+use crate::ledger::{content::Content, storage::Directory};
 use crate::{DecisionAction, Manifest, ScanStatus, SigningIdentity, SkillSecError, check_deadline};
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -58,7 +60,14 @@ impl SkillSecService {
             merge(&mut manifest, Vec::new());
             key.sign_manifest(&mut manifest)?;
             ledger.commit(&manifest, &content, false, deadline, || Ok(()))?;
-            let activation = refresh_locked(&ledger, directory, key, root, deadline);
+            let activation = refresh_locked(
+                self.central_store(),
+                &ledger,
+                directory,
+                key,
+                root,
+                deadline,
+            );
             Ok(decision_payload(&manifest, &activation, true))
         })
     }
@@ -88,7 +97,14 @@ impl SkillSecService {
             ledger.commit(&manifest, &content, false, deadline, || Ok(()))?;
             Ok(decision_payload(
                 &manifest,
-                &refresh_locked(&ledger, directory, key, root, deadline),
+                &refresh_locked(
+                    self.central_store(),
+                    &ledger,
+                    directory,
+                    key,
+                    root,
+                    deadline,
+                ),
                 false,
             ))
         })
@@ -104,7 +120,14 @@ impl SkillSecService {
             self.recover_rollback(root, directory, key, deadline)?;
             validate_skill(directory)?;
             let ledger = required_ledger(directory)?;
-            Ok(refresh_locked(&ledger, directory, key, root, deadline))
+            Ok(refresh_locked(
+                self.central_store(),
+                &ledger,
+                directory,
+                key,
+                root,
+                deadline,
+            ))
         })
     }
 
@@ -179,7 +202,7 @@ impl SkillSecService {
             let ledger = required_ledger(directory)?;
             let repaired = ledger.repair_latest(key, &root.identity, deadline)?;
             cleanup_temporaries(&ledger, deadline)?;
-            let activation = refresh_locked(&ledger, directory, key, root, deadline);
+            let activation = refresh_locked(self.central_store(), &ledger, directory, key, root, deadline);
             Ok(json!({"canonicalSkillDir":root.identity,"skillName":root.identity.name(),
                 "reconciled":true,"rollbackRecovered":recovered,"repairedLatest":repaired,"activation":activation}))
         })
@@ -187,6 +210,7 @@ impl SkillSecService {
 }
 
 pub(super) fn refresh_locked(
+    central: Option<&CentralPublisher>,
     ledger: &Ledger,
     directory: &Directory,
     key: &SigningIdentity,
@@ -196,10 +220,37 @@ pub(super) fn refresh_locked(
     let selected = check_locked(directory, key, root, deadline)
         .and_then(|status| summary(Some(ledger), key, root, &status, deadline));
     match selected {
-        Ok(selected) => publish(ledger, directory, root, &selected, deadline),
+        Ok(selected) => {
+            let mut result = publish(ledger, directory, root, &selected, deadline);
+            if let Some(central) = central {
+                result["central"] = central_result(central, ledger, key, root, &selected, deadline);
+            }
+            result
+        }
         Err(error) => json!({"canonicalSkillDir":root.identity,"skillName":root.identity.name(),
             "activationPending":true,"contractWritten":false,"activationError":error.to_string(),
             "activationXattr":{"name":crate::activation::ACTIVATION_XATTR,"written":false,"skipped":true}}),
+    }
+}
+
+/// Central publication never replaces the embedded result: a failed store write
+/// is reported here while the committed decision and embedded activation stand.
+fn central_result(
+    central: &CentralPublisher,
+    ledger: &Ledger,
+    key: &SigningIdentity,
+    root: &SkillRoot,
+    selected: &Value,
+    deadline: Instant,
+) -> Value {
+    let active = selected["activeVersionId"].as_str();
+    match central.publish(ledger, key, &root.identity, active, deadline) {
+        Ok(result) => result,
+        Err(error) => json!({"enabled":true,"storeDir":central.root(),
+        "error":error.to_string().replace(
+            root.io_dir.to_string_lossy().as_ref(),
+            root.identity.path().to_string_lossy().as_ref()
+        )}),
     }
 }
 

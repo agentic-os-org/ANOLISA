@@ -37,9 +37,8 @@ use std::time::{Duration, Instant, SystemTime};
 use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
-use super::activation::{
-    ACTIVATION_FILE, ActivationError, fail_safe_hidden, load_activation_prefer_xattr,
-};
+use super::activation::{ACTIVATION_FILE, ActivationError, fail_safe_hidden};
+use super::activation_source::ActivationSource;
 use super::active::{ActiveSkillResolver, ActiveTarget};
 
 /// Default poll interval between activation reads (milliseconds).
@@ -120,13 +119,14 @@ impl ReloadOutcome {
 // ActivationReloadController
 // ---------------------------------------------------------------------------
 
-/// Controller that polls `activation.json` / xattr after a notify and
-/// updates the [`ActiveSkillResolver`].
+/// Controller that polls the activation contract source after a notify
+/// and updates the [`ActiveSkillResolver`].
 pub struct ActivationReloadController {
     source_root: PathBuf,
     resolver: Arc<ActiveSkillResolver>,
     interval: Duration,
     timeout: Duration,
+    source: ActivationSource,
     publication: Mutex<()>,
 }
 
@@ -137,11 +137,29 @@ impl ActivationReloadController {
         interval: Duration,
         timeout: Duration,
     ) -> Self {
+        Self::new_with_source(
+            source_root,
+            resolver,
+            interval,
+            timeout,
+            ActivationSource::File,
+        )
+    }
+
+    /// Build a controller that reads the given activation contract source.
+    pub fn new_with_source(
+        source_root: impl Into<PathBuf>,
+        resolver: Arc<ActiveSkillResolver>,
+        interval: Duration,
+        timeout: Duration,
+        source: ActivationSource,
+    ) -> Self {
         Self {
             source_root: source_root.into(),
             resolver,
             interval,
             timeout,
+            source,
             publication: Mutex::new(()),
         }
     }
@@ -191,10 +209,20 @@ impl ActivationReloadController {
         self.timeout
     }
 
+    /// The activation contract source this controller reads.
+    pub fn source(&self) -> &ActivationSource {
+        &self.source
+    }
+
+    /// Freshness token over this controller's contract source.
+    pub fn freshness(&self, skill_dir: &Path) -> ActivationFreshness {
+        self.source.freshness(skill_dir)
+    }
+
     /// Reload activation for a single skill once (no polling).
     ///
-    /// Reads activation via A2 (`load_activation_prefer_xattr`), updates
-    /// the resolver on success, fail-safe hides on error.
+    /// Reads activation from the configured source, updates the resolver
+    /// on success, fail-safe hides on error.
     pub fn reload_skill_once(&self, skill_name: &str) -> ReloadOutcome {
         self.reload_skill_once_in_dir(skill_name, &self.skill_dir(skill_name))
     }
@@ -204,7 +232,7 @@ impl ActivationReloadController {
         skill_name: &str,
         skill_dir: &Path,
     ) -> ReloadOutcome {
-        match load_activation_prefer_xattr(skill_dir) {
+        match self.source.load(skill_dir) {
             Ok(target) => {
                 if !self.publish_in_dir(skill_name, skill_dir, target.clone()) {
                     return ReloadOutcome::Unchanged;
@@ -264,7 +292,7 @@ impl ActivationReloadController {
     /// ctime (for xattr changes).
     pub fn snapshot_freshness(&self, skill_name: &str) -> ActivationFreshness {
         let skill_dir = self.skill_dir(skill_name);
-        ActivationFreshness::snapshot(&skill_dir)
+        self.source.freshness(&skill_dir)
     }
 
     /// Poll activation for `skill_name` until the activation artifact
@@ -303,11 +331,11 @@ impl ActivationReloadController {
             if self.skill_dir(skill_name) != skill_dir {
                 return ReloadOutcome::Unchanged;
             }
-            let current = ActivationFreshness::snapshot(skill_dir);
+            let current = self.source.freshness(skill_dir);
             let is_fresh = baseline_freshness.has_advanced(&current);
 
             if is_fresh {
-                match load_activation_prefer_xattr(skill_dir) {
+                match self.source.load(skill_dir) {
                     Ok(target) => {
                         if !targets_equal(baseline.as_ref(), &target) {
                             if !self.publish_in_dir(skill_name, skill_dir, target.clone()) {
@@ -406,12 +434,15 @@ pub struct ActivationFreshness {
 impl ActivationFreshness {
     /// Snapshot the current freshness state for `skill_dir`.
     pub fn snapshot(skill_dir: &Path) -> Self {
-        let json_mtime = {
-            let path = skill_dir.join(ACTIVATION_FILE);
-            std::fs::metadata(&path)
-                .ok()
-                .and_then(|m| m.modified().ok())
-        };
+        Self::snapshot_of(skill_dir, &skill_dir.join(ACTIVATION_FILE))
+    }
+
+    /// Snapshot freshness over an arbitrary contract file and its owning
+    /// directory (the central store generation, for central mode).
+    pub fn snapshot_of(skill_dir: &Path, contract_path: &Path) -> Self {
+        let json_mtime = std::fs::metadata(contract_path)
+            .ok()
+            .and_then(|m| m.modified().ok());
         let dir_ctime = dir_ctime_systemtime(skill_dir);
         Self {
             skill_dir: skill_dir.to_path_buf(),

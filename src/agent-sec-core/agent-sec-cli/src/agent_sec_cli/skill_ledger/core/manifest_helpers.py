@@ -10,20 +10,19 @@ from agent_sec_cli.skill_ledger.core.file_hasher import (
     compute_snapshot_file_hashes,
     diff_file_hashes,
 )
+from agent_sec_cli.skill_ledger.core.layout import layout_identity
 from agent_sec_cli.skill_ledger.core.manifest_integrity import (
     verify_manifest_authenticity,
 )
 from agent_sec_cli.skill_ledger.core.version_chain import (
     is_version_id,
-    list_version_artifact_ids,
-    load_version_manifest,
-    snapshot_dir_path,
 )
 from agent_sec_cli.skill_ledger.models.manifest import (
     SignedManifest,
     UserDecision,
 )
 from agent_sec_cli.skill_ledger.signing.base import SigningBackend
+from agent_sec_cli.skill_ledger.store import LedgerLayout
 
 
 def snapshot_matches_manifest(snapshot: str | Path, manifest: SignedManifest) -> bool:
@@ -36,7 +35,7 @@ def snapshot_matches_manifest(snapshot: str | Path, manifest: SignedManifest) ->
 
 
 def load_verified_version_manifest(
-    skill_dir: str | Path,
+    layout: LedgerLayout,
     version_id: str,
     backend: SigningBackend,
     *,
@@ -47,7 +46,7 @@ def load_verified_version_manifest(
     if not is_version_id(version_id):
         return None
     try:
-        manifest = load_version_manifest(skill_dir, version_id)
+        manifest = layout.load_version(version_id)
     except (json.JSONDecodeError, ValueError):
         return None
     if manifest is None:
@@ -58,27 +57,28 @@ def load_verified_version_manifest(
         backend,
         expected_skill_name=expected_skill_name,
         expected_version_id=version_id,
+        expected_identity=layout_identity(layout),
     )
     if not valid:
         return None
     if verify_snapshot and not snapshot_matches_manifest(
-        snapshot_dir_path(skill_dir, version_id), manifest
+        layout.snapshot_dir(version_id), manifest
     ):
         return None
     return manifest
 
 
 def load_newest_verified_version_manifest(
-    skill_dir: str | Path,
+    layout: LedgerLayout,
     backend: SigningBackend,
     *,
     expected_skill_name: str,
     verify_snapshot: bool = True,
 ) -> SignedManifest | None:
     """Return the newest stored version whose requested trust checks pass."""
-    for version_id in reversed(list_version_artifact_ids(skill_dir)):
+    for version_id in reversed(layout.list_version_artifact_ids()):
         manifest = load_verified_version_manifest(
-            skill_dir,
+            layout,
             version_id,
             backend,
             expected_skill_name=expected_skill_name,
@@ -90,7 +90,7 @@ def load_newest_verified_version_manifest(
 
 
 def verify_latest_manifest_artifact(
-    skill_dir: str | Path,
+    layout: LedgerLayout,
     manifest: SignedManifest,
     backend: SigningBackend,
     *,
@@ -102,12 +102,13 @@ def verify_latest_manifest_artifact(
         manifest,
         backend,
         expected_skill_name=expected_skill_name,
+        expected_identity=layout_identity(layout),
     )
     if not valid:
         return False, error
 
     stored_manifest = load_newest_verified_version_manifest(
-        skill_dir,
+        layout,
         backend,
         expected_skill_name=expected_skill_name,
         verify_snapshot=False,
@@ -119,7 +120,7 @@ def verify_latest_manifest_artifact(
     if stored_manifest != manifest:
         return False, "latest manifest does not match its version artifact"
     if verify_snapshot and not snapshot_matches_manifest(
-        snapshot_dir_path(skill_dir, stored_manifest.versionId), stored_manifest
+        layout.snapshot_dir(stored_manifest.versionId), stored_manifest
     ):
         return False, "latest version snapshot is missing or invalid"
     return True, None
