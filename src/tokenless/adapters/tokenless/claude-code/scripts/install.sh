@@ -28,14 +28,19 @@ PLUGIN_ID="${COMPONENT}@${MARKETPLACE_NAME}"
 
 CLAUDE_BIN="${CLAUDE_BIN:-claude}"
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=find-claude.sh
+. "$SCRIPT_DIR/find-claude.sh"
 
 echo "[${COMPONENT}] Installing ${AGENT} plugin..."
 
-if ! command -v "$CLAUDE_BIN" &>/dev/null; then
+RESOLVED_CLAUDE_BIN="$(resolve_claude_bin "$CLAUDE_BIN" || true)"
+if [ -z "$RESOLVED_CLAUDE_BIN" ]; then
     echo "[${COMPONENT}] claude CLI not found (CLAUDE_BIN=${CLAUDE_BIN}) — skipping plugin installation."
     echo "[${COMPONENT}] Install Claude Code first, then run this script again."
     exit 0
 fi
+CLAUDE_BIN="$RESOLVED_CLAUDE_BIN"
 
 if [ ! -d "$PLUGIN_SRC" ]; then
     echo "[${COMPONENT}] Plugin source not found: $PLUGIN_SRC" >&2

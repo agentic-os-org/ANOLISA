@@ -199,6 +199,7 @@ install -m 0644 adapters/tokenless/claude-code/.claude-plugin/marketplace.json \
     adapters/tokenless/claude-code/.claude-plugin/plugin.json "$adapters/claude-code/.claude-plugin/"
 install -m 0644 adapters/tokenless/claude-code/hooks/hooks.json "$adapters/claude-code/hooks/"
 install -m 0755 adapters/tokenless/claude-code/hooks/run-hook.sh "$adapters/claude-code/hooks/"
+install -m 0644 adapters/tokenless/claude-code/scripts/find-claude.sh "$adapters/claude-code/scripts/"
 
 # Codex commands have no suffix; the sourced shell library stays non-executable.
 install -m 0644 adapters/tokenless/codex/.codex-plugin/plugin.json "$adapters/codex/.codex-plugin/"

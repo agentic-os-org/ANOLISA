@@ -251,6 +251,7 @@ test-detect-scripts:
 test-claude-code-detect:
 	@echo "==> Testing claude-code detect.sh first-run retry..."
 	bash tests/test-claude-code-detect-retry.sh
+	bash tests/test-claude-code-homebrew-lookup.sh
 
 # Protocol v2 golden parity belongs to the integration contract, and this is the
 # only tokenless test target a CI job calls (`make test-hook-parity` has no
