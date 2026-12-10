@@ -51,6 +51,12 @@ The default audit budget is 100 MiB per user across active and closed v1
 segments. Write-time admission counts buffered bytes under a shared lock, so
 continued writes and concurrent writers remain subject to the same cap.
 
+If required audit persistence fails during a Core tool batch, the turn fails
+and Core starts no further tools in that batch. Saved history keeps completed
+tool results and records failure or skipped results for the unanswered calls,
+so the session can continue after audit storage recovers. This does not repair
+older session files that already contain tool calls without matching results.
+
 Retention returns `Blocked` when lifecycle evidence is malformed, unknown, or
 exceeds the bounded scan limits. It preserves the evidence, leaves the last
 successful retention time unchanged, and remains retryable. Session start/end
