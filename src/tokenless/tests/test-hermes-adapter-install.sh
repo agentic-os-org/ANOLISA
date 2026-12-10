@@ -63,3 +63,42 @@ bash "$installer"
 [[ -L "$dst/__init__.py" && "$dst/__init__.py" -ef "$src/__init__.py" ]]
 [[ -L "$dst/plugin.yaml" && "$dst/plugin.yaml" -ef "$src/plugin.yaml" ]]
 [[ -f "$HERMES_HOME/enabled" ]]
+
+uninstaller="$(dirname "$installer")/uninstall.sh"
+cat > "$HERMES_BIN" <<'STUB'
+#!/bin/sh
+echo "$*" >> "$HERMES_HOME/cli-calls"
+STUB
+
+# Extra files, including hidden files, may share a real installation directory.
+printf 'local notes\n' > "$dst/.notes"
+ANOLISA_DRY_RUN=1 bash "$uninstaller"
+[[ -L "$dst/plugin.yaml" && ! -e "$HERMES_HOME/cli-calls" ]]
+bash "$uninstaller"
+[[ "$(cat "$dst/.notes")" == 'local notes' ]]
+[[ ! -L "$dst/plugin.yaml" && ! -L "$dst/__init__.py" ]]
+[[ "$(head -n 1 "$HERMES_HOME/cli-calls")" == 'plugins disable tokenless' ]]
+! grep -qx 'plugins remove tokenless' "$HERMES_HOME/cli-calls" || exit 1
+
+# A replaced manifest may belong to another local plugin of the same name.
+# Preserve both entries and its registration until the conflict is resolved.
+rm "$HERMES_HOME/cli-calls"
+ln -s "$src/__init__.py" "$dst/__init__.py"
+printf 'local manifest\n' > "$dst/plugin.yaml"
+for dry_run in 0 1; do
+    if ANOLISA_DRY_RUN="$dry_run" bash "$uninstaller"; then exit 1; fi
+    [[ ! -e "$HERMES_HOME/cli-calls" && -L "$dst/__init__.py" ]]
+    [[ "$(cat "$dst/plugin.yaml")" == 'local manifest' ]]
+done
+rm "$dst/plugin.yaml"
+ln -s missing "$dst/plugin.yaml"
+if bash "$uninstaller"; then exit 1; fi
+[[ "$(readlink "$dst/plugin.yaml")" == missing && ! -e "$HERMES_HOME/cli-calls" ]]
+rm "$dst/plugin.yaml" "$dst/.notes" "$src/__init__.py"
+# The installer used an absolute symlink. It is still ours if its source vanished.
+HERMES_BIN="$sandbox/no-cli" bash "$uninstaller"
+[[ ! -e "$dst" ]]
+HERMES_BIN="$sandbox/no-cli" bash "$uninstaller"
+ln -s "$sandbox/other-plugin" "$dst"
+if bash "$uninstaller"; then exit 1; fi
+[[ -L "$dst" && ! -e "$HERMES_HOME/cli-calls" ]]
