@@ -252,6 +252,12 @@ replacement step ID, and step failure actions (`on_error`), while `HookRoute`
 entries preserve per-step registration order, synthetic `$aw.observe`
 observation routes and `SkillCheck` annotations.
 
+The short-policy compiler sets `spec.execution.explicit_hooks`. Route compilation
+carries this choice into the snapshot and skips default observation callbacks,
+including when projection or admission leaves no steps. At startup an empty
+`tool_policy` object means no tool selectors apply. An absent field retains
+the existing handling for an unknown startup policy.
+
 Framework dialects in `aw-adapter` supply declarative `RouteOptions` and map
 `RouteError` variants into their dialect-specific diagnostics. Standard resident
 Source profiles compile through `RouteOptions::standard(capabilities)`; until

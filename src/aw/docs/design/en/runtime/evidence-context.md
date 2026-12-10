@@ -23,8 +23,8 @@ same source session, and the conflict remains visible in coverage. This preserve
 the existing Adapter association rules; native preparation adds no new verified
 source dialect.
 
-Native registration includes an internal `$aw.observe` callback when an event has
-no admitted actions. `observe_hook_event` corroborates its original input without
+With default observation enabled, native registration includes an internal
+`$aw.observe` callback when an event has no admitted actions. `observe_hook_event` corroborates its original input without
 opening a Host action event; it rejects attempts to use this path for configured
 action steps. Existing action callbacks schedule observation once on event open.
 Both paths return independently of external HTTP, preserving #7411 scheduling.

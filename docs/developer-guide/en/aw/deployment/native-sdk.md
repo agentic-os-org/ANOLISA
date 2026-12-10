@@ -106,7 +106,12 @@ If the first callback cannot obtain a policy snapshot, AW denies that tool or
 configured input locally. Text without an input check can proceed. After admission,
 a disconnected Query keeps its own selectors. AW denies tools that need a blocking
 check or a result replacement and leaves unrelated calls alone. New Queries can
-acquire fresh routes after reconnection. AW never replays the tool.
+acquire fresh routes after reconnection. With an explicit tool policy, a new
+route must fit the bridge's installed event, assurance and tool selectors.
+For example, adding post-tool compression to a before-only deployment requires
+closing the bridge and recreating it with the updated configuration and descriptor.
+Registration or Task admission reports `qoder_bridge_reinstall_required` when
+the new route exceeds those subscriptions. AW never replays the tool.
 
 The `qoder-public-hooks` profile supports configured input and tool-before
 observation and blocking, plus tool-after observation and `replace_result`.

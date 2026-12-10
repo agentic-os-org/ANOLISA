@@ -344,7 +344,7 @@ acceptance. See [configuration](configuration.md#record-native-configuration-sou
 | Default discovery, user/project/local sources and inline/file settings | Preserved through the SDK loader | Existing files and source precedence stay native |
 | Resident model endpoint in native settings | Anthropic Messages upstream follows effective native settings | A confirmed session route sends model responses through AW before queries are accepted |
 | Project Skills and local plugins | Preserved; native CLI discovery tested | Internal commands require separate coverage evidence |
-| CLI-loaded settings/project/plugin argument rewrites | Native behavior retained | AW checks public Hook input; a rewritten ordinary tool command can execute without a final AW check |
+| CLI-loaded settings/project/plugin argument rewrites | Native rewrites are available on ungoverned tools | Explicit enforced before checks deny guarded tools with matching settings hooks after the Provider check. Separately loaded plugin hooks retain public-Hook coverage |
 | SDK, HTTP and stdio MCP configuration | Preserved without protocol conversion; HTTP tenant header tested | Native tool callbacks support observation and before policies; HTTP MCP tool.after compression replaces the model-visible string (structuredContent serialization or single text block) in the next model request; a report fault keeps the original projection |
 
 The regular factory regression covers original options and unknown settings fields.
@@ -354,9 +354,7 @@ their existing limits. Runtime and callback composition restrictions are listed 
 the [Claude SDK guide](../../../developer-guide/en/aw/agents/claude-sdk.md).
 
 On the verified SDK 0.2.88 / CLI 2.1.161 baseline, native `disableAllHooks: true`
-disables settings Hooks while registered SDK AW callbacks still run. Native rewrite
-cases record the unchecked execution boundary and confirm that an AW deny still
-prevents execution. These cases do not certify final-argument enforcement.
+disables settings Hooks while registered SDK AW callbacks still run. When only an output check is configured, settings hooks can rewrite tool input.
 
 The configuration-driven Qoder SDK bridge uses public native Hooks and cooperative
 PID attachment. With `session.start` and `input.submit` disabled, model inference

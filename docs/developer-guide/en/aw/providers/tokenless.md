@@ -48,11 +48,9 @@ For AgentScope SDK, wire every public factory through `AwBridge`; the
 combines sec-core checks/observation with both Tokenless operations. Follow the
 [SDK launch contract](../agents/agentscope.md) for Python and factory setup.
 
-The private configuration requires `version: 1`. Short-policy compression sets
-`best_effort: true` so CLI failures during `post_tool` preserve the original output.
-The default is `false`, which reports these failures to AW. Deploy a matching
-Provider with the short-policy compiler. Earlier Provider builds reject the new
-configuration field during validation. Its fixed argv is
+The private configuration requires `version: 1`. The Provider reports compressor
+failures to AW. A short policy selects `tool_output_compression: best_effort`
+to preserve the original output on a failed replacement. The fixed argv is
 `aw-provider-tokenless --cli ABS_FILE --data-dir ABS_DIR`. Configurations generated
 from earlier templates may append `--rtk ABS_FILE --rtk-sha256 HEX`; the Provider still
 accepts that pair but no longer reads or executes it, because the CLI rewrites to

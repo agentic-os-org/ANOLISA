@@ -39,9 +39,8 @@ AgentScope SDK 的每个公共工厂都需通过 `AwBridge` 接线；
 Pi 使用 [Pi 启动指南](../agents/pi.md)中的 SDK 应用工厂；
 包配置生成器仍只面向 Qoder/OpenClaw。
 
-Provider 私有配置要求 `version: 1`。短策略压缩设置 `best_effort: true`，
-使 `post_tool` 遇到 CLI 故障时保留原始输出。该字段默认为 `false`，故障会上报 AW。短策略编译器需配套部署支持此字段的
-Provider，较早的 Provider 会在配置校验时拒绝未知字段。固定 argv 为
+Provider 私有配置要求 `version: 1`。Provider 向 AW 报告压缩程序故障。
+短策略选择 `tool_output_compression: best_effort` 时，AW 在改写失败时交付原文。固定 argv 为
 `aw-provider-tokenless --cli ABS_FILE --data-dir ABS_DIR`。早期模板生成的配置可能追加
 `--rtk ABS_FILE --rtk-sha256 HEX`；由于 CLI 改写为调用自身，Provider 仍接受这对参数，
 但不再读取或执行。view 命令拒绝这对参数。

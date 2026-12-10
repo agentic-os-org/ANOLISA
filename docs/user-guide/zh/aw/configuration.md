@@ -47,7 +47,9 @@ Profile 中设置 `origin: custom`，并用 `code_sha256` 固定每个目标函�
 `command`。生成器目前支持 Qoder 和 OpenClaw；SDK 应用及其他 Agent
 见[接入指南](../../../developer-guide/zh/aw/native-agents.md)。
 
-### 使用四行能力策略
+如果 Provider 数据安装在命名空间或自定义目录中，通过 `--template-var "CAPABILITIES_DIR=/absolute/path/to/aw/providers"` 指定各 Provider 清单子目录的共同上级目录。
+
+### 使用Provider 能力策略
 
 安装两个 Provider 并准备 sec-core 后，在组合模板初始化命令中加入 `--short`。
 这个显式启用模式只把能力意图写入 `aw.yaml`；目标和 Provider 位置保存在同目录
@@ -72,9 +74,11 @@ aw config init --prefix "$AW_PREFIX" \
 
 ```yaml
 apiVersion: aw/v1alpha2
-policies:
-  shell_scan: enforce
-  tool_output_compression: best_effort
+providers:
+  sec-core:
+    shell_scan: enforce
+  tokenless:
+    tool_output_compression: best_effort
 ```
 
 使用同一文件校验、查看 Qoder 的有效策略并启动：
@@ -89,8 +93,9 @@ aw run --config "$AW_HOME/aw.yaml" --agent qoder
 该策略扫描受支持的 Shell 命令，必需检查失败时阻断，并以 best-effort 方式压缩
 可采纳的工具输出。它不会启用 Tokenless 命令改写或重试建议。请保持
 `aw.deployment.json` 为私有文件，目标或 Provider 安装变化时重新生成。
-非标准绑定位置使用 `--binding FILE`。自定义 Hook 和自定义 Provider 规则继续使用
-`aw/v1alpha1`。
+非标准绑定位置使用 `--binding FILE`。可在 `hooks` 中追加本地命令或已绑定的 Provider 操作。
+
+Qoder SDK 的 `qoder-public-hooks` Profile 使用 `providers.sec-core.tool_output_mask: best_effort`。成功的 `PostToolUse` 可以替换受支持的输出，`PostToolUseFailure` 只能报告失败。仅启用脱敏时，Descriptor 的可用性为 `native_fallback`。该入口无法扣留失败结果，`aw config descriptor` 会拒绝 `tool_output_mask: enforce`。
 
 ## 修改配置
 
