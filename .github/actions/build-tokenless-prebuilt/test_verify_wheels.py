@@ -177,20 +177,28 @@ def main() -> int:
 
             # The SDK imports `anolisa_tokenless._native`; a renamed module must
             # not clear the gate even when it carries the same native bytes.
-            bad_name = root / f"bad-extension-{os_name}-{architecture}"
-            bad_name.mkdir()
-            wrong_suffix = "_native_extra.pyd" if os_name == "windows" else "_native_extra.abi3.so"
-            create_runtime(bad_name, os_name, architecture, extension=wrong_suffix)
-            # Linux x86_64 also requires the AgentScope wheel; without it the
-            # verifier exits on wheel count before reaching the native check.
-            if (os_name, architecture) == ("linux", "x86_64"):
-                create_agentscope(bad_name)
-            run_verifier(
-                bad_name,
-                "--layout", "flat", "--os", os_name, "--arch", architecture,
-                expect_success=False,
-                expect_error="has an unexpected native extension name",
-            )
+            suffix = "pyd" if os_name == "windows" else "abi3.so"
+            for wrong_name in (
+                f"_native_extra.{suffix}",
+                f"_native.unsupported.{suffix}",
+            ):
+                bad_name = root / f"bad-extension-{os_name}-{architecture}-{wrong_name}"
+                bad_name.mkdir()
+                create_runtime(bad_name, os_name, architecture, extension=wrong_name)
+                # Include the required companion wheel so this reaches the name check.
+                if (os_name, architecture) == ("linux", "x86_64"):
+                    create_agentscope(bad_name)
+                run_verifier(
+                    bad_name,
+                    "--layout",
+                    "flat",
+                    "--os",
+                    os_name,
+                    "--arch",
+                    architecture,
+                    expect_success=False,
+                    expect_error="has an unexpected native extension name",
+                )
 
         # A CPython-tagged module can shadow the checked ABI3 extension on that
         # interpreter; FileFinder prefers it, so a second native candidate must
@@ -224,11 +232,17 @@ def main() -> int:
         )
 
         # A generic `_native.so` remains a valid stable-ABI extension on POSIX.
-        generic = root / "generic-so"
-        generic.mkdir()
-        create_runtime(generic, "linux", "x86_64", extension="_native.so")
-        create_agentscope(generic)
-        run_verifier(generic, "--layout", "flat", "--os", "linux", "--arch", "x86_64")
+        for os_name, architecture in PLATFORMS:
+            if os_name == "windows":
+                continue
+            generic = root / f"generic-so-{os_name}-{architecture}"
+            generic.mkdir()
+            create_runtime(generic, os_name, architecture, extension="_native.so")
+            if (os_name, architecture) == ("linux", "x86_64"):
+                create_agentscope(generic)
+            run_verifier(
+                generic, "--layout", "flat", "--os", os_name, "--arch", architecture
+            )
 
         aggregate = root / "aggregate"
         aggregate.mkdir()
