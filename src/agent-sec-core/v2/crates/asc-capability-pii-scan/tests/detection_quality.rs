@@ -155,14 +155,11 @@ fn negative_context_scoring_preserves_type_validation_and_exemptions() {
             &PiiScanOptions::default(),
         )
         .unwrap();
-    assert_eq!(report.findings.len(), 2);
-    for (finding, (kind, confidence)) in report.findings.iter().zip([
-        ("aliyun_access_key_secret", 0.94),
-        ("aliyun_access_key_id", 1.0),
-    ]) {
-        assert_eq!(finding.pii_type, kind);
-        assert!((finding.confidence - confidence).abs() < 1e-9);
-    }
+    assert_eq!(report.findings.len(), 1);
+    let finding = &report.findings[0];
+    assert_eq!(finding.pii_type, "generic_secret_field");
+    assert!((finding.confidence - 0.94).abs() < 1e-9);
+    assert_eq!(finding.evidence_redacted, "[REDACTED_SECRET]");
     assert_eq!(report.verdict, Verdict::Deny);
 }
 
@@ -481,11 +478,15 @@ fn all_eleven_types_have_positive_and_negative_examples() {
             "Bearer abcdefghijklmnopqrstuvwxyz",
             "Bearer short",
         ),
-        ("aliyun_access_key_id", "LTAIAbCdEfGhIjKlMnOp", "LTAIshort"),
+        (
+            "aliyun_access_key_id",
+            "ALIBABA_CLOUD_ACCESS_KEY_ID=AbCdEfGhIjKlMnOp",
+            "LTAIAbCdEfGhIjKlMnOp",
+        ),
         (
             "aliyun_access_key_secret",
+            "ALIBABA_CLOUD_ACCESS_KEY_SECRET=AbCdEfGhIjKlMnOp",
             "access_key_secret=AbCdEfGhIjKlMnOp",
-            "access_key_secret=short",
         ),
         (
             "generic_secret_field",
