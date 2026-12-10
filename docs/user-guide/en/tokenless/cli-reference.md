@@ -348,7 +348,7 @@ Compress a JSON response:
 tokenless compress-response -f response.json
 ```
 
-JSON compaction preserves every field, including `debug`/`trace`/`logs`, and retains `null` and empty strings/arrays/objects at every level. Empty array elements keep their positions. Record reduction and explicit string, array, and depth limits can still omit content under the existing recovery policy. Common options:
+JSON compaction preserves every field, including `debug`/`trace`/`logs`, and retains `null` and empty strings/arrays/objects at every level. Empty array elements keep their positions. A JSON response with repeated member names in any object passes through byte for byte. Record reduction and explicit string, array, and depth limits can still omit content under the existing recovery policy. Common options:
 
 | Option | Default | Description |
 |--------|---------|-------------|
@@ -416,7 +416,7 @@ tokenless decompress-toon --file payload.toon
 `-f` is the short form of `--file`. Without it, the input is read from standard
 input, which is what the examples above use.
 
-`compress-toon` supports `--agent-id`, `--session-id`, `--tool-use-id`, and `--min-toon-chars`. When a payload is below the minimum length, holds a number TOON cannot carry exactly (`1e-400`, `-0.0`, `1e3`, or a decimal longer than an `f64`), or encoding provides no savings, it returns the original JSON and does not record that operation. The exit code is still `0` in these passthrough cases, and the note on stderr is informational only: when scripting, detect whether encoding happened by comparing stdout with the input payload instead of relying on stderr. Passthrough and no-savings runs reproduce the input byte-for-byte on stdout (no trailing newline is added or stripped), so any byte difference means the payload was encoded; checking whether stdout is still valid JSON works as a fallback.
+`compress-toon` supports `--agent-id`, `--session-id`, `--tool-use-id`, and `--min-toon-chars`. When a payload is below the minimum length, has repeated member names in an object, holds a number TOON cannot carry exactly (`1e-400`, `-0.0`, `1e3`, or a decimal longer than an `f64`), or encoding provides no savings, it returns the original JSON and does not record that operation. The exit code is still `0` in these passthrough cases, and the note on stderr is informational only: when scripting, detect whether encoding happened by comparing stdout with the input payload instead of relying on stderr. Passthrough and no-savings runs reproduce the input byte-for-byte on stdout (no trailing newline is added or stripped), so any byte difference means the payload was encoded; checking whether stdout is still valid JSON works as a fallback.
 
 ## `retrieve`
 

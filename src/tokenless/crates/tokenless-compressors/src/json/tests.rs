@@ -34,6 +34,26 @@ fn output_value(outcome: &JsonOutcome) -> Value {
 }
 
 #[test]
+fn repeated_object_members_keep_the_original_json() {
+    let store = InMemoryStore::new();
+    let mut context = context(Some(&store));
+    context.allow_toon = true;
+    context.min_toon_chars = 0;
+    for input in [
+        " { \"id\": \"item-101\", \"id\": \"warehouse-01\" } \n",
+        r#"[{"record":{"code":"inventory-A","\u0063ode":"warehouse-B"}}]"#,
+    ] {
+        let outcome = JsonCompressor::new(JsonCompressionConfig::default())
+            .compress(input, &context)
+            .unwrap();
+        assert_eq!(outcome.output, input);
+        assert!(outcome.operations.is_empty());
+        assert!(outcome.stash_writes.is_empty());
+    }
+    assert_eq!(store.len(), 0);
+}
+
+#[test]
 fn recovery_instruction_is_budgeted_for_each_method() {
     use tokenless_ccr::{RecoveryMethod, recovery_hashes, truncation_suffix_for};
     for method in [
