@@ -11,6 +11,9 @@ use tokio::io::BufReader;
 #[path = "tests/skill_approval.rs"]
 mod skill_approval;
 
+#[path = "tests/audit_failure.rs"]
+mod audit_failure;
+
 async fn empty_reader() -> tokio::io::Lines<BufReader<&'static [u8]>> {
     BufReader::new(&b""[..]).lines()
 }

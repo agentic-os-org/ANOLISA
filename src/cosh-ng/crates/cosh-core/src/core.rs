@@ -1482,7 +1482,7 @@ impl CoshCore {
                     && self.tools.supports_ask_user_question()
                 {
                     loop_detector.clear();
-                    let dispatched = self
+                    let dispatched = match self
                         .dispatch_ask_user_tool_call(
                             tool_scope,
                             tc,
@@ -1491,7 +1491,14 @@ impl CoshCore {
                             reader,
                             writer,
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(dispatched) => dispatched,
+                        Err(error) => {
+                            hold_audit_failure_fatal(&mut fatal_turn, error);
+                            continue;
+                        }
+                    };
                     if let Some(wait) = dispatched {
                         self.messages.push(Message::tool_result(
                             &tc.id,
@@ -1585,8 +1592,14 @@ impl CoshCore {
                     .map(|tool| tool.kind() == ToolKind::ShellEvidence)
                     .unwrap_or(false)
                 {
-                    self.audit
-                        .record_tool_execution_started(tool_scope, &tc.name, &tool_data)?;
+                    if let Err(error) = self
+                        .audit
+                        .record_tool_execution_started(tool_scope, &tc.name, &tool_data)
+                    {
+                        self.reject_tool_audit_failure(tool_scope, writer, tc, &tool_data, &error);
+                        hold_audit_failure_fatal(&mut fatal_turn, error);
+                        continue;
+                    }
                     let tool_start = Instant::now();
                     let ControlWaitResult {
                         result,
@@ -1765,8 +1778,16 @@ impl CoshCore {
                         ToolResult::error("approval required; the tool was not executed")
                     }
                     Outcome::Allow => {
-                        self.audit
-                            .record_tool_execution_started(tool_scope, &tc.name, &tool_data)?;
+                        if let Err(error) = self
+                            .audit
+                            .record_tool_execution_started(tool_scope, &tc.name, &tool_data)
+                        {
+                            self.reject_tool_audit_failure(
+                                tool_scope, writer, tc, &tool_data, &error,
+                            );
+                            hold_audit_failure_fatal(&mut fatal_turn, error);
+                            continue;
+                        }
                         match self.emit_public_tool(&tc.name, None).await {
                             Ok(()) => {
                                 let result = self.execute_tool(&tc.name, params, ctx).await;
@@ -1873,14 +1894,20 @@ impl CoshCore {
                                 ApprovalResult::HostExecutedShell { .. }
                                     | ApprovalResult::HostExecutedCheckpoint { .. }
                             ) {
-                                self.audit.record_approval_resolved(
+                                if let Err(error) = self.audit.record_approval_resolved(
                                     approval_scope,
                                     &tc.name,
                                     approval_status,
                                     None,
                                     approval_decision,
                                     Some(approval_wait_ms),
-                                )?;
+                                ) {
+                                    self.reject_tool_audit_failure(
+                                        tool_scope, writer, tc, &tool_data, &error,
+                                    );
+                                    hold_audit_failure_fatal(&mut fatal_turn, error);
+                                    continue;
+                                }
                             }
                             self.metrics.approval_wait_ms += approval_wait_ms;
                             self.metrics.approval_count += 1;
@@ -1918,9 +1945,17 @@ impl CoshCore {
                                             "brokered side effect rejected generic allow; a typed Gateway result is required",
                                         )
                                     } else {
-                                        self.audit.record_tool_execution_started(
-                                            tool_scope, &tc.name, &tool_data,
-                                        )?;
+                                        if let Err(error) =
+                                            self.audit.record_tool_execution_started(
+                                                tool_scope, &tc.name, &tool_data,
+                                            )
+                                        {
+                                            self.reject_tool_audit_failure(
+                                                tool_scope, writer, tc, &tool_data, &error,
+                                            );
+                                            hold_audit_failure_fatal(&mut fatal_turn, error);
+                                            continue;
+                                        }
                                         let result = self.execute_tool(&tc.name, params, ctx).await;
                                         self.emit_provider_native_tool_result(
                                             writer, &tc.id, &result,
@@ -2158,54 +2193,70 @@ impl CoshCore {
                                 ApprovalResult::HostExecutedShell { .. }
                                     | ApprovalResult::HostExecutedCheckpoint { .. }
                             ) {
-                                self.audit.record_approval_resolved(
+                                if let Err(error) = self.audit.record_approval_resolved(
                                     approval_scope,
                                     &tc.name,
                                     approval_status,
                                     Some("sandbox_bypass"),
                                     approval_decision,
                                     Some(approval_start.elapsed().as_millis() as u64),
-                                )?;
+                                ) {
+                                    hold_audit_failure_fatal(&mut fatal_turn, error);
+                                }
                             }
 
-                            match approval_result {
-                                ApprovalResult::Allowed | ApprovalResult::AllowedAlways => {
-                                    self.audit.record_tool_execution_started(
-                                        tool_scope, &tc.name, &tool_data,
-                                    )?;
-                                    self.hook_system.set_hook_disabled("sandbox-guard", true);
-                                    let retry_params =
-                                        serde_json::json!({"command": &bypass.original_command});
-                                    let retry =
-                                        self.execute_tool(&tc.name, retry_params, ctx).await;
-                                    // Re-enable immediately after execute, before any other
-                                    // operation. execute_tool returns ToolResult (infallible),
-                                    // so this line is always reached.
-                                    self.hook_system.set_hook_disabled("sandbox-guard", false);
-                                    self.emit_provider_native_tool_result(writer, &tc.id, &retry);
-                                    result = retry;
+                            // The first execution already produced a result. An audit
+                            // failure may prevent its retry, but must not replace it
+                            // with a claim that the tool never ran.
+                            if fatal_turn.is_none() {
+                                match approval_result {
+                                    ApprovalResult::Allowed | ApprovalResult::AllowedAlways => {
+                                        if let Err(error) =
+                                            self.audit.record_tool_execution_started(
+                                                tool_scope, &tc.name, &tool_data,
+                                            )
+                                        {
+                                            hold_audit_failure_fatal(&mut fatal_turn, error);
+                                        } else {
+                                            self.hook_system
+                                                .set_hook_disabled("sandbox-guard", true);
+                                            let retry_params = serde_json::json!({"command": &bypass.original_command});
+                                            let retry = self
+                                                .execute_tool(&tc.name, retry_params, ctx)
+                                                .await;
+                                            // Re-enable immediately after execute, before any other
+                                            // operation. execute_tool returns ToolResult (infallible),
+                                            // so this line is always reached.
+                                            self.hook_system
+                                                .set_hook_disabled("sandbox-guard", false);
+                                            self.emit_provider_native_tool_result(
+                                                writer, &tc.id, &retry,
+                                            );
+                                            result = retry;
+                                        }
+                                    }
+                                    ApprovalResult::HostExecutedShell {
+                                        llm_content,
+                                        exit_code,
+                                    } => {
+                                        let is_error = exit_code.is_some_and(|c| c != 0);
+                                        result = ToolResult {
+                                            output: llm_content,
+                                            is_error,
+                                        };
+                                    }
+                                    ApprovalResult::HostExecutedCheckpoint { .. } => {
+                                        // Sandbox bypass can only resolve a legacy shell tool.
+                                    }
+                                    // #1940: same fail-closed contract as the
+                                    // policy approval above — a timed-out bypass
+                                    // approval ends the turn; the original sandbox
+                                    // failure stays as this call's tool result.
+                                    ApprovalResult::TimedOut => {
+                                        hold_approval_timeout_fatal(&mut fatal_turn, &request_id);
+                                    }
+                                    _ => { /* denied / interrupted: keep original error */ }
                                 }
-                                ApprovalResult::HostExecutedShell {
-                                    llm_content,
-                                    exit_code,
-                                } => {
-                                    let is_error = exit_code.is_some_and(|c| c != 0);
-                                    result = ToolResult {
-                                        output: llm_content,
-                                        is_error,
-                                    };
-                                }
-                                ApprovalResult::HostExecutedCheckpoint { .. } => {
-                                    // Sandbox bypass can only resolve a legacy shell tool.
-                                }
-                                // #1940: same fail-closed contract as the
-                                // policy approval above — a timed-out bypass
-                                // approval ends the turn; the original sandbox
-                                // failure stays as this call's tool result.
-                                ApprovalResult::TimedOut => {
-                                    hold_approval_timeout_fatal(&mut fatal_turn, &request_id);
-                                }
-                                _ => { /* denied / interrupted: keep original error */ }
                             }
                         }
                     }
@@ -2926,6 +2977,13 @@ struct FatalTurn {
 impl FatalTurn {
     fn new(error: String, reason_code: &'static str) -> Self {
         Self { error, reason_code }
+    }
+}
+
+fn hold_audit_failure_fatal(fatal_turn: &mut Option<FatalTurn>, error: String) {
+    if fatal_turn.is_none() {
+        // These errors previously reached the public headless fallback directly.
+        *fatal_turn = Some(FatalTurn::new(error, "provider_error"));
     }
 }
 
