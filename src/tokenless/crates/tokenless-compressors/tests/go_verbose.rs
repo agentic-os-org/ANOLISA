@@ -1,0 +1,252 @@
+//! Public API tests for the Go test output layout.
+
+use std::{fmt::Write as _, path::PathBuf};
+
+use tokenless_ccr::{InMemoryStore, RecoveryMethod, StashStore};
+use tokenless_compressors::{BuildLogCompressor, BuildLogMode, Recoverability};
+
+mod common;
+use common::{
+    build_log_harness as harness,
+    go_verbose_oracle::{HEADER, decode},
+    literal_oracle::strip_sgr,
+};
+
+fn fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/build_logs/go_verbose")
+}
+
+fn passing_rows(prefix: &str, count: usize) -> String {
+    let mut output = String::new();
+    for index in 0..count {
+        writeln!(output, "=== RUN   Test{prefix}{index:03}").unwrap();
+        writeln!(output, "--- PASS: Test{prefix}{index:03} (0.00s)").unwrap();
+    }
+    output
+}
+
+fn successful_package(body: &str) -> String {
+    format!("{body}PASS\nok  \texample.test/demo\t0.010s\n")
+}
+
+fn check(input: &str, expect_compacted: bool) -> String {
+    harness::check_lossless(input, HEADER, expect_compacted, strip_sgr, decode)
+}
+
+fn decode_with_shell_recovery(output: &str, store: &InMemoryStore) -> String {
+    let mut restored = String::new();
+    for line in output.split_inclusive('\n') {
+        if let Some((_, key)) = line.split_once("If needed, run in shell: tokenless retrieve ") {
+            let key = key.strip_suffix('\n').unwrap();
+            restored.push_str(&store.retrieve(key).unwrap().unwrap());
+        } else {
+            restored.push_str(line);
+        }
+    }
+    decode(&restored)
+}
+
+#[test]
+fn provenance_matches_all_committed_fixtures() {
+    harness::verify_provenance_digests(&fixtures_dir(), 3);
+}
+
+#[test]
+fn captured_go_output_round_trips_and_matches_goldens() {
+    let dir = fixtures_dir();
+    for (name, mode) in [
+        ("encoding_json", BuildLogMode::Success),
+        ("archive_zip", BuildLogMode::Success),
+        ("serial_failure", BuildLogMode::DiagnosticFailure),
+    ] {
+        let raw = std::fs::read_to_string(dir.join(format!("{name}.txt"))).unwrap();
+        let golden = std::fs::read_to_string(dir.join(format!("{name}.expected.txt"))).unwrap();
+        assert!(BuildLogCompressor::detect(&raw), "{name}");
+        assert_eq!(
+            harness::check_lossless_with_recovery(
+                &raw,
+                HEADER,
+                true,
+                strip_sgr,
+                decode,
+                &RecoveryMethod::None,
+            ),
+            golden,
+            "{name}"
+        );
+
+        let without_stash =
+            BuildLogCompressor.compress_with_options(&raw, None, &RecoveryMethod::None, mode);
+        assert_eq!(without_stash.output, golden, "{name}");
+        assert_eq!(without_stash.recoverability, Recoverability::Lossless);
+        assert!(without_stash.stash_writes.is_empty());
+        if mode == BuildLogMode::DiagnosticFailure {
+            assert!(
+                without_stash
+                    .output
+                    .contains("intentional fixture failure: expected three records, got two")
+            );
+        }
+    }
+}
+
+#[test]
+fn real_nested_passes_can_be_retrieved_alongside_the_lossless_layout() {
+    let raw = std::fs::read_to_string(fixtures_dir().join("encoding_json.txt")).unwrap();
+    let store = InMemoryStore::new();
+    let recovery = RecoveryMethod::Shell;
+    let result = BuildLogCompressor.compress_with_recovery(&raw, Some(&store), &recovery);
+    assert_eq!(result.recoverability, Recoverability::Retrievable);
+    assert!(result.output.contains(HEADER));
+    assert!(!result.stash_writes.is_empty());
+    assert_eq!(decode_with_shell_recovery(&result.output, &store), raw);
+}
+
+#[test]
+fn retains_a_literal_row_after_the_declared_block() {
+    let input = successful_package(&format!(
+        "$ go test -v .\n{}TestLiteral\t0.00\n",
+        passing_rows("Serial", 24)
+    ));
+    let output = check(&input, true);
+    assert!(output.contains(&format!("{HEADER}24 rows\n")));
+    assert!(output.contains("\nTestLiteral\t0.00\nPASS\n"));
+}
+
+#[test]
+fn preserves_nested_parallel_failed_and_fenced_records() {
+    let nested_and_parallel = concat!(
+        "=== RUN   TestParent\n",
+        "=== RUN   TestParent/child\n",
+        "--- PASS: TestParent (0.01s)\n",
+        "    --- PASS: TestParent/child (0.01s)\n",
+        "=== RUN   TestParallel\n",
+        "=== PAUSE TestParallel\n",
+        "=== CONT  TestParallel\n",
+        "--- PASS: TestParallel (0.01s)\n",
+    );
+    let failure = concat!(
+        "=== RUN   TestBroken\n",
+        "    demo_test.go:42: expected three records, got two\n",
+        "--- FAIL: TestBroken (0.02s)\n",
+    );
+    let fenced = format!(
+        "```text\n{HEADER}1 rows\nTestLiteral\t0.00\n{}```\n",
+        passing_rows("Fenced", 8)
+    );
+    let input = format!(
+        "{}{nested_and_parallel}{failure}{fenced}FAIL\nFAIL\texample.test/demo\t0.031s\nFAIL\n",
+        passing_rows("Serial", 24),
+    );
+    let result = BuildLogCompressor.compress_with_options(
+        &input,
+        None,
+        &RecoveryMethod::Shell,
+        BuildLogMode::DiagnosticFailure,
+    );
+    assert!(result.output.contains(&format!("{HEADER}24 rows\n")));
+    assert!(result.output.contains(nested_and_parallel));
+    assert!(result.output.contains(failure));
+    assert!(result.output.contains(&fenced));
+    assert_eq!(decode(&result.output), input);
+    assert!(result.stash_writes.is_empty());
+}
+
+#[test]
+fn keeps_uncertified_and_mismatched_records_unchanged() {
+    let pairs = passing_rows("Serial", 24);
+    let log = successful_package(&pairs);
+    for input in [
+        pairs,
+        log.replace("--- PASS: TestSerial", "--- PASS: TestDifferent"),
+        log.replace('\n', "\r\n"),
+        format!("Some documentation\n```text\n{log}```\n"),
+        successful_package("=== RUN   TestShort\n--- PASS: TestShort (0.00s)\n"),
+    ] {
+        assert_eq!(check(&input, false), input);
+    }
+}
+
+#[test]
+fn recognizes_package_heads_without_consuming_them() {
+    let log = successful_package(&passing_rows("Serial", 24));
+    for head in [
+        "?   \texample.test/other\t[no test files]\n",
+        "# example.test/other\n",
+    ] {
+        let input = format!("{head}{log}");
+        let output = check(&input, true);
+        assert!(output.starts_with(head));
+    }
+    let prose = format!("# heading for a documentation excerpt\n{log}");
+    assert_eq!(check(&prose, false), prose);
+}
+
+#[test]
+fn splits_long_runs_at_the_row_limit() {
+    let log = successful_package(&passing_rows("Serial", 600));
+    let output = check(&log, true);
+    let row_counts = output
+        .lines()
+        .filter_map(|line| line.strip_prefix(HEADER))
+        .collect::<Vec<_>>();
+    assert_eq!(row_counts, ["256 rows", "256 rows", "88 rows"]);
+}
+
+#[test]
+fn preserves_examples_duplicate_names_and_partial_tail() {
+    let cycle = format!(
+        "{}=== RUN   ExampleResult\n--- PASS: ExampleResult (0.00s)\n",
+        passing_rows("Repeat", 16)
+    );
+    let log = successful_package(&cycle.repeat(2));
+    let output = check(log.trim_end_matches('\n'), true);
+    assert_eq!(output.matches("\nExampleResult\t0.00\n").count(), 2);
+    assert!(!output.ends_with('\n'));
+}
+
+#[test]
+fn keeps_pairs_with_other_output_or_unhandled_timings_verbatim() {
+    let ordinary = passing_rows("Serial", 20);
+    for pair in [
+        "=== RUN   TestLogged\n    sample_test.go:13: an example message\n--- PASS: TestLogged (0.01s)\n",
+        "=== RUN   TestSlow\n--- PASS: TestSlow (1m05s)\n",
+        "=== RUN   TestTrailing\n--- PASS: TestTrailing (0.01s) \t\n",
+        "=== RUN   TestSignal\n--- PASS: TestSignal (0.01s)\x07\n",
+    ] {
+        let log = successful_package(&format!("{ordinary}{pair}{ordinary}"));
+        let output = check(&log, true);
+        assert!(output.contains(pair));
+        assert_eq!(output.matches(HEADER).count(), 2);
+    }
+}
+
+#[test]
+fn retrieval_for_go_downloads_does_not_overlap_pass_blocks() {
+    let mut input = successful_package(&passing_rows("First", 24));
+    let mut downloads = String::new();
+    for index in 0..40 {
+        writeln!(
+            downloads,
+            "go: downloading example.test/dependency{index} v1.7.2"
+        )
+        .unwrap();
+    }
+    input.push_str(&downloads);
+    input.push_str(&successful_package(&passing_rows("Second", 24)));
+    let store = InMemoryStore::new();
+    let recovery = RecoveryMethod::Shell;
+    let result = BuildLogCompressor.compress_with_recovery(&input, Some(&store), &recovery);
+    assert_eq!(result.recoverability, Recoverability::Retrievable);
+    assert_eq!(result.output.matches(HEADER).count(), 2);
+    assert_eq!(result.stash_writes.len(), 1);
+    assert_eq!(store.len(), 1);
+    let hash = &result.stash_writes[0].key;
+    let payload = store.retrieve(hash).unwrap().unwrap();
+    assert!(downloads.contains(&payload));
+    assert_eq!(result.output.matches(hash).count(), 1);
+    assert_eq!(decode_with_shell_recovery(&result.output, &store), input);
+    let again = BuildLogCompressor.compress_with_recovery(&result.output, Some(&store), &recovery);
+    assert_eq!(again.output, result.output);
+    assert!(again.stash_writes.is_empty());
+}

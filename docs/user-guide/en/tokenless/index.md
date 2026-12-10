@@ -653,6 +653,23 @@ Recognized successful CTest output compacts contiguous non-failing test-progress
 
 `***Failed`, `***Timeout`, `***Exception: ...`, `***Not Run`, assertion failures, unpaired `Start` lines, `\t`-indented `The following tests FAILED:` / `did not run:` summaries, CRLF-only output, non-SGR control characters, Markdown-fenced snippets, and blocks without net character and estimated-token savings remain verbatim. If no CTest layout edits apply, command/exit-anchored logs can still use retrievable `Generic` progress reduction when Stash and recovery are available; Tool Errors keep their original output unless the host supplies `exit_code` (opting into Level E1 passthrough or fact-guarded Level E2 compression), and PreTool RTK rewriting is unchanged.
 
+### Go test output
+
+For recognized `go test -v` logs, PostTool uses `build_log_reduction` to compact
+adjacent top-level `=== RUN` and `--- PASS:` records. This layout is `lossless`
+after SGR cleanup and needs no recovery capability or Stash. The header is
+``Go passing tests (name<TAB>seconds; each row expands to `=== RUN   {name}` and `--- PASS: {name} ({seconds}s)`): ``
+followed by the row count and the word `rows`. For each tab-separated name and
+duration, emit `=== RUN`, three spaces and the name on the first line, then
+`--- PASS: {name} ({seconds}s)` on a second line. Both lines end with LF.
+
+Diagnostics, failed tests, interleaved parallel and nested records, package
+summaries, fenced excerpts, and non-SGR control sequences remain verbatim.
+A pair also stays verbatim if output such as `t.Log` intervenes or the duration
+uses minutes, such as `1m05s`. This layout applies to LF records when it saves
+both characters and estimated tokens. With recovery available, the existing
+Go route may use Stash for eligible routine lines outside compacted records.
+
 ### CMake and Ninja build output
 
 Recognized successful Ninja (`[k/N] <action>`) and non-verbose CMake Unix Makefiles (`[PPP%] <action>`) build-progress output compacts contiguous compilation, linking, symlink, target-completion, code-generation, and Qt AutoMOC/UIC/RCC lines through the existing PostTool content route under `build_log_reduction` (`lossless`), without requiring recovery or writing to Stash. A compact block starts with `CMake/Ninja templates (id<TAB>fields; interleave with literals): ` and a JSON header of template literals and row count; interleaving each row's step or percentage field and target stem with its literal template restores every step, dynamic `/total`, space-padded percentage, target path, and extension suffix in order after SGR color cleanup.

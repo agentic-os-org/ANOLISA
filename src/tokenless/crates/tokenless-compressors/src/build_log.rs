@@ -5,6 +5,7 @@
 mod build_steps;
 mod classify;
 mod ctest;
+mod go_verbose;
 mod gradle;
 mod maven;
 mod pnpm;
@@ -216,6 +217,11 @@ impl BuildLogCompressor {
             return lossless_outcome(lossless, lossless_operations, Vec::new(), 0);
         };
         let plans = omission_plans(&lines, &roles, &run_starts, recovery);
+        debug_assert!(plans.iter().all(|plan| {
+            layouts
+                .iter()
+                .all(|layout| plan.end <= layout.start || layout.end <= plan.start)
+        }));
         if plans.is_empty() {
             return lossless_outcome(lossless, lossless_operations, Vec::new(), 0);
         }
@@ -420,6 +426,7 @@ enum Stage1Selection {
     Ctest,
     BuildSteps,
     Vitest,
+    GoVerbose,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -461,6 +468,7 @@ fn has_scoped_compacted_header(lines: &[&str]) -> bool {
             ctest::HEADER,
             build_steps::CMAKE_HEADER,
             build_steps::COMPILE_HEADER,
+            go_verbose::HEADER,
         ],
     )
 }
@@ -550,6 +558,18 @@ fn plan_stage1(
                     roles: plan.roles,
                     run_starts: plan.run_starts,
                 },
+            }
+        }
+        DetectedRoute::Stage1(Stage1Selection::GoVerbose) => {
+            if scope::is_compacted(lines, go_verbose::HEADER) {
+                return Stage1Plan {
+                    layouts: Vec::new(),
+                    residual: ResidualPolicy::KeepResidual,
+                };
+            }
+            Stage1Plan {
+                layouts: go_verbose::plan(lines, diagnostic_mask),
+                residual: ResidualPolicy::Scored(BuildLogFormat::Go),
             }
         }
         DetectedRoute::Scored(format) => Stage1Plan {
@@ -706,7 +726,8 @@ fn detect_log_with_mode(input: &str, mode: BuildLogMode) -> DetectedLog {
     let ctest = ctest::detect(&sample);
     let build_steps = build_steps::detect(&sample);
     let vitest = vitest::detect(&sample);
-    // Keep CR visible to Maven, Gradle, CTest, BuildSteps, and Vitest, whose grammars only handle LF records.
+    let go_verbose = go_verbose::detect(&sample);
+    // Maven, Gradle, CTest, BuildSteps, Vitest, and GoVerbose need CR to reject CRLF.
     // Existing detectors retain the CRLF normalization previously done by lines().
     for line in &mut sample {
         if line.ends_with('\r') {
@@ -725,6 +746,8 @@ fn detect_log_with_mode(input: &str, mode: BuildLogMode) -> DetectedLog {
         Some(DetectedRoute::Stage1(Stage1Selection::BuildSteps))
     } else if vitest {
         Some(DetectedRoute::Stage1(Stage1Selection::Vitest))
+    } else if go_verbose {
+        Some(DetectedRoute::Stage1(Stage1Selection::GoVerbose))
     } else {
         detect_scored_format(&sample)
             .or_else(|| {
