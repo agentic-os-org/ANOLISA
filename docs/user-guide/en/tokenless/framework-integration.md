@@ -194,6 +194,14 @@ their types when the delivered replacement decreases both characters and estimat
 tokens. File-content protection and unsupported-content passthrough apply.
 Statistics use the separate Agent ID `qwenwork`.
 
+For native Bash on macOS, Tokenless leaves structured `stdout` previews of
+16 KiB or more in UTF-8, or 2,000 or more lines, with the host renderer. The
+renderer can then retain its `Full output saved to` path when available. The
+hook can omit both the path and the truncation flag. Some complete results
+therefore pass through at these limits, and truncated previews below both
+limits can still be replaced. Workspace Shell output follows the normal
+compression policy.
+
 A workspace Shell result containing exactly one plain MCP text block enters the
 text slot, enabling JSON-to-TOON compression. Multi-block, multimodal, or annotated
 block arrays pass through. Other MCP tools retain their existing structured-output
