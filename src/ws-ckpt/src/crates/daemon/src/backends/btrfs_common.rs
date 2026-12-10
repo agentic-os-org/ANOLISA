@@ -1750,13 +1750,92 @@ fn diff_between_snapshots_blocking(snap_from: &Path, snap_to: &Path) -> Result<V
 
     let mut receiver = StdCommand::new("btrfs");
     receiver.args(["receive", "--dump"]);
-    run_btrfs_diff_pipeline(sender, receiver)
+    let parsed = run_btrfs_diff_pipeline(sender, receiver)?;
+    Ok(drop_unchanged_capability_entries(parsed, |path| {
+        capability_xattr_unchanged(snap_from, snap_to, path)
+    }))
+}
+
+/// Parser output plus the paths whose only evidence of change is a
+/// `set_xattr` of `security.capability`.
+#[derive(Debug)]
+struct ParsedDiff {
+    entries: Vec<DiffEntry>,
+    capability_only: Vec<String>,
+}
+
+/// The kernel re-sends `security.capability` for every inode it processes
+/// (`finish_inode_if_needed()` calls `send_capabilities()` unconditionally),
+/// so an atime update on a file with capabilities produces the same dump
+/// lines as a real `setcap`. For such paths compare the xattr in both
+/// snapshots and drop the entry when nothing changed.
+fn drop_unchanged_capability_entries(
+    parsed: ParsedDiff,
+    unchanged: impl Fn(&str) -> bool,
+) -> Vec<DiffEntry> {
+    let ParsedDiff {
+        mut entries,
+        capability_only,
+    } = parsed;
+    let drop: HashSet<String> = capability_only
+        .into_iter()
+        .filter(|path| unchanged(path))
+        .collect();
+    if !drop.is_empty() {
+        entries.retain(|entry| !drop.contains(&entry.path));
+    }
+    entries
+}
+
+/// True only when `security.capability` was read from both snapshots and
+/// is identical (including absent in both). Any read error keeps the entry.
+fn capability_xattr_unchanged(snap_from: &Path, snap_to: &Path, path: &str) -> bool {
+    match (
+        read_capability_xattr(&snap_from.join(path)),
+        read_capability_xattr(&snap_to.join(path)),
+    ) {
+        (Ok(before), Ok(after)) => before == after,
+        _ => false,
+    }
+}
+
+/// Read `security.capability` without following symlinks; `Ok(None)` when
+/// the attribute is absent.
+fn read_capability_xattr(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let name = c"security.capability";
+    let mut buf = vec![0u8; 64];
+    loop {
+        // SAFETY: both strings are NUL-terminated and `buf` is valid for
+        // `buf.len()` bytes for the duration of the call.
+        let n = unsafe {
+            libc::lgetxattr(
+                c_path.as_ptr(),
+                name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if n >= 0 {
+            buf.truncate(n as usize);
+            return Ok(Some(buf));
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::ENODATA) => return Ok(None),
+            Some(libc::ERANGE) if buf.len() < 64 * 1024 => buf.resize(buf.len() * 4, 0),
+            _ => return Err(err),
+        }
+    }
 }
 
 fn run_btrfs_diff_pipeline(
     mut sender: std::process::Child,
     mut receiver: std::process::Command,
-) -> Result<Vec<DiffEntry>> {
+) -> Result<ParsedDiff> {
     use std::io::Read;
     use std::process::Stdio;
 
@@ -1849,7 +1928,7 @@ fn run_btrfs_diff_pipeline(
         bail!("btrfs send failed: {}{}", sender_message, truncation_note);
     }
 
-    parse_btrfs_diff_bytes(&receiver_output.stdout)
+    parse_btrfs_diff_bytes_detailed(&receiver_output.stdout)
 }
 
 fn terminate_and_reap(child: &mut std::process::Child) {
@@ -1857,11 +1936,16 @@ fn terminate_and_reap(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+#[cfg(test)]
 fn parse_btrfs_diff_bytes(output: &[u8]) -> Result<Vec<DiffEntry>> {
+    parse_btrfs_diff_bytes_detailed(output).map(|parsed| parsed.entries)
+}
+
+fn parse_btrfs_diff_bytes_detailed(output: &[u8]) -> Result<ParsedDiff> {
     // btrfs-progs 6.1 escapes paths but emits some ignored metadata as raw bytes.
     // Validate decoded path bytes in dump_path_token, not the entire dump stream.
     let stdout = String::from_utf8_lossy(output);
-    parse_btrfs_diff_output(&stdout)
+    parse_btrfs_diff_output_detailed(&stdout)
 }
 
 /// Parse `btrfs receive --dump` output into deduplicated DiffEntry items.
@@ -1870,7 +1954,12 @@ fn parse_btrfs_diff_bytes(output: &[u8]) -> Result<Vec<DiffEntry>> {
 /// unlinks. A `link new dest=old` paired with `unlink old` encodes an `mv`
 /// (btrfs send emits no `rename` line for cross-snapshot mv).
 /// Phase 2 emits entries with precedence dedup (Renamed > Added > Deleted > Modified).
+#[cfg(test)]
 fn parse_btrfs_diff_output(output: &str) -> Result<Vec<DiffEntry>> {
+    parse_btrfs_diff_output_detailed(output).map(|parsed| parsed.entries)
+}
+
+fn parse_btrfs_diff_output_detailed(output: &str) -> Result<ParsedDiff> {
     let mut snapshot_prefix = String::new();
     let mut rename_map: HashMap<String, String> = HashMap::new();
     let mut link_pairs: Vec<(String, String)> = Vec::new();
@@ -1917,6 +2006,8 @@ fn parse_btrfs_diff_output(output: &str) -> Result<Vec<DiffEntry>> {
 
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut entries: Vec<DiffEntry> = Vec::new();
+    // Per path: true while every metadata op seen is a capability set_xattr.
+    let mut capability_evidence: HashMap<String, bool> = HashMap::new();
 
     for line in output.lines() {
         let line = line.trim_start();
@@ -1997,20 +2088,20 @@ fn parse_btrfs_diff_output(output: &str) -> Result<Vec<DiffEntry>> {
         } else if let Some(rest) = line.strip_prefix("update_extent") {
             // `btrfs send --no-data` emits update_extent instead of write.
             let path = resolve_path(rest, &snapshot_prefix, &rename_map, "update_extent")?;
-            insert_dedup(&mut seen, &mut entries, path, ChangeType::Modified, None);
+            insert_content_change(&mut seen, &mut entries, path);
         } else if let Some(rest) = line.strip_prefix("write") {
             let path = strip_snap_prefix(&first_token(rest, "write", "path")?, &snapshot_prefix);
-            insert_dedup(&mut seen, &mut entries, path, ChangeType::Modified, None);
+            insert_content_change(&mut seen, &mut entries, path);
         } else if let Some(rest) = line.strip_prefix("truncate") {
             let path = strip_snap_prefix(&first_token(rest, "truncate", "path")?, &snapshot_prefix);
-            insert_dedup(&mut seen, &mut entries, path, ChangeType::Modified, None);
+            insert_content_change(&mut seen, &mut entries, path);
         } else if let Some(rest) = line.strip_prefix("clone") {
             // A reflink (FICLONE, `cp --reflink`) rewrites the destination's data
             // and is sent as `clone` instead of `update_extent`, even with
             // `--no-data`. Only the destination path is parsed: btrfs-progs
             // prints `from=` raw, so it may not be valid UTF-8.
             let path = resolve_path(rest, &snapshot_prefix, &rename_map, "clone")?;
-            insert_dedup(&mut seen, &mut entries, path, ChangeType::Modified, None);
+            insert_content_change(&mut seen, &mut entries, path);
         } else if let Some((operation, rest)) = ["mknod", "mkfifo", "mksock"]
             .into_iter()
             .find_map(|op| line.strip_prefix(op).map(|rest| (op, rest)))
@@ -2037,6 +2128,15 @@ fn parse_btrfs_diff_output(output: &str) -> Result<Vec<DiffEntry>> {
             // `insert_dedup`. Only the path is parsed: xattr names and values
             // may be raw bytes.
             let path = resolve_path(rest, &snapshot_prefix, &rename_map, operation)?;
+            let is_capability = operation == "set_xattr"
+                && dump_path_token(rest, operation, "path")?
+                    .1
+                    .trim_start()
+                    .starts_with("name=security.capability ");
+            capability_evidence
+                .entry(path.clone())
+                .and_modify(|only| *only &= is_capability)
+                .or_insert(is_capability);
             insert_dedup(
                 &mut seen,
                 &mut entries,
@@ -2049,7 +2149,40 @@ fn parse_btrfs_diff_output(output: &str) -> Result<Vec<DiffEntry>> {
         // parent directories, so it carries no change of its own.
     }
 
-    Ok(entries)
+    // Only entries still labelled metadata-only can be capability re-sends;
+    // content changes and new paths have their own evidence.
+    let capability_only = entries
+        .iter()
+        .filter(|entry| {
+            entry.change_type == ChangeType::Modified
+                && entry.detail.as_deref() == Some("metadata")
+                && capability_evidence.get(&entry.path) == Some(&true)
+        })
+        .map(|entry| entry.path.clone())
+        .collect();
+
+    Ok(ParsedDiff {
+        entries,
+        capability_only,
+    })
+}
+
+/// Record a content change. btrfs send emits xattr items before extent
+/// items of the same inode, so a `set_xattr` may already have labelled the
+/// path `metadata`; the content change supersedes that label.
+fn insert_content_change(
+    seen: &mut HashMap<String, usize>,
+    entries: &mut Vec<DiffEntry>,
+    path: String,
+) {
+    if let Some(&idx) = seen.get(&path) {
+        if entries[idx].change_type == ChangeType::Modified
+            && entries[idx].detail.as_deref() == Some("metadata")
+        {
+            entries[idx].detail = None;
+        }
+    }
+    insert_dedup(seen, entries, path, ChangeType::Modified, None);
 }
 
 /// Strip the snapshot prefix from the first token of `rest`, then resolve
@@ -3936,6 +4069,126 @@ rename          ./s2/o259-2-0                   dest=./s2/dev0
                 ("dev0", &ChangeType::Added, Some("special file")),
             ]
         );
+    }
+
+    #[test]
+    fn parse_btrfs_diff_output_content_change_clears_xattr_metadata() {
+        // btrfs send emits xattr items (key type 24) before extent items
+        // (108) of the same inode. Real dump (Linux 6.6.102, btrfs-progs
+        // 6.1.2) of `setfattr -n user.k -v v` plus an append, then the same
+        // order for truncate and reflink clone.
+        let output = "\
+snapshot        ./s2                            uuid=a transid=2 parent_uuid=b parent_transid=1
+set_xattr       ./s2/xattr_content.txt          name=user.k data=v len=1
+update_extent   ./s2/xattr_content.txt          offset=0 len=6
+utimes          ./s2/xattr_content.txt          atime=2026-12-10T03:28:52+0000
+set_xattr       ./s2/acl.txt                    name=system.posix_acl_access data=x len=1
+truncate        ./s2/acl.txt                    size=0
+remove_xattr    ./s2/label.txt                  name=user.gone
+clone           ./s2/label.txt                  offset=0 len=4 from=./s2/src.txt clone_offset=0
+write           ./s2/w.txt                      offset=0 len=1
+set_xattr       ./s2/w.txt                      name=user.k data=v len=1
+set_xattr       ./s2/only_attr.txt              name=user.k data=v len=1
+";
+        let entries = parse_btrfs_diff_output(output).unwrap();
+        let got: Vec<(&str, &ChangeType, Option<&str>)> = entries
+            .iter()
+            .map(|e| (e.path.as_str(), &e.change_type, e.detail.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("xattr_content.txt", &ChangeType::Modified, None),
+                ("acl.txt", &ChangeType::Modified, None),
+                ("label.txt", &ChangeType::Modified, None),
+                ("w.txt", &ChangeType::Modified, None),
+                ("only_attr.txt", &ChangeType::Modified, Some("metadata")),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_btrfs_diff_capability_resend_dropped_when_unchanged() {
+        // Real dump: `capbin` already had cap_net_bind_service+ep in the
+        // parent snapshot; the only action afterwards was `cat capbin
+        // plain.txt`. The kernel re-sends security.capability anyway.
+        let output = "\
+snapshot        ./s3                            uuid=a transid=3 parent_uuid=b parent_transid=2
+set_xattr       ./s3/capbin                     name=security.capability data=\x01 len=20
+utimes          ./s3/capbin                     atime=2026-12-10T03:28:52+0000
+utimes          ./s3/plain.txt                  atime=2026-12-10T03:28:52+0000
+";
+        let parsed = parse_btrfs_diff_output_detailed(output).unwrap();
+        assert_eq!(parsed.capability_only, vec!["capbin".to_string()]);
+
+        let entries = drop_unchanged_capability_entries(parsed, |path| {
+            assert_eq!(path, "capbin");
+            true
+        });
+        assert!(entries.is_empty(), "{entries:?}");
+
+        // A real `setcap` yields the same lines; when the values differ
+        // the entry stays.
+        let parsed = parse_btrfs_diff_output_detailed(output).unwrap();
+        let entries = drop_unchanged_capability_entries(parsed, |_| false);
+        let got: Vec<(&str, &ChangeType, Option<&str>)> = entries
+            .iter()
+            .map(|e| (e.path.as_str(), &e.change_type, e.detail.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("capbin", &ChangeType::Modified, Some("metadata"))]
+        );
+    }
+
+    #[test]
+    fn parse_btrfs_diff_capability_with_other_evidence_is_not_checked() {
+        let output = "\
+snapshot        ./s3                            uuid=a transid=3 parent_uuid=b parent_transid=2
+set_xattr       ./s3/cap_chmod                  name=security.capability data=\x01 len=20
+chmod           ./s3/cap_chmod                  mode=4755
+set_xattr       ./s3/cap_content                name=security.capability data=\x01 len=20
+update_extent   ./s3/cap_content                offset=0 len=4
+set_xattr       ./s3/cap_user                   name=security.capability data=\x01 len=20
+set_xattr       ./s3/cap_user                   name=user.k data=v len=1
+set_xattr       ./s3/user_only                  name=user.k data=v len=1
+set_xattr       ./s3/name=security.capability   name=user.k data=v len=1
+mkfile          ./s3/o260-3-0
+rename          ./s3/o260-3-0                   dest=./s3/newcap
+set_xattr       ./s3/newcap                     name=security.capability data=\x01 len=20
+";
+        let parsed = parse_btrfs_diff_output_detailed(output).unwrap();
+        assert!(
+            parsed.capability_only.is_empty(),
+            "{:?}",
+            parsed.capability_only
+        );
+        let entries = drop_unchanged_capability_entries(parsed, |path| panic!("checked {path}"));
+        assert_eq!(entries.len(), 6);
+    }
+
+    #[test]
+    fn capability_xattr_missing_or_unreadable_keeps_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "ws-ckpt-cap-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let from = dir.join("from");
+        let to = dir.join("to");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("f"), b"x").unwrap();
+        std::fs::write(to.join("f"), b"x").unwrap();
+
+        assert_eq!(read_capability_xattr(&from.join("f")).unwrap(), None);
+        // Absent in both snapshots: unchanged.
+        assert!(capability_xattr_unchanged(&from, &to, "f"));
+        // Unreadable on one side: keep the entry.
+        assert!(read_capability_xattr(&to.join("missing")).is_err());
+        assert!(!capability_xattr_unchanged(&from, &to, "missing"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
