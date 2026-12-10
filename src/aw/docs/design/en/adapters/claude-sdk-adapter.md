@@ -75,11 +75,11 @@ running concurrently; an existing `allow` cannot erase an AW deny. Original SDK
 pre callbacks receive separate input copies; their `updatedInput` responses are
 replaced by explicit deny. A wrapped `can_use_tool` callback retains allow/deny,
 but a changed `updated_input` becomes deny. These guards cover Python SDK callbacks.
-CLI-loaded settings/project/plugin Hooks run outside these wrappers. They can
-rewrite an ordinary Bash command after AW checked its public Hook input; the
-rewritten command can execute without another AW check. This Adapter provides
-public-Hook coverage and has no final-argument execution gate. Applications needing
-that guarantee require a separately verified execution boundary. AW never emits
+The CLI schedules settings hooks concurrently with SDK hooks. For an explicit
+enforced before step, AW reads effective settings at initialization. A matching
+settings hook on the guarded tool causes a native deny after the Provider check,
+including when the settings hook only logs. An output-only policy permits native
+input rewrites. Hooks loaded separately by plugins retain public-Hook coverage. AW never emits
 an approval. When a
 `tool.before` route is active, the factory rejects nonempty `PermissionRequest`
 matchers before client initialization: their nested `decision.updatedInput`

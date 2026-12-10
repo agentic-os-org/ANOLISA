@@ -43,7 +43,7 @@ aw doctor --prefix "$AW_PREFIX" --json
 | `policy_update_scope: true` | Candidate passed offline scope validation; run `aw update` to activate it |
 | `result.config_revision` | For successful `config validate`, lowercase SHA-256 hex of the original v1alpha1 candidate bytes, including whitespace. A bound v1alpha2 candidate instead reports its deterministic expanded JSON revision; an unbound short policy reports only its source digest. |
 | `result.policy_source_sha256`, `result.policy_mapping_sha256` | For a short policy, identify the exact user bytes and applied Adapter/target mappings. Mapping is absent before a binding is available. |
-| `result.provider_versions` | Deployment-selected Provider versions by enabled short-policy capability; absent when empty. |
+| `result.provider_versions` | Manifest version keyed by Provider ID for each Provider with an enabled capability. Omitted when empty. |
 | `result.candidate_config_revision`, `result.baseline_config_revision` | With `config validate --against`, the revisions of the candidate and baseline respectively. The candidate revision equals `result.config_revision`. |
 
 Syntax errors print text to stderr, leave stdout empty and exit 1. I/O failure can occur after publication; inspect state before retrying.

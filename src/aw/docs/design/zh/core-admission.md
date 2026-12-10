@@ -197,6 +197,10 @@ Pydantic v2 模型字段，保留原生返回类型和原对象。
 `on_error` 策略，`HookRoute` 保留步骤注册顺序、`$aw.observe` 合成观测路由及
 `SkillCheck` 标记。
 
+短策略编译器设置 `spec.execution.explicit_hooks`。路由编译把该选择保留在快照中，
+即使目标投影或准入后没有步骤，也不补默认观察回调。启动时，`tool_policy` 为空对象表示
+没有适用的工具选择器。字段缺省时沿用启动策略未知时的处理。
+
 `aw-adapter` 各框架方言提供声明式 `RouteOptions` 并将 `RouteError` 映射为方言既有诊断文案。
 标准常驻 Source Profile 通过 `RouteOptions::standard(capabilities)` 编译；在后续 Source
 SPI 接管回调归一化前，`reload::resident_supported` 要求 `aw_adapter::select` 已注册该

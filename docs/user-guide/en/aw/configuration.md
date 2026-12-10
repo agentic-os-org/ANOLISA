@@ -52,7 +52,9 @@ arguments shown in those guides. `PROVIDERS_DIR` selects the installed Provider
 programs, independently of the AW CLI prefix. `--provider` accepts only `none`
 or `command`. The generator supports Qoder and OpenClaw; see [integration guides](../../../developer-guide/en/aw/native-agents.md) for SDK applications and other Agents.
 
-### Use the four-line capability policy
+For a namespaced or relocated data installation, pass `--template-var "CAPABILITIES_DIR=/absolute/path/to/aw/providers"` with the directory containing the Provider manifest subdirectories.
+
+### Use the Provider capability policy
 
 After installing both Providers and preparing sec-core, add `--short` to the
 combined-template initialization. This opt-in mode writes only capability intent
@@ -78,9 +80,11 @@ The resulting user policy is:
 
 ```yaml
 apiVersion: aw/v1alpha2
-policies:
-  shell_scan: enforce
-  tool_output_compression: best_effort
+providers:
+  sec-core:
+    shell_scan: enforce
+  tokenless:
+    tool_output_compression: best_effort
 ```
 
 Validate, inspect the Qoder-effective policy and launch with the same file:
@@ -96,8 +100,9 @@ This policy scans supported Shell commands with required failure blocking and
 compresses adoptable tool output on a best-effort basis. It does not enable
 Tokenless command rewriting or retry suggestions. Keep `aw.deployment.json`
 private and regenerate it when target or Provider installations change. Use
-`--binding FILE` for a nonstandard binding location. Custom Hooks and custom
-Provider rules continue to use `aw/v1alpha1`.
+`--binding FILE` for a nonstandard binding location. Add an optional `hooks` map to run a local command or a bound Provider operation at a selected event.
+
+For the Qoder SDK `qoder-public-hooks` profile, use `providers.sec-core.tool_output_mask: best_effort`. A successful `PostToolUse` can replace supported output. `PostToolUseFailure` can only report failure. With masking as the only policy, the descriptor selects `native_fallback`. `aw config descriptor` rejects `tool_output_mask: enforce` because this profile cannot withhold a failed result.
 
 ## Edit configuration
 

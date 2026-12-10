@@ -86,8 +86,8 @@ Shell 的 `aggregatedOutput` 和 MCP 的 `item/completed.result` 位于 Hook 前
 
 Codex PostToolUse 的公开审计根据 MCP `isError`、结构化退出码等显式字段，以及已识别
 MCP `CallToolResult` 载荷中省略 `isError` 默认成功的语义确定 `resultStatus`。shell 的
-纯字符串 `tool_response` 缺少退出状态时，审计保留 `aw.native_metadata_unavailable`，
-导出该事件链时返回 `projection_unavailable`。
+纯字符串 `tool_response` 缺少退出状态时，公开审计记录 `resultStatus: unknown`，
+并导出原始结果摘要与 Provider 执行结果。
 
 配置步骤见[接入指南](../../../../../../docs/developer-guide/zh/aw/agents/codex.md)，
 支持的效果见[能力参考](../../../../../../docs/user-guide/zh/aw/capabilities.md)。

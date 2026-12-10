@@ -48,10 +48,10 @@ worker options cwd 必须等于启动 cwd。真实 SDK initialization 握手接�
 后才发布 readiness。AW 在 `PreToolUse` 观察或拒绝，`PostToolUse` 与
 `PostToolUseFailure` 均供 after 观察。被拒绝工具不补造 after。既有 Hook veto 和
 原生权限继续有效。Python SDK 的既有 pre-hook `updatedInput` 或包装后的 permission
-`updated_input` 发生修改时明确拒绝。CLI 加载的 settings 和插件 Hook 独立调度，
-可以在 AW 的公共 `PreToolUse` 检查后改写普通工具参数；改写后的最终参数在执行前
-不会再经过 AW 检查。前置策略仅覆盖该 Hook 收到的输入；需要最终参数强制检查的应用
-须另行采用经过验收的执行边界。启用
+`updated_input` 发生修改时明确拒绝。显式启用 `enforce` 前置策略时，如果原生 settings 的
+`PreToolUse` 同时匹配受管工具，AW 执行 Provider 检查后拒绝调用。CLI 并发调度两者，
+SDK 无法取得合并后的参数。只记日志的匹配 Hook 也适用。AW 保留初始化时的匹配规则，调用时再次读取有效设置；无法确认匹配范围或读取设置时也会拒绝受管工具。其他工具和仅输出策略沿用原生
+settings 行为。有效 settings 之外的插件 Hook 及旧版前置策略沿用公共 Hook 检查范围。启用
 `tool.before` 时，非空 `PermissionRequest` matchers 在初始化前被拒绝；请改用
 受支持的 `PreToolUse` 或 `can_use_tool` callbacks。启用 `tool.before` 时也拒绝调用方
 指定 `permission_prompt_tool_name`；受保护 `can_use_tool` 的 SDK 内部 stdio 权限
