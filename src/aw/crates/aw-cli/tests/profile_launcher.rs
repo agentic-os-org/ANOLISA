@@ -1,4 +1,4 @@
-//! Compiled builtin profiles exercise the same CLI and SDK startup as consumers.
+//! Pinned instrumentation profiles exercise the same CLI and SDK startup as consumers.
 
 #[allow(dead_code)]
 #[path = "launcher/support.rs"]
@@ -6,6 +6,15 @@ mod support;
 
 #[test]
 fn builtin_profile_launch_and_cooperative_control() {
+    exercise_profile_launch(false);
+}
+
+#[test]
+fn custom_profile_launch_and_cooperative_control() {
+    exercise_profile_launch(true);
+}
+
+fn exercise_profile_launch(custom: bool) {
     let fixture = support::Fixture::new();
     let mut command = std::process::Command::new("python3");
     command
@@ -14,6 +23,9 @@ fn builtin_profile_launch_and_cooperative_control() {
             "/tests/fixtures/launcher/instrumentation.py"
         ))
         .arg(env!("CARGO_BIN_EXE_aw"));
+    if custom {
+        command.arg("custom");
+    }
     let output = support::Process::spawn(&fixture, command)
         .finish_with_timeout(std::time::Duration::from_secs(120));
     assert!(

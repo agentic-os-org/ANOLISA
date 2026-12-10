@@ -40,7 +40,7 @@ def assert_core_tarball_boundary(artifact: Path) -> None:
     with tarfile.open(artifact, "r:gz") as archive:
         names = [member.name for member in archive.getmembers() if member.isfile()]
     expected = {"package/" + path for path in """
-        README.md package.json examples/application.mjs examples/language-source.mjs
+        README.md package.json examples/application.mjs examples/custom-profile.mjs examples/language-source.mjs
         dist/LICENSE dist/native/shared/scope.mjs dist/native/shared/transport.mjs dist/native/shared/tool-hooks.mjs
         dist/vendor/es-module-lexer/LICENSE dist/vendor/es-module-lexer/lexer.mjs
     """.split()}

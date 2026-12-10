@@ -24,6 +24,7 @@ export function createProfileHooks({
   root,
   parentURL,
   modules,
+  custom,
   enabled,
   bridge,
 }) {
@@ -48,8 +49,7 @@ export function createProfileHooks({
     if (
       !locating &&
       (!Atomics.load(enabled, 0) ||
-        context.conditions.includes("require") ||
-        insidePackage(context.parentURL, root))
+        context.conditions.includes("require"))
     )
       return result;
 
@@ -65,6 +65,12 @@ export function createProfileHooks({
         ? [...urls.get(found.url)]
         : [specifier];
       if (!modules.every((name) => targets.has(name))) return found;
+      // Preserve native hoisting in internal cycles of built-in packages.
+      if (
+        insidePackage(context.parentURL, root) &&
+        !modules.some((name) => custom.has(name))
+      )
+        return found;
       const url = prefix + encodeURIComponent(found.url);
       const names = modules.flatMap((name) => targets.get(name));
       facades.set(url, {
@@ -119,18 +125,23 @@ export function createProfileHooks({
     const backing = JSON.stringify(original + encodeURIComponent(facade.url));
     const bindings = [...new Set(facade.names)];
     const declarations = bindings.map(
-      (name, i) =>
-        `let e${i} = ns[${JSON.stringify(name)}]; export { e${i} as ${name} };`,
+      (name, i) => `
+        var guard${i}, early${i} = e${i};
+        function e${i}(...args) {
+          return callHoisted(guard${i}, this, args, new.target === early${i} ? guard${i} : new.target);
+        }
+        export { e${i} as ${name} };`,
     );
+    // References saved during a cycle retain the first guard even after teardown.
     const setters = bindings.map(
-      (name, i) => `${JSON.stringify(name)}: (value) => { e${i} = value; }`,
+      (name, i) => `${JSON.stringify(name)}: (value) => { guard${i} ??= value; e${i} = value; }`,
     );
     return {
       format: "module",
       shortCircuit: true,
       source: [
         `import * as ns from ${backing}; export * from ${backing};`,
-        `import { bindProfileExports } from ${JSON.stringify(bridge)};`,
+        `import { bindProfileExports, callHoisted } from ${JSON.stringify(bridge)};`,
         ...(hasDefault && !bindings.includes("default")
           ? [`export { default } from ${backing};`]
           : []),

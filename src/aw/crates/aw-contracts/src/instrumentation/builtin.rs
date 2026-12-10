@@ -1,6 +1,6 @@
 //! Profiles compiled into this build; configuration never resolves filesystem paths.
 
-use super::{InstrumentationProfile, Origin, Runtime};
+use super::{InstrumentationProfile, Origin};
 use crate::Error;
 use std::{collections::BTreeSet, sync::OnceLock};
 
@@ -36,46 +36,49 @@ pub fn select_where<'a>(
     ids: impl IntoIterator<Item = &'a str>,
     bind: impl Fn(&str) -> Result<bool, &'static str>,
 ) -> Result<Vec<&'static InstrumentationProfile>, &'static str> {
-    static REGISTRY: OnceLock<Result<Vec<InstrumentationProfile>, Error>> = OnceLock::new();
-    let registry = REGISTRY
-        .get_or_init(|| {
-            DOCUMENTS
-                .iter()
-                .map(|bytes| InstrumentationProfile::parse(bytes))
-                .collect()
-        })
-        .as_ref()
-        .map_err(|_| "invalid bundled instrumentation profile catalogue")?;
+    let registry = catalogue()?;
     let mut selected = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut seams = BTreeSet::new();
-    let mut runtime: Option<Runtime> = None;
     for id in ids {
         if !seen.insert(id) || seen.len() > MAX_PROFILES {
             return Err("duplicate or too many builtin instrumentation profiles");
         }
         let profile = registry
             .iter()
-            .find(|p| p.id() == id && p.origin() == Origin::Builtin)
+            .find(|p| p.id() == id)
             .ok_or("unknown builtin instrumentation profile")?;
-        if !bind(id)? {
-            continue;
+        if bind(id)? {
+            selected.push(profile);
         }
-        if runtime
-            .replace(profile.runtime())
-            .is_some_and(|previous| previous != profile.runtime())
-        {
-            return Err("instrumentation profiles must use one runtime per target");
-        }
-        if !profile
-            .targets()
-            .iter()
-            .all(|t| seams.insert((t.module(), t.qualname())))
-        {
-            return Err("instrumentation profiles overlap on a target seam");
-        }
-        selected.push(profile);
     }
+    super::validate_set(&selected)?;
     selected.sort_by_key(|profile| profile.id());
     Ok(selected)
+}
+
+/// Reserved identities, including builtins not selected for this target.
+///
+/// # Errors
+/// Rejects an invalid bundled catalogue.
+pub fn contains(id: &str) -> Result<bool, &'static str> {
+    Ok(catalogue()?.iter().any(|p| p.id() == id))
+}
+
+fn catalogue() -> Result<&'static Vec<InstrumentationProfile>, &'static str> {
+    static REGISTRY: OnceLock<Result<Vec<InstrumentationProfile>, Error>> = OnceLock::new();
+    REGISTRY
+        .get_or_init(|| {
+            DOCUMENTS
+                .iter()
+                .map(|bytes| {
+                    let profile = InstrumentationProfile::parse(bytes)?;
+                    if profile.origin() != Origin::Builtin {
+                        return Err(Error::Invariant("bundled profile origin must be builtin"));
+                    }
+                    Ok(profile)
+                })
+                .collect()
+        })
+        .as_ref()
+        .map_err(|_| "invalid bundled instrumentation profile catalogue")
 }

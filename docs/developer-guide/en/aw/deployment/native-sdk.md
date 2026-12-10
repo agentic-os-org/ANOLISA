@@ -314,8 +314,89 @@ To compile the same descriptor for inspection, run
 output with mode `0400` if passing it to the SDK. Re-run setup into a fresh
 private directory after changing the configuration or the bundled profile
 version. Once the application has exited, remove the files listed by setup.
-Custom profile deployment and seven additional instrumentable events are
-planned for M3. See [profile capabilities](../../../../../src/aw/docs/design/en/core-admission.md#instrumentation-profiles).
+
+## Custom function fingerprints
+
+Start with the [profile schema](../../../../../src/aw/crates/aw-contracts/schemas/instrumentation-profile-v1alpha1.schema.json).
+The [Python MCP profile](../../../../../src/aw/crates/aw-contracts/src/instrumentation/builtin/mcp.client.python.json)
+shows how `tool.before` and `tool.after` map arguments and results.
+Choose an application-specific ID and set `module`, `qualname`, `call` and
+`fields` to match the installed application function.
+
+Compute the function pin in the deployed package and interpreter environment.
+Replace the sample module and function below with the application entrypoint.
+Use the Python or Node command for each declared target, write its output to
+`code_sha256`, then hash the finished profile file for `sdk.profile_files`.
+
+```sh
+python -c 'from app.tools import run; from aw_sdk.profile_source import function_code_sha256; print(function_code_sha256(run))'
+node --input-type=module -e 'import {run} from "app-tools"; import {functionCodeSha256} from "@anolisa/aw-sdk/profile-source"; console.log(functionCodeSha256(run))'
+sha256sum /opt/app/profiles/tools.json
+```
+
+Python hashes AW's versioned encoding of the unwrapped code object. Use the
+same Python version and optimization flags as the application. Node hashes
+the UTF-8 result of `Function.prototype.toString` after trimming the ends and
+normalizing CRLF to LF. Use the same package export as the application.
+
+Set the profile's `origin` to `custom` and declare a compatible `package.versions`
+range. Use the same managed launch or cooperative setup commands above. The
+CLI reads each pinned file once per compilation and uses the same bytes for
+the descriptor digest and SDK startup payload. Each new Service admission
+checks the files again, including cooperative reattachment.
+
+Both SDKs follow the same order. `probe()` checks declarations and already
+loaded targets. `install()` installs import hooks. `verify()` runs custom
+module initializers and checks fingerprints and wrappers. Builtin targets
+can still load on demand. `activate()` rechecks installed bindings before
+registration. When using the SDK directly, pass trusted profiles to
+`probe()` because custom code runs during `verify()`.
+For a Python script, preload temporarily includes the script directory so
+sibling modules resolve during verification. Python safe-path mode still
+excludes that implicit directory.
+
+Node verifies the import entry when available. A separate require build is
+checked when loaded and must match the same pin. A cyclic import can save a
+function reference, but must defer calls until the wrapper is ready. With the
+public SDK, pass the original file bytes to `probe()` and supply
+`descriptorFile` and `configFile` to `activate()` for custom registration.
+
+A mismatch during verification stops startup. When deploying a new function,
+update both pins, regenerate setup files, and restart the application.
+
+If a deployment descriptor binds any custom profile in `required` mode,
+defer wrapped calls until activation completes. Earlier calls, including
+those from module initializers, fail immediately with `source_unavailable`.
+Code that bypasses wrappers can still produce side effects during import.
+Direct SDK probes and `native_fallback` retain their existing startup behavior.
+
+Each registration must match the Service's full profile digest set for a custom
+deployment. Unrelated policy edits can keep the same binding. On
+`source_profile_binding_mismatch`, regenerate setup files and restart the app.
+Upgrade the Service and SDK together before deploying custom profiles.
+
+Both SDKs recheck wrappers when attaching. Keep nested ESM export owners stable
+while attached. Replacing an object such as `tools` can expose an unwrapped
+`tools.run` until restart, even when the function fingerprint stays the same.
+
+For a complete Node example, copy [custom-profile.mjs](../../../../../src/aw/sdk/typescript/examples/custom-profile.mjs)
+into the application directory with the AW SDK installed. It assumes
+`app-tools@1.0.0` exports a synchronous `run(input)` with JSON input.
+Adjust the package, version and argument mapping to match your application.
+Run `node custom-profile.mjs && sha256sum tools.json` in a directory without
+an existing `tools.json`. Put its absolute path and digest in
+[`sdk.profile_files`](../../../../user-guide/en/aw/configuration.md#pin-application-tool-functions).
+
+Node checks the wrapper on each declared export before registration. ESM
+imports that resolve to that export within the same package also use the
+wrapper. For `require()`, the SDK matches the resolved file against both
+the import and require entrypoints. If the SDK cannot guard the raw export,
+the load fails. Use ESM `import` for that target.
+An import-only CommonJS export without a verified wrapper fails
+startup. Install before loading callers. Local calls inside the defining
+module and previously saved function references can bypass the export.
+Test a denied call through the application and confirm that the tool has
+no side effects. Check initialization order if modules import each other.
 
 ## Deployment Descriptor
 

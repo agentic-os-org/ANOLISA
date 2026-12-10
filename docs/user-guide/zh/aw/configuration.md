@@ -4,6 +4,24 @@
 
 `aw.yaml` 保存 Agent 入口、Provider 和工具规则。先完成[快速入门](index.md)，下文沿用其中的 `AW_HOME`、`AW_PREFIX` 和 `AW_QODER`。
 
+## 固定应用工具函数
+
+对 `adapter: sdk` 目标，在 `spec.agents.<target>.sdk.profile_files` 中列出自定义插桩 Profile。
+每项填写无符号链接的绝对路径，以及完整 JSON 文件（含空白）的 SHA-256 小写十六进制摘要。
+文件须为运行 AW 的用户所有的普通文件，权限设为 `0400` 或 `0600`，大小不超过 1 MiB。生成的完整启动文件也有 1 MiB 上限。
+后续准入时 CLI 和 Service 仍须能读取该文件。
+
+```yaml
+sdk:
+  profile_files:
+    - path: /opt/app/profiles/tools.json
+      sha256: "<output of sha256sum for tools.json>"
+```
+
+Profile 中设置 `origin: custom`，并用 `code_sha256` 固定每个目标函数。
+每个目标最多可选 16 个内置和自定义 Profile，须使用同一运行时，ID 和目标函数均不能重复。
+原生框架继续使用自身的工具 Hook。指纹命令和启动检查见 [SDK 部署](../../../developer-guide/zh/aw/deployment/native-sdk.md#自定义函数指纹)。
+
 ## 选择能力
 
 先安装对应 Provider，将 `AW_TEMPLATE_DIR` 设为其解压归档中 `templates/`

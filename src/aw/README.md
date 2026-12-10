@@ -41,6 +41,7 @@ aw service stop --config "$AW_HOME/aw.yaml"
 | Capability | What you can do |
 | --- | --- |
 | Hook orchestration | Select rules by target and tool, compose `sec-core`, `Tokenless` and custom Providers, and share step ordering, execution deadlines and audit. |
+| Application functions | Select fingerprinted Python or Node.js tools with [`sdk.profile_files`](../../docs/user-guide/en/aw/configuration.md#pin-application-tool-functions). |
 | Managed MCP | Apply the same policies at supported actual tool-call boundaries, checking invocation identity and approved arguments. |
 | Policy updates | Explicitly apply a new policy (`aw update`) to a supported idle instance so subsequent tasks use the new revision. |
 

@@ -176,6 +176,8 @@ class Controller:
 
                 instance.confirm_control = confirm
                 if instance.state == "ready":
+                    if instance.profile_digests:
+                        await instance.installed(instance.connection["routes"])
                     await self.acknowledge(request, instance.connection["handle"])
                 elif not await instance.connect():
                     return

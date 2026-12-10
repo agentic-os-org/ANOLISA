@@ -245,8 +245,70 @@ aw instance setup --config "$config" --agent "$target" --directory "$directory"
 可用 `aw config descriptor --config "$config" --agent "$target"` 单独编译并检查同一份
 Descriptor。如需交给 SDK 读取，将输出文件安装为 `0400`。配置或构建内置 Profile 版本
 变更后，选择新的私有目录重新运行 setup。应用退出后可删除 setup 输出列出的文件。
-自定义 Profile 部署和另外七个可插桩事件归入 M3。
-参见 [Profile 能力](../../../../../src/aw/docs/design/zh/core-admission.md#插桩-profile)。
+
+## 自定义函数指纹
+
+按 [Profile Schema](../../../../../src/aw/crates/aw-contracts/schemas/instrumentation-profile-v1alpha1.schema.json) 编写 JSON。
+[Python MCP Profile](../../../../../src/aw/crates/aw-contracts/src/instrumentation/builtin/mcp.client.python.json)
+展示了 `tool.before` 与 `tool.after` 的参数和返回值映射。为应用选取独立 ID，
+按已安装的函数填写 `module`、`qualname`、`call` 和 `fields`。
+
+在应用部署所用的包和解释器环境中计算函数指纹。将示例中的模块和函数替换为应用入口。
+对每个目标执行对应的 Python 或 Node 命令，将输出写入 `code_sha256`。
+Profile 文件写完后再计算整个文件的摘要，填入 `sdk.profile_files`。
+
+```sh
+python -c 'from app.tools import run; from aw_sdk.profile_source import function_code_sha256; print(function_code_sha256(run))'
+node --input-type=module -e 'import {run} from "app-tools"; import {functionCodeSha256} from "@anolisa/aw-sdk/profile-source"; console.log(functionCodeSha256(run))'
+sha256sum /opt/app/profiles/tools.json
+```
+
+Python 对解包后的函数代码对象按 AW 版本化格式编码后计算摘要，需使用与应用一致的
+Python 版本和优化参数。Node 取 `Function.prototype.toString` 的结果，将 CRLF
+归一为 LF，去除首尾空白后对 UTF-8 字节计算摘要。请使用应用实际导入的包入口。
+
+Profile 中设置 `origin: custom` 和兼容的 `package.versions` 范围，然后沿用上文的受管启动或协作挂接步骤。
+CLI 每次编译只读取一次各个自定义文件，用同一份内容计算 Descriptor 摘要并生成 SDK 启动载荷。
+Service 每次独立准入都会重新检查文件，协作重新挂接也会复验。
+
+Python 和 Node SDK 使用相同的顺序。`probe()` 检查声明和已加载的目标，`install()` 安装导入钩子，
+`verify()` 加载自定义模块、核验函数指纹和包装，内置目标仍可按需加载。
+`activate()` 在注册前复查绑定。直接使用 SDK 时，请向 `probe()` 传入可信的 Profile，
+因为 `verify()` 会执行自定义模块的初始化代码。
+
+Python 以脚本启动时，预加载会临时加入入口脚本目录，供验证阶段导入同目录模块。
+启用 Python 安全路径模式时，预加载遵循该设置。
+
+Node 优先验证 `import` 入口。独立的 `require` 构建在加载时核验，须匹配同一指纹。
+循环导入可以提前保存函数引用，调用须等到包装就绪。通过公开 SDK 登记自定义部署时，
+请将原始文件字节传给 `probe()`，并在 `activate()` 中提供 `descriptorFile` 和 `configFile`。
+
+验证阶段发现包版本或函数指纹不匹配会终止启动。部署新函数时须更新函数指纹与文件摘要，重新生成启动文件并重启应用。
+
+当部署描述符绑定自定义 Profile 且使用 `required` 模式时，请在激活完成后调用已包装的函数。
+激活前的调用（包括模块初始化期间的调用）会立即报 `source_unavailable`。
+未经过包装的代码仍可能在导入期间产生副作用。直接使用 SDK 的 `probe()` 和
+`native_fallback` 模式保留原有启动行为。
+
+自定义部署每次登记都要与 Service 核对完整的 Profile 摘要集合。单独调整策略可以沿用原绑定。
+出现 `source_profile_binding_mismatch` 时，请重新生成启动文件并重启应用。
+部署自定义 Profile 前，请同步升级 Service 和 SDK。
+
+两个 SDK 都在挂接时复查包装。挂接期间请保持嵌套 ESM 导出的所属对象稳定。
+例如，替换 `tools` 后，即使函数指纹相同，新的 `tools.run` 也可能绕过包装，需要重启应用重新绑定。
+
+Node 示例 [custom-profile.mjs](../../../../../src/aw/sdk/typescript/examples/custom-profile.mjs)
+假设 `app-tools@1.0.0` 导出同步函数 `run(input)`，参数为 JSON 对象。
+将脚本复制到已安装 AW SDK 的应用目录，按实际入口调整包名、版本和参数映射。
+在没有同名文件的目录运行 `node custom-profile.mjs && sha256sum tools.json`，
+将生成文件的绝对路径和摘要填入 [`sdk.profile_files`](../../../../user-guide/zh/aw/configuration.md)。
+
+Node 在注册前逐个核验声明的导出是否已安装对应包装。同包 ESM 模块导入解析到同一入口时也经过包装。
+对于 `require()`，SDK 将解析后的文件与 `import` 和 `require` 两个入口比对。
+若无法保护原始导出，SDK 会拒绝加载，请改用 ESM `import`。
+仅通过 `import` 暴露的 CommonJS 函数若无法确认包装，启动会失败。
+请在加载调用方之前安装 SDK。定义模块内直接调用局部函数、提前保存原函数引用都可能绕过导出入口。
+验收时从应用实际入口触发一次拒绝，确认工具没有产生副作用。存在循环导入时还需验证初始化顺序。
 
 ## 部署 Descriptor
 

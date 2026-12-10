@@ -599,3 +599,28 @@ impl Registry {
         Ok(profile)
     }
 }
+
+/// Checks whether the selected profiles can wrap a single application process.
+///
+/// # Errors
+/// Rejects duplicate identities, mixed runtimes and overlapping target functions.
+pub fn validate_set(profiles: &[&InstrumentationProfile]) -> Result<(), &'static str> {
+    let mut ids = BTreeSet::new();
+    let mut seams = BTreeSet::new();
+    for profile in profiles {
+        if !ids.insert(profile.id()) || ids.len() > builtin::MAX_PROFILES {
+            return Err("duplicate or too many instrumentation profiles");
+        }
+        if profile.runtime() != profiles[0].runtime() {
+            return Err("instrumentation profiles must use one runtime per target");
+        }
+        if !profile
+            .targets()
+            .iter()
+            .all(|t| seams.insert((t.module(), t.qualname())))
+        {
+            return Err("instrumentation profiles overlap on a target seam");
+        }
+    }
+    Ok(())
+}

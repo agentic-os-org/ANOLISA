@@ -7,7 +7,7 @@
 `aw_core::admission` owns Hook policy admission rules, admitted plan types and
 target-specific requirements supplied by `aw_config::requirements`. It binds configuration parsing, the exact-byte
 SHA-256 revision, the target Agent, trusted Adapter capabilities and admitted
-Hook steps into immutable Core types while exposing pure rule helpers for
+Hook steps into immutable Core types while exposing rule helpers for
 callers that already hold a validated `aw_config::Configuration`.
 
 Production Hook preparation in `crates/aw-service/src/runtime.rs` and
@@ -18,8 +18,7 @@ native Hook event execution continues along `Adapter → Service → Host → aw
 
 ## Admission stages and types
 
-`AdmissionEngine` compiles the bundled `aw-config` schema once and exposes two
-pure transitions alongside direct `Configuration` helpers:
+`AdmissionEngine` compiles the bundled `aw-config` schema once and exposes preflight and evidence admission alongside direct `Configuration` helpers.
 
 | Stage | Entry | Input | Output |
 | --- | --- | --- | --- |
@@ -209,15 +208,16 @@ offline resolver can reason about candidate language-instrumentation Sources:
   `security.violation` control gate whose `output` reads `result` or a result
   subpath, must declare a bounded `stream` configuration with `buffer: true`.
 
-For an `adapter: sdk` target, `sdk.profiles` selects builtin IDs compiled into
-AW. Configuration validation rejects unknown IDs, duplicates, mixed runtimes,
-and overlapping seams. The resolver and runtime preflight use the same SDK
-wire projection. When profiles share an event, its ceiling is the intersection
-of their effects and failure actions. The descriptor binds that ceiling to the
-profile IDs and SHA-256 digests of their canonical JSON. The SDK validates the
-binding before activation, and Service rejects registration claims above it.
-The optional descriptor field preserves existing descriptor readers' behavior
-for documents that omit it.
+For an `adapter: sdk` target, `sdk.profiles` selects builtin IDs and
+`sdk.profile_files` declares private, digest-pinned files. Configuration
+validation checks the declarations and tool ownership without filesystem access.
+Offline planning, descriptor compilation and Service preflight load the selected
+target's assets. Each file must have custom provenance and a distinct,
+non-builtin ID. The combined set must use one runtime and distinct seams.
+The descriptor binds the common SDK capability ceiling to each profile ID.
+Builtin digests cover canonical JSON. Custom digests cover the original file
+bytes. Each SDK verifies that binding before activation, and Service rejects
+registration claims above the ceiling.
 
 Managed startup and cooperative setup use the public SDK admission and Scope
 protocol. The language adapters support `session.start`, `session.end`,
@@ -240,8 +240,7 @@ text produces a null observation. The SDK evaluates the event and step tool
 selectors in its Scope to determine whether the current call requires filtering
 or withholding. Profiles without an optional result retain their field semantics.
 Python rebuilds each container and declared Pydantic v2 field along the replacement path, retaining the native
-result type and the original object. M3 tracks custom profiles in deployment configuration and the seven
-remaining instrumentable events. See [SDK deployment](../../../../../docs/developer-guide/en/aw/deployment/native-sdk.md#builtin-instrumentation-profiles).
+result type and the original object. Additional instrumentable events remain planned. See [SDK deployment](../../../../../docs/developer-guide/en/aw/deployment/native-sdk.md#builtin-instrumentation-profiles).
 
 ## Immutable Scope route compilation
 

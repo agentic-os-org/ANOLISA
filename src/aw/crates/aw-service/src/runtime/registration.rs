@@ -228,7 +228,7 @@ impl Runtime {
 
     fn register(
         &self,
-        command: RegistrationCommand,
+        mut command: RegistrationCommand,
         peer: &Process,
         deadline: Instant,
         cancelled: &AtomicBool,
@@ -239,9 +239,10 @@ impl Runtime {
                 serde_json::to_vec(&command).map_err(|_| rejected("registration_encoding"))?
             )
         );
-        let (sdk, callback_windows) = match &command {
+        let (sdk, callback_windows, profile_digests) = match &mut command {
             RegistrationCommand::RegisterSdk {
                 sdk_version,
+                profile_digests,
                 callback_windows,
                 availability,
                 ..
@@ -249,9 +250,13 @@ impl Runtime {
                 if sdk_version != crate::SDK_VERSION {
                     return Err(rejected("sdk_protocol_version"));
                 }
-                (Some(*availability), callback_windows.clone())
+                (
+                    Some(*availability),
+                    std::mem::take(callback_windows),
+                    profile_digests.take(),
+                )
             }
-            _ => (None, Default::default()),
+            _ => (None, Default::default(), None),
         };
         let native = matches!(&command, RegistrationCommand::RegisterNative { .. });
         let (key, target, capabilities, cwd, environment, config) = match command {
@@ -335,6 +340,9 @@ impl Runtime {
                 .admission
                 .preflight(bytes, &target, capabilities.clone().into())
                 .map_err(|_| rejected("binding_preflight"))?;
+            if candidate.profiles().registration_digests() != profile_digests.as_ref() {
+                return Err(rejected("source_profile_binding_mismatch"));
+            }
             super::sdk::validate_availability(&document, &target, sdk)?;
             // Use the ordinary factory's route projection, including native input,
             // Skill and result handling constraints; no restricted reload profile.

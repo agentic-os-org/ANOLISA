@@ -41,6 +41,7 @@ aw service stop --config "$AW_HOME/aw.yaml"
 | 能力 | 用户能做什么 |
 | --- | --- |
 | Hook 编排 | 按目标和工具选择规则，组合 `sec-core`、`Tokenless` 与自定义 Provider，统一步骤顺序、执行期限和审计。 |
+| 应用函数 | 通过 [`sdk.profile_files`](../../docs/user-guide/zh/aw/configuration.md#固定应用工具函数) 为带指纹的 Python 或 Node.js 工具函数启用 Hook。 |
 | 受管 MCP | 在支持的实际工具调用边界执行同一套策略，检查调用身份及获准参数。 |
 | 策略更新 | 通过 `aw update` 向支持的空闲实例显式应用新策略，让后续任务使用新版本。 |
 

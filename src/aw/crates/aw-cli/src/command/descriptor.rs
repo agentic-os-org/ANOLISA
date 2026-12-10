@@ -21,20 +21,19 @@ pub(super) struct Options {
 pub(super) fn run(options: Options) -> crate::cli::Result<crate::cli::Exit> {
     let bytes =
         aw_package::config_edit::read_configuration_bytes(std::path::Path::new(&options.config))?;
-    let configuration = aw_config::Validator::new()?.parse(&bytes)?;
-    let agent = &configuration.as_value()["spec"]["agents"][&options.agent];
-    let profiles = aw_config::instrumentation::profiles(&options.agent, agent)?;
+    let input = aw_core::admission::AdmissionEngine::new()?.load(&bytes, &options.agent)?;
     let profile = options.profile.as_deref();
-    let descriptor = if !profiles.is_empty() {
+    let descriptor = if !input.profiles().is_empty() {
         if profile.is_some_and(|name| name != APPLICATION_HOOKS) {
             return Err(
                 "configured instrumentation profiles cannot use a native deployment profile".into(),
             );
         }
-        crate::cli::profile_launch::compile(&bytes, &options.agent, &profiles)?
+        crate::cli::profile_launch::compile(input)?.descriptor
     } else {
-        let name = profile.ok_or("--profile is required for targets without builtin profiles")?;
-        let requirements = aw_config::requirements::project(&configuration, &options.agent)?;
+        let name =
+            profile.ok_or("--profile is required for targets without instrumentation profiles")?;
+        let requirements = aw_config::requirements::project(input.configuration(), &options.agent)?;
         let input_enabled = requirements
             .iter()
             .any(|event| event.event == "input.submit");
@@ -55,22 +54,17 @@ pub(super) fn run(options: Options) -> crate::cli::Result<crate::cli::Exit> {
         } else {
             Availability::NativeFallback
         };
+        let candidate = input.preflight(profile.capabilities)?;
         if name == APPLICATION_HOOKS {
-            crate::cli::profile_launch::compile_for_service(
-                &bytes,
-                &options.agent,
-                profile.capabilities,
-                availability,
-            )?
+            crate::cli::profile_launch::compile_for_service(&candidate, availability)?
         } else {
-            aw_core::descriptor::compile_with_options(
-                &bytes,
-                &options.agent,
-                profile.capabilities,
+            aw_core::descriptor::from_candidate(
+                &candidate,
                 availability,
                 CompileOptions {
                     session_start_hint: profile.session_start_hint,
                 },
+                None,
             )?
         }
     };

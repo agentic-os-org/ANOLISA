@@ -60,7 +60,7 @@ elif r['method'] == 'invoke':
 print(json.dumps(out))
 `;
 
-export async function startAwService(root, { approvals = false, logicalRewrite = false, observeOnly = false } = {}) {
+export async function startAwService(root, { approvals = false, logicalRewrite = false, observeOnly = false, sdk } = {}) {
   const state = path.join(root, "s");
   mkdirSync(state, { mode: 0o700 });
   const provider = path.join(root, "provider.py");
@@ -74,7 +74,7 @@ export async function startAwService(root, { approvals = false, logicalRewrite =
       daemon: { startup: "external", endpoint: "auto", state_dir: state },
       execution: { guarantee: "native_hook", default_event_budget_ms: 4000 },
       audit: { enabled: true, payload: "metadata_only" },
-      agents: { app: { adapter: "sdk", argv: ["/bin/true"] } },
+      agents: { app: { adapter: "sdk", argv: ["/bin/true"], sdk } },
       providers: {
         p: {
           protocol: "aw-provider/v1alpha2",
@@ -152,7 +152,7 @@ export async function startAwService(root, { approvals = false, logicalRewrite =
     ] } };
   }
   const cfgPath = path.join(root, "aw.json");
-  writeFileSync(cfgPath, JSON.stringify(config));
+  writeFileSync(cfgPath, JSON.stringify(config), { mode: 0o600 });
   const endpoint = path.join(state, "aw.sock");
   const child = spawn(
     BINARY,

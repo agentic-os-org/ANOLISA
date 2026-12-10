@@ -1,10 +1,9 @@
 /** Private, bounded bootstrap for NODE_OPTIONS=--import @anolisa/aw-sdk/profile-preload. */
-import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, rename, writeFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { PROFILE_MAX_BYTES, parseProfileJson, validateProfile } from "./profile-eval.mjs";
+import { PROFILE_MAX_BYTES, parseProfileJson } from "./profile-eval.mjs";
 import { loadDescriptor } from "./deployment.mjs";
 import { SOURCE_PROTOCOL } from "./source-profile.mjs";
 import { ProfileSource } from "./profile-source.mjs";
@@ -146,37 +145,25 @@ async function bootstrap(path) {
     Object.hasOwn(value, "profile") === Object.hasOwn(value, "profiles")
   ) throw new AwError("source_profile_bootstrap_invalid");
   const { profile, profiles, availability, resolveFrom, ready, ...connection } = value;
-  const options = { availability, resolveFrom: resolveFrom ?? process.argv[1] };
   if (profiles !== undefined &&
       (!profiles || Array.isArray(profiles) || typeof profiles !== "object" ||
         !Object.keys(profiles).length || !connection.descriptorFile ||
         Object.values(profiles).some((profile) => typeof profile !== "string")))
     throw new AwError("source_profile_bootstrap_invalid");
-  let source;
-  if (profiles === undefined) {
-    source = await ProfileSource.probe(profile, options);
-  } else {
-    const { instrumentationProfiles: binding } = await loadDescriptor({
-      configFile: connection.configFile,
-      descriptorFile: connection.descriptorFile,
-      profile: { adapter: "sdk", entrypoint: "application", version: SOURCE_PROTOCOL },
-      target: connection.target,
-      requiresService: availability !== "native_fallback",
-    });
-    const entries = Object.entries(profiles);
-    if (!binding || binding.runtime !== "js" || Object.keys(binding.profiles).length !== entries.length)
-      throw new AwError("source_profile_binding_mismatch");
-    const documents = entries.map(([name, encoded]) => {
-      const digest = createHash("sha256").update(encoded).digest("hex");
-      if (!Object.hasOwn(binding.profiles, name) || binding.profiles[name] !== digest)
-        throw new AwError("source_profile_binding_mismatch");
-      const document = validateProfile(encoded);
-      if (document.id !== name || document.origin !== "builtin")
-        throw new AwError("source_profile_binding_mismatch");
-      return document;
-    });
-    source = await ProfileSource.probeSet(documents, options);
-  }
+  const location = connection.descriptorFile && await loadDescriptor({
+    configFile: connection.configFile,
+    descriptorFile: connection.descriptorFile,
+    profile: { adapter: "sdk", entrypoint: "application", version: SOURCE_PROTOCOL },
+    target: connection.target,
+    requiresService: availability !== "native_fallback",
+  });
+  const binding = location?.instrumentationProfiles;
+  if (profiles && !binding) throw new AwError("source_profile_binding_mismatch");
+  const options = {
+    availability: location?.availability ?? availability,
+    resolveFrom: resolveFrom ?? process.argv[1],
+  };
+  const source = await ProfileSource.probeSet(profiles ?? [profile], options, binding);
   source.install();
   try {
     await source.verify();

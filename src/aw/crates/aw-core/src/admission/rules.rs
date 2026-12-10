@@ -61,6 +61,16 @@ pub fn preflight(
     target: &str,
     capabilities: &AdapterCapabilities,
 ) -> Result<Vec<AdmittedStep>, AdmissionError> {
+    let profiles = crate::instrumentation::Profiles::load(config, target)?;
+    preflight_profiles(config, target, capabilities, &profiles)
+}
+
+pub(super) fn preflight_profiles(
+    config: &aw_config::Configuration,
+    target: &str,
+    capabilities: &AdapterCapabilities,
+    profiles: &crate::instrumentation::Profiles,
+) -> Result<Vec<AdmittedStep>, AdmissionError> {
     let spec = &config.as_value()["spec"];
     let agent = spec["agents"]
         .get(target)
@@ -120,7 +130,7 @@ pub fn preflight(
             )?;
         }
     }
-    let source = crate::instrumentation::admitted_source(agent, target, capabilities)?;
+    let source = crate::instrumentation::admitted_source(profiles, capabilities)?;
     let mut candidates = Vec::new();
     for requirement in aw_config::requirements::project(config, target)? {
         let event_name = requirement.event;

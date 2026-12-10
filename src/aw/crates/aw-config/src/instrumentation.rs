@@ -64,7 +64,7 @@ impl ToolBoundary {
     }
 }
 
-/// Returns the profiles to install. Native framework targets keep their own tool hooks.
+/// Validates profile declarations and selects builtins without opening custom files.
 ///
 /// # Errors
 /// Rejects an unknown or incompatible configured profile binding.
@@ -72,6 +72,30 @@ pub fn profiles(
     target: &str,
     agent: &Value,
 ) -> Result<Vec<&'static InstrumentationProfile>, Error> {
+    if let Some(files) = agent["sdk"]["profile_files"].as_array() {
+        let boundary =
+            ToolBoundary::for_adapter(agent["adapter"].as_str().ok_or(Error::InvalidSchema)?)?;
+        let mut paths = BTreeSet::new();
+        let mut digests = BTreeSet::new();
+        let ids = agent["sdk"]["profiles"].as_array().map_or(0, Vec::len);
+        let reason = if !matches!(boundary.owner, Owner::Application) {
+            Some("custom profiles require an application-owned tool boundary")
+        } else if files.len() + ids > builtin::MAX_PROFILES {
+            Some("too many instrumentation profiles")
+        } else if !files.iter().all(|file| {
+            paths.insert(file["path"].as_str()) && digests.insert(file["sha256"].as_str())
+        }) {
+            Some("duplicate instrumentation profile path or digest")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(Error::Invariant {
+                path: format!("/spec/agents/{target}/sdk/profile_files"),
+                reason,
+            });
+        }
+    }
     let Some(ids) = agent["sdk"]["profiles"].as_array() else {
         return Ok(Vec::new());
     };

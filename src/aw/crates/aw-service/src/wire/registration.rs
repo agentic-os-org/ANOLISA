@@ -94,6 +94,9 @@ pub enum RegistrationCommand {
     RegisterSdk {
         /// Explicit SDK protocol discovered before sending this action.
         sdk_version: String,
+        /// Verified profile IDs and digests for deployments with custom targets.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_digests: Option<BTreeMap<String, String>>,
         /// Bounded native callbacks declared by the installed worker, keyed by event.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         callback_windows: BTreeMap<String, CallbackWindow>,
