@@ -653,6 +653,10 @@ Recognized successful CTest output compacts contiguous non-failing test-progress
 
 `***Failed`, `***Timeout`, `***Exception: ...`, `***Not Run`, assertion failures, unpaired `Start` lines, `\t`-indented `The following tests FAILED:` / `did not run:` summaries, CRLF-only output, non-SGR control characters, Markdown-fenced snippets, and blocks without net character and estimated-token savings remain verbatim. If no CTest layout edits apply, command/exit-anchored logs can still use retrievable `Generic` progress reduction when Stash and recovery are available; Tool Errors keep their original output unless the host supplies `exit_code` (opting into Level E1 passthrough or fact-guarded Level E2 compression), and PreTool RTK rewriting is unchanged.
 
+### Terraform validation output
+
+For complete Terraform diagnostics with `.tf` or `.tf.json` source locations, PostTool can share repeated explanatory text in both the default boxed output and `terraform validate -no-color`. Each diagnostic keeps its severity, headline, file, line, and source excerpt. A line such as `[same detail as Terraform diagnostic #1]` refers to the full detail in the first diagnostic, counting from the top of the output. This uses `build_log_reduction` with recovery kind `none` and applies when the host supplies the validation exit code for a failed command.
+
 ### CMake and Ninja build output
 
 Recognized successful Ninja (`[k/N] <action>`) and non-verbose CMake Unix Makefiles (`[PPP%] <action>`) build-progress output compacts contiguous compilation, linking, symlink, target-completion, code-generation, and Qt AutoMOC/UIC/RCC lines through the existing PostTool content route under `build_log_reduction` (`lossless`), without requiring recovery or writing to Stash. A compact block starts with `CMake/Ninja templates (id<TAB>fields; interleave with literals): ` and a JSON header of template literals and row count; interleaving each row's step or percentage field and target stem with its literal template restores every step, dynamic `/total`, space-padded percentage, target path, and extension suffix in order after SGR color cleanup.
