@@ -32,6 +32,14 @@ Rust also checks these boundaries independently in `../detection_quality.rs`.
 The source hashes remain the reproducible oracle identity after implementation-branch
 rebases; `source_commit` records the original capture checkout, not the final PR tip.
 
+Scanner 2.2.0 recognizes documented Alibaba Cloud environment assignments.
+The migration in `../compatibility.rs` preserves all 234 historical inputs.
+The mixed-credential case changes from five findings to four, because the bare
+AccessKey ID stops attributing to Alibaba and the contextless access-key secret
+becomes a generic deny finding with a fully masked value. Two boundary cases
+with bare AccessKey IDs now have no finding. The separate Rust scanner tests
+exercise the new assignments with synthetic inputs.
+
 `credit_cards.json` is a separate, explicit card-structure corpus shared by the retained
 Python detector and Rust 2.0.1. It includes synthetic network/format boundaries and
 the original 214-byte OpenClaw and 840-byte Cosh-NG benign tool outputs, with input

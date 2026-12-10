@@ -78,6 +78,13 @@ pub(crate) fn value(value: &str, kind: &str, category: &str) -> String {
     }
 }
 
+pub(crate) fn candidate_value(candidate: &Candidate<'_>) -> String {
+    candidate.full_mask.map_or_else(
+        || value(candidate.value, candidate.kind, candidate.category),
+        str::to_owned,
+    )
+}
+
 fn tail(value: &str) -> String {
     value
         .chars()
@@ -102,7 +109,7 @@ struct Group<'a> {
     first: Range<usize>,
     end: usize,
     mixed: bool,
-    priority: (bool, bool, &'a str),
+    priority: (bool, bool, bool, &'a str),
     replacement: String,
 }
 
@@ -121,6 +128,7 @@ impl<'a> Text<'a> {
             return;
         }
         let priority = (
+            candidate.full_mask.is_none(),
             candidate.category != "custom",
             candidate.severity != Severity::Deny,
             candidate.kind,
@@ -134,7 +142,7 @@ impl<'a> Text<'a> {
             group.mixed |= group.first != candidate.bytes;
             if priority < group.priority {
                 group.priority = priority;
-                group.replacement = value(candidate.value, candidate.kind, candidate.category);
+                group.replacement = candidate_value(candidate);
             }
             return;
         }
@@ -145,7 +153,7 @@ impl<'a> Text<'a> {
                 end: candidate.bytes.end,
                 mixed: false,
                 priority,
-                replacement: value(candidate.value, candidate.kind, candidate.category),
+                replacement: candidate_value(candidate),
             });
         }
     }
@@ -163,10 +171,10 @@ impl<'a> Text<'a> {
     fn flush(&mut self) {
         if let Some(group) = self.group.take() {
             self.append(&self.input[self.cursor..group.first.start]);
-            if group.mixed {
+            if group.mixed && group.priority.0 {
                 self.append(&format!(
                     "[{}_REDACTED]",
-                    group.priority.2.to_ascii_uppercase()
+                    group.priority.3.to_ascii_uppercase()
                 ));
             } else {
                 self.append(&group.replacement);
