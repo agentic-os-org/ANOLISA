@@ -726,6 +726,23 @@ scanners 和 parsers，以及默认开启的 enableDefaultSkillDirs；配置要�
 DPROC-SG-007 的可执行边界为 `apps/asc-daemon/src/skill_sec/defaults.rs` 及 capability 的 `tests/scope.rs`。
 配置、状态与 runtime 路径校验不跟随符号链接。客户端有业务访问权限不意味着有密钥或配置权限。
 
+**[TARGET V2][IMPLEMENTED] DPROC-SG-008 所有权隔离（ownershipIsolation）**：
+`/etc/agent-sec/skillsec.json` 的有效 `ownershipIsolation` 为显式 opt-in，缺省或 false 保持既有
+授权行为不变（默认关闭兼容基线）；true 时按 UDS peer 身份执行以下契约：
+系统 daemon 以 root 运行，调用方内核检查不会代为发生，因此由 daemon 重新评估调用方身份。
+显式 Skill 请求要求调用者的 UID 等于已验证目录的 `st_uid`；SkillFS 挂载视图使用解析器认证的
+peer UID，没有认证所有者的挂载视图失败关闭。`check`/`status` 对非所有者但仍有目录读与搜索权限
+（mode 位或 POSIX access ACL）的调用者只返回最小共享裁决 `{canonicalSkillDir, skillName, status}`；
+ACL 缺失与 ACL 读取失败严格区分：确认无 ACL 时按 mode 位评估，`ERANGE`、截断、尺寸竞态或其他
+读取失败一律拒绝，不回退 mode 位。批量发现和 `--all` 聚合过滤其他所有者的目录与错误；
+显式请求被拒绝返回 `PermissionDenied`，发现项被拒绝则跳过。授权结论随请求带入执行：每次操作在
+等待 Skill 锁之后、读取或修改状态之前，在同一个已校验目录描述符上重新评估所有权或共享权限
+（仅 UID/ACL 变化，dev/inode 未变也会拒绝）；`analyze` 直接消费该已授权描述符，路径在预检后
+被替换不会改变实际读取对象。旧二进制对该配置键使用 `deny_unknown_fields` 严格解析，遇到
+`ownershipIsolation` 会拒绝启动而不是静默忽略管理员的隔离要求；升级后缺省配置仍可继续使用。
+可执行证据见下表 DPROC-SG-008/009；本节只声明源码进程 fixture 结果，Linux root 双真实账户、
+真实共享挂载 ACL 撤销、旧/新二进制配置对等安装态验收尚未执行，不能由本 fixture 代替。
+
 换钥不执行 DPROC-017 的 V1 state migration：本模块明确采用新信任域，不导入历史密钥和记录。
 旧部署回退须使用对应 V1 状态，不能混合两个写入者。启动恢复先完成私有换钥 intent，再 reconcile
 登记 Skill；通过公共 Action Runtime 留审计。恢复失败保留状态供管理员排查，不伪装成功；普通
@@ -758,6 +775,8 @@ RPM 安装套件通过 914 项，并单独通过修正后的 systemd 生命周�
 | DPROC-SG-005 | 安装后 CLI 核心流程、公共审计及进程退出 | `tests/v2/e2e/test_skillsec_cli_e2e.py`、`test_daemon_process_e2e.py` |
 | DPROC-SG-006 | 实际 RPM 安装、system unit 启停/重启、普通 UID 与用户/系统 Skill 操作 | 第七批独立 Linux 安装环境执行；staging 和进程 fixture 不替代此证据 |
 | DPROC-SG-007 | 默认目录、多账户 HOME、范围关闭及部分发现错误 | `apps/asc-daemon/src/skill_sec/defaults.rs`、capability `tests/scope.rs` |
+| DPROC-SG-008 | ownershipIsolation 授权、锁后复核、共享裁决与过滤发现 | `asc-capability-skill-sec/src/executor.rs` 测试（`ownership_isolation_limits_private_skills_to_the_object_owner`、`shared_scope_returns_only_a_minimal_verdict_and_filters_aggregates`）、`src/service/tests.rs` 锁等待所有权转移/共享撤销测试、`src/scanner/analyze.rs` 描述符交换测试 |
+| DPROC-SG-009 | ownershipIsolation 缺省关闭及旧二进制降级拒绝 | `apps/asc-daemon/src/skill_sec.rs` 的 `ownership_isolation_is_off_by_default_and_explicitly_opt_in`（当前 schema 缺省关闭、显式开启、null 拒绝）与冻结旧 schema fixture `frozen_pre_isolation_schema_accepts_baseline_and_rejects_the_new_key`（旧基线配置可解析，带 `ownershipIsolation` 的同等配置被拒绝）；`src/config.rs` 的严格配置测试 |
 
 ## [TARGET V2] 可观测采集存储接线（DPROC-022）
 

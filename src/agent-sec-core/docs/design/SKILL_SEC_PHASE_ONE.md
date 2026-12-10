@@ -274,9 +274,10 @@ consumer fields, results and exit codes remain migration acceptance requirements
 3. **Key lifetime:** system-key initialization is idempotent; V2 does not support key rotation.
    `rotate-keys` and `init --force-keys` remain recognizable inputs but fail before side effects.
    No rotation transaction or compatibility handling for the unreleased private registry is kept.
-4. **Authorization:** every local caller may operate every managed Skill. Managed-directory
-   configuration bounds the managed set; it is not an ownership ACL. User isolation is an explicit
-   TODO. Arbitrary bytes cannot be submitted to a generic signing endpoint.
+4. **Authorization:** by default every local caller may operate every managed Skill, and
+   managed-directory configuration bounds the managed set rather than acting as an ownership ACL.
+   The opt-in `ownershipIsolation` setting described below adds per-object ownership; it is off by
+   default. Arbitrary bytes cannot be submitted to a generic signing endpoint.
 5. **Runtime:** one root daemon is the sole writer; the Rust CLI calls the daemon and does not
    invoke Python Ledger or execute a local fallback. Agent Hooks remain unchanged in this PR.
 
@@ -497,7 +498,8 @@ These focused lifecycle changes align with the open system-service proposal #321
 they do not imply that proposal has merged or that its service identity is adopted.
 
 Root-owned `/etc/agent-sec/skillsec.json` (or `--skillsec-config`) configures `stateDir`,
-`managedSkillDirs`, `enableDefaultSkillDirs`, scanner overrides and parsers. The default state is
+`managedSkillDirs`, `enableDefaultSkillDirs`, `ownershipIsolation`, scanner overrides and parsers.
+The default state is
 `/var/lib/agent-sec/skillsec`, owned by root with mode 0700; the current key remains 0600.
 No user config, history or keyring is imported. `managedSkillDirs` retains exact, terminal `/*`
 and terminal `/**` forms. It is parsed separately from exact request identities; no additional
@@ -557,6 +559,38 @@ Code Scan and safe public audit.
 A rollback performed by the root daemon restores regular files and directories to the source
 Skill directory owner, so its ordinary user can continue editing. Snapshot privilege bits remain
 stripped. The cross-UID CLI workflow verifies rollback followed by a real user write.
+
+## Opt-in ownership isolation
+
+`ownershipIsolation` is a root-owned configuration flag, default `false`. When enabled the daemon
+attributes each Skill object to a filesystem owner, and only that owner or the trusted administrator
+(`uid 0`) may read private details or change state. `status` reports `configured` and `enforced`
+from the same configuration. The daemon `Settings` parse rejects unknown keys, so a binary that
+cannot enforce isolation refuses to start under an isolating configuration; explicitly downgrading
+remains the administrator's decision to write.
+
+For ordinary directories the owner is the physical directory's `st_uid`. For authenticated SkillFS
+mounts the owner is the mount's authenticated `peer_uid`; directory mode bits do not widen that
+authority, and one authenticated UID per mount is supported. The Executor pins the resolved object
+(`dev`, `ino`) at authorization time and later operations go through the same pinned handle, so a
+replaced directory or changed owner invalidates the earlier decision and is re-authorized by the
+new object on the next request. A former mount path that became an ordinary directory is authorized
+by that directory's filesystem owner. A mount view without an authenticated owner fails closed.
+
+Private details and state changes (`analyze`, `scan`, `export`, `show`, `audit`, `decide`,
+`activate`, rollback, backup listing and cleanup, and `certify`) require the owner or the trusted
+administrator. Administrator-authorized shared scope — enabled managed and default non-mount
+patterns — additionally allows a non-owner whose effective Linux permissions permit reading the
+Skill: ancestor traversal and target read/search are evaluated through mode bits including resolved
+supplementary groups, or a POSIX access ACL with kernel masking semantics. Such a caller receives
+only a minimal `check`/`status` verdict (`canonicalSkillDir`, `skillName`, `status`), never private
+versions, findings or decisions.
+
+Aggregate results are filtered per Skill. An explicitly requested unauthorized Skill fails the
+request with a permission error; unauthorized Skills reached only through discovery are silently
+omitted, and per-directory discovery diagnostics are not returned to non-administrators so batch
+output cannot disclose another account's paths. Every uncertainty — an unreadable ancestor, an
+unparseable or inconsistent ACL, or an owner mismatch — denies access.
 
 ## Batch six: SkillFS boundary
 

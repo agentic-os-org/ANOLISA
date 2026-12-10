@@ -66,6 +66,7 @@ impl ActionService {
             &asc_action_types::SkillSecRequest {
                 command,
                 caller_uid: peer.uid(),
+                caller_gid: peer.gid(),
             },
         )
     }

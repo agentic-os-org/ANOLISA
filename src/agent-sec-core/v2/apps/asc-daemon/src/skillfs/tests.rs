@@ -145,6 +145,7 @@ impl Fixture {
         Arc::new(
             SkillSecService::new(
                 SkillSecConfig {
+                    ownership_isolation: false,
                     default_skill_dirs: Vec::new(),
                     state_dir: state,
                     managed_skill_dirs: vec![
