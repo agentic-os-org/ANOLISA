@@ -456,8 +456,13 @@ impl PreparedLaunch for Prepared {
             );
         }
         let mut workspace_lifecycle = Vec::new();
+        // Observers and a replacement must submit the same completion payload.
+        let shared_result = events
+            .get("tool.after")
+            .is_some_and(|event| event.steps.len() > 1 && event.replacement_step.is_some());
         let final_result = self.revision == VERIFIED_GATEWAY
-            && (self.input.options.reloadable
+            && (shared_result
+                || self.input.options.reloadable
                 || hooks
                     .iter()
                     .any(|hook| hook["on_error"] == "withhold_result"));
