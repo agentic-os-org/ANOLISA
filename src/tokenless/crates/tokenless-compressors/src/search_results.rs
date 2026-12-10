@@ -26,13 +26,22 @@ impl SearchResultsCompressor {
         path_list::compress(input)
     }
 
+    /// Recognizes one numbered search record using the compressor's path grammar.
+    ///
+    /// Only explicit search routes and API responses enable drive paths in PostTool.
+    #[must_use]
+    pub fn is_numbered_record(&self, line: &str, allow_drive_paths: bool) -> bool {
+        split_numbered_record(line)
+            .is_some_and(|(path, _)| allow_drive_paths || !path.contains(':'))
+    }
+
     /// Returns a smaller, byte-reversible view, or no candidate.
     ///
-    /// Supports plain path lists and numbered matches. Numbered matches require
-    /// at least three records, each with a path containing `/` or
-    /// `.` and no colon or line ending. Unsupported records reject the whole
-    /// input. Row suffixes, including line numbers and line endings, are copied
-    /// verbatim; only consecutive identical paths share a JSON-quoted header.
+    /// Supports plain path lists and at least three numbered matches. A numbered
+    /// record accepts an absolute drive path or a colon-free path with `/` or `.`.
+    /// Unsupported records reject the whole input. Row suffixes, including
+    /// line numbers and line endings, are copied verbatim. Consecutive
+    /// identical paths share a JSON-quoted header.
     #[must_use]
     pub fn compress(&self, input: &str) -> Option<String> {
         if let Some(output) = self.compress_paths(input) {
@@ -42,14 +51,7 @@ impl SearchResultsCompressor {
         let mut previous_path = None;
         let mut records = 0;
         for line in input.split_inclusive('\n') {
-            let (path, suffix) = line.split_once(':')?;
-            if !(path.contains('/') || path.contains('.')) || path.contains(['\r', '\n']) {
-                return None;
-            }
-            let (number, _) = suffix.split_once(':')?;
-            if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
-                return None;
-            }
+            let (path, suffix) = split_numbered_record(line)?;
             if previous_path != Some(path) {
                 output.push_str("File=");
                 output.push_str(&serde_json::Value::String(path.to_owned()).to_string());
@@ -67,6 +69,28 @@ impl SearchResultsCompressor {
             && estimate_tokens(&output) < estimate_tokens(input))
         .then_some(output)
     }
+}
+
+fn split_numbered_record(line: &str) -> Option<(&str, &str)> {
+    // The drive colon is part of an absolute path, before the line-number delimiter.
+    let drive_path = matches!(
+        line.as_bytes(),
+        [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic()
+    );
+    let start = if drive_path { 2 } else { 0 };
+    let (path_tail, suffix) = line[start..].split_once(':')?;
+    let path = &line[..start + path_tail.len()];
+    let path_like = if drive_path {
+        path_tail.len() > 1
+    } else {
+        path.contains('/') || path.contains('.')
+    };
+    if !path_like || path.contains(['\r', '\n']) {
+        return None;
+    }
+    let (number, _) = suffix.split_once(':')?;
+    (!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some((path, suffix))
 }
 
 #[cfg(test)]
@@ -128,6 +152,30 @@ mod tests {
     }
 
     #[test]
+    fn windows_numbered_search_round_trips_absolute_paths() {
+        let paths = [
+            r"E:\source tree\components\中文 模块\Makefile",
+            "d:/source tree/components/second/main.rs",
+            r"E:\source tree\components\中文 模块\Makefile",
+        ];
+        let mut input = String::new();
+        for path in paths {
+            for (number, body) in [
+                ("001", "  needle: value  "),
+                ("2", "File=\"quoted row\""),
+                ("30", ""),
+                ("4", "15: column and text"),
+            ] {
+                input.push_str(&format!("{path}:{number}:{body}\r\n"));
+            }
+        }
+        input.truncate(input.len() - 2);
+        let candidate = SearchResultsCompressor.compress(&input).unwrap();
+        assert_eq!(restore(&candidate), input);
+        assert_eq!(candidate.matches("\nFile=").count(), 3);
+    }
+
+    #[test]
     fn preserves_long_lines_and_mixed_line_endings() {
         let path = "crates/long_directory_name/src/search_records.rs";
         let input = format!(
@@ -148,7 +196,9 @@ mod tests {
             "1:no path\n",
             "file.rs:no_number:body\n",
             "file.rs::body\n",
-            "C:\\source\\file.rs:1:body\n",
+            "C:relative\\file.rs:1:body\n",
+            "C:\\:1:body\n",
+            "C:\\source\\file.rs:stream:1:body\n",
             "folder:with:colon/file.rs:1:body\n",
             "{\"path\":\"file.rs\",\"line\":1}\n",
             "\n",

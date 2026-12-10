@@ -4,6 +4,7 @@ use tokenless_ccr::StashError;
 use tokenless_protocol::{OutputOptimization, PostToolCapabilities, ResultKind};
 
 use super::*;
+use crate::post_tool::content::detect;
 
 mod browser_snapshot;
 mod embedded_html;
@@ -40,6 +41,102 @@ fn search_path_sharing_is_lossless_without_stash_or_recovery() {
     assert!(run.response.output.contains("29:  value  \r\n"));
     assert!(run.response.stash_keys.is_empty());
     assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn windows_numbered_search_keeps_existing_post_tool_routes() {
+    let path = r"E:\source tree\components\中文 模块\Makefile";
+    let input: String = (1..30)
+        .map(|line| format!("{path}:{line}:needle:  value  \r\n"))
+        .collect();
+    for (tool, origin, command) in [
+        ("Bash", ContentOrigin::ApiResponse, None),
+        (
+            "Bash",
+            ContentOrigin::CommandOutput,
+            Some(r#"rg --with-filename --line-number needle "E:\source tree""#),
+        ),
+        (
+            "PowerShell",
+            ContentOrigin::CommandOutput,
+            Some(r#"RG.EXE --with-filename --line-number needle 'E:\source tree'"#),
+        ),
+        (
+            "PowerShell",
+            ContentOrigin::CommandOutput,
+            Some(r#"& 'C:\Program Files\ripgrep\rg.exe' --line-number needle 'E:\source tree'"#),
+        ),
+        (
+            "pwsh",
+            ContentOrigin::CommandOutput,
+            Some(r#"C:\Tools\rg.exe --with-filename --line-number needle 'E:\source tree'"#),
+        ),
+    ] {
+        let mut req = request(&input);
+        req.tool_name = tool.to_owned();
+        req.content_origin = origin;
+        req.command = command.map(str::to_owned);
+        req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+        let concrete = Arc::new(CountingStore::default());
+        let store: Arc<dyn StashStore> = concrete.clone();
+        let mut config = build_log_config();
+        let run = PostToolPipeline::run(&req, &config, Some(&store));
+        assert_eq!(
+            run.response.content_type,
+            Some(ContentType::SearchResults),
+            "{tool}: {command:?}"
+        );
+        assert_eq!(run.response.disposition, Disposition::Applied);
+        assert_eq!(
+            run.response.applied_operations,
+            [AppliedOperation::SearchPathSharing]
+        );
+        assert_eq!(run.response.recoverability, Recoverability::Lossless);
+        assert!(run.response.output.contains("29:needle:  value  \r\n"));
+        assert!(run.response.stash_keys.is_empty());
+        assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+
+        config.search_path_sharing_enabled = false;
+        let run = PostToolPipeline::run(&req, &config, Some(&store));
+        assert_eq!(run.response.output, input);
+        assert!(run.response.applied_operations.is_empty());
+    }
+}
+
+#[test]
+fn drive_prefixed_nonsearch_shell_output_keeps_its_content_route() {
+    let diagnostics = concat!(
+        "C:\\proj\\src\\main.cpp:10:5: error: expected declaration\n",
+        "C:\\proj\\src\\main.cpp:11:5: error: expected identifier\n",
+        "C:\\proj\\src\\main.cpp:12:5: error: expected expression\n",
+    );
+    let table = concat!(
+        "C:\\data\\shard0\\rows.csv:0:name,age,city\n",
+        "C:\\data\\shard0\\rows.csv:1:Alice,35,Reno\n",
+        "C:\\data\\shard0\\rows.csv:2:Bob,21,Tulsa\n",
+    );
+    for (tool, command, input, expected) in [
+        (
+            "Bash",
+            "clang -fsyntax-only main.cpp",
+            diagnostics,
+            ContentType::BuildLog,
+        ),
+        ("Bash", "cat rows.csv", table, ContentType::Tabular),
+        (
+            "PowerShell",
+            r#"Write-Output "rg.exe --line-number needle" ; Get-Content rows.csv"#,
+            table,
+            ContentType::Tabular,
+        ),
+    ] {
+        let mut req = request(input);
+        req.tool_name = tool.to_owned();
+        req.content_origin = ContentOrigin::CommandOutput;
+        req.command = Some(command.to_owned());
+        let run = PostToolPipeline::run(&req, &build_log_config(), None);
+        assert_eq!(run.response.content_type, Some(expected), "{command}");
+    }
 }
 
 #[test]

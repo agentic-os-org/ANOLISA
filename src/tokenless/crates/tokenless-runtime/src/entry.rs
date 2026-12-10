@@ -590,8 +590,11 @@ pub fn post_tool_command_is_excluded(
 }
 
 /// Uses the same shell segments and transparent wrappers as PreTool ownership.
-pub(crate) fn is_search_command(command: &str) -> bool {
-    command_has_segment(command, native_output::is_search)
+pub(crate) fn is_search_command(command: &str, tool_name: &str) -> bool {
+    let syntax = shell_syntax_for_tool(tool_name);
+    command_has_segment_with_syntax(command, syntax, |words| {
+        native_output::is_search(words, syntax)
+    })
 }
 
 fn is_tokenless_retrieve_command(command: &str) -> bool {
@@ -976,17 +979,8 @@ fn segment_keeps_native_for(
     let Some(unwrapped) = native_output::unwrap_transparent_prefix(words) else {
         return false;
     };
-    let raw_executable = unwrapped.raw_executable();
-    let normalized_exe = normalized_exclude_executable(raw_executable);
-    let domain = if syntax == ShellSyntax::PowerShell
-        || raw_executable.contains('\\')
-        || normalized_exe.len() != unwrapped.executable().len()
-    {
-        let normalized = normalized_exe.to_ascii_lowercase();
-        classify_command_domain(&normalized, unwrapped.args())
-    } else {
-        classify_command_domain(unwrapped.executable(), unwrapped.args())
-    };
+    let executable = unwrapped.normalized_executable(syntax);
+    let domain = classify_command_domain(&executable, unwrapped.args());
     match capability {
         PostToolReplacementCapability::None => false,
         PostToolReplacementCapability::LosslessOnly => match domain {

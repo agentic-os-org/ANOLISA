@@ -510,6 +510,8 @@ pure path lists also accept other command output. File content
 and file reads skip the path-list strategy; existing file-read JSON, table, and log handling remains available.
 Other non-file tool results can use the same Core capability regardless of tool name.
 
+Numbered matches support absolute Windows drive paths such as `C:\src\main.rs` and `C:/src/main.rs`.
+
 Pure lists need at least three POSIX paths with uniform LF or CRLF endings. The smaller view contains
 a shared directory `base`, all `paths`, `line_ending`, and `trailing_newline` as compact JSON after a
 fixed English header. Decode each path as `base` plus its entry, preserving order and duplicates;
@@ -697,8 +699,10 @@ A `File="..."` heading supplies the full path for the following `line:text` rows
 file heading. All received records, source text, whitespace and line endings are retained.
 The view is used only when it is smaller; it needs no Stash entry or retrieval command.
 
-The compressor supports no-context `path:line:text` listings with at least three records
-and paths without colons, plus the pure path lists described above. Count, empty, single-file
+The compressor supports no-context `path:line:text` listings with at least three records,
+plus the pure path lists described above. A numbered match allows a colon in an absolute Windows
+drive prefix (a single ASCII letter, a colon, then a slash or backslash). Other colons in the path are
+unsupported. Count, empty, single-file
 `line:text`, and unsupported outputs pass through. Recognized Bash `grep` and `rg` commands
 run natively and share this search-only PostTool route. File-read policy is unchanged. Grep may already
 have applied a host limit before Tokenless receives the result; path sharing does not recover

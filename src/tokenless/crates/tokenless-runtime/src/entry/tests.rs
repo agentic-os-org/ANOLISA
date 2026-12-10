@@ -433,7 +433,7 @@ fn pre_tool_applies_rtk_rewrite_and_anchors_launcher() {
 
 #[test]
 fn search_modes_share_native_ownership_and_post_tool_recognition() {
-    for command in [
+    for (tool, command) in [
         "grep -n 'foo|bar;baz' 'source file.py'",
         "cd /testbed && grep -n '__array_function__\\|NotImplemented' quantity.py",
         "rg --files",
@@ -452,8 +452,29 @@ fn search_modes_share_native_ownership_and_post_tool_recognition() {
         "time -f '' rg match src",
         "uv run rg match src",
         "gr\\\nep match source.py",
-    ] {
-        let request = bash_request(command);
+    ]
+    .into_iter()
+    .map(|command| ("Bash", command))
+    .chain([
+        ("Bash", "rg.exe match src"),
+        (
+            "PowerShell",
+            r#"& 'C:\Program Files\ripgrep\RG.EXE' match src"#,
+        ),
+        ("pwsh", r"C:\Tools\grep.exe match source.py"),
+    ]) {
+        let mut request = bash_request(command);
+        request.tool_name = tool.to_owned();
+        assert!(
+            keeps_command_native_for_tool(
+                command,
+                tool,
+                PostToolReplacementCapability::FullRetrievable,
+                &RtkRolloutConfig::default(),
+                &[],
+            ),
+            "{tool}: {command}"
+        );
         let response = pre_tool_with_rewriter(
             &request,
             &Attribution::new("test"),
@@ -465,7 +486,7 @@ fn search_modes_share_native_ownership_and_post_tool_recognition() {
         assert_eq!(response.arguments, request.arguments, "{command}");
         assert_eq!(response.action, PreToolAction::Passthrough);
         assert_eq!(response.output_optimization, OutputOptimization::None);
-        assert!(is_search_command(command), "{command}");
+        assert!(is_search_command(command, tool), "{tool}: {command}");
     }
     for command in [
         "echo 'grep match src | rg x'",
@@ -476,7 +497,7 @@ fn search_modes_share_native_ownership_and_post_tool_recognition() {
         "find . -type f",
         "head -40 source.py",
     ] {
-        assert!(!is_search_command(command), "{command}");
+        assert!(!is_search_command(command, "Bash"), "{command}");
     }
 }
 
