@@ -67,6 +67,24 @@ def normalize_timestamp(ts: str) -> str:
     return ts
 
 
+def _session_timestamp(event: dict) -> str:
+    ts = event.get("timestamp")
+    if not ts and isinstance(event.get("message"), dict):
+        ts = event["message"].get("timestamp")
+    return ts if isinstance(ts, str) else ""
+
+
+def _event_time(ts: str) -> datetime | None:
+    """Interpret offset-free session times as UTC, independent of the host."""
+    if not ts:
+        return None
+    try:
+        instant = datetime.fromisoformat(normalize_timestamp(ts))
+    except ValueError:
+        return None
+    return instant if instant.tzinfo else instant.replace(tzinfo=timezone.utc)
+
+
 import re
 
 _TIMESTAMP_PREFIX_RE = re.compile(
@@ -224,13 +242,19 @@ def convert_session_to_trace(
                 except json.JSONDecodeError:
                     pass
 
-    # 1. trace_start — use first session event's timestamp as the real start time
+    # 1. Use the same time bounds for trace_start and elapsed time.
     first_ts = now_iso()
+    first = latest = None
     for event in session_events:
-        ts = event.get("timestamp", "") or event.get("message", {}).get("timestamp", "")
-        if ts:
+        ts = _session_timestamp(event)
+        instant = _event_time(ts)
+        if instant is None:
+            continue
+        if first is None or instant < first:
+            first = instant
             first_ts = normalize_timestamp(ts)
-            break
+        if latest is None or instant > latest:
+            latest = instant
 
     # 2. Convert messages — collect into body_events, sort by timestamp later
     # Track tool calls for tool_dispatch events
@@ -364,7 +388,7 @@ def convert_session_to_trace(
         msg = event.get("message", {})
         role = msg.get("role")
         content = msg.get("content", [])
-        timestamp = normalize_timestamp(event.get("timestamp", now_iso()))
+        timestamp = normalize_timestamp(_session_timestamp(event) or now_iso())
 
         if role == "user":
             # Convert user message
@@ -526,7 +550,9 @@ def convert_session_to_trace(
                 del tool_call_map[tool_call_id]
 
     # Sort body events by timestamp (stable sort preserves original order for ties)
-    body_events.sort(key=lambda e: e["timestamp"])
+    # Keep unparseable events in source order after the timed events.
+    last = datetime.max.replace(tzinfo=timezone.utc)
+    body_events.sort(key=lambda e: _event_time(e["timestamp"]) or last)
 
     # 3. Build output: trace_start + sorted body + tail (audit + trace_end)
     output_events: list[dict] = [
@@ -582,23 +608,8 @@ def convert_session_to_trace(
 
     # 5. trace_end — compute wall_time from session timestamps when available
     _session_wall = 0.0
-    if session_events:
-        _first_ts = None
-        _last_ts = None
-        for _ev in session_events:
-            _ts = _ev.get("timestamp", "")
-            if _ts:
-                try:
-                    _dt_val = datetime.fromisoformat(normalize_timestamp(_ts))
-                    _epoch = _dt_val.timestamp()
-                except (ValueError, OSError):
-                    continue
-                if _first_ts is None or _epoch < _first_ts:
-                    _first_ts = _epoch
-                if _last_ts is None or _epoch > _last_ts:
-                    _last_ts = _epoch
-        if _first_ts and _last_ts:
-            _session_wall = _last_ts - _first_ts
+    if first is not None and latest is not None:
+        _session_wall = (latest - first).total_seconds()
     wall_time = _session_wall if _session_wall > 0 else (
         (wall_end - wall_start) if wall_start and wall_end else 0.0
     )
