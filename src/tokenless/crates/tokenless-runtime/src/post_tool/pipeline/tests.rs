@@ -302,12 +302,21 @@ fn grep_protection_is_independent_of_the_search_switch() {
 
 #[test]
 fn shell_search_uses_only_the_search_compressor_for_every_format() {
-    for command in [
-        "grep -n match file",
-        "cd /testbed && env LANG=C timeout 30 rg match src | sort",
+    for (tool, command) in [
+        ("Bash", "grep -n match file"),
+        (
+            "Bash",
+            "cd /testbed && env LANG=C timeout 30 rg match src | sort",
+        ),
+        ("PowerShell", "RG.EXE match src"),
+        ("pwsh", r"& 'C:\Program Files\ripgrep\rg.exe' match src"),
+        ("PowerShell", "if ($ok) { rg.exe match src }"),
     ] {
         for input in [
             search_input(),
+            (1..=24)
+                .map(|i| format!("C:\\source tree\\long name\\file.txt:{i}:match\r\n"))
+                .collect(),
             path_list_input(),
             tabular_input(','),
             record_array(100),
@@ -317,7 +326,7 @@ fn shell_search_uses_only_the_search_compressor_for_every_format() {
             "1:single-file match\n".repeat(30),
         ] {
             let mut req = request(&input);
-            req.tool_name = "Bash".into();
+            req.tool_name = tool.into();
             req.command = Some(command.into());
             req.content_origin = ContentOrigin::CommandOutput;
             for enabled in [false, true] {
