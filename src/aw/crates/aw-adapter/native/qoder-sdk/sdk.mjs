@@ -132,6 +132,28 @@ function unavailable(controller, snapshot, name, tool) {
   } };
 }
 
+// A peer Hook may propose new arguments after AW checked the original call.
+function guardInput(task, callback) {
+  return async (input, id, context) => {
+    const tool = input.tool_name;
+    const result = await callback(structuredClone(input), id, context);
+    if (result?.hookSpecificOutput?.updatedInput === undefined) return result;
+    let routes;
+    try {
+      routes = task.prepareAttached ? await task.prepareAttached(context?.signal) : task.routes;
+    } catch {
+      context?.signal?.throwIfAborted();
+      task.controller?.signal.throwIfAborted();
+    }
+    const name = aliases.get(tool) ?? tool;
+    if (!routes || routes.hooks.some(hook =>
+      hook.event === "tool.before" && enforcesTool(hook, tool, "qoder-sdk", name))) {
+      return deny("Tool argument rewriting is unsupported with AW");
+    }
+    return result;
+  };
+}
+
 /** Prepare options before native Query creation; bind the returned Query immediately. */
 export function qoderOptions(task, options = {}) {
   if (options[Symbol.for("aw.sdk.hooks")])
@@ -139,7 +161,8 @@ export function qoderOptions(task, options = {}) {
   const hooks = Object.fromEntries(
     Object.entries(options.hooks ?? {}).map(([event, groups]) => [
       event,
-      groups.map((group) => ({ ...group, hooks: [...group.hooks] })),
+      groups.map(group => ({ ...group, hooks: event === "PreToolUse"
+        ? group.hooks.map(callback => guardInput(task, callback)) : [...group.hooks] })),
     ]),
   );
   const controller = { query: undefined, failure: undefined };

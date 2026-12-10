@@ -37,10 +37,7 @@ test("native hooks/options survive composition and AW denial remains explicit", 
   assert.equal(attached.options.model, options.model);
   assert.equal(options.hooks.PreToolUse.length, 1);
   assert.equal(attached.options.hooks.PreToolUse.length, 2);
-  assert.equal(
-    attached.options.hooks.PreToolUse[0].hooks[0],
-    options.hooks.PreToolUse[0].hooks[0],
-  );
+  assert.deepEqual(await attached.options.hooks.PreToolUse[0].hooks[0](payload, "call"), {});
   const result = await callback(attached)(payload, "call");
   assert.equal(result.hookSpecificOutput.permissionDecision, "deny");
   assert.throws(
@@ -51,6 +48,18 @@ test("native hooks/options survive composition and AW denial remains explicit", 
       ),
     /already installed/,
   );
+});
+
+test("application Hook rewrites respect the admitted tool selectors", async () => {
+  const task = scope(assert.fail);
+  task.routes.hooks = [{ ...hook, step_tools: ["bash"] }];
+  const response = { hookSpecificOutput: { updatedInput: { label: "new" } } };
+  const options = { hooks: { PreToolUse: [{ hooks: [async () => response] }] } };
+  const wrapped = qoderOptions(task, options).options.hooks.PreToolUse[0].hooks[0];
+  assert.equal((await wrapped(payload)).hookSpecificOutput.permissionDecision, "deny");
+  assert.equal(await wrapped({ ...payload, tool_name: "Read" }), response);
+  task.prepareAttached = async () => undefined;
+  assert.equal((await wrapped(payload)).hookSpecificOutput.permissionDecision, "deny");
 });
 
 test("Provider and native identity failures deny, including lost transport", async () => {

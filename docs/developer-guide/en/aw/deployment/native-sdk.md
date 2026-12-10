@@ -886,8 +886,9 @@ The Qoder integration uses public `UserPromptSubmit`, `PreToolUse`,
 `PostToolUse` and `PostToolUseFailure` callbacks. It preserves existing Hook
 groups and appends AW callbacks. The Worker may schedule groups concurrently,
 so native observers can still see the original result. Verify the combination
-if another Hook also returns an output replacement. AW evaluates its callback
-snapshot. Later native rewrites fall outside this Hook's coverage.
+if another Hook also returns an output replacement. For a tool selected by a Before policy, the public bridge rejects an application
+`PreToolUse` Hook’s `updatedInput`. Native permission handling can still change
+arguments after the public Hook boundary.
 SDK 1.0.56 / Worker 1.1.78 acceptance covers real Bash execution, native Hook
 coexistence, AW loss during a Query, recovery for a new task and exactly-once
 side effects, plus AW and native denials with no tool side effect. The same SDK
