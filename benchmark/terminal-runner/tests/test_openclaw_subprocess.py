@@ -156,7 +156,9 @@ os._exit(0)
     start = time.monotonic()
     result = adapter.OpenClawExternalAgent._sync_run_openclaw([sys.executable, "-c", code])
     assert time.monotonic() - start < 2.5
-    assert result == (0, "", "")
+    returncode, stdout, stderr = result
+    assert (returncode, stdout) == (0, "")
+    assert "no stdout for 1s (likely API hang)" in stderr
     assert "no stdout" in caplog.text
 
 
@@ -218,4 +220,7 @@ def test_timeout_still_kills_running_process(
     assert time.monotonic() - start < 2.5
     assert returncode == -signal.SIGKILL
     assert stdout == ("hello" if has_output else "")
-    assert stderr == ""
+    if has_output:
+        assert stderr == ""
+    else:
+        assert "no stdout for 1s (likely API hang)" in stderr
