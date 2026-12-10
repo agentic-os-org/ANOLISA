@@ -12,6 +12,12 @@
 // enum from clashing with vmlinux.h, which may predate ITER_UBUF.
 enum iter_type___agentsight {
     ITER_UBUF___agentsight = 0,
+    ITER_IOVEC___agentsight = 1,
+};
+
+// Kernel 5.14+ stores the iterator kind in a u8 iter_type field.
+struct iov_iter___agentsight_type {
+    u8 iter_type;
 };
 
 static __always_inline bool iov_iter_type_is_ubuf(u8 type)
@@ -21,6 +27,29 @@ static __always_inline bool iov_iter_type_is_ubuf(u8 type)
         return false;
     return type == bpf_core_enum_value(enum iter_type___agentsight,
                                        ITER_UBUF___agentsight);
+}
+
+// Whether the iterator's segments may be read as user-space struct iovec.
+// tcp_sendmsg()/tcp_recvmsg() also see kernel-side iterators: since 6.5
+// sendfile()/splice() reach tcp_sendmsg() with MSG_SPLICE_PAGES and an
+// ITER_BVEC, and in-kernel senders use ITER_KVEC.  For those the union slot
+// is not a user struct iovec *.  On kernels before 5.14 there is no u8
+// iter_type to check, so keep the previous behaviour there.
+static __always_inline bool iov_iter_type_is_iovec(u8 type)
+{
+    if (!bpf_core_enum_value_exists(enum iter_type___agentsight,
+                                    ITER_IOVEC___agentsight))
+        return true;
+    return type == bpf_core_enum_value(enum iter_type___agentsight,
+                                       ITER_IOVEC___agentsight);
+}
+
+static __always_inline bool iov_iter_may_be_iovec(const struct iov_iter *iter)
+{
+    const struct iov_iter___agentsight_type *it = (const void *)iter;
+    if (!bpf_core_field_exists(it->iter_type))
+        return true;
+    return iov_iter_type_is_iovec(BPF_CORE_READ(it, iter_type));
 }
 
 #ifndef RING_BUFFER_SIZE

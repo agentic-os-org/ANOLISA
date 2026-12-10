@@ -61,6 +61,8 @@ static __always_inline struct msg_buf_info get_msg_buf_info(struct msghdr *msg)
     }
 
     // Fall back to ITER_IOVEC (sendmsg/recvmsg/writev syscalls)
+    if (!iov_iter_may_be_iovec(iter))
+        return info;
     struct iov_iter___new *new_iter = (void *)iter;
     const struct iovec *iov;
     if (bpf_core_field_exists(new_iter->__iov)) {
@@ -331,6 +333,10 @@ int BPF_PROG(trace_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size
     // by the 6.6 verifier). iov[0] goes FIRST so it marks the connection HTTP
     // before iov[1] (a bare body) is gated; the downstream reassembles the
     // request per-connection (by ssl_ptr), as it already does for chunked recv.
+    // Skip ITER_BVEC/ITER_KVEC and other kernel-side iterators: their segment
+    // pointer is not a user iovec, and reading it would emit an empty record.
+    if (!iov_iter_may_be_iovec(iter))
+        return 0;
     const struct iovec *iov = get_iov_ptr(iter);
     if (!iov)
         return 0;
