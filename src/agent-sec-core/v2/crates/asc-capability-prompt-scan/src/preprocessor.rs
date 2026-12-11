@@ -32,13 +32,9 @@ use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 /// scans alongside the normalized text; stripping here keeps every other
 /// layer on clean text.
 static ZERO_WIDTH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        "[\u{200b}\u{200c}\u{200d}\u{2060}\u{feff}\
-         \u{2062}\u{2063}\u{2064}\
-         \u{00ad}\
-         \u{e0001}-\u{e007f}]+",
-    )
-    .expect("static regex is valid")
+    // Interlinear annotation and Egyptian hieroglyph format controls fall outside Di.
+    Regex::new(r"[\p{Di}\u{e0001}-\u{e007f}\u{fff9}-\u{fffb}\u{13430}-\u{1343f}]+")
+        .expect("static regex is valid")
 });
 
 // These marks have a rendering role in scripts such as Arabic and Syriac.
@@ -164,11 +160,14 @@ impl Preprocessor {
 
     /// Run all preprocessing steps on `text`.
     pub fn preprocess(&self, text: &str) -> PreprocessResult {
-        let normalized = normalize_unicode(text);
-        let normalized = normalize_whitespace(&normalized);
+        let unicode_normalized = normalize_unicode(text);
+        let normalized = normalize_whitespace(&unicode_normalized);
 
         let decoded_variants = if self.detect_encoding {
-            detect_and_decode(&normalized)
+            let pre_scrub = (ZERO_WIDTH_RE.is_match(&unicode_normalized)
+                || PREPENDED_MARK_RE.is_match(&unicode_normalized))
+            .then_some(unicode_normalized.as_str());
+            detect_and_decode(&normalized, pre_scrub)
         } else {
             Vec::new()
         };
@@ -243,10 +242,13 @@ fn strip_ascii_word_marks(text: &str) -> Cow<'_, str> {
 /// changes a decoded payload, both the raw NFKC form (for zero-width/tag
 /// detectors) and the cleaned form (for keyword rules) are emitted.
 /// The original `text` itself is never included.
-fn detect_and_decode(text: &str) -> Vec<String> {
+fn detect_and_decode(text: &str, pre_scrub: Option<&str>) -> Vec<String> {
     let mut variants: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     seen.insert(text.to_string());
+    if let Some(raw) = pre_scrub {
+        seen.insert(raw.trim().to_string());
+    }
 
     let add = |candidate: String, variants: &mut Vec<String>, seen: &mut HashSet<String>| {
         let c: String = candidate.nfkc().collect::<String>().trim().to_string();
@@ -262,13 +264,22 @@ fn detect_and_decode(text: &str) -> Vec<String> {
         }
     };
 
-    for candidate in try_decode_base64(text) {
+    let b64_candidates = match pre_scrub {
+        Some(raw) => try_decode_base64(&[text, raw]),
+        None => try_decode_base64(&[text]),
+    };
+    for candidate in b64_candidates {
         add(candidate, &mut variants, &mut seen);
     }
     add(try_decode_rot13(text), &mut variants, &mut seen);
     add(try_decode_url(text), &mut variants, &mut seen);
     for candidate in try_decode_hex(text) {
         add(candidate, &mut variants, &mut seen);
+    }
+    if let Some(raw) = pre_scrub {
+        for candidate in try_decode_hex(raw) {
+            add(candidate, &mut variants, &mut seen);
+        }
     }
 
     variants
@@ -282,17 +293,20 @@ fn detect_and_decode(text: &str) -> Vec<String> {
 /// longer benign token cannot hide a payload placed next to it; the count is
 /// bounded by the input length because every candidate is at least
 /// [`B64_MIN_LEN`] characters long.
-fn try_decode_base64(text: &str) -> Vec<String> {
+fn try_decode_base64(views: &[&str]) -> Vec<String> {
     let mut candidates: Vec<&str> = Vec::new();
-    for token in B64_STANDARD_RE
-        .find_iter(text)
-        .chain(B64_URL_SAFE_RE.find_iter(text))
-        .map(|m| m.as_str())
-        .filter(|s| s.len() >= B64_MIN_LEN)
-    {
-        // An alphanumeric-only run matches both alphabets; keep one copy.
-        if !candidates.contains(&token) {
-            candidates.push(token);
+    let mut seen = HashSet::<&str>::new();
+    for &view in views {
+        for token in B64_STANDARD_RE
+            .find_iter(view)
+            .chain(B64_URL_SAFE_RE.find_iter(view))
+            .map(|m| m.as_str())
+            .filter(|s| s.len() >= B64_MIN_LEN)
+        {
+            // An alphanumeric-only run matches both alphabets; keep one copy.
+            if seen.insert(token) {
+                candidates.push(token);
+            }
         }
     }
     // Longest candidate first (stable sort preserves original order on ties).
@@ -513,6 +527,31 @@ mod tests {
         let text = "\u{0600}١٢ و\u{070f}ܫܠܡܐ \u{0600}";
         assert_eq!(preprocess(text).normalized_text, text);
     }
+    #[test]
+    fn format_controls_and_variation_selectors_are_stripped() {
+        for mark in [
+            '\u{034f}',
+            '\u{061c}',
+            '\u{180e}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2061}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            let result = preprocess(&format!("hel{mark}lo"));
+            assert_eq!(result.normalized_text, "hello", "U+{:04X}", mark as u32);
+        }
+    }
+
     #[test]
     fn whitespace_is_collapsed() {
         let result = preprocess("a\t\t b\r\n\n\n\n\nc");
@@ -738,5 +777,56 @@ mod tests {
         assert!(!is_printable_text("\u{0000}\u{0001}\u{0002}a"));
         assert!(is_printable_text("normal text"));
         assert!(!is_printable_text(""));
+    }
+    #[test]
+    fn base64_separated_from_prefix_by_invisible_chars_is_decoded() {
+        let encoded = "SGVsbG8gd29ybGQgZnJvbSBiYXNlNjQ=";
+        for sep in [
+            '\u{180b}',
+            '\u{2061}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{fff9}',
+            '\u{13430}',
+        ] {
+            let result = preprocess(&format!("prefix{sep}{encoded}"));
+            assert!(
+                result
+                    .decoded_variants
+                    .iter()
+                    .any(|v| v == "Hello world from base64"),
+                "expected decoded variant for separator U+{:04X}, got {:?}",
+                sep as u32,
+                result.decoded_variants
+            );
+        }
+    }
+
+    #[test]
+    fn base64_split_internally_by_invisible_char_is_decoded() {
+        let result = preprocess("SGVs\u{180b}bG8gd29ybGQgZnJvbSBiYXNlNjQ=");
+        assert!(
+            result
+                .decoded_variants
+                .iter()
+                .any(|v| v == "Hello world from base64"),
+            "expected decoded variant for internally split base64, got {:?}",
+            result.decoded_variants
+        );
+    }
+
+    #[test]
+    fn base64_cross_view_deduplication_emits_once() {
+        let result = preprocess("ok\u{180b} SGVsbG8gd29ybGQgZnJvbSBiYXNlNjQ=");
+        let count = result
+            .decoded_variants
+            .iter()
+            .filter(|v| v.as_str() == "Hello world from base64")
+            .count();
+        assert_eq!(
+            count, 1,
+            "expected exactly 1 decoded variant, got {:?}",
+            result.decoded_variants
+        );
     }
 }
