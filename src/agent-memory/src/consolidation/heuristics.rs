@@ -262,10 +262,14 @@ fn rule_change(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<Consolidate
         }
     }
 
-    // Detect edit-then-read pattern (verification).
+    // Detect edit-then-read pattern (verification). Both calls must have
+    // succeeded: a read after a failed edit (e.g. `old_str` not found) only
+    // shows the unchanged file, and a failed read verifies nothing.
     for window in entries.windows(2) {
         if window[0].tool == "mem_edit"
             && window[1].tool == "mem_read"
+            && window[0].ok
+            && window[1].ok
             && !window[0].path.is_empty()
             && window[0].path == window[1].path
         {
@@ -715,6 +719,29 @@ mod tests {
         assert_eq!(facts.len(), 1);
         assert!(facts[0].title.contains("验证"));
         assert!(facts[0].confidence >= 0.85);
+    }
+
+    #[test]
+    fn rule3_failed_edit_then_read_is_not_a_verified_change() {
+        // A read after a failed edit sees the unchanged file. Persisting
+        // "修改并验证" at 0.85 would put a change that never happened into
+        // the high-confidence block of memory_session_context.
+        let entries = vec![
+            make_entry("mem_edit", "src/lib.rs", false, Some("old_str not found")),
+            make_entry("mem_read", "src/lib.rs", true, None),
+        ];
+        assert!(rule_change(&entries, "sid").is_empty());
+
+        // A failed read verifies nothing either.
+        let entries = vec![
+            make_entry("mem_edit", "src/lib.rs", true, None),
+            make_entry("mem_read", "src/lib.rs", false, Some("io error")),
+        ];
+        assert!(
+            rule_change(&entries, "sid")
+                .iter()
+                .all(|f| !f.title.contains("验证"))
+        );
     }
 
     #[test]
