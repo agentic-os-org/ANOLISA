@@ -343,6 +343,11 @@ const categoryPositions = {
 };
 
 const documentPositions = {
+  'user-guide/ws-ckpt/installation.md': 2,
+  'user-guide/ws-ckpt/cli-reference.md': 3,
+  'user-guide/ws-ckpt/framework-integration.md': 4,
+  'user-guide/ws-ckpt/configuration.md': 5,
+  'user-guide/ws-ckpt/troubleshooting.md': 6,
   'user-guide/aw/installation.md': 2,
   'user-guide/aw/configuration.md': 3,
   'user-guide/aw/cli-reference.md': 4,

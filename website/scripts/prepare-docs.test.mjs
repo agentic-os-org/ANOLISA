@@ -9,6 +9,9 @@ import {evaluate} from '@mdx-js/mdx';
 import * as jsxRuntime from 'react/jsx-runtime';
 import {renderToStaticMarkup} from 'react-dom/server';
 import remarkGfm from 'remark-gfm';
+import remarkParse from 'remark-parse';
+import {unified} from 'unified';
+import {checkMarkdownSourceLink, githubSourceAnchors, markdownSourceLinks} from './source-links.mjs';
 import {exists, repoRoot, walkFiles} from './lib.mjs';
 import {loadDocumentRedirects, redirectDestination, writeDocumentRedirects} from './document-routes.mjs';
 
@@ -397,6 +400,121 @@ groups:
   assert.equal(sidebar[1].label, 'Start');
   assert.equal(sidebar[1].items[1].link.id, 'user-guide/cosh-ng/index');
   assert.ok(!(await exists(path.join(root, 'website/.generated/static/docs'))));
+});
+
+test('ws-ckpt guides preserve bilingual chapters, legacy fragments, and a short dual-entry quickstart', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ws-ckpt-guides-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const chapters = ['index', 'installation', 'cli-reference', 'framework-integration',
+    'configuration', 'troubleshooting'];
+  const legacyAnchors = {
+    en: ['workspace-checkpoints-ws-ckpt', 'overview', 'prerequisites', 'installation',
+      'option-1-anolisa-cli-recommended', 'option-2-yum-alinux-requires-anolisa-yum-repo',
+      'option-3-source-build-developers', 'plugin-installation', 'cli-commands',
+      'listing-large-snapshot-histories', 'examples', 'rollback-json-output',
+      'snapshot-recovery-after-an-interrupted-cleanup',
+      'recovering-interrupted-initialization-and-stale-registrations', 'diff-output-markers',
+      'service-startup-failures', 'configuration', 'daemon-configuration',
+      'storage-backend-selection', 'openclaw-plugin-configuration', 'hermes-plugin-configuration',
+      'automatic-checkpoints-after-rollback', 'hermes-snapshot-list-pagination',
+      'cli-based-configuration', 'important-notes', 'the-workspace-root-cannot-be-a-mount-point',
+      'rolling-back-an-openclaw-workspace-can-trigger-a-safety-block',
+      'natural-language-usage-agent-driven', 'faq'],
+    zh: ['工作区快照ws-ckpt', '概述', '前置条件', '安装', '方式一anolisa-cli推荐',
+      '方式二yumalinux需配置-anolisa-yum-源', '方式三源码编译开发者', '插件安装', 'cli-命令',
+      '查询大量快照', '示例', '回滚的-json-输出', 'cleanup-中断后的快照恢复',
+      '恢复中断的初始化与悬空注册', 'diff-输出标记', '服务启动失败', '配置', 'daemon-配置',
+      '存储后端选择', 'openclaw-插件配置', 'hermes-插件配置', '回滚后的自动检查点',
+      'hermes-快照列表分页', 'cli-配置', '重要注意事项', '工作区根目录不能是挂载点',
+      '回滚-openclaw-工作区可能触发安全阻断', '自然语言用法agent-驱动', '常见问题'],
+  };
+  const parser = unified().use(remarkParse).use(remarkGfm);
+  const codeExamples = {};
+  const sources = {};
+  for (const locale of ['en', 'zh']) {
+    const guideRoot = path.join(root, `docs/user-guide/${locale}`);
+    await mkdir(path.join(guideRoot, 'ws-ckpt'), {recursive: true});
+    await writeFile(path.join(guideRoot, 'index.md'),
+      '# User Guide\n\n<!-- navigation:start -->\n<!-- navigation:end -->\n');
+    sources[locale] = {};
+    codeExamples[locale] = [];
+    for (const chapter of chapters) {
+      const source = `docs/user-guide/${locale}/ws-ckpt/${chapter}.md`;
+      const markdown = await readFile(path.join(repoRoot, source), 'utf8');
+      sources[locale][chapter] = markdown;
+      await writeFile(path.join(root, source), markdown);
+      function collectCode(node) {
+        if (node.type === 'code') {
+          const value = node.value.split('\n').map((line) => node.lang === 'bash'
+            ? line.replace(/\s+#.*$/, '').replace(/^\s*#.*$/, '').trimEnd() : line)
+            .filter((line) => line.trim()).join('\n');
+          codeExamples[locale].push({lang: node.lang, value});
+        }
+        for (const child of node.children ?? []) collectCode(child);
+      }
+      collectCode(parser.parse(markdown));
+    }
+    const entry = sources[locale].index;
+    assert.ok(entry.trimEnd().split('\n').length <= 180, 'The index must remain a short entry point');
+    const anchors = githubSourceAnchors(entry);
+    for (const anchor of legacyAnchors[locale]) {
+      assert.ok(anchors.has(anchor), `${locale} must retain the published index fragment ${anchor}`);
+    }
+    assert.ok(entry.includes('quickstart-001 --preview'));
+    assert.ok(entry.includes('plugin install --runtime openclaw'));
+    assert.ok(entry.includes('plugin install --runtime hermes'));
+  }
+  assert.deepEqual(codeExamples.en, codeExamples.zh, 'Both locales must show equivalent code examples');
+  await mkdir(path.join(root, 'website/scripts'), {recursive: true});
+  await writeFile(path.join(root, 'docs/navigation.yaml'), `version: 1
+groups:
+  - id: checkpoints
+    label: {en: Checkpoints, zh: 检查点}
+    items:
+      - component: ws-ckpt
+        label: {en: Workspace Checkpoint, zh: 工作区快照}
+        description: {en: Protect workspace files., zh: 保护工作区文件。}
+`);
+  for (const name of ['prepare-docs.mjs', 'lib.mjs', 'navigation.mjs', 'document-routes.mjs']) {
+    await copyFile(path.join(scriptsDir, name), path.join(root, 'website/scripts', name));
+  }
+  await symlink(path.join(scriptsDir, '../node_modules'), path.join(root, 'website/node_modules'), 'dir');
+  const result = spawnSync(process.execPath, [path.join(root, 'website/scripts/prepare-docs.mjs')], {
+    cwd: root, encoding: 'utf8', timeout: 30_000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  for (const locale of ['en', 'zh']) {
+    const output = path.join(root, 'website/.generated', locale === 'en'
+      ? 'docs' : 'i18n/zh/docusaurus-plugin-content-docs/current');
+    for (const [index, chapter] of chapters.entries()) {
+      const markdown = await readFile(path.join(output, `user-guide/ws-ckpt/${chapter}.md`), 'utf8');
+      assert.ok(markdown.includes(`sidebar_position: ${index + 1}\n`));
+      assert.match(markdown, /displayed_sidebar: userGuide\n/);
+      assert.ok(markdown.includes(`slug: "/user-guide/ws-ckpt${chapter === 'index' ? '' : `/${chapter}`}"`));
+      const source = `docs/user-guide/${locale}/ws-ckpt/${chapter}.md`;
+      for (const {url} of markdownSourceLinks(sources[locale][chapter])) {
+        assert.equal(await checkMarkdownSourceLink(root, source, url), undefined, `${source}: ${url}`);
+      }
+      if (chapter === 'index') {
+        const {default: Entry} = await evaluate(
+          markdown.replace(/^---\n[\s\S]*?\n---\n/, ''), jsxRuntime,
+        );
+        const html = renderToStaticMarkup(jsxRuntime.jsx(Entry, {}));
+        const ids = [...html.matchAll(/<a id="([^"]+)"/g)].map((match) => match[1]);
+        const expected = [...sources[locale].index.matchAll(/^<a id="([^"]+)"><\/a>$/gm)]
+          .map((match) => match[1]);
+        assert.deepEqual(ids, expected, 'Compatibility anchors must remain real fragment targets');
+        assert.equal(new Set(ids).size, ids.length, 'Compatibility fragments must be unique');
+        for (const destination of chapters.slice(1)) {
+          assert.ok(html.includes(`/docs/user-guide/ws-ckpt/${destination}`));
+        }
+      }
+    }
+  }
+  const sidebar = JSON.parse(await readFile(path.join(root, 'website/.generated/user-guide-sidebar.json'), 'utf8'));
+  assert.equal(sidebar[1].items[0].link.id, 'user-guide/ws-ckpt/index');
+  assert.deepEqual(sidebar[1].items[0].items, [{type: 'autogenerated', dirName: 'user-guide/ws-ckpt'}]);
 });
 
 test('migrated developer, SDK, and design routes redirect directly with locale and incoming fragments', async (t) => {

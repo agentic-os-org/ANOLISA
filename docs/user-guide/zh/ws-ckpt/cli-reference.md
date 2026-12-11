@@ -1,0 +1,173 @@
+# ws-ckpt CLI 参考
+
+[English](../../en/ws-ckpt/cli-reference.md)
+
+首次创建检查点，请从[快速入门](index.md)开始。本页介绍命令语法、独立示例、分页和机器可读输出。
+恢复操作步骤见[恢复与排障](troubleshooting.md)。
+
+## CLI 命令
+
+| 命令 | 说明 |
+|------|------|
+| `ws-ckpt init -w <workspace>` | 初始化工作区 |
+| `ws-ckpt checkpoint -w <workspace> [-s <snapshot-id>] [-m <message>] [--metadata <json>]` | 创建新检查点。省略 `-s` 时自动生成快照 ID。 |
+| `ws-ckpt rollback -w <workspace> -s <snapshot> [--preview] [--json]` | 回滚到指定检查点，可选 JSON 输出 |
+| `ws-ckpt rollback -w <workspace> -n <num-ancestors> [--json]` | 回滚 N 个祖先版本 |
+| `ws-ckpt list [-w <workspace>] [--orphans] [--format table\|json] [--limit N] [--cursor TOKEN]` | 列出检查点；默认自动翻页 |
+| `ws-ckpt diff -w <workspace> -f <from> [-t <to>] [--format text\|json]` | 显示文件变化；省略 `-t` 时与当前工作区比较 |
+| `ws-ckpt delete [-w <workspace>] -s <complete-id> [--force]` | 删除指定检查点 |
+| `ws-ckpt status [-w <workspace>] [--format table\|json]` | 查看工作区状态 |
+| `ws-ckpt cleanup -w <workspace> [--keep 20]` | 清理旧检查点 |
+| `ws-ckpt config [-g \| -w <workspace>] [--enable-auto-cleanup] [--auto-cleanup-keep <N\|Nd>]` | 查看/编辑配置 |
+| `ws-ckpt plugin install --runtime openclaw\|hermes` | 安装运行时插件 |
+| `ws-ckpt plugin uninstall --runtime openclaw\|hermes` | 卸载运行时插件 |
+| `ws-ckpt recover (-w <workspace> \| --all) [--force]` | 将工作区恢复为普通目录，或还原中断初始化的备份 |
+| `ws-ckpt unregister -w <workspace> [--force]` | 仅在子卷丢失时解除注册；不恢复数据 |
+| `ws-ckpt reload` | 重载 daemon 配置 |
+| `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | 启动 daemon 进程 |
+
+空工作区执行 `checkpoint` 会提示 `Empty workspace, no snapshot created.` 并跳过创建，
+但退出码仍为 0。退出码为 0 不代表一定生成了快照；继续回滚前应通过 `list` 确认目标 ID。
+
+在工作区根目录运行 `ws-ckpt diff -w . -f snap-001`，可以比较该快照与当前文件。
+在工作区的直接子目录中，使用 `-w ..` 可指定同一个工作区。两种写法都以 CLI 进程的
+实际工作目录为准。运行 `ws-ckpt rollback --guarded --json --check -w <registered_path>`
+时，请使用完整的注册路径，包括路径末尾用于注册工作区的符号链接。
+
+新建 checkpoint 的 ID 不得包含控制字符（例如换行或制表符）。已有此类 ID 的快照
+仍可删除、回滚或 diff。`list` 表格会转义快照 ID、工作区路径和备注中的控制字符及
+反斜杠；JSON 保留原始字段值，使用 JSON 转义。`status` 表格和命令回执也会转义
+所显示的工作区路径及 ID 中的控制字符和反斜杠。
+
+配置作用范围、保留策略和重载行为见[CLI 配置](configuration.md#cli-配置)；
+插件安装见[Agent 接入](framework-integration.md#插件安装)。
+
+### 示例
+
+下面的命令是相互独立的单条示例，并非需要按顺序执行的完整脚本。
+`snap-001`、`snap-002` 等快照 ID 仅为示意，使用时请替换为实际的快照 ID。
+
+```bash
+# 初始化工作区
+ws-ckpt init -w /home/user/projects/my-project
+
+# 创建检查点
+ws-ckpt checkpoint -w /home/user/projects/my-project -s snap-001 -m "before refactor"
+
+# 列出检查点
+ws-ckpt list -w /home/user/projects/my-project
+
+# 比较两个快照的差异
+ws-ckpt diff -w /home/user/projects/my-project -f snap-001 -t snap-002
+
+# 回滚到指定检查点
+ws-ckpt rollback -w /home/user/projects/my-project -s snap-001
+
+# 预览回滚（不实际执行）
+ws-ckpt rollback -w /home/user/projects/my-project -s snap-001 --preview
+
+# 以 JSON 格式预览回滚
+ws-ckpt rollback -w /home/user/projects/my-project -s snap-001 --preview --json
+
+# 清理旧检查点，保留最近 20 个
+ws-ckpt cleanup -w /home/user/projects/my-project --keep 20
+
+# 为工作区启用自动清理
+ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cleanup-keep 7d
+```
+
+如果 daemon 返回了非预期的响应，文本格式的回滚预览会以非零状态退出，并在 stderr 报错。
+
+### 查询大量快照
+
+`list` 内部使用按字节限制的游标分页。不指定 `--limit` 和 `--cursor` 时，CLI 会自动
+跟随所有游标，并保持原有输出契约：JSON 输出单个数组，表格输出完整列表。若后续页面
+失败，JSON 不会输出不完整数组，并以非零状态退出。
+
+指定 `--limit` 或 `--cursor` 时只读取一页：
+
+```bash
+ws-ckpt list -w /home/user/projects/my-project --limit 1000 --format json
+ws-ckpt list -w /home/user/projects/my-project --limit 1000 --cursor '<next_cursor>' --format json
+ws-ckpt status -w /home/user/projects/my-project --format json
+```
+
+`--orphans` 同样使用分页，只返回恢复的 orphan 快照。续翻时必须保持该过滤条件不变。
+
+显式分页的 JSON 是包含 `snapshots` 和 `next_cursor` 的对象。分页按
+`(created_at, workspace_id, snapshot_id)` 升序排列。游标是不透明且带版本的，并绑定
+原始工作区范围和第一页的上界（第一页观察到的最大键，而非当前时间）。上界之后
+的新快照不会混入，位于上界内的并发插入以及
+删除仍可能影响后续页。如需无变更的时点列表，应在遍历期间暂停 checkpoint 和 cleanup。
+
+Daemon 在各查询工作区的内存有序索引中直接定位到游标之后，不再每页重新扫描全部快照。
+该顺序在启动时重建，并随快照变化维护；额外内存与快照数量成正比。
+仅查询 orphan 时，仍可能检查剩余范围内的非 orphan 键。列表不读取快照文件内容，
+也不承诺固定延迟。页面目标约为 1 MiB，且不会超过
+16 MiB IPC 帧上限。如果单条记录的可选 `message` 或 `metadata` 会导致超限，该记录会以
+`detail: "summary"` 和 `omitted_fields` 返回。保留的 `created_at`、`pinned`、`missing`
+仍位于 `meta` 下，与完整记录一致；省略字段缺席，不返回 null。快照仍可通过 ID 操作。
+查询数量或健康状态
+应使用 `status`。`cleanup --keep N` 可以缩减历史，但会删除旧的未固定快照。分页需要
+新版 daemon；旧的非分页请求保持兼容。
+
+### 回滚的 JSON 输出
+
+`ws-ckpt rollback --json` 向 stdout 输出一个 JSON 对象。只有传入
+`--preview` 才会预览回滚效果。成功回滚时返回工作区 ID 和实际恢复到的完整快照 ID。
+
+```json
+{
+  "elapsed_secs": 0.012,
+  "schema": "ws-ckpt.rollback.v1",
+  "snapshot_id": "snap-001",
+  "status": "succeeded",
+  "workspace": "ws-abc123"
+}
+```
+
+传入 `--preview` 时，结果含 `status: "preview"`、`snapshot_id` 和文件级
+`changes`。执行失败时退出码非零，JSON 区分确定未执行（`known_no_effect`）
+和结果未知（`unknown`），并返回 `code` 和 `message`。
+
+集成需要在执行前确认完整快照和预览内容时，使用 `rollback --guarded --json`。
+传入 `--check -w <registered_path>` 可检查该工作区的守护进程兼容性，成功时返回
+`status: "compatible"`。guarded 模式的 `--preview` 接受工作区注册路径和完整快照
+ID，另外返回 `ws_id`、`registered_path`、`generation` 和 `diff_digest`。
+执行 guarded 回滚时，从 stdin 的 JSON 对象读取 `ws_id`、`generation`、
+`diff_digest`、`operation_id` 和 `operation_digest`。传入 `--result -w <ws_id>`
+和同一份 stdin JSON 即可查询持久化结果。结果含 `status: "result"` 和
+`evidence`，后者可能为 `null`。
+`evidence` 为 `null` 不能证明该回滚没有执行。每个工作区最多保留 256 条回滚
+receipt；新的 guarded 回滚需要空位时，daemon 会淘汰结果 generation 已不是当前
+generation 的成功 receipt，因此早已被后续回滚取代的旧操作之后可能查询为 `null`。
+重放这条原始请求会以 `GenerationMismatch` 拒绝，同样不能据此判断原结果。
+Started 和 Unknown receipt 不会被淘汰；只剩它们和产生当前 generation 的 receipt
+时，新的 guarded 回滚以 `EvidenceCapacityReached` 拒绝。详见
+`src/ws-ckpt/docs/design/guarded-checkpoint-v2_zh.md` 的「保留与持久化」。
+
+### diff 输出标记
+
+默认仍为文本输出。程序读取文件变化时可使用 JSON：
+
+```bash
+ws-ckpt diff -w /home/user/projects/my-project -f snap-001 --format json
+```
+
+成功时只输出一个 JSON 对象，包含 `changes` 和 `elapsed_secs`。每项变化沿用已有
+`path`、`change_type`（`Added`、`Modified`、`Deleted` 或 `Renamed`）和 `detail`
+（字符串或 `null`）；没有差异时返回 `"changes": []`。路径和重命名说明按 JSON
+规则转义，解码后的值保持不变。这里只返回文件变化列表，不包含逐行内容差异。
+比较方向为 `-f` 到 `-t`；省略 `-t` 时为 `-f` 到当前工作区。失败时退出码非零，
+诊断写入 stderr，stdout 不输出成功 JSON；读取 `changes` 前应先检查退出码。
+
+| 标记 | 含义 | 颜色 |
+|------|------|------|
+| `+` | 新增文件/目录（Added） | 绿色 |
+| `-` | 删除文件/目录（Deleted） | 红色 |
+| `M` | 内容修改（Modified） | 黄色 |
+| `R` | 重命名（Renamed） | 青色 |
+
+> diff 内置智能解析器，自动将 btrfs 底层的临时 inode 引用（如 `o261-118-0`）解析为真实文件路径，并对同一文件的多个操作去重合并。预览回滚（`rollback --preview`）使用相同的标记含义。
+
+[返回快速入门](index.md)

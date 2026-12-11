@@ -14,11 +14,11 @@
 - **快照差异对比** — 查看两个快照间的文件变更
 - **运行时状态监控** — 守护进程和工作区健康状态一览
 - **后台自动清理** — daemon 内置 auto-cleanup 调度，可按数量或时间维度保留
-- **TOML 配置热重载** — 以 `/etc/ws-ckpt/config.toml` 为唯一入口，`ws-ckpt reload` 即时生效
+- **TOML 配置热重载** — `ws-ckpt reload` 重载全局 `config.toml` 和工作区 `policy.toml`；后端及镜像设置需重启 daemon
 - **容量与数量阈值告警** — 任一工作区快照数超 1000 或文件系统使用率超 90% 时统一告警
 
 将健康检查间隔设为零会关闭周期诊断；daemon 仍会刷新 advisory 缓存。参见
-[CLI 配置](../../docs/user-guide/zh/ws-ckpt/index.md#cli-配置)。
+[CLI 配置](../../docs/user-guide/zh/ws-ckpt/configuration.md#cli-配置)。
 
 通过 OpenClaw 或 Hermes 插件成功回滚后，仅跳过被恢复工作区在本轮结束时的自动检查点，
 无论回滚使用工作区 ID 还是注册路径。
@@ -70,11 +70,14 @@ make build
 ./build-rpm.sh
 
 # 安装
-sudo rpm -ivh ~/rpmbuild/RPMS/x86_64/ws-ckpt-*.rpm
+sudo yum install /absolute/path/to/matching-rpms/*.rpm
 
 # 启动服务
 sudo systemctl start ws-ckpt
 ```
+
+RPM 产物位于组件目录的 `rpmbuild/RPMS/<arch>/`，不是 `~/rpmbuild/`。
+上面的安装路径应替换为只含本次构建、匹配 version/release 的 RPM 集合目录。
 
 ### 基本用法
 
@@ -102,7 +105,7 @@ ws-ckpt delete --workspace ~/my-workspace -s feature
 
 Hermes 的 `ws-ckpt-list` 工具也支持用 `{"limit":20}` 获取一页，再用
 `{"limit":20,"cursor":"<next_cursor>"}` 继续。仅在 `next_cursor:null` 时结束；
-`{}` 仍返回完整表格。详见[用户指南](../../docs/user-guide/zh/ws-ckpt/index.md#hermes-快照列表分页)。
+`{}` 仍返回完整表格。详见[用户指南](../../docs/user-guide/zh/ws-ckpt/framework-integration.md#hermes-快照列表分页)。
 
 ```bash
 # 列出工作区所有快照
@@ -134,7 +137,7 @@ cleanup 中断后，重启会清除普通缺失快照记录，并将恢复孤儿
 用 `ws-ckpt list -w <workspace> --orphans --format json` 查询，再用
 `ws-ckpt delete -w <workspace> -s <complete-id> --force` 删除确认不再需要的快照。
 delete 不再接受前缀。缺失的 pinned 快照和 guarded evidence 保留 unavailable 状态；
-删除缺失目标返回 `SnapshotNotFound`。请同步升级 CLI 和 daemon。详见[快照恢复](../../docs/user-guide/zh/ws-ckpt/index.md#cleanup-中断后的快照恢复)。
+删除缺失目标返回 `SnapshotNotFound`。请同步升级 CLI 和 daemon。详见[快照恢复](../../docs/user-guide/zh/ws-ckpt/troubleshooting.md#cleanup-中断后的快照恢复)。
 
 ### 恢复中断的初始化
 
@@ -146,7 +149,7 @@ delete 不再接受前缀。缺失的 pinned 快照和 guarded evidence 保留 u
 避免阻断下一次 `init`。若已注册工作区的子卷被外部删除，使用
 `ws-ckpt unregister -w <workspace> --force` 解除悬空注册；该操作不恢复数据，
 会保留快照和备份。两条命令的 `--force` 都仅跳过交互确认。
-详见[恢复说明](../../docs/user-guide/zh/ws-ckpt/index.md#恢复中断的初始化与悬空注册)。
+详见[恢复说明](../../docs/user-guide/zh/ws-ckpt/troubleshooting.md#恢复中断的初始化与悬空注册)。
 
 ### 状态与配置
 
@@ -192,7 +195,7 @@ ws-ckpt reload
 旧快照不再可见，启动可能清除未 pinned 的索引记录；切回不会恢复，残留子卷会作为 pinned 的
 恢复孤儿重新出现。修改前请备份状态和数据。
 `daemon --mount-path` 仅配置 BtrfsLoop。
-详见[存储后端选择](../../docs/user-guide/zh/ws-ckpt/index.md#存储后端选择)。
+详见[存储后端选择](../../docs/user-guide/zh/ws-ckpt/configuration.md#存储后端选择)。
 
 ## 命令总览
 
@@ -201,12 +204,12 @@ ws-ckpt reload
 | `init` | 初始化工作区 |
 | `checkpoint` | 创建快照检查点 |
 | `rollback` | 预览或回滚到指定快照 |
-| `delete` | 删除工作区或单个快照 |
+| `delete` | 删除指定快照；不删除工作区 |
 | `list` | 列出工作区所有快照 |
 | `diff` | 查看两个快照间的文件变更 |
 | `cleanup` | 手动清理旧快照 |
 | `status` | 查看守护进程和工作区状态 |
-| `config` | 查看或修改 daemon 配置（写入 `/etc/ws-ckpt/config.toml`） |
+| `config` | 查看概览，或通过 `-g` 修改全局配置、通过 `-w` 修改工作区保留策略 |
 | `reload` | 通知 daemon 重新加载 `config.toml` |
 | `recover` | 将工作区恢复为普通目录，或还原中断初始化的备份 |
 | `unregister` | 仅在子卷丢失时解除注册，保留快照和备份 |
@@ -214,7 +217,7 @@ ws-ckpt reload
 
 安装 ws-ckpt 插件需要 OpenClaw >= 2026.4.24，以支持回合结束自动快照。独立安装器无法安全更新工具 allowlist 时会中止安装。卸载时，OpenClaw >= 2026.2.13 且具备安全写入能力即可清理配置。
 
-Hermes 插件启用和禁用调用设有超时，避免运行时无响应导致本地安装或清理一直阻塞；恢复步骤见[插件安装](../../docs/user-guide/zh/ws-ckpt/index.md#插件安装)。
+Hermes 插件启用和禁用调用设有超时，避免运行时无响应导致本地安装或清理一直阻塞；恢复步骤见[插件安装](../../docs/user-guide/zh/ws-ckpt/framework-integration.md#插件安装)。
 
 ## 组件
 
@@ -223,11 +226,12 @@ Hermes 插件启用和禁用调用设有超时，避免运行时无响应导致�
 | Daemon | 基本完成 | 在 root 权限在运行，实际操作文件系统 |
 | CLI | 基本完成 | init / checkpoint / rollback / delete / list / diff / cleanup / status / config / plugin |
 | plugin | 基本完成 | OpenClaw / Hermes 插件，自动 checkpoint/rollback |
-| skills | 初版 | `src/skills/ws-ckpt/SKILL.md` 初版完成，目前仅适配openclaw |
+| skills | 已提供 | `src/skills/ws-ckpt/SKILL.md` 通过 CLI 操作，可供支持该格式的 Agent 使用 |
 
 ## OpenClaw Skill
 
-ws-ckpt 提供了一个配套 [OpenClaw](https://github.com/alibaba/anolisa) 的 skill 定义，位于 `src/skills/ws-ckpt/SKILL.md`。
+ws-ckpt 提供了一个配套 skill 定义，位于 `src/skills/ws-ckpt/SKILL.md`。
+它通过 CLI 操作，不限于 OpenClaw；Hermes 安装器在没有插件 bundle 时也可安装此 skill。
 
 如需从源码手动安装，可将目录复制到 OpenClaw skill 路径下：
 
