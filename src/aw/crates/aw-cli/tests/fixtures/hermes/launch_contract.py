@@ -85,6 +85,134 @@ class LaunchTests(unittest.TestCase):
                 self.assertEqual(output, original if mode == "best_effort" else aw_result.WITHHELD)
         self.assertEqual(len(payload["tool_input"]["content"]), 1024 * 1024)
 
+    def test_before_plan_skips_unselected_large_tools_and_preserves_guards(self):
+        from aw_hermes_launch import aw_result
+
+        invoked = []
+        hook = {"event": "tool.before", "step": "$aw.dispatch", "on_error": "block", "timeout": 59}
+        binding = SimpleNamespace(
+            before=[(hook, None)],
+            before_plan={"budget_ms": 55000, "groups": [], "replacement": False, "observe": False},
+            final_result=False, scope="child", launch={"binding": "root"},
+            check=lambda: None,
+            invoke=lambda *args: (invoked.append(args), {"returncode": 0}),
+        )
+        resolve = lambda _values: binding
+        large_write = {"tool_name": "write_file", "args": {"content": "x" * (1024 * 1024)}}
+        self.assertFalse(aw_result.guards_before(binding, "write_file"))
+        self.assertIsNone(aw_result.before_binding(resolve, large_write))
+        self.assertEqual(invoked, [])
+
+        binding.before_plan = {
+            "budget_ms": 55000,
+            "groups": [[{
+                "id": "sec-core.shell_scan.shell-scan",
+                "on_error": "block",
+                "result_policy": {
+                    "event_tools": ["*"],
+                    "step_tools": ["native:hermes:terminal"],
+                    "replaces_result": False,
+                },
+            }]],
+            "replacement": False,
+            "observe": False,
+        }
+        self.assertFalse(aw_result.guards_before(binding, "write_file"))
+        self.assertIsNone(aw_result.before_binding(resolve, large_write))
+        self.assertEqual(invoked, [])
+        self.assertTrue(aw_result.guards_before(binding, "terminal"))
+        self.assertIs(aw_result.before_binding(resolve, {"tool_name": "terminal", "args": {"command": "ls"}}), binding)
+
+        binding.before_plan = {
+            "budget_ms": 55000,
+            "groups": [[{
+                "id": "sec-core.shell_scan.shell-scan",
+                "on_error": "report",
+                "result_policy": {
+                    "event_tools": ["*"],
+                    "step_tools": ["native:hermes:terminal"],
+                    "replaces_result": False,
+                    "best_effort": True,
+                },
+            }]],
+            "replacement": False,
+            "observe": False,
+            "shadow": {
+                "event_tools": ["*"],
+                "step_tools": ["native:hermes:write_file"],
+                "only": True,
+            },
+        }
+        self.assertFalse(aw_result.guards_before(binding, "terminal"))
+        self.assertFalse(aw_result.guards_before(binding, "write_file"))
+        self.assertFalse(aw_result.binding_action(binding, "read_file"))
+        self.assertEqual(aw_result.binding_action(binding, "write_file"), "report")
+        self.assertIsNone(aw_result.before_binding(resolve, {"tool_name": "write_file", "args": {}}))
+        self.assertEqual(len(invoked), 1)
+
+    def test_static_before_settles_all_steps_for_a_selected_tool(self):
+        self.version.commit = self.data["revision"]
+        first = dict(self.data["hooks"][0], step_tools=["terminal"])
+        self.data["hooks"] = [first, dict(first, step="write", step_tools=["write_file"])]
+        shell = sys.modules["agent.shell_hooks"]
+        shell._serialize_payload = lambda event, values: values
+        calls = []
+        shell._spawn = lambda spec, payload: calls.append(spec.command)
+        shell._evaluate_result = lambda spec, response: None
+        self.register()
+        for _, callback in self.hooks:
+            self.assertIsNone(callback(tool_name="read_file"))
+        self.assertEqual(calls, [])
+        for _, callback in self.hooks:
+            self.assertIsNone(callback(tool_name="terminal"))
+        self.assertEqual([cmd.split("--step ")[1].split()[0] for cmd in calls], ["test", "write"])
+
+    def test_reloadable_before_uses_the_current_request_and_native_receipt(self):
+        from aw_hermes_launch import aw_skill
+        self.version.commit = self.data["revision"]
+        self.data["reloadable"] = True
+        self.data["hooks"][0]["step"] = "$aw.dispatch"
+        shell = sys.modules["agent.shell_hooks"]
+        session = sys.modules["_aw_hermes_session"]
+        session.skills = aw_skill
+        runtime = SimpleNamespace(before_plan={"groups": [], "observe": False})
+        session.reload_runtime = runtime
+        calls = []
+        large = {"content": "x" * (5 * 1024 * 1024)}
+        def spawn(spec, values):
+            calls.append((spec.command, values))
+            if values["args"] is large:
+                return {"returncode": 2, "stdout": '{"action":"block"}'}
+            return {"returncode": 0, "stdout": '{"aw_skill_check":null}'}
+        shell._serialize_payload = lambda event, values: values
+        shell._spawn = spawn
+        shell._evaluate_result = lambda spec, response: ({"action": "block"}
+                                                         if response["returncode"] else None)
+        self.register()
+        before = self.hooks[0][1]
+        ids = {"session_id": "s", "tool_call_id": "c", "api_request_id": "r"}
+        self.assertIsNone(before(tool_name="write_file", args=large, **ids))
+        self.assertEqual(len(calls), 1)
+        command, frame = calls.pop()
+        self.assertIn("--close-event true", command)
+        self.assertEqual(frame["args"], {})
+        self.assertEqual({k: frame[k] for k in ids}, ids)
+        policy = {"step_tools": ["terminal"]}
+        runtime.before_plan = {"groups": [[{"result_policy": policy}]]}
+        self.assertIsNone(before(tool_name="write_file", args=large))
+        self.assertFalse(calls)
+        self.assertIsNone(before(tool_name="terminal", args={}))
+        self.assertEqual(before(tool_name="terminal", args=large), {"action": "block"})
+        for plan, tool in [
+            ({"observe": True, **runtime.before_plan}, "write_file"),
+            ({"groups": [[{"result_policy": {**policy, "best_effort": True}}]]}, "terminal"),
+            ({"groups": [[{}]], "shadow": {"only": True, "step_tools": ["terminal"]}}, "terminal"),
+        ]:
+            runtime.before_plan = plan
+            with self.assertLogs(level="WARNING"):
+                self.assertIsNone(before(tool_name=tool, args=large))
+            self.assertIs(calls[-1][1]["args"], large)
+
     def register(self) -> None:
         self.path.write_text(json.dumps(self.data))
         self.path.chmod(0o600)

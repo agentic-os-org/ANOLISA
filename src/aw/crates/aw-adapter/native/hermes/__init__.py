@@ -98,6 +98,13 @@ def register(ctx: Any) -> None:
     if Path.cwd().resolve() != Path(launch["cwd"]):
         raise ValueError("AW Hermes launch working directory changed")
 
+    before_hooks = [hook for hook in launch["hooks"] if hook["event"] == "tool.before"]
+
+    def route(name):
+        runtime = getattr(session, "reload_runtime", None)
+        return aw_result.before_action(before_hooks, name, runtime.before_plan if runtime else None)
+
+    session.guards_before = lambda name: route(name) == "block"
     callbacks = []
     seen = set()
     for hook in launch["hooks"]:
@@ -139,6 +146,8 @@ def register(ctx: Any) -> None:
                 spec, lambda response, result: _record_input(response, result, session)
             ) if launch.get("reloadable")
                         else session.skills.callback(callback, hook))
+        if event == "tool.before":
+            callback = _before_callback(callback, route, session, spec)
         callbacks.append((native_event, callback))
 
     # Hermes owns callback order, tool concurrency, timeout handling and the
@@ -183,6 +192,27 @@ def _lifecycle_callback(event: str, command: list[str], timeout: int) -> Any:
     return callback
 
 
+def _before_callback(invoke, route, session, spec):
+    def callback(**values):
+        action = route(values.get("tool_name"))
+        if action == "block":
+            return invoke(**values)
+        runtime = getattr(session, "reload_runtime", None)
+        empty = runtime is not None and runtime.before_plan is not None and not runtime.before_plan["groups"]
+        if action == "report":
+            try:
+                result = invoke(**values)
+                if result is None:
+                    return None
+            except Exception:
+                pass
+            aw_result.LOG.warning("AW Hermes tool observation unavailable")
+        if empty:
+            aw_result.close_empty(spec, values)
+        return None
+    return callback
+
+
 def _input_callback(spec: Any, session: Any) -> Any:
     def callback(**kwargs: Any) -> Any:
         from agent.shell_hooks import _evaluate_result, _serialize_payload, _spawn
@@ -194,6 +224,8 @@ def _input_callback(spec: Any, session: Any) -> Any:
 
 
 def _record_input(response: Any, result: Any, session: Any) -> None:
+    if response and response.get("stderr"):
+        aw_result.LOG.warning("AW Hermes pre-tool callback reported a diagnostic")
     if isinstance(result, dict) and result.get("action") == "modify":
         raw = json.loads(response["stdout"])
         if response["returncode"] == 0 and raw.get("aw_checked_input") is True:

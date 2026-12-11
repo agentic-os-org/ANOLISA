@@ -138,8 +138,6 @@ def main() -> None:
             original_discovery(force=force)
     rewrite_error = "Hermes tool argument modification is unsupported with AW before callbacks"
 
-    before = any(hook["event"] == "tool.before" for hook in launch["hooks"])
-
     @contextmanager
     def guarded_hooks() -> Any:
         nonlocal executing
@@ -152,17 +150,17 @@ def main() -> None:
             with manager._discovery_lock:
                 executing -= 1
 
-    def directives(*values: Any, **options: Any) -> plugins._PreToolCallDirective:
+    def directives(tool_name: str, *values: Any, **options: Any) -> plugins._PreToolCallDirective:
         with guarded_hooks():
             cell = {}
             token = session.rewritten_input.set(cell)
             try:
-                details = original_directives(*values, **options)
+                details = original_directives(tool_name, *values, **options)
                 checked = cell.get("input")
             finally:
                 session.rewritten_input.reset(token)
             # Only an AW response checked by every before policy may change input.
-            if (before and details.modified_args is not None and
+            if (details.modified_args is not None and session.guards_before(tool_name) and
                     (checked is None or json.dumps(details.modified_args, sort_keys=True) != checked)):
                 return plugins._PreToolCallDirective(
                     action="block", message=details.message if details.action == "block" else
@@ -176,11 +174,12 @@ def main() -> None:
         with guarded_hooks(), (skills.invocation(tool_name, arguments, dynamic=launch.get("reloadable", False)) if skills else nullcontext()):
             # Freeze JSON values before middleware, including nested mutations and
             # type changes that Python equality would treat as unchanged.
-            inspected = json.dumps(arguments, sort_keys=True) if before else None
+            guarded = session.guards_before(tool_name)
+            inspected = json.dumps(arguments, sort_keys=True) if guarded else None
 
             def dispatch(effective: dict[str, Any]) -> Any:
                 require_hooks()
-                if before:
+                if guarded:
                     from tools.registry import tool_error
                     if not _json_native(effective):
                         return tool_error("Hermes tool arguments contain unsupported JSON values")

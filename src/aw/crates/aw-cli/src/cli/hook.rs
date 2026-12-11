@@ -54,10 +54,11 @@ pub(super) fn callback(args: &Arguments) -> Exit {
 }
 
 fn invoke(args: &Arguments, adapter: &dyn Adapter) -> Result<Exit> {
-    if args
-        .flags
-        .get("--step")
-        .is_some_and(|step| step == aw_adapter::reload::DISPATCH)
+    if !args.flags.contains_key("--close-event")
+        && args
+            .flags
+            .get("--step")
+            .is_some_and(|step| step == aw_adapter::reload::DISPATCH)
     {
         return emit(super::dispatch::invoke(args, adapter)?);
     }

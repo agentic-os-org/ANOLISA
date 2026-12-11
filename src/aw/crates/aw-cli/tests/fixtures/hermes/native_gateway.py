@@ -108,7 +108,7 @@ class GatewayTests(NativeFixture):
         ])
 
     def bind_gateway(self, steps, *, replace_result=False, skill_check=False,
-                     turn_run=None, prime_only=False, missing_hook=None):
+                     turn_run=None, prime_only=False, missing_hook=None, reloadable=False):
         try:
             from hermes_cli.gateway_agent import GatewayAgent  # noqa: F401
         except ImportError:
@@ -117,6 +117,7 @@ class GatewayTests(NativeFixture):
         launch = self.launch(steps)
         config = json.loads(launch.read_text())
         config["revision"] = "a" * 40
+        config["reloadable"] = reloadable
         if skill_check:
             config["hooks"][0]["skill_check"] = True
         if replace_result:
@@ -180,6 +181,17 @@ class GatewayTests(NativeFixture):
         self.assertEqual(receipt["hooks"], len(steps))
         self.gateway_rpc, self.gateway_manager, self.gateway_receipt = rpc, manager, receipt
         return hooks, middleware
+
+    def test_primed_reloadable_turn_uses_its_plan_and_closes_the_empty_correlation(self):
+        hooks, _ = self.bind_gateway([("tool.before", "$aw.dispatch")], reloadable=True)
+        result = hooks["pre_tool_call"](tool_name="write_file", args={"content": "x" * (5 << 20)},
+                                        session_id="session", api_request_id="request", tool_call_id="call")
+        self.assertIsNone(result)
+        plans, close = map(json.loads, self.trace.read_text().splitlines())
+        self.assertEqual(plans["scope"], "tool-plans")
+        self.assertEqual(close["close"], "true")
+        self.assertEqual(close["payload"]["tool_input"], {})
+        self.assertEqual(close["payload"]["extra"]["tool_call_id"], "call")
 
     def test_before_blocks_modified_execution_and_after_replaces_result(self):
         hooks, middleware = self.bind_gateway([
