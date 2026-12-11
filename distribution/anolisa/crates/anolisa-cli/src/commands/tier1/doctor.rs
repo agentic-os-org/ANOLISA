@@ -459,7 +459,10 @@ fn diagnose_from_view(
             // this is the observed row `status` reports — not a missing
             // component, and `install` is not the exit.
             Some(observed) => {
-                let mut diagnosed = observed_component(&observed, view.writable.scope);
+                let scope = view.writable.scope;
+                let prefix =
+                    (scope == StateScope::System).then_some(view.writable.layout.prefix.as_path());
+                let mut diagnosed = observed_component(&observed, scope, prefix);
                 // `ActiveOnly` selection hides quarantined records, so an empty
                 // component list does not mean state is silent. A record awaiting
                 // recovery outranks the healthy RPM fact: reporting only the
@@ -534,12 +537,17 @@ fn installation_scope_for_root(scope: StateScope) -> InstallationScope {
 /// record means nothing to mutate and no state path to cite, while rpmdb
 /// supplies the scope and version. An observed package is a healthy host fact,
 /// so it raises no finding — recording it is `adopt`'s job, not a repair.
-fn observed_component(observed: &ObservedRpm, scope: StateScope) -> DoctorComponent {
+fn observed_component(
+    observed: &ObservedRpm,
+    scope: StateScope,
+    prefix: Option<&Path>,
+) -> DoctorComponent {
     DoctorComponent {
         name: observed.component.clone(),
         status: "ok".to_string(),
         scope: scope.label().to_string(),
         remediation_scope: scope,
+        remediation_prefix: prefix.map(Path::to_path_buf),
         active: false,
         mutable_by_current_invocation: false,
         shadowed_by: None,
@@ -592,6 +600,7 @@ fn add_quarantine_finding(component: &mut DoctorComponent, quarantined: &Quarant
     ));
     component.fix_plan.push(component_suggestion(
         component.remediation_scope,
+        component.remediation_prefix.as_deref(),
         "repair_component",
         "repair",
         &component.name,
@@ -599,6 +608,7 @@ fn add_quarantine_finding(component: &mut DoctorComponent, quarantined: &Quarant
     ));
     component.fix_plan.push(component_suggestion(
         component.remediation_scope,
+        component.remediation_prefix.as_deref(),
         "forget_component",
         "forget",
         &component.name,
@@ -706,7 +716,7 @@ pub(super) fn observed_projection_for_conformance(
     observed: &ObservedRpm,
     scope: StateScope,
 ) -> DoctorConformanceProjection {
-    let mut component = observed_component(observed, scope);
+    let mut component = observed_component(observed, scope, None);
     component.status = component_status(&component);
     DoctorConformanceProjection {
         name: component.name,
@@ -3387,12 +3397,28 @@ mod tests {
         assert_eq!(finding.severity, FindingSeverity::Error);
         assert_eq!(finding.source, "state");
         assert!(finding.message.contains("no provenance evidence"));
-        let actions: Vec<&str> = component
+        let recovery: Vec<_> = component
             .fix_plan
             .iter()
-            .map(|fix| fix.action.as_str())
+            .map(|fix| (fix.action.as_str(), fix.command.as_deref()))
             .collect();
-        assert_eq!(actions, ["repair_component", "forget_component"]);
+        assert_eq!(
+            recovery,
+            [
+                (
+                    "repair_component",
+                    Some(
+                        "sudo anolisa --install-mode system repair os-skills --prefix '/tmp/anolisa-system'"
+                    )
+                ),
+                (
+                    "forget_component",
+                    Some(
+                        "sudo anolisa --install-mode system forget os-skills --prefix '/tmp/anolisa-system'"
+                    )
+                )
+            ]
+        );
     }
 
     /// The migration path that produces the quarantine: a v4 record carrying no
