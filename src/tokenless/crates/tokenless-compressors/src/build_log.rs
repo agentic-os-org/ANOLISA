@@ -3,6 +3,7 @@
 //! Preserve diagnostics and unknown content while compacting recognized layout and retrievable progress.
 
 mod build_steps;
+mod cargo_jsonl;
 mod classify;
 mod ctest;
 mod gradle;
@@ -113,6 +114,12 @@ impl BuildLogCompressor {
     #[must_use]
     pub fn detect(input: &str) -> bool {
         detect_log(input).route.is_some()
+    }
+
+    /// Recognizes Cargo's native artifact stream before generic JSON dispatch.
+    #[must_use]
+    pub fn detect_cargo_jsonl(input: &str) -> bool {
+        cargo_jsonl::detect(input)
     }
 
     /// Builds the smallest valid build-log candidate under the recovery policy.
@@ -415,6 +422,7 @@ fn render_marker(
 #[derive(Debug, Clone, Copy)]
 enum Stage1Selection {
     Pnpm,
+    CargoJsonl,
     Maven,
     Gradle,
     Ctest,
@@ -457,6 +465,7 @@ fn has_scoped_compacted_header(lines: &[&str]) -> bool {
     scope::is_any_compacted(
         lines,
         &[
+            cargo_jsonl::HEADER,
             gradle::HEADER,
             ctest::HEADER,
             build_steps::CMAKE_HEADER,
@@ -476,6 +485,10 @@ fn plan_stage1(
     mode: BuildLogMode,
 ) -> Stage1Plan {
     match route {
+        DetectedRoute::Stage1(Stage1Selection::CargoJsonl) => Stage1Plan {
+            layouts: cargo_jsonl::plan(lines, diagnostic_mask),
+            residual: ResidualPolicy::KeepResidual,
+        },
         DetectedRoute::Stage1(Stage1Selection::Pnpm) => {
             let plan = pnpm::plan(lines);
             let mut layouts = plan.layouts;
@@ -715,6 +728,8 @@ fn detect_log_with_mode(input: &str, mode: BuildLogMode) -> DetectedLog {
     }
     let route = if pnpm::detect(&sample) {
         Some(DetectedRoute::Stage1(Stage1Selection::Pnpm))
+    } else if cargo_jsonl::detect(input) {
+        Some(DetectedRoute::Stage1(Stage1Selection::CargoJsonl))
     } else if maven {
         Some(DetectedRoute::Stage1(Stage1Selection::Maven))
     } else if gradle {

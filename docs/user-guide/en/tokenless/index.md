@@ -653,6 +653,14 @@ Recognized successful CTest output compacts contiguous non-failing test-progress
 
 `***Failed`, `***Timeout`, `***Exception: ...`, `***Not Run`, assertion failures, unpaired `Start` lines, `\t`-indented `The following tests FAILED:` / `did not run:` summaries, CRLF-only output, non-SGR control characters, Markdown-fenced snippets, and blocks without net character and estimated-token savings remain verbatim. If no CTest layout edits apply, command/exit-anchored logs can still use retrievable `Generic` progress reduction when Stash and recovery are available; Tool Errors keep their original output unless the host supplies `exit_code` (opting into Level E1 passthrough or fact-guarded Level E2 compression), and PreTool RTK rewriting is unchanged.
 
+### Cargo JSON build output
+
+PostTool can share repeated `profile` objects in native Cargo `compiler-artifact` records emitted by `--message-format=json`. The lossless `build_log_reduction` operation keeps package IDs, artifact paths, compiler diagnostics, and other Cargo messages in their original order. It uses no Stash or recovery channel.
+
+A compact block starts with `Cargo artifact profiles (1-based profile IDs): ` followed by a JSON dictionary with `rows` and `profiles`. To restore the original JSONL, remove the header and replace each numeric `profile` in a `compiler-artifact` record in the next `rows` lines with the raw JSON object at that position in `profiles`. Preserve the literal spelling of that object. Other fields and line endings remain as written.
+
+A block can contain up to 256 complete rows and 64 KiB of input. PostTool applies it only when the host accepts text replacement and the block saves both bytes and estimated tokens. Failed commands require a host-provided `exit_code`.
+
 ### CMake and Ninja build output
 
 Recognized successful Ninja (`[k/N] <action>`) and non-verbose CMake Unix Makefiles (`[PPP%] <action>`) build-progress output compacts contiguous compilation, linking, symlink, target-completion, code-generation, and Qt AutoMOC/UIC/RCC lines through the existing PostTool content route under `build_log_reduction` (`lossless`), without requiring recovery or writing to Stash. A compact block starts with `CMake/Ninja templates (id<TAB>fields; interleave with literals): ` and a JSON header of template literals and row count; interleaving each row's step or percentage field and target stem with its literal template restores every step, dynamic `/total`, space-padded percentage, target path, and extension suffix in order after SGR color cleanup.

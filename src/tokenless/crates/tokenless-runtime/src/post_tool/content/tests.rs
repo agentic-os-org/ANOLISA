@@ -209,6 +209,21 @@ fn detects_search_results() {
 }
 
 #[test]
+fn cargo_jsonl_artifacts_are_distinguished_from_json_documents() {
+    let artifact = concat!(
+        r#"{"reason":"compiler-artifact","package_id":"cargo-demo","profile":{},"filenames":["target/demo"]}"#,
+        "\n"
+    );
+    let finished = "{\"reason\":\"build-finished\",\"success\":true}\n";
+    assert_eq!(detect(artifact), ContentType::Json);
+    assert_eq!(
+        detect(&format!("{artifact}{finished}")),
+        ContentType::BuildLog
+    );
+    assert_eq!(detect(&finished.repeat(3)), ContentType::Json);
+}
+
+#[test]
 fn detects_build_log() {
     let cargo = "   \u{1b}[1m\u{1b}[32mCompiling\u{1b}[0m serde v1.0.229\n\
                  warning: unused variable: `seam`\n\

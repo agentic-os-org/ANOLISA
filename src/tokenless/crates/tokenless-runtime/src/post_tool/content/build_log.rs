@@ -5,3 +5,7 @@ use tokenless_compressors::BuildLogCompressor;
 pub(super) fn is_build_log(scan: &str) -> bool {
     BuildLogCompressor::detect(scan)
 }
+
+pub(super) fn is_cargo_jsonl(scan: &str) -> bool {
+    BuildLogCompressor::detect_cargo_jsonl(scan)
+}

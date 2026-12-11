@@ -156,8 +156,11 @@ impl PostToolPipeline {
             && (config.force_json
                 || content_type == ContentType::Json
                 || is_wrapped_structured_json(&request.content));
-        let build_log_candidate =
-            !protect_search_output && content_type == ContentType::BuildLog && shell_output;
+        let build_log_candidate = !protect_search_output
+            && content_type == ContentType::BuildLog
+            && shell_output
+            && (request.capabilities.replace_with_text
+                || !BuildLogCompressor::detect_cargo_jsonl(&request.content));
         let tabular_candidate = !is_error
             && !protect_search_output
             && content_type == ContentType::Tabular

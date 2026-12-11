@@ -15,6 +15,7 @@ regex.workspace = true
 # supplies the concrete backend, so this crate stays free of rusqlite.
 tokenless-ccr = { path = "../tokenless-ccr", default-features = false }
 tokenless-protocol = { path = "../tokenless-protocol" }
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 toon-format.workspace = true
