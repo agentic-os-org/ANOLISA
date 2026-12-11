@@ -959,3 +959,22 @@ def test_unrepresentable_integer_cost_uses_valid_estimate():
     from swe_runner.trace_extraction.openclaw_jsonl import _normalize_usage
 
     assert _normalize_usage({"cost": 10**400, "estimated_cost": 0.0}) == {"cost": 0.0}
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_blank_issue_id_uses_agent_instead_of_next_prompt_field(tmp_path, newline):
+    from swe_runner.trace_extraction.openclaw_jsonl import reconstruct_openclaw_jsonl_session
+
+    path = tmp_path / "agents" / "django__django-12345" / "sessions" / "run.jsonl"
+    path.parent.mkdir(parents=True)
+    prompt = f"Repository: django/django{newline}Issue ID: \t{newline}Base Commit: abc"
+    messages = [
+        {"role": "user", "content": prompt},
+        {"role": "assistant", "content": "done", "usage": {"input": 1}},
+    ]
+    path.write_text("\n".join(json.dumps({"type": "message", "message": msg}) for msg in messages))
+
+    trace = reconstruct_openclaw_jsonl_session(path)
+    assert trace is not None
+    assert trace["issue_id"] == "django__django-12345"
+    assert extract_issue_id(prompt) is None
