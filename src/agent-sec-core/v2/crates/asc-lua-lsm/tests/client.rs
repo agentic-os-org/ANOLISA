@@ -271,6 +271,12 @@ fn prepared(
     client.prepare_apply(&plan).unwrap()
 }
 
+fn rewrite(path: &Path, update: impl FnOnce(&mut serde_json::Value)) {
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    update(&mut value);
+    fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+}
+
 #[test]
 fn pure_preparation_and_native_create_update_delete_keep_the_contract() {
     let subject = Probe::start();
@@ -392,13 +398,6 @@ fn drain_capability_reads_saved_template_evidence_only() {
         DrainCapability::Supported
     );
     assert_eq!(kernel.calls.lock().unwrap().len(), calls);
-
-    fn rewrite(path: &Path, update: impl FnOnce(&mut serde_json::Value)) {
-        let mut value: serde_json::Value =
-            serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        update(&mut value);
-        fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
-    }
 
     // Receipts written before template revisions were recorded are older.
     rewrite(&receipt, |value| {
