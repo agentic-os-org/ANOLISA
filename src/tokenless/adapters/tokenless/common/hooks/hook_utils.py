@@ -505,8 +505,15 @@ def secure_write_text(path: str, content: str) -> None:
         f.write(content)
 
 
+def normalize_id(value: object) -> str:
+    """Coerce optional host identifier fields (e.g. JSON null or int) to str."""
+    return value if isinstance(value, str) else ""
+
+
 def _optimization_state_path(agent_id: str, session_id: str, tool_use_id: str) -> str:
-    identity = "\0".join((agent_id, session_id, tool_use_id)).encode()
+    identity = "\0".join(
+        (normalize_id(agent_id), normalize_id(session_id), normalize_id(tool_use_id))
+    ).encode()
     digest = hashlib.sha256(identity).hexdigest()
     return os.path.join(_OPTIMIZATION_STATE_DIR, digest)
 
@@ -638,11 +645,13 @@ def _attribution(
     tool_use_id: str = "",
 ) -> dict:
     """Build the shared Protocol v2 attribution object."""
-    value = {"agent_id": agent_id}
-    if session_id:
-        value["session_id"] = session_id
-    if tool_use_id:
-        value["tool_use_id"] = tool_use_id
+    value = {"agent_id": normalize_id(agent_id)}
+    sid = normalize_id(session_id)
+    tid = normalize_id(tool_use_id)
+    if sid:
+        value["session_id"] = sid
+    if tid:
+        value["tool_use_id"] = tid
     return value
 
 

@@ -12,6 +12,7 @@ from hook_utils import (
     build_pre_tool_request,
     consume_output_optimization,
     mark_rtk_optimized,
+    normalize_id,
     resolve_binary,
     run_compress,
     skip,
@@ -64,8 +65,8 @@ def pre_tool(
     if not isinstance(command, str) or not command:
         skip()
 
-    session_id = input_data.get("session_id", "")
-    tool_use_id = adapter.tool_call_id(input_data)
+    session_id = normalize_id(input_data.get("session_id"))
+    tool_use_id = normalize_id(adapter.tool_call_id(input_data))
     if not tool_use_id:
         skip()
 
@@ -120,8 +121,8 @@ def post_tool(adapter: ModuleType, agent_id: str) -> None:
         warn("PostToolUse payload is not a JSON object. Passing through unchanged.")
         skip()
     data = adapter.prepare_input(data)
-    session_id = data.get("session_id", "")
-    call_id = adapter.tool_call_id(data)
+    session_id = normalize_id(data.get("session_id"))
+    call_id = normalize_id(adapter.tool_call_id(data))
     try:
         optimization = consume_output_optimization(agent_id, session_id, call_id)
     except OSError as error:
