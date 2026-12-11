@@ -452,6 +452,11 @@ Analysis can run during recording and reads only numbered traces whose contents 
 been written and closed. On filesystems without hard links, run the same version of
 the recorder across concurrent writers so they share the same reservation protocol.
 
+When using run metadata, an explicit `--openclaw-profiles-dir` takes precedence
+over recorded per-profile directory paths. Use it to collect relocated or
+replacement profiles while retaining the recorded session identity selection.
+Without the override, recorded profile directories remain authoritative.
+
 Analyze existing traces:
 
 ```bash
