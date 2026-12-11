@@ -935,3 +935,27 @@ class TestTraceAnalysis:
         assert detail_dir.exists()
         assert not stale_file.exists()
         assert (detail_dir / "astropy__astropy-1.csv").exists()
+
+
+@pytest.mark.parametrize("invalid", [True, float("inf"), float("nan")])
+def test_usage_skips_invalid_numbers_before_valid_aliases(invalid):
+    from swe_runner.trace_extraction.openclaw_jsonl import _normalize_usage
+
+    usage = _normalize_usage(
+        {"input": invalid, "input_tokens": 17, "cost": invalid, "estimatedCost": 0.25}
+    )
+    assert usage == {"input_tokens": 17, "cost": 0.25}
+
+
+def test_usage_overflow_does_not_break_trace_export():
+    from swe_runner.trace_extraction.openclaw_jsonl import _normalize_usage
+
+    usage = _normalize_usage(json.loads('{"input":1e400,"output":3,"cost":1e400}'))
+    assert usage == {"input_tokens": 0, "output_tokens": 3}
+    json.dumps(usage, allow_nan=False)
+
+
+def test_unrepresentable_integer_cost_uses_valid_estimate():
+    from swe_runner.trace_extraction.openclaw_jsonl import _normalize_usage
+
+    assert _normalize_usage({"cost": 10**400, "estimated_cost": 0.0}) == {"cost": 0.0}
