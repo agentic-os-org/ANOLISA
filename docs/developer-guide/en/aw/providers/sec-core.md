@@ -193,14 +193,22 @@ The bridge still leaves daemon startup and shutdown to the external owner.
 aw-provider-sec-core --cli ABSOLUTE_PATH --socket ABSOLUTE_PATH --wait-for-backend
 ```
 
-Pass `--transport daemon` (default `cli`) to execute `scan_code`, `scan_prompt`, `scan_user_input`, `scan_tool_input`, `scan_tool_output`, and `check_final_tool_output` directly over the local sec-core V2 daemon socket (`SO_PEERCRED` UID 0 check, strict `DaemonRequest` / `TraceCarrierV1` `version: 1` framing, and zero retries). When `--transport daemon` is used without `--cli`, `describe` omits `check_skill` and `sandbox_bash` so Host preparation rejects policies that require either operation at admission time; switch back to `--transport cli` to roll back.
+Use `--transport daemon` to send `scan_code`, `scan_prompt` and the four PII
+operations directly to the local sec-core V2 socket. The Provider checks
+`SO_PEERCRED` UID 0 before each exchange and uses strict `DaemonRequest`
+and `TraceCarrierV1` (`version: 1`) framing. Without `--cli`, daemon mode omits
+`check_skill` and `sandbox_bash` from `describe`. The Host rejects policies
+that require either operation. Use `--transport cli` to restore the default.
 
-Discovery, configuration validation and `observe_tool` do not wait. A scan or
-Skill check waits only while the configured socket is absent, within the same
-invocation budget used by the actual check. Socket appearance does not prove
-health or a safe verdict: `--transport cli` still relies on the public CLI, while
-`--transport daemon` verifies `SO_PEERCRED` UID `0` directly before exchanging one
-strict V2 `DaemonRequest` frame. Neither mode retries failed scans.
+For `scan_user_input`, `scan_tool_input`, `scan_tool_output` and
+`check_final_tool_output`, the Provider retries only when the daemon returns
+`scan_busy` before admitting the scan. All attempts and backoff share the
+original scan deadline. Other scan failures and transport errors are final.
+CLI mode does not retry scans.
+
+With `--wait-for-backend`, a scan or Skill check waits only while the socket
+is absent. Waiting and checking share the invocation budget. Discovery,
+configuration validation and `observe_tool` do not wait.
 A missing socket at the deadline, an invalid socket path or a failed check remains
 a Provider error, handled by the configured `on_error` action. Without this flag,
 the existing immediate CLI invocation is unchanged.

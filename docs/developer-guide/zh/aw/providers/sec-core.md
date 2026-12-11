@@ -118,12 +118,19 @@ sec-core 与 Agent 并行启动。受保护工作开始前仍需完成 AW Servic
 aw-provider-sec-core --cli ABSOLUTE_PATH --socket ABSOLUTE_PATH --wait-for-backend
 ```
 
-可传入 `--transport daemon`（默认 `cli`），使 `scan_code`、`scan_prompt`、`scan_user_input`、`scan_tool_input`、`scan_tool_output` 和 `check_final_tool_output` 直接通过本地 sec-core V2 daemon Unix Socket 执行（包含 `SO_PEERCRED` UID 0 校验、严格 `DaemonRequest` / `TraceCarrierV1` `version: 1` 协议帧、单次有界超时且不重试）。当使用 `--transport daemon` 且未提供 `--cli` 时，`describe` 省略 `check_skill` 和 `sandbox_bash`，使依赖任一操作的策略在 Host 准备与准入期即被拒绝；切回 `--transport cli` 即可回退。
+使用 `--transport daemon` 可让 `scan_code`、`scan_prompt` 和四项 PII 操作直接通过
+本地 sec-core V2 socket 执行。Provider 每次通信前都校验 `SO_PEERCRED` UID 0，
+并严格使用 `DaemonRequest` 和 `TraceCarrierV1`（`version: 1`）协议帧。
+daemon 模式下未提供 `--cli` 时，`describe` 省略 `check_skill` 和 `sandbox_bash`，
+Host 在准入时拒绝依赖任一操作的策略。使用 `--transport cli` 可恢复默认模式。
 
-能力发现、配置校验和 `observe_tool` 不等待后端。扫描或 Skill 检查仅在配置的 socket
-尚未出现时等待，等待与实际检查共享本次调用的总预算。socket 出现不代表健康或安全判定：
-`--transport cli` 仍由公开 CLI 验证服务端身份、准备所需能力并执行检查，而 `--transport daemon`
-在发送单帧严格 V2 `DaemonRequest` 前直接校验 `SO_PEERCRED` UID `0`；两种模式均不重试失败扫描。
+对于 `scan_user_input`、`scan_tool_input`、`scan_tool_output` 和
+`check_final_tool_output`，Provider 仅在 daemon 准入扫描前返回 `scan_busy` 时重试。
+所有尝试和退避等待共用原始扫描预算。其他扫描失败和传输错误均不重试。
+CLI 模式不重试扫描。
+
+启用 `--wait-for-backend` 后，扫描或 Skill 检查仅在 socket 尚未出现时等待，
+等待与实际检查共享本次调用的总预算。能力发现、配置校验和 `observe_tool` 不等待后端。
 到期仍无 socket、路径类型错误及实际检查失败均返回 Provider 错误，由已配置的
 `on_error` 处理。未指定该参数时保留原有的直接 CLI 调用方式。
 
