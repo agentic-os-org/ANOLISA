@@ -14,6 +14,7 @@
 //! ```
 
 mod selection;
+pub use selection::shadow_tools;
 pub use selection::{callback_steps, is_shadow, matches_skill_tool, optional_tool_input};
 
 use crate::admission::{matches_tool_selectors, AdapterCapabilities, AdmittedStep, StepExecution};

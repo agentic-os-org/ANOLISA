@@ -19,21 +19,24 @@ class Runtime:
         self.owner = None
         self.key = None
         self.result_plan = None
+        self.before_plan = None
 
     def lifecycle(self, phase: str, key: str = "") -> None:
-        with_result_plan = phase == "request_start" and self.launch.get("final_result", False)
         result = subprocess.run([
             self.launch["binary"], "bridge", "--adapter", "hermes",
             "--binding", self.launch["binding"],
         ], input=json.dumps({"phase": phase, "key": key, "pid": os.getpid(),
-                             "include_result_plan": with_result_plan}).encode(),
+                             "include_tool_plans": phase == "request_start"}).encode(),
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=False)
         if result.returncode != 0:
             self.failed = True
             raise RuntimeError("AW native chat lifecycle failed")
-        if with_result_plan:
-            self.result_plan = json.loads(result.stdout)
+        if phase == "request_start":
+            plans = json.loads(result.stdout)
+            self.before_plan = plans["before_plan"]
+            self.result_plan = plans["result_plan"]
         elif phase == "request_end":
+            self.before_plan = None
             self.result_plan = None
 
     def ready(self) -> None:

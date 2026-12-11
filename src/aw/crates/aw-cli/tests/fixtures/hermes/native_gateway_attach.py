@@ -122,6 +122,34 @@ class GatewayAttachTests(NativeFixture):
                          [("open", str(root)), ("activate", str(binding.scope)),
                           ("close", str(binding.scope))])
 
+    def test_reloadable_turn_forwards_before_and_result_plans(self):
+        workspace = self.root / "workspace-reload"
+        workspace.mkdir()
+        owner = self.attach.Attachment(str(self.root / "aw.json"),
+                                       SimpleNamespace(session_cwd=lambda: str(workspace)), None, None)
+        owner.settled.set()
+        root = self.root / "binding.json"
+        owner.launch = "root-launch", {"cwd": str(self.root), "binding": str(root), "reloadable": True}
+        before_plan = {"budget_ms": 55000, "groups": [], "replacement": False, "observe": False}
+        result_plan = {"budget_ms": 55000, "groups": [], "replacement": False, "observe": False}
+        activate_reply = json.dumps({
+            "binding": {"scope": "updated"},
+            "hooks": [],
+            "before_plan": before_plan,
+            "result_plan": result_plan,
+        }).encode()
+        owner.workspace = Mock(side_effect=[b"receipt", activate_reply, b""])
+        turn = self.attach.Turn(owner, "session", "request", "admission")
+        binding = turn.resolve(lambda path, launch, *_, **kw: SimpleNamespace(
+            path=path, launch=launch, check=lambda: None, **kw))
+        self.assertEqual(binding.before_plan, before_plan)
+        self.assertEqual(binding.result_plan, result_plan)
+        self.assertEqual(json.loads(Path(binding.scope).read_bytes()), {"scope": "updated"})
+        turn.finish()
+        self.assertEqual([call.args[:2] for call in owner.workspace.call_args_list],
+                         [("open", str(root)), ("activate-lifecycle", str(binding.scope)),
+                          ("close", str(binding.scope))])
+
     def test_failed_private_release_does_not_fence_the_next_turn(self):
         owner = self.attach.Attachment(str(self.root / "aw.json"),
                                        SimpleNamespace(session_cwd=lambda: str(self.root)), None, None)

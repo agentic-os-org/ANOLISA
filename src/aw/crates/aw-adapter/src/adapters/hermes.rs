@@ -406,6 +406,7 @@ impl PreparedLaunch for Prepared {
         let mut events = BTreeMap::new();
         let mut hooks = Vec::new();
         let mut submissions = Vec::new();
+        let document = &self.input.document;
         for event in [
             "session.start",
             "input.submit",
@@ -430,15 +431,20 @@ impl PreparedLaunch for Prepared {
                     if let Some(assurance) = &admitted.assurance {
                         hook["assurance"] = json!(assurance);
                     }
-                    if aw_core::routes::optional_tool_input(
-                        &self.input.document,
-                        context.steps,
-                        event,
-                    ) {
+                    if aw_core::routes::optional_tool_input(document, context.steps, event) {
                         hook["optional_tool_input"] = json!(true);
                     }
-                    if event == "tool.after" {
+                    if matches!(event, "tool.before" | "tool.after") {
                         crate::reload::ResultPolicy::from(admitted).write_flat(&mut hook);
+                    }
+                    if event == "tool.before" && step.step_id == selected[0].step_id {
+                        if let Some(shadow) =
+                            aw_core::routes::shadow_tools(document, context.steps, admitted)
+                        {
+                            hook["shadow"] = shadow;
+                        }
+                        hook["observe"] =
+                            json!(adapter::observation_enabled(document, &self.input.target));
                     }
                     if super::sdk_tools::checks_skill_tool(admitted, "hermes", "skill_view") {
                         hook["skill_check"] = json!(true);

@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 from . import aw_result, aw_skill
 from .aw_gateway_lifecycle import (GatewayLifecycle, LIFECYCLE_EVENTS, admission_terminal,
-                                   install_hook_identity, observe_command, register_retirement)
+                                   install_hook_identity, managed_tool_plans, observe_command, register_retirement)
 
 
 _bindings: dict[str, "Binding"] = {}
@@ -114,12 +114,12 @@ def _release(binding: "Binding") -> None:
 
 class Binding:
     def __init__(self, path: str, launch: dict[str, Any], ctx: Any, load: Any,
-                 *, workspace: Path | None = None, scope: str | None = None, lifecycle_hooks=(), result_plan=None):
+                 *, workspace: Path | None = None, scope: str | None = None, lifecycle_hooks=(), before_plan=None, result_plan=None):
         from agent.shell_hooks import ShellHookSpec
 
         self.path, self.launch, self.ctx, self.load = path, launch, ctx, load
         self.final_result = launch.get("final_result", False)
-        self.result_plan = result_plan
+        self.before_plan, self.result_plan = before_plan, result_plan
         self.scope = scope or launch["binding"]
         self.identity = ""
         self.request_id = ""
@@ -157,6 +157,8 @@ class Binding:
                     raise ValueError("Hermes allows one tool result replacement step")
                 self.replacement = (hook, spec)
             elif event == "tool.before":
+                if before_plan and before_plan.get("skill_check"):
+                    hook = {**hook, "skill_check": True, "on_error": before_plan["skill_check"]}
                 self.before.append((hook, spec))
             else:
                 self.after.append((hook, spec))
@@ -437,7 +439,7 @@ def _guard_turns() -> None:
                     active = None
                 if active is None:
                     path, launch, ctx, load = known
-                    binding = Binding(path, launch, ctx, load)
+                    binding = Binding(path, launch, ctx, load, **managed_tool_plans(launch))
                     binding.identity = ref.session_id
                     binding.request_id = request_id
                     binding.admission_id = admission_id
@@ -563,7 +565,6 @@ def _install_guards(binding: Binding | None) -> None:
                 return tool_error("AW Hermes checked tool input changed")
         try:
             selected = prior[1] if prior else None
-            bridge_token = None
             expected = _expected_input.set(prior[0] if prior else None)
             bridge_token = _bridge_call.set(key) if function_name == "tool_call" else None
             with aw_skill.invocation(function_name, function_args, selected=selected):

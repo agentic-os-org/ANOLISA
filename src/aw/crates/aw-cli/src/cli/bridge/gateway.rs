@@ -79,20 +79,15 @@ pub(super) fn scope(mut binding: HookBinding, action: &str) -> Result<Exit> {
                     },
                 );
             }
-            let reply = client.call(
-                Operation::HookPlan {
-                    instance_id,
-                    event: "tool.after".into(),
-                },
-                deadline,
-            )?;
-            let result_plan: aw_adapter::reload::Plan =
-                serde_json::from_value(reply["plan"].clone())?;
+            let mut reply = tool_plans(&client, &instance_id, deadline)?;
+            reply["binding"] = serde_json::to_value(binding)?;
+            reply["hooks"] = serde_json::json!(hooks);
+            serde_json::to_writer(std::io::stdout().lock(), &reply)?;
+        }
+        ("tool-plans", _) => {
             serde_json::to_writer(
                 std::io::stdout().lock(),
-                &serde_json::json!({
-                    "binding":binding, "hooks":hooks, "result_plan":result_plan,
-                }),
+                &tool_plans(&client, &instance_id, deadline)?,
             )?;
         }
         ("close", false) => {
@@ -106,4 +101,23 @@ pub(super) fn scope(mut binding: HookBinding, action: &str) -> Result<Exit> {
         _ => return Err("invalid Gateway workspace action or binding".into()),
     }
     Ok(Exit::Code(0))
+}
+
+/// Read both tool plans while the request or workspace holds its policy revision.
+pub(super) fn tool_plans(
+    client: &Client,
+    instance_id: &str,
+    deadline: Instant,
+) -> Result<serde_json::Value> {
+    let plan = |event: &str| -> Result<aw_adapter::reload::Plan> {
+        let reply = client.call(
+            Operation::HookPlan {
+                instance_id: instance_id.into(),
+                event: event.into(),
+            },
+            deadline,
+        )?;
+        Ok(serde_json::from_value(reply["plan"].clone())?)
+    };
+    Ok(serde_json::json!({"before_plan": plan("tool.before")?, "result_plan": plan("tool.after")?}))
 }

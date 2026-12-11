@@ -81,25 +81,84 @@ def protects_result(hooks, name):
                and enforces(hook, name) for hook in hooks)
 
 
+def before_action(hooks, name, plan=None):
+    """Return the authority of the complete pre-tool event for this native identity."""
+    observe = False
+    if plan is not None:
+        shadow = plan.get("shadow") or {}
+        skill = plan.get("skill_check") if selects({"step_tools": ["skill_view"]}, name) else None
+        if skill == "block":
+            return "block"
+        observe = plan.get("observe") or skill or (shadow and selects(shadow, name))
+        hooks = (() if shadow.get("only") else
+                 (step.get("result_policy") or {} for group in plan["groups"] for step in group))
+    for hook in hooks:
+        if enforces(hook, name) and not (hook.get("best_effort") or hook.get("assurance") == "best_effort"):
+            return "block"
+        observe = observe or hook.get("observe") or opens(hook, name)
+    return "report" if observe else None
+
+
+def binding_action(binding, name):
+    if binding is not None:
+        return before_action((hook for hook, _ in binding.before), name,
+                             getattr(binding, "before_plan", None))
+
+
 def guards_before(binding, name):
-    return binding is not None and any(
-        hook.get("assurance") != "best_effort" and enforces(hook, name) for hook, _ in binding.before)
+    return binding_action(binding, name) == "block"
+
+
+def close_empty(spec, values, cwd=None):
+    """Consume a reloadable chat correlation without serializing native arguments."""
+    from agent.shell_hooks import ShellHookSpec, _serialize_payload, _spawn
+    close = ShellHookSpec(event=spec.event, command=spec.command + " --close-event true",
+                          timeout=spec.timeout, fail_closed=False)
+    identity = {key: values.get(key) for key in
+                ("tool_name", "session_id", "parent_session_id", "api_request_id", "tool_call_id")}
+    try:
+        payload = _serialize_payload(spec.event, {**identity, "args": {}})
+        if cwd is not None:
+            payload = json.dumps({**json.loads(payload), "cwd": cwd})
+        response = _spawn(close, payload)
+        if response["returncode"] == 0:
+            return
+    except Exception:
+        pass
+    LOG.warning("AW Hermes empty tool event cleanup failed")
 
 
 def before_binding(resolve, values):
     """Dispatch observation inline and return only bindings that must guard native arguments."""
     name = values.get("tool_name")
     binding = tool_binding(resolve, values, name)
-    if guards_before(binding, name):
+    action = binding_action(binding, name)
+    if action == "block":
         binding.check()
         return binding
-    if binding is not None and any(opens(hook, name) for hook, _ in binding.before):
-        try:
-            binding.check()
-            for hook, spec in binding.before:
-                binding.invoke(hook, spec, "pre_tool_call", values)
-        except Exception:
+    plan = getattr(binding, "before_plan", None)
+    close = plan is not None and not plan["groups"] and binding.scope == binding.launch["binding"]
+    if not action and not close:
+        return None
+    try:
+        binding.check()
+    except Exception:
+        LOG.warning("AW Hermes pre-tool binding unavailable")
+        return None
+    if action == "report":
+        for hook, spec in binding.before:
+            try:
+                directive, response = binding.invoke(hook, spec, "pre_tool_call", values)
+                if not directive and not response.get("returncode"):
+                    if response.get("stderr"):
+                        LOG.warning("AW Hermes pre-tool callback reported a diagnostic")
+                    close = False  # Empty dispatch already closed the correlation.
+                    continue
+            except Exception:
+                pass
             LOG.warning("AW Hermes tool observation unavailable")
+    if close:
+        close_empty(binding.before[0][1], values, binding.cwd)
     return None
 
 
