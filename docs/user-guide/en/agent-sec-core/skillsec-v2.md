@@ -263,6 +263,9 @@ agent-sec-cli skillsec status --verbose
 explicitly. Changed content creates a version; unchanged content fills missing scan results.
 `scan --force` replaces scan results for unchanged content without inventing a content version.
 
+If a file selected for text scanning contains a NUL byte, `analyze` reports incomplete coverage
+and `scan` records a deny finding for the file.
+
 The six integrity states are:
 
 | State | Meaning |
