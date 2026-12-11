@@ -301,7 +301,6 @@ pub fn handle(args: StatusArgs, ctx: &CliContext) -> Result<(), CliError> {
         && ctx.install_mode == InstallMode::System
         && records.len() == 1
         && records[0].status == "not_installed"
-        && !view.has_exact_component(target)
         && let Some(observed) = {
             let repo_ctx = load_repo_context();
             observed_record(
