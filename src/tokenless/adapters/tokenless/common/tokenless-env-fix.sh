@@ -93,7 +93,7 @@ readonly JQ_NORMALIZE_DEP='
 def normalize_dep($mgr):
   if type == "string" then
     if test("[>=<]") then
-      (capture("^(?<bn>[^>=<]+)(?<vc>[>=<]+[0-9.]+)$") // null) as $m |
+      (capture("^(?<bn>[^>=<]+)(?<vc>[>=<]+[0-9]+(?:\\.[0-9]+)*)$") // null) as $m |
       if $m != null then
         {binary: $m.bn, version: $m.vc, package: $m.bn, manager: $mgr}
       else
@@ -106,6 +106,14 @@ def normalize_dep($mgr):
     .
   end;
 '
+
+# Run a jq expression with normalize_dep($mgr) pre-loaded, surfacing jq errors
+# without requiring manual escaping inside double-quoted jq filters.
+run_normalize_jq() {
+  local expr="$1"
+  shift
+  jq -c --arg mgr "$PACKAGE_MANAGER" "${JQ_NORMALIZE_DEP}"$'\n'"${expr}" "$@"
+}
 
 # --- Input validation ---
 # Reject names that could be used for command injection or supply-chain attacks.
@@ -615,7 +623,10 @@ fix_tool_from_spec() {
 
   # Collect all dep entries from required + recommended
   local all_deps
-  all_deps=$(echo "$tool_spec" | jq -c --arg mgr "$PACKAGE_MANAGER" "${JQ_NORMALIZE_DEP} [(.required // []) + (.recommended // []) | .[] | normalize_dep(\$mgr)]" 2>/dev/null || echo '[]')
+  if ! all_deps=$(printf '%s\n' "$tool_spec" | run_normalize_jq '[(.required // []) + (.recommended // []) | .[] | normalize_dep($mgr)]'); then
+    echo "[tokenless-env-fix] failed to normalize tool spec for: $tool_name" >&2
+    return 1
+  fi
 
   local count
   count=$(echo "$all_deps" | jq 'length' 2>/dev/null || echo 0)
@@ -664,7 +675,10 @@ case "${1:-}" in
       input=$(cat)
     fi
     # Normalize all entries
-    normalized=$(echo "$input" | jq -c --arg mgr "$PACKAGE_MANAGER" "${JQ_NORMALIZE_DEP} [.[] | normalize_dep(\$mgr)]" 2>/dev/null || echo '[]')
+    if ! normalized=$(printf '%s\n' "$input" | run_normalize_jq '[.[] | normalize_dep($mgr)]'); then
+      echo "[tokenless-env-fix] failed to normalize dep list for fix-all" >&2
+      exit 1
+    fi
     count=$(echo "$normalized" | jq 'length' 2>/dev/null || echo 0)
     for i in $(seq 0 $((count - 1))); do
       fix_dep "$(echo "$normalized" | jq -c ".[$i]")" || true
@@ -686,16 +700,24 @@ case "${1:-}" in
     fi
     echo "Auto-fixable dependencies (from spec):"
     # Collect all dep entries across all tools
-    all_deps=$(jq -c --arg mgr "$PACKAGE_MANAGER" "${JQ_NORMALIZE_DEP} [del(.\"_comment\") | to_entries[] | select(.key != \"_meta\") | .value | (.required // []) + (.recommended // []) | .[] | normalize_dep(\$mgr)]" "$SPEC_FILE" 2>/dev/null || echo '[]')
+    if ! all_deps=$(run_normalize_jq '[del(."_comment") | to_entries[] | select(.key != "_meta") | .value | (.required // []) + (.recommended // []) | .[] | normalize_dep($mgr)]' "$SPEC_FILE"); then
+      echo "[tokenless-env-fix] failed to normalize spec file: $SPEC_FILE" >&2
+      exit 1
+    fi
     count=$(echo "$all_deps" | jq 'length' 2>/dev/null || echo 0)
-    dep_json="" binary="" package="" manager="" fb_count=""
+    dep_json="" binary="" package="" manager="" version="" fb_count=""
     for i in $(seq 0 $((count - 1))); do
       dep_json=$(echo "$all_deps" | jq -c ".[$i]")
       binary=$(echo "$dep_json" | jq -r '.binary')
       package=$(echo "$dep_json" | jq -r '.package')
       manager=$(echo "$dep_json" | jq -r '.manager')
+      version=$(echo "$dep_json" | jq -r '.version // empty')
       fb_count=$(echo "$dep_json" | jq '.fallback // [] | length')
-      echo "  ${binary} — ${manager} (package: ${package}, fallbacks: ${fb_count})"
+      if [ -n "$version" ]; then
+        echo "  ${binary} — ${manager} (package: ${package}, version: ${version}, fallbacks: ${fb_count})"
+      else
+        echo "  ${binary} — ${manager} (package: ${package}, fallbacks: ${fb_count})"
+      fi
     done
     echo ""
     echo "Detected system package manager: $PACKAGE_MANAGER"

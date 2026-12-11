@@ -627,7 +627,7 @@ fn check_dep(dep: &DepEntry) -> DepStatus {
                     Ok(out) => {
                         let stdout = String::from_utf8_lossy(&out.stdout);
                         // Use regex to find the first version-like token
-                        // (digits.digits.digits), not split_whitespace().last()
+                        // (digits.digits or digits.digits.digits), not split_whitespace().last()
                         // which fails for "curl 8.1.2 (x86_64...)" and "jq-1.6".
                         VERSION_RE
                             .find(&stdout)
