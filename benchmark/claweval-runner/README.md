@@ -90,6 +90,10 @@ The runner currently uses the MCP SDK 1.x FastMCP interfaces. Its dependency
 range excludes SDK 2.x until those server interfaces are migrated; fresh installs
 and lock updates therefore stay on the supported 1.x line.
 
+Legacy single-task invocations without `run`, such as `ce-runner T001 --timeout
+300`, use the same parser and defaults as `ce-runner run T001 --timeout 300`.
+The `batch` subcommand and root help/version options retain their usual behavior.
+
 > **`--config` is required unless the model/judge env vars are exported.** `run`/`batch` do **not** auto-load `claw-eval/config.yaml`; pass `--config claw-eval/config.yaml` (written by `scripts/configure_model.py`), or export `MODEL_API_KEY`/`MODEL_BASE_URL`/`MODEL_ID` and `JUDGE_API_KEY`/`JUDGE_BASE_URL`/`JUDGE_MODEL_ID`.
 
 ```bash
