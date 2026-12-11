@@ -353,3 +353,36 @@ test("post-only assurance preserves native pre-hooks across large and repeated c
     else assert.match(result.hookSpecificOutput.updatedToolOutput, /withheld/);
   }
 });
+
+test("optional post input is projected on the AW copy and report failures leave the Query usable", async (t) => {
+  const input = { ...post, tool_name: "Write", tool_input: { content: "字".repeat(100000) } };
+  const task = scope(assert.fail);
+  task.routes = postRoutes();
+  for (const route of task.routes.hooks) {
+    route.assurance = "best_effort";
+    route.optional_tool_input = true;
+    route.step_tools = ["file_write"];
+  }
+  const integration = qoderOptions(task);
+  const run = integration.options.hooks.PostToolUse[0].hooks[0];
+  const diagnostic = t.mock.method(process.stderr, "write", () => true);
+  assert.deepEqual(await run({ ...input, tool_name: "Read" }, "call"), {});
+  assert.equal(diagnostic.mock.callCount(), 0);
+  let received;
+  task.invoke = async (_hook, frame) => {
+    received = frame.tool_input;
+    return { code: 0, stdout: Buffer.from("invalid response") };
+  };
+  assert.deepEqual(await run(input, "call"), {});
+  assert.deepEqual(diagnostic.mock.calls.map(call => call.arguments), [["AW callback failed at PostToolUse: invalid_json\n"]]);
+  assert.deepEqual(received, { aw_input_omitted: true });
+  assert.equal(input.tool_input.content.length, 100000);
+  assert.equal(integration.failure, undefined);
+  task.routes.hooks[0].optional_tool_input = false;
+  assert.deepEqual(await run(input, "call"), {});
+  assert.deepEqual(received, input.tool_input);
+  task.prepareAttached = async () => { throw Error("offline"); };
+  task.startupRoutes = task.routes;
+  assert.deepEqual(await run(input, "call"), {});
+  assert.equal(integration.failure, undefined);
+});

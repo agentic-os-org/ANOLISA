@@ -94,6 +94,77 @@ class Middleware(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(admission.prepare_attached.await_count, count)
             task.invoke_native.assert_not_called()
 
+    async def test_resident_stream_adopts_the_result_and_keeps_local_invocation_ownership(self):
+        class Call(Response):
+            def model_copy(self, **_):
+                return Call(**deepcopy(self.values))
+
+        class Chunk(SimpleNamespace):
+            model_validate = classmethod(lambda cls, values: cls(**values))
+
+        with self.native_modules(), patch.dict(sys.modules, {
+            "agentscope._utils._common": SimpleNamespace(_json_loads_with_repair=lambda text, _: json.loads(text)),
+            "aw_sdk_qwenpaw._native.aw_scope": SimpleNamespace(Scope=Mock()),
+        }):
+            sys.modules["agentscope.tool"]._toolkit = Mock()
+            sys.modules["agentscope.tool"].ToolChunk = Chunk
+            sys.modules["agentscope.message"].ToolResultState.ERROR = "error"
+            native = importlib.import_module("aw_sdk_qwenpaw._native.after_resident")
+            resident = importlib.import_module("aw_sdk_qwenpaw._native.aw_resident")
+            # Previously imported functions retain the framework DTOs from their first load.
+            self.enterContext(patch.dict(resident.final_chunk.__globals__, ToolChunk=Chunk,
+                                         ToolResultState=sys.modules["agentscope.message"].ToolResultState))
+            agent = Mock()
+            agent.toolkit.check_tool_available = AsyncMock(return_value=SimpleNamespace(is_mcp=False, input_schema={}))
+            call = Call(name="shell", id="one", input="{}")
+            original = Response(id="one", state="ok", content=["native"])
+            reviewed = Response(id="one", state="ok", content=["reviewed"])
+            for mode in ("best_effort", "enforce"):
+                plugin = Mock(tool_policy={"tool.after": {mode: ["*"]}})
+                plugin.instance.availability = "native_fallback" if mode == "best_effort" else "required"
+                for state in ("pending", "service_lost", "ready"):
+                    with self.subTest(mode=mode, state=state):
+                        plugin.instance.state = "starting" if state == "pending" else "ready"
+                        hook = {"event": "tool.after", "assurance": mode, "step": "mask",
+                                "replace_result": True, "on_error": "report"}
+                        evaluator = Mock(return_value=Mock(_run=AsyncMock(return_value=reviewed)))
+                        owner = native.DeferredResident({"deferred_plugin": plugin, "hooks": [hook]}, evaluator, None)
+                        owner.check = Mock()
+                        owner.session = "one"
+                        owner.lease = SimpleNamespace(redact=lambda value: value)
+                        owner.scope.ensure = AsyncMock(side_effect=TimeoutError() if state != "ready" else None)
+                        owner.scope.register = AsyncMock(return_value=True)
+                        owner.scope.finish = AsyncMock()
+                        if state == "ready":
+                            owner.scope.invocation_limit = 1
+
+                        async def execute(**_):
+                            invocation = resident.current_call.get()
+                            self.assertIsNotNone(invocation)
+                            await owner.prepare_dispatch(invocation, "{}")
+                            self.assertEqual(invocation.local_only, state != "ready")
+                            yield Chunk(state="stream", content=["native"])
+                            terminal = await owner.hooks(invocation, "tool.after", original)
+                            invocation.native_done = True
+                            yield terminal
+
+                        result = [x async for x in owner.on_acting(agent, {"tool_call": call}, execute)]
+                        self.assertEqual(len(result), 2)
+                        self.assertEqual(result[0].content, result[1].content)
+                        if state == "ready":
+                            self.assertEqual(result[1].content, ["reviewed"])
+                            evaluator.assert_called_once()
+                        elif mode == "best_effort":
+                            self.assertEqual(result[1].content, ["native"])
+                        else:
+                            self.assertIn("withheld", result[1].content[0]["text"])
+                        if state == "pending" and mode == "best_effort":
+                            owner.scope.ensure.assert_not_awaited()
+                        else:
+                            owner.scope.ensure.assert_awaited_once()
+                        if state != "ready":
+                            owner.scope.register.assert_not_awaited()
+
     async def test_public_attachment_preserves_text_when_tools_cannot_be_checked(self):
         with self.native_modules():
             native = importlib.import_module("aw_sdk_qwenpaw._native.sdk")

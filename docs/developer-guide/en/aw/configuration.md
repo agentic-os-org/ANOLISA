@@ -81,7 +81,7 @@ Each manifest declares allowed modes, a tool class, event-operation bindings and
 private configuration. Initialization snapshots the manifest for offline compilation.
 A `tool.after` binding can declare `optional_tool_input: true` if it accepts
 tool identity and output without the full arguments. When every consumer opts in
-and there is no before or permission step, Hermes, Pi and DeepSeek Harness
+and there is no before or permission step, Hermes, Pi, DeepSeek Harness and Qoder SDK
 replace argument projections above 256 KiB with `{"aw_input_omitted":true}`.
 The native tool receives the original arguments. Refresh the deployment snapshot
 to adopt a changed Provider manifest.

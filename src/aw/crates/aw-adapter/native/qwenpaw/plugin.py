@@ -55,6 +55,12 @@ def enforces_tool(hook, name):
     return active_step(hook) and selects_tool(hook, name)
 
 
+def holds_output(hook, *, streaming):
+    if hook.get("assurance") == "best_effort":
+        return streaming and hook.get("replace_result", False)
+    return hook.get("replace_result", False) or hook["on_error"] == "withhold_result"
+
+
 def tool_event(hooks, event, name):
     """Keep the full callback order when any active or shadow step opens the event."""
     ordered = [h for h in hooks if h["event"] == event]
