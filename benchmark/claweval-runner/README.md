@@ -298,6 +298,13 @@ readiness fails or is interrupted, before any handle reaches the caller.
 Shutdown also attempts removal after a failed stop. Cleanup warnings expose
 unreleased resources, and the original startup failure remains visible.
 
+The interactive `debug_task.py` and `prompt_task.py` scripts accept an existing
+task file (`.yaml` or `.yml`) or a directory containing `task.yaml`. Existing local
+paths take precedence over names beneath `claw-eval/tasks`; missing task files
+fail before infrastructure setup. Resolution follows actual files/directories,
+including directories whose names end in `.yaml`. The runner retains its
+explicit file/directory path interface.
+
 ## Troubleshooting
 
 `list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default
