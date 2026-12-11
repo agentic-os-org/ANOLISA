@@ -14,7 +14,7 @@ Btrfs-based workspace snapshot system for AI Agents. ws-checkpoint is a runtime 
 - **Diff between snapshots** — view file changes between any two checkpoints
 - **Runtime status monitoring** — daemon and workspace health at a glance
 - **Auto-cleanup** — daemon-side scheduled cleanup by count or age retention
-- **TOML config hot-reload** — single config entry at `/etc/ws-ckpt/config.toml`, `ws-ckpt reload` applies instantly
+- **TOML config hot-reload** — `ws-ckpt reload` reloads global `config.toml` and workspace `policy.toml`; backend and image settings require a daemon restart
 - **Capacity alerting** — warns when any workspace exceeds 1000 snapshots or 90% filesystem usage
 
 Setting the health check interval to zero disables periodic diagnostics; the
@@ -74,11 +74,15 @@ make build
 ./build-rpm.sh
 
 # Install
-sudo rpm -ivh ~/rpmbuild/RPMS/x86_64/ws-ckpt-*.rpm
+sudo yum install /absolute/path/to/matching-rpms/*.rpm
 
 # Start service
 sudo systemctl start ws-ckpt
 ```
+
+RPM outputs are under the component's `rpmbuild/RPMS/<arch>/`, not
+`~/rpmbuild/`. Replace the install path above with a directory containing only
+this build's matching version/release RPM set.
 
 ### Basic Usage
 
@@ -214,12 +218,12 @@ See [storage selection](../../docs/user-guide/en/ws-ckpt/configuration.md#storag
 | `init` | Initialize a workspace |
 | `checkpoint` | Create a snapshot checkpoint |
 | `rollback` | Preview or rollback to a snapshot |
-| `delete` | Delete a workspace or a single snapshot |
+| `delete` | Delete a specific snapshot, not a workspace |
 | `list` | List all snapshots in a workspace |
 | `diff` | Show file changes between two snapshots |
 | `cleanup` | Manually clean old snapshots |
 | `status` | Show daemon and workspace status |
-| `config` | View or modify daemon configuration |
+| `config` | View the overview, or modify global settings with `-g` and workspace retention with `-w` |
 | `reload` | Notify daemon to reload `config.toml` |
 | `recover` | Restore a plain directory or an interrupted initialization backup |
 | `unregister` | Remove a missing-subvolume registration while preserving snapshots and backups |
@@ -236,11 +240,13 @@ Hermes plugin enable/disable calls have a timeout so an unresponsive runtime doe
 | Daemon | Mostly complete | Runs as root and performs the actual filesystem operations |
 | CLI | Mostly complete | init / checkpoint / rollback / delete / list / diff / cleanup / status / config / plugin |
 | plugin | Mostly complete | OpenClaw / Hermes plugins with automatic checkpoint/rollback |
-| skills | Initial draft | `src/skills/ws-ckpt/SKILL.md` first draft; currently OpenClaw-only |
+| skills | Available | `src/skills/ws-ckpt/SKILL.md` uses the CLI and can be used by Agents supporting this format |
 
 ## OpenClaw Skill
 
-ws-ckpt ships a companion [OpenClaw](https://github.com/alibaba/anolisa) skill definition at `src/skills/ws-ckpt/SKILL.md`.
+ws-ckpt ships a companion skill definition at `src/skills/ws-ckpt/SKILL.md`.
+It uses the CLI and is not limited to OpenClaw; the Hermes installer can also
+install this skill when no plugin bundle is available.
 
 To install it manually from source, copy the directory into the OpenClaw skill path:
 
