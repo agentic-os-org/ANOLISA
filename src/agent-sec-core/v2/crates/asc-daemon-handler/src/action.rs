@@ -64,6 +64,23 @@ impl CodeScanHandler {
                 "capability execution failed",
             );
         };
+        Self::project_outcome(request_id, outcome)
+    }
+
+    fn project_outcome(
+        request_id: RequestId,
+        outcome: asc_action_types::ActionOutcome,
+    ) -> DaemonResponse {
+        if matches!(
+            outcome.error_type.as_str(),
+            "scan_cancelled" | "scan_deadline_exceeded"
+        ) {
+            return DaemonResponse::error(
+                request_id,
+                error_code::DEADLINE_EXCEEDED,
+                outcome.error.as_deref().unwrap_or("scan interrupted"),
+            );
+        }
         if outcome.error_type == "ErrUnsupportedLang" {
             let message = outcome
                 .error
@@ -205,6 +222,29 @@ mod tests {
         match response {
             DaemonResponse::Error(response) => response.error.code.as_str().to_owned(),
             DaemonResponse::Success(_) => panic!("expected an error response"),
+        }
+    }
+
+    #[test]
+    fn interrupted_scans_return_deadline_exceeded() {
+        for (kind, message) in [
+            ("scan_cancelled", "scan cancelled"),
+            ("scan_deadline_exceeded", "scan deadline exceeded"),
+        ] {
+            let outcome = asc_action_types::ActionOutcome {
+                success: false,
+                exit_code: 1,
+                error_type: kind.to_owned(),
+                error: Some(message.to_owned()),
+                data: serde_json::Map::new(),
+            };
+            let DaemonResponse::Error(response) =
+                CodeScanHandler::project_outcome(RequestId::new("test").unwrap(), outcome)
+            else {
+                panic!("expected an error response")
+            };
+            assert_eq!(response.error.code.as_str(), error_code::DEADLINE_EXCEEDED);
+            assert_eq!(response.error.message(), message);
         }
     }
 
