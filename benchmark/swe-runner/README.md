@@ -348,6 +348,11 @@ Selected batches must have unique `instance_id` values. Duplicate IDs are
 reported before agent preparation because cases share workspace and output
 paths by ID. This also applies to custom datasets and direct `run_batch` calls.
 
+Dataset selectors are validated before environment checks or dataset loading.
+`--slice` accepts `start:end`, with either bound omitted and negative bounds
+counting from the end as in Python; for example, `0:-1` excludes the last
+selected instance. Malformed slices and regular expressions are usage errors.
+
 ## Agent Adapters
 
 ### `cosh`
