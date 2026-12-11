@@ -262,7 +262,7 @@ def _bare_retrieve_hash(command: str) -> str | None:
 
 def is_tokenless_retrieve_command(tool_name: str, arguments: object) -> bool:
     """Recognize the exact local recovery command emitted by Tokenless markers."""
-    if tool_name not in SHELL_TOOLS or not isinstance(arguments, dict):
+    if not isinstance(tool_name, str) or tool_name not in SHELL_TOOLS or not isinstance(arguments, dict):
         return False
     command = arguments.get("command")
     if not isinstance(command, str):
@@ -299,10 +299,9 @@ def get_thresholds(tool_name: str) -> tuple[int, int, int]:
     """Return (truncate_strings_at, truncate_arrays_at, max_depth) for a tool.
 
     Layer 2 (shell/exec) tools use moderate truncation; all others use
-    Layer 3 zero-truncation thresholds. Single dispatch point used by all
-    adapters (codex, hermes, openclaw, compress_response_hook).
+    Layer 3 zero-truncation thresholds.
     """
-    if tool_name in SHELL_TOOLS:
+    if isinstance(tool_name, str) and tool_name in SHELL_TOOLS:
         return (_SHELL_TRUNCATE_STRINGS_AT, _SHELL_TRUNCATE_ARRAYS_AT, _SHELL_MAX_DEPTH)
     return (_TRUNCATE_STRINGS_AT, _TRUNCATE_ARRAYS_AT, _MAX_DEPTH)
 

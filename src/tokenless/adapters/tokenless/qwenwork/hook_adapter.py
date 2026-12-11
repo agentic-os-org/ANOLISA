@@ -141,7 +141,7 @@ def _qwenwork_retrieve_command(key: str) -> str | None:
 def rewrite_qwenwork_retrieve(tool_name: str, arguments: dict) -> dict | None:
     """Anchor a standalone recovery command to the same private runtime as its Hook."""
     command = arguments.get("command")
-    if tool_name not in SHELL_TOOLS or not isinstance(command, str):
+    if not isinstance(tool_name, str) or tool_name not in SHELL_TOOLS or not isinstance(command, str):
         return None
     key = _bare_retrieve_hash(command)
     rewritten = _qwenwork_retrieve_command(key) if key is not None else None
@@ -150,7 +150,7 @@ def rewrite_qwenwork_retrieve(tool_name: str, arguments: dict) -> dict | None:
 
 def is_retrieve_result(tool_name: str, arguments: object) -> bool:
     """Recognize the exact local recovery command emitted by Tokenless markers."""
-    if tool_name not in SHELL_TOOLS or not isinstance(arguments, dict):
+    if not isinstance(tool_name, str) or tool_name not in SHELL_TOOLS or not isinstance(arguments, dict):
         return False
     command = arguments.get("command")
     if not isinstance(command, str):
@@ -256,7 +256,8 @@ def recovery_pre_tool_input(data: dict) -> dict | None:
 
 
 def pre_tool_input(data: dict) -> tuple[str, dict | None]:
-    name = data.get("tool_name", "")
+    raw_name = data.get("tool_name")
+    name = raw_name if isinstance(raw_name, str) else ""
     recovery_input = rewrite_qwenwork_retrieve(name, data.get("tool_input", {}))
     if (
         os.name == "nt"
@@ -398,7 +399,7 @@ def _has_net_benefit(original: str, delivered: str, message: str) -> bool:
 
 def response(data: dict) -> ToolResult:
     tool = data.get("tool_name", "unknown")
-    if not isinstance(tool, str):
+    if not isinstance(tool, str) or not tool:
         tool = "unknown"
     raw = data.get("tool_response", "")
     value = raw

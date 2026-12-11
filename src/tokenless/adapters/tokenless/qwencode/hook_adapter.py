@@ -39,7 +39,8 @@ def tool_call_id(data: dict) -> str:
 
 
 def pre_tool_input(data: dict) -> tuple[str, dict | None]:
-    return data.get("tool_name", ""), None
+    tool_name = data.get("tool_name")
+    return (tool_name if isinstance(tool_name, str) else ""), None
 
 
 def pre_tool_output(arguments: dict) -> dict:
@@ -66,6 +67,8 @@ def diagnostic_output(message: str) -> dict:
 
 def response(data: dict) -> ToolResult:
     tool = data.get("tool_name", "unknown")
+    if not isinstance(tool, str) or not tool:
+        tool = "unknown"
     raw = data.get("tool_response", "")
     wrapper = raw if isinstance(raw, dict) else None
     if isinstance(raw, str):
