@@ -9,6 +9,7 @@ use tokenless_compressors::{
     BrowserSnapshotCompressor, BuildLogCompressor, BuildLogMode, BuildLogOperation, DiffCompressor,
     DiffOperation, HtmlExtractor, JsonCompressionConfig, JsonCompressionContext, JsonCompressor,
     JsonError, JsonOperation, SearchResultsCompressor, TabularCompressor, TabularOperation,
+    VcsStatusCompressor, VcsStatusOperation,
 };
 use tokenless_protocol::{
     AppliedOperation, BYTE_ESTIMATOR_ID, ContentOrigin, ContentType, Disposition, PostToolRequest,
@@ -38,6 +39,7 @@ pub(crate) struct PostToolPipelineConfig {
     pub(crate) compression_enabled: bool,
     pub(crate) search_path_sharing_enabled: bool,
     pub(crate) diff_compression_enabled: bool,
+    pub(crate) vcs_status_enabled: bool,
     pub(crate) html_extraction_enabled: bool,
     pub(crate) browser_snapshot_enabled: bool,
     pub(crate) stash_enabled: bool,
@@ -86,12 +88,13 @@ impl PostToolPipeline {
         // The kill switch gates the wire label too: passthrough responses
         // carry the detected type, and strict parsers without a fallback
         // variant reject unknown values. Disabled means zero new wire values.
-        let content_type =
-            if !config.browser_snapshot_enabled && detected == ContentType::BrowserSnapshot {
+        let content_type = match detected {
+            ContentType::BrowserSnapshot if !config.browser_snapshot_enabled => {
                 ContentType::PlainText
-            } else {
-                detected
-            };
+            }
+            ContentType::VcsStatus if !config.vcs_status_enabled => ContentType::PlainText,
+            other => other,
+        };
         let is_error = request.status == ToolResultStatus::Error;
         if is_error && request.exit_code.is_none() {
             return passthrough(request, before_tokens, content_type);
@@ -132,13 +135,19 @@ impl PostToolPipeline {
         // On error status (`is_error`), restrict compression to domains whose
         // transforms are lossless (`Search` path sharing, Stage 1 `Diff`) or
         // error-aware (`BuildLog` in `DiagnosticFailure` mode, `JSON`, Stage 2
-        // `Diff` with Stage 1 fallback); `HTML`, `BrowserSnapshot`, `Tabular`,
-        // and `Mixed` stay excluded via `!is_error`, with `FactInvariantGuard`
-        // at arbitration serving as the universal backstop.
+        // `Diff` with Stage 1 fallback); `VcsStatus`, `HTML`, `BrowserSnapshot`,
+        // `Tabular`, and `Mixed` stay excluded via `!is_error`, with
+        // `FactInvariantGuard` at arbitration serving as the universal backstop.
         let diff_candidate = config.diff_compression_enabled
             && !protect_search_output
             && content_type == ContentType::Diff
             && shell_output
+            && request.capabilities.replace_with_text;
+        let vcs_status_candidate = config.vcs_status_enabled
+            && !is_error
+            && !protect_search_output
+            && content_type == ContentType::VcsStatus
+            && request.content_origin == ContentOrigin::CommandOutput
             && request.capabilities.replace_with_text;
         let html_candidate = config.html_extraction_enabled
             && !is_error
@@ -181,6 +190,7 @@ impl PostToolPipeline {
             && !is_error
             && !protect_search_output
             && !diff_candidate
+            && !vcs_status_candidate
             && !html_candidate
             && !browser_snapshot_candidate
             && !json_candidate
@@ -189,6 +199,7 @@ impl PostToolPipeline {
             && !search_candidate
             && request.capabilities.replace_with_text;
         if !diff_candidate
+            && !vcs_status_candidate
             && !html_candidate
             && !browser_snapshot_candidate
             && !json_candidate
@@ -235,6 +246,17 @@ impl PostToolPipeline {
                     output: fallback.output,
                     operations: diff_operations(&fallback.operations),
                 }),
+            }
+        } else if vcs_status_candidate {
+            let outcome = VcsStatusCompressor.compress(&request.content);
+            DomainCandidate {
+                output: outcome.output,
+                operations: vcs_status_operations(&outcome.operations),
+                recoverability: outcome.recoverability,
+                stash_writes: outcome.stash_writes,
+                stash_errors: 0,
+                unrecoverable_truncations: None,
+                lossless_fallback: None,
             }
         } else if html_candidate {
             // Same contract as the diff branch: the stash backend, not the
@@ -643,6 +665,16 @@ fn diff_operations(operations: &[DiffOperation]) -> Vec<AppliedOperation> {
         .map(|operation| match operation {
             DiffOperation::TerminalCleanup => AppliedOperation::TerminalCleanup,
             DiffOperation::Reduction => AppliedOperation::DiffReduction,
+        })
+        .collect()
+}
+
+fn vcs_status_operations(operations: &[VcsStatusOperation]) -> Vec<AppliedOperation> {
+    operations
+        .iter()
+        .map(|operation| match operation {
+            VcsStatusOperation::TerminalCleanup => AppliedOperation::TerminalCleanup,
+            VcsStatusOperation::Reduction => AppliedOperation::VcsStatusReduction,
         })
         .collect()
 }

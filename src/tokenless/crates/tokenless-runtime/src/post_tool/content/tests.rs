@@ -1287,6 +1287,79 @@ fn detects_pw_snapshots_after_action_preambles() {
 }
 
 #[test]
+fn wrapped_playwright_quoted_in_html_stays_html() {
+    let html = format!("<!DOCTYPE html>\n<html><body><pre>\n{PW_SNAPSHOT}\n</pre></body></html>");
+    assert_eq!(detect(&html), ContentType::Html);
+}
+
+#[test]
+fn wrapped_playwright_quoted_in_cargo_test_stays_build_log() {
+    let cargo_test = format!(
+        "running 1 test\ntest tests::snapshot ... FAILED\n\nfailures:\n\n\
+         ---- tests::snapshot stdout ----\n{PW_SNAPSHOT}\n\nfailures:\n    tests::snapshot\n\n\
+         test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n"
+    );
+    assert_eq!(detect(&cargo_test), ContentType::BuildLog);
+}
+
+#[test]
+fn wrapped_playwright_markers_in_markdown_stay_plain_text() {
+    let markdown = "### Notes\n```yaml\nsection: 2\n```\nSee [ref=section-2].\n### Snapshot\n";
+    assert_eq!(detect(markdown), ContentType::PlainText);
+    let indented_head = format!("  {PW_SNAPSHOT}");
+    assert_eq!(detect(&indented_head), ContentType::PlainText);
+}
+
+#[test]
+fn wrapped_playwright_requires_a_closed_snapshot_fence_with_an_element_ref() {
+    for input in [
+        "### Snapshot\nA description of the example.\n```yaml\n- button [ref=e1]\n```",
+        "### Snapshot\n\n### Example\n```yaml\n- button [ref=e1]\n```",
+        "### Snapshot\nSee the example:\n```yaml\n- button [ref=e1]\n```\n### Snapshot\n```yaml\n- button [ref=e2]\n```",
+        "### Page\n  ### Snapshot\n```yaml\n- button [ref=e1]\n```",
+        "### Snapshot\n```yaml\n- button [ref=section-2]\n```\n- button [ref=e1]",
+        "### Snapshot\n ```yaml\n- button [ref=e1]\n```",
+        "### Snapshot\n```yaml \n- button [ref=e1]\n```",
+        "### Snapshot\n```yaml\n- button [ref=e1]",
+        "### Snapshot\n```yaml\n- button [ref=e1]\n  ```",
+        "### Snapshot\r\n```yaml\r\n- button [ref=e1]\r\n```\r\n",
+        "### Snapshot\n```yaml\n- button [ref=e1]\n- button [ref=e2]\r\n```",
+    ] {
+        assert_eq!(detect(input), ContentType::PlainText, "{input:?}");
+    }
+}
+
+#[test]
+fn wrapped_playwright_allows_blank_lines_frame_refs_and_repeated_sections() {
+    let snapshot = "### Snapshot\n\n```yaml\n- button [ref=f2e3]\n```";
+    for input in [
+        snapshot.to_owned(),
+        format!("\n \t\n### Snapshot\n\n{snapshot}"),
+        format!("### Snapshot\nSnapshot description.\n{snapshot}"),
+        format!("### Page\r\n- Page Title: Example\r\n{snapshot}\r\n"),
+    ] {
+        assert_eq!(detect(&input), ContentType::BrowserSnapshot, "{input:?}");
+    }
+}
+
+#[test]
+fn wrapped_playwright_larger_than_scan_window_stays_browser_snapshot() {
+    let mut large = String::from(
+        "### Page\n- Page URL: https://example.com/\n### Snapshot\n```yaml\n- generic [ref=e1]:\n",
+    );
+    let mut i = 2;
+    while large.len() <= MAX_SCAN_BYTES + 4096 {
+        large.push_str(&format!(
+            "  - link \"Item {i} with a longer accessible name to exceed scan window\" [ref=e{i}]\n"
+        ));
+        i += 1;
+    }
+    large.push_str("```\n");
+    assert!(large.len() > MAX_SCAN_BYTES);
+    assert_eq!(detect(&large), ContentType::BrowserSnapshot);
+}
+
+#[test]
 fn snapshot_quoting_diff_text_stays_a_snapshot() {
     let input = PW_SNAPSHOT.replace(
         "- button \"Go\" [ref=e3]",
@@ -1379,4 +1452,120 @@ fn detects_playwright_browser_find_results_and_guards_false_positives() {
         "$ cargo test\nrunning 2 tests\ntest case_a ... FAILED\n\nfailures:\n---- case_a stdout ----\n{find_result}\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored\n"
     );
     assert_eq!(detect(&log_quoting_find), ContentType::BuildLog);
+}
+
+#[test]
+fn detects_english_git_status_and_preserves_precedence_and_false_positive_guards() {
+    let standard = "On branch main\nYour branch is up to date with 'origin/main'.\n\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n\tmodified:   src/lib.rs\n";
+    assert_eq!(detect(standard), ContentType::VcsStatus);
+
+    let trimmed = standard.trim_end();
+    assert_eq!(detect(trimmed), ContentType::VcsStatus);
+
+    let colored = "\x1b[31mHEAD detached at \x1b[mb1cc644\nnothing to commit, working tree clean";
+    assert_eq!(detect(colored), ContentType::VcsStatus);
+
+    let detached_from =
+        "HEAD detached from b1cc644\nChanges to be committed:\n\tmodified:   a.rs\n";
+    assert_eq!(detect(detached_from), ContentType::VcsStatus);
+
+    let no_branch = "Not currently on any branch.\nnothing to commit, working tree clean\n";
+    assert_eq!(detect(no_branch), ContentType::VcsStatus);
+
+    let interactive_rebase = "\x1b[31minteractive rebase in progress; onto \x1b[m97a2b9c\nLast command done (1 command done):\n   pick b1cc644 # feat\n";
+    assert_eq!(detect(interactive_rebase), ContentType::VcsStatus);
+
+    let apply_rebase =
+        "rebase in progress; onto 53f1ed0\nYou are currently rebasing branch 'rb2' on '53f1ed0'.\n";
+    assert_eq!(detect(apply_rebase), ContentType::VcsStatus);
+
+    // Diff precedence: `git status -v` and diffs quoting `On branch main` stay Diff.
+    let status_verbose = "On branch main\nChanges to be committed:\n\tmodified:   a.rs\n\ndiff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+    assert_eq!(detect(status_verbose), ContentType::Diff);
+
+    // BrowserSnapshot precedence: snapshots showing terminal output stay BrowserSnapshot.
+    let snapshot_with_status = "### Page\n- Page URL: https://example.com/\n### Snapshot\n```yaml\n- code [ref=e1]: \"On branch main\"\n- code [ref=e2]: \"Changes to be committed:\"\n- code [ref=e3]: \"modified: a.rs\"\n```";
+    assert_eq!(detect(snapshot_with_status), ContentType::BrowserSnapshot);
+
+    // Reject single-line prose, `--short`/`--porcelain`, and non-English locales.
+    assert_eq!(
+        detect("On branch main, we decided to deploy after lunch.\nChanges to be committed:\n"),
+        ContentType::PlainText
+    );
+    assert_eq!(detect("On branch main\n"), ContentType::PlainText);
+    assert_eq!(
+        detect("## main...origin/main\n M src/lib.rs\n?? untracked.txt\n"),
+        ContentType::PlainText
+    );
+    assert_eq!(
+        detect("位于分支 main\n您的分支与上游分支 'origin/main' 一致。\n"),
+        ContentType::PlainText
+    );
+
+    // Compound `git status && cargo check` (even with >200 status lines) must
+    // not be preempted as VcsStatus so BuildLog still claims it.
+    let mut compound_build = String::from(
+        "On branch main\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n",
+    );
+    for i in 0..220 {
+        compound_build.push_str(&format!("\tmodified:   src/mod_{i:03}.rs\n"));
+    }
+    compound_build.push_str(
+        "\n   Compiling demo v0.1.0 (/work/demo)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s\n",
+    );
+    assert_eq!(detect(&compound_build), ContentType::BuildLog);
+
+    // Pure `git status` exceeding the 64 KiB scan prefix still detects as VcsStatus.
+    let mut huge_status = String::from(
+        "On branch main\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n",
+    );
+    for i in 0..1600 {
+        huge_status.push_str(&format!(
+            "\tmodified:   packages/service_alpha/src/components/module_{i:04}.rs\n"
+        ));
+    }
+    assert!(huge_status.len() > MAX_SCAN_BYTES);
+    assert_eq!(detect(&huge_status), ContentType::VcsStatus);
+
+    // >64 KiB status prefix followed by build output must fall through to BuildLog.
+    let huge_compound = format!(
+        "{huge_status}\n   Compiling demo v0.1.0 (/work/demo)\nerror[E0308]: mismatched types\n  --> src/main.rs:12:5\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s\n"
+    );
+    assert_eq!(detect(&huge_compound), ContentType::BuildLog);
+
+    // >64 KiB staged status followed by tab-indented build lines must not be
+    // accepted as raw status entries; BuildLog retains ownership.
+    let mut huge_tab_compound = String::from(
+        "On branch main\nChanges to be committed:\n  (use \"git restore --staged <file>...\" to unstage)\n",
+    );
+    for i in 0..1700 {
+        huge_tab_compound.push_str(&format!(
+            "\tmodified:   packages/service_alpha/src/components/module_{i:04}.rs\n"
+        ));
+    }
+    for i in 0..200 {
+        huge_tab_compound.push_str(&format!(
+            "\tCompiling dep_{i:04} v0.1.0 (/work/dep_{i:04})\n"
+        ));
+    }
+    assert_eq!(detect(&huge_tab_compound), ContentType::BuildLog);
+
+    // >64 KiB status + non-status middle + >64 KiB status tail must never be
+    // claimed as VcsStatus.
+    let huge_middle_compound = format!(
+        "{huge_status}\n   Compiling demo v0.1.0 (/work/demo)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s\n\n{huge_status}"
+    );
+    assert_eq!(detect(&huge_middle_compound), ContentType::PlainText);
+
+    // >1 MiB pure git status stays bounded and falls through to PlainText.
+    let mut over_1mib = String::from(
+        "On branch main\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n",
+    );
+    for i in 0..17_000 {
+        over_1mib.push_str(&format!(
+            "\tmodified:   packages/service_alpha/src/components/module_{i:05}.rs\n"
+        ));
+    }
+    assert!(over_1mib.len() > 1024 * 1024);
+    assert_eq!(detect(&over_1mib), ContentType::PlainText);
 }

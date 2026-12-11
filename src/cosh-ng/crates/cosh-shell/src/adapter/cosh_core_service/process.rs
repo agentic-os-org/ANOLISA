@@ -191,6 +191,9 @@ pub(super) fn spawn_response_writer(
 fn approval_message(response: &ApprovalResponse) -> String {
     match &response.decision {
         ApprovalDecision::Allow => control_protocol::serialize_co_allow(&response.request_id),
+        ApprovalDecision::AllowAlways => {
+            control_protocol::serialize_co_allow_always(&response.request_id)
+        }
         ApprovalDecision::Deny { message } => {
             control_protocol::serialize_deny(&response.request_id, message)
         }

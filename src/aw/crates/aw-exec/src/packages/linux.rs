@@ -82,39 +82,28 @@ fn resolved(command: &CommandSpec) -> Result<(PathBuf, PathBuf)> {
     }
 }
 
-pub(super) fn commands<'a>(
-    commands: impl IntoIterator<Item = &'a mut CommandSpec>,
-) -> Result<PackageLeases> {
-    let mut references = Vec::new();
-    for command in commands {
-        if command.program.is_absolute() {
-            references.push(command.program.clone());
-        } else if command.program.as_os_str().as_bytes().contains(&b'/') {
-            references.push(command.cwd.join(&command.program));
-        }
-        let (selected, resolved) = resolved(command)?;
-        references.push(resolved);
-        // Preserve symlink-sensitive invocation, including Python virtualenvs.
-        command.program = selected;
-        references.push(command.program.clone());
-        for argument in &command.args {
-            let bytes = argument.as_bytes();
-            let value = if bytes.starts_with(b"/") {
-                Some(argument.as_os_str())
-            } else {
-                bytes
-                    .iter()
-                    .position(|byte| *byte == b'=')
-                    .map(|index| &bytes[index + 1..])
-                    .filter(|value| value.starts_with(b"/"))
-                    .map(OsStr::from_bytes)
-            };
-            if let Some(path) = value {
-                references.push(PathBuf::from(path));
-            }
+pub(super) fn references(command: &mut CommandSpec) -> Result<Vec<PathBuf>> {
+    let (selected, resolved) = resolved(command)?;
+    // Preserve symlink-sensitive invocation, including Python virtualenvs.
+    command.program = selected;
+    let mut references = vec![command.program.clone(), resolved];
+    for argument in &command.args {
+        let bytes = argument.as_bytes();
+        let value = if bytes.starts_with(b"/") {
+            Some(argument.as_os_str())
+        } else {
+            bytes
+                .iter()
+                .position(|byte| *byte == b'=')
+                .map(|index| &bytes[index + 1..])
+                .filter(|value| value.starts_with(b"/"))
+                .map(OsStr::from_bytes)
+        };
+        if let Some(path) = value {
+            references.push(PathBuf::from(path));
         }
     }
-    paths(references)
+    Ok(references)
 }
 
 pub(super) fn paths(paths: impl IntoIterator<Item = PathBuf>) -> Result<PackageLeases> {

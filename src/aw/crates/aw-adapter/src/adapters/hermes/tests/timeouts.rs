@@ -25,6 +25,7 @@ fn prepared(profile: &Profile, mode: &str) -> Prepared {
 
 fn action(event: &str) -> AdmittedStep {
     AdmittedStep {
+        assurance: None,
         post_permission: false,
         event: event.into(),
         step_id: "record".into(),
@@ -203,7 +204,7 @@ fn hermes_gateway_refuses_skill_check_for_each_failure_action() {
         .clone();
     config["spec"]["agents"]["hermes"] = json!({"adapter":"hermes","argv":["hermes","chat"]});
     config["spec"]["providers"]["security"] = json!({
-        "protocol":"aw-provider/v1alpha1",
+        "protocol":"aw-provider/v1alpha2",
         "transport":{"type":"stdio","location":"agent","argv":["/bin/true"]},
         "timeout_ms":1000,"max_output_bytes":4096,"config":{}
     });

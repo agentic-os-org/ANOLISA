@@ -44,7 +44,7 @@ await writeFile(
       agents: { app: { adapter: "qoder-sdk", argv: ["/bin/true"] } },
       providers: {
         policy: {
-          protocol: "aw-provider/v1alpha1",
+          protocol: "aw-provider/v1alpha2",
           config: { deny_file: root + "/deny" },
           transport: {
             type: "stdio",
@@ -58,7 +58,7 @@ await writeFile(
           max_output_bytes: 4096,
         },
         scanner: {
-          protocol: "aw-provider/v1alpha1",
+          protocol: "aw-provider/v1alpha2",
           config: { record_file: root + "/post.log", fail_file: root + "/fail" },
           transport: {
             type: "stdio",

@@ -38,7 +38,7 @@ if [ -z "$QWEN_BIN" ]; then
 fi
 
 line "${AGENT} detect"
-if [ -n "$QWEN_BIN" ] && [ -x "$QWEN_BIN" ]; then
+if [ -n "$QWEN_BIN" ] && command -v "$QWEN_BIN" &>/dev/null; then
     QWEN_VER="$("$QWEN_BIN" --version 2>/dev/null | awk '{print $1}' || echo unknown)"
     field "qwen CLI"            "present (${QWEN_BIN}, v${QWEN_VER})"
 else
@@ -64,7 +64,7 @@ else
     note_prereq_missing "qwen-extension.json"
 fi
 
-if [ -n "$QWEN_BIN" ] && [ -x "$QWEN_BIN" ]; then
+if [ -n "$QWEN_BIN" ] && command -v "$QWEN_BIN" &>/dev/null; then
     if "$QWEN_BIN" extensions list 2>/dev/null | grep -qE "(^|[[:space:]])${PLUGIN_ID}([[:space:]]|$)"; then
         field "plugin install"      "installed (${PLUGIN_ID})"
     else

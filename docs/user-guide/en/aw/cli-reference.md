@@ -150,6 +150,7 @@ Configuration generation and editing are offline: they do not start a Provider, 
 | `--openclaw ABS_FILE` | Required unless `--qoder` is supplied; requires `--node` | Readable OpenClaw entrypoint |
 | `--provider none\|command` | `none` | Generate no Provider calls, or a boolean command rule |
 | `--template ABS_FILE` | Optional; conflicts with `--provider` | Explicit distributor or Provider configuration template |
+| `--short` | Off | Write an `aw/v1alpha2` capability policy and a generated sibling deployment binding; custom command rules remain v1alpha1 |
 | `--template-var NAME=VALUE` | Repeatable; requires `--template` | Literal template substitution; names must be unique; `PREFIX` and `STATE` are supplied by AW |
 | `--check ABS_PROGRAM` | Required for `--provider command` | Executable for the boolean command rule |
 | `--effect block\|observe` | Required for `--provider command` | Effect when the command returns `true` |
@@ -169,6 +170,7 @@ The generator supports Qoder and OpenClaw entrypoints. Other Agents use the conf
 | --- | --- | --- |
 | `--config FILE` | Required | Candidate configuration |
 | `--against BASELINE_FILE` | Optional | Also verify that changes are allowed for a policy-only update |
+| `--binding FILE` | Optional; defaults to the sibling `.deployment.json` | Target and Provider binding used to expand an aw/v1alpha2 candidate |
 | Shared output options | Optional | [Output options](#output-options) |
 
 Validation checks configuration and offline update scope. It does not confirm native readiness or activate policy. Relative configuration paths are accepted here.
@@ -184,7 +186,10 @@ Automation should use `--json` and the versioned management report described in
 
 ### `aw config descriptor`
 
-Requires `--config FILE --agent TARGET --profile PROFILE`. The supported profiles
+Requires `--config FILE --agent TARGET --profile PROFILE`. Optional
+`--write-config ABS_FILE` writes the exact effective JSON as a new private file
+for SDK registration; use it as the SDK configuration input for a short policy.
+The supported profiles
 are `qoder-public-hooks`, `qwenpaw-installed-native-hooks`, `hermes-installed-native-hooks`, `claude-resident-hooks`
 and `pi-worker-hooks`. Output is an
 `aw-deployment/v1alpha1` JSON descriptor; no `--json` flag is needed. The input
@@ -212,14 +217,23 @@ callbacks, Ready status or runtime admission. See the
 | Argument | Required / default | Meaning |
 | --- | --- | --- |
 | `--config ABS_FILE` | Required | Existing private configuration |
+| `--agent TARGET` | Optional | Show effective Hook requirements and revision for one bound target; excludes other selectors |
+| `--binding FILE` | Optional | Expand a short policy with this target and Provider binding |
 | `--provider NAME` | Optional | Select a Provider; conflicts with `--event` |
 | `--event EVENT` | Optional | Select one event |
 | `--id ID` | Optional; requires `--event` | Select a Hook step within the event |
 | `--sdk-target ADAPTER[/TARGET]` | Optional; exclusive with Provider/event/Hook selection | Print SDK startup settings for the unique or named target using this Adapter |
 
-Adapter selection returns the target, daemon endpoint and state directory, input flag, and `target_requires_service`. An unknown or ambiguous selection returns `{"target":null}`. The service flag covers policy requirements for that target. An Adapter can require Service even for optional policy.
+Adapter selection returns the target, semantic `endpoint` (`io.sock`), input flag, and `target_requires_service`. When both daemon paths are `auto`, `endpoint` is `null` because it depends on the runtime location. An unknown or ambiguous selection returns `{"target":null}`. The service flag covers policy requirements for that target. An Adapter can require Service even for optional policy.
 
-With no selector, print the complete configuration as JSON. Output includes private Provider values; inspect before sharing.
+With no selector, print the complete configuration as JSON. For a short policy,
+this is the expanded `aw/v1alpha1` configuration. Output includes private Provider values; inspect before sharing.
+
+Runtime and inspection commands that load a short policy, including `run`,
+`plan`, `connect`, `instance setup`, `instance prepare`, `update`, `service` and
+`inspect`, accept `--binding FILE`. Without it, AW uses the policy's sibling
+`.deployment.json`. `aw config descriptor` accepts the same option. Existing
+v1alpha1 input and configuration edit commands are unchanged.
 
 ### Configuration edit commands
 
@@ -277,7 +291,7 @@ Requires `--config ABS_FILE --json`. Queries service status and optional Provide
 
 ## Local Provider extensions
 
-These commands manage local unpacked Provider extensions declaring `aw-provider/v1alpha1` in `package.json`. AW core, backend software, `manifest.json` bundles, URLs and RPM/DEB packages are not accepted. Software installed by another manager stays owned by that manager.
+These commands manage local unpacked Provider extensions declaring `aw-provider/v1alpha2` in `package.json`. AW core, backend software, `manifest.json` bundles, URLs and RPM/DEB packages are not accepted. Software installed by another manager stays owned by that manager.
 
 ### `aw install`
 

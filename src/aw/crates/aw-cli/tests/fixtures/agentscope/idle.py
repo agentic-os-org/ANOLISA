@@ -44,7 +44,7 @@ def main():
         blocked["spec"]["events"]["tool.before"] = {"enabled": True, "steps": [{
             "id": "deny", "provider": "deny", "native": {}, "on_error": "block"}]}
         submitted = copy.deepcopy(document)
-        submitted["spec"]["providers"]["scan"] = {"protocol": "aw-provider/v1alpha1", "transport": {
+        submitted["spec"]["providers"]["scan"] = {"protocol": "aw-provider/v1alpha2", "transport": {
             "type": "stdio", "location": "agent", "argv": [sys.executable, str(fixture / "submission_provider.py"), str(root)]},
             "timeout_ms": 500, "max_output_bytes": 4096, "config": {}}
         submitted["spec"]["events"]["input.submit"] = {"enabled": True, "steps": [{

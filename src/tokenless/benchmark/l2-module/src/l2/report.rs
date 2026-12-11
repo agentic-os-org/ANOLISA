@@ -236,6 +236,35 @@ pub struct Report {
     pub tasks: Vec<TaskComparison>,
 }
 
+#[derive(Clone, Copy, Default, Serialize)]
+struct CheckCoverage {
+    evaluated: usize,
+    unavailable: usize,
+}
+
+impl CheckCoverage {
+    fn record(&mut self, has_measurement: bool) {
+        if has_measurement {
+            self.evaluated += 1;
+        } else {
+            self.unavailable += 1;
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+struct QualityGateCoverage {
+    compression_gap: CheckCoverage,
+    semantic: CheckCoverage,
+    latency: CheckCoverage,
+}
+
+#[derive(Default)]
+struct QualityGateAssessment {
+    coverage: QualityGateCoverage,
+    findings: Vec<Value>,
+}
+
 impl Report {
     /// Writes `report.json` and `L2_MODULE_COMPARISON_REPORT.md` into `dir`,
     /// creating it if needed.
@@ -259,11 +288,13 @@ impl Report {
 
     /// The machine-readable report, quality gate included.
     pub fn to_json(&self) -> Value {
+        let assessment = self.assess_quality_gate();
         json!({
             "summary": self.summary,
             "categories": self.categories,
             "tasks": self.tasks,
-            "quality_gate": self.quality_gate(),
+            "quality_gate": assessment.findings,
+            "quality_gate_coverage": assessment.coverage,
         })
     }
 
@@ -275,8 +306,16 @@ impl Report {
     /// * `semantic_flag` — a side's S dropped below 0.85;
     /// * `latency_flag` — a side's p99 exceeded the category budget.
     pub fn quality_gate(&self) -> Vec<Value> {
-        let mut findings = Vec::new();
+        self.assess_quality_gate().findings
+    }
+
+    fn assess_quality_gate(&self) -> QualityGateAssessment {
+        let mut assessment = QualityGateAssessment::default();
         for cat in &self.categories {
+            assessment
+                .coverage
+                .compression_gap
+                .record(cat.compression_gap.is_some());
             // Gate on the paired gap, never on a fresh subtraction of the two
             // per-side means. `compression_gap` is already `None` when the gap
             // is not a legitimate comparison — an input-asymmetric category, a
@@ -288,7 +327,7 @@ impl Report {
                 // negative mean.
                 let gap_pp = -gap.mean * 100.0;
                 if gap_pp > GAP_SIGNAL_PP {
-                    findings.push(json!({
+                    assessment.findings.push(json!({
                         "kind": "l1_candidate",
                         "category": cat.category.name(),
                         "gap_pp": gap_pp,
@@ -300,6 +339,11 @@ impl Report {
                 }
             }
             for (side, agg) in [("tokenless", &cat.tokenless), ("headroom", &cat.headroom)] {
+                assessment.coverage.latency.record(agg.is_some());
+                assessment.coverage.semantic.record(
+                    agg.as_ref()
+                        .is_some_and(|side| side.semantic_score.is_some()),
+                );
                 let Some(agg) = agg else { continue };
                 if let Some(s) = agg.semantic_score.filter(|s| *s < SEMANTIC_FLOOR) {
                     let mut finding = json!({
@@ -312,11 +356,11 @@ impl Report {
                         finding["retention_missing"] =
                             serde_json::to_value(&agg.retention_missing).unwrap();
                     }
-                    findings.push(finding);
+                    assessment.findings.push(finding);
                 }
                 let budget = cat.category.p99_budget_ms();
                 if agg.latency_ms.p99 > budget {
-                    findings.push(json!({
+                    assessment.findings.push(json!({
                         "kind": "latency_flag",
                         "category": cat.category.name(),
                         "side": side,
@@ -327,7 +371,7 @@ impl Report {
                 }
             }
         }
-        findings
+        assessment
     }
 
     /// Renders the human-readable markdown report.
@@ -636,11 +680,35 @@ impl Report {
         }
 
         md.push_str("## Quality gate\n\n");
-        let findings = self.quality_gate();
-        if findings.is_empty() {
-            md.push_str("All checks passed: no compression gap > 15pp, no S < 0.85, all p99 within budget (json < 2ms, code < 5ms, command/grep/diff < 10ms).\n");
+        let assessment = self.assess_quality_gate();
+        let coverage = assessment.coverage;
+        md.push_str("| Check | Evaluated | Unavailable |\n|---|---|---|\n");
+        let mut evaluated = 0;
+        let mut unavailable = 0;
+        for (label, count) in [
+            ("Paired compression gap", coverage.compression_gap),
+            ("Semantic score", coverage.semantic),
+            ("p99 latency", coverage.latency),
+        ] {
+            evaluated += count.evaluated;
+            unavailable += count.unavailable;
+            md.push_str(&format!(
+                "| {label} | {} | {} |\n",
+                count.evaluated, count.unavailable
+            ));
+        }
+        md.push('\n');
+        if assessment.findings.is_empty() {
+            let conclusion = match (evaluated, unavailable) {
+                (0, _) => "No quality checks could be evaluated.\n",
+                (_, 0) => {
+                    "All checks passed: no compression gap > 15pp, no S < 0.85, all p99 within budget (json < 2ms, code < 5ms, command/grep/diff < 10ms).\n"
+                }
+                _ => "No findings from the checks with measurements.\n",
+            };
+            md.push_str(conclusion);
         } else {
-            for f in &findings {
+            for f in &assessment.findings {
                 md.push_str(&format!(
                     "- `{}`\n",
                     serde_json::to_string(f).unwrap_or_default()

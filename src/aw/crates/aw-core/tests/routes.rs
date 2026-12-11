@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 fn step(event: &str, id: &str, operation: &str, effects: &[&str]) -> AdmittedStep {
     AdmittedStep {
+        assurance: None,
         post_permission: false,
         event: event.into(),
         step_id: id.into(),
@@ -83,6 +84,44 @@ fn project_after_validation_checks_unsubscribed_observed_budgets() {
             max_ms: DEFAULT_MAX_BUDGET_MS
         })
     );
+}
+
+#[test]
+fn explicit_subscription_only_installs_admitted_hooks() {
+    for event in OBSERVED_TOOL_EVENTS {
+        let mut configured = step(event, "checked", "inspect", &["observe"]);
+        configured.assurance = Some("best_effort".into());
+        configured.on_error = "report".into();
+        let document = json!({"spec":{"events":{
+            (*event):{"steps":[{"id":"checked","assurance":"best_effort"}]}
+        },"execution":{"default_event_budget_ms":1000,"explicit_hooks":true}}});
+        let options = RouteOptions {
+            events: OBSERVED_TOOL_EVENTS,
+            observe_events: OBSERVED_TOOL_EVENTS,
+            event_filter: EventFilter::All,
+            max_budget_ms: DEFAULT_MAX_BUDGET_MS,
+            reverse_on_result_replacement: false,
+            include_replace_result: true,
+            include_replace_input: false,
+            include_tool_selectors: true,
+            skill_check: SkillCheck::None,
+        };
+        // Empty intent and omitted optional steps both keep explicit subscription.
+        let mut empty = document.clone();
+        empty["spec"]["events"] = json!({});
+        for source in [&empty, &document] {
+            assert_eq!(
+                compile(source, &[], &options).unwrap().to_policy_value(),
+                json!({"events":{}, "hooks":[], "explicit_hooks":true})
+            );
+        }
+        let value = compile(&document, &[configured], &options)
+            .unwrap()
+            .to_policy_value();
+        assert_eq!(value["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(value["hooks"][0]["event"], *event);
+        assert_eq!(value["hooks"][0]["assurance"], "best_effort");
+    }
 }
 
 #[test]

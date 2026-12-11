@@ -19,6 +19,126 @@ Hooks without a startup receipt.
 See [verified combinations](native-agents.md) for the native test baselines.
 For a working four-framework example, start with the [integration walkthrough](integration.md).
 
+## Short capability policy (opt-in)
+
+Use `aw config init --short` to create an `aw/v1alpha2` user policy and its
+separate deployment binding. Select the capabilities to enable in the user-owned file.
+
+```yaml
+apiVersion: aw/v1alpha2
+providers:
+  sec-core:
+    shell_scan: enforce
+  tokenless:
+    tool_output_compression: best_effort
+```
+
+
+
+Select capabilities by their installed Provider ID. An empty `providers: {}` map
+enables no capabilities. The optional `hooks` map appends local commands or
+bound Provider operations at the named event. For example:
+
+```yaml
+hooks:
+  tool.before:
+    - id: local-guard
+      command: ["/etc/aw/hooks/check"]
+      tools: ["shell"]
+      mode: enforce
+```
+
+The generated binding defaults to the policy filename with the extension
+replaced by `.deployment.json`, such as `aw.deployment.json` beside `aw.yaml`.
+Use `--binding FILE` when a deployment stores it elsewhere. The binding schema is
+[aw-deployment/v1alpha1](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/deployment-v1alpha1.schema.json),
+with these fields:
+
+| Field | Contract |
+| --- | --- |
+| `configuration` | Complete bound `aw/v1alpha1` configuration containing target argv, Provider transports and backend locations; its `spec.events` must be empty |
+| `capabilities.<provider>` | Snapshot of the installed Provider capability manifest |
+| `targets.<id>.shell_tools` | Application- or entrypoint-bound `{native_name, provider_name, input_pointer}` list; accepted only by Adapters that explicitly permit target mappings, currently AgentScope, Codex and generic `sdk` |
+
+The Adapter catalog supplies default Shell mappings and authorized result slots.
+The same declarations drive native selectors, Provider command extraction and
+native result projection. AgentScope applications bind their actual Toolkit
+Shell tool once. Codex deployments select string `/command` or cooperative `/cmd`
+through the target binding; command arrays and `apply_patch` are not silently
+classified as Shell commands.
+
+For a generic SDK target, bind the name passed to the two tool callbacks.
+For example, a tool named `run_shell` with input `{"command":"pwd"}` uses
+`{native_name: run_shell, provider_name: run_shell, input_pointer: /command}`.
+The current target-bound dialects pass that name unchanged to the Provider.
+Several targets can share an Adapter and bind different Shell tools.
+A LanguageSource using output compression must opt into result replacement
+(`replace_result=True` in Python or `replaceResult: true` in JavaScript).
+A ProfileSource must declare that effect on its tool-after seam.
+
+Provider packages install `capabilities.json` under `share/aw/providers/<provider>/`.
+Each manifest declares allowed modes, a tool class, event-operation bindings and
+private configuration. Initialization snapshots the manifest for offline compilation.
+A `tool.after` binding can declare `optional_tool_input: true` if it accepts
+tool identity and output without the full arguments. When every consumer opts in
+and there is no before or permission step, Hermes, Pi and DeepSeek Harness
+replace argument projections above 256 KiB with `{"aw_input_omitted":true}`.
+The native tool receives the original arguments. Refresh the deployment snapshot
+to adopt a changed Provider manifest.
+Shell mappings substitute `$shell_tools` and `$input_pointer` in the Provider template.
+A local Shell hook selects tools by name. Targets may use different argument
+paths for the same name unless a shared Provider template needs a single path.
+
+Each manifest binding ID is local to its capability. The compiler normally
+emits `provider.capability.binding` as the step ID. It uses a digest for ambiguous
+or long names and for steps split across target groups.
+Use `aw config show --agent TARGET` to look up the effective IDs.
+
+Shell scanning binds only `tool.before` to `scan_code`. Masking binds only
+`tool.after` to `scan_tool_output`. Compression accepts only `best_effort` and
+binds `tool.after` to `post_tool`. An event with an enforced step is required.
+A policy containing only optional steps selects native fallback. A failed optional
+replacement delivers the original result and reports the fault. An enforced
+replacement withholds unchecked results. The single result replacement always
+runs last. Among the other steps, enforced Provider steps precede enforced
+custom steps and optional steps. Conflicting replacement claims fail validation.
+
+Add local commands and operations from a bound Provider in the same policy.
+This example runs a blocking command for the target’s shell tools and records reads
+through the deployment’s `metrics` Provider.
+
+```yaml
+hooks:
+  tool.before:
+    - id: check-shell
+      command: ["/opt/hooks/check-shell"]
+      effect: block
+      reason_code: shell_denied
+      tools: [shell]
+      mode: enforce
+  tool.after:
+    - id: measure-read
+      provider: metrics
+      operation: measure
+      effects: [observe]
+      tools: ["native:qoder:Read"]
+      mode: best_effort
+```
+
+A local command uses the AW boolean hook protocol. Its executable must be an
+absolute path. Use `tools: ["*"]` for all tools. A native user hook may rewrite
+arguments on an ungoverned tool. A selected enforced pre-tool check protects the
+arguments through dispatch. The Host records an optional Provider’s failed
+discovery and omits its routes for that task.
+
+`aw config validate` validates the user document without a binding. When the
+default or explicit binding is present, it also validates expansion and reports
+`policy_source_sha256`, `policy_mapping_sha256`, `provider_versions` and the
+`config_revision` of the effective JSON. `aw config show --agent TARGET` reports
+the target's projected Hook requirements and effective revision. Descriptor and
+service revisions use the expanded bytes; the original policy digest remains
+separate. Legacy documents retain their original raw-byte revision.
+
 ## Document fields
 
 The only accepted envelope is `apiVersion: aw/v1alpha1`,
@@ -33,6 +153,7 @@ All fields below are inside `spec` unless stated otherwise.
 | `daemon.startup` | `on_demand` starts or reuses the matching service; `external` requires an existing service; validation starts neither |
 | `daemon.endpoint`, `daemon.state_dir` | Required nonempty strings; `auto` selects a private configuration-specific location; explicit paths must be absolute and agree on `aw.sock` |
 | `execution.guarantee` | Only `native_hook`; no OS, final or protected guarantee |
+| `execution.explicit_hooks` | The short-policy compiler sets this to `true` to subscribe only to configured Hooks. An empty policy installs no default tool observers. Omitting this field preserves the Adapter’s default observations. |
 | `execution.default_event_budget_ms` | Required positive shared event budget, not a fresh budget for each step |
 | `audit.enabled`, `audit.payload` | This revision requires `true` and `metadata_only`; the service persists execution metadata |
 | `agents.<id>.adapter` | `qwenpaw`, `qoder`, `qoder-sdk`, `openclaw`, `deepseek-harness`, `hermes`, `pi`, `claude-sdk`, `codex`, `agentscope` or `sdk`; recognition is not runtime certification |
@@ -40,7 +161,7 @@ All fields below are inside `spec` unless stated otherwise.
 | `daemon.limits` | Resident service concurrency limits; see [capacity settings](deployment/lifecycle.md#concurrent-service-budgets) |
 | `agents.<id>.argv` | Nonempty executable/argument array; first element must be nonempty; no implicit shell or interpolation |
 | `agents.<id>.qoder.sequential` | Optional boolean for `adapter: qoder`; marks generated native groups as sequential; false does not override other matching groups |
-| `providers.<id>.protocol` | Defaults to invoke-only `aw-hook/v1alpha1`; explicit `aw-provider/v1alpha1` retains structured messages, `native-hook/v1alpha1` retains native callback bytes |
+| `providers.<id>.protocol` | Defaults to invoke-only `aw-hook/v1alpha1`; explicit `aw-provider/v1alpha2` retains structured messages, `native-hook/v1alpha1` retains native callback bytes |
 | `providers.<id>.transport` | `{type: stdio, location: agent, argv: [...]}`; runs a one-shot process in the bound Agent context |
 | `providers.<id>.timeout_ms` | Positive per-invocation ceiling; runtime must also cap it by the event's remaining budget |
 | `providers.<id>.max_output_bytes` | Positive stdout ceiling enforced by the command executor |

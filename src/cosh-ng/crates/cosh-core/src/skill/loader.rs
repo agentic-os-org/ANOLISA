@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
+
 use super::types::{SkillConfig, SkillLevel};
 use super::SKILL_MANIFEST;
 
@@ -134,6 +136,7 @@ pub fn parse_skill_content(
         level,
         file_path: file_path.to_path_buf(),
         base_dir: base_dir.to_path_buf(),
+        content_sha256: hex::encode(Sha256::digest(content.as_bytes())),
     })
 }
 
@@ -199,6 +202,24 @@ mod tests {
         assert!(skill.body.contains("You are a test skill"));
         assert_eq!(skill.level, SkillLevel::User);
         assert_eq!(skill.base_dir, skill_dir);
+    }
+
+    #[test]
+    fn content_hash_uses_exact_bytes_before_normalization() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SKILL.md");
+        let normalized = "---\nname: demo\n---\n\nBody.\n";
+        let raw = "\u{feff}---\r\nname: demo\r\n---\r\n\r\nBody.\r\n";
+        let skill = parse_skill_content(raw, &path, SkillLevel::Project, dir.path()).unwrap();
+        assert_eq!(
+            skill.content_sha256,
+            hex::encode(Sha256::digest(raw.as_bytes()))
+        );
+        assert_ne!(
+            skill.content_sha256,
+            hex::encode(Sha256::digest(normalized.as_bytes()))
+        );
+        assert_eq!(skill.body, "Body.\n");
     }
 
     #[test]

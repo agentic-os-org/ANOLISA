@@ -14,7 +14,7 @@ function parseRegistry(fd) {
   }
   const limit = registry?.next_slot;
   const sessions = registry?.sessions;
-  if (registry?.version !== "aw-sec-session-registry/v1alpha1" ||
+  if (!["aw-sec-session-registry/v1alpha1", "aw-sec-session-registry/v1alpha2"].includes(registry?.version) ||
       !Number.isInteger(limit) || limit < 1 || limit > 2 ** 32 ||
       !sessions || typeof sessions !== "object" || Array.isArray(sessions))
     throw new AwError("invalid_session_registry");
@@ -37,7 +37,7 @@ function identity(task, sessionId, sessionEpoch) {
     cwd: task.cwd,
     adapter: task.instance.options.capabilities.adapter,
     binding_id: task.instance.options.target,
-    instance_id: task.binding.instance_id,
+    instance_id: task.connection.handle.binding.instance_id,
     session_epoch: sessionEpoch,
   };
   if ([sessionId, ...Object.values(expected)].some((v) => typeof v !== "string" || !v.trim()))
@@ -74,13 +74,15 @@ export class TidCarrier {
     this.#run = (slot, fn) => native(path, pinned, slot, fn);
   }
 
-  #row(sessionId) {
+  #row(sessionId, instanceId) {
     const fd = openSync(this.#registry, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const stat = fstatSync(fd, { bigint: true });
       if (!stat.isFile() || stat.uid !== BigInt(process.geteuid()) || (stat.mode & 0o7777n) !== 0o600n)
         throw new AwError("tid_carrier_private_file_required");
       const sessions = parseRegistry(fd);
+      const key = `${instanceId}\0${sessionId}`;
+      if (Object.hasOwn(sessions, key)) return sessions[key];
       return Object.hasOwn(sessions, sessionId) ? sessions[sessionId] : undefined;
     } finally {
       closeSync(fd);
@@ -96,7 +98,7 @@ export class TidCarrier {
     const expected = identity(task, sessionId, sessionEpoch);
     let row;
     try {
-      row = this.#row(sessionId);
+      row = this.#row(sessionId, expected.instance_id);
     } catch (cause) {
       if (cause.code !== "ENOENT") throw cause;
       throw new AwError("tid_carrier_session_unbound", { cause });

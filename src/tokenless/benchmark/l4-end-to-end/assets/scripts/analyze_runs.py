@@ -54,7 +54,15 @@ def hosts(runs: str) -> dict[str, str]:
     """Map `hostN` to its on-disk directory name, which carries the IP."""
     out = {}
     for d in sorted(glob_under(runs, "host*")):
-        out[os.path.basename(d).split("-", 1)[0]] = os.path.basename(d)
+        if not os.path.isdir(d):
+            continue
+        name = os.path.basename(d)
+        slot = name.split("-", 1)[0]
+        if slot in out:
+            raise SystemExit(
+                f"ambiguous fleet slot {slot}: {out[slot]} and {name}; select a single fleet collection"
+            )
+        out[slot] = name
     if not out:
         raise SystemExit(f"no host* run trees under {runs}")
     return out

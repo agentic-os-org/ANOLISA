@@ -5,6 +5,8 @@
 `agent-sec-cli sandbox run` 根据调用方提供的文件和网络权限限制目标命令及其子进程，
 在本地执行，无需 `agent-sec-daemon`。调用方选择权限，sandbox 在启动命令前安装这些限制。
 
+要探测 Linux 环境，或使用 Cedar 文件策略启动命令，请参阅[独立 Landlock CLI](landlock.md)。
+
 ## 运行要求
 
 按[组件指南](index.md#安装)安装 Rust V2 CLI。默认 Linux 后端要求 Linux、非特权 user namespace，
@@ -448,10 +450,11 @@ Hook 按 JSON 的 `outcome` 分支，不能仅凭退出码放行：
 - 接口不可用、异常响应、转换失败及超时均阻断，不回退固定权限或无隔离执行。
   脚本内部行为未知只作为 caveat，不自动扩大权限。
 
-沙箱无需发起原生审批时，Cosh 在治理通知中显示 `Requested permissions` 摘要，
-列出候选的路径、程序、显式拒绝，以及支持的写入操作和工作目录条件。
-命令工作目录下的路径以相对路径显示。候选无法完整摘要时，治理通知会说明摘要不可用。
-沙箱审批提示展示最终命令和 PDP 要求确认的事项。需要另外诊断时，可运行
+沙箱放行命令时，Cosh 在治理通知中显示 `Requested permissions` 摘要。
+沙箱审批提示展示最终命令，审批详情中可查看摘要和 PDP 要求确认的事项。沙箱阻断请求时显示 PDP 消息。
+摘要列出候选的路径、程序、显式拒绝，以及支持的写入操作和工作目录条件。
+命令工作目录下的路径以相对路径显示。超长路径用省略号标出截断位置，其余目标仍会显示。
+候选无法生成摘要时，治理通知会说明摘要不可用。需要另外诊断时，可运行
 [`agent-sec-cli intent propose-command`](policy-cli.md) 并指定 `--format cedar`，
 查看该次调用的 Cedar 和 caveats。
 
@@ -499,3 +502,60 @@ Cosh 不会自动强制执行该限制。
 工具超时且执行器已领取决定却未提交回执时，daemon 记为“执行结果未知”并释放名额。
 内存中的交接在 daemon 重启后失效；异常退出可能留下未完成交接，受现有每 UID 容量限制。
 已执行目标不会因回执失败而重跑。该接入不覆盖 Gateway/ACP 的其他执行路径。
+
+## 为 AW 的 Bash 调用启用沙箱
+
+同一个 sec-core Provider 可以接入多个 harness 的本地 Shell。工具须通过字符串参数 `command` 接收命令，AW 适配器须能在 `tool.before` 改写同一次调用的输入。
+
+| Harness 及实测版本 | 原生工具 | 沙箱接入与验证范围 |
+| --- | --- | --- |
+| Hermes 0.23.1，本地 chat | [`terminal`](../../../../providers/agent-sec-core/examples/aw.hermes-bash-sandbox.yaml) | 在 `129c3a70c` 通过 8 项 Linux 验收。依赖原命令文本的原生规则可能失效。 |
+| Pi 1.3.0，SDK worker | [`bash`](../../../../providers/agent-sec-core/examples/aw.pi-bash-sandbox.yaml) | 在 `129c3a70c` 用同一 Provider 通过同样的 8 项验收。当前示例先对原命令运行内置工具的原生前置回调，再调用 Provider。 |
+| Qoder CLI 1.1.64 | `Bash` | 已用较早的 Provider 构建在两个工作目录实跑 |
+| Qoder Agent SDK 1.0.56，worker 1.1.78 | `Bash` | 已用同一较早构建在两个工作目录实跑 |
+| Claude Agent SDK Python 0.2.88，自带 Claude Code 2.1.161 | `Bash` | 已用同一较早构建在两个工作目录实跑 |
+| AgentScope 2.0.6 | `Bash` | 已用同一较早构建在两个工作目录实跑 |
+| QwenPaw 2.2.2.post1 | `execute_shell_command` | 已用同一较早构建在两个工作目录实跑 |
+| OpenClaw、Codex、DeepSeek Harness | 本地 Shell | 当前无法通过此方式接入，三个 AW 适配器均缺少同次调用的输入改写能力 |
+
+2026 年 12 月 8 日的 Hermes 和 Pi 验收使用 AW 0.2.4 与 AgentSecCore 1.4.0，覆盖策略拒绝、要求审批时阻断、daemon 离线、准备超时、沙箱启动失败、领取前取消、并发权限隔离，以及过期决定失效。
+在 `26bbe7798` 另验了 CLI 和 Provider 能区分拒绝回执已确认和回执确认失败。[PR 验收记录](https://github.com/agentic-os-org/ANOLISA/pull/11762)
+
+使用支持同次输入改写的 AW 构建，并配套部署 AgentSecCore daemon、CLI 与 Provider。Provider 和工具使用
+同一个 Linux 执行环境及 Unix UID。AW 在本次绑定的工作目录中启动 Provider，Provider 以该目录
+为基准授权相对路径。切换项目时复用同一份 Provider 配置。工具显式指定的 `workdir` 必须是指向
+绑定目录的绝对路径。启动器在执行前还会核对实际工作目录。使用 Hermes 0.23.1 的 `chat --oneshot`
+时，在 Hermes profile 中将 `terminal.cwd` 设为字面值 `${PWD}`，从项目目录导出 `PWD` 后启动 AW。
+内部 Gateway 启动时会解析该值。复用仍绑定旧项目的 Gateway 时，AW 会在工具调用前拒绝目录不匹配的会话。
+
+启用 daemon 的[命令意图服务](policy-cli.md)，并发布允许所选 Adapter 类型和目标资源的策略。
+CLI 按原始命令申请权限，daemon 保管获准的执行计划，决定到期前仅可领取一次。启动器将原生工具
+传给它的环境交给沙箱内的 Bash，保留工具的 PATH 和凭据过滤结果。可执行文件及其依赖仍须在
+获准访问的范围内。策略拒绝、要求审批或准备失败时，调用终止。若无法确认被阻断调用的回执已上报，
+`prepare-shell` 以状态码 74 退出，Provider 向 AW Host 返回 `shell_denial_receipt_failed`。
+AW Service 的 journal 将 Provider 错误统一记录为 `failure: provider`。
+
+集成程序通过标准输入把 JSON 对象交给 `agent-sec-cli sandbox prepare-shell`。对象包含
+`command`、绝对路径 `cwd`、`agent_type` 和 64 位十六进制字符串 `invocation_id`。
+成功响应包含 `decision_id`。执行时在获准工作目录调用
+`agent-sec-cli sandbox execute-shell <decision_id>`，使用同一个 daemon socket 和 UID。
+如果授权后准备过程被中断，或原生工具在启动器领取前取消调用，daemon 会在决定到期后的下一轮定时清理中释放名额。
+启动器领取决定后，命令可以运行至决定到期之后。daemon 通过 Linux procfs 跟踪启动器。
+启动器退出时若未提交回执，daemon 将结果记为“未知”并释放执行名额。若回执写入失败，
+daemon 在内存中保留原回执并重试写入。存储长期不可用时，待写回执积满也会阻止新授权。
+已消费的决定无法再次启动命令。
+Pi 等工具使用 Unix socket pair 传递标准输出时，执行监督进程通过普通管道转发 stdout 和 stderr，
+沙箱不会继承这些 socket。工具结果可能包含沙箱写入 stderr 的诊断，例如仅对部分路径授予写权限时的硬链接提示。
+
+Shell 工具名只在步骤的 `match.tools` 中列一次。按示例给这个列表加上 YAML 锚点
+`&shell_tools`，在 Provider 配置中用 `bash_sandbox: *shell_tools` 引用它。
+请使用精确选择器。空列表和通配符会在 Provider 配置校验时被拒绝。
+所有适用的 AW `tool.before` 步骤均设置 `on_error: block`。Pi 内置 `bash` 的
+`sandbox_bash` 放在末位，配置 `effects: [replace_input, block]`。原生前置回调可以在
+Provider 准备授权前拒绝原始命令。需要扫描原始输入时，将扫描步骤放在这次交接之前。
+Hermes 将 `sandbox_bash` 放在首位，配置 `effects: [replace_input]`，后续步骤收到启动器命令。
+
+- **原生命令规则。** Hermes 0.23.1 的本地 `terminal` 在 AW 改写后检查启动器命令。
+  原本会根据命令文本拒绝执行或要求审批的规则，此时可能不会触发。依赖这些规则的部署应暂缓为 Hermes 启用包装。[AW 执行交接跟踪](https://github.com/agentic-os-org/ANOLISA/issues/10744)
+- **Hermes 工具输入 PII 检查。** 后续 AW `scan_tool_input` 步骤收到的是改写后的输入。
+  即使配置了 `pii.input_mode: block`，仅出现在原始 `command` 中的个人信息也不在这次扫描范围内。

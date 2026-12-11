@@ -16,6 +16,7 @@ use asc_persistence_sqlite::observability::{
     repository::{EpochWindow, Page},
 };
 use asc_persistence_sqlite::query::SqliteObservabilityQueries;
+use asc_security_events::timestamp::utc_iso_to_epoch_and_rank;
 use asc_sqlite_kernel::{
     KernelError, ReadOnlySource, RecordRepository, SqliteSink, SqliteStore, schema,
 };
@@ -145,6 +146,7 @@ fn session_queries_count_hermes_placeholder_turns_within_the_window() {
         let window = EpochWindow {
             start_epoch: start,
             end_epoch: end,
+            ..EpochWindow::default()
         };
         let page = Page {
             limit: Some(2),
@@ -161,6 +163,7 @@ fn session_queries_count_hermes_placeholder_turns_within_the_window() {
                 QueryWindow {
                     since: start,
                     until: end,
+                    ..QueryWindow::default()
                 },
                 QueryPage {
                     limit: 2,
@@ -357,11 +360,373 @@ fn a_time_window_bounds_counts_inclusively_then_exclusively() {
     let window = EpochWindow {
         start_epoch: Some(epoch(at(1, 0))),
         end_epoch: Some(epoch(at(3, 0))),
+        ..EpochWindow::default()
     };
     assert_eq!(
         source.query_or(0, |repo, conn| repo.count_sessions(conn, window)),
         1,
         "the upper bound is exclusive, so s-2 at day 3 drops out"
+    );
+}
+
+/// A published leap-second `observedAt` persists verbatim, shares the final
+/// microsecond's bucket, and orders, paginates and bounds by its stored
+/// fraction without ever crossing into the next day.
+#[test]
+fn a_leap_second_record_round_trips_orders_paginates_and_bounds_in_its_bucket() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("observability.db");
+    let timeline = [
+        "2016-12-31T23:59:59.999900Z",
+        "2016-12-31T23:59:59.999999Z",
+        "2016-12-31T23:59:60Z",
+        "2016-12-31T23:59:60.500000Z",
+        "2016-12-31T23:59:60.999999Z",
+        "2017-01-01T00:00:00Z",
+    ];
+    let sink = sink(&path);
+    let mut records = Vec::new();
+    for raw in timeline {
+        let observed_at = DateTime::parse_from_rfc3339(raw).expect("leap-capable timestamp");
+        let record = minimal(
+            ObservabilityHook::AfterAgentRun,
+            observed_at,
+            ObservabilityMetadata::new("s-leap", "r-leap"),
+        );
+        records.push(record.clone());
+        sink.write_or_raise(&(record, 1000)).expect("write");
+    }
+    sink.close(1000.0);
+
+    let source = read(&path);
+    let read_all = |window| {
+        source.query_or_default(|repo, conn| {
+            repo.list_events(conn, "s-leap", "r-leap", window, Page::default())
+        })
+    };
+    let rows = read_all(EpochWindow::default());
+    assert_eq!(
+        rows.iter()
+            .map(|r| r.observed_at.as_str())
+            .collect::<Vec<_>>(),
+        timeline,
+        "oldest first, with the leap strictly after the final microsecond"
+    );
+    for (record, row) in records.iter().zip(&rows) {
+        assert_eq!(row.observed_at, record.observed_at_iso());
+        assert_eq!(
+            row.observed_at_epoch.to_bits(),
+            record.observed_at_epoch().to_bits()
+        );
+    }
+
+    let index: Vec<(f64, i64)> = timeline
+        .iter()
+        .map(|iso| utc_iso_to_epoch_and_rank(iso, "observedAt").expect("index"))
+        .collect();
+    assert_eq!(
+        index[1].0.to_bits(),
+        index[2].0.to_bits(),
+        "the final ordinary microsecond and every leap instant share one bucket"
+    );
+    assert!(
+        index.windows(2).all(|pair| pair[0] < pair[1]),
+        "the rank must order the shared bucket: {index:?}"
+    );
+
+    // Pagination walks the bucket tie group without loss or duplication.
+    let mut paged = Vec::new();
+    for offset in [0, 2, 4] {
+        let page = Page {
+            limit: Some(2),
+            offset,
+        };
+        let slice = source.query_or_default(|repo, conn| {
+            repo.list_events(conn, "s-leap", "r-leap", EpochWindow::default(), page)
+        });
+        paged.extend(slice.into_iter().map(|row| row.observed_at));
+    }
+    assert_eq!(paged, timeline);
+
+    // Bounds cut inside the leap second: `since :60` includes every leap
+    // moment, and `until :60.5` (exclusive) stops before the half second.
+    let (start_epoch, start_rank) =
+        utc_iso_to_epoch_and_rank("2016-12-31T23:59:60Z", "since").expect("leap since");
+    let (end_epoch, end_rank) =
+        utc_iso_to_epoch_and_rank("2016-12-31T23:59:60.500000Z", "until").expect("leap until");
+    let bounded = read_all(EpochWindow {
+        start_epoch: Some(start_epoch),
+        start_rank: Some(start_rank),
+        end_epoch: Some(end_epoch),
+        end_rank: Some(end_rank),
+    });
+    assert_eq!(
+        bounded
+            .iter()
+            .map(|r| r.observed_at.as_str())
+            .collect::<Vec<_>>(),
+        vec!["2016-12-31T23:59:60Z"],
+        "since includes the leap and until stops at the half second, excluding :59.999999"
+    );
+}
+
+/// Rows written before this change stored a leap second as the following
+/// midnight plus its fraction (chrono's `timestamp_micros()/1e6`), so the
+/// reader-side index must map those coarse epochs onto the same bucket as the
+/// new writer's rows without rewriting them.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn legacy_leap_rows_share_the_new_bucket_without_a_migration() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("observability.db");
+    let writer = sink(&path);
+    // New writer: bucket epoch plus a separately derived rank.
+    let fresh = minimal(
+        ObservabilityHook::AfterAgentRun,
+        DateTime::parse_from_rfc3339("2016-12-31T23:59:60.250000Z").expect("leap"),
+        ObservabilityMetadata::new("s-legacy", "r-legacy"),
+    );
+    writer
+        .write_or_raise(&(fresh, 1000))
+        .expect("write fresh leap row");
+    writer.close(1000.0);
+
+    // Base-V2 rows: the coarse epoch a chrono `timestamp_micros()` store wrote.
+    let connection = rusqlite::Connection::open(&path).expect("raw connection");
+    for (text, stored_epoch) in [
+        ("2016-12-31T23:59:59.999999Z", 1_483_228_799.999_999_f64),
+        ("2016-12-31T23:59:60Z", 1_483_228_800.0),
+        ("2016-12-31T23:59:60.500000Z", 1_483_228_800.5),
+        ("2016-12-31T18:59:60.750000-05:00", 1_483_228_800.75),
+        ("2017-01-01T00:00:00Z", 1_483_228_800.0),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO observability_events (hook, observed_at, observed_at_epoch, \
+                 session_id, run_id, metrics_json, metadata_json, uid) \
+                 VALUES ('after_agent_run', ?1, ?2, 's-legacy', 'r-legacy', '{}', '{}', 1000)",
+                rusqlite::params![text, stored_epoch],
+            )
+            .expect("insert legacy row");
+    }
+    drop(connection);
+
+    let source = read(&path);
+    let read_all = |window| {
+        source.query_or_default(|repo, conn| {
+            repo.list_events(conn, "s-legacy", "r-legacy", window, Page::default())
+        })
+    };
+    let rows = read_all(EpochWindow::default());
+    let ordered = rows
+        .iter()
+        .map(|row| row.observed_at.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ordered,
+        [
+            "2016-12-31T23:59:59.999999Z",
+            "2016-12-31T23:59:60Z",
+            "2016-12-31T23:59:60.250000Z",
+            "2016-12-31T23:59:60.500000Z",
+            "2016-12-31T18:59:60.750000-05:00",
+            "2017-01-01T00:00:00Z",
+        ],
+        "legacy and fresh leap rows order by one shared bucket, never by their coarse epoch"
+    );
+
+    // The reader reports the bucket epoch, not the legacy coarse midnight.
+    let bucket = utc_iso_to_epoch_and_rank("2016-12-31T23:59:59.999999Z", "observedAt")
+        .expect("bucket")
+        .0;
+    for row in rows.iter().filter(|row| row.observed_at.contains(":59:60")) {
+        assert_eq!(
+            row.observed_at_epoch.to_bits(),
+            bucket.to_bits(),
+            "{} must report the shared bucket epoch",
+            row.observed_at
+        );
+    }
+    let midnight = rows.last().expect("midnight row");
+    assert_eq!(
+        midnight.observed_at_epoch.to_bits(),
+        1_483_228_800.0_f64.to_bits()
+    );
+
+    // A leap window must still select the legacy rows: `since :60` excludes the
+    // final ordinary microsecond while `until midnight` excludes midnight.
+    let (start_epoch, start_rank) =
+        utc_iso_to_epoch_and_rank("2016-12-31T23:59:60Z", "since").expect("since");
+    let (end_epoch, end_rank) =
+        utc_iso_to_epoch_and_rank("2017-01-01T00:00:00Z", "until").expect("until");
+    let bounded = read_all(EpochWindow {
+        start_epoch: Some(start_epoch),
+        start_rank: Some(start_rank),
+        end_epoch: Some(end_epoch),
+        end_rank: Some(end_rank),
+    });
+    assert_eq!(
+        bounded
+            .iter()
+            .map(|row| row.observed_at.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "2016-12-31T23:59:60Z",
+            "2016-12-31T23:59:60.250000Z",
+            "2016-12-31T23:59:60.500000Z",
+            "2016-12-31T18:59:60.750000-05:00",
+        ],
+        "legacy :60 rows, including an explicit offset, stay in a leap-second window"
+    );
+
+    // Pagination over the mixed rows loses and duplicates nothing.
+    let mut paged = Vec::new();
+    for offset in [0, 2, 4] {
+        let page = Page {
+            limit: Some(2),
+            offset,
+        };
+        let slice = source.query_or_default(|repo, conn| {
+            repo.list_events(conn, "s-legacy", "r-legacy", EpochWindow::default(), page)
+        });
+        paged.extend(slice.into_iter().map(|row| row.observed_at));
+    }
+    assert_eq!(paged, ordered);
+}
+
+/// An equivalent explicit offset normalizes onto the UTC leap index while the
+/// stored `observedAt` keeps the producer's offset.
+#[test]
+fn an_equivalent_leap_offset_indexes_like_its_utc_spelling() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("observability.db");
+    let sink = sink(&path);
+    for raw in ["2016-12-31T23:59:60Z", "2016-12-31T18:59:60-05:00"] {
+        let observed_at = DateTime::parse_from_rfc3339(raw).expect("leap-capable timestamp");
+        let record = minimal(
+            ObservabilityHook::AfterAgentRun,
+            observed_at,
+            ObservabilityMetadata::new("s-offset", "r-offset"),
+        );
+        sink.write_or_raise(&(record, 1000)).expect("write");
+    }
+    sink.close(1000.0);
+
+    let rows = read(&path).query_or_default(|repo, conn| {
+        repo.list_events(
+            conn,
+            "s-offset",
+            "r-offset",
+            EpochWindow::default(),
+            Page::default(),
+        )
+    });
+    let utc = rows
+        .iter()
+        .find(|row| row.observed_at.ends_with('Z'))
+        .expect("utc row");
+    let offset = rows
+        .iter()
+        .find(|row| row.observed_at.ends_with("-05:00"))
+        .expect("offset row");
+    assert_eq!(offset.observed_at, "2016-12-31T18:59:60-05:00");
+    assert_eq!(
+        utc.observed_at_epoch.to_bits(),
+        offset.observed_at_epoch.to_bits()
+    );
+    assert_eq!(
+        utc_iso_to_epoch_and_rank(&utc.observed_at, "observedAt").unwrap(),
+        utc_iso_to_epoch_and_rank("2016-12-31T23:59:60Z", "observedAt").unwrap()
+    );
+}
+
+/// Offsets wider than `SQLite`'s `strftime` accepts (`+15:00`, `-15:00`) still
+/// name the published UTC leap instant; ingestion, unbounded listing and a
+/// leap-second window must all index and select them like the `Z` spelling.
+#[test]
+fn large_offset_leap_rows_survive_ingestion_and_bounded_listing() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("observability.db");
+    let sink = sink(&path);
+    let timeline = [
+        "2016-12-31T23:59:59.999999Z",
+        "2016-12-31T23:59:60Z",
+        "2016-12-31T08:59:60.250000-15:00",
+        "2017-01-01T14:59:60.500000+15:00",
+        "2017-01-01T00:00:00Z",
+    ];
+    for raw in timeline {
+        let observed_at = DateTime::parse_from_rfc3339(raw).expect("leap-capable timestamp");
+        let record = minimal(
+            ObservabilityHook::AfterAgentRun,
+            observed_at,
+            ObservabilityMetadata::new("s-wide-offset", "r-wide-offset"),
+        );
+        sink.write_or_raise(&(record, 1000)).expect("write");
+    }
+    sink.close(1000.0);
+
+    let source = read(&path);
+    let read_all = |window| {
+        source.query_or_default(|repo, conn| {
+            repo.list_events(
+                conn,
+                "s-wide-offset",
+                "r-wide-offset",
+                window,
+                Page::default(),
+            )
+        })
+    };
+
+    // Unbounded listing: every accepted spelling orders inside one bucket, and
+    // the producer's offset stays in the authoritative stored text.
+    let rows = read_all(EpochWindow::default());
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.observed_at.as_str())
+            .collect::<Vec<_>>(),
+        timeline,
+        "large-offset leap rows must not be dropped or reordered"
+    );
+    assert!(rows.iter().any(|row| row.observed_at.ends_with("+15:00")));
+    assert!(rows.iter().any(|row| row.observed_at.ends_with("-15:00")));
+
+    let bucket = utc_iso_to_epoch_and_rank("2016-12-31T23:59:60Z", "observedAt")
+        .expect("bucket")
+        .0;
+    for row in rows.iter().filter(|row| row.observed_at.contains(":59:60")) {
+        assert_eq!(
+            row.observed_at_epoch.to_bits(),
+            bucket.to_bits(),
+            "{} must report the shared leap bucket, not a NULL or coarse epoch",
+            row.observed_at
+        );
+    }
+
+    // A leap-second window keeps the large-offset rows while excluding the
+    // final ordinary microsecond and the following midnight.
+    let (start_epoch, start_rank) =
+        utc_iso_to_epoch_and_rank("2016-12-31T23:59:60Z", "since").expect("since");
+    let (end_epoch, end_rank) =
+        utc_iso_to_epoch_and_rank("2017-01-01T00:00:00Z", "until").expect("until");
+    let bounded = read_all(EpochWindow {
+        start_epoch: Some(start_epoch),
+        start_rank: Some(start_rank),
+        end_epoch: Some(end_epoch),
+        end_rank: Some(end_rank),
+    });
+    assert_eq!(
+        bounded
+            .iter()
+            .map(|r| r.observed_at.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "2016-12-31T23:59:60Z",
+            "2016-12-31T08:59:60.250000-15:00",
+            "2017-01-01T14:59:60.500000+15:00",
+        ],
+        "a leap window selects both large-offset spellings"
     );
 }
 
@@ -545,6 +910,52 @@ fn paging_applies_limit_and_offset_independently() {
     });
     assert_eq!(skipped.len(), 1);
     assert_eq!(skipped[0].session_id, "s-1");
+}
+
+#[test]
+fn equal_time_pages_are_stable_across_index_orders() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("observability.db");
+    let sink = sink(&path);
+    for (session, run) in [("b", "a"), ("a", "b"), ("a", "a"), ("a", "a")] {
+        let event = minimal(
+            ObservabilityHook::BeforeAgentRun,
+            at(1, 0),
+            ObservabilityMetadata::new(session, run),
+        );
+        sink.write_or_raise(&(event, 1000)).expect("insert");
+    }
+    sink.close(1000.0);
+
+    let conn = rusqlite::Connection::open(&path).expect("open database");
+    let repo = ObservabilityEventRepository;
+    let window = EpochWindow::default();
+    let check_pages = || {
+        for (offset, expected) in [(0, "a"), (1, "b")] {
+            let page = Page {
+                limit: Some(1),
+                offset,
+            };
+            let sessions = repo.list_sessions(&conn, window, page).expect("sessions");
+            let runs = repo.list_runs(&conn, "a", window, page).expect("runs");
+            let events = repo
+                .list_events(&conn, "a", "a", window, page)
+                .expect("events");
+            assert_eq!(sessions[0].session_id, expected);
+            assert_eq!(runs[0].run_id, expected);
+            assert_eq!(events[0].id, 3 + i64::from(offset));
+        }
+    };
+    check_pages();
+    // A different access path can visit equal timestamps in reverse order.
+    conn.execute_batch(
+        "DROP INDEX idx_observability_session_run_observed_at_epoch;
+         DROP INDEX idx_observability_session_observed_at_epoch;
+         CREATE INDEX reverse_ties ON observability_events
+             (session_id DESC, run_id DESC, observed_at_epoch, id DESC);",
+    )
+    .expect("change index order");
+    check_pages();
 }
 
 #[test]

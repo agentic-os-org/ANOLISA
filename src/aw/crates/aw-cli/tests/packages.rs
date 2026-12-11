@@ -285,7 +285,7 @@ fn unified_configuration_edits_are_offline_and_guard_provider_references() {
     fs::write(
         f.root.join("provider.json"),
         serde_json::to_vec(&json!({
-            "protocol":"aw-provider/v1alpha1",
+            "protocol":"aw-provider/v1alpha2",
             "transport":{"type":"stdio","location":"agent","argv":["/unexecuted/provider"]},
             "timeout_ms":1000,"max_output_bytes":4096,"config":{}
         }))

@@ -115,6 +115,12 @@ For a fleet, set `L4_HOSTS` in shard order and evaluate on each host before
 collection. Inspect every exit code, the solve report's `evaluation_complete`,
 and the economics report's validity/provenance gates before citing results.
 
+If the machine assigned to a fleet slot changes, keep the two collections in
+separate run roots. The solve-rate, economics, and reproducibility reports
+use the slot (for example, `host1`) to identify a shard. If both `host1-east`
+and `host1-west` contributed data, point `--runs` and, for the solve-rate
+report, `--evals` at the intended collection before generating the report.
+
 `remote_setup.sh` is safe to re-run: output checks resume completed steps, but
 Tokenless is rebuilt incrementally and a changed Headroom revision or constraints
 fingerprint recreates its venv. The resolved dependency freeze is recorded.
@@ -507,6 +513,9 @@ separate directories. Unbound historical reports require explicit
 denominator they can be inspected but cannot yield a solve rate. The denominator
 comes from `selection.json` or run metadata, not just submitted patches, so
 preparation failures, timeouts and patch-extraction failures remain unresolved.
+Shards with only `run/run_metadata.json` stay in the pool before an evaluation
+arrives. Its `ended_at` records completion when there is no selection manifest.
+When both files exist, the selection manifest describes the current attempt.
 A completed attempt with no predictions contributes zero resolved tasks; an
 unfinished attempt or patches lacking a current evaluation remain `unscored`
 and suppress the pooled rate. Every retry archives the old run tree before

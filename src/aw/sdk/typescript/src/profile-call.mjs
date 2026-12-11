@@ -85,7 +85,7 @@ function* before(context) {
         (hook) => hook.on_error === "withhold_result",
       );
       context.strictAfter =
-        context.withholdOnError || after.some((hook) => hook.replace_result);
+        context.withholdOnError || after.some((hook) => hook.replace_result && hook.assurance !== "best_effort");
     }
     context.callId = validateIdentity(
       readField(fields.call_id, context) ?? randomUUID(),

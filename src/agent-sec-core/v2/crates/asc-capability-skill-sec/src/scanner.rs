@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
+pub(crate) use analyze::analyze_directory;
 pub use analyze::{AnalyzeResult, analyze};
 pub(crate) use input::EntryKind;
 pub(crate) use input::ScanTree;

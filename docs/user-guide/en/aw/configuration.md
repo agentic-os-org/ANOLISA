@@ -4,6 +4,28 @@
 
 `aw.yaml` holds Agent entrypoints, Providers and tool rules. Complete [Quickstart](index.md) first; this page reuses `AW_HOME`, `AW_PREFIX` and `AW_QODER`.
 
+## Pin application tool functions
+
+For an `adapter: sdk` target, declare each custom JSON instrumentation profile
+under `spec.agents.<target>.sdk.profile_files`. Supply an absolute path without
+symlinks and the lowercase SHA-256 of the complete file, including whitespace.
+Keep the regular file at mode `0400` or `0600`, owned by the user running AW,
+and at most 1 MiB. The complete generated bootstrap also has a 1 MiB limit.
+Keep the file available to the CLI and Service for later admissions.
+
+```yaml
+sdk:
+  profile_files:
+    - path: /opt/app/profiles/tools.json
+      sha256: "<output of sha256sum for tools.json>"
+```
+
+Set `origin: custom` in the profile and pin each declared function with
+`code_sha256`. A target accepts up to 16 builtin and custom profiles combined,
+all for one runtime, with distinct IDs and functions. Native framework targets
+retain their own tool hooks. See [SDK deployment](../../../developer-guide/en/aw/deployment/native-sdk.md#custom-function-fingerprints)
+for the fingerprint commands and startup checks.
+
 ## Choose capabilities
 
 Install the selected Provider first. Set `AW_TEMPLATE_DIR` to its unpacked
@@ -29,6 +51,58 @@ Supply the backend paths, socket and RTK checksum using the `--template-var`
 arguments shown in those guides. `PROVIDERS_DIR` selects the installed Provider
 programs, independently of the AW CLI prefix. `--provider` accepts only `none`
 or `command`. The generator supports Qoder and OpenClaw; see [integration guides](../../../developer-guide/en/aw/native-agents.md) for SDK applications and other Agents.
+
+For a namespaced or relocated data installation, pass `--template-var "CAPABILITIES_DIR=/absolute/path/to/aw/providers"` with the directory containing the Provider manifest subdirectories.
+
+### Use the Provider capability policy
+
+After installing both Providers and preparing sec-core, add `--short` to the
+combined-template initialization. This opt-in mode writes only capability intent
+to `aw.yaml`; target and Provider locations live in the generated
+`aw.deployment.json` beside it.
+
+```bash
+export AW_QODER="$(command -v qodercli)"
+export AW_SEC_CORE_CLI="$(command -v agent-sec-cli)"
+export AW_TOKENLESS_CLI="$(command -v tokenless)"
+export AW_SEC_CORE_SOCKET="/run/agent-sec-core/daemon.sock"
+aw config init --prefix "$AW_PREFIX" \
+  --config "$AW_HOME/aw.yaml" --state-dir "$AW_HOME/state" \
+  --qoder "$AW_QODER" --short \
+  --template "$AW_TEMPLATE_DIR/sec-core-tokenless.json" \
+  --template-var "PROVIDERS_DIR=$AW_PREFIX/libexec/aw/providers" \
+  --template-var "SEC_CORE_CLI=$AW_SEC_CORE_CLI" \
+  --template-var "TOKENLESS_CLI=$AW_TOKENLESS_CLI" \
+  --template-var "SOCKET=$AW_SEC_CORE_SOCKET"
+```
+
+The resulting user policy is:
+
+```yaml
+apiVersion: aw/v1alpha2
+providers:
+  sec-core:
+    shell_scan: enforce
+  tokenless:
+    tool_output_compression: best_effort
+```
+
+Validate, inspect the Qoder-effective policy and launch with the same file:
+
+```bash
+aw config validate --config "$AW_HOME/aw.yaml"
+aw config show --config "$AW_HOME/aw.yaml" --agent qoder
+cd "$AW_HOME/workspace"
+aw run --config "$AW_HOME/aw.yaml" --agent qoder
+```
+
+This policy scans supported Shell commands with required failure blocking and
+compresses adoptable tool output on a best-effort basis. It does not enable
+Tokenless command rewriting or retry suggestions. Keep `aw.deployment.json`
+private and regenerate it when target or Provider installations change. Use
+`--binding FILE` for a nonstandard binding location. Add an optional `hooks` map to run a local command or a bound Provider operation at a selected event.
+
+For the Qoder SDK `qoder-public-hooks` profile, use `providers.sec-core.tool_output_mask: best_effort`. A successful `PostToolUse` can replace supported output. `PostToolUseFailure` can only report failure. With masking as the only policy, the descriptor selects `native_fallback`. `aw config descriptor` rejects `tool_output_mask: enforce` because this profile cannot withhold a failed result.
 
 ## Edit configuration
 

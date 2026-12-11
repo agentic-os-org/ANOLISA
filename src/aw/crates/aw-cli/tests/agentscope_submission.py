@@ -78,7 +78,7 @@ def run(aw, output, report, security=None):
             "execution": {"guarantee": "native_hook", "default_event_budget_ms": 5000},
             "audit": {"enabled": True, "payload": "metadata_only"},
             "agents": {"sdk": {"adapter": "agentscope", "argv": [sys.executable, str(fixture / "submission_worker.py")]}},
-            "providers": {"scan": {"protocol": "aw-provider/v1alpha1", "transport": {
+            "providers": {"scan": {"protocol": "aw-provider/v1alpha2", "transport": {
                 "type": "stdio", "location": "agent", "argv": [sys.executable, str(fixture / "submission_provider.py"), str(root)]},
                 "timeout_ms": 600, "max_output_bytes": 4096, "config": {}}},
             "events": {"input.submit": {"enabled": True, "required": True, "steps": [
@@ -92,7 +92,7 @@ def run(aw, output, report, security=None):
                 "id": "tool", "provider": "scan", "operation": "tool", "effects": ["observe"], "on_error": policy}]}
         if security is not None:
             config["spec"]["providers"]["security"] = {
-                "protocol": "aw-provider/v1alpha1", "transport": {"type": "stdio", "location": "agent",
+                "protocol": "aw-provider/v1alpha2", "transport": {"type": "stdio", "location": "agent",
                     "argv": [str(security), "--cli", str(fixture / "submission_scanner.py"), "--socket", str(root / "scanner.sock")]},
                 "timeout_ms": 600, "max_output_bytes": 4096, "config": {"version": 1, "mode": "block",
                     "prompt": {"mode": "block", "scan_mode": "fast"}, "pii": {"input_mode": "block", "output_mode": "observe"}}}

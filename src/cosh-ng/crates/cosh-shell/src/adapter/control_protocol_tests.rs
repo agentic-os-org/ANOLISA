@@ -388,6 +388,16 @@ fn serialize_co_allow_format() {
 }
 
 #[test]
+fn serialize_co_allow_always_format() {
+    let s = serialize_co_allow_always("req-42");
+    let v: Value = serde_json::from_str(&s).unwrap();
+    assert_eq!(v["type"], "control_response");
+    assert_eq!(v["response"]["subtype"], "success");
+    assert_eq!(v["response"]["request_id"], "req-42");
+    assert_eq!(v["response"]["response"]["behavior"], "allow_always");
+}
+
+#[test]
 fn serialize_claude_allow_format() {
     let s = serialize_claude_allow("req-42", &json!({"command":"pwd"}));
     let v: Value = serde_json::from_str(&s).unwrap();

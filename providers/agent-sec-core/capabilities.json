@@ -1,0 +1,67 @@
+{
+  "apiVersion": "aw-provider-capabilities/v1alpha1",
+  "version": "0.2.4",
+  "config": {
+    "version": 1,
+    "mode": "observe"
+  },
+  "capabilities": {
+    "shell_scan": {
+      "modes": [
+        "enforce",
+        "best_effort"
+      ],
+      "tool_class": "shell",
+      "config": {
+        "unmapped_tool": "error",
+        "tools": {
+          "$shell_tools": {
+            "language": "bash",
+            "input_pointer": "$input_pointer"
+          }
+        }
+      },
+      "mode_config": {
+        "enforce": {
+          "mode": "block"
+        }
+      },
+      "bindings": [
+        {
+          "id": "shell-scan",
+          "event": "tool.before",
+          "operation": "scan_code",
+          "effects": [
+            "observe",
+            "block"
+          ]
+        }
+      ]
+    },
+    "tool_output_mask": {
+      "modes": [
+        "enforce",
+        "best_effort"
+      ],
+      "tool_class": "all",
+      "config": {
+        "pii": {
+          "input_mode": "observe",
+          "output_mode": "mask"
+        }
+      },
+      "bindings": [
+        {
+          "id": "mask-output",
+          "optional_tool_input": true,
+          "event": "tool.after",
+          "operation": "scan_tool_output",
+          "effects": [
+            "observe",
+            "replace_result"
+          ]
+        }
+      ]
+    }
+  }
+}

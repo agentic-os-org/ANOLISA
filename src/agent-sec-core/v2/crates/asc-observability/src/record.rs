@@ -18,7 +18,10 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Datelike as _, FixedOffset, NaiveDateTime, SecondsFormat, Timelike};
+use asc_security_events::timestamp::{
+    is_leap_second_base, leap_index_epoch, leap_rank, micro_rank,
+};
+use chrono::{DateTime, Datelike as _, FixedOffset, NaiveDateTime, SecondsFormat, Timelike, Utc};
 use serde::ser::{SerializeMap, SerializeStruct};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -273,11 +276,34 @@ impl ObservabilityRecord {
     }
 
     /// Returns the value stored in the `observed_at_epoch` column.
+    ///
+    /// A leap second (`observedAt` second `60`) is indexed onto the final
+    /// microsecond of its `:59` second with the shared [`leap_index_epoch`]
+    /// scheme, so it can never round into the next day; [`Self::observed_at_rank`]
+    /// orders it after that microsecond. Ordinary instants keep their exact
+    /// microsecond epoch.
     #[must_use]
     pub fn observed_at_epoch(&self) -> f64 {
+        let nanos = self.observed_at.timestamp_subsec_nanos();
+        if nanos >= 1_000_000_000 {
+            return leap_index_epoch(self.observed_at.timestamp());
+        }
         #[allow(clippy::cast_precision_loss)] // Mirrors Python `datetime.timestamp()`.
         let micros = self.observed_at.timestamp_micros() as f64;
         micros / 1_000_000.0
+    }
+
+    /// Returns the within-bucket rank that breaks ties at the shared leap bucket.
+    ///
+    /// Mirrors the rank the query layer derives from the stored `observedAt`
+    /// text, so writes and bounds agree on the order inside one epoch.
+    #[must_use]
+    pub fn observed_at_rank(&self) -> i64 {
+        let nanos = self.observed_at.timestamp_subsec_nanos();
+        if nanos >= 1_000_000_000 {
+            return leap_rank(nanos - 1_000_000_000);
+        }
+        micro_rank(self.observed_at.timestamp_subsec_micros())
     }
 
     /// Serializes the record as one JSONL line body.
@@ -353,13 +379,21 @@ impl<'de> Deserialize<'de> for ObservabilityRecord {
 /// Renders a timestamp the way pydantic's JSON mode does.
 ///
 /// Verified against v1: `Z` for a zero offset, `+HH:MM` otherwise; no
-/// fractional part on a whole second, and exactly six digits otherwise.
+/// fractional part on a whole second, and exactly six digits otherwise. A leap
+/// second (nanoseconds `>= 1_000_000_000`) renders as `:60`, with a fraction
+/// only when its own sub-second is non-zero.
 #[must_use]
 pub fn format_observed_at(value: DateTime<FixedOffset>) -> String {
-    let format = if value.timestamp_subsec_micros() == 0 {
-        SecondsFormat::Secs
+    let nanos = value.timestamp_subsec_nanos();
+    let has_fraction = if nanos >= 1_000_000_000 {
+        !nanos.is_multiple_of(1_000_000_000)
     } else {
+        value.timestamp_subsec_micros() != 0
+    };
+    let format = if has_fraction {
         SecondsFormat::Micros
+    } else {
+        SecondsFormat::Secs
     };
     value.to_rfc3339_opts(format, true)
 }
@@ -391,7 +425,11 @@ fn parse_observed_at(value: Option<&Value>) -> Result<DateTime<FixedOffset>, Obs
             });
         }
     };
+    validate_observed_at(raw, parse_observed_at_string(raw)?)
+}
 
+/// Parses one string `observedAt` spelling.
+fn parse_observed_at_string(raw: &str) -> Result<DateTime<FixedOffset>, ObservabilityError> {
     if let Ok(parsed) = DateTime::parse_from_rfc3339(raw) {
         return Ok(parsed);
     }
@@ -429,6 +467,26 @@ fn parse_observed_at(value: Option<&Value>) -> Result<DateTime<FixedOffset>, Obs
     Err(ObservabilityError::InvalidTimestamp {
         value: raw.to_owned(),
     })
+}
+
+/// Rejects a `:60` second that is not a real published leap second.
+///
+/// chrono's parsers accept `:60` on any date; V2 admits it only when the value
+/// is the `:59` second base of a published leap day in UTC, matching the
+/// security-event path so both entrypoints share one leap-second table.
+fn validate_observed_at(
+    raw: &str,
+    parsed: DateTime<FixedOffset>,
+) -> Result<DateTime<FixedOffset>, ObservabilityError> {
+    if parsed.timestamp_subsec_nanos() < 1_000_000_000 {
+        return Ok(parsed);
+    }
+    match DateTime::<Utc>::from_timestamp(parsed.timestamp(), 0) {
+        Some(base) if is_leap_second_base(base) => Ok(parsed),
+        _ => Err(ObservabilityError::InvalidTimestamp {
+            value: raw.to_owned(),
+        }),
+    }
 }
 
 /// Frozen Pydantic epoch conversion, including its distinct negative-float path.
@@ -628,6 +686,74 @@ mod tests {
                 (record.observed_at_epoch() - expected).abs() < 1e-9,
                 "epoch drifted for {raw}: {} vs {expected}",
                 record.observed_at_epoch()
+            );
+        }
+    }
+
+    #[test]
+    fn leap_second_is_accepted_preserved_and_indexed_in_the_final_microsecond() {
+        let leap_record = |raw: &str| {
+            record_from(&json!({
+                "hook": "before_agent_run",
+                "observedAt": raw,
+                "metadata": {"sessionId": "s", "runId": "r"},
+                "metrics": {"prompt": "p"},
+            }))
+        };
+
+        // Whole leap second: preserved verbatim (bare `:60`, no `.000000`).
+        let whole = leap_record("2016-12-31T23:59:60Z");
+        assert_eq!(whole.observed_at_iso(), "2016-12-31T23:59:60Z");
+
+        // An equivalent explicit offset resolves to the same UTC index.
+        let offset = leap_record("2016-12-31T18:59:60-05:00");
+        assert_eq!(offset.observed_at_iso(), "2016-12-31T18:59:60-05:00");
+        assert_eq!(
+            whole.observed_at_epoch().to_bits(),
+            offset.observed_at_epoch().to_bits()
+        );
+        assert_eq!(whole.observed_at_rank(), offset.observed_at_rank());
+
+        // A fractional leap second keeps its fraction and orders by it.
+        let frac = leap_record("2016-12-31T23:59:60.500000Z");
+        assert_eq!(frac.observed_at_iso(), "2016-12-31T23:59:60.500000Z");
+
+        // The final ordinary microsecond and every leap instant share one
+        // coarse epoch; the rank keeps `:59.999900 < :59.999999 < :60 < :60.5`.
+        let before_900 = leap_record("2016-12-31T23:59:59.999900Z");
+        let last_micro = leap_record("2016-12-31T23:59:59.999999Z");
+        let after = leap_record("2017-01-01T00:00:00Z");
+        assert_eq!(
+            last_micro.observed_at_epoch().to_bits(),
+            whole.observed_at_epoch().to_bits()
+        );
+        let index =
+            |record: &ObservabilityRecord| (record.observed_at_epoch(), record.observed_at_rank());
+        assert!(index(&before_900) < index(&last_micro));
+        assert!(index(&last_micro) < index(&whole));
+        assert!(index(&whole) < index(&frac));
+        assert!(index(&frac) < index(&after));
+        assert_eq!(last_micro.observed_at_rank(), 999_999);
+        assert_eq!(whole.observed_at_rank(), 1_000_000);
+        assert_eq!(frac.observed_at_rank(), 1_500_000);
+        // The bucket stays strictly below midnight, so the leap never rounds
+        // into the next day.
+        assert!(whole.observed_at_epoch() < after.observed_at_epoch());
+    }
+
+    #[test]
+    fn leap_second_on_an_ordinary_date_is_rejected() {
+        for raw in ["2026-01-02T03:04:60Z", "2016-12-31T22:59:60Z"] {
+            let err = ObservabilityRecord::from_json_value(&json!({
+                "hook": "before_agent_run",
+                "observedAt": raw,
+                "metadata": {"sessionId": "s", "runId": "r"},
+                "metrics": {"prompt": "p"},
+            }))
+            .expect_err("a :60 that is not a published leap second must be rejected");
+            assert!(
+                matches!(err, ObservabilityError::InvalidTimestamp { .. }),
+                "{raw}"
             );
         }
     }

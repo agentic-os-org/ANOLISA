@@ -1,0 +1,12 @@
+# Longest-processing-time-first scheduling for the V2 coverage job.
+#
+# These two SQLite contract tests build 4k-policy fixtures and dominate the
+# suite tail: in the December 4 `main` runs they were still running after the
+# rest of the workspace had finished. Starting them at the front of the queue
+# lets them overlap with the short tests instead of extending the job.
+#
+# Priority only reorders execution; it does not change test selection,
+# retries, or the concurrency (test-thread) count.
+[[profile.default.overrides]]
+filter = 'test(cedar_upgrade_rolls_back_when_converted_heads_exceed_either_quota) | test(v3_record_limit_is_transactional_and_source_revisions_ignore_legacy_policies)'
+priority = 100

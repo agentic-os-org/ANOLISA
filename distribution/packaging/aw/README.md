@@ -25,6 +25,7 @@ unchanged Git commit and records that source identity.
 aw/
 ├── build.sh, build.py             # Build the selected AW/Provider workspaces
 ├── package.py                    # Assemble independent archives and SHA256SUMS
+├── rpm_source.py                 # Stage deterministic RPM Source0/Source1 and SDKs
 ├── common.py                     # Bounded commands, cancellation and copying
 ├── core.Makefile                 # Archive install entry; reuses AW install.mk
 ├── build-integration.sh          # Explicit backend build entry for acceptance
@@ -93,3 +94,19 @@ records are declarations: retain the controlled offline RPM build log, source an
 vendor checksums separately. This check does not establish binary reproducibility,
 installation behavior, native adoption or business performance. Run those gates
 on the actual candidate before delivery; keep previous packages as labeled history.
+
+## RPM packaging
+
+Build offline AW core and Provider bridge RPMs (`aw`, `aw-provider-sec-core`,
+`aw-provider-tokenless`) with matched `/usr/share/aw/sdk/` archives,
+`sdk-candidate.json`, and `source.json` from a clean Git commit:
+
+```bash
+./scripts/rpm-build.sh aw
+```
+
+`rpm_source.py` reads the admitted AW and bundled Provider workspaces directly
+from the candidate commit, stages the commit's SDK archives into `Source0`
+(`aw-<version>.tar.gz`), and vendors Cargo dependencies across those workspaces
+into `Source1` (`aw-<version>-vendor.tar.gz`) so `rpmbuild` runs completely
+offline from `src/aw/packaging/rpm/aw.spec.in`.

@@ -2,14 +2,15 @@
 
 use crate::{
     adapter::{
-        self, Adapter, HookEvent, HookOutput, LaunchContext, LaunchInput, LaunchPlan,
-        NativeContext, PreparedLaunch, Readiness,
+        self, Adapter, HookOutput, LaunchContext, LaunchInput, LaunchPlan, NativeContext,
+        PreparedLaunch, Readiness,
     },
     Exit, Result,
 };
 use aw_core::admission::{AdapterCapabilities as Capabilities, AdmittedStep};
+use aw_core::routes::PreparedRoutes;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, ffi::OsString, fs, path::PathBuf, time::Duration};
+use std::{ffi::OsString, fs, path::PathBuf, time::Duration};
 
 use super::sdk_tools::invocation_uuid;
 
@@ -240,13 +241,27 @@ impl PreparedLaunch for Prepared {
         routes(&self.input.document, steps).map(|_| ())
     }
     fn configure(&mut self, context: &LaunchContext<'_>) -> Result<LaunchPlan> {
-        let (events, hooks) = routes(&self.input.document, context.steps)?;
+        let prepared = routes(&self.input.document, context.steps)?;
+        let (events, hooks) = super::sdk_tools::convert_routes(&prepared);
         let token = fs::read_to_string("/proc/sys/kernel/random/uuid")?
             .trim()
             .to_owned();
         let ready = context.files.directory().join("pi-ready.json");
         let observe = adapter::observation_enabled(&self.input.document, &self.input.target);
-        let config=context.files.write("pi-hooks.json",&serde_json::to_vec(&json!({"executable":context.executable,"binding":context.binding_path,"ready_path":ready,"ready_token":token,"observation_enabled":observe,"resident_policy_reload":self.input.options.resident_policy_reload,"sdk_version":self.version,"core_version":self.core_version,"strict_output_supported":self.strict_output,"replacement_step":events.get("tool.after").and_then(|route|route.replacement_step.as_ref()),"hooks":hooks}))?)?;
+        let config = context.files.write("pi-hooks.json", &serde_json::to_vec(&json!({
+            "executable": context.executable,
+            "binding": context.binding_path,
+            "ready_path": ready,
+            "ready_token": token,
+            "observation_enabled": observe,
+            "explicit_hooks": prepared.explicit_hooks(),
+            "resident_policy_reload": self.input.options.resident_policy_reload,
+            "sdk_version": self.version,
+            "core_version": self.core_version,
+            "strict_output_supported": self.strict_output,
+            "replacement_step": events.get("tool.after").and_then(|route| route.replacement_step.as_ref()),
+            "hooks": hooks,
+        }))?)?;
         let entrypoint = context.files.write(
             "pi-entrypoint.mjs",
             include_bytes!("../../native/pi/entrypoint.mjs"),
@@ -270,6 +285,10 @@ impl PreparedLaunch for Prepared {
             (
                 "transport.mjs",
                 include_bytes!("../../native/shared/transport.mjs").as_slice(),
+            ),
+            (
+                "routes.mjs",
+                include_bytes!("../../native/pi/routes.mjs").as_slice(),
             ),
             (
                 "producer.mjs",
@@ -330,20 +349,15 @@ pub(crate) const fn route_options() -> aw_core::routes::RouteOptions<'static> {
     }
 }
 
-pub(crate) fn routes(
-    document: &Value,
-    steps: &[AdmittedStep],
-) -> Result<(BTreeMap<String, HookEvent>, Vec<Value>)> {
-    let prepared =
-        aw_core::routes::compile(document, steps, &route_options()).map_err(|error| {
-            super::sdk_tools::format_route_error(
-                error,
-                "invalid Pi event budget",
-                "Pi event budget must be 1..55000 ms",
-                "Pi event budget must be integer milliseconds in 1..55000 ms",
-            )
-        })?;
-    Ok(super::sdk_tools::convert_routes(&prepared))
+fn routes(document: &Value, steps: &[AdmittedStep]) -> Result<PreparedRoutes> {
+    aw_core::routes::compile(document, steps, &route_options()).map_err(|error| {
+        super::sdk_tools::format_route_error(
+            error,
+            "invalid Pi event budget",
+            "Pi event budget must be 1..55000 ms",
+            "Pi event budget must be integer milliseconds in 1..55000 ms",
+        )
+    })
 }
 
 // Model-issued tool IDs may recur in later turns; only this per-preparation UUID

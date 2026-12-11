@@ -19,7 +19,7 @@ When AI Agents modify code, configurations, or data files, mistakes can be costl
 
 - Linux (x86_64 or aarch64)
 - btrfs filesystem on the workspace volume (for native COW snapshots), or any filesystem (ws-ckpt will create a btrfs loop image automatically)
-- Agent runtime: OpenClaw (>= 2026.2.13) or Hermes (for plugin mode)
+- Agent runtime: OpenClaw (>= 2026.4.24) or Hermes (for plugin mode)
 
 ---
 
@@ -86,7 +86,13 @@ ws-ckpt plugin uninstall --runtime openclaw
 
 For Hermes, each `plugins enable` or `plugins disable` call has a 30-second timeout, followed by up to 5 seconds before forced termination. If enabling fails or times out, installation retains the plugin link and warns you to run `hermes plugins enable ws-ckpt` manually once Hermes responds. If disabling fails or times out, uninstall warns and continues removing the local plugin, configuration entries, and skill. A running gateway may still need `hermes gateway restart` to apply the change. These limits apply to the Hermes CLI calls, not the whole installation or uninstall.
 
-The OpenClaw plugin requires OpenClaw >= 2026.2.13, the first release whose config write path avoids persisting runtime defaults and restores unchanged `${VAR}` references before writing to disk. OpenClaw >= 2026.9.1 uses conditional config writes. Versions from 2026.2.13 to <2026.9.1 use plain JSON writes only when the root config does not contain `$include`; otherwise installation stops before installing the plugin and requires an OpenClaw upgrade. An unparseable version, missing write capability, or failed allowlist update also aborts installation rather than leaving a partial integration. Uninstall remains best-effort: it removes local plugin files but warns and skips plugin unregister and allowlist cleanup when no safe config write is available.
+The OpenClaw plugin requires OpenClaw >= 2026.4.24. On versions from 2026.2.13 to <2026.4.24, turn-end auto-checkpoints are unavailable; installation exits non-zero before changing the plugin or configuration. Upgrade to 2026.4.24 or later, then reinstall. The config write safety minimum remains 2026.2.13 for uninstall. OpenClaw >= 2026.9.1 uses conditional config writes. Supported versions before 2026.9.1 use plain JSON writes only when the root config does not contain `$include`; otherwise installation stops before installing the plugin and requires an OpenClaw upgrade. An unparseable version, missing write capability, or failed allowlist update also aborts installation rather than leaving a partial integration. Uninstall remains best-effort: it removes local plugin files but warns and skips plugin unregister and allowlist cleanup when no safe config write is available.
+
+For a ws-ckpt package managed by ANOLISA, `anolisa adapter enable ws-ckpt openclaw` also sets the conversation hook permission for end-of-turn auto-checkpoints.
+
+The standalone installer grants conversation hook access through `openclaw config set plugins.entries.ws-ckpt.hooks.allowConversationAccess true`. Before restarting a running gateway, the installer checks that the CLI and daemon config paths resolve to the installation config; service environment fields are optional supplementary checks. Restarting may interrupt active Agent turns; install or update while idle. If no gateway is running, installation succeeds without a restart: authorization is saved for the next start using that config, and offline `--local` auto-checkpoints are ready. An active or unverified gateway whose restart target cannot be confirmed requires a manual restart of the matching instance; the error identifies the missing or mismatched field and configuration path.
+
+If restart fails after authorization was saved, the installer checks the gateway state again. If the service has stopped or been removed and no gateway is listening, installation succeeds with the same next-start notice. Invalid configuration, health-check timeouts, or an unverified gateway state still cause a non-zero exit; the plugin remains enabled and the permission remains on disk. Restore the gateway service, then rerun `ws-ckpt plugin install --runtime openclaw` while idle with the same `OPENCLAW_STATE_DIR` and `OPENCLAW_CONFIG_PATH` settings. Reinstallation reads the saved permission and retries the restart.
 
 ---
 
@@ -510,10 +516,10 @@ the configuration shows the new target. Until that workspace is ready,
 checkpoint, rollback, rollback preview, and snapshot deletion return an error
 when no workspace is specified. The plugin skips automatic checkpoints.
 Operations with an explicit `workspace` still use the specified target.
-If the plugin remains available and still has a workspace bound,
-`ws-ckpt-list`, `ws-ckpt-diff`, and `ws-ckpt-status` continue to query the last
-successfully bound workspace. If plugin registration or environment checks
-fail, these tools report that the plugin is unavailable.
+While workspace setup is in progress or has failed, `ws-ckpt-list`,
+`ws-ckpt-diff`, and `ws-ckpt-status` also report that the configured default
+workspace is not ready. If plugin registration or environment checks fail,
+these tools report that the plugin is unavailable.
 
 After fixing the reported problem, ask the Agent from a session outside the
 target directory to set the default workspace to the same path or ID again.

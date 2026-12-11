@@ -133,6 +133,8 @@ def _provider(
         arch,
         cancel,
     )
+    _add(root, f"share/aw/providers/{role}/capabilities.json", source / "capabilities.json",
+         False, files, arch, cancel)
     for resource in ("schemas", "examples"):
         resources = source / resource
         if resources.is_dir():
@@ -161,7 +163,7 @@ def _provider(
         "os": "linux",
         "arch": arch,
         "dependencies": [],
-        "provider": {"protocol": "aw-provider/v1alpha1"},
+        "provider": {"protocol": "aw-provider/v1alpha2"},
         "files": dict(sorted(files.items())),
     }
     (root / "package.json").write_text(json.dumps(description, indent=2))

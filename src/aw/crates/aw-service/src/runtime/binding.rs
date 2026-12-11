@@ -106,6 +106,7 @@ impl Instance {
         let routes = Self::prepare_routes(&host);
         Self {
             run: None,
+            managed_process: None,
             native_facts: Arc::default(),
             bytes,
             context,

@@ -62,6 +62,7 @@ class Fixture(unittest.TestCase):
             if role in selected:
                 source = "providers/" + ("agent-sec-core" if role == "sec-core" else role)
                 self.binary(source, f"aw-provider-{role}")
+                self.file(f"{source}/capabilities.json", b'{"apiVersion":"aw-provider-capabilities/v1alpha1"}')
                 self.file(f"{source}/examples/aw.yaml")
                 self.file(f"{source}/schemas/provider.json", b"{}")
 
@@ -89,7 +90,9 @@ class Fixture(unittest.TestCase):
         self.assertEqual(description["source_commit"], self.commit)
         self.assertEqual(description["version"], self.version)
         self.assertEqual(description["dependencies"], [])
-        self.assertEqual(description["provider"], {"protocol": "aw-provider/v1alpha1"})
+        self.assertEqual(description["provider"], {"protocol": "aw-provider/v1alpha2"})
+        role = identity.removeprefix("aw-provider-")
+        self.assertIn(f"share/aw/providers/{role}/capabilities.json", description["files"])
         executables = []
         for name, metadata in description["files"].items():
             member = files[prefix + "payload/" + name]

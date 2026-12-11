@@ -150,6 +150,7 @@ the following defaults; a malformed or unsafe file fails startup.
 {
   "stateDir": "/var/lib/agent-sec/skillsec",
   "enableDefaultSkillDirs": true,
+  "ownershipIsolation": false,
   "managedSkillDirs": []
 }
 ```
@@ -207,7 +208,11 @@ and apply changes with `sudo systemctl restart agent-sec-core.service`. Setting
 and authenticated SkillFS mounts retain their scope. An empty explicit list does not disable
 enabled defaults. Disabling scope does not remove existing Skill metadata or reset trust.
 General glob syntax and `~` are unsupported. Discovery skips hidden descendants and never follows
-symlinks. All local users retain access to all managed Skills; this does not introduce a user ACL.
+symlinks. All local users retain access to all managed Skills by default. Setting
+`ownershipIsolation` to `true` limits private details and state changes to each Skill's filesystem
+owner or root; other callers receive only a minimal `check`/`status` verdict when their own Linux
+permissions allow reading the Skill. See
+[opt-in ownership isolation](../../../../src/agent-sec-core/docs/design/SKILL_SEC_PHASE_ONE.md#opt-in-ownership-isolation).
 
 `init`, `scan --all`, `check --all` and `status` discover through the daemon, combining defaults
 and `managedSkillDirs`. Explicit caller roots are checked before Skill I/O; one out-of-range root
@@ -245,8 +250,12 @@ This is not a safety verdict or certification. A root-writable mode-0555 directo
 Explicit scans, user-directory write failures, SkillFS failures and other storage errors remain
 errors. Skipped Skills need a writable managed copy to establish trust.
 
-The state directory is root-owned 0700; `signing-key.pk8` is 0600. All local users may operate all
-managed Skills in phase one. Ownership is not an authorization ACL. Key rotation is unsupported
+The state directory is root-owned 0700; `signing-key.pk8` is 0600. By default all local users may
+operate all managed Skills, and filesystem ownership is not an authorization ACL. With
+`ownershipIsolation` enabled in the daemon configuration, an explicit request requires the caller's
+UID to own the verified Skill directory, discovery filters out other owners' Skills, and a non-owner
+with read/search access receives only a minimal check/status verdict. That authority is re-evaluated
+on the verified directory after the per-Skill lock wait. Key rotation is unsupported
 for all users. The key signs daemon-computed records, not arbitrary caller-provided bytes.
 
 V1 history, encrypted keys and keyrings are not imported. New manifests bind the canonical

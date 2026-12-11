@@ -5,6 +5,14 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// Filename of the same-generation Agent and SDK endpoint.
+pub const SEMANTIC_SOCKET: &str = "io.sock";
+
+/// Derive the semantic socket from a resolved management socket path.
+pub fn semantic_socket(management: &Path) -> PathBuf {
+    management.with_file_name(SEMANTIC_SOCKET)
+}
+
 /// Invalid or unresolved local service locations, without supplied path values.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -57,6 +65,27 @@ pub fn resolve(state: &Path, endpoint: &Path) -> Result<(PathBuf, PathBuf), Erro
         return Err(Error::TooLong);
     }
     Ok((state_dir, socket))
+}
+
+/// Resolve the SDK endpoint, optionally checking the launcher's management socket.
+///
+/// # Errors
+/// Rejects invalid, unresolved or conflicting service locations.
+pub fn resolve_semantic(
+    state: &Path,
+    endpoint: &Path,
+    management: Option<&Path>,
+) -> Result<PathBuf, Error> {
+    let state = if state == Path::new("auto") && endpoint == Path::new("auto") {
+        management.and_then(Path::parent).ok_or(Error::Unresolved)?
+    } else {
+        state
+    };
+    let (_, resolved) = resolve(state, endpoint)?;
+    if management.is_some_and(|expected| expected != resolved) {
+        return Err(Error::Mismatch);
+    }
+    Ok(semantic_socket(&resolved))
 }
 
 /// Validates an absolute path using the launcher's existing component semantics.

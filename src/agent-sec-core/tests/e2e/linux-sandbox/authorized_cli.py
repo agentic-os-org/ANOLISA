@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 from all_shell_host import run_all_shell_host
+from aw_shell import check_socket_stdio
 from cosh_host import run_host
 from runner_permissions import (
     make_fixture_executable,
@@ -841,6 +842,7 @@ def exercise(daemon: Path, example: Path, helper: Path, root: Path) -> None:
                 )
 
             publish("allow")
+            check_socket_stdio(daemon.with_name("agent-sec-cli"), endpoint, work)
             deleted = rpc(
                 endpoint,
                 "policy.templates.delete",

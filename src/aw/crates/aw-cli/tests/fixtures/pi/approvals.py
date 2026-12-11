@@ -79,7 +79,7 @@ def main():
                      "audit": {"enabled": True, "payload": "metadata_only"},
                      "execution": {"guarantee": "native_hook", "default_event_budget_ms": 5000},
                      "agents": {"pi": {"adapter": "pi", "argv": [node, str(app)]}},
-                     "providers": {"p": {"protocol": "aw-provider/v1alpha1",
+                     "providers": {"p": {"protocol": "aw-provider/v1alpha2",
                         "transport": {"type": "stdio", "location": "agent",
                                       "argv": [sys.executable, str(fixture / "policy.py"), tmp, "approval"]},
                         "timeout_ms": 2000, "max_output_bytes": 65536, "config": {}}},

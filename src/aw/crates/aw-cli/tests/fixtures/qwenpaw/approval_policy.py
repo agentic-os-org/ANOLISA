@@ -23,7 +23,7 @@ def model_arguments(key, raw):
 
 def provider():
     request = json.load(sys.stdin)
-    reply = dict(api_version="aw-provider/v1alpha1", request_id=request["request_id"], status="ok")
+    reply = dict(api_version="aw-provider/v1alpha2", request_id=request["request_id"], status="ok")
     if request["method"] == "describe":
         reply["operations"] = [
             {"name": name, "events": ["tool.before"], "effects": [effect]}
@@ -51,7 +51,7 @@ def config(root):
             "agents": {"app": {"adapter": "qwenpaw", "argv": [sys.executable]}},
             "providers": {
                 "p": {
-                    "protocol": "aw-provider/v1alpha1",
+                    "protocol": "aw-provider/v1alpha2",
                     "transport": {
                         "type": "stdio",
                         "location": "agent",

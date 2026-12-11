@@ -44,7 +44,7 @@ def run(binary: Path, npm: Path, output: Path) -> None:
                 "execution": {"guarantee": "native_hook", "default_event_budget_ms": 3000},
                 "audit": {"enabled": True, "payload": "metadata_only"},
                 "agents": {"app": {"adapter": "sdk", "argv": ["/bin/true"]}},
-                "providers": {"trace": {"protocol": "aw-provider/v1alpha1", "transport": {
+                "providers": {"trace": {"protocol": "aw-provider/v1alpha2", "transport": {
                     "type": "stdio", "location": "agent", "argv": [sys.executable, str(Path(__file__).resolve()), "--record", str(calls)]},
                     "timeout_ms": 1000, "max_output_bytes": 4096, "config": {}}},
                 "events": {"session.end": {"enabled": True, "required": True, "steps": [{"id": "end",

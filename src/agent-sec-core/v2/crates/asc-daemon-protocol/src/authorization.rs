@@ -112,6 +112,9 @@ pub struct AuthorizationRequest<C> {
 pub struct OsAuthorizationContext {
     /// Identifier of the invocation across authorization and execution.
     pub execution_id: String,
+    /// Require the shell launcher to claim this invocation before the decision expires.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shell_handoff: bool,
     /// Caller-declared classification, never an authenticated identity.
     pub agent: AgentPrincipal,
     /// Fully prepared launch.
@@ -308,8 +311,12 @@ pub struct ReceiptAck {
 pub enum ClaimPhase {
     /// Accept before expiry, then wait for host approval without consuming the deadline.
     Accept,
-    /// Transfer the accepted invocation to its executor exactly once.
+    /// Reserve a shell invocation until expiry. Its native launcher supplies the environment.
+    AcceptShell,
+    /// Transfer a host-approved invocation with its pinned environment exactly once.
     Execute,
+    /// Transfer a shell invocation once, exclusively to its native-environment execution path.
+    ExecuteShell,
     /// The foreground host has finished with this invocation.
     Abandon,
     /// The serial host has advanced beyond the previous tool in this run.

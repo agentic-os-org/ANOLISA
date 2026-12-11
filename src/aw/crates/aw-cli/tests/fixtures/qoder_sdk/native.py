@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory(prefix="aw-qsdk-") as temporary:
     config = case / "aw.json"
     providers = {
         "policy": {
-            "protocol": "aw-provider/v1alpha1",
+            "protocol": "aw-provider/v1alpha2",
             "config": {},
             "transport": {
                 "type": "stdio",

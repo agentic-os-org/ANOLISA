@@ -59,7 +59,7 @@ AW 框架包含 `crates/` 下的 10 个 crate。具体 Provider 在 `providers/`
 
 ### 本地软件包操作
 
-`aw-cli` 通过 `aw-package::plan` 管理已经过准入的本地 Provider 扩展或所选卸载内容。每个输入都必须使用 `package.json`，声明 `aw-provider/v1alpha1`，
+`aw-cli` 通过 `aw-package::plan` 管理已经过准入的本地 Provider 扩展或所选卸载内容。每个输入都必须使用 `package.json`，声明 `aw-provider/v1alpha2`，
 拒绝 `manifest.json`、AW core 和普通后端 bundle。封装暴露的是已经过准入的不透明计划，
 不是通用包检查或安装 API。文件引擎保留在 `aw-package` 私有模块中；通用软件
 管理权归发行方或原生包管理器。计划保存包与版本
@@ -128,6 +128,18 @@ Qoder SDK 或 QwenPaw Adapter 提供 `aw_skill`（请求名称、规范化目录
 解析错误。sec-core Provider 调用公开的只读 Ledger 检查并映射信任状态，目录授权
 和签名由后端管理员管理。Adapter 固定或刷新实际原生对象，拒绝校验期间的源文件
 变化。字段与范围见 [Skill 集成合同](../../../../../docs/developer-guide/zh/aw/providers/sec-core.md#加载前校验-skill)。
+
+### 短策略展开
+
+`aw-config` 解析用户持有的 `aw/v1alpha2` 能力文档和独立的
+`aw-deployment/v1alpha1` 绑定，再确定性地生成既有 `aw/v1alpha1` 执行 JSON。
+`aw-adapter` 拥有原生 Shell 选择器、Provider 输入映射和获准结果槽。
+`aw-cli` 在配置、启动、挂接和更新边界组合这些输入；Service、Core 和 Host
+继续消费同一份已校验快照，不增加逐框架分支，也不在工具调用热路径解析 YAML。
+
+用户原文摘要、Adapter 映射摘要和实际执行 revision 分别记录。绑定提供目标 argv、
+Provider 协议／程序和 backend 位置，不把这些内容加入用户策略。自定义 Hook
+继续使用 `aw/v1alpha1`；短配置编译器只处理已注册能力。
 
 ### 显式策略更新
 

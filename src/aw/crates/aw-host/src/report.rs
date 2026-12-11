@@ -176,6 +176,8 @@ pub struct StepTrace {
 
 /// Result of one claimed event step; the embedding Adapter owns effect adoption.
 pub struct Invocation {
+    /// Whether the admitted step may degrade to native delivery.
+    pub best_effort: bool,
     /// Correlated execution metadata, including the native process status when available.
     pub record: CallRecord,
     /// A neutral skip, typed Provider/native output or the original execution failure.

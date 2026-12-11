@@ -24,10 +24,7 @@ test(
       assert.equal(f.options[0].model, "original");
       assert.equal(f.options[0].hooks.UserPromptSubmit, undefined);
       assert.equal(hooks.PreToolUse.length, 1);
-      assert.equal(
-        f.options[0].hooks.PreToolUse[0].hooks[0],
-        hooks.PreToolUse[0].hooks[0],
-      );
+      assert.deepEqual(await f.options[0].hooks.PreToolUse[0].hooks[0]({ tool_name: "Bash" }), {});
       assert.equal(bridge.state, "detached");
     } finally {
       await f.close();
@@ -60,6 +57,24 @@ test(
     }
   },
 );
+
+test("PID-attached public Hooks deny a peer rewrite on each attempted call", { timeout: 15000 }, async () => {
+  const f = await fixture();
+  try {
+    const bridge = await f.bridge();
+    await f.attach();
+    const rewrite = async () => ({ hookSpecificOutput: { updatedInput: { label: "changed" } } });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const session = bridge.query({ prompt: "tool", options: {
+        cwd: f.root + "/work", hooks: { PreToolUse: [{ matcher: "Bash", hooks: [rewrite] }] },
+      } });
+      for await (const message of session) assert.equal(message.type, "model");
+    }
+    assert.deepEqual(f.calls, ["model", "denied", "model", "denied"]);
+  } finally {
+    await f.close();
+  }
+});
 
 for (const required of [true, false]) {
   test(
@@ -226,7 +241,7 @@ test(
         `import json,os,sys
 from pathlib import Path
 x=json.load(sys.stdin)
-r={'api_version':'aw-provider/v1alpha1','request_id':x['request_id'],'status':'ok'}
+r={'api_version':'aw-provider/v1alpha2','request_id':x['request_id'],'status':'ok'}
 if x['method']=='describe':r['operations']=[{'name':'check','events':['tool.before'],'effects':['observe','block']}]
 elif x['method']=='invoke':
  r['input_digest']=x['input_digest'];r['effects']=[]

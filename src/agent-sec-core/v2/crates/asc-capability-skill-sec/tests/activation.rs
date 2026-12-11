@@ -36,6 +36,7 @@ impl Fixture {
         let service = Arc::new(
             SkillSecService::new(
                 SkillSecConfig {
+                    ownership_isolation: false,
                     default_skill_dirs: Vec::new(),
                     state_dir: state.clone(),
                     managed_skill_dirs: if managed {

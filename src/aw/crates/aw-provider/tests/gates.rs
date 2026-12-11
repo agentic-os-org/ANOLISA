@@ -468,6 +468,10 @@ fn model_api_families_are_canonical_on_both_sides_of_the_wire() {
             admitted,
             "{api}"
         );
+        let mut canonical = wire.clone();
+        canonical["event"]["model_request"]["api"] = json!("responses");
+        wire["identity"] =
+            protocol.bind_invocation(canonical).unwrap().as_value()["identity"].clone();
         // Supply a matching digest even for aliases to test the Provider's own schema.
         wire["input_digest"] = json!(format!("sha256:{:x}", Sha256::digest(bytes(&wire))));
         assert_eq!(

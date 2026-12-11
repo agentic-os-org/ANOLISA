@@ -4,6 +4,24 @@
 
 `aw.yaml` 保存 Agent 入口、Provider 和工具规则。先完成[快速入门](index.md)，下文沿用其中的 `AW_HOME`、`AW_PREFIX` 和 `AW_QODER`。
 
+## 固定应用工具函数
+
+对 `adapter: sdk` 目标，在 `spec.agents.<target>.sdk.profile_files` 中列出自定义插桩 Profile。
+每项填写无符号链接的绝对路径，以及完整 JSON 文件（含空白）的 SHA-256 小写十六进制摘要。
+文件须为运行 AW 的用户所有的普通文件，权限设为 `0400` 或 `0600`，大小不超过 1 MiB。生成的完整启动文件也有 1 MiB 上限。
+后续准入时 CLI 和 Service 仍须能读取该文件。
+
+```yaml
+sdk:
+  profile_files:
+    - path: /opt/app/profiles/tools.json
+      sha256: "<output of sha256sum for tools.json>"
+```
+
+Profile 中设置 `origin: custom`，并用 `code_sha256` 固定每个目标函数。
+每个目标最多可选 16 个内置和自定义 Profile，须使用同一运行时，ID 和目标函数均不能重复。
+原生框架继续使用自身的工具 Hook。指纹命令和启动检查见 [SDK 部署](../../../developer-guide/zh/aw/deployment/native-sdk.md#自定义函数指纹)。
+
 ## 选择能力
 
 先安装对应 Provider，将 `AW_TEMPLATE_DIR` 设为其解压归档中 `templates/`
@@ -28,6 +46,56 @@
 实际安装的 Provider 程序，与 AW CLI 前缀独立。`--provider` 仅接受 `none` 或
 `command`。生成器目前支持 Qoder 和 OpenClaw；SDK 应用及其他 Agent
 见[接入指南](../../../developer-guide/zh/aw/native-agents.md)。
+
+如果 Provider 数据安装在命名空间或自定义目录中，通过 `--template-var "CAPABILITIES_DIR=/absolute/path/to/aw/providers"` 指定各 Provider 清单子目录的共同上级目录。
+
+### 使用Provider 能力策略
+
+安装两个 Provider 并准备 sec-core 后，在组合模板初始化命令中加入 `--short`。
+这个显式启用模式只把能力意图写入 `aw.yaml`；目标和 Provider 位置保存在同目录
+生成的 `aw.deployment.json` 中。
+
+```bash
+export AW_QODER="$(command -v qodercli)"
+export AW_SEC_CORE_CLI="$(command -v agent-sec-cli)"
+export AW_TOKENLESS_CLI="$(command -v tokenless)"
+export AW_SEC_CORE_SOCKET="/run/agent-sec-core/daemon.sock"
+aw config init --prefix "$AW_PREFIX" \
+  --config "$AW_HOME/aw.yaml" --state-dir "$AW_HOME/state" \
+  --qoder "$AW_QODER" --short \
+  --template "$AW_TEMPLATE_DIR/sec-core-tokenless.json" \
+  --template-var "PROVIDERS_DIR=$AW_PREFIX/libexec/aw/providers" \
+  --template-var "SEC_CORE_CLI=$AW_SEC_CORE_CLI" \
+  --template-var "TOKENLESS_CLI=$AW_TOKENLESS_CLI" \
+  --template-var "SOCKET=$AW_SEC_CORE_SOCKET"
+```
+
+生成的用户策略为：
+
+```yaml
+apiVersion: aw/v1alpha2
+providers:
+  sec-core:
+    shell_scan: enforce
+  tokenless:
+    tool_output_compression: best_effort
+```
+
+使用同一文件校验、查看 Qoder 的有效策略并启动：
+
+```bash
+aw config validate --config "$AW_HOME/aw.yaml"
+aw config show --config "$AW_HOME/aw.yaml" --agent qoder
+cd "$AW_HOME/workspace"
+aw run --config "$AW_HOME/aw.yaml" --agent qoder
+```
+
+该策略扫描受支持的 Shell 命令，必需检查失败时阻断，并以 best-effort 方式压缩
+可采纳的工具输出。它不会启用 Tokenless 命令改写或重试建议。请保持
+`aw.deployment.json` 为私有文件，目标或 Provider 安装变化时重新生成。
+非标准绑定位置使用 `--binding FILE`。可在 `hooks` 中追加本地命令或已绑定的 Provider 操作。
+
+Qoder SDK 的 `qoder-public-hooks` Profile 使用 `providers.sec-core.tool_output_mask: best_effort`。成功的 `PostToolUse` 可以替换受支持的输出，`PostToolUseFailure` 只能报告失败。仅启用脱敏时，Descriptor 的可用性为 `native_fallback`。该入口无法扣留失败结果，`aw config descriptor` 会拒绝 `tool_output_mask: enforce`。
 
 ## 修改配置
 

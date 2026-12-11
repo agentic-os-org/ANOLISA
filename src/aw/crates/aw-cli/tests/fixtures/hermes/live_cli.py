@@ -267,7 +267,7 @@ def register(ctx: Any) -> None:
                     native_args = document["spec"]["agents"]["hermes"]["argv"][1:]
                     document["spec"]["agents"]["hermes"]["argv"] = ["hermes"]
                 providers = document["spec"]["providers"]
-                providers["policy"] = {"protocol": "aw-provider/v1alpha1", "transport": {"type": "stdio",
+                providers["policy"] = {"protocol": "aw-provider/v1alpha2", "transport": {"type": "stdio",
                     "location": "agent", "argv": [str(args.provider)]}, "timeout_ms": 2000,
                     "max_output_bytes": 65536, "config": {"blocked_tools":
                         ["terminal"] if blocked and label != "rewrite-block" else []}}
@@ -290,7 +290,7 @@ def register(ctx: Any) -> None:
                     prompt.write_text("risk" if label == "input-block" else
                                       "api_key=synthetic-secret" if label == "input-pii" else
                                       "error" if "error" in label else "hello")
-                    providers["input"] = {"protocol": "aw-provider/v1alpha1", "transport": {
+                    providers["input"] = {"protocol": "aw-provider/v1alpha2", "transport": {
                         "type": "stdio", "location": "agent",
                         "argv": [str(args.sec_core_provider), "--cli", str(scanner),
                                  "--socket", str(root / "scanner.sock")]},

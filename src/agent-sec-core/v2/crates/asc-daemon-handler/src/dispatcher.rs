@@ -32,7 +32,7 @@ pub struct DaemonDispatcher {
     principal_policy: Arc<dyn PrincipalPolicy>,
     observability: Option<asc_daemon_core::ObservabilityService>,
     intent: Option<Arc<asc_daemon_core::intent::IntentService>>,
-    authorization: Option<asc_daemon_core::AuthorizationService>,
+    authorization: Option<Arc<asc_daemon_core::AuthorizationService>>,
 }
 
 impl DaemonDispatcher {
@@ -66,8 +66,11 @@ impl DaemonDispatcher {
 
     /// Installs the trusted policy evaluator and checked receipt sink.
     #[must_use]
-    pub fn with_authorization(mut self, service: asc_daemon_core::AuthorizationService) -> Self {
-        self.authorization = Some(service);
+    pub fn with_authorization(
+        mut self,
+        service: impl Into<Arc<asc_daemon_core::AuthorizationService>>,
+    ) -> Self {
+        self.authorization = Some(service.into());
         self
     }
 
@@ -169,7 +172,7 @@ impl DaemonDispatcher {
                 request_id,
                 peer,
                 control,
-                self.authorization.as_ref(),
+                self.authorization.as_deref(),
                 method,
                 request.params,
             ),

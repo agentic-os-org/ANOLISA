@@ -23,6 +23,8 @@ when { (resource.path == "/out" || resource.path like "/out/*") ||
     for abi in 1..=5 {
         let selected = file_access_for_abi(abi);
         let plan = compile(&source, Path::new("/usr/bin/bash"), 1000, selected).unwrap();
+        assert!(!plan.handles_execution);
+        assert!(!plan.access[&out].contains(AccessFs::Execute));
         assert_eq!(plan.access[&out].contains(AccessFs::Refer), abi >= 2);
         assert_eq!(plan.access[&out].contains(AccessFs::Truncate), abi >= 3);
         assert_eq!(plan.access[&out].contains(AccessFs::IoctlDev), abi >= 5);
@@ -86,11 +88,11 @@ permit(principal, action == SecCore::Action::"file.exec", resource is SecCore::F
             .to_string()
             .contains("Cedar statement network: skipped non-file")
     }));
-    assert!(plan.diagnostics.iter().any(|message| {
-        message
-            .to_string()
-            .contains("Cedar statement exec: skipped grant")
-    }));
+    assert!(plan.handles_execution);
+    assert_eq!(
+        plan.access[&Scope::new("/", true).unwrap()],
+        AccessFs::Execute
+    );
 }
 
 #[test]

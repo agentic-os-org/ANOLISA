@@ -13,7 +13,7 @@ use ws_ckpt_common::{
 };
 
 use super::{btrfs_common, btrfs_identity, rollback_recovery};
-use btrfs_common::{backup_path_for, recover_orphan_backup, resolve_symlink_path};
+use btrfs_common::{recover_orphan_backup, resolve_symlink_path};
 
 /// Deployment scenario for BtrfsBase backend.
 #[derive(Debug, Clone, Copy)]
@@ -50,123 +50,176 @@ impl BtrfsBaseBackend {
             .context("failed to recover interrupted BtrfsBase rollback")
     }
 
-    /// Internal init implementation; caller wraps with cleanup-on-failure. Sets `*backup_owned` after step 3.
+    /// Internal init implementation; caller wraps with cleanup-on-failure.
+    /// Sets `*owned_backup` after step 3 with the pinned parent fd and verified
+    /// backup identity.
     async fn do_init_storage(
         &self,
         original_path: &str,
         ws_id: &str,
         subvol_path: &Path,
         snap_dir: &Path,
-        backup_owned: &mut bool,
+        owned_backup: &mut Option<btrfs_common::PinnedInitBackup>,
     ) -> anyhow::Result<()> {
+        self.do_init_storage_with_hooks(
+            original_path,
+            ws_id,
+            subvol_path,
+            snap_dir,
+            owned_backup,
+            false,
+            |_| Ok(()),
+            || Ok(()),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn do_init_storage_with_hooks<F1, F2>(
+        &self,
+        original_path: &str,
+        ws_id: &str,
+        subvol_path: &Path,
+        snap_dir: &Path,
+        owned_backup: &mut Option<btrfs_common::PinnedInitBackup>,
+        use_plain_subvol_dir: bool,
+        before_migrate: F1,
+        before_publish: F2,
+    ) -> anyhow::Result<()>
+    where
+        F1: FnOnce(&str) -> anyhow::Result<()>,
+        F2: FnOnce() -> anyhow::Result<()>,
+    {
+        // Pin the workspace's parent directory without following symlinks BEFORE
+        // creating storage so ancestor swaps cannot redirect init operations.
+        let orig_owned = original_path.to_string();
+        let pinned = std::sync::Arc::new(
+            tokio::task::spawn_blocking(move || {
+                btrfs_common::PinnedParent::open_for_workspace(&orig_owned)
+            })
+            .await
+            .context("parent validation task failed")??,
+        );
+
         // 0. Ensure data_root exists
         tokio::fs::create_dir_all(&self.data_root)
             .await
             .context("failed to create data_root directory")?;
 
         // 1. Create subvolume
-        btrfs_common::create_subvolume(subvol_path).await?;
+        if use_plain_subvol_dir {
+            tokio::fs::create_dir_all(subvol_path)
+                .await
+                .context("failed to create test subvolume directory")?;
+        } else {
+            btrfs_common::create_subvolume(subvol_path).await?;
+        }
 
         // 2. Create snapshots dir for this workspace
         tokio::fs::create_dir_all(snap_dir)
             .await
             .context("failed to create snapshots directory")?;
 
-        // 3. Record permissions and move original aside as backup (#673).
-        //    Must happen BEFORE data migration so cleanup always restores full data.
-        let orig_meta = tokio::fs::metadata(original_path)
+        // 3. Record permissions and move original aside as backup (#673) via
+        //    the pinned parent fd so symlinks are never followed.
+        let pinned_step3 = std::sync::Arc::clone(&pinned);
+        let (orig_uid, orig_gid, backup_identity) =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let (uid, gid, backup_id) = pinned_step3.inspect_original_dir()?;
+                pinned_step3.rename_original_to_backup()?;
+                Ok((uid, gid, backup_id))
+            })
             .await
-            .context("failed to read original directory metadata")?;
-        let orig_uid = orig_meta.uid();
-        let orig_gid = orig_meta.gid();
+            .context("backup staging task failed")??;
+        *owned_backup = Some(btrfs_common::PinnedInitBackup::new(
+            std::sync::Arc::clone(&pinned),
+            backup_identity.clone(),
+        ));
+        let backup_path = pinned.backup_path().to_string();
 
-        let backup_path = backup_path_for(original_path);
+        before_migrate(&backup_path)?;
 
-        tokio::fs::rename(original_path, &backup_path)
-            .await
-            .context("failed to rename original directory to backup")?;
-        *backup_owned = true;
+        // 4. Open the verified backup fd under the pinned parent (and verify
+        //    the parent path itself has not changed) so cp/rsync reads from the
+        //    exact directory we will later delete.
+        let pinned_step4 = std::sync::Arc::clone(&pinned);
+        let backup_id_step4 = backup_identity.clone();
+        let backup_fd = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            pinned_step4.verify_parent_path_unchanged()?;
+            pinned_step4.open_verified_backup_fd(&backup_id_step4, "migrate workspace contents")
+        })
+        .await
+        .context("backup verification task failed")??;
 
-        // 4. Data migration from backup into subvolume (scenario-dependent)
         match self.scenario {
             BtrfsBaseScenario::InPlace => {
                 // Same btrfs: cp --reflink=always is O(1) COW per file and keeps
                 // backup intact for crash recovery (unlike rename which is destructive).
-                let src = format!("{}/.", backup_path); // trailing /. = contents only
-                let status = Command::new("cp")
-                    .args([
-                        "-a",
-                        "--reflink=always",
-                        &src,
-                        &subvol_path.to_string_lossy(),
-                    ])
-                    .status()
-                    .await
-                    .context("failed to run cp --reflink")?;
-                if !status.success() {
-                    anyhow::bail!("cp --reflink failed with exit code: {:?}", status.code());
-                }
+                btrfs_common::migrate_backup_fd_reflink(backup_fd, subvol_path).await?;
             }
             BtrfsBaseScenario::CrossDisk => {
-                let src = format!("{}/", backup_path);
-                let status = Command::new("rsync")
-                    .args(["-aHAX", "--sparse", &src, &subvol_path.to_string_lossy()])
-                    .status()
-                    .await
-                    .context("failed to run rsync")?;
-                if !status.success() {
-                    anyhow::bail!("rsync failed with exit code: {:?}", status.code());
-                }
+                btrfs_common::migrate_backup_fd_rsync(backup_fd, subvol_path).await?;
             }
         }
 
         // 4a. Flush dirty data to disk so subsequent snapshots are instant
-        let sync_status = Command::new("btrfs")
-            .args(["filesystem", "sync", &subvol_path.to_string_lossy()])
-            .status()
-            .await
-            .context("failed to run btrfs filesystem sync")?;
-        if !sync_status.success() {
-            warn!("btrfs filesystem sync returned non-zero, falling back to sync()");
-            Command::new("sync").status().await.ok();
-        }
-
-        // 5. Create symlink: user path -> btrfs subvolume
-        if let Some(parent) = Path::new(original_path).parent() {
-            tokio::fs::create_dir_all(parent)
+        if !use_plain_subvol_dir {
+            let sync_status = Command::new("btrfs")
+                .args(["filesystem", "sync", &subvol_path.to_string_lossy()])
+                .status()
                 .await
-                .context("failed to create parent directory for symlink")?;
-        }
-        tokio::fs::symlink(subvol_path, original_path)
-            .await
-            .context("failed to create symlink")?;
-
-        // 5a. Restore ownership on the subvolume root to match original directory
-        chown(
-            subvol_path,
-            Some(Uid::from_raw(orig_uid)),
-            Some(Gid::from_raw(orig_gid)),
-        )
-        .context("failed to restore subvolume ownership")?;
-
-        // 6. Verify symlink
-        let link_target = tokio::fs::read_link(original_path)
-            .await
-            .context("symlink verification failed: cannot read link")?;
-        if link_target != subvol_path {
-            anyhow::bail!(
-                "symlink verification failed: expected {:?}, got {:?}",
-                subvol_path,
-                link_target
-            );
+                .context("failed to run btrfs filesystem sync")?;
+            if !sync_status.success() {
+                warn!("btrfs filesystem sync returned non-zero, falling back to sync()");
+                Command::new("sync").status().await.ok();
+            }
         }
 
-        // 7. Drop backup. A leftover .pre-init-bak blocks the next init.
-        if let Err(e) = tokio::fs::remove_dir_all(&backup_path).await {
-            error!(
-                "init ok but backup remove failed {:?}: {}; next init will fail until removed",
-                backup_path, e
-            );
+        before_publish()?;
+
+        // 5. Re-verify parent path and backup identity, then create and verify
+        //    symlink relative to the pinned parent fd so an ancestor swap or
+        //    parent rename/recreation during cp/rsync aborts without deleting
+        //    the original backup.
+        let pinned_step5 = std::sync::Arc::clone(&pinned);
+        let backup_id_step5 = backup_identity.clone();
+        let subvol_owned = subvol_path.to_path_buf();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            pinned_step5.verify_parent_path_unchanged()?;
+            pinned_step5.verify_backup_identity(&backup_id_step5)?;
+            pinned_step5.symlink_original_to_subvol(&subvol_owned)?;
+            chown(
+                &subvol_owned,
+                Some(Uid::from_raw(orig_uid)),
+                Some(Gid::from_raw(orig_gid)),
+            )
+            .context("failed to restore subvolume ownership")?;
+            pinned_step5.verify_original_symlink(&subvol_owned)
+        })
+        .await
+        .context("symlink publication task failed")??;
+
+        // 7. Drop only the verified backup directory relative to the pinned parent fd.
+        //    A leftover .pre-init-bak blocks the next init.
+        let pinned_step7 = std::sync::Arc::clone(&pinned);
+        match tokio::task::spawn_blocking(move || {
+            pinned_step7.remove_verified_backup_tree(&backup_identity)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                error!(
+                    "init ok but backup remove failed {:?}: {:#}; next init will fail until removed",
+                    backup_path, e
+                );
+            }
+            Err(e) => {
+                error!(
+                    "init ok but backup remove task failed {:?}: {}; next init will fail until removed",
+                    backup_path, e
+                );
+            }
         }
 
         info!(
@@ -213,23 +266,23 @@ impl StorageBackend for BtrfsBaseBackend {
 
         // Admit before any init side effect (#7234).
         btrfs_common::ensure_create_allowed(&self.data_root).await?;
-        let mut backup_owned = false;
+        let mut owned_backup = None;
         if let Err(e) = self
             .do_init_storage(
                 &resolved_str,
                 ws_id,
                 &subvol_path,
                 &snap_dir,
-                &mut backup_owned,
+                &mut owned_backup,
             )
             .await
         {
             error!("init_workspace storage failed, cleaning up: {:#}", e);
-            btrfs_common::cleanup_init_storage(
+            btrfs_common::cleanup_init_storage_pinned(
                 &resolved_str,
                 &subvol_path,
                 &snap_dir,
-                backup_owned,
+                owned_backup,
                 &self.data_root,
             )
             .await;
@@ -609,5 +662,137 @@ mod tests {
 
         assert!(format!("{error:#}").contains("ambiguous interrupted rollback"));
         assert!(candidate.exists(), "unsafe candidate must be preserved");
+    }
+
+    #[tokio::test]
+    async fn do_init_storage_aborts_and_restores_backup_when_parent_changes_before_migration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = BtrfsBaseBackend::new(tmp.path().join("mount"), BtrfsBaseScenario::CrossDisk);
+        let parent = tmp.path().join("parent");
+        let moved_parent = tmp.path().join("parent-moved");
+        let ws = parent.join("myws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("payload.txt"), "original-data").unwrap();
+
+        let subvol = backend.data_root.join("ws-test1");
+        let snap_dir = backend.snapshots_dir.join("ws-test1");
+        std::fs::create_dir_all(&subvol).unwrap();
+
+        let parent_for_hook = parent.clone();
+        let moved_for_hook = moved_parent.clone();
+        let mut owned_backup = None;
+        let err = backend
+            .do_init_storage_with_hooks(
+                ws.to_str().unwrap(),
+                "ws-test1",
+                &subvol,
+                &snap_dir,
+                &mut owned_backup,
+                true,
+                move |_backup_display| {
+                    std::fs::rename(&parent_for_hook, &moved_for_hook)?;
+                    let decoy_bak = parent_for_hook.join("myws.pre-init-bak");
+                    std::fs::create_dir_all(&decoy_bak)?;
+                    std::fs::write(decoy_bak.join("decoy.txt"), "replacement-data")?;
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("parent directory") && err.to_string().contains("replaced"),
+            "{err:#}"
+        );
+        assert!(
+            owned_backup.is_some(),
+            "owned_backup must be populated so cleanup restores the pinned backup"
+        );
+        super::btrfs_common::cleanup_init_storage_pinned(
+            ws.to_str().unwrap(),
+            &subvol,
+            &snap_dir,
+            owned_backup,
+            &backend.data_root,
+        )
+        .await;
+
+        assert_eq!(
+            std::fs::read_to_string(moved_parent.join("myws/payload.txt")).unwrap(),
+            "original-data"
+        );
+        assert!(!moved_parent.join("myws.pre-init-bak").exists());
+        assert_eq!(
+            std::fs::read_to_string(parent.join("myws.pre-init-bak/decoy.txt")).unwrap(),
+            "replacement-data",
+            "recreated parent must not be modified by cleanup"
+        );
+    }
+
+    #[tokio::test]
+    async fn do_init_storage_aborts_and_restores_backup_when_parent_changes_during_migration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = BtrfsBaseBackend::new(tmp.path().join("mount"), BtrfsBaseScenario::CrossDisk);
+        let parent = tmp.path().join("parent");
+        let moved_parent = tmp.path().join("parent-moved");
+        let ws = parent.join("myws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("payload.txt"), "original-data").unwrap();
+
+        let subvol = backend.data_root.join("ws-test2");
+        let snap_dir = backend.snapshots_dir.join("ws-test2");
+        std::fs::create_dir_all(&subvol).unwrap();
+
+        let parent_for_hook = parent.clone();
+        let moved_for_hook = moved_parent.clone();
+        let mut owned_backup = None;
+        let err = backend
+            .do_init_storage_with_hooks(
+                ws.to_str().unwrap(),
+                "ws-test2",
+                &subvol,
+                &snap_dir,
+                &mut owned_backup,
+                true,
+                |_| Ok(()),
+                move || {
+                    std::fs::rename(&parent_for_hook, &moved_for_hook)?;
+                    std::fs::create_dir_all(&parent_for_hook)?;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("parent directory") && err.to_string().contains("replaced"),
+            "{err:#}"
+        );
+        super::btrfs_common::cleanup_init_storage_pinned(
+            ws.to_str().unwrap(),
+            &subvol,
+            &snap_dir,
+            owned_backup,
+            &backend.data_root,
+        )
+        .await;
+
+        assert_eq!(
+            std::fs::read_to_string(moved_parent.join("myws/payload.txt")).unwrap(),
+            "original-data"
+        );
+        assert!(
+            !std::fs::symlink_metadata(moved_parent.join("myws"))
+                .unwrap()
+                .is_symlink(),
+            "original workspace must be restored as a real directory, not replaced by a symlink"
+        );
+        assert!(!moved_parent.join("myws.pre-init-bak").exists());
+        assert_eq!(
+            std::fs::read_dir(&parent).unwrap().count(),
+            0,
+            "recreated parent must remain untouched"
+        );
     }
 }

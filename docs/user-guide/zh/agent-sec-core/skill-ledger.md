@@ -435,6 +435,8 @@ Hermes 只实现 `observe` 和 `block` 两行；兼容的 `warn` / `ask` 会转�
 
 `message` 的触发规则由 Skill Ledger 统一决定：用户已有 `allow` / `always_allow` / `rollback` / `block` 决策时不提示；latest 为 `pass` 或 `warn` 且可直接暴露时不提示；无用户决策且 latest 为 `deny` / `none` / `drifted` / `tampered` 时提示，并说明当前 active 是 fallback 版本还是安全 pending review stub。`latestStatus=unmanaged` 表示当前 daemon 无法管理该 root，无法写 `.skill-meta` 或记录用户决策，因此只作为诊断返回，`message=null`，所有 hook policy 包括 `block` 都静默放行。
 
+Codex hook 只解析其枚举的 Codex 默认 Skill root 子集：项目根到 `cwd` 各级的 `.agents/skills/`、`$CODEX_HOME/skills/`（默认 `~/.codex/skills/`）、`~/.agents/skills/` 和 `/etc/codex/skills/`。`/usr/share/anolisa/skills/`、`/usr/local/share/anolisa/skills/` 和 `$XDG_DATA_HOME/anolisa/skills/` 不会被该 hook 作为默认 root 独立加入，因此其中的 Skill 不会因 `$skill-name` 提及而进入检查。该范围是默认发现子集而非全部上游来源：显式设置 `CODEX_HOME`（例如指向某个 ANOLISA 数据目录）或把某个 root 配置为指向这些目录的符号链接时，对应目录会按该 root 被发现；上游 Codex 的 plugin Skill 和额外配置的 root 不在本 hook 的枚举范围内，需按具体 Codex 版本与配置确认。上述 ANOLISA 数据目录的发现与完整性状态由 skill-ledger 的其它入口管理：V1 CLI 默认发现包含 system roots 以及按 `XDG_DATA_HOME` 推导的 raw 用户目录；V2 daemon 默认从本机账户 home 推导 `.local/share/anolisa/skills/*` 等目录，不读取客户端进程的任意 `XDG_DATA_HOME`。被发现或识别不等于本 hook 会阻断；需要在 Codex 侧启用完整性阻断时，应将 Skill 安装到上述默认 Codex root 下。
+
 Codex 和 Qoder CLI 是低层完整性门禁，均在完成 canonical path 和根目录边界校验后执行 `skill-ledger check <skill_dir>`。Codex 在 `UserPromptSubmit` 解析 `$skill-name`；该边界无法请求确认，因此 `ask` fallback 为 `warn`。Qoder CLI 为 `Skill` tool 注册独立的 `PreToolUse` hook，根据事件中的绝对 `cwd` 建立 user → project 目录表，并解析 `SKILL.md` frontmatter `name`（无 frontmatter 时回退目录名）。Qoder frontmatter 存在但 `name` 缺失、歧义或使用 hook 无法安全解析的 YAML scalar 时，不会降级为非本地 Skill，而是按当前 policy 处理。`pass` 静默放行；`none` / `drifted` / `warn` / `deny` / `tampered` 以及 `error` 按 `observe` / `warn` / `ask` / `block` policy 静默审计、提示后放行、在支持的边界请求确认或阻断。Qoder CLI 不可用、执行失败、超时或输出不可解析也按该四档 policy 处理，而不是固定 fail-open；旧值 `debug` 仅作为 `observe` 的兼容别名。
 
 六个 adapter 均默认启用 Skill Ledger；Hermes 使用 `observe`，其它 adapter 保持 `ask`。copilot-shell、Codex、Qoder CLI 和 Qwen Code 在默认 manifest 注册各自的 hook 边界。OpenClaw 和 Hermes 还可使用 capability 配置，`SKILL_LEDGER_MODE` 仍作为部署级覆盖。除上述明确说明的 Qoder CLI 低层门禁外，其它兼容 hook 在 CLI 基础设施异常时保持 fail-open，避免阻断 Skill 加载。
@@ -538,7 +540,21 @@ agent-sec-cli skill-ledger backups /path/to/skill --remove rollback-<64 hex>
 ```
 
 `--remove` 只接受列表输出的确切小写 `rollback-<64 hex>` 名称（大写 hex 会被明确拒绝，
-不会静默无操作）；活跃回滚意图引用的副本会被拒绝，删除不可撤销。
+不会静默无操作）；活跃回滚意图引用的副本会被拒绝，删除不可撤销。列表与 `--remove` 使用
+同一名称规则：`backups` 只收录名称合规的副本，活跃回滚意图引用的副本仍会列出，但在删除
+时被拒绝；该目录下其它条目（外部工具写入、崩溃残留或手工创建）会在 `unrecognized` 中
+单独列出供诊断，不能经本命令删除。若回滚意图元数据损坏或属于其他 Skill，列举仍会返回
+全部保留副本（`backups` 与 `unrecognized` 划分不变），并将 `liveBackup` 置为 `null`、
+附带 `intentError` 诊断；在修复或移除该意图前，`--remove` 保持拒绝，因为无法确认活跃副本。
+
+重复名称按实际删除次数计数：同一个 `rollback-<64 hex>` 名称传入多次时，仅删除那一份保留副本，
+`removed` 只报告一条记录，其它未涉及的副本仍列在 `backups` 中；副本删除后再重复该名称不会
+产生新的删除记录。
+
+```bash
+# 同一保留副本传入两次：removed 只有一条，其它副本保留
+agent-sec-cli skill-ledger backups /path/to/skill --remove rollback-<64 hex> --remove rollback-<64 hex>
+```
 
 注意：hook 的 `ask` 确认只允许本次宿主操作继续，不等价于 Skill Ledger 的 `allow`。只有 `decide` 会改变后续 activation target。
 

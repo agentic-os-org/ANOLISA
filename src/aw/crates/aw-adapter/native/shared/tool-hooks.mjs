@@ -1,3 +1,11 @@
+/** Reserve room for native and normalized copies in the one-MiB callback frame. */
+export function resultInputJson(encoded, routes) {
+  if (encoded && routes.length && routes.every(hook => hook.optional_tool_input) &&
+      Buffer.byteLength(encoded) > 256 * 1024)
+    return '{"aw_input_omitted":true}';
+  return encoded;
+}
+
 /** Qualified selectors use native names even when an adapter normalizes aliases. */
 export function matchesTool(selectors, name, adapter, normalized = name) {
   return selectors?.some(selector => selector.startsWith("native:")
@@ -25,7 +33,7 @@ export function requiresBefore(hook, name, adapter, normalized = name) {
 
 /** Protect only the selected result, including replacement steps configured to report errors. */
 export function protectsResult(hook, name, adapter, replacementStep, normalized = name) {
-  return hook.event === "tool.after" &&
+  return hook.assurance !== "best_effort" && hook.event === "tool.after" &&
     (hook.on_error === "withhold_result" || hook.replace_result ||
       (replacementStep != null && hook.step === replacementStep)) &&
     enforcesTool(hook, name, adapter, normalized);

@@ -67,21 +67,19 @@ def load_configuration(
         hints = claude_transport_hints(projection, profile)
     except ValueError:
         raise AwError("sdk_configuration_invalid") from None
-    daemon = projection["daemon"]
-    endpoint = daemon["endpoint"]
-    if endpoint == "auto":
-        endpoint = str(Path(daemon["state_dir"]) / "aw.sock")
-    if not Path(endpoint).is_absolute():
+    endpoint = projection.get("endpoint")
+    if not isinstance(endpoint, str) or not Path(endpoint).is_absolute():
         raise AwError("sdk_explicit_service_path_required")
     return {
         **hints,
+        **({"tool_policy": projection["tool_policy"]} if "tool_policy" in projection else {}),
         **({"session_start_enabled": True} if projection.get("observe_session_start") else {}),
         "target": selected,
         "endpoint": endpoint,
         "input_enabled": projection["input_enabled"],
         "availability": (
             "required"
-            if requires_service or projection["target_requires_service"]
+            if (requires_service and "tool_policy" not in projection) or projection["target_requires_service"]
             else "native_fallback"
         ),
     }

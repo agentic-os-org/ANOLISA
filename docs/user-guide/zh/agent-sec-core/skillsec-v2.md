@@ -135,6 +135,7 @@ daemon 读取 root 所有的 `/etc/agent-sec/skillsec.json`；`--skillsec-config
 {
   "stateDir": "/var/lib/agent-sec/skillsec",
   "enableDefaultSkillDirs": true,
+  "ownershipIsolation": false,
   "managedSkillDirs": []
 }
 ```
@@ -185,7 +186,10 @@ daemon 会把已验证的生效版本发布到 `skills/<skillId>/identity.json`�
 `sudo systemctl restart agent-sec-core.service` 生效。`enableDefaultSkillDirs: false` 仅关闭
 默认目录；显式配置和已认证 SkillFS 挂载继续有效。显式列表为空不会关闭已启用的默认目录。
 关闭范围不会删除既有 Skill 元数据或重置信任。不支持其他 glob 语法或 `~`；发现跳过隐藏后代，
-不跟随符号链接。所有本地用户仍可操作全部受管 Skill，本次不引入用户 ACL。
+不跟随符号链接。默认所有本地用户仍可操作全部受管 Skill。将 `ownershipIsolation` 设为 `true`
+后，私有详情和状态变更仅限该 Skill 的文件系统所有者或 root；其他调用者仅在其自身 Linux 权限
+允许读取该 Skill 时得到最小 `check`/`status` 结论。详见
+[可选归属隔离](../../../../src/agent-sec-core/docs/design/SKILL_SEC_PHASE_ONE_zh.md#可选的归属隔离)。
 
 `init`、`scan --all`、`check --all`、`status` 统一由 daemon 发现，合并默认目录与
 `managedSkillDirs`。调用端显式路径在 Skill I/O 前校验；一个越界路径即以 `PermissionDenied`
@@ -215,9 +219,11 @@ daemon 会把已验证的生效版本发布到 `skills/<skillId>/identity.json`�
 root 仍可写的 `0555` 目录正常扫描。显式扫描、用户目录写入失败、SkillFS 失败及其他存储错误
 仍报错；跳过的 Skill 需放入可写的受管副本后才能建立信任。
 
-状态目录归 root 所有，模式为 0700；`signing-key.pk8` 为 0600。第一阶段允许所有本地用户操作所有
-受管 Skill，文件归属不作为用户访问 ACL。所有用户均不支持换钥。系统密钥签名的是 daemon 计算的记录，
-不是调用者提交的任意字节。
+状态目录归 root 所有，模式为 0700；`signing-key.pk8` 为 0600。默认允许所有本地用户操作所有
+受管 Skill，文件归属不作为用户访问 ACL。在守护进程配置中启用 `ownershipIsolation` 后，显式请求
+要求调用者 UID 拥有已验证的 Skill 目录；发现结果过滤其他所有者的 Skill；有读写/搜索权限的非所有者
+只得到最小 check/status 裁决；该授权在等待每 Skill 锁之后于已验证目录上重新评估。所有用户均不支持
+换钥。系统密钥签名的是 daemon 计算的记录，不是调用者提交的任意字节。
 
 不导入 V1 历史、加密密钥或 keyring。新 manifest 绑定 Skill 的规范绝对路径身份。
 移动到另一个身份后，需要重新建立信任；不同位置的同名 Skill 具有独立身份。

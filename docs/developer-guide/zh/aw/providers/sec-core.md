@@ -15,7 +15,7 @@ sec-core 提供扫描器与规则，AW 负责配置、协议校验和有界调�
 
 按 [sec-core 指南](../../../../user-guide/zh/agent-sec-core/index.md) 安装 sec-core。
 两种传输模式执行扫描时均要求已有可访问的 Rust V2 sec-core daemon 正在运行（`--socket`）。
-`--transport daemon` 直接经 Unix Socket 调用 daemon，无需 `agent-sec-cli`（`check_skill` 除外）；
+`--transport daemon` 直接经 Unix Socket 调用 daemon，无需 `agent-sec-cli`（`check_skill` 和 `sandbox_bash` 除外）；
 `--transport cli`（默认）和 `check_skill` 还要求 Rust V2 CLI（`--cli`）支持
 `--socket`、`--timeout-ms` 和 `scan-code --code --language --mode`。
 请核对部署版本的帮助；旧 Python CLI 未通过本桥接验收。
@@ -37,7 +37,7 @@ aw-provider-sec-core [--transport cli|daemon] [--cli ABSOLUTE_PATH] --socket ABS
 
 `--transport` 选择 `cli`（默认）或 `daemon`。`--socket` 指定已有 daemon Unix socket，
 始终必填且必须为绝对路径。`--cli` 指定公开的 `agent-sec-cli` 绝对路径，在
-`--transport cli`（默认）或策略调用 `check_skill` 时必填，纯 `--transport daemon` 下可省略。`--help` 输出用法。进程从 stdin 读取一份以 EOF
+`--transport cli`（默认）或策略调用 `check_skill`、`sandbox_bash` 时必填，纯 `--transport daemon` 下可省略。`--help` 输出用法。进程从 stdin 读取一份以 EOF
 结束的 AW Provider JSON 请求，并向 stdout 写入一份响应。通常由 Host 启动。
 
 ## 绑定 Linux 工具会话
@@ -64,17 +64,17 @@ session.start:
     - {id: bind, provider: security, operation: bind_session, effects: [observe], on_error: report}
 ```
 
-注册表版本为 `aw-sec-session-registry/v1alpha1`，`next_slot` 从 1 开始。`sessions` 以规范会话 ID 为键，记录 `slot`、Host 绑定的 `cwd`、`adapter`、`binding_id`、`instance_id` 和 `active`。启动成功返回 `session_bound`，重复提交同一活跃绑定沿用原槽号。元数据冲突或重新使用已结束的 ID 返回 `session_binding_conflict`。结束成功返回 `session_ended` 并保留停用记录。开始和结束都须匹配原工作目录、适配器、目标、实例及绑定 epoch。Provider 将原生 `session_binding_epoch` 保存为注册表的 `session_epoch`，省略绑定字段时沿用原生 `session_epoch`。QwenPaw 重试时保留绑定 epoch，为每次 AW 回调生成新的原生 `session_epoch`。归属匹配的待确认或活跃记录是 Provider 的绑定凭据。绑定回复丢失时，适配器保留其他启动步骤的确认结果。u32 槽号耗尽后，新会话绑定失败。
+注册表版本为 `aw-sec-session-registry/v1alpha2`，`next_slot` 从 1 开始。`sessions` 用 `identity.instance.instance_id` 中的准入根实例与原生会话 ID 作为键，两者以 NUL 分隔，JSON 编码为 `\u0000`。回调 Scope 不会产生额外会话记录，已有的单会话键继续归属原记录中的实例。Provider 可读取 `v1alpha1` 历史，并在下次变更时写入 `v1alpha2`；旧二进制在回滚时会明确拒绝新快照。升级或回滚前排空活跃会话并保留分配历史。注册表，记录 `slot`、Host 绑定的 `cwd`、`adapter`、`binding_id`、`instance_id` 和 `active`。启动成功返回 `session_bound`，重复提交同一活跃绑定沿用原槽号。元数据冲突或重新使用已结束的 ID 返回 `session_binding_conflict`。结束成功返回 `session_ended` 并保留停用记录。开始和结束都须匹配原工作目录、适配器、目标、实例及绑定 epoch。Provider 将原生 `session_binding_epoch` 保存为注册表的 `session_epoch`，省略绑定字段时沿用原生 `session_epoch`。QwenPaw 重试时保留绑定 epoch，为每次 AW 回调生成新的原生 `session_epoch`。归属匹配的待确认或活跃记录是 Provider 的绑定凭据。绑定回复丢失时，适配器保留其他启动步骤的确认结果。u32 槽号耗尽后，新会话绑定失败。
 
-写入者通过同目录的 `.lock` 文件互斥，对临时文件执行同步后原子替换注册表。锁和注册表都必须是当前用户所有、权限为 `0600` 的普通文件。部署内使用唯一的规范会话 ID，应用重启时保留分配历史。待生产者、继承归属的任务和内核策略全部退出后，才能更换注册表。
+写入者通过同目录的 `.lock` 文件互斥，对临时文件执行同步后原子替换注册表。锁和注册表都必须是当前用户所有、权限为 `0600` 的普通文件。每个部署使用私有注册表，应用重启时保留分配历史。待生产者、继承归属的任务和内核策略全部退出后，才能更换注册表。
 
-本地绑定可使用 `--transport daemon --socket /run/agent-sec-core/daemon.sock`，daemon 启动前即可工作。`notify_daemon: true` 需要后端支持 V2 方法 `session.bind`。参数包含注册表版本 `version`、`session_id` 和带目标 `active` 状态的完整 `binding`。后端应在持久应用后返回 V2 成功响应，并支持相同请求重试。新分配的槽号在收到确认前保持 `pending: true, active: false`。结束时先停用本地记录，再通知后端。RPC 失败进入 AW 上报流程。Provider 在 RPC 返回后和每次重命名已同步的快照前检查剩余时间。激活前超时的会话尚未入表或仍待确认。若回复在重命名后丢失，使用原归属字段和 epoch 重试同一事件即可确认原槽号。新注册的应用无法恢复原归属时，应使用新的会话 ID。SDK 无法解析活跃槽号时拒绝执行工具。
+本地绑定可使用 `--transport daemon --socket /run/agent-sec-core/daemon.sock`，daemon 启动前即可工作。`notify_daemon: true` 需要后端支持 V2 方法 `session.bind`。参数包含注册表版本 `version`、`session_id` 和带目标 `active` 状态的完整 `binding`。后端会话 ID 使用稳定的 `identity.session.binding_generation`，同一原生会话的生命周期与工具回调跨任务 Scope 共用该身份。后端应在持久应用后返回 V2 成功响应，并支持相同请求重试。新分配的槽号在收到确认前保持 `pending: true, active: false`。结束时先停用本地记录，再通知后端。RPC 失败进入 AW 上报流程。Provider 在 RPC 返回后和每次重命名已同步的快照前检查剩余时间。激活前超时的会话尚未入表或仍待确认。若回复在重命名后丢失，使用原归属字段和 epoch 重试同一事件即可确认原槽号。新注册的应用可用相同原生会话 ID 建立独立绑定。SDK 无法解析活跃槽号时拒绝执行工具。
 
 原生布局与子进程继承约定见 [ABI 头文件](../../../../../providers/agent-sec-core/include/tid_session_abi.h)。应用接入见 [Python 线程归属配置](../deployment/python-sdk.md#发布原生工具线程归属)。
 
 ### 自定义 SDK 工具的线程归属
 
-应用使用 `availability: required`，在已确认的 SDK Task 上发送 `session.start`，提供 `session_id` 和新生成的 `session_epoch`，在 `session.end` 时沿用这两个值。工具采纳 `tool.before` 的决定后，把获准访问的绝对路径传给实际读写函数，完成后照常处理 `tool.after`。调用入口核对 Task 的本地状态，以及活跃注册记录的工作目录、适配器、目标、实例和 epoch。绑定缺失或不匹配时，工具函数不会执行。
+应用使用 `availability: required`，在已确认的 SDK Task 上发送 `session.start`，提供 `session_id` 和新生成的 `session_epoch`，在 `session.end` 时沿用这两个值。工具采纳 `tool.before` 的决定后，把获准访问的绝对路径传给实际读写函数，完成后照常处理 `tool.after`。调用入口核对 Task 的本地状态，以及活跃注册记录的工作目录、适配器、目标、根注册实例和 epoch。回调 Task 的 Scope ID 与根实例身份分别保留。绑定缺失或不匹配时，工具函数不会执行。
 
 应用代码须可信，运行在宿主机 PID 命名空间内。`pin` 指向可写的 ABI 表，`registry_path` 或 `registryPath` 指向已配置的注册表，均使用绝对路径。活跃记录和可写映射只能确认身份。部署方须在放行受保护操作前确认内核消费程序和对应会话策略已生效。所有工具和继承身份的子进程结束后，才能关闭 Task、会话和映射。
 
@@ -118,7 +118,7 @@ sec-core 与 Agent 并行启动。受保护工作开始前仍需完成 AW Servic
 aw-provider-sec-core --cli ABSOLUTE_PATH --socket ABSOLUTE_PATH --wait-for-backend
 ```
 
-可传入 `--transport daemon`（默认 `cli`），使 `scan_code`、`scan_prompt`、`scan_user_input`、`scan_tool_input`、`scan_tool_output` 和 `check_final_tool_output` 直接通过本地 sec-core V2 daemon Unix Socket 执行（包含 `SO_PEERCRED` UID 0 校验、严格 `DaemonRequest` / `TraceCarrierV1` `version: 1` 协议帧、单次有界超时且不重试）。当使用 `--transport daemon` 且未提供 `--cli` 时，`describe` 省略 `check_skill`，使依赖 `check_skill` 的策略在 Host 准备与准入期即被拒绝；切回 `--transport cli` 即可回退。
+可传入 `--transport daemon`（默认 `cli`），使 `scan_code`、`scan_prompt`、`scan_user_input`、`scan_tool_input`、`scan_tool_output` 和 `check_final_tool_output` 直接通过本地 sec-core V2 daemon Unix Socket 执行（包含 `SO_PEERCRED` UID 0 校验、严格 `DaemonRequest` / `TraceCarrierV1` `version: 1` 协议帧、单次有界超时且不重试）。当使用 `--transport daemon` 且未提供 `--cli` 时，`describe` 省略 `check_skill` 和 `sandbox_bash`，使依赖任一操作的策略在 Host 准备与准入期即被拒绝；切回 `--transport cli` 即可回退。
 
 能力发现、配置校验和 `observe_tool` 不等待后端。扫描或 Skill 检查仅在配置的 socket
 尚未出现时等待，等待与实际检查共享本次调用的总预算。socket 出现不代表健康或安全判定：
@@ -202,7 +202,7 @@ Prompt 预热须成功，无风险 PII 探针须返回 `verdict: pass`。daemon 
 扫描发现风险保留独立的 `code_risk` 结果。需要明确的只观察策略时，使用
 `mode: observe` 和 `on_error: report`。
 
-现有模板使用以下精确名称，所有映射均提取 `/command`：
+现有代码扫描模板按下表中的名称提取 `/command`。需要运行 Shell 时，请查阅[各 harness 的 Bash 沙箱接入范围](../../../../user-guide/zh/agent-sec-core/sandbox.md#为-aw-的-bash-调用启用沙箱)。
 
 | 模板 | 原生选择器 | Provider 映射键 |
 | --- | --- | --- |
@@ -233,7 +233,8 @@ Provider 的私有 `config` 接受以下字段：
 | `prompt` | 可选 `{mode: observe\|block, scan_mode: fast}`，用于 `scan_prompt` |
 | `pii` | 可选 `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}`；输入模式用于用户及工具输入，输出模式用于工具结果 |
 | `skill` | 可选布尔值，默认 `false`；启用 `check_skill` |
-| `tools` | 最多 128 个精确的规范化代码工具名；配置 `skill`、`prompt` 或 `pii` 时可省略 |
+| `bash_sandbox` | `sandbox_bash` 使用的精确 Shell 选择器，引用步骤的 `match.tools` |
+| `tools` | 最多 128 个精确的规范化代码工具名。配置 `skill`、`prompt`、`pii`、`session` 或 `bash_sandbox` 时可省略 |
 | `tools.<name>.language` | `bash` 或 `python` |
 | `tools.<name>.input_pointer` | 指向 `event.tool.input` 内部的 JSON Pointer，所选值必须为字符串 |
 
@@ -251,6 +252,7 @@ Provider 的私有 `config` 接受以下字段：
 
 | 操作 | 事件 | 结果 |
 | --- | --- | --- |
+| `sandbox_bash` | `tool.before` | 授权后返回 `replace_input`，将命令改为携带一次性凭据的沙箱启动器。步骤允许 `block` 时，工具或工作目录超出授权范围会返回 `block`。 |
 | `scan_code` | `tool.before` | `ok: true, verdict: pass` → `observe/code_pass`；`warn` 或 `deny` 按 `mode` 返回 `observe/code_risk` 或 `block/code_risk` |
 | `check_skill` | `tool.before`, `input.submit` | 有效签名内容返回 `observe/skill_pass`；其他已完成的信任判定按 `mode` 观察或阻断 |
 | `observe_tool` | `tool.after` | `observe/tool_observed`，不调用扫描器 |

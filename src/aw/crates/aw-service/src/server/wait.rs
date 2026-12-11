@@ -6,13 +6,13 @@ use std::{io, os::fd::AsRawFd, time::Duration, time::Instant};
 const CANCELLATION_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Wait for socket activity, an owner exit or the nearest maintenance deadline.
-pub(super) fn idle(listener: i32, runtime: &Runtime) -> Result<()> {
+pub(super) fn idle(listeners: [i32; 2], runtime: &Runtime) -> Result<()> {
     let maintenance = runtime.maintenance()?;
-    let mut descriptors = vec![libc::pollfd {
-        fd: listener,
+    let mut descriptors = Vec::from(listeners.map(|fd| libc::pollfd {
+        fd,
         events: libc::POLLIN,
         revents: 0,
-    }];
+    }));
     descriptors.extend(maintenance.exits.iter().map(|exit| libc::pollfd {
         fd: exit.as_raw_fd(),
         events: libc::POLLIN,
@@ -43,12 +43,12 @@ pub(super) fn idle(listener: i32, runtime: &Runtime) -> Result<()> {
         if error.kind() != io::ErrorKind::Interrupted {
             return Err(error.into());
         }
-    } else if descriptors[0].revents != 0 && descriptors[0].revents & libc::POLLIN == 0 {
-        return Err(io::Error::other(format!(
-            "listener poll returned unexpected events: {}",
-            descriptors[0].revents
-        ))
-        .into());
+    } else {
+        for descriptor in &descriptors[..listeners.len()] {
+            if descriptor.revents != 0 && descriptor.revents & libc::POLLIN == 0 {
+                return Err(io::Error::other("listener poll returned unexpected events").into());
+            }
+        }
     }
     Ok(())
 }

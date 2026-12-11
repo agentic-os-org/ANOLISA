@@ -419,6 +419,11 @@ allow/deny 修复。所有在运行时读取授权的校验（采集与整合一
 `files: ["src/a,b.rs"]` 包含一个文件引用。每个单行 JSON 字符串中的逗号、引号和反斜线
 仍属于该条目。
 
+`recent_memories` 和 `memory_auto_created` 均按 `created_at` 所表示的实际时间排序。
+不带时区偏移的日期时间按 UTC 处理，
+日期和时间之间可用 `T` 或空格。只有日期的值按当天 UTC 零点处理，无法解析时间的条目排在有日期的条目之后。
+时间相同的条目按原始时间文本降序排列，文本相同时按路径升序排列。返回结果包含原始的 `created_at` 文本。
+
 导入会先将换行等 ASCII 控制字符替换为空格，再存储 frontmatter。
 摘要排名反映这些规范化后的条目；AMA 导入往返不会保留控制字符。
 
@@ -563,7 +568,8 @@ BM25 + 稠密向量混合检索，通过 RRF（Reciprocal Rank Fusion, k=60）�
 ### 配置文件
 
 默认位置：`~/.anolisa/memory.toml`。该文件可选；文件不存在时，Agent Memory
-使用内置默认值。所有 struct 启用 `serde(deny_unknown_fields)`，配置项拼写错误
+使用内置默认值。通过 `--config` 指定的文件必须存在：显式路径不存在时启动直接
+失败，不会改用默认值。所有 struct 启用 `serde(deny_unknown_fields)`，配置项拼写错误
 会直接导致加载失败；排序参数越界同样加载失败：`[memory.index].time_decay_lambda`
 必须是有限且 ≥ 0 的数值，`[memory.index].time_decay_alpha` 必须是 0.0–1.0 之间的
 有限数值，与 `MEMORY_INDEX_TIME_DECAY_*` 环境变量的校验范围一致。启动时会直接报出

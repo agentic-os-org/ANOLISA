@@ -45,7 +45,7 @@ class TokenlessTests(GateFixture):
             "distribution/packaging/aw/templates/tokenless.json",
             "providers/tokenless/Makefile", "providers/tokenless/packaging/install.mk",
             "src/tokenless/Makefile",
-            "src/aw/crates/aw-provider/schemas/request-v1alpha1.schema.json",
+            "src/aw/crates/aw-provider/schemas/request-v1alpha2.schema.json",
             "src/aw/crates/aw-provider/src/protocol.rs",
             "src/aw/crates/aw-exec/src/linux/child.rs",
             "src/aw/crates/aw-exec/Cargo.toml",

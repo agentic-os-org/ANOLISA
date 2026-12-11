@@ -19,6 +19,9 @@ mod user_pii;
 #[path = "provider/startup.rs"]
 mod startup;
 
+#[path = "provider/sandbox.rs"]
+mod sandbox;
+
 fn config() -> Value {
     json!({"version":1,"mode":"block","tools":{
         "shell":{"language":"bash","input_pointer":"/command"}
@@ -368,7 +371,8 @@ fn offline_methods_and_after_observation_do_not_need_the_daemon() {
             {"name":"scan_tool_input","events":["tool.before"],"effects":["observe","block"]},
             {"name":"scan_tool_output","events":["tool.after"],"effects":["observe","replace_result"]},
             {"name":"check_final_tool_output","events":["security.violation"],"effects":["observe","block"]},
-            {"name":"bind_session","events":["session.start","session.end"],"effects":["observe"]}
+            {"name":"bind_session","events":["session.start","session.end"],"effects":["observe"]},
+            {"name":"sandbox_bash","events":["tool.before"],"effects":["replace_input","block"]}
         ])
     );
     let validated = run(
@@ -620,7 +624,7 @@ fn malformed_transport_is_rejected_before_any_response() {
     bound["event"]["tool"]["input"]["command"] = json!("tampered");
     let mut cases = vec![
         serde_json::to_vec(&bound).unwrap(),
-        br#"{"api_version":"aw-provider/v1alpha1","method":"describe","request_id":"a","request_id":"b"}"#.to_vec(),
+        br#"{"api_version":"aw-provider/v1alpha2","method":"describe","request_id":"a","request_id":"b"}"#.to_vec(),
         b"not JSON".to_vec(),
         vec![b' '; aw_provider::MAX_MESSAGE_BYTES + 1],
     ];

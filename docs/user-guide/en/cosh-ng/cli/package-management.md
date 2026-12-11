@@ -42,4 +42,18 @@ Backend-specific regular expressions, shell metacharacters, an empty query, and 
 
 `list --installed` returns package names and versions. Search results also report whether each package is installed; a search result may omit its version, and a package listing may omit architecture or repository when the backend does not provide them.
 
+For Zypper, repository initialization messages and table headings are excluded
+from both list and search results, including when the headings are localized.
+Only package records contribute to the returned total.
+
+If the package manager's list command exits with an error status, `cosh-cli`
+returns `ok: false` with `PkgBackendError` and exits with code `1`. The error includes the backend exit
+status and any diagnostic; partial output is not returned as a successful
+inventory. Successful empty queries, including Zypper's no-match status `104`,
+still return `ok: true` and an empty list with exit code `0`.
+
+Zypper status `106` reports skipped repository metadata. The installed-package
+query still uses local `@System` data, so its list is returned successfully,
+including when that list is empty.
+
 Common failures are `PkgNotFound`, `PkgBackendError`, `UnsupportedDistro`, and `PermissionDenied`. Use `error.hint` in the response for the suggested next step. See [Supported platforms](../supported-distros.md) for routing details and [Output format](../output-format.md) for the response envelope.

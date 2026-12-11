@@ -7,7 +7,7 @@ import time
 
 directory = Path(sys.argv[1])
 request = json.load(sys.stdin)
-reply = {"api_version": "aw-provider/v1alpha1", "request_id": request["request_id"], "status": "ok"}
+reply = {"api_version": "aw-provider/v1alpha2", "request_id": request["request_id"], "status": "ok"}
 if request["method"] == "describe":
     if (directory / "hold").exists():
         (directory / "preparing").touch()
@@ -20,12 +20,17 @@ if request["method"] == "describe":
         {"name": "confirm", "events": ["tool.before"], "effects": ["ask"]},
         {"name": "permission", "events": ["permission.request"], "effects": ["block"]},
         {"name": "wrap", "events": ["tool.before"], "effects": ["replace_input"]},
+        {"name": "correlate", "events": ["session.start", "tool.before", "session.end"],
+         "effects": ["observe"]},
         {"name": "observe", "events": ["tool.before", "tool.after"], "effects": ["observe"]}]
 elif request["method"] == "invoke":
     (directory / "invoked").touch()
     reply.update(input_digest=request["input_digest"], effects=[])
     if request["operation"] == "confirm":
         reply["effects"] = [{"type": "ask", "reason_code": "confirm"}]
+    elif request["operation"] == "correlate":
+        with (directory / "session-requests.jsonl").open("a") as requests:
+            requests.write(json.dumps(request) + "\n")
     elif request["operation"] == "permission" and request["event"]["session_id"] == "deny":
         reply["effects"] = [{"type": "block"}]
     elif request["operation"] == "wrap":

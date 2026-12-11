@@ -10,7 +10,7 @@ Node 24.15.0 上验证了 headless 和 ACP 中原生工具的实际调用。
 ## 准备与配置
 
 先按[接入教程](../integration.md)构建 AW，安装并初始化 DSH，在 `DSH_HOME` 中配置模型
-和凭据。准备一个实现 [`aw-provider/v1alpha1`](../providers/protocol.md) 的 Provider。
+和凭据。准备一个实现 [`aw-provider/v1alpha2`](../providers/protocol.md) 的 Provider。
 仓库的[完整示例](../../../../../src/aw/crates/aw-service/examples/aw.deepseek.yaml)使用
 sec-core；沿用示例时须替换 Provider、CLI 和 socket 路径，并按
 [sec-core 接入说明](../providers/sec-core.md)启动后端。也可以使用自己的 Provider。
@@ -30,7 +30,7 @@ cp crates/aw-service/examples/aw.deepseek.yaml ./aw.yaml
 ```yaml
 providers:
   policy:
-    protocol: aw-provider/v1alpha1
+    protocol: aw-provider/v1alpha2
     transport:
       type: stdio
       location: agent

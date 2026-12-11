@@ -187,6 +187,11 @@ impl SseStream {
         self.lines.reducer.native_incremental = enabled;
     }
 
+    /// 尚待接收的 Content-Length 字节数，用于重放同次读取中的下一条响应。
+    pub(crate) fn remaining(&self) -> Option<usize> {
+        self.remaining
+    }
+
     pub(crate) fn done(&self) -> bool {
         self.lines.done
             || self.chunks.as_ref().is_some_and(ChunkStream::done)

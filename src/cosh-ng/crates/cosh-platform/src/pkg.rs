@@ -284,6 +284,25 @@ pub fn pkg_list(distro: &Distro, installed_only: bool) -> Result<PkgListResult, 
 
     let output = run_command(Command::new(cmd).args(&args), PKG_TIMEOUT, "pkg")?;
 
+    // Zypper search completes with 104 (no match) or 106 (repositories skipped).
+    // Installed packages still come from the local @System repository.
+    let completed_search =
+        mgr == PkgManager::Zypper && matches!(output.status.code(), Some(104 | 106));
+    if !output.status.success() && !completed_search {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut message = format!(
+            "{cmd} failed to list installed packages ({})",
+            output.status
+        );
+        if !stderr.trim().is_empty() {
+            message.push_str(": ");
+            message.push_str(stderr.trim());
+        }
+        return Err(CoshError::new(ErrorCode::PkgBackendError, message, "pkg")
+            .recoverable(true)
+            .with_hint("Check the package manager and its local package database."));
+    }
+
     let stdout = String::from_utf8_lossy(&output.stdout);
     let packages = match mgr {
         PkgManager::Dnf => parse_dnf_list_output(&stdout),
@@ -733,8 +752,7 @@ fn parse_search_output(stdout: &str, mgr: PkgManager) -> Vec<PkgSearchEntry> {
             }
         }
         PkgManager::Zypper => {
-            // zypper search output is tabular, skip header
-            for line in stdout.lines().skip(2) {
+            for line in zypper_table_rows(stdout) {
                 let parts: Vec<&str> = line.split('|').collect();
                 if parts.len() >= 3 {
                     results.push(PkgSearchEntry {
@@ -770,6 +788,20 @@ fn parse_search_output(stdout: &str, mgr: PkgManager) -> Vec<PkgSearchEntry> {
     }
 
     results
+}
+
+// Repository progress can precede translated headings. The ASCII table rule
+// identifies the records without depending on either text or line positions.
+fn zypper_table_rows(output: &str) -> impl Iterator<Item = &str> {
+    output
+        .lines()
+        .skip_while(|line| {
+            !line.contains('+')
+                || !line
+                    .chars()
+                    .all(|ch| matches!(ch, '-' | '+') || ch.is_ascii_whitespace())
+        })
+        .skip(1)
 }
 
 /// Parse `dnf list installed -q` output.
@@ -847,11 +879,11 @@ fn parse_apt_list_output(output: &str) -> Vec<PkgListEntry> {
 
 /// Parse `zypper se --installed-only -s` tabular output.
 ///
-/// Skips the first 2 header lines, then parses pipe-separated columns:
+/// Parses pipe-separated columns after the ASCII table rule:
 /// `status | name | type | version | arch | repo`
 fn parse_zypper_list_output(output: &str) -> Vec<PkgListEntry> {
     let mut results = Vec::new();
-    for line in output.lines().skip(2) {
+    for line in zypper_table_rows(output) {
         let parts: Vec<&str> = line.split('|').collect();
         if parts.len() >= 4 {
             let name = parts[1].trim().to_string();

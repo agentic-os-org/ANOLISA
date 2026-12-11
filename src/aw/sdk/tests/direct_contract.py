@@ -59,7 +59,7 @@ def run(binary: str) -> None:
         path.write_text(json.dumps(config))
         state = root / "state"
         state.mkdir(mode=0o700)
-        endpoint = state / "aw.sock"
+        management, endpoint = state / "aw.sock", state / "io.sock"
         with (root / "service.log").open("wb") as log:
             service = subprocess.Popen([binary, "service", "serve", "--config", str(path),
                                         "--state-dir", str(state)], stdout=log, stderr=log)
@@ -107,8 +107,8 @@ def run(binary: str) -> None:
                     assert response == FIXTURE["neutral_callback"]
                 call({"method": "release_instance", "instance_id": sid})
                 assert register({"action": "release", "handle": prepared["handle"]})["state"] == "released"
-                assert call({"method": "status"})["bindings"] == 0
-                call({"method": "stop"})
+                assert exchange(management, identity, {"method": "status"})["result"]["bindings"] == 0
+                assert exchange(management, identity, {"method": "stop"})["result"]["stopping"]
                 service.wait(timeout=10)
                 assert service.returncode == 0
                 facts = []

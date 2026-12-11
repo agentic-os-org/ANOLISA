@@ -49,6 +49,7 @@ def register_sdk_command(instance: "Instance") -> dict:
         "capabilities": instance.capabilities,
         "cwd": instance.cwd,
         "environment": instance.environment,
+        **({"profile_digests": instance.profile_digests} if instance.profile_digests else {}),
         **({"callback_windows": instance.callback_windows} if instance.callback_windows else {}),
         **({"config": instance.config} if instance.config is not None else {}),
     }

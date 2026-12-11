@@ -114,6 +114,7 @@ fn generated_profile_marks_only_the_admitted_replacement_step() {
     let steps: Vec<_> = ["observe", "compress"]
         .into_iter()
         .map(|id| AdmittedStep {
+            assurance: None,
             post_permission: false,
             event: "tool.after".into(),
             step_id: id.into(),
@@ -258,7 +259,7 @@ fn normalized_events_obey_provider_contract_and_scope_call_ids_to_runs() {
     let protocol = aw_provider::Protocol::new().unwrap();
     protocol
         .bind_invocation(
-            json!({"api_version":"aw-provider/v1alpha1","method":"invoke",
+            json!({"api_version":"aw-provider/v1alpha2","method":"invoke",
         "request_id":"request","operation":"check","config_revision":"a".repeat(64),
         "budget_ms":1000,"allowed_effects":["observe","block"],"config":{},"event":first}),
         )

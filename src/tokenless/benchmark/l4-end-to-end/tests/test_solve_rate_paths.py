@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -119,3 +120,94 @@ def test_solve_rate_infers_the_literal_run_root(
     seed_run_tree(sibling, sibling, "neighbor")
 
     assert_target_cells(solve_rate_cells(tmp_path, str(collected / evals_suffix)))
+
+
+@pytest.mark.parametrize("layout", ["collected", "separate"])
+@pytest.mark.parametrize("other", ["awaiting-score", "no-predictions", "newer-selection"])
+def test_run_metadata_keeps_unscored_shards_in_the_pooled_rate(tmp_path, layout, other):
+    # Exercise the real metadata writer without importing the runner's orchestrator.
+    metadata_module = (
+        SOLVE_RATE.parents[6]
+        / "benchmark/swe-runner/src/swe_runner/run/io/run_metadata.py"
+    )
+    snapshot_type = runpy.run_path(str(metadata_module))["RunMetadataSnapshot"]
+
+    evals = tmp_path / "evals"
+    runs = evals if layout == "collected" else tmp_path / "runs"
+    seed_run_tree(evals, runs, "current")
+    first = runs / "host1/out/repeat-1/arm-a"
+    write_json(first / "selection.json", {"instance_ids": ["current-solved"]})
+    arm = runs / "host2/out/repeat-1/arm-a"
+    ids = ["case-one", "case-two"]
+    meta = snapshot_type(
+        started_at_ns=1_000_000_000,
+        ended_at_ns=2_000_000_000,
+        agent_name="openclaw",
+        workers=2,
+        instance_ids=ids,
+        succeeded=int(other == "awaiting-score"),
+    )
+    write_json(arm / "run/run_metadata.json", meta.to_payload())
+    if other == "awaiting-score":
+        write_json(
+            arm / "run/preds.json", {ids[0]: {"instance_id": ids[0], "model_patch": "patch"}}
+        )
+    elif other == "newer-selection":
+        write_json(
+            arm / "selection.json", {"instance_ids": ["retry-task"], "attempt_complete": False}
+        )
+
+    cells = solve_rate_cells(tmp_path, str(evals), str(runs) if layout == "separate" else None)
+    cell = cells["repeat1-arma"]
+    assert cell["hosts_attempted"] == 2
+    assert cell["hosts_scored"] == 1
+    assert cell["resolved"] == 1
+    report = json.loads((tmp_path / "reports/solve_rate.json").read_text(encoding="utf-8"))
+    pooled = report["pooled_by_arm_over_repeats"]["a"]
+    if other == "no-predictions":
+        assert cell["unresolved_ids"] == ids
+        assert cell["evaluation_complete"]
+        assert cell["selected"] == pooled["selected"] == 3
+        assert cell["solve_rate_pct"] == pooled["solve_rate_pct"] == 33.3
+    else:
+        waiting = ids if other == "awaiting-score" else ["retry-task"]
+        assert cell["unscored_ids"] == waiting
+        assert cell["selected"] == pooled["selected"] == len(waiting) + 1
+        assert not cell["evaluation_complete"]
+        assert cell["solve_rate_pct"] is pooled["solve_rate_pct"] is None
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        pytest.param(b'{"case-one":', id="truncated-json"),
+        pytest.param(b'{"case-one":"\xff"}', id="invalid-utf8"),
+        pytest.param(b"null", id="wrong-shape"),
+    ],
+)
+def test_metadata_only_shard_reports_invalid_predictions(
+    tmp_path: Path, contents: bytes
+) -> None:
+    run = tmp_path / "host1/out/repeat-1/arm-a/run"
+    write_json(
+        run / "run_metadata.json",
+        {"instance_ids": ["case-one"], "ended_at": "2026-12-01T00:00:00+00:00"},
+    )
+    predictions = run / "preds.json"
+    predictions.write_bytes(contents)
+    output = tmp_path / "solve_rate.json"
+
+    result = subprocess.run(
+        [
+            sys.executable, "-X", "utf8", str(SOLVE_RATE),
+            "--evals", str(tmp_path), "--out", str(output),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+
+    assert result.returncode == 1
+    assert result.stderr.strip() == f"invalid predictions document: {predictions}"
+    assert not output.exists()

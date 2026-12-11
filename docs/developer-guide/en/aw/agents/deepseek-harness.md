@@ -12,7 +12,7 @@ have been verified on Linux with DSH 0.2.1-rc.5 and Node 24.15.0.
 
 Build AW using the [integration guide](../integration.md), then install and
 initialize DSH with its model and credentials in `DSH_HOME`. Prepare a Provider
-that implements [`aw-provider/v1alpha1`](../providers/protocol.md). The
+that implements [`aw-provider/v1alpha2`](../providers/protocol.md). The
 repository's [complete configuration](../../../../../src/aw/crates/aw-service/examples/aw.deepseek.yaml)
 uses sec-core as one example. To use it directly, replace the Provider, CLI,
 and socket paths and start the backend as described in the
@@ -36,7 +36,7 @@ its settings.
 ```yaml
 providers:
   policy:
-    protocol: aw-provider/v1alpha1
+    protocol: aw-provider/v1alpha2
     transport:
       type: stdio
       location: agent

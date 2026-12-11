@@ -341,23 +341,30 @@ def main() -> None:
         print(json.dumps(authorization_error(flag_error)))
         return
 
-    tool_input = input_data.get("tool_input", {})
-    if all_shell and (
+    # In all_shell mode, malformed tool_input / missing command must fail closed.
+    # In legacy mode, sandbox-guard intentionally leaves fail_open unset in the
+    # manifest (so an unhandled crash would block the tool) and non-object stdin
+    # still fails closed above, but a non-dict tool_input or missing/empty
+    # command explicitly returns allow to match invalid-JSON and non-shell
+    # passthrough instead of crashing on malformed host payloads (see #11408).
+    tool_input = input_data.get("tool_input")
+    if (
         not isinstance(tool_input, dict)
         or not isinstance(tool_input.get("command"), str)
         or not tool_input["command"].strip()
     ):
         print(
-            json.dumps(authorization_error("hook requires a non-empty shell command"))
+            json.dumps(
+                authorization_error("hook requires a non-empty shell command")
+                if all_shell
+                else {"decision": "allow"}
+            )
         )
         return
-    command = tool_input.get("command", "")
-    cwd = input_data.get("cwd", "/tmp")
-
-    # matcher 已保证只在 shell 类工具上触发，这里只剩空命令短路。
-    if not command.strip():
-        print(json.dumps({"decision": "allow"}))
-        return
+    command = tool_input["command"]
+    cwd = input_data.get("cwd")
+    if not isinstance(cwd, str) or not cwd:
+        cwd = "/tmp"
 
     # Inspect the underlying command for explicit blocks; only legacy execution strips sudo.
     stripped_command, has_sudo = strip_sudo(command)

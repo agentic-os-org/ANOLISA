@@ -426,6 +426,9 @@ python3 packaging/skill-score/package-optional.py \
 %endif
 
 %changelog
+* Wed Dec 09 2026 Shirong Hao <shirong@linux.alibaba.com> - 1.4.1-1
+- Update version to 1.4.1
+
 * Fri Dec 04 2026 Shirong Hao <shirong@linux.alibaba.com> - 1.4.0-1
 - Update version to 1.4.0
 

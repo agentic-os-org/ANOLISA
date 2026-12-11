@@ -65,7 +65,7 @@ print(json.dumps(reply))
 "#).unwrap();
         let mut document = f.document();
         document["spec"]["agents"] = json!({"agent":{"adapter":adapter,"argv":["/bin/true"]}});
-        document["spec"]["providers"] = json!({"policy":{"protocol":"aw-provider/v1alpha1","transport":{"type":"stdio","location":"agent","argv":[f.python,provider]},"timeout_ms":2000,"max_output_bytes":4096,"config":{}}});
+        document["spec"]["providers"] = json!({"policy":{"protocol":"aw-provider/v1alpha2","transport":{"type":"stdio","location":"agent","argv":[f.python,provider]},"timeout_ms":2000,"max_output_bytes":4096,"config":{}}});
         document["spec"]["events"] = json!({"tool.before":{"enabled":true,"steps":[
             {"id":"security","provider":"policy","operation":"scan","effects":["observe","block"],"on_error":"block"},
             {"id":"rewrite","provider":"policy","operation":"pre_tool","effects":["block"],"on_error":"report"}]}});

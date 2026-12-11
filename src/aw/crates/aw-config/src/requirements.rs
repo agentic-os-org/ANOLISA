@@ -23,6 +23,16 @@ pub struct HookRequirement<'a> {
 }
 
 impl HookRequirement<'_> {
+    /// Whether the Adapter may leave the entire event uncovered.
+    pub fn best_effort_only(&self) -> bool {
+        !self.required
+            && !self.steps.is_empty()
+            && self
+                .steps
+                .iter()
+                .all(|step| step.configuration()["assurance"] == "best_effort")
+    }
+
     /// Original event fields, including guards that admission must still check.
     pub fn configuration(&self) -> &Value {
         self.configuration
@@ -157,9 +167,20 @@ pub fn project_document<'a>(
         {
             continue;
         }
+        let required = if !steps.is_empty()
+            && steps
+                .iter()
+                .all(|step| step.configuration().get("assurance").is_some())
+        {
+            steps
+                .iter()
+                .any(|step| step.configuration()["assurance"] == "enforce")
+        } else {
+            event["required"] == true
+        };
         requirements.push(HookRequirement {
             event: event_name,
-            required: event["required"] == true,
+            required,
             budget_ms: positive(event.get("budget_ms").unwrap_or(default_budget))?,
             event_tools,
             steps,
@@ -167,6 +188,42 @@ pub fn project_document<'a>(
         });
     }
     Ok(requirements)
+}
+
+/// Tool selectors that independently govern startup before a live Task exists.
+/// Legacy policies retain their original unknown-policy handling. The short
+/// compiler writes step selectors and leaves the event selector unrestricted.
+pub fn startup_tool_policy(
+    document: &Value,
+    requirements: &[HookRequirement<'_>],
+) -> Option<Value> {
+    if !explicit_hooks(document) {
+        return None;
+    }
+    let mut policy = serde_json::Map::new();
+    for req in requirements {
+        if !matches!(req.event, "tool.before" | "tool.after") {
+            continue;
+        }
+        if req.steps.is_empty() || req.event_tools != ["*"] {
+            return None;
+        }
+        let mut modes = std::collections::BTreeMap::<&str, std::collections::BTreeSet<&str>>::new();
+        for step in &req.steps {
+            let mode = step.configuration()["assurance"].as_str()?;
+            modes
+                .entry(mode)
+                .or_default()
+                .extend(step.step_tools.iter().map(String::as_str));
+        }
+        policy.insert(req.event.to_owned(), serde_json::json!(modes));
+    }
+    Some(Value::Object(policy))
+}
+
+/// Subscribe only to configured Hooks, even when no steps survive projection or admission.
+pub fn explicit_hooks(document: &Value) -> bool {
+    document["spec"]["execution"]["explicit_hooks"] == true
 }
 
 /// Finds the original configuration for a projected step.

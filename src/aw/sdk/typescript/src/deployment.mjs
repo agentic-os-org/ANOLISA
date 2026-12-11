@@ -207,6 +207,7 @@ export async function loadDescriptor({
         "wait_for_input_submit",
         ...(Object.hasOwn(value, "observe_session_start") ? ["observe_session_start"] : []),
         "availability",
+        ...(Object.hasOwn(value, "tool_policy") ? ["tool_policy"] : []),
         ...(Object.hasOwn(value, "instrumentation_profiles") ? ["instrumentation_profiles"] : []),
       ]) ||
       !fields(value.profile, ["adapter", "version", "entrypoint"]) ||
@@ -227,6 +228,15 @@ export async function loadDescriptor({
       )
     )
       throw new Error();
+    if (Object.hasOwn(value, "tool_policy")) {
+      if (value.availability === "native_fallback" && Object.values(value.tool_policy ?? {}).some(modes => modes && Object.hasOwn(modes, "enforce"))) throw new Error();
+      if (!value.tool_policy || Array.isArray(value.tool_policy) || typeof value.tool_policy !== "object" ||
+          Object.entries(value.tool_policy).some(([event, modes]) =>
+            !["tool.before", "tool.after"].includes(event) || !modes || typeof modes !== "object" ||
+            !Object.keys(modes).length || Object.entries(modes).some(([mode, tools]) =>
+              !["enforce", "best_effort"].includes(mode) || !Array.isArray(tools) ||
+              !tools.length || tools.some(tool => typeof tool !== "string" || !tool)))) throw new Error();
+    }
     if (Object.hasOwn(value, "instrumentation_profiles"))
       validateInstrumentation(value.instrumentation_profiles, value.profile);
   } catch {
@@ -237,7 +247,7 @@ export async function loadDescriptor({
     Object.keys(value.profile).some(
       (key) => value.profile[key] !== profile[key],
     ) ||
-    (requiresService && value.availability !== "required")
+    (requiresService && !value.tool_policy && value.availability !== "required")
   )
     throw new AwError("sdk_descriptor_profile_mismatch");
   if (value.instrumentation_profiles && (mode & 0o222n))
@@ -256,6 +266,7 @@ export async function loadDescriptor({
     inputEnabled: value.wait_for_input_submit,
     ...(value.observe_session_start ? { sessionStartEnabled: true } : {}),
     availability: value.availability,
+    ...(value.tool_policy ? {toolPolicy: value.tool_policy} : {}),
     ...(value.instrumentation_profiles
       ? { instrumentationProfiles: value.instrumentation_profiles } : {}),
   };

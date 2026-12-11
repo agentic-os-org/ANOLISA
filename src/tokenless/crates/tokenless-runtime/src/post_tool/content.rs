@@ -4,7 +4,10 @@
 //! detectors inspect only the first [`MAX_SCAN_BYTES`] bytes / [`MAX_SCAN_LINES`]
 //! lines; JSON and build-log detection also sample bounded trailing content.
 //! Path-list detection validates every complete record in the byte-bounded
-//! prefix, rather than the line limit, using the compressor's shape validator.
+//! prefix, while VCS status detection validates the complete English
+//! `git status` grammar in a single streaming pass up to its bounded 1 MiB
+//! ceiling (returning `false` above that cap so partial matches never preempt
+//! downstream domains).
 //! Full-input parsing belongs inside the selected compressor. When no cheap signal
 //! is decisive the detector prefers the more general class, and ultimately
 //! [`ContentType::PlainText`] or [`ContentType::Unknown`]; the Runtime routes
@@ -20,6 +23,7 @@ mod search_results;
 mod source_code;
 mod stack_trace;
 mod tabular;
+mod vcs_status;
 
 use tokenless_compressors::SearchResultsCompressor;
 use tokenless_protocol::ContentType;
@@ -56,11 +60,14 @@ pub fn detect(content: &str) -> ContentType {
     // Snapshots can embed diff/test/source markers that later detectors would
     // claim; their ref/uid anchors are the most distinctive shape, so they run
     // first. Real diffs keep ownership via the detector's diff guard.
-    if browser_snapshot::is_browser_snapshot(scan) {
+    if browser_snapshot::is_browser_snapshot(scan, scan.len() < content.len()) {
         return ContentType::BrowserSnapshot;
     }
     if diff::is_diff(scan) {
         return ContentType::Diff;
+    }
+    if vcs_status::is_vcs_status(content) {
+        return ContentType::VcsStatus;
     }
     if stack_trace::is_stack_trace(scan) {
         return ContentType::StackTrace;

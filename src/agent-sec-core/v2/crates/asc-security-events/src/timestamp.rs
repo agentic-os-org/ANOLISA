@@ -1,13 +1,16 @@
-//! ISO-8601 timestamp normalization mirroring `agent_sec_cli.utils.timestamp`.
+//! ISO-8601 timestamp normalization.
 //!
-//! Byte-level output compatibility with Python is a hard requirement here: the
-//! same event written by v1 and v2 must produce identical `timestamp` strings,
-//! so this module reproduces `datetime.isoformat()` formatting rules rather
-//! than using `chrono`'s RFC 3339 helpers.
+//! For ordinary timestamps, byte-level output compatibility with the retired
+//! v1 Python writer is retained: the same event written by v1 and v2 produced
+//! identical `timestamp` strings, so this module reproduces
+//! `datetime.isoformat()` formatting rules rather than using `chrono`'s RFC
+//! 3339 helpers. V2-only support for published positive leap seconds (`:60`)
+//! is layered on top: Python could not represent them, so they are a deliberate
+//! extension of the V2 contract, not a v1 compatibility surface.
 
 use chrono::{
     DateTime, Datelike, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat,
-    TimeZone, Utc,
+    TimeZone, Timelike, Utc,
 };
 
 use crate::error::TimestampError;
@@ -28,13 +31,21 @@ pub enum NaivePolicy {
 /// Python omits the fractional part entirely when `microsecond == 0` and
 /// otherwise prints exactly six digits. `chrono`'s `SecondsFormat::Micros`
 /// always prints six, and `AutoSi` may print three, so neither matches on its
-/// own.
+/// own. A leap second (nanoseconds `>= 1_000_000_000`) prints as `:60`, with a
+/// fraction only when its own sub-second is non-zero, so a whole leap second
+/// renders as `:60` and a fractional one as `:60.500000`.
 #[must_use]
 pub fn format_utc_iso(value: DateTime<Utc>) -> String {
-    let format = if value.timestamp_subsec_micros() == 0 {
-        SecondsFormat::Secs
+    let nanos = value.timestamp_subsec_nanos();
+    let has_fraction = if nanos >= 1_000_000_000 {
+        !nanos.is_multiple_of(1_000_000_000)
     } else {
+        value.timestamp_subsec_micros() != 0
+    };
+    let format = if has_fraction {
         SecondsFormat::Micros
+    } else {
+        SecondsFormat::Secs
     };
     value.to_rfc3339_opts(format, false)
 }
@@ -43,6 +54,108 @@ pub fn format_utc_iso(value: DateTime<Utc>) -> String {
 #[must_use]
 pub fn now_iso() -> String {
     format_utc_iso(Utc::now())
+}
+
+/// UTC days that end with a published positive leap second (`23:59:60`).
+///
+/// This is the complete IERS list through 2016-12-31; no positive leap second
+/// has been announced since. A `:60` on any other day is not a leap second and
+/// is rejected, matching RFC 3339's instruction to validate second 60 against a
+/// leap-second table rather than accepting it on every date.
+const LEAP_SECOND_DATES: &[(i32, u32, u32)] = &[
+    (1972, 6, 30),
+    (1972, 12, 31),
+    (1973, 12, 31),
+    (1974, 12, 31),
+    (1975, 12, 31),
+    (1976, 12, 31),
+    (1977, 12, 31),
+    (1978, 12, 31),
+    (1979, 12, 31),
+    (1981, 6, 30),
+    (1982, 6, 30),
+    (1983, 6, 30),
+    (1985, 6, 30),
+    (1987, 12, 31),
+    (1989, 12, 31),
+    (1990, 12, 31),
+    (1992, 6, 30),
+    (1993, 6, 30),
+    (1994, 6, 30),
+    (1995, 12, 31),
+    (1997, 6, 30),
+    (1998, 12, 31),
+    (2005, 12, 31),
+    (2008, 12, 31),
+    (2012, 6, 30),
+    (2015, 6, 30),
+    (2016, 12, 31),
+];
+
+/// Returns whether `date` is a UTC day that ends with a published positive leap
+/// second.
+#[must_use]
+pub fn is_published_leap_date(date: NaiveDate) -> bool {
+    let key = (date.year(), date.month(), date.day());
+    LEAP_SECOND_DATES.contains(&key)
+}
+
+/// Returns whether `utc` is the `:59` base second of a real leap second, i.e.
+/// `23:59:59` UTC of a published leap day.
+///
+/// Callers build a `:60` value from its `:59` base; this confirms the base is a
+/// genuine leap base so that `:60` on an ordinary date is rejected rather than
+/// folded onto an adjacent second.
+#[must_use]
+pub fn is_leap_second_base(utc: DateTime<Utc>) -> bool {
+    let time = utc.time();
+    time.hour() == 23
+        && time.minute() == 59
+        && time.second() == 59
+        && time.nanosecond() == 0
+        && is_published_leap_date(utc.date_naive())
+}
+
+/// Smallest rank a leap second can take inside its index epoch.
+///
+/// Ordinary instants occupy `0..=999_999` (their microsecond of second), so the
+/// whole leap-second group sorts after the final ordinary microsecond while
+/// sharing its coarse index epoch.
+pub const LEAP_RANK_BASE: i64 = 1_000_000;
+
+/// Maps a leap second to the coarse query index epoch it shares with `23:59:59.999999`.
+///
+/// POSIX `time_t` has no slot for the extra second, so both obvious encodings
+/// merge a leap record with a neighbour: `DateTime::timestamp()` returns the
+/// preceding `:59` second (collides with `:59`), and
+/// `timestamp_micros() / 1e6` returns the following midnight (collides with
+/// `00:00:00`). V2 uses neither. Every leap second of a UTC day is indexed on
+/// the final microsecond of the `:59` second, so it can never round past
+/// midnight, never crowd out an ordinary instant, and shares one bucket with
+/// that final microsecond. The authoritative instant (`:60` and its supported
+/// fraction) is kept verbatim in the stored timestamp; ordering inside the
+/// shared bucket is decided by [`leap_rank`].
+#[must_use]
+pub fn leap_index_epoch(base_second: i64) -> f64 {
+    #[allow(clippy::cast_precision_loss)] // Epoch seconds fit f64 exactly well past year 3000.
+    let base = base_second as f64;
+    base + 999_999.0 / 1_000_000.0
+}
+
+/// Returns the within-bucket rank of a leap second's supported fraction.
+///
+/// Leap ranks start at [`LEAP_RANK_BASE`] and advance one step per microsecond,
+/// matching the precision every writer stores; sub-microsecond input is
+/// truncated exactly like the stored timestamp.
+#[must_use]
+pub fn leap_rank(leap_nanos: u32) -> i64 {
+    LEAP_RANK_BASE + i64::from(leap_nanos / 1_000)
+}
+
+/// Returns the within-bucket rank of an ordinary instant's microsecond field.
+#[must_use]
+pub fn micro_rank(micros: u32) -> i64 {
+    i64::from(micros)
 }
 
 /// Parses the Issue #7902 compatibility subset of v1's
@@ -56,10 +169,12 @@ pub fn now_iso() -> String {
 /// layout. Components must use the exact widths Python requires and input must
 /// be ASCII. The wider grammar Python also accepts (week dates, hour-only
 /// times, offset seconds, arbitrary separators) stays out of scope and is
-/// rejected rather than guessed at. Leap seconds are rejected on every date,
-/// matching v1's `datetime.fromisoformat`: the lexer admits only seconds
-/// `00`–`59`. A UTC result outside Python's year range (`1..=9999`) is also
-/// rejected, matching v1's `astimezone(timezone.utc)` overflow.
+/// rejected rather than guessed at. A `:60` second is accepted only as a real
+/// positive leap second: after offset conversion it must land on `23:59:59`
+/// UTC of a published leap day (see [`is_published_leap_date`]). `:60` on an
+/// ordinary date is still rejected, so V2 supports legal leap seconds natively
+/// without admitting arbitrary `:60` spellings. A UTC result outside Python's
+/// year range (`1..=9999`) is still rejected.
 ///
 /// # Errors
 ///
@@ -81,19 +196,18 @@ fn parse_iso_in_zone<Tz: TimeZone>(
     local_zone: &Tz,
 ) -> Result<DateTime<Utc>, TimestampError> {
     let normalized = normalize_wire_form(value);
-    let (parsed, offset) =
-        parse_v1_form(&normalized).ok_or_else(|| TimestampError::InvalidFormat {
-            field: field_name.to_owned(),
-            value: value.to_owned(),
-        })?;
+    let form = parse_v1_form(&normalized).ok_or_else(|| TimestampError::InvalidFormat {
+        field: field_name.to_owned(),
+        value: value.to_owned(),
+    })?;
 
-    let utc = if let Some(offset_seconds) = offset {
+    let utc = if let Some(offset_seconds) = form.offset {
         let zone =
             FixedOffset::east_opt(offset_seconds).ok_or_else(|| TimestampError::InvalidFormat {
                 field: field_name.to_owned(),
                 value: value.to_owned(),
             })?;
-        zone.from_local_datetime(&parsed)
+        zone.from_local_datetime(&form.naive)
             .single()
             .map(|local| local.with_timezone(&Utc))
             .ok_or_else(|| TimestampError::InvalidFormat {
@@ -102,8 +216,8 @@ fn parse_iso_in_zone<Tz: TimeZone>(
             })?
     } else {
         match naive {
-            NaivePolicy::Local => resolve_local(local_zone, &parsed, field_name)?,
-            NaivePolicy::Utc => Utc.from_utc_datetime(&parsed),
+            NaivePolicy::Local => resolve_local(local_zone, &form.naive, field_name)?,
+            NaivePolicy::Utc => Utc.from_utc_datetime(&form.naive),
             NaivePolicy::Reject => {
                 return Err(TimestampError::MissingTimezone {
                     field: field_name.to_owned(),
@@ -111,7 +225,27 @@ fn parse_iso_in_zone<Tz: TimeZone>(
             }
         }
     };
-    ensure_v1_range(utc, field_name, value)
+
+    let Some(leap_nanos) = form.leap_nanos else {
+        return ensure_v1_range(utc, field_name, value);
+    };
+    // `:60` is only a leap second when its `:59` base really is the last second
+    // of a published leap day in UTC. Anything else is rejected rather than
+    // folded onto an adjacent second.
+    if !is_leap_second_base(utc) {
+        return Err(TimestampError::InvalidFormat {
+            field: field_name.to_owned(),
+            value: value.to_owned(),
+        });
+    }
+    let leap = utc
+        .naive_utc()
+        .with_nanosecond(1_000_000_000 + leap_nanos)
+        .ok_or_else(|| TimestampError::InvalidFormat {
+            field: field_name.to_owned(),
+            value: value.to_owned(),
+        })?;
+    ensure_v1_range(Utc.from_utc_datetime(&leap), field_name, value)
 }
 
 /// Normalizes an ISO timestamp to a UTC-aware ISO string.
@@ -127,30 +261,36 @@ pub fn normalize_iso_to_utc_iso(
     Ok(format_utc_iso(parse_iso(value, field_name, naive)?))
 }
 
-/// Converts a UTC-normalized ISO timestamp to epoch seconds.
+/// Converts a UTC-normalized ISO timestamp to its query index.
 ///
 /// Stricter than user-facing parsing on purpose: callers must normalize before
 /// crossing the repository boundary, mirroring v1 `utc_iso_to_epoch`. Like v1,
 /// the valid offset-bearing spellings `fromisoformat` accepts (compact, hours
-/// only, space separated) parse here before the UTC check rejects them. Leap
-/// seconds are rejected like every other v1 parser. [`parse_iso`] never emits a
-/// normalized year outside `1..=9999`, so every newly normalized value
-/// converts here.
+/// only, space separated) parse here before the UTC check rejects them. A real
+/// leap second (`:60` on a published leap day, at `23:59:59` UTC) converts to
+/// the shared [`leap_index_epoch`] bucket plus a [`leap_rank`]; every other
+/// value converts to its microsecond epoch plus its microsecond rank. Equality
+/// of the returned epochs therefore ties inside one stored precision bucket,
+/// and the ranks break the tie the way stored records do.
 ///
 /// # Errors
 ///
 /// Returns [`TimestampError::MissingTimezone`] for offset-less input,
-/// [`TimestampError::NotUtc`] when the offset is not zero, and
-/// [`TimestampError::InvalidFormat`] for unparsable input.
-pub fn utc_iso_to_epoch(value: &str, field_name: &str) -> Result<f64, TimestampError> {
+/// [`TimestampError::NotUtc`] when the offset is not zero,
+/// [`TimestampError::InvalidFormat`] for unparsable input or a `:60` that is not
+/// a real leap second.
+pub fn utc_iso_to_epoch_and_rank(
+    value: &str,
+    field_name: &str,
+) -> Result<(f64, i64), TimestampError> {
     let normalized = normalize_wire_form(value);
-    let Some((parsed, offset)) = parse_v1_form(&normalized) else {
+    let Some(form) = parse_v1_form(&normalized) else {
         return Err(TimestampError::InvalidFormat {
             field: field_name.to_owned(),
             value: value.to_owned(),
         });
     };
-    let Some(offset_seconds) = offset else {
+    let Some(offset_seconds) = form.offset else {
         return Err(TimestampError::MissingTimezone {
             field: field_name.to_owned(),
         });
@@ -162,11 +302,76 @@ pub fn utc_iso_to_epoch(value: &str, field_name: &str) -> Result<f64, TimestampE
         });
     }
 
-    let utc = Utc.from_utc_datetime(&parsed);
-    let subsec = f64::from(utc.timestamp_subsec_micros()) / 1_000_000.0;
+    let utc = Utc.from_utc_datetime(&form.naive);
+    if let Some(leap_nanos) = form.leap_nanos {
+        if !is_leap_second_base(utc) {
+            return Err(TimestampError::InvalidFormat {
+                field: field_name.to_owned(),
+                value: value.to_owned(),
+            });
+        }
+        return Ok((leap_index_epoch(utc.timestamp()), leap_rank(leap_nanos)));
+    }
+    let micros = utc.timestamp_subsec_micros();
+    let subsec = f64::from(micros) / 1_000_000.0;
     #[allow(clippy::cast_precision_loss)] // Epoch seconds fit f64 exactly well past year 3000.
     let seconds = utc.timestamp() as f64;
-    Ok(seconds + subsec)
+    Ok((seconds + subsec, micro_rank(micros)))
+}
+
+/// Converts a UTC-normalized ISO timestamp to its query index epoch.
+///
+/// A thin wrapper over [`utc_iso_to_epoch_and_rank`] for callers that only need
+/// the coarse ordering value.
+///
+/// # Errors
+///
+/// Propagates [`utc_iso_to_epoch_and_rank`] failures.
+pub fn utc_iso_to_epoch(value: &str, field_name: &str) -> Result<f64, TimestampError> {
+    utc_iso_to_epoch_and_rank(value, field_name).map(|(epoch, _)| epoch)
+}
+
+/// Returns the query ordering key `(effective_epoch, rank)` for stored text.
+///
+/// Stored timestamps are canonical and may carry a non-UTC offset (the
+/// observability writer preserves the wire offset), so this normalizes before
+/// deriving the index. A leap second maps onto its shared bucket plus leap
+/// rank, which makes readers agree on one index space regardless of whether the
+/// row was written with the bucket or the earlier `timestamp_micros()/1e6`
+/// encoding.
+///
+/// # Errors
+///
+/// Propagates [`TimestampError`] for text outside the supported canonical form.
+pub fn stored_order_key(value: &str, field_name: &str) -> Result<(f64, i64), TimestampError> {
+    let normalized = normalize_iso_to_utc_iso(value, field_name, NaivePolicy::Reject)?;
+    utc_iso_to_epoch_and_rank(&normalized, field_name)
+}
+
+/// Returns the POSIX microsecond projection for stored text.
+///
+/// POSIX has no slot for a leap second; V2 projects `:60[.f]` onto the instant
+/// that begins at the following second, `(base + 1) * 1e6 + f`. Differences
+/// within that projection behave like durations but are not continuous
+/// leap-aware elapsed time: a leap `.f` and the following second's `.f` share
+/// one value, so an interval spanning midnight can lose the leap second. The
+/// following midnight shares a whole leap second's value outright;
+/// [`stored_order_key`] decides their order. These values never replace the
+/// ordering key [`leap_index_epoch`]/[`leap_rank`] used by the indexes.
+///
+/// # Errors
+///
+/// Propagates [`TimestampError`] for text outside the supported canonical form.
+pub fn stored_timestamp_micros(value: &str, field_name: &str) -> Result<i64, TimestampError> {
+    let (epoch, rank) = stored_order_key(value, field_name)?;
+    #[allow(clippy::cast_possible_truncation)] // Bounded by the supported year range.
+    let micros = if rank >= LEAP_RANK_BASE {
+        let base = epoch.floor();
+        (base + 1.0) as i64 * 1_000_000 + (rank - LEAP_RANK_BASE)
+    } else {
+        (epoch * 1_000_000.0).round() as i64
+    };
+    Ok(micros)
 }
 
 /// Converts epoch seconds to a UTC-aware ISO timestamp (v1 `epoch_to_utc_iso`).
@@ -245,17 +450,33 @@ fn ensure_v1_range(
 /// The lexer slices `str` at fixed byte offsets, so it rejects non-ASCII input
 /// up front: no supported spelling contains a multi-byte character, and a
 /// character boundary inside a component would otherwise panic.
-fn parse_v1_form(value: &str) -> Option<(NaiveDateTime, Option<i32>)> {
+/// A parsed Issue #7902 compatibility value.
+///
+/// For an ordinary timestamp `naive` holds the full wall-clock time. For a leap
+/// second the input `:60` is represented as its `:59` base in `naive` (a
+/// `NaiveTime` cannot hold second 60 before a leap flag is known) and
+/// `leap_nanos` carries the leap's own sub-second fraction, below `1e9`.
+struct ParsedV1 {
+    naive: NaiveDateTime,
+    offset: Option<i32>,
+    leap_nanos: Option<u32>,
+}
+
+fn parse_v1_form(value: &str) -> Option<ParsedV1> {
     if !value.is_ascii() {
         return None;
     }
     let (datetime_part, offset_part) = split_offset(value);
-    let naive = parse_datetime_part(datetime_part)?;
+    let (naive, leap_nanos) = parse_datetime_part(datetime_part)?;
     let offset = match offset_part {
         Some(text) => Some(parse_offset_seconds(text)?),
         None => None,
     };
-    Some((naive, offset))
+    Some(ParsedV1 {
+        naive,
+        offset,
+        leap_nanos,
+    })
 }
 
 /// Splits a normalized value at its trailing UTC offset.
@@ -314,8 +535,10 @@ fn parse_offset_seconds(text: &str) -> Option<i32> {
 ///
 /// Accepts an extended date (`YYYY-MM-DD`) or a basic one (`YYYYMMDD`), then an
 /// optional `T`/`t`/space followed by a time in extended (`HH:MM[:SS]`) or basic
-/// (`HHMM[SS]`) form. A bare date resolves to midnight.
-fn parse_datetime_part(value: &str) -> Option<NaiveDateTime> {
+/// (`HHMM[SS]`) form. A bare date resolves to midnight. The second tuple element
+/// is `Some` when the time ended in `:60` (a leap second), carrying its own
+/// sub-second fraction.
+fn parse_datetime_part(value: &str) -> Option<(NaiveDateTime, Option<u32>)> {
     let bytes = value.as_bytes();
     let (date, rest) = if bytes.len() >= 10 && bytes[4] == b'-' && bytes[7] == b'-' {
         let year = parse_four_digits(&value[0..4])?;
@@ -339,18 +562,21 @@ fn parse_datetime_part(value: &str) -> Option<NaiveDateTime> {
     };
 
     if rest.is_empty() {
-        return date.and_hms_opt(0, 0, 0);
+        return date.and_hms_opt(0, 0, 0).map(|midnight| (midnight, None));
     }
     let first = rest.as_bytes().first().copied();
     if first != Some(b'T') && first != Some(b't') && first != Some(b' ') {
         return None;
     }
-    let time = parse_time_part(&rest[1..])?;
-    Some(date.and_time(time))
+    let (time, leap_nanos) = parse_time_part(&rest[1..])?;
+    Some((date.and_time(time), leap_nanos))
 }
 
 /// Parses a time, requiring `HHMM`/`HHMMSS` or `HH:MM`/`HH:MM:SS` exactly.
-fn parse_time_part(value: &str) -> Option<NaiveTime> {
+///
+/// A `:60` second yields the `:59` base time plus `Some(leap_nanos)`; the
+/// caller validates the date before treating it as a real leap second.
+fn parse_time_part(value: &str) -> Option<(NaiveTime, Option<u32>)> {
     let (clock, fraction) = match value.find('.') {
         Some(index) => (&value[..index], Some(&value[index + 1..])),
         None => (value, None),
@@ -394,12 +620,20 @@ fn parse_time_part(value: &str) -> Option<NaiveTime> {
         return None;
     }
     let nanoseconds = parse_nanoseconds(fraction)?;
-    NaiveTime::from_hms_nano_opt(
-        u32::from(hours),
-        u32::from(minutes),
-        u32::from(seconds),
-        nanoseconds,
-    )
+    let hours = u32::from(hours);
+    let minutes = u32::from(minutes);
+    if seconds == 60 {
+        // A leap second: parse the `:59` base here and keep the leap's own
+        // sub-second apart. Whether this date truly ends in a leap second is
+        // checked by the caller once the instant is known in UTC.
+        let base = NaiveTime::from_hms_nano_opt(hours, minutes, 59, 0)?;
+        return Some((base, Some(nanoseconds)));
+    }
+    if seconds > 60 {
+        return None;
+    }
+    let time = NaiveTime::from_hms_nano_opt(hours, minutes, u32::from(seconds), nanoseconds)?;
+    Some((time, None))
 }
 
 /// Parses an optional fractional second.
@@ -835,41 +1069,190 @@ mod tests {
         ));
     }
 
-    // Python's `datetime.fromisoformat` rejects `:60` on every date, so v1
-    // refuses these spellings. The lexer validates seconds as `00`–`59`, so a
-    // leap second never reaches storage as a string v1 clients cannot parse.
+    // V2 supports published positive leap seconds natively (issue #7909): the
+    // `:60` second is preserved, validated against the leap-second table, and
+    // indexed distinctly from both the `:59` second and the following midnight.
+
+    const LEAP_BASE: i64 = 1_483_228_799; // 2016-12-31T23:59:59Z
 
     #[test]
-    fn leap_second_input_is_rejected_like_python() {
-        for value in [
-            "2016-12-31T23:59:60Z",
-            "2016-12-31T23:59:60.5Z",
-            "2026-01-02T03:04:60+00:00",
-            "2026-01-02 03:04:60+00:00",
-            "2016-12-31T23:59:60",
-        ] {
-            let err = parse_iso(value, "timestamp", NaivePolicy::Reject)
-                .expect_err("leap seconds must be rejected");
-            assert!(
-                matches!(err, TimestampError::InvalidFormat { .. }),
-                "{value}"
-            );
-        }
-        // The daemon's local-policy boundary sees the same rejection.
-        let err = parse_iso("2016-12-31T23:59:60Z", "timestamp", NaivePolicy::Local)
-            .expect_err("the naive policy never sees a leap second");
-        assert!(matches!(err, TimestampError::InvalidFormat { .. }));
+    fn published_leap_second_is_preserved_verbatim() {
+        assert_eq!(
+            normalize_iso_to_utc_iso("2016-12-31T23:59:60Z", "timestamp", NaivePolicy::Reject)
+                .unwrap(),
+            "2016-12-31T23:59:60+00:00"
+        );
+        assert_eq!(
+            normalize_iso_to_utc_iso("2016-12-31T23:59:60.5Z", "timestamp", NaivePolicy::Reject)
+                .unwrap(),
+            "2016-12-31T23:59:60.500000+00:00"
+        );
+        // The typed result keeps chrono's leap representation (nano >= 1e9).
+        let parsed = parse_iso("2016-12-31T23:59:60Z", "timestamp", NaivePolicy::Reject).unwrap();
+        assert_eq!(parsed.timestamp_subsec_nanos(), 1_000_000_000);
     }
 
     #[test]
-    fn leap_seconds_do_not_reach_storage_or_the_repository_boundary() {
-        let err =
-            normalize_iso_to_utc_iso("2016-12-31T23:59:60Z", "timestamp", NaivePolicy::Reject)
-                .expect_err("ingestion must refuse leap seconds");
-        assert!(matches!(err, TimestampError::InvalidFormat { .. }));
-        let err = utc_iso_to_epoch("2016-12-31T23:59:60Z", "timestamp")
-            .expect_err("the repository boundary must refuse leap seconds");
-        assert!(matches!(err, TimestampError::InvalidFormat { .. }));
+    fn leap_second_equivalent_offsets_normalize_to_the_same_utc() {
+        for value in [
+            "2016-12-31T23:59:60Z",
+            "2017-01-01T07:59:60+08:00",
+            "2016-12-31T18:59:60-05:00",
+        ] {
+            assert_eq!(
+                normalize_iso_to_utc_iso(value, "timestamp", NaivePolicy::Reject).unwrap(),
+                "2016-12-31T23:59:60+00:00",
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn leap_second_on_an_ordinary_date_is_rejected() {
+        for value in [
+            "2026-01-02T03:04:60Z",
+            "2026-01-02 03:04:60+00:00",
+            // right second-of-minute, but not at 23:59
+            "2016-12-31T22:59:60Z",
+            // an ordinary day that happens to end at 23:59
+            "2016-12-30T23:59:60Z",
+        ] {
+            assert!(
+                matches!(
+                    normalize_iso_to_utc_iso(value, "ts", NaivePolicy::Reject),
+                    Err(TimestampError::InvalidFormat { .. })
+                ),
+                "{value}"
+            );
+            assert!(
+                matches!(
+                    utc_iso_to_epoch(value, "ts"),
+                    Err(TimestampError::InvalidFormat { .. })
+                ),
+                "{value}"
+            );
+        }
+        // Published leap days still accept their own `:60`.
+        for value in [
+            "2016-12-31T23:59:60Z",
+            "1972-06-30T23:59:60Z",
+            "2015-06-30T23:59:60Z",
+        ] {
+            assert!(
+                normalize_iso_to_utc_iso(value, "ts", NaivePolicy::Reject).is_ok(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn naive_leap_second_only_resolves_under_utc() {
+        // A naive `:60` is a leap second only if the resolved UTC base is 23:59:59.
+        let err = parse_iso("2016-12-31T23:59:60", "ts", NaivePolicy::Reject)
+            .expect_err("no offset to resolve the leap base");
+        assert!(matches!(err, TimestampError::MissingTimezone { .. }));
+        assert!(parse_iso("2016-12-31T23:59:60", "ts", NaivePolicy::Utc).is_ok());
+    }
+
+    #[test]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the leap base second is an exact small integer in f64"
+    )]
+    fn leap_index_orders_before_during_and_after_without_crossing_the_bucket() {
+        let last_micro =
+            utc_iso_to_epoch_and_rank("2016-12-31T23:59:59.999999+00:00", "t").unwrap();
+        let before = utc_iso_to_epoch_and_rank("2016-12-31T23:59:59.999900+00:00", "t").unwrap();
+        let whole = utc_iso_to_epoch_and_rank("2016-12-31T23:59:60+00:00", "t").unwrap();
+        let start = utc_iso_to_epoch_and_rank("2016-12-31T23:59:60.000000+00:00", "t").unwrap();
+        let half = utc_iso_to_epoch_and_rank("2016-12-31T23:59:60.500000+00:00", "t").unwrap();
+        let last = utc_iso_to_epoch_and_rank("2016-12-31T23:59:60.999999+00:00", "t").unwrap();
+        let after = utc_iso_to_epoch_and_rank("2017-01-01T00:00:00+00:00", "t").unwrap();
+
+        assert_eq!(before.0.to_bits(), (LEAP_BASE as f64 + 0.9999).to_bits());
+        // The whole final microsecond and every leap instant share one bucket.
+        assert_eq!(last_micro.0.to_bits(), whole.0.to_bits());
+        assert_eq!(whole.0.to_bits(), start.0.to_bits());
+        assert_eq!(whole.0.to_bits(), half.0.to_bits());
+        assert_eq!(whole.0.to_bits(), last.0.to_bits());
+        assert_eq!(whole.0.to_bits(), leap_index_epoch(LEAP_BASE).to_bits());
+
+        // Ordinary final microsecond first, then leap fractions, then midnight.
+        assert!(before < last_micro, "{before:?} !< {last_micro:?}");
+        assert!(last_micro < whole, "{last_micro:?} !< {whole:?}");
+        assert_eq!(whole.1, LEAP_RANK_BASE);
+        assert_eq!(start.1, LEAP_RANK_BASE);
+        assert_eq!(half.1, LEAP_RANK_BASE + 500_000);
+        assert_eq!(last.1, LEAP_RANK_BASE + 999_999);
+        assert!(whole < half, "{whole:?} !< {half:?}");
+        assert!(half < last, "{half:?} !< {last:?}");
+        assert!(last < after, "{last:?} !< {after:?}");
+        // The bucket stays strictly below the following midnight, so near-end
+        // leap fractions can never round into the next day.
+        assert!(before.0 < whole.0, "{:?} !< {:?}", before.0, whole.0);
+        assert!(whole.0 < after.0, "{:?} !< {:?}", whole.0, after.0);
+    }
+
+    #[test]
+    fn leap_rank_and_epoch_match_the_shared_scheme_from_storage() {
+        // The repository boundary accepts the normalized leap string and yields
+        // the same index, so write, read and range bounds all agree.
+        let normalized =
+            normalize_iso_to_utc_iso("2016-12-31T23:59:60.25Z", "t", NaivePolicy::Reject).unwrap();
+        assert_eq!(normalized, "2016-12-31T23:59:60.250000+00:00");
+        let (epoch, rank) = utc_iso_to_epoch_and_rank(&normalized, "t").unwrap();
+        assert_eq!(epoch.to_bits(), leap_index_epoch(LEAP_BASE).to_bits());
+        assert_eq!(rank, leap_rank(250_000_000));
+
+        // An equivalent explicit offset normalizes onto the same index.
+        let offset =
+            normalize_iso_to_utc_iso("2017-01-01T07:59:60.25+08:00", "t", NaivePolicy::Reject)
+                .unwrap();
+        assert_eq!(offset, normalized);
+    }
+
+    #[test]
+    fn micro_rank_counts_microseconds_of_second() {
+        assert_eq!(micro_rank(0), 0);
+        assert_eq!(micro_rank(999_999), LEAP_RANK_BASE - 1);
+        assert!(micro_rank(999_999) < leap_rank(0));
+    }
+
+    #[test]
+    fn stored_order_key_normalizes_offsets_and_maps_the_shared_bucket() {
+        let utc = stored_order_key("2016-12-31T23:59:60.500000Z", "t").unwrap();
+        let offset = stored_order_key("2016-12-31T18:59:60.500000-05:00", "t").unwrap();
+        assert_eq!(utc, offset);
+        assert_eq!(utc.0.to_bits(), leap_index_epoch(LEAP_BASE).to_bits());
+        assert_eq!(utc.1, leap_rank(500_000_000));
+        let last_micro = stored_order_key("2016-12-31T23:59:59.999999Z", "t").unwrap();
+        assert_eq!(last_micro.0.to_bits(), utc.0.to_bits());
+        assert!(last_micro < utc);
+        assert!(
+            stored_order_key("not a timestamp", "t").is_err(),
+            "non-canonical storage must not silently index"
+        );
+    }
+
+    #[test]
+    fn stored_timestamp_micros_is_a_chronological_instant() {
+        let last_micro = stored_timestamp_micros("2016-12-31T23:59:59.999999Z", "t").unwrap();
+        let whole = stored_timestamp_micros("2016-12-31T23:59:60Z", "t").unwrap();
+        let half = stored_timestamp_micros("2016-12-31T23:59:60.500000Z", "t").unwrap();
+        let midnight = stored_timestamp_micros("2017-01-01T00:00:00Z", "t").unwrap();
+        assert_eq!(last_micro, LEAP_BASE * 1_000_000 + 999_999);
+        assert_eq!(whole, (LEAP_BASE + 1) * 1_000_000);
+        assert_eq!(half - whole, 500_000);
+        assert_eq!(midnight, whole, "midnight shares the leap's POSIX instant");
+        let ordinary = stored_timestamp_micros("2030-01-01T00:00:00.123456Z", "t").unwrap();
+        assert_eq!(ordinary, 1_893_456_000_123_456);
+    }
+
+    #[test]
+    fn utc_iso_to_epoch_rejects_a_leap_with_non_utc_offset() {
+        let err = utc_iso_to_epoch("2017-01-01T07:59:60+08:00", "t")
+            .expect_err("the repository boundary requires UTC");
+        assert!(matches!(err, TimestampError::NotUtc { .. }));
     }
 
     #[test]

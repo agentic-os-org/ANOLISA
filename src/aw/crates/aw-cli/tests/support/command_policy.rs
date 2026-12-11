@@ -24,7 +24,7 @@ else:
     )
     .unwrap();
     document["spec"]["providers"] = json!({"check":{
-        "protocol":"aw-provider/v1alpha1",
+        "protocol":"aw-provider/v1alpha2",
         "transport":{"type":"stdio","location":"agent","argv":[env!("CARGO_BIN_EXE_aw"),"policy"]},
         "timeout_ms":2000,"max_output_bytes":4096,
         "config":{"version":1,"argv":[fixture.python,script],"timeout_ms":1000,

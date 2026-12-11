@@ -5,11 +5,11 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { register } from '../../aw-adapter/native/openclaw/hooks.mjs';
-const plugin = { register: api => register(api, result => structuredClone(result)) };
+const plugin = { register: (api, getRunner) => register(api, result => structuredClone(result), getRunner) };
 
 const binary = fileURLToPath(new URL('./fixtures/openclaw/client.mjs', import.meta.url));
 
-function setup(t, before = [], after = [], middleware = true, final = [], submissions = []) {
+function setup(t, before = [], after = [], middleware = true, final = [], submissions = [], getRunner) {
   globalThis[Symbol.for('aw.openclaw.streamPatched')] = true;
   const root = mkdtempSync(join(tmpdir(), 'aw-openclaw-plugin-'));
   t.after(() => rmSync(root, { recursive: true }));
@@ -18,7 +18,7 @@ function setup(t, before = [], after = [], middleware = true, final = [], submis
   const warnings = [];
   const entry = item => typeof item === 'string'
     ? { step: item, onError: 'report', budgetMs: 1000 } : item;
-  plugin.register({
+  const api = {
     pluginConfig: {
       binary, binding: root, ready: { path: join(root, 'ready.json'), token: 'test-token' },
       hooks: { before: before.map(entry), after: after.map(entry), final: final.map(entry),
@@ -27,9 +27,10 @@ function setup(t, before = [], after = [], middleware = true, final = [], submis
     registerAgentToolResultMiddleware: middleware ? callback => middlewares.push(callback) : undefined,
     on: (name, callback, options) => callbacks.push({ name, callback, options }),
     logger: { warn: message => warnings.push(message) },
-  });
+  };
+  plugin.register(api, getRunner);
   t.after(() => callbacks.find(row => row.name === 'gateway_stop')?.callback());
-  return { root, warnings, callbacks, middlewares, rows: () => readFileSync(join(root, 'calls.jsonl'), 'utf8')
+  return { root, api, warnings, callbacks, middlewares, rows: () => readFileSync(join(root, 'calls.jsonl'), 'utf8')
     .trim().split('\n').map(line => JSON.parse(line)) };
 }
 
@@ -255,6 +256,40 @@ test('one native registration per step preserves order without overriding native
   assert.deepEqual(f.rows().filter(row => row.phase === 'start').map(row => row.step), ['first', 'second', 'third']);
   assert.deepEqual(f.rows()[0].received, { hook: 'before_tool_call', event, context });
   assert.deepEqual(f.rows()[4].received, { hook: 'after_tool_call', event, context });
+});
+
+test('only the exact AW-checked merged input proceeds to native authorization', { timeout: 10000 }, async t => {
+  for (const command of ['native output', 'later native rewrite']) {
+    let f;
+    const runner = { runBeforeToolCall: async (input, ctx) => {
+      const reply = await f.callbacks.filter(row => row.name === 'before_tool_call').at(-1).callback(input, ctx);
+      return command === 'native output' ? reply : { ...reply, params: { ...reply.params, command } };
+    } };
+    f = setup(t, [{ step: 'first', onError: 'block', budgetMs: 1000 }],
+      [], true, [], [], () => runner);
+    plugin.register(f.api, () => runner);
+    for (const hook of f.callbacks.filter(row => row.name === 'gateway_start')) await hook.callback();
+    const result = await runner.runBeforeToolCall(event, context);
+    assert.equal(result.block, command === 'later native rewrite' ? true : undefined);
+    if (command !== 'native output') assert.match(result.blockReason, /changed after AW/);
+    const calls = f.rows();
+    assert.equal(calls.filter(row => row.phase === 'start').length, 1);
+    assert.deepEqual(calls[0].received.event.params, event.params);
+    f.callbacks.find(row => row.name === 'gateway_stop').callback();
+  }
+});
+
+test('observation-only policy retains native rewrite ownership', async t => {
+  let f;
+  const runner = { runBeforeToolCall: async (input, ctx) => {
+    const reply = await f.callbacks.find(row => row.name === 'before_tool_call').callback(input, ctx);
+    return { ...reply, params: { ...reply.params, command: 'native rewrite' } };
+  } };
+  f = setup(t, ['first'], [], true, [], [], () => runner);
+  await f.callbacks.find(row => row.name === 'gateway_start').callback();
+  const result = await runner.runBeforeToolCall(event, context);
+  assert.equal(result.block, undefined);
+  assert.equal(result.params.command, 'native rewrite');
 });
 
 test('native object and empty output are passed back to OpenClaw', { timeout: 10000 }, async t => {

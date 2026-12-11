@@ -40,6 +40,7 @@ class Instance:
         install: Callable,
         on_approval_requested: Callable | None = None,
         callback_windows: dict | None = None,
+        profile_digests: dict[str, str] | None = None,
         cwd: str | None = None,
         environment: dict[str, str] | None = None,
         config: str | None = None,
@@ -57,6 +58,7 @@ class Instance:
         self.on_approval_requested = on_approval_requested
         self._presenter = None
         self.callback_windows = deepcopy(callback_windows or {})
+        self.profile_digests = profile_digests
         self._availability, self.install = availability, install
         self.cwd = str(Path(cwd or os.getcwd()).resolve(strict=True))
         self.environment = dict(os.environ if environment is None else environment)
@@ -469,8 +471,7 @@ class Task:
     ) -> ScopeWatch:
         """Renew native bridge validity until this Task closes after native drain."""
         if (
-            self.instance.availability != "required"
-            or self.fallback
+            self.fallback
             or self.binding is None
             or self.watch is not None
         ):

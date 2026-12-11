@@ -28,6 +28,11 @@ struct Settings {
     parsers: BTreeMap<String, String>,
     #[serde(default)]
     skillfs: Option<SkillFsConfig>,
+    /// Opt-in ownership isolation. Absent in an installed configuration means disabled, and an
+    /// older binary rejects this key at startup instead of silently ignoring the administrator's
+    /// isolation requirement.
+    #[serde(default)]
+    ownership_isolation: bool,
     #[serde(default)]
     ledger: LedgerSettings,
 }
@@ -99,6 +104,7 @@ pub(super) fn start(
                     parsers: BTreeMap::new(),
                     skillfs: None,
                     ledger: LedgerSettings::default(),
+                    ownership_isolation: false,
                 }
             }
             Err(error) => return Err(error),
@@ -123,6 +129,7 @@ pub(super) fn start(
             state_dir: settings.state_dir,
             managed_skill_dirs: settings.managed_skill_dirs,
             default_skill_dirs,
+            ownership_isolation: settings.ownership_isolation,
         },
         ScannerRegistry::new(settings.scanners, settings.parsers)?,
     )?
@@ -225,5 +232,54 @@ mod tests {
                 .publisher(Path::new("/var/lib/agent-sec/skillsec"))
                 .is_err()
         );
+    }
+
+    /// Frozen copy of the pre-isolation configuration schema. A released old binary parses this
+    /// shape strictly, so this fixture proves the downgrade refusal instead of inferring it from
+    /// the current schema's type checks.
+    #[allow(dead_code)]
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct PreIsolationSettings {
+        #[serde(default = "default_state")]
+        state_dir: PathBuf,
+        #[serde(default)]
+        managed_skill_dirs: Vec<ManagedSkillDir>,
+        #[serde(default = "defaults_enabled")]
+        enable_default_skill_dirs: bool,
+        #[serde(default)]
+        scanners: Vec<ScannerConfig>,
+        #[serde(default)]
+        parsers: BTreeMap<String, String>,
+        #[serde(default)]
+        skillfs: Option<SkillFsConfig>,
+    }
+
+    #[test]
+    fn ownership_isolation_is_off_by_default_and_explicitly_opt_in() {
+        assert!(
+            !serde_json::from_str::<Settings>("{}")
+                .unwrap()
+                .ownership_isolation
+        );
+        assert!(
+            serde_json::from_str::<Settings>(r#"{"ownershipIsolation":true}"#)
+                .unwrap()
+                .ownership_isolation
+        );
+        // The current schema is type-strict: a null value is rejected, not read as false.
+        assert!(serde_json::from_str::<Settings>(r#"{"ownershipIsolation":null}"#).is_err());
+    }
+
+    #[test]
+    fn frozen_pre_isolation_schema_accepts_baseline_and_rejects_the_new_key() {
+        let baseline = r#"{"stateDir":"/var/lib/agent-sec/skillsec","managedSkillDirs":[],"enableDefaultSkillDirs":true,"scanners":[],"parsers":{},"skillfs":null}"#;
+        assert!(serde_json::from_str::<PreIsolationSettings>(baseline).is_ok());
+        let isolated = format!(
+            "{},{}",
+            &baseline[..baseline.len() - 1],
+            r#""ownershipIsolation":true}"#
+        );
+        assert!(serde_json::from_str::<PreIsolationSettings>(isolated.as_str()).is_err());
     }
 }

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://agentic-os.sh/schemas/aw/provider-request/v1alpha1",
-  "title": "External AW Provider request v1alpha1",
+  "$id": "https://agentic-os.sh/schemas/aw/provider-request/v1alpha2",
+  "title": "External AW Provider request v1alpha2",
   "oneOf": [
     {
       "type": "object",
@@ -13,7 +13,7 @@
       ],
       "properties": {
         "api_version": {
-          "const": "aw-provider/v1alpha1"
+          "const": "aw-provider/v1alpha2"
         },
         "request_id": {
           "type": "string",
@@ -40,7 +40,7 @@
       ],
       "properties": {
         "api_version": {
-          "const": "aw-provider/v1alpha1"
+          "const": "aw-provider/v1alpha2"
         },
         "request_id": {
           "type": "string",
@@ -72,11 +72,12 @@
         "allowed_effects",
         "input_digest",
         "config",
-        "event"
+        "event",
+        "identity"
       ],
       "properties": {
         "api_version": {
-          "const": "aw-provider/v1alpha1"
+          "const": "aw-provider/v1alpha2"
         },
         "request_id": {
           "type": "string",
@@ -134,6 +135,7 @@
         "config": {
           "type": "object"
         },
+        "identity": { "$ref": "#/$defs/identity" },
         "event": {
           "type": "object",
           "additionalProperties": false,
@@ -466,11 +468,12 @@
         "binding",
         "method",
         "event_name",
-        "obligation"
+        "obligation",
+        "identity"
       ],
       "properties": {
         "api_version": {
-          "const": "aw-provider/v1alpha1"
+          "const": "aw-provider/v1alpha2"
         },
         "request_id": {
           "type": "string",
@@ -530,6 +533,7 @@
             "permission.request"
           ]
         },
+        "identity": { "$ref": "#/$defs/identity" },
         "obligation": {
           "$ref": "#/$defs/obligation"
         }
@@ -537,6 +541,62 @@
     }
   ],
   "$defs": {
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["configuration", "instance", "session", "invocation"],
+      "properties": {
+        "configuration": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["config_revision", "deployment_id", "provenance"],
+          "properties": {
+            "config_revision": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64, "minLength": 64},
+            "deployment_id": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 512}, {"type": "null"}]},
+            "provenance": {"$ref": "#/$defs/provenance"}
+          }
+        },
+        "instance": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["target", "instance_id", "startup_generation", "managed_target", "provenance"],
+          "properties": {
+            "target": {"type": "string", "minLength": 1, "maxLength": 128},
+            "instance_id": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 512}, {"type": "null"}]},
+            "startup_generation": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 512}, {"type": "null"}]},
+            "managed_target": {"anyOf": [{"type": "object", "additionalProperties": false, "required": ["kind", "reference", "provenance"], "properties": {"kind": {"type": "string", "minLength": 1, "maxLength": 128}, "reference": {"type": "string", "minLength": 1, "maxLength": 1024}, "provenance": {"$ref": "#/$defs/provenance"}}}, {"type": "null"}]},
+            "provenance": {"$ref": "#/$defs/provenance"}
+          }
+        },
+        "session": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["instance_id", "native_session_id", "binding_generation", "provenance"],
+          "properties": {
+            "instance_id": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 512}, {"type": "null"}]},
+            "native_session_id": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 512}, {"type": "null"}]},
+            "binding_generation": {
+              "description": "Opaque session correlation key scoped to the admitted root instance and its process generation when available.",
+              "anyOf": [{"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64, "minLength": 64}, {"type": "null"}]
+            },
+            "provenance": {"$ref": "#/$defs/provenance"}
+          }
+        },
+        "invocation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["task_id", "call_id", "tool_name", "input_sha256", "provenance"],
+          "properties": {
+            "task_id": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 512}, {"type": "null"}]},
+            "call_id": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 512}, {"type": "null"}]},
+            "tool_name": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 1024}, {"type": "null"}]},
+            "input_sha256": {"anyOf": [{"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64, "minLength": 64}, {"type": "null"}]},
+            "provenance": {"$ref": "#/$defs/provenance"}
+          }
+        }
+      }
+    },
+    "provenance": {"enum": ["platform_confirmed", "peer_verified", "application_reported", "unknown"]},
     "bindingIdentifier": {
       "type": "string",
       "minLength": 1,

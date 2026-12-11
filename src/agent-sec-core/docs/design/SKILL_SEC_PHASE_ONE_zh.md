@@ -236,8 +236,9 @@ V1 源码提供业务行为对照，不作为 Rust 运行时的回退实现。�
 3. **密钥生命周期：** 系统密钥初始化保持幂等，V2 不支持密钥轮转。`rotate-keys` 与
    `init --force-keys` 保留可识别入口，但在副作用前拒绝执行。不保留换钥事务，
    也不对未发布的私有登记表做兼容处理。
-4. **授权：** 当前允许所有本地用户操作所有受管 Skill。受管目录配置定义管理范围，
-   不是按归属判断的 ACL。用户隔离留明确 TODO，不提供任意字节签名端点。
+4. **授权：** 默认允许所有本地用户操作所有受管 Skill；受管目录配置定义管理范围，不是按归属
+   判断的 ACL。下文所述可选 `ownershipIsolation` 按对象归属限制访问，默认关闭。不提供任意字节
+   签名端点。
 5. **运行时：** 一个 root daemon 是唯一写入者；Rust CLI 调用 daemon，不回调 Python Ledger，
    不在 daemon 缺失时本地执行。当前 PR 保持 Agent Hook 实现不变。
 
@@ -413,7 +414,7 @@ CLI 调用者自身权限执行。
 也不采用其服务身份设计。
 
 root 所有的 `/etc/agent-sec/skillsec.json` 或 `--skillsec-config` 指定 `stateDir`、
-`managedSkillDirs`、`enableDefaultSkillDirs`、scanner 覆盖配置与 parsers。默认状态目录 `/var/lib/agent-sec/skillsec`
+`managedSkillDirs`、`enableDefaultSkillDirs`、`ownershipIsolation`、scanner 覆盖配置与 parsers。默认状态目录 `/var/lib/agent-sec/skillsec`
 要求 root 所有、0700，当前密钥保持 0600。不导入用户配置、旧历史和 keyring。
 `managedSkillDirs` 保留精确路径、末尾 `/*` 和末尾 `/**` 三种形式，与请求中的精确身份分开解析，
 不增加 `allowedSkillRoots`。递归发现包含有 `SKILL.md` 的模式根目录自身，跳过隐藏后代，拒绝符号
@@ -448,8 +449,8 @@ CLI --timeout-ms 在服务端最多 120 秒；其他方法保留原有预算。�
 返回 `ResponseTooLarge` 和 `operationMayHaveCommitted=true`，不静默截断数据、不撤销已提交
 操作；findings 导入上限为 2 MiB。
 
-`v2/fixtures/skillsec/consumer.json` 提供正常、风险、未初始化、超时、执行错误及激活未完成
-样例。CLI 输出测试消费样例，Runtime 与真实 CLI 测试独立验证执行、调用者身份、不支持换钥和审计脱敏。
+`v2/fixtures/skillsec/consumer.json` 提供正常、风险、未初始化、超时、执行错误、激活未完成
+以及损坏/外来回滚意图下的备份降级列表和删除拒绝样例。CLI 输出测试消费样例，Runtime 与真实 CLI 测试独立验证执行、调用者身份、不支持换钥和审计脱敏。
 这些证据不代表 Hook 接入或 SkillFS 生效。以下为简化前的历史验收：第五批 Linux 格式检查、严格 Clippy、工作区测试及
 rustdoc 均通过，共覆盖 806 个不同测试。跨 UID CLI 用例在正常 root DAC 能力下运行，其他
 工作区测试采用削减 DAC 的配置。独立 daemon 与 CLI 完成 25 次操作，覆盖重启恢复、换钥、
@@ -461,6 +462,30 @@ rustdoc 均通过，共覆盖 806 个不同测试。跨 UID CLI 用例在正常 
 
 root daemon 回滚后，恢复的普通文件与目录归属于源 Skill 目录的所有者，普通用户可以继续
 编辑。快照仍去除特权权限位。跨 UID CLI 用例验证回滚后由真实普通用户写入原文件。
+
+## 可选的归属隔离
+
+`ownershipIsolation` 是 root 配置项，默认 `false`。启用后 daemon 将每个 Skill 对象绑定到其
+文件系统所有者，只有所有者或可信管理员（`uid 0`）可以读取私有详情或变更状态。`status` 从同一份
+配置同时报告 `configured` 与 `enforced`。daemon 的 `Settings` 解析拒绝未知键，因此无法执行隔离的
+二进制在隔离配置下拒绝启动；显式降级仍是管理员写入配置的决定。
+
+普通目录以物理目录的 `st_uid` 为所有者；已认证 SkillFS 挂载以挂载认证的 `peer_uid` 为所有者，
+目录权限位不会扩大该权限，每个挂载支持一个认证 UID。Executor 在授权时固定已解析对象
+（`dev`、`ino`），后续操作使用同一句柄，因此目录被替换或所有者变化会使旧授权失效，并在下次请求
+按新对象重新授权。原挂载路径变为普通目录后，由该目录的文件系统所有者授权；缺少认证所有者的
+挂载视图按拒绝处理。
+
+私有详情和状态变更（`analyze`、`scan`、`export`、`show`、`audit`、`decide`、`activate`、回滚、
+备份列出与清理、`certify`）仅允许所有者或可信管理员。管理员授权的共享范围（已启用的 managed 与
+默认非挂载模式）还允许非所有者在其有效 Linux 权限可读该 Skill 时访问：祖先目录遍历和目标
+read/search 按模式位（含已解析的附加组）或带内核掩码语义的 POSIX access ACL 判断。此类调用者只
+得到最小 `check`/`status` 结论（`canonicalSkillDir`、`skillName`、`status`），不会看到私有版本、
+findings 或决策。
+
+聚合结果按 Skill 过滤：显式请求的未授权 Skill 返回权限错误并拒绝请求；仅由发现得到的未授权 Skill
+静默省略；非管理员不返回逐目录发现诊断，避免批量输出泄露他人路径。任何不确定情况——祖先不可读、
+ACL 无法解析或不一致、所有者不匹配——都拒绝访问。
 
 ## 第六批 SkillFS 边界
 

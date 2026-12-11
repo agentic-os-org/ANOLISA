@@ -284,6 +284,16 @@ test-claude-code-detect:
 # Keep the worker protocol suite as a prerequisite so test-integration and
 # its aggregate callers cannot omit it. It is stdlib-only: the subprocess
 # fixture supplies Headroom stubs on PYTHONPATH, without a Headroom venv.
+#
+# tests/test_hook_utils_categories.py guards the import of the shared
+# hook_utils: tool_categories.json is read at module import time, so a shape
+# the loader cannot consume -- a JSON null, a non-string "tools" entry, a null
+# "thresholds" mapping, a directory sitting at the JSON path, a document
+# nested past the interpreter recursion limit -- used to abort every lifecycle
+# hook importing the module instead of falling back to the built-in safe
+# categories. The suite is stdlib-only: it copies hook_utils.py into a mktemp
+# sandbox beside a generated JSON and imports it in a fresh interpreter, so it
+# needs no build output and finishes in about a second.
 test-integration: test-hook-parity test-claude-code-detect test-stale-helper-cleanup test-hook-scripts \
                   test-qwenwork-hooks test-headroom-pipeline-worker \
                   test-detect-scripts
@@ -295,6 +305,7 @@ test-integration: test-hook-parity test-claude-code-detect test-stale-helper-cle
 		'python3 tests/test_compress_schema_hook.py' \
 		'python3 tests/test_hook_payload_shapes.py' \
 		'python3 tests/test_hermes_plugin_import.py' \
+		'python3 tests/test_hook_utils_categories.py' \
 		'python3 tests/test_agentscope_middleware.py' \
 		'python3 tests/test_agentscope_v1.py' \
 		'python3 tests/test_cosh_extension_matcher.py' \
@@ -427,6 +438,7 @@ test-adapters: build-openclaw-plugin build-dsh-plugin test-npm-package
 		'node --test tests/test-openclaw-lifecycle-v2.mjs' \
 		'node --test tests/test-adapter-core-integration.mjs' \
 		'bash tests/test-dsh-adapter.sh' \
+		'bash tests/test-hermes-adapter-install.sh' \
 		'bash tests/test-qoder-adapter-install.sh' \
 		'bash tests/test-claude-code-adapter-install.sh' \
 		'bash tests/test-codex-adapter-install.sh' \

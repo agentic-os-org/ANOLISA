@@ -121,7 +121,7 @@ fn validation_reports_target_projection_without_private_values_or_runtime_work()
         "app":{"adapter":"qwenpaw", "argv":["/agent-private-argument"]}
     });
     config["spec"]["providers"]["policy"] = json!({
-        "protocol":"aw-provider/v1alpha1",
+        "protocol":"aw-provider/v1alpha2",
         "transport":{"type":"stdio", "location":"agent", "argv":["/provider-private-argument"]},
         "timeout_ms":1000, "max_output_bytes":4096, "config":{"token":"private-api-key"}
     });
@@ -326,7 +326,7 @@ fn validation_and_descriptors_apply_the_step_limit_per_named_target() {
     config["spec"]["agents"] = json!({"qoder":agent, "other":agent});
     config["spec"]["daemon"]["state_dir"] = json!(f.state);
     config["spec"]["providers"]["policy"] = json!({
-        "protocol":"aw-provider/v1alpha1", "config":{},
+        "protocol":"aw-provider/v1alpha2", "config":{},
         "transport":{"type":"stdio", "location":"agent", "argv":["/must-not-execute-provider"]},
         "timeout_ms":1000, "max_output_bytes":4096
     });

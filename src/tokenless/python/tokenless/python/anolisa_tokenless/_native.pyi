@@ -61,6 +61,7 @@ class TokenlessRuntime:
         mixed_content_enabled: bool = False,
         html_extraction_enabled: bool = True,
         browser_snapshot_enabled: bool = True,
+        vcs_status_enabled: bool = True,
         stats_enabled: bool = True,
         sls_enabled: bool = False,
         exclude_commands: Sequence[str] | None = None,

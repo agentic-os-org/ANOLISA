@@ -259,7 +259,8 @@ export async function handleDelete(
   snapshot?: string,
   workspace?: string,
 ): Promise<{ text: string; isError: boolean }> {
-  if (!pluginState.manager || !pluginState.environmentReady) {
+  const manager = pluginState.manager;
+  if (!manager || !pluginState.environmentReady) {
     return { text: UNAVAILABLE_MSG, isError: true };
   }
   if (!snapshot) {
@@ -278,16 +279,49 @@ export async function handleDelete(
   }
   try {
     const executor = new CommandExecutor();
+    const activeWorkspace = manager.getWorkspacePath();
     const output = await executor.delete(snapshot, { workspace: ws, force: true });
     if (output.exitCode !== 0) {
       return { text: mapErrorToLLMMessage(output.stderr, { id: snapshot }), isError: true };
     }
-    pluginState.manager.getStore().remove(snapshot);
+    if (activeWorkspace && manager === pluginState.manager && activeWorkspace === manager.getWorkspacePath()) {
+      try {
+        // The daemon resolves both IDs and aliases of registered workspace paths.
+        let matches = ws === activeWorkspace;
+        if (!matches) {
+          const [deletedId, activeId] = await Promise.all([
+            getWorkspaceRegistrationId(executor, ws),
+            getWorkspaceRegistrationId(executor, activeWorkspace),
+          ]);
+          matches = deletedId === activeId;
+        }
+        if (
+          matches && manager === pluginState.manager && activeWorkspace === manager.getWorkspacePath()
+        ) {
+          manager.getStore().remove(snapshot);
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        console.warn(`[ws-ckpt] Snapshot deleted but cache update failed: ${msg}`);
+      }
+    }
     return { text: `Snapshot ${snapshot} deleted${extractTiming(output.stdout)}`, isError: false };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     return { text: `Delete error: ${msg}`, isError: true };
   }
+}
+
+async function getWorkspaceRegistrationId(executor: CommandExecutor, workspace: string): Promise<string> {
+  const output = await executor.status(workspace, "json");
+  if (output.exitCode !== 0) throw new Error(output.stderr || output.stdout);
+  const report = JSON.parse(output.stdout) as { workspaces?: { ws_id?: unknown }[] } | null;
+  const entries = report?.workspaces;
+  const id = Array.isArray(entries) && entries.length === 1 ? entries[0]?.ws_id : undefined;
+  if (typeof id !== "string" || !id) {
+    throw new Error(`Expected one registered workspace ID for ${JSON.stringify(workspace)}`);
+  }
+  return id;
 }
 
 export async function handleDiff(

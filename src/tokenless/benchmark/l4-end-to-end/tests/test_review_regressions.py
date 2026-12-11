@@ -1,6 +1,7 @@
 # Copyright 2026 Alibaba Cloud
 # Licensed under the Apache License, Version 2.0.
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -256,9 +257,11 @@ exit "${STUB_EVAL_RC:-0}"
     spec.loader.exec_module(solve)
     assert len(solve.load_reports(str(work / "eval"))) == 1
     preds.write_text('{"revision":3}')
-    assert solve.load_reports(str(work / "eval")) == []
+    pending, = solve.load_reports(str(work / "eval"))
+    assert pending["evaluation_status"] == "unscored"
+    assert pending["resolved"] == [] and pending["unscored"] == ["fixture"]
     assert evaluate("1").returncode != 0
-    assert solve.load_reports(str(work / "eval")) == []
+    assert solve.load_reports(str(work / "eval")) == [pending]
     assert evaluate().returncode == 0
     assert len(solve.load_reports(str(work / "eval"))) == 1
     assert len((work / "evaluation-calls").read_text().splitlines()) == 4
@@ -651,6 +654,7 @@ def test_proxy_capture_pairs_tool_results_by_call_id(tmp_path: Path) -> None:
             "tool_calls": [
                 {"id": "call_keep", "function": {"name": "exec"}},
                 {"id": "call_same", "function": {"name": "read"}},
+                {"id": {"invalid": True}, "function": {"name": "read"}},
             ],
         },
         {
@@ -734,6 +738,98 @@ def test_proxy_capture_pairs_tool_results_by_call_id(tmp_path: Path) -> None:
     ]
     assert rows[0]["original"] == original and "omitted" in rows[0]["compressed"]
     assert rows[0]["transforms_applied"] == ["smart_crusher"]
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected", "unpaired"),
+    [
+        (
+            [("shared", "same"), ("shared", "another"), ("unique", "full")],
+            [("unique", "short"), ("shared", "same")],
+            [("full", "short")],
+            2,
+        ),
+        (
+            [("shared", "same"), ("unique", "full")],
+            [("unique", "short"), ("shared", "same"), ("shared", "another")],
+            [("full", "short")],
+            1,
+        ),
+        (
+            [("shared", "first"), ("unique", "full"), ("shared", "second")],
+            [("unique", "short"), ("shared", "first"), ("shared", "second")],
+            [("full", "short")],
+            2,
+        ),
+        ([("unique", "full")], [(None, "short")], [], 1),
+        ([(None, "full")], [("unique", "short")], [], 1),
+        ([(None, "full")], [(None, "short")], [("full", "short")], 0),
+        ([({"invalid": True}, "full")], [(None, "short")], [], 1),
+        (
+            [(None, "ambiguous"), ("unique", "full")],
+            [(["invalid"], "unrelated"), ("unique", "short")],
+            [("full", "short")],
+            1,
+        ),
+        ([(None, "first"), (None, "second")], [(None, "short")], [], 2),
+    ],
+    ids=[
+        "duplicate-in-request",
+        "duplicate-in-compressed",
+        "duplicate-in-both",
+        "request-id-only",
+        "compressed-id-only",
+        "positional-without-ids",
+        "malformed-request-id",
+        "malformed-compressed-id-with-valid-pair",
+        "unequal-lengths-without-ids",
+    ],
+)
+def test_proxy_capture_requires_unambiguous_tool_result_pairs(
+    tmp_path: Path,
+    before: list[tuple[object, str]],
+    after: list[tuple[object, str]],
+    expected: list[tuple[str, str]],
+    unpaired: int,
+) -> None:
+    def messages(entries: list[tuple[object, str]]) -> list[dict]:
+        return [
+            {"role": "tool", "tool_call_id": call_id, "content": text}
+            for call_id, text in entries
+        ]
+
+    log = tmp_path / "proxy.jsonl"
+    log.write_text(
+        json.dumps(
+            {
+                "timestamp": "2027-01-15T08:01:00Z",
+                "request_messages": messages(before),
+                "compressed_messages": messages(after),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "tool-results.json"
+    result = run_capture(
+        "--arm",
+        "c",
+        "--since",
+        "2027-01-15T08:00:00Z",
+        "--output",
+        str(output),
+        "--proxy-log",
+        str(log),
+        "--min-chars",
+        "0",
+    )
+    assert result.returncode == 0, result.stderr
+    captured = json.loads(output.read_text(encoding="utf-8"))
+    pairs = [(row["original"], row["compressed"]) for row in captured["rows"]]
+    assert pairs == expected
+    assert captured["changed_results"] == len(expected)
+    assert captured["unpaired_tool_results"] == unpaired
+    assert f"{unpaired} original tool results unpaired" in result.stdout
 
 
 def test_capture_reports_a_missing_source_instead_of_an_empty_sample(
@@ -1608,7 +1704,7 @@ def test_collected_evaluation_keeps_completion_and_predictions(tmp_path: Path) -
     host = tmp_path / "host1"
     preds = host / "out" / "repeat-1" / "arm-a" / "run" / "preds.json"
     preds.parent.mkdir(parents=True)
-    preds.write_text("fixture predictions")
+    preds.write_text('{"case":{"model_patch":"old"}}')
     import hashlib
 
     digest = hashlib.sha256(preds.read_bytes()).hexdigest()
@@ -1620,8 +1716,10 @@ def test_collected_evaluation_keeps_completion_and_predictions(tmp_path: Path) -
         '{"submitted_instances":1,"resolved_ids":["case"]}'
     )
     assert len(solve.load_reports(str(tmp_path), str(tmp_path))) == 1
-    preds.write_text("new predictions")
-    assert solve.load_reports(str(tmp_path), str(tmp_path)) == []
+    preds.write_text('{"case":{"model_patch":"new"}}')
+    pending, = solve.load_reports(str(tmp_path), str(tmp_path))
+    assert pending["evaluation_status"] == "unscored"
+    assert pending["unscored"] == ["case"] and pending["resolved"] == []
     source = (SCRIPTS / "remote_fleet.sh").read_text()
     assert "$L4_REMOTE_WORK/eval/" in source and '"$dest/eval/"' in source
 
@@ -1686,6 +1784,42 @@ def test_l4_regressions_have_an_explicit_ci_entry() -> None:
     workflow = (TOKENLESS.parents[1] / ".github" / "workflows" / "ci-tokenless.yaml").read_text()
     assert "test-benchmark-l4:" in makefile
     assert "make -C src/tokenless test-benchmark-l4" in workflow
+
+
+@pytest.mark.parametrize("explicit_runs", (False, True))
+def test_solve_rate_retains_collected_host_identity(tmp_path: Path, explicit_runs: bool) -> None:
+    solve = load_analysis("analyze_solve_rate")
+    # The collection's parent name may contain text that looks like a host ID.
+    collected = tmp_path / "archive-host7"
+    for host_id in (1, 10):
+        host = collected / f"host{host_id}-192.0.2.{host_id}"
+        repeat = host / "out" / "repeat-1"
+        run = repeat / "arm-a" / "run"
+        run.mkdir(parents=True)
+        (run.parent / "selection.json").write_text('{"instance_ids":["case"]}', encoding="utf-8")
+        predictions = b"{}"
+        (run / "preds.json").write_bytes(predictions)
+        evaluation = host / "eval" / "repeat-1-arm-a"
+        (evaluation / "evaluate").mkdir(parents=True)
+        (evaluation / ".eval-complete").write_text(
+            f"{hashlib.sha256(predictions).hexdigest()} run-1\n", encoding="utf-8"
+        )
+        (evaluation / "evaluate" / "model.run-1.json").write_text(
+            '{"submitted_instances":1,"resolved_ids":["case"]}', encoding="utf-8"
+        )
+        unfinished = repeat / "arm-b"
+        unfinished.mkdir()
+        (unfinished / "selection.json").write_text(
+            '{"instance_ids":["waiting"]}', encoding="utf-8"
+        )
+
+    reports = solve.load_reports(str(collected), str(collected) if explicit_runs else None)
+    assert sorted((row["host"], row["evaluation_status"]) for row in reports) == [
+        ("host1", "scored"),
+        ("host1", "unscored"),
+        ("host10", "scored"),
+        ("host10", "unscored"),
+    ]
 
 
 def test_solve_rate_counts_selected_tasks_without_predictions(

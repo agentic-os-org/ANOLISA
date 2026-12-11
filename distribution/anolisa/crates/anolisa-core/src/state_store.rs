@@ -460,6 +460,15 @@ impl StateStore {
         before != self.installations.len() + self.quarantined.len()
     }
 
+    /// Remove every record named `name`, whatever its kind — active or
+    /// quarantined. Returns whether anything was removed.
+    pub fn remove_by_name(&mut self, name: &str) -> bool {
+        let before = self.installations.len() + self.quarantined.len();
+        self.installations.retain(|i| i.name != name);
+        self.quarantined.retain(|q| q.record.name != name);
+        before != self.installations.len() + self.quarantined.len()
+    }
+
     /// Find an adapter receipt by `(component, framework)`.
     pub fn find_adapter_claim(&self, component: &str, framework: &str) -> Option<&AdapterClaim> {
         self.adapter_claims
@@ -1129,6 +1138,59 @@ source_repo = "anolisa"
             store.record_facts(ObjectKind::Component, "mystery"),
             RecordFacts::Absent
         ));
+    }
+
+    /// Two legacy objects sharing one name: state addresses records by name,
+    /// so `remove_by_name` drops the whole subject whatever the kinds are.
+    const LEGACY_SAME_NAME_KINDS: &str = r#"
+schema_version = 4
+updated_at = "2026-07-01T00:00:00Z"
+install_mode = "system"
+prefix = "/"
+anolisa_version = "0.2.4"
+
+[[objects]]
+kind = "component"
+name = "dual"
+version = "2.7.0"
+status = "installed"
+install_backend = "raw"
+ownership = "raw_managed"
+distribution_source = "https://repo.example/raw/dual-2.7.0.tar.gz"
+installed_at = "2026-07-01T00:00:00Z"
+
+[[objects]]
+kind = "osbase"
+name = "dual"
+version = "1.0.0"
+status = "installed"
+installed_at = "2026-07-01T00:00:00Z"
+
+[[objects]]
+kind = "component"
+name = "mystery"
+version = "0.1.0"
+status = "installed"
+installed_at = "2026-07-01T00:00:00Z"
+"#;
+
+    #[test]
+    fn remove_by_name_drops_every_kind_under_the_name() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let path = write_file(tmp.path(), "installed.toml", LEGACY_SAME_NAME_KINDS);
+        let mut store = StateStore::load(&path, 1000).expect("load legacy");
+        assert!(store.contains_record(ObjectKind::Component, "dual"));
+        assert!(store.contains_record(ObjectKind::Osbase, "dual"));
+
+        assert!(store.remove_by_name("dual"));
+        assert!(!store.remove_by_name("dual"), "already gone");
+
+        assert!(!store.contains_record(ObjectKind::Component, "dual"));
+        assert!(!store.contains_record(ObjectKind::Osbase, "dual"));
+        assert!(
+            store.contains_record(ObjectKind::Component, "mystery"),
+            "an unrelated name must survive"
+        );
     }
 
     #[test]

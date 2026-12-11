@@ -8,7 +8,7 @@
 后端安全、压缩等集成归 Provider；`aw-provider` 是共享协议库。
 
 `providers/` 接受第一方和社区实现，各自维护源码、schema、示例和测试。Provider 也可在
-独立仓库使用其他语言开发，通过 `aw-provider/v1alpha1` stdio 与配置的 `transport.argv`
+独立仓库使用其他语言开发，通过 `aw-provider/v1alpha2` stdio 与配置的 `transport.argv`
 接入，无需加入本仓库。遵循 [Provider 贡献指南](../../../../../../providers/README.md)。
 
 每个仓库内 Rust Provider 拥有自己的 workspace、lockfile 和 toolchain。AW workspace
@@ -45,7 +45,7 @@ HookBinding、参数解析、启动信号处理和 CLI 资源归 `aw-cli`。CLI 
 已移除的独立 `aw-package` 可执行程序保持移除，不得重新引入第二个安装器 CLI。
 
 本地扩展安装要求显式绝对 `--bundle` 路径，输入使用 `package.json` 并声明
-`aw-provider/v1alpha1`；拒绝 `manifest.json`、AW core 和普通后端包。
+`aw-provider/v1alpha2`；拒绝 `manifest.json`、AW core 和普通后端包。
 `aw-package::store` 是私有事务实现，保留其本地扩展边界。
 
 后端源码构建、组件组合和具体 Provider 默认配置归 distribution Makefile 与

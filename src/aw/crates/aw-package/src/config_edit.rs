@@ -20,6 +20,18 @@ pub fn read_configuration_bytes(path: &Path) -> Result<Vec<u8>> {
     publication::deployment_bytes(path)
 }
 
+/// Write a new private deployment snapshot without replacing an existing file.
+///
+/// # Errors
+/// Rejects invalid configuration, unsafe parent directories and existing destinations.
+pub fn write_deployment(path: &Path, bytes: &[u8]) -> Result<()> {
+    aw_config::Validator::new()
+        .and_then(|validator| validator.parse(bytes))
+        .map_err(configuration_error)?;
+    crate::filesystem::parent(path)?;
+    crate::filesystem::write_private(path, bytes)
+}
+
 /// Loads a validated document under the same private-file rules as `aw config show`.
 ///
 /// # Errors

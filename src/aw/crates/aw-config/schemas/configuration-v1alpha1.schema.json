@@ -245,6 +245,9 @@
         "guarantee": {
           "const": "native_hook"
         },
+        "explicit_hooks": {
+          "const": true
+        },
         "default_event_budget_ms": {
           "$ref": "#/$defs/positive"
         }
@@ -293,13 +296,18 @@
           "$ref": "#/$defs/argv"
         },
         "sdk": {
-          "description": "Builtin instrumentation for an SDK application. Native frameworks skip MCP client profiles and reject other profile IDs.",
+          "description": "Instrumentation for one SDK application runtime. Custom profiles require application-owned tool boundaries.",
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "profiles"
-          ],
+          "minProperties": 1,
           "properties": {
+            "profile_files": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/pinnedFile" }
+            },
             "profiles": {
               "type": "array",
               "minItems": 1,
@@ -418,21 +426,21 @@
               "type": "array",
               "maxItems": 16,
               "items": {
-                "$ref": "#/$defs/qoderSdkAsset"
+                "$ref": "#/$defs/pinnedFile"
               }
             },
             "runtime_preloads": {
               "type": "array",
               "maxItems": 16,
               "items": {
-                "$ref": "#/$defs/qoderSdkAsset"
+                "$ref": "#/$defs/pinnedFile"
               }
             },
             "runtime_launchers": {
               "type": "array",
               "maxItems": 16,
               "items": {
-                "$ref": "#/$defs/qoderSdkAsset"
+                "$ref": "#/$defs/pinnedFile"
               }
             },
             "declarative_plugins": {
@@ -483,7 +491,7 @@
       "properties": {
         "protocol": {
           "enum": [
-            "aw-provider/v1alpha1",
+            "aw-provider/v1alpha2",
             "native-hook/v1alpha1",
             "aw-hook/v1alpha1"
           ],
@@ -531,7 +539,7 @@
             "properties": {
               "protocol": {
                 "enum": [
-                  "aw-provider/v1alpha1",
+                  "aw-provider/v1alpha2",
                   "native-hook/v1alpha1"
                 ]
               }
@@ -714,6 +722,8 @@
           "maxItems": 5,
           "uniqueItems": true
         },
+        "assurance": {"enum": ["enforce", "best_effort"]},
+        "optional_tool_input": {"const": true},
         "on_error": {
           "enum": [
             "report",
@@ -843,7 +853,7 @@
         }
       }
     },
-    "qoderSdkAsset": {
+    "pinnedFile": {
       "type": "object",
       "additionalProperties": false,
       "required": [

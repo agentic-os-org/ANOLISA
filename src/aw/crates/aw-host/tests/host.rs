@@ -101,6 +101,43 @@ fn preparation_deduplicates_enabled_providers_and_skips_disabled_references() {
 }
 
 #[test]
+fn failed_optional_discovery_keeps_the_mandatory_provider() {
+    let fixture = Fixture::new();
+    let mut document = fixture.document();
+    document["spec"]["providers"]["optional"] = document["spec"]["providers"]["policy"].clone();
+    let after = &mut document["spec"]["events"]["tool.after"]["steps"][0];
+    after["provider"] = json!("optional");
+    after["assurance"] = json!("best_effort");
+    after["on_error"] = json!("report");
+    for command in [
+        "/missing-compression-provider",
+        "missing-compression-provider",
+    ] {
+        document["spec"]["providers"]["optional"]["transport"]["argv"] = json!([command]);
+        let mut context = fixture.context();
+        context
+            .environment
+            .insert("PATH".into(), context.cwd.clone().into());
+        let host = Host::prepare(
+            &serde_json::to_vec(&document).unwrap(),
+            "target",
+            capabilities(),
+            context,
+            Instant::now() + TIMEOUT,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(host.steps().len(), 1);
+        assert_eq!(host.steps()[0].provider, "policy");
+        assert_eq!(host.degraded_preparation().len(), 1);
+        let failed = &host.degraded_preparation()[0];
+        assert_eq!(failed.record.provider, "optional");
+        assert_eq!(failed.record.method, Method::Describe);
+        assert!(matches!(failed.failure, Failure::Transport(_)));
+    }
+}
+
+#[test]
 fn foreign_target_requirements_never_prepare_a_provider() {
     let fixture = Fixture::new();
     let mut document = fixture.document();

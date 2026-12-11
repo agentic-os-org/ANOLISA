@@ -9,6 +9,8 @@ use super::pair::HttpPair;
 mod pending_request;
 #[path = "pending_response.rs"]
 mod pending_response;
+#[path = "pipelined.rs"]
+mod pipelined;
 use super::response::AggregatedResponse;
 use super::sse_prefix::{SseReadState, repair_prefix};
 use super::sse_stream::SseStream;
@@ -147,6 +149,9 @@ impl ConnectionMetrics {
 #[derive(Debug)]
 pub struct HttpConnectionAggregator {
     connections: LruCache<ConnectionId, ConnectionState>,
+    pipelined: std::collections::HashMap<ConnectionId, std::collections::VecDeque<SslEvent>>,
+    replay_queue: std::collections::VecDeque<SslEvent>,
+    replaying: bool,
     /// Raw bytes received as RawData while the connection is in an
     /// uncompressed SseActive state. Any provider's SSE event can span
     /// multiple TLS records: the first chunk parses as a SseEvent (with
@@ -221,6 +226,9 @@ impl HttpConnectionAggregator {
         let cap = NonZeroUsize::new(capacity.max(1)).unwrap_or(NonZeroUsize::MIN);
         HttpConnectionAggregator {
             connections: LruCache::new(cap),
+            pipelined: std::collections::HashMap::new(),
+            replay_queue: std::collections::VecDeque::new(),
+            replaying: false,
             sse_continuation_buffers: LruCache::new(cap),
             sse_read_state: LruCache::new(cap),
             last_activity: LruCache::new(cap),
@@ -648,6 +656,19 @@ impl HttpConnectionAggregator {
 
     /// Process HTTP Request (from HTTP Parser)
     pub fn process_request(&mut self, mut request: ParsedRequest) {
+        let tail = pipelined::request_tail(&request);
+        if let Some(tail) = &tail {
+            let length = request.body().len().saturating_sub(tail.buf.len());
+            request.set_reassembled_body(request.body()[..length].to_vec());
+            request.source_event = Rc::new(request.source_event.metadata_only());
+        }
+        self.process_request_inner(request);
+        if let Some(tail) = tail {
+            self.queue_pipelined(tail);
+        }
+    }
+
+    fn process_request_inner(&mut self, mut request: ParsedRequest) {
         let connection_id = ConnectionId::from_ssl_event(&request.source_event);
         if self.connections.contains(&connection_id) {
             self.abandon(&connection_id, crate::aggregator::RemoveReason::Replaced);
@@ -776,9 +797,23 @@ impl HttpConnectionAggregator {
 
     /// Process HTTP Response (from HTTP Parser)
     /// Returns completed HttpPair or SSE started signal
-    pub fn process_response(&mut self, response: ParsedResponse) -> Option<AggregatedResult> {
+    pub fn process_response(&mut self, mut response: ParsedResponse) -> Option<AggregatedResult> {
+        let tail = pipelined::response_tail(&response);
+        if tail.is_some() {
+            if let Ok(Some(length)) = Self::response_content_length_checked(&response) {
+                response.body_len = length;
+                let frame_end = response.body_offset + length;
+                response.source_event = Rc::new(pipelined::capture_slice(
+                    &response.source_event,
+                    &response.source_event.buf[..frame_end],
+                ));
+            }
+        }
         let result = self.process_response_inner(response);
         self.record_completed(result.as_ref());
+        if let Some(tail) = tail {
+            self.replay_capture(tail);
+        }
         result
     }
 
@@ -1014,12 +1049,25 @@ impl HttpConnectionAggregator {
         if self.discard_retired_sse(ssl_event) {
             return None;
         }
-        let result = self.process_raw_body_data_inner(ssl_event);
+        let split = self.response_remaining(ssl_event).filter(|remaining| {
+            *remaining > 0
+                && *remaining < ssl_event.buf.len()
+                && pipelined::starts_response(&ssl_event.buf[*remaining..])
+        });
+        let prefix = split.map(|end| pipelined::capture_slice(ssl_event, &ssl_event.buf[..end]));
+        let result = self.process_raw_body_data_inner(prefix.as_ref().unwrap_or(ssl_event));
         self.record_completed(result.as_ref());
+        if let Some(end) = split {
+            self.replay_capture(pipelined::capture_slice(ssl_event, &ssl_event.buf[end..]));
+        }
         result
     }
 
     fn process_raw_body_data_inner(&mut self, ssl_event: &SslEvent) -> Option<AggregatedResult> {
+        if self.accepts_pipelined_request_bytes(ssl_event) {
+            self.queue_pipelined(ssl_event.clone());
+            return None;
+        }
         if self.accepts_request_header_bytes(ssl_event) {
             self.process_request_header_bytes(ssl_event);
             return None;
@@ -1104,6 +1152,10 @@ impl HttpConnectionAggregator {
                         connection_id,
                         body_buffer.len(),
                     );
+                    let tail = expected_body_len.and_then(|cl| {
+                        let bytes = body_buffer.get(cl..)?;
+                        (!bytes.is_empty()).then(|| pipelined::capture_slice(ssl_event, bytes))
+                    });
                     if let Some(cl) = expected_body_len {
                         body_buffer.truncate(cl);
                     }
@@ -1121,6 +1173,9 @@ impl HttpConnectionAggregator {
                             request: completed_request,
                         },
                     );
+                    if let Some(tail) = tail {
+                        self.queue_pipelined(tail);
+                    }
                 } else {
                     log::trace!(
                         "[HttpAggregator] RequestBodyPending: buffered more data | conn={:?} | total={}",

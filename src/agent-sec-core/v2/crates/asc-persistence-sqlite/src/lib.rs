@@ -14,6 +14,7 @@
 pub mod observability;
 pub mod scope;
 pub mod security_events;
+mod time_index;
 
 pub use scope::QueryScope;
 

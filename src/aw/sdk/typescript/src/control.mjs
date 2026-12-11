@@ -165,9 +165,10 @@ export class Controller {
       if (request.intent === "attach") {
         instance.confirmControl = (connection) =>
           this.acknowledge(request, connection.handle);
-        if (instance.state === "ready")
+        if (instance.state === "ready") {
+          await instance.options.checkInstalled?.();
           await this.acknowledge(request, instance.connection.handle);
-        else if (!(await instance.connect())) return;
+        } else if (!(await instance.connect())) return;
         this.enabled = true;
       } else {
         if ([...instance.tasks].some((task) => !task.closed && !task.fallback))
@@ -297,8 +298,8 @@ export async function releaseTask(task) {
       task.acknowledgementDeferred && error.code === "unknown_instance";
     const alreadyReleased =
       error.code === "unknown_instance" &&
-      uncertain?.scopeId === scopeId &&
-      sameIdentity(uncertain.identity, identity);
+      (connection.released ||
+        (uncertain?.scopeId === scopeId && sameIdentity(uncertain.identity, identity)));
     const superseded =
       connection !== task.instance.connection &&
       (error.code === "stale_service" ||

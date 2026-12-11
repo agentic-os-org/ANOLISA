@@ -378,7 +378,14 @@ def write_staged(target, mode, writer, final_mode=0o600):
         with os.fdopen(fd, mode, **open_kwargs) as handle:
             fd = None
             writer(handle)
-        if final_mode != 0o600:
+            handle.flush()
+            if final_mode != 0o600 and hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(handle.fileno(), final_mode)
+                except OSError:
+                    pass
+            os.fsync(handle.fileno())
+        if final_mode != 0o600 and not hasattr(os, "fchmod"):
             try:
                 os.chmod(staging, final_mode)
             except OSError:
@@ -424,11 +431,19 @@ def merge():
     env["ANTHROPIC_SMALL_FAST_MODEL"] = "qwen3-coder-plus"
 
     # Same file, atomically: a half-written settings.json is a broken Claude Code
-    # on the next start. The token lives in this file, so keep the mode the user
-    # chose for it (0600 is common); a fresh file starts private (0600 from
-    # creation via mkstemp) instead of umask-default.
+    # on the next start. Preserve valid dotfile symlinks by staging beside the
+    # resolved target, while keeping dangling symlinks at `path` so os.replace
+    # replaces the broken link instead of creating its missing target. The token
+    # lives in this file, so keep the mode the user chose for it (0600 is
+    # common); a fresh file starts private (0600 from creation via mkstemp)
+    # instead of umask-default.
+    target = (
+        os.path.realpath(path)
+        if os.path.islink(path) and os.path.exists(path)
+        else path
+    )
     try:
-        keep_mode = stat.S_IMODE(os.stat(path).st_mode)
+        keep_mode = stat.S_IMODE(os.stat(target).st_mode)
     except FileNotFoundError:
         keep_mode = 0o600
     if backup and raw_existing is not None:
@@ -444,7 +459,7 @@ def merge():
         json.dump(document, handle, indent=2, ensure_ascii=False)
         handle.write("\n")
 
-    write_staged(path, "w", dump_settings, final_mode=keep_mode)
+    write_staged(target, "w", dump_settings, final_mode=keep_mode)
     print(f"merged the DashScope env block into {path}")
 
 

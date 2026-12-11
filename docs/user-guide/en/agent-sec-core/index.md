@@ -14,6 +14,9 @@ network permissions. The [sandbox guide](sandbox.md) covers this local command
 and its runtime requirements, plus application integration with policy authorization,
 local approval and execution receipts.
 
+Use the [standalone Landlock CLI](landlock.md) to probe a Linux host or apply
+a Cedar file policy directly when starting a command.
+
 The optional [Skill safety assessment](skill-score.md) uses the native ASC CLI and shared model configuration for planning and judging. Base installation remains lightweight; explicitly install its runtime with `agent-sec-cli skillsec score install-runtime`. Image builders may stage files without Docker and preload release-bound images for offline activation.
 
 ## Overview

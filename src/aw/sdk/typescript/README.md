@@ -17,7 +17,7 @@ const source = await ProfileSource.probe(document, {
 source.install();
 await source.verify();
 await source.activate({
-  endpoint: "/run/user/1000/aw/aw.sock",
+  endpoint: "/run/user/1000/aw/io.sock",
   target: "my-app",
 });
 
@@ -31,7 +31,14 @@ try {
 
 Set `cooperative: true` on activation to wait for the existing
 `aw connect --sdk-pid` control path. Pass `descriptorFile` and `configFile` to
-bind through a trusted SDK deployment descriptor.
+bind through a trusted SDK deployment descriptor. For a custom deployment,
+pass the original profile bytes to `probe()` so registration can match the
+descriptor's file digest.
+
+When a package has separate builds, verification loads the import entry if
+available. The SDK checks a separate require entry when loaded. Both builds
+must match the pin if used. An ESM cycle can save a function reference during
+initialization. Calling it before the wrapper is installed fails immediately.
 
 The source supports `session.start`, `input.submit`, `tool.before`,
 `tool.after`, `turn.stop`, and `session.end`. Negotiation uses the effects
@@ -62,7 +69,16 @@ preload consumes `AW_PROFILE_BOOTSTRAP` and removes its own import option so
 child Node processes inherit the application's other startup options.
 
 Module-level ESM exports must be intercepted before application import.
-Imports within the target package use native ESM bindings, including cycles.
+Same-package ESM imports of custom targets use the guarded export. Builtin
+profiles keep native same-package ESM bindings, including cycles.
+`require()` matches the resolved file against both entrypoints, including
+package aliases. If the SDK cannot guard the raw export, the load fails.
+Use ESM `import` for those targets.
+
+For nested ESM targets such as `tools.run`, keep the exported owner stable
+while attached. Registration and cooperative attachment recheck the current
+export. Replacing the owner after attachment can expose an unwrapped function.
+Restart to bind the new owner.
 Writable CJS path segments need configurable data properties. Ordinary
 assignments validate the replacement owner and install its method guards before
 publishing it. A failed assignment restores the candidate’s original properties.

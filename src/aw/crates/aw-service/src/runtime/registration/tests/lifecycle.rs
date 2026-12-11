@@ -1,7 +1,148 @@
 //! Service lifecycle dispatch with an acknowledged semantic SDK Scope.
 
 use super::*;
-use crate::Availability;
+use crate::{Availability, LifecyclePhase};
+
+fn resident_session(session: &str) -> Vec<Value> {
+    let (f, snapshot) = registered_native_with("qoder", "1.1.86", "print", |document, command| {
+        for name in ["session.start", "tool.before", "session.end"] {
+            document["spec"]["events"][name] = json!({"enabled": true, "steps": [{
+                "id":"observe", "provider":"policy", "operation":"correlate",
+                "effects":["observe"], "on_error":"report"
+            }]});
+            command["capabilities"]["events"][name] = json!(["observe"]);
+        }
+    });
+    let handle = handle(&snapshot);
+    let runtime = &f.runtime;
+    let id = &handle.binding.instance_id;
+    let pid = std::process::id();
+    let peer = Process::read(pid).unwrap();
+    let deadline = || Instant::now() + Duration::from_secs(5);
+    let phase = |phase, key: &str| runtime.lifecycle(id, pid, phase, key).unwrap();
+    let context = aw_adapter::NativeContext {
+        instance_id: id.clone(),
+        target: "target".into(),
+        cwd: f.directory.path().into(),
+    };
+    let adapter = aw_adapter::select("qoder").unwrap();
+    let callback = |name, session, mut native: Value| {
+        native["session_id"] = json!(session);
+        native["cwd"] = json!(context.cwd);
+        let event = adapter.normalize(&context, name, &native).unwrap();
+        let opened = runtime
+            .open_hook(
+                Some(&peer),
+                id.clone(),
+                event,
+                serde_json::to_vec(&native).unwrap(),
+                deadline(),
+            )
+            .unwrap();
+        let event_id = opened["event_id"].as_str().unwrap().to_owned();
+        let reply = runtime
+            .handle(
+                Operation::InvokeStep {
+                    instance_id: id.clone(),
+                    event_id: event_id.clone(),
+                    step_id: "observe".into(),
+                    native_environment: None,
+                },
+                deadline(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(reply["status"], "ok", "{reply}");
+        runtime.close_event(&event_id, id, deadline()).unwrap();
+    };
+    let session_hook = |name, session, native| {
+        let key = aw_adapter::reload::session_hook_key(name, session).unwrap();
+        runtime
+            .session_hook(id, key.clone(), false, &peer, deadline())
+            .unwrap();
+        callback(name, session, native);
+        runtime
+            .session_hook(id, key, true, &peer, deadline())
+            .unwrap();
+    };
+    runtime.enable_reload(id).unwrap();
+    f.call(RegistrationCommand::Ready {
+        handle: handle.clone(),
+        policy_revision: snapshot["policy_revision"].as_str().unwrap().into(),
+    })
+    .unwrap();
+    runtime.associate_process(id, pid).unwrap();
+    phase(LifecyclePhase::Ready, "");
+    let start = json!({"hook_event_name":"SessionStart","source":"startup"});
+    session_hook("session.start", session, start.clone());
+    for call in ["first", "second"] {
+        let tool = aw_adapter::reload::tool_key(session, call).unwrap();
+        phase(LifecyclePhase::RequestStart, session);
+        phase(LifecyclePhase::ToolStart, &tool);
+        callback(
+            "tool.before",
+            session,
+            json!({"hook_event_name":"PreToolUse",
+            "tool_use_id":call,"tool_name":"Bash","tool_input":{"command":"fixture"}}),
+        );
+        phase(LifecyclePhase::ToolEnd, &tool);
+        phase(LifecyclePhase::RequestEnd, session);
+    }
+    session_hook(
+        "session.end",
+        session,
+        json!({"hook_event_name":"SessionEnd","reason":"prompt_input_exit"}),
+    );
+    session_hook("session.start", "other-session", start);
+    f.call(RegistrationCommand::Release { handle }).unwrap();
+    fs::read_to_string(f.directory.path().join("session-requests.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn resident_session_identity_spans_request_reservations() {
+    let requests = resident_session("session");
+    let names: Vec<_> = requests
+        .iter()
+        .map(|request| &request["event"]["name"])
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "session.start",
+            "tool.before",
+            "tool.before",
+            "session.end",
+            "session.start"
+        ]
+    );
+    assert_eq!(requests[1]["identity"]["invocation"]["call_id"], "first");
+    assert_eq!(requests[2]["identity"]["invocation"]["call_id"], "second");
+    let session_key = |request: &Value| {
+        request["identity"]["session"]["binding_generation"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let key = session_key(&requests[0]);
+    assert!(requests[..4]
+        .iter()
+        .all(|request| session_key(request) == key));
+    assert_eq!(
+        requests[4]["identity"]["instance"],
+        requests[0]["identity"]["instance"]
+    );
+    assert_ne!(session_key(&requests[4]), key);
+    let other_instance = resident_session("session");
+    assert_ne!(
+        other_instance[0]["identity"]["instance"]["instance_id"],
+        requests[0]["identity"]["instance"]["instance_id"]
+    );
+    assert_ne!(session_key(&other_instance[0]), key);
+}
 
 fn lifecycle_scope(provider: Value, events: Value) -> (Fixture, RegistrationHandle, String) {
     let mut f = Fixture::new();
@@ -134,6 +275,76 @@ fn semantic_lifecycle_dispatch_retains_actual_reasons_and_scope_identity() {
             "{reason}"
         );
     }
+}
+
+#[test]
+fn legacy_scope_admission_requires_the_worker_or_its_direct_cli_child() {
+    let f = Fixture::new();
+    let command = f.command("legacy");
+    let RegistrationCommand::Register {
+        target,
+        capabilities,
+        cwd,
+        environment,
+        ..
+    } = command
+    else {
+        unreachable!()
+    };
+    let bound = f
+        .runtime
+        .handle(
+            Operation::Bind {
+                target,
+                capabilities,
+                cwd,
+                environment,
+            },
+            Instant::now() + Duration::from_secs(5),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    let root = bound["instance_id"].as_str().unwrap();
+    f.runtime
+        .handle(
+            Operation::OwnInstance {
+                instance_id: root.into(),
+                pid: std::process::id(),
+            },
+            Instant::now() + Duration::from_secs(5),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    let operation = |pid| Operation::OpenScope {
+        parent_id: root.into(),
+        pid,
+        cwd: f.directory.path().to_str().unwrap().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut worker = std::process::Command::new("sleep")
+        .arg("10")
+        .spawn()
+        .unwrap();
+    let mut sibling = std::process::Command::new("sleep")
+        .arg("10")
+        .spawn()
+        .unwrap();
+    let rejected = f.runtime.authorize_semantic_peer(
+        root,
+        &operation(worker.id()),
+        &Process::read(sibling.id()).unwrap(),
+    );
+    let accepted = f.runtime.authorize_semantic_peer(
+        root,
+        &operation(worker.id()),
+        &Process::read(worker.id()).unwrap(),
+    );
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    sibling.kill().unwrap();
+    sibling.wait().unwrap();
+    assert!(rejected.is_err());
+    accepted.unwrap();
 }
 
 #[test]

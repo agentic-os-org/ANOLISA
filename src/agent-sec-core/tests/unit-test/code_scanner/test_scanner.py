@@ -1,7 +1,6 @@
 from unittest.mock import patch
 
 from agent_sec_cli.code_scanner.errors import (
-    CodeScanError,
     ErrRegexCompile,
     ErrRuleFileNotFound,
     ErrRuleRefResolve,
@@ -288,6 +287,26 @@ def test_scan_near_miss_option_cluster_stays_linear() -> None:
     assert "shell-recursive-delete" in findings
 
 
+def test_scan_with_long_uv_options_still_checks_bash() -> None:
+    flags = "--with=pkg " * 2_000
+    result = scan(f"rm -rf /tmp/fixture # uv run {flags}script.py", Language.BASH)
+
+    assert result.ok is True
+    assert result.language == Language.BASH
+    assert result.elapsed_ms < 1_000
+    assert "shell-recursive-delete" in {finding.rule_id for finding in result.findings}
+
+
+def test_scan_with_long_unclosed_inline_body_still_checks_bash() -> None:
+    body = "print(1) " * 5_000
+    result = scan(f'rm -rf /tmp/fixture # python3 -c "{body}', Language.BASH)
+
+    assert result.ok is True
+    assert result.language == Language.BASH
+    assert result.elapsed_ms < 1_000
+    assert "shell-recursive-delete" in {finding.rule_id for finding in result.findings}
+
+
 def test_scan_python_wrapper_clean_source_passes() -> None:
     """The wrapper is scanned as Python and leaves no finding behind."""
     result = scan("python3 -c 'print(1)'", Language.BASH)
@@ -295,3 +314,25 @@ def test_scan_python_wrapper_clean_source_passes() -> None:
     assert result.language == Language.PYTHON
     assert result.verdict == Verdict.PASS
     assert result.findings == []
+
+
+# -- Engine-mode dispatch (issue #6038) --
+
+
+@patch("agent_sec_cli.code_scanner.scanner.scan_with_llm")
+def test_scan_llm_mode_case_and_whitespace_insensitive(mock_scan_with_llm) -> None:
+    """Any case/whitespace variant of "llm" must select the LLM engine."""
+    mock_scan_with_llm.return_value = "llm-result"
+    for mode in ("llm", "LLM", "Llm", " llm ", "\tLLM\n"):
+        mock_scan_with_llm.reset_mock()
+        result = scan("echo hello", Language.BASH, mode=mode)
+        assert result == "llm-result", mode
+        mock_scan_with_llm.assert_called_once_with("echo hello", Language.BASH)
+
+
+@patch("agent_sec_cli.code_scanner.scanner.scan_with_llm")
+def test_scan_regex_mode_does_not_use_llm(mock_scan_with_llm) -> None:
+    """The default regex engine must not delegate to the LLM engine."""
+    result = scan("echo hello", Language.BASH)
+    assert result.ok is True
+    mock_scan_with_llm.assert_not_called()

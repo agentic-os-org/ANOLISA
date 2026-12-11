@@ -780,6 +780,7 @@ mod tests {
             level: SkillLevel::Extension,
             file_path: PathBuf::from(format!("/{name}/SKILL.md")),
             base_dir: PathBuf::from(format!("/{name}")),
+            content_sha256: String::new(),
         }
     }
 

@@ -45,6 +45,12 @@ def test_source_aggregate_contracts_do_not_invent_row_measurements(tmp_path):
                         "retention_passed": 2,
                         "retention_total": 3,
                     },
+                    "headroom": {
+                        "n": 2,
+                        "compression_mean": 0.1,
+                        "retention_passed": 0,
+                        "retention_total": 7,
+                    },
                 }
             ],
             "tasks": [],
@@ -58,6 +64,11 @@ def test_source_aggregate_contracts_do_not_invent_row_measurements(tmp_path):
     assert "源汇总结果（不反推逐行测量）" in text
     assert "bytes/4 辅助估算" in text
     assert "not-certified" not in text
+    comparison = report(rows, comparison=True)
+    for document in (text, comparison):
+        assert "| 40.0% | 3 | 2/3 |" in document
+        assert "| 60.0% | 未记录 | 没有检查分母 |" in document
+    assert "| 10.0% | 2 | 0/7 |" in comparison
 
 
 @pytest.mark.parametrize("field", ["input", "output"])
@@ -979,6 +990,22 @@ def test_l4_zero_prediction_tasks_stay_in_denominator(tmp_path):
     text = generate(args)["tokenless-report_zh.md"]
     assert "| 2 | 0 | 0 | 0.0% |" in text
     assert "计量不完整" in text
+
+
+@pytest.mark.parametrize(
+    ("capture", "display"),
+    [
+        ({}, "未记录"),
+        ({"changed_results": 0}, "0"),
+        ({"changed_results": 0, "unpaired_tool_results": 2}, "0（另有 2 条未配对）"),
+    ],
+)
+def test_l4_reports_distinguish_unpaired_tool_results(tmp_path, capture, display):
+    root = data(tmp_path)["l4"]
+    save(root / "out/repeat-1/arm-b/tool-results.json", capture)
+    args = parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "out")])
+    for text in generate(args).values():
+        assert f"| 模型测题未运行 | {display} |" in text
 
 
 def test_l4_scoring_binds_to_current_predictions_and_keeps_timeout(tmp_path):

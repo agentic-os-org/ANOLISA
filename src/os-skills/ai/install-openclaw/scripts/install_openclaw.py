@@ -20,7 +20,7 @@ import urllib.request
 from pathlib import Path
 
 
-DEFAULT_CONFIG_PATH = Path("~/.openclaw/openclaw.json").expanduser()
+DEFAULT_CONFIG_PATH = Path("~/.openclaw/openclaw.json")
 
 # OpenClaw reads its configuration override from this variable; the installer
 # stamps it into every child command so the children use the selected config.
@@ -698,7 +698,32 @@ def resolved_config_path(args):
     ``~`` is expanded but the spelling is otherwise kept as given, so a symlinked
     config path stays the path the user selected and matches what apply_config writes.
     """
-    return Path(args.config).expanduser()
+    return expand_config_path(args.config)
+
+
+def expand_config_path(value):
+    """Expand a current-user ``~`` path, preferring an absolute ``HOME``.
+
+    Since Python 3.8, ``os.path.expanduser`` on Windows does not consult
+    ``HOME``. It uses ``USERPROFILE``, then ``HOMEDRIVE`` + ``HOMEPATH``.
+    An isolated absolute ``HOME`` would otherwise be ignored, and this
+    installer would write OpenClaw files into the interactive profile.
+    A missing or relative ``HOME``, and any ``~other`` path, keep that
+    platform result.
+    """
+    text = os.fspath(value)
+    home = os.environ.get("HOME", "")
+    home_path = Path(home)
+    if home and home_path.is_absolute() and _is_current_user_tilde(text):
+        relative = text[2:].replace("\\", "/").lstrip("/")
+        if not relative:
+            return home_path
+        return home_path.joinpath(*relative.split("/"))
+    return Path(os.path.expanduser(text))
+
+
+def _is_current_user_tilde(text):
+    return text == "~" or (len(text) > 1 and text[0] == "~" and text[1] in "/\\")
 
 
 def openclaw_env(args, *, base=None):
@@ -1045,12 +1070,23 @@ def tail_file(path, max_bytes=4000):
 
 
 def gateway_port_listeners(args):
-    pids = []
+    current_pid = os.getpid()
+
+    def _parse_pids(stdout):
+        parsed = []
+        for token in (stdout or "").split():
+            if not (token.isascii() and token.isdigit()):
+                continue
+            pid_num = int(token)
+            if pid_num <= 0 or pid_num == current_pid:
+                continue
+            pid = str(pid_num)
+            if pid not in parsed:
+                parsed.append(pid)
+        return parsed
+
     fuser = find_command("fuser")
-    if fuser:
-        fuser_cmd = [fuser, "-v", "-n", "tcp", str(args.gateway_port)]
-    else:
-        fuser_cmd = []
+    fuser_cmd = [fuser, "-n", "tcp", str(args.gateway_port)] if fuser else []
     try:
         result = (
             run_command(
@@ -1062,17 +1098,13 @@ def gateway_port_listeners(args):
             if fuser_cmd
             else None
         )
-    except FileNotFoundError:
+    except (FileNotFoundError, subprocess.TimeoutExpired):
         result = None
 
-    output = ""
     if result is not None:
-        output = (result.stdout or "") + (result.stderr or "")
-    for token in output.split():
-        if token.isdigit() and token not in pids:
-            pids.append(token)
-    if pids:
-        return pids
+        pids = _parse_pids(result.stdout)
+        if pids:
+            return pids
 
     lsof = find_command("lsof")
     if not lsof:
@@ -1090,10 +1122,7 @@ def gateway_port_listeners(args):
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return []
-    for token in ((result.stdout or "") + (result.stderr or "")).split():
-        if token.isdigit() and token not in pids:
-            pids.append(token)
-    return pids
+    return _parse_pids(result.stdout)
 
 
 def process_command(pid):
@@ -1118,11 +1147,24 @@ def clear_openclaw_gateway_port(args):
     if not pids:
         return
 
+    openclaw_listeners = []
     non_openclaw = []
     for pid in pids:
         command = process_command(pid)
+        if not command:
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError as exc:
+                raise SystemExit(
+                    f"Cannot inspect or stop listener pid {pid} on port {args.gateway_port}: {exc}. "
+                    "Stop that process with sufficient privileges or rerun with --gateway-port to choose another port."
+                ) from exc
         if "openclaw" not in command.lower():
             non_openclaw.append((pid, command or "unknown"))
+        else:
+            openclaw_listeners.append((pid, command))
 
     if non_openclaw:
         print(f"Port {args.gateway_port} is already in use by a non-OpenClaw process:")
@@ -1132,8 +1174,11 @@ def clear_openclaw_gateway_port(args):
             "Stop that process or rerun with --gateway-port to choose another port."
         )
 
-    for pid in pids:
-        command = process_command(pid)
+    if not openclaw_listeners:
+        return
+
+    stopped_any = False
+    for pid, command in openclaw_listeners:
         print(f"  # stopping stale OpenClaw listener pid {pid}: {command}")
         try:
             os.kill(int(pid), 15)
@@ -1144,7 +1189,10 @@ def clear_openclaw_gateway_port(args):
                 f"Cannot stop stale OpenClaw listener pid {pid} on port {args.gateway_port}: {exc}. "
                 "Stop that process with sufficient privileges or rerun with --gateway-port to choose another port."
             ) from exc
-    time.sleep(1)
+        else:
+            stopped_any = True
+    if stopped_any:
+        time.sleep(1)
 
 
 def print_gateway_logs(args):
@@ -1162,7 +1210,7 @@ def print_gateway_logs(args):
     except (FileNotFoundError, subprocess.TimeoutExpired):
         pass
 
-    log_path = Path(args.gateway_log).expanduser()
+    log_path = expand_config_path(args.gateway_log)
     if log_path.exists():
         print(tail_file(log_path))
 
@@ -1418,7 +1466,7 @@ def find_tokenless_adapter_dir():
     candidates = [
         os.environ.get("ANOLISA_TOKENLESS_ADAPTER_DIR", ""),
         "/usr/share/anolisa/adapters/tokenless",
-        os.path.expanduser("~/.local/share/anolisa/adapters/tokenless"),
+        str(expand_config_path("~/.local/share/anolisa/adapters/tokenless")),
     ]
     # Also try relative to the script's own location (source tree layout)
     script_dir = Path(__file__).resolve().parent
@@ -1614,7 +1662,7 @@ def parse_args():
     )
     parser.add_argument(
         "--gateway-log",
-        default=str(Path("~/.openclaw/setup-gateway-start.log").expanduser()),
+        default=str(Path("~/.openclaw/setup-gateway-start.log")),
     )
     parser.add_argument("--doctor-fix", action="store_true")
     parser.add_argument(

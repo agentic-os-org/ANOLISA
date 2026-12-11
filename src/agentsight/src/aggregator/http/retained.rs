@@ -144,6 +144,10 @@ impl HttpConnectionAggregator {
         if let Some(stream) = stream {
             retained.sse_bytes = stream.payload_retained_bytes();
         }
+        retained.pending_bytes += self
+            .pipelined
+            .get(id)
+            .map_or(0, super::pipelined::retained_bytes);
         retained.bytes = retained.pending_bytes
             + continuation
             + retained.metadata_bytes()

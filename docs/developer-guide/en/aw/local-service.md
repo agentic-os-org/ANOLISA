@@ -47,7 +47,7 @@ rm -r -- "$AW_DEMO_ROOT"
 
 Normal shutdown retains audit history and removes the owned socket. After a
 forced kill, AW reports a stale socket instead of deleting it automatically.
-Verify that the old service has stopped before removing its owned `aw.sock`;
+Verify that the old service has stopped before removing its owned `aw.sock` and `io.sock`;
 keep its lock and journal when retaining the service directory. Restarting
 creates a new service identity; historical records remain queryable without
 resuming or replaying old events.

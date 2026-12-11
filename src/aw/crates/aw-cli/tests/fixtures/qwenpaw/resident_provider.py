@@ -7,7 +7,7 @@ import sys
 
 root = Path(sys.argv[1])
 request = json.load(sys.stdin)
-reply = {"api_version": "aw-provider/v1alpha1", "request_id": request["request_id"], "status": "ok"}
+reply = {"api_version": "aw-provider/v1alpha2", "request_id": request["request_id"], "status": "ok"}
 if request["method"] == "describe":
     reply["operations"] = [
         {"name": "check", "events": ["input.submit", "tool.before"], "effects": ["observe", "block"]},

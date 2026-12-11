@@ -240,6 +240,17 @@ impl StepDelivery<'_> {
         output: Value,
         diagnostics: &mut dyn std::io::Write,
     ) -> Result<HookOutput> {
+        if output["assurance"] == "best_effort"
+            && self.on_error == "report"
+            && output["status"] == "error"
+            && output["failure_action"] == "report"
+        {
+            writeln!(
+                diagnostics,
+                "AW optional step failed; see the instance audit"
+            )?;
+            return Ok(adapter.reply(false));
+        }
         let replaces = event == "tool.after" && self.replaces_result;
         if let Some(reply) =
             replacement_failure(adapter_id, native, replaces, self.on_error, &output)

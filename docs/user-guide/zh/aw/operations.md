@@ -39,7 +39,7 @@ aw doctor --prefix "$AW_EXTENSION_PREFIX"
 1. 退出 Agent，用旧版 AW 和原配置停止服务。
 2. 备份配置与状态目录，通过原安装者升级 AW CLI 和后端，将新 Provider 包[安装](installation.md)到新的扩展目录。
 3. 用新路径生成配置，使用新的状态目录，验证实际工具调用。
-4. 保留旧安装和备份；回退时停止新服务，切回旧路径与配置。
+4. 保留旧安装和备份。切回旧版 CLI 前，先用新版 CLI 卸载新目录中的 Provider 扩展。旧版 CLI 会校验整个共享用户数据库，只要仍有 v1alpha2 记录，即使查询或卸载旧目录也会失败。移除这些记录后，停止新服务并切回旧路径与配置。需要保留新安装时，继续使用新版 CLI 或隔离它的包数据库。
 
 含 `.aw-packages` 的旧目录可以继续登记在同一个用户数据库中，同时向新目录安装。
 AW 保留旧记录和文件。检查新安装时使用 `--prefix "$AW_EXTENSION_PREFIX"`；
@@ -77,7 +77,7 @@ aw uninstall --prefix "$AW_EXTENSION_PREFIX" --keep-changed --yes
 | 配置修改未生效 | 退出 Agent，用原配置停止旧服务，再启动新配置 |
 | 配置或目录权限错误 | 使用当前用户拥有的私有目录，配置编辑避免符号链接 |
 | 服务协议不匹配 | 用旧二进制停止服务，再统一使用新 AW |
-| 强制退出后留下 socket | 确认原服务已退出，再移除它遗留的 `aw.sock`，保留 journal |
+| 强制退出后留下 socket | 确认原服务已退出，再移除它遗留的 `aw.sock` 和 `io.sock`，保留 journal |
 | `native_event_limit` | 重启 AW 管理的 Agent 实例；仅新建原生会话不会重置计数 |
 | 压缩统计为空 | 确认发生了受支持的工具调用，并检查录制设置 |
 

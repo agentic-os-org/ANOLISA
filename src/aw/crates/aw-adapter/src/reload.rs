@@ -37,6 +37,9 @@ pub struct ResultPolicy {
     step_tools: Vec<String>,
     /// Whether a failed check leaves the model without a verified replacement.
     pub replaces_result: bool,
+    /// Optional replacement faults preserve native output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub best_effort: bool,
 }
 
 impl From<&AdmittedStep> for ResultPolicy {
@@ -45,6 +48,7 @@ impl From<&AdmittedStep> for ResultPolicy {
             event_tools: step.event_tools.clone(),
             step_tools: step.step_tools.clone(),
             replaces_result: step.execution.replaces_result(),
+            best_effort: step.assurance.as_deref() == Some("best_effort"),
         }
     }
 }
@@ -81,6 +85,9 @@ impl ResultPolicy {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
+    /// All consumers accept a bounded argument projection for this result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional_tool_input: bool,
     /// Shared event budget, independent of the native bridge's transport ceiling.
     pub budget_ms: u64,
     /// Groups execute in order; steps within a group execute concurrently.
@@ -252,7 +259,12 @@ pub fn plan(document: &Value, target: &str, steps: &[AdmittedStep], event: &str)
         crate::adapters::hermes::validate_reload_submission(document, target)?;
     }
     let order = match adapter {
-        "qoder" if document["spec"]["agents"][target]["qoder"]["sequential"] == true => {
+        "qoder"
+            if document["spec"]["agents"][target]["qoder"]["sequential"] == true
+                || steps
+                    .iter()
+                    .any(|step| step.event == event && step.execution.replaces_result()) =>
+        {
             GroupOrder::Sequential
         }
         "qoder" => GroupOrder::Parallel,
@@ -293,6 +305,7 @@ pub fn plan(document: &Value, target: &str, steps: &[AdmittedStep], event: &str)
     let project_result = event == "tool.after"
         && profile(adapter).is_some_and(|p| p.reload_selection != ReloadSelection::None);
     Ok(Plan {
+        optional_tool_input: aw_core::routes::optional_tool_input(document, steps, event),
         budget_ms: scheduled.budget_ms,
         groups: scheduled
             .groups

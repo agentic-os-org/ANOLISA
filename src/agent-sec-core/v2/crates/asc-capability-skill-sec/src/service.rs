@@ -19,6 +19,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
+/// Authority established when the request was authorized; revalidated under the Skill lock.
+#[derive(Debug, Clone)]
+pub(crate) enum RootAccess {
+    /// The caller must still own the verified directory.
+    Owner(u32),
+    /// The caller must still hold read and search access at execution time.
+    Shared(crate::access::Caller),
+}
+
 /// Trusted mapping produced by the daemon's configured resolver, never decoded from RPC parameters.
 #[derive(Debug, Clone)]
 pub struct SkillRoot {
@@ -29,6 +38,7 @@ pub struct SkillRoot {
     file_identity: Option<(u64, u64)>,
     resolution_error: Option<String>,
     host_backed: bool,
+    access: Option<RootAccess>,
 }
 
 impl SkillRoot {
@@ -44,6 +54,7 @@ impl SkillRoot {
             file_identity: None,
             resolution_error: None,
             host_backed: true,
+            access: None,
         })
     }
 
@@ -59,6 +70,7 @@ impl SkillRoot {
             file_identity: None,
             resolution_error: None,
             host_backed: false,
+            access: None,
         })
     }
     /// Preserves a per-Skill resolver failure in aggregate results without reading the FUSE view.
@@ -69,6 +81,7 @@ impl SkillRoot {
             file_identity: None,
             resolution_error: Some(message),
             host_backed: false,
+            access: None,
         }
     }
 
@@ -80,6 +93,30 @@ impl SkillRoot {
         self.file_identity = Some((device, inode));
         self.open_verified()?;
         Ok(self)
+    }
+
+    /// Pins the direct directory whose ownership authorized this request.
+    ///
+    /// The returned handle is the object the caller's access was evaluated on; every later
+    /// operation reopens the path and rejects a replaced device or inode.
+    ///
+    /// # Errors
+    /// Rejects an unavailable mapping or unsafe traversal.
+    pub(crate) fn pin(&mut self) -> Result<Directory, SkillSecError> {
+        let directory = self.open_verified()?;
+        if self.file_identity.is_none() {
+            let meta = directory
+                .file
+                .metadata()
+                .map_err(|e| io_error(&self.io_dir, e))?;
+            self.file_identity = Some((meta.dev(), meta.ino()));
+        }
+        Ok(directory)
+    }
+
+    /// Whether this root is the host directory itself rather than an authenticated mount view.
+    pub(crate) fn host_backed(&self) -> bool {
+        self.host_backed
     }
 
     pub(crate) fn open_verified(&self) -> Result<Directory, SkillSecError> {
@@ -117,6 +154,49 @@ impl SkillRoot {
             self.open_verified()?;
         }
         Ok(())
+    }
+
+    /// Records the authority the request was authorized with so execution can recheck it.
+    pub(crate) fn authorize(&mut self, access: RootAccess) {
+        self.access = Some(access);
+    }
+
+    /// Re-evaluates the carried authority on the verified directory after the lock wait.
+    ///
+    /// The check must run on the descriptor every operation consumes, so an ownership
+    /// transfer or revoked shared access during the queue denies before any I/O or state
+    /// change rather than relying on the earlier preparation verdict.
+    ///
+    /// # Errors
+    /// Denies a directory that is no longer owned or accessible, and propagates descriptor
+    /// or deadline failures.
+    pub(crate) fn revalidate(
+        &self,
+        directory: &Directory,
+        deadline: Instant,
+    ) -> Result<(), SkillSecError> {
+        match &self.access {
+            None => Ok(()),
+            Some(RootAccess::Owner(uid)) => {
+                let owner = directory
+                    .file
+                    .metadata()
+                    .map_err(|e| io_error(&self.io_dir, e))?
+                    .uid();
+                if owner == *uid {
+                    Ok(())
+                } else {
+                    Err(SkillSecError::OwnershipDenied(self.identity.clone()))
+                }
+            }
+            Some(RootAccess::Shared(caller)) => {
+                if crate::access::readable(directory, caller, deadline)? {
+                    Ok(())
+                } else {
+                    Err(SkillSecError::OwnershipDenied(self.identity.clone()))
+                }
+            }
+        }
     }
 }
 
@@ -550,7 +630,9 @@ impl SkillSecService {
     ) -> Result<T, SkillSecError> {
         let lock = self.skill_lock(&root.identity)?;
         let _guard = timed_lock(&lock, deadline)?;
+        check_deadline(deadline)?;
         let directory = root.open_verified()?;
+        root.revalidate(&directory, deadline)?;
         operation(&directory)
     }
 

@@ -16,6 +16,7 @@ const {
   fetchInterruptions,
   fetchInterruptionStats,
   fetchLatencyMetrics,
+  fetchReuseSessions,
   fetchSecurityCase,
   fetchSecurityStatus,
   fetchStorageStatus,
@@ -24,6 +25,7 @@ const {
   resolveInterruption,
   restartAgentHealth,
   reviewSecurityCase,
+  runReuseJudgements,
   saveStorageLimit,
   semanticSearchSessions,
 } = require(process.env.AGENTSIGHT_API_CLIENT_BUILD);
@@ -1152,4 +1154,39 @@ test('fillModelBuckets accumulates per-model totals when multiple buckets map to
     model: 'qwen',
     total_tokens: 470,
   });
+});
+
+test('fetchReuseSessions and runReuseJudgements forward optional AbortSignal to fetch', async () => {
+  const captured = [];
+  global.fetch = async (url, init) => {
+    captured.push({ url: String(url), init });
+    return new Response(JSON.stringify({ sessions: [], examined: 1, judged: 1 }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const controller = new AbortController();
+  await fetchReuseSessions(
+    { label: 'unknown', confirmState: 'unconfirmed', limit: 200 },
+    { signal: controller.signal },
+  );
+  await fetchReuseSessions({ limit: 50 });
+  await runReuseJudgements({ sessionIds: ['s-1'], limit: 1 }, { signal: controller.signal });
+  await runReuseJudgements({ sessionIds: ['s-2'] });
+
+  const sessionsUrl = new URL(captured[0].url);
+  assert.equal(sessionsUrl.pathname, '/api/reuse/sessions');
+  assert.equal(sessionsUrl.searchParams.get('label'), 'unknown');
+  assert.equal(sessionsUrl.searchParams.get('confirm_state'), 'unconfirmed');
+  assert.equal(sessionsUrl.searchParams.get('limit'), '200');
+  assert.equal(captured[0].init.signal, controller.signal);
+  assert.equal('signal' in captured[1].init, false);
+
+  const judgeUrl = new URL(captured[2].url);
+  assert.equal(judgeUrl.pathname, '/api/reuse/judge');
+  assert.equal(captured[2].init.method, 'POST');
+  assert.deepEqual(JSON.parse(captured[2].init.body), { session_ids: ['s-1'], limit: 1 });
+  assert.equal(captured[2].init.signal, controller.signal);
+  assert.equal('signal' in captured[3].init, false);
 });

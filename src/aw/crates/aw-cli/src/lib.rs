@@ -3,6 +3,7 @@
 mod audit_export;
 mod cli;
 mod command;
+mod configuration;
 mod output;
 mod package;
 
@@ -41,12 +42,16 @@ fn runtime(command: &str, args: &cli::Arguments) -> cli::Result<cli::Exit> {
         install_stop_signals()?;
     }
     if command == "inspect" {
-        args.check(&["--config", "--json"], false)?;
+        args.check(&["--config", "--binding", "--json"], false)?;
         let config = PathBuf::from(args.required("--config")?);
         if !config.is_absolute() || !args.flags.contains_key("--json") {
             return Err("inspect requires --config ABS_FILE --json".into());
         }
-        let bytes = cli::read_file(config, aw_config::MAX_DOCUMENT_BYTES)?;
+        let bytes = configuration::load(
+            &config,
+            args.flags.get("--binding").map(std::path::Path::new),
+        )?
+        .bytes;
         let context = aw_host::ProcessContext {
             cwd: std::env::current_dir()?,
             environment: std::env::vars_os().collect(),
@@ -81,8 +86,8 @@ fn runtime(command: &str, args: &cli::Arguments) -> cli::Result<cli::Exit> {
     }
     let flags = &args.flags;
     let allowed: &[&str] = match command {
-        "serve" => &["--config", "--state-dir"],
-        "status" | "stop" => &["--socket", "--config"],
+        "serve" => &["--config", "--state-dir", "--binding"],
+        "status" | "stop" => &["--socket", "--config", "--binding"],
         "request" => &["--socket", "--timeout-ms"],
         _ => return Err("unknown command".into()),
     };
@@ -90,13 +95,18 @@ fn runtime(command: &str, args: &cli::Arguments) -> cli::Result<cli::Exit> {
     let required = |name: &str| args.required(name);
     match command {
         "serve" => {
-            let mut bytes = Vec::new();
-            std::fs::File::open(required("--config")?)?
-                .take(4 * 1024 * 1024 + 1)
-                .read_to_end(&mut bytes)?;
+            let bytes = configuration::load(
+                std::path::Path::new(required("--config")?),
+                flags.get("--binding").map(std::path::Path::new),
+            )?
+            .bytes;
             let server = Server::bind(bytes, PathBuf::from(required("--state-dir")?))?;
             install_stop_signals()?;
             eprintln!("AW service listening on {}", server.socket_path().display());
+            eprintln!(
+                "AW semantic endpoint {}",
+                server.semantic_socket_path().display()
+            );
             server.run(&STOP)?;
         }
         _ => {

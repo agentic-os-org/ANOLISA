@@ -78,7 +78,8 @@ $SUDO_CMD yum install -y \
     pahole perl python3 python3-devel \
     git ccache dwarves wget curl kmod \
     > /dev/null 2>&1 || {
-    echo -e "  ${YELLOW}⚠${NC} Some packages may have failed to install"
+    echo -e "  ${RED}✗${NC} Failed to install common packages" >&2
+    exit 1
 }
 echo -e "  ${GREEN}✓${NC} Common packages installed"
 echo ""

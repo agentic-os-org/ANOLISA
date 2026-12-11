@@ -13,7 +13,7 @@ AW 框架与协议库留在 `../src/aw/crates/`。
 ## 协作与分发
 
 收录到本仓库的实现使用 `providers/<provider>/`。Provider 也可以在独立仓库开发、
-单独安装，通过 stdio 实现 `aw-provider/v1alpha1`，由配置中的 `transport.argv`
+单独安装，通过 stdio 实现 `aw-provider/v1alpha2`，由配置中的 `transport.argv`
 指定程序。运行时接入不依赖 Cargo 包名或源码目录。
 
 提交 Provider 时一并提供以下内容。
@@ -37,7 +37,7 @@ distribution 的 `make -C distribution aw-packages VERSION=0.2.4 COMPONENTS='cor
 `distribution/packaging/aw/` 中的普通脚本构建独立 core、sec-core Provider、Tokenless Provider 归档。新增目录不会自动加入安装包；
 独立 Provider 自带安装方式。若要纳入统一分发，还需补包清单、构建安装逻辑及生命周期测试。
 
-AW 的本地 raw 扩展安装器只接受声明 `aw-provider/v1alpha1` 的新 `package.json`
+AW 的本地 raw 扩展安装器只接受声明 `aw-provider/v1alpha2` 的新 `package.json`
 bundle，拒绝 `manifest.json`、core 和普通后端 bundle。运行 Provider 不要求使用这个安装器
 或其数据库：在 `transport.argv` 中配置已安装的程序即可。以 RPM 交付 Provider
 时，应声明后端 core 依赖并保留原生管理权；后端 owner 交付后端程序与服务。

@@ -85,6 +85,21 @@ pub enum Error {
     Invalid(&'static str),
 }
 
+impl Error {
+    /// Whether Provider discovery reported a process protocol mismatch.
+    pub fn provider_version_mismatch(&self) -> bool {
+        match self {
+            Self::Protocol(aw_provider::Error::VersionMismatch) => true,
+            Self::Call(call) => matches!(
+                call.failure,
+                Failure::Protocol(aw_provider::Error::VersionMismatch)
+            ),
+            Self::Preparation(preparation) => preparation.cause.provider_version_mismatch(),
+            _ => false,
+        }
+    }
+}
+
 impl From<AdmissionError> for Error {
     fn from(error: AdmissionError) -> Self {
         match error {
@@ -120,6 +135,7 @@ pub struct PreparedProviders {
     providers: BTreeMap<String, Provider>,
     evidence: BTreeMap<String, ProviderEvidence>,
     preparation: Vec<CallRecord>,
+    degraded: Vec<CallFailure>,
     _package_leases: PackageLeases,
 }
 
@@ -169,10 +185,16 @@ pub struct Host {
     protocol: Protocol,
     providers: BTreeMap<String, Provider>,
     preparation: Vec<CallRecord>,
+    degraded: Vec<CallFailure>,
     _package_leases: PackageLeases,
 }
 
 impl Host {
+    /// Failed optional discovery exchanges omitted from the admitted routes.
+    pub fn degraded_preparation(&self) -> &[CallFailure] {
+        &self.degraded
+    }
+
     /// Discover and validate structured Providers required by a preflighted candidate.
     ///
     /// Uses the candidate's already-validated configuration and step requirements
@@ -180,8 +202,8 @@ impl Host {
     /// and `validate_config` once; boolean hooks and native commands skip discovery.
     ///
     /// # Errors
-    /// Rejects invalid local context, package lease conflicts, and any failed,
-    /// cancelled, or expired exchange. Completed exchanges before a discovery failure
+    /// Rejects invalid local context, package lease conflicts, failed mandatory
+    /// discovery, unconfirmed cleanup, cancellation, and expired admission deadlines. Completed exchanges before a discovery failure
     /// are retained in [`Error::Preparation`] while managed package leases are released.
     pub fn discover(
         candidate: &PolicyCandidate,
@@ -196,17 +218,43 @@ impl Host {
         let protocol = Protocol::new()?;
         let document = candidate.configuration().as_value();
         let mut needed = BTreeSet::new();
+        let mut mandatory = BTreeSet::new();
         for step in candidate.requirements() {
             needed.insert(step.provider.as_str());
             let configured = decision::step_configuration(document, step)?;
             needed.extend(decision::route_providers(configured));
+            mandatory.extend(decision::route_providers(configured));
+            if step.assurance.as_deref() != Some("best_effort") {
+                mandatory.insert(step.provider.as_str());
+            }
         }
         let mut providers = BTreeMap::new();
+        let mut references = Vec::new();
+        let mut degraded = Vec::new();
         for id in needed {
-            providers.insert(
-                id.to_owned(),
-                provider(&document["spec"]["providers"][id], &context)?,
-            );
+            let mut provider = provider(&document["spec"]["providers"][id], &context)?;
+            match provider.command.package_references() {
+                Ok(paths) => references.extend(paths),
+                Err(error @ aw_exec::LeaseError::Executable(_))
+                    if !mandatory.contains(id) && !provider.native && !provider.hook =>
+                {
+                    degraded.push(CallFailure {
+                        record: call_record(
+                            candidate.revision(),
+                            candidate.target(),
+                            id,
+                            Method::Describe,
+                        )?,
+                        failure: Failure::Transport(aw_exec::Error::Io {
+                            operation: "resolve executable",
+                            source: std::io::Error::new(std::io::ErrorKind::NotFound, error),
+                        }),
+                    });
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            providers.insert(id.to_owned(), provider);
         }
         if providers
             .values()
@@ -214,9 +262,8 @@ impl Host {
         {
             protocol.validate_cwd(&context.cwd)?;
         }
-        let package_leases =
-            PackageLeases::acquire(providers.values_mut().map(|provider| &mut provider.command))?;
         check(deadline, cancelled)?;
+        let package_leases = PackageLeases::for_paths(references)?;
         let mut prepared = PreparedProviders {
             revision: candidate.revision().to_owned(),
             target: candidate.target().to_owned(),
@@ -225,9 +272,10 @@ impl Host {
             providers,
             evidence: BTreeMap::new(),
             preparation: Vec::new(),
+            degraded,
             _package_leases: package_leases,
         };
-        if let Err(cause) = prepared.discover_providers(deadline, cancelled) {
+        if let Err(cause) = prepared.discover_providers(&mandatory, deadline, cancelled) {
             return Err(Error::Preparation(Box::new(PreparationFailure {
                 completed: prepared.preparation,
                 cause,
@@ -270,6 +318,7 @@ impl Host {
             protocol: prepared.protocol,
             providers: prepared.providers,
             preparation: prepared.preparation,
+            degraded: prepared.degraded,
             _package_leases: prepared._package_leases,
         })
     }
@@ -358,16 +407,9 @@ impl Host {
         step_id: Option<&str>,
     ) -> Result<CallRecord, Error> {
         Ok(CallRecord {
-            config_revision: self.revision().to_owned(),
-            binding_id: self.target().to_owned(),
-            provider: provider.into(),
-            request_id: identifier()?,
-            method,
             event_id: event_id.map(str::to_owned),
             step_id: step_id.map(str::to_owned),
-            elapsed: Duration::ZERO,
-            provider_execution_failed: false,
-            process: None,
+            ..call_record(self.revision(), self.target(), provider, method)?
         })
     }
 
@@ -390,27 +432,17 @@ impl Host {
 impl PreparedProviders {
     fn discover_providers(
         &mut self,
+        mandatory: &BTreeSet<&str>,
         deadline: Instant,
         cancelled: &AtomicBool,
     ) -> Result<(), Error> {
-        for (name, provider) in &self.providers {
+        'providers: for (name, provider) in &self.providers {
             if provider.native || provider.hook {
                 continue;
             }
             let mut replies = Vec::new();
             for method in [Method::Describe, Method::ValidateConfig] {
-                let record = CallRecord {
-                    config_revision: self.revision.clone(),
-                    binding_id: self.target.clone(),
-                    provider: name.clone(),
-                    request_id: identifier()?,
-                    method,
-                    event_id: None,
-                    step_id: None,
-                    elapsed: Duration::ZERO,
-                    provider_execution_failed: false,
-                    process: None,
-                };
+                let record = call_record(&self.revision, &self.target, name, method)?;
                 let request_id = record.request_id.clone();
                 let transport = Transport {
                     protocol: &self.protocol,
@@ -432,10 +464,21 @@ impl PreparedProviders {
                         replies.push(reply);
                     }
                     Err(failure) => {
-                        return Err(Error::Call(Box::new(CallFailure {
+                        let call = CallFailure {
                             record: exchange.record,
                             failure,
-                        })))
+                        };
+                        if mandatory.contains(name.as_str())
+                            || matches!(
+                                call.failure,
+                                Failure::Transport(aw_exec::Error::Cleanup { .. })
+                            )
+                            || check(deadline, cancelled).is_err()
+                        {
+                            return Err(Error::Call(Box::new(call)));
+                        }
+                        self.degraded.push(call);
+                        continue 'providers;
                     }
                 }
             }
@@ -456,6 +499,26 @@ impl PreparedProviders {
         check(deadline, cancelled)?;
         Ok(())
     }
+}
+
+fn call_record(
+    revision: &str,
+    target: &str,
+    name: &str,
+    method: Method,
+) -> Result<CallRecord, Error> {
+    Ok(CallRecord {
+        config_revision: revision.to_owned(),
+        binding_id: target.to_owned(),
+        provider: name.to_owned(),
+        request_id: identifier()?,
+        method,
+        event_id: None,
+        step_id: None,
+        elapsed: Duration::ZERO,
+        provider_execution_failed: false,
+        process: None,
+    })
 }
 
 fn same_capabilities(left: &AdapterCapabilities, right: &AdapterCapabilities) -> bool {

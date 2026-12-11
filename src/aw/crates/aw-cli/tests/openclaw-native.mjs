@@ -101,7 +101,7 @@ test('native approval presentation and final tool input follow independent owner
   const cases = [
     { name: 'rewrite before approval', expected: rewritten },
     { name: 'approval before rewrite', approvalFirst: true, expected: original },
-    { name: 'intervening writer', laterWriter: true, expected: { ...original, command: 'later' } },
+    { name: 'intervening writer', laterWriter: true },
     { name: 'tool finalizer', finalizer: true, expected: { ...rewritten, command: 'finalized' } },
     { name: 'cooperating presenter', shareInput: true, expected: rewritten },
     { name: 'native denial', denied: true },
@@ -123,6 +123,8 @@ test('native approval presentation and final tool input follow independent owner
     if (sample.laterWriter) hooks.push({ hookName: 'before_tool_call', pluginId: 'fixture-writer',
       priority: -10, handler: () => ({ params: { command: 'later' } }) });
     initialize({ ...f.registry, typedHooks: hooks });
+    for (const hook of f.registry.typedHooks.filter(hook => hook.hookName === 'gateway_start'))
+      await hook.handler({}, {});
     const unsubscribe = broker.subscribe(({ event, payload }) => {
       if (event !== 'plugin.approval.requested') return;
       shown.push(JSON.parse(payload.request.description));
@@ -138,10 +140,15 @@ test('native approval presentation and final tool input follow independent owner
         },
       }, { sessionId: 'fixture-session', runId: sample.name }, { emitDiagnostics: false });
       const execution = tool.execute('fixture-echo', { ...original });
+      let outcome;
       if (sample.denied) await assert.rejects(execution, /Denied by user/);
-      else await execution;
-      assert.deepEqual(shown, [sample.shareInput ? rewritten : original], sample.name);
-      assert.deepEqual(executed, sample.denied ? [] : [sample.expected], sample.name);
+      else outcome = await execution;
+      assert.deepEqual(shown, sample.laterWriter ? [] : [sample.shareInput ? rewritten : original], sample.name);
+      assert.deepEqual(executed, sample.denied || sample.laterWriter ? [] : [sample.expected], sample.name);
+      if (sample.laterWriter) {
+        assert.equal(outcome.details.status, 'blocked', sample.name);
+        assert.match(outcome.details.reason, /changed after AW/);
+      }
     } finally { unsubscribe(); }
   }
 });

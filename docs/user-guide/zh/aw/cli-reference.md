@@ -146,6 +146,7 @@ AW 可按需启动本地服务；Agent 退出后，服务可能保留供后续�
 | `--openclaw ABS_FILE` | 未提供 `--qoder` 时必填；要求 `--node` | 可读的 OpenClaw 入口文件 |
 | `--provider none\|command` | 默认 `none` | 不调用 Provider，或生成布尔命令规则 |
 | `--template ABS_FILE` | 可选；与 `--provider` 互斥 | 发行方或 Provider 提供的显式配置模板 |
+| `--short` | 默认关闭 | 写入 `aw/v1alpha2` 能力策略和同目录生成的部署绑定；自定义命令规则保留 v1alpha1 |
 | `--template-var NAME=VALUE` | 可重复；要求 `--template` | 字面模板变量，名称不得重复；`PREFIX` 与 `STATE` 由 AW 提供 |
 | `--check ABS_PROGRAM` | `--provider command` 模式必填 | 布尔命令规则的可执行程序 |
 | `--effect block\|observe` | `--provider command` 模式必填 | 命令返回 `true` 时的效果 |
@@ -165,6 +166,7 @@ AW 可按需启动本地服务；Agent 退出后，服务可能保留供后续�
 | --- | --- | --- |
 | `--config FILE` | 必填 | 待校验配置 |
 | `--against BASELINE_FILE` | 可选 | 同时检查改动是否属于允许的策略更新范围 |
+| `--binding FILE` | 可选；默认使用同目录 `.deployment.json` | 展开 `aw/v1alpha2` 候选所需的目标和 Provider 绑定 |
 | 共用输出选项 | 可选 | 见[输出选项](#输出选项) |
 
 校验只检查配置和离线更新范围，不确认原生就绪状态、不启用策略。此命令允许相对配置路径。
@@ -179,7 +181,9 @@ AW 可按需启动本地服务；Agent 退出后，服务可能保留供后续�
 
 ### `aw config descriptor`
 
-要求 `--config FILE --agent TARGET --profile PROFILE`。支持
+要求 `--config FILE --agent TARGET --profile PROFILE`。可选
+`--write-config ABS_FILE` 将精确有效 JSON 写为新的私有文件，供 SDK 注册使用；
+短策略的 SDK 配置输入应指向该文件。支持
 `qoder-public-hooks`、`qwenpaw-installed-native-hooks`、`hermes-installed-native-hooks`、`claude-resident-hooks` 和
 `pi-worker-hooks` 四种 Profile。
 输出 `aw-deployment/v1alpha1` JSON Descriptor，无需 `--json`。输入沿用
@@ -202,14 +206,22 @@ AW CLI、Service 和 SDK，并重新生成既有 Descriptor。旧 Descriptor 可
 | 参数 | 必填 / 默认值 | 含义 |
 | --- | --- | --- |
 | `--config ABS_FILE` | 必填 | 已有私有配置 |
+| `--agent TARGET` | 可选 | 显示一个绑定目标的有效 Hook requirements 和 revision；与其他选择条件互斥 |
+| `--binding FILE` | 可选 | 使用指定目标和 Provider 绑定展开短策略 |
 | `--provider NAME` | 可选 | 选择 Provider，与 `--event` 互斥 |
 | `--event EVENT` | 可选 | 选择事件 |
 | `--id ID` | 可选；要求 `--event` | 选择事件内的 Hook 步骤 |
 | `--sdk-target ADAPTER[/TARGET]` | 可选，与 Provider、事件、Hook 选择互斥 | 打印使用该 Adapter 的唯一目标或具名目标的 SDK 启动设置 |
 
-按 Adapter 查询会返回目标名、服务套接字和状态目录、输入标志及 `target_requires_service`。找不到唯一匹配目标时返回 `{"target":null}`。服务标志反映当前目标的策略要求，Adapter 本身也可要求服务必须在线。
+按 Adapter 查询会返回目标名、语义端点 `endpoint`（`io.sock`）、输入标志及 `target_requires_service`。两个 daemon 路径均为 `auto` 时，端点由运行时位置决定，查询返回 `null`。找不到唯一匹配目标时返回 `{"target":null}`。服务标志反映当前目标的策略要求，Adapter 本身也可要求服务必须在线。
 
-不提供选择条件时，以 JSON 打印完整配置。输出包含 Provider 私有值，分享前先检查。
+不提供选择条件时，以 JSON 打印完整配置。短策略显示展开后的 `aw/v1alpha1`
+配置。输出包含 Provider 私有值，分享前先检查。
+
+加载短策略的运行和检查命令，包括 `run`、`plan`、`connect`、`instance setup`、
+`instance prepare`、`update`、`service` 和 `inspect`，均接受 `--binding FILE`。
+省略时使用策略同目录的 `.deployment.json`。`aw config descriptor` 接受相同选项。
+既有 v1alpha1 输入和配置编辑命令保持不变。
 
 ### 配置编辑命令
 
@@ -267,7 +279,7 @@ AW CLI、Service 和 SDK，并重新生成既有 Descriptor。旧 Descriptor 可
 
 ## 本地 Provider 扩展
 
-这些命令管理本地解压的 Provider 扩展，要求 `package.json` 声明 `aw-provider/v1alpha1`。不接受 AW 核心、后端软件、`manifest.json` 包、URL 或 RPM/DEB 包。通过其他管理器安装的软件继续归原管理器所有。
+这些命令管理本地解压的 Provider 扩展，要求 `package.json` 声明 `aw-provider/v1alpha2`。不接受 AW 核心、后端软件、`manifest.json` 包、URL 或 RPM/DEB 包。通过其他管理器安装的软件继续归原管理器所有。
 
 ### `aw install`
 

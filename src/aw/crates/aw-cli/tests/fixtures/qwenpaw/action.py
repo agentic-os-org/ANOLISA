@@ -11,7 +11,7 @@ root, protocol, label = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 raw = sys.stdin.buffer.read()
 request = json.loads(raw)
 if protocol == "provider":
-    reply = {"api_version": "aw-provider/v1alpha1", "request_id": request["request_id"], "status": "ok"}
+    reply = {"api_version": "aw-provider/v1alpha2", "request_id": request["request_id"], "status": "ok"}
     if request["method"] == "describe":
         reply["operations"] = [
             {"name": "check", "events": ["tool.before"], "effects": ["observe", "block"]},

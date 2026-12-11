@@ -87,6 +87,8 @@ test(
       endpoint: service.endpoint,
       target: "app",
       availability: "required",
+      // Registration probes a real Provider process before the approval scenario starts.
+      timeoutMs: 5000,
       install: () => true,
       capabilities: {
         adapter: "sdk",

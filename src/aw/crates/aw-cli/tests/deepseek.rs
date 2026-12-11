@@ -43,7 +43,7 @@ fn setup(f: &Fixture, mode: &str) -> Value {
     let mut document = f.document();
     document["spec"]["agents"] = json!({"dsh":{"adapter":"deepseek-harness",
         "argv":[executable, "--profile", "headless", "task"]}});
-    document["spec"]["providers"] = json!({"policy":{"protocol":"aw-provider/v1alpha1",
+    document["spec"]["providers"] = json!({"policy":{"protocol":"aw-provider/v1alpha2",
         "config":{}, "timeout_ms":1000, "max_output_bytes":65536,
         "transport":{"type":"stdio", "location":"agent", "argv":[f.python, fixture.join("policy.py"), f.root, mode]}}});
     document["spec"]["events"] = json!({

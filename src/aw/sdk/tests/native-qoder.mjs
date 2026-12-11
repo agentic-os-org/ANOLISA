@@ -37,7 +37,7 @@ const config = {
   },
 };
 config.spec.providers.policy = {
-  protocol: "aw-provider/v1alpha1",
+  protocol: "aw-provider/v1alpha2",
   config: { deny_file: root + "/deny" },
   transport: {
     type: "stdio",

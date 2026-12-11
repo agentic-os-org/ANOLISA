@@ -12,7 +12,7 @@ mod projection;
 mod report;
 
 #[cfg(target_os = "linux")]
-pub use launch::{Launch, exec, exec_best_effort, open_status_pipe};
+pub use launch::{Launch, ProbeReport, exec, exec_best_effort, open_status_pipe, probe};
 #[cfg(target_os = "linux")]
 pub use report::{
     Decision, Diagnostic, DiagnosticKind, FailureStage, Installation, KernelLimitation, Mode,
@@ -43,6 +43,20 @@ pub enum LandlockError {
     #[cfg(target_os = "linux")]
     #[error("cannot fully enforce Landlock ruleset: {0}")]
     Kernel(String),
+    /// Querying the kernel's Landlock ABI failed.
+    #[cfg(target_os = "linux")]
+    #[error("cannot fully enforce Landlock ruleset: {message}")]
+    AbiQuery {
+        /// Description of the observed Landlock status.
+        message: &'static str,
+        /// Error returned by the ABI query syscall.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A Landlock operation failed while preparing or applying the ruleset.
+    #[cfg(target_os = "linux")]
+    #[error("cannot fully enforce Landlock ruleset: {0}")]
+    Ruleset(#[from] landlock::RulesetError),
     /// A filesystem or process-control operation failed.
     #[cfg(target_os = "linux")]
     #[error(transparent)]

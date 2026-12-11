@@ -18,7 +18,7 @@ See the [user guide](../../../../user-guide/en/aw/security.md) for installation 
 Install sec-core using the [sec-core guide](../../../../user-guide/en/agent-sec-core/index.md).
 Scans on either transport require an accessible, running Rust V2 sec-core daemon (`--socket`).
 `--transport daemon` connects directly over its Unix socket without `agent-sec-cli`,
-except for `check_skill`. `--transport cli` (default) and `check_skill` also require
+except for `check_skill` and `sandbox_bash`. `--transport cli` (default) and `check_skill` also require
 the Rust V2 CLI (`--cli`) supporting `--socket`, `--timeout-ms` and
 `scan-code --code --language --mode`. Check the deployed CLI's help; the legacy
 Python CLI is not certified by this bridge. AW adds no command or dependency to sec-core.
@@ -40,7 +40,7 @@ aw-provider-sec-core [--transport cli|daemon] [--cli ABSOLUTE_PATH] --socket ABS
 `--transport` selects `cli` (default) or `daemon`. `--socket` selects the existing
 daemon Unix socket and is always required and absolute. `--cli` selects the public
 `agent-sec-cli` executable as an absolute path; it is required for `--transport cli`
-and optional for `--transport daemon` unless the policy calls `check_skill`.
+and optional for `--transport daemon` unless the policy calls `check_skill` or `sandbox_bash`.
 `--help` prints usage.
 The process reads one EOF-terminated AW Provider JSON request on stdin and writes
 one response on stdout. It is normally launched by the Host, not interactively.
@@ -75,8 +75,15 @@ session.start:
     - {id: bind, provider: security, operation: bind_session, effects: [observe], on_error: report}
 ```
 
-The registry has version `aw-sec-session-registry/v1alpha1`, a `next_slot`
-counter starting at 1 and a `sessions` object keyed by canonical session ID.
+The registry has version `aw-sec-session-registry/v1alpha2`, a `next_slot`
+counter starting at 1 and a `sessions` object keyed by the admitted root instance
+from `identity.instance.instance_id` and native session ID. The key joins these
+IDs with a NUL separator, encoded as `\u0000` in JSON. Callback scopes do not
+create additional session rows. An existing bare session key remains attached to
+its original recorded instance. The Provider reads `v1alpha1` history and writes
+`v1alpha2` after the next change; older binaries reject that new snapshot during
+rollback. Drain active sessions before upgrading or rolling back and retain the
+allocation history.
 An entry contains `slot`, Host-bound `cwd`, `adapter`, `binding_id`,
 `instance_id` and `active`. Starts return `session_bound`. Repeating the
 same active binding returns the same slot. Conflicting metadata or re-opening a
@@ -92,7 +99,7 @@ for the other start steps when reconciling a lost binding reply. Exhausting u32 
 
 Writers serialize on the adjacent `.lock` file and publish a synced replacement
 by rename. Registry and lock must be regular owner-only files (mode `0600`).
-Keep the registry and all session IDs unique within the consumer's deployment.
+Use a private registry for the consumer's deployment.
 Retain the allocation history until all producers, inherited tasks and kernel
 policies using this registry have drained, including across restarts.
 
@@ -100,7 +107,10 @@ Local binding works with `--transport daemon --socket /run/agent-sec-core/daemon
 even before daemon startup. Setting `notify_daemon: true` requires a backend
 implementing the V2 method `session.bind`. Its parameters contain `version`
 (the registry version), `session_id` and the full `binding` with desired
-`active` state. The daemon must acknowledge durable application with a V2
+`active` state. The backend session ID is the stable
+`identity.session.binding_generation`, shared by lifecycle and tool callbacks
+across task scopes. The
+daemon must acknowledge durable application with a V2
 success envelope and accept identical retries. A new slot stays reserved with
 `pending: true, active: false` until acknowledgement. Retirement makes the
 entry inactive before notification. RPC failures follow AW's reporting policy.
@@ -108,8 +118,7 @@ The Provider checks the remaining budget after the RPC and immediately before
 renaming each synced snapshot. Expiry before activation leaves a new session
 absent or pending. If the caller loses the reply after rename, replay the same
 event with the original ownership fields and epoch to reconcile the slot.
-A new application registration must use a fresh session ID if the original
-ownership cannot be re-established. The SDK requires an active slot for entry.
+A new application registration receives an independent binding for the same native session ID. The SDK requires an active slot for entry.
 
 The native layout and fork/inheritance responsibilities are defined in the
 [ABI header](../../../../../providers/agent-sec-core/include/tid_session_abi.h).
@@ -122,8 +131,9 @@ Use an acknowledged SDK Task with `availability: required`. On that Task, emit
 through `session.end`. Invoke the carrier inside the tool body after adopting
 `tool.before`, using the approved absolute file path. Keep the usual
 `tool.after` handling. The carrier checks local Task validity and the active
-registry row against the workspace, adapter, target, instance and epoch before
-calling the function. A missing or conflicting binding stops entry.
+registry row against the workspace, adapter, target, root registration instance
+and epoch before calling the function. The callback Task's scope ID remains
+separate from that root identity. A missing or conflicting binding stops entry.
 
 Use trusted application code in the host PID namespace. Set `pin` to the absolute
 path of the writable ABI map and `registry_path` or `registryPath` to the configured
@@ -183,7 +193,7 @@ The bridge still leaves daemon startup and shutdown to the external owner.
 aw-provider-sec-core --cli ABSOLUTE_PATH --socket ABSOLUTE_PATH --wait-for-backend
 ```
 
-Pass `--transport daemon` (default `cli`) to execute `scan_code`, `scan_prompt`, `scan_user_input`, `scan_tool_input`, `scan_tool_output`, and `check_final_tool_output` directly over the local sec-core V2 daemon socket (`SO_PEERCRED` UID 0 check, strict `DaemonRequest` / `TraceCarrierV1` `version: 1` framing, and zero retries). When `--transport daemon` is used without `--cli`, `describe` omits `check_skill` so Host preparation rejects `check_skill` policies at admission time; switch back to `--transport cli` to roll back.
+Pass `--transport daemon` (default `cli`) to execute `scan_code`, `scan_prompt`, `scan_user_input`, `scan_tool_input`, `scan_tool_output`, and `check_final_tool_output` directly over the local sec-core V2 daemon socket (`SO_PEERCRED` UID 0 check, strict `DaemonRequest` / `TraceCarrierV1` `version: 1` framing, and zero retries). When `--transport daemon` is used without `--cli`, `describe` omits `check_skill` and `sandbox_bash` so Host preparation rejects policies that require either operation at admission time; switch back to `--transport cli` to roll back.
 
 Discovery, configuration validation and `observe_tool` do not wait. A scan or
 Skill check waits only while the configured socket is absent, within the same
@@ -285,7 +295,8 @@ execution through `on_error: block`. Missing event identity is an input failure
 before selection. Scanner risks retain their separate `code_risk` result.
 Use `mode: observe` with `on_error: report` only for an explicit observation policy.
 
-The shipped templates use these exact names; all mappings select `/command`:
+The shipped code-scanning templates use the following names and select `/command`.
+For Shell execution, see the [Bash sandbox coverage by harness](../../../../user-guide/en/agent-sec-core/sandbox.md#sandbox-aw-bash-calls).
 
 | Template | Native selector | Provider mapping key |
 | --- | --- | --- |
@@ -318,7 +329,8 @@ The Provider's private `config` accepts:
 | `prompt` | Optional `{mode: observe\|block, scan_mode: fast}` for `scan_prompt` |
 | `pii` | Optional `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}`; input mode covers user/tool input; output mode covers tool results |
 | `skill` | Optional boolean, default `false`; enables `check_skill` |
-| `tools` | Up to 128 exact normalized code tool names; may be omitted when `skill`, `prompt` or `pii` is configured |
+| `bash_sandbox` | Exact Shell selectors from the step's `match.tools` for `sandbox_bash` |
+| `tools` | Up to 128 exact normalized code tool names. Optional when `skill`, `prompt`, `pii`, `session` or `bash_sandbox` is configured |
 | `tools.<name>.language` | `bash` or `python` |
 | `tools.<name>.input_pointer` | JSON Pointer into `event.tool.input`; the selected value must be a string |
 
@@ -339,6 +351,7 @@ with `on_error: report`.
 
 | Operation | Event | Result |
 | --- | --- | --- |
+| `sandbox_bash` | `tool.before` | Returns `replace_input` after authorization. When `block` is admitted, a tool or working directory outside the configured scope returns `block`. |
 | `scan_code` | `tool.before` | `ok: true, verdict: pass` → `observe/code_pass`; `warn` or `deny` → `observe/code_risk` or `block/code_risk`, according to `mode` |
 | `check_skill` | `tool.before`, `input.submit` | Valid signed content → `observe/skill_pass`; other completed trust states observe or block according to `mode` |
 | `observe_tool` | `tool.after` | `observe/tool_observed`; no scanner call |

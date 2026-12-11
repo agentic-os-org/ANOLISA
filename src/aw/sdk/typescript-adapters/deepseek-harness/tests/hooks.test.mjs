@@ -38,6 +38,21 @@ test("strict faults drain the remaining steps and take precedence over their rep
   assert.deepEqual(outcome, { aw_withheld: true });
 });
 
+test("output-only checks receive a bounded copy of large write arguments", async () => {
+  for (const assurance of ["enforce", "best_effort"]) {
+    const hooks = [{ event: "tool.after", step: "check", assurance, optional_tool_input: true }];
+    const args = { content: "x".repeat(1024 * 1024) };
+    const payload = { tool_call: { name: "write", input: args }, tool_response: { text: "written" } };
+    let received;
+    const outcome = await evaluate({ hooks, invoke(hook, frame) { received = frame; return {}; } },
+      "tool.after", payload);
+    assert.deepEqual(outcome, {});
+    assert.deepEqual(received.tool_call.input, { aw_input_omitted: true });
+    assert.deepEqual(received.tool_response, payload.tool_response);
+    assert.equal(payload.tool_call.input.content.length, 1024 * 1024);
+  }
+});
+
 test("a report-only observer failure preserves the approval step", async () => {
   const hooks = [
     { event: "tool.before", on_error: "report", step: "observe" },

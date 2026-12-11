@@ -474,6 +474,14 @@ For example, `concepts: ["parser, writer", "rust"]` contains two concepts, and
 `files: ["src/a,b.rs"]` contains one file reference. Commas, quotes and backslashes
 inside each single-line JSON string remain part of that entry.
 
+`recent_memories` and `memory_auto_created` order `created_at` timestamps by
+their actual time.
+Date-times without an offset are interpreted as UTC and can use `T` or a space
+between the date and time. A date without a time means midnight UTC. Entries
+without a usable date follow dated entries. Equal times are ordered by the
+original timestamp text in descending order, then by path in ascending order.
+The response includes the original `created_at` text.
+
 Import replaces ASCII control characters, including newlines, with spaces
 before storing frontmatter. Summary rankings reflect those normalized entries;
 control characters are not preserved by an AMA import round trip.
@@ -627,7 +635,8 @@ Every successful tool call appends a JSONL line to `<mount>/.anolisa/audit.log`;
 ### Config file
 
 Default location: `~/.anolisa/memory.toml`. The file is optional; Agent Memory
-uses built-in defaults when it is absent. All structs enable
+uses built-in defaults when it is absent. A file named with `--config` must
+exist: a missing explicit path fails at startup instead of using the defaults. All structs enable
 `serde(deny_unknown_fields)` — typos hard-fail at load, and so do
 out-of-range ranking parameters: `[memory.index].time_decay_lambda` must be
 a finite number ≥ 0 and `[memory.index].time_decay_alpha` a finite number

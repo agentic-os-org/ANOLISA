@@ -42,4 +42,15 @@ cosh-cli pkg search 'lib[0-9]*'
 
 `list --installed` 返回软件包名称和版本。搜索结果还会报告每个软件包是否已安装；后端无法提供时，搜索结果中的版本以及软件包列表中的架构或仓库字段可能省略。
 
+使用 Zypper 时，列表和搜索结果均不包含仓库初始化提示和表头，本地化表头也会被排除。
+返回的总数只统计软件包记录。
+
+包管理器的列表命令以错误状态退出时，`cosh-cli` 返回 `ok: false` 和 `PkgBackendError`，退出码为 `1`。
+错误包含后端退出状态及诊断信息，不会将部分输出作为成功的完整清单返回。
+查询成功但结果为空时，包括 Zypper 用退出码 `104` 表示无匹配的情况，
+仍返回 `ok: true` 和空列表，退出码为 `0`。
+
+Zypper 的退出码 `106` 表示部分仓库元数据被跳过。已安装软件包查询仍读取本地
+`@System` 数据，因此会成功返回软件包列表，包括空列表。
+
 常见错误包括 `PkgNotFound`、`PkgBackendError`、`UnsupportedDistro` 和 `PermissionDenied`。请根据响应中的 `error.hint` 采取下一步操作。路由详情见[支持的平台](../supported-distros.md)，响应封装见[输出格式](../output-format.md)。

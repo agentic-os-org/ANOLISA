@@ -86,7 +86,7 @@ pathlib.Path(sys.argv[sys.argv.index("--report") + 1]).write_text(
 
     let mut document = fixture.document();
     document["spec"]["providers"]["mock"] = json!({
-        "protocol": "aw-provider/v1alpha1",
+        "protocol": "aw-provider/v1alpha2",
         "transport": {
             "type": "stdio",
             "location": "agent",

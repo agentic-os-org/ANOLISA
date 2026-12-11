@@ -53,11 +53,14 @@ the real SDK initialization handshake accepts callbacks. AW observes or denies
 `PreToolUse`; `PostToolUse` and `PostToolUseFailure` both supply after observations.
 Denied tools do not produce a synthetic after. Existing hook vetoes and native
 permissions remain effective. Existing Python SDK pre-hook `updatedInput` and
-wrapped permission `updated_input` changes are denied. CLI-loaded settings and
-plugin Hooks run independently: they can rewrite ordinary tool arguments after
-AW's public `PreToolUse` check, and those final arguments are not checked again
-before execution. Before policies cover the input observed at that Hook only;
-applications requiring final-argument enforcement need another verified boundary.
+wrapped permission `updated_input` changes are denied. With an explicit `enforce` before policy, AW runs the Provider check and denies
+a guarded tool if a native settings `PreToolUse` matcher also covers it. The CLI
+runs both callbacks concurrently and exposes no final merged arguments. This
+includes logging-only hooks that match the guarded tool. AW retains startup matchers
+and checks effective settings again at invocation. Indeterminate native matchers
+or unavailable settings also deny the guarded tool. Other tools and
+output-only policies retain native settings behavior. Plugin hooks outside the
+effective settings and legacy before policies retain public-Hook coverage.
 When `tool.before` is active, nonempty
 `PermissionRequest` matchers are rejected before initialization; use supported
 `PreToolUse` or `can_use_tool` callbacks instead. Caller-specified

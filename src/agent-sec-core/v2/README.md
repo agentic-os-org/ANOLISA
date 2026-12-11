@@ -116,25 +116,10 @@ The current crates are:
 - `asc-pep-runtime`: command and path preparation, strict sandbox execution and
   installation-handshake supervision, plus upper-PEP authorization, approval and
   receipt handling for embedding applications.
-- `asc-landlock`: compile Cedar file rules and enforce them with Landlock
-  before the Linux `agent-sec-cli landlock` command starts the target.
-  The launcher probes the host ABI and selects the supported filesystem rights.
-  ABI 2 adds `REFER`, ABI 3 adds `TRUNCATE`, and ABI 5 adds device `IOCTL_DEV`.
-  Strict projection requires ABI 3 and rejects unenforceable file restrictions.
-  `--best-effort` also supports ABI 1–2 and reports the missing truncation control
-  and, on ABI 1, the restriction on cross-directory renames and hard links.
-  Both modes require complete installation of the selected kernel rules.
-  POSIX permissions and other LSMs govern metadata operations such as `chmod` and `chown`.
-
-  `agent-sec-cli landlock --check --policy policy.cedar -- PROGRAM` rehearses rule
-  installation and writes one JSON report to stdout without executing `PROGRAM`.
-  Check exits nonzero on rejection. `agent-sec-cli landlock --status-fd FD --policy policy.cedar -- PROGRAM`
-  emits the same versioned report on a separate inherited pipe that the caller
-  drains during launch. Each line is one JSON record. Read until EOF to receive
-  any subsequent exec failure. The target's exit status is passed through. In the
-  report, `projected` lists candidate allowances, `diagnostics` records Cedar
-  statement outcomes, and `installation` records whether the kernel installed
-  those rules. An `error.stage` identifies preparation, installation, or exec failure.
+- `asc-landlock`: apply static Cedar file policies before a Linux command starts.
+  The standalone CLI can probe the kernel and rehearse policy installation.
+  See the [standalone Landlock user guide](../../../docs/user-guide/en/agent-sec-core/landlock.md)
+  for commands, report fields and execution policy behavior.
 - `asc-pdp-runtime`: OS request evaluation over a combined Cedar policy set, advice
   handling and five-state decisions within the requested permissions.
   PAP supplies revision-pinned Sandbox statement selections to the daemon.

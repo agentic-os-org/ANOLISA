@@ -89,25 +89,7 @@ impl HookCommand {
                 prepare(permissions, runtime_permissions.as_deref(), mode, &client)
             }
             Self::Execute { decision_id } => {
-                let accepted = claim(&client, decision_id, ClaimPhase::Execute, None, None)?
-                    .authorization
-                    .ok_or_else(|| {
-                        SandboxError::Execution("authorization already consumed".into())
-                    })?;
-                let BackendSelection::LinuxSandbox(options) = accepted.execution.backend else {
-                    let error = "Cosh execution requires the accepted Linux sandbox backend";
-                    PepRuntime::report_failure(&accepted.decision, &client, error.into())?;
-                    return Err(SandboxError::Execution(error.into()));
-                };
-                let mut runtime =
-                    PepRuntime::new(LinuxSandboxBackend::installed()?.with_options(options));
-                let outcome = runtime.resume(accepted, &client, Some(&mut HostApproved))?;
-                if let Some(error) = outcome.receipt_error {
-                    return Err(SandboxError::Execution(format!(
-                        "execution completed but receipt failed; do not rerun: {error}"
-                    )));
-                }
-                exit_status(outcome.result)
+                execute_accepted(&client, decision_id, Some(&mut HostApproved))
             }
             Self::Finish { decision_id } => {
                 claim(&client, decision_id, ClaimPhase::Abandon, None, None)?;
@@ -117,7 +99,63 @@ impl HookCommand {
     }
 }
 
-fn claim(
+pub(super) fn execute_accepted(
+    client: &DaemonAuthorizationClient,
+    decision_id: &str,
+    host_approval: Option<&mut dyn ApprovalHandler>,
+) -> Result<u8, SandboxError> {
+    let phase = if host_approval.is_some() {
+        ClaimPhase::Execute
+    } else {
+        ClaimPhase::ExecuteShell
+    };
+    let mut accepted = claim(client, decision_id, phase, None, None)?
+        .authorization
+        .ok_or_else(|| SandboxError::Execution("authorization already consumed".into()))?;
+    let BackendSelection::LinuxSandbox(options) = accepted.execution.backend else {
+        let error = "handoff requires the accepted Linux sandbox backend";
+        PepRuntime::report_failure(&accepted.decision, client, error.into())?;
+        return Err(SandboxError::Execution(error.into()));
+    };
+    if phase == ClaimPhase::ExecuteShell {
+        if std::env::current_dir().ok().as_deref()
+            != Some(Path::new(&accepted.request.context.launch.cwd))
+        {
+            let error = "shell working directory does not match the authorized invocation";
+            PepRuntime::report_failure(&accepted.decision, client, error.into())?;
+            return Err(SandboxError::Execution(error.into()));
+        }
+        // Only the native tool knows its final child environment. Keep values local to the PEP.
+        accepted.execution.spec.launch.env = match super::target_environment() {
+            Ok(env) => env,
+            Err(error) => {
+                PepRuntime::report_failure(&accepted.decision, client, error.to_string())?;
+                return Err(error);
+            }
+        };
+    }
+    let backend = match LinuxSandboxBackend::installed() {
+        Ok(backend) => backend.with_options(options),
+        Err(error) => {
+            PepRuntime::report_failure(&accepted.decision, client, error.to_string())?;
+            return Err(error.into());
+        }
+    };
+    let backend = if host_approval.is_none() {
+        backend.with_socket_stdio_bridge()
+    } else {
+        backend
+    };
+    let outcome = PepRuntime::new(backend).resume(accepted, client, host_approval)?;
+    if let Some(error) = outcome.receipt_error {
+        return Err(SandboxError::Execution(format!(
+            "execution completed but receipt failed; do not rerun: {error}"
+        )));
+    }
+    exit_status(outcome.result)
+}
+
+pub(super) fn claim(
     client: &DaemonAuthorizationClient,
     id: &str,
     phase: ClaimPhase,

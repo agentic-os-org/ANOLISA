@@ -1,7 +1,8 @@
 //! Validate protocol-specific requirements while the configured Providers are available.
 
 use super::{
-    resolve_candidates, BadSrc, ResolveError, ResolvedHookPlan, SourceCapability, SourceKind,
+    resolve_candidates, BadSrc, CoverageGapReason, HookPointCapability, ResolveError,
+    ResolvedHookPlan, SelectedSource, SourceCapability, SourceKind, ERR_ACT, ERR_EFF, ERR_EVT,
     ERR_SRC_ADAPTER, MAX_CANDIDATE_SOURCES,
 };
 use aw_config::{requirements::StepRequirement, Configuration};
@@ -33,9 +34,10 @@ pub fn resolve_configuration(
             validate_boolean_effects(step).map_err(ResolveError::Requirement)?;
         }
     }
-    let configured = aw_config::instrumentation::profiles(target, agent)?;
-    let configured = crate::instrumentation::source(&configured, adapter)?;
-    validate_candidates(adapter, sources, configured.as_ref())?;
+    let configured =
+        crate::instrumentation::Profiles::load(config, target).map_err(ResolveError::Profile)?;
+    let configured = configured.source();
+    validate_candidates(adapter, sources, configured)?;
     let boundary = aw_config::instrumentation::ToolBoundary::for_adapter(adapter)?;
     let candidates: Vec<_> = sources
         .iter()
@@ -44,7 +46,7 @@ pub fn resolve_configuration(
                 || !boundary.owns_client(source.source_id())
         })
         .cloned()
-        .chain(configured)
+        .chain(configured.cloned())
         .collect();
     resolve_candidates(target, adapter, &reqs, &candidates)
 }
@@ -85,4 +87,97 @@ pub(super) fn validate_boolean_effects(step: &StepRequirement<'_>) -> Result<(),
         return Err("boolean Hooks cannot replace input or results");
     }
     Ok(())
+}
+
+pub(super) fn valid_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+}
+
+pub(super) fn valid_selectors(selectors: &[String]) -> bool {
+    !selectors.is_empty()
+        && selectors.len() <= 128
+        && selectors
+            .iter()
+            .all(|s| !s.is_empty() && s.chars().count() <= 256 && !s.chars().any(char::is_control))
+}
+
+/// Keep optional steps that can share one dispatch owner with every mandatory step.
+pub(super) fn select_optional(
+    req: &aw_config::requirements::HookRequirement<'_>,
+    steps: &mut Vec<super::ResolvedStepPlan>,
+    handoff: bool,
+    sources: &[SourceCapability],
+) {
+    if !req
+        .steps
+        .iter()
+        .any(|s| s.configuration()["assurance"] == "best_effort")
+    {
+        return;
+    }
+    let mut best = Vec::new();
+    for source in sources {
+        let Some(hook) = source.hook(req.event) else {
+            continue;
+        };
+        if source.kind() == SourceKind::Sight || (handoff && !hook.post_permission) {
+            continue;
+        }
+        let mut selected = Vec::new();
+        let mut covers_required = true;
+        for (i, step) in steps.iter().enumerate() {
+            if (!step.native || source.kind() == SourceKind::Native)
+                && hook.supports_failure_action(step.on_error)
+                && step
+                    .effects
+                    .iter()
+                    .all(|effect| hook.supports_effect(*effect))
+            {
+                selected.push(i);
+            } else if req.steps[i].configuration()["assurance"] != "best_effort" {
+                covers_required = false;
+                break;
+            }
+        }
+        if covers_required
+            && (selected.len() > best.len() || (selected.len() == best.len() && selected < best))
+        {
+            best = selected;
+        }
+    }
+    // Preserve the normal coverage diagnosis if no Source can dispatch any step.
+    if !best.is_empty() && best.len() < steps.len() {
+        *steps = best.into_iter().map(|i| steps[i].clone()).collect();
+    }
+}
+
+pub(super) fn gap_reason_to_preflight(reason: CoverageGapReason) -> &'static str {
+    match reason {
+        CoverageGapReason::UnsupportedEvent => ERR_EVT,
+        CoverageGapReason::UnsupportedEffect => ERR_EFF,
+        CoverageGapReason::UnsupportedFailureAction => ERR_ACT,
+        CoverageGapReason::UnsupportedNativeStep => "native hook step is required",
+    }
+}
+
+pub(super) fn to_selected(
+    src: &SourceCapability,
+    cap: &HookPointCapability,
+    dispatches_steps: bool,
+) -> SelectedSource {
+    SelectedSource {
+        post_permission: cap.post_permission,
+        source_id: src.source_id().to_owned(),
+        kind: src.kind(),
+        contract: src.contract().to_owned(),
+        entrypoint: src.entrypoint().to_owned(),
+        mode: cap.mode,
+        effects: cap.effects.clone(),
+        failure_actions: cap.failure_actions.clone(),
+        dispatches_steps,
+    }
 }

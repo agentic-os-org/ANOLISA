@@ -1,0 +1,437 @@
+use aw_config::{AdapterPolicy, Deployment, ShellTool, ShortPolicy, Validator};
+use serde_json::{json, Value};
+
+const POLICY: &[u8] = b"apiVersion: aw/v1alpha2\nproviders:\n  reviewer:\n    inspect: enforce\n  summarizer:\n    compact: best_effort\n";
+const QODER_TOOLS: &[ShellTool] = &[ShellTool {
+    native_name: "Bash",
+    provider_name: "Bash",
+    input_pointer: "/command",
+}];
+const QODER: AdapterPolicy = AdapterPolicy {
+    adapter: "qoder",
+    shell_tools: QODER_TOOLS,
+    result_pointers: &["", "/content/0/text", "/llmContent", "/stdout", "/output"],
+    allow_target_tools: false,
+};
+const APPLICATION: AdapterPolicy = AdapterPolicy {
+    adapter: "agentscope",
+    shell_tools: &[],
+    result_pointers: &["/content/0/text"],
+    allow_target_tools: true,
+};
+
+fn base(adapter: &str) -> Value {
+    json!({
+        "apiVersion":"aw/v1alpha1",
+        "kind":"AWConfiguration",
+        "metadata":{"name":"bound-deployment"},
+        "spec":{
+            "daemon":{"startup":"on_demand","endpoint":"auto","state_dir":"/state"},
+            "execution":{"guarantee":"native_hook","default_event_budget_ms":5000},
+            "audit":{"enabled":true,"payload":"metadata_only"},
+            "agents":{"app":{"adapter":adapter,"argv":["/agent"]}},
+            "providers":{
+                "reviewer":{
+                    "protocol":"aw-provider/v1alpha2",
+                    "transport":{"type":"stdio","location":"agent","argv":["/providers/security"]},
+                    "timeout_ms":2000,
+                    "max_output_bytes":4096,
+                    "config":{}
+                },
+                "summarizer":{
+                    "protocol":"aw-provider/v1alpha2",
+                    "transport":{"type":"stdio","location":"agent","argv":["/providers/summarizer"]},
+                    "timeout_ms":2000,
+                    "max_output_bytes":1048576,
+                    "config":{}
+                }
+            },
+            "events":{}
+        }
+    })
+}
+
+fn deployment(configuration: Value) -> Value {
+    json!({
+        "apiVersion":"aw-deployment/v1alpha1",
+        "configuration":configuration,
+        "capabilities":{
+            "reviewer":{"apiVersion":"aw-provider-capabilities/v1alpha1","version":"1","capabilities":{"inspect":{"modes":["enforce","best_effort"],"tool_class":"shell","bindings":[{"id":"inspect","event":"tool.before","operation":"inspect_call","effects":["observe","block"]}],"config":{"commands":{"$shell_tools":{"at":"$input_pointer"}}}}}},
+            "summarizer":{"apiVersion":"aw-provider-capabilities/v1alpha1","version":"2","config":{"quality":42},"capabilities":{"compact":{"modes":["best_effort"],"tool_class":"all","bindings":[{"id":"compact","event":"tool.after","operation":"summarize","effects":["replace_result"]}]}}}
+        }
+    })
+}
+
+fn parse_deployment(value: Value) -> Deployment {
+    Deployment::parse(&serde_json::to_vec(&value).unwrap()).unwrap()
+}
+
+#[test]
+fn independent_provider_manifests_compile_without_core_knowledge() {
+    let policy = ShortPolicy::parse(POLICY).unwrap();
+    let expanded = policy
+        .expand(&parse_deployment(deployment(base("qoder"))), &[QODER])
+        .unwrap();
+    let spec = &expanded.configuration().as_value()["spec"];
+    let before = &spec["events"]["tool.before"];
+    let after = &spec["events"]["tool.after"];
+    assert_eq!(before["required"], true);
+    assert_eq!(before["steps"][0]["operation"], "inspect_call");
+    assert_eq!(
+        before["steps"][0]["match"]["tools"],
+        json!(["native:qoder:Bash"])
+    );
+    assert_eq!(after["required"], false);
+    assert_eq!(after["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(after["steps"][0]["operation"], "summarize");
+    assert_eq!(after["steps"][0]["assurance"], "best_effort");
+    assert_eq!(
+        spec["providers"]["reviewer"]["config"],
+        json!({"commands":{"Bash":{"at":"/command"}}})
+    );
+    assert_eq!(
+        spec["providers"]["summarizer"]["config"],
+        json!({"quality":42})
+    );
+    let again = ShortPolicy::parse(POLICY)
+        .unwrap()
+        .expand(&parse_deployment(deployment(base("qoder"))), &[QODER])
+        .unwrap();
+    assert_eq!(expanded.as_bytes(), again.as_bytes());
+    assert_eq!(expanded.mapping_sha256(), again.mapping_sha256());
+    Validator::new()
+        .unwrap()
+        .parse(expanded.as_bytes())
+        .unwrap();
+}
+
+#[test]
+fn unknown_fields_modes_and_duplicate_keys_are_rejected() {
+    for input in [
+        "apiVersion: aw/v1alpha2\nproviders: {}\nunknown: true\n",
+        "apiVersion: aw/v1alpha2\nproviders:\n  reviewer: {inspect: enabled}\n",
+        "apiVersion: aw/v1alpha2\nproviders:\n  reviewer: enforce\n",
+        "apiVersion: aw/v1alpha2\n",
+        "apiVersion: aw/v1alpha1\nproviders: {}\n",
+        "apiVersion: aw/v1alpha2\nproviders: {}\nproviders: {}\n",
+    ] {
+        assert!(ShortPolicy::parse(input.as_bytes()).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn empty_policy_produces_an_empty_event_set_without_provider_work() {
+    let policy = ShortPolicy::parse(b"apiVersion: aw/v1alpha2\nproviders: {}\n").unwrap();
+    let expanded = policy
+        .expand(&parse_deployment(deployment(base("qoder"))), &[])
+        .unwrap();
+    assert_eq!(
+        expanded.configuration().as_value()["spec"]["events"],
+        json!({})
+    );
+    let document = expanded.configuration().as_value();
+    assert!(aw_config::requirements::explicit_hooks(document));
+    assert_eq!(
+        aw_config::requirements::startup_tool_policy(document, &[]),
+        Some(json!({}))
+    );
+    assert_eq!(
+        aw_config::requirements::startup_tool_policy(&base("qoder"), &[]),
+        None
+    );
+    assert!(expanded.provider_versions().is_empty());
+    assert_eq!(expanded.mapping_sha256().len(), 64);
+}
+
+#[test]
+fn application_bound_tool_with_nested_input_reuses_the_generic_compiler() {
+    let mut bound = deployment(base("agentscope"));
+    bound["targets"] = json!({
+        "app":{"shell_tools":[{
+            "native_name":"run.remote",
+            "provider_name":"run.remote",
+            "input_pointer":"/meta/command"
+        }]}
+    });
+    let expanded = ShortPolicy::parse(POLICY)
+        .unwrap()
+        .expand(&parse_deployment(bound), &[APPLICATION])
+        .unwrap();
+    let value = expanded.configuration().as_value();
+    assert_eq!(
+        value["spec"]["providers"]["reviewer"]["config"]["commands"],
+        json!({"run.remote":{"at":"/meta/command"}})
+    );
+    assert_eq!(
+        value["spec"]["events"]["tool.before"]["steps"][0]["match"]["tools"],
+        json!(["native:agentscope:run.remote"])
+    );
+}
+
+#[test]
+fn missing_bindings_unauthorized_overrides_and_pointer_conflicts_fail() {
+    let mut missing = deployment(base("qoder"));
+    missing["capabilities"]
+        .as_object_mut()
+        .unwrap()
+        .remove("reviewer");
+    let error = ShortPolicy::parse(POLICY)
+        .unwrap()
+        .expand(&parse_deployment(missing), &[QODER])
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("missing Provider manifest"));
+
+    let mut unauthorized = deployment(base("qoder"));
+    unauthorized["targets"] = json!({"app":{"shell_tools":[{
+        "native_name":"Bash","provider_name":"Bash","input_pointer":"/other"
+    }]}});
+    let error = ShortPolicy::parse(POLICY)
+        .unwrap()
+        .expand(&parse_deployment(unauthorized), &[QODER])
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("does not accept"));
+
+    let mut conflict = base("agentscope");
+    conflict["spec"]["agents"]["second"] = json!({"adapter":"agentscope","argv":["/agent-two"]});
+    let mut conflict = deployment(conflict);
+    conflict["targets"] = json!({
+        "app":{"shell_tools":[{"native_name":"shell","provider_name":"shell","input_pointer":"/one"}]},
+        "second":{"shell_tools":[{"native_name":"shell","provider_name":"shell","input_pointer":"/two"}]}
+    });
+    let conflict = parse_deployment(conflict);
+    let command = ShortPolicy::parse(br#"{
+        "apiVersion":"aw/v1alpha2", "providers":{},
+        "hooks":{"tool.before":[{"id":"local","command":["/bin/check"],"tools":["shell"],"mode":"best_effort"}]}
+    }"#).unwrap();
+    let expanded = command.expand(&conflict, &[APPLICATION]).unwrap();
+    let steps = &expanded.configuration().as_value()["spec"]["events"]["tool.before"]["steps"];
+    assert_eq!(
+        steps[0]["match"]["tools"],
+        json!(["native:agentscope:shell"])
+    );
+
+    let error = ShortPolicy::parse(POLICY)
+        .unwrap()
+        .expand(&conflict, &[APPLICATION])
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("conflicting command pointers"));
+}
+
+#[test]
+fn deployment_rejects_custom_events_and_unknown_targets() {
+    let mut custom = base("qoder");
+    custom["spec"]["events"]["tool.before"] = json!({
+        "enabled":true,"required":true,"steps":[]
+    });
+    assert!(Deployment::parse(&serde_json::to_vec(&deployment(custom)).unwrap()).is_err());
+
+    let mut unknown = deployment(base("qoder"));
+    unknown["targets"] = json!({"missing":{"shell_tools":[{
+        "native_name":"Bash","provider_name":"Bash","input_pointer":"/command"
+    }]}});
+    assert!(Deployment::parse(&serde_json::to_vec(&unknown).unwrap()).is_err());
+}
+
+#[test]
+fn application_shell_bindings_require_an_exact_reported_name() {
+    let sdk = AdapterPolicy {
+        adapter: "sdk",
+        ..APPLICATION
+    };
+    for (native, provider) in [("run", "bash"), ("*", "*"), (" ", " ")] {
+        let mut bound = deployment(base("sdk"));
+        bound["targets"] = json!({"app":{"shell_tools":[{
+            "native_name":native,"provider_name":provider,"input_pointer":"/command"
+        }]}});
+        let error = ShortPolicy::parse(POLICY)
+            .unwrap()
+            .expand(&parse_deployment(bound), &[sdk])
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("/targets/app/shell_tools/0"));
+    }
+}
+
+#[test]
+fn target_shell_command_paths_are_json_pointers() {
+    for (pointer, valid) in [
+        ("/args/run~1name~0", true),
+        ("command", false),
+        ("/bad~2", false),
+    ] {
+        let mut bound = deployment(base("sdk"));
+        bound["targets"] = json!({"app":{"shell_tools":[{
+            "native_name":"run","provider_name":"run","input_pointer":pointer
+        }]}});
+        assert_eq!(
+            Deployment::parse(&serde_json::to_vec(&bound).unwrap()).is_ok(),
+            valid
+        );
+    }
+}
+
+#[test]
+fn capabilities_bind_only_their_declared_events_and_modes() {
+    let deploy = parse_deployment(deployment(base("qoder")));
+    for (selection, event, required) in [
+        ("reviewer: {inspect: enforce}", "tool.before", true),
+        ("reviewer: {inspect: best_effort}", "tool.before", false),
+        ("summarizer: {compact: best_effort}", "tool.after", false),
+    ] {
+        let source = format!("apiVersion: aw/v1alpha2\nproviders: {{{selection}}}\n");
+        let expanded = ShortPolicy::parse(source.as_bytes())
+            .unwrap()
+            .expand(&deploy, &[QODER])
+            .unwrap();
+        let events = &expanded.configuration().as_value()["spec"]["events"];
+        assert_eq!(events.as_object().unwrap().len(), 1);
+        assert_eq!(events[event]["required"], required);
+    }
+    let invalid = b"apiVersion: aw/v1alpha2\nproviders: {summarizer: {compact: enforce}}";
+    assert!(ShortPolicy::parse(invalid)
+        .unwrap()
+        .expand(&deploy, &[QODER])
+        .is_err());
+}
+
+#[test]
+fn command_and_provider_hooks_compose_in_delivery_order() {
+    let deploy = parse_deployment(deployment(base("qoder")));
+    let source = [
+        POLICY,
+        br#"hooks:
+  tool.before:
+    - {id: local, command: [/bin/check, --quiet], tools: [shell], mode: enforce}
+    - {id: log, provider: reviewer, operation: inspect_call, tools: [native:qoder:Read], mode: best_effort}
+  tool.after:
+    - {id: sample, command: [/bin/sample], effect: observe, tools: ["*"], mode: best_effort}
+"#,
+    ]
+    .concat();
+    let expanded = ShortPolicy::parse(&source)
+        .unwrap()
+        .expand(&deploy, &[QODER])
+        .unwrap();
+    let spec = &expanded.configuration().as_value()["spec"];
+    let ids = |event: &str| {
+        spec["events"][event]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| step["id"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids("tool.before"),
+        ["reviewer.inspect.inspect", "local", "log"]
+    );
+    assert_eq!(ids("tool.after"), ["sample", "summarizer.compact.compact"]);
+    let local = &spec["events"]["tool.before"]["steps"][1];
+    assert_eq!(local["effects"], json!(["block"]));
+    assert_eq!(
+        spec["providers"][local["provider"].as_str().unwrap()]["transport"]["argv"],
+        json!(["/bin/check", "--quiet"])
+    );
+    let conflicting = [
+        POLICY,
+        br#"hooks:
+  tool.after:
+    - {id: another, provider: reviewer, operation: second, effects: [replace_result], mode: enforce}
+"#,
+    ]
+    .concat();
+    assert!(ShortPolicy::parse(&conflicting)
+        .unwrap()
+        .expand(&deploy, &[QODER])
+        .is_err());
+}
+
+#[test]
+fn independent_manifests_can_share_local_ids_and_dotted_names() {
+    let mut bound = deployment(base("qoder"));
+    let mut selection = json!({});
+    for (provider, capability, version) in [("a.b", "c", "1"), ("a", "b.c", "2")] {
+        bound["configuration"]["spec"]["providers"][provider] =
+            bound["configuration"]["spec"]["providers"]["reviewer"].clone();
+        let cap = bound["capabilities"]["reviewer"]["capabilities"]["inspect"].clone();
+        bound["capabilities"][provider] = json!({
+            "apiVersion":"aw-provider-capabilities/v1alpha1",
+            "version":version, "capabilities":{(capability):cap}
+        });
+        selection[provider] = json!({(capability):"enforce"});
+    }
+    let policy = json!({"apiVersion":"aw/v1alpha2","providers":selection});
+    let expanded = ShortPolicy::parse(&serde_json::to_vec(&policy).unwrap())
+        .unwrap()
+        .expand(&parse_deployment(bound), &[QODER])
+        .unwrap();
+    assert_eq!(
+        json!(expanded.provider_versions()),
+        json!({"a.b":"1","a":"2"})
+    );
+    let steps = &expanded.configuration().as_value()["spec"]["events"]["tool.before"]["steps"];
+    assert_eq!(steps.as_array().unwrap().len(), 2);
+    assert_ne!(steps[0]["id"], steps[1]["id"]);
+}
+
+#[test]
+fn all_tool_capability_loads_shell_mappings_only_for_a_template() {
+    let policy = ShortPolicy::parse(
+        b"apiVersion: aw/v1alpha2\nproviders: {summarizer: {compact: best_effort}}",
+    )
+    .unwrap();
+    let sdk = AdapterPolicy {
+        adapter: "sdk",
+        ..APPLICATION
+    };
+    policy
+        .expand(&parse_deployment(deployment(base("sdk"))), &[sdk])
+        .unwrap();
+
+    let mut bound = deployment(base("qoder"));
+    bound["capabilities"]["summarizer"]["config"]["commands"] =
+        json!({"$shell_tools":{"at":"$input_pointer"}});
+    let expanded = policy.expand(&parse_deployment(bound), &[QODER]).unwrap();
+    let spec = &expanded.configuration().as_value()["spec"];
+    assert_eq!(
+        spec["providers"]["summarizer"]["config"]["commands"],
+        json!({"Bash":{"at":"/command"}})
+    );
+    assert!(spec["events"]["tool.after"]["steps"][0]
+        .get("match")
+        .is_none());
+}
+
+#[test]
+fn inactive_or_overridden_defaults_do_not_require_shell_bindings() {
+    let sdk = AdapterPolicy {
+        adapter: "sdk",
+        ..APPLICATION
+    };
+    let mut bound = deployment(base("sdk"));
+    let manifest = &mut bound["capabilities"]["summarizer"];
+    manifest["config"]["commands"] = json!({"$shell_tools":{"at":"$input_pointer"}});
+    manifest["capabilities"]["compact"]["config"] = json!({"commands":{}});
+    let bound = parse_deployment(bound);
+
+    for (selection, expected) in [
+        ("{}", json!({})),
+        (
+            "{compact: best_effort}",
+            json!({"quality":42, "commands":{}}),
+        ),
+    ] {
+        let source = format!("apiVersion: aw/v1alpha2\nproviders: {{summarizer: {selection}}}");
+        let expanded = ShortPolicy::parse(source.as_bytes())
+            .unwrap()
+            .expand(&bound, &[sdk])
+            .unwrap();
+        assert_eq!(
+            expanded.configuration().as_value()["spec"]["providers"]["summarizer"]["config"],
+            expected
+        );
+    }
+}

@@ -173,6 +173,49 @@
           ]
         },
         {
+          "name": "short-config-lifecycle",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/agentscope_lifecycle.py",
+            "--aw",
+            "{bin}/aw",
+            "--tokenless",
+            "{bin}/tokenless",
+            "--tokenless-provider",
+            "{bin}/aw-provider-tokenless",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--output",
+            "{output}/short-config",
+            "--short-policy"
+          ],
+          "timeout_seconds": 300,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/short-config/result.json",
+              "cases": {
+                "at": "cases",
+                "key": "case",
+                "names": [
+                  "shell_allowed",
+                  "shell_denied",
+                  "shell_required_failure",
+                  "shell_changed_after_check",
+                  "compression_adopted",
+                  "compression_recoverable_failure"
+                ],
+                "values": {
+                  "passed": true
+                }
+              },
+              "values": {
+                "policy_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
+              }
+            }
+          ]
+        },
+        {
           "name": "long-calls",
           "argv": [
             "{python}",
@@ -572,6 +615,46 @@
                   "bash-native-rewrite-plugin",
                   "bash-native-rewrite-plugin-deny"
                 ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "short-config-sdk-cli",
+          "argv": [
+            "{python}",
+            "tests/test_claude_sdk_native.py",
+            "--aw",
+            "{bin}/aw",
+            "--tokenless",
+            "{bin}/tokenless",
+            "--tokenless-provider",
+            "{bin}/aw-provider-tokenless",
+            "--output",
+            "{output}/short-config",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--short-policy"
+          ],
+          "timeout_seconds": 1200,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/short-config/results.json",
+              "cases": {
+                "at": "",
+                "key": "mode",
+                "names": [
+                  "shell_allowed",
+                  "shell_denied",
+                  "shell_required_failure",
+                  "shell_changed_after_check",
+                  "compression_adopted",
+                  "compression_recoverable_failure"
+                ],
+                "values": {
+                  "policy_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
+                }
               }
             }
           ]
@@ -2070,6 +2153,53 @@
           ]
         },
         {
+          "name": "short-config-gateway-live",
+          "argv": [
+            "{python}",
+            "-B",
+            "crates/aw-cli/tests/fixtures/hermes/gateway_live.py",
+            "--aw",
+            "{bin}/aw",
+            "--hermes",
+            "{source}/.venv/bin/hermes",
+            "--output",
+            "{output}/short-config",
+            "--tokenless",
+            "{bin}/tokenless",
+            "--tokenless-provider",
+            "{bin}/aw-provider-tokenless",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--short-policy"
+          ],
+          "timeout_seconds": 600,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/short-config/result.json",
+              "cases": {
+                "at": "cases",
+                "key": "case",
+                "names": [
+                  "shell_allowed",
+                  "shell_denied",
+                  "shell_required_failure",
+                  "shell_changed_after_check",
+                  "compression_adopted",
+                  "compression_recoverable_failure"
+                ],
+                "values": {
+                  "passed": true
+                }
+              },
+              "values": {
+                "observed_completions": 0,
+                "policy_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
+              }
+            }
+          ]
+        },
+        {
           "name": "gateway-attach",
           "argv": [
             "{python}",
@@ -2212,6 +2342,51 @@
                 "port_closed": true,
                 "original_config_unchanged": true,
                 "persistent_profile_preserved": true
+              }
+            }
+          ]
+        },
+        {
+          "name": "short-config-native-start",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/openclaw/short.py",
+            "--package",
+            "{npm}/node_modules/openclaw",
+            "--node",
+            "node",
+            "--aw",
+            "{bin}/aw",
+            "--bin",
+            "{bin}",
+            "--output",
+            "{output}/short-config"
+          ],
+          "timeout_seconds": 900,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/short-config/results.json",
+              "values": {
+                "version": "2026.9.6",
+                "policy_source_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
+              },
+              "cases": {
+                "at": "results",
+                "key": "case",
+                "names": [
+                  "shell_allowed",
+                  "shell_denied",
+                  "shell_required_failure",
+                  "shell_changed_after_check",
+                  "compression_adopted",
+                  "compression_recoverable_failure"
+                ],
+                "values": {
+                  "passed": true,
+                  "native_start": true,
+                  "original_config_unchanged": true
+                }
               }
             }
           ]
@@ -2926,6 +3101,47 @@
                 ],
                 "values": {
                   "passed": true
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "short-config-tokenless",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/pi/tokenless-smoke.py",
+            "--aw",
+            "{bin}/aw",
+            "--root",
+            "{npm}",
+            "--tokenless-provider",
+            "{bin}/aw-provider-tokenless",
+            "--tokenless-cli",
+            "{bin}/tokenless",
+            "--sec-core-provider",
+            "{bin}/aw-provider-sec-core",
+            "--short-policy"
+          ],
+          "timeout_seconds": 300,
+          "report": "json",
+          "results": [
+            {
+              "file": "npm/tokenless-short-policy-results.json",
+              "cases": {
+                "at": "",
+                "key": "case",
+                "names": [
+                  "shell_allowed",
+                  "shell_denied",
+                  "shell_required_failure",
+                  "shell_changed_after_check",
+                  "compression_adopted",
+                  "compression_recoverable_failure"
+                ],
+                "values": {
+                  "passed": true,
+                  "policy_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
                 }
               }
             }
@@ -4766,6 +4982,51 @@
           ]
         },
         {
+          "name": "short-config-sec-core",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/sec_core/native.py",
+            "--agent",
+            "qwenpaw",
+            "--bin",
+            "{bin}",
+            "--agent-bin",
+            "{qwenpaw}",
+            "--image",
+            "ubuntu:24.04@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac",
+            "--output",
+            "{output}/short-config",
+            "--short-policy"
+          ],
+          "timeout_seconds": 1200,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/short-config/results.json",
+              "values": {
+                "passed": true,
+                "runtime_removed": true
+              },
+              "cases": {
+                "at": "cases",
+                "key": "case",
+                "names": [
+                  "shell_allowed",
+                  "shell_denied",
+                  "shell_required_failure",
+                  "shell_changed_after_check",
+                  "compression_adopted",
+                  "compression_recoverable_failure"
+                ],
+                "values": {
+                  "passed": true,
+                  "policy_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
+                }
+              }
+            }
+          ]
+        },
+        {
           "name": "resident-lifecycle",
           "argv": [
             "{python}",
@@ -5503,6 +5764,51 @@
           ]
         },
         {
+          "name": "short-config-sec-core",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/sec_core/native.py",
+            "--agent",
+            "qoder",
+            "--bin",
+            "{bin}",
+            "--agent-bin",
+            "{qoder}",
+            "--image",
+            "ubuntu:24.04@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac",
+            "--output",
+            "{output}/short-config",
+            "--short-policy"
+          ],
+          "timeout_seconds": 1200,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/short-config/results.json",
+              "values": {
+                "passed": true,
+                "runtime_removed": true
+              },
+              "cases": {
+                "at": "cases",
+                "key": "case",
+                "names": [
+                  "shell_allowed",
+                  "shell_denied",
+                  "shell_required_failure",
+                  "shell_changed_after_check",
+                  "compression_adopted",
+                  "compression_recoverable_failure"
+                ],
+                "values": {
+                  "passed": true,
+                  "policy_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
+                }
+              }
+            }
+          ]
+        },
+        {
           "name": "runtime-reload",
           "argv": [
             "{python}",
@@ -5837,6 +6143,44 @@
                 ],
                 "values": {
                   "status": "passed"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "short-config-sec-core",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/qoder_sdk/post-native.py",
+            "--aw",
+            "{bin}/aw",
+            "--npm",
+            "{npm}",
+            "--output",
+            "{output}/short-config",
+            "--short-policy"
+          ],
+          "timeout_seconds": 1500,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/short-config/results.json",
+              "cases": {
+                "at": "",
+                "key": "case",
+                "names": [
+                  "shell_allowed",
+                  "shell_denied",
+                  "shell_required_failure",
+                  "shell_changed_after_check",
+                  "compression_adopted",
+                  "compression_recoverable_failure"
+                ],
+                "values": {
+                  "status": "passed",
+                  "policy_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64",
+                  "short_policy": true
                 }
               }
             }
@@ -7007,6 +7351,41 @@
           ]
         },
         {
+          "name": "short-config-headless",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/deepseek-harness/short.py",
+            "--bin",
+            "{bin}",
+            "--npm",
+            "{npm}",
+            "--output",
+            "{output}/short-config"
+          ],
+          "timeout_seconds": 900,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/short-config/results.json",
+              "cases": {
+                "at": "",
+                "key": "case",
+                "names": [
+                  "shell_allowed",
+                  "shell_denied",
+                  "shell_required_failure",
+                  "shell_changed_after_check",
+                  "compression_adopted",
+                  "compression_recoverable_failure"
+                ],
+                "values": {
+                  "passed": true
+                }
+              }
+            }
+          ]
+        },
+        {
           "name": "acp-pid",
           "argv": [
             "node",
@@ -7175,6 +7554,49 @@
       ],
       "boundary": "Codex 0.163.0 and 0.166.0 native exec and local app-server stdio with UserPromptSubmit/PreToolUse/PostToolUse Hooks and a local Responses fixture. Ephemeral exec reports the native SessionEnd to the Provider. Persistent exec refuses this route before model traffic. Exec covers ordinary model-side PostToolUse text replacement and withheld Provider failure, input and tool denial, native denial and input rewrite, peer-Hook and Code Mode rejection, MCP text replacement and media withholding, trust refusal and cleanup. App-server covers same-cwd/default-config output replacement and code/prompt denial. The opt-in 0.166.0 cooperative gateway gates exec_command and apply_patch, binds command and file reverse requests, and tests cancellation, expiry, concurrent calls and single-use replies. The 0.166.0 gateway fixture checks reviewed trust reuse in a fresh home, refused peer/Code Mode/RPC overrides, sequential PII and credential replacement in a model request, and the original Shell/MCP native notifications. Client-controlled thread/turn cwd and config overrides, Code Mode, pre-Hook capture/telemetry, failed tools, hosted models, TUI trust UI, and sandbox enforcement are not certified as protected output.",
       "cases": [
+        {
+          "name": "short-config-native-cli",
+          "argv": [
+            "{python}",
+            "tests/test_codex_short_config.py",
+            "--aw",
+            "{bin}/aw",
+            "--codex",
+            "{npm}/node_modules/.bin/codex",
+            "--expected-version",
+            "0.166.0",
+            "--output",
+            "{output}/short-config"
+          ],
+          "timeout_seconds": 900,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/short-config/result.json",
+              "values": {
+                "version": "codex-cli 0.166.0",
+                "policy_source_sha256": "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
+              },
+              "cases": {
+                "at": "results",
+                "key": "case",
+                "names": [
+                  "shell_allowed",
+                  "shell_denied",
+                  "shell_required_failure",
+                  "shell_changed_after_check",
+                  "compression_adopted",
+                  "compression_recoverable_failure",
+                  "apply_patch_excluded",
+                  "responses_cmd_rejected"
+                ],
+                "values": {
+                  "passed": true
+                }
+              }
+            }
+          ]
+        },
         {
           "name": "native-cli",
           "argv": [

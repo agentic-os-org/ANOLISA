@@ -473,13 +473,20 @@ fn default_base_dir() -> String {
 
 impl AppConfig {
     pub fn load(config_path: Option<&Path>) -> Result<Self> {
-        let path = match config_path {
-            Some(p) => p.to_path_buf(),
-            None => Self::default_config_path(),
+        // Only the default `~/.anolisa/memory.toml` is optional. A path the
+        // operator names with `--config` is one they expect to be read, so a
+        // missing file (a typo, a wrong mount) must fail instead of silently
+        // starting on built-in defaults: that would drop every setting in it
+        // (user_id, base_dir, profile, embedding) without a log line, and
+        // memories would land in, or be searched from, the default store.
+        let (path, required) = match config_path {
+            Some(p) => (p.to_path_buf(), true),
+            None => (Self::default_config_path(), false),
         };
 
-        let mut config = if path.exists() {
-            let content = std::fs::read_to_string(&path).context("Failed to read config file")?;
+        let mut config = if required || path.exists() {
+            let content = std::fs::read_to_string(&path)
+                .with_context(|| format!("Failed to read config file {}", path.display()))?;
             toml::from_str(&content).context("Failed to parse config TOML")?
         } else {
             Self::default()
@@ -867,6 +874,20 @@ mod tests {
         let file = tempfile::NamedTempFile::new().expect("a temp dir must be writable");
         std::fs::write(file.path(), toml_src).expect("the temp config must be writable");
         AppConfig::load(Some(file.path()))
+    }
+
+    #[test]
+    fn load_rejects_missing_explicit_config_file() {
+        // `--config` with a mistyped path used to load the built-in defaults
+        // and exit 0, silently ignoring every setting the operator meant to
+        // apply. Only the default path is optional.
+        let dir = tempfile::tempdir().expect("a temp dir must be writable");
+        let missing = dir.path().join("no-such-memory.toml");
+        let err = AppConfig::load(Some(&missing))
+            .expect_err("an explicit config path that does not exist must not load");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Failed to read config file"), "{msg}");
+        assert!(msg.contains("no-such-memory.toml"), "{msg}");
     }
 
     #[test]

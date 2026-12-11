@@ -88,7 +88,7 @@ class Attribution(unittest.IsolatedAsyncioTestCase):
             )
             argv = ["/usr/bin/python3", str(fixture), str(root)]
             observer = f"""    journal:
-      protocol: aw-provider/v1alpha1
+      protocol: aw-provider/v1alpha2
       timeout_ms: 3000
       max_output_bytes: 8192
       transport: {{type: stdio, location: agent, argv: {json.dumps(argv)}}}
@@ -105,7 +105,7 @@ spec:
   agents: {{app: {{adapter: qwenpaw, argv: [/bin/true]}}}}
   providers:
 {observer}    security:
-      protocol: aw-provider/v1alpha1
+      protocol: aw-provider/v1alpha2
       timeout_ms: 3000
       max_output_bytes: 8192
       transport: {{type: stdio, location: agent, argv: {json.dumps(provider)}}}

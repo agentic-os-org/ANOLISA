@@ -125,15 +125,25 @@ def main():
         return
     try:
         input_data = json.load(sys.stdin)
-    except (json.JSONDecodeError, EOFError):
+    except (ValueError, EOFError):
         print(json.dumps({}))
         return
 
-    tool_input = input_data.get("tool_input", {})
-    error_msg = input_data.get("error", "")
+    if not isinstance(input_data, dict):
+        print(json.dumps({}))
+        return
 
-    sandboxed_cmd = tool_input.get("command", "")
-    if not sandboxed_cmd:
+    tool_input = input_data.get("tool_input")
+    if not isinstance(tool_input, dict):
+        print(json.dumps({}))
+        return
+
+    error_msg = input_data.get("error")
+    if not isinstance(error_msg, str):
+        error_msg = ""
+
+    sandboxed_cmd = tool_input.get("command")
+    if not isinstance(sandboxed_cmd, str) or not sandboxed_cmd:
         print(json.dumps({}))
         return
 
@@ -149,15 +159,17 @@ def main():
         print(json.dumps({}))
         return
 
-    # 截断过长的错误信息
+    # 截断过长的错误信息；对已确认的 linux-sandbox 失败，即使 error 非字符串或为空
+    # 仍发出 bypass 请求，仅省略空的错误详情后缀。
     reason_detail = error_msg[:200] if len(error_msg) > 200 else error_msg
+    reason = f"沙箱执行失败: {reason_detail}" if reason_detail else "沙箱执行失败"
 
     result = {
         "hookSpecificOutput": {
             "hookEventName": "PostToolUseFailure",
             "sandbox_bypass_request": {
                 "original_command": original_cmd,
-                "reason": f"沙箱执行失败: {reason_detail}",
+                "reason": reason,
             },
         }
     }

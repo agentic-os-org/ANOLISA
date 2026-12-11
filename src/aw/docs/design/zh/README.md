@@ -23,7 +23,7 @@
 
 | 主题 | 合同 |
 | --- | --- |
-| 配置 | [配置](configuration/configuration.md) · [编辑与原生来源](configuration/configuration-editing.md) |
+| 配置 | [配置](configuration/configuration.md) · [短策略展开](architecture.md#短策略展开) · [编辑与原生来源](configuration/configuration-editing.md) |
 | 策略准入、Source 求解与路由编译 | [Core 准入](core-admission.md) |
 | 原生启动归属 | [登记与任务/根桥接](architecture.md#业务自管原生启动) · [业务集成](../../../../../docs/developer-guide/zh/aw/deployment/independent-instances.md) |
 | 原生接线 | [Adapter 分派](adapters/adapter-dispatch.md) |

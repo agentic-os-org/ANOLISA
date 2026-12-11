@@ -1,5 +1,6 @@
 //! V1 matching priorities over candidates already restricted to the observation owner.
 
+use asc_security_events::timestamp::{stored_order_key, stored_timestamp_micros};
 use asc_security_events::{CorrelationCandidate, SecurityEvent, extract_verdict};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -52,23 +53,30 @@ pub(super) fn correlate(
                     {
                         return None;
                     }
-                    let delta = candidate.timestamp_epoch - record.timestamp_epoch;
+                    // Ordering-only epoch/rank cannot express a duration: the
+                    // shared leap bucket compresses a whole second. Compare
+                    // chronological microsecond instants instead.
+                    let delta_micros =
+                        event_instant_micros(candidate) - observation_instant_micros(record);
                     let rank = if exact || run_match {
                         exact_rank(record, event)
-                    } else if delta.abs() <= 10.0 {
+                    } else if delta_micros.abs() <= 10_000_000 {
                         field_rank(record, event)
                     } else {
                         None
                     }?;
-                    Some((candidate, rank, delta))
+                    Some((candidate, rank, delta_micros))
                 })
                 .min_by(|(a, ar, ad), (b, br, bd)| {
+                    let (ae, ak) = event_order_key(a);
+                    let (be, bk) = event_order_key(b);
                     ar.cmp(br)
-                        .then_with(|| ad.abs().total_cmp(&bd.abs()))
-                        .then_with(|| a.timestamp_epoch.total_cmp(&b.timestamp_epoch))
+                        .then_with(|| ad.abs().cmp(&bd.abs()))
+                        .then_with(|| ae.total_cmp(&be))
+                        .then_with(|| ak.cmp(&bk))
                         .then_with(|| a.event.event_id.cmp(&b.event.event_id))
                 });
-            selected.map(|(candidate, rank, delta)| {
+            selected.map(|(candidate, rank, delta_micros)| {
                 let mut event = json!(candidate.event);
                 if let Some(verdict) = extract_verdict(&candidate.event.details) {
                     event["verdict"] = json!(verdict);
@@ -76,6 +84,8 @@ pub(super) fn correlate(
                 if candidate.event.category == "skill_ledger" {
                     project_skill(&mut event);
                 }
+                #[allow(clippy::cast_precision_loss)] // Bounded query window, exact sub-second.
+                let delta = delta_micros as f64 / 1_000_000.0;
                 json!({"kind":"security", "uid":record.uid,
                 "observability_event_id":record.id, "observability":record,
                 "hook":record.hook, "session_id":record.session_id, "run_id":record.run_id,
@@ -87,6 +97,44 @@ pub(super) fn correlate(
         .collect();
     control.check()?;
     Ok(items)
+}
+
+/// Chronological instant of the observation in POSIX microseconds.
+///
+/// Ordinary rows keep the stored epoch, which is exactly v1's duration basis.
+/// A leap row's epoch is an ordering bucket, so its instant comes from the
+/// authoritative text instead; the text is the only place the leap fraction
+/// survives.
+fn observation_instant_micros(record: &QueryObservation) -> i64 {
+    leap_or_epoch_micros(&record.timestamp, record.timestamp_epoch)
+}
+
+/// Chronological instant of the candidate in POSIX microseconds.
+fn event_instant_micros(candidate: &CorrelationCandidate) -> i64 {
+    leap_or_epoch_micros(&candidate.event.timestamp, candidate.timestamp_epoch)
+}
+
+/// Stored ordering key for selecting between candidates of equal duration.
+///
+/// The shared bucket compresses different instants onto one projected
+/// microsecond (a leap fraction and the following second's same fraction, and
+/// a whole leap with midnight). The contract orders those ties by the
+/// authoritative text's `(bucket epoch, rank)` rather than by event id.
+fn event_order_key(candidate: &CorrelationCandidate) -> (f64, i64) {
+    stored_order_key(&candidate.event.timestamp, "timestamp")
+        .unwrap_or((candidate.timestamp_epoch, 0))
+}
+
+fn leap_or_epoch_micros(text: &str, epoch: f64) -> i64 {
+    if text.len() >= 19
+        && &text[17..19] == "60"
+        && let Ok(micros) = stored_timestamp_micros(text, "timestamp")
+    {
+        return micros;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let micros = (epoch * 1_000_000.0).round() as i64;
+    micros
 }
 
 fn project_skill(event: &mut Value) {
@@ -269,5 +317,99 @@ mod tests {
             })).collect();
             assert_eq!(json!(actual), case["expected"], "{}", case["name"]);
         }
+    }
+
+    fn timed_record(timestamp: &str, epoch: f64) -> QueryObservation {
+        serde_json::from_value(json!({
+            "id": 1,
+            "uid": 1000,
+            "hook": "before_tool_call",
+            "timestamp": timestamp,
+            "timestamp_epoch": epoch,
+            "session_id": "s",
+            "run_id": "",
+            "call_id": null,
+            "tool_call_id": null,
+            "metadata": {},
+            "metrics": {"parameters": {"command": "echo x"}}
+        }))
+        .unwrap()
+    }
+
+    fn timed_candidate(id: &str, timestamp: &str, epoch: f64) -> CorrelationCandidate {
+        CorrelationCandidate {
+            event: serde_json::from_value(json!({
+                "event_id": id,
+                "category": "code_scan",
+                "event_type": "scan",
+                "result": "succeeded",
+                "timestamp": timestamp,
+                "uid": 1000,
+                "pid": 1,
+                "trace_id": "",
+                "session_id": "s",
+                "run_id": "",
+                "call_id": null,
+                "tool_call_id": null,
+                "details": {"request": {"code": "echo x"}}
+            }))
+            .unwrap(),
+            timestamp_epoch: epoch,
+        }
+    }
+
+    fn selected_id(record: &QueryObservation, candidates: &[CorrelationCandidate]) -> String {
+        let items = correlate(
+            record,
+            candidates,
+            &QueryControl::new(
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                || false,
+            ),
+        )
+        .unwrap();
+        items[0]["event"]["event_id"].as_str().unwrap().to_owned()
+    }
+
+    /// A leap fraction and the following midnight fraction project onto one
+    /// POSIX microsecond; the stored order key, not the event id, breaks it.
+    #[test]
+    fn equal_duration_candidates_follow_the_stored_order_key() {
+        let record = timed_record("2016-12-31T23:59:60.500000Z", 1_483_228_799.999_999);
+        let candidates = [
+            timed_candidate("a-midnight", "2017-01-01T00:00:00.500000Z", 1_483_228_800.5),
+            timed_candidate(
+                "z-leap",
+                "2016-12-31T23:59:60.500000Z",
+                1_483_228_799.999_999,
+            ),
+        ];
+        assert_eq!(
+            selected_id(&record, &candidates),
+            "z-leap",
+            "the shared projected instant is ordered by bucket epoch, then rank"
+        );
+    }
+
+    /// Ordinary fractional seconds subtract as integer microseconds.
+    #[test]
+    fn ordinary_fractional_durations_are_microsecond_exact() {
+        let record = timed_record("2030-01-01T00:00:00.250000Z", 1_893_456_000.25);
+        let candidates = [timed_candidate(
+            "next-quarter",
+            "2030-01-01T00:00:00.500000Z",
+            1_893_456_000.5,
+        )];
+        let items = correlate(
+            &record,
+            &candidates,
+            &QueryControl::new(
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                || false,
+            ),
+        )
+        .unwrap();
+        let delta = items[0]["match"]["time_delta_seconds"].as_f64().unwrap();
+        assert!((delta - 0.25).abs() < 1e-9, "got {delta}");
     }
 }

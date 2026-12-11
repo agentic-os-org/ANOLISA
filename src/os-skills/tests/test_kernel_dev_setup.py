@@ -1,20 +1,11 @@
 #!/usr/bin/env python3
-"""Regression tests for the kernel-dev setup gcc probe (#3638).
-
-``setup.sh`` used to read ``GCC_VERSION=$(gcc --version | head -1)`` with no
-presence guard. With gcc missing from PATH the pipeline status is ``head``'s
-0, so ``set -e`` never fires, the script prints an empty "Compiler:" line and
-then "Setup Complete!" and exits 0 -- certifying a kernel build environment
-that cannot compile a module.
+"""Regression tests for kernel-dev setup failures and successful setup.
 
 These tests drive a path-redirected copy of the real script (fake
 ``/etc/os-release``, fake ``/lib/modules/$KERNEL_VER/build``, stubbed
 ``uname``/``yum``/``sudo``) under a mock PATH that contains only the tools the
-script needs, so the presence or absence of gcc is fully controlled. No
-network, no root, no package installation.
-
-Baseline on unchanged main: 1 failure (missing gcc exits 0 and still reports
-"Setup Complete!") / 1 passing control (gcc present).
+script needs, so package failures and the presence or absence of gcc are
+fully controlled. No network, no root, no package installation.
 """
 
 import os
@@ -47,7 +38,11 @@ esac
 """ % KERNEL_VER
 
 YUM_STUB = """#!/bin/sh
-exit 0
+printf '%s\\n' "$*" >> "$YUM_LOG"
+case "$3" in
+    kernel-devel-*) exit "$KERNEL_INSTALL_STATUS" ;;
+    *) exit "$COMMON_INSTALL_STATUS" ;;
+esac
 """
 
 SUDO_STUB = """#!/bin/sh
@@ -111,7 +106,14 @@ def redirected_script(root: Path) -> Path:
     return target
 
 
-def run_setup(root: Path, with_gcc: bool, bash: str):
+def run_setup(
+    root: Path,
+    with_gcc: bool,
+    bash: str,
+    *,
+    common_install_status: int = 0,
+    kernel_install_status: int = 0,
+) -> subprocess.CompletedProcess[str]:
     """Run the redirected setup.sh with PATH limited to the mock bin dir."""
     bindir = build_env(root, with_gcc)
     script = redirected_script(root)
@@ -120,6 +122,9 @@ def run_setup(root: Path, with_gcc: bool, bash: str):
         "HOME": str(root),
         "LC_ALL": "C",
         "TERM": "dumb",
+        "YUM_LOG": str(root / "yum.log"),
+        "COMMON_INSTALL_STATUS": str(common_install_status),
+        "KERNEL_INSTALL_STATUS": str(kernel_install_status),
     }
     return subprocess.run(
         [bash, str(script)],
@@ -133,7 +138,7 @@ def run_setup(root: Path, with_gcc: bool, bash: str):
     )
 
 
-class TestSetupGccGuard(unittest.TestCase):
+class TestKernelDevSetup(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not SETUP_SH.is_file():
@@ -165,17 +170,56 @@ class TestSetupGccGuard(unittest.TestCase):
     def test_present_gcc_completes_setup(self):
         """With gcc on PATH the compiler line and the summary still appear."""
         with tempfile.TemporaryDirectory() as tmp:
-            proc = run_setup(Path(tmp), with_gcc=True, bash=self.bash)
+            root = Path(tmp)
+            proc = run_setup(root, with_gcc=True, bash=self.bash)
+            installs = (root / "yum.log").read_text().splitlines()
 
         self.assertEqual(
             proc.returncode,
             0,
-            "setup.sh failed with gcc available; output:\n"
-            + proc.stdout
-            + proc.stderr,
+            "setup.sh failed with gcc available; output:\n" + proc.stdout + proc.stderr,
         )
         self.assertIn(GCC_VERSION_LINE, proc.stdout)
+        self.assertEqual(len(installs), 2)
+        self.assertIn("Common packages installed", proc.stdout)
         self.assertIn("Setup Complete", proc.stdout)
+
+    def test_common_package_failure_stops_setup(self) -> None:
+        """Existing GCC and build files must not hide a failed installation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = run_setup(
+                root, with_gcc=True, bash=self.bash, common_install_status=1
+            )
+            installs = (root / "yum.log").read_text().splitlines()
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("Failed to install common packages", proc.stderr)
+        self.assertEqual(len(installs), 1, installs)
+        self.assertTrue(installs[0].startswith("install -y gcc "), installs)
+        self.assertNotIn("Common packages installed", output)
+        self.assertNotIn("Setup Complete", output)
+        self.assertNotIn("Your kernel development environment is ready", output)
+
+    def test_kernel_package_failure_stops_setup(self) -> None:
+        """The existing kernel-package failure gate remains fatal."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = run_setup(
+                root, with_gcc=True, bash=self.bash, kernel_install_status=1
+            )
+            installs = (root / "yum.log").read_text().splitlines()
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertEqual(len(installs), 2, installs)
+        self.assertIn(f"kernel-devel-{KERNEL_VER}", installs[1])
+        self.assertIn("Common packages installed", output)
+        self.assertIn("Failed to install kernel-devel packages", output)
+        self.assertNotIn("Kernel development packages installed", output)
+        self.assertNotIn("Setup Complete", output)
+        self.assertNotIn("Your kernel development environment is ready", output)
 
 
 if __name__ == "__main__":

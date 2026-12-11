@@ -1152,6 +1152,38 @@ mod tests {
     }
 
     #[test]
+    fn directory_remove_event_preserves_case_distinct_sibling() {
+        use notify::event::RemoveKind;
+
+        let (_tmp, mount, store) = setup();
+        let retained = "Notes/a.md";
+        for path in ["notes/a.md", "notes/deep/b.md", retained] {
+            seed_file(&mount, &store, path);
+        }
+        let removed = mount.root.join("notes");
+        fs::remove_dir_all(&removed).unwrap();
+
+        // Deliver only the directory event so descendant unlinks cannot mask a missed cascade.
+        let mut pending = PendingEvents::default();
+        classify(
+            &mount,
+            notify::Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(removed),
+            &mut pending.modify,
+            &mut pending.remove,
+        );
+        flush_pending(&mount, &store, None, None, &mut pending, Instant::now()).unwrap();
+
+        let store = store.lock().unwrap();
+        assert_eq!(store.known_paths().unwrap(), [retained]);
+        let hits = store.search("cobaltzebra", 10, false).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, retained);
+        let vectors = store.search_vec(&[1.0, 0.0], 10).unwrap();
+        assert_eq!(vectors.len(), 1);
+        assert_eq!(vectors[0].0, retained);
+    }
+
+    #[test]
     fn flush_logs_only_actual_evictions() {
         let _eviction_lock = eviction_log_guard();
         struct LogWriter(Arc<Mutex<Vec<u8>>>);

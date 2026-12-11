@@ -128,7 +128,7 @@ def verify(args, root, output, mode):
             "execution": {"guarantee": "native_hook", "default_event_budget_ms": 5000},
             "audit": {"enabled": True, "payload": "metadata_only"},
             "agents": {"openclaw": {"adapter": "openclaw", "argv": command}},
-            "providers": {"policy": {"protocol": "aw-provider/v1alpha1",
+            "providers": {"policy": {"protocol": "aw-provider/v1alpha2",
                 "transport": {"type": "stdio", "location": "agent", "argv": [
                     sys.executable, str(FIXTURES / "action.py"), "--root", str(root), "--label", "policy",
                     "--behavior", "approval"]}, "timeout_ms": 1000, "max_output_bytes": 65536, "config": {}}},

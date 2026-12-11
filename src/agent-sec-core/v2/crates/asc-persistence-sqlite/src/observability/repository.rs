@@ -12,12 +12,14 @@ use asc_daemon_core::query::ZERO_RUN_ID;
 use asc_observability::{
     ObservabilityRecord, RunSummary, SessionSummary, USER_INPUT_PREVIEW_LIMIT,
 };
+use asc_security_events::timestamp::stored_order_key;
 use asc_sqlite_kernel::{KernelError, RecordRepository, TableSpec};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, Row};
 use serde_json::Value;
 
 use crate::observability::table::OBSERVABILITY_TABLES;
+use crate::time_index::{TimeBound, effective_epoch_sql, push_time_bound, rank_sql};
 
 /// One stored observability row.
 ///
@@ -52,22 +54,63 @@ pub struct ObservabilityEventRow {
 pub struct EpochWindow {
     /// Inclusive lower bound.
     pub start_epoch: Option<f64>,
+    /// Rank paired with [`Self::start_epoch`] inside the shared leap bucket.
+    pub start_rank: Option<i64>,
     /// Exclusive upper bound.
     pub end_epoch: Option<f64>,
+    /// Rank paired with [`Self::end_epoch`] inside the shared leap bucket.
+    pub end_rank: Option<i64>,
 }
 
 impl EpochWindow {
     /// Appends the window's clauses to `clauses` and its values to `params`.
     fn apply(self, clauses: &mut Vec<String>, params: &mut Vec<SqlValue>) {
+        let epoch = observed_at_effective_epoch();
         if let Some(start) = self.start_epoch {
-            params.push(SqlValue::Real(start));
-            clauses.push(format!("observed_at_epoch >= ?{}", params.len()));
+            push_time_bound(
+                clauses,
+                params,
+                &TimeBound {
+                    epoch_column: &epoch,
+                    text_column: "observed_at",
+                    raw_epoch_column: Some("observed_at_epoch"),
+                    epoch: start,
+                    rank: self.start_rank,
+                },
+                false,
+                true,
+            );
         }
         if let Some(end) = self.end_epoch {
-            params.push(SqlValue::Real(end));
-            clauses.push(format!("observed_at_epoch < ?{}", params.len()));
+            push_time_bound(
+                clauses,
+                params,
+                &TimeBound {
+                    epoch_column: &epoch,
+                    text_column: "observed_at",
+                    raw_epoch_column: Some("observed_at_epoch"),
+                    epoch: end,
+                    rank: self.end_rank,
+                },
+                true,
+                false,
+            );
         }
     }
+}
+
+/// Effective query epoch derived from the authoritative `observedAt` text.
+///
+/// Rows written before the bucket scheme stored a leap second at the following
+/// midnight plus its fraction; deriving from text maps both encodings onto the
+/// shared final microsecond without rewriting data.
+fn observed_at_effective_epoch() -> String {
+    effective_epoch_sql("observed_at_epoch", "observed_at")
+}
+
+/// Within-bucket tie-breaker derived from the stored `observedAt` text.
+fn observed_at_rank() -> String {
+    rank_sql("observed_at")
 }
 
 /// Optional `LIMIT` / `OFFSET`.
@@ -229,7 +272,7 @@ impl ObservabilityEventRepository {
         Ok(count.try_into().unwrap_or_default())
     }
 
-    /// Returns sessions ordered by most recent activity first.
+    /// Returns sessions ordered by most recent activity first, then by session ID.
     ///
     /// # Errors
     ///
@@ -248,7 +291,7 @@ impl ObservabilityEventRepository {
             "SELECT session_id, MIN(observed_at_epoch) AS first_seen, \
              MAX(observed_at_epoch) AS last_seen, {turn_count} AS turn_count, \
              COUNT(*) AS event_count FROM observability_events{} \
-             GROUP BY session_id ORDER BY MAX(observed_at_epoch) DESC{}",
+             GROUP BY session_id ORDER BY MAX(observed_at_epoch) DESC, session_id ASC{}",
             where_clause(&clauses),
             page.render()
         );
@@ -268,7 +311,7 @@ impl ObservabilityEventRepository {
         Ok(sessions)
     }
 
-    /// Returns the runs of `session_id` in chronological order.
+    /// Returns the runs of `session_id` in chronological order, then by run ID.
     ///
     /// Two statements, constant regardless of run count: one `GROUP BY` for the
     /// stats and one window query for each run's first `before_agent_run`
@@ -293,14 +336,16 @@ impl ObservabilityEventRepository {
             "SELECT run_id, MIN(observed_at_epoch) AS started_at, \
              MAX(observed_at_epoch) AS ended_at, COUNT(*) AS event_count \
              FROM observability_events{filter} \
-             GROUP BY run_id ORDER BY MIN(observed_at_epoch) ASC{}",
+             GROUP BY run_id ORDER BY MIN(observed_at_epoch) ASC, run_id ASC{}",
             page.render()
         );
         let preview_sql = format!(
             "SELECT run_id, metrics_json FROM (\
              SELECT run_id, metrics_json, ROW_NUMBER() OVER (\
-             PARTITION BY run_id ORDER BY observed_at_epoch ASC, id ASC) AS rn \
-             FROM observability_events{filter} AND hook = 'before_agent_run') WHERE rn = 1"
+             PARTITION BY run_id ORDER BY {} ASC, {} ASC, id ASC) AS rn \
+             FROM observability_events{filter} AND hook = 'before_agent_run') WHERE rn = 1",
+            observed_at_effective_epoch(),
+            observed_at_rank()
         );
 
         let mut previews: HashMap<String, Option<String>> = HashMap::new();
@@ -353,8 +398,10 @@ impl ObservabilityEventRepository {
         window.apply(&mut clauses, &mut params);
         let sql = format!(
             "SELECT {SELECT_COLUMNS} FROM observability_events{} \
-             ORDER BY observed_at_epoch ASC{}",
+             ORDER BY {} ASC, {} ASC, id ASC{}",
             where_clause(&clauses),
+            observed_at_effective_epoch(),
+            observed_at_rank(),
             page.render()
         );
 
@@ -362,11 +409,15 @@ impl ObservabilityEventRepository {
         let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
         let mut events = Vec::new();
         while let Some(row) = rows.next()? {
+            let observed_at: String = row.get(2)?;
+            let stored_epoch: f64 = row.get(3)?;
+            let observed_at_epoch = stored_order_key(&observed_at, "observed_at")
+                .map_or(stored_epoch, |(epoch, _)| epoch);
             events.push(ObservabilityEventRow {
                 id: row.get(0)?,
                 hook: row.get(1)?,
-                observed_at: row.get(2)?,
-                observed_at_epoch: row.get(3)?,
+                observed_at,
+                observed_at_epoch,
                 session_id: row.get(4)?,
                 run_id: row.get(5)?,
                 metrics_json: row.get(6)?,

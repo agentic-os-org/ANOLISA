@@ -56,29 +56,42 @@ def _allow() -> str:
     return json.dumps({"decision": "allow"})
 
 
-def _format_cosh(scan_result: dict) -> str:
-    """Convert a ScanResult dict into a cosh HookOutput JSON string."""
+def _finding_desc(finding: object) -> str:
+    """Return a finding description (zh, then en), or "" when unusable."""
+    if not isinstance(finding, dict):
+        return ""
+    for key in ("desc_zh", "desc_en"):
+        value = finding.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def _format_cosh(scan_result: object) -> str:
+    """Convert a ScanResult dict into a cosh HookOutput JSON string.
+
+    Malformed CLI output (non-object result, non-string verdict, or no usable
+    finding description) fails open instead of crashing the hook.
+    """
+    if not isinstance(scan_result, dict):
+        return _allow()
+
     verdict = scan_result.get("verdict", "pass")
-    findings = scan_result.get("findings", [])
+    if not isinstance(verdict, str) or verdict not in {"warn", "deny"}:
+        # pass, error, unknown or malformed verdict -> fail-open
+        return _allow()
 
-    if verdict == "pass":
-        return json.dumps({"decision": "allow"})
-
-    # Malformed CLI output (findings not a list, or an element that is not an
-    # object) must not crash the hook: treat it as empty and keep the verdict
-    # mapping below. Mirror the codex _block desc fallback chain.
+    findings = scan_result.get("findings")
     items = findings if isinstance(findings, list) else []
-    descs = [
-        f"- {f.get('desc_zh', f.get('desc_en', ''))}"
-        for f in items
-        if isinstance(f, dict)
-    ]
-    msg = f"[code-scanner] Detected {len(descs)} issue(s):\n" + "\n".join(descs)
+    descs = [f"- {desc}" for desc in map(_finding_desc, items) if desc]
+    if not descs:
+        # Nothing to show the user: do not ask for an empty confirmation.
+        return _allow()
 
-    if verdict in {"warn", "deny"} and _MODE == "ask":
-        return json.dumps({"decision": "ask", "systemMessage": msg}, ensure_ascii=False)
-    # error or unknown -> fail-open
-    return json.dumps({"decision": "allow"})
+    if _MODE != "ask":
+        return _allow()
+    msg = f"[code-scanner] Detected {len(descs)} issue(s):\n" + "\n".join(descs)
+    return json.dumps({"decision": "ask", "systemMessage": msg}, ensure_ascii=False)
 
 
 # -- main ------------------------------------------------------------------
@@ -96,9 +109,19 @@ def main() -> None:
         print(_allow())
         return
 
+    # Valid JSON is not necessarily an object (null, list, str, number).
+    if not isinstance(input_data, dict):
+        print(_allow())
+        return
+
     # 2. Extract command from tool_input
     tool_name = input_data.get("tool_name", "")
     tool_input = input_data.get("tool_input", {})
+
+    # A list/dict tool_name is unhashable and would crash the dict lookup.
+    if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
+        print(_allow())
+        return
 
     field = _TOOL_FIELD.get(tool_name)
     if field is None:

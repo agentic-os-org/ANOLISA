@@ -48,7 +48,7 @@ fn optional_projection_does_not_remove_large_results_from_the_journal() {
         let fixture = Fixture::new();
         let mut document = fixture.document();
         document["spec"]["providers"] = json!({"compression":{
-            "protocol":"aw-provider/v1alpha1","transport":{"type":"stdio","location":"agent","argv":[fixture.python,fixture.action(),"--root",fixture.root,"--protocol","provider","--behavior","replace"]},
+            "protocol":"aw-provider/v1alpha2","transport":{"type":"stdio","location":"agent","argv":[fixture.python,fixture.action(),"--root",fixture.root,"--protocol","provider","--behavior","replace"]},
             "timeout_ms":2000,"max_output_bytes":4096,"config":{}}});
         document["spec"]["events"] = json!({"tool.after":{"enabled":true,"steps":[{"id":"compress","provider":"compression","operation":"record","effects":["replace_result"],"on_error":"report"}]}});
         let service = Service::start(&fixture, &document);
@@ -116,7 +116,7 @@ fn exhausted_budget(startup_delay_ms: u64) {
         .join("tests/fixtures/launcher/budget_observer.py");
     document["spec"]["providers"] = json!({
         "observer":{"protocol":"native-hook/v1alpha1","config":{},"transport":{"type":"stdio","location":"agent","argv":[fixture.python,observer,fixture.root,startup_delay_ms.to_string()]},"timeout_ms":5000,"max_output_bytes":4096},
-        "compression":{"protocol":"aw-provider/v1alpha1","config":{},"transport":{"type":"stdio","location":"agent","argv":[fixture.python,fixture.action(),"--root",fixture.root,"--protocol","provider","--behavior","replace"]},"timeout_ms":2000,"max_output_bytes":4096}
+        "compression":{"protocol":"aw-provider/v1alpha2","config":{},"transport":{"type":"stdio","location":"agent","argv":[fixture.python,fixture.action(),"--root",fixture.root,"--protocol","provider","--behavior","replace"]},"timeout_ms":2000,"max_output_bytes":4096}
     });
     document["spec"]["events"] = json!({"tool.after":{"enabled":true,"steps":[
         {"id":"observe","provider":"observer","native":{},"on_error":"report"},
@@ -183,7 +183,7 @@ fn qoder_callback_delivers_one_replacement_and_keeps_audit_metadata_only() {
     let fixture = Fixture::new();
     let mut document = fixture.document();
     document["spec"]["providers"] = json!({"compression":{
-        "protocol":"aw-provider/v1alpha1", "transport":{"type":"stdio","location":"agent","argv":[fixture.python,fixture.action(),"--root",fixture.root,"--protocol","provider","--behavior","replace"]},
+        "protocol":"aw-provider/v1alpha2", "transport":{"type":"stdio","location":"agent","argv":[fixture.python,fixture.action(),"--root",fixture.root,"--protocol","provider","--behavior","replace"]},
         "config":{},"timeout_ms":2000,"max_output_bytes":4096}});
     document["spec"]["events"] = json!({"tool.after":{"enabled":true,"steps":[{"id":"compress","provider":"compression","operation":"record","effects":["replace_result"],"on_error":"report"}]}});
     let mut observer = document["spec"]["providers"]["compression"].clone();
@@ -280,7 +280,7 @@ fn adapters_keep_observers_and_user_hooks_before_one_final_replacement() {
         document["spec"]["agents"] =
             json!({"agent":{"adapter":adapter,"argv":["/unused-native-agent"]}});
         for (name, behavior) in [("security", "observe"), ("tokenless", "replace")] {
-            document["spec"]["providers"][name] = json!({"protocol":"aw-provider/v1alpha1", "transport":{"type":"stdio","location":"agent","argv":[fixture.python,fixture.action(),"--root",fixture.root,"--protocol","provider","--label",name,"--behavior",behavior]},"config":{},"timeout_ms":2000,"max_output_bytes":65536});
+            document["spec"]["providers"][name] = json!({"protocol":"aw-provider/v1alpha2", "transport":{"type":"stdio","location":"agent","argv":[fixture.python,fixture.action(),"--root",fixture.root,"--protocol","provider","--label",name,"--behavior",behavior]},"config":{},"timeout_ms":2000,"max_output_bytes":65536});
             // A broken optional view must never participate in event preparation
             // or alter observation/replacement in any native Adapter.
             document["spec"]["providers"][name]["view"] = json!({

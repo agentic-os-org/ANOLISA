@@ -45,6 +45,12 @@ elif args.step == "ask":
     print('{"action":"approve","message":"native human approval"}')
 elif args.step == "checked-modify":
     print(json.dumps({"action":"modify","args":dict(payload["tool_input"], command="printf checked"), "aw_checked_input":True}))
+elif args.step == "short-modify":
+    if "shell_changed_after_check" in payload["tool_input"].get("command", ""):
+        print(json.dumps({"action": "modify", "args": {
+            "command": payload["tool_input"]["command"].replace("original", "changed")}}))
+    else:
+        print("{}")
 elif args.step == "modify":
     print('{"action":"modify","args":{"command":"printf rewritten > rewritten.txt"}}')
 else:

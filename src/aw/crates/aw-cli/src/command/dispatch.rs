@@ -18,12 +18,17 @@ fn native(value: Native) -> Arguments {
     options([
         ("config", Some(value.config)),
         ("agent", Some(value.agent)),
+        ("binding", value.binding),
         ("native-profile", value.native_profile),
     ])
 }
 
 fn endpoint(value: Endpoint) -> Arguments {
-    options([("config", value.config), ("socket", value.socket)])
+    options([
+        ("config", value.config),
+        ("socket", value.socket),
+        ("binding", value.binding),
+    ])
 }
 
 fn service(value: Service) -> Result<Exit> {
@@ -33,6 +38,7 @@ fn service(value: Service) -> Result<Exit> {
             &options([
                 ("config", Some(value.config)),
                 ("state-dir", Some(value.state_dir)),
+                ("binding", value.binding),
             ]),
         ),
         Service::Status(value) => crate::runtime("status", &endpoint(value)),
@@ -87,6 +93,7 @@ pub(super) fn run(command: Command) -> Result<Exit> {
                     ("instance", value.instance),
                     ("pid", value.pid.map(|pid| pid.to_string())),
                     ("policy", value.policy),
+                    ("binding", value.binding),
                     ("expected-revision", value.expected_revision),
                 ])
                 .flags,
@@ -97,6 +104,7 @@ pub(super) fn run(command: Command) -> Result<Exit> {
             "inspect",
             &options([
                 ("config", Some(value.config)),
+                ("binding", value.binding),
                 ("json", value.json.then(|| "true".into())),
             ]),
         ),
@@ -167,6 +175,7 @@ fn config(command: Config) -> Result<Exit> {
                 ("openclaw", value.openclaw),
                 ("provider", value.provider),
                 ("template", value.template),
+                ("short", value.short.then(|| "true".into())),
                 ("check", value.check),
                 ("effect", value.effect),
                 ("reason-code", value.reason_code),
@@ -210,14 +219,17 @@ fn config(command: Config) -> Result<Exit> {
         Config::Show(super::Show {
             configuration,
             sdk_target: Some(selection),
+            binding,
             ..
         }) => {
-            return super::package::show_target(&configuration.config, &selection);
+            return super::package::show_target(&configuration.config, &selection, binding);
         }
         Config::Show(value) => (
             "show",
             options([
                 ("config", Some(value.configuration.config)),
+                ("agent", value.agent),
+                ("binding", value.binding),
                 ("provider", value.provider),
                 ("event", value.event),
                 ("id", value.id),

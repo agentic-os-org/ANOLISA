@@ -19,6 +19,11 @@
 回复内的失败终态。防重放容量、owner 退出清理和代际检查沿用
 [独立登记](local-service.md#independent-registration)。
 
+目标包含自定义插桩时，`register_sdk` 必须携带 `profile_digests`，列出部署绑定中所有
+已验证的 Profile ID 及 SHA-256 摘要，包括同时使用的内置 Profile。其他登记省略该字段。
+Service 在准备实例前与本次准入快照逐项比对。缺失、多余或不一致均报
+`source_profile_binding_mismatch`。仅凭相同的 Hook 能力无法确定应用实际包装了哪些函数。
+
 `native_fallback` 要求注册目标适用的已启用事件都设置 `required: false`。策略更新按同一目标校验
 候选配置；如有冲突，当前策略继续生效。Provider 仍可明确拒绝，`on_error: block` 保留在线
 行为。策略错误和 Provider 故障均不能作为传输不可用的依据。

@@ -307,6 +307,7 @@ impl PyTokenlessRuntime {
         mixed_content_enabled=false,
         html_extraction_enabled=true,
         browser_snapshot_enabled=true,
+        vcs_status_enabled=true,
         stats_enabled=true,
         sls_enabled=false,
         exclude_commands=None
@@ -319,6 +320,7 @@ impl PyTokenlessRuntime {
         mixed_content_enabled: bool,
         html_extraction_enabled: bool,
         browser_snapshot_enabled: bool,
+        vcs_status_enabled: bool,
         stats_enabled: bool,
         sls_enabled: bool,
         exclude_commands: Option<&Bound<'_, PyAny>>,
@@ -331,6 +333,7 @@ impl PyTokenlessRuntime {
             compression_enabled,
             search_path_sharing_enabled,
             diff_compression_enabled,
+            vcs_status_enabled,
             mixed_content_enabled,
             html_extraction_enabled,
             browser_snapshot_enabled,

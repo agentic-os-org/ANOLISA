@@ -109,18 +109,18 @@ async function createBridge({
       }
       const callbacks = new Set();
       const admission = new Admission(instance, {
-        events: Object.keys(events), timeoutMs: attachTimeoutMs, cwd,
+        events: Object.keys(events), timeoutMs: attachTimeoutMs, cwd, toolPolicy: configured.toolPolicy,
       });
       sessions.set(sessionId, null);
       try {
         const snapshot = await admission.prepareAttached(signal);
         signal?.throwIfAborted();
         // A new turn cannot borrow a previous turn's selectors after a policy update.
-        const { hooks, events: routes } = snapshot ?? { hooks: [], events: {} };
+        const { hooks, events: routes, explicit_hooks } = snapshot ?? admission.startupRoutes ?? { hooks: [], events: {} };
         const binding = {
-          unknown: !snapshot,
+          unknown: !snapshot && !admission.startupRoutes,
           available: () => admission.attached,
-          hooks, signal, replacement_step: routes["tool.after"]?.replacement_step,
+          explicit_hooks, hooks, signal, replacement_step: routes["tool.after"]?.replacement_step,
           ...(approvals && approvalBinding(hooks, routes)),
           async decide(snapshot, reason, requestSignal) {
             for (const hook of hooks.filter(h => h.event === "permission.request")) {

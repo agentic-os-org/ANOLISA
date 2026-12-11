@@ -598,8 +598,12 @@ install_system_packages() {
         desc_parts+=("ffmpeg for TTS voice messages")
         pkgs+=("ffmpeg")
     fi
-    local description
-    description=$(IFS=" and "; echo "${desc_parts[*]}")
+    # "${arr[*]}" joins with only the first IFS character, so join by hand.
+    local description="${desc_parts[0]}"
+    local part
+    for part in "${desc_parts[@]:1}"; do
+        description+=" and $part"
+    done
 
     # ── macOS: brew ──
     if [ "$OS" = "macos" ]; then
@@ -1157,52 +1161,109 @@ setup_path() {
     log_success "hermes command ready"
 }
 
+_replace_env_file() {
+    local src="$1"
+    local dst="$2"
+    local py=""
+
+    if [ -x "$INSTALL_DIR/venv/bin/python" ]; then
+        py="$INSTALL_DIR/venv/bin/python"
+    elif [ -n "${PYTHON_PATH:-}" ] && [ -x "$PYTHON_PATH" ]; then
+        py="$PYTHON_PATH"
+    elif command -v python3 >/dev/null 2>&1; then
+        py="$(command -v python3)"
+    elif command -v python >/dev/null 2>&1; then
+        py="$(command -v python)"
+    fi
+
+    if [ -n "$py" ]; then
+        "$py" -I -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$src" "$dst"
+        return $?
+    fi
+
+    if mv --version 2>/dev/null | grep -qi 'GNU'; then
+        mv -f -T "$src" "$dst"
+    else
+        if [ -L "$dst" ]; then
+            rm -f "$dst" || return 1
+        fi
+        mv -f "$src" "$dst"
+    fi
+}
+
 copy_config_templates() {
     log_info "Setting up configuration files..."
 
     # Create ~/.hermes directory structure (config at top level, code in subdir)
     mkdir -p "$HERMES_HOME"/{cron,sessions,logs,pairing,hooks,image_cache,audio_cache,memories,skills}
 
-    # Create .env at ~/.hermes/.env (top level, easy to find) privately (0600)
-    # via umask 077 + mktemp + mv -f so secrets later written to .env are never
-    # world-readable and a dangling symlink at .env cannot be followed.
-    if [ ! -e "$HERMES_HOME/.env" ]; then
-        local env_tmp
-        env_tmp="$(umask 077 && mktemp "$HERMES_HOME/.env.XXXXXX")"
+    local env_file="$HERMES_HOME/.env"
+    if [ -f "$env_file" ]; then
+        if [ ! -L "$env_file" ]; then
+            local env_mode
+            if ! env_mode="$(stat -c '%a' "$env_file" 2>/dev/null || stat -f '%OLp' "$env_file" 2>/dev/null)" \
+                || ! [[ "$env_mode" =~ ^[0-7]+$ ]]; then
+                log_error "Could not read permissions on $env_file"
+                return 1
+            fi
+            if (( 8#$env_mode & 077 )); then
+                if ! chmod go-rwx "$env_file"; then
+                    log_error "Could not restrict permissions on $env_file"
+                    return 1
+                fi
+                log_warn "Restricted permissions on $env_file by removing group and other access"
+            fi
+        fi
+        log_info "~/.hermes/.env already exists, keeping it"
+    elif [ ! -e "$env_file" ] || { [ -L "$env_file" ] && [ -d "$env_file" ]; }; then
+        local env_tmp created_message="Created ~/.hermes/.env"
+        if ! env_tmp="$(umask 077 && mktemp "$env_file.XXXXXX")"; then
+            log_error "Could not stage a private .env file in $HERMES_HOME"
+            return 1
+        fi
         if [ -f "$INSTALL_DIR/.env.example" ]; then
             if ! cat "$INSTALL_DIR/.env.example" > "$env_tmp"; then
                 rm -f "$env_tmp"
                 return 1
             fi
-            if ! chmod 600 "$env_tmp" || ! mv -f "$env_tmp" "$HERMES_HOME/.env"; then
-                rm -f "$env_tmp"
-                return 1
-            fi
-            log_success "Created ~/.hermes/.env from template"
-        else
-            if ! chmod 600 "$env_tmp" || ! mv -f "$env_tmp" "$HERMES_HOME/.env"; then
-                rm -f "$env_tmp"
-                return 1
-            fi
-            log_success "Created ~/.hermes/.env"
+            created_message="Created ~/.hermes/.env from template"
         fi
+        # Rename the directory entry itself on every platform, including when
+        # .env is a symlink to a directory that mv would treat as a destination.
+        if ! chmod 600 "$env_tmp" || ! _replace_env_file "$env_tmp" "$env_file"; then
+            rm -f "$env_tmp"
+            log_error "Could not install a private .env file at $env_file"
+            return 1
+        fi
+        log_success "$created_message"
     else
-        log_info "~/.hermes/.env already exists, keeping it"
+        log_error "Cannot set up $env_file: expected a regular file, found an unsupported path"
+        return 1
     fi
 
-    # Create config.yaml at ~/.hermes/config.yaml (top level, easy to find)
-    if [ ! -f "$HERMES_HOME/config.yaml" ]; then
+    # Create config.yaml at ~/.hermes/config.yaml privately (0600) via
+    # umask 077 + mktemp + mv -f so a dangling symlink cannot be followed.
+    if [ ! -e "$HERMES_HOME/config.yaml" ]; then
         if [ -f "$INSTALL_DIR/cli-config.yaml.example" ]; then
-            cp "$INSTALL_DIR/cli-config.yaml.example" "$HERMES_HOME/config.yaml"
+            local config_tmp
+            config_tmp="$(umask 077 && mktemp "$HERMES_HOME/.config.yaml.XXXXXX")"
+            cat "$INSTALL_DIR/cli-config.yaml.example" > "$config_tmp" || { rm -f "$config_tmp"; return 1; }
+            if ! chmod 600 "$config_tmp" || ! mv -f "$config_tmp" "$HERMES_HOME/config.yaml"; then
+                rm -f "$config_tmp"
+                return 1
+            fi
             log_success "Created ~/.hermes/config.yaml from template"
         fi
     else
         log_info "~/.hermes/config.yaml already exists, keeping it"
     fi
 
-    # Create SOUL.md if it doesn't exist (global persona file)
-    if [ ! -f "$HERMES_HOME/SOUL.md" ]; then
-        cat > "$HERMES_HOME/SOUL.md" << 'SOUL_EOF'
+    # Create SOUL.md privately (0600) via umask 077 + mktemp + mv -f so a
+    # dangling symlink at SOUL.md cannot be followed.
+    if [ ! -e "$HERMES_HOME/SOUL.md" ]; then
+        local soul_tmp
+        soul_tmp="$(umask 077 && mktemp "$HERMES_HOME/.SOUL.md.XXXXXX")"
+        cat > "$soul_tmp" << 'SOUL_EOF' || { rm -f "$soul_tmp"; return 1; }
 # Hermes Agent Persona
 
 <!--
@@ -1219,6 +1280,10 @@ This file is loaded fresh each message -- no restart needed.
 Delete the contents (or this file) to use the default personality.
 -->
 SOUL_EOF
+        if ! chmod 600 "$soul_tmp" || ! mv -f "$soul_tmp" "$HERMES_HOME/SOUL.md"; then
+            rm -f "$soul_tmp"
+            return 1
+        fi
         log_success "Created ~/.hermes/SOUL.md (edit to customize personality)"
     fi
 

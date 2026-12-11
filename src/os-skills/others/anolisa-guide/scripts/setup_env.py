@@ -57,7 +57,10 @@ def check_venv() -> bool:
 
 def create_venv() -> bool:
     """创建虚拟环境"""
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
     
     result = subprocess.run(
         [sys.executable, "-m", "venv", str(VENV_DIR)],
@@ -107,8 +110,15 @@ def main():
             sys.exit(1)
     
     # 强制重建
-    if args.force and VENV_DIR.exists():
-        shutil.rmtree(VENV_DIR)
+    if args.force and (VENV_DIR.is_symlink() or VENV_DIR.exists()):
+        try:
+            if VENV_DIR.is_symlink() or VENV_DIR.is_file():
+                VENV_DIR.unlink()
+            else:
+                shutil.rmtree(VENV_DIR)
+        except OSError as e:
+            print(f"[失败] 无法清理旧虚拟环境: {e}")
+            sys.exit(1)
     
     # 检查是否已就绪
     if check_venv():

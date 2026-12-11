@@ -97,9 +97,8 @@ def prepared(
     return bridge.prepare_authorized(dynamic, "bash scripts/build-with-setup.sh")
 
 
-@pytest.mark.parametrize("decision", ["allow", "block"])
 def test_candidate_summary_is_shown_in_governance(
-    dynamic: dict[str, str], monkeypatch: pytest.MonkeyPatch, decision: str
+    dynamic: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     summary = [
         "file.write out/build.log (operation create)",
@@ -107,7 +106,7 @@ def test_candidate_summary_is_shown_in_governance(
         "file.exec scripts/build.sh",
         "process.spawn bash",
     ]
-    result = prepared(dynamic, monkeypatch, summary, decision)
+    result = prepared(dynamic, monkeypatch, summary)
     assert result["reason"] == "PDP decision"
     notice = result["systemMessage"]
     expected = "Requested permissions: file.write out/build.log (operation create)"
@@ -118,12 +117,47 @@ def test_candidate_summary_is_shown_in_governance(
     assert CANDIDATE["caveats"][0] not in notice
 
 
-def test_approval_shows_the_pdp_message(
+def test_approval_shows_the_pdp_message_and_candidate_summary(
+    dynamic: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    proposal = CANDIDATE | {
+        "policy": 'permit(principal, action == SecCore::Action::"file.read", resource);',
+        "summary": ["file.read src/*"],
+    }
+    monkeypatch.setenv(bridge.ALL_SHELL_ENV, "true")
+    monkeypatch.setattr(
+        bridge.subprocess,
+        "run",
+        lambda args, **kwargs: response(
+            proposal if "propose-command" in args else authorized("ask")
+        ),
+    )
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(
+            json.dumps(dynamic | {"tool_input": {"command": "cat src/README"}})
+        ),
+    )
+
+    guard.main()
+
+    result = json.loads(capsys.readouterr().out)
+    assert result["decision"] == "ask"
+    assert result["reason"] == "PDP decision"
+    assert result["systemMessage"] == (
+        "PDP decision\nRequested permissions: file.read src/*"
+    )
+    assert result["hookSpecificOutput"]["tool_input"]["command"] == HANDOFF
+
+
+def test_blocked_request_only_shows_pdp_message(
     dynamic: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    result = prepared(dynamic, monkeypatch, ["file.read src/*"], "ask")
-    assert result["reason"] == result["systemMessage"] == "PDP decision"
-    assert result["hookSpecificOutput"]["tool_input"]["command"] == HANDOFF
+    assert prepared(dynamic, monkeypatch, ["file.read src/*"], "block") == authorized(
+        "block"
+    )
 
 
 def test_candidate_summary_wraps_inside_the_card_width(
@@ -140,7 +174,33 @@ def test_candidate_summary_wraps_inside_the_card_width(
     assert all(len(line) <= bridge.MAX_POLICY_WIDTH for line in block)
 
 
-@pytest.mark.parametrize("summary", [None, [], ["file.read bad\nline"], ["x" * 90]])
+@pytest.mark.parametrize("include_short_targets", [False, True])
+def test_long_candidate_target_keeps_permission_rows(
+    dynamic: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    include_short_targets: bool,
+) -> None:
+    long_path = "out/" + "a" * 80 + ".log"
+    summary = [f"file.write {long_path}"]
+    if include_short_targets:
+        summary = [
+            "file.read /etc/hostname",
+            f"file.write {long_path}, out/short.log",
+            "process.spawn cat",
+        ]
+    notice = prepared(dynamic, monkeypatch, summary)["systemMessage"]
+    block = notice.splitlines()[1:]
+    assert block[0].startswith("Requested permissions: ")
+    assert "file.write" in notice
+    assert any(row.lstrip().startswith("out/aaaa") and "…" in row for row in block)
+    assert all(len(row) <= bridge.MAX_POLICY_WIDTH for row in block)
+    if include_short_targets:
+        assert "file.read /etc/hostname" in notice
+        assert "…,\n  out/short.log" in notice
+        assert "process.spawn cat" in notice
+
+
+@pytest.mark.parametrize("summary", [None, [], ["file.read bad\nline"]])
 def test_unavailable_candidate_summary_keeps_the_plain_notice(
     dynamic: dict[str, str], monkeypatch: pytest.MonkeyPatch, summary: object
 ) -> None:
@@ -198,7 +258,7 @@ def test_candidate_uses_same_command_cwd_and_private_cleaned_file(
     assert result["decision"] == decision
     assert result["reason"] == "PDP decision"
     notice = result["systemMessage"]
-    if decision == "ask":
+    if decision == "block":
         assert notice == "PDP decision"
     else:
         assert "Requested permissions: no command-specific permissions." in notice

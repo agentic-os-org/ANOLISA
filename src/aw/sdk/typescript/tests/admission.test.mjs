@@ -35,6 +35,15 @@ function fixture(state = "detached") {
   };
 }
 
+test("an explicit empty startup policy survives until task routes arrive", () => {
+  const { instance, admission } = fixture();
+  assert.equal(admission.startupRoutes, undefined);
+  const empty = new Admission(instance, { events: ["tool.before"], toolPolicy: {} });
+  assert.equal(empty.startupRoutes.explicit_hooks, true);
+  assert.deepEqual(empty.startupRoutes.hooks, []);
+  assert.deepEqual(empty.initial.hooks, []);
+});
+
 for (const cancelled of ["first", "second"]) {
   test(
     `only the ${cancelled} admission waiter is cancelled`,

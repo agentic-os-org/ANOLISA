@@ -8,7 +8,7 @@ from pathlib import Path
 request = json.load(sys.stdin)
 root, mode = Path(sys.argv[1]), sys.argv[2]
 structured = "method" in request
-reply = {"api_version": "aw-provider/v1alpha1", "request_id": request.get("request_id"), "status": "ok"}
+reply = {"api_version": "aw-provider/v1alpha2", "request_id": request.get("request_id"), "status": "ok"}
 if structured and request["method"] == "describe":
     reply["operations"] = [
         {"name": "check", "events": ["tool.before"], "effects": ["observe", "block"]},

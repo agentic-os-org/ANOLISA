@@ -1,6 +1,6 @@
 //! Explicit startup installation creates only caller-selected, privately owned assets.
 
-use super::{read_file, Arguments, Exit, Result};
+use super::{Arguments, Exit, Result};
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
@@ -143,6 +143,7 @@ pub(super) fn setup(args: &Arguments) -> Result<Exit> {
         &[
             "--config",
             "--agent",
+            "--binding",
             "--directory",
             "--remove",
             "--native-settings",
@@ -152,9 +153,12 @@ pub(super) fn setup(args: &Arguments) -> Result<Exit> {
         false,
     )?;
     let configuration = Path::new(args.required("--config")?).canonicalize()?;
-    let bytes = read_file(&configuration, aw_config::MAX_DOCUMENT_BYTES)?;
-    let config = aw_config::Validator::new()?.parse(&bytes)?;
+    let bytes =
+        crate::configuration::load(&configuration, args.flags.get("--binding").map(Path::new))?
+            .bytes;
     let target = args.required("--agent")?;
+    let input = aw_core::admission::AdmissionEngine::new()?.load(&bytes, target)?;
+    let config = input.configuration();
     let name = config.as_value()["spec"]["agents"][target]["adapter"]
         .as_str()
         .ok_or("configured Agent target not found")?;
@@ -164,19 +168,18 @@ pub(super) fn setup(args: &Arguments) -> Result<Exit> {
     if args.flags.contains_key("--remove") {
         return Err("startup removal is available for Qoder only".into());
     }
-    let profiles =
-        aw_config::instrumentation::profiles(target, &config.as_value()["spec"]["agents"][target])?;
-    if !profiles.is_empty() {
-        args.check(&["--config", "--agent", "--directory"], false)?;
-        let descriptor = super::profile_launch::compile(&bytes, target, &profiles)?;
+    if !input.profiles().is_empty() {
+        args.check(&["--config", "--agent", "--binding", "--directory"], false)?;
+        let requirements = aw_config::requirements::project(input.configuration(), target)?;
+        let availability = aw_core::descriptor::availability(&requirements, true);
+        let deployment = super::profile_launch::compile(input, availability)?;
         let mut installation = Installation::open(Path::new(args.required("--directory")?), false)?;
         if installation.directory.metadata()?.mode() & 0o777 != 0o700 {
             return Err("instrumentation startup directory must be private (0700)".into());
         }
-        let (runtime, files) =
-            super::profile_launch::files(&bytes, &descriptor, &profiles, None, |name, bytes| {
-                installation.write_mode(name, bytes, 0o400)
-            })?;
+        let (runtime, files) = deployment.files(&bytes, None, |name, bytes| {
+            installation.write_mode(name, bytes, 0o400)
+        })?;
         let guidance = super::profile_launch::guidance(runtime, files)?;
         installation.verify()?;
         let mut output = std::io::stdout().lock();
@@ -289,6 +292,11 @@ fn qoder(args: &Arguments, configuration: &Path, config: &Value, target: &str) -
         );
     }
     let settings = profile.join("settings.json");
+    let policy_binding = args
+        .flags
+        .get("--binding")
+        .map(|path| Path::new(path).canonicalize())
+        .transpose()?;
     let executable = std::env::current_exe()?.canonicalize()?;
     let groups = aw_adapter::attachment::bootstrap::groups(
         &executable,
@@ -296,7 +304,8 @@ fn qoder(args: &Arguments, configuration: &Path, config: &Value, target: &str) -
         config["spec"]["agents"][target]["qoder"]["sequential"].as_bool(),
     )?;
     installation.write("aw-native-bootstrap.json", &serde_json::to_vec(&json!({
-        "binary":executable,"config":configuration,"agent":target,"settings":settings,"groups":groups
+        "binary":executable,"config":configuration,"agent":target,"settings":settings,"groups":groups,
+        "policy_binding":policy_binding
     }))?)?;
     aw_adapter::attachment::bootstrap::install(&settings, &groups)?;
     let result = (|| -> Result<()> {

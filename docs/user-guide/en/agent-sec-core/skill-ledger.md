@@ -472,6 +472,8 @@ become `observe` with a diagnostic and never enter the assistant response throug
 
 The trigger rules for `message` are decided uniformly by Skill Ledger: no prompt when the user already has an `allow` / `always_allow` / `rollback` / `block` decision; no prompt when latest is `pass` or `warn` and directly exposable; a prompt when there is no user decision and latest is `deny` / `none` / `drifted` / `tampered`, explaining whether the current active version is a fallback or a safe pending-review stub. `latestStatus=unmanaged` means the daemon cannot manage this root and cannot write `.skill-meta` or record user decisions, so it is returned as diagnostics only with `message=null`, and every hook policy including `block` passes silently.
 
+The Codex hook resolves `$skill-name` mentions only within the default Codex skill roots it enumerates: `.agents/skills/` at every level from the project root to `cwd`, `$CODEX_HOME/skills/` (default `~/.codex/skills/`), `~/.agents/skills/`, and `/etc/codex/skills/`. It does not independently add `/usr/share/anolisa/skills/`, `/usr/local/share/anolisa/skills/`, or `$XDG_DATA_HOME/anolisa/skills/` as default roots, so skills there are not checked through a `$skill-name` mention. This is the hook's default discovery subset, not every upstream source: an explicit `CODEX_HOME` (for example one pointing at an ANOLISA data directory) or a root configured as a symlink to such a directory makes that directory discoverable through that root, while upstream Codex plugin skills and extra configured roots are not enumerated here and depend on the specific Codex version and configuration. Integrity discovery for the ANOLISA data directories is handled by other skill-ledger entry points: the V1 CLI default discovery includes the system roots and a raw user root derived from `XDG_DATA_HOME`, and the V2 daemon defaults derive `.local/share/anolisa/skills/*` and other roots from local account homes without reading an arbitrary client `XDG_DATA_HOME`. Discovery is not a guarantee that this hook blocks; to enforce integrity blocking in Codex, install the skill under one of the default Codex roots above.
+
 Codex and Qoder CLI are low-level integrity gates that run `skill-ledger check <skill_dir>` after canonical-path and root-boundary validation. Codex resolves `$skill-name` references at `UserPromptSubmit`; because that boundary cannot request approval, `ask` falls back to `warn`. Qoder CLI registers a dedicated `PreToolUse` hook for the `Skill` tool, builds user → project directory tables from the absolute `cwd` in the event, and parses the `SKILL.md` frontmatter `name` (falling back to the directory name when frontmatter is absent). When Qoder frontmatter exists but `name` is missing, ambiguous, or uses a YAML scalar the hook cannot safely parse, the call is not downgraded to a non-local Skill — it is handled per the current policy. `pass` passes silently; `none` / `drifted` / `warn` / `deny` / `tampered` and `error` are audited silently, warned and passed, sent for confirmation where supported, or blocked per the `observe` / `warn` / `ask` / `block` policy. Qoder CLI unavailability, execution failure, timeout, or unparseable output is also handled by this four-level policy rather than a fixed fail-open; legacy `debug` is only an alias for `observe`.
 
 All six adapters enable Skill Ledger by default. Hermes uses policy `observe`; the other adapters retain policy `ask`. copilot-shell, Codex, Qoder CLI, and Qwen Code register their corresponding hook boundaries in their default manifests. OpenClaw and Hermes can also take capability configuration, while `SKILL_LEDGER_MODE` remains the deployment-level override. Apart from the explicitly documented Qoder CLI low-level gate above, the other compatibility hooks remain fail-open when the CLI infrastructure misbehaves, avoiding blocked Skill loads.
@@ -576,10 +578,29 @@ agent-sec-cli skill-ledger backups /path/to/skill
 agent-sec-cli skill-ledger backups /path/to/skill --remove rollback-<64 hex>
 ```
 
-`--remove` accepts only exact, lowercase `rollback-<64 hex>` names printed by
-the listing; an uppercase spelling is rejected rather than silently matched, the
-copy referenced by a live rollback intent is refused, and removal is
-irreversible.
+`--remove` accepts only the exact, lowercase `rollback-<64 hex>` names printed
+by the listing; an uppercase spelling is rejected rather than silently matched,
+the copy referenced by a live rollback intent is refused, and removal is
+irreversible. The listing and `--remove` apply the same name rule: `backups`
+holds only name-valid copies, and the live-intent copy is still listed but
+refused on removal. Any other entry in that directory (written by an external
+tool, left by a crash, or created by hand) is reported under `unrecognized` for
+diagnosis and cannot be deleted through this command. If the rollback intent
+metadata is damaged or belongs to another Skill, the listing still returns every
+retained copy (both `backups` and `unrecognized`) with `liveBackup: null` and an
+`intentError` diagnostic; `--remove` stays refused until that intent is repaired
+or removed, since the live copy cannot be identified.
+
+Repeated names are accounted per deletion: if the same `rollback-<64 hex>` name
+is passed more than once, the single retained copy is removed once and
+`removed` reports one entry, while unrelated retained copies stay listed in
+`backups`. Repeating a name after its copy is already gone adds no further
+removal entry.
+
+```bash
+# One retained copy named twice: one removed entry, other copies kept
+agent-sec-cli skill-ledger backups /path/to/skill --remove rollback-<64 hex> --remove rollback-<64 hex>
+```
 
 Note: a hook's `ask` confirmation only lets the current host operation continue — it is not equivalent to a Skill Ledger `allow`. Only `decide` changes the subsequent activation target.
 

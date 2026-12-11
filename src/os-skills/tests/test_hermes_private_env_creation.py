@@ -12,13 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regression tests for private, symlink-safe .env creation in install-hermes."""
+"""Regression tests for private .env setup and upgrades in install-hermes."""
 
 from __future__ import annotations
 
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -36,23 +37,34 @@ def _run_copy_config_templates(
     root: Path,
     hermes_home: Path,
     install_dir: Path,
+    *,
+    with_venv: bool = True,
+    python_path: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    if with_venv:
+        venv_python = install_dir / "venv" / "bin" / "python"
+        venv_python.parent.mkdir(parents=True, exist_ok=True)
+        if not venv_python.exists():
+            venv_python.symlink_to(sys.executable)
+
     body = SCRIPT.read_text(encoding="utf-8").rstrip()
     assert body.endswith("main"), "install.sh must end in a bare main invocation"
     body = body[: -len("main")]
-    harness = root / "run_copy_config_templates.sh"
-    harness.write_text(
-        body
-        + f'\nHERMES_HOME="{hermes_home}"\n'
+    extra = (
+        f'\nHERMES_HOME="{hermes_home}"\n'
         + f'INSTALL_DIR="{install_dir}"\n'
-        + "copy_config_templates\n",
-        encoding="utf-8",
+        + (f'PYTHON_PATH="{python_path}"\n' if python_path is not None else "")
+        + "copy_config_templates\n"
     )
+    harness = root / "run_copy_config_templates.sh"
+    harness.write_text(body + extra, encoding="utf-8")
     return subprocess.run(
         ["bash", str(harness)],
         capture_output=True,
         text=True,
         encoding="utf-8",
+        env=env,
         preexec_fn=lambda: os.umask(0o022),
         timeout=30,
     )
@@ -124,6 +136,141 @@ class TestHermesPrivateEnvCreation(unittest.TestCase):
             self.assertEqual(env_link.read_text(encoding="utf-8"), "API_KEY=\n")
             self.assertEqual(stat.S_IMODE(env_link.stat().st_mode), 0o600)
 
+    def test_directory_env_symlink_is_replaced_without_writing_to_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hermes_home = root / "hermes-home"
+            hermes_home.mkdir()
+            install_dir = root / "install-dir"
+            install_dir.mkdir()
+            (install_dir / ".env.example").write_text("TEMPLATE=1\n", encoding="utf-8")
+
+            target_dir = root / "directory-target"
+            target_dir.mkdir()
+            env_file = hermes_home / ".env"
+            env_file.symlink_to(target_dir, target_is_directory=True)
+
+            res = _run_copy_config_templates(root, hermes_home, install_dir)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            self.assertEqual(list(target_dir.iterdir()), [])
+            self.assertEqual(list(hermes_home.glob(".env.*")), [])
+            self.assertTrue(env_file.is_file())
+            self.assertFalse(env_file.is_symlink())
+            self.assertEqual(env_file.read_text(encoding="utf-8"), "TEMPLATE=1\n")
+            self.assertEqual(stat.S_IMODE(env_file.stat().st_mode), 0o600)
+
+    def test_directory_env_symlink_is_replaced_without_venv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hermes_home = root / "hermes-home"
+            hermes_home.mkdir()
+            install_dir = root / "install-dir"
+            install_dir.mkdir()
+            (install_dir / ".env.example").write_text("NO_VENV=1\n", encoding="utf-8")
+
+            target_dir = root / "directory-target"
+            target_dir.mkdir()
+            env_file = hermes_home / ".env"
+            env_file.symlink_to(target_dir, target_is_directory=True)
+
+            res = _run_copy_config_templates(
+                root,
+                hermes_home,
+                install_dir,
+                with_venv=False,
+                python_path=sys.executable,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            self.assertEqual(list(target_dir.iterdir()), [])
+            self.assertEqual(list(hermes_home.glob(".env.*")), [])
+            self.assertTrue(env_file.is_file())
+            self.assertFalse(env_file.is_symlink())
+            self.assertEqual(env_file.read_text(encoding="utf-8"), "NO_VENV=1\n")
+            self.assertEqual(stat.S_IMODE(env_file.stat().st_mode), 0o600)
+
+    def test_directory_env_symlink_is_replaced_via_shell_fallback_without_python(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hermes_home = root / "hermes-home"
+            hermes_home.mkdir()
+            install_dir = root / "install-dir"
+            install_dir.mkdir()
+            (install_dir / ".env.example").write_text("FALLBACK=1\n", encoding="utf-8")
+
+            curated_bin = root / "no-python-bin"
+            curated_bin.mkdir()
+            for tool in ("bash", "mkdir", "mktemp", "cat", "chmod", "mv", "rm", "grep", "ls", "cp"):
+                for directory in ("/usr/bin", "/bin"):
+                    candidate = Path(directory) / tool
+                    if candidate.exists() and not (curated_bin / tool).exists():
+                        (curated_bin / tool).symlink_to(candidate)
+                        break
+
+            target_dir = root / "directory-target"
+            target_dir.mkdir()
+            env_file = hermes_home / ".env"
+            env_file.symlink_to(target_dir, target_is_directory=True)
+
+            res = _run_copy_config_templates(
+                root,
+                hermes_home,
+                install_dir,
+                with_venv=False,
+                python_path="",
+                env={"PATH": str(curated_bin), "HOME": str(root)},
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            self.assertEqual(list(target_dir.iterdir()), [])
+            self.assertEqual(list(hermes_home.glob(".env.*")), [])
+            self.assertTrue(env_file.is_file())
+            self.assertFalse(env_file.is_symlink())
+            self.assertEqual(env_file.read_text(encoding="utf-8"), "FALLBACK=1\n")
+            self.assertEqual(stat.S_IMODE(env_file.stat().st_mode), 0o600)
+
+    def test_existing_regular_env_only_loses_group_and_other_permissions(self) -> None:
+        for mode in (0o644, 0o640, 0o666, 0o444, 0o601, 0o600, 0o400):
+            with self.subTest(mode=oct(mode)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                hermes_home = root / "hermes-home"
+                hermes_home.mkdir()
+                install_dir = root / "install-dir"
+                install_dir.mkdir()
+                (install_dir / ".env.example").write_text("TEMPLATE=1\n", encoding="utf-8")
+                env_file = hermes_home / ".env"
+                env_file.write_text("EXISTING=1\n", encoding="utf-8")
+                env_file.chmod(mode)
+
+                res = _run_copy_config_templates(root, hermes_home, install_dir)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+                self.assertEqual(env_file.read_text(encoding="utf-8"), "EXISTING=1\n")
+                self.assertEqual(stat.S_IMODE(env_file.stat().st_mode), mode & 0o700)
+                self.assertEqual("Restricted permissions" in res.stdout, bool(mode & 0o077))
+
+    def test_existing_env_directory_is_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hermes_home = root / "hermes-home"
+            env_dir = hermes_home / ".env"
+            env_dir.mkdir(parents=True)
+            existing_file = env_dir / "user-file"
+            existing_file.write_text("keep me\n", encoding="utf-8")
+            install_dir = root / "install-dir"
+            install_dir.mkdir()
+            (install_dir / ".env.example").write_text("TEMPLATE=1\n", encoding="utf-8")
+
+            res = _run_copy_config_templates(root, hermes_home, install_dir)
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("expected a regular file", res.stdout)
+
+            self.assertTrue(env_dir.is_dir())
+            self.assertEqual(list(env_dir.iterdir()), [existing_file])
+            self.assertEqual(existing_file.read_text(encoding="utf-8"), "keep me\n")
+            self.assertEqual(list(hermes_home.glob(".env.*")), [])
+
     def test_existing_env_and_valid_symlink_are_preserved(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -135,6 +282,7 @@ class TestHermesPrivateEnvCreation(unittest.TestCase):
 
             dotfiles_env = root / "dotfiles.env"
             dotfiles_env.write_text("TELEGRAM_BOT_TOKEN=real-secret\n", encoding="utf-8")
+            dotfiles_env.chmod(0o644)
             env_link = hermes_home / ".env"
             env_link.symlink_to(dotfiles_env)
 
@@ -142,6 +290,9 @@ class TestHermesPrivateEnvCreation(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
             self.assertTrue(env_link.is_symlink())
+            self.assertEqual(env_link.readlink(), dotfiles_env)
+            self.assertEqual(stat.S_IMODE(dotfiles_env.stat().st_mode), 0o644)
+            self.assertNotIn("Restricted permissions", res.stdout)
             self.assertEqual(
                 dotfiles_env.read_text(encoding="utf-8"),
                 "TELEGRAM_BOT_TOKEN=real-secret\n",

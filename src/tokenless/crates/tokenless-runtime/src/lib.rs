@@ -71,6 +71,8 @@ pub struct RuntimeConfig {
     pub search_path_sharing_enabled: bool,
     /// Whether command-output Git diffs may omit context with original recovery. Enabled by default.
     pub diff_compression_enabled: bool,
+    /// Whether command-output English `git status` listings are compacted losslessly. Enabled by default.
+    pub vcs_status_enabled: bool,
     /// Whether complete HTML documents, and HTML inside JSON string values, are rendered as
     /// Markdown with original recovery. Enabled by default.
     pub html_extraction_enabled: bool,
@@ -94,6 +96,7 @@ impl Default for RuntimeConfig {
             compression_enabled: true,
             search_path_sharing_enabled: true,
             diff_compression_enabled: true,
+            vcs_status_enabled: true,
             html_extraction_enabled: true,
             browser_snapshot_enabled: true,
             mixed_content_enabled: false,
@@ -410,6 +413,7 @@ impl TokenlessRuntime {
             compression_enabled: self.config.compression_enabled,
             search_path_sharing_enabled: self.config.search_path_sharing_enabled,
             diff_compression_enabled: self.config.diff_compression_enabled,
+            vcs_status_enabled: self.config.vcs_status_enabled,
             html_extraction_enabled: self.config.html_extraction_enabled,
             browser_snapshot_enabled: self.config.browser_snapshot_enabled,
             mixed_content_enabled: self.config.mixed_content_enabled,
@@ -447,6 +451,7 @@ impl TokenlessRuntime {
             compression_enabled: self.config.compression_enabled,
             search_path_sharing_enabled: self.config.search_path_sharing_enabled,
             diff_compression_enabled: self.config.diff_compression_enabled,
+            vcs_status_enabled: self.config.vcs_status_enabled,
             html_extraction_enabled: self.config.html_extraction_enabled,
             browser_snapshot_enabled: self.config.browser_snapshot_enabled,
             mixed_content_enabled: self.config.mixed_content_enabled,
@@ -876,6 +881,7 @@ pub fn compress_response_with_store(
             compression_enabled,
             search_path_sharing_enabled: false,
             diff_compression_enabled: false,
+            vcs_status_enabled: false,
             html_extraction_enabled: false,
             browser_snapshot_enabled: false,
             stash_enabled: options.stash_enabled,
@@ -1135,6 +1141,9 @@ fn is_stash_producing_operation(operation: AppliedOperation) -> bool {
         AppliedOperation::TerminalCleanup
         | AppliedOperation::TabularCompaction
         | AppliedOperation::SearchPathSharing
+        // Stage 1 vcs::status reduction is purely lossless with zero Stash writes;
+        // Stage 2 directory folding (PR-10c2) will flip this to true.
+        | AppliedOperation::VcsStatusReduction
         | AppliedOperation::JsonCleanup
         | AppliedOperation::Toon => false,
     }

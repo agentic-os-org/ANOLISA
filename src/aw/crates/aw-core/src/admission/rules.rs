@@ -26,20 +26,25 @@ pub fn admit(
     providers: &BTreeMap<String, ProviderEvidence>,
 ) -> Result<Vec<AdmittedStep>, AdmissionError> {
     let steps = preflight(config, target, capabilities)?;
-    admit_requirements(config, &steps, &capabilities.adapter, providers)?;
-    Ok(steps)
+    admit_requirements(config, steps, &capabilities.adapter, providers)
 }
 
 pub(super) fn admit_requirements(
     config: &aw_config::Configuration,
-    steps: &[AdmittedStep],
+    mut steps: Vec<AdmittedStep>,
     adapter: &str,
     providers: &BTreeMap<String, ProviderEvidence>,
-) -> Result<(), AdmissionError> {
-    for step in steps {
+) -> Result<Vec<AdmittedStep>, AdmissionError> {
+    // A failed discovery leaves no evidence and can never authorize execution.
+    steps.retain(|step| {
+        step.assurance.as_deref() != Some("best_effort")
+            || !matches!(step.execution, StepExecution::Provider { .. })
+            || providers.contains_key(&step.provider)
+    });
+    for step in &steps {
         check_provider(config.as_value(), step, adapter, providers)?;
     }
-    Ok(())
+    Ok(steps)
 }
 
 /// Checks enabled steps before the Host discovers or runs any Provider.
@@ -60,6 +65,16 @@ pub fn preflight(
     config: &aw_config::Configuration,
     target: &str,
     capabilities: &AdapterCapabilities,
+) -> Result<Vec<AdmittedStep>, AdmissionError> {
+    let profiles = crate::instrumentation::Profiles::load(config, target)?;
+    preflight_profiles(config, target, capabilities, &profiles)
+}
+
+pub(super) fn preflight_profiles(
+    config: &aw_config::Configuration,
+    target: &str,
+    capabilities: &AdapterCapabilities,
+    profiles: &crate::instrumentation::Profiles,
 ) -> Result<Vec<AdmittedStep>, AdmissionError> {
     let spec = &config.as_value()["spec"];
     let agent = spec["agents"]
@@ -120,7 +135,7 @@ pub fn preflight(
             )?;
         }
     }
-    let source = crate::instrumentation::admitted_source(agent, target, capabilities)?;
+    let source = crate::instrumentation::admitted_source(profiles, capabilities)?;
     let mut candidates = Vec::new();
     for requirement in aw_config::requirements::project(config, target)? {
         let event_name = requirement.event;
@@ -128,6 +143,9 @@ pub fn preflight(
         let enabled = &requirement.steps;
         let gate = EventGate::for_event(event_name)
             .ok_or(AdmissionError::Rejected("enabled event is not supported"))?;
+        if requirement.best_effort_only() && !capabilities.events.contains_key(event_name) {
+            continue;
+        }
         let effects = capabilities
             .events
             .get(event_name)
@@ -158,6 +176,14 @@ pub fn preflight(
         }
         let handoff = admitted_handoff(&requirement, capabilities)?;
         for step in enabled {
+            if step.configuration()["assurance"] == "best_effort"
+                && step
+                    .effects
+                    .iter()
+                    .any(|effect| !effects.iter().any(|e| e == effect))
+            {
+                continue;
+            }
             require(
                 source.is_none() || step.configuration().get("native").is_none(),
                 "native hook step is required",
@@ -223,7 +249,7 @@ fn preflight_step(
     require(
         matches!(
             protocol,
-            "aw-provider/v1alpha1" | "native-hook/v1alpha1" | aw_config::HOOK_PROTOCOL
+            aw_config::PROVIDER_PROTOCOL | "native-hook/v1alpha1" | aw_config::HOOK_PROTOCOL
         ) && provider["transport"]["type"] == "stdio"
             && provider["transport"]["location"] == "agent",
         "Provider transport or protocol is not supported",
@@ -282,6 +308,7 @@ fn preflight_step(
         "failure action is not supported by the implementation and Adapter",
     )?;
     Ok(AdmittedStep {
+        assurance: step["assurance"].as_str().map(str::to_owned),
         post_permission: false,
         event: event.to_owned(),
         step_id: string(&step["id"])?.to_owned(),

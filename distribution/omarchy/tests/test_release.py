@@ -1,5 +1,6 @@
 """Exercise installer archives, input verification and release failure boundaries."""
 
+import hashlib
 import io
 import json
 import os
@@ -276,6 +277,39 @@ def test_tokenless_compatibility_uses_real_provider_request(
         request = json.loads(kwargs["input"])
         assert request["operation"] == "pre_tool"
         assert request["event"]["tool"]["input"] == {"command": "git status --short"}
+        assert request["api_version"] == "aw-provider/v1alpha2"
+        assert request["identity"] == {
+            "configuration": {
+                "config_revision": request["config_revision"],
+                "deployment_id": None,
+                "provenance": "platform_confirmed",
+            },
+            "instance": {
+                "target": "qoder",
+                "instance_id": "build",
+                "startup_generation": None,
+                "managed_target": None,
+                "provenance": "platform_confirmed",
+            },
+            "session": {
+                "instance_id": "build",
+                "native_session_id": "omarchy-build-check",
+                "binding_generation": hashlib.sha256(
+                    b'["build",null,"omarchy-build-check"]'
+                ).hexdigest(),
+                "provenance": "application_reported",
+            },
+            "invocation": {
+                "task_id": None,
+                "call_id": "build-check",
+                "tool_name": "Bash",
+                "input_sha256": hashlib.sha256(b'{"command":"git status --short"}').hexdigest(),
+                "provenance": "application_reported",
+            },
+        }
+        unsigned = {key: value for key, value in request.items() if key != "input_digest"}
+        canonical = json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode()
+        assert request["input_digest"] == f"sha256:{hashlib.sha256(canonical).hexdigest()}"
         assert kwargs["check"] is True and kwargs["timeout"] == 15
         reply = {
             "status": "error" if provider_error else "ok",

@@ -291,7 +291,7 @@ QwenPaw 2.2.2.post1／AgentScope 2.0.10 的 after-only、before-only 和 input-o
 | 默认发现、user/project/local 来源及内联或文件 settings | 沿用 SDK 加载 | 原文件及来源优先级保持原生行为 |
 | 常驻模型地址位于原生 settings | Anthropic Messages 上游沿用合并配置 | 接受 query 前确认会话中继路由，模型响应经过 AW |
 | 项目 Skills 和本地插件 | 保留，并验证原生 CLI 发现 | 内部命令需要单独核对覆盖证据 |
-| CLI 加载的 settings、项目或插件 Hook 改参 | 保留原生行为 | AW 检查公共 Hook 输入；改写后的普通工具命令可能执行，缺少最终参数的 AW 终检 |
+| CLI 加载的 settings、项目或插件 Hook 改参 | 未受管工具保留原生改参 | 显式强制前置检查与 settings Hook 匹配同一工具时，AW 完成 Provider 检查后拒绝调用。插件独立加载的 Hook 沿用公共 Hook 检查范围 |
 | SDK、HTTP 和 stdio MCP 配置 | 原样保留；HTTP 租户请求头已覆盖验收用例 | 原生工具回调支持观察和前置策略；HTTP MCP 的 tool.after 压缩替换模型可见字符串（structuredContent 序列化或单文本块）并在下一模型请求生效；report 故障保留原投影 |
 
 日常工厂回归覆盖原始选项和未知 settings 字段；固定版本原生验收覆盖 settings/Skills、
@@ -299,8 +299,7 @@ QwenPaw 2.2.2.post1／AgentScope 2.0.10 的 after-only、before-only 和 input-o
 运行时与 callback 组合限制见 [Claude SDK 指南](../../../developer-guide/zh/aw/agents/claude-sdk.md)。
 
 已验收的 SDK 0.2.88 / CLI 2.1.161 中，原生 `disableAllHooks: true` 关闭 settings
-Hook，SDK 注册的 AW callbacks 仍执行。原生改参用例记录执行前终检缺口，并验证 AW
-明确拒绝时工具不会执行；这些用例不构成最终参数强制检查验收。
+Hook，SDK 注册的 AW callbacks 仍执行。仅配置输出检查时，settings Hook 可以改写工具输入。
 
 配置式 Qoder SDK 接入使用原生公开 Hook 与协作 PID attach。关闭 `session.start` 和
 `input.submit` 时，模型推理可先于挂接开始，首次工具准入固定 Scope。`qoder-public-hooks` 支持输入和工具前的

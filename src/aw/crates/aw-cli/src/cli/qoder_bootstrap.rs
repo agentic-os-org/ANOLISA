@@ -98,10 +98,12 @@ fn invoke(args: &Arguments) -> Result<Exit> {
         .ok_or("startup directory missing")?
         .join(format!("owner-{pid}-{ticks}.json"));
     if event == "SessionStart" {
-        let config = aw_config::Validator::new()?.parse(&super::read_file(
-            configuration,
-            aw_config::MAX_DOCUMENT_BYTES,
-        )?)?;
+        let configuration_bytes = crate::configuration::load(
+            Path::new(configuration),
+            descriptor["policy_binding"].as_str().map(Path::new),
+        )?
+        .bytes;
+        let config = aw_config::Validator::new()?.parse(&configuration_bytes)?;
         let agent = &config.as_value()["spec"]["agents"][target];
         if agent["adapter"] != "qoder" {
             return Err("startup target is not Qoder".into());
@@ -139,12 +141,15 @@ fn invoke(args: &Arguments) -> Result<Exit> {
             .open(&locator)?;
         let inode = claim.metadata()?;
         let mut binding = None;
+        let mut flags = std::collections::BTreeMap::from([
+            ("--config".into(), configuration.into()),
+            ("--agent".into(), target.into()),
+        ]);
+        if let Some(binding) = descriptor["policy_binding"].as_str() {
+            flags.insert("--binding".into(), binding.into());
+        }
         let prepare = Arguments {
-            flags: [
-                ("--config".into(), configuration.into()),
-                ("--agent".into(), target.into()),
-            ]
-            .into(),
+            flags,
             native: Vec::new(),
         };
         let result = (|| -> Result<Exit> {
@@ -379,9 +384,10 @@ pub(super) fn recover(directory: &Path) -> Result<()> {
         if binding_path.try_exists()? {
             let binding = record_binding(&record)?;
             let assets = super::native::owned_directory(&binding, binding_path)?;
-            if binding.socket.try_exists()? {
+            let management = binding.socket.with_file_name("aw.sock");
+            if management.try_exists()? {
                 let deadline = Instant::now() + Duration::from_secs(3);
-                let client = aw_service::Client::connect(&binding.socket, deadline)?;
+                let client = aw_service::Client::connect(management, deadline)?;
                 let status = if client.identity() == &binding.binding.identity {
                     client.call(aw_service::Operation::Status, deadline)?
                 } else {

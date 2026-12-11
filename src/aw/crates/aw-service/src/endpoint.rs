@@ -21,7 +21,7 @@ pub(crate) struct Endpoint {
     socket: PathBuf,
     identity: (u64, u64),
     // Endpoint::drop removes the socket before PackageLock releases the flock.
-    _lock: PackageLock,
+    _lock: Option<PackageLock>,
 }
 
 impl Endpoint {
@@ -49,8 +49,34 @@ impl Endpoint {
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let lock = PackageLock::from_locked(lock);
-        let socket = state_dir.join("aw.sock");
+        Self::publish(
+            state_dir,
+            "aw.sock",
+            ".aw.tmp",
+            Some(PackageLock::from_locked(lock)),
+        )
+    }
+
+    pub(crate) fn semantic(&self) -> io::Result<Self> {
+        let directory = self
+            .socket
+            .parent()
+            .ok_or_else(|| permission("missing state directory"))?;
+        Self::publish(
+            directory,
+            aw_config::service_paths::SEMANTIC_SOCKET,
+            ".io.tmp",
+            None,
+        )
+    }
+
+    fn publish(
+        state_dir: &Path,
+        filename: &str,
+        staging: &str,
+        lock: Option<PackageLock>,
+    ) -> io::Result<Self> {
+        let socket = state_dir.join(filename);
         // The socket must be private from the instant it is observable at its
         // final path: launch_service rejects broader modes without retrying,
         // so a chmod after binding aw.sock races every readiness poll. Bind a
@@ -63,7 +89,7 @@ impl Endpoint {
         // limit resolve enforces on the final path (one byte below
         // sockaddr_un's sun_path capacity) also covers the staged bind: every
         // accepted state directory can hold both names at once.
-        let staged = state_dir.join(".aw.tmp");
+        let staged = state_dir.join(staging);
         // The service lock serializes binders of this state directory; leftover
         // staging files are debris from a crashed binder.
         let _ = fs::remove_file(&staged);
@@ -291,26 +317,19 @@ mod tests {
             fd::{FromRawFd, OwnedFd},
             unix::fs::symlink,
         },
-        sync::atomic::{AtomicU64, Ordering},
         time::{Duration, Instant},
     };
-
-    static NEXT: AtomicU64 = AtomicU64::new(1);
 
     struct Fixture(PathBuf);
 
     impl Fixture {
         fn new() -> Self {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/endpoint-tests");
-            fs::create_dir_all(&root).unwrap();
-            let root = fs::canonicalize(root).unwrap();
-            let path = root.join(format!(
-                "{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            DirBuilder::new().mode(0o700).create(&path).unwrap();
-            Self(path)
+            let directory = tempfile::Builder::new()
+                .prefix("aw-endpoint-")
+                .tempdir_in("/tmp")
+                .unwrap();
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            Self(directory.keep())
         }
 
         fn state(&self) -> PathBuf {

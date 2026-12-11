@@ -191,6 +191,7 @@ class ContentType(StrEnum):
     BUILD_LOG = "build_log"
     STACK_TRACE = "stack_trace"
     DIFF = "diff"
+    VCS_STATUS = "vcs_status"
     HTML = "html"
     BROWSER_SNAPSHOT = "browser_snapshot"
     TABULAR = "tabular"
@@ -210,6 +211,7 @@ class AppliedOperation(StrEnum):
     TABULAR_ROW_REDUCTION = "tabular_row_reduction"
     SEARCH_PATH_SHARING = "search_path_sharing"
     DIFF_REDUCTION = "diff_reduction"
+    VCS_STATUS_REDUCTION = "vcs_status_reduction"
     HTML_EXTRACTION = "html_extraction"
     BROWSER_SNAPSHOT_REDUCTION = "browser_snapshot_reduction"
     JSON_CLEANUP = "json_cleanup"
@@ -274,6 +276,9 @@ class TokenlessConfig:
     )
     rtk_rollout: RtkRolloutConfig = _UNSET
     exclude_commands: tuple[str, ...] = _UNSET
+    vcs_status_enabled: bool = field(
+        default_factory=lambda: _env_flag("TOKENLESS_VCS_STATUS_ENABLED", True)
+    )
 
     def __post_init__(self) -> None:
         try:
@@ -476,6 +481,7 @@ class TokenlessSdk:
             mixed_content_enabled=self.config.mixed_content_enabled,
             html_extraction_enabled=self.config.html_extraction_enabled,
             browser_snapshot_enabled=self.config.browser_snapshot_enabled,
+            vcs_status_enabled=self.config.vcs_status_enabled,
             exclude_commands=list(self.config.exclude_commands),
         )
         self._rtk_launcher = self._resolve_launcher() if self.config.rtk_enabled else None

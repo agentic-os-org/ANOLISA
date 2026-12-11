@@ -89,6 +89,7 @@ class ManagedServer(dict):
     def __init__(self, name: str, version: str, tools: list[SdkMcpTool[Any]]) -> None:
         self._claim: _Claim | None = None
         tools = [replace(tool) for tool in tools]
+        self._native_definition = (name, version, tools)
         names = [identifier(tool.name) for tool in tools]
         if len(set(names)) != len(names):
             raise ValueError("AW MCP tool names must be unique")
@@ -279,6 +280,23 @@ def create_sdk_mcp_server(
 ) -> ManagedServer:
     """Keep the SDK tool catalog and closures; attach the server in create_client options."""
     return ManagedServer(identifier(name), version, list(tools or []))
+
+
+def native_servers(servers: Any) -> Any:
+    """Use the original SDK handlers when a conversation has no managed invocation ledger."""
+    if not isinstance(servers, dict):
+        return servers
+    result = servers
+    for key, value in servers.items():
+        if not isinstance(value, dict) or value.get("type") != "sdk":
+            continue
+        reference = _servers.get(value["instance"])
+        managed = reference() if reference else None
+        if managed is not None:
+            if result is servers:
+                result = dict(servers)
+            result[key] = sdk_server(*managed._native_definition)
+    return result
 
 
 def snapshot_servers(servers: Any) -> Any:

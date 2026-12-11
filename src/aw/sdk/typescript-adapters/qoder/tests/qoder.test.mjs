@@ -37,10 +37,7 @@ test("native hooks/options survive composition and AW denial remains explicit", 
   assert.equal(attached.options.model, options.model);
   assert.equal(options.hooks.PreToolUse.length, 1);
   assert.equal(attached.options.hooks.PreToolUse.length, 2);
-  assert.equal(
-    attached.options.hooks.PreToolUse[0].hooks[0],
-    options.hooks.PreToolUse[0].hooks[0],
-  );
+  assert.deepEqual(await attached.options.hooks.PreToolUse[0].hooks[0](payload, "call"), {});
   const result = await callback(attached)(payload, "call");
   assert.equal(result.hookSpecificOutput.permissionDecision, "deny");
   assert.throws(
@@ -51,6 +48,18 @@ test("native hooks/options survive composition and AW denial remains explicit", 
       ),
     /already installed/,
   );
+});
+
+test("application Hook rewrites respect the admitted tool selectors", async () => {
+  const task = scope(assert.fail);
+  task.routes.hooks = [{ ...hook, step_tools: ["bash"] }];
+  const response = { hookSpecificOutput: { updatedInput: { label: "new" } } };
+  const options = { hooks: { PreToolUse: [{ hooks: [async () => response] }] } };
+  const wrapped = qoderOptions(task, options).options.hooks.PreToolUse[0].hooks[0];
+  assert.equal((await wrapped(payload)).hookSpecificOutput.permissionDecision, "deny");
+  assert.equal(await wrapped({ ...payload, tool_name: "Read" }), response);
+  task.prepareAttached = async () => undefined;
+  assert.equal((await wrapped(payload)).hookSpecificOutput.permissionDecision, "deny");
 });
 
 test("Provider and native identity failures deny, including lost transport", async () => {
@@ -317,4 +326,30 @@ test("Qoder exposes admission errors to the installer and refuses only the unche
   assert.equal(decision.hookSpecificOutput.permissionDecision, "deny");
   assert(!JSON.stringify(decision).includes(failure.message));
   assert.equal(attached.failure, failure);
+});
+
+test("post-only assurance preserves native pre-hooks across large and repeated calls", async () => {
+  for (const assurance of ["enforce", "best_effort"]) {
+    const task = scope(assert.fail);
+    task.connectionError = true;
+    task.routes = {
+      hooks: [{ ...hook, event: "tool.after", assurance, replace_result: true, on_error: "report" }],
+      events: { "tool.after": { replacement_step: "policy", steps: { policy: "report" } } },
+    };
+    const rewrite = input => ({ hookSpecificOutput: { updatedInput: input.tool_input } });
+    const options = { hooks: { PreToolUse: [{ hooks: [rewrite] }] } };
+    const installed = qoderOptions(task, options).options.hooks;
+    assert.equal(installed.PreToolUse.length, 1);
+    assert.equal(installed.PreToolUse[0].hooks[0], rewrite);
+    const input = { ...payload, tool_input: { text: "x".repeat(1024 * 1024) } };
+    for (let i = 0; i < 257; i++) {
+      const result = await installed.PreToolUse[0].hooks[0](input);
+      assert.equal(result.hookSpecificOutput.updatedInput, input.tool_input);
+    }
+    const result = await installed.PostToolUse[0].hooks[0]({
+      ...payload, hook_event_name: "PostToolUse", tool_response: "original",
+    }, "call");
+    if (assurance === "best_effort") assert.deepEqual(result, {});
+    else assert.match(result.hookSpecificOutput.updatedToolOutput, /withheld/);
+  }
 });

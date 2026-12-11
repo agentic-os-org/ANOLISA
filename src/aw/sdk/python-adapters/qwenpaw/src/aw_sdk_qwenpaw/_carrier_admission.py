@@ -148,7 +148,7 @@ class SessionAdmissions:
             ):
                 raise AwError("tid_carrier_session_unacknowledged")
             owner = {
-                "instance_id": binding.binding["instance_id"],
+                "instance_id": binding.connection["handle"]["binding"]["instance_id"],
                 "session_epoch": start.epoch,
             }
             payload = {

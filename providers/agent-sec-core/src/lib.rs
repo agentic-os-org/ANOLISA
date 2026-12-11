@@ -5,6 +5,7 @@ pub mod daemon_client;
 pub mod health;
 pub mod pii;
 mod prompt;
+mod sandbox;
 mod scan;
 mod session;
 mod skill;
@@ -180,12 +181,20 @@ fn dispatch(
                 json!({"name":"check_skill", "events":["tool.before","input.submit"], "effects":["observe","block"], "event_adapters":{"input.submit":["pi"]}}),
             );
         }
+        if !cli.as_os_str().is_empty() {
+            operations.push(json!({
+                "name":"sandbox_bash", "events":["tool.before"], "effects":["replace_input","block"]
+            }));
+        }
         return Ok(serde_json::Map::from_iter([(
             "operations".to_owned(),
             Value::Array(operations),
         )]));
     }
     let config = Config::parse(&value["config"])?;
+    if config.bash_sandbox.is_some() && cli.as_os_str().is_empty() {
+        return Err("cli_path_required");
+    }
     if value["method"] == "validate_config" {
         return Ok(serde_json::Map::new());
     }
@@ -197,6 +206,16 @@ fn dispatch(
         remaining_budget(value, timeout, started)
     };
     let event = &value["event"];
+    if value["operation"] == "sandbox_bash" && event["name"] == "tool.before" {
+        if !admitted(value, "replace_input") {
+            return Err("replacement_not_admitted");
+        }
+        let sandbox = config
+            .bash_sandbox
+            .as_ref()
+            .ok_or("bash_sandbox_not_configured")?;
+        return sandbox::wrap(value, sandbox, cli, socket, backend_budget()?);
+    }
     if matches!(
         value["operation"].as_str(),
         Some("scan_tool_input" | "scan_tool_output" | "check_final_tool_output")
@@ -217,6 +236,7 @@ fn dispatch(
             let reason = session::bind(
                 session,
                 event,
+                &value["identity"],
                 || remaining_budget(value, timeout, started),
                 |params| {
                     daemon_client::call(

@@ -119,6 +119,12 @@ fn run_observed(cli: &Cli) -> ExitCode {
             eprintln!("agent-sec-cli: {error}");
             ExitCode::from(error.exit_code())
         }
+        Err(RunError::Sandbox(
+            error @ asc_cli::sandbox::SandboxError::ShellDenialReceipt { .. },
+        )) => {
+            eprintln!("agent-sec-cli: {error}");
+            ExitCode::from(74) // EX_IOERR in the prepare-shell contract.
+        }
         Err(error) => {
             eprintln!("agent-sec-cli: {error}");
             ExitCode::FAILURE

@@ -5,6 +5,7 @@
 //! the CLI. It does not mutate host state; `--fix` is reserved until a repair
 //! executor exists.
 
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +16,7 @@ use anolisa_core::domain::{
 };
 use anolisa_core::facts::{FactsError, JournalEvidence, JournalInventory};
 use anolisa_core::manifest::RuntimeDependency;
+use anolisa_core::state_migration::QuarantinedObject;
 use anolisa_core::{
     CheckEnv, CheckOutcome, CheckSpec, CheckStatus, ComponentManifest, ComponentSnapshot,
     DependencyKind, DependencyResolution, DependencyResolver, DependencyStatus, HealthEntry,
@@ -33,12 +35,16 @@ use serde::Serialize;
 
 use crate::color::Palette;
 use crate::commands::common;
+use crate::commands::common::RepoPersistPolicy;
 use crate::commands::state_view::{ScopedStateRoot, StateScope, StateView, StateVisibility};
 use crate::commands::tier1::component_observation::{
-    self, AggregateSelection, RpmDrift, drift_probe_identity, rpm_drift_from_evidence,
+    self, AggregateSelection, ObservedRpm, RpmDrift, drift_probe_identity, rpm_drift_from_evidence,
 };
 use crate::commands::tier1::rpm_install;
+use crate::commands::tier1::status;
 use crate::context::{CliContext, InstallMode};
+use crate::repo_config::RepoConfig;
+use crate::resolution::{ComponentIndex, load_optional_component_index};
 use crate::response::{CliError, render_json_with_status};
 
 const COMMAND: &str = "doctor";
@@ -201,12 +207,21 @@ struct FixSuggestion {
 type ResolveRuntimeDependencies<'a> =
     dyn Fn(&[RuntimeDependency], &ResolverEnv) -> Result<ResolutionPlan, ResolverError> + 'a;
 
+/// Resolves the RPM a named component has in rpmdb but not in ANOLISA state.
+/// Lazy so only a query that found no state record pays for the probe.
+type ResolveObservedRpm<'a> = dyn Fn(&str) -> Option<ObservedRpm> + 'a;
+
 #[cfg(test)]
 fn unexpected_runtime_dependencies(
     _: &[RuntimeDependency],
     _: &ResolverEnv,
 ) -> Result<ResolutionPlan, ResolverError> {
     panic!("runtime dependency resolution must not run for this fixture")
+}
+
+#[cfg(test)]
+fn no_observed_rpm(_: &str) -> Option<ObservedRpm> {
+    None
 }
 
 struct DoctorProbeContext<'a> {
@@ -222,6 +237,7 @@ struct DoctorProbeContext<'a> {
 struct DoctorViewContext<'a> {
     resolver_env: &'a ResolverEnv,
     resolve_runtime_dependencies: &'a ResolveRuntimeDependencies<'a>,
+    resolve_observed_rpm: &'a ResolveObservedRpm<'a>,
     rpm_query: &'a dyn PackageQuery,
     current_system_service: &'a dyn ServiceManager,
     system_scope_service: &'a dyn ServiceManager,
@@ -287,24 +303,89 @@ fn payload_has_issues(payload: &DoctorPayload) -> bool {
         || payload.summary.recovery_roots_failed > 0
 }
 
+/// Repo-side evidence a named query may need: the RPM backend mapping and the
+/// component index, both derived from one repository load.
+struct RepoIndex {
+    repo_config: Option<RepoConfig>,
+    component_index: Option<ComponentIndex>,
+}
+
 fn diagnose(component: Option<&str>, ctx: &CliContext) -> Result<DoctorPayload, CliError> {
     let mut view = StateView::load(ctx, COMMAND, StateVisibility::UserPlusSystem)?;
     component_observation::normalize_view_states(&mut view);
+    let layout = common::resolve_layout(ctx);
+    let env = anolisa_env::EnvService::detect();
+    diagnose_with_repo_index(component, ctx, &view, &|| {
+        // Best-effort so installed state stays inspectable offline.
+        let repo_config =
+            common::load_repo_config(ctx, &layout, COMMAND, RepoPersistPolicy::BestEffort).ok();
+        let component_index = repo_config
+            .as_ref()
+            .and_then(|cfg| load_optional_component_index(&layout, &env, cfg));
+        RepoIndex {
+            repo_config,
+            component_index,
+        }
+    })
+}
+
+/// A named query can need the repo index twice: to resolve an identity exact
+/// state does not know, and to map the observed RPM behind an absent state
+/// record (§8). Both share one lazy load, so an exact-state hit fetches nothing
+/// and an absent-state query fetches once — reusing the identity load also keeps
+/// a later index failure from losing the RPM mapping. `load_repo_index` is
+/// injected so tests can count the fetches.
+fn diagnose_with_repo_index(
+    component: Option<&str>,
+    ctx: &CliContext,
+    view: &StateView,
+    load_repo_index: &dyn Fn() -> RepoIndex,
+) -> Result<DoctorPayload, CliError> {
+    let loaded = OnceCell::new();
+    let repo_index = || loaded.get_or_init(load_repo_index);
     let rpm_query = RpmPackageQuery::system();
     let component = component
-        .map(|name| lookup_component_name_from_view(name, &view, ctx))
+        .map(|name| {
+            lookup_component_name_from_view(name, view, || {
+                common::component_identity_from_index(
+                    name,
+                    repo_index().component_index.as_ref(),
+                    COMMAND,
+                )
+            })
+        })
         .transpose()?;
     let env = anolisa_env::EnvService::detect();
     let resolver_env = resolver_env_from_facts(&env);
     let resolver = DependencyResolver::system();
     let resolve_runtime_dependencies =
         |deps: &[RuntimeDependency], env: &ResolverEnv| resolver.resolve(deps, env);
+    // rpmdb outranks an empty state snapshot for a named query (§8): resolve the
+    // package mapping the same way `status` does so both surfaces agree on
+    // installedness. Only the state-absent branch of a system-mode query pays
+    // for the probe; user mode rejects the native package probe outright.
+    let resolve_observed_rpm = |name: &str| {
+        if ctx.install_mode != InstallMode::System {
+            return None;
+        }
+        let index = repo_index();
+        component_observation::observed_rpm(
+            name,
+            index
+                .repo_config
+                .as_ref()
+                .and_then(|cfg| cfg.backends.get("rpm")),
+            index.component_index.as_ref(),
+            &rpm_query,
+        )
+    };
     let current_system_service = service_for_install_mode(ctx.install_mode.as_str(), &env);
     let system_scope_service = service_for_install_mode(InstallMode::System.as_str(), &env);
     let user_service = user_service_for_install_mode(ctx.install_mode.as_str(), &env);
     let view_ctx = DoctorViewContext {
         resolver_env: &resolver_env,
         resolve_runtime_dependencies: &resolve_runtime_dependencies,
+        resolve_observed_rpm: &resolve_observed_rpm,
         rpm_query: &rpm_query,
         current_system_service: current_system_service.as_ref(),
         system_scope_service: system_scope_service.as_ref(),
@@ -312,7 +393,7 @@ fn diagnose(component: Option<&str>, ctx: &CliContext) -> Result<DoctorPayload, 
         dry_run: ctx.dry_run,
     };
 
-    diagnose_from_view(&view, component.as_deref(), &view_ctx)
+    diagnose_from_view(view, component.as_deref(), &view_ctx)
 }
 
 fn diagnose_from_view(
@@ -369,30 +450,48 @@ fn diagnose_from_view(
     if components.is_empty()
         && let Some(component) = component
     {
-        let scope = installation_scope_for_root(view.writable.scope);
-        let snapshot = component_observation::absent_snapshot(
-            component,
-            scope,
-            view.writable.state_path.clone(),
-        )
-        .map_err(snapshot_cli_error)?;
-        let probe_ctx = DoctorProbeContext {
-            layout: &view.writable.layout,
-            resolver_env: view_ctx.resolver_env,
-            resolve_runtime_dependencies: view_ctx.resolve_runtime_dependencies,
-            rpm_query: view_ctx.rpm_query,
-            system_service: view_ctx.system_service_for_root(None),
-            user_service: view_ctx.user_service,
-            dry_run: view_ctx.dry_run,
+        let mut diagnosed = match (view_ctx.resolve_observed_rpm)(component) {
+            // The package is installed even though state has no record, so
+            // this is the observed row `status` reports — not a missing
+            // component, and `install` is not the exit.
+            Some(observed) => {
+                let mut diagnosed = observed_component(&observed, view.writable.scope);
+                // `ActiveOnly` selection hides quarantined records, so an empty
+                // component list does not mean state is silent. A record awaiting
+                // recovery outranks the healthy RPM fact: reporting only the
+                // latter would let callers skip the repair `adopt` refuses without.
+                if let Some(quarantined) = quarantined_record(view, component) {
+                    add_quarantine_finding(&mut diagnosed, quarantined);
+                }
+                diagnosed
+            }
+            None => {
+                let scope = installation_scope_for_root(view.writable.scope);
+                let snapshot = component_observation::absent_snapshot(
+                    component,
+                    scope,
+                    view.writable.state_path.clone(),
+                )
+                .map_err(snapshot_cli_error)?;
+                let probe_ctx = DoctorProbeContext {
+                    layout: &view.writable.layout,
+                    resolver_env: view_ctx.resolver_env,
+                    resolve_runtime_dependencies: view_ctx.resolve_runtime_dependencies,
+                    rpm_query: view_ctx.rpm_query,
+                    system_service: view_ctx.system_service_for_root(None),
+                    user_service: view_ctx.user_service,
+                    dry_run: view_ctx.dry_run,
+                };
+                diagnose_component(
+                    &snapshot,
+                    view.writable.scope,
+                    None,
+                    None,
+                    &probe_ctx,
+                    &checked_at,
+                )?
+            }
         };
-        let mut diagnosed = diagnose_component(
-            &snapshot,
-            view.writable.scope,
-            None,
-            None,
-            &probe_ctx,
-            &checked_at,
-        )?;
         dedupe_fix_plan(&mut diagnosed.fix_plan);
         diagnosed.status = component_status(&diagnosed);
         components.push(diagnosed);
@@ -423,6 +522,84 @@ fn installation_scope_for_root(scope: StateScope) -> InstallationScope {
             uid: privilege::effective_uid(),
         },
     }
+}
+
+/// Project an RPM installed outside ANOLISA state into a diagnosed component.
+///
+/// Mirrors the `observed` row `status` reports for the same fact: no state
+/// record means nothing to mutate and no state path to cite, while rpmdb
+/// supplies the scope and version. An observed package is a healthy host fact,
+/// so it raises no finding — recording it is `adopt`'s job, not a repair.
+fn observed_component(observed: &ObservedRpm, scope: StateScope) -> DoctorComponent {
+    DoctorComponent {
+        name: observed.component.clone(),
+        status: "ok".to_string(),
+        scope: scope.label().to_string(),
+        remediation_scope: scope,
+        active: false,
+        mutable_by_current_invocation: false,
+        shadowed_by: None,
+        state_path: None,
+        state_status: Some("observed".to_string()),
+        version: Some(observed.evr.clone()),
+        findings: Vec::new(),
+        health_checks: vec![DoctorHealthCheck {
+            name: format!("rpmdb:{}", observed.package),
+            status: "ok".to_string(),
+            source: "rpm".to_string(),
+            detail: None,
+            checked_at: None,
+        }],
+        dependencies: Vec::new(),
+        fix_plan: Vec::new(),
+    }
+}
+
+/// The quarantined record a visible root holds for `component`, if any.
+///
+/// Quarantine is state evidence too: `ActiveOnly` selection hides it, so the
+/// state-absent branch must consult it before treating a name as unrecorded.
+fn quarantined_record<'a>(view: &'a StateView, component: &str) -> Option<&'a QuarantinedObject> {
+    view.visible_roots.iter().find_map(|root| {
+        root.state
+            .quarantined
+            .iter()
+            .find(|entry| entry.record.name == component)
+    })
+}
+
+/// Account for a quarantined record alongside an installed RPM.
+///
+/// The facts are independent — rpmdb says the package is present, state says its
+/// record needs recovery — so the RPM observation is preserved while the
+/// quarantine drives the verdict and the repair/forget exit, matching what
+/// `status` reports and what `adopt` requires before it will record the package.
+fn add_quarantine_finding(component: &mut DoctorComponent, quarantined: &QuarantinedObject) {
+    component.findings.push(finding(
+        FindingSeverity::Error,
+        "component_quarantined",
+        format!(
+            "component '{}' has a quarantined state record: {}",
+            component.name,
+            status::quarantine_reason_text(&quarantined.reason)
+        ),
+        "state",
+        None,
+    ));
+    component.fix_plan.push(component_suggestion(
+        component.remediation_scope,
+        "repair_component",
+        "repair",
+        &component.name,
+        "rebuild the quarantined record from system reality",
+    ));
+    component.fix_plan.push(component_suggestion(
+        component.remediation_scope,
+        "forget_component",
+        "forget",
+        &component.name,
+        "drop the quarantined record",
+    ));
 }
 
 fn collect_doctor_snapshot(
@@ -519,6 +696,32 @@ pub(super) fn projection_for_conformance(
     })
 }
 
+#[cfg(test)]
+/// Projects the state-absent observed RPM through the production diagnosis.
+pub(super) fn observed_projection_for_conformance(
+    observed: &ObservedRpm,
+    scope: StateScope,
+) -> DoctorConformanceProjection {
+    let mut component = observed_component(observed, scope);
+    component.status = component_status(&component);
+    DoctorConformanceProjection {
+        name: component.name,
+        status: component.status,
+        scope: component.scope,
+        active: component.active,
+        mutable_by_current_invocation: component.mutable_by_current_invocation,
+        shadowed_by: component.shadowed_by,
+        state_path: component.state_path,
+        state_status: component.state_status,
+        version: component.version,
+        finding_codes: component
+            .findings
+            .into_iter()
+            .map(|finding| finding.code)
+            .collect(),
+    }
+}
+
 fn collect_doctor_native_package(
     installation: &Installation,
     query: &dyn PackageQuery,
@@ -598,12 +801,12 @@ fn collect_doctor_manifest_health(
 fn lookup_component_name_from_view(
     input: &str,
     view: &StateView,
-    ctx: &CliContext,
+    identity_from_index: impl FnOnce() -> Result<String, CliError>,
 ) -> Result<String, CliError> {
     if view.has_exact_component(input) {
         return Ok(input.to_string());
     }
-    common::lookup_component_name_in_store(input, &view.writable.state, ctx, COMMAND)
+    common::lookup_component_name_with_identity(input, &view.writable.state, identity_from_index)
 }
 
 fn diagnose_component(
@@ -2168,6 +2371,26 @@ fn render_human(payload: &DoctorPayload, no_color: bool) {
             component.version.as_deref().unwrap_or("-"),
             color.muted(scope_meta),
         );
+        if component.state_status.as_deref() == Some("observed") {
+            // Observed is a healthy host fact, not a finding (§8): name the
+            // lifecycle the way `status` does, leaving the diagnostic verdict
+            // and exit code alone.
+            println!("  {} observed", color.label("state:"));
+            // Only a healthy observation can actually be adopted: a quarantined
+            // record or a missing RPM makes `adopt` refuse, so the hint must not
+            // contradict the findings and remediation printed below.
+            if component.findings.is_empty() {
+                let adopt = common::scoped_component_command(
+                    installation_scope_for_root(component.remediation_scope),
+                    "adopt",
+                    &component.name,
+                );
+                println!(
+                    "  {} run '{adopt}' to record the system RPM as adopted",
+                    color.label("hint:"),
+                );
+            }
+        }
         if component.findings.is_empty() {
             println!("  {}", color.ok("no issues found"));
             continue;
@@ -2715,6 +2938,7 @@ mod tests {
         let view_ctx = DoctorViewContext {
             resolver_env: &resolver_env,
             resolve_runtime_dependencies: &unexpected_runtime_dependencies,
+            resolve_observed_rpm: &no_observed_rpm,
             rpm_query: &query,
             current_system_service: &system_service,
             system_scope_service: &system_service,
@@ -2738,6 +2962,7 @@ mod tests {
         let view_ctx = DoctorViewContext {
             resolver_env: &resolver_env,
             resolve_runtime_dependencies: &unexpected_runtime_dependencies,
+            resolve_observed_rpm: &no_observed_rpm,
             rpm_query: &rpm_query,
             current_system_service: &system_service,
             system_scope_service: &system_service,
@@ -2889,6 +3114,7 @@ mod tests {
         let view_ctx = DoctorViewContext {
             resolver_env: &resolver_env,
             resolve_runtime_dependencies: &unexpected_runtime_dependencies,
+            resolve_observed_rpm: &no_observed_rpm,
             rpm_query: &rpm_query,
             current_system_service: &system_service,
             system_scope_service: &system_service,
@@ -2896,6 +3122,39 @@ mod tests {
             dry_run: true,
         };
         diagnose_from_view(view, component, &view_ctx).expect("diagnose test view")
+    }
+
+    /// Same fixtures as `diagnose_test_view`, but with a scripted observed-RPM
+    /// probe and real remediation commands so the fix plan stays inspectable.
+    fn diagnose_test_view_with_observed_rpm(
+        view: &StateView,
+        component: Option<&str>,
+        resolve_observed_rpm: &ResolveObservedRpm<'_>,
+    ) -> DoctorPayload {
+        let resolver_env = ResolverEnv::default();
+        let rpm_query = MissingPackageQuery;
+        let system_service = FakeServiceManager::new();
+        let user_service = FakeServiceManager::with_scope(ServiceScope::User);
+        let view_ctx = DoctorViewContext {
+            resolver_env: &resolver_env,
+            resolve_runtime_dependencies: &unexpected_runtime_dependencies,
+            resolve_observed_rpm,
+            rpm_query: &rpm_query,
+            current_system_service: &system_service,
+            system_scope_service: &system_service,
+            user_service: &user_service,
+            dry_run: false,
+        };
+        diagnose_from_view(view, component, &view_ctx).expect("diagnose test view")
+    }
+
+    fn observed_rpm_for(name: &str) -> ObservedRpm {
+        ObservedRpm {
+            component: name.to_string(),
+            package: name.to_string(),
+            evr: "0.9.0-1.alnx4".to_string(),
+            source_repo: None,
+        }
     }
 
     #[test]
@@ -3008,6 +3267,241 @@ mod tests {
         assert_eq!(component.status, "not_installed");
     }
 
+    /// An RPM baked into the image is installed even though state has no
+    /// record: doctor must report the observed fact, not send the user to
+    /// `install` (#11851).
+    #[test]
+    fn named_observed_rpm_is_diagnosed_as_observed_not_missing() {
+        let view = system_only_doctor_view(StateStore::empty());
+        let observed = observed_rpm_for("os-skills");
+        let resolve_observed_rpm = |name: &str| (name == "os-skills").then(|| observed.clone());
+
+        let payload =
+            diagnose_test_view_with_observed_rpm(&view, Some("os-skills"), &resolve_observed_rpm);
+
+        assert_eq!(payload.summary.failed, 0);
+        assert_eq!(payload.summary.degraded, 0);
+        assert_eq!(payload.summary.ok, 1);
+        let component = &payload.components[0];
+        assert_eq!(component.state_status.as_deref(), Some("observed"));
+        assert_eq!(component.status, "ok");
+        assert_eq!(component.scope, "system");
+        assert_eq!(component.version.as_deref(), Some("0.9.0-1.alnx4"));
+        assert!(!component.active);
+        assert!(!component.mutable_by_current_invocation);
+        assert_eq!(component.state_path, None);
+        assert!(component.findings.is_empty());
+        assert!(component.fix_plan.is_empty());
+        assert!(
+            component
+                .health_checks
+                .iter()
+                .any(|check| check.name == "rpmdb:os-skills" && check.status == "ok")
+        );
+    }
+
+    /// Quarantine is state evidence that `ActiveOnly` selection hides, so an
+    /// installed RPM must not turn a record awaiting recovery into a healthy
+    /// observed report whose `adopt` exit `adopt` itself refuses.
+    #[test]
+    fn quarantined_record_with_installed_rpm_keeps_the_quarantine_finding() {
+        let view = system_only_doctor_view(quarantined_state("os-skills"));
+        let observed = observed_rpm_for("os-skills");
+        let resolve_observed_rpm = |name: &str| (name == "os-skills").then(|| observed.clone());
+
+        let payload =
+            diagnose_test_view_with_observed_rpm(&view, Some("os-skills"), &resolve_observed_rpm);
+
+        assert!(payload_has_issues(&payload));
+        assert_eq!(payload.summary.failed, 1);
+        assert_eq!(payload.summary.ok, 0);
+        let component = &payload.components[0];
+        assert_eq!(component.status, "failed");
+        // The RPM fact survives, so doctor still agrees with `status` on the
+        // lifecycle, the installed version and the rpmdb check.
+        assert_eq!(component.state_status.as_deref(), Some("observed"));
+        assert_eq!(component.version.as_deref(), Some("0.9.0-1.alnx4"));
+        assert!(
+            component
+                .health_checks
+                .iter()
+                .any(|check| check.name == "rpmdb:os-skills" && check.status == "ok")
+        );
+        let finding = component
+            .findings
+            .iter()
+            .find(|finding| finding.code == "component_quarantined")
+            .expect("quarantine finding");
+        assert_eq!(finding.severity, FindingSeverity::Error);
+        assert_eq!(finding.source, "state");
+        assert!(finding.message.contains("no provenance evidence"));
+        let actions: Vec<&str> = component
+            .fix_plan
+            .iter()
+            .map(|fix| fix.action.as_str())
+            .collect();
+        assert_eq!(actions, ["repair_component", "forget_component"]);
+    }
+
+    /// The migration path that produces the quarantine: a v4 record carrying no
+    /// provenance is quarantined on load, leaving `ActiveOnly` selection empty
+    /// while rpmdb still reports the package.
+    #[test]
+    fn migrated_v4_record_without_provenance_keeps_the_quarantine_finding() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let layout = FsLayout::system(Some(tmp.path().to_path_buf()));
+        std::fs::create_dir_all(&layout.state_dir).expect("state dir");
+        let state_path = layout.state_dir.join("installed.toml");
+        std::fs::write(
+            &state_path,
+            format!(
+                r#"schema_version = 4
+updated_at = "2026-07-01T00:00:00Z"
+install_mode = "system"
+prefix = "{}"
+anolisa_version = "0.2.4"
+
+[[objects]]
+kind = "component"
+name = "os-skills"
+version = "0.9.0"
+status = "installed"
+installed_at = "2026-07-01T00:00:00Z"
+"#,
+                tmp.path().display()
+            ),
+        )
+        .expect("legacy state");
+        let state = StateStore::load(&state_path, 0).expect("load legacy state");
+        assert!(state.migrated_from_legacy());
+        assert!(state.installations.is_empty());
+        assert_eq!(state.quarantined.len(), 1);
+        assert_eq!(state.quarantined[0].reason, QuarantineReason::NoEvidence);
+        let view = system_view_with_layout(layout, state);
+        let observed = observed_rpm_for("os-skills");
+        let resolve_observed_rpm = |name: &str| (name == "os-skills").then(|| observed.clone());
+
+        let payload =
+            diagnose_test_view_with_observed_rpm(&view, Some("os-skills"), &resolve_observed_rpm);
+
+        assert!(payload_has_issues(&payload));
+        let component = &payload.components[0];
+        assert_eq!(component.status, "failed");
+        assert_eq!(component.state_status.as_deref(), Some("observed"));
+        assert!(
+            component
+                .findings
+                .iter()
+                .any(|finding| finding.code == "component_quarantined")
+        );
+        assert!(
+            component
+                .fix_plan
+                .iter()
+                .any(|fix| fix.action == "repair_component")
+        );
+        assert!(
+            !component
+                .fix_plan
+                .iter()
+                .any(|fix| fix.action == "install_component")
+        );
+    }
+
+    #[test]
+    fn aggregate_doctor_never_resolves_observed_rpms() {
+        let view = system_only_doctor_view(StateStore::empty());
+        let resolve_observed_rpm =
+            |_: &str| panic!("aggregate doctor only diagnoses state records");
+
+        let payload = diagnose_test_view_with_observed_rpm(&view, None, &resolve_observed_rpm);
+
+        assert!(payload.components.is_empty());
+    }
+
+    /// Identity resolution and the observed-RPM probe share one repo-index load
+    /// (#11851 review): an exact-state hit or an aggregate query fetches nothing,
+    /// and an absent-state query fetches once in either mode — the probe reuses
+    /// the identity load instead of repeating it, and user mode never loads for
+    /// a probe it rejects outright.
+    #[test]
+    fn named_query_loads_the_repo_index_at_most_once() {
+        let cases = [
+            (
+                "absent state / system",
+                InstallMode::System,
+                system_only_doctor_view(StateStore::empty()),
+                Some("tokenless"),
+                1,
+            ),
+            (
+                "absent state / user",
+                InstallMode::User,
+                scoped_doctor_view(StateStore::empty(), StateStore::empty()),
+                Some("tokenless"),
+                1,
+            ),
+            (
+                "exact user state",
+                InstallMode::User,
+                scoped_doctor_view(
+                    state_with_component(delegated_object("tokenless", LifecycleStatus::Installed)),
+                    StateStore::empty(),
+                ),
+                Some("tokenless"),
+                0,
+            ),
+            (
+                "aggregate",
+                InstallMode::System,
+                system_only_doctor_view(StateStore::empty()),
+                None,
+                0,
+            ),
+        ];
+        for (label, mode, view, named, expected) in cases {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let ctx = crate::test_support::context_for_root(
+                tmp.path(),
+                mode,
+                Some(tmp.path().to_path_buf()),
+                crate::test_support::TestContextOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            );
+            let loads = Cell::new(0);
+            let load_repo_index = || {
+                loads.set(loads.get() + 1);
+                RepoIndex {
+                    repo_config: None,
+                    component_index: Some(
+                        ComponentIndex::from_toml_str(
+                            r#"
+schema_version = 2
+
+[[components]]
+name = "tokenless"
+targets = [{ os = "linux", arch = "x86_64" }]
+
+[[components.backends]]
+kind = "rpm"
+package = "tokenless-runtime"
+"#,
+                            "components.toml",
+                        )
+                        .expect("component index"),
+                    ),
+                }
+            };
+
+            diagnose_with_repo_index(named, &ctx, &view, &load_repo_index)
+                .unwrap_or_else(|err| panic!("{label}: {err}"));
+
+            assert_eq!(loads.get(), expected, "{label}");
+        }
+    }
+
     #[test]
     fn doctor_queries_native_package_exactly_once() {
         let object =
@@ -3022,6 +3516,7 @@ mod tests {
         let view_ctx = DoctorViewContext {
             resolver_env: &resolver_env,
             resolve_runtime_dependencies: &unexpected_runtime_dependencies,
+            resolve_observed_rpm: &no_observed_rpm,
             rpm_query: &query,
             current_system_service: &system_service,
             system_scope_service: &system_service,
@@ -3131,6 +3626,7 @@ mod tests {
         let view_ctx = DoctorViewContext {
             resolver_env: &resolver_env,
             resolve_runtime_dependencies: &unexpected_runtime_dependencies,
+            resolve_observed_rpm: &no_observed_rpm,
             rpm_query: &rpm_query,
             current_system_service: &invocation_system_service,
             system_scope_service: &system_scope_service,
@@ -3171,6 +3667,7 @@ mod tests {
         let view_ctx = DoctorViewContext {
             resolver_env: &resolver_env,
             resolve_runtime_dependencies: &unexpected_runtime_dependencies,
+            resolve_observed_rpm: &no_observed_rpm,
             rpm_query: &rpm_query,
             current_system_service: &invocation_system_service,
             system_scope_service: &system_scope_service,
@@ -3233,6 +3730,7 @@ mod tests {
         let view_ctx = DoctorViewContext {
             resolver_env: &resolver_env,
             resolve_runtime_dependencies: &unexpected_runtime_dependencies,
+            resolve_observed_rpm: &no_observed_rpm,
             rpm_query: &rpm_query,
             current_system_service: &system_service,
             system_scope_service: &system_service,
@@ -3296,6 +3794,7 @@ mod tests {
         let view_ctx = DoctorViewContext {
             resolver_env: &resolver_env,
             resolve_runtime_dependencies: &unexpected_runtime_dependencies,
+            resolve_observed_rpm: &no_observed_rpm,
             rpm_query: &rpm_query,
             current_system_service: &system_service,
             system_scope_service: &system_service,
@@ -3602,6 +4101,7 @@ mod tests {
                     let ctx = DoctorViewContext {
                         resolver_env: &env,
                         resolve_runtime_dependencies: &unexpected_runtime_dependencies,
+                        resolve_observed_rpm: &no_observed_rpm,
                         rpm_query: &MissingPackageQuery,
                         current_system_service: &manager,
                         system_scope_service: &manager,
@@ -4768,6 +5268,7 @@ mod tests {
         let ctx = DoctorViewContext {
             resolver_env: env,
             resolve_runtime_dependencies: resolve,
+            resolve_observed_rpm: &no_observed_rpm,
             rpm_query: &MissingPackageQuery,
             current_system_service: &service,
             system_scope_service: &service,

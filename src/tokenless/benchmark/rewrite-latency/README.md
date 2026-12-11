@@ -15,6 +15,11 @@ python3 benchmark/rewrite-latency/bench.py \
   --output benchmark/rewrite-latency/reports/installed.json
 ```
 
+Each `--variant` requires a path after `=`. An empty, whitespace-only, or
+unresolvable path produces an argument error before timing begins. Use
+`--variant before=.` to select the current directory explicitly.
+An unresolvable `--cwd` also produces an argument error before timing.
+
 For a source comparison, build each revision with the same Rust toolchain,
 release profile and target. Stage each binary alongside its matching adapter
 resources; the shared hooks must be copied, not left linked to the working tree:

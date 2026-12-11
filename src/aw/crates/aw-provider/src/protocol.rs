@@ -1,6 +1,8 @@
 //! Correlate external responses without granting execution or adoption authority.
 
-use crate::{parsing, Error, EventGate, REQUEST_SCHEMA, RESPONSE_SCHEMA};
+use crate::{
+    identity, parsing, Error, EventGate, IdentityContext, REQUEST_SCHEMA, RESPONSE_SCHEMA, VERSION,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, sync::OnceLock};
@@ -228,8 +230,12 @@ impl Protocol {
     }
 
     fn check_request_shape(&self, value: &Value) -> Result<(), Error> {
+        check_version(value)?;
         if !self.schemas.request.is_valid(value) {
             return Err(Error::Invalid("request schema mismatch"));
+        }
+        if value.get("identity").is_some() {
+            identity::check(value)?;
         }
         if value["method"] == "invoke" {
             let gate = value["event"]["name"]
@@ -281,22 +287,45 @@ impl Protocol {
     /// Rejects an existing digest, a different method or an invalid request. Use
     /// [`Self::parse_request`] for untrusted bytes so duplicate fields remain visible.
     pub fn bind_invocation(&self, value: Value) -> Result<Request, Error> {
-        self.bind_request(value, "invoke")
+        self.bind_request(value, "invoke", None)
     }
 
-    /// Binds a locally authorized action to its event identity and exact request bytes.
+    /// Bind an invocation with identity context supplied by the admitting runtime.
     ///
     /// # Errors
-    /// Rejects incorrect methods, malformed obligations and invalid or oversized context.
-    pub fn bind_obligation(&self, value: Value) -> Result<Request, Error> {
-        self.bind_request(value, "execute_obligation")
+    /// Rejects a supplied identity, digest or malformed invocation.
+    pub fn bind_runtime_invocation(
+        &self,
+        value: Value,
+        context: &IdentityContext,
+    ) -> Result<Request, Error> {
+        if value.get("identity").is_some() {
+            return Err(Error::Invalid("expected an invocation without identity"));
+        }
+        self.bind_request(value, "invoke", Some(context))
     }
 
-    fn bind_request(&self, mut value: Value, method: &str) -> Result<Request, Error> {
+    /// Binds a locally authorized action to its existing identity and exact request bytes.
+    /// The caller supplies the admitted action identity; no identity is inferred from a binding.
+    ///
+    /// # Errors
+    /// Rejects missing or mismatched identity, incorrect methods, malformed obligations
+    /// and invalid or oversized context.
+    pub fn bind_obligation(&self, value: Value) -> Result<Request, Error> {
+        self.bind_request(value, "execute_obligation", None)
+    }
+
+    fn bind_request(
+        &self,
+        mut value: Value,
+        method: &str,
+        context: Option<&IdentityContext>,
+    ) -> Result<Request, Error> {
         if value["method"] != method || value.get("input_digest").is_some() {
             return Err(Error::Invalid("expected an unbound Provider request"));
         }
         crate::exact_input::project_wire_input(&mut value)?;
+        identity::complete_local(&mut value, context);
         let digest = binding(&value)?;
         let object = value
             .as_object_mut()
@@ -329,6 +358,7 @@ impl Protocol {
             ));
         }
         crate::exact_input::project_wire_input(&mut value)?;
+        identity::complete_local(&mut value, None);
         encode(&value["event"])?;
         let object = value
             .as_object_mut()
@@ -360,6 +390,7 @@ impl Protocol {
     /// function does not see process state, authenticate origin or record a receipt.
     pub fn check_response(&self, request: &Request, bytes: &[u8]) -> Result<Reply, Error> {
         let value = parsing::parse(bytes)?;
+        check_version(&value)?;
         if !self.schemas.response.is_valid(&value) {
             return Err(Error::Invalid("response schema mismatch"));
         }
@@ -546,6 +577,16 @@ fn check_event_result(event: &Value) -> Result<(), Error> {
 
 fn array(value: &Value) -> Result<&Vec<Value>, Error> {
     value.as_array().ok_or(Error::Invalid("expected array"))
+}
+
+fn check_version(value: &Value) -> Result<(), Error> {
+    if value
+        .get("api_version")
+        .is_some_and(|version| version != VERSION)
+    {
+        return Err(Error::VersionMismatch);
+    }
+    Ok(())
 }
 
 fn encode(value: &Value) -> Result<Vec<u8>, Error> {

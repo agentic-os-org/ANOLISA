@@ -2,6 +2,7 @@
 
 mod install;
 mod preflight;
+use preflight::check_submission_args;
 mod sdk;
 pub(super) use sdk::{sdk_routes, validate_sdk};
 
@@ -426,6 +427,16 @@ impl PreparedLaunch for Prepared {
                     .iter()
                     .find(|admitted| admitted.event == event && admitted.step_id == step.step_id)
                 {
+                    if let Some(assurance) = &admitted.assurance {
+                        hook["assurance"] = json!(assurance);
+                    }
+                    if aw_core::routes::optional_tool_input(
+                        &self.input.document,
+                        context.steps,
+                        event,
+                    ) {
+                        hook["optional_tool_input"] = json!(true);
+                    }
                     if event == "tool.after" {
                         crate::reload::ResultPolicy::from(admitted).write_flat(&mut hook);
                     }
@@ -456,8 +467,13 @@ impl PreparedLaunch for Prepared {
             );
         }
         let mut workspace_lifecycle = Vec::new();
+        // Observers and a replacement must submit the same completion payload.
+        let shared_result = events
+            .get("tool.after")
+            .is_some_and(|event| event.steps.len() > 1 && event.replacement_step.is_some());
         let final_result = self.revision == VERIFIED_GATEWAY
-            && (self.input.options.reloadable
+            && (shared_result
+                || self.input.options.reloadable
                 || hooks
                     .iter()
                     .any(|hook| hook["on_error"] == "withhold_result"));
@@ -613,26 +629,6 @@ pub(crate) fn validate_reload_submission(document: &Value, target: &str) -> Resu
         })
         .collect::<Result<Vec<_>>>()?;
     check_submission_args(&args)
-}
-
-fn check_submission_args(args: &[OsString]) -> Result<()> {
-    let options: Vec<_> = args
-        .iter()
-        .filter_map(|arg| arg.to_str())
-        .map(|arg| arg.split('=').next().unwrap_or(arg))
-        .collect();
-    if !options
-        .iter()
-        .any(|arg| matches!(*arg, "--query" | "-q" | "--query-file"))
-        || !options.iter().any(|arg| matches!(*arg, "--quiet" | "-Q"))
-        || options.contains(&"--image")
-    {
-        return Err(
-            "Hermes input.submit requires --quiet with --query or --query-file and no --image"
-                .into(),
-        );
-    }
-    Ok(())
 }
 
 fn check_args(args: &[OsString]) -> Result<()> {

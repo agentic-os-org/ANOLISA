@@ -1612,6 +1612,43 @@ fn quarantined_record<'a>(store: &'a StateStore, target: &str) -> Option<&'a Qua
         .find(|q| q.record.kind == ObjectKind::Component && q.record.name == target)
 }
 
+/// The kind `target` is recorded under when that is not a component, active
+/// or quarantined. Repair plans from component facts; such a record is real
+/// state those facts cannot describe.
+fn unmanaged_kind_record(store: &StateStore, target: &str) -> Option<ObjectKind> {
+    if store.contains_record(ObjectKind::Component, target) {
+        return None;
+    }
+    store
+        .installations
+        .iter()
+        .find(|installation| installation.name == target)
+        .map(|installation| installation.kind)
+        .or_else(|| {
+            store
+                .quarantined
+                .iter()
+                .find(|quarantined| quarantined.record.name == target)
+                .map(|quarantined| quarantined.record.kind)
+        })
+}
+
+/// Refuse a record whose kind this version no longer manages.
+///
+/// The record is real state with no component facts to plan from, so
+/// reporting it absent would send the operator back to an aggregate `status`
+/// that does not list it. `forget` is the exit, as it is for every other
+/// record repair cannot rebuild.
+fn unmanaged_kind_error(command: &str, target: &str, kind: ObjectKind) -> CliError {
+    let label = kind.label();
+    CliError::InvalidArgument {
+        command: command.to_string(),
+        reason: format!(
+            "the {label} record for '{target}' is legacy state this version no longer manages, so it cannot be rebuilt; run `anolisa forget {target}` to drop it"
+        ),
+    }
+}
+
 /// Whether the store, as re-read under the install lock, still authorizes
 /// the planned delegated repair. A quarantine restore (R5) needs the
 /// quarantined record to survive unclaimed; a refresh/reinstall (R3/R4)
@@ -2433,6 +2470,20 @@ mod tests {
         }
     }
 
+    /// Evidence-free legacy object under a kind no lifecycle verb models:
+    /// quarantined on migration (rule R4h).
+    fn unclassifiable_legacy_object(kind: ObjectKind, name: &str) -> InstalledObject {
+        InstalledObject {
+            kind,
+            name: name.to_string(),
+            install_backend: None,
+            ownership: None,
+            distribution_source: None,
+            managed: false,
+            ..raw_object(name, "1.0.0", Vec::new())
+        }
+    }
+
     fn anolisa_file(path: PathBuf) -> OwnedFile {
         OwnedFile {
             path,
@@ -3229,6 +3280,38 @@ mod tests {
         let err = repair_with_deps("legacy-tool", &ctx, &fake, &fake, false).unwrap_err();
 
         assert!(err.reason().contains("forget"), "got: {err}");
+        assert_eq!(
+            load_store(&ctx).quarantined.len(),
+            1,
+            "refusal must not consume the record"
+        );
+    }
+
+    /// A quarantined record of a kind this version no longer manages has no
+    /// component facts to plan from. It must be named, not reported absent —
+    /// `status` lists it, and `forget` is its exit (issue #11852).
+    #[test]
+    fn quarantined_legacy_kind_record_points_at_forget() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let ctx = ctx(tmp.path().to_path_buf(), InstallMode::System, false);
+        seed(
+            &ctx,
+            vec![unclassifiable_legacy_object(
+                ObjectKind::Osbase,
+                "sandbox-gvisor",
+            )],
+        );
+        let fake = FakeRpm::new("unrelated", None);
+
+        let err = repair_with_deps("sandbox-gvisor", &ctx, &fake, &fake, false).unwrap_err();
+
+        assert_eq!(err.code(), "INVALID_ARGUMENT");
+        assert!(err.reason().contains("osbase"), "got: {err}");
+        assert!(err.reason().contains("forget sandbox-gvisor"), "got: {err}");
+        assert!(
+            !err.reason().contains("not installed"),
+            "a recorded object must never be reported absent: {err}"
+        );
         assert_eq!(
             load_store(&ctx).quarantined.len(),
             1,

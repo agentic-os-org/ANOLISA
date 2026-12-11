@@ -19,6 +19,9 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Iterator
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
+import short_policy
+
 
 @contextmanager
 def process(command: list[str], cwd: Path, output: Path, name: str) -> Iterator[Any]:
@@ -53,6 +56,82 @@ def process(command: list[str], cwd: Path, output: Path, name: str) -> Iterator[
             path.write_text(json.dumps(record))
 
 
+def verify_short(root: Path, output: Path, aw: Path, config: Path) -> None:
+    def records(name: str) -> list[Any]:
+        path = root / f"{name}.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    payload = json.loads((output / "run.stdout").read_text())
+    cases = {row["case"]: row["result"] for row in payload["cases"]}
+    assert tuple(cases) == short_policy.SCENARIOS, cases
+    for scenario in ["shell_denied", "shell_required_failure", "shell_changed_after_check"]:
+        assert cases[scenario]["state"] == "denied", cases[scenario]
+    executed = records("executed")
+    assert [row["mode"] for row in executed] == [
+        "shell_allowed",
+        "compression_adopted",
+        "compression_recoverable_failure",
+    ], executed
+    scans = records("scanned")
+    assert scans == [
+        "printf short-safe",
+        "printf denied --aw-security-deny",
+        "printf denied --aw-security-failure",
+        "printf changed --aw-security-deny",
+    ], scans
+    assert "printf original" not in scans, scans
+
+    # The application-bound exec mapping is checked once. Tokenless runs only
+    # after successful execution and never replays either the tool or the scan.
+    wires = records("tokenless-wire")
+    assert len(wires) == 3, wires
+    assert [wire["request"]["operation"] for wire in wires] == ["post_tool"] * 3
+    assert [wire["request"]["input"]["tool_name"] for wire in wires] == [
+        "exec",
+        "fixture_api",
+        "fixture_api",
+    ]
+    assert [wire["code"] for wire in wires] == [0, 0, 7], wires
+    for scenario, wire in zip(["shell_allowed", "compression_adopted"], wires):
+        text = cases[scenario]["output"][0]["text"]
+        original = wire["request"]["input"]["content"]
+        assert len(text) < len(original), cases[scenario]
+        assert json.loads(text) == json.loads(original), cases[scenario]
+        assert text == wire["response"]["result"]["output"], cases[scenario]
+    original = wires[-1]["request"]["input"]["content"]
+    assert cases["compression_recoverable_failure"]["output"][0]["text"] == original
+    for scenario in ["shell_allowed", "compression_adopted", "compression_recoverable_failure"]:
+        assert cases[scenario]["metadata"] == {"kept": [None, True, {"unicode": "你好"}]}, cases[scenario]
+
+    status = json.loads(
+        subprocess.check_output(
+            [str(aw), "service", "status", "--config", str(config)], timeout=5
+        )
+    )["result"]
+    assert status["events"] == status["bindings"] == 0, status
+    checked = json.loads(
+        subprocess.check_output(
+            [str(aw), "config", "validate", "--config", str(config), "--json"], timeout=5
+        )
+    )["result"]
+    assert checked["policy_source_sha256"] == short_policy.digest(), checked
+    (output / "result.json").write_text(
+        json.dumps(
+            {
+                "sdk": version("agentscope"),
+                "policy_sha256": short_policy.digest(),
+                "cases": [{"case": scenario, "passed": True} for scenario in short_policy.SCENARIOS],
+                "executions": len(executed),
+                "scans": len(scans),
+                "tokenless_calls": len(wires),
+                "status": status,
+            },
+            indent=2,
+        )
+    )
+    print("Real AgentScope short-policy sec-core/Tokenless acceptance passed")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--aw", type=Path, required=True)
@@ -60,6 +139,7 @@ def main() -> None:
     parser.add_argument("--tokenless-provider", type=Path, required=True)
     parser.add_argument("--sec-core-provider", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--short-policy", action="store_true")
     args = parser.parse_args()
     assert version("agentscope") == "2.0.6"
     aw = args.aw.resolve()
@@ -76,6 +156,9 @@ def main() -> None:
             f'#!{sys.executable}\nimport runpy, sys\nsys.argv.insert(1, "scan")\nrunpy.run_path({str(fixture)!r}, run_name="__main__")\n'
         )
         scanner.chmod(0o700)
+        tokenless_cli = args.tokenless.resolve()
+        if args.short_policy:
+            tokenless_cli = short_policy.record_tokenless(root, tokenless_cli)
         config: dict[str, Any] = {
             "apiVersion": "aw/v1alpha1",
             "kind": "AWConfiguration",
@@ -105,7 +188,7 @@ def main() -> None:
                     "--socket",
                     str(root / "scanner.sock"),
                 ],
-                "aw-provider/v1alpha1",
+                "aw-provider/v1alpha2",
                 {
                     "version": 1,
                     "mode": "block",
@@ -120,11 +203,11 @@ def main() -> None:
                 [
                     str(args.tokenless_provider.resolve()),
                     "--cli",
-                    str(args.tokenless.resolve()),
+                    str(tokenless_cli),
                     "--data-dir",
                     str(root / "tokenless"),
                 ],
-                "aw-provider/v1alpha1",
+                "aw-provider/v1alpha2",
                 {"version": 1},
             ),
             ("observe", [sys.executable, str(fixture), "observe"], None, {}),
@@ -187,8 +270,44 @@ def main() -> None:
         path = root / "aw.json"
         path.write_text(json.dumps(config))
         (output / "config.json").write_text(json.dumps(config, indent=2))
+        if args.short_policy:
+            # This deployment binds the actual Toolkit instance constructed by
+            # lifecycle.py. AgentScope has no universal built-in Shell mapping.
+            capabilities = {
+                "shell_scan": {"provider": "security", "version": "0.2.4"},
+                "tool_output_compression": {"provider": "tokenless", "version": "0.2.4"},
+            }
+            unbound = short_policy.write(config, root / "unbound", capabilities)
+            rejected = subprocess.run(
+                [str(aw), "config", "validate", "--config", str(unbound), "--json"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            assert rejected.returncode != 0, rejected
+            assert json.loads(rejected.stdout)["error"]["code"] == "invalid_configuration", rejected
+            path = short_policy.write(
+                config,
+                root,
+                capabilities,
+                targets={
+                    "sdk": {
+                        "shell_tools": [
+                            {
+                                "native_name": "exec",
+                                "provider_name": "exec",
+                                "input_pointer": "/command",
+                            }
+                        ]
+                    }
+                },
+            )
         os.environ.update(
-            AW_TEST_ROOT=str(root), TOKENLESS_STATS_ENABLED="0", TOKENLESS_SLS_ENABLED="0"
+            AW_TEST_ROOT=str(root),
+            AW_SHORT_POLICY="1" if args.short_policy else "0",
+            TOKENLESS_STATS_ENABLED="0",
+            TOKENLESS_SLS_ENABLED="0",
         )
         with process(
             [str(aw), "service", "serve", "--config", str(path), "--state-dir", str(state)],
@@ -206,6 +325,9 @@ def main() -> None:
             ) as child:
                 child.wait(timeout=90)
                 assert child.returncode == 0, (output / "run.stderr").read_text()
+            if args.short_policy:
+                verify_short(root, output, aw, path)
+                return
 
             def records(name: str) -> list[Any]:
                 return [

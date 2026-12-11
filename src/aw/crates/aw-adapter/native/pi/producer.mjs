@@ -1,11 +1,12 @@
 /** Project model-produced identities without retaining completed native call history. */
 import { randomUUID } from "node:crypto";
 
-export function modelProducer(scope, captureArguments, bindArguments = () => true) {
+export function modelProducer(scope, captureArguments, bindArguments = () => true, track = () => true) {
   const pending = new Map();
   return {
     claim(context) {
       const source = pending.get(context.toolCall.id);
+      if (!source && !track(context.toolCall.name)) return;
       if (!source || source.object !== context.toolCall ||
           source.name !== context.toolCall.name ||
           (source.arguments !== null && source.arguments !== JSON.stringify(context.toolCall.arguments)))
@@ -40,11 +41,11 @@ export function modelProducer(scope, captureArguments, bindArguments = () => tru
               // A late response cannot populate identities for a later prompt.
               scope.checkExecution(execution);
               if (final.stopReason === "toolUse") {
-                const calls = final.content.filter(block => block.type === "toolCall");
-                if (pending.size + scope.invocations.size + calls.length > scope.invocationLimit)
+                const calls = final.content.filter(block => block.type === "toolCall" && track(block.name));
+                if (calls.length && pending.size + scope.invocations.size + calls.length > scope.invocationLimit)
                   throw new Error("AW model invocation capacity exceeded");
                 for (const [index, call] of final.content.entries()) {
-                  if (call.type !== "toolCall") continue;
+                  if (call.type !== "toolCall" || !track(call.name)) continue;
                   const raw = argumentsByIndex.get(index)?.join("");
                   const verified = raw === message.content[index][Symbol.for("aw.pi.rawArguments")];
                   pending.set(call.id, { object: call, name: call.name,

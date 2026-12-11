@@ -13,7 +13,7 @@ modules. The `aw-provider` crate is the shared protocol library, not an integrat
 `providers/` accepts first-party and community implementations, each with its own
 source, schemas, examples and tests. Providers may also live in independent
 repositories, use other languages and ship separately. Runtime integration uses
-`aw-provider/v1alpha1` over stdio and the configured `transport.argv`; it must not
+`aw-provider/v1alpha2` over stdio and the configured `transport.argv`; it must not
 require a Provider to join this source tree. Follow the
 [Provider contribution guide](../../../../../../providers/README.md).
 
@@ -60,7 +60,7 @@ local AW extension management and offline configuration; libraries must not depe
 on the CLI or print its user-facing output. The standalone `aw-package` executable
 has been removed; do not reintroduce a second installer CLI. Local extension
 installation requires an explicit absolute `--bundle` path. Every input uses
-`package.json` and declares `aw-provider/v1alpha1`; `manifest.json`, AW core and
+`package.json` and declares `aw-provider/v1alpha2`; `manifest.json`, AW core and
 ordinary backend packages are rejected. The private `aw-package::store` engine is not a public software installation API.
 Backend source builds,
 component composition and concrete Provider defaults belong to distribution's

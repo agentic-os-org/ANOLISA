@@ -499,23 +499,28 @@ Policy domain DTO。
 | `policy.templates.create` | `{policyName, template}` | `PreparedPolicy` |
 | `policy.templates.update` | `{policyId, policyName, template}` | `PreparedPolicy` |
 | `policy.templates.get` | `{id, revision}` | `PreparedPolicy` |
-| `policy.templates.list` | `{limit=100, offset=0}` | `{items: PreparedPolicy[], total}` |
+| `policy.templates.list` | `{limit=100, offset=0}` | `{items: PreparedPolicy[], total, nextOffset?}` |
 | `policy.templates.delete` | `{id, revision}` | `PreparedPolicy` |
 | `policy.scopes.create` | `{selector}` | `PreparedScope` |
 | `policy.scopes.update` | `{scopeId, selector}` | `PreparedScope` |
 | `policy.scopes.get` | `{id, revision}` | `PreparedScope` |
-| `policy.scopes.list` | `{limit=100, offset=0}` | `{items: PreparedScope[], total}` |
+| `policy.scopes.list` | `{limit=100, offset=0}` | `{items: PreparedScope[], total, nextOffset?}` |
 | `policy.scopes.delete` | `{id, revision}` | `PreparedScope` |
 | `policy.bindings.create` | `{policyId, policyRevision, scopeId, scopeRevision}` | `BindingView` |
 | `policy.bindings.update` | `{bindingId, policyId, policyRevision, scopeId, scopeRevision}` | `BindingView` |
 | `policy.bindings.get` | `{id}` | `BindingView` |
-| `policy.bindings.list` | `{limit=100, offset=0}` | `{items: BindingView[], total}` |
+| `policy.bindings.list` | `{limit=100, offset=0}` | `{items: BindingView[], total, nextOffset?}` |
 | `policy.bindings.delete` | `{id}` | `BindingView` |
 
 CREATE 的 stable identity 由 PAP 生成；UPDATE 不兼作 upsert。Policy/Scope GET 和 DELETE
 要求精确 current revision；Binding GET 读取唯一 current record。Binding CREATE 和新
 Apply/Delete 意图返回对应 pending 状态；幂等请求返回已有状态（如 READY、APPLYING、
 DELETING）。daemon handler 不等待 Reconciler，不把 acceptance 表述为目标完成。
+
+[TARGET V2] PAP `*.list` 分页当 `items` 非空且 `offset + items.len() < total`（包括受
+3 MiB 响应字节预算截断而返回少于 `limit` 条记录的场景）时，返回可选整数字段 `nextOffset`
+（值为 `offset + items.len()`），调用方应以此作为下一页 `offset` 续页，而非假定 `offset + limit`。
+当 `items` 为空或已到达末页时，序列化省略 `nextOffset`（反序列化兼容显式 `nextOffset: null`）。
 
 [TARGET V2] Binding 入队被拒且条件失败写入成功时，命令返回错误：队列满为
 `resource_exhausted`，提交后队列停止为 `unavailable`。message 包含已保存的 Binding
@@ -968,8 +973,16 @@ HMAC/notify 单独在适配层保留，不扩大通用解析器接受字段。
 
 `params.command` 为封闭枚举：init/check/analyze/scan/certify/status/audit/list-scanners/
 decide/show/export/activate/backups/rotate-keys。未知 command、未知字段和伪造 uid/ioDir 拒绝解析。
-`backups` 列出保留的回滚备份，仅删除 `remove` 中逐个给出的 `rollback-<64 hex>` 名称，
-拒绝活跃恢复意图引用的副本；不提供按数量或时间的自动清理。
+`backups` 的 `data.backups` 只列名称合规（小写 `rollback-<64 hex>`）的回滚备份，按名称升序；
+`data.unrecognized` 列出同目录内不合规条目（外部工具写入、崩溃残留或手工创建）供诊断，
+不可经本命令删除。`remove` 仅删除逐个给出的合规小写名称，大小写不匹配直接拒绝，活跃恢复
+意图引用的副本即使列在 `backups` 中也会被拒绝；不提供按数量或时间的自动清理。两字段均为
+数组，无条目时为 `[]`。没有回滚意图与意图不可读或不可验证（损坏、未知字段、外来 Skill、
+非法备份名）都可能返回 `liveBackup:null`，但只有后者附加 `intentError` 诊断；
+`liveBackup:null` 不能当作删除安全的证明，只有 `intentError` 缺席且副本未被活跃意图引用
+时才允许删除。只读列表在意图不可读或不可验证时降级为成功业务结果：仍返回完整清单
+（`backups` 与 `unrecognized` 的划分不变）与 `removed:[]`，CLI/RPC envelope 与退出码投影
+不变；显式 `remove` 请求仍是失败业务结果，Timeout 与备份/账本枚举失败不会降级为成功。
 每个方法按内核 peer credentials 鉴别本地用户；换钥和 forceKeys 进一步要求 UID 0，PAP 的
 policy-admin-uid 不赋予换钥权限。正常用户可操作全部受管 Skill，用户隔离留在领域配置 TODO。
 
@@ -981,7 +994,8 @@ ResponseTooLarge，注明 operationMayHaveCommitted；完整版本可用 export 
 
 可执行合同：`v2/fixtures/skillsec/consumer.json`、`v2/apps/asc-cli/tests/skill_sec.rs`、
 `v2/crates/asc-daemon-handler/src/skill_sec.rs` 测试。样例覆盖正常、风险、未初始化、超时、
-执行失败与激活未完成，不能作为 Agent Hook 或真实 FUSE 联调证据。
+执行失败、激活未完成，以及损坏或外来意图下的备份降级列表与删除拒绝，不能作为 Agent Hook
+或真实 FUSE 联调证据。
 
 ### SkillSec 第一阶段的 SkillFS 兼容实现
 

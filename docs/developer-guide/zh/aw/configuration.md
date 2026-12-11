@@ -13,6 +13,102 @@ Provider 发现与准入，所选 Adapter 在绑定前执行原生准备检查�
 与协议字段。Qoder CLI 使用原生命令 Hook，无启动回执。
 [已验证组合](native-agents.md)列出原生测试基线。四框架可运行示例见[组件接入教程](integration.md)。
 
+## 短能力策略（显式启用）
+
+使用 `aw config init --short` 同时创建 `aw/v1alpha2` 用户策略和独立的部署绑定。
+在用户维护的文件中选择要启用的能力。
+
+```yaml
+apiVersion: aw/v1alpha2
+providers:
+  sec-core:
+    shell_scan: enforce
+  tokenless:
+    tool_output_compression: best_effort
+```
+
+按已安装的 Provider ID 选择能力。`providers: {}` 表示不启用能力。
+可通过 `hooks` 在指定事件追加本地命令或已绑定的 Provider 操作。例如：
+
+```yaml
+hooks:
+  tool.before:
+    - id: local-guard
+      command: ["/etc/aw/hooks/check"]
+      tools: ["shell"]
+      mode: enforce
+```
+
+生成的绑定默认把策略文件扩展名替换为 `.deployment.json`，例如与 `aw.yaml`
+同目录的 `aw.deployment.json`。部署使用其他位置时传入 `--binding FILE`。
+绑定使用 [aw-deployment/v1alpha1 Schema](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/deployment-v1alpha1.schema.json)：
+
+| 字段 | 合同 |
+| --- | --- |
+| `configuration` | 完整的绑定 `aw/v1alpha1` 配置，包含目标 argv、Provider transport 和 backend 位置；`spec.events` 必须为空 |
+| `capabilities.<provider>` | 随 Provider 安装的能力清单快照 |
+| `targets.<id>.shell_tools` | 应用或入口绑定的 `{native_name, provider_name, input_pointer}` 列表；只有显式允许目标映射的 Adapter 接受，目前为 AgentScope、Codex 和通用 `sdk` |
+
+Adapter catalog 提供默认 Shell 映射和获准的结果槽。同一声明驱动原生选择器、
+Provider 命令提取和原生结果投影。AgentScope 应用在接入时绑定一次实际 Toolkit
+Shell 工具。Codex 部署通过目标绑定选择字符串 `/command` 或协作 `/cmd`；
+命令数组和 `apply_patch` 不会被静默归类为 Shell 命令。
+
+通用 SDK 目标绑定两个工具回调上报的名称。例如，`run_shell` 的输入为
+`{"command":"pwd"}` 时，绑定为
+`{native_name: run_shell, provider_name: run_shell, input_pointer: /command}`。
+目前允许目标自定义映射的入口会把工具名原样传给 Provider。多个目标可以共用一个
+Adapter，分别绑定各自的 Shell 工具。LanguageSource 启用输出压缩时，Python
+需要设置 `replace_result=True`，JavaScript 需要设置 `replaceResult: true`。
+ProfileSource 需要在工具执行后的切点声明结果替换能力。
+
+Provider 将 `capabilities.json` 安装到 `share/aw/providers/<provider>/`。
+清单声明支持的模式、工具类别、事件与操作的绑定及私有配置。初始化将清单写入部署快照，
+后续编译可离线进行。仅依赖工具标识和输出的 `tool.after` 绑定可声明 `optional_tool_input: true`。当所有结果步骤都支持省略参数，且没有前置或权限步骤时，Hermes、Pi 和 DeepSeek Harness 将超过 256 KiB 的回调参数投影替换为 `{"aw_input_omitted":true}`。原生工具仍收到完整参数。更新部署快照后，新清单声明生效。编译器按框架 Shell 方言填充模板中的 `$shell_tools` 和 `$input_pointer`。
+本地 Shell Hook 按工具名匹配。只有共享的 Provider 模板需要为同一工具名指定唯一参数路径时，
+各目标才需要使用相同路径。
+
+清单中的绑定 ID 只需在所属能力内区分。编译器通常用 `Provider ID.能力名.绑定 ID`
+作为步骤 ID。名称存在歧义、超长或步骤按目标分组展开时，编译器使用摘要生成 ID。
+通过 `aw config show --agent TARGET` 可查看实际步骤 ID。
+
+Shell 扫描只在 `tool.before` 调用 `scan_code`。输出脱敏只在 `tool.after` 调用
+`scan_tool_output`。压缩仅支持 `best_effort`，在 `tool.after` 调用 `post_tool`。
+包含强制步骤的事件为必需事件；仅含可选步骤的策略使用原生回退。可选改写失败时返回原始结果并记录故障，
+强制改写失败时扣留未经检查的输出。唯一的结果改写步骤始终最后执行，重复声明改写权会导致校验失败。
+其余步骤依次执行 Provider 强制步骤、自定义强制步骤和可选步骤。
+
+可在同一策略中调用本地命令和部署已绑定的 Provider。以下步骤对目标的 Shell 工具执行命令检查，
+并通过 `metrics` Provider 记录读取操作。
+
+```yaml
+hooks:
+  tool.before:
+    - id: check-shell
+      command: ["/opt/hooks/check-shell"]
+      effect: block
+      reason_code: shell_denied
+      tools: [shell]
+      mode: enforce
+  tool.after:
+    - id: measure-read
+      provider: metrics
+      operation: measure
+      effects: [observe]
+      tools: ["native:qoder:Read"]
+      mode: best_effort
+```
+
+本地命令遵循 AW 布尔 Hook 协议，可执行文件须使用绝对路径。`tools: ["*"]` 选择全部工具。
+原生用户 Hook 可以修改未受前置强制检查约束的工具参数。对选中的工具，检查后的参数持续绑定到分发环节。
+可选 Provider 的发现或私有配置校验失败时，Host 记录故障并在本次任务中跳过该 Provider。
+
+没有绑定时，`aw config validate` 校验用户文档。默认或显式绑定存在时，还会校验
+展开结果，并报告 `policy_source_sha256`、`policy_mapping_sha256`、`provider_versions`
+和有效 JSON 的 `config_revision`。`aw config show --agent TARGET` 显示该目标投影后的
+Hook requirements 和有效 revision。Descriptor 与 Service revision 使用展开后的字节；
+策略原文摘要单独保留。旧文档保留原始字节 revision 语义。
+
 ## 配置字段
 
 唯一接受的外层为 `apiVersion: aw/v1alpha1`、`kind: AWConfiguration`、
@@ -26,6 +122,7 @@ Provider 发现与准入，所选 Adapter 在绑定前执行原生准备检查�
 | `daemon.startup` | `on_demand` 启动或复用匹配服务，`external` 要求服务已存在；校验时均不启动进程 |
 | `daemon.endpoint`、`daemon.state_dir` | 必填非空字符串；`auto` 选择按配置区分的私有位置，显式路径必须为绝对路径并指向同一 `aw.sock` |
 | `execution.guarantee` | 仅 `native_hook`，不提供 OS、final 或 protected 保证 |
+| `execution.explicit_hooks` | 短策略编译器将其设为 `true`，仅订阅已配置的 Hook。空策略不安装默认工具观察回调。省略该字段时沿用 Adapter 的默认观察行为。 |
 | `execution.default_event_budget_ms` | 必填正整数共享事件预算，各步骤不会获得重新开始的预算 |
 | `audit.enabled`、`audit.payload` | 本版本固定为 `true`、`metadata_only`；服务持久保存执行元数据 |
 | `agents.<id>.adapter` | `qwenpaw`、`qoder`、`qoder-sdk`、`openclaw`、`deepseek-harness`、`hermes`、`pi`、`claude-sdk`、`codex`、`agentscope` 或 `sdk` |
@@ -33,7 +130,7 @@ Provider 发现与准入，所选 Adapter 在绑定前执行原生准备检查�
 | `daemon.limits` | 常驻服务的并发上限，字段及默认值见[容量配置](deployment/lifecycle.md#服务并发预算) |
 | `agents.<id>.argv` | 非空程序/参数数组；首项不可为空，不隐式调用 shell 或插值 |
 | `agents.<id>.qoder.sequential` | `adapter: qoder` 专属的可选布尔值；将生成的原生组标为顺序执行，false 不覆盖其他匹配组 |
-| `providers.<id>.protocol` | 缺省为仅执行 invoke 的 `aw-hook/v1alpha1`；显式 `aw-provider/v1alpha1` 保留结构化消息，`native-hook/v1alpha1` 保留原生回调字节 |
+| `providers.<id>.protocol` | 缺省为仅执行 invoke 的 `aw-hook/v1alpha1`；显式 `aw-provider/v1alpha2` 保留结构化消息，`native-hook/v1alpha1` 保留原生回调字节 |
 | `providers.<id>.transport` | `{type: stdio, location: agent, argv: [...]}`，在已绑定的 Agent 上下文中启动单次调用进程 |
 | `providers.<id>.timeout_ms` | 单次调用上限正整数；运行时还须受事件剩余预算约束 |
 | `providers.<id>.max_output_bytes` | stdout 上限正整数，由命令执行器落实 |

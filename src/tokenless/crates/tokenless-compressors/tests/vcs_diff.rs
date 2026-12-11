@@ -527,7 +527,7 @@ fn submodule_sections_and_dirty_notices_pass_through_verbatim() {
 }
 
 #[test]
-fn added_binary_summary_passes_through_while_git_binary_patch_still_fails_open() {
+fn added_binary_summary_and_valid_git_binary_patch_preserve_in_render_while_malformed_fails_open() {
     let added_bin = "diff --git a/assets/icon.png b/assets/icon.png\n\
         new file mode 100644\n\
         index 0000000..1234567\n\
@@ -537,20 +537,29 @@ fn added_binary_summary_passes_through_while_git_binary_patch_still_fails_open()
     assert!(view.contains(added_bin));
     assert!(view.contains("@@ -9,4 +9,4 @@ fn demo()"));
 
-    let binary_patch = format!(
+    let valid_binary_section = "diff --git a/assets/icon.png b/assets/icon.png\n\
+        index 0000000..1234567 100644\n\
+        GIT binary patch\n\
+        literal 4\n\
+        LcmZQzU|<0R00031\n\
+        \n";
+    let binary_patch = format!("{valid_binary_section}{GIT_HEAD}{}", croppable_hunk(80));
+    let rendered = vcs::diff::render(&binary_patch)
+        .expect("valid GIT binary patch must pass through verbatim in render without poisoning");
+    assert!(rendered.contains(valid_binary_section));
+    assert!(rendered.contains("@@ -9,4 +9,4 @@ fn demo()"));
+
+    // Truncated / malformed GIT binary patch must still fail open.
+    let truncated_binary = format!(
         "diff --git a/assets/icon.png b/assets/icon.png\n\
          index 0000000..1234567 100644\n\
          GIT binary patch\n\
          literal 4\n\
          LcmZQzU|<0R00031\n\
-         \n\
          {GIT_HEAD}{}",
         croppable_hunk(80)
     );
-    assert!(
-        vcs::diff::render(&binary_patch).is_none(),
-        "GIT binary patch folding is deferred to PR-10b2"
-    );
+    assert!(vcs::diff::render(&truncated_binary).is_none());
 }
 
 #[test]
@@ -1590,5 +1599,900 @@ fn host_trimmed_plain_and_colored_diffs_preserve_coordinates_contiguous_tail_and
         assert!(res.operations.is_empty());
         assert!(res.stash_writes.is_empty());
     }
+    assert_eq!(store.len(), store_before);
+}
+
+fn synthetic_new_file_section(path: &str, lines: &[String]) -> String {
+    let mut out = format!(
+        "diff --git a/{path} b/{path}\n\
+         new file mode 100644\n\
+         index 0000000..1234567\n\
+         --- /dev/null\n\
+         +++ b/{path}\n\
+         @@ -0,0 +1,{} @@\n",
+        lines.len()
+    );
+    for line in lines {
+        let _ = writeln!(out, "+{line}");
+    }
+    out
+}
+
+fn synthetic_deleted_file_section(path: &str, lines: &[String]) -> String {
+    let mut out = format!(
+        "diff --git a/{path} b/{path}\n\
+         deleted file mode 100644\n\
+         index 1234567..0000000\n\
+         --- a/{path}\n\
+         +++ /dev/null\n\
+         @@ -1,{} +0,0 @@\n",
+        lines.len()
+    );
+    for line in lines {
+        let _ = writeln!(out, "-{line}");
+    }
+    out
+}
+
+fn synthetic_modified_file_section(path: &str, count: usize) -> String {
+    let mut out = format!(
+        "diff --git a/{path} b/{path}\n\
+         index 1111111..2222222 100644\n\
+         --- a/{path}\n\
+         +++ b/{path}\n\
+         @@ -1,{count} +1,{count} @@\n"
+    );
+    for i in 1..=count {
+        let _ = writeln!(out, "-checksum_{i:03} = \"{}\"", "a".repeat(48));
+        let _ = writeln!(out, "+checksum_{i:03} = \"{}\"", "b".repeat(48));
+    }
+    out
+}
+
+fn synthetic_binary_patch_section(path: &str, data_lines: usize) -> String {
+    // 'z' encodes 52 raw bytes -> 1 + 13 * 5 = 66 chars (valid Git base85 line).
+    let line = format!("z{}\n", "01234".repeat(13));
+    let mut out = format!(
+        "diff --git a/{path} b/{path}\n\
+         index 1111111..2222222 100644\n\
+         GIT binary patch\n\
+         literal 14280\n"
+    );
+    for _ in 0..data_lines {
+        out.push_str(&line);
+    }
+    out.push_str("\ndelta 312\n");
+    out.push_str("WcmX@WbAV?;3eSHy$jRSuffWFw9uDsS\n\n");
+    out
+}
+
+struct FailOnNthStore {
+    inner: InMemoryStore,
+    fail_on_call: usize,
+    fail_deletes: bool,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl FailOnNthStore {
+    fn new(fail_on_call: usize) -> Self {
+        Self {
+            inner: InMemoryStore::new(),
+            fail_on_call,
+            fail_deletes: false,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn failing_deletes(fail_on_call: usize) -> Self {
+        Self {
+            fail_deletes: true,
+            ..Self::new(fail_on_call)
+        }
+    }
+}
+
+impl StashStore for FailOnNthStore {
+    fn stash(&self, content: &str) -> Result<StashWrite, StashError> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if call == self.fail_on_call {
+            return Err(StashError::Backend("simulated disk full".into()));
+        }
+        self.inner.stash(content)
+    }
+
+    fn retrieve(&self, key: &str) -> Result<Option<String>, StashError> {
+        self.inner.retrieve(key)
+    }
+
+    fn delete(&self, key: &str, generation: u64) -> Result<bool, StashError> {
+        if self.fail_deletes {
+            return Err(StashError::Backend("simulated delete failure".into()));
+        }
+        self.inner.delete(key, generation)
+    }
+
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn evict_expired(&self) -> Result<usize, StashError> {
+        self.inner.evict_expired()
+    }
+}
+
+#[test]
+fn no_prefix_git_sections_fold_and_recover_exact_bytes() {
+    let lines: Vec<String> = (1..=160)
+        .map(|i| format!("entry_{i:03} = \"{}\"", "v".repeat(40)))
+        .collect();
+    for (template_path, path, default_diff, folded_label) in [
+        (
+            "lock/Cargo.lock",
+            "lock/Cargo.lock",
+            synthetic_modified_file_section("lock/Cargo.lock", 24),
+            "[Folded lockfile:",
+        ),
+        (
+            "pnpm-lock.yaml",
+            r#""new space/\345\233\272/pnpm-lock.yaml""#,
+            synthetic_new_file_section("pnpm-lock.yaml", &lines[..32]),
+            "[Folded lockfile:",
+        ),
+        (
+            "gone.rs",
+            "gone.rs",
+            synthetic_deleted_file_section("gone.rs", &lines),
+            "[Folded deleted file:",
+        ),
+    ] {
+        let input = default_diff
+            .replace(&format!("a/{template_path}"), path)
+            .replace(&format!("b/{template_path}"), path);
+        let store = InMemoryStore::new();
+
+        let without_recovery =
+            DiffCompressor.compress_with_recovery(&input, Some(&store), &RecoveryMethod::None);
+        assert_eq!(without_recovery.output, input, "{path}");
+        assert!(without_recovery.stash_writes.is_empty(), "{path}");
+
+        let result = DiffCompressor.compress(&input, Some(&store));
+        assert_eq!(result.operations, [DiffOperation::Reduction], "{path}");
+        assert_eq!(result.recoverability, Recoverability::Retrievable, "{path}");
+        assert!(result.output.contains(folded_label), "{path}");
+        assert_eq!(result.stash_writes.len(), 1, "{path}");
+        let key = &result.stash_writes[0].key;
+        assert_eq!(
+            tokenless_ccr::recovery_hashes(&result.output, &RecoveryMethod::Shell),
+            [key.as_str()],
+            "{path}"
+        );
+        assert_eq!(
+            store.retrieve(key).unwrap().as_deref(),
+            Some(input.as_str()),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn no_prefix_git_sections_can_crop_ordinary_code_context() {
+    let head = GIT_HEAD
+        .replace("a/src/lib.rs", "src/lib.rs")
+        .replace("b/src/lib.rs", "src/lib.rs");
+    let input = format!("{head}{}", croppable_hunk(80));
+    let rendered = vcs::diff::render(&input).expect("croppable git --no-prefix output");
+    assert!(rendered.len() < input.len());
+    assert!(rendered.contains(&head));
+    assert!(rendered.contains("-old_value\n+new_value\n"));
+    assert!(!rendered.contains("[Folded "));
+}
+
+#[test]
+fn tier1_lockfiles_codegen_and_minified_fold_while_exclusions_and_short_files_do_not() {
+    let store = InMemoryStore::new();
+    let long_lines: Vec<String> = (1..=35)
+        .map(|i| format!("entry_{i:03} = \"{}\"", "v".repeat(40)))
+        .collect();
+
+    // Modified, new, and deleted Tier-1 files all fold independently with zero top Stash.
+    for (section, expected_label) in [
+        (
+            synthetic_modified_file_section("Cargo.lock", 20),
+            "lockfile",
+        ),
+        (
+            synthetic_new_file_section("web/package-lock.json", &long_lines),
+            "lockfile",
+        ),
+        (
+            synthetic_deleted_file_section("yarn.lock", &long_lines),
+            "lockfile",
+        ),
+        (
+            synthetic_new_file_section("api/v1/service.pb.go", &long_lines),
+            "generated file",
+        ),
+        (
+            synthetic_new_file_section("proto/types_pb2.py", &long_lines),
+            "generated file",
+        ),
+        (
+            synthetic_new_file_section("src/schema.generated.ts", &long_lines),
+            "generated file",
+        ),
+        (
+            synthetic_new_file_section("dist/bundle.min.js", &long_lines),
+            "minified asset",
+        ),
+        (
+            synthetic_new_file_section("dist/bundle.min.css.map", &long_lines),
+            "minified asset",
+        ),
+    ] {
+        // Stage 1 and render() never fold.
+        assert!(vcs::diff::render(&section).is_none());
+        let s1 = DiffCompressor.compress_with_recovery(&section, None, &RecoveryMethod::None);
+        assert_eq!(s1.output, section);
+        assert!(s1.stash_writes.is_empty());
+
+        let s2 = DiffCompressor.compress(&section, Some(&store));
+        assert_eq!(s2.operations, [DiffOperation::Reduction]);
+        assert_eq!(s2.recoverability, Recoverability::Retrievable);
+        assert_eq!(s2.stash_writes.len(), 1);
+        assert!(
+            s2.output.contains(&format!("[Folded {expected_label}:")),
+            "expected {expected_label} stub in:\n{}",
+            s2.output
+        );
+        assert!(
+            s2.output
+                .starts_with("[1 large section folded; retrieve per file if needed.]\n")
+        );
+        assert_eq!(
+            tokenless_ccr::recovery_hashes(&s2.output, &RecoveryMethod::Shell),
+            [s2.stash_writes[0].key.as_str()]
+        );
+        assert_eq!(
+            store.retrieve(&s2.stash_writes[0].key).unwrap().as_deref(),
+            Some(section.as_str())
+        );
+    }
+
+    // Spaced and C-quoted lockfile paths also decode and fold cleanly.
+    let mut spaced_lock = String::from(
+        "diff --git a/my app/pnpm-lock.yaml b/my app/pnpm-lock.yaml\n\
+         new file mode 100644\n\
+         index 0000000..1234567\n\
+         --- /dev/null\n\
+         +++ b/my app/pnpm-lock.yaml\t\n\
+         @@ -0,0 +1,35 @@\n",
+    );
+    for line in &long_lines {
+        let _ = writeln!(spaced_lock, "+{line}");
+    }
+    let spaced_res = DiffCompressor.compress(&spaced_lock, Some(&store));
+    assert_eq!(spaced_res.operations, [DiffOperation::Reduction]);
+    assert!(spaced_res.output.contains("[Folded lockfile: +35 lines."));
+    assert_eq!(
+        store
+            .retrieve(&spaced_res.stash_writes[0].key)
+            .unwrap()
+            .as_deref(),
+        Some(spaced_lock.as_str())
+    );
+
+    // C-quoted new and deleted lockfile paths decode and preserve exact raw bytes.
+    let mut quoted_new = String::from(
+        "diff --git \"a/dir/\\344\\270\\255\\346\\226\\207/Cargo.lock\" \"b/dir/\\344\\270\\255\\346\\226\\207/Cargo.lock\"\n\
+         new file mode 100644\n\
+         index 0000000..1234567\n\
+         --- /dev/null\n\
+         +++ \"b/dir/\\344\\270\\255\\346\\226\\207/Cargo.lock\"\n\
+         @@ -0,0 +1,35 @@\n",
+    );
+    let mut quoted_del = String::from(
+        "diff --git \"a/dir/\\344\\270\\255\\346\\226\\207/Cargo.lock\" \"b/dir/\\344\\270\\255\\346\\226\\207/Cargo.lock\"\n\
+         deleted file mode 100644\n\
+         index 1234567..0000000\n\
+         --- \"a/dir/\\344\\270\\255\\346\\226\\207/Cargo.lock\"\n\
+         +++ /dev/null\n\
+         @@ -1,35 +0,0 @@\n",
+    );
+    for line in &long_lines {
+        let _ = writeln!(quoted_new, "+{line}");
+        let _ = writeln!(quoted_del, "-{line}");
+    }
+    for (section, expected_stub) in [
+        (&quoted_new, "[Folded lockfile: +35 lines."),
+        (&quoted_del, "[Folded lockfile: -35 lines."),
+    ] {
+        let res = DiffCompressor.compress(section, Some(&store));
+        assert_eq!(res.operations, [DiffOperation::Reduction]);
+        assert!(res.output.contains(expected_stub));
+        assert_eq!(res.stash_writes.len(), 1);
+        assert_eq!(
+            store.retrieve(&res.stash_writes[0].key).unwrap().as_deref(),
+            Some(section.as_str())
+        );
+    }
+
+    // CRLF folded lockfile preserves `\r\n` on its stub and stashes exact CRLF bytes.
+    let crlf_lock = synthetic_new_file_section("Cargo.lock", &long_lines).replace('\n', "\r\n");
+    let crlf_res = DiffCompressor.compress(&crlf_lock, Some(&store));
+    assert_eq!(crlf_res.operations, [DiffOperation::Reduction]);
+    assert!(crlf_res.output.contains("[Folded lockfile: +35 lines."));
+    assert!(
+        crlf_res.output.contains("]\r\n"),
+        "CRLF folded stub must keep \\r\\n ending: {:?}",
+        crlf_res.output
+    );
+    assert_eq!(
+        store
+            .retrieve(&crlf_res.stash_writes[0].key)
+            .unwrap()
+            .as_deref(),
+        Some(crlf_lock.as_str())
+    );
+
+    // Threshold boundary: 29 lines (< 30) does NOT fold.
+    let under_30 = synthetic_new_file_section("Cargo.lock", &long_lines[..29]);
+    let store_before = store.len();
+    let res_29 = DiffCompressor.compress(&under_30, Some(&store));
+    assert_eq!(res_29.output, under_30);
+    assert!(res_29.stash_writes.is_empty());
+
+    // Explicit exclusions: .snap, .svg, *.generated.snap, *.generated.svg, and
+    // arbitrary vendor/ paths never fold even with 160+ lines.
+    let huge_lines: Vec<String> = (1..=160)
+        .map(|i| format!("row_{i:03} = \"{}\"", "x".repeat(48)))
+        .collect();
+    for excluded in [
+        synthetic_new_file_section("tests/snapshot.snap", &huge_lines),
+        synthetic_new_file_section("tests/api.generated.snap", &huge_lines),
+        synthetic_new_file_section("assets/logo.svg", &huge_lines),
+        synthetic_new_file_section("assets/logo.generated.svg", &huge_lines),
+        synthetic_new_file_section("vendor/thirdparty/util.go", &huge_lines),
+    ] {
+        let res = DiffCompressor.compress(&excluded, Some(&store));
+        assert_eq!(res.output, excluded, "excluded path must not fold");
+        assert!(res.stash_writes.is_empty());
+    }
+    assert_eq!(store.len(), store_before);
+}
+
+#[test]
+fn git_binary_patch_folds_in_stage2_preserves_in_stage1_and_fails_open_when_truncated() {
+    let store = InMemoryStore::new();
+    let bin_section = synthetic_binary_patch_section("assets/logo.png", 12);
+
+    // Stage 1 / no-stash keeps binary patch untouched without errors.
+    let s1 = DiffCompressor.compress_with_recovery(&bin_section, None, &RecoveryMethod::None);
+    assert_eq!(s1.output, bin_section);
+    assert!(s1.stash_writes.is_empty());
+
+    // Stage 2 folds binary patch with declared byte sizes and exact raw stash.
+    let s2 = DiffCompressor.compress(&bin_section, Some(&store));
+    assert_eq!(s2.operations, [DiffOperation::Reduction]);
+    assert_eq!(s2.recoverability, Recoverability::Retrievable);
+    assert_eq!(s2.stash_writes.len(), 1);
+    assert!(s2.output.contains(
+        "GIT binary patch\n[Folded GIT binary patch: literal 14280 bytes, delta 312 bytes."
+    ));
+    assert_eq!(
+        store.retrieve(&s2.stash_writes[0].key).unwrap().as_deref(),
+        Some(bin_section.as_str())
+    );
+
+    // Colored binary patch headers clean in Stage 1 without folding and preserve
+    // Stage 1 fallback alongside Stage 2 folding.
+    let colored_bin = bin_section
+        .replace(
+            "diff --git a/assets/logo.png b/assets/logo.png\n",
+            "\x1b[1mdiff --git a/assets/logo.png b/assets/logo.png\x1b[m\n",
+        )
+        .replace(
+            "index 1111111..2222222 100644\n",
+            "\x1b[1mindex 1111111..2222222 100644\x1b[m\n",
+        );
+    let col_s1 = DiffCompressor.compress_with_recovery(&colored_bin, None, &RecoveryMethod::None);
+    assert_eq!(col_s1.operations, [DiffOperation::TerminalCleanup]);
+    assert_eq!(col_s1.output, bin_section);
+    assert!(col_s1.stash_writes.is_empty());
+
+    let col_s2 = DiffCompressor.compress(&colored_bin, Some(&store));
+    assert_eq!(
+        col_s2.operations,
+        [DiffOperation::TerminalCleanup, DiffOperation::Reduction]
+    );
+    assert!(!col_s2.output.contains('\x1b'));
+    assert_eq!(
+        col_s2.lossless_fallback.as_ref().map(|f| f.output.as_str()),
+        Some(bin_section.as_str())
+    );
+    assert_eq!(
+        store
+            .retrieve(&col_s2.stash_writes[0].key)
+            .unwrap()
+            .as_deref(),
+        Some(colored_bin.as_str())
+    );
+
+    // Tiny binary patch is parsed cleanly (does not poison surrounding code)
+    // and stays verbatim instead of bloating into a larger stub.
+    let tiny_bin = "diff --git a/tiny.bin b/tiny.bin\n\
+        index 1111111..2222222 100644\n\
+        GIT binary patch\n\
+        delta 22\n\
+        WcmX@WbAV?;3eSHy$jRSuffWFw9uDsS\n\
+        \n\
+        delta 11\n\
+        ScmX@WbAV@K!3EZd4Fv!mp#=~C\n\
+        \n";
+    let store_before = store.len();
+    let tiny_standalone = DiffCompressor.compress(tiny_bin, Some(&store));
+    assert_eq!(tiny_standalone.output, tiny_bin);
+    assert!(tiny_standalone.stash_writes.is_empty());
+    assert_eq!(store.len(), store_before);
+
+    let tiny_plus_code = format!("{tiny_bin}{GIT_HEAD}{}", croppable_hunk(80));
+    let mixed_tiny = DiffCompressor.compress(&tiny_plus_code, Some(&store));
+    assert_eq!(mixed_tiny.operations, [DiffOperation::Reduction]);
+    assert!(mixed_tiny.output.contains(tiny_bin));
+    assert!(mixed_tiny.output.contains("@@ -9,4 +9,4 @@ fn demo()"));
+    assert_eq!(mixed_tiny.stash_writes.len(), 1);
+
+    // Real Git binary additions (`new file mode`, reverse `literal 0` with
+    // compressed empty zlib payload `HcmV?d00001`) and deletions (`deleted file
+    // mode`, forward `literal 0` with `HcmV?d00001`) fold cleanly and never
+    // poison surrounding code files.
+    let zline = format!("z{}\n", "01234".repeat(13));
+    let mut added_bin = String::from(
+        "diff --git a/assets/new.png b/assets/new.png\n\
+         new file mode 100644\n\
+         index 0000000..2222222\n\
+         GIT binary patch\n\
+         literal 14280\n",
+    );
+    for _ in 0..12 {
+        added_bin.push_str(&zline);
+    }
+    added_bin.push_str("\nliteral 0\nHcmV?d00001\n\n");
+
+    let mut deleted_bin = String::from(
+        "diff --git a/assets/old.png b/assets/old.png\n\
+         deleted file mode 100644\n\
+         index 2222222..0000000\n\
+         GIT binary patch\n\
+         literal 0\n\
+         HcmV?d00001\n\
+         \n\
+         literal 14280\n",
+    );
+    for _ in 0..12 {
+        deleted_bin.push_str(&zline);
+    }
+    deleted_bin.push('\n');
+
+    for (section, expected_stub) in [
+        (
+            &added_bin,
+            "GIT binary patch\n[Folded GIT binary patch: literal 14280 bytes, literal 0 bytes.",
+        ),
+        (
+            &deleted_bin,
+            "GIT binary patch\n[Folded GIT binary patch: literal 0 bytes, literal 14280 bytes.",
+        ),
+    ] {
+        let res = DiffCompressor.compress(section, Some(&store));
+        assert_eq!(res.operations, [DiffOperation::Reduction]);
+        assert!(res.output.contains(expected_stub));
+        assert_eq!(res.stash_writes.len(), 1);
+        assert_eq!(
+            store.retrieve(&res.stash_writes[0].key).unwrap().as_deref(),
+            Some(section.as_str())
+        );
+    }
+
+    // Truncated or malformed binary patches (missing closing blank line, cut
+    // base85 line, payload-less `literal 0`, or u32-overflowing base85 group)
+    // fail open with zero Stash writes.
+    let truncated_no_blank = bin_section.trim_end_matches('\n').to_owned();
+    let truncated_mid = &bin_section[..bin_section.len() - 40];
+    let bad_empty_literal_0 = added_bin.replace("literal 0\nHcmV?d00001\n\n", "literal 0\n\n");
+    let bad_base85_overflow = bin_section.replace(
+        "delta 312\nWcmX@WbAV?;3eSHy$jRSuffWFw9uDsS\n\n",
+        "literal 1\nA~~~~~\n\n",
+    );
+    let store_before = store.len();
+    for bad in [
+        truncated_no_blank.as_str(),
+        truncated_mid,
+        bad_empty_literal_0.as_str(),
+        bad_base85_overflow.as_str(),
+    ] {
+        let res = DiffCompressor.compress(bad, Some(&store));
+        assert_eq!(res.output, bad);
+        assert!(res.stash_writes.is_empty());
+    }
+    assert_eq!(store.len(), store_before);
+}
+
+#[test]
+fn generated_comment_header_and_large_deletion_enforce_strict_boundaries() {
+    let store = InMemoryStore::new();
+
+    // 1. Generated header on new file (>= 80 lines) folds; 79 lines does not.
+    let mut gen_lines = vec![
+        "// Code generated by protoc-gen-rust. DO NOT EDIT.".to_owned(),
+        "pub mod schema {".to_owned(),
+    ];
+    for i in 1..=78 {
+        gen_lines.push(format!(
+            "    pub const FIELD_{i:03}: &str = \"{}\";",
+            "k".repeat(32)
+        ));
+    }
+    let gen_80 = synthetic_new_file_section("src/api_types.rs", &gen_lines);
+    let gen_79 = synthetic_new_file_section("src/api_types.rs", &gen_lines[..79]);
+
+    let res_80 = DiffCompressor.compress(&gen_80, Some(&store));
+    assert_eq!(res_80.operations, [DiffOperation::Reduction]);
+    assert!(res_80.output.contains("[Folded generated file: +80 lines."));
+
+    let res_79 = DiffCompressor.compress(&gen_79, Some(&store));
+    assert_eq!(res_79.output, gen_79);
+    assert!(res_79.stash_writes.is_empty());
+
+    // 2. Modified file starting at +1, with top header comment folds (>= 80 lines),
+    //    whereas a mid-file hunk (+50,) containing the same marker does NOT fold.
+    let mut mod_top = String::from(
+        "diff --git a/src/bindings.rs b/src/bindings.rs\n\
+         index 1111111..2222222 100644\n\
+         --- a/src/bindings.rs\n\
+         +++ b/src/bindings.rs\n\
+         @@ -1,4 +1,82 @@\n\
+         \x20// @generated\n\
+         \x20// module bindings\n",
+    );
+    for i in 1..=78 {
+        let _ = writeln!(
+            mod_top,
+            "+pub const ITEM_{i:03}: &str = \"{}\";",
+            "v".repeat(32)
+        );
+    }
+    mod_top.push_str(" // tail 1\n // tail 2\n");
+    let res_top = DiffCompressor.compress(&mod_top, Some(&store));
+    assert_eq!(res_top.operations, [DiffOperation::Reduction]);
+    assert!(res_top.output.contains("[Folded generated file:"));
+
+    let mut mid_file = String::from(
+        "diff --git a/src/notes.rs b/src/notes.rs\n\
+         index 1111111..2222222 100644\n\
+         --- a/src/notes.rs\n\
+         +++ b/src/notes.rs\n\
+         @@ -50,2 +50,84 @@\n\
+         \x20fn example() {\n\
+         +// Code generated by tool. DO NOT EDIT.\n",
+    );
+    for i in 1..=81 {
+        let _ = writeln!(mid_file, "+    let x_{i:03} = \"{}\";", "v".repeat(32));
+    }
+    mid_file.push_str(" }\n");
+    let res_mid = DiffCompressor.compress(&mid_file, Some(&store));
+    assert_eq!(res_mid.output, mid_file);
+    assert!(res_mid.stash_writes.is_empty());
+
+    // Non-comment string literal on line 2 must not trigger generated-header folding,
+    // even when line 1 is a single-line `/* ... */` comment longer than 256 bytes.
+    let mut code_literal = vec![
+        format!("/* {} */", "c".repeat(320)),
+        "pub const BANNER: &str = \"Code generated by tool. DO NOT EDIT.\";".to_owned(),
+    ];
+    for i in 1..=80 {
+        code_literal.push(format!(
+            "pub const V_{i:03}: &str = \"{}\";",
+            "w".repeat(32)
+        ));
+    }
+    let non_comment = synthetic_new_file_section("src/banner.rs", &code_literal);
+    let res_lit = DiffCompressor.compress(&non_comment, Some(&store));
+    assert_eq!(res_lit.output, non_comment);
+    assert!(res_lit.stash_writes.is_empty());
+
+    // 3. Large whole-file deletion: deleted > 150 lines folds; 150 lines does NOT;
+    //    200 `-` lines inside a modified (non-deleted) file NEVER fold.
+    let del_lines: Vec<String> = (1..=151)
+        .map(|i| {
+            format!(
+                "pub fn legacy_{i:03}() -> usize {{ {i} }} // {}",
+                "d".repeat(24)
+            )
+        })
+        .collect();
+    let del_151 = synthetic_deleted_file_section("src/legacy.rs", &del_lines);
+    let del_150 = synthetic_deleted_file_section("src/legacy.rs", &del_lines[..150]);
+
+    let res_151 = DiffCompressor.compress(&del_151, Some(&store));
+    assert_eq!(res_151.operations, [DiffOperation::Reduction]);
+    assert!(res_151.output.contains("[Folded deleted file: -151 lines."));
+
+    let res_150 = DiffCompressor.compress(&del_150, Some(&store));
+    assert_eq!(res_150.output, del_150);
+    assert!(res_150.stash_writes.is_empty());
+
+    let mut mod_big_del = String::from(
+        "diff --git a/src/refactor.rs b/src/refactor.rs\n\
+         index 1111111..2222222 100644\n\
+         --- a/src/refactor.rs\n\
+         +++ b/src/refactor.rs\n\
+         @@ -1,201 +1,1 @@\n",
+    );
+    for i in 1..=200 {
+        let _ = writeln!(
+            mod_big_del,
+            "-fn old_{i:03}() {{ /* {} */ }}",
+            "r".repeat(24)
+        );
+    }
+    mod_big_del.push_str(" fn keep() {}\n");
+    let res_mod_del = DiffCompressor.compress(&mod_big_del, Some(&store));
+    assert_eq!(res_mod_del.output, mod_big_del);
+    assert!(res_mod_del.stash_writes.is_empty());
+}
+
+#[test]
+fn multi_key_stash_separates_non_folded_top_stash_omits_when_unused_and_rolls_back_on_error() {
+    let preamble = "commit 9f8e7d6c5b4a3210fedcba9876543210abcdef12\n\
+        Author: Alice <alice@example.com>\n\
+        Date:   Mon Dec 8 15:00:00 2026 +0800\n\
+        \n\
+            feat: update lockfile and icon\n\
+        \n";
+    let croppable_code = format!("{GIT_HEAD}{}", croppable_hunk(80));
+    let short_code = "diff --git a/src/main.rs b/src/main.rs\n\
+        index 1111111..2222222 100644\n\
+        --- a/src/main.rs\n\
+        +++ b/src/main.rs\n\
+        @@ -1,3 +1,3 @@\n\
+        \x20fn main() {\n\
+        -    v1();\n\
+        +    v2();\n\
+        \x20}\n";
+    let lock_section = synthetic_modified_file_section("Cargo.lock", 25);
+    let bin_section = synthetic_binary_patch_section("assets/logo.png", 10);
+
+    // 1. Mixed diff (preamble + croppable code + lockfile + binary patch):
+    //    writes 3 keys (top non-folded ONLY + lockfile + binary), compatible
+    //    with both Shell and Tool recovery methods.
+    let mixed = format!("{preamble}{croppable_code}{lock_section}{bin_section}");
+    for method in [
+        RecoveryMethod::Shell,
+        RecoveryMethod::tool("custom_retrieve").unwrap(),
+    ] {
+        let store = InMemoryStore::new();
+        let outcome = DiffCompressor.compress_with_recovery(&mixed, Some(&store), &method);
+        assert_eq!(outcome.operations, [DiffOperation::Reduction]);
+        assert_eq!(outcome.recoverability, Recoverability::Retrievable);
+        assert_eq!(outcome.stash_writes.len(), 3);
+        assert!(
+            outcome
+                .output
+                .contains("[Diff context reduced; 2 large sections folded.")
+        );
+        assert!(outcome.output.ends_with("\n[End diff]"));
+
+        let hashes = tokenless_ccr::recovery_hashes(&outcome.output, &method);
+        assert_eq!(hashes.len(), 3);
+        let expected_top = format!("{preamble}{croppable_code}");
+        assert_eq!(
+            store.retrieve(hashes[0]).unwrap().as_deref(),
+            Some(expected_top.as_str()),
+            "top shared stash must contain only non-folded slices"
+        );
+        assert_eq!(
+            store.retrieve(hashes[1]).unwrap().as_deref(),
+            Some(lock_section.as_str())
+        );
+        assert_eq!(
+            store.retrieve(hashes[2]).unwrap().as_deref(),
+            Some(bin_section.as_str())
+        );
+    }
+
+    // 2. Fold-only diff (uncropped short_code + lockfile): zero top shared Stash!
+    let fold_only = format!("{short_code}{lock_section}");
+    let store_fo = InMemoryStore::new();
+    let fo = DiffCompressor.compress(&fold_only, Some(&store_fo));
+    assert_eq!(fo.operations, [DiffOperation::Reduction]);
+    assert_eq!(fo.stash_writes.len(), 1);
+    assert_eq!(store_fo.len(), 1);
+    assert!(
+        fo.output
+            .starts_with("[1 large section folded; retrieve per file if needed.]\n")
+    );
+    assert!(fo.output.contains(short_code));
+    assert_eq!(
+        store_fo
+            .retrieve(&fo.stash_writes[0].key)
+            .unwrap()
+            .as_deref(),
+        Some(lock_section.as_str())
+    );
+
+    // 3. Duplicate identical folded sections in multi-commit git log -p deduplicate to 1 key.
+    let dup_log = format!(
+        "{preamble}{lock_section}\n\
+         commit 1234567890abcdef1234567890abcdef12345678\n\
+         Author: Bob <bob@example.com>\n\
+         Date:   Mon Dec 8 16:00:00 2026 +0800\n\
+         \n\
+             chore: repeat lockfile\n\
+         \n\
+         {lock_section}"
+    );
+    let store_dup = InMemoryStore::new();
+    let dup_res = DiffCompressor.compress(&dup_log, Some(&store_dup));
+    assert_eq!(dup_res.stash_writes.len(), 1);
+    assert_eq!(store_dup.len(), 1);
+    let dup_hashes = tokenless_ccr::recovery_hashes(&dup_res.output, &RecoveryMethod::Shell);
+    assert_eq!(dup_hashes.len(), 2);
+    assert_eq!(dup_hashes[0], dup_hashes[1]);
+
+    // 4. Mid-batch Stash failure on 3rd write rolls back newly created writes
+    //    (0..2) while preserving pre-existing rows owned by earlier runs.
+    let failing = FailOnNthStore::new(3);
+    // Pre-populate top_payload so call #1 returns created=false, call #2 creates
+    // lock_section (created=true), and call #3 fails on bin_section!
+    let pre_existing_top = format!("{preamble}{croppable_code}");
+    let pre = failing.inner.stash(&pre_existing_top).unwrap();
+    assert_eq!(failing.len(), 1);
+
+    let failed = DiffCompressor.compress(&mixed, Some(&failing));
+    assert!(failed.operations.is_empty());
+    assert!(failed.stash_writes.is_empty());
+    assert_eq!(failed.metrics.stash_errors, 1);
+    assert_eq!(failed.output, mixed);
+    // Only the pre-existing row survives; the created lock_section row was rolled back!
+    assert_eq!(failing.len(), 1);
+    assert_eq!(
+        failing.retrieve(&pre.key).unwrap().as_deref(),
+        Some(pre_existing_top.as_str())
+    );
+
+    // 5. If mid-batch rollback deletion itself errors, report both the write
+    //    error and the failed rollback deletion in `stash_errors`.
+    let double_fault = FailOnNthStore::failing_deletes(3);
+    let _ = double_fault.inner.stash(&pre_existing_top).unwrap();
+    let double_failed = DiffCompressor.compress(&mixed, Some(&double_fault));
+    assert!(double_failed.operations.is_empty());
+    assert!(double_failed.stash_writes.is_empty());
+    assert_eq!(double_failed.metrics.stash_errors, 2);
+    assert_eq!(double_failed.output, mixed);
+}
+
+#[test]
+fn colored_diff_residual_sgr_and_host_trimmed_eof_interact_cleanly_with_folding() {
+    let store = InMemoryStore::new();
+
+    // 1. Colored Cargo.lock containing trailing-whitespace highlight (\x1b[41m)
+    //    inside the folded body: Stage 1 stays strict (passes through intact),
+    //    Stage 2 folds cleanly with zero ESC and no lossless_fallback.
+    let mut colored_ws_lock = String::from(
+        "\x1b[1mdiff --git a/Cargo.lock b/Cargo.lock\x1b[m\n\
+         \x1b[1mindex 1111111..2222222 100644\x1b[m\n\
+         \x1b[1m--- a/Cargo.lock\x1b[m\n\
+         \x1b[1m+++ b/Cargo.lock\x1b[m\n\
+         \x1b[36m@@ -1,20 +1,20 @@\x1b[m\n",
+    );
+    for i in 1..=20 {
+        let _ = writeln!(
+            colored_ws_lock,
+            "\x1b[31m-old_pkg_{i:02} = \"{}\"\x1b[m",
+            "a".repeat(32)
+        );
+        let ws = if i == 10 { "\x1b[m\x1b[41m  " } else { "" };
+        let _ = writeln!(
+            colored_ws_lock,
+            "\x1b[32m+\x1b[m\x1b[32mnew_pkg_{i:02} = \"{}\"{ws}\x1b[m",
+            "b".repeat(32)
+        );
+    }
+    let s1 = DiffCompressor.compress_with_recovery(&colored_ws_lock, None, &RecoveryMethod::None);
+    assert_eq!(s1.output, colored_ws_lock);
+    assert!(s1.operations.is_empty());
+
+    let s2 = DiffCompressor.compress(&colored_ws_lock, Some(&store));
+    assert_eq!(
+        s2.operations,
+        [DiffOperation::TerminalCleanup, DiffOperation::Reduction]
+    );
+    assert!(!s2.output.contains('\x1b'));
+    assert!(s2.output.contains("[Folded lockfile:"));
+    assert!(s2.lossless_fallback.is_none());
+    assert_eq!(s2.stash_writes.len(), 1);
+    assert_eq!(
+        store.retrieve(&s2.stash_writes[0].key).unwrap().as_deref(),
+        Some(colored_ws_lock.as_str())
+    );
+
+    // 2. Residual SGR (\x1b[41m) inside a NON-folded code section alongside a
+    //    foldable Cargo.lock still fails open completely with zero Stash writes.
+    let bad_code = colored_git_diff(80).replace(
+        "\x1b[32m+\x1b[m\x1b[32mnew_value\x1b[m\n",
+        "\x1b[32m+\x1b[m\x1b[32mnew_value\x1b[m\x1b[41m  \x1b[m\n",
+    );
+    let poisoned = format!("{bad_code}{colored_ws_lock}");
+    let store_before = store.len();
+    let res_poisoned = DiffCompressor.compress(&poisoned, Some(&store));
+    assert_eq!(res_poisoned.output, poisoned);
+    assert!(res_poisoned.operations.is_empty());
+    assert!(res_poisoned.stash_writes.is_empty());
+    assert_eq!(store.len(), store_before);
+
+    // 3. Uncropped colored code with default Git `+` sign-split + folded Cargo.lock:
+    //    writes top shared Stash for ONLY the colored code section + per-file Stash
+    //    for Cargo.lock, with zero ESC in output.
+    let mut sign_split_code = String::from(
+        "\x1b[1mdiff --git a/src/app.rs b/src/app.rs\x1b[m\n\
+         \x1b[1mindex 1111111..2222222 100644\x1b[m\n\
+         \x1b[1m--- a/src/app.rs\x1b[m\n\
+         \x1b[1m+++ b/src/app.rs\x1b[m\n\
+         \x1b[36m@@ -1,2 +1,3 @@\x1b[m\n\
+         \x20fn app() {}\x1b[m\n\
+         \x1b[32m+\x1b[m\x1b[32mfn extra() {}\x1b[m\n\
+         \x20// end\x1b[m\n",
+    );
+    let lock_plain = synthetic_modified_file_section("Cargo.lock", 25);
+    let mixed_sign_split = format!("{sign_split_code}{lock_plain}");
+    let ss_res = DiffCompressor.compress(&mixed_sign_split, Some(&store));
+    assert_eq!(
+        ss_res.operations,
+        [DiffOperation::TerminalCleanup, DiffOperation::Reduction]
+    );
+    assert!(!ss_res.output.contains('\x1b'));
+    assert!(ss_res.output.contains("ANSI styling removed."));
+    assert_eq!(ss_res.stash_writes.len(), 2);
+    let ss_hashes = tokenless_ccr::recovery_hashes(&ss_res.output, &RecoveryMethod::Shell);
+    assert_eq!(ss_hashes.len(), 2);
+    assert_eq!(
+        store.retrieve(ss_hashes[0]).unwrap().as_deref(),
+        Some(sign_split_code.as_str())
+    );
+    assert_eq!(
+        store.retrieve(ss_hashes[1]).unwrap().as_deref(),
+        Some(lock_plain.as_str())
+    );
+    sign_split_code.clear();
+
+    // 4. Host-trimmed EOF `\n` on the final folded Cargo.lock (plain & colored):
+    //    Stage 1 fails open, Stage 2 folds with exact received bytes stashed and
+    //    omits `[End diff]`; truncated colored EOF without reset fails open.
+    let trimmed_lock = colored_ws_lock.trim_end_matches('\n');
+    let trim_s1 = DiffCompressor.compress_with_recovery(trimmed_lock, None, &RecoveryMethod::None);
+    assert_eq!(trim_s1.output, trimmed_lock);
+    assert!(trim_s1.operations.is_empty());
+
+    let trim_s2 = DiffCompressor.compress(trimmed_lock, Some(&store));
+    assert_eq!(
+        trim_s2.operations,
+        [DiffOperation::TerminalCleanup, DiffOperation::Reduction]
+    );
+    assert!(!trim_s2.output.contains("[End diff]"));
+    assert!(!trim_s2.output.contains('\x1b'));
+    assert!(trim_s2.output.contains("[Folded lockfile:"));
+    assert_eq!(
+        store
+            .retrieve(&trim_s2.stash_writes[0].key)
+            .unwrap()
+            .as_deref(),
+        Some(trimmed_lock)
+    );
+
+    let truncated_colored_eof = &trimmed_lock[..trimmed_lock.len() - 5];
+    let store_before = store.len();
+    let res_trunc = DiffCompressor.compress(truncated_colored_eof, Some(&store));
+    assert_eq!(res_trunc.output, truncated_colored_eof);
+    assert!(res_trunc.stash_writes.is_empty());
     assert_eq!(store.len(), store_before);
 }

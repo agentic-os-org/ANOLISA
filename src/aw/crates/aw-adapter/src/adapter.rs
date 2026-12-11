@@ -2,7 +2,7 @@
 
 pub(crate) mod catalog;
 mod python;
-pub use catalog::coverage_cells;
+pub use catalog::{coverage_cells, policies};
 pub(crate) use python::{isolate_python_environment, PYTHON_PROBE_TIMEOUT};
 
 #[cfg(test)]
@@ -318,7 +318,7 @@ pub(super) fn native_steps(
             replaces_result: step.execution.replaces_result(),
         })
         .collect();
-    if selected.is_empty() && observe {
+    if selected.is_empty() && observe && !aw_config::requirements::explicit_hooks(document) {
         selected.push(NativeStep {
             step_id: OBSERVE_STEP.into(),
             on_error: "report".into(),

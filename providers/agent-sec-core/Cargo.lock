@@ -95,6 +95,7 @@ dependencies = [
  "aw-contracts",
  "aw-provider",
  "libc",
+ "rustix",
  "serde_json",
  "sha2",
  "thiserror",
@@ -152,6 +153,7 @@ name = "aw-provider-sec-core"
 version = "0.2.4"
 dependencies = [
  "aw-adapter",
+ "aw-config",
  "aw-exec",
  "aw-host",
  "aw-package",

@@ -14,7 +14,7 @@ Pi 保留已有原生策略能力；其纯观测回调及可信来源关联需�
 
 按 [安装指南](../../../user-guide/zh/aw/installation.md)安装 AW。client、回调与 daemon 必须来自支持
 `aw-service/v1alpha7` 的同一构建。升级前先退出所属会话，用旧二进制停止旧 daemon，
-保留 Journal 历史。Provider stdio 仍使用 `aw-provider/v1alpha1`。
+保留 Journal 历史。Provider stdio 仍使用 `aw-provider/v1alpha2`。
 
 AgentSight 查询服务由外部独立管理，并已开启认证。两种传输均校验公共 auth-status
 响应和 ATIF-v1.7，不调用 `/health`，不按产品版本准入；来源产品版本未知，为 null。查询服务在线不能证明采集器或 eBPF 探针就绪，参见

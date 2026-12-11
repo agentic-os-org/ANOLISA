@@ -25,6 +25,14 @@ key after a lost registration response; inspect terminal failure inside a
 successful response. The replay limit, owner-loss cleanup and generation checks
 remain those of [independent registration](local-service.md#independent-registration).
 
+When a target includes custom instrumentation, `register_sdk` must carry
+`profile_digests`, the complete map of verified profile IDs to SHA-256 digests
+from the deployment binding, including any builtins. Other registrations omit
+this field. The Service compares it with the current admission snapshot before
+preparing the instance. A missing, unexpected or different map fails with
+`source_profile_binding_mismatch`. Matching capabilities alone cannot identify
+the wrapped functions.
+
 For `native_fallback`, each enabled event applicable to the registering target must have
 `required: false`. Policy updates apply the same check to the candidate revision
 and the registered target. A conflicting update leaves the active policy intact. Providers may still explicitly deny,
