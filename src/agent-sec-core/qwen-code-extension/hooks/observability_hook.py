@@ -194,29 +194,42 @@ def _redact_text(text: str, trace_input: dict[str, Any]) -> str | None:
     return redacted if isinstance(redacted, str) else None
 
 
-def _redact_sensitive_value(value: Any, trace_input: dict[str, Any]) -> Any:
+def _redact_sensitive_value(
+    value: Any,
+    trace_input: dict[str, Any],
+    scan_cache: dict[tuple[type, str], str | None],
+) -> Any:
     """Redact a sensitive metric value, or return _DROP on scan failure."""
-    if isinstance(value, str):
-        redacted = _redact_text(value, trace_input)
-        return _DROP if redacted is None else redacted
+    if value is None:
+        return None
 
-    redacted = _redact_text(_json_dumps(value), trace_input)
+    scan_input = value_to_text(value)
+    cache_key = (type(value), scan_input)
+    if cache_key not in scan_cache:
+        scan_cache[cache_key] = _redact_text(scan_input, trace_input)
+    redacted = scan_cache[cache_key]
     if redacted is None:
         return _DROP
+    if isinstance(value, str):
+        return redacted
     try:
         return json.loads(redacted)
     except (json.JSONDecodeError, ValueError):
         return redacted
 
 
-def _redact_metrics(value: Any, trace_input: dict[str, Any]) -> Any:
+def _redact_metrics(
+    value: Any,
+    trace_input: dict[str, Any],
+    scan_cache: dict[tuple[type, str], str | None],
+) -> Any:
     if isinstance(value, dict):
         redacted: dict[str, Any] = {}
         for key, item in value.items():
             safe_item = (
-                _redact_sensitive_value(item, trace_input)
+                _redact_sensitive_value(item, trace_input, scan_cache)
                 if key in _SENSITIVE_METRIC_KEYS
-                else _redact_metrics(item, trace_input)
+                else _redact_metrics(item, trace_input, scan_cache)
             )
             if safe_item is not _DROP:
                 redacted[key] = safe_item
@@ -224,7 +237,9 @@ def _redact_metrics(value: Any, trace_input: dict[str, Any]) -> Any:
     if isinstance(value, list):
         return [
             item
-            for item in (_redact_metrics(item, trace_input) for item in value)
+            for item in (
+                _redact_metrics(item, trace_input, scan_cache) for item in value
+            )
             if item is not _DROP
         ]
     return value
@@ -241,7 +256,7 @@ def _redact_observability_record(record: dict[str, Any]) -> dict[str, Any]:
         }
     metrics = safe_record.get("metrics")
     if isinstance(metrics, dict):
-        safe_record["metrics"] = _redact_metrics(metrics, trace_input)
+        safe_record["metrics"] = _redact_metrics(metrics, trace_input, {})
     return safe_record
 
 
