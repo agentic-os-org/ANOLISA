@@ -6,6 +6,7 @@ exercise them indirectly through the scanner.
 """
 
 import pytest
+
 from agent_sec_cli.code_scanner.engine.regex_engine import (
     _match_with_targets,
     _normalize_python_parens,
@@ -191,17 +192,23 @@ class TestMatchWithTargets:
             escaped_single
         ]
 
-    def test_escaped_double_quote_and_bash_single_quote_boundaries(self) -> None:
+    def test_escaped_double_quote_and_bash_single_quote_boundaries(
+        self,
+    ) -> None:
         """Escaped backslash before closing quote and Bash single quotes still split after closing."""
         rule = _make_rule(r"\bcat\b", [r"/etc/shadow"])
         # Trailing \\ inside double quotes ends the string, so `;` splits.
         assert (
-            _match_with_targets(r'cat "foo\\"; echo /etc/shadow', rule, Language.BASH)
+            _match_with_targets(
+                r'cat "foo\\"; echo /etc/shadow', rule, Language.BASH
+            )
             == []
         )
         # In Bash, backslash is literal inside single quotes, so 'foo\' closes before `;`.
         assert (
-            _match_with_targets(r"cat 'foo\'; echo /etc/shadow", rule, Language.BASH)
+            _match_with_targets(
+                r"cat 'foo\'; echo /etc/shadow", rule, Language.BASH
+            )
             == []
         )
 
@@ -248,3 +255,34 @@ class TestRunRegexRulesErrors:
         )
         with pytest.raises(ErrRegexCompile):
             run_regex_rules("some code", [rule], Language.BASH)
+
+
+class TestNormalizePythonParensStringsAndComments:
+    def test_unmatched_paren_in_string_preserves_subsequent_newlines(
+        self,
+    ) -> None:
+        code = 'banner = "setup ("\nnext_line = 1\nthird = 2'
+        assert _normalize_python_parens(code) == code
+
+    def test_unmatched_paren_in_comment_preserves_subsequent_newlines(
+        self,
+    ) -> None:
+        code = '# step (1\nos.system("id")\nprint(1)'
+        assert _normalize_python_parens(code) == code
+
+    def test_inline_comment_inside_multiline_call_does_not_hide_target(
+        self,
+    ) -> None:
+        rule = RuleDefinition(
+            rule_id="test-open-shadow",
+            cwe_id="CWE-22",
+            desc_en="open shadow",
+            desc_zh="读取shadow",
+            regex=r"\bopen\b",
+            target_regexes=[r"/etc/shadow"],
+            severity=Severity.DENY,
+        )
+        code = "open(  # read target\n    '/etc/shadow'\n)"
+        evidence = _match_with_targets(code, rule, Language.PYTHON)
+        assert len(evidence) == 1
+        assert "/etc/shadow" in evidence[0]
