@@ -38,6 +38,31 @@ fn bytes(config: &Value) -> Vec<u8> {
 }
 
 #[test]
+fn switching_endpoints_reserves_the_old_directory_and_rechecks_the_socket() {
+    let fixture = Fixture::new();
+    let socket = fixture.0.join("aw.sock");
+    let lock = fixture.0.join("service.lock");
+    assert!(lock_stopped_service(&socket).unwrap().is_none());
+    assert!(!lock.exists());
+
+    let file = fs::File::create(&lock).unwrap();
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    let guard = lock_stopped_service(&socket).unwrap().unwrap();
+    assert!(matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    drop(guard);
+    file.try_lock().unwrap();
+    file.unlock().unwrap();
+
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    assert!(matches!(
+        lock_stopped_service(&socket),
+        Err(crate::Error::Rejected(code)) if code == "recorded_service_busy"
+    ));
+    assert!(socket.exists());
+}
+
+#[test]
 fn auto_paths_are_private_deterministic_and_exact_byte_revision_bound() {
     let fixture = Fixture::new();
     let document = bytes(&config());
@@ -148,16 +173,18 @@ fn snapshots_keep_original_bytes_and_reject_existing_content_changes() {
 #[test]
 fn startup_lock_obeys_deadline_and_rejects_symlink_replacement() {
     let fixture = Fixture::new();
-    let held = files::lock(&fixture.0, Instant::now() + Duration::from_secs(1)).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let lock = |deadline| files::lock(&fixture.0, deadline, &cancelled);
+    let held = lock(Instant::now() + Duration::from_secs(1)).unwrap();
     let started = Instant::now();
-    assert!(files::lock(&fixture.0, started + Duration::from_millis(30)).is_err());
+    assert!(lock(started + Duration::from_millis(30)).is_err());
     assert!(started.elapsed() < Duration::from_secs(1));
     drop(held);
     fs::remove_file(fixture.0.join("launch.lock")).unwrap();
     let target = fixture.0.join("target");
     fs::write(&target, b"do not change").unwrap();
     symlink(&target, fixture.0.join("launch.lock")).unwrap();
-    assert!(files::lock(&fixture.0, Instant::now() + Duration::from_secs(1)).is_err());
+    assert!(lock(Instant::now() + Duration::from_secs(1)).is_err());
     assert_eq!(fs::read(target).unwrap(), b"do not change");
 }
 

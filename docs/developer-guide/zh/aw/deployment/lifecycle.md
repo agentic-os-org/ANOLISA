@@ -54,7 +54,7 @@ Query/session，包括尚未使用的预热对象。策略更新或关闭前停�
 ## 停止与升级
 
 先停止派发、排空任务并关闭 SDK 客户端，再退出 Agent，最后执行 `aw service stop --config FILE`。
-等待记录的 daemon PID 退出和 socket 消失。强制终止后，仅在确认旧服务退出后删除它的遗留 `aw.sock` 和 `io.sock`，保留 journal。
+等待记录的 daemon PID 退出。强制终止后，在原私有目录重启以恢复服务端点并保留 journal。见[本地服务恢复](../local-service.md)。
 
 CLI 与 daemon 使用 `aw-service/v1alpha7`。升级或回退前用旧二进制停止旧服务，再一起更换二者。
 配置和 Provider 协议分别为 `aw/v1alpha1`、`aw-provider/v1alpha2`。跨版本升级使用新状态目录，保留旧配置与数据供回退。

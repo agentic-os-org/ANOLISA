@@ -62,7 +62,7 @@ an unavailable or slow audit store can prevent the Agent from reaching `exec`.
 ## Stop and upgrade
 
 Stop dispatch, drain tasks and close SDK clients, then exit the Agent and run `aw service stop --config FILE`.
-Wait for the recorded daemon PID to exit and its socket to disappear. After forced termination, remove its stale `aw.sock` and `io.sock` once exit is confirmed; retain journal.
+Wait for the recorded daemon PID to exit. After forced termination, restart in the original private directory to recover the service endpoints and retain the journal. See [local service recovery](../local-service.md).
 
 CLI and daemon use `aw-service/v1alpha7`. Stop old services with the old binary before upgrading or rolling both binaries back together.
 Configuration and Provider protocols remain `aw/v1alpha1` and `aw-provider/v1alpha2`. Use new state directories for cross-version upgrades; retain old configuration and data for rollback.

@@ -82,7 +82,7 @@ For `needs_recovery`, stop package writers and follow [package recovery](../../.
 | Edits do not take effect | Exit the Agent, stop the old service with its original configuration, then restart |
 | Unsafe configuration or directory | Use a private directory owned by the current user; avoid symlinks when editing |
 | Service protocol mismatch | Stop the service with the old binary, then use the new AW consistently |
-| Socket remains after forced exit | Confirm the old service has exited, remove its stale `aw.sock` and `io.sock`, and retain journal |
+| Socket remains after forced exit | Restart in the same private state directory. Direct and on-demand starts recover owned, refused endpoints and retain the journal |
 | `native_event_limit` | Restart the AW-managed Agent instance; a new native session does not reset its count |
 | Empty compression statistics | Confirm supported tool calls occurred and check recording settings |
 
