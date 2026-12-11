@@ -180,7 +180,7 @@ sudoedit /etc/ws-ckpt/config.toml
 If a fresh installation points `btrfs_mount` at an invalid mount, remove that
 setting, set `[backend]`'s `type` to `"auto"`, and restart with
 `sudo systemctl restart ws-ckpt`. For an existing installation, check
-[storage backend selection](../ws-ckpt/index.md#storage-backend-selection)
+[storage backend selection](../ws-ckpt/configuration.md#storage-backend-selection)
 before changing storage so you do not lose access to existing snapshots.
 
 ---
