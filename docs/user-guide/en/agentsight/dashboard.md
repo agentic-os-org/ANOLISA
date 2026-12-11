@@ -197,6 +197,9 @@ Reviews collected trajectories for later Agent reuse. Run deterministic triage f
 
 The optional model judge is available only after enabling `features.reuse_llm_judge` and configuring an optimization LLM. It runs billed requests and reports batch progress while it works. The page is advertised through the always-present `reuse_labels` capability; if `reuse.db` is unavailable, it remains visible and explains that labels cannot be read.
 
+Changing a label or confirmation filter clears the current selection. Once the filtered list
+loads, you can confirm or judge the new results.
+
 ## Token Savings
 
 Compares actual Token consumption against the baseline Tokenless would have consumed, broken down by
