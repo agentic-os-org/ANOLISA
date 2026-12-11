@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from aw_sdk import AwError, Instance
-from aw_sdk.transport import rpc
+from aw_sdk.transport import integers_fit, rpc, surrogates_paired
 
 CONTRACT = json.loads(Path(os.environ["AW_CONTRACT_FIXTURE"]).read_text())
 IDENTITY = {"generation": "test-generation", "config_revision": "test-revision"}
@@ -76,6 +76,108 @@ class Transport(unittest.IsolatedAsyncioTestCase):
                 await rpc(self.endpoint, IDENTITY, {"method": "status"}, 1000)
             self.assertEqual(raised.exception.code, code)
             self.assertFalse(raised.exception.unavailable)
+
+    async def test_out_of_range_integers_fail_locally_without_transport_loss(self) -> None:
+        async def ok(_: dict) -> tuple:
+            return {"available": True}, None
+
+        self.handler = ok
+        rejected = [
+            1 << 64,
+            -(1 << 63) - 1,
+            10**20,
+            {"a": {"b": [1, 1.5, 1 << 64]}},
+            {"k\\": 1 << 64},  # a key ending in a backslash must not hide the token
+        ]
+        for value in rejected:
+            with self.subTest(value=value), self.assertRaises(AwError) as raised:
+                await rpc(self.endpoint, IDENTITY, {"method": "status", "input": {"n": value}}, 1000)
+            self.assertEqual(raised.exception.code, "sdk_input_invalid")
+            self.assertFalse(raised.exception.unavailable)
+            self.assertFalse(raised.exception.request_sent)
+        self.assertEqual(self.requests, [])
+        accepted = [
+            -(1 << 63),
+            (1 << 63) - 1,
+            1 << 63,
+            (1 << 64) - 1,
+            0,
+            -0.0,
+            1.0,
+            1e20,
+            1e-20,
+            -1e30,
+            1.7976931348623157e308,
+            str(1 << 70),
+            {str(1 << 70): "9223372036854775808"},
+            {"a": {"b": [1, 1.5, (1 << 64) - 1, "999999999999999999999999"]}},
+            'q"18446744073709551616"',
+            "b\\",
+            "\\\"18446744073709551616",
+        ]
+        for value in accepted:
+            with self.subTest(value=value):
+                operation = {"method": "status", "input": {"n": value}}
+                response = await rpc(self.endpoint, IDENTITY, operation, 1000)
+                self.assertEqual(response["result"], {"available": True})
+        self.assertEqual(len(self.requests), len(accepted))
+
+    def test_integer_scan_matches_the_service_token_rule(self) -> None:
+        cases = {
+            b'{"n":-0}': True,
+            b'{"n":0}': True,
+            b"[-9223372036854775808]": True,
+            b"[-9223372036854775809]": False,
+            b"[9223372036854775807,9223372036854775808]": True,
+            b"[18446744073709551615]": True,
+            b"[18446744073709551616]": False,
+            b"[1E+20,1e+20,1e-20,-1e30,1.0,1.7976931348623157e308]": True,
+            b"[100000000000000000000.0,1000000000000000000000e0]": True,
+            b'{"18446744073709551616":"9223372036854775808"}': True,
+            b'{"a\\"":18446744073709551616}': False,
+            b'{"a\\\\":18446744073709551616}': False,
+            b'{"a":"\\"18446744073709551616\\""}': True,
+        }
+        for frame, expected in cases.items():
+            with self.subTest(frame=frame):
+                self.assertIs(integers_fit(frame), expected)
+
+    async def test_lone_surrogates_fail_locally_without_transport_loss(self) -> None:
+        async def ok(_: dict) -> tuple:
+            return {"available": True}, None
+
+        self.handler = ok
+        for value in ["x\udcff", "\ud800", "a\ud800b", "\udc00\ud800", {"\udcff.txt": 1}, ["ok", "\ud83d"]]:
+            with self.subTest(value=value), self.assertRaises(AwError) as raised:
+                await rpc(self.endpoint, IDENTITY, {"method": "status", "input": {"n": value}}, 1000)
+            self.assertEqual(raised.exception.code, "sdk_input_invalid")
+            self.assertFalse(raised.exception.unavailable)
+            self.assertFalse(raised.exception.request_sent)
+        self.assertEqual(self.requests, [])
+        accepted = ["\U0001F600", "\ud83d\ude00", "\\ud800", "\\\U0001F600", "x\u00e9", "\uffff"]
+        for value in accepted:
+            with self.subTest(value=value):
+                response = await rpc(self.endpoint, IDENTITY, {"method": "status", "input": {"n": value}}, 1000)
+                self.assertEqual(response["result"], {"available": True})
+        self.assertEqual(len(self.requests), len(accepted))
+
+    def test_surrogate_scan_matches_strict_json(self) -> None:
+        cases = {
+            b'["\\ud83d\\ude00"]': True,
+            b'["\\uD83D\\uDE00"]': True,
+            b'["\\ud83d"]': False,
+            b'["\\ude00"]': False,
+            b'["\\ude00\\ud83d"]': False,
+            b'["\\ud83d","\\ude00"]': False,
+            b'["\\ud83d\\ud83d\\ude00"]': False,
+            b'["\\\\ud83d"]': True,
+            b'["\\\\\\ud83d"]': False,
+            b'{"\\udcff":1}': False,
+            b'["\\u00e9\\uffff"]': True,
+        }
+        for frame, expected in cases.items():
+            with self.subTest(frame=frame):
+                self.assertIs(surrogates_paired(frame), expected)
 
     async def test_validated_reply_waits_for_slot_retirement(self) -> None:
         retired = 0

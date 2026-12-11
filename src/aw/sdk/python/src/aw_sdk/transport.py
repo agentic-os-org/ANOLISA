@@ -5,6 +5,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import stat
 import struct
@@ -19,6 +20,76 @@ SERVICE = "aw-service/v1alpha7"
 SDK = "aw-sdk/v1"
 MAX_FRAME = 9 * 1024 * 1024
 UNAVAILABLE = {errno.ENOENT, errno.ECONNREFUSED, errno.ECONNRESET, errno.EPIPE, errno.ETIMEDOUT}
+I64_MIN = -(1 << 63)
+U64_MAX = (1 << 64) - 1
+_NUMBER_BYTES = frozenset(b"0123456789-+.eE")
+# Every integer outside i64/u64 has at least 19 digits; most frames have none.
+_LONG_DIGIT_RUN = re.compile(rb"[0-9]{19}")
+_SCAN_START = re.compile(rb'["0-9-]')
+
+
+def integers_fit(frame: bytes) -> bool:
+    """Apply aw-service ``ipc::check_integer_range`` to a serialized request frame.
+
+    The Service closes the connection without a reply when an unquoted integer
+    token does not fit i64 (negative) or u64. Scanning the exact bytes that are
+    about to be written keeps the SDK in step with that rule: string contents
+    (including object keys) stay opaque, and tokens with ``.``, ``e`` or ``E``
+    are floating-point syntax that the Service leaves to its JSON parser.
+    """
+    if _LONG_DIGIT_RUN.search(frame) is None:
+        return True
+    index, size = 0, len(frame)
+    while True:
+        match = _SCAN_START.search(frame, index)
+        if match is None:
+            return True
+        index = match.start()
+        if frame[index] == 0x22:  # skip a string, honouring backslash escapes
+            index += 1
+            while index < size and frame[index] != 0x22:
+                index += 2 if frame[index] == 0x5C else 1
+            index += 1
+            continue
+        start = index
+        while index < size and frame[index] in _NUMBER_BYTES:
+            index += 1
+        token = frame[start:index]
+        negative = token.startswith(b"-")
+        digits = token[1:] if negative else token
+        if len(digits) >= 19 and digits.isdigit():
+            value = int(token)
+            if value < I64_MIN if negative else value > U64_MAX:
+                return False
+
+
+# Strict JSON (serde_json in aw-service) rejects a \uD800-\uDFFF escape that is
+# not part of a high+low pair. Only escapes preceded by an even run of
+# backslashes are escapes; outside strings JSON has no backslashes at all.
+_SURROGATE_ESCAPE = re.compile(rb"(?<!\\)(?:\\\\)*\\u[dD][89a-fA-F][0-9a-fA-F]{2}")
+
+
+def surrogates_paired(frame: bytes) -> bool:
+    """Reject escaped lone surrogates, which aw-service drops without a reply.
+
+    ``json.dumps`` writes an unpaired surrogate as an escape such as
+    ``\\udcff``; Python produces these for undecodable bytes (``surrogateescape``),
+    for example a non-UTF-8 file name returned by ``os.listdir``.
+    """
+    if b"\\ud" not in frame and b"\\uD" not in frame:
+        return True
+    pending = -1  # end offset of a high surrogate escape awaiting its low half
+    for match in _SURROGATE_ESCAPE.finditer(frame):
+        unit = int(match.group()[-4:], 16)
+        if unit < 0xDC00:
+            if pending != -1:
+                return False
+            pending = match.end()
+        elif pending != match.end() - 6:
+            return False
+        else:
+            pending = -1
+    return pending == -1
 
 
 class AwError(RuntimeError):
@@ -96,6 +167,10 @@ async def rpc(
             ).encode()
             if len(request) > MAX_FRAME:
                 raise AwError("frame_limit")
+            # The Service would drop this frame without a reply, which reads as
+            # transport loss; reject it locally as input the Service cannot accept.
+            if not integers_fit(request) or not surrogates_paired(request):
+                raise AwError("sdk_input_invalid")
             writer.write(struct.pack("!I", len(request)) + request)
             request_sent = True
             await writer.drain()
