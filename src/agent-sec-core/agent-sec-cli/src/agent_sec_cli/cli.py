@@ -1,12 +1,14 @@
 """CLI entry point for agent-sec-cli package."""
 
 import json
+import math
 import sys
 import time
 from datetime import datetime, timezone
 from typing import Any
 
 import typer
+
 from agent_sec_cli.capabilities.cli import app as capabilities_app
 from agent_sec_cli.cli_logging import setup_cli_logging
 from agent_sec_cli.correlation_context import (
@@ -382,7 +384,7 @@ def _format_summary_hours(hours: float) -> str:
     return str(hours)
 
 
-def _format_timestamp(ts: str) -> str:
+def _format_timestamp(ts: Any) -> str:
     """Render an ISO-8601 timestamp in local time for table display.
 
     Reduces column width from ~32 to 19 characters while preserving
@@ -394,7 +396,7 @@ def _format_timestamp(ts: str) -> str:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
     except (ValueError, TypeError):
-        return ts  # Fallback to original if parsing fails
+        return "" if ts is None else str(ts)
 
 
 def _format_table(events_list: list[Any]) -> str:
@@ -407,15 +409,23 @@ def _format_table(events_list: list[Any]) -> str:
         return "No events found."
 
     headers = ("EVENT_TYPE", "CATEGORY", "RESULT", "TIMESTAMP")
-    rows = [
-        (
-            e.to_dict().get("event_type", ""),
-            e.to_dict().get("category", ""),
-            e.to_dict().get("result", "succeeded"),
-            _format_timestamp(e.to_dict().get("timestamp", "")),
+
+    def _cell_str(value: Any, default: str = "") -> str:
+        return default if value is None else str(value)
+
+    rows = []
+    for e in events_list:
+        data = e.to_dict()
+        if not isinstance(data, dict):
+            data = {}
+        rows.append(
+            (
+                _cell_str(data.get("event_type")),
+                _cell_str(data.get("category")),
+                _cell_str(data.get("result"), "succeeded"),
+                _format_timestamp(data.get("timestamp", "")),
+            )
         )
-        for e in events_list
-    ]
 
     # Compute column widths: max(header, all values) + 2 padding
     col_widths = [
@@ -546,6 +556,10 @@ def events(
             err=True,
         )
         # Don't reject — allow future categories, just warn
+
+    if last_hours is not None and not math.isfinite(last_hours):
+        typer.echo("Error: --last-hours must be a finite number.", err=True)
+        raise typer.Exit(code=1)
 
     if last_hours is not None and last_hours < 0:
         typer.echo("Error: --last-hours must be non-negative.", err=True)
