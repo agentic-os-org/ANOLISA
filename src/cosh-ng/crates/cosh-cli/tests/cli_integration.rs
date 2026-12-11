@@ -348,6 +348,98 @@ fn test_audit_check_without_action_hints_at_cosh_cli_help() {
 
 // --- audit check: envelope shape & decision payload ---
 
+/// Write `count` version 1 policy decisions, one millisecond apart, spread
+/// round-robin over `segments` private segments of the sandbox store, so
+/// consecutive decisions sit in different files. Returns their
+/// `occurred_at` stamps oldest first.
+fn write_policy_decision_segments(sandbox: &Path, count: usize, segments: usize) -> Vec<String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let day = sandbox.join("v1/segments/2026-12-01");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&day)
+        .unwrap();
+    let mut files = (0..segments)
+        .map(|segment| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(day.join(format!("cosh-cli-1796083200000-{segment}-page.jsonl")))
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let mut stamps = Vec::with_capacity(count);
+    for index in 0..count {
+        let millis = index % 1000;
+        let seconds = index / 1000;
+        let stamp = format!("2026-12-01T00:00:{seconds:02}.{millis:03}Z");
+        let record = serde_json::json!({
+            "schema": "cosh.audit.event",
+            "schema_version": 1,
+            "event_id": format!("00000000-0000-4000-8000-{index:012}"),
+            "event_type": "policy.decision",
+            "occurred_at": stamp,
+            "observed_at": stamp,
+            "sequence": index / segments,
+            "component": {"name": "cosh-cli", "version": "0.31.0"},
+            "identity": {},
+            "actor": {"kind": "user", "uid": 1000, "euid": 1000},
+            "outcome": {"status": "allowed", "retryable": false},
+            "subject": {"kind": "policy_action", "name": "status"},
+            "data": {"decision": "allow", "reason_code": "matched_rule"},
+            "redaction": {"policy_version": "audit-redaction-v1", "status": "clean"}
+        });
+        writeln!(files[index % segments], "{record}").unwrap();
+        stamps.push(stamp);
+    }
+    stamps
+}
+
+fn audit_log_stamps(output: &std::process::Output) -> Vec<String> {
+    assert_audit_success(output)["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["occurred_at"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn test_audit_log_reads_past_the_first_thousand_decisions() {
+    for segments in [1, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("audit.log");
+        // Resolve the sandbox (and set its private mode) before seeding it.
+        let _ = cosh_bin_with_audit_sandbox(&log);
+        let stamps =
+            write_policy_decision_segments(&dir.path().canonicalize().unwrap(), 1205, segments);
+
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args(["audit", "log", "--limit", "3"])
+            .output()
+            .unwrap();
+        let expected: Vec<String> = stamps.iter().rev().take(3).cloned().collect();
+        assert_eq!(
+            audit_log_stamps(&output),
+            expected,
+            "--limit must return the most recent decisions ({segments} segments)"
+        );
+
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args(["audit", "log"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            audit_log_stamps(&output),
+            stamps,
+            "the unlimited listing must hold every decision, oldest first ({segments} segments)"
+        );
+    }
+}
+
 #[test]
 fn test_audit_check_returns_deny_decision_for_rm() {
     let dir = tempfile::tempdir().unwrap();
