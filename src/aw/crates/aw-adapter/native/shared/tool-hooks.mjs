@@ -64,6 +64,7 @@ export function callbackFailure(error) {
     switch (message) {
       case "callback_timeout": return "timeout";
       case "callback_aborted": return "cancelled";
+      case "event_size_limit":
       case "native_input_limit": return "input_limit";
       case "callback_stdout_limit":
       case "callback_stderr_limit": return "output_limit";

@@ -381,6 +381,10 @@ test("optional post input is projected on the AW copy and report failures leave 
   task.routes.hooks[0].optional_tool_input = false;
   assert.deepEqual(await run(input, "call"), {});
   assert.deepEqual(received, input.tool_input);
+  task.invoke = async () => { throw Error("event_size_limit"); };
+  assert.deepEqual(await run(input, "call"), {});
+  assert.deepEqual(diagnostic.mock.calls.at(-1).arguments, ["AW callback failed at PostToolUse: input_limit\n"]);
+  assert.equal(integration.failure, undefined);
   task.prepareAttached = async () => { throw Error("offline"); };
   task.startupRoutes = task.routes;
   assert.deepEqual(await run(input, "call"), {});
