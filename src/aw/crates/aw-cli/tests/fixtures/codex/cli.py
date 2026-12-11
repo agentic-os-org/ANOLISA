@@ -12,12 +12,16 @@ root = Path(os.environ["FAKE_ROOT"])
 home = Path(os.environ["CODEX_HOME"])
 
 
+def publish(name, text):
+    temporary = root / f"{name}.tmp"
+    temporary.write_text(text)
+    temporary.replace(root / name)
+
+
 def write_pid(name):
     pid = os.getpid()
     started = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
-    temporary = root / f"{name}.tmp"
-    temporary.write_text(f"{pid} {started}")
-    temporary.replace(root / name)
+    publish(name, f"{pid} {started}")
 
 
 if sys.argv[1:] == ["--version"]:
@@ -81,7 +85,7 @@ if sys.argv[1] == "app-server":
         os.environ.get("CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED", ""))
 mode = os.environ.get("FAKE_CODEX_APP_MODE", "allow") if sys.argv[1] == "app-server" else sys.argv[-1]
 if mode == "capacity":
-    (root / "codex-chain").write_text(os.environ["AW_CODEX_CONFIG"])
+    publish("codex-chain", os.environ["AW_CODEX_CONFIG"])
     deadline = time.monotonic() + 10
     while not (root / "capacity-ready").exists():
         if time.monotonic() >= deadline:
