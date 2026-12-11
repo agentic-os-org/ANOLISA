@@ -298,8 +298,8 @@ export async function releaseTask(task) {
       task.acknowledgementDeferred && error.code === "unknown_instance";
     const alreadyReleased =
       error.code === "unknown_instance" &&
-      uncertain?.scopeId === scopeId &&
-      sameIdentity(uncertain.identity, identity);
+      (connection.released ||
+        (uncertain?.scopeId === scopeId && sameIdentity(uncertain.identity, identity)));
     const superseded =
       connection !== task.instance.connection &&
       (error.code === "stale_service" ||

@@ -163,10 +163,10 @@ async function withSocket(handler, fn) {
     socket.on("close", () => sockets.delete(socket));
     socket.on("error", () => {});
     let data = Buffer.alloc(0);
-    socket.on("data", (chunk) => {
+    socket.on("data", async (chunk) => {
       data = Buffer.concat([data, chunk]);
       if (data.length < 4 || data.length < data.readUInt32BE(0) + 4) return;
-      const reply = handler(JSON.parse(data.subarray(4)), socket);
+      const reply = await handler(JSON.parse(data.subarray(4)), socket);
       if (!reply) return;
       const body = Buffer.from(JSON.stringify({ api_version: "aw-service/v1alpha7", ...reply }));
       const size = Buffer.alloc(4);
@@ -509,6 +509,48 @@ test("transient endpoint_identity retains pending release and verifies identity 
     assert.equal(instance.releases.size, 0);
     assert.equal(instance.state, "unavailable");
     await instance.stop();
+  });
+});
+
+test("a confirmed root release wins over a late child release reply during reconnect", { timeout: 10000 }, async () => {
+  const identity = { generation: "g1", config_revision: "c1" };
+  const received = Promise.withResolvers();
+  const drained = Promise.withResolvers();
+  await withSocket(async ({ operation }) => {
+    let result;
+    if (operation.method === "release_instance") {
+      received.resolve();
+      await drained.promise;
+      return { identity, result: null, error: "unknown_instance" };
+    }
+    if (operation.method === "status") result = { sdk_protocol: contract.sdk_protocol };
+    else if (operation.command.action === "release")
+      result = { state: "released", handle: operation.command.handle };
+    else result = { state: "ready", handle: { id: "new" }, routes: { hooks: [], events: {} } };
+    return { identity, result, error: null };
+  }, async (endpoint) => {
+    const client = makeClient(endpoint);
+    const connection = { identity, handle: { id: "retired" } };
+    client.retired = connection;
+    const child = new Task(client, connection);
+    child.binding = { instance_id: "child" };
+    client.releases.add(child);
+    const release = client.releaseRegistration.bind(client);
+    client.releaseRegistration = async (root) => {
+      await release(root);
+      drained.resolve();
+    };
+    try {
+      const retry = client.retryRelease();
+      await received.promise;
+      assert.equal(await client.connect(), true);
+      await retry;
+      assert.equal(child.closed, true);
+      assert.equal(client.releases.size, 0);
+    } finally {
+      drained.resolve();
+      await client.close();
+    }
   });
 });
 
