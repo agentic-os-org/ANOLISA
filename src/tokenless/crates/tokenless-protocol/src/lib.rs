@@ -511,6 +511,8 @@ pub enum ContentType {
     Diff,
     /// Standard English `git status` output.
     VcsStatus,
+    /// Standard `git log` / `git show --stat` commit listing.
+    VcsLog,
     /// Complete HTML document.
     Html,
     /// Browser accessibility-tree snapshot (Playwright MCP or chrome-devtools-mcp).
@@ -536,6 +538,7 @@ impl ContentType {
             Self::StackTrace => "stack_trace",
             Self::Diff => "diff",
             Self::VcsStatus => "vcs_status",
+            Self::VcsLog => "vcs_log",
             Self::Html => "html",
             Self::BrowserSnapshot => "browser_snapshot",
             Self::Tabular => "tabular",
@@ -566,6 +569,8 @@ pub enum AppliedOperation {
     DiffReduction,
     /// Standard English `git status` output was compacted while preserving repository state.
     VcsStatusReduction,
+    /// Standard `git log` output was compacted losslessly or summarized with Stash recovery.
+    VcsLogReduction,
     /// HTML was rendered as Markdown with the original available in Stash: a page,
     /// with enumerated non-content elements removed, or (with the `json` content
     /// type) fragments inside JSON string values, with nothing visible removed.
@@ -597,6 +602,7 @@ impl AppliedOperation {
             Self::SearchPathSharing => "search_path_sharing",
             Self::DiffReduction => "diff_reduction",
             Self::VcsStatusReduction => "vcs_status_reduction",
+            Self::VcsLogReduction => "vcs_log_reduction",
             Self::HtmlExtraction => "html_extraction",
             Self::BrowserSnapshotReduction => "browser_snapshot_reduction",
             Self::JsonCleanup => "json_cleanup",
