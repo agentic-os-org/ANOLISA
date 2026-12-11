@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from typing import Any, Dict, Optional, Tuple
@@ -543,7 +544,13 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
                 return _err("maxSnapshotsNum must be a positive integer")
             keep = str(num)
         else:
-            keep = value  # daemon parses duration strings like "7d", "24h"
+            # The CLI interprets a unitless integer as a snapshot count.
+            if re.fullmatch(r"\+?[0-9]+", value):
+                return _err(
+                    "maxSnapshotsDuration requires a duration unit (s/m/h/d/w), "
+                    "e.g. 7d. Use maxSnapshotsNum for a snapshot count."
+                )
+            keep = value
 
         success, output = _run_ws_ckpt_cmd(
             ["ws-ckpt", "config", "-w", ws, "--enable-auto-cleanup",

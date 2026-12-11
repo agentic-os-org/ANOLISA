@@ -22,7 +22,9 @@ import {
 } from "../handlers.js";
 import { pluginState, UNAVAILABLE_MSG, takeRollbackWorkspaces } from "../state.js";
 import { CrontabManager } from "../cron.js";
+import { registerTools } from "../tool-registry.js";
 import type { BtrfsManager } from "../btrfs-manager.js";
+import type { OpenClawPluginApi } from "../../types-shim.js";
 
 const promisifiedMock = (execFile as any)[
   Symbol.for("nodejs.util.promisify.custom")
@@ -746,9 +748,11 @@ describe("handleConfig", () => {
 
   it("update maxSnapshotsNum success", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
-    const r = await handleConfig("update", "maxSnapshotsNum", "10");
+    const r = await handleConfig("update", "maxSnapshotsNum", "7");
     expect(r.isError).toBe(false);
-    expect(r.text).toContain("10");
+    expect(promisifiedMock.mock.calls[0][1]).toEqual([
+      "config", "-w", "/ws", "--format", "json", "--enable-auto-cleanup", "--auto-cleanup-keep", "7",
+    ]);
   });
 
   it("update maxSnapshotsNum CLI failure", async () => {
@@ -783,17 +787,43 @@ describe("handleConfig", () => {
     expect(r.isError).toBe(true);
   });
 
-  it("update maxSnapshotsDuration success", async () => {
+  it.each(["7", "+7", "0", " 7 ", "07"])("rejects unitless retention %j", async (value) => {
     promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
-    const r = await handleConfig("update", "maxSnapshotsDuration", "7d");
-    expect(r.isError).toBe(false);
+    const r = await handleConfig("update", "maxSnapshotsDuration", value);
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("maxSnapshotsDuration");
+    expect(r.text).toContain("s/m/h/d/w");
     expect(r.text).toContain("7d");
+    expect(r.text).toContain("maxSnapshotsNum");
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a numeric retention value from the registered config tool", async () => {
+    const registerTool = vi.fn<OpenClawPluginApi["registerTool"]>();
+    registerTools({ registerTool } as unknown as OpenClawPluginApi);
+    const tool = registerTool.mock.calls.find(([, options]) => options?.name === "ws-ckpt-config")?.[0];
+    if (typeof tool !== "object") throw new Error("Expected a registered ws-ckpt-config tool");
+
+    const result = await tool.execute("config-call", { action: "update", key: "maxSnapshotsDuration", value: 7 });
+    expect(result.details).toEqual({ status: "failed" });
+    expect(result.content).toEqual([{ type: "text", text: expect.stringContaining("requires a duration unit") }]);
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["7d", "24h", "1s", "5m", "2w", "7D", " 7d "])("forwards retention duration %j", async (value) => {
+    promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
+    const r = await handleConfig("update", "maxSnapshotsDuration", value);
+    expect(r.isError).toBe(false);
+    expect(promisifiedMock.mock.calls[0][1]).toEqual([
+      "config", "-w", "/ws", "--format", "json", "--enable-auto-cleanup", "--auto-cleanup-keep", value.trim(),
+    ]);
   });
 
   it("update maxSnapshotsDuration unset", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "reset", stderr: "" });
     const r = await handleConfig("update", "maxSnapshotsDuration", "unset");
     expect(r.isError).toBe(false);
+    expect(promisifiedMock.mock.calls[0][1]).toEqual(["config", "-w", "/ws", "--format", "json", "--reset"]);
   });
 
   it("update maxSnapshotsDuration unset failure", async () => {
