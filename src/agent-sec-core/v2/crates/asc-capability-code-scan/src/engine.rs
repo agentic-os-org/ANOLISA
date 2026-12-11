@@ -91,10 +91,28 @@ fn is_shell_special_or_whitespace(ch: char) -> bool {
         )
 }
 
-fn consume_ansi_c_quoted(chars: &[char], start: usize, out: &mut String) -> usize {
+fn ansi_c_quote_body_start(chars: &[char], dollar_idx: usize) -> Option<usize> {
+    let mut j = dollar_idx + 1;
+    while j < chars.len() {
+        if chars[j] == '\\' && j + 1 < chars.len() && chars[j + 1] == '\n' {
+            j += 2;
+        } else if chars[j] == '\\'
+            && j + 2 < chars.len()
+            && chars[j + 1] == '\r'
+            && chars[j + 2] == '\n'
+        {
+            j += 3;
+        } else {
+            break;
+        }
+    }
+    (j < chars.len() && chars[j] == '\'').then_some(j + 1)
+}
+
+fn consume_ansi_c_quoted(chars: &[char], body_start: usize, out: &mut String) -> usize {
     out.push('$');
     out.push('\'');
-    let mut i = start + 2;
+    let mut i = body_start;
     while i < chars.len() {
         let c = chars[i];
         out.push(c);
@@ -178,8 +196,10 @@ fn normalize_bash_lexical(code: &str) -> String {
             continue;
         }
 
-        if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '\'' {
-            i = consume_ansi_c_quoted(&chars, i, &mut out);
+        if ch == '$'
+            && let Some(body_start) = ansi_c_quote_body_start(&chars, i)
+        {
+            i = consume_ansi_c_quoted(&chars, body_start, &mut out);
             continue;
         }
 
@@ -651,5 +671,55 @@ mod tests {
         let rule = plain_rule("curl-call", r"\bcurl\b", Severity::Warn);
         let findings = run_regex_rules("c'ur'l", &[rule], Language::Python).unwrap();
         assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn bash_split_ansi_c_opener_keeps_quote_sync_and_escapes() {
+        assert_eq!(
+            normalize_bash_lexical("echo $\\\n'a\\'b'; r\\\nm -rf /etc/passwd"),
+            "echo $'a\\'b'; rm -rf /etc/passwd"
+        );
+        assert_eq!(
+            normalize_bash_lexical("echo $\\\r\n'a\\'b'; r\\\r\nm -rf /etc/passwd"),
+            "echo $'a\\'b'; rm -rf /etc/passwd"
+        );
+        assert_eq!(
+            normalize_bash_lexical("echo $\\\n\\\r\n'a\\'b'; r\\\nm -rf /etc/passwd"),
+            "echo $'a\\'b'; rm -rf /etc/passwd"
+        );
+        // Atomic `\\` escape pair leaves the following `$` unescaped.
+        assert_eq!(
+            normalize_bash_lexical("echo \\\\$\\\n'a\\'b'; r\\\nm -rf /etc/passwd"),
+            "echo \\\\$'a\\'b'; rm -rf /etc/passwd"
+        );
+        // Escaped `\$` must not start an ANSI-C quote, and literal single quotes stay intact.
+        assert_eq!(
+            normalize_bash_lexical("echo \\$\\\n'a\\'b'; r\\\nm"),
+            "echo \\$'a\\'b'; r\\\nm"
+        );
+        assert_eq!(
+            normalize_bash_lexical("echo '$\\\nfoo'; r\\\nm"),
+            "echo '$\\\nfoo'; rm"
+        );
+    }
+
+    #[test]
+    fn bash_split_ansi_c_opener_matches_plain_and_target_rules() {
+        let plain = plain_rule("printf-fixture", r"\bprintf[ \t]+fixture\b", Severity::Warn);
+        let mut targeted = plain_rule("printf-target", r"\bprintf\b", Severity::Warn);
+        targeted.target_regexes = Some(vec![r"\bfixture\b".to_owned()]);
+
+        for sample in [
+            "echo $\\\n'a\\'b'; pri\\\nntf fixture",
+            "echo $\\\r\n'a\\'b'; pri\\\r\nntf fixture",
+        ] {
+            let plain_hits =
+                run_regex_rules(sample, std::slice::from_ref(&plain), Language::Bash).unwrap();
+            assert_eq!(plain_hits.len(), 1, "plain rule missed: {sample:?}");
+
+            let target_hits =
+                run_regex_rules(sample, std::slice::from_ref(&targeted), Language::Bash).unwrap();
+            assert_eq!(target_hits.len(), 1, "target rule missed: {sample:?}");
+        }
     }
 }
