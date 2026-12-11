@@ -17,6 +17,8 @@ function collapsibles(page, root, title) {
 
 function viewer(locale = 'en-US') {
   const states = [], refs = [], readers = [], requests = [], downloads = [];
+  const opened = [];
+  let searchParams = new URLSearchParams();
   let stateIndex = 0, refIndex = 0, child = false;
   const react = {
     useState(initial) {
@@ -46,11 +48,12 @@ function viewer(locale = 'en-US') {
       exports, URLSearchParams, Blob, AbortController, setTimeout: () => 0,
       URL: { createObjectURL(blob) { downloads.push(blob); return 'blob:private'; }, revokeObjectURL() {} },
       document: { createElement: () => ({ click() {}, remove() {} }), body: { appendChild() {} } },
+      window: { open: (...args) => opened.push(args) },
       FileReader: class { constructor() { readers.push(this); } readAsText() {} },
       require(name) {
         if (name === 'react') return react;
         if (name === 'react/jsx-runtime') return { jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }) };
-        if (name === 'react-router-dom') return { useSearchParams: () => [new URLSearchParams(), () => {}] };
+        if (name === 'react-router-dom') return { useSearchParams: () => [searchParams, (next) => { searchParams = new URLSearchParams(next); }] };
         if (name === '../i18n') return { useI18n: () => ({ t }), useLocaleTag: () => locale };
         if (name === '../utils/trajectoryTree') return tree;
         if (name === '../utils/roundModel') return roundModel;
@@ -89,7 +92,8 @@ function viewer(locale = 'en-US') {
     return { ...node, props: { ...node.props, children: renderChildren(node.props?.children) } };
   }
   return {
-    requests, downloads, parts: page.parts, t,
+    requests, downloads, opened, parts: page.parts, t,
+    selectedPath() { return searchParams.get('node'); },
     find(root, predicate) { return nodes(root, predicate); },
     import(data) {
       const input = nodes(render(), (node) => node.type === 'input' && node.props.type === 'file')[0];
@@ -307,6 +311,53 @@ test('embedded document identities survive validation and render in the actual g
 
 const { buildTrajectoryTree, decodeNodePath, encodeNodePath, findNodeByPath, findNodeByRef, layoutTree, NODE_H } = require(process.env.AGENTSIGHT_TRAJECTORY_TREE_BUILD);
 
+test('an imported step opens its own worker regardless of branch order', () => {
+  const ref = { trajectory_id: 'worker' };
+  const branch = (id, children, reference = ref) => document({
+    trajectory_id: id,
+    session_id: id,
+    agent: { name: id },
+    steps: [step({ observation: { results: [{ subagent_trajectory_ref: [reference] }] } })],
+    subagent_trajectories: children,
+  });
+  const worker = (id) => document({ trajectory_id: 'worker', steps: [step({ message: `${id} output` })] });
+  const left = branch('left', [worker('left')]);
+  const right = branch('right', [worker('right')]);
+
+  function clickWorker(page, id) {
+    const graphNode = page.find(page.renderAll(), (node) => node.type === 'g' &&
+      page.find(node, (child) => child.type === 'title' && child.props.children === id).length === 1)[0];
+    graphNode.props.onClick();
+    collapsibles(page, page.renderAll(), page.t('atif.observation'))[0].props.onClick();
+    const button = page.find(page.renderAll(), (node) =>
+      node.type === 'button' && node.props.title === page.t('atif.selectSubagentInGraph'))[0];
+    button.props.onClick();
+  }
+
+  for (const subagent_trajectories of [[left, right], [right, left]]) {
+    const page = viewer();
+    page.import(document({ subagent_trajectories }));
+    for (const id of ['left', 'right']) {
+      clickWorker(page, id);
+      assert.equal(page.selectedPath(), `${id}/worker`);
+      assert.ok(JSON.stringify(page.renderAll()).includes(`${id} output`));
+    }
+  }
+
+  const missing = viewer();
+  missing.import(document({ subagent_trajectories: [branch('left', []), right] }));
+  clickWorker(missing, 'left');
+  assert.equal(missing.selectedPath(), 'left');
+  assert.equal(missing.error(), missing.t('atif.cannotResolveSub'));
+
+  const external = viewer();
+  const externalLeft = branch('left', [], { ...ref, session_id: 'external/run' });
+  external.import(document({ subagent_trajectories: [externalLeft, right] }));
+  clickWorker(external, 'left');
+  assert.equal(external.selectedPath(), 'left');
+  assert.deepEqual(external.opened, [['#/atif?type=session&id=external%2Frun', '_blank']]);
+});
+
 test('an explicit subagent trajectory wins over a shared run session', () => {
   const data = document({
     trajectory_id: 'parent', session_id: 'shared-run',
@@ -336,7 +387,8 @@ test('legacy session-only references and nested explicit references still resolv
   }));
   assert.equal(findNodeByRef(tree, { session_id: 'run' }).doc.trajectory_id, 'parent');
   assert.equal(findNodeByRef(tree, { trajectory_id: '', session_id: 'child-run' }).doc.trajectory_id, 'child');
-  assert.equal(findNodeByRef(tree, { trajectory_id: 'nested', session_id: 'child-run' }).doc.trajectory_id, 'nested');
+  const child = findNodeByPath(tree, ['child']);
+  assert.equal(findNodeByRef(child, { trajectory_id: 'nested', session_id: 'child-run' }).doc.trajectory_id, 'nested');
 });
 
 test('an embedded subagent with an empty id keeps its own key and row', () => {
@@ -412,6 +464,7 @@ test('external subagent ref with explicit trajectory_id resolves via findNodeByR
   assert.ok(tree);
   assert.equal(tree.children.length, 1, 'same external session must stay deduplicated to one node');
   const found1 = findNodeByRef(tree, { trajectory_id: 'ext-traj-1', session_id: 'ext-session-2' });
+  assert.equal(findNodeByRef(tree, { trajectory_id: 'ext-traj-1' }), found1);
   const found2 = findNodeByRef(tree, { trajectory_id: 'ext-traj-2', session_id: 'ext-session-2' });
   assert.ok(found1, 'first external trajectory_id must resolve to its external node');
   assert.ok(found2, 'second external trajectory_id on the same session must also resolve');
@@ -456,33 +509,36 @@ test('sibling embedded subagents sharing a run session_id keep distinct keys, ed
   }
 });
 
-test('external subagent nodes whose fallback refId collides with a sibling still get unique keys', () => {
-  const tree = buildTrajectoryTree(document({
-    trajectory_id: 'parent',
-    session_id: 'parent-run',
-    subagent_trajectories: [
-      document({ trajectory_id: 'ext-a', session_id: 'embedded-1' }),
-      document({ trajectory_id: 'ext-b', session_id: 'embedded-2' }),
-    ],
-    steps: [{
-      step_id: 1,
-      source: 'agent',
-      message: 'spawned external refs with colliding fallback ids',
-      observation: {
-        results: [{
-          subagent_trajectory_ref: [
-            { trajectory_id: 'shared-ext-traj', session_id: 'ext-a' },
-            { trajectory_id: 'shared-ext-traj', session_id: 'ext-b' },
-          ],
-        }],
-      },
-    }],
-  }));
+for (const ids of [['ext-a', 'ext-b'], ['ext-b', 'ext-a']]) {
+  test(`external refs with a shared trajectory open their own sessions in order: ${ids}`, () => {
+    const refs = ids.map(session_id => ({ trajectory_id: 'shared-ext-traj', session_id }));
+    const doc = document({
+      trajectory_id: 'parent',
+      session_id: 'parent-run',
+      subagent_trajectories: [
+        document({ trajectory_id: 'ext-a', session_id: 'embedded-1' }),
+        document({ trajectory_id: 'ext-b', session_id: 'embedded-2' }),
+      ],
+      steps: [step({ observation: { results: [{ subagent_trajectory_ref: refs }] } })],
+    });
+    const tree = buildTrajectoryTree(doc);
+    const keys = layoutTree(tree).nodes.map((n) => n.node.key);
+    assert.equal(new Set(keys).size, keys.length, `duplicate node keys: ${JSON.stringify(keys)}`);
+    for (const child of tree.children) {
+      assert.equal(findNodeByPath(tree, decodeNodePath(encodeNodePath(child.path))), child);
+    }
 
-  const layout = layoutTree(tree);
-  const keys = layout.nodes.map((n) => n.node.key);
-  assert.equal(new Set(keys).size, keys.length, `duplicate node keys: ${JSON.stringify(keys)}`);
-  for (const child of tree.children) {
-    assert.equal(findNodeByPath(tree, decodeNodePath(encodeNodePath(child.path))), child);
-  }
-});
+    const page = viewer();
+    page.import(doc);
+    collapsibles(page, page.renderAll(), page.t('atif.observation'))[0].props.onClick();
+    const buttons = page.find(page.renderAll(), (node) =>
+      node.type === 'button' && node.props.title === page.t('atif.selectSubagentInGraph'));
+    for (const button of buttons) button.props.onClick();
+    assert.deepEqual(page.opened, ids.map(id => [`#/atif?type=session&id=${id}`, '_blank']));
+    for (const ref of refs) {
+      assert.equal(findNodeByRef(tree, ref).externalSessionId, ref.session_id);
+    }
+    assert.equal(findNodeByRef(tree, { trajectory_id: 'shared-ext-traj' }), null);
+    assert.equal(findNodeByRef(tree, { ...refs[0], session_id: 'missing' }), null);
+  });
+}

@@ -214,23 +214,30 @@ export function findNodeByPath(root: TrajNode, path: string[]): TrajNode {
 }
 
 /**
- * Resolve the node a step's `subagent_trajectory_ref` points at, searching the
- * whole tree so a ref inside a nested trajectory still resolves.
+ * Resolve a step's reference from the node that owns the step.
+ * ATIF trajectory IDs are scoped to the parent's immediate children.
  */
-export function findNodeByRef(root: TrajNode, ref: SubagentTrajectoryRef): TrajNode | null {
-  const wanted = ref.trajectory_id || ref.session_id;
-  if (!wanted) return null;
+export function findNodeByRef(parent: TrajNode, ref: SubagentTrajectoryRef): TrajNode | null {
+  const trajectoryId = ref.trajectory_id;
+  if (trajectoryId) {
+    const embedded = parent.children.find(child => child.doc?.trajectory_id === trajectoryId);
+    if (embedded) return embedded;
 
-  const stack: TrajNode[] = [root];
+    const matches = parent.children.filter(child =>
+      child.externalTrajectoryIds?.includes(trajectoryId) &&
+      (!ref.session_id || child.externalSessionId === ref.session_id),
+    );
+    return matches.length === 1 ? matches[0] : null;
+  }
+
+  const sessionId = ref.session_id;
+  if (!sessionId) return null;
+
+  const stack: TrajNode[] = [parent];
   while (stack.length > 0) {
     const node = stack.pop()!;
     const last = node.path[node.path.length - 1];
-    // Session ids are run-scoped; an explicit trajectory id identifies the document
-    // (or the external node created for that referenced trajectory).
-    const ids = ref.trajectory_id
-      ? [node.doc?.trajectory_id, ...(node.externalTrajectoryIds ?? [])]
-      : [last, node.doc?.session_id, node.externalSessionId];
-    if (ids.includes(wanted)) return node;
+    if (last === sessionId || node.doc?.session_id === sessionId || node.externalSessionId === sessionId) return node;
     stack.push(...node.children);
   }
   return null;
