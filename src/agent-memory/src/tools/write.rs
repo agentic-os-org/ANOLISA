@@ -70,6 +70,15 @@ pub fn write(svc: &MemoryService, path: &str, content: &str, overwrite: bool) ->
         }
     }
 
+    // Serialize with mem_edit: an overwrite landing between an edit's read
+    // and its rename would otherwise be replaced by the edited old body.
+    let _lock = match super::write_lock::lock(svc) {
+        Ok(l) => l,
+        Err(e) => {
+            svc.audit_log(AuditEntry::new(TOOL).path(rel).error(e.to_string()));
+            return Err(e);
+        }
+    };
     let result = if overwrite {
         // New files retain the destination parent's default ACL/group policy.
         // Only an existing file needs the staged replacement guarantee.

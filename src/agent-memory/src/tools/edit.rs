@@ -37,6 +37,16 @@ pub fn edit(svc: &MemoryService, path: &str, old_str: &str, new_str: &str) -> Re
         return Err(err);
     }
 
+    // Held until return: covers the read, the match checks and the write,
+    // so a concurrent mem_edit/mem_append/mem_write cannot be overwritten.
+    let _lock = match super::write_lock::lock(svc) {
+        Ok(l) => l,
+        Err(e) => {
+            svc.audit_log(AuditEntry::new(TOOL).path(rel).error(e.to_string()));
+            return Err(e);
+        }
+    };
+
     // Size-check before slurping the file into RAM. mem_write/mem_append
     // are capped, but a file on disk can still exceed max_read_bytes if
     // populated by an external tool or by raising the write cap mid-flight.
