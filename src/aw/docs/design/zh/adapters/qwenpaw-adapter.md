@@ -61,8 +61,9 @@ Resident 传输保留拒绝文本，包括 Tokenless 重试参数及原生命令
 真实结束、生成器耗尽，并将 offload 所有权保留到后台处理和完成回调结束。原生 shutdown
 与嵌套清理共用十秒截止时间，包含取消后的排空。
 后台结果保存在私有完成 entry 中，处理器及全部 completion handler 成功后才发布。
-Handler 收到该私有 entry，保留原 context、task 和 stream；发布前 HTTP 查询和下一轮
-Agent 提示均看不到终态结果；offload 通知回调也属于该发布屏障。
+Handler 收到该私有 entry，保留原 context、task 和 stream。工具在 Hook 结束后关闭
+原生流，completion handler 可以等待 offload handler 启动的订阅者退出。公开 SSE 在
+结果发布或失败条目移除后发送 `done`。发布前也会等待 offload 通知回调完成。
 回调失败时不发布缓存结果或提示。核验通过的结果发布早于账本退休：后续 finish/release
 失败会封锁 worker 新活动，已经提交的已核验结果仍可读取。
 并发退休路径共享一次 finish 确认；确认失败会封锁 worker。确认原生工作排空后，

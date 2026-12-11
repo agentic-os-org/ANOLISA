@@ -85,8 +85,10 @@ after-Hook tasks, holds terminal responses until generator exhaustion, and keeps
 an offload's ownership through background processing and completion callbacks.
 Background results stay in a private completion entry until the processor and all
 completion handlers succeed. Handlers receive that entry with the original context,
-task and stream; public HTTP getters and next-Agent hints see no terminal result
-before publication. Offload notification callbacks are part of this barrier.
+task and stream. The tool closes that native stream after its Hooks drain, so a
+completion handler can join readers started by an offload handler. Public output
+subscribers receive SSE `done` after the result is published or the failed entry
+is removed. Offload notification callbacks are part of this publication barrier.
 Failed callbacks publish neither cached output nor hints. Publication commits the
 validated result before ledger retirement: a later finish/release failure fences
 future worker activity while already-committed output remains readable.

@@ -1,6 +1,6 @@
 /** Public Qoder Hooks use the canonical payload and effect adapters. */
 import { randomUUID } from "node:crypto";
-import { enforcesTool, eventHooks, protectsResult, requiresBefore } from "../shared/tool-hooks.mjs";
+import { callbackFailure, enforcesTool, eventHooks, protectsResult, requiresBefore, resultInputJson } from "../shared/tool-hooks.mjs";
 import { invoke, callbackTimeoutMs } from "./callback.mjs";
 import { bindSkillQuery, noteSkillRead, resolveSkill } from "./skills.mjs";
 
@@ -107,11 +107,16 @@ function protectsOutput(snapshot, tool) {
     protectsResult(hook, tool, "qoder-sdk", undefined, aliases.get(tool) ?? tool));
 }
 
-function unavailable(controller, snapshot, name, tool) {
-  if (!controller.failure) {
-    controller.failure = new Error("AW callback unavailable");
+function unavailable(controller, snapshot, name, tool, error) {
+  const decision = unavailableDecision(snapshot, name, tool);
+  if (Object.keys(decision).length && !controller.failure) {
+    controller.failure = error ?? new Error("AW callback unavailable");
     process.stderr.write(`AW callback unavailable at ${name}\n`);
   }
+  return decision;
+}
+
+function unavailableDecision(snapshot, name, tool) {
   if (name === "SessionStart") return {};
   if (name === "UserPromptSubmit") {
     const checks = snapshot?.hooks.filter(hook => hook.event === "input.submit");
@@ -214,9 +219,7 @@ export function qoderOptions(task, options = {}) {
           } catch (error) {
             checkCancellation();
             // Keep deployment errors visible to the installer and out of model feedback.
-            if (!controller.failure) process.stderr.write("AW Qoder admission failed\n");
-            controller.failure = error;
-            return unavailable(controller, task.attachedRoutes ?? task.startupRoutes, name, input?.tool_name);
+            return unavailable(controller, task.attachedRoutes ?? task.startupRoutes, name, input?.tool_name, error);
           }
         } else {
           await task.prepare?.(signal);
@@ -257,6 +260,11 @@ export function qoderOptions(task, options = {}) {
           snapshot = undefined;
           throw new Error("native_tool_identity_mismatch");
         }
+        if (event === "tool.after" && payload.tool_input !== undefined) {
+          const encoded = JSON.stringify(payload.tool_input);
+          if (resultInputJson(encoded, routes) !== encoded)
+            payload.tool_input = { aw_input_omitted: true };
+        }
         if (event === "input.submit") payload.aw_turn_id = randomUUID();
         let response = {};
         const verify = skill
@@ -284,7 +292,7 @@ export function qoderOptions(task, options = {}) {
         if (available()) await verify?.();
         checkCancellation();
         return available() ? response : unavailable(controller, snapshot, name, payload.tool_name);
-      } catch {
+      } catch (error) {
         if (started) {
           try {
             await task.abortEvent(started, payload);
@@ -298,8 +306,11 @@ export function qoderOptions(task, options = {}) {
         const frozen = task.attachedRoutes ?? task.startupRoutes ?? task.routes;
         const optional = frozen?.hooks.filter(hook => hook.event === event);
         if (!snapshot && optional?.length && optional.every(hook => hook.assurance === "best_effort"))
-          return unavailable(controller, frozen, name, tool);
-        return unavailable(controller, snapshot, name, tool);
+          snapshot = frozen;
+        const decision = unavailable(controller, snapshot, name, tool);
+        if (started && !Object.keys(decision).length)
+          process.stderr.write(`AW callback failed at ${name}: ${callbackFailure(error)}\n`);
+        return decision;
       }
     };
     for (const name of names)
