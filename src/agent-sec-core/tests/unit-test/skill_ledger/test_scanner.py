@@ -852,3 +852,37 @@ class TestCiscoStaticScanner(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_parse_findings_handles_null_or_non_dict_metadata_and_bad_line() -> None:
+    """Malformed metadata, null message, or non-int line must not crash parser."""
+    from agent_sec_cli.skill_ledger.scanner.parsers import parse_findings
+
+    findings = parse_findings(
+        [
+            {
+                "rule": "r1",
+                "level": "warn",
+                "message": None,
+                "metadata": None,
+                "extra_key": "kept",
+                "line": "unknown",
+            },
+            {
+                "rule": "r2",
+                "level": "deny",
+                "message": "bad",
+                "metadata": ["not-a-dict"],
+                "line": True,
+                "file": 123,
+            },
+        ],
+        None,
+    )
+    assert len(findings) == 2
+    assert findings[0].message == ""
+    assert findings[0].metadata == {"extra_key": "kept"}
+    assert findings[0].line is None
+    assert findings[1].metadata == {}
+    assert findings[1].line is None
+    assert findings[1].file == "123"
