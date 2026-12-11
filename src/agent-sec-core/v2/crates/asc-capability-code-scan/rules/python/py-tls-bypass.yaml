@@ -9,4 +9,7 @@ regex: |-
   \bssl\._create_unverified_context\s*\(
   |\burllib3\.disable_warnings\s*\(
   |\bcert_reqs\s*=\s*['"]?CERT_NONE
+  |\b(?:requests|httpx|session|sess|http_client|https_client|api_client|client|requests\.Session\(\)|httpx\.(?:Async)?Client\(\))\.(?:get|post|put|delete|patch|head|options|request|stream|Client|AsyncClient|Session)\s*\((?:[^()]|\([^()]*\))*\bverify\s*=\s*False\b
+  |\b(?:session|sess|http_client|https_client|api_client)\.verify\s*=\s*False\b
+  |\baiohttp\.TCPConnector\s*\((?:[^()]|\([^()]*\))*\b(?:ssl|verify_ssl)\s*=\s*False\b
 severity: warn
