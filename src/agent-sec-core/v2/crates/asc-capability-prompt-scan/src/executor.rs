@@ -225,7 +225,16 @@ fn error_scan_value(message: &str) -> Value {
 impl CapabilityExecutor for PromptScanExecutor {
     type Request = PromptScanRequest;
 
-    fn execute(&self, _: &ExecutionControl, request: &PromptScanRequest) -> ActionOutcome {
+    fn execute(&self, control: &ExecutionControl, request: &PromptScanRequest) -> ActionOutcome {
+        if control.cancelled {
+            return error_outcome("scan_cancelled", "scan cancelled".to_owned());
+        }
+        if std::time::Instant::now() >= control.deadline {
+            return error_outcome(
+                "scan_deadline_exceeded",
+                "scan deadline exceeded".to_owned(),
+            );
+        }
         let mode_literal = request.mode.as_deref().unwrap_or("standard");
         let Some(mode) = parse_mode(mode_literal) else {
             return error_outcome(
@@ -253,6 +262,12 @@ impl CapabilityExecutor for PromptScanExecutor {
                 return error_outcome(error_type, format!("prompt scanner unavailable: {error}"));
             }
         };
+        if std::time::Instant::now() >= control.deadline {
+            return error_outcome(
+                "scan_deadline_exceeded",
+                "scan deadline exceeded".to_owned(),
+            );
+        }
         if mode == ScanMode::MultiTurn {
             // A malformed turn degrades to the UNKNOWN role inside `Turn`'s
             // tolerant serde decode, so history decoding cannot fail here.
@@ -354,7 +369,7 @@ mod tests {
 
     fn control() -> ExecutionControl {
         ExecutionControl {
-            deadline: std::time::Instant::now(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
             cancelled: false,
         }
     }
@@ -383,6 +398,42 @@ mod tests {
 
     fn execute(executor: &PromptScanExecutor, request: &PromptScanRequest) -> ActionOutcome {
         executor.execute(&control(), request)
+    }
+
+    #[test]
+    fn stopped_scan_skips_backend() {
+        let provider = Arc::new(ModeRecordingProvider::default());
+        let executor = PromptScanExecutor::new(provider.clone());
+        let request = request("hello", Some("fast"), None);
+        let now = std::time::Instant::now();
+        for (cancelled, deadline, kind, message) in [
+            (
+                true,
+                now + std::time::Duration::from_secs(30),
+                "scan_cancelled",
+                "scan cancelled",
+            ),
+            (
+                false,
+                now,
+                "scan_deadline_exceeded",
+                "scan deadline exceeded",
+            ),
+        ] {
+            let result = executor.execute(
+                &ExecutionControl {
+                    cancelled,
+                    deadline,
+                },
+                &request,
+            );
+            assert!(!result.success);
+            assert_eq!(result.exit_code, 1);
+            assert_eq!(result.error_type, kind);
+            assert_eq!(result.error.as_deref(), Some(message));
+            assert!(result.data.is_empty());
+        }
+        assert!(provider.requested.lock().unwrap().is_empty());
     }
 
     #[test]
