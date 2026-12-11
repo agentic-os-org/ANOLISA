@@ -11,7 +11,7 @@ AI Agent 修改代码、配置或数据文件时，误操作代价高昂。ws-ck
 - 在风险操作前创建 COW 快照
 - 按需回滚到历史检查点
 - 比较检查点之间的差异
-- 通过插件集成自动创建检查点
+- 通过原生插件或 AW 的 ws-ckpt Provider 自动创建检查点
 
 ---
 
@@ -95,6 +95,16 @@ OpenClaw 插件要求 OpenClaw >= 2026.4.24。在 2026.2.13 到 <2026.4.24 的�
 
 ---
 
+## 通过 AW 自动拍快照
+
+通过 AW 启动 Qoder 后，ws-ckpt Provider 可以在 `input.submit` 时拍快照，保存 Qoder
+处理输入前的工作区状态。先安装 ws-ckpt CLI 和守护进程，再按
+[Provider 归档指南](../../../../providers/ws-ckpt/README_zh.md#安装-provider-归档)
+安装 Provider，并用随包模板启动 Qoder。Qoder 发现随包提供的 Skill 后，即可通过它
+绑定工作区并开启自动快照。
+
+---
+
 ## CLI 命令
 
 | 命令 | 说明 |
@@ -103,7 +113,7 @@ OpenClaw 插件要求 OpenClaw >= 2026.4.24。在 2026.2.13 到 <2026.4.24 的�
 | `ws-ckpt checkpoint -w <workspace> [-s <snapshot-id>] [-m <message>] [--metadata <json>]` | 创建新检查点。省略 `-s` 时自动生成快照 ID。 |
 | `ws-ckpt rollback -w <workspace> -s <snapshot> [--preview] [--json]` | 回滚到指定检查点，可选 JSON 输出 |
 | `ws-ckpt rollback -w <workspace> -n <num-ancestors> [--json]` | 回滚 N 个祖先版本 |
-| `ws-ckpt list [-w <workspace>] [--orphans] [--format table\|json] [--limit N] [--cursor TOKEN]` | 列出检查点；默认自动翻页 |
+| `ws-ckpt list [-w <workspace>] [--orphans] [--reverse] [--format table\|json] [--limit N] [--cursor TOKEN]` | 列出检查点；默认自动翻页 |
 | `ws-ckpt diff -w <workspace> -f <from> [-t <to>] [--format text\|json]` | 显示文件变化；省略 `-t` 时与当前工作区比较 |
 | `ws-ckpt delete [-w <workspace>] -s <complete-id> [--force]` | 删除指定检查点 |
 | `ws-ckpt status [-w <workspace>] [--format table\|json]` | 查看工作区状态 |
@@ -137,16 +147,18 @@ OpenClaw 插件要求 OpenClaw >= 2026.4.24。在 2026.2.13 到 <2026.4.24 的�
 ```bash
 ws-ckpt list -w /home/user/projects/my-project --limit 1000 --format json
 ws-ckpt list -w /home/user/projects/my-project --limit 1000 --cursor '<next_cursor>' --format json
+ws-ckpt list -w /home/user/projects/my-project --reverse --limit 20 --format json
 ws-ckpt status -w /home/user/projects/my-project --format json
 ```
 
 `--orphans` 同样使用分页，只返回恢复的 orphan 快照。续翻时必须保持该过滤条件不变。
 
-显式分页的 JSON 是包含 `snapshots` 和 `next_cursor` 的对象。分页按
-`(created_at, workspace_id, snapshot_id)` 升序排列。游标是不透明且带版本的，并绑定
-原始工作区范围和第一页的上界（第一页观察到的最大键，而非当前时间）。上界之后
-的新快照不会混入，位于上界内的并发插入以及
-删除仍可能影响后续页。如需无变更的时点列表，应在遍历期间暂停 checkpoint 和 cleanup。
+显式分页的 JSON 是包含 `snapshots` 和 `next_cursor` 的对象。默认按
+`(created_at, workspace_id, snapshot_id)` 从旧到新排列。加 `--reverse` 可从最新开始，
+使用倒序游标续翻时也要带上该参数。倒序需要更新 CLI 和 daemon。
+不透明游标会绑定工作区范围、顺序和首轮查询在该方向上观察到的末端键。
+超出该边界的新快照不会混入，剩余范围内的并发插入和删除仍可能影响后续页。
+如需无变更的时点列表，应在遍历期间暂停 checkpoint 和 cleanup。
 
 Daemon 在各查询工作区的内存有序索引中直接定位到游标之后，不再每页重新扫描全部快照。
 该顺序在启动时重建，并随快照变化维护；额外内存与快照数量成正比。

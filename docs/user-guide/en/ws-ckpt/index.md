@@ -11,7 +11,7 @@ When AI Agents modify code, configurations, or data files, mistakes can be costl
 - Create COW snapshots before risky operations
 - Roll back to a previous checkpoint when needed
 - Compare differences between checkpoints
-- Auto-checkpoint via plugin integration
+- Auto-checkpoint via native plugins or the AW ws-ckpt Provider
 
 ---
 
@@ -96,6 +96,16 @@ If restart fails after authorization was saved, the installer checks the gateway
 
 ---
 
+## Automatic snapshots with AW
+
+For Qoder launched through AW, the ws-ckpt Provider can take a snapshot on
+`input.submit`, before Qoder handles the input. Install the ws-ckpt CLI and daemon,
+then follow the [Provider archive guide](../../../../providers/ws-ckpt/README.md#install-the-provider-archive)
+to install the Provider and launch Qoder with its template. Once Qoder discovers
+the bundled Skill, use it to bind a workspace and enable automatic snapshots.
+
+---
+
 ## CLI Commands
 
 | Command | Description |
@@ -104,7 +114,7 @@ If restart fails after authorization was saved, the installer checks the gateway
 | `ws-ckpt checkpoint -w <workspace> [-s <snapshot-id>] [-m <message>] [--metadata <json>]` | Create a new checkpoint. Omit `-s` to generate the snapshot ID automatically. |
 | `ws-ckpt rollback -w <workspace> -s <snapshot> [--preview] [--json]` | Restore a workspace to a checkpoint, optionally using JSON output |
 | `ws-ckpt rollback -w <workspace> -n <num-ancestors> [--json]` | Rollback N ancestors |
-| `ws-ckpt list [-w <workspace>] [--orphans] [--format table\|json] [--limit N] [--cursor TOKEN]` | List checkpoints; auto-page by default |
+| `ws-ckpt list [-w <workspace>] [--orphans] [--reverse] [--format table\|json] [--limit N] [--cursor TOKEN]` | List checkpoints; auto-page by default |
 | `ws-ckpt diff -w <workspace> -f <from> [-t <to>] [--format text\|json]` | Show file changes; omit `-t` to compare with the current workspace |
 | `ws-ckpt delete [-w <workspace>] -s <complete-id> [--force]` | Delete a specific checkpoint |
 | `ws-ckpt status [-w <workspace>] [--format table\|json]` | Show current workspace status |
@@ -142,6 +152,7 @@ Use `--limit` or `--cursor` to request exactly one page:
 ```bash
 ws-ckpt list -w /home/user/projects/my-project --limit 1000 --format json
 ws-ckpt list -w /home/user/projects/my-project --limit 1000 --cursor '<next_cursor>' --format json
+ws-ckpt list -w /home/user/projects/my-project --reverse --limit 20 --format json
 ws-ckpt status -w /home/user/projects/my-project --format json
 ```
 
@@ -149,11 +160,13 @@ ws-ckpt status -w /home/user/projects/my-project --format json
 snapshots. Keep this filter unchanged when continuing a cursor.
 
 Explicit-page JSON is an object with `snapshots` and `next_cursor`. Pages sort
-oldest first by `(created_at, workspace_id, snapshot_id)`. A cursor is opaque,
-versioned, scoped to the original workspace query, and carries the first page's
-upper bound, the maximum key observed on the first page (not the current time).
-Inserts newer than that bound do not appear; inserts within the
-bound and deletions can still affect later pages. For a mutation-free,
+oldest first by `(created_at, workspace_id, snapshot_id)` by default. Use `--reverse`
+for newest-first output and repeat it when continuing a reverse cursor.
+This option requires an updated CLI and daemon. The opaque cursor keeps the
+workspace scope, sort direction, and the last key observed in that direction
+when the first page was built. Inserts beyond that bound stay out of the
+traversal. Inserts within the remaining range and deletions can still affect later
+pages. For a mutation-free,
 point-in-time listing, pause checkpoint and cleanup operations during the scan.
 
 The daemon seeks past the cursor in an in-memory ordered index for each queried

@@ -80,7 +80,7 @@ async fn mock_server_handle(mut stream: tokio::net::UnixStream) {
         Request::List { .. } | Request::ListOrphans { .. } => Response::ListOk {
             snapshots: vec![sample_snapshot()],
         },
-        Request::ListPage { .. } => Response::ListPageOk {
+        Request::ListPage { .. } | Request::ListPageReverse { .. } => Response::ListPageOk {
             snapshots: vec![SnapshotListItem::Full(sample_snapshot())],
             next_cursor: Some("opaque-cursor".into()),
         },

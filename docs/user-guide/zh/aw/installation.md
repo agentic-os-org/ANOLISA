@@ -10,7 +10,7 @@
 
 ## 获取安装包
 
-在 [GitHub Releases](https://github.com/agentic-os-org/ANOLISA/releases?q=aw%2Fv) 选择带附件的 `aw/vX.Y.Z`，下载所需的核心包、Provider 包和 `SHA256SUMS`。同一版本还提供三个 Python wheel、三个 npm 包及其源码校验记录。
+在 [GitHub Releases](https://github.com/agentic-os-org/ANOLISA/releases?q=aw%2Fv) 选择带附件的 `aw/vX.Y.Z`，下载所需的核心包、Provider 包和 `SHA256SUMS`。同一版本还提供配套的 SDK wheel、npm 包及其源码校验记录。
 
 使用目标源码提交中[已成功的 AW Integration run](https://github.com/agentic-os-org/ANOLISA/actions/workflows/aw-integration.yml) 的产物，并核对配套
 `SHA256SUMS`。校验和用于发现损坏，不是发布者签名。开发交付入口见
@@ -24,9 +24,11 @@ Linux aarch64 或其他构建环境请按源码构建指南交付。
 | `aw-core` | AW 命令行工具 |
 | `aw-provider-sec-core` | 工具安全检查 Provider |
 | `aw-provider-tokenless` | 工具输出压缩与命令重写 Provider |
+| `aw-provider-ws-ckpt` | 提交输入时创建工作区快照，随包提供 ws-ckpt Skill 和 Qoder 模板 |
 
-Provider 归档只包含桥接程序。Tokenless CLI 与 sec-core CLI/daemon 由后端
-owner 的发行件或原生 core 包安装。
+Provider 归档提供桥接程序及配套资源，后端通过自身发行件或原生 core 包安装。
+使用 ws-ckpt 时，选择 `SHA256SUMS` 中列有 `aw-provider-ws-ckpt` 的发布版本或候选产物，
+也可从源码构建归档。
 
 ## 安装
 
@@ -91,8 +93,9 @@ scope。`aw install` 用于安装本地 Provider bundle。
 接着按[快速入门](index.md#2-生成配置)生成首次配置、启动 Qoder、验证工具调用并停止服务。
 首次运行使用空策略，只需安装 AW core。
 
-启用 Provider 时，使用其扩展 prefix，并按 [Tokenless](tokenless.md) 或
-[安全检查](security.md)提供显式模板与后端路径。
+启用 Provider 时，使用其扩展 prefix，并按 [Tokenless](tokenless.md)、
+[安全检查](security.md)或 [ws-ckpt 工作区快照](../../../../providers/ws-ckpt/README_zh.md#安装-provider-归档)
+提供模板与后端路径。
 其他 Agent 入口见[配置与 Agent 启动](configuration.md)。
 
 完整子命令、参数、默认值及使用约束见 [CLI 命令参考](cli-reference.md)。

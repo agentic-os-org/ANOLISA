@@ -229,7 +229,7 @@ def package_permissions() -> None:
 def check(*, daily: bool = False) -> None:
     """Run the existing contract checks and the gate's own behavior tests."""
     actual = candidate()
-    provider_roots = [REPO / "providers" / name for name in ("agent-sec-core", "tokenless")]
+    provider_roots = [REPO / "providers" / name for name in ("agent-sec-core", "tokenless", "ws-ckpt")]
     for root in [AW, *provider_roots]:
         run(["cargo", "fmt", "--all", "--", "--check"], root)
     selftest()

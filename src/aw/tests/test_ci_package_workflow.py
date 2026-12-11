@@ -74,9 +74,9 @@ class PackageSelectionTests(GateFixture):
                 self.assertEqual(commands, [
                     ["make", "-C", "distribution", "test-aw-packages"],
                     ["make", "-C", "distribution", "aw-packages", *version_args,
-                     "OUTPUT=" + str(output / "packages"), "COMPONENTS=core sec-core tokenless"],
+                     "OUTPUT=" + str(output / "packages"), "COMPONENTS=core sec-core tokenless ws-ckpt"],
                     ["make", "-C", "distribution", "aw-integration-backends",
-                     "BACKENDS=sec-core tokenless"],
+                     "BACKENDS=sec-core tokenless ws-ckpt"],
                 ])
                 self.assertFalse(any("packages_pty" in command for command in commands))
                 self.assertEqual((evidence / provenance.name).read_text(), "{}")
@@ -138,6 +138,60 @@ class PackageSelectionTests(GateFixture):
         target = "aw-cli/test/packages_pty"
         self.assertIn(target, matrix["required_targets"])
         self.assertNotIn(target, matrix["opt_in_targets"])
+
+
+class WsCkptCleanupTests(GateFixture):
+    def test_fixture_deletion_requires_successful_teardown_and_mount_check(self) -> None:
+        script = (AW.parents[1] / "providers/ws-ckpt/tests/btrfs-integration.sh").read_text()
+        cleanup = script.split("\ncleanup() {\n", 1)[1].split("\ntrap cleanup EXIT\n", 1)[0]
+        harness = textwrap.dedent("""
+            set -euo pipefail
+            root=$1
+            mode=$2
+            loop=/dev/test-loop
+            daemon=
+            btrfs_mounted=true
+            private_state=true
+            private_etc=true
+            umount() {
+                case "$mode:$1" in
+                    btrfs_unmount:-R | state_unmount:/var/lib | etc_unmount:/etc) return 1 ;;
+                esac
+            }
+            losetup() { test "$mode" != loop_detach; }
+            findmnt() {
+                case "$mode" in
+                    bad_query) return 1 ;;
+                    root_mount) printf '%s\\n' "$root" ;;
+                    child_mount) printf '%s\\n' "$root/workspace" ;;
+                    *) printf '%s\\n' "$root-other/workspace" ;;
+                esac
+            }
+        """)
+        cases = (
+            ("success", 0, 0), ("test_failed", 17, 17),
+            ("btrfs_unmount", 0, 1), ("state_unmount", 0, 1),
+            ("etc_unmount", 0, 1), ("loop_detach", 0, 1),
+            ("bad_query", 0, 1), ("root_mount", 0, 1), ("child_mount", 0, 1),
+        )
+        command = harness + "cleanup() {\n" + cleanup + '\ntrap cleanup EXIT\nexit "$3"'
+        for mode, original, expected in cases:
+            with self.subTest(mode=mode):
+                fixture = self.root / mode
+                fixture.mkdir()
+                sentinel = fixture / "sentinel"
+                sentinel.write_text("fixture data")
+                result = subprocess.run(
+                    ["bash", "-c", command, "fixture-test", str(fixture), mode, str(original)],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected == 1:
+                    self.assertTrue(sentinel.is_file(), result.stderr)
+                    self.assertEqual(sentinel.read_text(), "fixture data")
+                    self.assertIn(str(fixture), result.stderr)
+                else:
+                    self.assertFalse(fixture.exists())
 
 
 @unittest.skipUnless(sys.platform == "linux", "cgroup and GNU timeout evidence requires Linux")

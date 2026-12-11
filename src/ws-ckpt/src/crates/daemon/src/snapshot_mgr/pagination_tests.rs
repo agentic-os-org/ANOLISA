@@ -67,14 +67,21 @@ impl Fixture {
         limit: usize,
         orphans: bool,
         mut cursor: Option<String>,
+        reverse: bool,
     ) -> Vec<Identity> {
         let mut found = Vec::new();
         // A monotonic traversal must terminate, including when entries disappear.
         for _ in 0..1000 {
-            let response =
-                list_snapshot_page(&self.state, scope, limit, cursor.as_deref(), orphans)
-                    .await
-                    .unwrap();
+            let response = list_snapshot_page(
+                &self.state,
+                scope,
+                limit,
+                cursor.as_deref(),
+                orphans,
+                reverse,
+            )
+            .await
+            .unwrap();
             let Response::ListPageOk {
                 snapshots,
                 next_cursor,
@@ -85,7 +92,11 @@ impl Fixture {
             assert!(snapshots.len() <= limit);
             found.extend(snapshots.iter().map(identity));
             if next_cursor.is_none() {
-                assert!(found.windows(2).all(|pair| pair[0] < pair[1]));
+                assert!(found.windows(2).all(|pair| if reverse {
+                    pair[0] > pair[1]
+                } else {
+                    pair[0] < pair[1]
+                }));
                 return found;
             }
             assert_ne!(next_cursor, cursor, "a continuation must advance");
@@ -152,9 +163,14 @@ async fn complete_walk_matches_sorted_index_with_ties_scopes_and_orphans() {
                 let expected = fx.expected(scope, orphans).await;
                 for limit in [1, 17, 1000] {
                     assert_eq!(
-                        fx.walk(scope, limit, orphans, None).await,
+                        fx.walk(scope, limit, orphans, None, false).await,
                         expected,
                         "scope={scope:?}, limit={limit}, orphans={orphans}, tied={all_same_timestamp}"
+                    );
+                    assert_eq!(
+                        fx.walk(scope, limit, orphans, None, true).await,
+                        expected.iter().rev().cloned().collect::<Vec<_>>(),
+                        "reverse: scope={scope:?}, limit={limit}, orphans={orphans}, tied={all_same_timestamp}"
                     );
                 }
             }
@@ -174,7 +190,7 @@ async fn continuation_observes_live_changes_within_its_original_bounds() {
                 .collect(),
         );
     }
-    let first = list_snapshot_page(&fx.state, None, 3, None, false)
+    let first = list_snapshot_page(&fx.state, None, 3, None, false, false)
         .await
         .unwrap();
     let Response::ListPageOk {
@@ -222,10 +238,58 @@ async fn continuation_observes_live_changes_within_its_original_bounds() {
         .collect::<Vec<_>>();
     for limit in [1, 3, 1000] {
         assert_eq!(
-            fx.walk(None, limit, false, Some(cursor.clone())).await,
+            fx.walk(None, limit, false, Some(cursor.clone()), false)
+                .await,
             expected
         );
     }
+}
+
+#[tokio::test]
+async fn reverse_cursor_preserves_sort_direction_and_initial_lower_bound() {
+    let fx = Fixture::new();
+    let now = Utc::now();
+    fx.register(
+        "ws-a",
+        vec![
+            ("oldest".into(), meta(now), false),
+            ("middle".into(), meta(now + Duration::seconds(1)), false),
+            ("newest".into(), meta(now + Duration::seconds(2)), false),
+        ],
+    );
+    let first = list_snapshot_page(&fx.state, None, 1, None, false, true)
+        .await
+        .unwrap();
+    let Response::ListPageOk {
+        snapshots,
+        next_cursor: Some(cursor),
+    } = first
+    else {
+        panic!("expected a reverse continuation");
+    };
+    assert_eq!(identity(&snapshots[0]).2, "newest");
+    let mismatch = list_snapshot_page(&fx.state, None, 1, Some(&cursor), false, false)
+        .await
+        .unwrap();
+    assert!(
+        matches!(mismatch, Response::Error { message, .. } if message.contains("sort direction"))
+    );
+
+    let workspace = fx.state.get_by_wsid("ws-a").unwrap();
+    {
+        let mut workspace = workspace.write().await;
+        workspace.insert_snapshot("later".into(), meta(now + Duration::seconds(3)));
+        workspace.insert_snapshot("earlier".into(), meta(now - Duration::seconds(1)));
+        workspace.insert_snapshot("in-range".into(), meta(now + Duration::milliseconds(500)));
+    }
+    let remaining = fx.walk(None, 1, false, Some(cursor), true).await;
+    assert_eq!(
+        remaining
+            .iter()
+            .map(|(_, _, id)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["middle", "in-range", "oldest"]
+    );
 }
 
 #[tokio::test]
@@ -254,7 +318,7 @@ async fn replacing_an_index_updates_same_count_membership_timestamps_and_orphans
     for scope in [None, Some("ws-a")] {
         for orphans in [false, true] {
             assert_eq!(
-                fx.walk(scope, 1, orphans, None).await,
+                fx.walk(scope, 1, orphans, None, false).await,
                 fx.expected(scope, orphans).await
             );
         }

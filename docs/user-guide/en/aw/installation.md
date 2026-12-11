@@ -11,7 +11,7 @@ baseline. For other Agents, see [Configuration and Agent launch](configuration.m
 
 ## Get a package
 
-For a published `aw/vX.Y.Z` with release assets, download the core or Provider archives and `SHA256SUMS` from [GitHub Releases](https://github.com/agentic-os-org/ANOLISA/releases?q=aw%2Fv). The same release contains three Python wheels, three npm packages and their source receipt.
+For a published `aw/vX.Y.Z` with release assets, download the core or Provider archives and `SHA256SUMS` from [GitHub Releases](https://github.com/agentic-os-org/ANOLISA/releases?q=aw%2Fv). The release also contains matching SDK wheels, npm packages and their source receipt.
 
 Use artifacts from a [successful AW Integration run](https://github.com/agentic-os-org/ANOLISA/actions/workflows/aw-integration.yml) for the intended
 source commit. Check the matching `SHA256SUMS`; checksums detect corruption and
@@ -26,9 +26,11 @@ For Linux aarch64 or a different build environment, follow the source build guid
 | `aw-core` | AW command-line tool |
 | `aw-provider-sec-core` | Tool safety checks Provider |
 | `aw-provider-tokenless` | Tool output compression and command rewriting Provider |
+| `aw-provider-ws-ckpt` | Workspace snapshots on input submission, with the ws-ckpt Skill and Qoder template |
 
-Provider archives contain bridge programs only. Install the Tokenless CLI and the
-sec-core CLI/daemon from their backend owner's release or native core package.
+Provider archives ship the bridge and its resources. Install the backend through
+its own release or native core package. For ws-ckpt, use a release or candidate
+whose `SHA256SUMS` lists `aw-provider-ws-ckpt`, or build the archive from source.
 
 ## Install
 
@@ -95,8 +97,9 @@ Continue with [Quickstart](index.md#2-create-configuration) to generate your fir
 configuration, launch Qoder, verify a tool call and stop the service. The first
 run uses an empty policy and needs only AW core.
 
-To enable a Provider, use its extension prefix and explicit template/backend
-paths from [Tokenless](tokenless.md) or [security checks](security.md).
+To enable a Provider, use its extension prefix and the template and backend paths
+in [Tokenless](tokenless.md), [security checks](security.md), or
+[workspace snapshots with ws-ckpt](../../../../providers/ws-ckpt/README.md#install-the-provider-archive).
 Other Agent entrypoints are described in [configuration and launch](configuration.md).
 
 See the [CLI reference](cli-reference.md) for the complete subcommand and option
