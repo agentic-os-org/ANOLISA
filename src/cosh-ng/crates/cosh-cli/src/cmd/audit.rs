@@ -327,7 +327,7 @@ fn run_check(args: CheckArgs, distro: &Distro, start: Instant) -> i32 {
         }
         BuiltAction::Malformed(msg) => print_failure(
             CoshError::new(ErrorCode::AuditActionMalformed, msg, "audit")
-                .with_hint("see `cosh audit check --help` for valid argument combinations"),
+                .with_hint("see `cosh-cli audit check --help` for valid argument combinations"),
             build_meta("audit", distro, start, false),
         ),
     }

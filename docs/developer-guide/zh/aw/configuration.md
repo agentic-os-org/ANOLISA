@@ -64,7 +64,7 @@ ProfileSource 需要在工具执行后的切点声明结果替换能力。
 
 Provider 将 `capabilities.json` 安装到 `share/aw/providers/<provider>/`。
 清单声明支持的模式、工具类别、事件与操作的绑定及私有配置。初始化将清单写入部署快照，
-后续编译可离线进行。仅依赖工具标识和输出的 `tool.after` 绑定可声明 `optional_tool_input: true`。当所有结果步骤都支持省略参数，且没有前置或权限步骤时，Hermes、Pi 和 DeepSeek Harness 将超过 256 KiB 的回调参数投影替换为 `{"aw_input_omitted":true}`。原生工具仍收到完整参数。更新部署快照后，新清单声明生效。编译器按框架 Shell 方言填充模板中的 `$shell_tools` 和 `$input_pointer`。
+后续编译可离线进行。仅依赖工具标识和输出的 `tool.after` 绑定可声明 `optional_tool_input: true`。当所有结果步骤都支持省略参数，且没有前置或权限步骤时，Hermes、Pi、DeepSeek Harness 和 Qoder SDK 将超过 256 KiB 的回调参数投影替换为 `{"aw_input_omitted":true}`。原生工具仍收到完整参数。更新部署快照后，新清单声明生效。编译器按框架 Shell 方言填充模板中的 `$shell_tools` 和 `$input_pointer`。
 本地 Shell Hook 按工具名匹配。只有共享的 Provider 模板需要为同一工具名指定唯一参数路径时，
 各目标才需要使用相同路径。
 

@@ -76,19 +76,53 @@ class HookRegistry:
 
 
 class StreamGate:
-    """Keep strict output out of every native subscriber until final adoption."""
+    """Hold selected chunks back from native subscribers until final adoption."""
 
-    def __init__(self, native, strict):
+    def __init__(self, native, buffer_output):
         self.native = native
-        self.strict = strict
+        self.buffer_output = buffer_output
 
     async def append(self, chunk):
-        if not self.strict:
+        if not self.buffer_output:
             await self.native.append(chunk)
 
     async def close(self):
         # The outer owner closes the real stream after Hooks and cleanup.
         pass
+
+
+class PublishedEntry:
+    """Live Coordinator lookup with a publication-aware output stream."""
+
+    def __init__(self, entry):
+        object.__setattr__(self, "_entry", entry)
+        object.__setattr__(self, "stream", PublishedStream(entry.stream))
+
+    def __getattr__(self, name):
+        return getattr(self._entry, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._entry, name, value)
+
+
+class PublishedStream:
+    """Read native chunks, then wait for the public result or its removal."""
+
+    def __init__(self, native):
+        self.native = native
+        self.published = asyncio.Event()
+
+    def __getattr__(self, name):
+        return getattr(self.native, name)
+
+    @property
+    def is_closed(self):
+        return self.published.is_set()
+
+    async def subscribe(self):
+        async for chunk in self.native.subscribe():
+            yield chunk
+        await self.published.wait()
 
 
 def bind_toolkit(agent):
@@ -238,7 +272,8 @@ def bind_agent(agent):
 def bind_coordinator(coordinator):
     if getattr(coordinator, "_aw_resident_bound", False):
         return
-    names = ("execute", "_run_tool_with_hooks", "_supervise", "_begin_offload", "_finalize_completed", "shutdown")
+    names = ("execute", "get", "_run_tool_with_hooks", "_supervise",
+             "_begin_offload", "_finalize_completed", "shutdown")
     original = {name: getattr(coordinator, name, None) for name in names}
     if not all(callable(method) for method in original.values()):
         raise ResidentFailure("AW requires the native Coordinator lifecycle seams")
@@ -248,6 +283,23 @@ def bind_coordinator(coordinator):
     supervisors = set()
     pending_results = {}
     offload_drains = {}
+
+    def get(self, tool_call_id):
+        entry = original["get"](tool_call_id)
+        if entry is None or self._entries.get(tool_call_id) is not entry:
+            return entry
+        if not hasattr(entry, "_aw_output"):
+            entry._aw_output = PublishedEntry(entry)
+        return entry._aw_output
+
+    def finish_output(entry):
+        # Native finalization moves successful entries to the completed cache.
+        tool_call_id = entry.ctx.tool_call_id
+        if coordinator._entries.get(tool_call_id) is entry:
+            coordinator._entries.pop(tool_call_id)
+        view = vars(entry).pop("_aw_output", None)
+        if view is not None:
+            view.stream.published.set()
 
     def protect_callback(callback):
         @wraps(callback)
@@ -285,17 +337,17 @@ def bind_coordinator(coordinator):
             try:
                 await settle(call.close_coordinator(), stage="coordinator_close")
             finally:
-                if not call.offloaded and call.native_done:
+                if not call.offloaded and call.entry is not None:
                     pending_results.pop(call.identity, None)
+                    finish_output(call.entry)
 
     async def run(self, next_handler, tool_call, entry):
         call = current_call.get()
         if call is None:
             raise ResidentFailure("AW native execution has no dispatch identity")
         call.entry = entry
-        strict = call.owner.withhold(tool_call)
         private = replace(entry, final_response=entry.final_response.model_copy(deep=True),
-                          stream=StreamGate(entry.stream, strict))
+                          stream=StreamGate(entry.stream, call.buffer_output))
 
         def rejected_response():
             return ToolResponse(id=call.call.id, state=ToolResultState.ERROR, content=[
@@ -486,8 +538,7 @@ def bind_coordinator(coordinator):
                 if call is not None:
                     pending_results.pop(call.identity, None)
                     offload_drains.pop(call.identity, None)
-                    if call.failure and self._entries.get(entry.ctx.tool_call_id) is entry:
-                        self._entries.pop(entry.ctx.tool_call_id)
+                    finish_output(entry)
                     call.background_done = True
                 if call is not None and call.native_done and call.foreground_done:
                     await settle(call.owner.retire(call), stage="invocation_retire")
@@ -504,7 +555,7 @@ def bind_coordinator(coordinator):
                 await asyncio.gather(*tasks, return_exceptions=True)
         await settle(drain(), timeout=10, stage="coordinator_shutdown")
 
-    for name, method in (("execute", execute), ("_run_tool_with_hooks", run), ("_begin_offload", offload),
+    for name, method in (("execute", execute), ("get", get), ("_run_tool_with_hooks", run), ("_begin_offload", offload),
                          ("_finalize_completed", finalize), ("_supervise", supervise),
                          ("shutdown", shutdown)):
         setattr(coordinator, name, MethodType(method, coordinator))

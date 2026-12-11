@@ -110,7 +110,9 @@ pub(super) fn invoke_bound(
                 )
             })
         };
-        if input.len() > aw_provider::MAX_MESSAGE_BYTES
+        if event == "tool.after"
+            && !plan.observe
+            && input.len() > aw_provider::MAX_MESSAGE_BYTES
             && !plan.groups.is_empty()
             && !plan.groups.iter().flatten().any(selected)
         {

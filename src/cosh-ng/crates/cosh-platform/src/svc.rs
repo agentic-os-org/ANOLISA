@@ -92,7 +92,7 @@ pub fn svc_action(name: &str, action: &str, dry_run: bool) -> Result<SvcActionRe
         };
         return Err(CoshError::new(code, stderr.trim().to_string(), "svc")
             .recoverable(true)
-            .with_hint(format!("Check logs with 'cosh svc status {}'", name)));
+            .with_hint(svc_status_hint(name)));
     }
 
     // Get new state after action
@@ -240,7 +240,7 @@ fn load_service_properties(
             format!("Service '{}' not found", name),
             "svc",
         )
-        .with_hint("Try 'cosh svc list' to see available services"));
+        .with_hint(SVC_LIST_HINT));
     }
 
     let props = parse_systemctl_show(&String::from_utf8_lossy(&output.stdout));
@@ -253,7 +253,7 @@ fn load_service_properties(
             format!("Service '{}' not found (unit not loaded)", name),
             "svc",
         )
-        .with_hint("Try 'cosh svc list' to see available services"));
+        .with_hint(SVC_LIST_HINT));
     }
 
     Ok(props)
@@ -325,9 +325,26 @@ fn fetch_journal_lines(unit: &str, count: usize) -> Vec<String> {
     }
 }
 
+// Recovery hints name the `cosh-cli` binary; `cosh svc ...` would run bash
+// with `svc` as a script path.
+fn svc_status_hint(name: &str) -> String {
+    format!("Check logs with 'cosh-cli svc status {name}'")
+}
+
+const SVC_LIST_HINT: &str = "Try 'cosh-cli svc list' to see available services";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_svc_hints_name_the_cosh_cli_binary() {
+        assert_eq!(
+            svc_status_hint("nginx"),
+            "Check logs with 'cosh-cli svc status nginx'"
+        );
+        assert!(SVC_LIST_HINT.contains("'cosh-cli svc list'"));
+    }
 
     // --- parse_systemctl_show tests ---
 

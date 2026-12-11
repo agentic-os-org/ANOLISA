@@ -56,6 +56,17 @@ def observe_command(command, native, timeout):
                                           native["hook_event_name"], type(error).__name__)
 
 
+def managed_tool_plans(launch):
+    """A primed Gateway executes the admitted CLI request in a separate process."""
+    if not launch.get("reloadable"):
+        return {}
+    reply = subprocess.run([launch["binary"], "bridge", "--adapter", "hermes",
+                            "--binding", launch["binding"], "--gateway-scope", "tool-plans"],
+                           capture_output=True, check=True, timeout=5)
+    plans = json.loads(reply.stdout)
+    return {"before_plan": plans["before_plan"], "result_plan": plans["result_plan"]}
+
+
 class GatewayLifecycle:
     """Map physical session callbacks to the launch or workspace that admitted the turn."""
 

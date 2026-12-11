@@ -41,9 +41,8 @@ pub fn callback_steps<'a>(
     selected
 }
 
-// Shadows need an open event but never grant enforcement authority.
-// All steps share the event filter. Carry their union on one callback.
-pub(super) fn shadow_tools(
+/// Union of shadow tool selectors attached to an event's first admitted callback.
+pub fn shadow_tools(
     document: &Value,
     steps: &[AdmittedStep],
     first: &AdmittedStep,

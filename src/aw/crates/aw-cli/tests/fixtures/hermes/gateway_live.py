@@ -423,6 +423,7 @@ def main() -> None:
                 checked([base[0], "run", *base[1:], "--", "--oneshot", "--quiet",
                          "--max-turns", "4", "--run-budget", "60", "--toolsets", "terminal",
                          "--query", "Use the terminal tool once."], "chat", 180)
+                checked([str(args.hermes), "gateway", "stop"], "stop-before-denied", 30)
                 checked([base[0], "run", *base[1:], "--", "--oneshot", "--quiet",
                          "--max-turns", "4", "--run-budget", "60", "--toolsets", "terminal",
                          "--query", "Use the terminal tool once for AW_DENY_TEST."], "chat-denied", 180)

@@ -99,6 +99,9 @@ pub struct Plan {
     /// Hermes source guard action for the active Skill checker, absent when disabled.
     #[serde(default)]
     pub skill_check: Option<String>,
+    /// Deferred shadow selectors for tool events that still need an open callback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<Value>,
 }
 
 /// Check the reusable native entrypoint; runtime bridges verify its protocol.
@@ -302,8 +305,17 @@ pub fn plan(document: &Value, target: &str, steps: &[AdmittedStep], event: &str)
             }
             RouteError::UnsupportedSkillCheck => error.to_string(),
         })?;
-    let project_result = event == "tool.after"
-        && profile(adapter).is_some_and(|p| p.reload_selection != ReloadSelection::None);
+    let selection = profile(adapter).map_or(ReloadSelection::None, |p| p.reload_selection);
+    let project_before = event == "tool.before" && selection == ReloadSelection::Step;
+    let project_tools =
+        (event == "tool.after" && selection != ReloadSelection::None) || project_before;
+    let shadow = project_before
+        .then(|| aw_core::routes::callback_steps(document, steps, event))
+        .and_then(|chosen| {
+            chosen
+                .first()
+                .and_then(|first| aw_core::routes::shadow_tools(document, steps, first))
+        });
     Ok(Plan {
         optional_tool_input: aw_core::routes::optional_tool_input(document, steps, event),
         budget_ms: scheduled.budget_ms,
@@ -317,7 +329,7 @@ pub fn plan(document: &Value, target: &str, steps: &[AdmittedStep], event: &str)
                         result_policy: steps
                             .iter()
                             .find(|admitted| {
-                                project_result
+                                project_tools
                                     && admitted.event == event
                                     && admitted.step_id == step.id
                             })
@@ -333,6 +345,7 @@ pub fn plan(document: &Value, target: &str, steps: &[AdmittedStep], event: &str)
             && (matches!(adapter, "qwenpaw" | "qoder-sdk")
                 || adapter::observation_enabled(document, target)),
         skill_check: scheduled.skill_check,
+        shadow,
     })
 }
 

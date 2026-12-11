@@ -328,6 +328,24 @@ fn test_audit_help() {
     assert!(stdout.contains("policy"));
 }
 
+// --- audit check: malformed input hint ---
+
+#[test]
+fn test_audit_check_without_action_hints_at_cosh_cli_help() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let audit_log = sandbox.path().join("audit.jsonl");
+    let output = cosh_bin_with_audit_sandbox(&audit_log)
+        .args(["audit", "check"])
+        .output()
+        .unwrap();
+    let json = assert_audit_failure(&output);
+    assert_eq!(json["error"]["code"], "AuditActionMalformed");
+    assert_eq!(
+        json["error"]["hint"],
+        "see `cosh-cli audit check --help` for valid argument combinations"
+    );
+}
+
 // --- audit check: envelope shape & decision payload ---
 
 #[test]

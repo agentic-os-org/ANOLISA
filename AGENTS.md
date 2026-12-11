@@ -210,12 +210,13 @@ Three invariants repeated here:
 
 > **MANDATORY**: Ownership-signal precedence, Draft PR (`isDraft=true`) vs.
 > ready-for-review PR (`isDraft=false`) semantics, claim inactivity cadence,
-> competing PR resolution, and standalone PR handling are defined in
+> competing PR resolution, unaddressed review feedback takeover, and
+> standalone PR handling are defined in
 > [`specs/issue-claim-and-pr-lifecycle.md`](specs/issue-claim-and-pr-lifecycle.md).
 > GitHub workflow mechanics for `/claim` and `/unclaim` are documented in
 > [`.github/TRIAGE.md`](.github/TRIAGE.md).
 
-Four invariants keep agents from conflicting across components or with PR
+Five invariants keep agents from conflicting across components or with PR
 authors:
 
 - **Check all active locks before implementing**: inspect trusted
@@ -230,14 +231,22 @@ authors:
   resolved or closed as not planned, superseded **non-draft** competing PRs
   must be closed with a polite note linking the resolution; lingering
   unconverted **Draft PRs** do not block closing the issue.
-- **Assist another contributor's PR only when authorized**: follow [lifecycle rules §7](specs/issue-claim-and-pr-lifecycle.md#7-mandatory-rules-for-ai-agents-and-automation)
+- **Assist another contributor's PR only when authorized**: follow
+  [lifecycle rules §8](specs/issue-claim-and-pr-lifecycle.md#8-mandatory-rules-for-ai-agents-and-automation)
   and the [maintainer assistance scope](CONTRIBUTING.md#maintainer-assistance).
   When assisting another contributor's PR, a review request authorizes
   diagnosis and recommendations only; CI retries, PR metadata edits, and
   source-branch updates require explicit direction from an authorized
-  maintainer and the relevant permissions. Branch rewrites MUST use an explicit
+  maintainer and the relevant permissions, except for adding fix commits under
+  [lifecycle rules §6](specs/issue-claim-and-pr-lifecycle.md#6-unaddressed-review-feedback-on-a-ready-pr).
+  Branch rewrites MUST use an explicit
   lease tied to the reviewed head SHA. The authorization and lease requirements
   apply only when assisting another contributor's PR; authors directing their
   own agents on their own PR remain subject to all other repository
   requirements.
+- **Do not treat silence as abandonment**: an unaddressed review finding keeps
+  the PR in flight. Do not push commits to another contributor's branch or
+  start a replacement implementation until [lifecycle rules §6](specs/issue-claim-and-pr-lifecycle.md#6-unaddressed-review-feedback-on-a-ready-pr)
+  allows it. Apply §6's author-activity and status-only reply rules to decide
+  when to stop a takeover.
 

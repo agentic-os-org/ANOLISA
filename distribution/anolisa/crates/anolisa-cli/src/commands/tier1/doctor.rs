@@ -101,6 +101,9 @@ struct DoctorComponent {
     scope: String,
     #[serde(skip)]
     remediation_scope: StateScope,
+    // Retain the source root for commands without extending the JSON schema.
+    #[serde(skip)]
+    remediation_prefix: Option<PathBuf>,
     active: bool,
     mutable_by_current_invocation: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -252,6 +255,7 @@ enum DoctorJournalScan {
 
 struct DoctorJournalRoot {
     scope: StateScope,
+    prefix: Option<PathBuf>,
     state_path: String,
     journal_dir: String,
     scan: DoctorJournalScan,
@@ -871,6 +875,8 @@ fn diagnose_component(
             },
         ),
         remediation_scope,
+        remediation_prefix: (remediation_scope == StateScope::System)
+            .then(|| probe_ctx.layout.prefix.clone()),
         active: visibility.is_some_and(|metadata| metadata.active),
         mutable_by_current_invocation: visibility
             .is_some_and(|metadata| metadata.mutable_by_current_invocation),
@@ -932,6 +938,7 @@ fn add_state_finding(status: &str, out: &mut DoctorComponent) {
             ));
             out.fix_plan.push(component_suggestion(
                 out.remediation_scope,
+                out.remediation_prefix.as_deref(),
                 "install_component",
                 "install",
                 &out.name,
@@ -1039,6 +1046,7 @@ fn add_health_entry(
     ));
     out.fix_plan.extend(suggestions_for_health(
         out.remediation_scope,
+        out.remediation_prefix.as_deref(),
         &out.name,
         &entry.name,
         &entry.status,
@@ -1074,6 +1082,7 @@ fn add_manifest_warning(
             .is_some_and(|path| owned_file_damage_matches(object, layout, |owned| owned == path));
         lifecycle_recovery_suggestions(
             out.remediation_scope,
+            out.remediation_prefix.as_deref(),
             &out.name,
             object,
             RecoveryNeed::ArtifactDamage { repairable },
@@ -1455,6 +1464,7 @@ fn add_service_ref(
             ));
             out.fix_plan.push(component_suggestion(
                 out.remediation_scope,
+                out.remediation_prefix.as_deref(),
                 "inspect_logs",
                 "logs",
                 &out.name,
@@ -1492,6 +1502,7 @@ fn add_service_ref_outcome(
             ));
             out.fix_plan.push(component_suggestion(
                 out.remediation_scope,
+                out.remediation_prefix.as_deref(),
                 "inspect_logs",
                 "logs",
                 &out.name,
@@ -1512,6 +1523,7 @@ fn add_service_ref_outcome(
             });
             out.fix_plan.extend(lifecycle_recovery_suggestions(
                 out.remediation_scope,
+                out.remediation_prefix.as_deref(),
                 &out.name,
                 Some(object),
                 RecoveryNeed::ArtifactDamage { repairable },
@@ -1528,6 +1540,7 @@ fn add_service_ref_outcome(
             ));
             out.fix_plan.push(component_suggestion(
                 out.remediation_scope,
+                out.remediation_prefix.as_deref(),
                 "restart_component",
                 "restart",
                 &out.name,
@@ -1535,6 +1548,7 @@ fn add_service_ref_outcome(
             ));
             out.fix_plan.push(component_suggestion(
                 out.remediation_scope,
+                out.remediation_prefix.as_deref(),
                 "inspect_logs",
                 "logs",
                 &out.name,
@@ -1623,6 +1637,7 @@ fn add_check_outcome(
             ));
             out.fix_plan.extend(suggestions_for_structured_health(
                 out.remediation_scope,
+                out.remediation_prefix.as_deref(),
                 component,
                 object,
                 layout,
@@ -1826,6 +1841,7 @@ fn add_rpm_drift(
         ));
         out.fix_plan.push(component_suggestion(
             out.remediation_scope,
+            out.remediation_prefix.as_deref(),
             "repair_state",
             "repair",
             &out.name,
@@ -1854,6 +1870,7 @@ fn add_rpm_drift(
             ));
             out.fix_plan.push(component_suggestion(
                 out.remediation_scope,
+                out.remediation_prefix.as_deref(),
                 "repair_state",
                 "repair",
                 &out.name,
@@ -1880,6 +1897,7 @@ fn add_rpm_drift(
             ));
             out.fix_plan.extend(lifecycle_recovery_suggestions(
                 out.remediation_scope,
+                out.remediation_prefix.as_deref(),
                 &out.name,
                 Some(object),
                 RecoveryNeed::DelegatedPackageMissing,
@@ -1910,7 +1928,12 @@ fn scan_journal_roots(view: &StateView) -> Vec<DoctorJournalRoot> {
         }
         let journal_dir = rpm_install::journal_dir(&root.layout);
         let evidence = JournalEvidence::new(&journal_dir, &root.state.operations);
-        roots.push(scan_journal_root(root.scope, state_path, evidence));
+        roots.push(scan_journal_root(
+            root.scope,
+            (root.scope == StateScope::System).then(|| root.layout.prefix.clone()),
+            state_path,
+            evidence,
+        ));
     }
 
     // A state file can be unavailable while its journal directory remains
@@ -1922,7 +1945,12 @@ fn scan_journal_roots(view: &StateView) -> Vec<DoctorJournalRoot> {
         }
         let journal_dir = journal_dir_for_state_path(&root.state_path);
         let evidence = JournalEvidence::new(&journal_dir, &[]);
-        roots.push(scan_journal_root(root.scope, state_path, evidence));
+        roots.push(scan_journal_root(
+            root.scope,
+            root.prefix.clone(),
+            state_path,
+            evidence,
+        ));
     }
 
     roots
@@ -1930,6 +1958,7 @@ fn scan_journal_roots(view: &StateView) -> Vec<DoctorJournalRoot> {
 
 fn scan_journal_root(
     scope: StateScope,
+    prefix: Option<PathBuf>,
     state_path: String,
     evidence: JournalEvidence<'_>,
 ) -> DoctorJournalRoot {
@@ -1945,6 +1974,7 @@ fn scan_journal_root(
     };
     DoctorJournalRoot {
         scope,
+        prefix,
         state_path,
         journal_dir: journal_dir_text,
         scan,
@@ -2086,6 +2116,7 @@ fn apply_component_journal_guard(
     ));
     out.fix_plan.push(component_suggestion(
         out.remediation_scope,
+        out.remediation_prefix.as_deref(),
         "repair_component",
         "repair",
         &out.name,
@@ -2147,6 +2178,7 @@ fn collect_root_recovery(
                     ));
                     fix_plan.push(component_suggestion(
                         root.scope,
+                        root.prefix.as_deref(),
                         "repair_component",
                         "repair",
                         subject,
@@ -2446,6 +2478,7 @@ fn severity_for_health_status(status: &str) -> Option<FindingSeverity> {
 
 fn suggestions_for_health(
     remediation_scope: StateScope,
+    remediation_prefix: Option<&Path>,
     component: &str,
     check_name: &str,
     status: &str,
@@ -2459,6 +2492,7 @@ fn suggestions_for_health(
             });
             lifecycle_recovery_suggestions(
                 remediation_scope,
+                remediation_prefix,
                 component,
                 object,
                 RecoveryNeed::ArtifactDamage { repairable },
@@ -2468,6 +2502,7 @@ fn suggestions_for_health(
         "command_failed" | "command_error" | "probe_error" | "timeout" => {
             vec![component_suggestion(
                 remediation_scope,
+                remediation_prefix,
                 "inspect_logs",
                 "logs",
                 component,
@@ -2490,6 +2525,7 @@ fn suggestions_for_health(
 
 fn suggestions_for_structured_health(
     remediation_scope: StateScope,
+    remediation_prefix: Option<&Path>,
     component: &str,
     object: &Installation,
     layout: &FsLayout,
@@ -2505,6 +2541,7 @@ fn suggestions_for_structured_health(
             owned_file_damage_matches(Some(object), layout, |owned| owned == Path::new(path));
         lifecycle_recovery_suggestions(
             remediation_scope,
+            remediation_prefix,
             component,
             Some(object),
             RecoveryNeed::ArtifactDamage { repairable },
@@ -2513,6 +2550,7 @@ fn suggestions_for_structured_health(
     } else {
         vec![component_suggestion(
             remediation_scope,
+            remediation_prefix,
             "inspect_logs",
             "logs",
             component,
@@ -2554,6 +2592,7 @@ fn owned_file_damage_matches(
 /// execute for the record's authority class.
 fn lifecycle_recovery_suggestions(
     remediation_scope: StateScope,
+    remediation_prefix: Option<&Path>,
     component: &str,
     object: Option<&Installation>,
     need: RecoveryNeed,
@@ -2563,6 +2602,7 @@ fn lifecycle_recovery_suggestions(
     match object.map(|object| &object.binding) {
         None => vec![component_suggestion(
             remediation_scope,
+            remediation_prefix,
             "install_component",
             "install",
             component,
@@ -2571,6 +2611,7 @@ fn lifecycle_recovery_suggestions(
         Some(ProviderBinding::Owned { .. }) => match need {
             RecoveryNeed::ArtifactDamage { repairable: true } => vec![component_suggestion(
                 remediation_scope,
+                remediation_prefix,
                 "repair_component",
                 "repair",
                 component,
@@ -2588,6 +2629,7 @@ fn lifecycle_recovery_suggestions(
         }) if need == RecoveryNeed::DelegatedPackageMissing => {
             vec![component_suggestion(
                 remediation_scope,
+                remediation_prefix,
                 "repair_component",
                 "repair",
                 component,
@@ -2600,6 +2642,7 @@ fn lifecycle_recovery_suggestions(
             vec![
                 component_suggestion(
                     remediation_scope,
+                    remediation_prefix,
                     "forget_state",
                     "forget",
                     component,
@@ -2607,6 +2650,7 @@ fn lifecycle_recovery_suggestions(
                 ),
                 component_suggestion(
                     remediation_scope,
+                    remediation_prefix,
                     "install_component",
                     "install",
                     component,
@@ -2643,6 +2687,7 @@ fn suggestion_for_dependency(kind: DependencyKind, remediation: &str) -> FixSugg
 
 fn component_suggestion(
     scope: StateScope,
+    prefix: Option<&Path>,
     action: impl Into<String>,
     operation: &str,
     component: &str,
@@ -2655,7 +2700,7 @@ fn component_suggestion(
     suggestion(
         action,
         Some(common::scoped_component_command_for_mode(
-            mode, operation, component,
+            mode, operation, component, prefix,
         )),
         reason,
     )
@@ -2893,6 +2938,7 @@ mod tests {
             status: "ok".to_string(),
             scope: "system".to_string(),
             remediation_scope: StateScope::System,
+            remediation_prefix: None,
             active: true,
             mutable_by_current_invocation: true,
             shadowed_by: None,
@@ -3182,7 +3228,9 @@ mod tests {
                 .iter()
                 .find(|fix| fix.action == "repair_state")
                 .and_then(|fix| fix.command.as_deref()),
-            Some("sudo anolisa --install-mode system repair agentsight")
+            Some(
+                "sudo anolisa --install-mode system repair agentsight --prefix '/tmp/anolisa-system'"
+            )
         );
     }
 
@@ -3203,6 +3251,8 @@ mod tests {
         assert!(!payload.components[1].active);
         assert_eq!(payload.components[1].shadowed_by.as_deref(), Some("user"));
         assert!(!payload.components[1].mutable_by_current_invocation);
+        let json = serde_json::to_value(&payload.components[1]).expect("component JSON");
+        assert!(json.get("remediation_prefix").is_none());
         assert_eq!(
             payload.components[0]
                 .fix_plan
@@ -3217,7 +3267,9 @@ mod tests {
                 .iter()
                 .find(|fix| fix.action == "repair_state")
                 .and_then(|fix| fix.command.as_deref()),
-            Some("sudo anolisa --install-mode system repair agentsight")
+            Some(
+                "sudo anolisa --install-mode system repair agentsight --prefix '/tmp/anolisa-system'"
+            )
         );
     }
 
@@ -3604,7 +3656,9 @@ package = "tokenless-runtime"
                 .iter()
                 .find(|fix| fix.action == "repair_state")
                 .and_then(|fix| fix.command.as_deref()),
-            Some("sudo anolisa --install-mode system repair system-tool")
+            Some(
+                "sudo anolisa --install-mode system repair system-tool --prefix '/tmp/anolisa-system'"
+            )
         );
     }
 
@@ -3823,6 +3877,7 @@ package = "tokenless-runtime"
         component.mutable_by_current_invocation = false;
         component.fix_plan.push(component_suggestion(
             component.remediation_scope,
+            component.remediation_prefix.as_deref(),
             "repair_state",
             "repair",
             &component.name,
@@ -3914,6 +3969,7 @@ package = "tokenless-runtime"
 
         let suggestions = suggestions_for_health(
             StateScope::System,
+            None,
             "agentsight",
             &format!("integrity:{}", binary.display()),
             "mode_mismatch",
@@ -3935,6 +3991,7 @@ package = "tokenless-runtime"
         };
         let suggestions = suggestions_for_structured_health(
             StateScope::System,
+            None,
             "agentsight",
             &object,
             &layout,
@@ -4135,6 +4192,10 @@ package = "tokenless-runtime"
                         expected_finding.into_iter().collect::<Vec<_>>()
                     );
                     if code == 1 {
+                        let expected = format!(
+                            "sudo anolisa --install-mode system logs service-tool --prefix '{}'",
+                            view.writable.layout.prefix.display(),
+                        );
                         let detail = "systemctl is-active service-tool.service exited with status 1: Failed to connect to bus: Host is down";
                         assert_eq!(health.detail.as_deref(), Some(detail));
                         assert_eq!(service_findings[0].detail.as_deref(), Some(detail));
@@ -4143,10 +4204,7 @@ package = "tokenless-runtime"
                                 .fix_plan
                                 .iter()
                                 .any(|fix| fix.action == "inspect_logs"
-                                    && fix.command.as_deref()
-                                        == Some(
-                                            "sudo anolisa --install-mode system logs service-tool"
-                                        ))
+                                    && fix.command.as_deref() == Some(expected.as_str()))
                         );
                         assert!(
                             !component
@@ -4182,6 +4240,7 @@ package = "tokenless-runtime"
         );
         let fixes = lifecycle_recovery_suggestions(
             StateScope::System,
+            None,
             "cosh",
             Some(&object),
             RecoveryNeed::DelegatedPackageMissing,
@@ -4235,6 +4294,7 @@ package = "tokenless-runtime"
             let object = resolved_delegated_object("cosh", "copilot-shell", relation);
             let fixes = lifecycle_recovery_suggestions(
                 StateScope::System,
+                None,
                 "cosh",
                 Some(&object),
                 RecoveryNeed::DelegatedPackageMissing,
@@ -4300,7 +4360,10 @@ package = "tokenless-runtime"
 
             assert_eq!(
                 lifecycle_commands,
-                vec!["sudo anolisa --install-mode system repair cosh"]
+                vec![format!(
+                    "sudo anolisa --install-mode system repair cosh --prefix '{}'",
+                    layout.prefix.display()
+                )]
             );
             assert!(
                 component
@@ -4308,12 +4371,11 @@ package = "tokenless-runtime"
                     .iter()
                     .any(|finding| finding.code == "operation_pending")
             );
-            assert!(component.fix_plan.iter().all(|fix| {
-                fix.command.as_deref() != Some("sudo anolisa --install-mode system forget cosh")
-            }));
-            assert!(component.fix_plan.iter().all(|fix| {
-                fix.command.as_deref() != Some("sudo anolisa --install-mode system install cosh")
-            }));
+            assert!(
+                component.fix_plan.iter().all(|fix| {
+                    fix.action != "forget_state" && fix.action != "install_component"
+                })
+            );
         }
     }
 
@@ -4371,7 +4433,10 @@ package = "tokenless-runtime"
 
         assert_eq!(
             lifecycle_commands,
-            vec!["sudo anolisa --install-mode system repair agentsight"]
+            vec![format!(
+                "sudo anolisa --install-mode system repair agentsight --prefix '{}'",
+                system_layout.prefix.display()
+            )]
         );
         assert!(
             component
@@ -4398,13 +4463,17 @@ package = "tokenless-runtime"
         let payload = diagnose_test_view(&view, None);
 
         assert_eq!(payload.recovery_roots.len(), 1);
+        let expected = format!(
+            "sudo anolisa --install-mode system repair agentsight --prefix '{}'",
+            layout.prefix.display(),
+        );
         assert_eq!(
             payload.recovery_roots[0]
                 .fix_plan
                 .iter()
                 .find(|fix| fix.action == "repair_component")
                 .and_then(|fix| fix.command.as_deref()),
-            Some("sudo anolisa --install-mode system repair agentsight"),
+            Some(expected.as_str()),
             "unexpected recovery root: {:#?}",
             payload.recovery_roots[0]
         );
@@ -4433,6 +4502,7 @@ package = "tokenless-runtime"
         component.state_path = Some(view.writable.state_path.display().to_string());
         component.fix_plan.push(component_suggestion(
             component.remediation_scope,
+            component.remediation_prefix.as_deref(),
             "install_component",
             "install",
             &component.name,
@@ -4456,6 +4526,83 @@ package = "tokenless-runtime"
                 .iter()
                 .all(|finding| finding.code != "operation_pending")
         );
+    }
+
+    #[test]
+    fn unavailable_system_state_recovery_preserves_the_original_prefix() {
+        for preloaded_writable in [false, true] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let root = tmp.path();
+            let user_layout = FsLayout::user_with_overrides(
+                root.join("home"),
+                Some(root.join("user-data")),
+                Some(root.join("user-config")),
+                Some(root.join("user-state")),
+                Some(root.join("user-cache")),
+                Some(root.join("user-runtime")),
+            );
+            let system_layout = FsLayout::system(Some(root.join("system")));
+            let state_path = system_layout.state_dir.join("installed.toml");
+            std::fs::create_dir_all(&system_layout.state_dir).expect("system state directory");
+            let invalid_state = b"invalid = [";
+            std::fs::write(&state_path, invalid_state).expect("unreadable system state");
+            let pending = Transaction::begin_with_subject(
+                "update",
+                Some("agentsight"),
+                state_path.clone(),
+                &rpm_install::journal_dir(&system_layout),
+            )
+            .expect("pending system operation");
+            drop(pending);
+            let ctx = CliContext::from_resolved(
+                InstallMode::User,
+                Some(system_layout.prefix.clone()),
+                true,
+                true,
+                false,
+                false,
+                true,
+                crate::context::ResolvedLayouts::new(user_layout, system_layout.clone()),
+                crate::packaged::PackagedDataProbe::from_inputs(None, None),
+            );
+            let view = if preloaded_writable {
+                StateView::load_with_writable_state(
+                    &ctx,
+                    COMMAND,
+                    StateVisibility::UserPlusSystem,
+                    StateStore::empty(),
+                )
+            } else {
+                StateView::load(&ctx, COMMAND, StateVisibility::UserPlusSystem)
+            }
+            .expect("view with unavailable visible system state");
+
+            assert_eq!(view.unavailable_roots.len(), 1);
+            assert_eq!(
+                view.unavailable_roots[0].prefix.as_ref(),
+                Some(&system_layout.prefix)
+            );
+            let payload = diagnose_test_view(&view, None);
+            assert!(payload.components.is_empty());
+            assert_eq!(payload.recovery_roots.len(), 1);
+            let expected = format!(
+                "sudo anolisa --install-mode system repair agentsight --prefix '{}'",
+                system_layout.prefix.display(),
+            );
+            assert_eq!(
+                payload.recovery_roots[0]
+                    .fix_plan
+                    .iter()
+                    .find(|fix| fix.action == "repair_component")
+                    .and_then(|fix| fix.command.as_deref()),
+                Some(expected.as_str()),
+                "preloaded writable state: {preloaded_writable}",
+            );
+            assert_eq!(
+                std::fs::read(&state_path).expect("state bytes"),
+                invalid_state
+            );
+        }
     }
 
     #[test]
@@ -4502,6 +4649,7 @@ package = "tokenless-runtime"
             visible_roots: vec![user_root],
             unavailable_roots: vec![UnavailableStateRoot {
                 scope: StateScope::System,
+                prefix: Some(system_layout.prefix),
                 state_path: system_state_path,
                 reason: "system state unavailable".to_string(),
             }],
@@ -4568,10 +4716,12 @@ package = "tokenless-runtime"
                 .iter()
                 .all(|fix| fix.action != "restart_component")
         );
+        let expected = format!(
+            "sudo anolisa --install-mode system logs agentsight --prefix '{}'",
+            layout.prefix.display(),
+        );
         assert!(component.fix_plan.iter().any(|fix| {
-            fix.action == "inspect_logs"
-                && fix.command.as_deref()
-                    == Some("sudo anolisa --install-mode system logs agentsight")
+            fix.action == "inspect_logs" && fix.command.as_deref() == Some(expected.as_str())
         }));
     }
 
@@ -4595,10 +4745,12 @@ package = "tokenless-runtime"
                 .iter()
                 .all(|fix| fix.action != "restart_component")
         );
+        let expected = format!(
+            "sudo anolisa --install-mode system logs agentsight --prefix '{}'",
+            layout.prefix.display(),
+        );
         assert!(component.fix_plan.iter().any(|fix| {
-            fix.action == "inspect_logs"
-                && fix.command.as_deref()
-                    == Some("sudo anolisa --install-mode system logs agentsight")
+            fix.action == "inspect_logs" && fix.command.as_deref() == Some(expected.as_str())
         }));
     }
 
@@ -4630,7 +4782,10 @@ package = "tokenless-runtime"
                 .filter_map(|fix| fix.command.as_deref())
                 .filter(|command| is_component_lifecycle_command(command))
                 .collect::<Vec<_>>(),
-            vec!["sudo anolisa --install-mode system repair agentsight"]
+            vec![format!(
+                "sudo anolisa --install-mode system repair agentsight --prefix '{}'",
+                layout.prefix.display()
+            )]
         );
         assert!(
             component
@@ -4756,6 +4911,7 @@ package = "tokenless-runtime"
         let owned = owned_object("agentsight", LifecycleStatus::Installed);
         let owned_fixes = lifecycle_recovery_suggestions(
             StateScope::System,
+            None,
             "agentsight",
             Some(&owned),
             RecoveryNeed::ArtifactDamage { repairable: false },
@@ -4773,6 +4929,7 @@ package = "tokenless-runtime"
         );
         let managed_fixes = lifecycle_recovery_suggestions(
             StateScope::System,
+            None,
             "cosh",
             Some(&managed),
             RecoveryNeed::ArtifactDamage { repairable: false },

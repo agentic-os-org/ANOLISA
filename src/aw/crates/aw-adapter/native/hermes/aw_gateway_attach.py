@@ -344,6 +344,8 @@ class Turn:
                 self.scope.flush()
                 options["lifecycle_hooks"] = reply["hooks"]
                 options["result_plan"] = reply["result_plan"]
+                if "before_plan" in reply:
+                    options["before_plan"] = reply["before_plan"]
             else:
                 self.owner.workspace("activate", self.scope.name, left)
             binding = make_binding(path, launch, self.owner.ctx, self.owner.load,

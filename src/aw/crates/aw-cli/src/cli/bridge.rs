@@ -119,9 +119,9 @@ pub(super) fn invoke_bound(binding: HookBinding, bytes: Vec<u8>) -> Result<Exit>
     } else {
         None
     };
-    let result_plan = binding.adapter == "hermes"
-        && matches!(phase, LifecyclePhase::RequestStart)
-        && native["include_result_plan"] == true;
+    let request_start = matches!(phase, LifecyclePhase::RequestStart);
+    let result_plan =
+        binding.adapter == "hermes" && request_start && native["include_result_plan"] == true;
     let receipt = client.call(
         Operation::BridgeLifecycle {
             instance_id: binding.binding.instance_id.clone(),
@@ -131,7 +131,12 @@ pub(super) fn invoke_bound(binding: HookBinding, bytes: Vec<u8>) -> Result<Exit>
         },
         deadline,
     )?;
-    if result_plan {
+    if binding.adapter == "hermes" && native["include_tool_plans"] == true && request_start {
+        println!(
+            "{}",
+            gateway::tool_plans(&client, &binding.binding.instance_id, deadline)?
+        );
+    } else if result_plan {
         let reply = client.call(
             Operation::HookPlan {
                 instance_id: binding.binding.instance_id.clone(),
