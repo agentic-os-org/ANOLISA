@@ -498,28 +498,17 @@ built-in rules. See [Agent discovery rules](configuration.md#agent-discovery-rul
 
 ### JSON output (`--json`)
 
-Both `agentsight discover --json` and `agentsight discover --list-known --json` output a JSON array for programmatic consumption, so downstream callers can read matched numeric PIDs directly instead of parsing localized text output:
+Both `agentsight discover --json` and `agentsight discover --list-known --json` output a JSON array, letting scripts read numeric PIDs directly instead of parsing localized text:
 
-- `agentsight discover --json`: returns only agents with at least one running process (omits rules with no matched PIDs).
-- `agentsight discover --list-known --json`: returns every known rule, with `pids` populated for currently running matches and `[]` when no process matches.
-
-Each array item includes:
-
-| Field | Description |
-| :--- | :--- |
-| `name` | Agent display name |
-| `category` | Agent category (e.g., `custom`) |
-| `cmdline_pattern` | Command-line matching pattern |
-| `pids` | Array of matched numeric PIDs (`[]` when no running processes match) |
-| `command_line` | Full command line of the matched process (included when available) |
-| `executable` | Resolved executable path of the matched process (included when available) |
+- `agentsight discover --json`: returns one entry per running matched process (`pid`, `agent_info` with `name`/`process_names`/`description`/`category`, `cmdline_args`, and `exe_path`; no `matched_pids`). Rules with no running process are omitted.
+- `agentsight discover --list-known --json`: returns one entry per known rule (`name`, `process_names`, `description`, `category`, and `matched_pids`, which is `[]` when no process matches; no `pid`).
 
 ```bash
-# List running agents and their matched PIDs
-$ sudo agentsight discover --json | jq '.[] | {name, pids}'
+# List running agents and their PIDs
+$ sudo agentsight discover --json | jq '.[] | {name: .agent_info.name, pid}'
 
-# Inspect all known rules along with any currently running PIDs
-$ sudo agentsight discover --list-known --json | jq '.[] | {name, category, pids}'
+# Inspect all known rules and any currently matched PIDs
+$ sudo agentsight discover --list-known --json | jq '.[] | {name, category, matched_pids}'
 ```
 
 ## agentsight metrics
