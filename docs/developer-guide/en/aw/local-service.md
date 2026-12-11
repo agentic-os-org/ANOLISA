@@ -45,12 +45,18 @@ exit before removing this demo directory in its original terminal:
 rm -r -- "$AW_DEMO_ROOT"
 ```
 
-Normal shutdown retains audit history and removes the owned socket. After a
-forced kill, AW reports a stale socket instead of deleting it automatically.
-Verify that the old service has stopped before removing its owned `aw.sock` and `io.sock`;
-keep its lock and journal when retaining the service directory. Restarting
-creates a new service identity; historical records remain queryable without
-resuming or replaying old events.
+Normal shutdown removes the service sockets and retains the journal. After a
+forced exit, restart the service in its original state directory. Direct and
+on-demand starts reclaim refused, same-user mode-0600 Unix sockets at
+`aw.sock` and `io.sock` under the existing private service lock. An active listener,
+occupied lock or unsafe entry prevents replacement. External mode requires its
+owner to restart the service. The new generation preserves audit history and
+does not replay interrupted events.
+
+When reconnecting through a recorded configuration path, waiting for another
+launcher shares the command's timeout. If the previous service still owns its
+lock during recovery, switching endpoints fails with `recorded_service_busy`.
+Wait for recovery to finish and stop the previous service before switching.
 
 The [configuration reference](configuration.md)
 covers every field and event name. The [local service contract](../../../../src/aw/docs/design/en/runtime/local-service.md)

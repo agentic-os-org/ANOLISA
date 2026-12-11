@@ -45,8 +45,8 @@ impl Server {
     /// Validate configuration and acquire the private endpoint and journal.
     ///
     /// Explicit configured state/socket paths must match this invocation. `auto`
-    /// delegates location selection to the launcher. Existing sockets are never
-    /// removed automatically, including sockets left after a killed service.
+    /// delegates location selection to the launcher. An initialized private state
+    /// directory permits recovery of refused service sockets under the owner lock.
     ///
     /// # Errors
     /// Rejects configuration, unsafe state paths, occupied endpoints or failed audit storage.

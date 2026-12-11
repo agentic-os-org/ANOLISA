@@ -77,7 +77,7 @@ aw uninstall --prefix "$AW_EXTENSION_PREFIX" --keep-changed --yes
 | 配置修改未生效 | 退出 Agent，用原配置停止旧服务，再启动新配置 |
 | 配置或目录权限错误 | 使用当前用户拥有的私有目录，配置编辑避免符号链接 |
 | 服务协议不匹配 | 用旧二进制停止服务，再统一使用新 AW |
-| 强制退出后留下 socket | 确认原服务已退出，再移除它遗留的 `aw.sock` 和 `io.sock`，保留 journal |
+| 强制退出后留下 socket | 在原私有状态目录重启。直接启动和按需启动会回收服务所属且拒绝连接的端点，并保留 journal |
 | `native_event_limit` | 重启 AW 管理的 Agent 实例；仅新建原生会话不会重置计数 |
 | 压缩统计为空 | 确认发生了受支持的工具调用，并检查录制设置 |
 

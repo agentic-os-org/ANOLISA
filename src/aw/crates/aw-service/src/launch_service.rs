@@ -14,6 +14,7 @@ use std::{
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     process::Child,
+    sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
 
@@ -154,23 +155,63 @@ fn resolve_paths(
     })
 }
 
+/// Keep a stopped service from restarting while its connection record is moved.
+///
+/// Hold the returned guard through publication of the replacement identity.
+/// A removed state directory or missing lock file yields no guard.
+///
+/// # Errors
+/// Rejects an occupied or unsafe lock and any endpoint present after locking.
+pub fn lock_stopped_service(socket: &Path) -> Result<Option<aw_exec::PackageLock>> {
+    let state = socket
+        .parent()
+        .ok_or_else(|| rejected("missing_service_directory"))?;
+    let guard = match crate::endpoint::recovery::lock_existing(state) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            return Err(rejected("recorded_service_busy"));
+        }
+        result => result?,
+    };
+    match fs::symlink_metadata(socket) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(guard),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(rejected("recorded_service_busy")),
+    }
+}
+
 /// Reuse an exact matching daemon or start the configured on-demand service.
 ///
 /// Startup is serialized with a private per-state lock. Configuration is copied
 /// from these bytes into a private immutable snapshot before spawning `aw service serve`.
-/// Existing sockets are never unlinked, including stale sockets. The new child
+/// The child reclaims private, unoccupied endpoints from a previous service. It
 /// has a separate session, null stdin/stdout and a private stderr log; it survives
 /// Agent and launcher exit. External mode never creates files or starts a process.
 ///
 /// # Errors
-/// Rejects unsafe paths, mismatched revisions, unavailable external or stale
-/// services, failed child startup and the caller's shared startup deadline.
+/// Rejects unsafe paths, mismatched revisions, unavailable external services,
+/// unowned stale sockets, failed child startup and the shared startup deadline.
 /// Failed startup terminates and reaps only the process started by this call.
 pub fn ensure_service(
     bytes: &[u8],
     executable: &Path,
     deadline: Instant,
 ) -> Result<EnsuredService> {
+    ensure_service_cancellable(bytes, executable, deadline, &AtomicBool::new(false))
+}
+
+/// Like [`ensure_service`], but allow cancellation while waiting to launch.
+/// Once spawned, the child follows the usual startup and ownership rules.
+///
+/// # Errors
+/// Returns the same errors as [`ensure_service`], or an interrupted I/O error
+/// if cancellation is observed before spawning the child.
+pub fn ensure_service_cancellable(
+    bytes: &[u8],
+    executable: &Path,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<EnsuredService> {
+    check_cancelled(cancelled)?;
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty());
     let paths = resolve(bytes, runtime.as_deref().map(Path::new))?;
     process::remaining(deadline)?;
@@ -184,34 +225,57 @@ pub fn ensure_service(
     }
     files::check_parent(&paths.state_dir)?;
     files::private_directory(&paths.state_dir)?;
-    let _lock = files::lock(&paths.state_dir, deadline)?;
+    let _lock = files::lock(&paths.state_dir, deadline, cancelled)?;
+    check_cancelled(cancelled)?;
     match fs::symlink_metadata(&paths.socket) {
-        Ok(_) => existing(paths, deadline),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            absolute(executable)?;
-            let snapshot = files::snapshot(&paths, bytes)?;
-            let (client, pid, child) = process::start(executable, &paths, &snapshot, deadline)?;
-            Ok(EnsuredService {
-                client,
-                paths,
-                started: true,
-                pid,
-                child: Some(child),
-            })
-        }
-        Err(error) => Err(error.into()),
+        Ok(_) => match connect(&paths, deadline) {
+            Ok((client, pid)) => return Ok(reused(paths, client, pid)),
+            Err(crate::Error::Io(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                if !crate::endpoint::recovery::restartable(
+                    &paths.state_dir,
+                    &paths.socket,
+                    deadline,
+                )? {
+                    return Err(error.into());
+                }
+            }
+            Err(error) => return Err(error),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
+    absolute(executable)?;
+    let snapshot = files::snapshot(&paths, bytes)?;
+    let (client, pid, child) = process::start(executable, &paths, &snapshot, deadline, cancelled)?;
+    Ok(EnsuredService {
+        client,
+        paths,
+        started: true,
+        pid,
+        child: Some(child),
+    })
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "service startup cancelled").into());
+    }
+    Ok(())
 }
 
 fn existing(paths: ServicePaths, deadline: Instant) -> Result<EnsuredService> {
     let (client, pid) = connect(&paths, deadline)?;
-    Ok(EnsuredService {
+    Ok(reused(paths, client, pid))
+}
+
+fn reused(paths: ServicePaths, client: Client, pid: u32) -> EnsuredService {
+    EnsuredService {
         client,
         paths,
         started: false,
         pid,
         child: None,
-    })
+    }
 }
 
 fn connect(paths: &ServicePaths, deadline: Instant) -> Result<(Client, u32)> {

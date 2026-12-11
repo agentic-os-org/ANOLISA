@@ -1,12 +1,15 @@
 //! Remember the service selected by a mutable configuration path, without storing policy.
 
-use super::Result;
-use aw_service::{Client, Identity};
+use super::{run::CANCELLED, Result};
+use aw_service::{
+    launch_service::{self, EnsuredService},
+    Client, Identity,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     os::{
         fd::AsRawFd,
         unix::{
@@ -15,6 +18,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -30,13 +34,13 @@ fn private_directory(path: &Path, create: bool) -> Result<bool> {
     if create {
         match DirBuilder::new().mode(0o700).create(path) {
             Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
     }
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
     if !metadata.is_dir()
@@ -66,10 +70,7 @@ fn location(config: &Path, create: bool) -> Result<Option<(PathBuf, PathBuf)>> {
         match fs::symlink_metadata(&path) {
             Ok(_) => {}
             Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
             {
                 return Ok(None);
             }
@@ -109,7 +110,7 @@ fn read(path: &Path, configuration: &Path) -> Result<Option<Connection>> {
         .open(path)
     {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     private_file(&file)?;
@@ -125,7 +126,12 @@ fn read(path: &Path, configuration: &Path) -> Result<Option<Connection>> {
     Ok(Some(connection))
 }
 
-const MAX_LOCK_WAIT: Duration = Duration::from_secs(1);
+fn check_cancelled() -> Result<()> {
+    if CANCELLED.load(Ordering::Acquire) {
+        return Err("AW connection cancelled".into());
+    }
+    Ok(())
+}
 
 fn lock(path: &Path, deadline: Instant) -> Result<File> {
     let file = OpenOptions::new()
@@ -138,14 +144,12 @@ fn lock(path: &Path, deadline: Instant) -> Result<File> {
         .open(path.with_extension("lock"))?;
     private_file(&file)?;
     while Instant::now() < deadline {
+        check_cancelled()?;
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             return Ok(file);
         }
         let error = std::io::Error::last_os_error();
-        if !matches!(
-            error.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-        ) {
+        if !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) {
             return Err(error.into());
         }
         std::thread::sleep(
@@ -155,77 +159,173 @@ fn lock(path: &Path, deadline: Instant) -> Result<File> {
     Err("AW connection is being changed; retry explicitly".into())
 }
 
-pub(super) fn remember(
-    config: &Path,
-    socket: &Path,
-    client: &Client,
-    deadline: Instant,
-) -> Result<()> {
-    let (configuration, path) = location(config, true)?.ok_or("AW connection directory missing")?;
-    let _lock = lock(&path, deadline.min(Instant::now() + MAX_LOCK_WAIT))?;
-    if let Some(previous) = read(&path, &configuration)? {
-        if previous.socket == socket && &previous.identity == client.identity() {
-            return Ok(());
-        }
-        if previous.socket != socket && previous.socket.try_exists()? {
-            return Err("configuration path already selects another service; stop it before reconnecting, or use a separate config path".into());
-        }
-    }
-    let connection = Connection {
-        configuration,
-        socket: socket.into(),
-        identity: client.identity().clone(),
-    };
-    let directory = path.parent().ok_or("connection path has no parent")?;
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    temporary.write_all(&serde_json::to_vec(&connection)?)?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(&path)?;
-    File::open(directory)?.sync_all()?;
-    Ok(())
-}
-
-pub(super) fn recorded(config: &Path) -> Result<bool> {
-    let Some((configuration, path)) = location(config, false)? else {
-        return Ok(false);
-    };
-    Ok(read(&path, &configuration)?.is_some())
-}
-
-pub(super) fn selected(
-    config: &Path,
-    deadline: Instant,
-    reconnect: bool,
-) -> Result<Option<(Client, PathBuf)>> {
+pub(super) fn connect_recorded(config: &Path, deadline: Instant) -> Result<Option<Client>> {
     let Some((configuration, path)) = location(config, false)? else {
         return Ok(None);
     };
     let Some(connection) = read(&path, &configuration)? else {
         return Ok(None);
     };
-    if reconnect && !connection.socket.try_exists()? {
-        return Ok(None);
-    }
     let client = Client::connect(&connection.socket, deadline)?;
-    if !reconnect && client.identity() != &connection.identity {
+    if client.identity() != &connection.identity {
         return Err("recorded AW service changed; reconnect explicitly before updating".into());
     }
-    Ok(Some((client, connection.socket)))
+    Ok(Some(client))
 }
 
-pub(super) fn connect(config: &Path, deadline: Instant) -> Result<Option<Client>> {
-    Ok(selected(config, deadline, false)?.map(|(client, _)| client))
+// Hold the configuration lock across discovery, startup and publication. During
+// recovery the recorded socket briefly disappears even though its owner is starting.
+struct LockedRecord {
+    // A direct restart or a detached child can outlive the original launcher.
+    _previous_service: Option<aw_exec::PackageLock>,
+    _lock: File,
+    path: PathBuf,
+    configuration: PathBuf,
+    previous: Option<Connection>,
+}
+
+impl LockedRecord {
+    fn open(config: &Path, create: bool, deadline: Instant) -> Result<Option<Self>> {
+        let Some((configuration, path)) = location(config, create)? else {
+            return Ok(None);
+        };
+        let lock = lock(&path, deadline)?;
+        check_cancelled()?;
+        let previous = read(&path, &configuration)?;
+        Ok(Some(Self {
+            _previous_service: None,
+            _lock: lock,
+            path,
+            configuration,
+            previous,
+        }))
+    }
+
+    fn reconnect(&mut self, bytes: &[u8], deadline: Instant) -> Result<Option<(Client, PathBuf)>> {
+        let Some(previous) = &self.previous else {
+            return Ok(None);
+        };
+        let error = match Client::connect(&previous.socket, deadline) {
+            Ok(client) => return Ok(Some((client, previous.socket.clone()))),
+            Err(aw_service::Error::Io(error))
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                error
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|path| !path.is_empty());
+        let paths = launch_service::resolve(bytes, runtime.as_deref().map(Path::new))?;
+        let redirected = paths.socket != previous.socket;
+        if error.kind() == ErrorKind::NotFound {
+            if redirected {
+                self._previous_service = launch_service::lock_stopped_service(&previous.socket)?;
+            }
+        } else if redirected || paths.config_revision != previous.identity.config_revision {
+            return Err(error.into());
+        }
+        Ok(None)
+    }
+
+    fn save(self, socket: &Path, client: &Client) -> Result<()> {
+        if let Some(previous) = self.previous {
+            if previous.socket == socket && &previous.identity == client.identity() {
+                return Ok(());
+            }
+            if previous.socket != socket && previous.socket.try_exists()? {
+                return Err("configuration path already selects another service; stop it before reconnecting, or use a separate config path".into());
+            }
+        }
+        let connection = Connection {
+            configuration: self.configuration,
+            socket: socket.into(),
+            identity: client.identity().clone(),
+        };
+        let directory = self.path.parent().ok_or("connection path has no parent")?;
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        temporary.write_all(&serde_json::to_vec(&connection)?)?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(&self.path)?;
+        File::open(directory)?.sync_all()?;
+        Ok(())
+    }
+}
+
+// Managed launches always require the configured endpoint and its audit checks.
+pub(super) fn launch(
+    config: &Path,
+    bytes: &[u8],
+    executable: &Path,
+    create: bool,
+    deadline: Instant,
+) -> Result<EnsuredService> {
+    let ensure =
+        || launch_service::ensure_service_cancellable(bytes, executable, deadline, &CANCELLED);
+    let Some(mut record) = LockedRecord::open(config, create, deadline)? else {
+        return Ok(ensure()?);
+    };
+    let probe = deadline.min(Instant::now() + Duration::from_secs(5));
+    if let Some((client, _)) = record.reconnect(bytes, probe)? {
+        if client.identity().config_revision != launch_service::config_revision(bytes) {
+            return Err("configuration path already selects another service; use aw update for its active instances or stop it before launching the edited configuration".into());
+        }
+    }
+    let service = ensure()?;
+    record.save(&service.paths.socket, &service.client)?;
+    Ok(service)
+}
+
+// Keep an owned child handle alive until the caller finishes using the client.
+pub(super) enum ConnectedService {
+    Recorded(Client, PathBuf),
+    Ensured(EnsuredService),
+}
+
+impl ConnectedService {
+    pub(super) fn parts(&self) -> (&Client, &Path) {
+        match self {
+            Self::Recorded(client, socket) => (client, socket),
+            Self::Ensured(service) => (&service.client, &service.paths.socket),
+        }
+    }
+}
+
+// Attachments may apply an edited policy to the live service. Each entrypoint
+// checks its own admission requirements before accepting a new generation.
+pub(super) fn connect_or_start(
+    config: &Path,
+    bytes: &[u8],
+    deadline: Instant,
+    start: impl FnOnce() -> Result<EnsuredService>,
+    check: impl FnOnce(&Client) -> Result<()>,
+) -> Result<ConnectedService> {
+    let mut record =
+        LockedRecord::open(config, true, deadline)?.ok_or("AW connection directory missing")?;
+    let existing = record.reconnect(bytes, deadline)?;
+    check_cancelled()?;
+    let selected = match existing {
+        Some((client, socket)) => ConnectedService::Recorded(client, socket),
+        None => ConnectedService::Ensured(start()?),
+    };
+    let (client, socket) = selected.parts();
+    check(client)?;
+    record.save(socket, client)?;
+    Ok(selected)
 }
 
 pub(crate) fn forget(config: &Path, identity: &Identity) -> Result<()> {
-    let Some((configuration, path)) = location(config, false)? else {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let Some(record) = LockedRecord::open(config, false, deadline)? else {
         return Ok(());
     };
-    let _lock = lock(&path, Instant::now() + MAX_LOCK_WAIT)?;
-    if let Some(connection) = read(&path, &configuration)? {
-        if &connection.identity == identity {
-            fs::remove_file(path)?;
-        }
+    if record
+        .previous
+        .is_some_and(|previous| &previous.identity == identity)
+    {
+        fs::remove_file(record.path)?;
     }
     Ok(())
 }
