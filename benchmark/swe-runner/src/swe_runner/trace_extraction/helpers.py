@@ -121,9 +121,9 @@ def extract_issue_id(text: str | None) -> str | None:
     """Extract SWE-bench issue id from prompt text if present."""
     if not text:
         return None
-    match = re.search(r"Issue ID:\s*([^\n\r]+)", text)
+    match = re.search(r"Issue ID:([^\n\r]*)", text)
     if match:
-        return match.group(1).strip()
+        return match.group(1).strip() or None
     return None
 
 
