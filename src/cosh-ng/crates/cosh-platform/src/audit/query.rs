@@ -175,6 +175,44 @@ pub fn query_events(
     })
 }
 
+/// Returns every matching event from one read of the store, oldest first,
+/// keeping only the newest `newest` of them when set.
+///
+/// Unlike [`query_events`] there is no page size or cursor: the result comes
+/// from one reader pass, so every event stored before the call is included
+/// (within the reader's limits) and none appears twice; events written while
+/// it runs may or may not appear. Memory and I/O are those of one
+/// [`query_events`] page, which already reads every event the reader's fixed
+/// record, byte and file limits admit; `safety_truncated` reports when those
+/// limits cut the source set.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be read safely.
+pub fn query_newest_events(
+    root: &Path,
+    mut filter: AuditEventFilter,
+    newest: Option<usize>,
+) -> Result<AuditEventPage, CoshError> {
+    filter.normalize();
+    let read = read_all(root, true)?;
+    let mut matching = read
+        .events
+        .into_iter()
+        .filter(|event| matches_filter(event, &filter))
+        .collect::<Vec<_>>();
+    if let Some(newest) = newest {
+        let older = matching.len().saturating_sub(newest);
+        matching.drain(..older);
+    }
+    Ok(AuditEventPage {
+        events: matching,
+        diagnostics: read.diagnostics,
+        next_cursor: None,
+        safety_truncated: read.truncated,
+    })
+}
+
 /// Matched identity kind for a trace result.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
