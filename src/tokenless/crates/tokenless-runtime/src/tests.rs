@@ -859,6 +859,7 @@ fn runtime_entry_options() -> EntryOptions {
         search_path_sharing_enabled: config.search_path_sharing_enabled,
         diff_compression_enabled: config.diff_compression_enabled,
         vcs_status_enabled: config.vcs_status_enabled,
+        vcs_log_enabled: config.vcs_log_enabled,
         html_extraction_enabled: config.html_extraction_enabled,
         browser_snapshot_enabled: config.browser_snapshot_enabled,
         mixed_content_enabled: config.mixed_content_enabled,
@@ -876,6 +877,7 @@ fn html_rendering_and_diff_cropping_are_on_by_default() {
     assert!(config.html_extraction_enabled);
     assert!(config.diff_compression_enabled);
     assert!(config.vcs_status_enabled);
+    assert!(config.vcs_log_enabled);
     assert!(config.browser_snapshot_enabled);
 }
 
@@ -1877,4 +1879,116 @@ no changes added to commit (use \"git add\" and/or \"git commit -a\")
     );
     assert!(gated.applied_operations.is_empty());
     assert_eq!(gated.output, status);
+}
+
+#[test]
+fn runtime_vcs_log_applies_stage2_with_artifact_attribution_and_kill_switch() {
+    let directory = tempfile::tempdir().unwrap();
+    let enabled = TokenlessRuntime::new(RuntimeConfig {
+        data_dir: Some(directory.path().to_path_buf()),
+        stats_enabled: true,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let disabled = TokenlessRuntime::new(RuntimeConfig {
+        data_dir: Some(directory.path().to_path_buf()),
+        stats_enabled: false,
+        vcs_log_enabled: false,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+
+    let log: String = (0..12)
+        .map(|i| {
+            format!(
+                concat!(
+                    "commit {i:040x}\n",
+                    "Author: Alice Developer <alice@example.com>\n",
+                    "Date:   Tue Dec {day} 14:51:40 2026 +0800\n",
+                    "\n",
+                    "    feat(tokenless): commit summary number {i}\n",
+                    "    \n",
+                    "    Long rationale paragraph explaining the invariants checked by this change\n",
+                    "    and why callers can rely on lossless fallback when recovery is unavailable.\n",
+                    "    \n",
+                    "    Additional verification context covering colored output, CRLF endings,\n",
+                    "    and byte-exact Stash recovery across all supported CLI and SDK adapters.\n",
+                    "    \n",
+                    "    Signed-off-by: Alice Developer <alice@example.com>\n",
+                    "\n",
+                    " crates/tokenless-compressors/src/vcs/log.rs | 40 +++++++++---\n",
+                    " 1 file changed, 30 insertions(+), 10 deletions(-)\n"
+                ),
+                i = i,
+                day = 1 + i,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let request = PostToolRequest {
+        result_kind: ResultKind::Tool,
+        tool_name: "Bash".to_owned(),
+        content: log.clone(),
+        status: ToolResultStatus::Success,
+        content_origin: ContentOrigin::CommandOutput,
+        command: Some("git log -n 12 --stat".to_owned()),
+        output_optimization: OutputOptimization::None,
+        capabilities: PostToolCapabilities {
+            replace_output: true,
+            recovery: tokenless_protocol::RecoveryMethod::Shell,
+            replace_with_text: true,
+        },
+        exit_code: None,
+        stderr: None,
+        original_command: None,
+        cwd: None,
+    };
+    let attribution = ProtocolAttribution {
+        agent_id: "runtime-test".to_owned(),
+        session_id: Some("vcs-log-runtime".to_owned()),
+        tool_use_id: Some("call-vcs-log".to_owned()),
+    };
+
+    let applied = enabled.post_tool(&request, &attribution).unwrap();
+    assert_eq!(applied.disposition, Disposition::Applied);
+    assert_eq!(
+        applied.content_type,
+        Some(tokenless_protocol::ContentType::VcsLog)
+    );
+    assert_eq!(
+        applied.applied_operations,
+        [AppliedOperation::VcsLogReduction]
+    );
+    assert_eq!(
+        applied.recoverability,
+        tokenless_protocol::Recoverability::Retrievable
+    );
+    assert_eq!(applied.stash_keys.len(), 1);
+    assert!(
+        applied
+            .output
+            .contains("crates/tokenless-compressors/src/vcs/log.rs (40)")
+    );
+    let retrieved = enabled.retrieve(&applied.stash_keys[0]).unwrap();
+    assert_eq!(retrieved, log);
+
+    let db = rusqlite::Connection::open(directory.path().join("stats.db")).unwrap();
+    let kind: String = db
+        .query_row(
+            "SELECT compressor_id FROM compression_artifacts WHERE hash = ?1",
+            [&applied.stash_keys[0]],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kind, "vcs_log_reduction");
+
+    let gated = disabled.post_tool(&request, &attribution).unwrap();
+    assert_eq!(gated.disposition, Disposition::Passthrough);
+    assert_eq!(
+        gated.content_type,
+        Some(tokenless_protocol::ContentType::PlainText)
+    );
+    assert!(gated.applied_operations.is_empty());
+    assert_eq!(gated.output, log);
 }

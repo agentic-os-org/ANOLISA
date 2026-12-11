@@ -1569,3 +1569,45 @@ fn detects_english_git_status_and_preserves_precedence_and_false_positive_guards
     assert!(over_1mib.len() > 1024 * 1024);
     assert_eq!(detect(&over_1mib), ContentType::PlainText);
 }
+
+#[test]
+fn detects_vcs_log_and_defers_diffs_and_compound_outputs() {
+    let log = concat!(
+        "commit 640d226c932ccd7921788bfa59a698e9b1687a22 (HEAD -> main)\n",
+        "Author: Alice <alice@example.com>\n",
+        "Date:   Tue Dec 8 14:51:40 2026 +0800\n",
+        "\n",
+        "    fix(tokenless): compact git log cleanly\n",
+        "\n",
+        " src/lib.rs | 12 ++++++------\n",
+        " 1 file changed, 6 insertions(+), 6 deletions(-)\n"
+    );
+    assert_eq!(detect(log), ContentType::VcsLog);
+    assert_eq!(detect(&format!("\u{feff}{log}")), ContentType::VcsLog);
+
+    // `git log -p` / `git show` with a patch must remain Diff.
+    let log_with_patch = format!(
+        "{log}\ndiff --git a/src/lib.rs b/src/lib.rs\nindex 111..222 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"
+    );
+    assert_eq!(detect(&log_with_patch), ContentType::Diff);
+
+    // Compound `git log && cargo build` falls through to BuildLog.
+    let compound = format!(
+        "{log}\n   Compiling demo v0.1.0 (/work/demo)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s\n"
+    );
+    assert_eq!(detect(&compound), ContentType::BuildLog);
+
+    // `--graph` and `--name-only` stay PlainText.
+    assert_eq!(
+        detect(
+            "* commit 640d226c932ccd7921788bfa59a698e9b1687a22\n| Author: Alice <a@b.c>\n| Date:   Tue Dec 8 14:51:40 2026 +0800\n|\n|     subject\n"
+        ),
+        ContentType::PlainText
+    );
+    assert_eq!(
+        detect(
+            "commit 640d226c932ccd7921788bfa59a698e9b1687a22\nAuthor: Alice <a@b.c>\nDate:   Tue Dec 8 14:51:40 2026 +0800\n\n    subject\n\nsrc/lib.rs\n"
+        ),
+        ContentType::PlainText
+    );
+}

@@ -893,6 +893,7 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                     ),
                     diff_compression_enabled: env_flag("TOKENLESS_DIFF_COMPRESSION_ENABLED", true),
                     vcs_status_enabled: env_flag("TOKENLESS_VCS_STATUS_ENABLED", true),
+                    vcs_log_enabled: env_flag("TOKENLESS_VCS_LOG_ENABLED", true),
                     html_extraction_enabled: env_flag("TOKENLESS_HTML_EXTRACTION_ENABLED", true),
                     browser_snapshot_enabled: env_flag("TOKENLESS_BROWSER_SNAPSHOT_ENABLED", true),
                     mixed_content_enabled: env_flag("TOKENLESS_MIXED_CONTENT_ENABLED", false),

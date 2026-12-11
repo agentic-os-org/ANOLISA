@@ -262,6 +262,7 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
                 "compression_enabled",
                 "browser_snapshot_enabled",
                 "vcs_status_enabled",
+                "vcs_log_enabled",
                 "rtk_rollout",
                 "exclude_commands",
             },
@@ -294,15 +295,23 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
                 "TOKENLESS_DIFF_COMPRESSION_ENABLED": "yes",
                 "TOKENLESS_HTML_EXTRACTION_ENABLED": "0",
                 "TOKENLESS_VCS_STATUS_ENABLED": "0",
+                "TOKENLESS_VCS_LOG_ENABLED": "0",
             },
         ):
             sdk = self.sdk(rtk_enabled=False)
-            active = self.sdk(rtk_enabled=False, compression_enabled=True, vcs_status_enabled=True)
+            active = self.sdk(
+                rtk_enabled=False,
+                compression_enabled=True,
+                vcs_status_enabled=True,
+                vcs_log_enabled=True,
+            )
         self.assertFalse(sdk.config.search_path_sharing_enabled)
         self.assertTrue(sdk.config.diff_compression_enabled)
         self.assertFalse(sdk.config.html_extraction_enabled)
         self.assertFalse(sdk.config.vcs_status_enabled)
         self.assertTrue(active.config.vcs_status_enabled)
+        self.assertFalse(sdk.config.vcs_log_enabled)
+        self.assertTrue(active.config.vcs_log_enabled)
         content = json.dumps([{"id": i, "name": "record " * 20} for i in range(10)], indent=4)
         request = PostToolRequest(
             result_kind=ResultKind.TOOL,
@@ -380,6 +389,77 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gated.content_type, ContentType.PLAIN_TEXT)
         self.assertEqual(gated.applied_operations, ())
         self.assertEqual(gated.output, status_output)
+
+    async def test_vcs_log_stages_and_kill_switch_gate_wire_values(self) -> None:
+        log_output = "\n".join(
+            f"commit {i:040x}\n"
+            "Author: Alice Developer <alice@example.com>\n"
+            f"Date:   Tue Dec {1 + (i % 20)} 14:51:40 2026 +0800\n\n"
+            f"    feat(tokenless): commit summary {i}\n"
+            "    \n"
+            "    Detailed body paragraph that explains the commit invariants and\n"
+            "    verifies that lossless fallback preserves full commit metadata.\n"
+            "    Additional context ensures the fixture exceeds the Stage 2 token floor\n"
+            "    and yields net savings well above the Stage 2 minimum threshold.\n"
+            "    Signed-off-by: Alice Developer <alice@example.com>\n\n"
+            " crates/tokenless-compressors/src/vcs/log.rs | 40 +++++++++---\n"
+            " 1 file changed, 30 insertions(+), 10 deletions(-)\n"
+            for i in range(16)
+        )
+        lossless_request = PostToolRequest(
+            result_kind=ResultKind.TOOL,
+            tool_name="Bash",
+            content=log_output,
+            status=ToolResultStatus.SUCCESS,
+            content_origin=ContentOrigin.COMMAND_OUTPUT,
+            output_optimization=OutputOptimization.NONE,
+            capabilities=PostToolCapabilities(
+                replace_output=True,
+                replace_with_text=True,
+                recovery=RecoveryMethod(),
+            ),
+            attribution=Attribution("test-agent", "vcs-log-session", "vcs-log-call-s1"),
+            command="git log -n 16 --stat",
+        )
+        request = PostToolRequest(
+            result_kind=ResultKind.TOOL,
+            tool_name="Bash",
+            content=log_output,
+            status=ToolResultStatus.SUCCESS,
+            content_origin=ContentOrigin.COMMAND_OUTPUT,
+            output_optimization=OutputOptimization.NONE,
+            capabilities=PostToolCapabilities(
+                replace_output=True,
+                replace_with_text=True,
+                recovery=RecoveryMethod.shell(),
+            ),
+            attribution=Attribution("test-agent", "vcs-log-session", "vcs-log-call"),
+            command="git log -n 16 --stat",
+        )
+        enabled_sdk = self.sdk(rtk_enabled=False)
+        disabled_sdk = self.sdk(rtk_enabled=False, vcs_log_enabled=False)
+
+        stage1 = await enabled_sdk.post_tool(lossless_request)
+        self.assertEqual(stage1.disposition.value, "applied")
+        self.assertEqual(stage1.content_type, ContentType.VCS_LOG)
+        self.assertEqual(stage1.applied_operations, (AppliedOperation.VCS_LOG_REDUCTION,))
+        self.assertEqual(stage1.recoverability.value, "lossless")
+        self.assertEqual(stage1.stash_keys, ())
+
+        applied = await enabled_sdk.post_tool(request)
+        self.assertEqual(applied.disposition.value, "applied")
+        self.assertEqual(applied.content_type, ContentType.VCS_LOG)
+        self.assertEqual(applied.applied_operations, (AppliedOperation.VCS_LOG_REDUCTION,))
+        self.assertEqual(applied.recoverability.value, "retrievable")
+        self.assertEqual(len(applied.stash_keys), 1)
+        self.assertIn("0000000000000000000000000000000000000000", applied.output)
+        self.assertIn("crates/tokenless-compressors/src/vcs/log.rs (40)", applied.output)
+
+        gated = await disabled_sdk.post_tool(request)
+        self.assertEqual(gated.disposition.value, "passthrough")
+        self.assertEqual(gated.content_type, ContentType.PLAIN_TEXT)
+        self.assertEqual(gated.applied_operations, ())
+        self.assertEqual(gated.output, log_output)
 
     async def test_mixed_content_environment_default_and_explicit_override(self) -> None:
         body = json.dumps([{"id": i, "name": "record " * 20} for i in range(10)], indent=4)
