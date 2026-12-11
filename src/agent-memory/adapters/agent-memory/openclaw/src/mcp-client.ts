@@ -290,16 +290,16 @@ export class McpStdioClient {
     });
 
     this.proc.stderr?.setEncoding("utf8");
-    this.proc.stderr?.on("data", (chunk: string) => {
-      this.appendStderr(chunk);
+    child.stderr?.on("data", (chunk: string) => {
+      if (this.proc === child) this.appendStderr(chunk);
     });
 
-    this.proc.on("exit", (code, signal) => {
-      this.handleExit(code, signal);
+    child.on("exit", (code, signal) => {
+      if (this.proc === child) this.handleExit(code, signal);
     });
 
-    this.proc.on("error", (err) => {
-      this.handleError(err);
+    child.on("error", (err) => {
+      if (this.proc === child) this.handleError(err);
     });
   }
 
