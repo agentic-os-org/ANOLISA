@@ -74,7 +74,8 @@ def _parse_findings_array(
 
         rule = item.get("rule")
         level = item.get("level")
-        message = item.get("message", "")
+        raw_message = item.get("message")
+        message = "" if raw_message is None else str(raw_message)
 
         if not rule or not level:
             logger.warning(
@@ -94,17 +95,32 @@ def _parse_findings_array(
 
         # Collect extra keys into metadata
         extra = {k: v for k, v in item.items() if k not in known_keys}
-        metadata = item.get("metadata", {})
+        raw_metadata = item.get("metadata")
+        metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
         if extra:
             metadata = {**metadata, **extra}
+
+        raw_file = item.get("file")
+        file_val = (
+            raw_file
+            if isinstance(raw_file, str)
+            else (None if raw_file is None else str(raw_file))
+        )
+        raw_line = item.get("line")
+        if isinstance(raw_line, int) and not isinstance(raw_line, bool):
+            line_val: int | None = raw_line
+        elif isinstance(raw_line, str) and raw_line.isdigit():
+            line_val = int(raw_line)
+        else:
+            line_val = None
 
         result.append(
             NormalizedFinding(
                 rule=str(rule),
                 level=level_lower,
-                message=str(message),
-                file=item.get("file"),
-                line=item.get("line"),
+                message=message,
+                file=file_val,
+                line=line_val,
                 metadata=metadata,
             )
         )
