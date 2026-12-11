@@ -281,7 +281,13 @@ if __name__ == '__main__':
     fn renamed_python_prepares_and_configures_the_distlib_console_for_managed_launch() {
         let root = tempfile::tempdir().unwrap();
         let interpreter = root.path().join("business-python");
-        fs::copy(python(), &interpreter).unwrap();
+        // Keep the executable's writer out of concurrent test forks.
+        assert!(std::process::Command::new("cp")
+            .arg(python())
+            .arg(&interpreter)
+            .status()
+            .unwrap()
+            .success());
         assert_managed_distlib_launch(root.path(), &interpreter, root.path().as_os_str());
     }
 
