@@ -235,6 +235,19 @@ class ReaderUtf8TestCase(unittest.TestCase):
 class TestParseAssistantResponseUtf8(ReaderUtf8TestCase):
     """scripts/prompt_task.py -- the final-reply reader from issue #10399."""
 
+    def test_final_reply_after_invalid_records(self) -> None:
+        self.write_session(escaped=False)
+        with self.session.open("a", encoding="utf-8") as stream:
+            print("null", file=stream)
+            print(json.dumps({"type": "message", "message": None}), file=stream)
+            blocks = [None, {"type": "text", "text": 42}, {"type": "text", "text": "Updated"}]
+            message = {"role": "assistant", "content": blocks}
+            print(json.dumps({"type": "message", "message": message}), file=stream)
+        self.assertEqual(
+            self.run_reader(PROMPT_TASK, "parse_final_reply", utf8_mode=True),
+            "Updated",
+        )
+
     def test_literal_utf8_final_reply_under_legacy_file_encoding(self) -> None:
         self.require_legacy_file_encoding()
         self.write_session(escaped=False)

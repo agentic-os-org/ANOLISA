@@ -541,17 +541,21 @@ def _get_last_assistant_has_tool_calls(session_file: str) -> bool:
                     event = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if event.get("type") != "message":
+                if not isinstance(event, dict) or event.get("type") != "message":
                     continue
-                msg = event.get("message", {})
+                msg = event.get("message")
+                if not isinstance(msg, dict):
+                    continue
                 if msg.get("role") != "assistant":
                     continue
                 content = msg.get("content", [])
                 if isinstance(content, list):
-                    has_tools = any(
-                        c.get("type") == "toolCall" for c in content
+                    last_assistant_has_tools = any(
+                        isinstance(c, dict) and c.get("type") == "toolCall"
+                        for c in content
                     )
-                    last_assistant_has_tools = has_tools
+                elif isinstance(content, str):
+                    last_assistant_has_tools = False
     except Exception:
         pass
     return last_assistant_has_tools
@@ -574,9 +578,11 @@ def _build_conversation_for_user_agent(session_file: str) -> list:
                     event = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if event.get("type") != "message":
+                if not isinstance(event, dict) or event.get("type") != "message":
                     continue
-                msg = event.get("message", {})
+                msg = event.get("message")
+                if not isinstance(msg, dict):
+                    continue
                 role = msg.get("role", "")
                 if role not in ("user", "assistant"):
                     continue
@@ -586,7 +592,8 @@ def _build_conversation_for_user_agent(session_file: str) -> list:
                 elif isinstance(content, list):
                     texts = [
                         c.get("text", "") for c in content
-                        if c.get("type") == "text"
+                        if isinstance(c, dict) and c.get("type") == "text"
+                        and isinstance(c.get("text"), str)
                     ]
                     text = "\n".join(t for t in texts if t)
                 else:
