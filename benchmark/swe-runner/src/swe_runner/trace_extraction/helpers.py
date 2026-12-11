@@ -40,6 +40,13 @@ class ExtractionError(Exception):
 
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+# Anchor the fraction to the clock, before any offset. fromisoformat validates
+# both calendar and week dates, including their compact forms.
+_ISO_SUBMICROSECONDS = re.compile(
+    r"\d{4}(?:-?\d{2}-?\d{2}|-?W\d{2}(?:-?\d)?)"
+    r".\d{2}(?::?\d{2}){0,2}[.,]\d{6}(\d{1,3})",
+    re.ASCII | re.DOTALL,
+)
 
 
 def ns_to_iso(ns: int) -> str:
@@ -86,8 +93,10 @@ def parse_time_value(value: str) -> int:
     # (dt.timestamp() * 1e9) injects binary floating-point error into the
     # nanosecond result and rounds the maximum supported datetime into the
     # next year. timedelta components are exact for every supported date.
-    delta = dt - datetime(1970, 1, 1, tzinfo=UTC)
-    return ((delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1_000
+    delta = dt - _EPOCH
+    fraction = _ISO_SUBMICROSECONDS.match(normalized)
+    remainder_ns = int(fraction[1].ljust(3, "0")) if fraction else 0
+    return ((delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1_000 + remainder_ns
 
 
 def parse_json_column(raw: str | None) -> list[Any]:
