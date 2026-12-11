@@ -68,9 +68,11 @@ def _parse_assistant_response(session_file: str) -> str:
                     event = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if event.get("type") != "message":
+                if not isinstance(event, dict) or event.get("type") != "message":
                     continue
-                msg = event.get("message", {})
+                msg = event.get("message")
+                if not isinstance(msg, dict):
+                    continue
                 if msg.get("role") != "assistant":
                     continue
                 content = msg.get("content", [])
@@ -79,7 +81,8 @@ def _parse_assistant_response(session_file: str) -> str:
                 elif isinstance(content, list):
                     texts = [
                         c.get("text", "") for c in content
-                        if c.get("type") == "text"
+                        if isinstance(c, dict) and c.get("type") == "text"
+                        and isinstance(c.get("text"), str)
                     ]
                     text = "\n".join(t for t in texts if t)
                     if text:
