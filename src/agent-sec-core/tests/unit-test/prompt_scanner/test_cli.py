@@ -646,3 +646,51 @@ def test_scan_prompt_multi_turn_rejects_non_object_payload(payload):
     assert rv.exit_code == 1
     assert "payload must be a JSON object" in rv.output
     invoke_mock.assert_not_called()
+
+
+def test_print_text_survives_null_and_malformed_fields() -> None:
+    """Null or unexpected field types in a payload must not crash text rendering."""
+    buf = StringIO()
+    with patch("agent_sec_cli.prompt_scanner.cli.typer.echo", new=buf.write):
+        _print_text(
+            {
+                "verdict": None,
+                "risk_level": None,
+                "threat_type": None,
+                "confidence": None,
+                "summary": None,
+                "findings": [
+                    "unstructured-finding",
+                    {"rule_id": None, "title": None, "evidence": 123456},
+                ],
+                "elapsed_ms": None,
+            }
+        )
+    rendered = buf.getvalue()
+    assert "Verdict : UNKNOWN" in rendered
+    assert "Risk    : unknown (score: 0.000)" in rendered
+    assert "Threat  : unknown" in rendered
+    assert "unstructured-finding" in rendered
+    assert "'123456'" in rendered
+    assert "Elapsed : 0 ms" in rendered
+
+
+def test_print_text_handles_bool_confidence_and_non_list_findings() -> None:
+    """Boolean confidence and non-list findings must not crash text rendering."""
+    buf = StringIO()
+    with patch("agent_sec_cli.prompt_scanner.cli.typer.echo", new=buf.write):
+        _print_text(
+            {
+                "verdict": "warn",
+                "confidence": True,
+                "findings": "malformed",
+                "elapsed_ms": 5,
+                "engine_init_ms": 3,
+                "scan_ms": None,
+            }
+        )
+    rendered = buf.getvalue()
+    assert "Verdict : WARN" in rendered
+    assert "(score: 0.000)" in rendered
+    assert "Findings:" not in rendered
+    assert "(engine init 3, scan 0)" in rendered
