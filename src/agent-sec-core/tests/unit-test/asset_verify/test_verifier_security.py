@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 
 import pytest
-
 from agent_sec_cli.asset_verify import verifier
 from agent_sec_cli.asset_verify.errors import ErrUnexpectedFile
 
