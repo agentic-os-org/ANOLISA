@@ -239,7 +239,11 @@ pub(in crate::hooks::linux_memory) fn is_sudo_option_token(
     {
         return true;
     }
-    if token.len() > 2 && matches!(&token[..2], "-u" | "-g" | "-h" | "-p" | "-C" | "-T") {
+    if token.len() > 2
+        && ["-u", "-g", "-h", "-p", "-C", "-T"]
+            .iter()
+            .any(|prefix| token.starts_with(prefix))
+    {
         return true;
     }
     token
