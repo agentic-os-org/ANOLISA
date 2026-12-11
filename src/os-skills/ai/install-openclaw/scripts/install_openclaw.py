@@ -19,7 +19,6 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-
 DEFAULT_CONFIG_PATH = Path("~/.openclaw/openclaw.json").expanduser()
 
 # OpenClaw reads its configuration override from this variable; the installer
@@ -336,7 +335,6 @@ def validate_api_key_for_billing(billing, api_key, plan):
 
 
 def build_model(model_id, args):
-    model_id = strip_provider_prefix(model_id)
     defaults = MODEL_DEFAULTS.get(
         model_id,
         {
@@ -375,7 +373,7 @@ def build_dingtalk_channel(args):
     }
 
 
-def build_config(args):
+def build_config(args: argparse.Namespace) -> tuple[dict, dict]:
     billing = normalize_billing(args.billing)
     region = normalize_region(args.region)
     plan = BILLING_PLANS[billing]
@@ -383,9 +381,12 @@ def build_config(args):
     base_url = resolve_base_url(args, plan, region)
     api_key = resolve_api_key(args, plan)
     validate_api_key_for_billing(billing, api_key, plan)
-    model_id = strip_provider_prefix(args.model_id or plan["default_model"])
-    model_refs = ordered_unique([model_id, *args.extra_model, *plan["models"]])
+    primary_input = args.model_id or plan["default_model"]
+    model_refs = ordered_unique(
+        strip_provider_prefix(model) for model in [primary_input, *args.extra_model, *plan["models"]]
+    )
 
+    model_id = model_refs[0]
     primary_ref = f"{provider_id}/{model_id}"
     config = {
         "models": {
