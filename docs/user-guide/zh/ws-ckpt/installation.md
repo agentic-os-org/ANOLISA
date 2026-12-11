@@ -46,6 +46,17 @@ make -C src/ws-ckpt build
 sudo make -C src/ws-ckpt install
 ```
 
+`make install` 只复制已构建的文件，不启用或启动服务，也不注册 Agent 插件。
+默认安装前缀为 `/usr/local`，CLI 位于 `/usr/local/bin/ws-ckpt`；可用
+`make -C src/ws-ckpt layout` 查看实际布局，并确保相应的 `bin` 目录在 `PATH` 中。
+要启用并启动服务（已有服务会重启），执行：
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable ws-ckpt.service
+sudo systemctl restart ws-ckpt.service
+```
+
 ## 确认安装结果
 
 ```bash

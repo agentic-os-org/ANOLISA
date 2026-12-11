@@ -26,6 +26,9 @@
 | `ws-ckpt reload` | 重载 daemon 配置 |
 | `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | 启动 daemon 进程 |
 
+空工作区执行 `checkpoint` 会提示 `Empty workspace, no snapshot created.` 并跳过创建，
+但退出码仍为 0。退出码为 0 不代表一定生成了快照；继续回滚前应通过 `list` 确认目标 ID。
+
 在工作区根目录运行 `ws-ckpt diff -w . -f snap-001`，可以比较该快照与当前文件。
 在工作区的直接子目录中，使用 `-w ..` 可指定同一个工作区。两种写法都以 CLI 进程的
 实际工作目录为准。运行 `ws-ckpt rollback --guarded --json --check -w <registered_path>`

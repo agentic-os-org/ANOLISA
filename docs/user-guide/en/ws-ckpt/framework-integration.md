@@ -22,7 +22,7 @@ ws-ckpt plugin install --runtime hermes
 ws-ckpt plugin uninstall --runtime openclaw
 ```
 
-`plugin install` first runs a detect script to verify prerequisites (exit 2 = missing prerequisite, abort; exit 1 = not installed but installable, continue), then runs the install script. Scripts live under `/usr/share/anolisa/adapters/ws-ckpt/<runtime>/`.
+`plugin install` first runs a detect script to verify prerequisites (exit 2 = missing prerequisite, abort; exit 1 = not installed but installable, continue), then runs the install script. RPM scripts live under `/usr/share/anolisa/adapters/ws-ckpt/<runtime>/`; the default source-install prefix is `/usr/local`, giving `/usr/local/share/anolisa/adapters/ws-ckpt/<runtime>/`. Use `ws-ckpt plugin install` to select scripts through the CLI's discovery rules instead of hard-coding their paths.
 
 For Hermes, each `plugins enable` or `plugins disable` call has a 30-second timeout, followed by up to 5 seconds before forced termination. If enabling fails or times out, installation retains the plugin link and warns you to run `hermes plugins enable ws-ckpt` manually once Hermes responds. If disabling fails or times out, uninstall warns and continues removing the local plugin, configuration entries, and skill. A running gateway may still need `hermes gateway restart` to apply the change. These limits apply to the Hermes CLI calls, not the whole installation or uninstall.
 

@@ -68,6 +68,12 @@ and confirm the new preview. `--force` skips the interactive prompt but still
 uses this preview and revalidation. Update the CLI and daemon together; an older
 daemon that does not support recovery preview cannot execute this CLI flow.
 
+**Before `recover`, stop tasks in the workspace and have processes leave that
+directory.** `recover` does not check for processes with cwd inside the
+workspace; recovery can invalidate their working directories. Check this
+yourself (for example, with `lsof +D <workspace>` or `/proc/*/cwd`). `--force`
+also skips the interactive warning about this risk.
+
 Normally, `recover` copies a registered workspace into a plain directory, then
 removes its managed subvolume and snapshots. While lookup resolves CLI path
 aliases, recovery itself requires the registered workspace's parent path to
@@ -139,7 +145,7 @@ whose live subvolume still exists.
 > - An active mount point (see below)
 > - The Agent startup directory or any parent directory (validated at plugin level)
 >
-> These constraints are enforced by the daemon. Attempts to use invalid paths will be rejected.
+> The daemon rejects `/`, paths inside its mount_path, and active mount points; the plugin checks the Agent startup directory and its parents.
 
 ### The workspace root cannot be a mount point
 
@@ -316,7 +322,10 @@ A: ws-ckpt creates a btrfs loop image on the host filesystem and loop-mounts it,
 A: Yes. Use `-w` flag with each command to specify the workspace, or configure multiple workspaces via plugins.
 
 **Q: How much disk space do checkpoints use?**
-A: With btrfs COW, only changed blocks are stored. Typical overhead is <5% of workspace size per checkpoint.
-
+A: btrfs COW snapshots share unchanged data blocks with the live workspace,
+without copying all file contents at creation. Later writes allocate new blocks
+while snapshots retain the old ones. Actual usage depends on the changes,
+metadata, and retained history; there is no fixed percentage guarantee.
+Monitor the backend filesystem's actual usage and configure retention as needed.
 
 [Back to the quick start](index.md)

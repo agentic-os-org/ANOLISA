@@ -14,7 +14,7 @@
 - **快照差异对比** — 查看两个快照间的文件变更
 - **运行时状态监控** — 守护进程和工作区健康状态一览
 - **后台自动清理** — daemon 内置 auto-cleanup 调度，可按数量或时间维度保留
-- **TOML 配置热重载** — 以 `/etc/ws-ckpt/config.toml` 为唯一入口，`ws-ckpt reload` 即时生效
+- **TOML 配置热重载** — `ws-ckpt reload` 重载全局 `config.toml` 和工作区 `policy.toml`；后端及镜像设置需重启 daemon
 - **容量与数量阈值告警** — 任一工作区快照数超 1000 或文件系统使用率超 90% 时统一告警
 
 将健康检查间隔设为零会关闭周期诊断；daemon 仍会刷新 advisory 缓存。参见
@@ -70,11 +70,14 @@ make build
 ./build-rpm.sh
 
 # 安装
-sudo rpm -ivh ~/rpmbuild/RPMS/x86_64/ws-ckpt-*.rpm
+sudo yum install /absolute/path/to/matching-rpms/*.rpm
 
 # 启动服务
 sudo systemctl start ws-ckpt
 ```
+
+RPM 产物位于组件目录的 `rpmbuild/RPMS/<arch>/`，不是 `~/rpmbuild/`。
+上面的安装路径应替换为只含本次构建、匹配 version/release 的 RPM 集合目录。
 
 ### 基本用法
 
@@ -201,12 +204,12 @@ ws-ckpt reload
 | `init` | 初始化工作区 |
 | `checkpoint` | 创建快照检查点 |
 | `rollback` | 预览或回滚到指定快照 |
-| `delete` | 删除工作区或单个快照 |
+| `delete` | 删除指定快照；不删除工作区 |
 | `list` | 列出工作区所有快照 |
 | `diff` | 查看两个快照间的文件变更 |
 | `cleanup` | 手动清理旧快照 |
 | `status` | 查看守护进程和工作区状态 |
-| `config` | 查看或修改 daemon 配置（写入 `/etc/ws-ckpt/config.toml`） |
+| `config` | 查看概览，或通过 `-g` 修改全局配置、通过 `-w` 修改工作区保留策略 |
 | `reload` | 通知 daemon 重新加载 `config.toml` |
 | `recover` | 将工作区恢复为普通目录，或还原中断初始化的备份 |
 | `unregister` | 仅在子卷丢失时解除注册，保留快照和备份 |
@@ -223,11 +226,12 @@ Hermes 插件启用和禁用调用设有超时，避免运行时无响应导致�
 | Daemon | 基本完成 | 在 root 权限在运行，实际操作文件系统 |
 | CLI | 基本完成 | init / checkpoint / rollback / delete / list / diff / cleanup / status / config / plugin |
 | plugin | 基本完成 | OpenClaw / Hermes 插件，自动 checkpoint/rollback |
-| skills | 初版 | `src/skills/ws-ckpt/SKILL.md` 初版完成，目前仅适配openclaw |
+| skills | 已提供 | `src/skills/ws-ckpt/SKILL.md` 通过 CLI 操作，可供支持该格式的 Agent 使用 |
 
 ## OpenClaw Skill
 
-ws-ckpt 提供了一个配套 [OpenClaw](https://github.com/alibaba/anolisa) 的 skill 定义，位于 `src/skills/ws-ckpt/SKILL.md`。
+ws-ckpt 提供了一个配套 skill 定义，位于 `src/skills/ws-ckpt/SKILL.md`。
+它通过 CLI 操作，不限于 OpenClaw；Hermes 安装器在没有插件 bundle 时也可安装此 skill。
 
 如需从源码手动安装，可将目录复制到 OpenClaw skill 路径下：
 

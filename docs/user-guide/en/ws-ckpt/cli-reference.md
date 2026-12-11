@@ -27,6 +27,11 @@ For recovery procedures, see [Recovery and troubleshooting](troubleshooting.md).
 | `ws-ckpt reload` | Reload daemon configuration |
 | `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | Start the daemon process |
 
+On an empty workspace, `checkpoint` reports
+`Empty workspace, no snapshot created.` and skips creation, but still exits 0.
+Exit code 0 does not prove a snapshot was created; confirm the target ID with
+`list` before proceeding to rollback.
+
 From the workspace root, `ws-ckpt diff -w . -f snap-001` compares the snapshot
 with the current files. From an immediate child directory, use `-w ..` for the
 same workspace. Both selectors use the CLI process's physical working directory.

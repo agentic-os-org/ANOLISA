@@ -21,7 +21,7 @@ ws-ckpt plugin install --runtime hermes
 ws-ckpt plugin uninstall --runtime openclaw
 ```
 
-`plugin install` 会先执行 detect 脚本检查前置条件（exit 2 = 缺前置依赖，中止；exit 1 = 未安装但可安装，继续），通过后再执行 install 脚本。脚本位于 `/usr/share/anolisa/adapters/ws-ckpt/<runtime>/`。
+`plugin install` 会先执行 detect 脚本检查前置条件（exit 2 = 缺前置依赖，中止；exit 1 = 未安装但可安装，继续），通过后再执行 install 脚本。RPM 安装的脚本位于 `/usr/share/anolisa/adapters/ws-ckpt/<runtime>/`；源码默认安装前缀为 `/usr/local`，对应路径为 `/usr/local/share/anolisa/adapters/ws-ckpt/<runtime>/`。使用 `ws-ckpt plugin install` 可按 CLI 的发现规则选择脚本，无需手工固定路径。
 
 对于 Hermes，每次 `plugins enable` 或 `plugins disable` 调用的超时为 30 秒，随后最多再等待 5 秒便强制终止。启用失败或超时时，安装会保留插件链接并告警，待 Hermes 恢复响应后可手动执行 `hermes plugins enable ws-ckpt`。禁用失败或超时时，卸载会告警并继续删除本地插件、配置项及 skill。运行中的 gateway 可能仍需执行 `hermes gateway restart` 才能应用变更。这些时限仅适用于 Hermes CLI 调用，不是整个安装或卸载过程的时限。
 

@@ -64,6 +64,7 @@ ws-ckpt checkpoint -w <workspace> [-s <snapshot-id>] [-m <message>] [--metadata 
 - `-s`:快照 ID(可选，省略时自动生成）
 - `-m`:快照描述(可选)
 - `--metadata`:附加 JSON 元数据(可选)
+- 空工作区会提示 `Empty workspace, no snapshot created.` 并跳过创建，但 CLI 仍退出 0。必须核对回执和 `list` 中的实际 ID，不能仅凭退出码宣称已创建快照。
 
 ```bash
 ws-ckpt checkpoint -w <path-to-workspace> -s before-refactor -m "重构前备份"
@@ -111,7 +112,7 @@ ws-ckpt diff -w <path-to-workspace> -f before-refactor
 ws-ckpt delete -s <snapshot> --force [-w <workspace>]
 ```
 
-- `-s`:要删除的快照 ID(必填)
+- `-s`:要删除的完整快照 ID(必填)，不接受短前缀；`--force` 不改变这一限制
 - `--force`:跳过确认，agent执行必须要求跳过确认
 - `-w`:快照 ID 跨工作区重复时必须指定
 
@@ -195,7 +196,8 @@ ws-ckpt init -w <shell-quoted-workspace>   # 已注册时无副作用
 ws-ckpt checkpoint -w <shell-quoted-workspace> -m "session start" --metadata '{"auto":true,"type":"initial"}'
 ```
 
-基线成功后才告知已开启;失败时告知尚未开启,不要让用户误以为已有保护快照。
+用 `ws-ckpt list -w <shell-quoted-workspace>` 确认基线快照实际出现后才告知已开启。
+空目录跳过或创建失败时，告知尚未建立保护快照；先准备文件并重试，不要仅凭退出码 0 宣称已保护。
 
 初始快照只在开启时建立一次,用于恢复到改动前。之后持续覆盖本会话,不需要用户每轮提醒。**回复用户之前**,按本回合实际发生的文件修改判断,不要仅凭请求里是否有“修改”字样判断:
 

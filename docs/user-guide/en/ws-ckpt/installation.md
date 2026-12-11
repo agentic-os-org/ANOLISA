@@ -47,6 +47,18 @@ system-wide after building:
 sudo make -C src/ws-ckpt install
 ```
 
+`make install` copies prebuilt files only; it does not enable or start the
+service or register Agent plugins. The default prefix is `/usr/local`, placing
+the CLI at `/usr/local/bin/ws-ckpt`. Check the actual layout with
+`make -C src/ws-ckpt layout` and ensure its `bin` directory is in `PATH`.
+To enable and start the service (restarting an existing service), run:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable ws-ckpt.service
+sudo systemctl restart ws-ckpt.service
+```
+
 ## Verify the installation
 
 ```bash

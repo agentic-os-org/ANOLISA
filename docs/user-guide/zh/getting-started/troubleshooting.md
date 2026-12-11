@@ -150,12 +150,13 @@ cat ~/.config/cosh/config.toml | grep -A5 hooks
 # 重新安装插件
 ws-ckpt plugin install --runtime openclaw
 
-# 验证插件注册
-anolisa status ws-ckpt
-
-# 检查 OpenClaw 插件目录
-ls ~/.config/openclaw/plugins/
+# 在实际 Agent 用户及相同的 profile、状态目录下验证插件注册
+openclaw plugins list --json
 ```
+
+检查列表中是否有 `ws-ckpt`。默认插件目录为 `~/.openclaw/extensions/ws-ckpt`；
+使用自定义 `OPENCLAW_STATE_DIR` 时，以该目录下的 `extensions/ws-ckpt` 为准。
+组件已安装不代表框架插件已注册，详细步骤见[插件安装](../ws-ckpt/framework-integration.md#插件安装)。
 
 ---
 
@@ -187,11 +188,16 @@ sudoedit /etc/ws-ckpt/config.toml
 
 **原因**：ws-ckpt 工作区设为 Agent 的 CWD 或其父目录。
 
-**解决**：将工作区路径改为专用项目目录：
+**解决**：在原目标目录之外启动 Agent，将插件的默认工作区改为专用项目目录。
+OpenClaw 中请 Agent 使用 `ws-ckpt-config` 工具更新 `workspace`，例如说
+「请把默认工作区设为 `/home/user/projects/my-project`」。Hermes 可使用：
 
 ```bash
-ws-ckpt config set workspace.path /home/user/projects/my-project
+hermes config set plugins.ws-ckpt.workspace /home/user/projects/my-project
 ```
+
+`ws-ckpt config` 只配置 daemon 和工作区保留策略，不提供 `config set workspace.path`。
+配置后应确认工作区已就绪，见[插件配置](../ws-ckpt/framework-integration.md#插件配置)。
 
 ---
 
@@ -207,7 +213,7 @@ Device or resource busy (os error 16)"
 
 ```bash
 # 确认是否为挂载点
-findmnt /path/to/workspace
+findmnt --mountpoint /path/to/workspace
 
 # in-place SkillFS 挂载
 skillfs stop /path/to/workspace
