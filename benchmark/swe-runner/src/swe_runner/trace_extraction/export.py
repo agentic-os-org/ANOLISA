@@ -104,8 +104,22 @@ def write_trace_analysis_csvs(
     for row in per_trace_rows:
         grouped_trace_rows.setdefault(str(row["instance_id"]), []).append(row)
 
-    for instance_id, rows in grouped_trace_rows.items():
-        detail_csv = detail_dir / f"{sanitize_path_component(instance_id)}.csv"
+    # Reserve natural names before assigning suffixes, including on case-insensitive volumes.
+    stems = {key: sanitize_path_component(key) for key in grouped_trace_rows}
+    reserved = {stem.casefold() for stem in stems.values()}
+    used: set[str] = set()
+    for instance_id in sorted(stems, key=lambda key: (key != stems[key], key)):
+        rows = grouped_trace_rows[instance_id]
+        stem = stems[instance_id]
+        candidate = stem
+        if candidate.casefold() in used:
+            suffix = 2
+            while f"{stem}-{suffix}".casefold() in reserved:
+                suffix += 1
+            candidate = f"{stem}-{suffix}"
+            reserved.add(candidate.casefold())
+        used.add(candidate.casefold())
+        detail_csv = detail_dir / f"{candidate}.csv"
         with open(detail_csv, "w", encoding="utf-8", newline="") as f:
             writer = csv.DictWriter(
                 f,
