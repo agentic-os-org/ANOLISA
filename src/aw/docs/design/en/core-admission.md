@@ -181,6 +181,14 @@ offline resolver can reason about candidate language-instrumentation Sources:
   or ESM bindings, and admits its supported Hooks through the existing SDK Scope.
   Service and Provider execution use the same routes as an application-owned
   SDK integration. See the [TypeScript SDK guide](../../../sdk/typescript/README.md).
+- A Node deployment may set `requireSessionField: true` on its probe or private
+  preload bootstrap. Each target then needs a text `session_id` from a trusted
+  application argument or receiver. An active source binds the value at entry
+  and checks it at native dispatch. Required availability and a pinned descriptor
+  protect the selected entry point. Consumers receive the existing Hook event.
+  For `readArtifact(input, sessionId, callId)`, the packaged [deployment example](../../../sdk/typescript/README.md#bind-a-tool-to-its-host-session)
+  takes `app-tools#readArtifact` and `arg.1`. It prepares metadata auditing by default
+  and compiles a short policy when a consumer is selected.
 - **Conservative multi-target merge**: when multiple targets in one profile
   declare the same semantic Hook event, `source_capability` intersects their
   `effects` and `failure_actions` and retains `HookAuthority::Control` only if
