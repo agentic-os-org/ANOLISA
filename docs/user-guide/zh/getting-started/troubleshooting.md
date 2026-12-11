@@ -179,7 +179,7 @@ sudoedit /etc/ws-ckpt/config.toml
 
 如果是全新安装，且 `btrfs_mount` 指向无效挂载点，删除该配置项，将 `[backend]` 的
 `type` 设为 `"auto"`，再运行 `sudo systemctl restart ws-ckpt`。已有安装请先查看
-[存储后端选择](../ws-ckpt/index.md#存储后端选择)，避免更改后无法访问已有快照。
+[存储后端选择](../ws-ckpt/configuration.md#存储后端选择)，避免更改后无法访问已有快照。
 
 ---
 

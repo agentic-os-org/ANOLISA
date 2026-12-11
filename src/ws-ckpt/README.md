@@ -18,7 +18,7 @@ Btrfs-based workspace snapshot system for AI Agents. ws-checkpoint is a runtime 
 - **Capacity alerting** — warns when any workspace exceeds 1000 snapshots or 90% filesystem usage
 
 Setting the health check interval to zero disables periodic diagnostics; the
-daemon still refreshes its advisory cache. See [CLI configuration](../../docs/user-guide/en/ws-ckpt/index.md#cli-based-configuration).
+daemon still refreshes its advisory cache. See [CLI configuration](../../docs/user-guide/en/ws-ckpt/configuration.md#cli-based-configuration).
 
 After a successful rollback through the OpenClaw or Hermes plugin, the next
 turn-end checkpoint is skipped only for the restored workspace, whether the
@@ -106,7 +106,7 @@ ws-ckpt delete --workspace ~/my-workspace -s feature
 
 The Hermes `ws-ckpt-list` tool also accepts `{"limit":20}` for one page and
 `{"limit":20,"cursor":"<next_cursor>"}` to continue. Stop only at `next_cursor:null`;
-`{}` still returns the complete table. See the [user guide](../../docs/user-guide/en/ws-ckpt/index.md#hermes-snapshot-list-pagination).
+`{}` still returns the complete table. See the [user guide](../../docs/user-guide/en/ws-ckpt/framework-integration.md#hermes-snapshot-list-pagination).
 
 ```bash
 # List all snapshots
@@ -140,7 +140,7 @@ pins recovered orphans until explicitly deleted. Query them with
 IDs with `ws-ckpt delete -w <workspace> -s <complete-id> --force`. Delete no longer
 accepts prefixes. Missing pinned snapshots and guarded evidence remain unavailable;
 deleting an absent target returns `SnapshotNotFound`. Upgrade CLI and daemon together.
-See [snapshot recovery](../../docs/user-guide/en/ws-ckpt/index.md#snapshot-recovery-after-an-interrupted-cleanup).
+See [snapshot recovery](../../docs/user-guide/en/ws-ckpt/troubleshooting.md#snapshot-recovery-after-an-interrupted-cleanup).
 
 ### Recovering interrupted initialization
 
@@ -156,7 +156,7 @@ registered workspace's live subvolume was deleted externally, use
 `ws-ckpt unregister -w <workspace> --force` to remove its stale registration;
 this restores no data and preserves snapshots and backups. For both commands,
 `--force` only skips interactive confirmation. See the
-[recovery guide](../../docs/user-guide/en/ws-ckpt/index.md#recovering-interrupted-initialization-and-stale-registrations).
+[recovery guide](../../docs/user-guide/en/ws-ckpt/troubleshooting.md#recovering-interrupted-initialization-and-stale-registrations).
 
 ### Configuration
 
@@ -205,7 +205,7 @@ it is unavailable. Changing the pin deliberately switches roots: previous
 snapshots become invisible and startup can prune unpinned indexes. Switching
 back does not recover them; leftover subvolumes reappear as pinned recovered
 orphans. Back up state and data before changing it. `daemon --mount-path` applies only to BtrfsLoop.
-See [storage selection](../../docs/user-guide/en/ws-ckpt/index.md#storage-backend-selection).
+See [storage selection](../../docs/user-guide/en/ws-ckpt/configuration.md#storage-backend-selection).
 
 ## Command Reference
 
@@ -227,7 +227,7 @@ See [storage selection](../../docs/user-guide/en/ws-ckpt/index.md#storage-backen
 
 Installing the ws-ckpt plugin requires OpenClaw >= 2026.4.24 for end-of-turn auto-checkpoints. The standalone installer stops if it cannot safely update the tool allowlist. Its uninstall path can still write configuration on OpenClaw >= 2026.2.13 when the required write capabilities are available.
 
-Hermes plugin enable/disable calls have a timeout so an unresponsive runtime does not block local setup or cleanup indefinitely; see [Plugin Installation](../../docs/user-guide/en/ws-ckpt/index.md#plugin-installation) for recovery steps.
+Hermes plugin enable/disable calls have a timeout so an unresponsive runtime does not block local setup or cleanup indefinitely; see [Plugin Installation](../../docs/user-guide/en/ws-ckpt/framework-integration.md#plugin-installation) for recovery steps.
 
 ## Components
 
