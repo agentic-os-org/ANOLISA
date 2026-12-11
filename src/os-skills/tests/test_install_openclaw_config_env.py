@@ -496,7 +496,7 @@ class ConfigEnvTestCase(unittest.TestCase):
             "--skip-preflight",
             "--skip-install-openclaw",
             "--gateway-ready-timeout",
-            "0",
+            "1",
         ]
         with patch.object(sys, "argv", argv), patch.dict(
             os.environ,
