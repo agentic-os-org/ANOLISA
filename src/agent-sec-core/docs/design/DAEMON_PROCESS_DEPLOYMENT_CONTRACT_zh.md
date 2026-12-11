@@ -551,7 +551,11 @@ Translator 和协议。非 Linux 构建显式选择 `lua-lsm` 时，daemon 拒�
 
 停止 daemon 时 Lua 模块继续运行。发现根进程退出或管理员删除 Scope 时，daemon 会调度
 Binding 清理。模块卸载后，仍存活的后代失去该 Binding 的保护。Policy Template 删除仍
-保留已有 Scope 快照。
+保留已有 Scope 快照。以上为 `[CURRENT]` 行为。`[TARGET]`：自动发现路径在根进程退出后，
+按既有 Binding 分别等待后端在同一实例上给出原子排空证明；成员仍在时保留该 Binding 的
+部署，显式删除 Scope 仍立即撤回。不支持该证明的后端维持上面的 `[CURRENT]` 自动清理，
+不声称满足该目标。尚未实现，见
+[文件 Binding 受管成员生命周期](FILE_BINDING_MEMBER_LIFECYCLE_zh.md)。
 同一 boot 内重启 daemon 保留 Ready 和各后端回执。等待中的工作继续执行，中断的
 apply/delete 按原重试预算恢复。重试 apply 时，Client 核对本次 boot 的部署记录、
 初始化结果和内核模块列表。缺失模块重下发，无法确认的模块保持 Unknown。
