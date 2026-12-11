@@ -1,157 +1,119 @@
-"""Regression tests for QwenWork's native Bash full-output link."""
-
-from __future__ import annotations
-
-import io
-import json
 import os
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack
+from pathlib import Path
 from unittest import mock
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-COMMON_HOOKS = os.path.join(ROOT, "adapters", "tokenless", "common", "hooks")
-ADAPTERS = os.path.join(ROOT, "adapters", "tokenless")
-sys.path.insert(0, COMMON_HOOKS)
-sys.path.insert(0, ADAPTERS)
+TOKENLESS_ROOT = Path(__file__).resolve().parents[1]
+QWENWORK_DIR = TOKENLESS_ROOT / "adapters" / "tokenless" / "qwenwork"
+COMMON_DIR = TOKENLESS_ROOT / "adapters" / "tokenless" / "common" / "hooks"
+for _p in (str(QWENWORK_DIR), str(COMMON_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-import hook_dispatch
-import hook_runtime
-
-qwenwork = hook_dispatch.load_adapter("qwenwork")
+import hook_adapter  # noqa: E402
 
 
-class QwenWorkBashOutputTests(unittest.TestCase):
-    def run_post_tool(
-        self,
-        tool_name: str,
-        preview: str,
-        platform: str,
-    ) -> tuple[dict, mock.Mock]:
-        payload = {
-            "tool_name": tool_name,
-            "tool_response": {"stdout": preview, "stderr": "", "exit_code": 0},
-            "tool_input": {"command": "cat output.log"},
-            "session_id": "test-session",
-            "tool_use_id": "test-call",
-        }
-        if tool_name.startswith("mcp__workspace__"):
-            payload["tool_response"] = [{"type": "text", "text": preview}]
-            payload["cwd"] = os.getcwd()
+class TestQwenWorkBashOutputPreserve(unittest.TestCase):
+    def setUp(self):
+        self._orig_recovery = hook_adapter._QWENWORK_RECOVERY
+        self._orig_shell_recovery = hook_adapter._QWENWORK_SHELL_RECOVERY
+        self._orig_state_dir = hook_adapter.hook_utils._OPTIMIZATION_STATE_DIR
 
-        output = io.StringIO()
-        compression = mock.Mock(
-            return_value={"disposition": "applied", "output": "compressed"}
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(self._restore_globals)
+
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "QODER_PLUGIN_ROOT": self._tmp.name,
+                "TOKENLESS_DATA_DIR": self._tmp.name,
+            },
+            clear=False,
         )
-        patches = [
-            mock.patch.object(qwenwork.sys, "platform", platform),
-            mock.patch.object(hook_runtime, "run_compress", compression),
-            mock.patch.object(hook_runtime, "resolve_binary", return_value="tokenless"),
-            mock.patch.object(hook_runtime, "build_post_tool_request", return_value={}),
-            mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))),
-            mock.patch.object(sys, "stdout", output),
-        ]
-        if tool_name.startswith("mcp__workspace__"):
-            patches.append(
-                mock.patch.object(
-                    qwenwork, "resolve_data_directory", return_value=os.getcwd()
-                )
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
+
+    def _restore_globals(self):
+        hook_adapter._QWENWORK_RECOVERY = self._orig_recovery
+        hook_adapter._QWENWORK_SHELL_RECOVERY = self._orig_shell_recovery
+        hook_adapter.hook_utils._OPTIMIZATION_STATE_DIR = self._orig_state_dir
+
+    def _make_payload(self, stdout="", stderr="", **extra):
+        envelope = {"stdout": stdout, "stderr": stderr, "kind": "completed"}
+        data = {
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo test"},
+            "tool_response": envelope,
+        }
+        data.update(extra)
+        return data, envelope
+
+    def test_line_threshold_1999_vs_2000(self):
+        with mock.patch.object(hook_adapter.sys, "platform", "darwin"):
+            data_1999, env_1999 = self._make_payload(stdout="x\n" * 1999)
+            self.assertFalse(hook_adapter._preserve_native_bash_preview(data_1999, env_1999))
+
+            data_2000, env_2000 = self._make_payload(stdout="x\n" * 2000)
+            self.assertTrue(hook_adapter._preserve_native_bash_preview(data_2000, env_2000))
+
+            data_2000_no_nl, env_2000_no_nl = self._make_payload(stdout="x\n" * 1999 + "x")
+            self.assertTrue(
+                hook_adapter._preserve_native_bash_preview(data_2000_no_nl, env_2000_no_nl)
             )
 
-        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
-            os.environ, {"QODER_PLUGIN_ROOT": "", "TOKENLESS_DATA_DIR": directory}
-        ), mock.patch.multiple(qwenwork, _QWENWORK_RECOVERY=None), ExitStack() as stack:
-            for patch in patches:
-                stack.enter_context(patch)
-            hook_runtime.post_tool(qwenwork, "qwenwork")
-        output.seek(0)
-        return json.loads(output.getvalue()), compression
+    def test_byte_threshold_ascii_and_multibyte_utf8(self):
+        with mock.patch.object(hook_adapter.sys, "platform", "darwin"):
+            data_below, env_below = self._make_payload(stdout="a" * (16 * 1024 - 1))
+            self.assertFalse(hook_adapter._preserve_native_bash_preview(data_below, env_below))
 
-    def assert_native_passthrough(self, preview: str) -> None:
-        output = io.StringIO()
-        compression = mock.Mock()
+            data_exact, env_exact = self._make_payload(stdout="a" * (16 * 1024))
+            self.assertTrue(hook_adapter._preserve_native_bash_preview(data_exact, env_exact))
 
-        def stop_without_replacing() -> None:
-            print("{}")
-            raise SystemExit(0)
+            # 5462 Chinese chars = 16386 UTF-8 bytes >= 16 KiB while char count < 16384
+            data_utf8, env_utf8 = self._make_payload(stdout="中" * 5462)
+            self.assertTrue(hook_adapter._preserve_native_bash_preview(data_utf8, env_utf8))
 
-        with (
-            mock.patch.object(qwenwork.sys, "platform", "darwin"),
-            mock.patch.object(qwenwork, "skip", side_effect=stop_without_replacing),
-            mock.patch.object(hook_runtime, "run_compress", compression),
-            mock.patch.object(hook_runtime, "resolve_binary", return_value="tokenless"),
-            mock.patch.object(hook_runtime, "build_post_tool_request", return_value={}),
-            mock.patch.object(
-                sys,
-                "stdin",
-                io.StringIO(
-                    json.dumps(
-                        {
-                            "tool_name": "Bash",
-                            "tool_response": {
-                                "stdout": preview,
-                                "stderr": "",
-                                "exit_code": 0,
-                            },
-                            "session_id": "test-session",
-                            "tool_use_id": "test-call",
-                        }
-                    )
-                ),
-            ),
-            mock.patch.object(sys, "stdout", output),
-            self.assertRaises(SystemExit),
-        ):
-            hook_runtime.post_tool(qwenwork, "qwenwork")
-        compression.assert_not_called()
-        self.assertEqual(output.getvalue(), "{}\n")
+    def test_stdout_and_stderr_combined(self):
+        with mock.patch.object(hook_adapter.sys, "platform", "darwin"):
+            data_bytes, env_bytes = self._make_payload(
+                stdout="a" * (10 * 1024),
+                stderr="b" * (6 * 1024),
+            )
+            self.assertTrue(hook_adapter._preserve_native_bash_preview(data_bytes, env_bytes))
 
-    def test_utf8_byte_limit_boundary(self) -> None:
-        below_limit = "汉" * 5461
-        self.assertEqual(len(below_limit.encode("utf-8")), 16383)
-        _, compression = self.run_post_tool("Bash", below_limit, "darwin")
-        compression.assert_called_once()
+            data_lines, env_lines = self._make_payload(
+                stdout="x\n" * 1200,
+                stderr="y\n" * 800,
+            )
+            self.assertTrue(hook_adapter._preserve_native_bash_preview(data_lines, env_lines))
 
-        at_limit = "汉" * 5461 + "a"
-        self.assertEqual(len(at_limit.encode("utf-8")), 16384)
-        self.assert_native_passthrough(at_limit)
+    def test_non_darwin_workspace_shell_and_non_shell_skipped(self):
+        with mock.patch.object(hook_adapter.sys, "platform", "linux"):
+            data, env = self._make_payload(stdout="a" * (16 * 1024))
+            self.assertFalse(hook_adapter._preserve_native_bash_preview(data, env))
 
-    def test_line_limit_boundary(self) -> None:
-        at_limit = "x\n" * 1999 + "x"
-        _, compression = self.run_post_tool("Bash", at_limit, "darwin")
-        compression.assert_called_once()
+        with mock.patch.object(hook_adapter.sys, "platform", "darwin"):
+            data_ws, env_ws = self._make_payload(
+                stdout="a" * (16 * 1024),
+                **{hook_adapter._WORKSPACE_SHELL_MARKER: True},
+            )
+            self.assertFalse(hook_adapter._preserve_native_bash_preview(data_ws, env_ws))
 
-        over_limit = "x\n" * 2000 + "x"
-        self.assert_native_passthrough(over_limit)
+            data_other, env_other = self._make_payload(
+                stdout="a" * (16 * 1024),
+                tool_name="Read",
+            )
+            self.assertFalse(hook_adapter._preserve_native_bash_preview(data_other, env_other))
 
-    def test_short_native_bash_output_still_compresses(self) -> None:
-        result, compression = self.run_post_tool("Bash", "short output " * 40, "darwin")
-        compression.assert_called_once()
-        self.assertEqual(
-            result["hookSpecificOutput"]["updatedToolOutput"], "compressed"
-        )
-
-    def test_large_workspace_shell_output_still_compresses(self) -> None:
-        byte_large = "x" * 16384
-        line_large = "x\n" * 2000 + "x"
-        for preview in (byte_large, line_large):
-            with self.subTest(length=len(preview)):
-                result, compression = self.run_post_tool(
-                    "mcp__workspace__bash", preview, "darwin"
-                )
-                compression.assert_called_once()
-                self.assertEqual(
-                    result["hookSpecificOutput"]["updatedToolOutput"], "compressed"
-                )
-
-    def test_non_macos_native_output_keeps_existing_compression(self) -> None:
-        result, compression = self.run_post_tool("Bash", "x" * 16384, "linux")
-        compression.assert_called_once()
-        self.assertEqual(
-            result["hookSpecificOutput"]["updatedToolOutput"], "compressed"
-        )
+    def test_response_skips_when_preserved(self):
+        with mock.patch.object(hook_adapter.sys, "platform", "darwin"):
+            data, _ = self._make_payload(stdout="x\n" * 2000)
+            with self.assertRaises(SystemExit) as cm:
+                hook_adapter.response(data)
+            self.assertEqual(cm.exception.code, 0)
 
 
 if __name__ == "__main__":

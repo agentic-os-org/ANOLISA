@@ -337,8 +337,18 @@ def _replaceable_shell_slot(envelope: dict, status: str) -> tuple[str, str] | No
     return select_text_field(envelope, ("stdout", "stderr"), 200)
 
 
+def _count_preview_lines(text: str) -> int:
+    if not text:
+        return 0
+    return text.count("\n") + (0 if text.endswith("\n") else 1)
+
+
 def _preserve_native_bash_preview(data: dict, value: object) -> bool:
-    """Keep large macOS native Bash previews intact for QwenWork's full-output link."""
+    """Keep large macOS native Bash previews intact for QwenWork's full-output link.
+
+    QwenWorkCN (observed in 2.3.4 / 2.5.2 on macOS) truncates native Bash previews
+    at 16 KiB or 2,000 lines and attaches a full-output link outside updatedToolOutput.
+    """
     if (
         sys.platform != "darwin"
         or data.get("tool_name") != "Bash"
@@ -348,12 +358,25 @@ def _preserve_native_bash_preview(data: dict, value: object) -> bool:
         or value.get("kind") not in (None, "completed", "shell")
     ):
         return False
-    preview = value.get("stdout")
-    if not isinstance(preview, str):
+    parts = [
+        value[key]
+        for key in ("stdout", "stderr")
+        if isinstance(value.get(key), str) and value[key]
+    ]
+    if not parts:
         return False
+    total_chars = sum(len(part) for part in parts)
+    if total_chars >= _MACOS_BASH_OUTPUT_LIMIT_BYTES:
+        return True
+    if (
+        total_chars * 4 >= _MACOS_BASH_OUTPUT_LIMIT_BYTES
+        and sum(len(part.encode("utf-8")) for part in parts)
+        >= _MACOS_BASH_OUTPUT_LIMIT_BYTES
+    ):
+        return True
     return (
-        len(preview.encode("utf-8")) >= _MACOS_BASH_OUTPUT_LIMIT_BYTES
-        or len(preview.splitlines()) > _MACOS_BASH_OUTPUT_LIMIT_LINES
+        sum(_count_preview_lines(part) for part in parts)
+        >= _MACOS_BASH_OUTPUT_LIMIT_LINES
     )
 
 
