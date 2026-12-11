@@ -746,9 +746,11 @@ describe("handleConfig", () => {
 
   it("update maxSnapshotsNum success", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
-    const r = await handleConfig("update", "maxSnapshotsNum", "10");
+    const r = await handleConfig("update", "maxSnapshotsNum", "7");
     expect(r.isError).toBe(false);
-    expect(r.text).toContain("10");
+    expect(promisifiedMock.mock.calls[0][1]).toEqual([
+      "config", "-w", "/ws", "--format", "json", "--enable-auto-cleanup", "--auto-cleanup-keep", "7",
+    ]);
   });
 
   it("update maxSnapshotsNum CLI failure", async () => {
@@ -783,17 +785,31 @@ describe("handleConfig", () => {
     expect(r.isError).toBe(true);
   });
 
-  it("update maxSnapshotsDuration success", async () => {
+  it.each(["7", "+7", "0", " 7 ", "07"])("rejects unitless retention %j", async (value) => {
     promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
-    const r = await handleConfig("update", "maxSnapshotsDuration", "7d");
-    expect(r.isError).toBe(false);
+    const r = await handleConfig("update", "maxSnapshotsDuration", value);
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("maxSnapshotsDuration");
+    expect(r.text).toContain("s/m/h/d/w");
     expect(r.text).toContain("7d");
+    expect(r.text).toContain("maxSnapshotsNum");
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["7d", "24h", "1s", "5m", "2w", "7D"])("forwards retention duration %j", async (value) => {
+    promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
+    const r = await handleConfig("update", "maxSnapshotsDuration", value);
+    expect(r.isError).toBe(false);
+    expect(promisifiedMock.mock.calls[0][1]).toEqual([
+      "config", "-w", "/ws", "--format", "json", "--enable-auto-cleanup", "--auto-cleanup-keep", value,
+    ]);
   });
 
   it("update maxSnapshotsDuration unset", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "reset", stderr: "" });
     const r = await handleConfig("update", "maxSnapshotsDuration", "unset");
     expect(r.isError).toBe(false);
+    expect(promisifiedMock.mock.calls[0][1]).toEqual(["config", "-w", "/ws", "--format", "json", "--reset"]);
   });
 
   it("update maxSnapshotsDuration unset failure", async () => {
