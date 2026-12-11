@@ -422,6 +422,14 @@ function instrumentStream(context, dispatch, open, release, async) {
   return profileIterator(async, run);
 }
 
+function sessionForCall(field, context, options, binding) {
+  const local = readField(field, context) ?? options.resolveSessionId?.(context);
+  const store = local == null ? options.sessionStorage?.getStore() : undefined;
+  return validateIdentity(
+    local ?? (typeof store === "string" ? store : store?.sessionId) ?? binding.sessionId,
+  );
+}
+
 export function runProfileCall({
   target,
   receiver,
@@ -430,20 +438,15 @@ export function runProfileCall({
   binding,
   callNative,
   release,
+  sessionAtEntry,
 }) {
   try {
     const context = { target, receiver, args, routes: binding.routes };
     context.signal = findSignal(receiver, args, target, options.resolveSignal);
     context.signal?.throwIfAborted();
-    const extracted = readField(target.fields.session_id, context);
-    const local = extracted ?? options.resolveSessionId?.(context);
-    const store =
-      local == null ? options.sessionStorage?.getStore() : undefined;
-    context.sessionId = validateIdentity(
-      local ??
-        (typeof store === "string" ? store : store?.sessionId) ??
-        binding.sessionId,
-    );
+    context.sessionId = options.requireSessionField
+      ? validateIdentity(sessionAtEntry)
+      : sessionForCall(target.fields.session_id, context, options, binding);
     context.turnId = validateIdentity(
       readField(target.fields.turn_id, context) ?? randomUUID(),
     );
@@ -468,6 +471,9 @@ export function runProfileCall({
         context.name !== undefined &&
         readField(target.fields.tool_name, context) !== context.name
       )
+        throw new AwError("source_input_mutated");
+      if (options.requireSessionField &&
+          fieldValue(target.fields.session_id, context) !== context.sessionId)
         throw new AwError("source_input_mutated");
       return callNative(context.args);
     };
@@ -503,6 +509,7 @@ export function runProfileCall({
       release();
     }
   } catch (error) {
+    if (target.call === "async") return Promise.reject(error).finally(release);
     release();
     throw error;
   }

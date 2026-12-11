@@ -147,6 +147,14 @@ Profile 纯函数编译为 `python` 或 `js` 类型的 `SourceCapability`，供�
 - Node.js SDK 的可选 ProfileSource 核验包身份、安装 CJS 或 ESM 绑定，并通过现有
   SDK Scope 准入所支持的 Hook。Service 和 Provider 沿用应用直接接入 SDK 时的执行路由。
   接入步骤见 [TypeScript SDK 指南](../../../sdk/typescript/README.md)。
+- Node 部署可在 probe 或私有 preload 配置中启用 `requireSessionField: true`。
+  每个目标通过文本字段 `session_id` 选择宿主控制的参数或接收者属性。已激活的
+  Source 在调用入口记录 Session，在进入原函数前复核。需要强制执行时使用
+  required 可用性和固定摘要的 Descriptor。消费者沿用现有 Hook 事件。
+  对签名为 `readArtifact(input, sessionId, callId)` 的应用导出，从已安装依赖的应用目录运行
+  `node node_modules/@anolisa/aw-sdk/examples/session-tool/prepare.mjs 'app-tools#readArtifact' arg.1`
+  即可准备纯审计部署。追加 `--allow-session A` 可限制会话。包内示例使用短策略编译有消费者的部署，
+  并生成应用 preload 所需的私有文件。[启动说明](../../../sdk/typescript/README.md#bind-a-tool-to-its-host-session)
 - **多目标保守合并**：同一 Profile 中多个目标声明同一语义 Hook 事件时，
   `source_capability` 对 `effects` 与 `failure_actions` 取交集，仅当该事件的全部目标均为
   `control` 时才保留 `HookAuthority::Control`；否则降级为 `HookAuthority::Observe`

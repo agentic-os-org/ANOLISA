@@ -10,6 +10,7 @@ import {
 import { loadDescriptor } from "./deployment.mjs";
 import { lazyAsyncIterator, runProfileCall } from "./profile-call.mjs";
 import {
+  fieldValue,
   intersectHooks,
   parseFieldPath,
   validateProfile,
@@ -230,6 +231,12 @@ export class ProfileSource {
       });
     if (targets.some(target => target.hooks["permission.request"] && !target.fields.input))
       throw new AwError("source_field_unavailable", { message: "permission.request.input" });
+    if (options.requireSessionField !== undefined && typeof options.requireSessionField !== "boolean")
+      throw new AwError("source_profile_invalid", {
+        message: "requireSessionField must be boolean",
+      });
+    if (options.requireSessionField && targets.some(({ fields }) => fields.session_id?.codec !== "text"))
+      throw new AwError("source_field_unavailable", { message: "session_id" });
     const hooks = intersectHooks(document.targets);
     const capabilities = wireCapabilities(hooks, document.targets);
     if (
@@ -434,8 +441,12 @@ export class ProfileSource {
   }
 
   #invoke(target, original, receiver, args, getCurrent, newTarget) {
+    // Scope acquisition and the first iterator read can both run after the caller resumes.
+    const sessionAtEntry = this.options.requireSessionField && this.#phase === "active"
+      ? fieldValue(target.fields.session_id, { receiver, args })
+      : undefined;
     const call = () =>
-      this.#call(target, original, receiver, args, getCurrent, newTarget);
+      this.#call(target, original, receiver, args, getCurrent, newTarget, sessionAtEntry);
     if (
       target.call === "async_iter" &&
       this.#phase === "active" &&
@@ -448,7 +459,7 @@ export class ProfileSource {
     return call();
   }
 
-  #call(target, original, receiver, args, getCurrent, newTarget) {
+  #call(target, original, receiver, args, getCurrent, newTarget, sessionAtEntry) {
     const ended = ["draining", "closed"].includes(this.#phase);
     const pending = this.#profileDigests && !this.#epoch;
     if (this.#failure || ((ended || pending) && this.#availability === "required"))
@@ -502,7 +513,7 @@ export class ProfileSource {
         return callNative(args);
       }
       return runProfileCall({
-        target, receiver, args, options: this.options, binding, callNative, release,
+        target, receiver, args, options: this.options, binding, callNative, release, sessionAtEntry,
       });
     };
     const sync = target.call === "sync" || target.call === "sync_iter";

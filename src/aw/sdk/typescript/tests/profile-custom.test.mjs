@@ -357,3 +357,62 @@ test("a CommonJS initializer can close the source before the next ESM target loa
   assert.equal(source.state, "closed");
   assert.equal(gate.loaded, false);
 });
+
+test("a required session field binds an async call to its entry identity", async t => {
+  const { root, entry } = appFixture(t, {
+    "main.cjs": `exports.entered = [];
+      exports.run = async (input, host) => { exports.entered.push(host.session); return input; };`,
+  });
+  const app = createRequire(entry)("profile-fixture");
+  const doc = pinnedTool(app.run);
+  const options = { resolveFrom: entry, requireSessionField: true,
+    resolveSessionId: () => "A", sessionStorage: { getStore: () => "A" } };
+  await assert.rejects(ProfileSource.probe(doc, { ...options, requireSessionField: "true" }), {
+    code: "source_profile_invalid",
+  });
+  await assert.rejects(ProfileSource.probe(doc, options), { code: "source_field_unavailable" });
+  doc.targets[0].fields.session_id = field("arg.1.session");
+  doc.targets[0].call = "async";
+  const service = await policyFixture(t, root, [
+    { event: "tool.before", step: "gate", on_error: "block", budget_ms: 1000 },
+  ]);
+  const source = await installProfile(t, doc, options);
+  await source.activate({ endpoint: service.endpoint, target: "fixture", sessionId: "A" });
+  for (const session of [null, undefined, 1, " "]) {
+    await assert.rejects(app.run({}, { session }), { code: "source_invalid_identity" });
+  }
+  const host = { session: "A" };
+  const pending = app.run({}, host);
+  host.session = "B";
+  await assert.rejects(pending, { code: "source_input_mutated" });
+  assert.deepEqual(app.entered, []);
+  const before = service.events().filter(event => event.event === "tool.before");
+  assert.deepEqual(before.map(event => event.session_id), ["A"]);
+  await app.run({}, host);
+  assert.deepEqual(app.entered, ["B"]);
+  await source.teardown();
+});
+
+test("a lazy iterator binds the host session before its first next()", async t => {
+  const { root, entry } = appFixture(t, {
+    "main.cjs": `exports.entered = [];
+      exports.run = async function* (input, host) { exports.entered.push(host.session); yield input; };`,
+  });
+  const app = createRequire(entry)("profile-fixture");
+  const doc = pinnedTool(app.run);
+  doc.targets[0].call = "async_iter";
+  doc.targets[0].fields.session_id = field("arg.1.session");
+  const service = await policyFixture(t, root, [
+    { event: "tool.before", step: "gate", on_error: "block", budget_ms: 1000 },
+  ]);
+  const source = await installProfile(t, doc, { resolveFrom: entry, requireSessionField: true });
+  await source.activate({ endpoint: service.endpoint, target: "fixture" });
+  const host = { session: "A" };
+  const stream = app.run({}, host);
+  host.session = "B";
+  await assert.rejects(stream.next(), { code: "source_input_mutated" });
+  const before = service.events().filter(event => event.event === "tool.before");
+  assert.deepEqual(before.map(event => event.session_id), ["A"]);
+  assert.deepEqual(app.entered, []);
+  await source.teardown();
+});

@@ -144,7 +144,7 @@ async function bootstrap(path) {
     !value || typeof value !== "object" ||
     Object.hasOwn(value, "profile") === Object.hasOwn(value, "profiles")
   ) throw new AwError("source_profile_bootstrap_invalid");
-  const { profile, profiles, availability, resolveFrom, ready, ...connection } = value;
+  const { profile, profiles, availability, resolveFrom, requireSessionField, ready, ...connection } = value;
   if (profiles !== undefined &&
       (!profiles || Array.isArray(profiles) || typeof profiles !== "object" ||
         !Object.keys(profiles).length || !connection.descriptorFile ||
@@ -162,6 +162,7 @@ async function bootstrap(path) {
   const options = {
     availability: location?.availability ?? availability,
     resolveFrom: resolveFrom ?? process.argv[1],
+    requireSessionField,
   };
   const source = await ProfileSource.probeSet(profiles ?? [profile], options, binding);
   source.install();

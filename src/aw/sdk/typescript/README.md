@@ -57,6 +57,63 @@ an SDK worker thread. Iterator result replacement and withholding use the
 profile's bounded buffer when the Scope routes `tool.after`. With that route
 disabled, the wrapper delivers each native chunk as it arrives.
 
+## Bind a tool to its host session
+
+For an application-owned async tool, run the packaged example from the trusted
+application install on Linux with Node 24 and `aw` on PATH. Select the exported
+function and where its host supplies the session. This example expects a
+require-compatible package with a top-level named export, tool input in
+`arg.0` and the native call ID in `arg.2`. If the package has separate
+`require` and `import` entry points, both must expose the selected function
+with the same code fingerprint. Preparation checks this in a fresh Node process.
+
+```sh
+prepare=node_modules/@anolisa/aw-sdk/examples/session-tool/prepare.mjs
+node "$prepare" 'app-tools#readArtifact' arg.1
+```
+
+This produces a private release directory, `.aw-session-tool`, for metadata
+auditing with zero Providers. The preparer pins the installed package version,
+function and profile bytes, compiles the descriptor and writes the strict
+preload bootstrap. Prepare once from the approved app release. An existing
+directory is preserved. Use `--out DIR` to prepare another deployment.
+
+To allow session A only, append `--allow-session A` at preparation. To also
+scan tool inputs, add `--sec-core /path/to/aw-provider-sec-core`. These options
+are independent. The session rule requires `/usr/bin/jq`. The scanner uses
+the existing root-owned V2 daemon socket at `/run/agent-sec-core/daemon.sock`;
+`--socket PATH` selects a different endpoint.
+
+For a deployment with checks, the example writes an `aw/v1alpha2` short policy
+and its private deployment binding. The scanner uses the bound `scan_tool_input`
+operation. For audit alone it emits the explicit empty-step SDK Hook, because
+an empty short policy subscribes to no Hooks. Start the service and application
+from the same release directory settings:
+
+```sh
+# Service terminal (from the application directory)
+d="$PWD/.aw-session-tool"
+aw service serve --config "$d/aw.yaml" --state-dir "$d/state"
+
+# Application terminal (from the application directory)
+AW_PROFILE_BOOTSTRAP="$PWD/.aw-session-tool/bootstrap.json" \
+  node --import @anolisa/aw-sdk/profile-preload app.mjs
+```
+
+The example sets `requireSessionField: true`. An active wrapper binds the
+host-owned string at entry and checks it before native dispatch. Keep the
+session outside model-controlled inputs. The selected JS export defines the
+enforcement boundary. For another signature, use a custom Profile and its
+private bootstrap as described above.
+
+The [Pi acceptance](../../tests/pi_session_read.mjs) runs these entrypoints
+against Pi SDK 1.5.2. Build this SDK first (`npm run build`), set
+`AW_TEST_BINARY` to the AW executable and `PI_SDK_ENTRY` to the installed Pi
+ESM entry. Run `node src/aw/tests/pi_session_read.mjs --audit-only` from the
+repository root. For the combined case, set `AW_SEC_CORE_PROVIDER` and
+`AGENT_SEC_DAEMON_SOCKET` to the production Provider and test daemon socket,
+then run the same command without `--audit-only`.
+
 ## Install before application imports
 
 Set `NODE_OPTIONS="--import @anolisa/aw-sdk/profile-preload"` and set
