@@ -403,6 +403,14 @@ fn normalize_path(mut path: String) -> String {
 /// (labels, triage, evaluations) stay on the loopback path: they change what
 /// the dashboard shows, not what the host does.
 fn is_credential_required_path(method: &actix_web::http::Method, path: &str) -> bool {
+    // The security proxy calls agent-sec-core with the server's own credentials.
+    if matches!(
+        *method,
+        actix_web::http::Method::GET | actix_web::http::Method::HEAD
+    ) && (path == "/api/security" || path.starts_with("/api/security/"))
+    {
+        return true;
+    }
     if let Some(rest) = path.strip_prefix("/api/ws-ckpt/") {
         // The HEAD probe exposes workspace availability only. The usual
         // authentication rules for reading a trajectory still apply to it.

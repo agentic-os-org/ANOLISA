@@ -676,7 +676,13 @@ fn now_ns() -> u64 {
 /// Reports only whether the agent-sec daemon is reachable. Data-plane failures
 /// are surfaced by the individual security query endpoints.
 #[get("/security/status")]
-pub async fn security_status(data: web::Data<AppState>) -> impl Responder {
+pub async fn security_status(
+    data: web::Data<AppState>,
+    query: web::Query<HashMap<String, String>>,
+) -> impl Responder {
+    if let Err(response) = query_to_params("daemon.health", &query) {
+        return response;
+    }
     let client = match agent_sec_client(&data) {
         Ok(client) => client,
         Err(err) => {
@@ -719,7 +725,7 @@ pub async fn security_summary(
     data: web::Data<AppState>,
     query: web::Query<HashMap<String, String>>,
 ) -> impl Responder {
-    proxy_security_query(data, "sec.summary", query_to_params(&query)).await
+    proxy_security_query(data, "sec.summary", &query, None).await
 }
 
 /// GET /api/security/events/count-by
@@ -728,7 +734,7 @@ pub async fn security_events_count_by(
     data: web::Data<AppState>,
     query: web::Query<HashMap<String, String>>,
 ) -> impl Responder {
-    proxy_security_query(data, "sec.events.count_by", query_to_params(&query)).await
+    proxy_security_query(data, "sec.events.count_by", &query, None).await
 }
 
 /// GET /api/security/events
@@ -737,7 +743,7 @@ pub async fn security_events_list(
     data: web::Data<AppState>,
     query: web::Query<HashMap<String, String>>,
 ) -> impl Responder {
-    proxy_security_query(data, "sec.events.list", query_to_params(&query)).await
+    proxy_security_query(data, "sec.events.list", &query, None).await
 }
 
 /// GET /api/security/events/{event_id}
@@ -747,11 +753,13 @@ pub async fn security_event_detail(
     path: web::Path<String>,
     query: web::Query<HashMap<String, String>>,
 ) -> impl Responder {
-    let params = query_to_params(&query).map(|mut params| {
-        params["event_id"] = Value::String(path.into_inner());
-        params
-    });
-    proxy_security_query(data, "sec.events.get", params).await
+    proxy_security_query(
+        data,
+        "sec.events.get",
+        &query,
+        Some(("event_id", path.into_inner())),
+    )
+    .await
 }
 
 /// GET /api/security/observability/sessions
@@ -760,7 +768,7 @@ pub async fn security_observability_sessions(
     data: web::Data<AppState>,
     query: web::Query<HashMap<String, String>>,
 ) -> impl Responder {
-    proxy_security_query(data, "obs.sessions.list", query_to_params(&query)).await
+    proxy_security_query(data, "obs.sessions.list", &query, None).await
 }
 
 /// GET /api/security/observability/sessions/{session_id}/runs
@@ -770,11 +778,13 @@ pub async fn security_observability_runs(
     path: web::Path<String>,
     query: web::Query<HashMap<String, String>>,
 ) -> impl Responder {
-    let params = query_to_params(&query).map(|mut params| {
-        params["session_id"] = Value::String(path.into_inner());
-        params
-    });
-    proxy_security_query(data, "obs.runs.list", params).await
+    proxy_security_query(
+        data,
+        "obs.runs.list",
+        &query,
+        Some(("session_id", path.into_inner())),
+    )
+    .await
 }
 
 /// GET /api/security/observability/timeline
@@ -783,18 +793,23 @@ pub async fn security_observability_timeline(
     data: web::Data<AppState>,
     query: web::Query<HashMap<String, String>>,
 ) -> impl Responder {
-    proxy_security_query(data, "obs.timeline.get", query_to_params(&query)).await
+    proxy_security_query(data, "obs.timeline.get", &query, None).await
 }
 
 async fn proxy_security_query(
     data: web::Data<AppState>,
     method: &'static str,
-    params: Result<Value, HttpResponse>,
+    query: &web::Query<HashMap<String, String>>,
+    path_param: Option<(&str, String)>,
 ) -> HttpResponse {
-    let params = match params {
+    let mut params = match query_to_params(method, query) {
         Ok(params) => params,
         Err(response) => return response,
     };
+
+    if let Some((key, value)) = path_param {
+        params[key] = Value::String(value);
+    }
 
     let client = match agent_sec_client(&data) {
         Ok(client) => client,
@@ -835,16 +850,61 @@ fn client_socket_path(data: &web::Data<AppState>) -> Option<String> {
         .map(|client| client.socket_path().display().to_string())
 }
 
-fn query_to_params(query: &web::Query<HashMap<String, String>>) -> Result<Value, HttpResponse> {
+fn query_to_params(
+    method: &str,
+    query: &web::Query<HashMap<String, String>>,
+) -> Result<Value, HttpResponse> {
     let mut params = serde_json::Map::new();
     for (key, raw_value) in query.iter() {
-        let value = parse_security_query_value(key, raw_value)?;
+        // The dashboard accepts its credential in the query string. It belongs
+        // to HTTP authentication and must never be copied into daemon params.
+        if key == "token" {
+            continue;
+        }
+        let value = parse_security_query_value(method, key, raw_value)?;
         params.insert(key.clone(), value);
     }
     Ok(Value::Object(params))
 }
 
-fn parse_security_query_value(key: &str, raw_value: &str) -> Result<Value, HttpResponse> {
+fn parse_security_query_value(
+    method: &str,
+    key: &str,
+    raw_value: &str,
+) -> Result<Value, HttpResponse> {
+    let time_range = matches!(key, "since" | "until" | "start_ns" | "end_ns");
+    let page = matches!(key, "limit" | "offset");
+    let event_filter = time_range
+        || matches!(
+            key,
+            "event_type"
+                | "category"
+                | "result"
+                | "verdict"
+                | "trace_id"
+                | "session_id"
+                | "run_id"
+                | "call_id"
+                | "tool_call_id"
+        );
+    let supported = match method {
+        "sec.summary" => event_filter || key == "latest_limit",
+        "sec.events.list" => event_filter || page || key == "include_details",
+        "sec.events.count_by" => event_filter || matches!(key, "group_by" | "offset"),
+        "obs.sessions.list" => time_range || page || key == "workspace_id",
+        "obs.runs.list" => time_range || page,
+        "obs.timeline.get" => {
+            time_range || page || matches!(key, "session_id" | "run_id" | "include_security")
+        }
+        // Health takes no parameters. Event detail takes its ID from the path.
+        _ => false,
+    };
+    if !supported {
+        return Err(bad_request_response(format!(
+            "unsupported security query parameter: {key}"
+        )));
+    }
+
     match key {
         "start_ns" | "end_ns" | "limit" | "offset" | "latest_limit" => {
             let value = raw_value
@@ -1147,10 +1207,11 @@ mod tests {
             ("start_ns".to_string(), "100".to_string()),
             ("limit".to_string(), "25".to_string()),
             ("include_details".to_string(), "true".to_string()),
-            ("agent_name".to_string(), "codex".to_string()),
+            ("category".to_string(), "exec".to_string()),
+            ("token".to_string(), "test-credential".to_string()),
         ]));
 
-        let params = query_to_params(&query).expect("valid query should parse");
+        let params = query_to_params("sec.events.list", &query).expect("valid query should parse");
 
         assert_eq!(
             params,
@@ -1158,7 +1219,7 @@ mod tests {
                 "start_ns": 100,
                 "limit": 25,
                 "include_details": true,
-                "agent_name": "codex",
+                "category": "exec",
             })
         );
     }
@@ -1170,7 +1231,8 @@ mod tests {
             "sometimes".to_string(),
         )]));
 
-        let response = query_to_params(&query).expect_err("invalid boolean should fail");
+        let response =
+            query_to_params("obs.timeline.get", &query).expect_err("invalid boolean should fail");
         let body = response_json(response).await;
 
         assert_eq!(body["error"]["code"], "bad_request");
@@ -1180,6 +1242,33 @@ mod tests {
                 .as_str()
                 .is_some_and(|message| message.contains("include_security"))
         );
+    }
+
+    #[test]
+    fn security_queries_allow_only_filters_for_the_selected_method() {
+        for (method, key) in [
+            ("sec.summary", "since"),
+            ("sec.summary", "until"),
+            ("sec.events.count_by", "group_by"),
+            ("obs.sessions.list", "workspace_id"),
+            ("obs.timeline.get", "session_id"),
+            ("obs.timeline.get", "run_id"),
+        ] {
+            assert_eq!(
+                parse_security_query_value(method, key, "sample").unwrap(),
+                json!("sample")
+            );
+        }
+        for (method, key) in [
+            ("daemon.health", "limit"),
+            ("sec.events.get", "event_id"),
+            ("sec.events.list", "unknown_filter"),
+            ("obs.runs.list", "session_id"),
+            ("sec.events.list", "include_security"),
+        ] {
+            let error = parse_security_query_value(method, key, "1").unwrap_err();
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        }
     }
 
     #[test]
@@ -1323,15 +1412,15 @@ mod tests {
 
         for (uri, status) in [
             ("/security/status", StatusCode::SERVICE_UNAVAILABLE),
-            ("/security/summary?limit=1", StatusCode::BAD_GATEWAY),
+            ("/security/summary?latest_limit=1", StatusCode::BAD_GATEWAY),
             (
-                "/security/events/count-by?include_security=true",
+                "/security/events/count-by?group_by=category",
                 StatusCode::BAD_GATEWAY,
             ),
             ("/security/events?offset=1", StatusCode::BAD_GATEWAY),
             ("/security/events/event-1", StatusCode::BAD_GATEWAY),
             (
-                "/security/observability/sessions?latest_limit=1",
+                "/security/observability/sessions?limit=1",
                 StatusCode::BAD_GATEWAY,
             ),
             (
