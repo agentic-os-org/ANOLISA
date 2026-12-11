@@ -270,19 +270,16 @@ impl SessionLogService {
             return String::from_utf8(raw).map_err(|e| MemoryError::Other(e.to_string()));
         }
 
-        // Read only the last `cap` bytes instead of the whole file first:
-        // the cap exists to bound memory for long-running sessions, and a
-        // full `fs::read` would transiently allocate the entire log before
-        // the tail is cut out of it. `Start` + `take` (rather than
-        // `End(-cap)` + `read_exact`) also stays correct when the file
-        // shrank between the metadata call and the read: the seek cannot
-        // produce a negative offset and a short read is not an error.
-        f.seek(SeekFrom::Start(len.saturating_sub(cap)))?;
-        let mut window = Vec::with_capacity(cap as usize);
-        (&mut f).take(cap).read_to_end(&mut window)?;
+        // Include one byte of look-behind. If it is a newline, the first
+        // record in the last `cap` bytes already fits. Otherwise skip the
+        // partial record. Start + take also tolerates a short read if the
+        // file shrinks after the metadata check.
+        let read_len = cap + 1;
+        f.seek(SeekFrom::Start(len - read_len))?;
+        let mut window = Vec::with_capacity(read_len as usize);
+        (&mut f).take(read_len).read_to_end(&mut window)?;
 
-        // Return whole entries: skip to the first line boundary inside the
-        // window. Two degenerate shapes fall back to the windowed bytes:
+        // Two degenerate shapes fall back to a UTF-8-aligned suffix:
         // a most-recent entry larger than the cap leaves no boundary at
         // all, and a *complete* oversized entry puts its sole `\n` at the
         // window's last byte — accepting that boundary would yield the
@@ -297,7 +294,8 @@ impl SessionLogService {
             .map(|p| p + 1)
             .filter(|&s| s < window.len())
             .unwrap_or_else(|| {
-                let mut s = 0;
+                // Never return the look-behind byte, even for a single giant line.
+                let mut s = window.len().min(1);
                 while s < window.len() && (window[s] & 0xC0) == 0x80 {
                     s += 1;
                 }
