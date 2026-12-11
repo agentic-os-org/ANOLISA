@@ -313,7 +313,8 @@ Deletion uses the CLI caller's permissions. Failed or malformed daemon responses
 
 `show` exposes `active`, `pending` or `hidden` selection. With `pass_warn_only`, an eligible
 authenticated `pass` or `warn` version may be exposed automatically; unsafe latest content may
-retain an eligible previous version or a pending view. Manual decisions affect that selection.
+retain an eligible previous version or a pending view. Automatic fallback stops at the first
+authenticated version with an explicit `block` decision.
 `activation.activationPending=true` means Ledger work committed but publication did not complete.
 Inspect `show` and retry `activate` after repairing the reported cause. Daemon restart reconciles
 supported interrupted publication and rollback states. No durable notification queue is promised.

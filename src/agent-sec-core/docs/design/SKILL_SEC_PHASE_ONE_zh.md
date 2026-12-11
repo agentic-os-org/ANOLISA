@@ -366,8 +366,9 @@ root 创建任意目标父目录，不跟随符号链接，也不截断已有目
 ## 第四批 Activation 边界
 
 Service 已提供 `decide`、`clear_decision`、`show`、`activate`、`rollback` 和 `backups`；scan/certify
-在释放同一 Skill 写锁前发布激活。`allow`、`always_allow`、`block`、`rollback` 保留 V1
-选择规则，只有 `always_allow` 继承到新的内容版本。`active` 导出已选择的可信快照。
+在释放同一 Skill 写锁前发布激活。`allow`、`always_allow`、`block`、`rollback` 沿用 V1 人工决策处理逻辑，
+只有 `always_allow` 继承到新的内容版本。自动回退在遇到首个带显式 `block` 决策的已认证版本时停止。
+`active` 导出已选择的可信快照。
 `show` 只读，分别呈现 latest/active、源目录一致性、findings 和有长度限制的审核说明。
 
 发布写入 SkillFS 使用的最小 schema-1 `activation.json` 与目录 xattr；目标是已验证快照、

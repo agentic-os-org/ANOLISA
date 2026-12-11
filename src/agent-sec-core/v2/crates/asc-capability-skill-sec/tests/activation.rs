@@ -149,19 +149,84 @@ fn frozen_v1_activation_workflows_match() {
                 operation => panic!("unexpected operation {operation}"),
             };
             let context = format!("{} step {index} {}", case["name"], step["op"]);
-            if step["expected"].get("executionError").is_some() {
+            let mut expected = step["expected"].clone();
+            if case["name"] == "block-new-version"
+                && expected["reasonCode"] == "latest_risk_fallback_to_previous"
+            {
+                // The frozen V1 result reactivates the blocked snapshot.
+                let message = concat!(
+                    "Latest version v000002 is deny and is not exposed; ",
+                    "no active safe version is exposed yet. ",
+                    "Latest findings: [deny] review: review required. ",
+                    "Review hidden latest with export --version latest, ",
+                    "then decide: block or allow after review."
+                );
+                expected["activeVersionId"] = Value::Null;
+                expected["target"] = json!(asc_capability_skill_sec::activation::PENDING_TARGET);
+                expected["reasonCode"] = json!("latest_risk_pending_decision");
+                expected["message"] = json!(message);
+                expected["active"] = Value::Null;
+                expected["rootMatchesActive"] = Value::Null;
+                expected["consistencyReason"] = json!(concat!(
+                    "Latest skill status is deny for version v000002; ",
+                    "active skill is a safe review stub pending user decision. ",
+                    "Review with 'agent-sec-cli skill-ledger show' or ",
+                    "'agent-sec-cli skill-ledger export', then choose with ",
+                    "'agent-sec-cli skill-ledger decide'."
+                ));
+                expected["warnings"] = json!([message]);
+            }
+            if expected.get("executionError").is_some() {
                 if result.is_ok() {
                     failures.push(format!("{context}: expected error, received {result:?}"));
                 }
             } else {
                 match result {
-                    Ok(value) => subset(&value, &step["expected"], &context, &mut failures),
+                    Ok(value) => subset(&value, &expected, &context, &mut failures),
                     Err(error) => failures.push(format!("{context}: {error}")),
                 }
             }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn automatic_fallback_stops_at_blocked_version() {
+    for (older_version, blocked_id, denied_id) in [
+        (false, "v000001", "v000002"),
+        (true, "v000002", "v000003"),
+    ] {
+        let f = Fixture::new(true);
+        if older_version {
+            f.certify("fixture", &json!([]));
+            fs::write(f.root.io_dir.join("main.sh"), "echo next\n").unwrap();
+        }
+        let passing = f.certify("fixture", &json!([]));
+        assert_eq!(passing["versionId"], blocked_id);
+        assert_eq!(passing["scanStatus"], "pass");
+        let blocked = f
+            .service
+            .decide(&f.root, DecisionAction::Block, None, None, deadline())
+            .unwrap();
+        assert_eq!(blocked["activation"]["exposureState"], "hidden");
+
+        fs::write(f.root.io_dir.join("main.sh"), "echo latest\n").unwrap();
+        let denied = f.certify(
+            "fixture",
+            &json!([{"rule":"review","level":"deny","message":"review required"}]),
+        );
+        assert_eq!(denied["versionId"], denied_id);
+        assert_eq!(denied["scanStatus"], "deny");
+        let activation = &denied["activation"];
+        let pending = asc_capability_skill_sec::activation::PENDING_TARGET;
+        assert_eq!(activation["activeVersionId"], Value::Null);
+        assert_eq!(activation["exposureState"], "pending");
+        assert_eq!(activation["target"], pending);
+        let contract: Value =
+            serde_json::from_slice(&fs::read(f.meta("activation.json")).unwrap()).unwrap();
+        assert_eq!(contract, json!({"schemaVersion":1,"target":pending}));
+    }
 }
 
 #[test]
