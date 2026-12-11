@@ -5,12 +5,11 @@
 //! [`ScanResult`]. Every failure is turned into an error result rather than
 //! propagated, because the caller must always receive a verdict.
 
-use std::borrow::Cow;
 use std::time::Instant;
 
 use crate::engine::run_regex_rules_for_inputs;
 use crate::errors::CodeScanError;
-use crate::extractor::{extract_inline_code, extract_python_shell_commands};
+use crate::extractor::{InlineExtraction, extract_inline_report, extract_python_shell_commands};
 use crate::findings::{Finding, Verdict, build_summary, compute_verdict, merge_findings};
 use crate::rules::{Language, load_rules};
 use crate::run_regex_rules;
@@ -34,9 +33,9 @@ const LLM_MODE: &str = "llm";
 ///
 /// Field order is the pydantic model's declaration order and is asserted by the
 /// end-to-end goldens: `ok, verdict, summary, findings, language,
-/// engine_version, elapsed_ms`. `serde_json` preserves struct field order and
-/// leaves non-ASCII unescaped, so `desc_zh` stays raw UTF-8 as the goldens
-/// require.
+/// engine_version, elapsed_ms, extraction_incomplete`. `serde_json` preserves
+/// struct field order and leaves non-ASCII unescaped, so `desc_zh` stays raw
+/// UTF-8 as the goldens require.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ScanResult {
     /// Whether the scan itself succeeded; `false` only for an error result.
@@ -53,6 +52,9 @@ pub struct ScanResult {
     pub engine_version: &'static str,
     /// Wall-clock scan duration in whole milliseconds.
     pub elapsed_ms: u64,
+    /// Some inline command tail could not be parsed; completed payloads still
+    /// contributed their findings.
+    pub extraction_incomplete: bool,
 }
 
 impl ScanResult {
@@ -71,6 +73,7 @@ impl ScanResult {
             language,
             engine_version: ENGINE_VERSION,
             elapsed_ms,
+            extraction_incomplete: false,
         }
     }
 }
@@ -103,49 +106,65 @@ pub fn scan(code: &str, language: Language, rules: Option<&[String]>, mode: &str
     }
 
     // Resolved before the pipeline runs so that a failure reports the language
-    // actually scanned. V1 rebinds its `code`/`language` locals inside the try
-    // block, so its error handler already sees the rewritten language.
-    let (target, language) = resolve_target(code, language);
-    let findings = scan_with_regex(&target, language, rules).and_then(|mut findings| {
-        if matches!(target, Cow::Owned(_)) {
-            merge_findings(&mut findings, scan_with_regex(code, Language::Bash, rules)?);
+    // actually scanned. Every supported inline payload of a Bash command is
+    // scanned in addition to the complete command, so no wrapper can hide an
+    // outer finding and an earlier call cannot suppress a later one.
+    let payloads = if language == Language::Bash {
+        extract_inline_report(code)
+    } else {
+        InlineExtraction {
+            payloads: Vec::new(),
+            incomplete: false,
         }
-        Ok(findings)
-    });
+    };
+    let scanned_language = payloads
+        .payloads
+        .first()
+        .map_or(language, |(_, item)| *item);
+    let extraction_incomplete = payloads.incomplete;
+    let findings = scan_payloads(code, language, &payloads.payloads, rules);
 
     match findings {
         Ok(findings) => {
             let verdict = compute_verdict(&findings);
-            let summary = build_summary(&findings, language);
+            let summary = build_summary(&findings, scanned_language);
             ScanResult {
                 ok: true,
                 verdict,
                 summary,
                 findings,
-                language,
+                language: scanned_language,
                 engine_version: ENGINE_VERSION,
                 elapsed_ms: elapsed_ms(start),
+                extraction_incomplete,
             }
         }
-        Err(error) => ScanResult::error(language, elapsed_ms(start), &error),
+        Err(error) => ScanResult::error(scanned_language, elapsed_ms(start), &error),
     }
 }
 
-/// Returns the code and language that will actually be scanned.
+/// Scans the complete Bash command plus every extracted inline payload.
 ///
-/// A Bash command may wrap an inline interpreter call; rewriting code and
-/// language together is what makes a python-in-bash snippet report
-/// `language = python`. Nested interpreters are out of scope, matching V1.
-///
-/// Kept separate from the pipeline so the success and error paths cannot
-/// disagree about the language.
-fn resolve_target(code: &str, language: Language) -> (Cow<'_, str>, Language) {
-    if language == Language::Bash
-        && let Some((inline_code, inline_language)) = extract_inline_code(code)
-    {
-        return (Cow::Owned(inline_code), inline_language);
+/// Payload findings come first, in source order, then the findings of the
+/// complete command are merged in; overlapping rule ids combine their evidence.
+fn scan_payloads(
+    code: &str,
+    language: Language,
+    payloads: &[(String, Language)],
+    rules: Option<&[String]>,
+) -> Result<Vec<Finding>, CodeScanError> {
+    if payloads.is_empty() {
+        return scan_with_regex(code, language, rules);
     }
-    (Cow::Borrowed(code), language)
+    let mut findings = Vec::new();
+    for (payload_code, payload_language) in payloads {
+        merge_findings(
+            &mut findings,
+            scan_with_regex(payload_code, *payload_language, rules)?,
+        );
+    }
+    merge_findings(&mut findings, scan_with_regex(code, Language::Bash, rules)?);
+    Ok(findings)
 }
 
 /// Loads the rule set for `language`, narrows it, and runs the regex engine.
@@ -220,22 +239,26 @@ mod tests {
 
     #[test]
     fn inline_rewrite_resolves_the_language_before_the_pipeline_runs() {
-        // V1 rebinds its code/language locals before entering the pipeline, so
-        // an error result carries the rewritten language. Resolve once before
-        // either the success or error path for the same contract in V2.
-        let (code, language) = resolve_target(
-            r#"python3 -c "import os; os.system('rm -rf /')""#,
-            Language::Bash,
+        // Scan reports the rewritten language even though the full command is
+        // also scanned as Bash, so an error result carries the same language.
+        assert_eq!(
+            extract_inline_report(r#"python3 -c "import os; os.system('rm -rf /')""#).payloads,
+            vec![(
+                "import os; os.system('rm -rf /')".to_owned(),
+                Language::Python
+            )]
         );
-        assert_eq!(language, Language::Python);
-        assert_eq!(code, "import os; os.system('rm -rf /')");
-
-        let (code, language) = resolve_target("rm -rf /tmp/test", Language::Bash);
-        assert_eq!(language, Language::Bash);
-        assert!(matches!(code, Cow::Borrowed(_)));
-
-        let (_, language) = resolve_target("bash -c 'rm -rf /'", Language::Python);
-        assert_eq!(language, Language::Python);
+        assert!(
+            extract_inline_report("rm -rf /tmp/test")
+                .payloads
+                .is_empty()
+        );
+        // Extraction only runs for Bash input; the Python-language path has no
+        // payloads to scan in addition to the source.
+        assert_eq!(
+            scan("bash -c 'rm -rf /'", Language::Python, None, "regex").language,
+            Language::Python
+        );
     }
 
     #[test]
@@ -398,6 +421,387 @@ mod tests {
             assert!(result.ok, "{code}: {}", result.summary);
             assert_eq!(result.verdict, Verdict::Pass, "{code}");
             assert!(result.findings.is_empty(), "{code}");
+        }
+    }
+
+    #[test]
+    fn path_operand_keeps_the_outer_bash_finding() {
+        // `rm -- /tmp/python3` is not an interpreter call; the recursive delete
+        // must survive and no Python payload may be reported from the operand.
+        let result = scan(
+            r#"rm -rf -- /tmp/python3 -c "print(1)""#,
+            Language::Bash,
+            None,
+            "regex",
+        );
+        assert!(result.ok, "{}", result.summary);
+        assert_eq!(result.verdict, Verdict::Warn);
+        let rule_ids: Vec<&str> = result
+            .findings
+            .iter()
+            .map(|finding| finding.rule_id.as_str())
+            .collect();
+        assert_eq!(rule_ids, vec!["shell-recursive-delete"]);
+    }
+
+    #[test]
+    fn earlier_path_payload_does_not_hide_a_later_python_payload() {
+        for code in [
+            r#"/bin/bash -c "echo hi"; python3 -c "pickle.loads(data)""#,
+            r#"/bin/bash -c "echo hi"; /usr/bin/python3 -c "pickle.loads(data)""#,
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert!(
+                result
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == "py-unsafe-deserialization"),
+                "{code}: {:?}",
+                result.findings
+            );
+        }
+    }
+
+    #[test]
+    fn valid_command_positions_keep_the_python_finding() {
+        // Control-flow bodies, branches and wrapper option values are
+        // executable positions; the Python finding and verdict must survive.
+        for code in [
+            r#"if true; then /usr/bin/python3 -c "pickle.loads(data)"; fi"#,
+            r#"sudo -u root /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"if false; then :; else /usr/bin/python3 -c "pickle.loads(data)"; fi"#,
+            r#"true && /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"false || /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"case x in a) /usr/bin/python3 -c "pickle.loads(data)" ;; esac"#,
+            r#"env -u FOO /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"command /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"sudo -k /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"sudo -K /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"sudo --reset-timestamp /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"sudo --remove-timestamp /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"sudo --no-update /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"sudo FOO=bar /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"sudo -- FOO=bar /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"env -- FOO=bar /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"/usr/bin/python3 -c "pickle.loads(data)" # don't run"#,
+            "echo hi # comment\n/usr/bin/python3 -c 'pickle.loads(data)'",
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert_eq!(result.verdict, Verdict::Warn, "{code}");
+            assert!(
+                result
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == "py-unsafe-deserialization"),
+                "{code}: {:?}",
+                result.findings
+            );
+        }
+    }
+
+    #[test]
+    fn query_modes_do_not_reach_rule_packs() {
+        // A query wrapper prints its operands; it never executes them, so the
+        // inner Python text must not be scanned as Python.
+        for code in [
+            r#"sudo -l /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"sudo -l python3 -c "pickle.loads(data)""#,
+            r#"sudo --help python3 -c "pickle.loads(data)""#,
+            r#"sudo -v /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"sudo --validate /usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"command -v python3 -c "pickle.loads(data)""#,
+            "sudo -k",
+            "sudo -K",
+        ] {
+            let result = scan(
+                code,
+                Language::Bash,
+                Some(&["py-unsafe-deserialization".to_owned()]),
+                "regex",
+            );
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert!(result.findings.is_empty(), "{code}: {:?}", result.findings);
+        }
+    }
+
+    #[test]
+    fn incomplete_extraction_is_surfaced_with_completed_findings() {
+        let complete = scan(
+            r#"/usr/bin/python3 -c "pickle.loads(data)""#,
+            Language::Bash,
+            None,
+            "regex",
+        );
+        assert!(!complete.extraction_incomplete);
+        let result = scan(
+            r#"/usr/bin/python3 -c "pickle.loads(data)"; /usr/bin/python3 -c "pickle.loads(data)"#,
+            Language::Bash,
+            None,
+            "regex",
+        );
+        assert!(result.ok, "{}", result.summary);
+        assert_eq!(result.verdict, Verdict::Warn);
+        assert!(result.extraction_incomplete);
+        assert_eq!(
+            result
+                .findings
+                .iter()
+                .filter(|finding| finding.rule_id == "py-unsafe-deserialization")
+                .count(),
+            1
+        );
+        assert!(!scan("pickle.loads(data)", Language::Python, None, "regex").extraction_incomplete);
+    }
+
+    #[test]
+    fn parameter_expansion_keeps_the_following_python_finding() {
+        for code in [
+            "echo ${#HOME}; /usr/bin/python3 -c 'pickle.loads(data)'",
+            "echo ${#HOME}; python3 -c 'pickle.loads(data)'",
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert_eq!(result.verdict, Verdict::Warn, "{code}");
+            assert!(!result.extraction_incomplete, "{code}");
+            assert_eq!(
+                result
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.rule_id == "py-unsafe-deserialization")
+                    .count(),
+                1,
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn comment_quote_does_not_swallow_the_following_python_finding() {
+        for code in [
+            "# python3 -c '\npython3 -c 'pickle.loads(data)'",
+            "# /usr/bin/python3 -c '\n/usr/bin/python3 -c 'pickle.loads(data)'",
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert_eq!(result.verdict, Verdict::Warn, "{code}");
+            assert!(!result.extraction_incomplete, "{code}");
+            assert_eq!(
+                result
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.rule_id == "py-unsafe-deserialization")
+                    .count(),
+                1,
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_expansion_keeps_the_following_python_finding() {
+        for code in [
+            r#"echo ${VAR:-"{"}; /usr/bin/python3 -c 'pickle.loads(data)'"#,
+            r#"echo ${VAR:-"{"}; python3 -c 'pickle.loads(data)'"#,
+            r#"echo ${VAR:-"}"}; /usr/bin/python3 -c 'pickle.loads(data)'"#,
+            r#"echo ${VAR:-"}"}; python3 -c 'pickle.loads(data)'"#,
+            "echo ${V:-'} # note'}; python3 -c 'pickle.loads(data)'",
+            "echo ${V:-'} # note'}; /usr/bin/python3 -c 'pickle.loads(data)'",
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert_eq!(result.verdict, Verdict::Warn, "{code}");
+            assert!(!result.extraction_incomplete, "{code}");
+            assert_eq!(
+                result
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.rule_id == "py-unsafe-deserialization")
+                    .count(),
+                1,
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn expansion_command_substitution_keeps_the_python_finding() {
+        for code in [
+            "unset V; echo ${V:-$(/usr/bin/python3 -c 'pickle.loads(data)')}",
+            "unset V; echo ${V:=$(/usr/bin/python3 -c 'pickle.loads(data)')}",
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert_eq!(result.verdict, Verdict::Warn, "{code}");
+            assert!(!result.extraction_incomplete, "{code}");
+            assert_eq!(
+                result
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.rule_id == "py-unsafe-deserialization")
+                    .count(),
+                1,
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn substitution_comment_quote_keeps_the_python_finding() {
+        for code in [
+            "unset V; echo ${V:-$(echo hi # don't\n)}; /usr/bin/python3 -c 'pickle.loads(data)'",
+            "unset V; echo ${V:-$(echo hi # don't\n)}; python3 -c 'pickle.loads(data)'",
+            "unset V; echo ${V:-$(echo hi # \"quote\n)}; /usr/bin/python3 -c 'pickle.loads(data)'",
+            "unset V; echo ${V:=$(echo hi # \"quote\n)}; python3 -c 'pickle.loads(data)'",
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert!(result.ok, "{code:?}: {}", result.summary);
+            assert_eq!(result.verdict, Verdict::Warn, "{code:?}");
+            assert!(!result.extraction_incomplete, "{code:?}");
+            assert_eq!(
+                result
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.rule_id == "py-unsafe-deserialization")
+                    .count(),
+                1,
+                "{code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_expansion_parenthesis_has_no_invocation() {
+        // Rule-matching payloads inside literal parentheses must still be
+        // ignored: extraction, not the rule pack, is what rejects them.
+        for code in [
+            r"echo ${V:-(/usr/bin/python3 -c 'pickle.loads(data)')}",
+            r#"echo ${V:-(python3 -c "pickle.loads(data)")}"#,
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert!(!result.extraction_incomplete, "{code}");
+            assert!(
+                result
+                    .findings
+                    .iter()
+                    .all(|finding| finding.rule_id != "py-unsafe-deserialization"),
+                "{code}: {:?}",
+                result.findings
+            );
+        }
+    }
+
+    #[test]
+    fn nested_substitution_and_subshell_keep_the_python_finding() {
+        for code in [
+            "unset V; echo ${V:-$(echo $(/usr/bin/python3 -c 'pickle.loads(data)'))}",
+            "unset V; echo ${V:-$( (/usr/bin/python3 -c 'pickle.loads(data)') )}",
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert_eq!(result.verdict, Verdict::Warn, "{code}");
+            assert!(!result.extraction_incomplete, "{code}");
+            assert_eq!(
+                result
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.rule_id == "py-unsafe-deserialization")
+                    .count(),
+                1,
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn operator_adjacent_and_arithmetic_groups_keep_the_python_finding() {
+        for code in [
+            "unset V; echo ${V:-$(if(true); then /usr/bin/python3 -c 'pickle.loads(data)'; fi)}",
+            "unset V; echo ${V:-$(echo $((1+(2))); /usr/bin/python3 -c 'pickle.loads(data)')}",
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert_eq!(result.verdict, Verdict::Warn, "{code}");
+            assert!(!result.extraction_incomplete, "{code}");
+            assert_eq!(
+                result
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.rule_id == "py-unsafe-deserialization")
+                    .count(),
+                1,
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn expansion_hash_inside_substitution_keeps_the_python_finding() {
+        for code in [
+            "unset V W; echo ${V:-$(echo ${W:- # marker})}; /usr/bin/python3 -c 'pickle.loads(data)'",
+            "unset V W; echo ${V:-$(echo ${W:- # marker})}; python3 -c 'pickle.loads(data)'",
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert_eq!(result.verdict, Verdict::Warn, "{code}");
+            assert!(!result.extraction_incomplete, "{code}");
+            assert_eq!(
+                result
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.rule_id == "py-unsafe-deserialization")
+                    .count(),
+                1,
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_path_interpreter_literal_characters_keep_the_python_finding() {
+        for code in [
+            "/opt/venv@3/bin/python3 -c 'pickle.loads(data)'",
+            "/home/用户/python3 -c 'pickle.loads(data)'",
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert_eq!(result.verdict, Verdict::Warn, "{code}");
+            assert!(!result.extraction_incomplete, "{code}");
+            assert_eq!(
+                result
+                    .findings
+                    .iter()
+                    .filter(|finding| finding.rule_id == "py-unsafe-deserialization")
+                    .count(),
+                1,
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn decoded_payload_reaches_the_rule_pack_for_both_forms() {
+        for code in [
+            r#"python3 -c "import shutil; shutil.rmtree(\"x\")""#,
+            r#"/usr/bin/python3 -c "import shutil; shutil.rmtree(\"x\")""#,
+        ] {
+            let result = scan(
+                code,
+                Language::Bash,
+                Some(&["py-recursive-delete".to_owned()]),
+                "regex",
+            );
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert!(
+                result
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == "py-recursive-delete"),
+                "{code}: {:?}",
+                result.findings
+            );
         }
     }
 

@@ -451,6 +451,7 @@ async fn the_result_carries_the_full_v1_field_contract() {
         [
             "elapsed_ms",
             "engine_version",
+            "extraction_incomplete",
             "findings",
             "language",
             "ok",

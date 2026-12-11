@@ -20,6 +20,7 @@ struct ScanCodeOutput {
     language: String,
     engine_version: String,
     elapsed_ms: u64,
+    extraction_incomplete: bool,
 }
 
 /// V1-compatible finding ordered for CLI JSON output.

@@ -447,7 +447,8 @@ fn scan_code_rendering_preserves_error_results_on_stdout() {
             "findings": [],
             "language": "bash",
             "engine_version": "0.12.0",
-            "elapsed_ms": 1
+            "elapsed_ms": 1,
+            "extraction_incomplete": false
         }),
     );
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
@@ -470,7 +471,8 @@ fn scan_code_rendering_preserves_error_results_on_stdout() {
             "  \"findings\": [],\n",
             "  \"language\": \"bash\",\n",
             "  \"engine_version\": \"0.12.0\",\n",
-            "  \"elapsed_ms\": 1\n",
+            "  \"elapsed_ms\": 1,\n",
+            "  \"extraction_incomplete\": false\n",
             "}\n"
         )
     );
