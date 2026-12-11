@@ -5,5 +5,5 @@
 mod client;
 mod securityfs;
 
-pub use client::LuaLsmClient;
+pub use client::{DrainCapability, LuaLsmClient};
 pub use securityfs::{NativeSecurityFs, SecurityFs};
