@@ -738,7 +738,7 @@ fn render_stage2_with_overrides(
 
 fn git_section_path(header: &str, old: &str, new: &str, mode: fold::FileMode) -> Option<Vec<u8>> {
     // Callers have checked the --- / +++ prefixes. Git appends a tab to
-    // unquoted paths containing spaces; spaces themselves belong to the path.
+    // paths containing spaces; spaces themselves belong to the path.
     let old = old[4..].trim_end_matches(['\r', '\n']);
     let new = new[4..].trim_end_matches(['\r', '\n']);
     let old = old.strip_suffix('\t').unwrap_or(old);
@@ -746,12 +746,8 @@ fn git_section_path(header: &str, old: &str, new: &str, mode: fold::FileMode) ->
     let header_paths = header
         .trim_end_matches(['\r', '\n'])
         .strip_prefix("diff --git ")?;
-    let matches_header = |old: &str, new: &str| {
-        header_paths
-            .strip_prefix(old)
-            .and_then(|rest| rest.strip_prefix(' '))
-            == Some(new)
-    };
+    let destination = |source: &str| header_paths.strip_prefix(source)?.strip_prefix(' ');
+    let matches_header = |old: &str, new: &str| destination(old) == Some(new);
 
     // With no prefixes, Git lists the same path twice in the diff header,
     // including when one of the file headers is /dev/null.
@@ -774,35 +770,57 @@ fn git_section_path(header: &str, old: &str, new: &str, mode: fold::FileMode) ->
                 return None;
             }
             let (old_dec, new_dec) = (decode_git_path(old)?, decode_git_path(new)?);
-            let old_rel = old_dec.strip_prefix(b"a/")?;
-            let new_rel = new_dec.strip_prefix(b"b/")?;
+            let (old_side, new_side) = git_prefix_pair(old, new)?;
+            let old_rel = old_dec.strip_prefix(&[old_side, b'/'])?;
+            let new_rel = new_dec.strip_prefix(&[new_side, b'/'])?;
             (!old_rel.is_empty() && old_rel == new_rel).then(|| old_rel.to_vec())
         }
         fold::FileMode::New => {
             if old != "/dev/null" {
                 return None;
             }
-            let expected_old = swap_git_path_side(new, 'b', 'a')?;
-            if !matches_header(&expected_old, new) {
+            // A new file has no source marker. Only its leading prefix is read
+            // from the header before checking the full path pair.
+            let (old_side, new_side) = git_prefix_pair(header_paths, new)?;
+            let expected_old = swap_git_path_side(new, char::from(new_side), char::from(old_side))?;
+            if destination(&expected_old) != Some(new) {
                 return None;
             }
             let new_dec = decode_git_path(new)?;
-            let new_rel = new_dec.strip_prefix(b"b/")?;
+            let new_rel = new_dec.strip_prefix(&[new_side, b'/'])?;
             (!new_rel.is_empty()).then(|| new_rel.to_vec())
         }
         fold::FileMode::Deleted => {
             if new != "/dev/null" {
                 return None;
             }
-            let expected_new = swap_git_path_side(old, 'a', 'b')?;
-            if !matches_header(old, &expected_new) {
+            let header_new = destination(old)?;
+            let (old_side, new_side) = git_prefix_pair(old, header_new)?;
+            let expected_new = swap_git_path_side(old, char::from(old_side), char::from(new_side))?;
+            if header_new != expected_new {
                 return None;
             }
             let old_dec = decode_git_path(old)?;
-            let old_rel = old_dec.strip_prefix(b"a/")?;
+            let old_rel = old_dec.strip_prefix(&[old_side, b'/'])?;
             (!old_rel.is_empty()).then(|| old_rel.to_vec())
         }
     }
+}
+
+fn git_prefix_pair(old_side_source: &str, new_side_source: &str) -> Option<(u8, u8)> {
+    let prefix = |path: &str| match path.strip_prefix('"').unwrap_or(path).as_bytes() {
+        [side, b'/', ..] => Some(*side),
+        _ => None,
+    };
+    let (old_side, new_side) = (prefix(old_side_source)?, prefix(new_side_source)?);
+
+    // Git can swap the source and destination prefixes in a reverse diff.
+    let pair = (old_side.min(new_side), old_side.max(new_side));
+    matches!(
+        pair,
+        (b'a', b'b') | (b'c', b'i') | (b'c', b'w') | (b'i', b'w') | (b'o', b'w')
+    )
+    .then_some((old_side, new_side))
 }
 
 fn swap_git_path_side(token: &str, from: char, to: char) -> Option<String> {
@@ -1975,7 +1993,7 @@ mod tests {
                     .ends_with(section)
             );
         }
-        let special = input.replace("a/f", "i/f").replace("b/f", "w/f");
+        let special = input.replace("a/f", "x/f").replace("b/f", "y/f");
         assert!(render(&special).is_none());
     }
 
@@ -2014,6 +2032,7 @@ mod tests {
             ("a/dir b/name", "b/dir b/name", "\t"),
             ("a/中文", "b/中文", ""),
             (r#""a/f""#, r#""b/f""#, ""),
+            ("i/f", "w/f", ""),
             (r#""a/\377""#, r#""b/\377""#, ""),
         ] {
             let head =

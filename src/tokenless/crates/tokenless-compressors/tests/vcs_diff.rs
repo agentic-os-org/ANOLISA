@@ -2372,6 +2372,138 @@ fn multi_key_stash_separates_non_folded_top_stash_omits_when_unused_and_rolls_ba
 }
 
 #[test]
+fn git_prefixes_crop_context_and_recover_the_exact_section() {
+    let hunk = croppable_hunk(72);
+    for (old, new) in [
+        ("a", "b"),
+        ("b", "a"),
+        ("i", "w"),
+        ("w", "i"),
+        ("c", "w"),
+        ("w", "c"),
+        ("c", "i"),
+        ("i", "c"),
+        ("o", "w"),
+        ("w", "o"),
+    ] {
+        let input = format!(
+            "diff --git {old}/src/lib.rs {new}/src/lib.rs\n\
+             index 1234567..89abcde 100644\n\
+             --- {old}/src/lib.rs\n\
+             +++ {new}/src/lib.rs\n{hunk}"
+        );
+        let store = InMemoryStore::new();
+        let outcome = DiffCompressor.compress(&input, Some(&store));
+
+        assert_eq!(
+            outcome.operations,
+            [DiffOperation::Reduction],
+            "{old}/{new}"
+        );
+        assert_eq!(outcome.recoverability, Recoverability::Retrievable);
+        assert!(outcome.output.len() < input.len());
+        assert!(outcome.output.contains("-old_value\n+new_value\n"));
+        assert_eq!(outcome.stash_writes.len(), 1);
+        assert_eq!(
+            store
+                .retrieve(&outcome.stash_writes[0].key)
+                .unwrap()
+                .as_deref(),
+            Some(input.as_str())
+        );
+    }
+}
+
+#[test]
+fn git_mnemonic_prefixes_crop_colored_context_and_keep_original_bytes() {
+    let input = colored_git_diff_unambiguous(80)
+        .replace("a/src/lib.rs", "i/src/lib.rs")
+        .replace("b/src/lib.rs", "w/src/lib.rs");
+    let store = InMemoryStore::new();
+    let outcome = DiffCompressor.compress(&input, Some(&store));
+    assert_eq!(
+        outcome.operations,
+        [DiffOperation::TerminalCleanup, DiffOperation::Reduction]
+    );
+    assert_eq!(outcome.recoverability, Recoverability::Retrievable);
+    assert!(
+        outcome
+            .output
+            .contains("diff --git i/src/lib.rs w/src/lib.rs")
+    );
+    assert!(outcome.output.contains("-old_value\n+new_value\n"));
+    assert!(!outcome.output.contains('\x1b'));
+    assert_eq!(outcome.stash_writes.len(), 1);
+    assert_eq!(
+        store.retrieve(&outcome.stash_writes[0].key).unwrap(),
+        Some(input)
+    );
+}
+
+#[test]
+fn git_prefixes_fold_added_and_deleted_paths_with_git_quoting() {
+    let path = r"caf\303\251 with spaces/Cargo.lock";
+    let left = format!("\"i/{path}\"");
+    let right = format!("\"w/{path}\"");
+    let mut added = String::new();
+    let mut removed = String::new();
+    for i in 1..=35 {
+        let row = format!("entry_{i:03} = {}", "fixture-value-".repeat(5));
+        writeln!(added, "+{row}").unwrap();
+        writeln!(removed, "-{row}").unwrap();
+    }
+    let added = format!(
+        "diff --git {left} {right}\n\
+         new file mode 100644\n\
+         index 0000000..1111111\n\
+         --- /dev/null\n\
+         +++ {right}\t\n\
+         @@ -0,0 +1,35 @@\n{added}"
+    );
+    let deleted = format!(
+        "diff --git {right} {left}\n\
+         deleted file mode 100644\n\
+         index 1111111..0000000\n\
+         --- {right}\t\n\
+         +++ /dev/null\n\
+         @@ -1,35 +0,0 @@\n{removed}"
+    );
+    for (input, mark) in [(&added, "+35"), (&deleted, "-35")] {
+        let store = InMemoryStore::new();
+        let outcome = DiffCompressor.compress(input, Some(&store));
+        assert!(
+            outcome
+                .output
+                .contains(&format!("[Folded lockfile: {mark} lines.")),
+            "expected file fold for {mark}"
+        );
+        assert_eq!(outcome.stash_writes.len(), 1);
+        assert_eq!(
+            store
+                .retrieve(&outcome.stash_writes[0].key)
+                .unwrap()
+                .as_deref(),
+            Some(input.as_str())
+        );
+    }
+
+    // Mismatched header paths and unknown prefix pairs keep the original text.
+    for input in [
+        added.replacen(&left, "\"i/unrelated/Cargo.lock\"", 1),
+        added.replace("i/caf", "x/caf"),
+        deleted.replacen(&left, "\"i/unrelated/Cargo.lock\"", 1),
+        deleted.replace("i/caf", "x/caf"),
+    ] {
+        let store = InMemoryStore::new();
+        let outcome = DiffCompressor.compress(&input, Some(&store));
+        assert_eq!(outcome.output, input);
+        assert!(outcome.operations.is_empty());
+        assert!(outcome.stash_writes.is_empty());
+        assert_eq!(store.len(), 0);
+    }
+}
+
+#[test]
 fn colored_diff_residual_sgr_and_host_trimmed_eof_interact_cleanly_with_folding() {
     let store = InMemoryStore::new();
 
