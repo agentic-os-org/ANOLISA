@@ -1,4 +1,4 @@
-//! Direct bounded daemon client transport tests (strict V2 wire contract, peer UID auth, parity, trace propagation, no retry).
+//! Direct bounded daemon client transport tests (strict V2 wire contract, peer UID auth, parity, trace propagation, PII admission retries).
 
 #[path = "support/daemon.rs"]
 mod support;
@@ -216,6 +216,67 @@ fn invoke_binary_daemon(socket: &Path, request: &Value) -> Value {
 }
 
 #[cfg(feature = "testing")]
+fn scan_with_replies(name: &str, error: &str, refusals: usize, budget_ms: u64) -> (Value, usize) {
+    let dir = temp_dir(name);
+    let socket = dir.join("scan.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (reply, count) = thread::scope(|scope| {
+        let server = scope.spawn(move || {
+            let mut calls = 0;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                if BufReader::new(&stream).read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let request: DaemonRequest = serde_json::from_str(&line).unwrap();
+                assert_eq!(request.method, "action.pii_scan");
+                calls += 1;
+                let summary = if calls <= refusals {
+                    json!({"error_type":error})
+                } else {
+                    json!({"source":"user_input","bytes_scanned":4,"truncated":false})
+                };
+                let result = json!({"ok":calls > refusals,"verdict":"pass","summary":summary});
+                let _ = writeln!(stream, "{}", json!({"requestId":"scan","result":result}));
+            }
+            calls
+        });
+        let reply = invoke_binary_daemon(&socket, &scan_user_pii_request("safe", budget_ms));
+        drop(std::os::unix::net::UnixStream::connect(&socket).unwrap());
+        (reply, server.join().unwrap())
+    });
+    fs::remove_dir_all(dir).unwrap();
+    (reply, count)
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn busy_pii_scan_retries_until_admitted() {
+    let (reply, count) = scan_with_replies("transient", "scan_busy", 3, 1000);
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert_eq!(count, 4);
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn other_scan_errors_are_terminal() {
+    let (reply, count) = scan_with_replies("terminal", "scan_error", 1, 1000);
+    assert_eq!(reply["error_code"], "scan_error", "{reply}");
+    assert_eq!(count, 1);
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn busy_pii_scan_exhausts_one_budget() {
+    let start = std::time::Instant::now();
+    let (reply, count) = scan_with_replies("busy", "scan_busy", 200, 100);
+    assert_eq!(reply["error_code"], "deadline_exceeded", "{reply}");
+    assert!((2..200).contains(&count), "{count}");
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[cfg(feature = "testing")]
 #[test]
 fn daemon_transport_parity_trace_and_zero_cli_spawn() {
     let dir = temp_dir("parity");
@@ -307,6 +368,10 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
                                 "layers_failed": [],
                                 "layer_results": [{"layer": "rule_engine"}]
                             })
+                        }
+                        "action.pii_scan" if redact && current_mode == "busy-once" => {
+                            *mode.lock().unwrap() = "normal".into();
+                            json!({"ok":false,"verdict":"pass","summary":{"error_type":"scan_busy"}})
                         }
                         "action.pii_scan" => {
                             let text = req.params["text"].as_str().unwrap();
@@ -469,6 +534,15 @@ fn daemon_transport_parity_trace_and_zero_cli_spawn() {
     assert_eq!(calls[2].trace_context, calls[0].trace_context);
     assert_eq!(calls[3].params["redactOutput"], false);
     assert_eq!(calls[3].params["text"], "contact [MASKED] for delivery");
+
+    *mode.lock().unwrap() = "busy-once".into();
+    let retried = invoke_binary_daemon(&sock, &mask);
+    assert_eq!(retried["effects"], result["effects"]);
+    let retried_calls = std::mem::take(&mut *recorded.lock().unwrap());
+    assert_eq!(retried_calls.len(), calls.len() + 1);
+    assert_eq!(retried_calls[2].params, calls[2].params);
+    assert_eq!(retried_calls[3].params, calls[2].params);
+    assert_eq!(retried_calls[4].params, calls[3].params);
 
     *mode.lock().unwrap() = "omitted".into();
     assert_eq!(
