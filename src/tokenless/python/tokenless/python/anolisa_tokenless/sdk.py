@@ -192,6 +192,7 @@ class ContentType(StrEnum):
     STACK_TRACE = "stack_trace"
     DIFF = "diff"
     VCS_STATUS = "vcs_status"
+    VCS_LOG = "vcs_log"
     HTML = "html"
     BROWSER_SNAPSHOT = "browser_snapshot"
     TABULAR = "tabular"
@@ -212,6 +213,7 @@ class AppliedOperation(StrEnum):
     SEARCH_PATH_SHARING = "search_path_sharing"
     DIFF_REDUCTION = "diff_reduction"
     VCS_STATUS_REDUCTION = "vcs_status_reduction"
+    VCS_LOG_REDUCTION = "vcs_log_reduction"
     HTML_EXTRACTION = "html_extraction"
     BROWSER_SNAPSHOT_REDUCTION = "browser_snapshot_reduction"
     JSON_CLEANUP = "json_cleanup"
@@ -278,6 +280,9 @@ class TokenlessConfig:
     exclude_commands: tuple[str, ...] = _UNSET
     vcs_status_enabled: bool = field(
         default_factory=lambda: _env_flag("TOKENLESS_VCS_STATUS_ENABLED", True)
+    )
+    vcs_log_enabled: bool = field(
+        default_factory=lambda: _env_flag("TOKENLESS_VCS_LOG_ENABLED", True)
     )
 
     def __post_init__(self) -> None:
@@ -482,6 +487,7 @@ class TokenlessSdk:
             html_extraction_enabled=self.config.html_extraction_enabled,
             browser_snapshot_enabled=self.config.browser_snapshot_enabled,
             vcs_status_enabled=self.config.vcs_status_enabled,
+            vcs_log_enabled=self.config.vcs_log_enabled,
             exclude_commands=list(self.config.exclude_commands),
         )
         self._rtk_launcher = self._resolve_launcher() if self.config.rtk_enabled else None

@@ -31,4 +31,5 @@ pub use tokenless_protocol::RecoveryMethod;
 pub use vcs::diff::{
     DiffCompressor, DiffLosslessCandidate, DiffMetrics, DiffOperation, DiffOutcome,
 };
+pub use vcs::log::{VcsLogCompressor, VcsLogMetrics, VcsLogOperation, VcsLogOutcome};
 pub use vcs::status::{VcsStatusCompressor, VcsStatusOperation, VcsStatusOutcome};
