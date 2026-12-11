@@ -273,7 +273,7 @@ settings.
    Tokenless extensions with [`/extensions list`](../cosh-ng/core/extensions.md).
    Before using [Cosh sandbox authorization](../agent-sec-core/sandbox.md#enable-authorization-in-cosh-ng),
    run `/extensions disable tokenless` if the extension is active.
-   Keep [the ws-ckpt plugin](../ws-ckpt/index.md#plugin-installation) on
+   Keep [the ws-ckpt plugin](../ws-ckpt/framework-integration.md#plugin-installation) on
    OpenClaw or Hermes if you rely on its automatic checkpoints or native
    tools. If you uninstall that plugin, its uninstall script also removes
    the framework's local copy of the Skill. Restore that Skill through the
