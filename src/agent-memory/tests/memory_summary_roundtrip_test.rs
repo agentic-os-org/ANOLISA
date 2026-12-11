@@ -280,3 +280,61 @@ fn import_normalized_control_characters_remain_single_summary_entries() {
         archive = memory_export(&destination, &ExportFilter::default()).unwrap();
     }
 }
+
+#[test]
+fn memory_sessions_select_recent_sessions_by_time_after_ama_import() {
+    use agent_memory::tools::session_history::memory_sessions;
+
+    let (_source_dir, source) = service();
+    let entries = [
+        ("older", "older", "2026-12-11T10:30:00+08:00"),
+        ("whole", "whole", "2026-12-11T02:40:00Z"),
+        ("fraction", "fraction", "2026-12-11T02:40:00.250Z"),
+        ("tie-z", "paired", "2026-12-11T02:40:00.250Z"),
+        ("tie-a", "paired", "2026-12-11T02:40:00.250Z"),
+        ("date-only", "date-only", "2026-12-11"),
+        ("undated", "undated", "unknown"),
+    ];
+    for (file, session_id, timestamp) in entries {
+        source
+            .write(
+                &format!("facts/summary/{file}.md"),
+                &format!(
+                    "---\ncategory: summary\nsource: session\nsession_id: {session_id}\ncreated_at: \"{timestamp}\"\n---\nNotes for {file}.\n"
+                ),
+                false,
+            )
+            .unwrap();
+    }
+    let archive = memory_export(&source, &ExportFilter::default()).unwrap();
+    let (_destination_dir, destination) = service();
+    let result = memory_import(&destination, &archive, ImportStrategy::Merge, false).unwrap();
+    assert!(result.contains("0 errors"), "{result}");
+
+    let latest: serde_json::Value =
+        serde_json::from_str(&memory_sessions(&destination, 1).unwrap()).unwrap();
+    assert_eq!(latest[0]["session_id"], "fraction");
+    assert_eq!(latest[0]["created_at"], "2026-12-11T02:40:00.250Z");
+    assert_eq!(latest.as_array().unwrap().len(), 1);
+
+    let all: Vec<serde_json::Value> =
+        serde_json::from_str(&memory_sessions(&destination, entries.len()).unwrap()).unwrap();
+    let sessions: Vec<_> = all
+        .iter()
+        .map(|entry| entry["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        sessions,
+        [
+            "fraction",
+            "paired",
+            "paired",
+            "whole",
+            "older",
+            "date-only",
+            "undated"
+        ]
+    );
+    assert_eq!(all[1]["description"], "Notes for tie-a.");
+    assert_eq!(all[2]["description"], "Notes for tie-z.");
+}
