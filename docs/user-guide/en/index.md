@@ -42,6 +42,8 @@ under Getting started.
 
 <!-- navigation:end -->
 
+[Export a benchmark task inventory](getting-started/task-inventory.md) to review selected tasks as CSV.
+
 ## Terminology
 
 | Term | Meaning |

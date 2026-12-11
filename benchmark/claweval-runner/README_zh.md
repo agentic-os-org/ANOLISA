@@ -248,7 +248,7 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 | `scripts/configure_openclaw.py` | 为 ce-runner 配置 openclaw 设置 |
 | `scripts/run_integration_test.py` | 端到端集成测试,含时间戳与分数校验 |
 | `scripts/run_task_compare.py` | 以原生 + ce-runner 两种模式运行任务做对比 |
-| `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
+| `scripts/list_tasks.py` | 按前缀和难度分组列出任务，或用 `--format csv` 导出 UTF-8 CSV 元数据 |
 | `scripts/debug_task.py` | 单任务交互式调试,输出详细信息 |
 | `scripts/analyze.py` | 分析批量 trace 产物 |
 | `scripts/summarize_results.py` | 汇总批次结果。使用 `--config` 时，`defaults.trace_dir`（默认 `traces`）的相对路径以 YAML 文件所在目录为准。也可用 `--input` 直接指定结果文件。 |
@@ -276,6 +276,10 @@ trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整�
 固定端口的逐 trial 沙箱会在启动就绪检查失败或中断时尝试停止并强制移除容器，
 无需等待调用方取得句柄。关闭时，即使停止操作失败，也会尝试移除。
 清理警告会指出未释放的资源，原始启动错误仍保持可见。
+
+使用 `python scripts/list_tasks.py --prefix T --difficulty hard --format csv > tasks.csv` 导出离线筛选结果。
+CSV 保留扫描顺序，始终包含六列表头，没有匹配任务时也不省略。
+默认分组视图保持不变；字段、编码和引号规则详见[任务清单参考](../../docs/user-guide/zh/getting-started/task-inventory.md)。
 
 ## 故障排查
 

@@ -23,6 +23,7 @@ Usage:
 """
 
 import argparse
+import csv
 import json
 import sys
 from collections import defaultdict
@@ -30,6 +31,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TASKS_DIR = REPO_ROOT / "claw-eval" / "tasks"
+CSV_FIELDS = ("task_id", "task_name", "difficulty", "prefix", "category", "tags")
 
 
 def _strip_yaml_comment(value: str) -> str:
@@ -166,6 +168,15 @@ def print_grouped(tasks: list[dict]):
     print(f"{'='*60}\n")
 
 
+def print_csv(tasks: list[dict]) -> None:
+    """Emit a UTF-8 metadata table without changing the scanner's row order."""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", newline="")
+    writer = csv.DictWriter(sys.stdout, fieldnames=CSV_FIELDS, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(tasks)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="List and group claw-eval tasks by prefix and difficulty",
@@ -177,8 +188,8 @@ def main() -> None:
                         help="Filter by difficulty")
     parser.add_argument("--tasks-dir", type=Path, default=None,
                         help="Task root directory (default: claw-eval/tasks)")
-    parser.add_argument("--format", choices=["grouped", "json", "names"], default="grouped",
-                        help="Grouped text, JSON metadata, or exact directory names")
+    parser.add_argument("--format", choices=["grouped", "json", "names", "csv"], default="grouped",
+                        help="Grouped text, JSON metadata, exact directory names, or UTF-8 CSV")
 
     args = parser.parse_args()
 
@@ -191,6 +202,9 @@ def main() -> None:
     if args.format == "names":
         for task in tasks:
             print(task["directory_name"])
+        return
+    if args.format == "csv":
+        print_csv(tasks)
         return
     if not tasks:
         print("No tasks found matching the filters.")
