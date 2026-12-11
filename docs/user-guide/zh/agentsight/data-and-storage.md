@@ -185,7 +185,7 @@ sudo systemctl start agentsight.service
 curl -s http://127.0.0.1:7396/api/docs | python3 -m json.tool
 ```
 
-非本机请求需要令牌：
+远程请求需要 Dashboard 令牌。部分接口（包括 `GET /api/security/*`）在本机访问时也需要凭据。以下示例展示如何远程查询会话列表。
 
 ```bash
 TOKEN=$(sudo cat /var/log/sysak/.agentsight/.dashboard_token)
@@ -213,7 +213,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://<host>:7396/api/sessions
 | Skill 指标 | `GET /api/skill-metrics`、`/downloads`、`/loads`、`/usage-ratio`、`/distribution`、`/hotness` | Skill 采纳情况 |
 | 优化分析 | `POST /api/optimize/sessions/{id}/{dimension}`、`GET /api/optimize/results`、`GET` 与 `POST /api/optimize/config` | LLM 辅助分析 |
 | 质量与归因 | `POST /api/grader/evaluate`、`GET /api/grader/latest`、`POST /api/causal-attribution` | 会话质量评分、根因归因 |
-| 安全与审计 | `GET /api/security/*`、`GET /api/audit/*`、`POST /api/audit/cases/{id}/review` | 装了 agent-sec-core 时可用 |
+| 安全与审计 | `GET /api/security/*`、`GET /api/audit/*`、`POST /api/audit/cases/{id}/review` | 安装 agent-sec-core 后可用。读取 `/api/security/` 下的数据时，本机请求也需要 Dashboard 凭据。 |
 | 拦截 | `GET /api/enforcement/health`、`POST /api/enforcement/bindings`、`GET /api/enforcement/violations` | 装了 enforcer 时可用；写操作始终要求令牌 |
 
 时间范围参数是纳秒时间戳（`start_ns`、`end_ns`），与 CLI 的 `--last` 窗口对应。
