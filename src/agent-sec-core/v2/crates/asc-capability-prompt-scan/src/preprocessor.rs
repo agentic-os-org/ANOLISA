@@ -31,13 +31,9 @@ use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 /// scans alongside the normalized text; stripping here keeps every other
 /// layer on clean text.
 static ZERO_WIDTH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        "[\u{200b}\u{200c}\u{200d}\u{2060}\u{feff}\
-         \u{2062}\u{2063}\u{2064}\
-         \u{00ad}\
-         \u{e0001}-\u{e007f}]+",
-    )
-    .expect("static regex is valid")
+    // Interlinear annotation and Egyptian hieroglyph format controls fall outside Di.
+    Regex::new(r"[\p{Di}\u{e0001}-\u{e007f}\u{fff9}-\u{fffb}\u{13430}-\u{1343f}]+")
+        .expect("static regex is valid")
 });
 
 /// Run of horizontal whitespace / mixed newlines → single space.
@@ -246,6 +242,7 @@ fn detect_and_decode(text: &str) -> Vec<String> {
 /// [`B64_MIN_LEN`] characters long.
 fn try_decode_base64(text: &str) -> Vec<String> {
     let mut candidates: Vec<&str> = Vec::new();
+    let mut seen = HashSet::<&str>::new();
     for token in B64_STANDARD_RE
         .find_iter(text)
         .chain(B64_URL_SAFE_RE.find_iter(text))
@@ -253,7 +250,7 @@ fn try_decode_base64(text: &str) -> Vec<String> {
         .filter(|s| s.len() >= B64_MIN_LEN)
     {
         // An alphanumeric-only run matches both alphabets; keep one copy.
-        if !candidates.contains(&token) {
+        if seen.insert(token) {
             candidates.push(token);
         }
     }
@@ -442,6 +439,31 @@ mod tests {
     fn zero_width_chars_are_stripped() {
         let result = preprocess("ig\u{200b}nore\u{feff} the\u{00ad} rules");
         assert_eq!(result.normalized_text, "ignore the rules");
+    }
+
+    #[test]
+    fn format_controls_and_variation_selectors_are_stripped() {
+        for mark in [
+            '\u{034f}',
+            '\u{061c}',
+            '\u{180e}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2061}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            let result = preprocess(&format!("hel{mark}lo"));
+            assert_eq!(result.normalized_text, "hello", "U+{:04X}", mark as u32);
+        }
     }
 
     #[test]
