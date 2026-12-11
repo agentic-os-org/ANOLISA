@@ -788,7 +788,8 @@ skillfs mount /path/to/skills /path/to/skills \
 
 ### Activation Central Mode
 
-当 Skill Ledger 使用 `ledgerStore: central` 时，改用 central activation mode：
+当 agent-sec-core V2 daemon 配置 `[ledger] mode = "central"` 并发布到默认 central
+store 位置时，改用 central activation mode：
 
 ```bash
 skillfs mount /path/to/skills /mnt/skillfs \

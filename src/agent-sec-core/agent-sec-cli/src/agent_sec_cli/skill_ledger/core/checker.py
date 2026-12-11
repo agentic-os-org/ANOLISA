@@ -19,7 +19,6 @@ from agent_sec_cli.skill_ledger.core.file_hasher import (
     compute_file_hashes,
     diff_file_hashes,
 )
-from agent_sec_cli.skill_ledger.core.layout import skill_layout
 from agent_sec_cli.skill_ledger.core.live_root import (
     ResolvedSkillRoot,
     SkillRootInput,
@@ -31,6 +30,12 @@ from agent_sec_cli.skill_ledger.core.manifest_helpers import (
     snapshot_matches_manifest,
     verify_latest_manifest_artifact,
 )
+from agent_sec_cli.skill_ledger.core.version_chain import (
+    latest_json_path,
+    list_version_artifact_ids,
+    load_latest_manifest,
+    snapshot_dir_path,
+)
 from agent_sec_cli.skill_ledger.errors import KeyNotFoundError
 from agent_sec_cli.skill_ledger.models.manifest import (
     SignedManifest,
@@ -39,7 +44,6 @@ from agent_sec_cli.skill_ledger.path_identity import (
     normalize_canonical_skill_dir,
 )
 from agent_sec_cli.skill_ledger.signing.base import SigningBackend
-from agent_sec_cli.skill_ledger.store import LedgerLayout
 
 
 def _safe_metadata(root: ResolvedSkillRoot) -> dict[str, Any]:
@@ -81,22 +85,16 @@ def _manifest_metadata(
     }
 
 
-def _latest_exists(layout: LedgerLayout) -> bool:
-    if not layout.registered:
-        return False
-    return layout.latest_json().is_file()
-
-
 def _load_authenticated_manifest(
     root: ResolvedSkillRoot,
-    layout: LedgerLayout,
     backend: SigningBackend,
 ) -> tuple[SignedManifest | None, dict[str, Any] | None]:
     """Load latest.json and return a terminal result unless it is authenticated."""
+    io_skill_dir = str(root.io_dir)
     try:
-        manifest = layout.load_latest()
+        manifest = load_latest_manifest(io_skill_dir)
     except (json.JSONDecodeError, ValueError):
-        if _latest_exists(layout):
+        if latest_json_path(io_skill_dir).is_file():
             return None, {
                 **_safe_metadata(root),
                 "status": "tampered",
@@ -105,7 +103,7 @@ def _load_authenticated_manifest(
         manifest = None
 
     if manifest is None:
-        if layout.list_version_artifact_ids():
+        if list_version_artifact_ids(io_skill_dir):
             return None, {
                 **_safe_metadata(root),
                 "status": "tampered",
@@ -115,7 +113,7 @@ def _load_authenticated_manifest(
 
     try:
         valid, error = verify_latest_manifest_artifact(
-            layout,
+            io_skill_dir,
             manifest,
             backend,
             expected_skill_name=root.skill_name,
@@ -149,10 +147,9 @@ def check(skill_dir: SkillRootInput, backend: SigningBackend) -> dict[str, Any]:
     root = resolve_skill_root(skill_dir)
     validate_resolved_skill_root(root)
     io_skill_dir = str(root.io_dir)
-    layout = skill_layout(root, create=False)
 
     # A manifest cannot influence status or metadata until its authenticity is proven.
-    manifest, terminal_result = _load_authenticated_manifest(root, layout, backend)
+    manifest, terminal_result = _load_authenticated_manifest(root, backend)
     if terminal_result is not None:
         return terminal_result
     assert manifest is not None
@@ -195,14 +192,14 @@ def manifest_only_status(
     """Return latest trusted manifest status without hashing root files."""
     root = resolve_skill_root(skill_dir)
     validate_resolved_skill_root(root)
-    layout = skill_layout(root, create=False)
-    manifest, terminal_result = _load_authenticated_manifest(root, layout, backend)
+    io_skill_dir = str(root.io_dir)
+    manifest, terminal_result = _load_authenticated_manifest(root, backend)
     if terminal_result is not None:
         return terminal_result
     assert manifest is not None
 
     if not snapshot_matches_manifest(
-        layout.snapshot_dir(manifest.versionId),
+        snapshot_dir_path(io_skill_dir, manifest.versionId),
         manifest,
     ):
         return {

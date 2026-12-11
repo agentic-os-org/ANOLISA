@@ -169,7 +169,7 @@ An administrator enables a central store explicitly:
 `storeDir` must be absolute and must not nest with `stateDir`; `mode` `central` without a
 `storeDir`, or a `storeDir` with `mode` `embedded`, fails startup. After each trust change the
 daemon publishes the verified effective version to `skills/<skillId>/identity.json`, including
-the generation contract, activation and snapshots consumed by SkillFS and Hermes. Identity is
+the generation contract, activation and snapshots consumed by SkillFS central activation mode. Identity is
 written last, so an interrupted or concurrent publication keeps the previous committed generation
 effective. The embedded data is unchanged, and a publication failure appears as an `error` in that
 result's `activation.central` without affecting the embedded outcome. Disabling the central

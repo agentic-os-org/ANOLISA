@@ -894,7 +894,9 @@ startup validation.
 
 ### Activation Central Mode
 
-When Skill Ledger uses `ledgerStore: central`, mount with central activation mode:
+When the agent-sec-core V2 daemon is configured with `[ledger] mode = "central"`
+and publishes to the default central store location, mount with central
+activation mode:
 
 ```bash
 skillfs mount /path/to/skills /mnt/skillfs \

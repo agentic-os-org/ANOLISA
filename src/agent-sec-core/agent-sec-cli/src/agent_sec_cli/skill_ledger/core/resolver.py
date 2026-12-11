@@ -28,7 +28,6 @@ from agent_sec_cli.skill_ledger.core.exposure import (
     is_pending_decision_target,
     pending_decision_target,
 )
-from agent_sec_cli.skill_ledger.core.layout import skill_layout
 from agent_sec_cli.skill_ledger.core.live_root import (
     ResolvedSkillRoot,
     SkillRootInput,
@@ -41,13 +40,8 @@ from agent_sec_cli.skill_ledger.core.version_chain import (
     ensure_skill_meta,
 )
 from agent_sec_cli.skill_ledger.signing.base import SigningBackend
-from agent_sec_cli.skill_ledger.store import (
-    LedgerLayout,
-    central_activation_contract,
-)
 
 SCHEMA_VERSION = 1
-CENTRAL_SCHEMA_VERSION = 2
 ACTIVATION_JSON = "activation.json"
 ACTIVATION_XATTR = "user.agent_sec.skill_ledger.activation"
 
@@ -127,21 +121,12 @@ def resolve_activation(
     root = resolve_skill_root(skill_dir)
     validate_resolved_skill_root(root)
     io_skill_dir = str(root.io_dir)
-    layout = skill_layout(root, create=False)
     status_result = check(root, backend)
     summary = build_exposure_summary(
         root,
         backend,
         status_result=status_result,
     )
-    if layout.is_central:
-        return _resolve_central_activation(
-            root,
-            layout,
-            summary,
-            policy=policy,
-            write_activation=write_activation,
-        )
     target = summary["target"]
     active_version = summary["activeVersionId"]
 
@@ -175,47 +160,6 @@ def resolve_activation(
         "message": summary["message"],
         "activationPath": str(activation_json_path(root.canonical_dir)),
         "activationXattr": activation_xattr,
-    }
-
-
-def _resolve_central_activation(
-    root: ResolvedSkillRoot,
-    layout: LedgerLayout,
-    summary: dict[str, Any],
-    *,
-    policy: str,
-    write_activation: bool,
-) -> dict[str, Any]:
-    """Persist the schema-v2 typed locator beneath the trusted store root."""
-    active_version = summary["activeVersionId"]
-    activation_path: str | None = None
-    if layout.registered:
-        assert layout.identity is not None
-        activation_path = str(layout.activation_json())
-        if write_activation:
-            _atomic_write_json(
-                layout.activation_json(),
-                central_activation_contract(layout.identity, active_version),
-            )
-    return {
-        "schemaVersion": CENTRAL_SCHEMA_VERSION,
-        "canonicalSkillDir": str(root.canonical_dir),
-        "skillName": root.skill_name,
-        "target": summary["target"],
-        "activeVersionId": active_version,
-        "status": summary["latestStatus"],
-        "latestStatus": summary["latestStatus"],
-        "latestVersionId": summary["latestVersionId"],
-        "policy": policy,
-        "userDecision": summary["userDecision"],
-        "reasonCode": summary["reasonCode"],
-        "message": summary["message"],
-        "activationPath": activation_path,
-        "activationXattr": _activation_xattr_status(
-            written=False,
-            available=False,
-            skipped=True,
-        ),
     }
 
 
@@ -326,16 +270,10 @@ def _canonicalize_activation_xattr(
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(
-        data,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
     fd, tmp_path = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
     try:
         with open(fd, "wb") as fh:
-            fh.write(payload)
+            fh.write(serialize_activation_contract(data))
             fh.flush()
         os.replace(tmp_path, path)
     except BaseException:

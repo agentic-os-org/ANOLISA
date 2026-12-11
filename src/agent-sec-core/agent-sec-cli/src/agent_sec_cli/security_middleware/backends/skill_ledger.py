@@ -15,10 +15,7 @@ from agent_sec_cli.security_middleware.result import ActionResult
 from agent_sec_cli.skill_ledger.activation_policy import (
     validate_activation_policy,
 )
-from agent_sec_cli.skill_ledger.config import (
-    load_config,
-    resolve_skill_dirs,
-)
+from agent_sec_cli.skill_ledger.config import load_config, resolve_skill_dirs
 from agent_sec_cli.skill_ledger.core.auditor import audit
 from agent_sec_cli.skill_ledger.core.certifier import (
     certify,
@@ -41,12 +38,6 @@ from agent_sec_cli.skill_ledger.signing.key_manager import (
     archive_current_public_key,
     ensure_keys_not_exist,
     keys_exist,
-)
-from agent_sec_cli.skill_ledger.store import (
-    CentralStore,
-    central_store_root,
-    migrate_skill_to_central,
-    verify_central_skill,
 )
 
 _UNENCRYPTED_AUTO_KEY_WARNING = (
@@ -572,120 +563,6 @@ class SkillLedgerBackend(BaseBackend):
             data={"command": "audit", **result},
             exit_code=0 if result["valid"] else 1,
         )
-
-    def _do_store_status(
-        self,
-        ctx: RequestContext,
-        **kw: Any,
-    ) -> ActionResult:
-        store = CentralStore()
-        try:
-            registry = store.load_registry()
-            skills = [
-                {
-                    "skillId": identity.skill_id,
-                    "canonicalSkillDir": identity.canonical_skill_dir,
-                    "generationId": identity.generation_id,
-                }
-                for identity in store.list_identities()
-            ]
-            data = {
-                "command": "store-status",
-                "storeRoot": str(central_store_root()),
-                "registryPath": str(store.registry_path),
-                "schemaVersion": registry.get("schemaVersion"),
-                "exists": store.root.is_dir(),
-                "skills": skills,
-            }
-            return ActionResult(
-                success=True,
-                stdout=json.dumps(data, ensure_ascii=False) + "\n",
-                data=data,
-            )
-        except Exception as exc:
-            return ActionResult(
-                success=False,
-                error=str(exc),
-                exit_code=1,
-                error_type=type(exc).__name__,
-            )
-
-    def _do_store_verify(
-        self,
-        ctx: RequestContext,
-        *,
-        skill_dir: str | None = None,
-        all_skills: bool = False,
-        **kw: Any,
-    ) -> ActionResult:
-        backend = NativeEd25519Backend()
-        store = CentralStore()
-        try:
-            if all_skills:
-                results = [
-                    verify_central_skill(
-                        identity.canonical_skill_dir, backend, store=store
-                    )
-                    for identity in store.list_identities()
-                ]
-            elif skill_dir is not None:
-                results = [verify_central_skill(skill_dir, backend, store=store)]
-            else:
-                return ActionResult(
-                    success=False,
-                    error="skill_dir is required (or use --all)",
-                    exit_code=1,
-                    error_type="ValueError",
-                )
-            valid = all(r.get("valid") for r in results)
-            data = {"command": "store-verify", "valid": valid, "results": results}
-            return ActionResult(
-                success=valid,
-                stdout=json.dumps(data, ensure_ascii=False) + "\n",
-                data=data,
-                exit_code=0 if valid else 1,
-            )
-        except Exception as exc:
-            return ActionResult(
-                success=False,
-                error=str(exc),
-                exit_code=1,
-                error_type=type(exc).__name__,
-            )
-
-    def _do_store_migrate(
-        self,
-        ctx: RequestContext,
-        *,
-        skill_dir: str | None = None,
-        remove_embedded: bool = True,
-        **kw: Any,
-    ) -> ActionResult:
-        try:
-            if skill_dir is None:
-                return ActionResult(
-                    success=False,
-                    error="skill_dir is required",
-                    exit_code=1,
-                    error_type="ValueError",
-                )
-            self._ensure_keys()
-            backend = NativeEd25519Backend()
-            result = migrate_skill_to_central(
-                skill_dir, backend, remove_embedded=remove_embedded
-            )
-            return ActionResult(
-                success=True,
-                stdout=json.dumps(result, ensure_ascii=False) + "\n",
-                data={"command": "store-migrate", **result},
-            )
-        except Exception as exc:
-            return ActionResult(
-                success=False,
-                error=str(exc),
-                exit_code=1,
-                error_type=type(exc).__name__,
-            )
 
     def _do_list_scanners(self, ctx: RequestContext, **kw: Any) -> ActionResult:
         registry = ScannerRegistry.from_config()

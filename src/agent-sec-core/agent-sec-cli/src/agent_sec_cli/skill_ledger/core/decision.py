@@ -19,7 +19,6 @@ from agent_sec_cli.skill_ledger.core.file_hasher import (
     compute_file_hashes,
     diff_file_hashes,
 )
-from agent_sec_cli.skill_ledger.core.layout import skill_layout
 from agent_sec_cli.skill_ledger.core.live_root import (
     ResolvedSkillRoot,
     SkillRootInput,
@@ -39,6 +38,11 @@ from agent_sec_cli.skill_ledger.core.resolver import (
 )
 from agent_sec_cli.skill_ledger.core.version_chain import (
     SKILL_META_DIR,
+    ensure_skill_meta,
+    list_version_ids,
+    load_latest_manifest,
+    save_manifest,
+    snapshot_dir_path,
 )
 from agent_sec_cli.skill_ledger.errors import SkillLedgerError
 from agent_sec_cli.skill_ledger.models.manifest import (
@@ -46,7 +50,6 @@ from agent_sec_cli.skill_ledger.models.manifest import (
     UserDecision,
 )
 from agent_sec_cli.skill_ledger.signing.base import SigningBackend
-from agent_sec_cli.skill_ledger.store import LedgerLayout
 from agent_sec_cli.skill_ledger.utils import utc_now_iso
 
 _TRUSTED_CURRENT_STATUSES = {"pass", "warn", "deny"}
@@ -82,7 +85,7 @@ def decide_skill(
     """Apply a user decision to a skill and refresh activation."""
     root = resolve_skill_root(skill_dir)
     validate_resolved_skill_root(root)
-    layout = skill_layout(root, create=False)
+    io_skill_dir = str(root.io_dir)
     if action == "rollback":
         if not target_version_id:
             target_version_id = _default_rollback_target(root, backend)
@@ -97,14 +100,13 @@ def decide_skill(
             "decision action must be one of: allow, always_allow, block, rollback"
         )
 
-    with _skill_decision_lock(layout):
+    with _skill_decision_lock(io_skill_dir):
         manifest, status_result = _load_latest_decidable_manifest(
             root,
-            layout,
             backend,
         )
         manifest.userDecision = UserDecision(action=action, reason=reason)
-        _sign_and_save(layout, manifest, backend)
+        _sign_and_save(io_skill_dir, manifest, backend)
         activation = _refresh_activation(root, backend)
     return _decision_payload(
         root,
@@ -122,11 +124,11 @@ def clear_decision(
     """Remove the latest version's user decision and refresh activation."""
     root = resolve_skill_root(skill_dir)
     validate_resolved_skill_root(root)
-    layout = skill_layout(root, create=False)
-    with _skill_decision_lock(layout):
-        manifest = _load_latest_verified_manifest(root, layout, backend)
+    io_skill_dir = str(root.io_dir)
+    with _skill_decision_lock(io_skill_dir):
+        manifest = _load_latest_verified_manifest(root, backend)
         manifest.userDecision = None
-        _sign_and_save(layout, manifest, backend)
+        _sign_and_save(io_skill_dir, manifest, backend)
         activation = _refresh_activation(root, backend)
     return _decision_payload(
         root,
@@ -148,21 +150,20 @@ def rollback_skill(
     root = resolve_skill_root(skill_dir)
     validate_resolved_skill_root(root)
     io_skill_dir = str(root.io_dir)
-    layout = skill_layout(root, create=False)
-    with _skill_decision_lock(layout):
+    with _skill_decision_lock(io_skill_dir):
         _load_trusted_version(
-            layout,
+            io_skill_dir,
             target_version_id,
             backend,
             expected_skill_name=root.skill_name,
         )
-        target_snapshot = layout.snapshot_dir(target_version_id)
+        target_snapshot = snapshot_dir_path(io_skill_dir, target_version_id)
 
-        backup_dir = _backup_root(layout, io_skill_dir)
+        backup_dir = _backup_root(io_skill_dir)
         try:
             _replace_root_from_snapshot(io_skill_dir, target_snapshot)
             scan_skill(root, backend, force=True)
-            manifest = _load_latest_verified_manifest(root, layout, backend)
+            manifest = _load_latest_verified_manifest(root, backend)
             current_hashes = compute_file_hashes(io_skill_dir)
             if not diff_file_hashes(manifest.fileHashes, current_hashes)["match"]:
                 raise SkillLedgerError(
@@ -173,7 +174,7 @@ def rollback_skill(
                 targetVersionId=target_version_id,
                 reason=reason,
             )
-            _sign_and_save(layout, manifest, backend)
+            _sign_and_save(io_skill_dir, manifest, backend)
         except BaseException:
             _replace_root_from_snapshot(io_skill_dir, backup_dir)
             raise
@@ -199,7 +200,6 @@ def show_skill(
     root = resolve_skill_root(skill_dir)
     validate_resolved_skill_root(root)
     io_skill_dir = str(root.io_dir)
-    layout = skill_layout(root, create=False)
     resolved_policy = resolve_activation_policy(
         {"activationPolicy": policy} if policy is not None else None
     )
@@ -221,11 +221,11 @@ def show_skill(
         backend,
         status_result=status_result,
     )
-    latest_manifest = _verified_latest_for_show(root, layout, backend, status_result)
+    latest_manifest = _verified_latest_for_show(root, backend, status_result)
     active_version = summary.get("activeVersionId")
     active_manifest = (
         load_verified_version_manifest(
-            layout,
+            io_skill_dir,
             active_version,
             backend,
             expected_skill_name=root.skill_name,
@@ -306,15 +306,15 @@ def export_skill(
     """
     root = resolve_skill_root(skill_dir)
     validate_resolved_skill_root(root)
-    layout = skill_layout(root, create=False)
-    version_id = _resolve_export_version(root, layout, backend, version, policy=policy)
+    io_skill_dir = str(root.io_dir)
+    version_id = _resolve_export_version(root, backend, version, policy=policy)
     manifest = _load_trusted_version(
-        layout,
+        io_skill_dir,
         version_id,
         backend,
         expected_skill_name=root.skill_name,
     )
-    snapshot = layout.snapshot_dir(version_id)
+    snapshot = snapshot_dir_path(io_skill_dir, version_id)
     out_dir = Path(output)
     out_dir_created = not out_dir.exists()
     # A regular file at the output path makes iterdir() raise
@@ -354,10 +354,9 @@ def export_skill(
 
 def _load_latest_decidable_manifest(
     root: ResolvedSkillRoot,
-    layout: LedgerLayout,
     backend: SigningBackend,
 ) -> tuple[SignedManifest, dict[str, Any]]:
-    manifest = _load_latest_verified_manifest(root, layout, backend)
+    manifest = _load_latest_verified_manifest(root, backend)
     status_result = manifest_only_status(root, backend)
     if status_result.get("status") not in _TRUSTED_CURRENT_STATUSES:
         raise SkillLedgerError(
@@ -369,15 +368,15 @@ def _load_latest_decidable_manifest(
 
 def _load_latest_verified_manifest(
     root: ResolvedSkillRoot,
-    layout: LedgerLayout,
     backend: SigningBackend,
 ) -> SignedManifest:
     """Load latest only when its stored version artifact is exactly trusted."""
-    manifest = layout.load_latest()
+    io_skill_dir = str(root.io_dir)
+    manifest = load_latest_manifest(io_skill_dir)
     if manifest is None:
         raise SkillLedgerError("skill has no signed manifest")
     valid, error = verify_latest_manifest_artifact(
-        layout,
+        io_skill_dir,
         manifest,
         backend,
         expected_skill_name=root.skill_name,
@@ -389,7 +388,6 @@ def _load_latest_verified_manifest(
 
 def _verified_latest_for_show(
     root: ResolvedSkillRoot,
-    layout: LedgerLayout,
     backend: SigningBackend,
     status_result: dict[str, Any],
 ) -> SignedManifest | None:
@@ -398,7 +396,7 @@ def _verified_latest_for_show(
     if not isinstance(expected_version, str):
         return None
     try:
-        manifest = _load_latest_verified_manifest(root, layout, backend)
+        manifest = _load_latest_verified_manifest(root, backend)
     except SkillLedgerError:
         return None
     return manifest if manifest.versionId == expected_version else None
@@ -424,16 +422,16 @@ def _default_rollback_target(
 
 
 def _load_trusted_version(
-    layout: LedgerLayout,
+    skill_dir: str,
     version_id: str,
     backend: SigningBackend,
     *,
     expected_skill_name: str,
 ) -> SignedManifest:
-    if version_id not in layout.list_version_ids():
+    if version_id not in list_version_ids(skill_dir):
         raise SkillLedgerError(f"unknown skill version: {version_id}")
     manifest = load_verified_version_manifest(
-        layout,
+        skill_dir,
         version_id,
         backend,
         expected_skill_name=expected_skill_name,
@@ -444,13 +442,13 @@ def _load_trusted_version(
 
 
 def _sign_and_save(
-    layout: LedgerLayout,
+    skill_dir: str,
     manifest: SignedManifest,
     backend: SigningBackend,
 ) -> None:
     manifest.updatedAt = utc_now_iso()
     _sign_manifest(manifest, backend)
-    layout.save_manifest(manifest, write_version=True)
+    save_manifest(skill_dir, manifest, write_version=True)
 
 
 def _refresh_activation(
@@ -710,14 +708,14 @@ def _root_matches_manifest(
 
 def _resolve_export_version(
     root: ResolvedSkillRoot,
-    layout: LedgerLayout,
     backend: SigningBackend,
     version: str,
     *,
     policy: str | None,
 ) -> str:
+    io_skill_dir = str(root.io_dir)
     if version == "latest":
-        return _load_latest_verified_manifest(root, layout, backend).versionId
+        return _load_latest_verified_manifest(root, backend).versionId
     if version == "active":
         activation = resolve_activation(
             root,
@@ -729,7 +727,7 @@ def _resolve_export_version(
         if not active_version:
             raise SkillLedgerError("skill has no active version to export")
         return str(active_version)
-    if version in layout.list_version_ids():
+    if version in list_version_ids(io_skill_dir):
         return version
     raise SkillLedgerError(f"unknown export version: {version}")
 
@@ -739,8 +737,8 @@ def _collect_findings(manifest: SignedManifest) -> list[dict[str, Any]]:
 
 
 @contextmanager
-def _skill_decision_lock(layout: LedgerLayout) -> Iterator[None]:
-    meta = layout.ensure()
+def _skill_decision_lock(skill_dir: str) -> Iterator[None]:
+    meta = ensure_skill_meta(skill_dir)
     lock_path = meta / _DECISION_LOCK
     with lock_path.open("a", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
@@ -750,8 +748,8 @@ def _skill_decision_lock(layout: LedgerLayout) -> Iterator[None]:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
-def _backup_root(layout: LedgerLayout, skill_dir: str) -> Path:
-    meta = layout.ensure()
+def _backup_root(skill_dir: str) -> Path:
+    meta = ensure_skill_meta(skill_dir)
     backup = (
         meta
         / "backups"

@@ -21,7 +21,6 @@ from agent_sec_cli.skill_ledger.core.file_hasher import (
     compute_file_hashes,
     diff_file_hashes,
 )
-from agent_sec_cli.skill_ledger.core.layout import skill_layout
 from agent_sec_cli.skill_ledger.core.live_root import (
     ResolvedSkillRoot,
     SkillRootInput,
@@ -34,13 +33,19 @@ from agent_sec_cli.skill_ledger.core.manifest_helpers import (
     load_newest_verified_version_manifest,
     verify_latest_manifest_artifact,
 )
+from agent_sec_cli.skill_ledger.core.version_chain import (
+    create_snapshot,
+    list_version_artifact_ids,
+    load_latest_manifest,
+    next_version_id,
+    save_manifest,
+)
 from agent_sec_cli.skill_ledger.errors import (
     FindingsFileError,
     SkillLedgerError,
 )
 from agent_sec_cli.skill_ledger.models.finding import NormalizedFinding
 from agent_sec_cli.skill_ledger.models.manifest import (
-    ManifestIdentity,
     ManifestSignature,
     SignedManifest,
 )
@@ -66,7 +71,6 @@ from agent_sec_cli.skill_ledger.scanner.registry import (
     ScannerRegistry,
 )
 from agent_sec_cli.skill_ledger.signing.base import SigningBackend
-from agent_sec_cli.skill_ledger.store import LedgerLayout
 from agent_sec_cli.skill_ledger.utils import utc_now_iso
 
 logger = logging.getLogger(__name__)
@@ -277,18 +281,16 @@ def _is_skill_code_scanner(scanner_info: ScannerInfo) -> bool:
     )
 
 
-def _safe_load_latest_manifest(
-    layout: LedgerLayout,
-) -> tuple[SignedManifest | None, bool]:
+def _safe_load_latest_manifest(skill_dir: str) -> tuple[SignedManifest | None, bool]:
     """Load latest.json, returning ``(None, True)`` when it is corrupted."""
     try:
-        return layout.load_latest(), False
+        return load_latest_manifest(skill_dir), False
     except (json.JSONDecodeError, ValueError):
         return None, True
 
 
 def _classify_manifest(
-    layout: LedgerLayout,
+    skill_dir: str,
     manifest: SignedManifest | None,
     current_hashes: dict[str, str],
     backend: SigningBackend,
@@ -300,10 +302,10 @@ def _classify_manifest(
     if corrupted:
         return "tampered"
     if manifest is None:
-        return "tampered" if layout.list_version_artifact_ids() else "missing"
+        return "tampered" if list_version_artifact_ids(skill_dir) else "missing"
 
     valid, _ = verify_latest_manifest_artifact(
-        layout,
+        skill_dir,
         manifest,
         backend,
         expected_skill_name=skill_name,
@@ -317,21 +319,21 @@ def _classify_manifest(
 
 
 def _last_verified_version_manifest(
-    layout: LedgerLayout,
+    skill_dir: str,
     backend: SigningBackend,
     *,
     skill_name: str,
 ) -> SignedManifest | None:
     """Return the newest fully verified historical version artifact."""
     return load_newest_verified_version_manifest(
-        layout,
+        skill_dir,
         backend,
         expected_skill_name=skill_name,
     )
 
 
 def _new_manifest(
-    layout: LedgerLayout,
+    skill_dir: str,
     current_hashes: dict[str, str],
     previous_manifest: SignedManifest | None,
     *,
@@ -352,15 +354,9 @@ def _new_manifest(
         and previous_manifest.userDecision.action == "always_allow"
     ):
         inherited_decision = previous_manifest.userDecision
-    identity: ManifestIdentity | None = None
-    schema_version = 1
-    if layout.identity is not None:
-        identity = layout.identity.to_manifest_identity()
-        schema_version = 2
     return SignedManifest(
-        schemaVersion=schema_version,
-        identity=identity,
-        versionId=layout.next_version_id(
+        versionId=next_version_id(
+            skill_dir,
             after_version_id=previous_version_id,
         ),
         previousVersionId=previous_version_id,
@@ -372,14 +368,8 @@ def _new_manifest(
     )
 
 
-def _layout_skill_name(layout: LedgerLayout) -> str:
-    if layout.identity is not None:
-        return Path(layout.identity.canonical_skill_dir).name
-    return layout.content_dir.name
-
-
 def _prepare_manifest_for_update(
-    layout: LedgerLayout,
+    skill_dir: str,
     current_hashes: dict[str, str],
     backend: SigningBackend,
     *,
@@ -390,10 +380,10 @@ def _prepare_manifest_for_update(
     Only a fully verified current artifact is reused. Every other state creates
     a new version linked to the newest verified historical artifact, if any.
     """
-    effective_skill_name = skill_name or _layout_skill_name(layout)
-    loaded, corrupted = _safe_load_latest_manifest(layout)
+    effective_skill_name = skill_name or Path(skill_dir).name
+    loaded, corrupted = _safe_load_latest_manifest(skill_dir)
     state = _classify_manifest(
-        layout,
+        skill_dir,
         loaded,
         current_hashes,
         backend,
@@ -402,12 +392,12 @@ def _prepare_manifest_for_update(
     )
     if state in {"missing", "drifted", "tampered"}:
         previous_manifest = _last_verified_version_manifest(
-            layout,
+            skill_dir,
             backend,
             skill_name=effective_skill_name,
         )
         manifest = _new_manifest(
-            layout,
+            skill_dir,
             current_hashes,
             previous_manifest,
             skill_name=effective_skill_name,
@@ -416,7 +406,7 @@ def _prepare_manifest_for_update(
     if loaded is None:
         # Defensive fallback; state should be "missing" above.
         manifest = _new_manifest(
-            layout,
+            skill_dir,
             current_hashes,
             None,
             skill_name=effective_skill_name,
@@ -459,7 +449,6 @@ def _merge_scan_entries(
 
 def _persist_manifest_update(
     root: ResolvedSkillRoot,
-    layout: LedgerLayout,
     manifest: SignedManifest,
     scan_entries: list[ScanEntry],
     backend: SigningBackend,
@@ -476,11 +465,12 @@ def _persist_manifest_update(
         raise SkillLedgerError(
             f"scanner findings for {root.canonical_dir} contain an internal I/O path"
         )
+    skill_dir = str(root.io_dir)
     if new_version_created:
-        layout.create_snapshot(manifest.versionId)
+        create_snapshot(skill_dir, manifest.versionId)
     manifest.updatedAt = utc_now_iso()
     _sign_manifest(manifest, backend)
-    layout.save_manifest(manifest, write_version=True)
+    save_manifest(skill_dir, manifest, write_version=True)
 
 
 def _result_payload(
@@ -552,7 +542,6 @@ def scan_skill(
             "for read-only analysis"
         )
     io_skill_dir = str(root.io_dir)
-    layout = skill_layout(root, create=True)
 
     current_hashes = compute_file_hashes(io_skill_dir)
     registry = ScannerRegistry.from_config()
@@ -562,7 +551,7 @@ def scan_skill(
     ]
 
     manifest, state, new_version_created = _prepare_manifest_for_update(
-        layout,
+        io_skill_dir,
         current_hashes,
         backend,
         skill_name=root.skill_name,
@@ -609,7 +598,6 @@ def scan_skill(
 
     _persist_manifest_update(
         root,
-        layout,
         manifest,
         scan_entries,
         backend,
@@ -696,13 +684,12 @@ def certify(
     root = resolve_skill_root(skill_dir)
     validate_resolved_skill_root(root)
     io_skill_dir = str(root.io_dir)
-    layout = skill_layout(root, create=True)
     registry = ScannerRegistry.from_config()
     _remember_skill_dir_best_effort(str(root.canonical_dir))
 
     current_hashes = compute_file_hashes(io_skill_dir)
     manifest, state, new_version_created = _prepare_manifest_for_update(
-        layout,
+        io_skill_dir,
         current_hashes,
         backend,
         skill_name=root.skill_name,
@@ -714,7 +701,6 @@ def certify(
 
     _persist_manifest_update(
         root,
-        layout,
         manifest,
         [scan_entry],
         backend,
