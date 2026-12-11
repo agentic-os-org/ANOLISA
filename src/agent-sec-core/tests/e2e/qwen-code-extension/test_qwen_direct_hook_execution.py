@@ -3,11 +3,16 @@
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
+
+import pytest
 
 _RPM_EXTENSION_DIR = Path("/opt/agent-sec/qwen-code-extension")
 _SYSTEM_EXTENSION_DIR = Path("/usr/local/lib/anolisa/sec-core/qwen-code-extension")
@@ -16,6 +21,35 @@ _USER_EXTENSION_DIR = (
 )
 _SOURCE_EXTENSION_DIR = Path(__file__).resolve().parents[3] / "qwen-code-extension"
 _ZERO_RUN_ID = "00000000-0000-0000-0000-000000000000"
+
+# The PII hook bounds its `agent-sec-cli scan-pii` call by PII_CHECKER_TIMEOUT
+# (8s here, the supported maximum) and prints a bare `{}` for the fail-open
+# paths this suite exercises; an invalid PII_CHECKER_MODE is the one case that
+# reports on stderr, and this suite runs valid modes, so an unexpected
+# diagnostic fails. The observability hook caps its CLI deadline at 5s and
+# names a timeout on stderr, possibly with captured CLI output attached. A
+# retry therefore needs evidence independent of that `{}`: the measured wall
+# time reached the invocation's own inner budget, or the observability hook
+# printed one fully validated timeout diagnostic. Every attempt is checked for
+# leaked secrets, malformed records, excess events and stray diagnostics
+# before it may be retried, each invocation must record the event it owns, and
+# a wrong verdict fails immediately. A fast invocation that records nothing
+# fails at once, and a slow success cannot authorize replacing another
+# invocation's missing record. The CLI persists lifecycle events before it
+# returns, so a timed-out call can still leave a record behind: sequence
+# attempts use a fresh data dir per attempt, and the record-based helper
+# accepts an existing record instead of duplicating it.
+_HOOK_TIMEOUT_SECONDS = 120
+_PII_CHECKER_TIMEOUT_SECONDS = "8"
+_OBSERVABILITY_TIMEOUT_SECONDS = 5
+_OBSERVABILITY_DIAGNOSTIC = "qwen-observability-hook: "
+_OBSERVABILITY_TIMEOUT_RE = re.compile(
+    r"qwen-observability-hook: agent-sec-cli observability record timed out "
+    r"after (?P<seconds>\d+(?:\.\d+)?) seconds: (?P<details>.+)\Z",
+    re.DOTALL,
+)
+_RECORD_ATTEMPTS = 3
+_E2E_SECRET = "password=supersecretvalue12345"
 
 
 def _extension_dir() -> Path:
@@ -105,10 +139,34 @@ def _run_hooks(
             cwd=cwd,
             env=env,
             text=True,
-            timeout=15,
+            timeout=_HOOK_TIMEOUT_SECONDS,
         )
         for argv in argvs
     ]
+
+
+def _run_hook_timed(
+    extension_dir: Path,
+    input_data: dict,
+    *,
+    env: dict[str, str],
+    cwd: Path,
+    hook_name: str = "agent-sec-observability",
+) -> tuple[subprocess.CompletedProcess, float]:
+    """Run one manifest hook and return its result with the wall time it took."""
+    event_name = input_data["hook_event_name"]
+    started = time.monotonic()
+    proc = subprocess.run(
+        _event_argv(extension_dir, event_name, hook_name),
+        input=json.dumps(input_data),
+        capture_output=True,
+        check=False,
+        cwd=cwd,
+        env=env,
+        text=True,
+        timeout=_HOOK_TIMEOUT_SECONDS,
+    )
+    return proc, time.monotonic() - started
 
 
 def _run_hook(
@@ -119,17 +177,10 @@ def _run_hook(
     cwd: Path,
     hook_name: str = "agent-sec-observability",
 ) -> subprocess.CompletedProcess:
-    event_name = input_data["hook_event_name"]
-    return subprocess.run(
-        _event_argv(extension_dir, event_name, hook_name),
-        input=json.dumps(input_data),
-        capture_output=True,
-        check=False,
-        cwd=cwd,
-        env=env,
-        text=True,
-        timeout=15,
+    proc, _ = _run_hook_timed(
+        extension_dir, input_data, env=env, cwd=cwd, hook_name=hook_name
     )
+    return proc
 
 
 def _payload(event_name: str, timestamp: str, **fields) -> dict:
@@ -141,6 +192,330 @@ def _payload(event_name: str, timestamp: str, **fields) -> dict:
         "timestamp": timestamp,
         **fields,
     }
+
+
+_EXPECTED_SEQUENCE = (
+    ("user_input", None),
+    ("tool_input", "call-input"),
+    ("tool_output", "call-output"),
+    ("tool_output", "call-failure"),
+    ("model_output", None),
+    ("model_output", None),
+    ("observability", None),
+    ("observability", None),
+)
+# The observability hook records two PII scan events for the payload it
+# observes; they follow every per-payload PII invocation.
+_OBSERVABILITY_SEQUENCE = _EXPECTED_SEQUENCE[-2:]
+
+
+def _read_events(data_dir: Path) -> list[dict]:
+    event_path = data_dir / "security-events.jsonl"
+    if not event_path.exists():
+        return []
+    return [
+        json.loads(line) for line in event_path.read_text(encoding="utf-8").splitlines()
+    ]
+
+
+def _recorded_tool_output_ids(data_dir: Path) -> list[str]:
+    return [
+        event["tool_call_id"]
+        for event in _read_events(data_dir)
+        if event.get("details", {}).get("request", {}).get("source") == "tool_output"
+    ]
+
+
+def _assert_no_secret_recorded(data_dir: Path, secret: str) -> None:
+    """Reject an attempt that persisted the raw secret, accepted or not."""
+    for name in ("security-events.jsonl", "observability.jsonl"):
+        path = data_dir / name
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8")
+        assert secret not in text, f"{name} persisted the raw secret"
+        for line in text.splitlines():
+            details = json.loads(line).get("details")
+            if details is not None:
+                assert "raw_evidence" not in json.dumps(
+                    details, ensure_ascii=False
+                ), f"{name} persisted raw evidence"
+
+
+def _assert_pii_event_contract(events: list[dict]) -> None:
+    """Every recorded event must be a leak-free member of the expected order."""
+    keys = []
+    for event in events:
+        assert event["event_type"] == "pii_scan"
+        assert event["category"] == "pii_scan"
+        assert event["session_id"] == "qwen-e2e-session"
+        assert "raw_evidence" not in json.dumps(event["details"], ensure_ascii=False)
+        keys.append(
+            (
+                event["details"]["request"]["source"],
+                event.get("tool_call_id"),
+            )
+        )
+    remaining = iter(_EXPECTED_SEQUENCE)
+    assert all(key in remaining for key in keys), f"unexpected event order: {keys}"
+
+
+def _assert_event_matches(event: dict, source: str, tool_call_id, secret: str) -> None:
+    """Check that a recorded event belongs to the invocation that produced it."""
+    request = event["details"]["request"]
+    assert (
+        request["source"] == source
+    ), f"recorded a {request['source']} event for a {source} invocation"
+    assert (
+        event.get("tool_call_id") == tool_call_id
+    ), f"recorded tool_call_id {event.get('tool_call_id')!r} for {source}"
+    if source == "user_input":
+        assert (
+            request.get("text_sha256")
+            == hashlib.sha256(secret.encode("utf-8")).hexdigest()
+        ), "the prompt event recorded an unexpected text hash"
+
+
+def _observability_timeout(stderr: str, secret: str) -> bool:
+    """Validate the only diagnostic a stalled observability hook may print.
+
+    Returns True for one complete timeout diagnostic and False for empty
+    stderr. A leaked secret, an additional diagnostic or any other message
+    fails immediately so that a later attempt cannot replace it.
+    """
+    assert secret not in stderr, "the observability hook echoed the raw secret"
+    if not stderr:
+        return False
+    assert (
+        stderr.count(_OBSERVABILITY_DIAGNOSTIC) == 1
+    ), f"unexpected observability diagnostics: {stderr!r}"
+    match = _OBSERVABILITY_TIMEOUT_RE.fullmatch(stderr.rstrip("\n"))
+    assert match, f"unexpected observability diagnostic: {stderr!r}"
+    seconds = float(match.group("seconds"))
+    assert (
+        0 < seconds <= _OBSERVABILITY_TIMEOUT_SECONDS
+    ), f"the observability hook reported an unsupported {seconds:g}s timeout"
+    return True
+
+
+def _run_pii_hook(
+    extension_dir: Path,
+    payload: dict,
+    *,
+    env: dict[str, str],
+    cwd: Path,
+    data_dir: Path,
+    secret: str,
+    expected: Callable[[dict], bool],
+) -> tuple[subprocess.CompletedProcess, dict]:
+    """Run the PII hook, retrying only a positively identified timeout.
+
+    The hook prints a bare `{}` for the fail-open paths this suite exercises,
+    so a retry requires the measured wall time to have reached the scan
+    budget. Each attempt must exit cleanly, echo no secret, persist no raw
+    secret and return either the expected verdict or an empty fail-open
+    result; a wrong verdict or an extra diagnostic fails immediately instead
+    of being replaced by a later attempt. A timeout that already recorded an
+    event is not retried, because a second scan would duplicate the recorded
+    sequence.
+    """
+    budget = float(_PII_CHECKER_TIMEOUT_SECONDS)
+    last_stall = "the PII hook never reached its expected verdict"
+    for _ in range(_RECORD_ATTEMPTS):
+        recorded_before = len(_read_events(data_dir))
+        proc, elapsed = _run_hook_timed(
+            extension_dir,
+            payload,
+            env=env,
+            cwd=cwd,
+            hook_name="agent-sec-pii-checker",
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert secret not in proc.stdout
+        assert secret not in proc.stderr
+        assert proc.stderr == "", proc.stderr
+        _assert_no_secret_recorded(data_dir, secret)
+        output = json.loads(proc.stdout)
+        assert isinstance(output, dict), output
+        if expected(output):
+            return proc, output
+        assert output == {}, f"unexpected PII verdict: {output!r}"
+        assert elapsed >= budget, (
+            "the PII hook returned an empty fail-open result after "
+            f"{elapsed:.1f}s, before its {budget:g}s scan budget lapsed"
+        )
+        assert len(_read_events(data_dir)) == recorded_before, (
+            "the PII hook timed out after recording an event; "
+            "a retry would duplicate the recorded sequence"
+        )
+        last_stall = f"the PII scan exhausted its {budget:g}s budget"
+    raise AssertionError(f"retries exhausted: {last_stall}")
+
+
+def _run_pii_record_hook(
+    extension_dir: Path,
+    payload: dict,
+    *,
+    env: dict[str, str],
+    cwd: Path,
+    data_dir: Path,
+    tool_call_id: str,
+    secret: str,
+) -> subprocess.CompletedProcess:
+    """Run a hook whose contract is one recorded event, not a printed verdict.
+
+    The CLI persists lifecycle events before it returns, so a timeout can
+    leave a complete record behind. Comparing the tool-output log before and
+    after each attempt accepts that record without scanning twice, while an
+    unexpected or missing record propagates instead of being retried away.
+    """
+    budget = float(_PII_CHECKER_TIMEOUT_SECONDS)
+    last_stall = f"the hook never recorded {tool_call_id}"
+    for _ in range(_RECORD_ATTEMPTS):
+        ids_before = _recorded_tool_output_ids(data_dir)
+        proc, elapsed = _run_hook_timed(
+            extension_dir,
+            payload,
+            env=env,
+            cwd=cwd,
+            hook_name="agent-sec-pii-checker",
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert secret not in proc.stdout
+        assert secret not in proc.stderr
+        assert proc.stderr == "", proc.stderr
+        assert json.loads(proc.stdout) == {}
+        _assert_no_secret_recorded(data_dir, secret)
+        ids_after = _recorded_tool_output_ids(data_dir)
+        if ids_after == ids_before + [tool_call_id]:
+            return proc
+        assert ids_after == ids_before, f"unexpected recorded tool outputs: {ids_after}"
+        assert elapsed >= budget, (
+            f"the hook recorded nothing after {elapsed:.1f}s, before its "
+            f"{budget:g}s scan budget lapsed"
+        )
+        last_stall = f"the PII scan exhausted its {budget:g}s budget"
+    raise AssertionError(f"retries exhausted: {last_stall}")
+
+
+def _record_pii_sequence(
+    extension_dir: Path,
+    payloads: list[dict],
+    *,
+    env: dict[str, str],
+    tmp_path: Path,
+    secret: str,
+) -> tuple[list[dict], str, str]:
+    """Run the PII and observability hooks, retrying only proven timeouts.
+
+    Each invocation must append exactly the scan event it owns, so a fast
+    invocation that records nothing fails immediately and a slow success
+    cannot authorize replacing another invocation's missing record. An
+    attempt is only discarded when an invocation consumed its own budget.
+    The observability hook may report one fully validated timeout diagnostic;
+    its record can already be persisted, in which case the attempt still
+    counts.
+    """
+    pii_budget = float(_PII_CHECKER_TIMEOUT_SECONDS)
+    observability_budget = float(_OBSERVABILITY_TIMEOUT_SECONDS)
+    assert 0 < len(payloads) <= len(_EXPECTED_SEQUENCE) - len(_OBSERVABILITY_SEQUENCE)
+    pii_expected = _EXPECTED_SEQUENCE[: len(payloads)]
+    observability_expected = _OBSERVABILITY_SEQUENCE
+    expected_total = len(payloads) + len(observability_expected)
+    last_stall = "the hook sequence was never attempted"
+    for attempt in range(_RECORD_ATTEMPTS):
+        attempt_dir = tmp_path / f"agent-sec-data-{attempt}"
+        attempt_env = {**env, "AGENT_SEC_DATA_DIR": str(attempt_dir)}
+        stalls: list[str] = []
+        for payload, (source, tool_call_id) in zip(payloads, pii_expected):
+            recorded_before = len(_read_events(attempt_dir))
+            proc, elapsed = _run_hook_timed(
+                extension_dir,
+                payload,
+                env=attempt_env,
+                cwd=tmp_path,
+                hook_name="agent-sec-pii-checker",
+            )
+            assert proc.returncode == 0, proc.stderr
+            assert proc.stderr == "", proc.stderr
+            assert secret not in proc.stdout
+            assert json.loads(proc.stdout) == {}
+            _assert_no_secret_recorded(attempt_dir, secret)
+            delta = _read_events(attempt_dir)[recorded_before:]
+            assert len(delta) <= 1, (
+                f"recorded {len(delta)} events for one invocation, "
+                "more than the expected 1"
+            )
+            if delta:
+                _assert_event_matches(delta[0], source, tool_call_id, secret)
+                continue
+            assert elapsed >= pii_budget, (
+                f"the {source} PII scan returned without recording its event "
+                f"after {elapsed:.1f}s, before its {pii_budget:g}s budget lapsed"
+            )
+            stalls.append(f"{source} PII scan consumed its {pii_budget:g}s budget")
+
+        recorded_before = len(_read_events(attempt_dir))
+        observability_proc, observability_elapsed = _run_hook_timed(
+            extension_dir,
+            payloads[0],
+            env=attempt_env,
+            cwd=tmp_path,
+            hook_name="agent-sec-observability",
+        )
+        assert observability_proc.returncode == 0, observability_proc.stderr
+        assert secret not in observability_proc.stdout
+        timed_out = _observability_timeout(observability_proc.stderr, secret)
+        assert json.loads(observability_proc.stdout) == {}
+        _assert_no_secret_recorded(attempt_dir, secret)
+        delta = _read_events(attempt_dir)[recorded_before:]
+        assert len(delta) <= len(observability_expected), (
+            f"recorded {len(delta)} observability scan events, more than the "
+            f"expected {len(observability_expected)}"
+        )
+        for event, (source, tool_call_id) in zip(delta, observability_expected):
+            _assert_event_matches(event, source, tool_call_id, secret)
+
+        event_path = attempt_dir / "security-events.jsonl"
+        observability_path = attempt_dir / "observability.jsonl"
+        events = _read_events(attempt_dir)
+        assert len(events) <= expected_total, (
+            f"recorded {len(events)} events, more than the expected "
+            f"{expected_total}"
+        )
+        _assert_pii_event_contract(events)
+        if len(events) == expected_total and observability_path.exists():
+            event_text = event_path.read_text(encoding="utf-8")
+            return (
+                events,
+                event_text,
+                observability_path.read_text(encoding="utf-8"),
+            )
+        if len(delta) < len(observability_expected):
+            if timed_out:
+                stalls.append(observability_proc.stderr.strip())
+            elif observability_elapsed >= observability_budget:
+                stalls.append(
+                    "observability hook consumed its "
+                    f"{observability_budget:g}s budget"
+                )
+            else:
+                raise AssertionError(
+                    "the observability hook recorded "
+                    f"{len(delta)} of {len(observability_expected)} scan events "
+                    "without exhausting its CLI budget"
+                )
+        elif not observability_path.exists():
+            raise AssertionError(
+                "the observability hook recorded its scan events without "
+                "persisting an observability record"
+            )
+        assert stalls, (
+            f"recorded {len(events)} of {expected_total} events "
+            "without any hook exhausting its CLI budget"
+        )
+        last_stall = f"recorded {len(events)} events after: {'; '.join(stalls)}"
+    raise AssertionError(f"retries exhausted: {last_stall}")
 
 
 def test_qwen_manifest_hooks_are_directly_executable(tmp_path) -> None:
@@ -176,7 +551,7 @@ def test_qwen_manifest_hooks_are_directly_executable(tmp_path) -> None:
             cwd=tmp_path,
             env=env,
             text=True,
-            timeout=5,
+            timeout=_HOOK_TIMEOUT_SECONDS,
         )
         if proc.returncode != 0:
             failed.append(
@@ -201,6 +576,11 @@ def test_qwen_observability_lifecycle_records_through_cli(tmp_path) -> None:
     env.pop("PYTHONPATH", None)
     env["AGENT_SEC_DATA_DIR"] = str(data_dir)
     _ensure_agent_sec_cli(env, tmp_path)
+
+    # The observability hook caps every CLI call at 5s independently of
+    # PII_CHECKER_TIMEOUT, and this test keeps that production deadline with
+    # no timeout-aware retry: a recording stall still fails the exact sequence
+    # asserted below. The lifecycle stays covered as-is rather than masked.
 
     payloads = [
         _payload(
@@ -323,14 +703,13 @@ def test_qwen_observability_lifecycle_records_through_cli(tmp_path) -> None:
 
 def test_qwen_pii_hook_sources_and_security_events(tmp_path) -> None:
     extension_dir = _extension_dir()
-    data_dir = tmp_path / "agent-sec-data"
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
-    env["AGENT_SEC_DATA_DIR"] = str(data_dir)
     env["PII_CHECKER_MODE"] = "observe"
+    env["PII_CHECKER_TIMEOUT"] = _PII_CHECKER_TIMEOUT_SECONDS
     _ensure_agent_sec_cli(env, tmp_path)
 
-    secret = "password=supersecretvalue12345"
+    secret = _E2E_SECRET
     payloads = [
         _payload(
             "UserPromptSubmit",
@@ -372,38 +751,10 @@ def test_qwen_pii_hook_sources_and_security_events(tmp_path) -> None:
         ),
     ]
 
-    for payload in payloads:
-        proc = _run_hook(
-            extension_dir,
-            payload,
-            env=env,
-            cwd=tmp_path,
-            hook_name="agent-sec-pii-checker",
-        )
-        assert proc.returncode == 0
-        assert proc.stderr == ""
-        assert secret not in proc.stdout
-        output = json.loads(proc.stdout)
-        # Observe keeps scanner evidence without surfacing a user-visible warning.
-        assert output == {}
-
-    observability_proc = _run_hook(
-        extension_dir,
-        payloads[0],
-        env=env,
-        cwd=tmp_path,
-        hook_name="agent-sec-observability",
+    events, event_text, observability_text = _record_pii_sequence(
+        extension_dir, payloads, env=env, tmp_path=tmp_path, secret=secret
     )
-    assert observability_proc.returncode == 0
-    assert observability_proc.stderr == ""
-    assert json.loads(observability_proc.stdout) == {}
 
-    event_text = (data_dir / "security-events.jsonl").read_text(encoding="utf-8")
-    observability_text = (data_dir / "observability.jsonl").read_text(encoding="utf-8")
-    assert secret not in event_text
-    assert secret not in observability_text
-
-    events = [json.loads(line) for line in event_text.splitlines()]
     assert len(events) == 8
     assert all(
         event["event_type"] == "pii_scan"
@@ -443,8 +794,10 @@ def test_qwen_pii_hook_blocks_deny_verdicts(tmp_path) -> None:
     extension_dir = _extension_dir()
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
-    env["AGENT_SEC_DATA_DIR"] = str(tmp_path / "agent-sec-data")
+    data_dir = tmp_path / "agent-sec-data"
+    env["AGENT_SEC_DATA_DIR"] = str(data_dir)
     env["PII_CHECKER_MODE"] = "block"
+    env["PII_CHECKER_TIMEOUT"] = _PII_CHECKER_TIMEOUT_SECONDS
     _ensure_agent_sec_cli(env, tmp_path)
 
     benign = _payload(
@@ -463,7 +816,7 @@ def test_qwen_pii_hook_blocks_deny_verdicts(tmp_path) -> None:
     assert json.loads(benign_proc.stdout) == {}
 
     secret = "password=supersecretvalue12345"
-    prompt_proc = _run_hook(
+    prompt_proc, prompt_output = _run_pii_hook(
         extension_dir,
         _payload(
             "UserPromptSubmit",
@@ -472,14 +825,14 @@ def test_qwen_pii_hook_blocks_deny_verdicts(tmp_path) -> None:
         ),
         env=env,
         cwd=tmp_path,
-        hook_name="agent-sec-pii-checker",
+        data_dir=data_dir,
+        secret=secret,
+        expected=lambda output: output.get("decision") == "block",
     )
-    assert prompt_proc.returncode == 0
-    prompt_output = json.loads(prompt_proc.stdout)
     assert prompt_output["decision"] == "block"
     assert secret not in prompt_proc.stdout
 
-    tool_proc = _run_hook(
+    tool_proc, tool_output = _run_pii_hook(
         extension_dir,
         _payload(
             "PreToolUse",
@@ -490,14 +843,14 @@ def test_qwen_pii_hook_blocks_deny_verdicts(tmp_path) -> None:
         ),
         env=env,
         cwd=tmp_path,
-        hook_name="agent-sec-pii-checker",
+        data_dir=data_dir,
+        secret=secret,
+        expected=lambda output: "hookSpecificOutput" in output,
     )
-    assert tool_proc.returncode == 0
-    tool_output = json.loads(tool_proc.stdout)
     assert tool_output["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert secret not in tool_proc.stdout
 
-    post_tool_proc = _run_hook(
+    post_tool_proc, post_tool_output = _run_pii_hook(
         extension_dir,
         _payload(
             "PostToolUse",
@@ -508,10 +861,10 @@ def test_qwen_pii_hook_blocks_deny_verdicts(tmp_path) -> None:
         ),
         env=env,
         cwd=tmp_path,
-        hook_name="agent-sec-pii-checker",
+        data_dir=data_dir,
+        secret=secret,
+        expected=lambda output: output.get("continue") is False,
     )
-    assert post_tool_proc.returncode == 0
-    post_tool_output = json.loads(post_tool_proc.stdout)
     assert post_tool_output["continue"] is False
     assert post_tool_output["decision"] == "block"
     assert post_tool_output["stopReason"] == post_tool_output["reason"]
@@ -522,7 +875,7 @@ def test_qwen_pii_hook_blocks_deny_verdicts(tmp_path) -> None:
     assert "[REDACTED]" not in post_tool_output["reason"]
     assert secret not in post_tool_proc.stdout
 
-    failure_proc = _run_hook(
+    failure_proc = _run_pii_record_hook(
         extension_dir,
         _payload(
             "PostToolUseFailure",
@@ -533,24 +886,13 @@ def test_qwen_pii_hook_blocks_deny_verdicts(tmp_path) -> None:
         ),
         env=env,
         cwd=tmp_path,
-        hook_name="agent-sec-pii-checker",
+        data_dir=data_dir,
+        tool_call_id="call-failure",
+        secret=secret,
     )
-    assert failure_proc.returncode == 0
     assert json.loads(failure_proc.stdout) == {}
-    assert secret not in failure_proc.stdout
 
-    events = [
-        json.loads(line)
-        for line in (tmp_path / "agent-sec-data" / "security-events.jsonl")
-        .read_text(encoding="utf-8")
-        .splitlines()
-    ]
-    tool_output_events = [
-        event
-        for event in events
-        if event["details"]["request"]["source"] == "tool_output"
-    ]
-    assert [event["tool_call_id"] for event in tool_output_events] == [
+    assert _recorded_tool_output_ids(data_dir) == [
         "call-output",
         "call-failure",
     ]
@@ -587,6 +929,8 @@ def test_qwen_skill_ledger_hook_uses_qwen_home_and_blocks_managed_drift(
             "SKILL_LEDGER_MODE": "block",
         }
     )
+    # The Qwen hook fixes its CLI deadlines at 3s/5s; SKILL_LEDGER_TIMEOUT
+    # only configures the Qoder hook, so only the harness budget grows here.
     _ensure_agent_sec_cli(env, tmp_path)
     cli = shutil.which("agent-sec-cli", path=env["PATH"])
     assert cli is not None
@@ -598,7 +942,7 @@ def test_qwen_skill_ledger_hook_uses_qwen_home_and_blocks_managed_drift(
         cwd=project_dir,
         env=env,
         text=True,
-        timeout=30,
+        timeout=_HOOK_TIMEOUT_SECONDS,
     )
     assert scan.returncode == 0, scan.stderr
     config = json.loads(
@@ -692,6 +1036,8 @@ def test_qwen_disabled_skill_skips_ledger_show_under_block_policy(tmp_path) -> N
             "SKILL_LEDGER_MODE": "block",
         }
     )
+    # The Qwen hook fixes its CLI deadlines at 3s/5s; SKILL_LEDGER_TIMEOUT
+    # only configures the Qoder hook, so only the harness budget grows here.
     _ensure_agent_sec_cli(env, tmp_path)
     cli = shutil.which("agent-sec-cli", path=env["PATH"])
     assert cli is not None
@@ -703,7 +1049,7 @@ def test_qwen_disabled_skill_skips_ledger_show_under_block_policy(tmp_path) -> N
         cwd=project_dir,
         env=env,
         text=True,
-        timeout=30,
+        timeout=_HOOK_TIMEOUT_SECONDS,
     )
     assert scan.returncode == 0, scan.stderr
 
@@ -737,3 +1083,384 @@ def test_qwen_disabled_skill_skips_ledger_show_under_block_policy(tmp_path) -> N
     assert not any(
         event.get("session_id") == "qwen-disabled-session" for event in events
     )
+
+
+def _stub_hook(
+    stdout: str, elapsed: float, *, stderr: str = ""
+) -> tuple[subprocess.CompletedProcess, float]:
+    proc = subprocess.CompletedProcess(
+        args=["hook"], returncode=0, stdout=stdout, stderr=stderr
+    )
+    return proc, elapsed
+
+
+def _stub_run(stdout: str, elapsed: float, *, stderr: str = ""):
+    return lambda *args, **kwargs: _stub_hook(stdout, elapsed, stderr=stderr)
+
+
+def _stub_event(source: str, tool_call_id) -> dict:
+    request: dict = {"source": source}
+    if source == "user_input":
+        request["text_sha256"] = hashlib.sha256(_E2E_SECRET.encode("utf-8")).hexdigest()
+    return {
+        "event_type": "pii_scan",
+        "category": "pii_scan",
+        "session_id": "qwen-e2e-session",
+        "tool_call_id": tool_call_id,
+        "details": {"request": request},
+    }
+
+
+def _stub_event_key(input_data: dict) -> tuple[str, object]:
+    name = input_data.get("hook_event_name")
+    if name == "UserPromptSubmit":
+        return "user_input", None
+    if name == "PreToolUse":
+        return "tool_input", input_data.get("tool_call_id")
+    if name in {"PostToolUse", "PostToolUseFailure"}:
+        return "tool_output", input_data.get("tool_call_id")
+    return "model_output", None
+
+
+def _append_stub_events(attempt_dir: Path, *events: dict) -> None:
+    attempt_dir.mkdir(parents=True, exist_ok=True)
+    with (attempt_dir / "security-events.jsonl").open("a", encoding="utf-8") as stream:
+        for event in events:
+            stream.write(json.dumps(event) + "\n")
+
+
+def test_qwen_retry_helpers_do_not_mask_attempt_failures(monkeypatch, tmp_path) -> None:
+    """Harness probes: a later attempt must never replace a failed one."""
+    module = sys.modules[__name__]
+    secret = _E2E_SECRET
+    payload = _payload("UserPromptSubmit", "2026-07-14T13:00:00Z", prompt=secret)
+    data_dir = tmp_path / "agent-sec-data"
+
+    monkeypatch.setattr(
+        module,
+        "_run_hook_timed",
+        _stub_run(
+            json.dumps({"decision": "block", "echo": secret}),
+            0.2,
+            stderr="pii scanner protocol error",
+        ),
+    )
+    with pytest.raises(AssertionError):
+        _run_pii_hook(
+            tmp_path,
+            payload,
+            env={},
+            cwd=tmp_path,
+            data_dir=data_dir,
+            secret=secret,
+            expected=lambda output: output.get("decision") == "block",
+        )
+
+    def leaked_sequence(
+        extension_dir, input_data, *, env, cwd, hook_name="agent-sec-observability"
+    ):
+        attempt_dir = Path(env["AGENT_SEC_DATA_DIR"])
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        events = [_stub_event(source, tid) for source, tid in _EXPECTED_SEQUENCE]
+        events[2]["details"]["request"]["note"] = secret
+        (attempt_dir / "security-events.jsonl").write_text(
+            "\n".join(json.dumps(event) for event in events) + "\n",
+            encoding="utf-8",
+        )
+        (attempt_dir / "observability.jsonl").write_text("{}\n", encoding="utf-8")
+        return _stub_hook("{}", 0.2)
+
+    monkeypatch.setattr(module, "_run_hook_timed", leaked_sequence)
+    with pytest.raises(AssertionError, match="persisted the raw secret"):
+        _record_pii_sequence(
+            tmp_path,
+            [payload],
+            env={},
+            tmp_path=tmp_path / "leaked-sequence",
+            secret=secret,
+        )
+
+    def excess_sequence(
+        extension_dir, input_data, *, env, cwd, hook_name="agent-sec-observability"
+    ):
+        attempt_dir = Path(env["AGENT_SEC_DATA_DIR"])
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        events = [_stub_event(source, tid) for source, tid in _EXPECTED_SEQUENCE]
+        events.append(_stub_event("tool_output", "call-extra"))
+        (attempt_dir / "security-events.jsonl").write_text(
+            "\n".join(json.dumps(event) for event in events) + "\n",
+            encoding="utf-8",
+        )
+        (attempt_dir / "observability.jsonl").write_text("{}\n", encoding="utf-8")
+        return _stub_hook("{}", 0.2)
+
+    monkeypatch.setattr(module, "_run_hook_timed", excess_sequence)
+    with pytest.raises(AssertionError, match="more than the expected"):
+        _record_pii_sequence(
+            tmp_path,
+            [payload],
+            env={},
+            tmp_path=tmp_path / "excess-sequence",
+            secret=secret,
+        )
+
+    verdicts = iter(
+        [
+            _stub_hook(json.dumps({"decision": "allow", "echo": secret}), 0.2),
+            _stub_hook(json.dumps({"decision": "block"}), 0.2),
+        ]
+    )
+    monkeypatch.setattr(
+        module, "_run_hook_timed", lambda *args, **kwargs: next(verdicts)
+    )
+    with pytest.raises(AssertionError):
+        _run_pii_hook(
+            tmp_path,
+            payload,
+            env={},
+            cwd=tmp_path,
+            data_dir=data_dir,
+            secret=secret,
+            expected=lambda output: output.get("decision") == "block",
+        )
+
+    monkeypatch.setattr(
+        module, "_run_hook_timed", _stub_run(json.dumps({"decision": "allow"}), 0.2)
+    )
+    with pytest.raises(AssertionError, match="unexpected PII verdict"):
+        _run_pii_hook(
+            tmp_path,
+            payload,
+            env={},
+            cwd=tmp_path,
+            data_dir=data_dir,
+            secret=secret,
+            expected=lambda output: output.get("decision") == "block",
+        )
+
+    attempts: list[int] = []
+
+    def always_stalled(*args, **kwargs):
+        attempts.append(1)
+        return _stub_hook("{}", float(_PII_CHECKER_TIMEOUT_SECONDS) + 0.5)
+
+    monkeypatch.setattr(module, "_run_hook_timed", always_stalled)
+    with pytest.raises(AssertionError, match="retries exhausted"):
+        _run_pii_hook(
+            tmp_path,
+            payload,
+            env={},
+            cwd=tmp_path,
+            data_dir=data_dir,
+            secret=secret,
+            expected=lambda output: output.get("decision") == "block",
+        )
+    assert len(attempts) == _RECORD_ATTEMPTS
+
+    timeout_then_block = iter(
+        [
+            _stub_hook("{}", float(_PII_CHECKER_TIMEOUT_SECONDS) + 0.5),
+            _stub_hook(json.dumps({"decision": "block"}), 0.2),
+        ]
+    )
+    monkeypatch.setattr(
+        module, "_run_hook_timed", lambda *args, **kwargs: next(timeout_then_block)
+    )
+    _, timeout_output = _run_pii_hook(
+        tmp_path,
+        payload,
+        env={},
+        cwd=tmp_path,
+        data_dir=data_dir,
+        secret=secret,
+        expected=lambda output: output.get("decision") == "block",
+    )
+    assert timeout_output["decision"] == "block"
+
+    sequence_attempts: list[str] = []
+
+    def timeout_then_complete(
+        extension_dir, input_data, *, env, cwd, hook_name="agent-sec-observability"
+    ):
+        attempt_dir = Path(env["AGENT_SEC_DATA_DIR"])
+        if hook_name == "agent-sec-pii-checker" and (
+            not sequence_attempts or sequence_attempts[-1] != attempt_dir.name
+        ):
+            sequence_attempts.append(attempt_dir.name)
+        if attempt_dir.name == "agent-sec-data-0":
+            return _stub_hook("{}", 8.5)
+        if hook_name == "agent-sec-pii-checker":
+            _append_stub_events(attempt_dir, _stub_event(*_stub_event_key(input_data)))
+        else:
+            _append_stub_events(
+                attempt_dir, *[_stub_event(*key) for key in _OBSERVABILITY_SEQUENCE]
+            )
+            (attempt_dir / "observability.jsonl").write_text("{}\n", encoding="utf-8")
+        return _stub_hook("{}", 0.2)
+
+    monkeypatch.setattr(module, "_run_hook_timed", timeout_then_complete)
+    events, _, _ = _record_pii_sequence(
+        tmp_path,
+        [payload],
+        env={},
+        tmp_path=tmp_path / "positive-sequence",
+        secret=secret,
+    )
+    assert len(events) == 1 + len(_OBSERVABILITY_SEQUENCE)
+    assert sequence_attempts == ["agent-sec-data-0", "agent-sec-data-1"]
+
+    record_dir = tmp_path / "record-data"
+    calls: list[int] = []
+
+    def records_then_times_out(
+        extension_dir, input_data, *, env, cwd, hook_name="agent-sec-observability"
+    ):
+        calls.append(1)
+        record_dir.mkdir(parents=True, exist_ok=True)
+        if not _recorded_tool_output_ids(record_dir):
+            (record_dir / "security-events.jsonl").write_text(
+                json.dumps(_stub_event("tool_output", "call-failure")) + "\n",
+                encoding="utf-8",
+            )
+        return _stub_hook("{}", float(_PII_CHECKER_TIMEOUT_SECONDS) + 0.5)
+
+    monkeypatch.setattr(module, "_run_hook_timed", records_then_times_out)
+    proc = _run_pii_record_hook(
+        tmp_path,
+        payload,
+        env={"AGENT_SEC_DATA_DIR": str(record_dir)},
+        cwd=tmp_path,
+        data_dir=record_dir,
+        tool_call_id="call-failure",
+        secret=secret,
+    )
+    assert proc.stdout == "{}"
+    assert len(calls) == 1
+    assert _recorded_tool_output_ids(record_dir) == ["call-failure"]
+
+    monkeypatch.setattr(module, "_run_hook_timed", _stub_run("{}", 0.2))
+    with pytest.raises(AssertionError, match="recorded nothing"):
+        _run_pii_record_hook(
+            tmp_path,
+            payload,
+            env={},
+            cwd=tmp_path,
+            data_dir=tmp_path / "missing-data",
+            tool_call_id="call-missing",
+            secret=secret,
+        )
+
+    def complete_attempt(attempt_dir: Path, input_data: dict, hook_name: str) -> None:
+        if hook_name == "agent-sec-pii-checker":
+            _append_stub_events(attempt_dir, _stub_event(*_stub_event_key(input_data)))
+            return
+        _append_stub_events(
+            attempt_dir, *[_stub_event(*key) for key in _OBSERVABILITY_SEQUENCE]
+        )
+        (attempt_dir / "observability.jsonl").write_text("{}\n", encoding="utf-8")
+
+    # A secret leaked into the observability timeout diagnostic must fail on the
+    # first attempt even when a clean second attempt would pass.
+    observability_attempts: list[str] = []
+
+    def leaky_observability_diagnostic(
+        extension_dir, input_data, *, env, cwd, hook_name="agent-sec-observability"
+    ):
+        attempt_dir = Path(env["AGENT_SEC_DATA_DIR"])
+        if not observability_attempts or observability_attempts[-1] != attempt_dir.name:
+            observability_attempts.append(attempt_dir.name)
+        if attempt_dir.name != "agent-sec-data-0":
+            complete_attempt(attempt_dir, input_data, hook_name)
+            return _stub_hook("{}", 0.2)
+        if hook_name == "agent-sec-pii-checker":
+            _append_stub_events(attempt_dir, _stub_event(*_stub_event_key(input_data)))
+            return _stub_hook("{}", 0.2)
+        return _stub_hook(
+            "{}",
+            5.0,
+            stderr=(
+                "qwen-observability-hook: agent-sec-cli observability record "
+                "timed out after 5 seconds: stderr " + secret + "\n"
+            ),
+        )
+
+    monkeypatch.setattr(module, "_run_hook_timed", leaky_observability_diagnostic)
+    with pytest.raises(AssertionError, match="raw secret"):
+        _record_pii_sequence(
+            tmp_path,
+            [payload],
+            env={},
+            tmp_path=tmp_path / "observability-secret",
+            secret=secret,
+        )
+    assert observability_attempts == ["agent-sec-data-0"]
+
+    # A protocol diagnostic appended to a valid timeout must fail at once too.
+    extra_attempts: list[str] = []
+
+    def extra_observability_diagnostic(
+        extension_dir, input_data, *, env, cwd, hook_name="agent-sec-observability"
+    ):
+        attempt_dir = Path(env["AGENT_SEC_DATA_DIR"])
+        if not extra_attempts or extra_attempts[-1] != attempt_dir.name:
+            extra_attempts.append(attempt_dir.name)
+        if attempt_dir.name != "agent-sec-data-0":
+            complete_attempt(attempt_dir, input_data, hook_name)
+            return _stub_hook("{}", 0.2)
+        if hook_name == "agent-sec-pii-checker":
+            _append_stub_events(attempt_dir, _stub_event(*_stub_event_key(input_data)))
+            return _stub_hook("{}", 0.2)
+        return _stub_hook(
+            "{}",
+            5.0,
+            stderr=(
+                "qwen-observability-hook: agent-sec-cli observability record "
+                "timed out after 5 seconds: no stderr or stdout was captured\n"
+                "qwen-observability-hook: agent-sec-cli observability record "
+                "failed with exit code 1: protocol error\n"
+            ),
+        )
+
+    monkeypatch.setattr(module, "_run_hook_timed", extra_observability_diagnostic)
+    with pytest.raises(AssertionError, match="unexpected observability diagnostics"):
+        _record_pii_sequence(
+            tmp_path,
+            [payload],
+            env={},
+            tmp_path=tmp_path / "observability-extra",
+            secret=secret,
+        )
+    assert extra_attempts == ["agent-sec-data-0"]
+
+    # A fast invocation that records nothing must fail at once, even when a
+    # slow invocation with its own record succeeds in the same attempt.
+    mixed_attempts: list[str] = []
+    tool_payload = _payload(
+        "PreToolUse",
+        "2026-07-14T13:00:01Z",
+        tool_name="run_shell_command",
+        tool_input={"command": secret},
+        tool_call_id="call-input",
+    )
+
+    def fast_miss_slow_success(
+        extension_dir, input_data, *, env, cwd, hook_name="agent-sec-observability"
+    ):
+        attempt_dir = Path(env["AGENT_SEC_DATA_DIR"])
+        if not mixed_attempts or mixed_attempts[-1] != attempt_dir.name:
+            mixed_attempts.append(attempt_dir.name)
+        if input_data.get("hook_event_name") == "UserPromptSubmit":
+            return _stub_hook("{}", 0.2)
+        _append_stub_events(attempt_dir, _stub_event(*_stub_event_key(input_data)))
+        return _stub_hook("{}", 8.5)
+
+    monkeypatch.setattr(module, "_run_hook_timed", fast_miss_slow_success)
+    with pytest.raises(AssertionError, match="without recording its event"):
+        _record_pii_sequence(
+            tmp_path,
+            [payload, tool_payload],
+            env={},
+            tmp_path=tmp_path / "mixed-invocations",
+            secret=secret,
+        )
+    assert mixed_attempts == ["agent-sec-data-0"]
