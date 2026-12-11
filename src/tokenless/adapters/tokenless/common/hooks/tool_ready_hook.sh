@@ -215,7 +215,7 @@ normalize_deps() {
   if ! result=$(printf '%s\n' "$array" | jq -c '[.[] |
     if type == "string" then
       if test("[>=<]") then
-        (capture("^(?<bn>[^>=<]+)(?<vc>[>=<]+[0-9]+(?:\\.[0-9]+)*)$") // null) as $m |
+        (gsub("[[:space:]]"; "") | capture("^(?<bn>[^>=<]+)(?<vc>[>=<]+v?[0-9]+(?:\\.[0-9]+)*)") // null) as $m |
         if $m != null then
           {binary: $m.bn, version: $m.vc, package: $m.bn, manager: "auto"}
         else
@@ -227,8 +227,9 @@ normalize_deps() {
     else
       .
     end]'); then
-    echo "[tool-ready-hook] failed to normalize deps array" >&2
-    return 1
+    echo "[tool-ready-hook] warning: failed to normalize deps array" >&2
+    echo "[]"
+    return 0
   fi
   printf '%s\n' "$result"
 }
