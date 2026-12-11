@@ -8,28 +8,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Admission and expiry share this budget. Wait for retirement before inspecting a handle.
+const EXPIRY_BUDGET_MS: u64 = 250;
+
 fn deadline() -> Instant {
     Instant::now() + TIMEOUT
 }
+
 fn expired(client: &Client, handle: &EventHandle) -> Value {
     let until = deadline();
-    loop {
-        let evidence = audit(client, &handle.event_id);
-        if evidence["terminal"] == true {
-            assert_eq!(
-                evidence["records"].as_array().unwrap().last().unwrap()["record"]["status"],
-                "expired"
-            );
-            // Registry retirement follows the durable terminal write.
-            while client.call(Operation::Status, deadline()).unwrap()["events"] != 0 {
-                assert!(Instant::now() < until);
-                thread::sleep(Duration::from_millis(1));
-            }
-            return evidence;
-        }
-        assert!(Instant::now() < until, "event did not expire");
-        thread::sleep(Duration::from_millis(1));
+    // Each fixture has just one open event. Retirement follows the durable terminal write.
+    while client.call(Operation::Status, until).unwrap()["events"] != 0 {
+        thread::sleep(Duration::from_millis(10));
     }
+    let evidence = audit(client, &handle.event_id);
+    assert_eq!(evidence["terminal"], true);
+    assert_eq!(
+        evidence["records"].as_array().unwrap().last().unwrap()["record"]["status"],
+        "expired"
+    );
+    evidence
 }
 fn unknown(result: Result<Value, aw_service::Error>) {
     assert!(matches!(result, Err(aw_service::Error::Rejected(code)) if code == "unknown_event"));
@@ -42,9 +40,9 @@ fn expired_events_preserve_event_and_default_budget_failure_actions() {
             let fixture = Fixture::new();
             let mut document = fixture.document();
             if level == "event" {
-                document["spec"]["events"]["tool.before"]["budget_ms"] = json!(1);
+                document["spec"]["events"]["tool.before"]["budget_ms"] = json!(EXPIRY_BUDGET_MS);
             } else {
-                document["spec"]["execution"]["default_event_budget_ms"] = json!(1);
+                document["spec"]["execution"]["default_event_budget_ms"] = json!(EXPIRY_BUDGET_MS);
             }
             document["spec"]["events"]["tool.before"]["steps"][0]["on_error"] = json!(action);
             let service = Running::start(&fixture, &document);
@@ -91,7 +89,7 @@ fn expired_handles_are_bounded_instance_scoped_and_reclaimed_by_close_or_unbind(
     let fixture = Fixture::new();
     let mut document = fixture.document();
     document["spec"]["daemon"]["limits"] = json!({"events":1});
-    document["spec"]["events"]["tool.before"]["budget_ms"] = json!(1);
+    document["spec"]["events"]["tool.before"]["budget_ms"] = json!(EXPIRY_BUDGET_MS);
     let service = Running::start(&fixture, &document);
     let binding = fixture.bind(&service.client);
     let other = fixture.bind(&service.client);
@@ -177,7 +175,7 @@ fn expired_native_results_and_correlated_close_release_retained_capacity() {
     let fixture = Fixture::new();
     let mut document = fixture.document();
     document["spec"]["daemon"]["limits"] = json!({"events":1});
-    document["spec"]["events"]["tool.before"]["budget_ms"] = json!(100);
+    document["spec"]["events"]["tool.before"]["budget_ms"] = json!(EXPIRY_BUDGET_MS);
     second_step(&mut document);
     document["spec"]["providers"]["raw"] = json!({"protocol":"native-hook/v1alpha1", "config":{},
         "timeout_ms":5000, "max_output_bytes":1024,
