@@ -1,7 +1,11 @@
+from pathlib import Path
+
 import pytest
+
 from agent_sec_cli.code_scanner.errors import (
     ErrRuleRefResolve,
     ErrRuleValidation,
+    ErrRuleYamlParse,
 )
 from agent_sec_cli.code_scanner.models import Language, Severity
 from agent_sec_cli.code_scanner.rules import rule_loader
@@ -123,3 +127,26 @@ def test_valid_shared_ref_still_resolves(tmp_path, monkeypatch) -> None:
     rules = rule_loader.load_rules(Language.BASH)
     assert len(rules) == 1
     assert rules[0].target_regexes == ["foo", "bar"]
+
+
+def test_invalid_shared_yaml_raises_parse_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Malformed _shared.yaml must raise ErrRuleYamlParse, not raw yaml.YAMLError."""
+    _write_bash_rule(tmp_path, "_shared.yaml", "invalid: [unclosed\n")
+    _write_bash_rule(
+        tmp_path,
+        "demo.yaml",
+        (
+            "rule_id: demo-rule\n"
+            "cwe_id: CWE-78\n"
+            "desc_en: demo\n"
+            "desc_zh: 示例\n"
+            "regex: foo\n"
+            "severity: deny\n"
+        ),
+    )
+    monkeypatch.setattr(rule_loader, "_RULES_DIR", tmp_path)
+    with pytest.raises(ErrRuleYamlParse) as exc_info:
+        load_rules(Language.BASH)
+    assert "_shared" in exc_info.value.message
