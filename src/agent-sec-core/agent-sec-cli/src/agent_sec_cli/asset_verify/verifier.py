@@ -170,34 +170,27 @@ def _unexpected_file(skill_name: str, file_path: str) -> ErrUnexpectedFile:
 
 
 def _open_directory_path(path: str, skill_name: str) -> int:
-    """Open a directory path one component at a time without following links."""
+    """Open a target directory without following a symlink at its final component."""
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     directory = getattr(os, "O_DIRECTORY", 0)
     if not nofollow or not directory or os.open not in os.supports_dir_fd:
         raise _unexpected_file(skill_name, path)
 
-    absolute_path = os.path.abspath(path)
-    path_parts = Path(absolute_path).parts
-    current_fd = os.open(os.path.sep, os.O_RDONLY | directory | nofollow)
+    # Strip trailing separators so O_NOFOLLOW inspects the target entry itself
+    # rather than resolving through a trailing slash, while still allowing
+    # symlinked ancestor directories such as /tmp or /var on macOS.
+    target_path = os.path.normpath(os.path.abspath(path))
     try:
-        for part in path_parts[1:]:
-            next_fd = os.open(
-                part,
-                os.O_RDONLY | directory | nofollow,
-                dir_fd=current_fd,
-            )
-            if not stat.S_ISDIR(os.fstat(next_fd).st_mode):
-                os.close(next_fd)
-                raise _unexpected_file(skill_name, path)
-            os.close(current_fd)
-            current_fd = next_fd
-        return current_fd
+        fd = os.open(target_path, os.O_RDONLY | directory | nofollow)
     except OSError as error:
-        os.close(current_fd)
         raise _unexpected_file(skill_name, path) from error
+    try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise _unexpected_file(skill_name, path)
     except Exception:
-        os.close(current_fd)
+        os.close(fd)
         raise
+    return fd
 
 
 def _open_directory_at(
