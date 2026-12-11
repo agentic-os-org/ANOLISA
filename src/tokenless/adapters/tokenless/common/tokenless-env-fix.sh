@@ -93,7 +93,7 @@ readonly JQ_NORMALIZE_DEP='
 def normalize_dep($mgr):
   if type == "string" then
     if test("[>=<]") then
-      (capture("^(?<bn>[^>=<]+)(?<vc>[>=<]+[0-9]+(?:\\.[0-9]+)*)$") // null) as $m |
+      (capture("^(?<bn>[^>=<]+)(?<vc>[>=<]+[0-9]+(?:\\.[0-9]+){0,2})$") // null) as $m |
       if $m != null then
         {binary: $m.bn, version: $m.vc, package: $m.bn, manager: $mgr}
       else
@@ -615,7 +615,10 @@ fix_tool_from_spec() {
     return 1
   fi
   local tool_spec
-  tool_spec=$(jq -c --arg key "$tool_name" '.[$key]' "$SPEC_FILE" 2>/dev/null || echo 'null')
+  if ! tool_spec=$(jq -c --arg key "$tool_name" '.[$key]' "$SPEC_FILE"); then
+    echo "[tokenless-env-fix] failed to read spec file: $SPEC_FILE" >&2
+    return 1
+  fi
   if [ "$tool_spec" = "null" ] || [ -z "$tool_spec" ]; then
     echo "[tokenless-env-fix] no spec for tool: $tool_name"
     return 0
