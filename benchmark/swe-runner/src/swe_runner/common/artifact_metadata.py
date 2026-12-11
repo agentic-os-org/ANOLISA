@@ -55,4 +55,11 @@ class ArtifactMetadata(BaseModel):
 
     def with_updates(self, **updates: str | None) -> Self:
         """Return a concrete-model copy while keeping existing values for None updates."""
-        return self.model_copy(update={key: value for key, value in updates.items() if value is not None})
+        known = set(type(self).model_fields) - {"extra_metadata"}
+        fields: dict[str, str] = {}
+        extra = self.extra_metadata.copy()
+        for key, value in updates.items():
+            if value is not None:
+                target = fields if key in known else extra
+                target[key] = value
+        return self.model_copy(update={**fields, "extra_metadata": extra})
