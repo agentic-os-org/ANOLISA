@@ -465,6 +465,8 @@ fn diagnose_from_view(
                 // recovery outranks the healthy RPM fact: reporting only the
                 // latter would let callers skip the repair `adopt` refuses without.
                 if let Some(quarantined) = quarantined_record(view, component) {
+                    diagnosed.remediation_prefix = (view.writable.scope == StateScope::System)
+                        .then(|| view.writable.layout.prefix.clone());
                     add_quarantine_finding(&mut diagnosed, quarantined);
                 }
                 diagnosed
@@ -540,6 +542,7 @@ fn observed_component(observed: &ObservedRpm, scope: StateScope) -> DoctorCompon
         status: "ok".to_string(),
         scope: scope.label().to_string(),
         remediation_scope: scope,
+        remediation_prefix: None,
         active: false,
         mutable_by_current_invocation: false,
         shadowed_by: None,
@@ -592,6 +595,7 @@ fn add_quarantine_finding(component: &mut DoctorComponent, quarantined: &Quarant
     ));
     component.fix_plan.push(component_suggestion(
         component.remediation_scope,
+        component.remediation_prefix.as_deref(),
         "repair_component",
         "repair",
         &component.name,
@@ -599,6 +603,7 @@ fn add_quarantine_finding(component: &mut DoctorComponent, quarantined: &Quarant
     ));
     component.fix_plan.push(component_suggestion(
         component.remediation_scope,
+        component.remediation_prefix.as_deref(),
         "forget_component",
         "forget",
         &component.name,
@@ -3393,6 +3398,18 @@ mod tests {
             .map(|fix| fix.action.as_str())
             .collect();
         assert_eq!(actions, ["repair_component", "forget_component"]);
+        assert_eq!(
+            component.fix_plan[0].command.as_deref(),
+            Some(
+                "sudo anolisa --install-mode system repair os-skills --prefix '/tmp/anolisa-system'"
+            )
+        );
+        assert_eq!(
+            component.fix_plan[1].command.as_deref(),
+            Some(
+                "sudo anolisa --install-mode system forget os-skills --prefix '/tmp/anolisa-system'"
+            )
+        );
     }
 
     /// The migration path that produces the quarantine: a v4 record carrying no
