@@ -195,6 +195,7 @@ test("diagnostics expose bounded failure categories and never change delivery", 
   for (const [error, cause] of [
     [Error("callback_timeout"), "timeout"],
     [Error("native_input_limit"), "input_limit"],
+    [Error("event_size_limit"), "input_limit"],
     [Error("invalid_replacement_slot"), "invalid_reply"],
     [new SyntaxError("private-fixture"), "invalid_json"],
     [Error("callback_exit_1 private-fixture"), "unknown"],
