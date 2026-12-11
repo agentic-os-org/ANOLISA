@@ -431,6 +431,11 @@ pub fn memory_task_save(
         validate_task_id(existing_id)?;
     }
 
+    // Held until return: an update reads the stored task, merges the
+    // caller's fields and writes it back. Two unserialized updates both
+    // report success while the later write drops the other's fields.
+    let _lock = super::write_lock::lock(svc)?;
+
     // Try to load existing task for update. If an explicit id was given but
     // no matching task exists, create a new task with that id (the tool
     // description promises "update if exists, otherwise create new").
@@ -630,6 +635,8 @@ pub fn memory_task_list(svc: &MemoryService, status_filter: Option<&str>) -> Res
 /// Mark a task as done or cancelled.
 pub fn memory_task_close(svc: &MemoryService, id: &str, reason: Option<&str>) -> Result<String> {
     validate_task_id(id)?;
+    // Same read-modify-write as memory_task_save; see the lock there.
+    let _lock = super::write_lock::lock(svc)?;
     if !task_exists(svc, id) {
         return Err(MemoryError::NotFound(format!("task {id}")));
     }

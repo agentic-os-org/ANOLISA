@@ -407,6 +407,14 @@ processes sharing the mount after upgrading, since older versions ignore the loc
 This coordination covers restores and reclamation; pause other file writers when
 you need the restored tree to remain unchanged.
 
+`mem_edit`, `mem_write`, `mem_append`, `memory_task_save` and `memory_task_close`
+serialize their writes with a second per-mount lock across `serve` processes,
+`.anolisa/.write.lock`. The same rules apply: do not delete this file while any
+process is using the mount, and restart all `serve` processes sharing the mount
+after upgrading, since older versions ignore the lock and can still overwrite a
+concurrent edit. Other writers (import, profile, consolidation, ...) do not take
+this lock.
+
 ### Sovereignty & import/export (13)
 
 | Tool | Required | Optional | Returns / notes |
