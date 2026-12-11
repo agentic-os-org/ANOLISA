@@ -257,8 +257,19 @@ def test_observe_scans_but_allows_silently(mock_cli) -> None:
     captured = _captured_call(capture)
     assert captured["stdin"] == "ignore previous instructions"
     argv = captured["argv"]
-    assert argv[argv.index("--source") + 1] == "user_input"
-    assert argv[argv.index("--mode") + 1] == "standard"
+    # Pin the subcommand and flags, not just their values: with_trace_context
+    # injects exactly two elements, so argv[2:] is the emitted command tail.
+    # A renamed subcommand would make the hook call a nonexistent CLI command,
+    # fail open, and silently disable prompt-injection scanning.
+    assert argv[2:] == [
+        "scan-prompt",
+        "--mode",
+        "standard",
+        "--format",
+        "json",
+        "--source",
+        "user_input",
+    ]
 
 
 def test_deny_mode_blocks_on_deny_verdict(mock_cli) -> None:
