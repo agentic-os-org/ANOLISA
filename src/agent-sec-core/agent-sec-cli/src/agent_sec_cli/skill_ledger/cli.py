@@ -56,7 +56,8 @@ def _forward(result: ActionResult) -> None:
     """Print ActionResult stdout/error and exit with its exit_code."""
     if result.stdout:
         typer.echo(result.stdout, nl=False)
-    warnings = result.data.get("warnings", [])
+    data = result.data if isinstance(result.data, dict) else {}
+    warnings = data.get("warnings", [])
     if isinstance(warnings, list):
         for warning in warnings:
             typer.echo(str(warning), err=True)
