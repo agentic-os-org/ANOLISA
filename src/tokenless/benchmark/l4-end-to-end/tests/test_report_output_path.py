@@ -115,7 +115,7 @@ def test_report_requires_unambiguous_fleet_slots(
         second = runs / "host1-west"
         shutil.rmtree(second / "eval")
         (second / "out/repeat-1/arm-a/selection.json").write_text(
-            '{"instance_ids":["case"]}', encoding="utf-8"
+            '{"instance_ids":["case-west"]}', encoding="utf-8"
         )
         result = subprocess.run(command, capture_output=True, text=True, timeout=15)
         assert result.returncode != 0
@@ -127,3 +127,4 @@ def test_report_requires_unambiguous_fleet_slots(
         assert result.returncode == 0, result.stdout + result.stderr
         cells = json.loads(report.read_bytes())["per_repeat_arm"]["repeat1-arma"]
         assert cells["hosts_attempted"] == 2 and cells["selected"] == 2
+        assert cells["unscored_ids"] == ["case-west"]
