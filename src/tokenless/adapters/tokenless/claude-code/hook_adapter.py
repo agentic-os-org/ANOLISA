@@ -174,6 +174,33 @@ def diagnostic_output(message: str) -> dict:
     }
 
 
+def _grep_content_query(arguments: dict, envelope: dict) -> bool:
+    """Keep the default query route. Only unwrap verified context envelopes."""
+    context = [arguments.get(key, 0) for key in ("-A", "-B", "-C", "context")]
+    if not any(context):
+        return True
+    if arguments.get("output_mode") != "content" or arguments.get("-n", True) is not True:
+        return False
+    # bool is a subclass of int, but it is not a valid count.
+    if not all(type(value) is int and value >= 0 for value in context):
+        return False
+    counts = [envelope.get("numLines"), envelope.get("numFiles")]
+    counts.extend(
+        envelope[key]
+        for key in ("totalLines", "appliedLimit", "appliedOffset")
+        if key in envelope
+    )
+    filenames = envelope.get("filenames")
+    valid = (
+        all(type(value) is int and value >= 0 for value in counts)
+        and isinstance(filenames, list)
+        and all(isinstance(name, str) for name in filenames)
+    )
+    if not valid:
+        warn("Grep context metadata is missing or invalid. Keeping the original result.")
+    return valid
+
+
 def response(data: dict) -> ToolResult:
     tool = data.get("tool_name", "unknown")
     raw = data.get("tool_response", "")
@@ -202,7 +229,7 @@ def response(data: dict) -> ToolResult:
         and value.get("mode") == "content"
         and isinstance(value.get("content"), str)
         and isinstance(arguments, dict)
-        and not any(arguments.get(flag) for flag in ("-A", "-B", "-C", "context"))
+        and _grep_content_query(arguments, value)
     ):
         field = ("content", value["content"])
         origin = "api_response"
