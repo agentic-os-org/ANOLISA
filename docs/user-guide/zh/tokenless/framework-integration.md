@@ -173,6 +173,11 @@ macOS 工作区 Shell 契约。Linux VM 执行仍不受支持，Hook 在非 macO
 （文本槽可使用 TOON，不把 Shell 包装序列化进输出），非 Shell 的结构化 MCP 对象和数组在最终交付文本同时减少字符数与估算 Token 数时保留类型。
 文件内容受保护，不支持的内容原样返回。统计使用独立 Agent ID `qwenwork`。
 
+在 macOS 上，原生 Bash 的结构化 `stdout` 预览若达到 16 KiB（按 UTF-8 计算）
+或 2,000 行，Tokenless 会保留宿主原有的显示方式。宿主提供 `Full output saved to`
+路径时，该路径会随原结果保留。Hook 可能省略路径和截断标记，因此部分达到阈值的
+完整结果会原样保留，低于两项阈值的截断预览仍可能被替换。工作区 Shell 继续按正常策略压缩。
+
 工作区 Shell 的结果恰好包含一个普通 MCP 文本块时，内容进入文本槽，支持 JSON 转 TOON。
 多个块、混合媒体或带注解的块数组保持透传，其他 MCP 工具保留已有结构化结果处理。
 千问办公工作区 Shell Hook 的 Tokenless 数据库使用默认的

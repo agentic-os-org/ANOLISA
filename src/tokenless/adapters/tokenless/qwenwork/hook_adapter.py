@@ -59,6 +59,9 @@ _SHELL_ENVELOPE_KEYS = frozenset(
 _MULTIMODAL_BLOCK_TYPES = frozenset(
     {"image", "audio", "resource", "resource_link", "embedded_resource"}
 )
+# Native output limits observed on QwenWorkCN 2.3.4 and 2.5.2 (#12178).
+_NATIVE_BASH_PREVIEW_BYTES = 16 * 1024
+_NATIVE_BASH_PREVIEW_LINES = 2_000
 _QWENWORK_RECOVERY: dict[str, str] | None = None
 _QWENWORK_SHELL_RECOVERY = False
 
@@ -230,7 +233,31 @@ def post_tool_replacement_capability() -> str:
     return "full_retrievable" if recovery_available() else "lossless_only"
 
 
+def _at_native_bash_preview_limit(data: dict) -> bool:
+    if sys.platform != "darwin" or data.get("tool_name") != "Bash":
+        return False
+    envelope = process_result(data.get("tool_response"))
+    stdout = envelope.get("stdout") if envelope else None
+    if not isinstance(stdout, str):
+        return False
+    # A truncated preview can already be capped at the native line limit.
+    lines = stdout.count("\n") + int(not stdout.endswith("\n"))
+    # Code points give a lower bound for the UTF-8 byte length.
+    return (
+        lines >= _NATIVE_BASH_PREVIEW_LINES
+        or len(stdout) >= _NATIVE_BASH_PREVIEW_BYTES
+        or (
+            not stdout.isascii()
+            and len(stdout.encode("utf-8", errors="surrogatepass")) >= _NATIVE_BASH_PREVIEW_BYTES
+        )
+    )
+
+
 def prepare_input(data: dict) -> dict:
+    # The macOS native hook can omit truncation metadata and the saved path.
+    # Leave previews at either host limit to the original result renderer.
+    if _at_native_bash_preview_limit(data):
+        skip()
     return prepare_hook_input(data)
 
 

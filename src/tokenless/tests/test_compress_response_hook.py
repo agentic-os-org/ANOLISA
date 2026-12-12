@@ -28,6 +28,7 @@ import tempfile
 import textwrap
 import types
 import unittest
+from typing import Optional
 from unittest import mock
 
 
@@ -302,6 +303,7 @@ def _run_hook(
     isolated_home: str = None,
     stderr_sink: list = None,
     cosh_runtime: bool = False,
+    simulated_platform: Optional[str] = None,
 ) -> dict:
     """Run the hook as a subprocess with mocked tokenless binary.
 
@@ -315,6 +317,7 @@ def _run_hook(
             to it so callers can assert on `warn()` diagnostics.
         cosh_runtime: Simulate Cosh runtime detection independently of the
             declared agent ID.
+        simulated_platform: Override sys.platform inside the hook subprocess.
 
     Returns:
         Parsed JSON output dict from the hook, or a dict with ``_subprocess_error``
@@ -337,8 +340,19 @@ def _run_hook(
     if isolated_home:
         env["HOME"] = isolated_home
 
+    command = [sys.executable, hook_path]
+    if simulated_platform is not None:
+        command = [
+            sys.executable, "-c", textwrap.dedent("""\
+                import os, runpy, sys
+                sys.platform, hook_path = sys.argv[1:]
+                sys.path.insert(0, os.path.dirname(hook_path))
+                sys.argv = [hook_path]
+                runpy.run_path(hook_path, run_name="__main__")
+            """), simulated_platform, hook_path,
+        ]
     proc = subprocess.run(
-        [sys.executable, hook_path],
+        command,
         input=json.dumps(stdin_data),
         capture_output=True,
         text=True,
@@ -1699,6 +1713,60 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
             isolated_home=self.isolated_home,
         )
         self.assertEqual(clean["hookSpecificOutput"]["updatedToolOutput"], log[:40])
+
+    def test_qwenwork_macos_native_bash_leaves_saved_previews_to_the_host(self):
+        encodings = (
+            ("object", lambda envelope: envelope),
+            ("JSON", json.dumps),
+            ("double JSON", lambda envelope: json.dumps(json.dumps(envelope))),
+        )
+        for boundary, stdout in (
+            ("ASCII bytes", "a" * 16_384),
+            ("UTF-8 bytes", "é" * 8_192),
+            ("lines with final newline", "ok\n" * 2_000),
+            ("lines without final newline", "ok\n" * 1_999 + "ok"),
+        ):
+            envelope = {
+                **self._bash_envelope(stdout, ""),
+                "kind": "completed",
+                "exit_code": 0,
+            }
+            for encoding, encode in encodings:
+                with self.subTest(boundary=boundary, encoding=encoding):
+                    launches = _spawn_log_lines(self.mock_bin)
+                    result = _run_hook(
+                        {
+                            "tool_name": "Bash",
+                            "tool_response": encode(envelope),
+                        },
+                        agent_id="qwenwork",
+                        mock_tokenless_path=self.mock_bin,
+                        isolated_home=self.isolated_home,
+                        simulated_platform="darwin",
+                    )
+                    self.assertEqual(result, {})
+                    self.assertEqual(_spawn_log_lines(self.mock_bin), launches)
+
+    def test_qwenwork_native_preview_guard_does_not_cover_other_shell_results(self):
+        for platform, tool, stdout in (
+            ("darwin", "Bash", "a" * 16_383),
+            ("darwin", "Bash", "ok\n" * 1_999),
+            ("darwin", "mcp__workspace__bash", "a" * 16_384),
+            ("linux", "Bash", "a" * 16_384),
+        ):
+            with self.subTest(platform=platform, tool=tool, size=len(stdout)):
+                result = _run_hook(
+                    {"tool_name": tool, "cwd": self.isolated_home, "tool_response": {
+                        **self._bash_envelope(stdout, ""),
+                        "kind": "completed",
+                        "exit_code": 0,
+                    }},
+                    agent_id="qwenwork",
+                    mock_tokenless_path=self.mock_bin,
+                    isolated_home=self.isolated_home,
+                    simulated_platform=platform,
+                )
+                self.assertEqual(result["hookSpecificOutput"]["updatedToolOutput"], stdout[:40])
 
     def test_qwenwork_bash_text_slot_boundary_and_delivered_savings(self):
         adapters_dir = os.path.normpath(
