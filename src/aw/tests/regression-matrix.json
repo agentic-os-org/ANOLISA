@@ -1385,6 +1385,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::hermes::tests::lifecycle::lifecycle_distinguishes_hermes_turn_end_from_session_finalization"
     },
+    "pi-committed-compaction": {
+      "target": "aw-cli/test/pi",
+      "test": "compaction::only_the_projected_pi_revision_completes_an_attempt"
+    },
     "pi-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::pi::tests::lifecycle_observes_the_native_turn_reason_without_a_tool"
@@ -1852,6 +1856,11 @@
         "compact.before": {
           "observe": [
             "pi-lifecycle-hooks"
+          ]
+        },
+        "compact.after": {
+          "observe": [
+            "pi-committed-compaction"
           ]
         },
         "session.start": {

@@ -8,6 +8,22 @@
 
 AW 在事件预算内等待观察步骤结束，再调用原生扩展。默认只发送元数据。在获授权的 Provider 绑定上设置 `include_compaction_context: true` 后，`compaction_context.messages` 依次包含 Pi 的 `messagesToSummarize` 与 `turnPrefixMessages`，不包含保留的分支记录和单独存放的前次摘要。选段为空、无法序列化、超过 4096 条消息或编码后上下文超过 256 KiB 时仅传递元数据。后续取消压缩时，原始历史可能保持不变。
 
+## 观察已提交的压缩
+
+Pi Coding Agent 和 Core 同为 1.3.0 时，可在 Provider 绑定中为 `compact.after`
+设置 `effects: [observe]` 和 `on_error: report`。两个阶段可分别订阅。
+同时订阅时，按会话和 `compaction.id` 关联事件。`trigger` 保持一致，
+`compaction.context_revision` 指向本次新增的 Pi 条目。
+
+AW 核实自选择历史以来只新增了一个紧接原叶节点的压缩条目，并确认当前会话投影已采用
+该条目的摘要。连续两次生成相同摘要仍会得到不同的版本标识。该事件只含元数据。
+取消、压缩重叠、切换会话或无法核实投影时，尝试可能没有对应的提交事件。
+缺少事件时应将结果视为未知。直接修改历史和回合扩展提交的压缩草案不在回调范围内。
+观察失败不会撤销已提交的版本。
+
+Pi 1.3.0 开启 `input.submit` 时，溢出压缩会改变已检查的用户历史，导致同轮自动重试
+可能被拒绝。提交事件仍对应已保存的版本。组合启用时请单独验证重试结果。
+
 ## 启动 Pi SDK worker
 
 高代码 Pi 应用使用 `adapter: pi`、公开 Coding Agent/Core SDK 与 Node.js >=22.19.0。

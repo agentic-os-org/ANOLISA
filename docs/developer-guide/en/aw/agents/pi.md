@@ -8,6 +8,26 @@ Managed and SDK workers can observe `compact.before` when the installed extensio
 
 AW waits for observers within the event budget before calling native extensions. The default event contains metadata only. Set `include_compaction_context: true` on the authorized Provider binding to receive Pi's `messagesToSummarize` followed by `turnPrefixMessages` in `compaction_context.messages`. This snapshot excludes retained branch entries and the separate previous summary. Empty, non-serializable or oversized selections (over 4,096 messages or 256 KiB of encoded context) yield metadata only. A later cancellation can leave the original history unchanged.
 
+## Observe committed compactions
+
+With matching Pi Coding Agent and Core 1.3.0 packages, bind a Provider to
+`compact.after` with `effects: [observe]` and `on_error: report`. You can
+subscribe to either phase independently. When both are enabled, match the
+session and `compaction.id`. The `trigger` stays the same and
+`compaction.context_revision` identifies the newly committed Pi entry.
+
+AW checks that the new entry is the only child appended since selection and
+that its summary is active in Pi’s session projection. Repeated identical
+summaries still produce distinct revisions. The event contains metadata only.
+Cancellation, overlapping attempts, a session change or an unverifiable
+projection can leave an attempt without a matching event. Treat a missing
+event as an unknown outcome. Direct history edits and turn extension drafts
+remain outside this callback. An observer error cannot undo the revision.
+
+On Pi 1.3.0, `input.submit` can reject the immediate retry after an overflow
+because compaction changes the scanned user history. The confirmed event still
+describes the saved revision. Verify the retry separately when enabling both.
+
 ## Start a Pi SDK worker
 
 For a high-code Pi application, use `adapter: pi` with the public Coding Agent/Core

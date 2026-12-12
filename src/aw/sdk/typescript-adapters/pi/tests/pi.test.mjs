@@ -58,6 +58,73 @@ test("Pi observes each native pre-compaction dispatch and preserves extension de
   assert.deepEqual(runner, original);
 });
 
+test("Pi requires one unambiguous native revision for an after-only subscription", async () => {
+  const commits = [];
+  let sessionId = "one";
+  let count = 0;
+  let leaf = { id: "parent" };
+  let projection = true;
+  const runner = {
+    createContext: () => ({ cwd: "/work" }),
+    hasHandlers: () => false,
+    emit: event => event.type,
+  };
+  const session = {
+    agent: { subscribe: () => () => {} }, extensionRunner: runner,
+    sessionManager: {
+      getSessionId: () => sessionId, getLeafId: () => leaf.id,
+      getEntryCount: () => count, getLeafEntry: () => leaf,
+      buildSessionProjection() {
+        if (!projection) throw new Error("unavailable");
+        return { entries: [{ sourceEntry: leaf, messages: [{ role: "compactionSummary", summary: "same" }] }] };
+      },
+    },
+  };
+  const scope = { async invoke(_hook, payload) {
+    commits.push(payload.compaction.context_revision);
+    throw new Error("observer unavailable");
+  } };
+  const hooks = [{ event: "compact.after", step: "record", on_error: "report", budget_ms: 1000 }];
+  const bridge = installSessionBridge(session, "/work", scope, { hooks });
+  const start = () => runner.emit({ type: "session_before_compact", reason: "manual" });
+  const done = () => runner.emit({ type: "session_compact", reason: "manual", compactionEntry: { summary: "same" } });
+  const append = () => {
+    leaf = { id: String(++count), parentId: leaf.id, type: "compaction", summary: "same" };
+  };
+  try {
+    await start();
+    await start();
+    append();
+    await done();
+    await done();
+    await start();
+    await runner.emit({ type: "session_compact_failed" });
+    append();
+    await done();
+    await start();
+    sessionId = "two";
+    append();
+    await done();
+    await start();
+    append();
+    append();
+    await done();
+    await start();
+    append();
+    projection = false;
+    await done();
+    assert.deepEqual(commits, []);
+    projection = true;
+    await start();
+    append();
+    assert.equal(await done(), "session_compact");
+    await done();
+    assert.deepEqual(commits, [leaf.id]);
+  } finally {
+    bridge.dispose();
+  }
+});
+
 test("Pi snapshots only authorized selected messages and skips unavailable content", async () => {
   const reports = [];
   const runner = {
@@ -256,6 +323,16 @@ test("worker capabilities follow the seams the loaded worker provides", () => {
     "tool.after": ["withhold_result"],
   });
   assert.equal(strict.startup.strict_output_supported, true);
+
+  for (const [version, coreVersion, expected] of [
+    ["1.3.0", "1.3.0", ["observe"]],
+    ["1.3.0", "1.5.2", undefined],
+    ["0.84.2", "0.84.2", undefined],
+  ]) {
+    const installed = { version, coreVersion };
+    const binding = workerBinding({ worker: runWorker, installed });
+    assert.deepEqual(binding.capabilities.events["compact.after"], expected);
+  }
 
   // An unverified release keeps tool Hooks but cannot claim withheld results.
   const plain = workerBinding({ worker: runWorker, inputEnabled: false, strictOutput: false });

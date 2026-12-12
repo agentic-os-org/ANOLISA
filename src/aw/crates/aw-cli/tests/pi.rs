@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command};
 use support::{Fixture, Service};
 
+#[path = "pi/compaction.rs"]
+mod compaction;
+
 #[path = "pi/native_update.rs"]
 mod native_update;
 

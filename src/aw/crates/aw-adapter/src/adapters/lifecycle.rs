@@ -58,6 +58,13 @@ pub(crate) fn normalize(
         "compact.before" => {
             compaction(&mut output, &native["compaction"], native.get("turn_id"))?;
         }
+        "compact.after" if adapter == "pi" => {
+            identity(&native["compaction"]["context_revision"])?;
+            if native.get("compaction_context").is_some() {
+                return Err("unexpected context on committed compaction".into());
+            }
+            compaction(&mut output, &native["compaction"], native.get("turn_id"))?;
+        }
         "session.start" | "session.end" => {
             if let Some(epoch) = native.get("session_epoch") {
                 identity(epoch)?;

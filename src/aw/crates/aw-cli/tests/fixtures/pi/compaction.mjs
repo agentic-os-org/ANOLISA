@@ -1,4 +1,4 @@
-/** Exercise the pinned SDK's real manual abort path in the resident worker. */
+/** Exercise native commit, cancellation and abort paths in a pinned Pi worker. */
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,8 +21,11 @@ const model = {
 };
 const summary = "offline summary";
 const cases = [];
-async function exercise(cwd, checked) {
+async function exercise(cwd, checked, trigger) {
   const observed = [];
+  const commits = [];
+  let manager;
+  let inject = false;
   const requests = [];
   const inputs = [];
   let closes = 0;
@@ -31,6 +34,8 @@ async function exercise(cwd, checked) {
   const resume = Promise.withResolvers();
   const hooks = [{ event: "compact.before", step: "observer", on_error: "report",
     include_compaction_context: true, budget_ms: 1000 }];
+  hooks.push({ event: "compact.after", step: "commit", on_error: "report", budget_ms: 1000 });
+  if (trigger === "overflow") hooks.shift(); // Subscribe to commits alone.
   if (checked) hooks.push({ event: "input.submit", step: "input", on_error: "block", budget_ms: 1000 });
   const scope = new Scope({});
   // Substitute only the CLI transport. Scope validation and cancellation are live.
@@ -43,7 +48,21 @@ async function exercise(cwd, checked) {
     if (action === "invoke" && !hook.close_event) {
       const payload = JSON.parse(value.native_input);
       if (hook.event === "input.submit") inputs.push(payload.text);
-      else observed.push(payload);
+      else if (hook.event === "compact.before") observed.push(payload);
+      else {
+        assert.equal(payload.event, "compact.after");
+        assert.equal(payload.session_id, manager.getSessionId());
+        assert(!("compaction_context" in payload));
+        assert(!value.native_input.includes(summary));
+        const { id, context_revision: revision, trigger: kind } = payload.compaction;
+        assert.equal(kind, trigger === "threshold" || trigger === "overflow" ? "automatic" : "manual");
+        if (trigger !== "overflow") assert.equal(id, observed.at(-1).compaction.id);
+        const disk = readFileSync(manager.getSessionFile(), "utf8").trim().split("\n").map(JSON.parse);
+        assert.equal(disk.at(-1).id, revision);
+        assert.equal(disk.at(-1).type, "compaction");
+        assert.equal(manager.buildSessionProjection().entries[0].sourceEntry.id, revision);
+        commits.push(revision);
+      }
     }
     return { code: 0, stdout: Buffer.from(stdout) };
   };
@@ -51,7 +70,8 @@ async function exercise(cwd, checked) {
     async createSession() {
       const settingsManager = sdk.SettingsManager.inMemory({ defaultThinkingLevel: "off",
         compaction: { enabled: true, reserveTokens: 1024, keepRecentTokens: 16 }, retry: { enabled: false } });
-      const sessionManager = sdk.SessionManager.inMemory(cwd);
+      const sessionManager = sdk.SessionManager.create(cwd, join(cwd, "records"));
+      manager = sessionManager;
       const extension = pi => pi.on("session_before_compact", async event => {
         if (mode === "cancel") return { cancel: true };
         if (mode === "abort") {
@@ -73,12 +93,16 @@ async function exercise(cwd, checked) {
         modelRuntime, sessionManager, model, tools: [], resourceLoader });
       session.agent.streamFunction = (_model, context) => {
         requests.push(JSON.stringify(context.messages));
+        const overflow = inject && trigger === "overflow";
+        const tokens = inject && trigger === "threshold" ? 7500 : 80;
+        inject = false;
         const message = { role: "assistant", api: model.api, provider: model.provider, model: model.id,
-          content: [{ type: "text", text: "offline response" }], stopReason: "stop",
-          usage: { input: 80, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 85,
+          content: [{ type: "text", text: "offline response" }], stopReason: overflow ? "error" : "stop",
+          ...(overflow && { errorMessage: "maximum context length exceeded" }),
+          usage: { input: tokens, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: tokens + 5,
             cost: { ...model.cost, total: 0 } }, timestamp: Date.now() };
-        const stream = new EventStream(e => e.type === "done", e => e.message);
-        stream.push({ type: "done", reason: "stop", message });
+        const stream = new EventStream(e => ["done", "error"].includes(e.type), e => e.message ?? e.error);
+        stream.push(overflow ? { type: "error", reason: "error", error: message } : { type: "done", reason: "stop", message });
         stream.end();
         return stream;
       };
@@ -95,6 +119,24 @@ async function exercise(cwd, checked) {
       await withSession({ cwd }, async session => {
         for (let n = 0; n < 3; n++) await session.prompt("fixture input ".repeat(16));
         const entries = () => session.sessionManager.getBranch().filter(row => row.type === "compaction");
+        if (trigger) {
+          if (trigger === "repeat") {
+            await session.compact();
+            await session.prompt("followup after compact");
+            await session.prompt("another message ".repeat(16));
+            await session.compact();
+            assert.equal(new Set(observed.map(row => row.compaction.id)).size, 2);
+          } else {
+            inject = true;
+            await session.prompt("trigger");
+            if (trigger === "overflow") assert.ok(requests.at(-1).includes(summary));
+          }
+          assert.equal(commits.length, trigger === "repeat" ? 2 : 1);
+          assert.deepEqual(commits, entries().map(row => row.id));
+          await session.prompt("after commit");
+          assert.ok(requests.at(-1).includes(summary));
+          return;
+        }
         await session.compact();
         assert.equal(entries().length, 1);
         assert.equal(observed.length, 1);
@@ -125,6 +167,7 @@ async function exercise(cwd, checked) {
         await Promise.all([pending, cancelled]);
         assert.equal(entries().length, 1);
         assert.equal(observed.length, 3);
+        assert.deepEqual(commits, [entries()[0].id]);
         assert.equal(new Set(observed.map(row => row.compaction.id)).size, 3);
         await assert.rejects(session.prompt("closed"), /AW task is closed/);
         assert.equal(requests.length, 6);
@@ -132,12 +175,17 @@ async function exercise(cwd, checked) {
     },
   }, sdk, core, [], { startup: { hooks }, createScope: () => scope, ready: async () => {} });
   assert.equal(closes, 1);
+  if (trigger) return commits.length;
   cases.push({ name: checked ? "with-input" : "compact-only", attempts: observed.length, prompts: requests.length, closes });
 }
 const cwd = mkdtempSync(join(tmpdir(), "aw-pi-compact-"));
 try {
   for (const checked of [false, true]) await exercise(cwd, checked);
-  const report = JSON.stringify({ version, passed: true, cases });
+  const committed = {};
+  for (const trigger of ["repeat", "threshold", "overflow"]) {
+    committed[trigger] = await exercise(cwd, false, trigger);
+  }
+  const report = JSON.stringify({ version, passed: true, cases, committed });
   mkdirSync(dirname(process.argv[3]), { recursive: true });
   writeFileSync(process.argv[3], report);
   console.log(report);

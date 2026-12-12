@@ -210,7 +210,7 @@ impl Runtime {
         if let Some(epoch) = value["native"].get("session_epoch") {
             metadata["session_epoch"] = epoch.clone();
         }
-        if *name == "compact.before" {
+        if matches!(name.as_str(), Some("compact.before" | "compact.after")) {
             metadata["compaction"] = value["compaction"].clone();
             if let Some(turn) = value.get("turn_id") {
                 metadata["turn_id"] = turn.clone();
