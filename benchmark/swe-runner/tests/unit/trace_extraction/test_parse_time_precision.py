@@ -25,6 +25,9 @@ format range, naive-as-UTC policy, fixed offsets, numeric epoch units and
 invalid-ISO errors must all keep behaving exactly as before.
 """
 
+import json
+from pathlib import Path
+
 import pytest
 
 from swe_runner.trace_extraction.helpers import ExtractionError, parse_time_value
@@ -86,6 +89,67 @@ class TestExactIsoConversions:
             "session exactly on the intended ISO boundary must be collected; "
             f"window was [{plan.start_ns}, {plan.end_ns}]"
         )
+
+
+@pytest.mark.parametrize(
+    ("fraction", "nanoseconds"),
+    [
+        ("", 0),
+        (".1", 100_000_000),
+        (".12", 120_000_000),
+        (".123", 123_000_000),
+        (".1234", 123_400_000),
+        (".12345", 123_450_000),
+        (".123456", 123_456_000),
+        (".1234567", 123_456_700),
+        (".12345678", 123_456_780),
+        (".123456789", 123_456_789),
+    ],
+)
+def test_iso_fraction_keeps_up_to_nine_digits(fraction: str, nanoseconds: int) -> None:
+    expected = 1_767_225_600_000_000_000 + nanoseconds
+    assert parse_time_value(f"2026-01-01T00:00:00{fraction}Z") == expected
+    assert parse_time_value(f"2026-01-01T08:00:00{fraction}+08:00") == expected
+
+
+def test_extra_precision_ignores_the_offset_fraction() -> None:
+    assert parse_time_value("2026-01-01T00:00:01+00:00:01.123456789") == 1_767_225_599_876_544_000
+
+
+def test_compact_iso_keeps_nanoseconds_before_epoch() -> None:
+    assert parse_time_value("19691231T235959,999999999Z") == -1
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "included"),
+    [
+        ("1767225600000000000", "2026-01-01T00:00:00.123456788Z", False),
+        ("1767225600000000000", "2026-01-01T00:00:00.123456789Z", True),
+        ("2026-01-01T08:00:00.123456789+08:00", "1767225601000000000", True),
+        ("2026-01-01T08:00:00.123456790+08:00", "1767225601000000000", False),
+    ],
+)
+def test_collect_includes_exact_iso_boundaries(tmp_path: Path, start: str, end: str, included: bool) -> None:
+    profiles = tmp_path / "profiles"
+    session = profiles / "demo" / "agents" / "main" / "sessions" / "test.jsonl"
+    session.parent.mkdir(parents=True)
+    timestamp_ns = 1_767_225_600_123_456_789
+    events = [
+        {"type": "message", "message": {"role": "user", "content": "Issue ID: demo__case-1"}},
+        {
+            "type": "message",
+            "timestamp_ns": timestamp_ns,
+            "message": {"role": "assistant", "content": "done", "usage": {"input": 1, "output": 1}},
+        },
+    ]
+    session.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+
+    trace_root = tmp_path / "traces"
+    trace = trace_root / "demo__case-1" / "trace1.json"
+    plan = TraceCollectionPlan.resolve(start=start, end=end, openclaw_profiles_dir=profiles)
+    assert plan.collect(trace_root) == ([trace] if included else [])
+    if included:
+        assert json.loads(trace.read_text(encoding="utf-8"))["steps"][0]["timestamp_ns"] == timestamp_ns
 
 
 class TestPreservedBehavior:
