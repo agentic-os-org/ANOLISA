@@ -4850,6 +4850,15 @@ fn qwenpaw_legacy_receipt_does_not_authorize_replacing_or_uninstalling() {
         std::fs::read(plugin_dir.join("user-data.txt")).unwrap(),
         b"keep me"
     );
+
+    // An old receipt cannot authorize deletion. Once the operator removes
+    // the directory independently, there are no plugin files to clean up.
+    std::fs::remove_dir_all(&plugin_dir).unwrap();
+    let disabled = manager
+        .disable(COMPONENT, Some("qwenpaw"), false)
+        .expect("disable after external removal");
+    assert!(disabled.report.cleanup_complete);
+    assert!(disabled.claim_removed);
 }
 
 #[test]
@@ -5022,6 +5031,41 @@ fn qwenpaw_disable_clears_a_never_published_failed_install() {
 }
 
 #[test]
+fn qwenpaw_disable_releases_an_enabled_receipt_after_external_removal() {
+    let guard = EnvGuard::acquire();
+    let world = stage_qwenpaw();
+    let fake = write_fake_qwenpaw(&world.prefix);
+    let (log, plugin_dir) = apply_qwenpaw_env(&guard, &world, &fake);
+    let manager = world.manager();
+    manager
+        .enable(COMPONENT, Some("qwenpaw"), false)
+        .expect("enable");
+    std::fs::remove_dir_all(&plugin_dir).unwrap();
+    let before_disable = std::fs::read_to_string(&log).unwrap();
+    guard.set("QWENPAW_BIN", &world.prefix.join("no-such-qwenpaw"));
+
+    let disabled = manager
+        .disable(COMPONENT, Some("qwenpaw"), false)
+        .expect("disable after external removal");
+    assert!(disabled.report.cleanup_complete);
+    assert!(disabled.claim_removed);
+    assert!(
+        disabled
+            .report
+            .messages
+            .iter()
+            .any(|message| { message.contains("already absent") && message.contains("restart") })
+    );
+    assert!(
+        world
+            .load_state()
+            .find_adapter_claim(COMPONENT, "qwenpaw")
+            .is_none()
+    );
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), before_disable);
+}
+
+#[test]
 fn qwenpaw_failed_retry_preserves_unknown_publication_history() {
     let guard = EnvGuard::acquire();
     let world = stage_qwenpaw();
@@ -5035,8 +5079,8 @@ fn qwenpaw_failed_retry_preserves_unknown_publication_history() {
     let state_path = world.layout.state_dir.join("installed.toml");
     let saved = std::fs::read_to_string(&state_path).unwrap();
     assert!(saved.contains("never_published = false"));
-    // Older receipts carry no publication field; unknown must remain unsafe
-    // to clear even after another failed enable writes a new receipt.
+    // Older receipts carry no publication field; a failed retry must not
+    // make disable claim the plugin had never been published.
     let legacy = saved.replace("never_published = false\n", "");
     assert!(legacy.len() < saved.len(), "the legacy field was removed");
     std::fs::write(&state_path, legacy).unwrap();
@@ -5059,13 +5103,20 @@ fn qwenpaw_failed_retry_preserves_unknown_publication_history() {
     let disabled = manager
         .disable(COMPONENT, Some("qwenpaw"), false)
         .expect("disable report");
-    assert!(!disabled.report.cleanup_complete);
-    assert!(!disabled.claim_removed);
+    assert!(disabled.report.cleanup_complete);
+    assert!(disabled.claim_removed);
+    assert!(
+        disabled
+            .report
+            .messages
+            .iter()
+            .any(|message| message.contains("restart"))
+    );
     assert!(
         world
             .load_state()
             .find_adapter_claim(COMPONENT, "qwenpaw")
-            .is_some()
+            .is_none()
     );
     assert_eq!(std::fs::read_to_string(&log).unwrap(), before_disable);
 }
@@ -5141,6 +5192,48 @@ fn qwenpaw_reenable_preserves_previous_plugin_in_backup() {
         "the recovery location survives process exit");
     let status = manager.status(Some(COMPONENT)).expect("status");
     assert_eq!(status.entries[0].report.summary, AdapterSummary::Healthy);
+
+    std::fs::write(plugin_dir.join("stale"), b"new data").unwrap();
+    let EnableOutcome::Enabled(claim) = manager
+        .enable(COMPONENT, Some("qwenpaw"), false)
+        .expect("third enable")
+    else {
+        panic!("expected enabled");
+    };
+    let saved_paths: Vec<_> = claim
+        .resources
+        .iter()
+        .filter_map(|resource| match &resource.kind {
+            ClaimResourceKind::ExternalPath { path }
+                if resource.purpose == "qwenpaw_preserved_backup" =>
+            {
+                Some(path)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved_paths.len(), 2);
+    let disabled = manager
+        .disable(COMPONENT, Some("qwenpaw"), false)
+        .expect("disable");
+    assert!(disabled.report.cleanup_complete);
+    assert!(disabled.claim_removed);
+    assert!(!plugin_dir.exists());
+    for (path, expected) in saved_paths
+        .into_iter()
+        .zip([b"x".as_slice(), b"new data".as_slice()])
+    {
+        assert_eq!(std::fs::read(path.join("stale")).unwrap(), expected);
+        assert!(
+            disabled
+                .report
+                .messages
+                .iter()
+                .any(|message| message.contains(&path.display().to_string())),
+            "disable must report the backup at {}",
+            path.display()
+        );
+    }
 }
 
 #[test]
