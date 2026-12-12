@@ -15,7 +15,7 @@ def selected_ids(arm):
     for path in (arm / "selection.json", arm / "run" / "run_metadata.json"):
         if path.is_file():
             doc = read_json(path)
-            ids = doc.get("instance_ids")
+            ids = doc.get("instance_ids") if isinstance(doc, dict) else None
             if (
                 not isinstance(ids, list)
                 or not ids
