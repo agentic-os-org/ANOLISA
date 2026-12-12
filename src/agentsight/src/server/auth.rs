@@ -127,28 +127,63 @@ const TOKEN_FILE_NAME: &str = ".dashboard_token";
 /// Restrict the token file to its owner.
 ///
 /// `OpenOptions::mode` is only applied when a file is created, so a token file
-/// that already exists — written by hand, restored from a backup, or left
-/// behind by an interrupted run — keeps whatever mode it has.  The user guide
-/// documents this credential file as root-only, so repair the mode whenever
-/// the file is used.  Best effort: a file we cannot chmod is still usable.
+/// Tighten permissions on an already-opened token file descriptor to `0600`.
+///
+/// Using FD-based `set_permissions` (`fchmod`) avoids following symlinks or
+/// racing against path replacement when repairing a pre-existing file.
 #[cfg(unix)]
-fn restrict_token_file(token_file: &Path) {
+fn restrict_open_token_file(file: &std::fs::File, token_file: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    if let Err(e) = std::fs::set_permissions(token_file, std::fs::Permissions::from_mode(0o600)) {
+    if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
         log::warn!("Failed to restrict dashboard token file {token_file:?}: {e}");
     }
 }
 
+/// Open and read an existing regular token file without following symlinks.
+fn read_existing_token(token_file: &Path) -> Option<String> {
+    use std::io::Read;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+
+    let mut file = opts.open(token_file).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 || meta.uid() != unsafe { libc::geteuid() } {
+            log::warn!(
+                "Ignoring untrusted dashboard token file {token_file:?} (uid={}, nlink={})",
+                meta.uid(),
+                meta.nlink()
+            );
+            return None;
+        }
+    }
+
+    let mut content = String::new();
+    (&mut file).take(512).read_to_string(&mut content).ok()?;
+    let trimmed = content.trim();
+    if trimmed.len() >= 32 && !trimmed.chars().any(char::is_control) {
+        #[cfg(unix)]
+        restrict_open_token_file(&file, token_file);
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
 /// Read the token from a file, or generate and persist a new one.
 fn read_or_create_token(token_file: &Path) -> String {
-    // Try reading existing token
-    if let Ok(content) = std::fs::read_to_string(token_file) {
-        let trimmed = content.trim();
-        if !trimmed.is_empty() && trimmed.len() >= 32 {
-            #[cfg(unix)]
-            restrict_token_file(token_file);
-            return trimmed.to_string();
-        }
+    if let Some(existing) = read_existing_token(token_file) {
+        return existing;
     }
 
     // Generate new token
@@ -161,28 +196,36 @@ fn read_or_create_token(token_file: &Path) -> String {
         }
     }
 
-    // Write token with 0600 permissions atomically (avoid TOCTOU race)
+    // Write token with 0600 permissions without following symlinks
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::io::Write;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         match std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(token_file)
         {
-            Ok(mut f) => {
-                use std::io::Write;
-                // `mode` above only took effect if this call created the file.
-                #[cfg(unix)]
-                restrict_token_file(token_file);
-                if let Err(e) = f.write_all(token.as_bytes()) {
-                    log::warn!("Failed to write dashboard token to {token_file:?}: {e}");
-                } else {
-                    log::info!("Dashboard auth token generated and saved to {token_file:?}");
+            Ok(mut f) => match f.metadata() {
+                Ok(meta)
+                    if meta.is_file()
+                        && meta.nlink() == 1
+                        && meta.uid() == unsafe { libc::geteuid() } =>
+                {
+                    restrict_open_token_file(&f, token_file);
+                    if let Err(e) = f.write_all(token.as_bytes()) {
+                        log::warn!("Failed to write dashboard token to {token_file:?}: {e}");
+                    } else {
+                        log::info!("Dashboard auth token generated and saved to {token_file:?}");
+                    }
                 }
-            }
+                _ => {
+                    log::warn!("Refusing to write dashboard token to untrusted {token_file:?}");
+                }
+            },
             Err(e) => {
                 log::warn!("Failed to create dashboard token file {token_file:?}: {e}");
             }
@@ -1674,6 +1717,39 @@ mod tests {
             .uri("/api/test")
             .to_srv_request();
         assert!(credential_candidates(&req).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_or_create_token_refuses_symlinks_without_hijack_or_chmod() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        let decoy = "known-attacker-controlled-token-0123456789abcdef";
+        std::fs::write(&victim, decoy).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let link = dir.path().join(".dashboard_token");
+        symlink(&victim, &link).unwrap();
+
+        let token = read_or_create_token(&link);
+        assert_ne!(token, decoy, "symlink target must not be adopted as token");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), decoy);
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "symlink target permissions must not be modified"
+        );
+
+        let dangling_target = dir.path().join("nonexistent-target");
+        let dangling_link = dir.path().join(".dangling_token");
+        symlink(&dangling_target, &dangling_link).unwrap();
+        let _ = read_or_create_token(&dangling_link);
+        assert!(
+            !dangling_target.exists(),
+            "dangling symlink target must not be created"
+        );
     }
 }
 
