@@ -374,8 +374,8 @@ impl TraceCommand {
     /// `0700` directories and `0600` files because trajectories contain complete
     /// conversations.
     fn prepare_trajectory_db(path: &std::path::Path, private: bool) -> bool {
-        use std::fs::{DirBuilder, OpenOptions, Permissions, set_permissions};
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        use std::fs::{DirBuilder, OpenOptions, Permissions};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
         let Some(parent) = path.parent() else {
             return false;
@@ -391,24 +391,102 @@ impl TraceCommand {
             return false;
         }
 
-        if private && let Err(error) = set_permissions(parent, Permissions::from_mode(0o700)) {
-            log::warn!("Could not restrict {parent:?} to 0700: {error}");
+        let dir_file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(parent)
+        {
+            Ok(file) => file,
+            Err(error) => {
+                log::warn!("Trajectory DB directory {parent:?} rejected: {error}");
+                return false;
+            }
+        };
+        let Ok(dir_meta) = dir_file.metadata() else {
             return false;
+        };
+        if private {
+            if dir_meta.uid() != unsafe { libc::geteuid() } {
+                log::warn!("Refusing trajectory DB directory {parent:?} owned by another UID");
+                return false;
+            }
+            if let Err(error) = dir_file.set_permissions(Permissions::from_mode(0o700)) {
+                log::warn!("Could not restrict {parent:?} to 0700: {error}");
+                return false;
+            }
         }
 
         let mut options = OpenOptions::new();
-        options.create(true).append(true);
+        options
+            .create(true)
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
         if private {
             options.mode(0o600);
         }
-        if let Err(error) = options.open(path) {
-            log::warn!("Trajectory DB {path:?} unusable: {error}");
+        let file = match options.open(path) {
+            Ok(file) => file,
+            Err(error) => {
+                log::warn!("Trajectory DB {path:?} unusable: {error}");
+                return false;
+            }
+        };
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        if !meta.is_file() || meta.nlink() != 1 {
+            log::warn!("Refusing non-regular or hardlinked trajectory DB {path:?}");
             return false;
         }
-        if private && let Err(error) = set_permissions(path, Permissions::from_mode(0o600)) {
-            log::warn!("Could not restrict {path:?} to 0600: {error}");
-            return false;
+        if private {
+            if meta.uid() != unsafe { libc::geteuid() } {
+                log::warn!("Refusing trajectory DB {path:?} owned by another UID");
+                return false;
+            }
+            if let Err(error) = file.set_permissions(Permissions::from_mode(0o600)) {
+                log::warn!("Could not restrict {path:?} to 0600: {error}");
+                return false;
+            }
         }
         true
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::TraceCommand;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn prepare_trajectory_db_refuses_symlinks_without_chmod_or_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.db");
+        std::fs::write(&victim, "keep").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let file_link = dir.path().join("trajectories.db");
+        symlink(&victim, &file_link).unwrap();
+        assert!(!TraceCommand::prepare_trajectory_db(&file_link, true));
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let real_subdir = dir.path().join("real");
+        std::fs::create_dir(&real_subdir).unwrap();
+        let dir_link = dir.path().join("linked-dir");
+        symlink(&real_subdir, &dir_link).unwrap();
+        assert!(!TraceCommand::prepare_trajectory_db(
+            &dir_link.join("trajectories.db"),
+            true
+        ));
+        assert!(!real_subdir.join("trajectories.db").exists());
+
+        let regular = dir.path().join("ok").join("trajectories.db");
+        assert!(TraceCommand::prepare_trajectory_db(&regular, true));
+        assert_eq!(
+            std::fs::metadata(&regular).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }
