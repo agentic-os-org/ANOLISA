@@ -499,6 +499,8 @@ A missing store root is an export error, not an empty archive. Scan and read fai
 
 Rust API callers using `ExportFilter.include_tasks = false` exclude the `tasks/` subtree before traversal or reading, so unreadable task directories or files do not block the requested export. The MCP `mem_export` tool includes tasks and retains error reporting for them.
 
+`mem_export` and automatic overwrite backups skip reserved names at the store root before scanning them. These include `.anolisa` and names starting with `.git`, except those starting with `.github`. Files such as `.github/template.md` and `notes/.git/keep.md` remain eligible. Copy any notes you need from a reserved location into `notes/` before exporting.
+
 `mem_import` checks memory and task paths before an `overwrite` clears existing
 Markdown files. Empty, non-Markdown, duplicate, absolute, traversal, reserved and
 symlink paths skip the whole-store clear. Valid entries still import, including

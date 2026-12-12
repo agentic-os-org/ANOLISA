@@ -4,6 +4,7 @@ use agent_memory::config::AppConfig;
 use agent_memory::error::MemoryError;
 use agent_memory::service::MemoryService;
 use agent_memory::tools::memory_export::{ExportFilter, memory_export};
+use agent_memory::tools::memory_import::{ImportStrategy, memory_import};
 use std::os::unix::fs::PermissionsExt;
 
 fn setup() -> (tempfile::TempDir, MemoryService) {
@@ -129,6 +130,51 @@ fn export_still_excludes_metadata_and_non_markdown_files() {
     )
     .unwrap();
     assert_eq!(empty["total_memories"], 0);
+}
+
+#[test]
+fn exported_archive_overwrites_cleanly_with_git_metadata_present() {
+    let (_src, source) = setup();
+    let (_dst, destination) = setup();
+    let root = &source.mount.root;
+    std::fs::create_dir_all(root.join(".git/info")).unwrap();
+    std::fs::write(root.join(".git/info/local.md"), "metadata").unwrap();
+    std::fs::write(root.join(".git-local.md"), "also reserved").unwrap();
+
+    let notes = [
+        ".github/template.md",
+        "notes/.git/keep.md",
+        "notes/current.md",
+    ];
+    for path in notes {
+        source.write(path, "keep", false).unwrap();
+    }
+    destination.write("stale.md", "old", false).unwrap();
+
+    let archive = memory_export(&source, &ExportFilter::default()).unwrap();
+    let report = memory_import(&destination, &archive, ImportStrategy::Overwrite, false).unwrap();
+    assert!(report.contains("0 errors"), "{report}");
+    assert!(report.contains("Backup:"), "{report}");
+    assert!(!destination.mount.root.join("stale.md").exists());
+    for path in notes {
+        assert_eq!(
+            std::fs::read_to_string(destination.mount.root.join(path)).unwrap(),
+            "keep"
+        );
+    }
+}
+
+#[test]
+fn export_prunes_reserved_directories_before_descent() {
+    if nix::unistd::geteuid().is_root() {
+        eprintln!("SKIP: root bypasses directory read permissions");
+        return;
+    }
+    let (_tmp, svc) = setup();
+    let git_dir = svc.mount.root.join(".git");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    let _permissions = RestorePermissions::deny(&git_dir);
+    memory_export(&svc, &ExportFilter::default()).unwrap();
 }
 
 #[test]
