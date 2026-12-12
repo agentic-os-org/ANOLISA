@@ -81,7 +81,7 @@ impl Runtime {
         id: &str,
         event: &str,
         step: &str,
-        native: Value,
+        mut native: Value,
         close: bool,
         deadline: Instant,
         connection: Option<&super::limits::Connection>,
@@ -107,11 +107,25 @@ impl Runtime {
                 self.check_scope_owner(id)?;
             }
             let owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
-            if !owners
+            let owner = owners
                 .get(id)
-                .is_some_and(|owner| owner.sdk.is_some() && owner.parent.is_some())
-            {
-                return Err(rejected("sdk_scope_required"));
+                .filter(|owner| owner.sdk.is_some() && owner.parent.is_some())
+                .ok_or_else(|| rejected("sdk_scope_required"))?;
+            if let Some(assigned) = &owner.tool_owners {
+                if matches!(event, "tool.before" | "tool.after") {
+                    let expected = assigned
+                        .get(event)
+                        .ok_or_else(|| rejected("sdk_tool_unassigned"))?;
+                    if native
+                        .as_object_mut()
+                        .and_then(|obj| obj.remove("aw_tool_source"))
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        != Some(expected.as_str())
+                    {
+                        return Err(rejected("sdk_tool_source_mismatch"));
+                    }
+                }
             }
             let routes = instance
                 .routes

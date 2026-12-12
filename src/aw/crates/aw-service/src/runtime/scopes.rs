@@ -25,6 +25,8 @@ pub(super) struct Owner {
     pub(super) independent: bool,
     pub(super) native: bool,
     pub(super) sdk: Option<crate::Availability>,
+    /// Immutable assignment inherited by every Scope of a fixed SDK registration.
+    pub(super) tool_owners: Option<Arc<std::collections::BTreeMap<String, String>>>,
     pub(super) callback_windows: std::collections::BTreeMap<String, crate::CallbackWindow>,
     pub(super) cancelled: Arc<AtomicBool>,
     pub(super) acknowledge_by: Option<Instant>,
@@ -176,6 +178,7 @@ impl Runtime {
                 independent: false,
                 native: false,
                 sdk: None,
+                tool_owners: None,
                 callback_windows: Default::default(),
                 acknowledge_by: None,
                 policy_confirmed: true,
@@ -242,6 +245,7 @@ impl Runtime {
             }
             let independent = owner.independent;
             let sdk = owner.sdk;
+            let tool_owners = owner.tool_owners.clone();
             let policy_confirmed = owner.native || (instance.reload.is_none() && sdk.is_none());
             if instances.len() >= self.limits.bindings {
                 return Err(self.overload("binding_limit"));
@@ -262,6 +266,7 @@ impl Runtime {
                     independent,
                     native: false,
                     sdk,
+                    tool_owners,
                     callback_windows: Default::default(),
                     acknowledge_by: Some(deadline + Duration::from_secs(5)),
                     policy_confirmed,
@@ -489,6 +494,7 @@ impl Owner {
             independent: true,
             native,
             sdk,
+            tool_owners: None,
             callback_windows,
             acknowledge_by: Some(deadline),
             policy_confirmed: true,

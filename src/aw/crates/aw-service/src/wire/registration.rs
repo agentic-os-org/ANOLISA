@@ -94,6 +94,9 @@ pub enum RegistrationCommand {
     RegisterSdk {
         /// Explicit SDK protocol discovered before sending this action.
         sdk_version: String,
+        /// Optional native and wrapper SourceCapability documents for tool callbacks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_sources: Option<Vec<serde_json::Value>>,
         /// Verified profile IDs and digests for deployments with custom targets.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile_digests: Option<BTreeMap<String, String>>,
