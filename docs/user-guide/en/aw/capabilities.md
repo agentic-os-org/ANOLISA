@@ -209,7 +209,7 @@ Public Provider Hook status; see the matrix above for effects supported by each 
 | `subagent.stop` | Planned |
 | `turn.stop` | Observe in the lifecycle entries above. Block in Claude Python and explicit SDK integration |
 | `session.end` | Observe in the lifecycle entries above |
-| `model.before_request` | Metadata contract defined; awaiting native profile verification. |
+| `model.before_request` | Explicit `sdk/application` senders support `observe` and `block`. Built-in Agent adapters await verification. |
 | `runtime.observed` | Planned |
 | `runtime.exited` | Planned |
 | `security.violation` | Implemented for pinned DeepSeek Harness 0.2.1-rc.5; experimental for verified OpenClaw 2026.9.5–2026.9.7 Gateway builds with explicit OpenAI-completions; supports observe and block |

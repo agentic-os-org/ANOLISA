@@ -206,7 +206,7 @@ from an incomplete callback.
 
 ### Model sends and context compaction
 
-The three events below use the existing `spec.events` policy, Provider envelope and task binding. Each requires a concrete instance and session. A native profile must independently demonstrate the event and each requested effect before admission. Current built-in profiles do not declare them.
+The three events below use the existing `spec.events` policy, Provider envelope and task binding. Each requires a concrete instance and session. A native profile must independently demonstrate the event and each requested effect before admission. Applications that own the final send can [enable model checks explicitly](../deployment/native-sdk.md#check-each-model-send) with `sdk/application`.
 
 | Event | Private invocation metadata | Effects and adoption boundary |
 | --- | --- | --- |
