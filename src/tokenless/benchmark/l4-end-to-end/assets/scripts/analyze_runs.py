@@ -554,12 +554,20 @@ def prompt_guidance(runs, hosts_map):
     }
 
 
+def parse_instant(value: str) -> datetime:
+    """Interpret offset-free metadata as UTC on every analysis host."""
+    instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if instant.tzinfo is None:
+        instant = instant.replace(tzinfo=timezone.utc)
+    return instant.astimezone(timezone.utc)
+
+
 def run_integrity(runs, hosts_map):
     """Per-arm timing, because the arms were not one contiguous sweep on
     every host: some arms survive from an earlier attempt that was re-run."""
 
     def ts(s):
-        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+        return parse_instant(s).timestamp()
 
     out, durations = {}, []
     for host, hdir in hosts_map.items():
@@ -1013,12 +1021,16 @@ def report_date(runs, hosts_map):
             f"{runs}/{hdir}/out/repeat-{REPEAT}", "arm-*/run/run_metadata.json"
         ):
             try:
-                ended = json.load(open(mf)).get("ended_at")
-            except Exception:  # noqa: BLE001
+                with open(mf, encoding="utf-8") as metadata:
+                    ended = json.load(metadata).get("ended_at")
+                if not isinstance(ended, str):
+                    continue
+                instant = parse_instant(ended)
+            except (OSError, ValueError, AttributeError, OverflowError):
                 continue
-            if ended and (latest is None or ended > latest):
-                latest = ended
-    return latest[:10] if latest else datetime.now(timezone.utc).date().isoformat()
+            if latest is None or instant > latest:
+                latest = instant
+    return (latest or datetime.now(timezone.utc)).date().isoformat()
 
 
 def instance_count(runs, hosts_map):
