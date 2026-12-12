@@ -20,12 +20,10 @@ export const AgentHealthNotifier: React.FC = () => {
   const toastIdRef = useRef(0);
   // Track which PIDs we've already notified about (negative PID = hung notice)
   const notifiedRef = useRef<Set<number>>(new Set());
-  // Ownership token for in-flight polls: only the newest poll of the
-  // currently mounted effect may update alert state or deduplication
-  // markers. Health responses can resolve out of order, so an older
-  // offline/hung snapshot landing after a newer healthy one must not
-  // raise an obsolete toast or clear markers a newer notice relies on.
-  const pollTokenRef = useRef(0);
+  // A tick starts a request, but only a newer snapshot can supersede one.
+  // Otherwise every response slower than the interval gets discarded.
+  const startedRef = useRef(0);
+  const appliedRef = useRef(0);
 
   const addToast = useCallback((message: string) => {
     const id = ++toastIdRef.current;
@@ -34,13 +32,13 @@ export const AgentHealthNotifier: React.FC = () => {
   }, []);
 
   const poll = useCallback(async () => {
-    const token = ++pollTokenRef.current;
+    const token = ++startedRef.current;
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 60_000);
     try {
-      const data = await fetchAgentProcessHealth({ includeClients: true });
-      if (token !== pollTokenRef.current) {
-        // A newer poll (or the effect cleanup) invalidated this response.
-        return;
-      }
+      const data = await fetchAgentProcessHealth({ includeClients: true, signal: controller.signal });
+      if (controller.signal.aborted || token <= appliedRef.current) return;
+      appliedRef.current = token;
       const agents = Array.isArray(data?.agents) ? data.agents : [];
 
       // 检测新增异常退出（仅 has_crash=true 的才通知）和卡顿 agent
@@ -66,6 +64,8 @@ export const AgentHealthNotifier: React.FC = () => {
       });
     } catch {
       // 通知是尽力而为的能力，接口失败时静默跳过本轮
+    } finally {
+      clearTimeout(deadline);
     }
   }, [addToast, t]);
 
@@ -76,7 +76,7 @@ export const AgentHealthNotifier: React.FC = () => {
       clearInterval(timer);
       // Unmount (or a StrictMode remount): invalidate any response that is
       // still in flight so it cannot raise toasts or mutate markers.
-      pollTokenRef.current += 1;
+      appliedRef.current = startedRef.current;
     };
   }, [poll]);
 

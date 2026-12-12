@@ -96,7 +96,7 @@ function createHooksDriver() {
 // Captures interval callbacks and toast-dismiss timeouts instead of letting
 // real timers fire; the tests decide when a poll "tick" happens.
 function captureTimers() {
-  const captured = { intervals: [], clears: 0, timeouts: 0 };
+  const captured = { intervals: [], clears: 0, timeouts: [] };
   const originals = {
     setInterval: global.setInterval,
     clearInterval: global.clearInterval,
@@ -110,7 +110,7 @@ function captureTimers() {
     captured.clears += 1;
   };
   global.setTimeout = (fn, ms) => {
-    captured.timeouts += 1;
+    captured.timeouts.push({ fn, ms });
     return { captured: true };
   };
   captured.restore = () => {
@@ -352,4 +352,38 @@ test('a failed poll is silent and keeps active anomaly markers', async () => {
 
   assert.equal(ctx.toasts().length, 1, 'the failed poll must not have cleared the marker');
   ctx.timers.restore();
+});
+
+test('slow snapshots notify once per episode while later polls are pending', async (t) => {
+  const ctx = mountNotifier();
+  t.after(ctx.timers.restore);
+  let previous = ctx.healthCalls[0];
+  for (const [status, count] of [
+    ['hung', 1], ['hung', 1], ['hung', 1], ['hung', 1], ['running', 1], ['hung', 2],
+  ]) {
+    const next = ctx.tick();
+    previous.resolve({ agents: [agent(42, status)] });
+    await settle();
+    assert.equal(ctx.toasts().length, count);
+    previous = next;
+  }
+  assert.equal(ctx.notified().has(-42), true);
+  ctx.cleanup();
+});
+
+test('a stalled poll expires without blocking later notifications', async (t) => {
+  const ctx = mountNotifier();
+  t.after(ctx.timers.restore);
+  const stalled = ctx.healthCalls[0];
+  const deadline = ctx.timers.timeouts.find(timer => timer.ms > ctx.timers.intervals[0].ms);
+  assert.ok(deadline);
+  deadline.fn();
+  assert.equal(stalled.args[0].signal.aborted, true);
+  stalled.resolve({ agents: [agent(42, 'hung')] });
+  await settle();
+  assert.equal(ctx.toasts().length, 0);
+  ctx.tick().resolve({ agents: [agent(42, 'hung')] });
+  await settle();
+  assert.equal(ctx.toasts().length, 1);
+  ctx.cleanup();
 });
