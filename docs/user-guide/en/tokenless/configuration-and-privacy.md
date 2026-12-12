@@ -152,6 +152,10 @@ least 16 tokens, including the notice and recovery instruction (and at least 16 
 beyond Stage 1 cleanup when Stage 1 ran). This estimate uses no runtime tokenizer and does
 not guarantee a reduction for every model tokenizer.
 
+Git text patches for the same repository path support the default `a/` and `b/` prefixes
+and the mnemonic prefix pairs from `diff.mnemonicPrefix`, including reverse output from
+`git diff -R`.
+
 Stage 1 emits `terminal_cleanup` with `lossless` recoverability and never folds files;
 Stage 2 emits `terminal_cleanup` (when ANSI sequences were stripped) and `diff_reduction`
 (when unmodified context was omitted or eligible files were folded) with `retrievable`

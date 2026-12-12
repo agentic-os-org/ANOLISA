@@ -135,6 +135,9 @@ Stash 折叠（每条 Stash 保存该文件段完整的原始接收字节）：
 清理候选，则需较 Stage 1 再净省至少 16 个 token）时采用。此估算不调用运行时 tokenizer，不能
 保证对所有模型 tokenizer 都减少 token。
 
+当 Git 文本补丁的源路径和目标路径指向同一仓库文件时，支持默认的 `a/` 与 `b/` 前缀及
+`diff.mnemonicPrefix` 产生的助记前缀，也支持 `git diff -R` 产生的反向补丁。
+
 Stage 1 上报 `terminal_cleanup` 且恢复等级为 `lossless`，从不折叠文件；Stage 2 按实际操作
 上报 `terminal_cleanup`（清理了 ANSI）与 `diff_reduction`（裁剪了未修改上下文或折叠了高体积
 文件段），恢复等级均为 `retrievable`。原文仍在 Stash 时，可按输出中的 shell 或工具指令取回
