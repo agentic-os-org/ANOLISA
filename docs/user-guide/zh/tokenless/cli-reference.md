@@ -353,6 +353,9 @@ Stash 会保存 Record Reduction 使用的完整原始数组、被截断的字�
 
 ## `compress-toon` 与 `decompress-toon`
 
+TOON 输出须保留每个 JSON 对象的成员顺序。如果解码后顺序会改变，
+`compress-toon` 原样返回输入，PostTool 则继续采用现有的 JSON 压紧策略。
+
 JSON 转 TOON：
 
 ```bash
@@ -384,7 +387,7 @@ tokenless decompress-toon --file payload.toon
 
 `-f` 是 `--file` 的简写形式。不指定时从标准输入读取，这正是上面示例的用法。
 
-`compress-toon` 支持 `--agent-id`、`--session-id`、`--tool-use-id` 和 `--min-toon-chars`。当负载低于最小长度、含有 TOON 无法精确承载的数值（`1e-400`、`-0.0`、`1e3`，或超出 `f64` 精度的小数），或编码后无收益时会输出原 JSON，且不记录该次统计。这类透传场景退出码仍为 `0`，stderr 上的提示仅供参考：在脚本等自动化场景中，请通过比较 stdout 与输入负载来判断是否发生了编码，不要依赖 stderr。透传和无收益场景会在 stdout 上逐字节原样复现输入（不添加、不去除末尾换行符），任何字节差异都说明负载已被编码；作为兜底，也可以检查 stdout 是否仍为合法 JSON。
+`compress-toon` 支持 `--agent-id`、`--session-id`、`--tool-use-id` 和 `--min-toon-chars`。负载低于最小长度、编码会改变对象成员顺序或无法精确保留 `1e-400`、`-0.0`、`1e3` 和超出 `f64` 精度的小数等数值，以及编码没有 token 收益时，命令会原样返回 JSON，且不记录该次操作。这些情况的退出码均为 `0`，stdout 逐字节保留输入，包括末尾换行。脚本可以比较 stdout 与输入来判断是否发生了编码，也可以检查 stdout 是否仍为合法 JSON。stderr 的提示仅供参考。
 
 ## `retrieve`
 

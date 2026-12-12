@@ -778,14 +778,18 @@ TOON 取代 JSON，但证明方式不同：PostTool JSON 域按 R8 全程携带�
 
 | 入口 | 保真校验 | 不过校验时 |
 | --- | --- | --- |
-| PostTool JSON 域（`compress-response` / 各 Adapter hook） | R8 的 `ExactValue` 携带源字面量，`toon_candidate()` 要求解码结果在结构、字符串、数值类型与精确十进制值上都与原文档一致 | 保留已压缩的精确 JSON 候选，数字按原拼写输出 |
-| 直接 `compress-toon`（CLI、Python/Node SDK 共用 `tokenless-runtime` 的 `compress_toon()`） | 先用 `numbers_are_exact()`（由 `tokenless-compressors` 导出）扫描原始文本，再对编码结果跑 `decode(encode(v)) == v` 往返校验 | 以 `passthrough` 逐字节原样输出输入 JSON，stderr 提示 `TOON cannot retain this payload's numbers exactly` |
+| PostTool JSON 域（支持文本替换的 Adapter Hook） | R8 的 `ExactValue` 携带源字面量。`toon_candidate()` 要求解码结果保留原文档的结构、对象成员顺序、字符串、数值类型与精确十进制值 | 保留已压缩的精确 JSON 候选，数字按原拼写输出 |
+| 直接 `compress-toon`（CLI、Python/Node SDK 共用 `tokenless-runtime` 的 `compress_toon()`） | 先用 `numbers_are_exact()` 扫描原始文本。解码后递归比较元素值，并逐位比较对象成员的名称和值 | 以 `passthrough` 逐字节原样输出输入 JSON，CLI 的 stderr 提示 `TOON cannot retain this JSON payload exactly` |
 
 直接入口的闸门是本次升级补上的：0.5.0 下按 ID 建键与嵌套两种形状编不出比 JSON 更短的文本，
 带这类数值的载荷根本进不了 TOON；0.7.0 让它们跨过尺寸门槛后，缺闸门就等于把 `1e-400` 静默
 写成整数 `0`、把 `-0.0` 写成 `0`、把 `1e3` 写成整数 `1000`。
 JSON 域的完整字面量保留已由 R8 落地，与本节互补：R8 保证 JSON 输出保真，这里的闸门保证 TOON
 只在自己也保真时才被采纳。
+
+TOON 0.7 对共用列名的行使用同一列序，编码选项没有提供关闭表格编码的开关。共用列名的行在
+解码后如果失去原先的成员顺序，PostTool 继续采用已有的 JSON 压紧策略，直接 `compress-toon`
+返回原始输入。
 
 **版本兼容性**：`toon-format` 随二进制静态链接，同一个 `tokenless` 进程内编码与解码始终同版本，
 PostTool 自动压缩路径不存在混版问题。混版只出现在 `compress-toon` 的输出被保存后交给另一版本的

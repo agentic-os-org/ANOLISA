@@ -456,12 +456,12 @@ tokenless retrieve '<<tokenless:c30ccf5ed1125e0ed871ba8e>>'
 
 ### compress-toon / decompress-toon
 
-Encode JSON to TOON format (or decode back to JSON). Payloads shorter than
-500 characters pass through unchanged by default (the same minimum the
-adapter hooks apply); use `--min-toon-chars 0` to encode them anyway. A
-payload holding a number TOON cannot carry exactly — `1e-400`, `-0.0`,
-`1e3`, or a decimal longer than an `f64` — passes through unchanged too,
-which is the same guard the automatic PostTool path applies:
+Encode JSON to TOON format or decode TOON back to JSON. The CLI and adapter
+hooks use a minimum of 500 characters by default. Set `--min-toon-chars 0`
+to remove the length limit. The CLI also returns the original JSON when
+TOON would change object member order or a number such as `1e-400`,
+`-0.0`, `1e3`, or a decimal longer than an `f64` can represent exactly.
+The CLI keeps the original when encoding offers no token savings.
 
 ```bash
 # Encode JSON to TOON (short payload, gate disabled for this call)

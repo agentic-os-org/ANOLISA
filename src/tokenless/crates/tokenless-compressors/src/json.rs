@@ -416,6 +416,7 @@ fn rejected(source: &str, input: &str) -> Result<JsonOutcome, JsonError> {
 /// literal. The Runtime's direct `compress-toon` entry parses with plain
 /// `serde_json`, which has already dropped a literal it cannot hold before
 /// anything could be compared, so it gates on this predicate before encoding.
+/// Both paths also compare object members in order after decoding.
 /// Sharing one implementation keeps the two entries from drifting apart.
 #[must_use]
 pub fn numbers_are_exact(input: &str) -> bool {
@@ -464,11 +465,10 @@ pub fn numbers_are_exact(input: &str) -> bool {
 ///
 /// TOON's numeric domain is narrower than JSON's — `toon-format` stores
 /// `i64`/`u64`/`f64` — so a shorter encoding may only replace the exact JSON
-/// tree when decoding restores every retained value and type. The check runs
-/// against the exact document, not against an approximated `serde_json` tree:
-/// comparing two already-rounded trees would accept silent precision loss. A
-/// candidate that fails keeps the compacted JSON, which already carries the
-/// exact literals.
+/// tree when decoding restores every retained value, type, and object member
+/// order. Comparing two already-rounded `serde_json` trees could accept
+/// precision loss. The check uses the exact document and keeps the compacted
+/// JSON when the candidate fails.
 fn toon_candidate(value: &ExactValue<'_>, compact: &str, min_chars: usize) -> Option<String> {
     if compact.chars().count() < min_chars {
         return None;
