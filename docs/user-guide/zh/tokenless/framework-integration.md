@@ -627,8 +627,10 @@ wheel 不会被 `plugin install` 升级。因此安装脚本会通过 `qwenpaw` 
 可导入且具备插件需要的 SDK 接口，没有 wheel 匹配当前平台（`requirements.txt` 列出 Linux x86_64、Linux aarch64
 以及 macOS arm64 和 x86_64）时安装失败。插件本身也会拒绝在旧版 wheel 上注册并在日志中给出所需的 release，而不是在第一次模型
 调用时报错。插件需要 Tokenless 0.8.0 引入的恢复入口。请在 QwenPaw 的 Python 环境中安装与插件 Release 匹配的
-SDK Wheel；0.7.14 Wheel 不提供这些 API。工作目录与 QwenPaw 本身的解析一致：`QWENPAW_WORKING_DIR`，否则 `COPAW_WORKING_DIR`，否则已存在的
-`~/.copaw`，否则 `~/.qwenpaw`。没有 `qwenpaw` 命令时安装脚本打印提示并以 0 退出，`make setup` 在未安装 QwenPaw
+SDK Wheel；0.7.14 Wheel 不提供这些 API。安装时优先使用 `QWENPAW_WORKING_DIR`，其次使用
+`COPAW_WORKING_DIR`。`HOME` 为绝对路径时，默认使用已存在的 `~/.copaw`，否则使用
+`~/.qwenpaw`。`HOME` 未设置、为空或为相对路径时，请设置其中一个工作目录变量。
+没有 `qwenpaw` 命令时安装脚本打印提示并以 0 退出，`make setup` 在未安装 QwenPaw
 的主机上可以完整跑完。
 
 正在运行的 QwenPaw 会热加载插件；否则启动 QwenPaw 即可。Schema 压缩和 `tokenless_retrieve` 工具从下一次
