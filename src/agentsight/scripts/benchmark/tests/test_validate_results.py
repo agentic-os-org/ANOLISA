@@ -514,3 +514,18 @@ def test_streaming_cli_rejects_since_ns_outside_sqlite_integer_range(
     )
     with pytest.raises(SystemExit, match="signed 64-bit"):
         validate_results.main()
+
+
+@pytest.mark.parametrize(("final", "expected"), [
+    ("9007199254740993", 1),
+    ("9.007199254740993e15", 1),
+    ("9007199254740992.5", None),
+    ("1e999999", None),
+])
+def test_capacity_delta_keeps_exact_counter_digits(tmp_path, final, expected):
+    label = 'agentsight_http_conn_removed_total{reason="capacity_rejected"} '
+    baseline = tmp_path / "before.prom"
+    current = tmp_path / "after.prom"
+    baseline.write_text(label + "9007199254740992\n")
+    current.write_text(label + final + "\n")
+    assert validate_results.load_capacity_rejected_events(current, baseline) == expected
