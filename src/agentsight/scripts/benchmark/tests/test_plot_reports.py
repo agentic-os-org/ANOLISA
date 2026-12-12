@@ -345,3 +345,20 @@ def test_rolling_rss_slope_keeps_both_window_boundaries(
 
     assert rolling_times == expected_times
     assert slopes == pytest.approx([10800.0, 10800.0, 10800.0])
+
+
+@pytest.mark.parametrize(
+    ("order", "expected"),
+    [(["other", "before"], "invalid"), (["after", "before"], "valid"), (["old", "new"], "valid")],
+)
+def test_ab_requires_distinct_summary_runs(tmp_path, monkeypatch, order, expected):
+    summary = {
+        "valid": True,
+        "comparison_order": order,
+        "runs": {order[0]: {"rss_peak_mib": 100.0}, order[1]: {"rss_peak_mib": 40.0}},
+    }
+    html = render_ab(tmp_path, monkeypatch, summary)
+    assert f'data-validity="{expected}"' in html
+    if expected == "invalid":
+        assert ">改善<" not in html
+        assert 'class="delta-good"' not in html

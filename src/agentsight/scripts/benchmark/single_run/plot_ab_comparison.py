@@ -342,16 +342,17 @@ def render(args: argparse.Namespace) -> Path:
     baseline = load_run(args.baseline_dir)
     optimized = load_run(args.optimized_dir)
     has_summary = isinstance(resource_summary.get("runs"), dict)
-    baseline["authoritative"] = (
-        run_resource_stats(resource_summary, args.baseline_dir, 0) or {}
-        if has_summary
-        else None
-    )
-    optimized["authoritative"] = (
-        run_resource_stats(resource_summary, args.optimized_dir, 1) or {}
-        if has_summary
-        else None
-    )
+    base_stats = run_resource_stats(resource_summary, args.baseline_dir, 0)
+    opt_stats = run_resource_stats(resource_summary, args.optimized_dir, 1)
+    # Both lookups return the original JSON objects. Equal measurements
+    # from distinct runs are valid, but reusing the same entry is not.
+    if has_summary and (base_stats is None or opt_stats is None or base_stats is opt_stats):
+        if not invalid:
+            validity = "invalid"
+            invalid = True
+        base_stats = opt_stats = {}
+    baseline["authoritative"] = base_stats
+    optimized["authoritative"] = opt_stats
     baseline_panic, baseline_oom = stability_counts(baseline)
     optimized_panic, optimized_oom = stability_counts(optimized)
 
