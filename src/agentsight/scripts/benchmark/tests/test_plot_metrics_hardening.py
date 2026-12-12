@@ -13,6 +13,35 @@ if str(SINGLE_RUN) not in sys.path:
     sys.path.insert(0, str(SINGLE_RUN))
 
 
+@pytest.mark.parametrize("field", ["trace_returncode", "returncode"])
+@pytest.mark.parametrize("code", [False, True, 0.0, "0", None])
+def test_stability_marks_invalid_exit_codes(tmp_path: Path, field: str, code: object) -> None:
+    from plot_metrics import stability_section
+
+    worker = {"status": "complete", "returncode": 0, field: code}
+    html = stability_section(tmp_path, worker)
+    assert "<td>AgentSight exit</td><td>invalid</td>" in html
+    assert f"<td>{field}</td>" in html
+    assert "<td>进程重启</td><td>invalid</td>" in html
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_stability_preserves_integer_trace_exit(tmp_path: Path, code: int) -> None:
+    from plot_metrics import stability_section
+
+    html = stability_section(tmp_path, {"status": "complete", "trace_returncode": code})
+    assert f"<td>AgentSight exit</td><td>{code}</td>" in html
+    assert f"<td>进程重启</td><td>{code}</td>" in html
+
+
+def test_stability_without_exit_evidence(tmp_path: Path) -> None:
+    from plot_metrics import stability_section
+
+    html = stability_section(tmp_path, {})
+    assert "<td>AgentSight exit</td><td>—</td>" in html
+    assert "<td>进程重启</td><td>—</td>" in html
+
+
 def test_number_rejects_non_numeric_and_non_finite_values() -> None:
     from plot_metrics import number
 
