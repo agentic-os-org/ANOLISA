@@ -1796,7 +1796,7 @@ def test_solve_rate_retains_collected_host_identity(tmp_path: Path, explicit_run
         repeat = host / "out" / "repeat-1"
         run = repeat / "arm-a" / "run"
         run.mkdir(parents=True)
-        (run.parent / "selection.json").write_text('{"instance_ids":["case"]}', encoding="utf-8")
+        (run.parent / "selection.json").write_text(json.dumps({"instance_ids":[f"case-{host_id}"]}), encoding="utf-8")
         predictions = b"{}"
         (run / "preds.json").write_bytes(predictions)
         evaluation = host / "eval" / "repeat-1-arm-a"
@@ -1805,12 +1805,12 @@ def test_solve_rate_retains_collected_host_identity(tmp_path: Path, explicit_run
             f"{hashlib.sha256(predictions).hexdigest()} run-1\n", encoding="utf-8"
         )
         (evaluation / "evaluate" / "model.run-1.json").write_text(
-            '{"submitted_instances":1,"resolved_ids":["case"]}', encoding="utf-8"
+            json.dumps({"submitted_instances":1,"resolved_ids":[f"case-{host_id}"]}), encoding="utf-8"
         )
         unfinished = repeat / "arm-b"
         unfinished.mkdir()
         (unfinished / "selection.json").write_text(
-            '{"instance_ids":["waiting"]}', encoding="utf-8"
+            json.dumps({"instance_ids":[f"waiting-{host_id}"]}), encoding="utf-8"
         )
 
     reports = solve.load_reports(str(collected), str(collected) if explicit_runs else None)
