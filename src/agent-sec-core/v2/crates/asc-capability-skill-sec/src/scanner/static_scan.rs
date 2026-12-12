@@ -120,13 +120,8 @@ pub(super) fn scan(
                 continue;
             }
         };
-        if raw.contains(&0) {
-            continue;
-        }
-        match String::from_utf8(raw) {
-            Ok(text) => files.push(TextFile { path: entry.path.clone(), is_code: is_code(&entry.path, &text), text }),
-            Err(_) => findings.push(item("file-decode-error", "medium", "File is not valid UTF-8 text and could not be scanned.", Some(&entry.path), None,
-                json!({"category":"scanner_error","title":"File decode error","remediation":"Store text-like Skill files as UTF-8 text."}))),
+        if let Some(file) = decode_text_candidate(raw, &entry.path, &mut findings) {
+            files.push(file);
         }
     }
     for rule in &rules {
@@ -172,6 +167,43 @@ pub(super) fn scan(
     }
     network(&metadata, &files, &mut findings, deadline)?;
     Ok(findings)
+}
+
+fn decode_text_candidate(
+    raw: Vec<u8>,
+    path: &str,
+    findings: &mut Vec<Finding>,
+) -> Option<TextFile> {
+    let (severity, message) = if raw.contains(&0) {
+        (
+            "high",
+            "Text candidate contains NUL bytes and could not be scanned.",
+        )
+    } else if let Ok(text) = String::from_utf8(raw) {
+        return Some(TextFile {
+            path: path.to_owned(),
+            is_code: is_code(path, &text),
+            text,
+        });
+    } else {
+        (
+            "medium",
+            "File is not valid UTF-8 text and could not be scanned.",
+        )
+    };
+    findings.push(item(
+        "file-decode-error",
+        severity,
+        message,
+        Some(path),
+        None,
+        json!({
+            "category": "scanner_error",
+            "title": "File decode error",
+            "remediation": "Store text-like Skill files as UTF-8 text."
+        }),
+    ));
+    None
 }
 
 fn load_rules() -> Result<Vec<Rule>, SkillSecError> {

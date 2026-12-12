@@ -104,6 +104,16 @@ fn v1_scanner_and_analyze_fixtures_preserve_findings_and_coverage() {
             case["code"][0]["metadata"]["evidence"] = evidence.clone();
             case["analyze"]["scanners"][0]["findings"][0]["metadata"]["evidence"] = evidence;
         }
+        // V2 checks malformed text separately. Keep the V1 metadata evidence frozen.
+        if case["name"] == "file-metadata" {
+            assert!(
+                case["files"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("asset.txt")
+                    .is_some()
+            );
+        }
         let (_temporary, root) = skill();
         materialize(&root, &case);
         let results = ScannerRegistry::default()
@@ -228,6 +238,59 @@ fn analyze_risk_is_success_but_incomplete_coverage_is_not() {
             .is_empty()
     );
 }
+#[test]
+fn malformed_text_is_reported_in_scan_and_analysis() {
+    let (_temporary, root) = skill();
+    fs::write(root.join("ordinary.txt"), "Example text\n").unwrap();
+    let valid = analyze(&root, deadline()).unwrap();
+    assert_eq!(valid.exit_code, 0);
+    assert_eq!(valid.data["coverage_complete"], true);
+
+    let malformed_paths = ["README", "asset.txt"];
+    for path in malformed_paths {
+        fs::write(root.join(path), b"Example\0text\n").unwrap();
+    }
+    let registry = ScannerRegistry::default();
+    let scans = registry
+        .scan(&root, Some(&["static-scanner".to_owned()]), deadline())
+        .unwrap();
+    assert_eq!(scans.len(), 1);
+    let decode_findings: Vec<_> = scans[0]
+        .findings
+        .iter()
+        .filter(|finding| finding.rule == "file-decode-error")
+        .collect();
+    assert_eq!(decode_findings.len(), malformed_paths.len());
+    for path in malformed_paths {
+        let finding = decode_findings
+            .iter()
+            .find(|finding| finding.file.as_deref() == Some(path))
+            .unwrap_or_else(|| panic!("expected a decode finding for {path}"));
+        assert_eq!(finding.level, ScanStatus::Deny);
+    }
+
+    let result = analyze(&root, deadline()).unwrap();
+    assert_eq!(result.exit_code, 1);
+    assert_eq!(result.data["status"], "error");
+    assert_eq!(result.data["coverage_complete"], false);
+    let static_scan = result.data["scanners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|scanner| scanner["name"] == "static-scanner")
+        .expect("analysis includes the static scanner");
+    assert_eq!(static_scan["coverage_complete"], false);
+    let errors = static_scan["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), malformed_paths.len());
+    for path in malformed_paths {
+        assert!(
+            errors
+                .iter()
+                .any(|error| error["code"] == "file-decode-error" && error["file"] == path)
+        );
+    }
+}
+
 #[test]
 fn invalid_roots_and_manifest_links_do_not_follow_target() {
     let (_temporary, root) = skill();
