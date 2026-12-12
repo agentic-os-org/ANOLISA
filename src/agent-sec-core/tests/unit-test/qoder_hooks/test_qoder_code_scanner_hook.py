@@ -348,3 +348,18 @@ def test_invalid_mode_writes_diagnostic_and_is_equivalent_to_unset(mock_cli) -> 
     assert "banana" in proc.stderr
     assert "rm -rf /secret/path" not in proc.stderr
     assert capture.exists()
+
+
+@pytest.mark.parametrize("mode", ["ask", "block"])
+def test_non_object_findings_fail_open(mock_cli, mode: str) -> None:
+    env, _capture = mock_cli(
+        output=json.dumps(
+            {"verdict": "deny", "findings": ["not-an-object", 123, None]}
+        ),
+        extra={"CODE_SCANNER_MODE": mode},
+    )
+
+    proc = _run_hook(_pre_tool_input("echo hello"), env)
+
+    assert proc.returncode == 0
+    assert proc.stdout == ""

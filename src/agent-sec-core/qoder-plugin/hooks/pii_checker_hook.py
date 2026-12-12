@@ -218,7 +218,8 @@ def _format_decision(
     input_data: dict[str, Any], verdict: str, findings: list[Any], summary: Any = None
 ) -> str | None:
     """Map a scan-pii verdict to Qoder hook output."""
-    if verdict == "pass" or not findings:
+    typed_findings = [item for item in findings if isinstance(item, dict)]
+    if verdict == "pass" or not typed_findings:
         return None
     if verdict not in {"warn", "deny"}:
         return None
@@ -228,14 +229,14 @@ def _format_decision(
     event_name = _hook_event(input_data)
     if verdict == "warn" or _POLICY == "warn":
         notice = _format_notice(
-            verdict, findings, _warning_action(event_name), summary=summary
+            verdict, typed_findings, _warning_action(event_name), summary=summary
         )
         return _warn_output(notice)
 
     if _POLICY == "ask" and event_name == "PreToolUse":
         notice = _format_notice(
             verdict,
-            findings,
+            typed_findings,
             "Confirmation is required before this tool call can continue.",
             summary=summary,
         )
@@ -244,7 +245,7 @@ def _format_decision(
     if _POLICY == "ask":
         notice = _format_notice(
             verdict,
-            findings,
+            typed_findings,
             _unsupported_confirmation_action(event_name),
             summary=summary,
         )
@@ -253,7 +254,7 @@ def _format_decision(
     if event_name == "UserPromptSubmit":
         notice = _format_notice(
             verdict,
-            findings,
+            typed_findings,
             "The current protection settings blocked this request.",
             summary=summary,
         )
@@ -262,7 +263,7 @@ def _format_decision(
     if event_name == "PreToolUse":
         notice = _format_notice(
             verdict,
-            findings,
+            typed_findings,
             "The current protection settings blocked this tool call.",
             summary=summary,
         )
@@ -271,7 +272,7 @@ def _format_decision(
     if event_name == "PostToolUse":
         notice = _format_notice(
             verdict,
-            findings,
+            typed_findings,
             "The tool has already run. Its raw output will not enter model context; "
             "external side effects were not undone.",
             summary=summary,

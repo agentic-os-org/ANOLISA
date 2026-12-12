@@ -285,6 +285,22 @@ class TestPiiScanCapability:
 
         assert capability._on_pre_llm_call(user_message="hello") is None
 
+    @patch("hermes_plugin_src.capabilities.pii_scan.call_agent_sec_cli")
+    def test_non_object_findings_fail_open(self, mock_cli, capability, monkeypatch):
+        _register_policy(capability, monkeypatch, "block")
+        mock_cli.return_value = CliResult(
+            stdout=json.dumps({"verdict": "deny", "findings": ["bad", 123, None]}),
+            stderr="",
+            exit_code=0,
+        )
+
+        result = capability._on_pre_tool_call(
+            tool_name="terminal",
+            args={"command": "echo hello"},
+        )
+
+        assert result is None
+
 
 class TestScanPiiArgvContract:
     """The scan-pii argv itself must be pinned, not just its kwargs.

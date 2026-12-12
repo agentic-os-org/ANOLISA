@@ -544,3 +544,23 @@ def test_risk_summary_uses_finding_severity_and_verdict_fallback() -> None:
     assert hook._risk_summary("warn", findings) == (
         "Detected 3 sensitive data findings (1 high risk, 2 general risk)"
     )
+
+
+@pytest.mark.parametrize("mode", ["warn", "ask", "block"])
+def test_non_object_findings_fail_open(mock_cli, mode: str) -> None:
+    env, _capture = mock_cli(
+        output=json.dumps({"verdict": "deny", "findings": ["bad", 42, None]}),
+        extra={"PII_CHECKER_MODE": mode},
+    )
+
+    proc = _run_hook(
+        {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo hello"},
+        },
+        env,
+    )
+
+    assert proc.returncode == 0
+    assert proc.stdout == ""
