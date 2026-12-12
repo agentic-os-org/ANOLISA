@@ -74,6 +74,55 @@ fn append_and_read_log_roundtrips() {
 }
 
 #[test]
+fn read_log_keeps_all_complete_entries_in_the_tail_window() {
+    const CAP: usize = 1024 * 1024;
+
+    for extra_byte in [0, 1] {
+        let tmp = tempdir().unwrap();
+        let svc = SessionLogService::start(
+            tmp.path(),
+            SessionId::from_string("ses_tail").unwrap(),
+            "alice",
+            None,
+            "user-alice",
+            None,
+        )
+        .unwrap();
+
+        let prefix = AuditEntry::new("mem_context");
+        let first = AuditEntry::new("mem_write").path("project.md").error("");
+        let last = AuditEntry::new("mem_read").path("project.md");
+        let unpadded_size = serde_json::to_vec(&first).unwrap().len()
+            + serde_json::to_vec(&last).unwrap().len()
+            + 2;
+        let first = first.error("x".repeat(CAP + extra_byte - unpadded_size));
+
+        svc.append_log(prefix).unwrap();
+        svc.append_log(first).unwrap();
+        svc.append_log(last).unwrap();
+
+        let log = svc.read_log().unwrap();
+        let tool_names: Vec<String> = log
+            .lines()
+            .map(|line| {
+                let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                entry["tool"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        let expected = if extra_byte == 0 {
+            &["mem_write", "mem_read"][..]
+        } else {
+            &["mem_read"][..]
+        };
+        assert!(log.len() <= CAP);
+        assert_eq!(
+            tool_names, expected,
+            "tail offset into the first entry: {extra_byte}"
+        );
+    }
+}
+
+#[test]
 fn end_discard_removes_dir() {
     let tmp = tempdir().unwrap();
     let svc = SessionLogService::start(

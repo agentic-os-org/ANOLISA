@@ -270,39 +270,34 @@ impl SessionLogService {
             return String::from_utf8(raw).map_err(|e| MemoryError::Other(e.to_string()));
         }
 
-        // Read only the last `cap` bytes instead of the whole file first:
-        // the cap exists to bound memory for long-running sessions, and a
-        // full `fs::read` would transiently allocate the entire log before
-        // the tail is cut out of it. `Start` + `take` (rather than
-        // `End(-cap)` + `read_exact`) also stays correct when the file
-        // shrank between the metadata call and the read: the seek cannot
-        // produce a negative offset and a short read is not an error.
-        f.seek(SeekFrom::Start(len.saturating_sub(cap)))?;
-        let mut window = Vec::with_capacity(cap as usize);
-        (&mut f).take(cap).read_to_end(&mut window)?;
+        // Read the bounded tail and one byte before it to tell whether its
+        // first line already begins at a record boundary. Start + take also
+        // tolerates a file shrinking between the metadata call and the read.
+        f.seek(SeekFrom::Start(len - cap - 1))?;
+        let mut tail = Vec::with_capacity((cap + 1) as usize);
+        (&mut f).take(cap + 1).read_to_end(&mut tail)?;
+        let Some((&preceding, window)) = tail.split_first() else {
+            return Ok(String::new());
+        };
 
-        // Return whole entries: skip to the first line boundary inside the
-        // window. Two degenerate shapes fall back to the windowed bytes:
-        // a most-recent entry larger than the cap leaves no boundary at
-        // all, and a *complete* oversized entry puts its sole `\n` at the
-        // window's last byte — accepting that boundary would yield the
-        // empty string and silently disable consolidation. In both cases
-        // skip only the leading bytes of any UTF-8 sequence the window
-        // start may have split mid-character, which would otherwise make
-        // the tail fail `from_utf8` instead of degrading to a shorter
-        // (partial-line) string.
-        let start = window
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|p| p + 1)
-            .filter(|&s| s < window.len())
-            .unwrap_or_else(|| {
-                let mut s = 0;
-                while s < window.len() && (window[s] & 0xC0) == 0x80 {
-                    s += 1;
-                }
-                s
-            });
+        let start = if preceding == b'\n' {
+            0
+        } else {
+            // Skip the partial first record. If the newest record alone
+            // fills the window, keep its UTF-8-aligned suffix.
+            window
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|p| p + 1)
+                .filter(|&s| s < window.len())
+                .unwrap_or_else(|| {
+                    let mut s = 0;
+                    while s < window.len() && (window[s] & 0xC0) == 0x80 {
+                        s += 1;
+                    }
+                    s
+                })
+        };
         String::from_utf8(window[start..].to_vec()).map_err(|e| MemoryError::Other(e.to_string()))
     }
 
