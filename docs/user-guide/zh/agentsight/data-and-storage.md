@@ -220,7 +220,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://<host>:7396/api/sessions
 
 ```bash
 # 最近一小时的会话
-NOW=$(date +%s%N); AGO=$((NOW - 3600000000000))
+NOW=$(python3 -c 'import time; print(time.time_ns())'); AGO=$((NOW - 3600000000000))
 curl -s "http://127.0.0.1:7396/api/sessions?start_ns=$AGO&end_ns=$NOW" | python3 -m json.tool | head
 ```
 
