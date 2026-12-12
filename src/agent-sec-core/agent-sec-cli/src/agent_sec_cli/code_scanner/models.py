@@ -2,7 +2,7 @@ from enum import Enum
 from typing import List, Optional
 
 from agent_sec_cli import __version__
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class Language(str, Enum):
@@ -38,6 +38,7 @@ class Finding(BaseModel):
     desc_zh: str
     desc_en: str
     evidence: List[str]
+    language: Optional[Language] = Field(default=None, exclude=True)
 
 
 class ScanResult(BaseModel):

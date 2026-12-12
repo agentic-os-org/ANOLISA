@@ -1,8 +1,78 @@
 from time import perf_counter
 
 import pytest
-from agent_sec_cli.code_scanner.engine.code_extractor import extract_inline_code
+
+from agent_sec_cli.code_scanner.engine.code_extractor import (
+    _FRAME_TOP,
+    _WRAPPER_SPECS,
+    _flag_takes_next_arg,
+    _parse_heredoc_op,
+    _scan_shell,
+    _ScanFrame,
+    extract_inline_code,
+)
 from agent_sec_cli.code_scanner.models import Language
+
+
+@pytest.mark.parametrize(
+    ("shell_text", "expected"),
+    [
+        (">output.txt printf sample", ["printf"]),
+        ('2>>"sample output".txt printf sample', ["printf"]),
+        ("<input.txt 2>&1 printf sample", ["printf"]),
+        ("&>>output.txt printf sample", ["printf"]),
+        ("printf &>output.txt sample", ["printf"]),
+        (">sample.txt >second.txt printf sample", ["printf"]),
+        (">$(printf name) printf sample", ["printf", "printf"]),
+        ("> >(printf name) printf sample", ["printf", "printf"]),
+        (
+            r"find . -exec printf first \; -exec printf second \;",
+            ["find", "printf", "printf"],
+        ),
+        (
+            "find . -exec printf first ';' -exec printf second ';'",
+            ["find", "printf", "printf"],
+        ),
+        ("find . -exec printf {} + -exec printf {} +", ["find", "printf", "printf"]),
+        (
+            """find . -exec printf '{}' + -exec printf "{}" +""",
+            ["find", "printf", "printf"],
+        ),
+    ],
+)
+def test_shell_command_positions(shell_text: str, expected: list[str]) -> None:
+    mask = bytearray(len(shell_text))
+    _scan_shell(
+        shell_text,
+        0,
+        initial_frame=_ScanFrame(_FRAME_TOP),
+        stop_on_empty=False,
+        cmd_mask=mask,
+    )
+    command_words = "".join(
+        char if is_command else " " for char, is_command in zip(shell_text, mask)
+    )
+    assert command_words.split() == expected
+
+
+@pytest.mark.parametrize(
+    ("flag", "has_value"), [("-S", False), ("-d", True), ("-w", True), ("-w4", False)]
+)
+def test_ltrace_flag_arity(flag: str, has_value: bool) -> None:
+    spec = _WRAPPER_SPECS["ltrace"]
+    assert _flag_takes_next_arg(spec, flag, is_bare_token=True) is has_value
+
+
+@pytest.mark.parametrize(
+    ("delimiter", "quoted"),
+    [("E\\\nOF", False), ("\\\n  EOF", False), ("\\EOF", True), ("'EOF'", True)],
+)
+def test_heredoc_delimiter_quoting(delimiter: str, quoted: bool) -> None:
+    spec, end = _parse_heredoc_op("<<" + delimiter, 0)
+    assert spec is not None
+    assert spec.delimiter == "EOF"
+    assert spec.quoted is quoted
+    assert end == len(delimiter) + 2
 
 
 @pytest.mark.parametrize(

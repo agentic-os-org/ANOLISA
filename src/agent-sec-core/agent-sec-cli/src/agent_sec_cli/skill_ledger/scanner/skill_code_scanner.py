@@ -159,6 +159,7 @@ def _finding_to_dict(
     finding: Finding,
 ) -> dict[str, Any]:
     message = finding.desc_zh or finding.desc_en
+    finding_language = finding.language or result.language
     return {
         "rule": finding.rule_id,
         "level": finding.severity.value,
@@ -166,7 +167,7 @@ def _finding_to_dict(
         "file": _relative_path(root, path),
         "metadata": {
             "source": "code-scanner",
-            "language": result.language.value,
+            "language": finding_language.value,
             "engine_version": result.engine_version,
             "elapsed_ms": result.elapsed_ms,
             "evidence": _truncate_evidence(finding.evidence),
