@@ -53,7 +53,8 @@ fn resident_session(session: &str) -> Vec<Value> {
             )
             .unwrap();
         assert_eq!(reply["status"], "ok", "{reply}");
-        runtime.close_event(&event_id, id, deadline()).unwrap();
+        // Native events retire automatically after their final callback.
+        wait_for(|| !runtime.events.lock().unwrap().contains_key(&event_id));
     };
     let session_hook = |name, session, native| {
         let key = aw_adapter::reload::session_hook_key(name, session).unwrap();
