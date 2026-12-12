@@ -1529,6 +1529,48 @@ function renderCausalPanel() {
   return { calls, driver, panel, rendered, ApiRequestError, navigations, cleanup };
 }
 
+test('causal results and errors follow the submitted complaint', async () => {
+  const previous = global.window;
+  global.window = { setInterval: () => 1, clearInterval() {} };
+  try {
+    const { driver, panel, calls } = renderCausalPanel();
+    const render = () => driver.render(panel, { sessionId: 'sess-1', roundIndex: 0 }).element;
+    const text = () => elementText(render()).join('');
+    const edit = (value) => findNode(render(), n => n.type === 'textarea').props.onChange({ target: { value } });
+    const click = (label) => findNode(render(), n => n.type === 'button'
+      && elementText(n).join('').includes(label)).props.onClick();
+
+    edit(' A ');
+    const a = click('发起归因');
+    edit('B');
+    const result = { id: 'a', title: 'History A', verdict: 'verdict_A', nodes: [], edges: [], outcome: 'pass' };
+    calls.runCausalAttribution[0].resolve({ case: result, cached: true });
+    await a;
+    assert.doesNotMatch(text(), /verdict_A|已缓存/);
+    assert.match(text(), /History A/);
+
+    const b = click('发起归因');
+    calls.runCausalAttribution[1].reject(new Error('B_FAILED'));
+    await b;
+    assert.match(text(), /B_FAILED/);
+    assert.doesNotMatch(text(), /verdict_A/);
+    click('History A');
+    assert.match(text(), /verdict_A/);
+    edit(' A ');
+    assert.match(text(), /verdict_A/);
+    click('引用靠谱吗');
+    assert.doesNotMatch(text(), /verdict_A|已缓存/);
+    const preset = click('发起归因');
+    edit('C');
+    calls.runCausalAttribution[2].reject(new Error('PRESET_FAILED'));
+    await preset;
+    assert.doesNotMatch(text(), /PRESET_FAILED/);
+  } finally {
+    if (previous === undefined) delete global.window;
+    else global.window = previous;
+  }
+});
+
 test('causal attribution survives storage being denied before mount or after a run', async () => {
   const previousWindow = global.window;
   try {
