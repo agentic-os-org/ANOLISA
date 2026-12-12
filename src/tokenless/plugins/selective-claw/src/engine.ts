@@ -16,6 +16,7 @@ import type { MessageRecord } from "./store/message-store.js";
 import { Assembler } from "./assembler.js";
 import { TokenBudgetExceededError } from "./budget-error.js";
 import { estimateTokens } from "./estimate-tokens.js";
+import { normalizeMessageRole } from "./openclaw-bridge.js";
 
 const MAX_CACHED_SESSIONS = 10;
 const DEFAULT_TOKEN_BUDGET = 128_000;
@@ -136,7 +137,7 @@ export class SelectiveContextEngine implements ContextEngine {
     this.touchSession(params.sessionId);
 
     const { message, sessionId } = params;
-    const role = this.normalizeRole(message.role);
+    const role = normalizeMessageRole(message.role);
     const content = this.extractContent(message);
     const seq = this.store.getNextSeq(sessionId);
 
@@ -307,7 +308,7 @@ export class SelectiveContextEngine implements ContextEngine {
       toolIdentity: toolIdentity(this.restoreMessage(message)),
     }));
     const incoming = messages.map((message) => ({
-      role: this.normalizeRole(message.role),
+      role: normalizeMessageRole(message.role),
       content: this.extractContent(message),
       toolIdentity: toolIdentity(message),
     }));
@@ -343,7 +344,7 @@ export class SelectiveContextEngine implements ContextEngine {
       let turnSeq = this.store.getMaxTurnSeq(sessionId);
 
       for (const msg of messages) {
-        const role = this.normalizeRole(msg.role);
+        const role = normalizeMessageRole(msg.role);
         const content = this.extractContent(msg);
 
         if (role === "user" || role === "system") {
@@ -481,7 +482,7 @@ export class SelectiveContextEngine implements ContextEngine {
     let current: { turnSeq: number; messages: AgentMessage[] } | null = null;
 
     for (const msg of messages) {
-      const role = this.normalizeRole(msg.role);
+      const role = normalizeMessageRole(msg.role);
       if (role === "user" || role === "system") {
         turnSeq++;
         current = { turnSeq, messages: [] };
@@ -544,13 +545,5 @@ export class SelectiveContextEngine implements ContextEngine {
     }
     if (message.content != null) return JSON.stringify(message.content);
     return "";
-  }
-
-  private normalizeRole(role: string): "system" | "user" | "assistant" | "tool" {
-    if (role === "toolResult" || role === "tool_result") return "tool";
-    if (role === "system" || role === "user" || role === "assistant" || role === "tool") {
-      return role;
-    }
-    return "user";
   }
 }
