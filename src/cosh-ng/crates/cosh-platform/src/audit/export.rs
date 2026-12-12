@@ -1,7 +1,8 @@
 //! Fail-closed redacted audit incident bundle export.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -30,6 +31,12 @@ use super::store::{AuditDurability, AuditSegmentWriter};
 
 const EXPORT_SCHEMA: &str = "cosh.audit.export.manifest";
 const EXPORT_REDACTION_POLICY: &str = "audit-export-redaction-v1";
+const BUNDLE_FILES: [&str; 4] = [
+    "manifest.json",
+    "summary.json",
+    "events.jsonl",
+    "SHA256SUMS",
+];
 
 /// Successful audit export result.
 #[derive(Debug, Clone, Serialize)]
@@ -152,9 +159,8 @@ pub fn create_export(
             .map_err(|_| export_error("summary serialization failed"))?;
         write_private_file(&staging.join("summary.json"), &summary_bytes)?;
 
-        let mut hashes = BTreeMap::new();
-        hashes.insert("events.jsonl".to_string(), sha256_hex(&event_lines));
-        hashes.insert("summary.json".to_string(), sha256_hex(&summary_bytes));
+        let events_hash = sha256_hex(&event_lines);
+        let summary_hash = sha256_hex(&summary_bytes);
         let manifest_filter = ExportFilterSummary {
             since: filter.since,
             until: filter.until,
@@ -183,25 +189,24 @@ pub fn create_export(
                 .collect(),
             time_start: events.first().map(|event| event.event.occurred_at),
             time_end: events.last().map(|event| event.event.occurred_at),
-            hashes,
+            hashes: BTreeMap::from([
+                ("events.jsonl".to_string(), events_hash.clone()),
+                ("summary.json".to_string(), summary_hash.clone()),
+            ]),
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)
             .map_err(|_| export_error("manifest serialization failed"))?;
         write_private_file(&staging.join("manifest.json"), &manifest_bytes)?;
 
-        let checksum_lines = format!(
-            "{}  manifest.json\n{}  summary.json\n{}  events.jsonl\n",
-            sha256_hex(&manifest_bytes),
-            sha256_hex(&summary_bytes),
-            sha256_hex(&event_lines)
-        );
+        let manifest_hash = sha256_hex(&manifest_bytes);
+        let checksum_lines = export_checksums(&manifest_hash, &summary_hash, &events_hash);
         write_private_file(&staging.join("SHA256SUMS"), checksum_lines.as_bytes())?;
         scan_bundle(&staging)?;
         publish(output, &staging, &backup, existing_output.as_ref())?;
         Ok(AuditExportResult {
             output: basename.to_string(),
             events: events.len(),
-            manifest_sha256: sha256_hex(&manifest_bytes),
+            manifest_sha256: manifest_hash,
         })
     })();
     if result.is_err() {
@@ -450,19 +455,85 @@ fn validate_output(output: &Path, force: bool) -> Result<Option<OutputIdentity>,
 }
 
 fn validate_existing_bundle(output: &Path) -> Result<(), CoshError> {
-    let manifest = output.join("manifest.json");
-    let bytes = std::fs::read(&manifest)
-        .map_err(|_| export_error("existing directory has no valid audit manifest"))?;
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| export_error("existing directory has no valid audit manifest"))?;
-    if value.get("schema").and_then(Value::as_str) != Some(EXPORT_SCHEMA)
-        || value.get("schema_version").and_then(Value::as_u64) != Some(1)
+    let invalid_bundle = || {
+        export_error(
+            "--force requires an intact four-file cosh audit export; use a new output directory",
+        )
+    };
+    let entries = std::fs::read_dir(output)
+        .map_err(|error| export_io_error("inspect existing export", output, error))?;
+    let mut files = 0;
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| export_io_error("inspect existing export", output, error))?;
+        if !BUNDLE_FILES.iter().any(|name| entry.file_name() == *name)
+            || !entry.file_type().map_err(|_| invalid_bundle())?.is_file()
+        {
+            return Err(invalid_bundle());
+        }
+        files += 1;
+    }
+    if files != BUNDLE_FILES.len() {
+        return Err(invalid_bundle());
+    }
+
+    let mut manifest = Vec::new();
+    open_bundle_file(&output.join("manifest.json"))?
+        .read_to_end(&mut manifest)
+        .map_err(|_| invalid_bundle())?;
+    let value: Value = serde_json::from_slice(&manifest).map_err(|_| invalid_bundle())?;
+    if value["schema"].as_str() != Some(EXPORT_SCHEMA)
+        || value["schema_version"].as_u64() != Some(1)
     {
-        return Err(export_error(
-            "existing directory has no valid audit manifest",
-        ));
+        return Err(invalid_bundle());
+    }
+
+    let summary_hash = hash_bundle_file(&output.join("summary.json"))?;
+    let events_hash = hash_bundle_file(&output.join("events.jsonl"))?;
+    if value["hashes"]["summary.json"].as_str() != Some(summary_hash.as_str())
+        || value["hashes"]["events.jsonl"].as_str() != Some(events_hash.as_str())
+    {
+        return Err(invalid_bundle());
+    }
+
+    let expected = export_checksums(&sha256_hex(&manifest), &summary_hash, &events_hash);
+    let mut checksums = Vec::new();
+    open_bundle_file(&output.join("SHA256SUMS"))?
+        .take((expected.len() + 1) as u64)
+        .read_to_end(&mut checksums)
+        .map_err(|_| invalid_bundle())?;
+    if checksums != expected.as_bytes() {
+        return Err(invalid_bundle());
     }
     Ok(())
+}
+
+fn open_bundle_file(path: &Path) -> Result<File, CoshError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    let file = options
+        .open(path)
+        .map_err(|error| export_io_error("open existing export file", path, error))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| export_io_error("inspect existing export file", path, error))?;
+    if !metadata.is_file() {
+        return Err(export_error("existing export entry is not a regular file"));
+    }
+    Ok(file)
+}
+
+fn hash_bundle_file(path: &Path) -> Result<String, CoshError> {
+    let mut digest = Sha256::new();
+    io::copy(&mut open_bundle_file(path)?, &mut digest)
+        .map_err(|error| export_io_error("hash existing export file", path, error))?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn export_checksums(manifest: &str, summary: &str, events: &str) -> String {
+    format!("{manifest}  manifest.json\n{summary}  summary.json\n{events}  events.jsonl\n")
 }
 
 fn output_identity(metadata: &std::fs::Metadata) -> OutputIdentity {
@@ -506,9 +577,16 @@ fn publish(
         }
         return Err(export_io_error("publish export", staging, error));
     }
-    if backup.exists() {
-        std::fs::remove_dir_all(backup)
-            .map_err(|error| export_io_error("remove replaced export", backup, error))?;
+    if existing.is_some() {
+        // An entry added after revalidation must survive cleanup.
+        for name in BUNDLE_FILES {
+            std::fs::remove_file(backup.join(name)).map_err(|error| {
+                export_io_error("export published; could not clean backup", backup, error)
+            })?;
+        }
+        std::fs::remove_dir(backup).map_err(|error| {
+            export_io_error("export published; could not clean backup", backup, error)
+        })?;
     }
     Ok(())
 }

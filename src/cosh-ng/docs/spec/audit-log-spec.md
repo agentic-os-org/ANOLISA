@@ -278,8 +278,9 @@ SHA256SUMS
 - Stage every private file, scan final bytes with the secret corpus and structural policy, then
   atomically publish the directory.
 - Redactor/scanner/serialization/hash/permission/publish failure fails closed and removes staging.
-- Refuse existing output. `--force` may replace only a directory with a valid cosh audit manifest,
-  never a file, symlink, or unrelated directory.
+- Refuse existing output by default. `--force` requires a valid cosh audit manifest and all
+  four regular bundle files with matching checksums. Reject extra entries, symlinks, and
+  modified files. Clean up the previous bundle without recursively deleting its directory.
 - Emit `export.created` only after publication and never persist the full export path.
 - Do not add `--include-raw` or evidence excerpts.
 - Do not invoke, consume, modify, or regress `cosh-shell diagnostics export`.
