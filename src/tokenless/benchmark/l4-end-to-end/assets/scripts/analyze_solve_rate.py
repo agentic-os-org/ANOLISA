@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 L4 = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -123,6 +124,8 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
     """Read every per-arm SWE-bench report under a collected eval tree.
 
     Layout: ``<evals>/<host>/repeat-<n>-arm-<x>/evaluate/<model>.<run-id>.json``.
+    Only exact cell names count. Warn and skip suffixed copies such as
+    repeat-1-arm-a.backup so they cannot complete a pending evaluation.
     The nested ``logs/`` copies are skipped: they are per-instance, not per-arm.
     """
     out = []
@@ -137,8 +140,9 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             continue
         cell_root = os.path.dirname(os.path.dirname(path))
         marker_path = os.path.join(cell_root, ".eval-complete")
-        m = re.search(r"repeat-(\d+)-arm-([a-z])", os.path.basename(cell_root))
+        m = re.fullmatch(r"repeat-(\d+)-arm-([a-z])", os.path.basename(cell_root))
         if not m:
+            print(f"skipping noncanonical evaluation: {cell_root}", file=sys.stderr)
             continue
         marker = ""
         if os.path.exists(marker_path):
