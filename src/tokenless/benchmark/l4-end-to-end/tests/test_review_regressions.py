@@ -1417,6 +1417,47 @@ exit 0
     assert (tmp_path / "called").exists() == (phase != "pre-clean")
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_capture_recovery_window(legacy: bool) -> None:
+    capture = load_analysis("extract_tool_results")
+    since = 1_790_812_800_000_000_000  # 2026-10-01T00:00:00Z
+    with sqlite3.connect(":memory:") as db:
+        assert capture.recovery_events(db, since, "s") is None
+        extra = "" if legacy else ", timestamp_ns INTEGER"
+        db.execute(
+            "CREATE TABLE retrieve_events (hash, outcome, tool_use_id, "
+            f"session_id, timestamp{extra})"
+        )
+        assert capture.recovery_events(db, since, "s") == []
+        for key, stamp, ns in [
+            ("early", "2026-10-01T07:59:59+08:00", since - 10**9),
+            ("edge", "2026-10-01T00:00:00+00:00", since),
+            ("late", "2026-09-30T20:00:01-04:00", None),
+            ("before", "2026-09-30T23:59:59.999999999Z", since - 1),
+            ("unknown", "invalid", None),
+            ("naive", "2026-10-05T00:00:00", None),
+            ("backfilled", "invalid", 2**63 - 1),
+            ("backfilled_naive", "2026-10-05T00:00:00", 2**63 - 1),
+            ("zulu", "2026-10-01T00:00:00.000000001Z", None),
+        ]:
+            db.execute(
+                "INSERT INTO retrieve_events (hash, outcome, tool_use_id, session_id, "
+                "timestamp) VALUES (?, 'hit', 'call', 's', ?)",
+                (key, stamp),
+            )
+            if not legacy:
+                db.execute("UPDATE retrieve_events SET timestamp_ns=? WHERE hash=?", (ns, key))
+        db.execute(
+            "INSERT INTO retrieve_events (session_id, timestamp) "
+            "VALUES ('other', '2027-01-01T00:00:00Z')"
+        )
+        if not legacy:
+            # The integer takes precedence even when the text rounds up.
+            db.execute("UPDATE retrieve_events SET timestamp='2026-10-01T00:00:00Z' WHERE hash='before'")
+        events = capture.recovery_events(db, since, "s")
+        assert sorted(event["key"] for event in events) == ["edge", "late", "zulu"]
+
+
 def test_capture_includes_toon_and_marks_missing_recovery_as_unobservable(
     tmp_path: Path,
 ) -> None:
