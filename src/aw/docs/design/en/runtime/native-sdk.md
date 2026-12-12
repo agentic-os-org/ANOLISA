@@ -88,7 +88,8 @@ connection limit, so saturated Providers cannot consume the cleanup channel.
 
 Applications with installed callbacks can select `adapter: sdk`,
 `version: aw-hook-source/v1`, `entrypoint: application`. This profile accepts a
-subset of `input.submit: [observe, block]`, `tool.before: [observe, block]`, and
+subset of `input.submit: [observe, block]`, `model.before_request: [observe, block]`,
+`tool.before: [observe, block]`, and
 `tool.after: [observe]`. Unsupported events, effects, failure actions and protocol
 versions fail admission. It has no managed launcher: the application owns startup.
 
@@ -100,6 +101,7 @@ Host, Providers, budgets and audit retain their existing path. Payload fields ar
 | Event | Required fields |
 | --- | --- |
 | `input.submit` | `session_id`, `turn_id`, `text` |
+| `model.before_request` | `session_id`, `model_request` with `request_id`, `attempt`, `model`, `api`, `body_sha256`. Optional `turn_id`. |
 | `tool.before` | `session_id`, `call_id`, `name`, object `input` |
 | `tool.after` | Before fields plus JSON `result` |
 
@@ -111,7 +113,7 @@ name; duplicate or uncertain invocations must not be retried as new native work.
 `emit` returns `decision: continue | block` and
 `coverage: checked | unavailable | not_configured`. `checked` means configured
 steps or observation completed; it does not attest native adoption. The caller
-must stop before submission/tool execution on `block`. Observation alone grants
+must stop before submission, model dispatch or tool execution on `block`. Observation alone grants
 no blocking or final-delivery guarantee. Missing policy and transport fallback
 remain distinguishable. The application must confirm installed boundaries in
 `install(routes)` and verify adoption before declaring control effects.

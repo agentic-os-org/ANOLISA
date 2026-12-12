@@ -60,6 +60,7 @@ pub(crate) fn normalize(
 pub(super) const SEMANTIC_SDK: &[&str] = &[
     "permission.request",
     "session.start",
+    "model.before_request",
     "input.submit",
     "tool.before",
     "tool.after",

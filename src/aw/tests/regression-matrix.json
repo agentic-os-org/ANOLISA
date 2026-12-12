@@ -1309,6 +1309,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::sdk::tests::semantic_events_bind_server_identity_and_reject_private_fields"
     },
+    "sdk-model-attempts": {
+      "target": "aw-service/lib/aw_service",
+      "test": "runtime::registration::tests::lifecycle::model_attempts_share_steps_but_never_replay_a_decision"
+    },
     "sdk-lifecycle-hooks": {
       "target": "aw-service/lib/aw_service",
       "test": "runtime::registration::tests::lifecycle::semantic_lifecycle_dispatch_retains_actual_reasons_and_scope_identity"
@@ -2378,6 +2382,10 @@
     },
     "sdk": {
       "events": {
+        "model.before_request": {
+          "observe": ["sdk-model-attempts", "python-sdk-package", "typescript-sdk-package"],
+          "block": ["sdk-model-attempts", "python-sdk-package", "typescript-sdk-package"]
+        },
         "input.submit": {
           "observe": [
             "typescript-sdk-package",

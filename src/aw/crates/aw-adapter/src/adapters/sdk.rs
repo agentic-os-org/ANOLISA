@@ -34,6 +34,11 @@ enum Event {
         reason: String,
         session_epoch: Option<String>,
     },
+    #[serde(rename = "model.before_request")]
+    ModelRequest {
+        model_request: Value,
+        turn_id: Option<String>,
+    },
     #[serde(rename = "input.submit")]
     Input { turn_id: String, text: String },
     #[serde(rename = "tool.before", alias = "permission.request")]
@@ -115,6 +120,27 @@ impl Adapter for Sdk {
                     identity(&epoch)?;
                 }
                 super::lifecycle::reason(&reason)?;
+            }
+            Event::ModelRequest {
+                model_request,
+                turn_id,
+            } => {
+                if let Some(turn) = turn_id {
+                    identity(&turn)?;
+                    output["turn_id"] = json!(turn);
+                }
+                identity(
+                    model_request["request_id"]
+                        .as_str()
+                        .ok_or("missing request ID")?,
+                )?;
+                identity(model_request["model"].as_str().ok_or("missing model")?)?;
+                output["model_request"] = model_request;
+                output["native"] = json!({});
+                // Reject malformed or private fields before reserving the attempt.
+                aw_provider::Protocol::new()
+                    .and_then(|protocol| protocol.validate_event(&output))
+                    .map_err(|_| "invalid model request metadata")?;
             }
             Event::Input { turn_id, text } => {
                 identity(&turn_id)?;

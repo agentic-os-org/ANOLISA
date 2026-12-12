@@ -68,6 +68,16 @@ pub(super) fn callback_id(event: &Value) -> Result<String> {
     let identity = match event["name"].as_str() {
         Some("session.start" | "session.end") => &event["session_id"],
         Some("input.submit" | "turn.stop") => &event["turn_id"],
+        Some("model.before_request") => {
+            let request = &event["model_request"];
+            let id = request["request_id"]
+                .as_str()
+                .ok_or_else(|| rejected("native_correlation_missing"))?;
+            let attempt = request["attempt"]
+                .as_u64()
+                .ok_or_else(|| rejected("native_correlation_missing"))?;
+            return correlation("model.before_request", id, &attempt.to_string());
+        }
         _ => &event["tool"]["call_id"],
     }
     .as_str()
@@ -159,7 +169,7 @@ impl Runtime {
         call: &str,
         deadline: Instant,
     ) -> Result<Value> {
-        let lifecycle = aw_adapter::callback::lifecycle(event);
+        let lifecycle = aw_adapter::callback::uses_receipt(event);
         if !(lifecycle
             || matches!(
                 event,
@@ -393,7 +403,7 @@ impl Runtime {
         super::provider_binding::reject_callback_identity(&value["native"], &instance_id)?;
         let lifecycle = value["name"]
             .as_str()
-            .is_some_and(aw_adapter::callback::lifecycle);
+            .is_some_and(aw_adapter::callback::uses_receipt);
         if !lifecycle {
             event_metadata(&value)?;
         }

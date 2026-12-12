@@ -39,9 +39,12 @@ pub fn source(
         }
         let capability = profile.source_capability(adapter, SDK_ENTRYPOINT)?;
         for (event, hook) in capability.hooks() {
-            let allowed = sdk_effects(event).ok_or(Error::Invariant(
-                "profile event is outside the SDK instrumentation surface",
-            ))?;
+            // A generic function target cannot attest to the final serialized body.
+            let allowed = sdk_effects(event)
+                .filter(|_| event != "model.before_request")
+                .ok_or(Error::Invariant(
+                    "profile event is outside the SDK instrumentation surface",
+                ))?;
             let mut projected = hook.clone();
             projected
                 .effects
