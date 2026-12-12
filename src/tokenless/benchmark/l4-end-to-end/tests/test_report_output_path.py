@@ -80,6 +80,44 @@ def test_report_accepts_filename_without_parent(
     assert read_report("summary.json") == nested
 
 
+@pytest.mark.parametrize("script", ("analyze_runs", "analyze_reproducibility"))
+def test_broken_host_link_preserves_previous_report(
+    tmp_path: Path, report_inputs: tuple[Path, Path], script: str
+) -> None:
+    runs, _ = report_inputs
+    archive = shutil.copytree(runs / "host1", tmp_path / "archive")
+    link = runs / "host2-archived"
+    try:
+        link.symlink_to(archive, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows account cannot create a fixture symlink")
+        raise
+
+    report = tmp_path / "report.json"
+    command = [
+        sys.executable, str(ASSETS / "scripts" / f"{script}.py"),
+        "--runs", str(runs), "--out", str(report),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+    original = report.read_bytes()
+    data = json.loads(original)
+    if script == "analyze_runs":
+        assert "2 host(s)" in data["platform"]
+    else:
+        assert set(data["repeats_present_by_arm_host"]["a"]) == {"host1", "host2"}
+
+    # The first host remains usable, so silently dropping the second would
+    # replace a valid report with one describing a smaller fleet.
+    archive.rename(tmp_path / "offline")
+    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "host2-archived" in result.stderr and "symlink" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert report.read_bytes() == original
+
+
 @pytest.mark.parametrize("script", ("analyze_runs", "analyze_reproducibility", "analyze_solve_rate"))
 def test_report_requires_unambiguous_fleet_slots(
     tmp_path: Path, report_inputs: tuple[Path, Path], script: str

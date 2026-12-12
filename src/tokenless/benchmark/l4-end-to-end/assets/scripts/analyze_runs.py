@@ -55,6 +55,8 @@ def hosts(runs: str) -> dict[str, str]:
     out = {}
     for d in sorted(glob_under(runs, "host*")):
         if not os.path.isdir(d):
+            if os.path.islink(d) and not os.path.exists(d):
+                raise SystemExit(f"broken host run tree symlink {d!r}: restore its target")
             continue
         name = os.path.basename(d)
         slot = name.split("-", 1)[0]
