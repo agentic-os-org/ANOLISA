@@ -140,20 +140,28 @@ swe-runner
 
 ### 数据集
 
-`--subset` 支持四个内置别名：
+`run` 和 `evaluate` 的 `--subset` 都接受内置别名或 Hugging Face 数据集 ID。
 
-| 别名 | HuggingFace 数据集 |
+| 别名 | Hugging Face 数据集 ID |
 |---|---|
-| `lite` | `princeton-nlp/SWE-bench_Lite` |
-| `verified` | `princeton-nlp/SWE-bench_Verified` |
-| `full` | `princeton-nlp/SWE-bench` |
+| `lite` | `SWE-bench/SWE-bench_Lite` |
+| `verified` | `SWE-bench/SWE-bench_Verified` |
+| `full` | `SWE-bench/SWE-bench` |
 | `multilingual` | `SWE-bench/SWE-bench_Multilingual` |
 
-也可以传入自定义 HuggingFace dataset path：
+表中的 Lite、Verified 和 Full 数据集包含 SWE-bench 5 及后续版本所需的
+`image` 与 `eval_script` 字段。
+
+生成预测和评估时使用同一个数据集与数据划分。
 
 ```bash
 swe-runner run \
   --agent cosh \
+  --subset your-org/your-swe-dataset \
+  --split test
+
+swe-runner evaluate \
+  --predictions ./output/run/preds.json \
   --subset your-org/your-swe-dataset \
   --split test
 ```
@@ -401,8 +409,8 @@ swe-runner evaluate \
   --workers 4
 ```
 
-`evaluate` 的 `--subset` 只接受 `lite`、`verified`、`full`、`multilingual`
-四个内置别名。
+评估自定义数据集的预测时，通过 `--subset` 传入其 Hugging Face 数据集 ID，
+并沿用生成预测时的数据划分。参见[数据集](#数据集)。
 
 如果要本地构建 evaluation 镜像，使用：
 
@@ -415,7 +423,7 @@ swe-runner evaluate --namespace none
 | 参数 | 默认值 | 说明 |
 |---|---:|---|
 | `--predictions, -p` | `./output/run/preds.json` | 预测文件 |
-| `--subset, -s` | `lite` | 评估数据集：`lite` / `verified` / `full` / `multilingual` |
+| `--subset, -s` | `lite` | 内置别名或 Hugging Face 数据集 ID |
 | `--split` | `test` | 数据集 split |
 | `--output, -o` | `./output` | 输出根目录，评估结果写入其 `evaluate/` 子目录 |
 | `--workers, -w` | `4` | SWE-bench evaluation 并发数 |

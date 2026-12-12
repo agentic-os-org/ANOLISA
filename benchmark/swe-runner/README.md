@@ -144,20 +144,29 @@ swe-runner
 
 ### Datasets
 
-`--subset` supports four built-in aliases:
+Both `run` and `evaluate` accept a built-in alias or a Hugging Face dataset ID
+for `--subset`.
 
-| Alias | HuggingFace dataset |
+| Alias | Hugging Face dataset ID |
 |---|---|
-| `lite` | `princeton-nlp/SWE-bench_Lite` |
-| `verified` | `princeton-nlp/SWE-bench_Verified` |
-| `full` | `princeton-nlp/SWE-bench` |
+| `lite` | `SWE-bench/SWE-bench_Lite` |
+| `verified` | `SWE-bench/SWE-bench_Verified` |
+| `full` | `SWE-bench/SWE-bench` |
 | `multilingual` | `SWE-bench/SWE-bench_Multilingual` |
 
-You can also pass a custom HuggingFace dataset path:
+For Lite, Verified, and Full, the listed datasets include the `image` and
+`eval_script` fields used by SWE-bench 5 and later.
+
+Use the same dataset and split to generate predictions and evaluate them.
 
 ```bash
 swe-runner run \
   --agent cosh \
+  --subset your-org/your-swe-dataset \
+  --split test
+
+swe-runner evaluate \
+  --predictions ./output/run/preds.json \
   --subset your-org/your-swe-dataset \
   --split test
 ```
@@ -415,8 +424,8 @@ swe-runner evaluate \
   --workers 4
 ```
 
-`evaluate --subset` accepts only the built-in aliases: `lite`, `verified`,
-`full`, and `multilingual`.
+To evaluate predictions from a custom dataset, pass its Hugging Face ID with
+`--subset` and use the split from the original run. See [Datasets](#datasets).
 
 To build evaluation images locally:
 
@@ -429,7 +438,7 @@ swe-runner evaluate --namespace none
 | Option | Default | Description |
 |---|---:|---|
 | `--predictions, -p` | `./output/run/preds.json` | Predictions file |
-| `--subset, -s` | `lite` | Evaluation dataset: `lite`, `verified`, `full`, or `multilingual` |
+| `--subset, -s` | `lite` | Built-in alias or Hugging Face dataset ID |
 | `--split` | `test` | Dataset split |
 | `--output, -o` | `./output` | Output root; evaluation artifacts go under `evaluate/` |
 | `--workers, -w` | `4` | SWE-bench evaluation workers |
