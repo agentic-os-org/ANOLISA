@@ -298,6 +298,13 @@ readiness fails or is interrupted, before any handle reaches the caller.
 Shutdown also attempts removal after a failed stop. Cleanup warnings expose
 unreleased resources, and the original startup failure remains visible.
 
+Each UserAgent dialogue round derives its conversation and latest assistant tool
+state from one UTF-8 session read. Malformed records or content blocks produce
+source-line warnings and do not discard later valid messages. Plain-string
+assistant text completes its turn like text-only blocks; tool work still prevents
+a simulated user reply. The reader retains the existing empty/partial history
+defaults for unreadable files, now with an explicit warning.
+
 ## Troubleshooting
 
 `list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default
