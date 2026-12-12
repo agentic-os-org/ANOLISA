@@ -435,6 +435,7 @@ scripts/          build.sh、test.sh 与可选 POSIX harness
   - 验证 `skill-discover` 提供的路径可读取 secondary skills。
   - 验证 skill 目录中物理文件的 passthrough read。
   - 验证通过 `SIGTERM` 干净卸载。
+- [用 Hermes 验证挂载的插件（可选）](docs/testing/plugin-consumers_zh.md)
 - [scripts/posix/run_pjdfstest.sh](scripts/posix/run_pjdfstest.sh)
   - 可选 external POSIX harness；普通 `cargo test` 不依赖它。
 
