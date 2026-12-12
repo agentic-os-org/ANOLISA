@@ -486,6 +486,13 @@ Import replaces ASCII control characters, including newlines, with spaces
 before storing frontmatter. Summary rankings reflect those normalized entries;
 control characters are not preserved by an AMA import round trip.
 
+After `mem_import`, use `memory_task_resume` to check the task before updating it.
+A tab in one step becomes a space and the other steps remain visible. If an
+older server omitted a list, upgrade before saving or closing the task. Lists
+still present in the task file are readable without another import. If an
+earlier update already removed them, recover the missing entries from an
+intact archive or another copy.
+
 Two leading Markdown `---` rules can enclose prose rather than metadata. If
 the section contains text or repeated fields that the AMA metadata map would
 discard, `mem_export` saves the whole note in `content` with an empty

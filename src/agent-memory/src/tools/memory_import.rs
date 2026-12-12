@@ -126,7 +126,7 @@ fn is_frontmatter_safe(value: &str) -> bool {
 /// escapes, so escaping would corrupt values asymmetrically). This is
 /// the same convention `sanitize_hint` and `memory_task::yaml_quote`
 /// already apply.
-fn sanitize_scalar(value: &str) -> String {
+pub(super) fn sanitize_scalar(value: &str) -> String {
     value
         .chars()
         .map(|c| if c.is_ascii_control() { ' ' } else { c })
