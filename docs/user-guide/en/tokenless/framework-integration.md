@@ -724,6 +724,12 @@ previous recall behavior.
 
 ### Hermes
 
+The standalone scripts accept `HERMES_BIN` as an executable name on `PATH`
+or an executable file path. Use `./name` for a local file outside `PATH`.
+Keep the same value for detection, installation and removal. Set
+`ANOLISA_DRY_RUN=1` to preview installation or removal without running the
+hermes CLI.
+
 The plugin takes effect in a new Hermes session. Restart Hermes and run a JSON-returning or noisy
 command tool to verify result replacement; PreTool RTK block-and-retry rewriting defaults to off
 and activates only when `TOKENLESS_HERMES_PRETOOL_RTK=1` is set in the Hermes environment. When bare
@@ -859,6 +865,12 @@ records. Back up local changes, restore the Qwen CLI and retry. After RPM
 removal, run `qwen extensions uninstall tokenless` to finish cleanup.
 
 ### QwenPaw
+
+The standalone scripts accept `QWENPAW_BIN` as an executable name on `PATH`
+or an executable file path. Use `./name` for a local file outside `PATH`.
+Keep the same value for detection, installation and removal. Set
+`ANOLISA_DRY_RUN=1` to preview installation or removal without running the
+qwenpaw CLI.
 
 The adapter is a QwenPaw plugin. The bundled install script, also used by
 `make qwenpaw-install`, asks QwenPaw to prepare the bundle in an isolated
