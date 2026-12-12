@@ -618,9 +618,7 @@ Extension 在新的 Qwen Code 会话中加载。重启后执行一次工具调�
 
 ### QwenPaw
 
-该 Adapter 是一个 QwenPaw Plugin：`anolisa adapter enable tokenless qwenpaw` 和自带的安装脚本都会执行
-`qwenpaw plugin install <bundle> --force`，由 QwenPaw 把插件复制到 `<工作目录>/plugins/tokenless/`，
-并把其 `requirements.txt` 安装进 QwenPaw 自己的 Python 环境。该依赖是对应 GitHub Release 中的
+该 Adapter 是一个 QwenPaw Plugin。`anolisa adapter enable tokenless qwenpaw` 在隔离的配置目录中准备插件，再发布到 `<工作目录>/plugins/tokenless/`，不会覆盖不属于它的插件。已有目录缺少归属标记时（包括旧版 ANOLISA 安装的目录），命令会保留它；请先检查并移走该目录，再重试。升级受管理的插件时，完整的旧目录会保留在命令报告的备份路径中，用户添加的文件也保留在备份里。独立的自带安装脚本目前仍对实际配置目录使用 QwenPaw 的 `--force` 路径，可能替换已有文件；使用前请检查并备份。QwenPaw 会将 `requirements.txt` 安装进自己的 Python 环境。该依赖是对应 GitHub Release 中的
 `anolisa_tokenless` wheel，因此首次安装需要联网。QwenPaw 只在其解释器的包元数据里找不到 `anolisa_tokenless`
 时才运行 pip，所以离线主机可先用 `pip install` 把 wheel 装进 QwenPaw 的 Python 环境；同样的规则意味着已装过的旧版
 wheel 不会被 `plugin install` 升级。因此安装脚本会通过 `qwenpaw` 命令背后的解释器确认 `anolisa_tokenless`
@@ -631,7 +629,9 @@ SDK Wheel；0.7.14 Wheel 不提供这些 API。工作目录与 QwenPaw 本身的
 `~/.copaw`，否则 `~/.qwenpaw`。没有 `qwenpaw` 命令时安装脚本打印提示并以 0 退出，`make setup` 在未安装 QwenPaw
 的主机上可以完整跑完。
 
-正在运行的 QwenPaw 会热加载插件；否则启动 QwenPaw 即可。Schema 压缩和 `tokenless_retrieve` 工具从下一次
+使用 ANOLISA 命令后，启动或重启 QwenPaw 以加载插件。禁用前请备份用户添加的文件，并避免并发修改插件。禁用时由 QwenPaw 删除已安装的插件。如果插件目录已不存在，`anolisa adapter disable tokenless qwenpaw` 会清除安装记录。若 QwenPaw 服务仍在运行，请重启服务以卸载内存中的插件。成功禁用时，命令会报告安装记录中的备份路径。备份可在记录清除后继续保存在 `<工作目录>/plugins/.anolisa-qwenpaw-backup-*/` 下。
+
+尚未验证冻结打包的 QwenPaw 桌面版本；如果依赖安装在临时配置目录中，清理该目录时依赖也可能被删除。Schema 压缩和 `tokenless_retrieve` 工具从下一次
 模型调用开始生效；命令重写发生在 QwenPaw 的审批步骤之后，因此已批准的 `execute_shell_command` 会执行改写后的
 命令。工具分类与其他 Tokenless 宿主适配器一致：`execute_shell_command` 为命令输出（启用 PreTool RTK 改写），显式的文件读取、媒体查看与上下文回溯内置工具（`read_file`、`migration_compat_read_file`、`recall_context`、`recall_history`、`recall_history_python`、`view_image`、`view_video`、`view_audio`）作为文件内容原样透传，`tokenless_retrieve` 跳过 PostTool 压缩，其余所有工具（其他内置工具、MCP 工具、Skill、自定义插件工具以及后续 QwenPaw 版本新增的工具）默认按 API 响应压缩且不启用 PreTool RTK 改写（纯文本与源码在 Core 中仍原样透传）。QwenPaw 自己的工具结果裁剪在 Tokenless 之后运行，且保留结果头部（最近两条工具结果 50000 字节，更早的 3000
 字节，溢出部分写入 `tool_results/`），因此压缩结果末尾的恢复指令只在结果未超出该预算时可见；被省略的内容仍可用

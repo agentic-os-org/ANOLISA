@@ -273,7 +273,7 @@ anolisa adapter scan
 | Qwen Code | `anolisa adapter enable tokenless qwencode` |
 | QwenPaw | `anolisa adapter enable tokenless qwenpaw` |
 
-Restart the Agent CLI or IDE after setting it up. OpenClaw also requires
+Restart the Agent CLI or IDE after setting it up. For QwenPaw, see the [backup and restart guidance](framework-integration.md#qwenpaw). OpenClaw also requires
 `openclaw gateway restart`; if its security check rejects the plugin, follow
 the [OpenClaw integration instructions](framework-integration.md#2-enable-one-adapter).
 For DeepSeek Harness, `<profile>` is required and must match the name used by

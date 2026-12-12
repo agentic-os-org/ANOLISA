@@ -264,7 +264,7 @@ anolisa adapter scan
 | Qwen Code | `anolisa adapter enable tokenless qwencode` |
 | QwenPaw | `anolisa adapter enable tokenless qwenpaw` |
 
-接入后重启对应的 Agent CLI 或 IDE。OpenClaw 还需要运行
+接入后重启对应的 Agent CLI 或 IDE。QwenPaw 的备份和重启要求见[接入说明](framework-integration.md#qwenpaw)。OpenClaw 还需要运行
 `openclaw gateway restart`；如果安全检查拒绝 Plugin，请按照
 [OpenClaw 接入说明](framework-integration.md#2-启用一个-adapter)处理。
 DeepSeek Harness 必须提供 `<profile>`，并与 `dsh --profile <profile>` 使用的名称
