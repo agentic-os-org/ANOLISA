@@ -452,6 +452,10 @@ Analysis can run during recording and reads only numbered traces whose contents 
 been written and closed. On filesystems without hard links, run the same version of
 the recorder across concurrent writers so they share the same reservation protocol.
 
+When collecting a time window or a run selected by metadata, reports contain only
+that collection's traces, including an empty report when no traces match.
+Without collection options, analysis includes all traces under `--trace-root`.
+
 Analyze existing traces:
 
 ```bash
