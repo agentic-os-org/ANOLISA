@@ -366,9 +366,11 @@ one replacement text at both locations and preserves the remaining fields.
 A `replace_result` effect requires a string `text`. A `block` effect may include
 a nonempty bounded `text` reason; all other effect types reject that field. Responses allow at most one replacement and require an input
 projection. A missing projection permits only a no-replacement result. The
-Adapter replaces its authorized text slot and preserves the native envelope and
-failure status. This is a
-candidate, not proof that a model consumed it; AW's journal excludes the text.
+Adapter replaces its authorized text slot and preserves failure status.
+The native envelope is preserved except for [Qoder SDK foreground Bash failures](../deployment/native-sdk.md#configuration-driven-qoder-integration).
+On replacement the Worker keeps the exit code only in the message and drops
+the structured `exitCode` field. AW's journal excludes replacement text.
+Confirm model delivery separately.
 Deploy matching
 CLI, service and Providers from the same validated build. The Host adds
 `event.cwd` to every invoke request. Providers validating the older closed

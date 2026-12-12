@@ -116,6 +116,11 @@ managed MCP and background PII result delivery require separate acceptance.
 See [PII policy setup](security.md#check-tool-pii-with-qoder-sdk-or-qwenpaw) and
 [runnable native cases](../../../../contribute/en/aw/testing.md#tool-pii-acceptance).
 
+For [Qoder SDK foreground Bash failures](../../../developer-guide/en/aw/deployment/native-sdk.md#configuration-driven-qoder-integration),
+the Worker clips diagnostics longer than 10,000 UTF-16 code units, including
+the exit header. A selected replacement check then fails. With `best_effort`
+the original result can reach the model.
+
 Qoder SDK foreground `Read` text results support PII replacement of file content while preserving file metadata. Image and other non-text Read results require separate acceptance.
 
 Qoder SDK 1.0.57 / Worker 1.1.81 also supports a required final result gate for one foreground Bash Query on Linux arm64/x64. It checks post-Hook text before native request encoding; unsupported transports, extra context turns and runtime builds fail closed. See [setup and scope](../../../developer-guide/en/aw/agents/qoder-sdk.md#final-tool-result-gate).
@@ -363,6 +368,7 @@ PID attachment. With `session.start` and `input.submit` disabled, model inferenc
 can begin before attachment and first-tool admission fixes the Scope.
 The `qoder-public-hooks` profile supports
 input and tool-before observation and blocking, plus tool-after observation and
-replacement of a supported `PostToolUse` text slot. `PostToolUseFailure` exposes
-error details for observation. Failure withholding and final-result checks use
+replacement of a supported `PostToolUse` text slot. For foreground Bash exits,
+`PostToolUseFailure` can replace the diagnostic text while retaining the exit
+code in the message and the error flag. Failure withholding and final-result checks use
 managed entrypoints. See [SDK deployment](../../../developer-guide/en/aw/deployment/native-sdk.md#configuration-driven-qoder-integration).

@@ -102,7 +102,7 @@ Tokenless command rewriting or retry suggestions. Keep `aw.deployment.json`
 private and regenerate it when target or Provider installations change. Use
 `--binding FILE` for a nonstandard binding location. Add an optional `hooks` map to run a local command or a bound Provider operation at a selected event.
 
-For the Qoder SDK `qoder-public-hooks` profile, use `providers.sec-core.tool_output_mask: best_effort`. A successful `PostToolUse` can replace supported output. `PostToolUseFailure` can only report failure. With masking as the only policy, the descriptor selects `native_fallback`. `aw config descriptor` rejects `tool_output_mask: enforce` because this profile cannot withhold a failed result.
+For the Qoder SDK `qoder-public-hooks` profile, use `providers.sec-core.tool_output_mask: best_effort`. AW can mask supported success output and [foreground Bash errors](../../../developer-guide/en/aw/deployment/native-sdk.md#configuration-driven-qoder-integration) starting with `Exit code N`. If the Worker clips the diagnostic or the check fails, `best_effort` can deliver the original output. With masking as the only policy, the descriptor selects `native_fallback`. `aw config descriptor` rejects `tool_output_mask: enforce` because this profile cannot withhold a failed result.
 
 For an SDK application with the separately installed [Ask Provider](../../../../providers/ask/README.md)
 and an approval callback, set `providers.ask.shell_approval: enforce` in the

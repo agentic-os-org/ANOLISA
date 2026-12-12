@@ -116,10 +116,10 @@ the new route exceeds those subscriptions. AW never replays the tool.
 The `qoder-public-hooks` profile supports configured input and tool-before
 observation and blocking, plus tool-after observation and `replace_result`.
 A replacement step uses `on_error: report` and runs last after the observation
-steps. All steps receive the original tool result. The adapter returns
+steps. Each invoked step sees the original callback result. The adapter returns
 `hookSpecificOutput.updatedToolOutput` on `PostToolUse` for a supported text
-slot and preserves the rest of the tool result. If the Service confirms and
-audits a recoverable failure of the selected replacement Provider, AW returns
+slot and preserves the rest of the tool result. For a protected success result,
+if the Service confirms and audits a recoverable Provider failure, AW returns
 a fixed error message in place of the entire result, including metadata. The
 tool has already run. The Query can use another tool without replaying it.
 A failed report-only observer leaves subsequent checks in place.
@@ -127,11 +127,25 @@ If attachment fails after execution, the bridge also replaces an unchecked
 protected success result in full. AW cleanup errors leave native completion,
 cancellation and iterator errors intact.
 
-**Failure output limitation.** On `PostToolUseFailure`, an unavailable check
-returns `decision: "block"`. Worker 1.1.78 replaces a returned error result,
-but rethrows exceptions raised directly by the tool even after this callback.
-Sanitize exceptions in the tool itself. Avoid this public integration for tools
-that can throw sensitive text unless another verified boundary protects it.
+**Failed Bash results.** SDK 1.0.56 / Worker 1.1.78 exposes the combined
+diagnostic of a returned foreground Bash failure through `PostToolUseFailure`.
+AW can replace diagnostics starting with `Exit code N` (1–255) up to **10,000
+UTF-16 code units**, including the header. AW returns `decision: "block"` with
+the reviewed error text as `reason`. The Worker delivers it to the SDK and
+model with an `Error:` prefix. The SDK keeps `is_error: true` and the exit code
+in the text, but replaces structured exit metadata with `isHardFailure: true`.
+Unchanged failures retain their original metadata. Application callbacks still
+receive the original error and can run cleanup.
+
+For longer diagnostics the Worker sends the prefix and a truncation notice.
+AW records `incomplete_input` for the selected replacement step and skips
+its Provider call. With `tool_output_mask: best_effort`, a failed check can
+deliver the full original result, including sensitive text. A resident Query
+with `on_error: withhold_result` closes before delivery. An unavailable
+protected check on the public bridge returns a block decision. The Worker
+rethrows direct exceptions even after the callback, so sanitize them at source.
+This coverage excludes interrupts, PTYs and background output, including
+commands moved to the background on timeout.
 
 When no checks are configured for a tool phase, auxiliary observation can
 reach its size or callback count limit. AW records an audit gap and lets the

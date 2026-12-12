@@ -64,6 +64,9 @@ export async function lifecycle(config, phase, key = "") {
 export function callbackTimeoutMs(hook) { return hook.budget_ms + 5000; }
 
 export async function invoke(config, hook, payload, signal) {
+  // Worker clipping can split a surrogate pair. Keep the UTF-16 length and send valid Unicode to AW.
+  if (payload.hook_event_name === "PostToolUseFailure" && payload.tool_name === "Bash" &&
+      typeof payload.error === "string") payload.error = payload.error.toWellFormed();
   const { code, stdout } = config.scope ? await config.scope.invoke(hook, payload, signal) : await execute(config,
     ["hook", "--adapter", "qoder-sdk", "--binding", config.binding,
       "--event", hook.event, "--step", hook.step, "--on-error", hook.on_error],
@@ -87,11 +90,15 @@ export async function invoke(config, hook, payload, signal) {
       value.hookSpecificOutput.hookEventName === "PreToolUse" &&
       value.hookSpecificOutput.updatedInput && typeof value.hookSpecificOutput.updatedInput === "object" &&
       !Array.isArray(value.hookSpecificOutput.updatedInput)) return value;
-  if (hook.event === "tool.after" && hook.replace_result &&
-      payload.hook_event_name === "PostToolUse" && value &&
-      Object.keys(value).length === 1 && Object.keys(value.hookSpecificOutput ?? {}).length === 2 &&
-      value.hookSpecificOutput.hookEventName === "PostToolUse" &&
-      typeof value.hookSpecificOutput.updatedToolOutput === "string") return value;
+  if (hook.event === "tool.after" && hook.replace_result && value) {
+    if (payload.hook_event_name === "PostToolUse" &&
+        Object.keys(value).length === 1 && Object.keys(value.hookSpecificOutput ?? {}).length === 2 &&
+        value.hookSpecificOutput.hookEventName === "PostToolUse" &&
+        typeof value.hookSpecificOutput.updatedToolOutput === "string") return value;
+    if (payload.hook_event_name === "PostToolUseFailure" && payload.tool_name === "Bash" &&
+        Object.keys(value).length === 2 && value.decision === "block" &&
+        typeof value.reason === "string" && value.reason.length) return value;
+  }
   if (!value || Array.isArray(value) || typeof value !== "object" || Object.keys(value).length)
     throw new Error("unsupported_qoder_sdk_directive");
   return value;

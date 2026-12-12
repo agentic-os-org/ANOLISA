@@ -357,12 +357,12 @@ Qoder 等待公开 `UserPromptSubmit` 快照的检查结果，拒绝时返回原
 - `mask` 请求 sec-core 脱敏授权文本槽，并复核候选文本。对于嵌套文本槽，还要请求脱敏原始 JSON。如果原始 JSON 命中，改写必须局限于授权槽。完整 JSON 的脱敏结果缺失、被省略、为空或与原文相同，或改写涉及槽外字段时，返回 `unsupported_pii_result`。原始 JSON 在初扫时命中、脱敏时改判为通过，也返回此错误。只有候选放回槽后与完整 JSON 的脱敏结果逐字节一致（原始 JSON 命中时），且重建的结果通过复核，才采用局部脱敏文本。
 - 风险仅涉及授权槽时，候选文本不可用、与原文相同、复核仍命中或超过协议上限，均使用固定提示。整段 JSON 投影还须能无歧义解码，保留原有结构和键名，且解码后的键和值均通过复核。每个改写后的字符串须与后端对其原始解码值的脱敏结果一致，包括含实际换行的字符串。任何阶段的传输故障或不完整扫描均按 `on_error` 处理。
 
-按预期脱敏响应大小设置 Provider 的 `max_output_bytes`，例如 65536–524288 字节。超过此 Host 配置上限时，步骤按 `on_error` 处理。初次检查通过时直接返回 `observe/pii_pass`，省去脱敏请求。替换保留原生错误状态和元数据。
-安全的失败工具结果保留原错误语义；Qoder 的 `PostToolUseFailure` 无法替换错误文本，含 PII 时停止交付。
+按预期脱敏响应大小设置 Provider 的 `max_output_bytes`，例如 65536–524288 字节。超过此 Host 配置上限时，步骤按 `on_error` 处理。初次检查通过时直接返回 `observe/pii_pass`，省去脱敏请求。安全的失败结果保留原始元数据。
+[Qoder SDK 前台 Bash 非零退出](../deployment/native-sdk.md#按配置接入-qoder)时，替换保留错误标志和正文中的退出码，Worker 会移除结构化退出码。若 Worker 截断诊断，AW 在调用 Provider 前将命中的替换步骤记为失败。
 
 必需检查使用输入 `on_error: block`、输出 `on_error: withhold_result`。CLI/后端不可用（含 `--transport daemon` 下非 root peer）、非零退出或 daemon/协议错误、空或损坏响应、来源不符、截断或不完整扫描、字节数不符、自定义规则无效或失败均返回检查错误，与风险命中分开。`--transport cli` 下文本经 stdin 传入，`--transport daemon` 下文本经 root 属主的 daemon Unix socket 传入，`mask` 响应携带用于替换的文本，findings 保留在后端。共用 PII 传输同时提供 `Source::UserInput`，供提交阶段消费者复用。
 
-Qoder SDK 普通常驻 Query 返回原生 `updatedToolOutput` 替换指令；受限 `--reloadable` 模式在准入时拒绝替换。QwenPaw 普通 App 回复对选中替换或停止交付的工具流进行缓冲，Coordinator 的公开流同样等待最终采用。生产配置按实际工具选择范围。多文本块、媒体、托管 MCP 和后台结果交付需要分别完成原生验收；Post 回调本身不能证明这些模式采用了替换。
+Qoder SDK 普通常驻 Query 成功时返回原生 `updatedToolOutput` 替换指令；受限 `--reloadable` 模式在准入时拒绝替换。QwenPaw 普通 App 回复对选中替换或停止交付的工具流进行缓冲，Coordinator 的公开流同样等待最终采用。生产配置按实际工具选择范围。多文本块、媒体、托管 MCP 和后台结果交付需要分别完成原生验收；Post 回调本身不能证明这些模式采用了替换。
 
 各工具阶段明确选择 AW 或原生 PII。AW 接管时显式移除原生 PII 的 PreToolUse/PostToolUse 注册，按用户文本保护需求保留 UserPromptSubmit。AW 保留原生设置，不自动删除 Hook；同时保留两套工具检查会造成重复扫描。
 
