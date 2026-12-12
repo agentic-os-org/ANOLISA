@@ -187,3 +187,30 @@ def test_summary_files_and_console_share_single_draw_metric(tmp_path, trials, ou
         assert "  pass@1: 75.0%" in output and "  pass@2: 2/2" in output
     else:
         assert output.count("  pass@1: 1/2") == 1
+
+
+
+@pytest.mark.parametrize(
+    "scores, average, passed",
+    [([0.7499, 0.75, 0.75], 0.75, True), ([0.7499], 0.7499, False), ([0.75], 0.75, True)],
+)
+def test_average_status_matches_reported_score(tmp_path, scores, average, passed):
+    entries = []
+    for number, score in enumerate(scores, 1):
+        entry = _completed_trial("boundary", number)
+        entry["trial"].update(
+            task_score=score, passed=score >= 0.75,
+            completion=1, communication=1, robustness=1, safety=1,
+        )
+        entries.append(entry)
+    output = []
+    _aggregate_completed_trials(entries, report_context={
+        "trials": len(scores), "task_meta": {}, "_web_real_warned_tasks": set(),
+        "chunk_size": 1, "n_chunks": 1, "parallel": 1, "log": output.append,
+        "os": os, "json": json, "trace_dir": str(tmp_path),
+    })
+    task, = json.loads((tmp_path / "batch_results.json").read_text())
+    assert task["avg_score"] == average
+    assert task["avg_passed"] is passed
+    row = next(line for line in output if line.strip().startswith("boundary "))
+    assert row.split()[2] == ("PASS" if passed else "FAIL")
