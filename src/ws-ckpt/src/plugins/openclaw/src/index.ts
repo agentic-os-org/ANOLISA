@@ -7,7 +7,7 @@
  * The plugin registers:
  * - 7 tools: ws-ckpt-checkpoint, ws-ckpt-rollback,
  *   ws-ckpt-list, ws-ckpt-delete, ws-ckpt-diff, ws-ckpt-status, ws-ckpt-config
- * - 3 hooks: message_received, agent_end, session_start
+ * - 3 hooks: before_prompt_build, agent_end, session_start
  */
 
 import { PluginConfigManager } from "./config.js";

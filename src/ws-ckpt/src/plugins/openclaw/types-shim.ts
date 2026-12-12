@@ -11,6 +11,12 @@
 // Hook event types
 // ---------------------------------------------------------------------------
 
+/** Prompt-build event exposed by the OpenClaw 2026.4.24 plugin SDK. */
+export type PluginHookBeforePromptBuildEvent = {
+  prompt: string;
+  messages: unknown[];
+};
+
 /** Event payload received by the message_received hook. */
 export type PluginHookMessageReceivedEvent = {
   from: string;
@@ -60,12 +66,16 @@ export type PluginLogger = {
 // Plugin API
 // ---------------------------------------------------------------------------
 
-/** Session fields shared by tool-factory and agent hook contexts.
- * sessionId is absent from tool factories in OpenClaw 2026.2.13.
- */
+/** Optional session fields used by tool factories and lifecycle hooks. */
 export type OpenClawSessionContext = {
+  agentId?: string;
   sessionKey?: string;
   sessionId?: string;
+};
+
+/** Agent lifecycle fields used to match prompt-build and completion events. */
+export type OpenClawAgentContext = OpenClawSessionContext & {
+  runId?: string;
 };
 
 export type OpenClawPluginToolFactory = (ctx: OpenClawSessionContext) => AnyAgentTool;
