@@ -608,8 +608,7 @@ fn get_installed_names(mgr: PkgManager) -> HashSet<String> {
         ),
         // dpkg-query -W enumerates every status-database row, including
         // removed-but-not-purged (`rc`) packages; request the status
-        // abbreviation and filter to `ii` rows, mirroring the `pkg_list`
-        // apt invocation so search and list agree on what "installed" is.
+        // abbreviation so search and the apt list can both use current state.
         PkgManager::Apt => run_command(
             Command::new("dpkg-query").args(["-W", "-f", "${db:Status-Abbrev}\t${Package}\n"]),
             PKG_TIMEOUT,
@@ -646,24 +645,18 @@ fn parse_installed_names(output: &str) -> HashSet<String> {
         .collect()
 }
 
-/// Parse `dpkg-query -W -f '${db:Status-Abbrev}\t${Package}\n'` output.
-///
-/// dpkg-query enumerates every status-database row, including
-/// removed-but-not-purged (`rc`) packages; only rows whose status starts
-/// with "ii" are installed — the same rule `parse_apt_list_output`
-/// applies for `pkg list --installed`. Package names cannot contain tabs
-/// (dpkg name charset), so the split is unambiguous; hold-state (`hi`)
-/// semantics deliberately match `parse_apt_list_output` (excluded there
-/// too).
+fn dpkg_status_is_installed(status: &str) -> bool {
+    // The first byte is the requested action. The second is the current state.
+    status.trim().as_bytes().get(1) == Some(&b'i')
+}
+
+/// Parse installed names from `dpkg-query -W -f '${db:Status-Abbrev}\t${Package}\n'`.
 fn parse_installed_names_with_status(output: &str) -> HashSet<String> {
     output
         .lines()
         .filter_map(|line| {
             let (status, name) = line.split_once('\t')?;
-            status
-                .trim()
-                .starts_with("ii")
-                .then(|| name.trim().to_string())
+            dpkg_status_is_installed(status).then(|| name.trim().to_string())
         })
         .filter(|name| !name.is_empty())
         .collect()
@@ -835,7 +828,7 @@ fn parse_dnf_list_output(output: &str) -> Vec<PkgListEntry> {
 
 /// Parse `dpkg-query -W -f '${Package}\t${Version}\t${db:Status-Abbrev}\n'` output.
 ///
-/// Only lines where the status field starts with "ii" are included.
+/// When the status field is present, only currently installed packages are included.
 fn parse_apt_list_output(output: &str) -> Vec<PkgListEntry> {
     let mut results = Vec::new();
     for line in output.lines() {
@@ -845,8 +838,7 @@ fn parse_apt_list_output(output: &str) -> Vec<PkgListEntry> {
         }
         let parts: Vec<&str> = line.split('\t').collect();
         if parts.len() >= 3 {
-            let status = parts[2].trim();
-            if !status.starts_with("ii") {
+            if !dpkg_status_is_installed(parts[2]) {
                 continue;
             }
             results.push(PkgListEntry {
@@ -1423,13 +1415,26 @@ mod tests {
 
     #[test]
     fn test_parse_apt_list_output() {
-        let output = "bash\t5.2-2ubuntu2\tii \nnginx\t1.24.0-1\tii \ncurl\t8.1.2-1\trc ";
+        let output = "bash\t5.2-2ubuntu2\tii \n\
+                      nginx\t1.24.0-1\thi \n\
+                      wget\t1.21.3-1\tri \n\
+                      jq\t1.6-2\tpi \n\
+                      curl\t8.1.2-1\trc \n\
+                      git\t2.43.0-1\tiU ";
         let results = parse_apt_list_output(output);
-        assert_eq!(results.len(), 2);
-        assert_eq!(results[0].name, "bash");
-        assert_eq!(results[0].version, "5.2-2ubuntu2");
-        assert_eq!(results[1].name, "nginx");
-        assert_eq!(results[1].version, "1.24.0-1");
+        let packages: Vec<_> = results
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.version.as_str()))
+            .collect();
+        assert_eq!(
+            packages,
+            [
+                ("bash", "5.2-2ubuntu2"),
+                ("nginx", "1.24.0-1"),
+                ("wget", "1.21.3-1"),
+                ("jq", "1.6-2"),
+            ]
+        );
     }
 
     #[test]
@@ -1695,24 +1700,28 @@ mod tests {
 
     #[test]
     fn parse_installed_names_with_status_keeps_only_installed_rows() {
-        // dpkg-query -W enumerates every status row: `rc` is
-        // removed-but-not-purged, `un` is unknown/not-installed, `hi` is a
-        // held package that is not currently installed — none of them may
-        // cross-reference as installed in `pkg search`.
-        let output = "ii \tnginx\nrc\texim4-config\nun\tghost-pkg\nhi \theld-pkg\n";
+        let output = "ii \tnginx\n\
+                      hi \theld-pkg\n\
+                      ri \tremove-pending\n\
+                      pi \tpurge-pending\n\
+                      rc \texim4-config\n\
+                      un \tghost-pkg\n\
+                      iU \tunpacked-pkg\n";
         let names = parse_installed_names_with_status(output);
-        assert_eq!(names.len(), 1, "only the ii row is installed: {names:?}");
-        assert!(names.contains("nginx"));
-        assert!(!names.contains("exim4-config"));
-        assert!(!names.contains("ghost-pkg"));
-        assert!(!names.contains("held-pkg"));
+        assert_eq!(
+            names,
+            ["nginx", "held-pkg", "remove-pending", "purge-pending"]
+                .map(str::to_owned)
+                .into_iter()
+                .collect::<HashSet<_>>()
+        );
     }
 
     #[test]
     fn parse_installed_names_with_status_ignores_malformed_lines() {
         // Blank lines and a line without a tab are skipped without panicking
         // — the graceful-degradation contract of the surrounding helper.
-        let output = "\nii \tnginx\nno-tab-here\n\nrc\tleftover\n";
+        let output = "\nii \tnginx\nno-tab-here\n\nrc\tleftover\ni\tshort-status\n";
         let names = parse_installed_names_with_status(output);
         assert_eq!(names.len(), 1);
         assert!(names.contains("nginx"));
@@ -1737,6 +1746,10 @@ mod tests {
                 "installed (ii) package must be in the set: {names:?}"
             );
             assert!(
+                names.contains("held-pkg"),
+                "held and still installed (hi) package must be in the set: {names:?}"
+            );
+            assert!(
                 !names.contains("exim4-config"),
                 "removed-but-not-purged (rc) package must NOT be in the set: {names:?}"
             );
@@ -1752,10 +1765,10 @@ mod tests {
 # Fake dpkg-query: answer from the -f format we are given.
 case \"$*\" in
   *Status-Abbrev*)
-    printf 'ii \\tnginx\\nrc\\texim4-config\\n'
+    printf 'ii \\tnginx\\nhi \\theld-pkg\\nrc\\texim4-config\\n'
     ;;
   *)
-    printf 'nginx\\nexim4-config\\n'
+    printf 'nginx\\nheld-pkg\\nexim4-config\\n'
     ;;
 esac
 ",
