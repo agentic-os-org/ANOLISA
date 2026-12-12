@@ -72,6 +72,10 @@ JSON 时间线包含公共执行对象、可用的原生关联和各审计链的
   项目名取自各项目目录下的 `.project_root` 标记文件。采集器在转换前会重放 CLI 的修正记录
   （`$rewindTo`、`$patch`、`$set`），因此采集到的轨迹与 CLI 恢复会话时看到的对话一致；嵌套在父
   会话 ID 下的子 Agent 转录会作为子 Agent 轨迹采集。
+- **Qwen Code** 轨迹来自 `~/.qwen/projects/<project>/chats/*.jsonl` 和工程下的
+  `subagents/<session>/agent-*.jsonl` 文件。`QWEN_RUNTIME_DIR` 或 `QWEN_HOME` 可以指定另一处包含
+  `projects` 的目录。显式配置 `scan_dirs` 时，可填写 `.qwen`、`.qwen/projects` 或环境变量指定
+  的目录。采集器回放当前分支，并从会话记录的工作目录获取工程名。本地会话预览使用同一分支。
 - **Hermes** 无需 eBPF 也能采集轨迹。轨迹采集器以只读方式打开 `$HERMES_HOME/state.db`，把有效消息、
   推理内容、工具调用、工具结果和会话 Token 汇总转换为 ATIF v1.7，并持续读取 SQLite WAL 中已提交的
   更新。设置 `scan_dirs` 后，需显式包含 Hermes home 目录或 `state.db` 路径。

@@ -85,6 +85,12 @@ Anything else works too — add a rule, as described in
   (`$rewindTo`, `$patch`, `$set`) before converting, so a collected trajectory matches the
   conversation the CLI itself would resume; sub-agent transcripts nested under the parent session id
   are collected as sub-agent trajectories.
+- **Qwen Code** trajectories come from `~/.qwen/projects/<project>/chats/*.jsonl` and the
+  project's `subagents/<session>/agent-*.jsonl` files. `QWEN_RUNTIME_DIR` or `QWEN_HOME`
+  can select a different directory containing `projects`. For explicit `scan_dirs`, specify
+  `.qwen`, `.qwen/projects`, or the directory selected by the override. The collector replays
+  the active branch and uses the transcript's working directory for the project name. The local
+  session viewer uses that same branch for previews.
 - **Hermes** trajectories are also available without eBPF. The trajectory collector opens
   `$HERMES_HOME/state.db` read-only, converts active messages, reasoning, tool calls, tool results,
   and session Token totals to ATIF v1.7, and follows committed SQLite WAL updates. When `scan_dirs`
