@@ -455,6 +455,11 @@ tentative writes reports `no_savings` and rolls them back. Any region's Stash wr
 failure rolls back all tentative writes from the request, including successful writes
 from other regions, before the runtime reports the storage error.
 
+Mixed compression skips recognized HTML documents and browser snapshots, even
+when the corresponding compressor is disabled or the output comes from a file
+read. For example, `cat page.html` keeps JSON-LD scripts intact. A plain text
+report read from disk can still contain compressible JSON regions.
+
 Local region compression and reconstruction have been verified on finite samples.
 
 ## Environment variables
