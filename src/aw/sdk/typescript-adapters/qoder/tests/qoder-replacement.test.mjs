@@ -57,6 +57,22 @@ test("an explicit before-only bridge requires reinstallation before admitting a 
   assert.equal(bridge.lastError?.code, "qoder_bridge_reinstall_required");
 });
 
+test("replacement policy admits input and stops a denied tool before Post", async (t) => {
+  const f = await fixture(true, true);
+  t.after(() => f.close());
+  await f.configureReplacement();
+  const bridge = await f.bridge();
+  await f.attach();
+
+  const iterator = bridge.query({ prompt: "sensitive" })[Symbol.asyncIterator]();
+  assert.equal((await iterator.next()).value.type, "model");
+  await writeFile(f.root + "/deny", "");
+  assert((await iterator.next()).done);
+  assert.deepEqual(f.calls, ["input", "model", "denied"]);
+  assert.deepEqual(f.postOutputs, []);
+  await assert.rejects(observeResults(f.root), { code: "ENOENT" });
+});
+
 test("a preinstalled native wrapper uses the acknowledged Admission replacement routes", async (t) => {
   const f = await fixture();
   await f.configureReplacement();
