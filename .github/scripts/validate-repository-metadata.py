@@ -169,7 +169,11 @@ for index, component in enumerate(components):
         continue
 
     component_id = component["id"]
-    require(bool(re.fullmatch(r"[a-z0-9][a-z0-9-]*", component_id)), f"invalid component id: {component_id}")
+    require(
+        isinstance(component_id, str)
+        and bool(re.fullmatch(r"[a-z0-9][a-z0-9-]*", component_id)),
+        f"invalid component id: {component_id}",
+    )
     require(component["label"] == f"component:{component_id}", f"{component_id}: label must be component:{component_id}")
     require(isinstance(component["aliases"], list), f"{component_id}: aliases must be a list")
     aliases = component["aliases"] if isinstance(component["aliases"], list) else []
@@ -404,7 +408,7 @@ if not ci_job:
 else:
     ci_job_text = ci_job.group("body")
     ci_output_pairs = re.findall(
-        r'(?m)^\s*echo "([a-z0-9_]+)=\$([A-Z0-9_]+)"\s*>>\s*\$GITHUB_OUTPUT\s*$',
+        r'(?m)^\s*echo "([a-z0-9_]+)=\$([A-Z0-9_]+)"\s*>>\s*"?\$GITHUB_OUTPUT"?\s*$',
         ci_job_text,
     )
     ci_contracts = {
