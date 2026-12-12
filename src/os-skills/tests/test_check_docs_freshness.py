@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Regression tests for naive and offset-aware documentation timestamps."""
+
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+# Avoid putting bytecode into the shipped skill directory during CI discovery.
+sys.dont_write_bytecode = True
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "others" / "anolisa-guide" / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import check_docs
+
+
+NOW = datetime(2026, 10, 2, 12, tzinfo=timezone.utc)
+
+
+class FreshnessTimestampTests(unittest.TestCase):
+    def check_stamps(self, stamps):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            for index in range(13):
+                (folder / f"{index}.md").write_text(
+                    "**爬取时间**: " + stamps[index % len(stamps)], encoding="utf-8")
+            with patch.object(check_docs, "datetime", wraps=datetime) as clock:
+                clock.now.side_effect = lambda tz=None: (
+                    NOW.astimezone(tz)
+                    if tz is not None
+                    else NOW.astimezone().replace(tzinfo=None)
+                )
+                return check_docs.check_freshness(folder)
+
+    def test_recent_offset_timestamp(self):
+        for stamp in ("2026-10-02T12:00:00+00:00", "2026-10-02T20:00:00+08:00"):
+            with self.subTest(stamp=stamp):
+                self.assertIs(self.check_stamps([stamp])[0], True)
+
+    def test_old_offset_timestamp(self):
+        fresh, message = self.check_stamps(["2026-09-01T20:00:00+08:00"])
+        self.assertIs(fresh, False)
+        self.assertIn("文档过期", message)
+
+    def test_future_offset_timestamp_is_rejected(self):
+        fresh, message = self.check_stamps(
+            ["2026-10-02T20:00:00+08:00", "2026-10-02T20:00:01+08:00"]
+        )
+        self.assertIs(fresh, False)
+        self.assertIn("时间戳晚于当前时间", message)
+
+    def test_mixed_legacy_and_offset_timestamps(self):
+        legacy = datetime(2026, 9, 1, 12).strftime("%Y-%m-%d %H:%M:%S")
+        self.assertIs(self.check_stamps([legacy, "2026-10-02T12:00:00+00:00"])[0], True)
+
+    def test_legacy_parser_uses_local_time_not_an_assumed_utc(self):
+        naive = datetime(2026, 10, 2, 12)
+        with tempfile.TemporaryDirectory() as directory:
+            doc = Path(directory) / "legacy.md"
+            doc.write_text(
+                f"**爬取时间**: {naive:%Y-%m-%d %H:%M:%S}", encoding="utf-8"
+            )
+            parsed = check_docs.get_crawl_time(doc)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.tzinfo, timezone.utc)
+        self.assertEqual(parsed, naive.astimezone(timezone.utc))
+
+    def test_legacy_timestamps_keep_local_time_interpretation(self):
+        recent = (NOW - timedelta(minutes=1)).astimezone()
+        old = recent - timedelta(days=30)
+        self.assertIs(self.check_stamps([recent.strftime("%Y-%m-%d %H:%M:%S")])[0], True)
+        self.assertIs(self.check_stamps([old.strftime("%Y-%m-%d %H:%M:%S")])[0], False)
+
+
+if __name__ == "__main__":
+    unittest.main()
