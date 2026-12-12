@@ -39,7 +39,22 @@ def build_prompt(
     """Build a prompt for Docker-backed agents with problem context and instructions."""
     del agent_name
 
-    custom_prompt = load_custom_prompt(instance.instance_id, prompts_dir=prompts_dir) if use_per_case_prompt else None
+    if use_skill and use_per_case_prompt:
+        raise ValueError("use_skill and use_per_case_prompt are mutually exclusive")
+    if not container_name or any(ch.isspace() for ch in container_name) or "\x00" in container_name:
+        raise ValueError(f"container_name must be a non-empty string without whitespace: {container_name!r}")
+    work_dir_text = str(work_dir)
+    if not work_dir_text or any(ch in work_dir_text for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"work_dir must not contain newlines or NUL bytes: {work_dir!r}")
+
+    custom_prompt: str | None = None
+    if use_per_case_prompt:
+        custom_prompt = load_custom_prompt(instance.instance_id, prompts_dir=prompts_dir)
+        if not custom_prompt:
+            logger.warning(
+                "PER_CASE_PROMPT_SKIPPED instance=%s reason=prompt_missing_or_empty",
+                instance.instance_id,
+            )
     skill_instruction = ""
     if use_skill:
         if builtin_skill_available(skills_dir=skills_dir):

@@ -336,9 +336,11 @@ class OpenClawSandboxManager:
         self._headroom = headroom
         self._temperature = temperature
         self._seed = seed
+        self.sandbox_acquired = False
 
     def configure(self, spec: OpenClawSandboxSpec) -> None:
         """Write one sandbox agent entry for this profile and recreate that sandbox."""
+        self.sandbox_acquired = False
         spec.workspace_root.mkdir(parents=True, exist_ok=True)
         if not spec.testbed_dir.is_dir():
             raise RuntimeError(f"OpenClaw testbed bind source does not exist: {spec.testbed_dir}")
@@ -382,6 +384,7 @@ class OpenClawSandboxManager:
         self._write_config(config)
 
         self.remove_agent_containers(spec.agent_id)
+        self.sandbox_acquired = True
         self._check_agent_config(spec)
 
     def remove_agent_containers(self, agent_id: str) -> None:

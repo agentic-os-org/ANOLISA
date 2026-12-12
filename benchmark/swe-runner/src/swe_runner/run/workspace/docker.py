@@ -83,6 +83,8 @@ def prepare_workspace_from_image(
     pull_registry: str | None = None,
 ) -> Path:
     """Copy `/testbed` from a SWE-bench image into a host work directory."""
+    if not isinstance(instance_id, str) or not instance_id.strip():
+        raise ValueError("instance_id must be a non-empty string")
     target_dir = work_dir or _default_work_dir(instance_id)
     container_name = f"swe-prep-{_safe_docker_name(instance_id)}"
 
@@ -127,6 +129,8 @@ class DockerManager:
         pull_timeout: int = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
         pull_registry: str | None = None,
     ) -> None:
+        if not isinstance(instance_id, str) or not instance_id.strip():
+            raise ValueError("instance_id must be a non-empty string")
         self.image_name = image_name
         self.instance_id = instance_id
         self.work_dir = work_dir or _default_work_dir(instance_id)
