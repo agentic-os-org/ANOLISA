@@ -1,9 +1,8 @@
 """Regression tests for HTTP error and empty-content handling in crawl_docs.py.
 
 `crawl_docs.py` refreshes the local Markdown cache used by `anolisa-guide`
-(`check_docs.py` runs it and inspects its exit status). Uses only the
-Python standard library so `.github/workflows/os-skills-prebuilt-ci.yaml`
-can execute it without external packages.
+(`check_docs.py` runs it and inspects its exit status).
+Install tests/requirements.txt to exercise real HTML-to-Markdown conversion.
 """
 
 from __future__ import annotations
@@ -360,6 +359,29 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
         with mock.patch.object(self.crawl_docs.requests, "get", return_value=resp):
             self.assertEqual(self.crawl_docs.get_page_content("/zh/alinux/faq"), VALID_DOC_HTML)
 
+    def test_command_table_keeps_literal_pipes_inside_cells(self) -> None:
+        if not hasattr(self.crawl_docs.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        html_doc = (
+            '<div class="markdown-body"><table>'
+            '<tr><th>Command</th><th>A|B</th><th>Options</th></tr>'
+            '<tr><td>/config</td><td><a href="/help">one|two</a></td>'
+            r'<td><code>[auto|on|off]</code></td></tr>'
+            r'<tr><td>/mode</td><td>plain|text</td><td><code>x\|y</code></td></tr>'
+            '</table><pre><code>cat file | sort</code></pre></div>'
+        )
+        data = self.crawl_docs.extract_markdown(html_doc, "/zh/alinux/faq")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "commands.md"
+            self.crawl_docs.save_markdown_file(data, path)
+            content = path.read_text(encoding="utf-8")
+        self.assertIn(r"| Command | A\|B | Options |", content)
+        self.assertIn(r"[one\|two](https://help.aliyun.com/help)", content)
+        self.assertIn(r"`[auto\|on\|off]`", content)
+        self.assertIn(r"plain\|text", content)
+        self.assertIn(r"`x\|y`", content)
+        self.assertIn("cat file | sort", content)
+
     def test_extract_markdown_fails_closed_on_missing_or_empty_content(self) -> None:
         for label, html_doc in (
             ("missing_container", ERROR_502_HTML),
@@ -433,7 +455,9 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
         )
         converter = self.crawl_docs.markdownify
         render = converter.markdownify
-        with mock.patch.object(converter, "markdownify", wraps=render) as convert:
+        with mock.patch.object(
+            self.crawl_docs, "_convert_guide", wraps=self.crawl_docs._convert_guide
+        ) as convert:
             data = self.crawl_docs.extract_markdown(html_doc, "/zh/alinux/faq")
         # The dependency-free renderer can only check the converter input.
         self.assertEqual(convert.call_args.args[0].count("&lt;br&gt;"), 2)
