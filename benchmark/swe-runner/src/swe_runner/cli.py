@@ -27,6 +27,7 @@ from swe_runner.cli_commands import (
     evaluate_patches_command,
     run_instances_command,
 )
+from swe_runner.evaluation.service import PredictionIdentityError
 from swe_runner.run.execution.orchestrator import DuplicateInstanceError
 from swe_runner.trace_extraction import ExtractionError, SqliteUsageError, build_usage_report
 
@@ -208,6 +209,9 @@ def evaluate(
             namespace=namespace,
             verbose=verbose,
         )
+    except PredictionIdentityError as e:
+        console.print(f"Error: {e}", style="red", markup=False)
+        raise typer.Exit(code=1) from None
     except CommandUsageError as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(code=1) from None
