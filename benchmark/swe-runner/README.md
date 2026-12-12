@@ -399,6 +399,9 @@ the instance profile and then adds the required sandbox config.
 `evaluate` wraps the official SWE-bench evaluation flow. It reads `preds.json`
 and evaluates only instances with non-empty `model_patch` values.
 
+When `--subset` points to a local dataset, a relative path is resolved from
+the directory where you invoke the command, including when `--output` is elsewhere.
+
 Default evaluation:
 
 ```bash

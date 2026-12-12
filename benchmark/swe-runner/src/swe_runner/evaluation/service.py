@@ -221,7 +221,20 @@ def run_evaluation(
     # run/dataset.py passes custom subset paths straight through; the
     # evaluator must resolve the same way so a dataset the run command
     # accepts can also be evaluated.
-    dataset_name = get_dataset_name(subset) if subset in DATASET_MAPPING else subset
+    if subset in DATASET_MAPPING:
+        dataset_name = get_dataset_name(subset)
+    else:
+        # The harness runs inside output_dir. Anchor local inputs before that
+        # directory change while leaving Hugging Face repository IDs intact.
+        source = Path(subset)
+        # SWE-bench also treats these file suffixes as local when the file is
+        # missing. Do not let an unrelated file in output_dir fulfill the request.
+        is_local = (
+            source.exists()
+            or source.suffix in {".json", ".jsonl", ".parquet"}
+            or subset.startswith(("./", "../", f".{os.sep}", f"..{os.sep}"))
+        )
+        dataset_name = str(source.resolve()) if is_local else subset
 
     # swebench's entry point is not a stable API: 5.x dropped cache_level,
     # force_rebuild, clean and namespace, and passing any of them raises TypeError
