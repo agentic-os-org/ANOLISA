@@ -10,6 +10,7 @@ mod embedded_html;
 mod html;
 mod mixed_content;
 mod path_list;
+mod search_context;
 mod tabular;
 mod vcs_status;
 

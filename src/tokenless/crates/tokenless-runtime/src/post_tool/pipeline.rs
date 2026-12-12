@@ -20,6 +20,7 @@ use tokenless_protocol::{
 use super::arbitration::{ArbitrationInput, Verdict, decide};
 use super::content::detect;
 use super::mixed;
+use super::search_context;
 use super::stash_ledger::StashLedger;
 
 /// Default minimum character threshold before error outputs enter Level E2 compression.
@@ -84,7 +85,20 @@ impl PostToolPipeline {
             return run;
         }
         let before_tokens = estimate_tokens(&request.content) as u64;
-        let detected = detect(&request.content);
+        let mut detected = detect(&request.content);
+        // Context rows can outnumber matches. Keep specific classifications
+        // and the binary guard from the shared detector.
+        let context_search = config.search_path_sharing_enabled
+            && request.status == ToolResultStatus::Success
+            && request.content_origin == ContentOrigin::ApiResponse
+            && matches!(
+                detected,
+                ContentType::PlainText | ContentType::SearchResults
+            )
+            && search_context::recognizes(&request.content);
+        if context_search {
+            detected = ContentType::SearchResults;
+        }
         // The kill switch gates the wire label too: passthrough responses
         // carry the detected type, and strict parsers without a fallback
         // variant reject unknown values. Disabled means zero new wire values.
@@ -406,7 +420,12 @@ impl PostToolPipeline {
                 lossless_fallback: None,
             }
         } else if search_candidate {
-            let output = SearchResultsCompressor.compress(&request.content);
+            // A numeric dash pair in a path can look like context. A declined
+            // context view must not displace numbered matches or path lists.
+            let output = context_search
+                .then(|| search_context::compress(&request.content))
+                .flatten()
+                .or_else(|| SearchResultsCompressor.compress(&request.content));
             DomainCandidate {
                 operations: if output.is_some() {
                     vec![AppliedOperation::SearchPathSharing]

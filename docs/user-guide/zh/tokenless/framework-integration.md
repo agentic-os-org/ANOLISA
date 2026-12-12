@@ -76,6 +76,7 @@ Cosh-NG、Qoder、千问办公、Claude Code 和 OpenCode 各自的 PostTool 适
 | 来自命令输出的构建/测试/包管理日志 | 终端输出清理与常规进度缩减；每段省略都带有就地取回标记 |
 | 宿主支持文本替换时的 CSV/TSV 表格 | 仅在字符数和估算 Token 数同时减少时做保留全部单元格的整表压紧，否则透传；不写 Stash，无需恢复能力 |
 | 路径共享开启且宿主支持文本替换时，带行号的 API 搜索记录、已识别的原生 Shell 搜索，或非文件来源命令/API 结果中的纯路径列表 | 无损共享连续路径或目录前缀；保留全部已收到记录，无需 Stash 或恢复调用 |
+| 成功的带行号 API 上下文搜索，包括 Claude Code Grep 中使用 `-A`、`-B`、`-C` 或 `context` 的正文查询 | 每个 `File=` 标题下，`:行号:` 表示命中，`-行号-` 表示上下文，单独的 `--` 分组。Claude Code 只替换 `content`，计数和限制描述原始结果。可用 `TOKENLESS_SEARCH_PATH_SHARING_ENABLED=0` 关闭 |
 | 宿主支持文本替换时，来自命令输出或 shell 文件读取的完整 Git Diff（`git diff`、`git show`、`git log -p`、内联 `git format-patch`）及裸 unified `diff -u`/`diff -ru`（默认开启，`TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 关闭） | Stage 1 无需 Stash 无损剥离无歧义外围展示 ANSI（外围清理后仍含残余 SGR 的带色 Git Diff 整份原样透传）；恢复能力可用时，Stage 2 进一步清理全 hunk 一致的 Git `+` sign-split 并按 Hunk 裁剪未变更上下文，保留全部变更行与 Stash 原文恢复，收益过小的候选会被拒绝 |
 | 宿主支持文本替换时，来自命令输出（不含文件读取与错误态）的标准英文 `git status`（默认开启，`TOKENLESS_VCS_STATUS_ENABLED=0` 关闭并将 wire 标签回退为 `plain_text`） | Stage 1 无需 Stash 与恢复能力，无损剥离 ANSI SGR 展示码、CLI 用法提示与冗余尾提醒，将 `Staged:`/`Unstaged:` 压为单字母状态码并在严格缩小时对同目录 `>= 3` 个普通路径使用花括号共享（`dir/{a,b,c}`）；`--short`/`--porcelain`、非英文、`git status -v`、歧义路径与复合输出均原样透传 |
 | 宿主支持文本替换且 Stash 恢复可用时，来自命令输出或 API 响应（不含文件读取）的完整 HTML 文档；默认开启，`TOKENLESS_HTML_EXTRACTION_ENABLED=0` 关闭 | 主内容转写为 Markdown，视图头部写明移除计数；完整原文经 Stash 可取回，收益过小的候选会被拒绝 |

@@ -61,8 +61,8 @@ PreTool 使用与 `find` 相同的直接调用及内置 Wrapper 识别规则，�
 
 同一原生命令识别覆盖 `grep`、`rg` 的所有模式；`git grep`、`xargs grep` 和自定义 Wrapper
 前缀不在此识别范围。PostTool 复用该解析器识别 `command_output` 来源的搜索，
-与原生 `Grep` 工具一样，只调用 `SearchResultsCompressor`。统一入口识别带路径和行号的
-匹配记录及纯路径列表，格式识别和收益判断都保留在压缩器内部。关闭搜索压缩或没有候选时
+与原生 `Grep` 一样，只允许无损搜索路径共享。Runtime 识别带行号的 API 上下文列表，
+`SearchResultsCompressor` 处理普通带行号匹配和纯路径列表。关闭搜索压缩或没有候选时
 原样返回，即使设置 `force_json` 也不尝试其他领域压缩器。Qoder 原生 Bash Adapter 只替换
 字符串 `stdout`，即使它较短、为空或 `stderr` 更长。`stdout` 缺失或不是字符串时禁用替换。
 回填结果时保留其他所有字段。
@@ -158,12 +158,12 @@ SGR 清理后，pnpm 在原始行坐标上规划互不重叠的布局替换和�
 
 ## 搜索路径共享
 
-PostTool 在搜索路径共享已开启且支持文本替换时，将识别为 `search_results` 的内容交给
-`SearchResultsCompressor`。原生 `Grep` 和识别出的 Shell `grep`、`rg` 直接调用此压缩器，
-不要求内容检测先判为搜索结果。其他工具保留按内容派发：带行号记录要求 `api_response`
+搜索路径共享已开启且宿主支持文本替换时，PostTool 将原生 `Grep` 和识别出的 Shell
+`grep`、`rg` 直接交给搜索路径共享，不要求内容检测先判为搜索结果。
+其他工具保留按内容派发规则，带行号记录要求 `api_response`
 来源，纯路径列表也接受命令输出。
 成功的 `path:line:text` 列表至少包含三条记录，连续记录可以共享完整文件路径。
-行号、正文、顺序和换行保持字节可逆。输入契约不包含路径内的冒号和上下文列表；
+行号、正文、顺序和换行保持字节可逆。普通带行号记录的路径不能包含冒号。
 任意不支持的记录都会拒绝整份候选。字节数与估算 Token 均减少后，再经过现有 Runtime 仲裁。
 实际采用时操作为 `search_path_sharing`，Python SDK 对应 `AppliedOperation.SEARCH_PATH_SHARING`；
 恢复等级为 `lossless`，不写入 Stash。
@@ -201,11 +201,6 @@ PreTool 保留已识别的原生 `find` 调用，以便 PostTool 接收原生结
 查询透传，所有返回路径均可直接读取。这只是 fixture 覆盖情况，不是 Agent 整轮收益度量，
 也不是与 RTK Token 用量的比较。
 
-Claude Code Adapter 仅提取无上下文选项的原生 Grep `mode=content` 响应，将其文本槽声明为
-API 响应，再只替换原输出对象的 `content` 字段。包括宿主限额在内的其他元数据保持不变；
-完整性指保留收到的所有记录，不表示宿主裁剪前的全部可能命中。
-其他 Grep 模式和宿主保留既有路由。
-
 RTK 输出所有权会在执行完成后再次确认。PreTool 在 Runtime 数据目录的 `rtk-outcomes.db`
 原子保存原命令和实际执行的完整命令，并为每条改写后的 RTK 命令分配执行批次和序号，独立于统计开关。随包 RTK 记录
 输出字节是否改变；Token 估算持平或增加不能证明内容未变。PostTool 按 Agent、会话、工具调用
@@ -235,18 +230,35 @@ Rust 使用 `RuntimeConfig.search_path_sharing_enabled`；Python 使用
 自定义 `Grep` 工具的 JSON、表格和日志派发。全局压缩开关仍控制已开启域的 dry-run。
 整任务节省取决于工作负载；保留全部收到的字节并不保证后续工具调用更少或总 Token 用量更低。
 
-两种视图有意共用 `search_path_sharing`，以该操作表示优化类别并保持 Protocol v2 不变。
-统计和 `AppliedOperation.SEARCH_PATH_SHARING` 无法区分两种格式。此处描述的头部是内部
-渲染细节，不是带版本保证的 SDK 判别字段；没有导出公开解码器或稳定的头部常量。
-这些示例用于说明无损视图，不构成 SDK 程序化解码契约。
+三种视图共用 `search_path_sharing`，保持 Protocol v2 不变。
+统计和 `AppliedOperation.SEARCH_PATH_SHARING` 只能标识优化类别，无法区分三种格式。
+头部属于内部渲染细节。SDK 没有导出公开解码器或稳定的头部常量。
 
 带行号记录的视图以 `[Search results grouped by file; all received lines retained]` 开头。
 后续 `File=` 行包含 JSON 编码的路径；数据行必以 ASCII 数字和 `:` 开头，
 因此不可能被误认为文件头。还原时在每个数据行前拼接当前解码路径与 `:`，保留原始行尾；
 同一路径在非连续位置出现时会生成新的文件头。
 
-解包的 Grep 列表在统计中记作 `api_response`，而非 `file_content`，因为它是筛选后的工具响应，
-不是权威文件副本。按来源分组的历史查询因此存在版本边界。Core 将精确工具名 `Grep` 视为
+成功的 `api_response` 还支持带行号的上下文列表。Runtime 在检测窗口中检查完整行，
+再验证收到的每一行。路径须包含斜杠或点，首个冒号或 `-数字-` 标记 POSIX 路径的结束。
+每组内每段同路径记录都必须有带行号的命中。至少要有三条记录，包含命中和上下文。
+出现 ANSI 转义、NUL、无法解析的行、孤立分组或收益不足时放弃该视图。
+此时仍会由 `SearchResultsCompressor` 检查普通带行号匹配和纯路径列表。
+例如，`logs/2026-12-08/app.log:12:x` 中的日期也可能看起来像上下文标记。
+
+上下文视图的第一行为
+`[Search results with context; all received rows retained; File= prefixes : matches and - context rows; -- group break]`。
+`File="…"` 中是 JSON 引用的路径。把当前路径加在每条 `:行号:命中` 或
+`-行号-上下文` 之前，直到下一个文件标题。单独的 `--` 原样保留为分组分隔符。
+视图保留重复行、行号写法、LF 或 CRLF 换行及末行有无换行，无需 Stash。
+
+Claude Code Adapter 会提取原生 Grep `mode=content` 的正文，包括显式请求带行号
+内容并使用 `-A`、`-B`、`-C` 或 `context` 的查询。只替换 `content`。计数及限制字段
+描述原始结果。完整性覆盖宿主实际返回的全部记录，宿主可能已截断结果。
+这些筛选后的结果计入 `api_response`，旧版本曾计入 `file_content`。按来源比较历史统计时，
+请注意这一版本边界。其他模式、宿主、Shell 命令和文件读取沿用既有路由。
+
+Core 将精确工具名 `Grep` 视为
 仅适用搜索压缩的工具；即使搜索路径共享关闭，也不会转入 JSON、表格或日志压缩。SDK 调用者
 仅应对符合此搜索契约的工具使用该名称。
 

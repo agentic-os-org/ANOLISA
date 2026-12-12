@@ -270,7 +270,8 @@ Hook 校验版本与 Operation，并按宿主 Capability 应用 v2 Result
 `nl`、`less`、`more`、`bat`、打印范围的 `sed -n`，可带 `cd … &&` 前缀，不含管道、重定向或其他命令）
 改判为 `file_read`：其中的数据照常压缩，打印出的 HTML 页面视为可编辑源码而保持原样，
 且跳过新增的纯路径列表策略。`Grep` 工具及通过 `command` 识别出的原生 `grep`、`rg` 输出
-只允许进入无损的 Search Results 路径共享。格式识别由统一搜索压缩入口负责；关闭搜索压缩、
+只允许进入无损的 Search Results 路径共享。Runtime 优先识别 API 上下文列表，未生成该视图时仍由
+`SearchResultsCompressor` 检查普通带行号匹配和纯路径列表。关闭搜索压缩、
 格式不支持或无收益时原样返回，即使设置 `force_json` 也不会转入其他压缩器。
 纯路径列表按内容识别，允许非文件来源的命令或 API 结果，不依赖 `find` 或特定工具名。
 通过入口后按下表静态派发，每个领域各调用一次：
@@ -280,7 +281,7 @@ Hook 校验版本与 Operation，并按宿主 Capability 应用 v2 Result
 | `json`（含宿主强制 JSON 与包裹的结构化 JSON） | 无；字符串值中的 HTML 另需 HTML 转写开启、来源不是 `file_read`、Stash 与恢复路径可用 | `JsonCompressor`：Record Reduction、截断、Compact JSON、可选 TOON，以及字符串值中 HTML 的就地转写 | 启用 |
 | `build_log` | 来源为 `command_output` 或 `file_read` | `BuildLogCompressor`：SGR Cleanup、pnpm 无需恢复的布局压紧、Stack Trace 保护、可恢复 Progress Reduction | 启用 |
 | `tabular` | 宿主支持文本替换 | `TabularCompressor`：保留全部单元格的 CSV/TSV 压紧，无收益时原样返回，不写 Stash | 启用 |
-| `search_results` | 宿主支持文本替换；已识别 `Grep` 或 Shell 搜索直接交给压缩器；其他来源中，带行号记录要求 `api_response`，纯路径列表也允许 `command_output` | `SearchResultsCompressor`：连续记录共享完整路径，或全部路径共享目录前缀，无损且无需 Stash | 启用，`TOKENLESS_SEARCH_PATH_SHARING_ENABLED=false` 关闭 |
+| `search_results` | 宿主支持文本替换；已识别 `Grep` 或 Shell 搜索直接交给压缩器；其他来源中，带行号记录要求 `api_response`，纯路径列表也允许 `command_output` | `SearchResultsCompressor` 让连续记录共享完整路径或全部路径共享目录前缀。Runtime 内部的 `post_tool::search_context` 为成功的 API 上下文搜索保留 `:行号:` 命中、`-行号-` 上下文和单独的 `--` 分隔行。无损且无需 Stash | 启用，`TOKENLESS_SEARCH_PATH_SHARING_ENABLED=false` 关闭 |
 | `diff` | 来源为 `command_output` 或 `file_read`，宿主支持文本替换；Stage 1 按生成工具无损剥离无歧义外围 ANSI 帧且无需 Stash、不折叠文件（门槛 1 token；外围帧清理后仍含残余 SGR 的带色 Git Diff 整份原样透传），Stage 2 可恢复地清理外围帧、`commit`/`tag` 彩色 `--stat` 与全 hunk 一致的 Git `+` sign-split、裁剪非折叠段远端上下文并按单文件独立 Stash 折叠高体积低信噪文件段（非折叠段或折叠段头部若仍含残余 SGR 则整份原样透传），需 Stash 与恢复路径可用（单文件折叠门槛 32 token，整体门槛 16 token） | `DiffCompressor`（`vcs::diff`）：兼容普通 `git diff`、`git show`、`git log -p`、内联 `git format-patch`（含 `To:`/`Cc:`/`--base`，MIME `--attach` 与自定义非版本 `--signature` 透传）、`GIT binary patch`（校验 `literal`/`delta` base85 块，截断仍 fail-open）、`diff.suppressBlankEmpty=true` 与裸 `diff -u`/`diff -ru`，安全透传 `diff --cc`/`--combined`（含 `--combined-all-paths`）与子模块；Stage 1 保留正文内所有字面转义序列与合法二进制补丁且不产出半清理补丁，Stage 2 按代价裁剪非折叠段未修改上下文，并对 Tier-1 锁文件/生成代码/压缩资产（`>= 30` 行，排除 `.snap`/`.svg`/普通 `vendor/`）、`GIT binary patch`、顶部生成注释头声明文件（`new file` 或 `+1,` 起前 12 行注释匹配，`>= 80` 行）及超大整文件删除（`deleted file mode` 且 `> 150` 行）按单文件独立写 Stash 折叠（仅当非折叠段发生 Stage 2 变更时才写入仅含非折叠切片的顶部共享 Stash）；若仅最后一个 hunk 内容行缺少末尾换行，Stage 1 严格透传，Stage 2 仍可恢复压缩（连续保留末次改动至 EOF 尾部或折叠末尾符合条件文件，省略 `[End diff]`，带色 EOF 行须闭合 SGR 重置且改动正文非空）；错误路径 `FactInvariantGuard` 拒绝 Stage 2 时原子回滚全部 Stage 2 Stash 写入并优先回退至可用的 Stage 1 无损候选（否则返回原文） | 开启，`TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 关闭 |
 | `vcs_status` | 来源为 `command_output` 且非错误态，宿主支持文本替换；Stage 1 纯无损且无需 Stash 与恢复通路（门槛 1 token） | `VcsStatusCompressor`（`vcs::status`）：1 MiB 上限内按完整标准英文 `git status` 文法做单遍有界流式检测（超过 1 MiB 直接透传，防止复合输出抢占下游域），压缩阶段共用同一完整文法解析器（兼容 LF/CRLF、宿主 `.trimEnd()` 缺尾换行、固定列宽标签、`git add -N` 与 `color.status=always` ANSI 清理），剥离 `  (...)` 用法提示与冗余尾提醒，完整保留分支/detached HEAD/上游/rebase/merge/cherry-pick/revert/bisect/Submodule 注释/Stash 计数/枚举耗时提示及 `Unmerged paths` 英文冲突描述，`Staged:`/`Unstaged:` 压为单字母码（`M`/`A`/`D`/`R`/`C`/`T`）并在严格缩小时对同目录同状态 `>= 3` 个普通路径使用 `dir/{a,b,c}` 无损前缀共享；`--short`/`--porcelain`/非英文/`git status -v`/首尾空白路径/字面 `{...,...}` 路径/与紧凑表头或尾注同形路径/未识别行整体透传；关闭时 wire 标签回退 `plain_text` | 启用，`TOKENLESS_VCS_STATUS_ENABLED=0` 关闭 |
 | `html` | 来源不是 `file_read`，宿主支持文本替换，Stash 与恢复路径可用 | `HtmlExtractor`：只渲染主内容根（`<main>`、`role=main`、唯一的最外层 `<article>` 或 body），移除可枚举非内容元素（含表单控件、媒体嵌入、dialog）后转写为 Markdown，根外节点计数省略，嵌套超过 512 层不解析 | 启用，`TOKENLESS_HTML_EXTRACTION_ENABLED=false` 关闭 |

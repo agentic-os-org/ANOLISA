@@ -74,9 +74,9 @@ file-read policy.
 
 The same native-command recognition covers every `grep` and `rg` mode. `git grep`,
 `xargs grep`, and custom wrapper prefixes are outside this recognition. PostTool reuses
-that parser for `command_output` searches and routes them, like the native `Grep` tool, only to
-`SearchResultsCompressor`. Its unified entry recognizes numbered path matches and path lists;
-format recognition and savings checks stay inside the compressor. Disabled search compression
+that parser for `command_output` searches. Like native `Grep`, these results are eligible
+only for lossless search path sharing. The runtime recognizes numbered API context listings.
+`SearchResultsCompressor` handles ordinary numbered matches and path lists. Disabled sharing
 or no candidate returns the original, including with `force_json`, without trying another domain.
 Qoder's native Bash adapter replaces only a string `stdout`, even when it is short or empty or
 `stderr` is larger. A missing or non-string `stdout` disables replacement. Rewrapping preserves
@@ -200,13 +200,13 @@ See [pnpm output boundaries](../../../../docs/user-guide/en/tokenless/index.md#p
 
 ## Search path sharing
 
-PostTool routes native `Grep` and recognized shell `grep`/`rg` output directly through
-`SearchResultsCompressor` when search path sharing and text replacement are available.
+PostTool routes native `Grep` and recognized shell `grep`/`rg` output directly to search path
+sharing when it is enabled and the host supports text replacement.
 Other tools retain content-based routing: numbered records require `api_response` origin,
 and plain path lists also accept command output. Successful `path:line:text` listings with at least three records can share full
 paths across consecutive rows. Line numbers, row text, order and line endings remain byte-reversible.
-The input contract excludes colons in paths and context listings. Unsupported rows reject the whole
-candidate; byte length and estimated tokens must both decrease before normal Runtime arbitration.
+Plain numbered records exclude colons in paths. Every row must parse. Both the byte
+count and estimated tokens must decrease before normal Runtime arbitration.
 The applied operation is `search_path_sharing` (`AppliedOperation.SEARCH_PATH_SHARING` in the
 Python SDK), with `lossless` recoverability and no Stash writes.
 
@@ -268,11 +268,10 @@ The global compression switch still controls dry-run behavior for enabled domain
 Whole-task savings depend on the workload; preserving all received bytes does not guarantee
 fewer follow-up tool calls or lower total token use.
 
-Both views intentionally use `search_path_sharing` to identify the optimization family without
-changing Protocol v2. Statistics and `AppliedOperation.SEARCH_PATH_SHARING` cannot distinguish
-the two formats. The headers described here are internal rendering details, not versioned SDK
-discriminators; no public decoder or stable header constants are exported. These examples explain
-the lossless views rather than establishing a programmatic SDK decoding contract.
+All three views use `search_path_sharing` under Protocol v2. Statistics and
+`AppliedOperation.SEARCH_PATH_SHARING` identify the optimization family. They cannot
+distinguish the three formats. Headers are internal rendering details. The SDK exports
+no public decoder or stable header constants.
 
 The numbered-record view begins with `[Search results grouped by file; all received lines retained]`.
 Subsequent `File=` lines contain a JSON-encoded path;
@@ -280,13 +279,32 @@ data lines always begin with ASCII digits followed by `:`, so they cannot be mis
 headers. To reconstruct, prefix each data line with the decoded current path and `:` and retain
 its original line ending. Repeated nonconsecutive paths receive separate headers.
 
-The Claude Code adapter unwraps only native Grep `mode=content` responses without context options,
-declares that slot as API response text, and replaces only `content` in the original output object.
-It preserves host metadata, including any limits; completeness means all received rows, not all
-possible matches before host truncation. Other Grep modes and hosts keep their existing route.
-Unwrapped Grep listings are recorded as `api_response` in statistics, rather than `file_content`:
-they are filtered tool responses, not authoritative file copies. Historical origin-grouped queries
-therefore have a version boundary. Core treats the exact tool name `Grep` as a search-only tool:
+For successful `api_response` results, Runtime also recognizes numbered context
+listings. It probes complete rows inside the detection window, then checks every
+received row. The first colon or `-digits-` ends a POSIX path containing a slash
+or dot. Every file run in a group needs a numbered match. At least three records,
+including a match and a context row, are required. ANSI escapes, NULs, unparseable
+rows, orphan groups or insufficient savings disqualify this view. If it declines,
+`SearchResultsCompressor` still checks for ordinary numbered matches and path lists.
+For example, the date in `logs/2026-12-08/app.log:12:x` can resemble a context marker.
+
+The context view begins with
+`[Search results with context; all received rows retained; File= prefixes : matches and - context rows; -- group break]`.
+Read `File="…"` as a JSON-quoted path. Prepend that path to each `:number:match`
+or `-number-context` row until the next header. Keep standalone `--` lines as
+group breaks. The view preserves repeated rows, number spelling, LF or CRLF
+endings, and an absent final newline. It uses no Stash.
+
+The Claude Code adapter unwraps native Grep `mode=content` results, including
+explicit numbered content queries with `-A`, `-B`, `-C` or `context`. It replaces
+only `content`. Counts and limits describe the original result. The guarantee
+covers all rows received from the host, which may have truncated its result.
+These filtered results now count toward `api_response`. Earlier versions recorded
+the affected slots as `file_content`. Account for that boundary when comparing
+historical statistics by origin. Other modes, hosts, shell commands and file reads
+keep their existing routing.
+
+Core limits the exact tool name `Grep` to search compression. In particular,
 it cannot enter JSON, table, or log compressors, even when search path sharing is disabled. SDK
 callers should use that name only for this search contract.
 
