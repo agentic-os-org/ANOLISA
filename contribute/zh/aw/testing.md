@@ -117,6 +117,31 @@ python3 -B scripts/resident_container.py --candidate-sha "$(git rev-parse HEAD)"
 观察扫描进程进入后关闭原生 Query 或停止 App turn，核对 service 取消记录、扫描进程
 退出和零模型请求。nightly 矩阵要求两端报告均通过。
 
+## Python 工具回调延迟
+
+在 Linux 上准备 Python 3.11+ 和 AW 构建依赖。使用 Cargo 默认输出目录时，可从仓库根目录运行以下可选对照。
+
+```bash
+cd src/aw
+cargo build --locked --release -p aw-cli --bin aw
+AW_TEST_BINARY="$PWD/target/release/aw" PYTHONPATH=sdk/python/src \
+  python3 -B sdk/python/tests/tool_latency.py --warmup 5 --samples 50
+```
+
+`--warmup` 和 `--samples` 合计最多 64 轮。观察模式下，两条 SDK 路径每轮各触发一次调用前和调用后回调。
+64 轮共 256 次回调，达到共享 Scope 的记录上限。需要更多样本时请重新运行命令，确保每轮都包含审计开销。
+
+每轮以不同顺序调用同一个异步工具，分别直接调用、通过 `SourceSession.wrap_tool` 调用和通过 `ProfileSource` 调用。
+两条 SDK 路径共用一个已就绪的会话和本地 Service。工具使用内存中的测试夹具。
+计时从调用开始到结果交付结束，包含 SDK 事件计数、本地 RPC 和审计工作。
+启动、激活和日志核验单独进行。
+
+JSON 将无 Provider 的观察路径 `observe` 和执行改写的 `mutation` 分开报告。
+后者每次放行还会运行三个 Python stdio 操作。
+检查覆盖每次工具执行、前后回调、实际入参和交付结果。改写路径为两种 SDK 接入各检查一次拒绝。
+计数包含预热，`rounds_ns` 仅包含正式采样。`summary` 按最近秩法给出耗时以及各 SDK 路径与同轮直接调用之差的 p50、p95，单位为纳秒。
+请在同一机器上对照相同配置。结果仅适用于这一夹具，包含所选策略的开销。
+
 ## 应用持有的 SDK 包
 
 默认 gate 执行共享协议消费者、Node 生命周期／传输测试与离线包外 npm 安装。
