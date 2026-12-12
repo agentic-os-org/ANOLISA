@@ -795,7 +795,7 @@ export const AtifViewerPage: React.FC = () => {
 
   /** Step-level "🤖 Subagent trajectory" button: select the node in the graph above. */
   const navigateToSubagent = useCallback((ref: SubagentTrajectoryRef) => {
-    const target = tree ? findNodeByRef(tree, ref) : null;
+    const target = selectedNode ? findNodeByRef(selectedNode, ref) : null;
     if (target) {
       selectNode(target);
       graphRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -808,7 +808,7 @@ export const AtifViewerPage: React.FC = () => {
     } else {
       setError(t('atif.cannotResolveSub'));
     }
-  }, [tree, selectNode, t]);
+  }, [selectedNode, selectNode, t]);
 
   const toggleSection = useCallback((key: string) => {
     setExpandedSections(prev => {
