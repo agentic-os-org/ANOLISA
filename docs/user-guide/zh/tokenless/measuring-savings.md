@@ -313,6 +313,7 @@ SLS 是独立的外部采集通道，不是 AgentSight 读取本地统计的前�
 - Tokenless 只在目标文件已经存在时追加；不存在时静默跳过。
 - 文件由 ANOLISA SLS/Logtail 设施创建、轮转和删除。
 - SLS 记录只包含度量与标识，不包含压缩前后的原文。
+- 每条记录带 `tokenless.compression.mode`：输出压缩结果时为 `active`；输出原文、节省量只是预测值时为 `dry-run`。统计节省总量时应像 `stats summary` 一样排除 `dry-run` 记录。该字段出现之前写入的旧记录没有这个键，缺失时应按 `active` 处理，不要直接丢弃该行，以免少算历史节省量。
 - 当 Agent 宿主或 Adapter 向 Tokenless 的运行环境注入 W3C `traceparent` 时，记录还会带上 `tokenless.trace_id` 和 `tokenless.span_id`，AgentLoop 这类可观测后端因此可以把节省量归因到产生它的 trace。该变量不会被自动写入 —— OpenTelemetry 只在进程内 carrier 中保存 active span —— 因此启动方没有注入可用 trace context 时这两个字段不会出现。
 - 随包提供的 RTK 统计写入器只把 `rewrite-command` 记录写入本地 SQLite，不会调用 SLS Writer。
 
