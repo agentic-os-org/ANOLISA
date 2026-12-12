@@ -171,6 +171,17 @@ def test_l3_model_score_requires_matching_source_document(tmp_path):
         attach([row], [("l3", tmp_path)])
 
 
+def test_l3_conflicting_scenarios_in_one_document_are_refused(tmp_path):
+    path = data(tmp_path)["l3"]
+    doc = json.loads(path.read_text())
+    scenario = doc["scenarios"][0]
+    scenario["tokenless_retention"] = [1, 2]
+    doc["scenarios"].append(dict(scenario, tokenless_retention=[1, 1]))
+    save(path, doc)
+    with pytest.raises(ReportError, match="L3 .*1/2 .*1/1"):
+        combine(l3(path))
+
+
 def test_l3_different_source_runs_are_never_merged(tmp_path):
     first = data(tmp_path)["l3"]
     doc = json.loads(first.read_text())
@@ -313,6 +324,76 @@ def test_duplicate_l3_lifecycle_identity_is_refused(tmp_path):
     save(path.with_name("lifecycle.json"), {"rows": [row, row], "tokenless_mode": "recovery"})
     with pytest.raises(ReportError, match="重复"):
         l3(path)
+
+
+@pytest.mark.parametrize("layer, loader", [("l1", l1), ("l2", l2)])
+@pytest.mark.parametrize(
+    "scores",
+    [
+        ((1, 1), (0, 1)),
+        ((0, 1), (1, 1)),
+        ((1, 2), (1, 1)),
+        (None, (1, 1), (0, 1)),
+        ((1, 1), (1, 1)),
+        (None, (1, 1)),
+        ((1, 1), None),
+        (None, None),
+    ],
+)
+def test_duplicate_retention(tmp_path, layer, loader, scores, capsys):
+    from reportgen.__main__ import main
+
+    paths = []
+    for index, score in enumerate(scores):
+        row = {
+            "input": "private-payload",
+            "output": "short",
+            "tokens_before": 12,
+            "tokens_after": 6,
+            "latency_s": 0.01,
+        }
+        if layer == "l1":
+            row["case"] = {
+                "id": "s",
+                "domain": "json",
+                "mode": "default",
+                "input": row.pop("input"),
+            }
+            if score is not None:
+                row["facts"] = score
+            entry = row
+        else:
+            row["sample_id"] = "s"
+            if score is not None:
+                row.update(retention_passed=score[0], retention_total=score[1])
+            entry = {"side": "tokenless", "mode": "default", "category": "json", "row": row}
+        paths.append(save(tmp_path / f"round-{index}.json", {"rows": [entry]}))
+
+    out = tmp_path / "reports"
+    args = [arg for path in paths for arg in (f"--{layer}", str(path))] + ["--out", str(out)]
+    known = [score for score in scores if score is not None]
+    if len(set(known)) > 1:
+        counts = " 与 ".join(f"{passed}/{total}" for passed, total in known)
+        with pytest.raises(
+            ReportError, match=f"{layer.upper()} 同一测量的重要信息检查计数不一致：{counts}"
+        ):
+            generate(parser().parse_args(args))
+        assert not out.exists()
+        out.mkdir()
+        targets = [out / name for name in ("tokenless-report_zh.md", "comparison-report_zh.md")]
+        for target in targets:
+            target.write_bytes(b"previous")
+        assert main(args) == 2
+        assert "private-payload" not in capsys.readouterr().err
+        assert all(target.read_bytes() == b"previous" for target in targets)
+    else:
+        (merged,) = combine(loader(paths[0]) + loader(paths[1]))
+        assert merged.latency_ms == [10, 10]
+        assert merged.facts == ((1, 1) if (1, 1) in scores else None)
+        documents = generate(parser().parse_args(args))
+        assert len(documents) == 2
+        for text in documents.values():
+            assert ("| 1/1 |" in text) == ((1, 1) in scores)
 
 
 def test_l2_same_payload_with_distinct_commands_does_not_combine_latencies(tmp_path):

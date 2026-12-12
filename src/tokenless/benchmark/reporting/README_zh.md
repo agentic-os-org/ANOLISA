@@ -36,9 +36,9 @@ python3 -m reportgen --l3 <scenario-report.json> --llm l3=<model-results-directo
 
 | 层 | 输入 | 边界 |
 |---|---|---|
-| L1 | 当前 `compression_rate --json` 的 canonical 汇总；可选逐行 component_cases、component_domains 或 Headroom 单组件 JSON | 历史字节估算只在源汇总表展示，不反推逐行实测、独立 N 或账单；逐行尝试结果仍不是生产终态。 |
-| L2 | 当前 report.json 的类别汇总，或 measurements.json schema 1/2（schema 2 支持 text_store 文本引用） | 汇总表按类别展示重要信息检查通过数与检查总数，不反推逐行样本。逐行输入按相同处理条件合并重复计时，不同 RTK 命令保持独立。 |
-| L3 | 含场景的 report.json，以及可选同目录 lifecycle.json | 源文档指纹隔离不同运行；过程文件提供实际输入/输出身份与模式。只有确认非空字符串入口数组才算适用；gap 行保留 Token 计量但不发布节省率、事实或模型成绩。缺过程文件不能绑定模型成绩；共享参考计时明确标注。 |
+| L1 | 当前 `compression_rate --json` 的 canonical 汇总；可选逐行 component_cases、component_domains 或 Headroom 单组件 JSON | 历史字节估算只在源汇总表展示，不反推逐行实测、独立 N 或账单；逐行尝试结果仍不是生产终态。同一测量的已知保留检查结果只计一次。若结果冲突，生成器会在写入两份报告前停止。 |
+| L2 | 当前 report.json 的类别汇总，或 measurements.json schema 1/2（schema 2 支持 text_store 文本引用） | 汇总表按类别展示重要信息检查通过数与检查总数，不反推逐行样本。逐行输入按相同处理条件合并重复计时，不同 RTK 命令保持独立。同一测量的已知保留检查结果只计一次。若结果冲突，生成器会在写入两份报告前停止。 |
+| L3 | 含场景的 report.json，以及可选同目录 lifecycle.json | 源文档指纹隔离不同运行；过程文件提供实际输入/输出身份与模式。只有确认非空字符串入口数组才算适用；gap 行保留 Token 计量但不发布节省率、事实或模型成绩。缺过程文件不能绑定模型成绩；共享参考计时明确标注。同一文档内重复场景的保留检查计数冲突时停止生成报告。 |
 | L4 | 含 out/repeat-N/arm-X 和可选 eval/ 的根目录，或含这些结构的逐机采集目录 | 选定任务、补丁指纹和唯一评分证据决定已解决数。缺生产运行标识必须明示：元数据原始字节摘要仅定位输入窗口，不是稳定运行身份；累计运行和重复观察可见，非法记录 ID 被拒绝。缺评分保留未评分，无补丁任务保留在分母中。 |
 
 此 PR 可以独立读取当前生产端的汇总格式；逐行格式是可选的，需要能输出对应格式的
