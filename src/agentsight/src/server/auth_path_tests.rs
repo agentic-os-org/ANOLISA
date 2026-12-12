@@ -57,17 +57,30 @@ async fn workspace_snapshot_routes_require_credentials_on_loopback() {
         (Ipv4Addr::LOCALHOST, StatusCode::NO_CONTENT),
         (Ipv4Addr::new(192, 0, 2, 1), StatusCode::UNAUTHORIZED),
     ] {
-        let response = awtest::call_service(
-            &app,
-            awtest::TestRequest::default()
-                .method(actix_web::http::Method::HEAD)
-                .uri("/api/ws-ckpt/session/fixture/snapshots")
-                .peer_addr(SocketAddr::new(IpAddr::V4(ip), 12345))
-                .to_request(),
-        )
-        .await;
-        assert_eq!(response.status(), expected);
+        for kind in ["session", "conversation", "trajectory"] {
+            let uri = format!("/api/ws-ckpt/{kind}/fixture/snapshots");
+            let response = awtest::call_service(
+                &app,
+                awtest::TestRequest::default()
+                    .method(actix_web::http::Method::HEAD)
+                    .uri(&uri)
+                    .peer_addr(SocketAddr::new(IpAddr::V4(ip), 12345))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(response.status(), expected, "HEAD {uri} from {ip}");
+        }
     }
+    let literal_placeholder = awtest::call_service(
+        &app,
+        awtest::TestRequest::default()
+            .method(actix_web::http::Method::HEAD)
+            .uri("/api/ws-ckpt/%7Bkind%7D/fixture/snapshots")
+            .peer_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(literal_placeholder.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[actix_web::test]
