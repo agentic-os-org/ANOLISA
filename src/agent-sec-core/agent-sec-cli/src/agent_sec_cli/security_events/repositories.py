@@ -114,12 +114,13 @@ class SecurityEventRepository:
         since: str | None = None,
         until: str | None = None,
         verdict: str | None = None,
-        limit: int = 1000,
+        limit: int | None = 1000,
         offset: int = 0,
     ) -> list[SecurityEvent]:
         """Query security events with optional filters.
 
-        All filters, including verdict, are applied in SQL.
+        All filters, including verdict, are applied in SQL. A None limit
+        reads all decodable matches from a single cursor.
         """
         conditions = self._build_filters(
             event_type=event_type,
@@ -151,18 +152,18 @@ class SecurityEventRepository:
 
         try:
             with session_factory() as session:
-                records = list(session.scalars(stmt).all())
+                records = session.scalars(stmt)
+                if limit is None:
+                    records = records.yield_per(10000)
+                events: list[SecurityEvent] = []
+                for record in records:
+                    event = self._record_to_event(record)
+                    if event is not None:
+                        events.append(event)
+                return events
         except SQLAlchemyError:
             self._store.dispose()
             return []
-
-        events: list[SecurityEvent] = []
-        for record in records:
-            event = self._record_to_event(record)
-            if event is not None:
-                events.append(event)
-
-        return events
 
     def get(self, event_id: str) -> SecurityEvent | None:
         """Return one security event by id."""
