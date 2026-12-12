@@ -532,7 +532,11 @@ export class BtrfsManager {
       // Fields live under item.meta in the current CLI format;
       // fall back to top-level for backward compatibility.
       const meta = (item.meta ?? {}) as Record<string, unknown>;
+      const missing = meta.missing ?? item.missing;
+      const pinned = meta.pinned ?? item.pinned;
       return {
+        missing: typeof missing === "boolean" ? missing : undefined,
+        pinned: typeof pinned === "boolean" ? pinned : undefined,
         snapshot: String(item.snapshot ?? item.id ?? ""),
         message: (meta.message ?? item.message) ? String(meta.message ?? item.message) : undefined,
         metadata: (meta.metadata ?? item.metadata) as Record<string, unknown> | undefined,

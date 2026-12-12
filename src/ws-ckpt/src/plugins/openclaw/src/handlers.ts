@@ -226,10 +226,13 @@ export async function handleListCheckpoints(): Promise<{
         isError: false,
       };
     }
-    const header = ["ID", "Created At", "Message", "Metadata", "Detail"];
+    const flag = (value?: boolean) => value === undefined ? "?" : value ? "yes" : "no";
+    const header = ["ID", "Created At", "Missing", "Pinned", "Message", "Metadata", "Detail"];
     const rows = checkpoints.map((cp) => [
       cp.snapshot,
       cp.createdAt,
+      flag(cp.missing),
+      flag(cp.pinned),
       cp.message ?? "",
       cp.metadata ? JSON.stringify(cp.metadata) : "",
       cp.detail === "summary"

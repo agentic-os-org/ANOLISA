@@ -246,6 +246,25 @@ describe("handlers — validation", () => {
     expect(r.text).toContain("page two failed");
   });
 
+  it.each(["full", "summary"])("shows snapshot state in %s rows", async (detail) => {
+    const base = { createdAt: "today", detail, omittedFields: ["message"] };
+    mockManager.listCheckpoints.mockResolvedValue([
+      { ...base, snapshot: "plain", missing: false, pinned: false },
+      { ...base, snapshot: "lost", missing: true, pinned: false },
+      { ...base, snapshot: "keep", missing: false, pinned: true },
+      { ...base, snapshot: "both", missing: true, pinned: true },
+      { ...base, snapshot: "old" },
+    ]);
+    const { text } = await handleListCheckpoints();
+    expect(text).toMatch(/Missing +Pinned/);
+    expect(text).toMatch(/^plain +today +no +no/m);
+    expect(text).toMatch(/^lost +today +yes +no/m);
+    expect(text).toMatch(/^keep +today +no +yes/m);
+    expect(text).toMatch(/^both +today +yes +yes/m);
+    expect(text).toMatch(/^old +today +\? +\?/m);
+    if (detail === "summary") expect(text).toContain("summary (omitted: message)");
+  });
+
   it("handleListCheckpoints with data", async () => {
     mockManager.listCheckpoints.mockResolvedValue([
       { snapshot: "s1", createdAt: "2024-01-01T00:00:00Z", message: "first" },
