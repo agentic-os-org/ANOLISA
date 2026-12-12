@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
@@ -58,6 +59,25 @@ class ChatLogsTestCase(unittest.TestCase):
 
 
 class TestMalformedEntries(ChatLogsTestCase):
+    @mock.patch.dict("os.environ", PYTHONINTMAXSTRDIGITS="4300")
+    def test_json_decoder_limits_do_not_hide_valid_calls(self) -> None:
+        cases = {
+            "integer": '{"n":' + "9" * 4301 + "}",
+            "nesting": "[" * 2000 + "]" * 2000,
+        }
+        for case, line in cases.items():
+            with self.subTest(case=case):
+                self.write_log(
+                    [event([skill_call("alpha")]), line, event([skill_call("beta")])]
+                )
+                proc = self.run_cli("--all-tools")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, "")
+                self.assertIn("2 tool calls total", proc.stdout)
+                self.assertIn("alpha: 1", proc.stdout)
+                self.assertIn("beta: 1", proc.stdout)
+                self.assertIn("Total skill invocations: 2", proc.stdout)
+
     def test_non_utf8_records_are_skipped(self):
         valid = [
             event([skill_call("alpha")]).encode("utf-8"),

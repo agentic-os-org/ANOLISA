@@ -185,6 +185,33 @@ class TestDateBuckets(SessionLogsTestCase):
 
 
 class TestLogDecoding(SessionLogsTestCase):
+    @mock.patch.dict("os.environ", PYTHONINTMAXSTRDIGITS="4300")
+    def test_json_decoder_limits_do_not_hide_valid_calls(self) -> None:
+        cases = {
+            "integer": '{"n":' + "9" * 4301 + "}",
+            "nesting": "[" * 2000 + "]" * 2000,
+        }
+        for case, line in cases.items():
+            with self.subTest(case=case):
+                output = self.logs_dir / f"usage-{case}.json"
+                self.write_log(
+                    [
+                        tool_call("cat /skills/alpha/SKILL.md"),
+                        line,
+                        tool_call("cat /skills/beta/SKILL.md"),
+                    ]
+                )
+                proc = self.run_cli("--mode", "all", "--output", str(output))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, "")
+                self.assertIn("Total skill calls: 2", proc.stdout)
+                report = json.loads(output.read_text(encoding="utf-8"))
+                counts = {"alpha": 1, "beta": 1}
+                self.assertEqual(report["by_agent"], {"agent-1": counts})
+                self.assertEqual(report["by_date"], {"2026-01-01": counts})
+                self.assertEqual(len(report["by_session"]), 1)
+                self.assertEqual(report["by_session"][0]["skills"], counts)
+
     def test_non_utf8_records_are_skipped(self):
         workspace = self.logs_dir / "workspace-é"
         (workspace / "skills" / "web").mkdir(parents=True)
