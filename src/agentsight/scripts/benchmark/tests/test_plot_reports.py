@@ -249,6 +249,25 @@ def render_ab(
     return output.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("value", [True, False, float("nan"), float("inf"), -float("inf"), 10**400])
+def test_ab_invalid_accuracy_is_missing(value: object) -> None:
+    import plot_ab_comparison as ab
+
+    key = "token_accuracy"
+    run = {"summary": {}, "resources": {}, "report": {key: value}}
+    accuracy = ab.run_value(run, key)
+    assert ab.format_metric(key, accuracy) == "—"
+    assert ab.delta_and_verdict(key, 0.9, accuracy) == ("—", "N/A")
+
+
+def test_ab_finite_measurements_keep_existing_verdicts() -> None:
+    import plot_ab_comparison as ab
+
+    assert ab.number(0) == 0.0
+    assert ab.number(-0.5) == -0.5
+    assert ab.delta_and_verdict("qps", 100, 102) == ("+2.0%", "持平")
+
+
 def test_ab_draws_ci_gate_lines(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
