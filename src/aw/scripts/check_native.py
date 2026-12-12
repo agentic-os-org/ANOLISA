@@ -41,6 +41,7 @@ def load(root: Path) -> dict:
             validate_pin(row["qoder_cli"])
         if agent == "qoder":
             validate_pin(row.get("qoder_reload_cli", {}))
+            validate_pin(row.get("qoder_compact_cli", {}))
             reload = [case for case in row.get("cases", []) if case["name"] == "runtime-reload"]
             expected = [
                 "{python}", "crates/aw-cli/tests/fixtures/qoder/reload.py",

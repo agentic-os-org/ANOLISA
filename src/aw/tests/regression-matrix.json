@@ -1321,6 +1321,10 @@
       "target": "aw-service/lib/aw_service",
       "test": "runtime::registration::tests::lifecycle::semantic_lifecycle_dispatch_retains_actual_reasons_and_scope_identity"
     },
+    "qoder-pre-compact": {
+      "target": "aw-cli/test/launcher",
+      "test": "qoder_version::pre_compact_dispatches_once_without_a_synthetic_turn"
+    },
     "qoder-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "qoder::tests::session_callbacks_keep_native_end_reason"
@@ -1962,6 +1966,7 @@
         "service-expired-capacity",
         "service-expired-native-cleanup",
         "service-expired-handoff",
+        "qoder-pre-compact",
         "qoder-lifecycle-hooks"
       ],
       "security": [

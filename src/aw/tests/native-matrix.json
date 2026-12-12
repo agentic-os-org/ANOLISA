@@ -5961,6 +5961,51 @@
               }
             }
           ]
+        },
+        {
+          "name": "tui-compaction",
+          "argv": [
+            "{python}",
+            "crates/aw-cli/tests/fixtures/qoder/compaction.py",
+            "--bin",
+            "{bin}",
+            "--agent-bin",
+            "{qoder}",
+            "--output",
+            "{output}/tui-compaction"
+          ],
+          "timeout_seconds": 420,
+          "report": "json",
+          "results": [
+            {
+              "file": "fixtures/tui-compaction/results.json",
+              "cases": {
+                "at": "cases",
+                "key": "native_version",
+                "names": [
+                  "1.1.64",
+                  "1.1.91"
+                ],
+                "values": {
+                  "deliveries": 2,
+                  "trigger": "manual",
+                  "shared_attempt": true,
+                  "native_hooks": [
+                    "Stop",
+                    "PreCompact",
+                    "PostCompact"
+                  ],
+                  "runtime_removed": true
+                }
+              }
+            },
+            {
+              "file": "fixtures/tui-compaction/cleanup.json",
+              "values": {
+                "passed": true
+              }
+            }
+          ]
         }
       ],
       "qoder_cli": {
@@ -5976,7 +6021,7 @@
           }
         }
       },
-      "boundary": "Pinned Qoder 1.1.64 print-mode sec-core allow, scan denial, backend error and timeout blocking with its hosted Performance model and QODER_PERSONAL_ACCESS_TOKEN. A separate checksummed 1.1.73 TUI lane requires a native startup handshake and default/add/remove idle policy activation before dispatch, retaining the same process. Full TUI tool-turn lifecycle/replacement adoption remains a separate acceptance boundary. Native attach separately starts the 1.1.73 TUI in an isolated Ubuntu container, requires ConfigChange adoption before input, and verifies a hosted first-tool denial, ownership-aware detach and reattachment in the same process. Attachment acceptance also holds a native tool Hook during busy detach rejection and applies a same-file idle update before the next hosted tool executes. Preinstalled startup Hooks also register native print processes without aw run; pinned 1.1.73 submission denial, callback failure handling and owner/asset cleanup are verified before any model turn. Same-call replace_input is covered by the shared service regression; native adopter cases verify revised arguments without granting approval. Separate manual hosted command-Hook checks outside the nightly suite on CLI 1.1.64 and 1.1.91 observed native print PermissionRequest allow and deny. On 1.1.91 the prompt callback omitted tool_use_id, both callbacks rounded numeric input, and subsequent Bash calls reported the initial cwd. A PreToolUse timeout returned control to native permissions. The standalone adapter admits neither permission.request nor tool.before / ask.",
+      "boundary": "Pinned Qoder 1.1.64 print-mode sec-core allow, scan denial, backend error and timeout blocking with its hosted Performance model and QODER_PERSONAL_ACCESS_TOKEN. Fixed-policy 1.1.64 and 1.1.91 TUI sessions run /compact after a hosted turn. Both Providers must receive the same metadata-only attempt and native PostCompact must follow despite the first observer failing. A separate checksummed 1.1.73 TUI lane requires a native startup handshake and default/add/remove idle policy activation before dispatch, retaining the same process. Full TUI tool-turn lifecycle/replacement adoption remains a separate acceptance boundary. Native attach separately starts the 1.1.73 TUI in an isolated Ubuntu container, requires ConfigChange adoption before input, and verifies a hosted first-tool denial, ownership-aware detach and reattachment in the same process. Attachment acceptance also holds a native tool Hook during busy detach rejection and applies a same-file idle update before the next hosted tool executes. Preinstalled startup Hooks also register native print processes without aw run; pinned 1.1.73 submission denial, callback failure handling and owner/asset cleanup are verified before any model turn. Same-call replace_input is covered by the shared service regression; native adopter cases verify revised arguments without granting approval. Separate manual hosted command-Hook checks outside the nightly suite on CLI 1.1.64 and 1.1.91 observed native print PermissionRequest allow and deny. On 1.1.91 the prompt callback omitted tool_use_id, both callbacks rounded numeric input, and subsequent Bash calls reported the initial cwd. A PreToolUse timeout returned control to native permissions. The standalone adapter admits neither permission.request nor tool.before / ask.",
       "container": "ubuntu:24.04@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac",
       "qoder_reload_cli": {
         "version": "1.1.73",
@@ -5988,6 +6033,19 @@
           "aarch64": {
             "url": "https://qoder-ide.oss-accelerate.aliyuncs.com/qodercli/releases/1.1.73/qodercli-linux-arm64.tar.gz",
             "sha256": "aed01a40653c116bfd9a0bbf10e1c015e7fd7d2697512afe69d501e235aa6402"
+          }
+        }
+      },
+      "qoder_compact_cli": {
+        "version": "1.1.91",
+        "downloads": {
+          "x86_64": {
+            "url": "https://qoder-ide.oss-accelerate.aliyuncs.com/qodercli/releases/1.1.91/qodercli-linux-x64.tar.gz",
+            "sha256": "ec54d48de13a14fb703d33bc2caf228cb6e275e2f63019dc81fb4837bb27958d"
+          },
+          "aarch64": {
+            "url": "https://qoder-ide.oss-accelerate.aliyuncs.com/qodercli/releases/1.1.91/qodercli-linux-arm64.tar.gz",
+            "sha256": "16c76174c86208f36c6948aeaec244880dfa7a8b4acc6c8f3d182da27fd3cdb3"
           }
         }
       }
