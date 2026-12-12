@@ -334,9 +334,13 @@ def load_reports(report_dir: str) -> dict:
                 report = json.load(f)
             if not isinstance(report, dict):
                 continue
-            trace_file = report.get("trace_file", "")
-            if trace_file:
-                reports[trace_file] = report
+            if "trace_file" not in report:
+                continue
+            trace_file = report["trace_file"]
+            if not isinstance(trace_file, str) or not trace_file.strip():
+                print(f"Skipping {rp}: invalid trace_file", file=sys.stderr)
+                continue
+            reports[trace_file] = report
         except (json.JSONDecodeError, KeyError):
             continue
     return reports
