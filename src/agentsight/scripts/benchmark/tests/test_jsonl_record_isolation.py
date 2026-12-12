@@ -124,3 +124,13 @@ def test_corrupt_compression_container_is_not_silently_accepted(tmp_path: Path) 
     path.write_bytes(b"this is not gzip")
     with pytest.raises(gzip.BadGzipFile):
         list(validate_results.json_lines(path))
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_decoder_depth_limit_preserves_neighboring_requests(tmp_path, compressed, caplog):
+    depth = max(12000, sys.getrecursionlimit() + 100)
+    record = b'{"data":' + b"[" * depth + b"0" + b"]" * depth + b"}\n"
+    payload = point(0) + record + point(2)
+    path = artifact(tmp_path / "requests.jsonl", compressed, payload)
+    assert validate_results.load_expected(path) == ({"bench-0", "bench-2"}, {"bench-0", "bench-2"})
+    assert "Skipped 1 malformed JSONL" in caplog.text
