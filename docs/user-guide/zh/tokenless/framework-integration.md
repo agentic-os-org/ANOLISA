@@ -535,6 +535,10 @@ SQLite 是否已经结束事务；若无法完成清理，须先重新打开 Plu
 
 ### Hermes
 
+独立脚本的 `HERMES_BIN` 可设为 `PATH` 中的可执行命令名或可执行文件路径。
+当前目录不在 `PATH` 中时，请用 `./name` 指定本地文件。检测、安装和卸载时保持
+该值一致。设置 `ANOLISA_DRY_RUN=1` 可预览安装或卸载操作，不会调用 hermes CLI。
+
 Plugin 在 Hermes 新会话中生效。重启 Hermes 后可执行返回 JSON 或长文本命令的工具任务验证结果
 替换；PreTool RTK 阻止后重试改写默认关闭，仅当设置环境变量 `TOKENLESS_HERMES_PRETOOL_RTK=1`
 时开启。当裸 `tokenless` 能从 Shell 的 `PATH` 解析时，Marker
@@ -617,6 +621,10 @@ anolisa adapter enable tokenless opencode
 Extension 在新的 Qwen Code 会话中加载。重启后执行一次工具调用验证。
 
 ### QwenPaw
+
+独立脚本的 `QWENPAW_BIN` 可设为 `PATH` 中的可执行命令名或可执行文件路径。
+当前目录不在 `PATH` 中时，请用 `./name` 指定本地文件。检测、安装和卸载时保持
+该值一致。设置 `ANOLISA_DRY_RUN=1` 可预览安装或卸载操作，不会调用 qwenpaw CLI。
 
 该 Adapter 是一个 QwenPaw Plugin：`anolisa adapter enable tokenless qwenpaw` 和自带的安装脚本都会执行
 `qwenpaw plugin install <bundle> --force`，由 QwenPaw 把插件复制到 `<工作目录>/plugins/tokenless/`，

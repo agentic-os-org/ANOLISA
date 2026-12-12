@@ -135,8 +135,10 @@ hermes_cli_usable() {
 
 echo "[${COMPONENT}] Uninstalling ${AGENT} plugin..."
 
-if [ -z "$HERMES_BIN" ]; then
-    HERMES_BIN="$(command -v hermes 2>/dev/null || true)"
+# Bare names must resolve to external files on PATH, even for defaults.
+# type -P ignores shell functions and builtins; explicit paths stay literal.
+if [[ "$HERMES_BIN" != */* ]]; then
+    HERMES_BIN="$(type -P -- "${HERMES_BIN:-hermes}" 2>/dev/null || true)"
 fi
 
 if [ "$DRY_RUN" = "1" ]; then

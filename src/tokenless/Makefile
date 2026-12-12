@@ -244,8 +244,12 @@ test-hooks: test-hook-scripts
 # `test-integration` for the same reason test-hook-scripts does: that is the
 # target the Test tokenless job already calls, so the suite reaches CI with no
 # workflow edit and no new setup.
+# The Python CLI override suite checks Hermes and QwenPaw PATH lookup using
+# local stubs, install previews and a Hermes removal preview. It needs no
+# Python interpreter, network access or installed agent.
 test-detect-scripts:
 	@echo "==> Testing tokenless adapter detectors (no external dependencies)..."
+	bash tests/test-python-cli-overrides.sh
 	bash tests/test-detect-unset-home.sh
 
 test-claude-code-detect:
