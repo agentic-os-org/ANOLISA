@@ -104,7 +104,7 @@ def parse_schedules_update(value: str, current: List[str]) -> tuple[Optional[Lis
     if len(sub_val) >= 2 and sub_val[0] == sub_val[-1] and sub_val[0] in ('"', "'"):
         sub_val = sub_val[1:-1]
 
-    result = list(current)
+    result = list(dict.fromkeys(current))
     if sub_action == "add":
         if not sub_val:
             return None, "add requires a cron expression"
@@ -127,7 +127,7 @@ def parse_schedules_update(value: str, current: List[str]) -> tuple[Optional[Lis
             for e in parsed:
                 if not validate_cron_expr(str(e)):
                     return None, f'Invalid cron expression in array: "{e}"'
-            result = [str(e) for e in parsed]
+            result = list(dict.fromkeys(map(str, parsed)))
         except (ValueError, _json.JSONDecodeError):
             return None, "set requires a JSON array, e.g. '[\"0 * * * *\"]'"
     else:

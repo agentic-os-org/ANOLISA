@@ -53,6 +53,14 @@ class TestValidateCronExpr:
 
 
 class TestParseSchedulesUpdate:
+    def test_exact_duplicates_keep_first_position_and_remove_once(self) -> None:
+        a, b = "0 * * * *", "5 4 * * *"
+        old = [a, b, a]
+        assert parse_schedules_update(f'set ["{a}","{b}","{a}"]', []) == ([a, b], None)
+        assert parse_schedules_update(f"remove {a}", old) == ([b], None)
+        assert parse_schedules_update(f"add {b}", old) == ([a, b], None)
+        assert old == [a, b, a]
+
     def test_add_valid(self):
         result, err = parse_schedules_update('add "0 * * * *"', [])
         assert err is None
