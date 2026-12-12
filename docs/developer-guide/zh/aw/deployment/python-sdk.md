@@ -27,7 +27,7 @@ AW 应与语言包采用同一候选源码版本构建。未提供 `aw-sdk/v1` �
 ## 自研 Python Agent 零适配接入（`aw_sdk.sources`）
 
 仅安装核心包 `anolisa-aw-sdk`，在 `aw.yaml` 中配置 `adapter: sdk` 目标 `app`，
-启动 `aw service serve --config /absolute/aw.yaml` 并将私有 socket 设为 `AW_SOCKET`：
+启动 `aw service serve --config /absolute/aw.yaml --state-dir /absolute/state` 并将私有 socket 设为 `AW_SOCKET`：
 
 ```python
 import asyncio
@@ -68,6 +68,42 @@ asyncio.run(main())
 使用可选包 `anolisa-aw-sdk-claude`（`ResidentClaude.from_config` 搭配
 `--profile claude-resident-hooks` 与 `aw connect --sdk-pid`）接入常驻 Claude Worker 时，
 见 [Claude SDK 指南](../agents/claude-sdk.md)。
+
+## 观察 Kimi Code CLI 工具请求
+
+Kimi Code CLI 2.10.0 的 [Python 示例](../../../../../src/aw/sdk/python/examples/kimi_pre_tool.py)
+将匹配的本地 `PreToolUse` 回调交给 `tool.before` 观察步骤。Kimi 在校验参数和检查权限前
+发送拟用参数。收到事件时，工具仍可能因校验失败或未获许可而取消执行。
+
+在虚拟环境中安装本次源码构建的核心 wheel，用同一版本的 AW Service 配置专用的
+`adapter: sdk` 目标 `app`。只启用 `tool.before`，为观察用 Provider 设置
+`effects: [observe]` 和 `on_error: report`。Provider 命令使用绝对路径。
+示例向 AW 传递空环境。Provider 会收到工具参数，请按数据范围选择匹配规则与接收方。
+
+将下面的路径替换为实际的虚拟环境和 Service 私有 socket 路径。
+在 `~/.kimi-code/config.toml` 中加入这条规则，启动新的本地 CLI 会话，只观察 `Read`。
+
+```toml
+[[hooks]]
+event = "PreToolUse"
+matcher = "^Read$"
+command = "/absolute/venv/bin/python -I /absolute/venv/share/anolisa-aw-sdk/examples/kimi_pre_tool.py /absolute/state/aw.sock"
+timeout = 3
+```
+
+可单独向命令传入示例回调，检查链路。
+
+```bash
+printf '%s\n' '{"hook_event_name":"PreToolUse","client_type":"kimi_code_cli","session_id":"sample","tool_call_id":"read-1","tool_name":"Read","tool_input":{"path":"sample.txt"}}' |
+  /absolute/venv/bin/python -I /absolute/venv/share/anolisa-aw-sdk/examples/kimi_pre_tool.py /absolute/state/aw.sock
+```
+
+标准输出应为空，Provider 收到一次会话 `sample`、调用 `read-1`、工具 `Read`
+的事件。在 Kimi 中请求读文件，核对 Provider 实收的原生会话和调用 ID。
+每次匹配都会启动一个 Python 进程并打开一个 SDK 任务。示例拒绝格式错误或超过 1 MiB
+的回调，出错时以状态码 1 退出。命令失败或超时后 Kimi 仍可能继续执行工具，此入口仅供观察。
+
+删除规则并重启 Kimi 即可停止转发。专用 Service 没有其他客户端时可以停止。
 
 ## 安装与接入
 

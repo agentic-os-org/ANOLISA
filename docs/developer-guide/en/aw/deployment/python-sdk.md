@@ -34,7 +34,7 @@ provide `snapshot_arg` to preserve the checked input through stream iteration.
 ## Zero-adapter Python Agent (`aw_sdk.sources`)
 
 Install only `anolisa-aw-sdk`, configure an `adapter: sdk` target named `app`
-in `aw.yaml`, start `aw service serve --config /absolute/aw.yaml`, and export
+in `aw.yaml`, start `aw service serve --config /absolute/aw.yaml --state-dir /absolute/state`, and export
 its socket as `AW_SOCKET`:
 
 ```python
@@ -76,6 +76,49 @@ asyncio.run(main())
 For resident Claude Agent SDK workers using `anolisa-aw-sdk-claude`
 (`ResidentClaude.from_config` with `--profile claude-resident-hooks` and
 `aw connect --sdk-pid`), see the [Claude SDK guide](../agents/claude-sdk.md).
+
+## Observe Kimi Code CLI tool requests
+
+The [Python example](../../../../../src/aw/sdk/python/examples/kimi_pre_tool.py)
+for Kimi Code CLI 2.10.0 sends each matching local `PreToolUse` callback to a
+`tool.before` observer. Kimi sends the proposed arguments before validation
+and permission checks. The event does not establish that the tool ran.
+
+Install the core wheel from this revision in a virtual environment. Start the
+same-revision AW Service with a dedicated `adapter: sdk` target named `app`.
+Enable only `tool.before` with an observation Provider, `effects: [observe]`
+and `on_error: report`. Use an absolute Provider command. The example passes
+an empty environment to AW. The Provider receives the tool arguments, so
+choose a matcher and Provider appropriate for that data.
+
+Replace the paths below with the virtual environment and private Service
+socket paths. To observe only `Read`, add this rule to your
+`~/.kimi-code/config.toml` and start a new local CLI session.
+
+```toml
+[[hooks]]
+event = "PreToolUse"
+matcher = "^Read$"
+command = "/absolute/venv/bin/python -I /absolute/venv/share/anolisa-aw-sdk/examples/kimi_pre_tool.py /absolute/state/aw.sock"
+timeout = 3
+```
+
+To check the command separately, pipe in a sample callback.
+
+```bash
+printf '%s\n' '{"hook_event_name":"PreToolUse","client_type":"kimi_code_cli","session_id":"sample","tool_call_id":"read-1","tool_name":"Read","tool_input":{"path":"sample.txt"}}' |
+  /absolute/venv/bin/python -I /absolute/venv/share/anolisa-aw-sdk/examples/kimi_pre_tool.py /absolute/state/aw.sock
+```
+
+Expect empty stdout and one Provider event with session `sample`, call
+`read-1` and tool `Read`. In Kimi, request a file read and check the
+Provider for the native session and call IDs. Each match starts a Python
+process and opens one SDK task. The example rejects malformed callbacks
+and inputs over 1 MiB. It reports errors with exit code 1. Kimi may still
+run the tool on command failure or timeout. Use this only for observation.
+
+Remove the rule and restart Kimi to stop forwarding. Stop the dedicated
+Service when no other clients use it.
 
 ## Install and integrate
 
