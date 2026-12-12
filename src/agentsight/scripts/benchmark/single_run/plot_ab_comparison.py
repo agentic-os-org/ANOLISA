@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import math
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -61,7 +62,13 @@ def load_run(directory: Path) -> dict[str, Any]:
 
 
 def number(value: Any) -> float | None:
-    return float(value) if isinstance(value, (int, float)) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        result = float(value)
+    except OverflowError:
+        return None
+    return result if math.isfinite(result) else None
 
 
 AUTHORITATIVE_RESOURCE_KEYS = {
