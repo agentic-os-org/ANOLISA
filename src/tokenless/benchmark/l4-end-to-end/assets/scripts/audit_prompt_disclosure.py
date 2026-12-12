@@ -37,7 +37,9 @@ def _read(path):
 
 
 def added_lines(patch):
-    """Added code lines of a unified diff, minus the ``+++`` header and trivia.
+    """Added code lines of a unified diff, excluding trivia.
+
+    Treat ``+++`` as a file header only outside a known new-side range.
 
     Whitespace is collapsed so indentation differences between patch and prompt
     cannot hide a match, and lines with fewer than four non-space characters
@@ -45,8 +47,22 @@ def added_lines(patch):
     by disclosure, and would inflate the hit ratio.
     """
     out = []
+    remaining = 0
     for ln in patch.splitlines():
-        if ln.startswith("+") and not ln.startswith("+++"):
+        # Only context and additions consume the hunk's new-file range.
+        # Inside that range even "+++ path" can be an added expression.
+        if ln.startswith("@@"):
+            header = re.match(r"@@ -\d+(?:,\d+)? \+\d+(?:,(\d+))? @@", ln)
+            # Unknown or combined headers cannot establish a single range.
+            remaining = int(header.group(1) or 1) if header else 0
+        elif ln.startswith("diff --git "):
+            remaining = 0
+        # Some patch producers strip the space on empty context lines.
+        elif remaining and (not ln or ln.startswith((" ", "+"))):
+            remaining -= 1
+        elif ln.startswith("+++"):
+            continue
+        if ln.startswith("+"):
             body = re.sub(r"\s+", " ", ln[1:].strip())
             if len(body.replace(" ", "")) >= 4:
                 out.append(body)
@@ -157,7 +173,7 @@ def main():
         "measured_shard": summarise([r for r in rows if r["in_shard"]],
                                     "the measured instance shard"),
         "method": "added_line_hit_ratio = whitespace-normalised gold '+' lines "
-                  "(>=4 non-space chars) found verbatim in the prompt text",
+                  "(>=4 non-space chars, +++ only inside a parsed hunk) found verbatim in the prompt text",
         # This is intentionally stricter than the legacy published ratio, which
         # counted either a full path or a basename hit. Common basenames produce
         # false positives, so the strict headline uses full paths only and keeps

@@ -2065,8 +2065,27 @@ def test_config_snapshot_requires_all_executed_arms_and_marks_authored_fields(
     assert shared["context_window_authored"] is False
 
 
+def test_disclosure_keeps_increments_across_files() -> None:
+    audit = load_analysis("audit_prompt_disclosure")
+    patch = (
+        "--- a/x.c\n+++ b/x.c\n@@ -1 +1,3 @@\n keep();\n+++count;\n+++ count;\n"
+        "--- a/y.py\n+++ b/y.py\n@@ -0,0 +1,2 @@\n+    return   value\n+}\n"
+    )
+    assert audit.added_lines(patch) == ["++count;", "++ count;", "return value"]
+
+
+@pytest.mark.parametrize("boundary", ["\n", "diff --git a/y.py b/y.py\n"])
+def test_disclosure_stops_at_file_boundary(boundary: str) -> None:
+    audit = load_analysis("audit_prompt_disclosure")
+    patch = (
+        "@@ -1,2 +1,2 @@\n keep();\n" + boundary
+        + "--- a/y.py\n+++ b/y.py\n@@ -0,0 +1 @@\n+real addition\n"
+    )
+    assert audit.added_lines(patch) == ["real addition"]
+
+
 def test_disclosure_audit_uses_the_cached_runner_dataset(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     audit = load_analysis("audit_prompt_disclosure")
     registry_spec = importlib.util.spec_from_file_location(
@@ -2084,15 +2103,17 @@ def test_disclosure_audit_uses_the_cached_runner_dataset(
         return [
             {
                 "instance_id": "case",
-                "patch": "diff --git a/file.py b/file.py\n+++ b/file.py\n@@ -0,0 +1 @@\n+fixed",
-            }
+                "patch": "diff --git a/file.py b/file.py\n+++ b/file.py\n@@ -0,0 +1 @@\n+++count;",
+            },
+            {"instance_id": "plain", "patch": "@@ -0,0 +1 @@\n+fixed"},
         ]
 
     dataset_stub.load_dataset = load_dataset
     monkeypatch.setitem(sys.modules, "datasets", dataset_stub)
     (tmp_path / "prompts").mkdir()
-    (tmp_path / "prompts" / "case").write_text("file.py fixed")
-    (tmp_path / "instances").write_text("case\n")
+    (tmp_path / "prompts" / "case").write_text("file.py ++count;")
+    (tmp_path / "prompts" / "plain").write_text("fixed")
+    (tmp_path / "instances").write_text("case\nplain\n")
     monkeypatch.setattr(
         sys,
         "argv",
@@ -2106,3 +2127,8 @@ def test_disclosure_audit_uses_the_cached_runner_dataset(
     )
     audit.main()
     assert requested == ["SWE-bench/SWE-bench_Lite"]
+    rows = json.loads(capsys.readouterr().out)["instances"]
+    assert len(rows) == 2
+    for row in rows:
+        assert row["gold_added_lines"] == 1
+        assert row["added_line_hit_ratio"] == 1.0
