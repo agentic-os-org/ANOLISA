@@ -141,6 +141,10 @@
       "target": "aw-cli/test/claude_sdk",
       "test": "claude_hook_cli_preserves_deny_success_failure_identity_and_audit"
     },
+    "agentscope-model": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::agentscope::tests::factory_checks_only_model_metadata_on_supported_versions"
+    },
     "agentscope-lifecycle": {
       "target": "aw-cli/test/agentscope",
       "test": "no_factory_attachment_never_reports_ready_and_releases_binding_files"
@@ -1433,6 +1437,10 @@
         }
       },
       "events": {
+        "model.before_request": {
+          "observe": ["agentscope-model", "submit-agentscope"],
+          "block": ["agentscope-model", "submit-agentscope"]
+        },
         "tool.before": {
           "observe": [
             "security-retry"

@@ -91,7 +91,7 @@ Path(sys.argv[1]).write_text(version('agentscope'), encoding='utf-8')
             exit: Exit::Code(if blocked { 2 } else { 0 }),
             stdout: Vec::new(),
             stderr: if blocked {
-                b"Input or tool blocked by AW policy\n".to_vec()
+                b"Request blocked by AW policy\n".to_vec()
             } else {
                 Vec::new()
             },
@@ -104,6 +104,7 @@ impl PreparedLaunch for Prepared {
             super::super::adapter::catalog::AGENTSCOPE.capabilities(&self.version, "factory");
         if self.version != "2.0.6" {
             capabilities.events.remove("compact.before");
+            capabilities.events.remove("model.before_request");
         }
         if withholding_supported(&self.version) {
             capabilities
@@ -169,6 +170,10 @@ impl PreparedLaunch for Prepared {
             "aw_submission.py",
             include_bytes!("../../native/agentscope/aw_submission.py"),
         )?;
+        context.files.write(
+            "aw_model.py",
+            include_bytes!("../../native/agentscope/aw_model.py"),
+        )?;
         let mut command = self.input.command.clone();
         let inherited = command.environment.get(std::ffi::OsStr::new("PYTHONPATH"));
         let mut paths = vec![context.files.directory().to_path_buf()];
@@ -207,6 +212,7 @@ pub(crate) const fn route_options(_: &str) -> aw_core::routes::RouteOptions<'sta
         events: &[
             "session.start",
             "input.submit",
+            "model.before_request",
             "tool.after",
             "tool.before",
             "turn.stop",
@@ -247,6 +253,9 @@ pub(super) fn approval_factory(caps: &Capabilities) -> bool {
 }
 
 pub(super) fn validate_sdk(caps: &Capabilities) -> Result<()> {
+    if caps.events.contains_key("model.before_request") && caps.version != "2.0.6" {
+        return Err("AgentScope model checks require the 2.0.6 factory".into());
+    }
     if approval_factory(caps) {
         let ceiling = crate::deployment::agentscope_approvals().capabilities;
         if caps.post_permission
@@ -281,6 +290,9 @@ fn normalize(binding: &NativeContext, event: &str, native: &Value) -> Result<Val
             || (event == "session.start" && native["seam"] == "on_reply"))
     {
         return super::lifecycle::normalize(binding, "agentscope", event, native);
+    }
+    if event == "model.before_request" {
+        return super::sdk::model_request(binding, "agentscope", native);
     }
     if event == "input.submit" && native["event"] == event {
         return super::submission::normalize(binding, native, "agentscope", "input_text");
@@ -406,6 +418,27 @@ mod tests {
         assert_eq!(normalized["turn_id"], "reply");
         assert_eq!(normalized["native"]["reason"], "interrupted");
         assert!(normalized.get("tool").is_none());
+    }
+
+    #[test]
+    fn factory_checks_only_model_metadata_on_supported_versions() {
+        let mut caps = adapter::catalog::AGENTSCOPE.capabilities("2.0.6", "factory");
+        assert_eq!(caps.events["model.before_request"], ["observe", "block"]);
+        assert!(validate_sdk(&caps).is_ok());
+        caps.version = "2.0.5".into();
+        assert!(validate_sdk(&caps).is_err());
+        let native = json!({"event":"model.before_request","session_id":"native","turn_id":"turn",
+            "model_request":{"api":"chat-completions","model":"primary","request_id":"call",
+                             "attempt":2,"body_sha256":"a".repeat(64)}});
+        let event = normalize(&binding(), "model.before_request", &native).unwrap();
+        assert_eq!(event["model_request"], native["model_request"]);
+        assert_eq!(event["agent"]["adapter"], "agentscope");
+        assert_eq!(event["turn_id"], "turn");
+        assert_eq!(event["native"], json!({}));
+        assert!(event.get("tool").is_none());
+        let mut leaked = native;
+        leaked["messages"] = json!([]);
+        assert!(normalize(&binding(), "model.before_request", &leaked).is_err());
     }
 
     #[test]

@@ -31,6 +31,10 @@ class SubmissionDenied(RuntimeError):
     """The submission did not enter native reasoning or memory."""
 
 
+class ModelRequestDenied(RuntimeError):
+    """AW stopped a model request before transport dispatch."""
+
+
 _turn: ContextVar[dict | None] = ContextVar("aw_agentscope_turn", default=None)
 
 
@@ -110,6 +114,41 @@ class AwSubmissionMiddleware(MiddlewareBase):
 
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
+
+    async def on_model_call(self, agent: Agent, input_kwargs: dict, next_handler: Callable) -> Any:
+        owner = _turn.get()
+        scope = owner["scope"] if owner and owner["agent"] is agent else None
+        config = scope.config if scope else self.config
+        hooks = [hook for hook in config["hooks"] if hook["event"] == "model.before_request"]
+        if not hooks:
+            return await next_handler()
+        if scope is None:
+            raise CallbackFailure("aw_reply_requires_factory_entrypoint")
+
+        from agentscope.model import OpenAIChatModel
+        from aw_agentscope import AwToolMiddleware
+        from aw_model import checked_client
+
+        model = input_kwargs["current_model"]
+        if type(model) is not OpenAIChatModel:
+            raise CallbackFailure("aw_unsupported_chat_model")
+
+        async def check(request: dict) -> None:
+            payload = {"event": "model.before_request", "session_id": owner["session"],
+                       "model_request": request}
+            if agent.state.reply_id:
+                payload["turn_id"] = agent.state.reply_id
+            clock = asyncio.get_running_loop().time
+            deadline = clock() + (hooks[0]["budget_ms"] + 3000) / 1000
+            for hook in hooks:
+                code, stdout, stderr = await scope.invoke(hook, payload, max(0, deadline - clock()))
+                AwToolMiddleware._diagnostic(stderr)
+                if code == 2:
+                    raise ModelRequestDenied("Model request blocked by AW policy")
+                if code or stdout.strip():
+                    raise CallbackFailure("invalid_model_response")
+
+        return await next_handler(current_model=await checked_client(model, check))
 
     async def on_reply(
         self, agent: Agent, input_kwargs: dict[str, Any],
@@ -366,3 +405,31 @@ class AwSubmissionAgent(Agent):
             ), turn_scope.get())) as stream:
                 async for item in stream:
                     yield item
+
+    def _aw_validate_models(self) -> None:
+        from importlib.metadata import version
+        from agentscope.model import OpenAIChatModel
+
+        if (
+            version("agentscope") != "2.0.6"
+            or version("openai") != "3.46.0"
+            or version("httpx2") != "2.17.0"
+            or getattr(self._call_model, "__func__", None) is not AwSubmissionAgent._call_model
+            or type(self.model) is not OpenAIChatModel
+            or (self.model_config.fallback_model is not None
+                and type(self.model_config.fallback_model) is not OpenAIChatModel)
+            or not self._model_call_middlewares
+            or type(self._model_call_middlewares[-1]) is not AwSubmissionMiddleware
+        ):
+            raise CallbackFailure("aw_unsupported_chat_model")
+
+    async def _call_model(self, *args: Any, **kwargs: Any) -> Any:
+        owner = _turn.get()
+        if owner and owner["agent"] is self and any(
+            hook["event"] == "model.before_request" for hook in owner["scope"].config["hooks"]
+        ):
+            from aw_model import checked_inference
+
+            self._aw_validate_models()
+            return await checked_inference(super()._call_model, *args, **kwargs)
+        return await super()._call_model(*args, **kwargs)

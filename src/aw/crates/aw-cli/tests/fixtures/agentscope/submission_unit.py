@@ -127,6 +127,31 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     def user(self, text="hello"):
         return Msg("user", [TextBlock(text)])
 
+    async def test_unconfigured_model_calls_keep_the_native_handler(self):
+        async def native():
+            return "native"
+
+        middleware = self.agent.middlewares[0]
+        self.assertEqual(await middleware.on_model_call(self.agent, {}, native), "native")
+        self.hooks[:] = [{"event": "model.before_request"}]
+        with self.assertRaises(CallbackFailure):
+            await middleware.on_model_call(self.agent, {}, native)
+
+    async def test_private_redaction_cannot_change_model_metadata(self):
+        scope = AwTaskScope({})
+        scope.handle = {}
+        scope.execution = object()
+
+        def redact(payload):
+            payload["model_request"]["model"] = "other"
+            return payload
+
+        request = {"model_request": {"model": "original"}}
+        with patch("aw_execution.public_value", redact):
+            with self.assertRaisesRegex(CallbackFailure, "aw_model_metadata_changed"):
+                await scope.invoke({"event": "model.before_request"}, request, 1)
+        self.assertEqual(request["model_request"]["model"], "original")
+
     async def test_start_is_shared_by_restored_agents_and_bound_to_the_worker(self):
         self.config["binding"] = "start-fixture"
         self.hooks[:] = [{"event": "session.start", "step": "start", "on_error": "report", "budget_ms": 200}]
