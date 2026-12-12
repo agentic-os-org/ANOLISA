@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { BtrfsManager } from "../btrfs-manager.js";
-import { handleListCheckpoints } from "../handlers.js";
+import { CommandExecutor } from "../commands.js";
+import { handleDelete, handleListCheckpoints } from "../handlers.js";
 import { pluginState } from "../state.js";
 
 const good = [{ snapshot: "snapshot-a", meta: { created_at: "2026-10-05T00:00:00Z", message: "original" } }];
@@ -24,6 +25,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   pluginState.manager = null;
   pluginState.environmentReady = false;
   pluginState.resolvedConfig = null;
@@ -73,3 +75,25 @@ it("does not erase the cache when a successful rollback's refresh is malformed",
   expect((await manager.rollback("snapshot-a")).success).toBe(true);
   expect(manager.getStore().getAll()[0].snapshot).toBe("snapshot-a");
 });
+
+it.each(["snapshot-a", "not-yet-cached"])(
+  "does not cache a late list containing the deleted snapshot %s",
+  async (snapshot) => {
+    vi.spyOn(CommandExecutor.prototype, "delete").mockResolvedValue(ok(""));
+    let finish!: (output: ReturnType<typeof ok>) => void;
+    executor.list.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+
+    const listing = manager.listCheckpoints();
+    expect((await handleDelete(snapshot)).isError).toBe(false);
+    const afterDelete = manager.getStore().getAll();
+    expect(afterDelete.map((item) => item.snapshot)).not.toContain(snapshot);
+
+    finish(ok(JSON.stringify([{ snapshot }])));
+    await listing;
+    expect(manager.getStore().getAll()).toEqual(afterDelete);
+
+    executor.list.mockResolvedValueOnce(ok(JSON.stringify([{ snapshot: "new" }])));
+    await manager.listCheckpoints();
+    expect(manager.getStore().getAll().map((item) => item.snapshot)).toEqual(["new"]);
+  },
+);
