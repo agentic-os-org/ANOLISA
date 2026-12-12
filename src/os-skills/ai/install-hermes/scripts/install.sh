@@ -98,6 +98,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# clone_repo changes directory before later steps reuse the install path.
+if [[ -n "$INSTALL_DIR" && "$INSTALL_DIR" != /* ]]; then
+    INSTALL_DIR="$PWD/$INSTALL_DIR"
+fi
+
 # ============================================================================
 # Helper functions
 # ============================================================================
