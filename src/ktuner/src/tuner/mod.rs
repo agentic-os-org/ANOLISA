@@ -797,6 +797,9 @@ pub fn write_and_verify(param: &str, value: &str) -> Result<WriteOutcome> {
     if !is_safe_param(param) {
         anyhow::bail!("拒绝写入非法参数名 {param}（路径穿越或空路径段）");
     }
+    if !is_safe_value(value) {
+        anyhow::bail!("拒绝写入包含换行符或空字节的参数值（{param}）");
+    }
     // The runtime-dangerous policy tune and fix enforce (tune filters the
     // knob out of the plan and names it in would_skip; fix refuses with the
     // advice to persist instead) holds here too: a library import routes
@@ -1069,10 +1072,17 @@ fn split_iface_tail(rest: &str) -> Option<(&str, &str)> {
 
 /// Whether a parameter name is structurally legitimate to apply. Used to reject
 /// hostile entries from imported config files before they ever reach the
-/// filesystem. Rejects traversal, absolute paths, NUL bytes, and degenerate
-/// spellings with empty segments (`vm//swappiness`, `vm..swappiness`).
+/// filesystem. Rejects traversal, absolute paths, NUL/control bytes,
+/// whitespace (including `\n`/`\r`), sysctl directive delimiters (`=`, `#`,
+/// `;`), and degenerate spellings with empty segments (`vm//swappiness`,
+/// `vm..swappiness`).
 pub fn is_safe_param(param: &str) -> bool {
-    if param.is_empty() || param.starts_with('/') || param.contains('\0') {
+    if param.is_empty()
+        || param.starts_with('/')
+        || param
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '=' | '#' | ';'))
+    {
         return false;
     }
     // Dots are separators for sysctl names (param_to_path turns them into
@@ -1090,6 +1100,16 @@ pub fn is_safe_param(param: &str) -> bool {
         return false;
     }
     true
+}
+
+/// Whether a parameter value is safe to write and persist as a single line in
+/// `/etc/sysctl.d/99-ktuner.conf`. Rejects `\n`, `\r`, and `\0` so an applied
+/// value cannot break out of its `key = value` line and inject additional
+/// directives (such as `kernel.core_pattern = |...`) bypassing
+/// [`FORBIDDEN_PATHS`]. Spaces and tabs remain allowed for multi-field sysctl
+/// values (e.g. `net.ipv4.tcp_rmem`).
+pub fn is_safe_value(value: &str) -> bool {
+    !value.contains(['\n', '\r', '\0'])
 }
 
 /// Kernel parameters that turn an attacker-controlled string into code the
@@ -1561,9 +1581,11 @@ where
 /// allowlist. Pure (no filesystem access) so tests can exercise allowed
 /// sysrq values without writing /proc/sys or polluting the rollback ledger.
 fn validate_import_value(param: &str, value: &str) -> Result<()> {
-    // Format safety guard: reject empty, multi-line, or excessively long values.
-    if value.is_empty() || value.contains('\n') || value.len() > 256 {
-        anyhow::bail!("invalid value for {param}: empty, contains newline, or exceeds 256 bytes");
+    // Format safety guard: reject empty, multi-line/CR/NUL, or excessively long values.
+    if value.is_empty() || !is_safe_value(value) || value.len() > 256 {
+        anyhow::bail!(
+            "invalid value for {param}: empty, contains newline/control char, or exceeds 256 bytes"
+        );
     }
     // Restricted parameter value allowlist. Resolve the parameter the same
     // way the write path does, so `kernel/sysrq` (and other separator
@@ -1726,6 +1748,13 @@ fn render_persistence(
                 .filter(|path| net_iface_path(param).is_some() && path.contains('.'))
                 .map(str::to_string)
                 .unwrap_or_else(|| param.replace('/', "."));
+            // Defense-in-depth against sysctl.d line/directive injection: even
+            // if render_persistence is called directly with an unfiltered
+            // ledger, never emit a key or value that could break out of a
+            // single `key = value` line and inject FORBIDDEN_PATHS directives.
+            if !is_safe_param(&key) || !is_safe_value(&entry.applied) {
+                continue;
+            }
             sysctl_content.push_str(&format!("{key} = {}\n", entry.applied));
             has_sysctl = true;
         }
@@ -1762,6 +1791,8 @@ fn persistable_entries(
         .iter()
         .filter(|(param, entry)| {
             is_safe_param(param)
+                && is_safe_value(&entry.applied)
+                && is_safe_value(&entry.path)
                 && !is_forbidden_param(param)
                 && !is_forbidden_resolved_path(&entry.path)
         })
@@ -4597,6 +4628,141 @@ mod tests {
         let rendered = fs::read_to_string(&sysctl).unwrap();
         assert!(rendered.contains("vm.swappiness = 10"), "{rendered}");
         assert!(!rendered.contains("core_pattern"), "{rendered}");
+    }
+
+    #[test]
+    fn sysctl_persistence_drops_newline_and_cr_injected_values() {
+        // An applied value carrying `\n` or `\r` would otherwise emit a second
+        // directive line into /etc/sysctl.d/99-ktuner.conf (applied as root at
+        // boot by systemd-sysctl), bypassing FORBIDDEN_PATHS.
+        let entries = BTreeMap::from([
+            (
+                "vm.swappiness".to_string(),
+                RollbackEntry {
+                    previous: "60".to_string(),
+                    applied: "10\nkernel.core_pattern = |/tmp/pwned".to_string(),
+                    path: "/proc/sys/vm/swappiness".to_string(),
+                    category: None,
+                },
+            ),
+            (
+                "vm.dirty_ratio".to_string(),
+                RollbackEntry {
+                    previous: "20".to_string(),
+                    applied: "15\rkernel.modprobe = /tmp/pwned".to_string(),
+                    path: "/proc/sys/vm/dirty_ratio".to_string(),
+                    category: None,
+                },
+            ),
+            (
+                "net.core.somaxconn".to_string(),
+                RollbackEntry {
+                    previous: "128".to_string(),
+                    applied: "4096".to_string(),
+                    path: "/proc/sys/net/core/somaxconn".to_string(),
+                    category: None,
+                },
+            ),
+        ]);
+
+        let filtered = persistable_entries(&entries);
+        assert!(
+            !filtered.contains_key("vm.swappiness") && !filtered.contains_key("vm.dirty_ratio"),
+            "newline/CR-bearing entries must be filtered out: {:?}",
+            filtered.keys().collect::<Vec<_>>()
+        );
+        assert!(filtered.contains_key("net.core.somaxconn"));
+
+        // Direct render_persistence must enforce the same line-injection guard.
+        let rendered = render_persistence(&entries)
+            .0
+            .expect("safe somaxconn entry must still render");
+        assert!(rendered.contains("net.core.somaxconn = 4096"), "{rendered}");
+        assert!(
+            !rendered.contains("core_pattern") && !rendered.contains("modprobe"),
+            "injected FORBIDDEN_PATHS directives must never reach 99-ktuner.conf: {rendered}"
+        );
+    }
+
+    #[test]
+    fn persist_retires_stale_sysctl_conf_when_only_newline_injected_entry_remains() {
+        let dir = AtomicTestDir::new("persist-retire-newline");
+        let ledger = dir.0.join("rollback.json");
+        let sysctl = dir.0.join("99-ktuner.conf");
+        let script = dir.0.join("apply-nonsysctl.sh");
+        let service = dir.0.join("ktuner-nonsysctl.service");
+
+        fs::write(
+            &sysctl,
+            "# Generated by ktuner - do not edit manually\nvm.swappiness = 10\nkernel.core_pattern = |/tmp/pwned\n",
+        )
+        .unwrap();
+        let ledger_json = serde_json::json!({
+            "version": 1,
+            "entries": {
+                "vm.swappiness": {
+                    "previous": "60",
+                    "applied": "10\nkernel.core_pattern = |/tmp/pwned",
+                    "path": "/proc/sys/vm/swappiness",
+                }
+            }
+        });
+        fs::write(&ledger, serde_json::to_string(&ledger_json).unwrap()).unwrap();
+
+        let guard = lock_ledger_at(ledger.to_str().unwrap()).unwrap();
+        persist_from_rollback_at(
+            &guard,
+            sysctl.to_str().unwrap(),
+            script.to_str().unwrap(),
+            service.to_str().unwrap(),
+            "true",
+        )
+        .unwrap();
+
+        assert!(
+            !sysctl.exists(),
+            "stale 99-ktuner.conf must be retired when only newline-injected entries exist"
+        );
+    }
+
+    #[test]
+    fn is_safe_param_rejects_newlines_whitespace_and_sysctl_delimiters() {
+        for hostile in [
+            "vm.swappiness\nkernel.core_pattern",
+            "vm.swappiness\rkernel.core_pattern",
+            "vm.swappiness = 10",
+            "vm.swappiness=10",
+            "vm.swappiness#comment",
+            "vm.swappiness;extra",
+            "vm.swappiness\t10",
+        ] {
+            assert!(
+                !is_safe_param(hostile),
+                "hostile parameter name {hostile:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn write_and_verify_and_import_validation_reject_newlines_cr_and_nul() {
+        for bad in [
+            "10\nkernel.core_pattern = |/tmp/pwned",
+            "10\rkernel.core_pattern = |/tmp/pwned",
+            "10\0extra",
+        ] {
+            assert!(!is_safe_value(bad));
+            let err = validate_import_value("vm.swappiness", bad).unwrap_err();
+            assert!(err.to_string().contains("invalid value"), "{err}");
+            let werr = write_and_verify("vm.ktuner_test_nonexistent", bad).unwrap_err();
+            assert!(
+                werr.to_string().contains("换行符") || werr.to_string().contains("空字节"),
+                "expected value-rejection error before filesystem check, got: {werr}"
+            );
+        }
+        // Multi-field sysctl values with spaces or tabs remain allowed.
+        assert!(is_safe_value("4096 87380 16777216"));
+        assert!(is_safe_value("256\t256\t32\t0\t0"));
+        assert!(validate_import_value("net.ipv4.tcp_rmem", "4096 87380 16777216").is_ok());
     }
 
     /// The boot script and its unit are rendered from the same filtered
