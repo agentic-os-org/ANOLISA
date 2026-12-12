@@ -2555,6 +2555,35 @@ test('interruption panel: resolved events are neither counted nor offered Resolv
 
 // ─── InterruptionPanel: refresh after resolution ───
 
+test('interruption query filters the rows using inclusive time and SQLite NOCASE', async () => {
+  const { calls, stubs } = deferredFetchStubs(['fetchConversationInterruptions']);
+  const driver = createHooksDriver();
+  const Panel = loadPageModule('src/components/InterruptionPanel.tsx', {
+    '../utils/apiClient': stubs,
+    '../i18n': { useI18n: () => ({ t: key => key }), useLocaleTag: () => 'en-US' },
+    '../utils/datetime': { formatNs: String },
+  }, driver).InterruptionPanel;
+  const props = { sessionId: 's', conversationId: 'c', startNs: 1e9, endNs: 2e9, agent: 'agent' };
+  const event = (ms, agent_name) => ({
+    session_id: 's', conversation_id: 'c', agent_name, occurred_at_ns: ms * 1e6,
+    interruption_id: String(ms) + agent_name, resolved: false,
+  });
+  const rows = [event(1500, 'Agent'), event(2500, 'agent'), event(1500, 'other')];
+  const load = (query) => driver.render(Panel, query).callbacks[0]();
+  const read = load(props);
+  calls.fetchConversationInterruptions[0].resolve(rows);
+  await read;
+  assert.deepEqual(driver.slots[0].value, [rows[0]]);
+  const stale = load(props);
+  const current = load({ ...props, agent: 'Ä' });
+  const edges = [event(1000, 'Ä'), event(2000, 'Ä')];
+  calls.fetchConversationInterruptions[2].resolve([...edges, event(1500, 'ä')]);
+  await current;
+  calls.fetchConversationInterruptions[1].resolve(rows);
+  await stale;
+  assert.deepEqual(driver.slots[0].value, edges);
+});
+
 test('a locale-triggered interruption refresh cannot resurrect a resolved event', async () => {
   const { calls, stubs } = deferredFetchStubs(['fetchSessionInterruptions']);
   let t = (key) => key;
