@@ -700,7 +700,6 @@ def scan_stability(run_dir: Path, worker: dict[str, Any]) -> dict[str, Any]:
         re.findall(r"(?i)(thread '[^']*' panicked at|panicked at|panic!)", logs)
     )
     abort_count = len(re.findall(r"(?i)(SIGABRT|Aborted|core dumped)", logs))
-    oom_recovery_none = "OOM recovery: no OOM kill events found in dmesg" in logs
     oom_lines = [
         line
         for line in logs.splitlines()
@@ -708,7 +707,7 @@ def scan_stability(run_dir: Path, worker: dict[str, Any]) -> dict[str, Any]:
         and "no OOM kill events found" not in line
         and "OOM recovery: scanning" not in line
     ]
-    oom_kill = 0 if oom_recovery_none else len(oom_lines)
+    oom_kill = len(oom_lines)
     cgroup_events = run_dir / "memory.events"
     cgroup_oom: int | str = "N/A"
     if cgroup_events.is_file():
