@@ -223,6 +223,21 @@ def response(data: dict) -> ToolResult:
         or (isinstance(raw, dict) and raw.get("isError") is True),
         process_result(value) if tool in SHELL_TOOLS else None,
     )
+    if (
+        can_replace
+        and status == "success"
+        and isinstance(tool, str)
+        and tool.startswith("mcp__")
+        and tool.endswith("__browser_snapshot")
+        and isinstance(raw, list)
+        and len(raw) == 1
+        and isinstance(raw[0], dict)
+        and raw[0].get("type") == "text"
+        and isinstance(raw[0].get("text"), str)
+    ):
+        # Let Core classify the snapshot text while retaining the host block.
+        envelope = raw[0]
+        field = ("text", envelope["text"])
     return ToolResult(
         value,
         envelope,
@@ -240,6 +255,8 @@ def response_output(data: dict, result: ToolResult, output: str, message: str) -
     if updated is None:
         warn("tokenless compress returned non-JSON for a structured slot.")
         return diagnostic_output(message)
+    if result.field is not None and isinstance(result.value, list):
+        updated = [updated]
     specific = {"hookEventName": "PostToolUse", "updatedToolOutput": updated}
     if message:
         specific["additionalContext"] = message
