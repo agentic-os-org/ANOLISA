@@ -483,6 +483,8 @@ Extension 在启动时发现。启用后重启 Cosh-NG，并运行一个 Shell �
 
 ### OpenClaw
 
+检测时，`OPENCLAW_BIN` 可指定 `PATH` 中的可执行命令名或可执行文件路径。
+
 如果 OpenClaw CLI 不可用，Tokenless 会检查状态目录下的 `plugins/tokenless`、
 `extensions/tokenless` 以及 `openclaw.json`（可用 `OPENCLAW_CONFIG_PATH` 指定）。
 如果任一路径仍然存在、配置中仍提及该插件，或配置文件无法读取，独立卸载程序会以
@@ -610,6 +612,8 @@ Plugin 在 Hermes 新会话中生效。重启 Hermes 后可执行返回 JSON 或
 Qoder IDE 和 qodercli 可能缓存 Plugin 配置。启用或升级后应完全重启 IDE。若出现旧 Hook 路径错误，参阅[Qoder Plugin 缓存问题](troubleshooting.md#qoder-plugin-缓存问题)。
 
 ### Claude Code
+
+检测时，`CLAUDE_BIN` 可指定 `PATH` 中的可执行命令名或可执行文件路径。
 
 Marketplace Plugin 在 Claude Code 重启后生效，也可以按照安装脚本提示刷新 Plugin。
 

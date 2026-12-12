@@ -553,6 +553,8 @@ Extensions are discovered at startup. Restart Cosh-NG, run a shell-tool task, an
 
 ### OpenClaw
 
+For detection, set `OPENCLAW_BIN` to an executable name on `PATH` or an executable file path.
+
 If the OpenClaw CLI is unavailable, Tokenless checks `plugins/tokenless` and
 `extensions/tokenless` under the state directory and looks for Tokenless in
 `openclaw.json` (or `OPENCLAW_CONFIG_PATH`). If either path exists, the config
@@ -710,6 +712,8 @@ may keep `tokenless` in `plugins.disabled` until the next enable.
 Qoder IDE and qodercli may cache plugin configuration. Fully restart the IDE after enabling or upgrading. If an old hook path is reported, see [Qoder plugin cache issue](troubleshooting.md#qoder-plugin-cache-issue).
 
 ### Claude Code
+
+For detection, set `CLAUDE_BIN` to an executable name on `PATH` or an executable file path.
 
 The marketplace plugin takes effect after restarting Claude Code. The install script may also offer a plugin refresh command.
 
