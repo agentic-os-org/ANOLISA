@@ -241,6 +241,20 @@ def _parse_mcporter_call(command: str, task_tools: set[str]) -> tuple[str, dict[
     return tool_name, input_params
 
 
+def _usage_count(usage: dict, field: str) -> int:
+    """Keep the audit's integral counts usable by the integer-only grading reader."""
+    value = usage.get(field, 0)
+    if isinstance(value, str) or (isinstance(value, float) and value.is_integer()):
+        try:
+            value = int(value)
+        except ValueError:
+            pass
+    # A JSON boolean is an int subclass but never a token measurement.
+    if type(value) is not int or value < 0:
+        raise ValueError(f"Expected a non-negative integer for assistant usage.{field}")
+    return value
+
+
 def convert_session_to_trace(
     session_path: str,
     task: dict,
@@ -422,8 +436,10 @@ def convert_session_to_trace(
         elif role == "assistant":
             stop_reason = msg.get("stopReason", "")
             usage = msg.get("usage", {})
-            input_tok = usage.get("input", 0)
-            output_tok = usage.get("output", 0)
+            if not isinstance(usage, dict):
+                raise ValueError("Expected assistant usage to be an object")
+            input_tok = _usage_count(usage, "input")
+            output_tok = _usage_count(usage, "output")
             total_input_tokens += input_tok
             total_output_tokens += output_tok
 
