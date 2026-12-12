@@ -444,6 +444,7 @@ dependencies = [
 name = "asc-daemon-service"
 version = "1.4.1"
 dependencies = [
+ "nix",
  "serde",
  "serde_json",
  "thiserror",

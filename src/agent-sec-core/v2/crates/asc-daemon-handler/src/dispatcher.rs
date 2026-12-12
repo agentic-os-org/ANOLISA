@@ -6,7 +6,9 @@ use asc_daemon_core::{
 };
 use asc_daemon_protocol::method::{self, AccessPolicy, MethodId};
 use asc_daemon_protocol::{DaemonRequest, DaemonResponse, RequestId, error_code};
-use asc_daemon_service::{DispatchError, DispatchRequest, RequestDispatcher, ResponseDisposition};
+use asc_daemon_service::{
+    DispatchError, DispatchRequest, PeerPidfd, RequestDispatcher, ResponseDisposition,
+};
 
 use crate::action::CodeScanHandler;
 use crate::gateway::GatewayHandler;
@@ -134,7 +136,8 @@ impl DaemonDispatcher {
         let parent = request_parent(&request);
         let method = request.method.clone();
         request_scope(parent, &method, || {
-            let result = self.handle_inner(request_id, peer, control, request);
+            let result =
+                self.handle_inner(request_id, peer, &PeerPidfd::Unsupported, control, request);
             record_result(&result);
             result
         })
@@ -144,6 +147,7 @@ impl DaemonDispatcher {
         &self,
         request_id: RequestId,
         peer: PeerCredentials,
+        peer_pidfd: &PeerPidfd,
         control: &asc_daemon_service::DispatchControl,
         request: DaemonRequest,
     ) -> DaemonResponse {
@@ -171,6 +175,7 @@ impl DaemonDispatcher {
             MethodId::Authorization(method) => crate::authorization::handle(
                 request_id,
                 peer,
+                peer_pidfd,
                 control,
                 self.authorization.as_deref(),
                 method,
@@ -355,7 +360,13 @@ impl RequestDispatcher for DaemonDispatcher {
         let parent = request_parent(&decoded);
         let method = decoded.method.clone();
         request_scope(parent, &method, || {
-            let result = self.handle_inner(request_id, peer, &request.control, decoded);
+            let result = self.handle_inner(
+                request_id,
+                peer,
+                &request.peer_pidfd,
+                &request.control,
+                decoded,
+            );
             record_result(&result);
             if request.control.is_cancelled() {
                 tracing::Span::current().record("cancel_requested", true);

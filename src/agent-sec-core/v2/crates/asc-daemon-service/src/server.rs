@@ -13,8 +13,8 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 use crate::admission::{ConnectionAdmission, ConnectionPermit};
 use crate::config::{ConfigError, ServiceConfig};
 use crate::dispatcher::{
-    DispatchControl, DispatchRequest, PeerCredentials, RejectedRequest, RejectionEncoder,
-    RejectionReason, RequestDispatcher, ResponseDisposition,
+    DispatchControl, DispatchRequest, PeerCredentials, PeerPidfd, RejectedRequest,
+    RejectionEncoder, RejectionReason, RequestDispatcher, ResponseDisposition,
 };
 use crate::frame::{BoundedResponseBuffer, FrameReadError, ResponseFrameError, read_request_frame};
 use crate::shutdown::ShutdownToken;
@@ -402,6 +402,7 @@ async fn process_admitted_connection(
     let control = DispatchControl::new(std::time::Instant::now() + dispatch_timeout);
     let request = DispatchRequest {
         peer,
+        peer_pidfd: peer_pidfd(&stream),
         payload: frame,
         control: control.clone(),
     };
@@ -594,6 +595,23 @@ async fn write_frame(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn peer_pidfd(stream: &UnixStream) -> PeerPidfd {
+    use nix::errno::Errno;
+    use nix::sys::socket::{getsockopt, sockopt::PeerPidfd as SocketPeerPidfd};
+
+    match getsockopt(stream, SocketPeerPidfd) {
+        Ok(fd) => PeerPidfd::Open(Arc::new(fd)),
+        Err(Errno::ENOPROTOOPT) => PeerPidfd::Unsupported,
+        Err(_) => PeerPidfd::Unavailable,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_pidfd(_stream: &UnixStream) -> PeerPidfd {
+    PeerPidfd::Unsupported
+}
+
 fn peer_credentials(stream: &UnixStream) -> Result<PeerCredentials, ()> {
     let credentials = stream.peer_cred().map_err(|_| ())?;
     let pid = credentials.pid().ok_or(())?;
@@ -662,6 +680,27 @@ enum ConnectionOutcome {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn peer_pidfd_identifies_the_connected_process_when_supported() {
+        use std::os::fd::AsRawFd as _;
+
+        let (peer, _other_end) = UnixStream::pair().unwrap();
+        match peer_pidfd(&peer) {
+            PeerPidfd::Open(fd) => {
+                let fdinfo =
+                    fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).unwrap();
+                let pid = fdinfo.lines().find_map(|line| line.strip_prefix("Pid:"));
+                assert_eq!(
+                    pid.unwrap().trim().parse::<u32>().unwrap(),
+                    std::process::id()
+                );
+            }
+            PeerPidfd::Unsupported => (),
+            PeerPidfd::Unavailable => panic!("connected local peer has no pidfd"),
+        }
+    }
+
     use std::os::unix::fs::MetadataExt as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
