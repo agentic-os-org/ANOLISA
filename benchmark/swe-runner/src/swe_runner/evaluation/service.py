@@ -87,7 +87,7 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
                 )
                 continue
             iid = pred.get("instance_id")
-            if not iid:
+            if not isinstance(iid, str) or not iid.strip():
                 logger.warning(
                     "EVAL_SKIP_PREDICTION_MISSING_ID keys=%s", sorted(pred)
                 )
@@ -102,9 +102,11 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
 
     normalized: dict[str, dict] = {}
     for iid, pred in data.items():
-        # A null/None entry follows the empty-patch skip path instead of
-        # crashing on .get — swebench would reject it just the same.
-        if not isinstance(pred, dict) or not pred.get("model_patch", ""):
+        if not iid.strip():
+            logger.warning("EVAL_SKIP_PREDICTION_MISSING_ID")
+            continue
+        patch = pred.get("model_patch") if isinstance(pred, dict) else None
+        if not isinstance(patch, str) or not patch.strip():
             logger.warning("EVAL_SKIP_EMPTY_PATCH instance=%s", iid)
             continue
         normalized[iid] = pred

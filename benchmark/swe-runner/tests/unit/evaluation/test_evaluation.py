@@ -88,6 +88,25 @@ def test_load_normalized_predictions_diagnoses_malformed_list_entries(tmp_path: 
     assert result == {"i1": _PRED_I1}
 
 
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+def test_invalid_prediction_fields_do_not_break_valid_rows(tmp_path: Path, suffix: str) -> None:
+    path = tmp_path / ("preds" + suffix)
+    rows = [
+        _PRED_I1,
+        *[dict(_PRED_I2, instance_id=value) for value in (["i2"], {"id": "i2"}, 2, "   ")],
+        dict(_PRED_I2, model_patch=["diff"]),
+        dict(_PRED_I2, instance_id="i3", model_patch="  \n"),
+    ]
+    path.write_text(json.dumps(rows) if suffix == ".json" else "\n".join(map(json.dumps, rows)))
+    assert _load_normalized_predictions(path) == {"i1": _PRED_I1}
+
+
+def test_invalid_keyed_predictions_are_skipped(tmp_path: Path) -> None:
+    path = tmp_path / "preds.json"
+    path.write_text(json.dumps({"i1": _PRED_I1, " ": _PRED_I2, "i2": {"model_patch": True}}))
+    assert _load_normalized_predictions(path) == {"i1": _PRED_I1}
+
+
 def test_load_normalized_predictions_rejects_wrong_top_level_type(tmp_path: Path) -> None:
     """既非 dict 也非 list 的顶层形态显式报错，而不是假装跳过成功。"""
     preds_file = tmp_path / "preds.json"
