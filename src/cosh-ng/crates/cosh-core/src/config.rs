@@ -1320,28 +1320,16 @@ pub fn persist_config_guarded_to_dir(
     persist_config_inner(config, dir, true)
 }
 
-/// Matches `[ai]` table and array-table headers and their dotted children,
-/// not lookalike sections such as `[aider]` or `[ai_drivers]`.
-/// Trailing whitespace or an inline comment after the closing bracket is accepted.
-fn is_ai_section_header(line: &str) -> bool {
-    let t = line.trim();
-    if let Some(array_header) = t.strip_prefix("[[") {
-        let Some((header, rest)) = array_header.split_once("]]") else {
-            return false;
-        };
-        let rest = rest.trim_start();
-        return (header == "ai" || header.starts_with("ai."))
-            && (rest.is_empty() || rest.starts_with('#'));
+/// Classifies complete table headers by their decoded root key.
+/// `None` is not a header; quoted dots remain part of a key rather than a path.
+fn ai_section_header(line: &str) -> Option<bool> {
+    let header = line.trim();
+    if !header.starts_with('[') {
+        return None;
     }
-    let Some(end) = t.find(']') else {
-        return false;
-    };
-    let rest = t[end + 1..].trim_start();
-    if !(rest.is_empty() || rest.starts_with('#')) {
-        return false;
-    }
-    let header = &t[..end + 1];
-    header == "[ai]" || header.starts_with("[ai.")
+    let document: toml::Table =
+        toml::from_str(&format!("{header}\n__cosh_section_probe = 0\n")).ok()?;
+    Some(document.contains_key("ai"))
 }
 
 fn persist_config_to_dir(config: &CoreConfig, dir: &std::path::Path) -> Result<(), String> {
@@ -1439,12 +1427,9 @@ fn persist_config_inner(
             preserved.push_str("explicit_cache = true\n");
         }
         if let Some(ref extra_params) = provider.extra_params {
-            // `toml::Value`'s Display renders a string containing newlines as a
-            // multi-line basic string, and `line`-based section scanning above
-            // ends `[ai]` at any line starting with `[`; a `[END]`-style line in
-            // such a value would be lifted out of the section and corrupt the
-            // file on the next save. Render the inline table single-line
-            // instead. JSON shapes TOML cannot express (null, integers above
+            // Keep generated inline values on one line rather than letting
+            // `toml::Value`'s Display choose multi-line basic strings. JSON
+            // shapes TOML cannot express (null, integers above
             // i64::MAX) fail conversion, so skip only this field instead of
             // dropping the whole provider section.
             match toml::Value::try_from(extra_params) {
@@ -1463,28 +1448,63 @@ fn persist_config_inner(
 }
 
 fn replace_ai_section(existing: &str, ai: &str, dir: &Path, guard: bool) -> Result<(), String> {
+    let mut original: toml::Table = toml::from_str(existing).map_err(|_| {
+        "Existing configuration is not valid TOML; leaving it unchanged".to_string()
+    })?;
+    let intended: toml::Table = toml::from_str(ai)
+        .map_err(|_| "AI configuration could not be encoded safely".to_string())?;
+    if intended.len() != 1 || !intended.contains_key("ai") {
+        return Err("AI configuration could not be encoded safely".to_string());
+    }
+
     let mut content = String::new();
     let mut in_ai_section = false;
     let mut multiline_quote = None;
+    let mut array_depth = 0;
     for line in existing.lines() {
-        if multiline_quote.is_none() && is_ai_section_header(line) {
-            in_ai_section = true;
-            continue;
+        if multiline_quote.is_none() && array_depth == 0 {
+            if let Some(is_ai) = ai_section_header(line) {
+                in_ai_section = is_ai;
+            }
         }
-        if multiline_quote.is_none() && in_ai_section && line.trim().starts_with('[') {
-            in_ai_section = false;
-        }
-        if !in_ai_section {
+        let standalone_comment =
+            multiline_quote.is_none() && array_depth == 0 && line.trim_start().starts_with('#');
+        if !in_ai_section || standalone_comment {
             content.push_str(line);
             content.push('\n');
         }
-        scan_toml_multiline_string(line, &mut multiline_quote);
+        scan_toml_value(line, &mut multiline_quote, &mut array_depth);
     }
     content.push_str(ai);
+
+    let mut proposed: toml::Table = toml::from_str(&content).map_err(|_| {
+        "Cannot safely replace AI settings in this TOML layout; leaving it unchanged".to_string()
+    })?;
+    let proposed_ai = proposed
+        .remove("ai")
+        .ok_or("AI configuration was not preserved; leaving it unchanged")?;
+    original.remove("ai");
+    let proposed_ai = toml::Table::from_iter([("ai".to_string(), proposed_ai)]);
+    if !config_tables_match(&intended, &proposed_ai)? || !config_tables_match(&original, &proposed)?
+    {
+        return Err(
+            "Cannot replace AI settings without changing other configuration; leaving it unchanged"
+                .to_string(),
+        );
+    }
     guarded::replace(dir, &dir.join("config.toml"), &content, guard)
 }
 
-fn scan_toml_multiline_string(line: &str, multiline_quote: &mut Option<u8>) {
+fn config_tables_match(left: &toml::Table, right: &toml::Table) -> Result<bool, String> {
+    // TOML NaN values are not equal to themselves; compare canonical encodings.
+    let left = toml::to_string(left)
+        .map_err(|_| "Configuration could not be compared safely".to_string())?;
+    let right = toml::to_string(right)
+        .map_err(|_| "Configuration could not be compared safely".to_string())?;
+    Ok(left == right)
+}
+
+fn scan_toml_value(line: &str, multiline_quote: &mut Option<u8>, array_depth: &mut usize) {
     let bytes = line.as_bytes();
     let mut offset = 0;
     let mut inline_quote = None;
@@ -1524,6 +1544,12 @@ fn scan_toml_multiline_string(line: &str, multiline_quote: &mut Option<u8>) {
                 inline_quote = Some(current);
                 offset += 1;
             }
+        } else if current == b'[' {
+            *array_depth += 1;
+            offset += 1;
+        } else if current == b']' {
+            *array_depth = array_depth.saturating_sub(1);
+            offset += 1;
         } else {
             offset += 1;
         }
