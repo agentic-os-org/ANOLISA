@@ -1,13 +1,8 @@
 //! Cross-origin (browser) request classification shared by both HTTP servers.
 //!
-//! Both the Linux serve path and the local viewer bind to loopback by default
-//! and answer permissive CORS, so a visited web page can `fetch()` them as
-//! easily as a local process can — a loopback address is not an authorization
-//! boundary for web content. The helpers here recognize browser cross-origin
-//! calls by their `Origin` header (browsers always attach one to cross-origin
-//! requests; CLI tools and same-origin dashboard calls never carry a *foreign*
-//! one) so each server can keep its local-caller conveniences without also
-//! becoming a cross-origin data source.
+//! Both servers offer local callers access to data without credentials. A local
+//! request must name a loopback authority, including when the browser omits
+//! Origin. If present, Origin must also describe the same endpoint.
 
 use actix_web::body::EitherBody;
 use actix_web::dev::{RequestHead, ServiceRequest, Transform};
@@ -17,34 +12,11 @@ use std::future::{Ready, ready};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-/// Whether a request carrying these header values is a browser cross-origin
-/// call to this server.
-///
-/// Fail closed: an undecodable `Origin`, a non-HTTP(S) scheme, the `null`
-/// origin (sandboxed frames), a missing `Host`, or a `Host` that does not
-/// name this server's own loopback endpoint all count as cross-origin. A
-/// request without an `Origin` header is not a browser call and is never
-/// cross-origin.
-///
-/// Matching alone is not trust: a DNS-rebound page sends an `Origin` and a
-/// `Host` that both name the attacker's domain, so the `Host` itself must be
-/// a loopback authority (localhost, 127.0.0.0/8, `[::1]`) — a name this server
-/// answers on and an attacker's public name never is. The comparison then
-/// uses the complete externally visible endpoint: the origin's scheme
-/// defaults its effective port, and a `Host` without a port can only match
-/// the origin scheme's default port, because a real same-origin browser call
-/// always names a non-default server port explicitly.
+/// Classify requests for the local access shortcut. A missing, invalid or
+/// non-loopback Host always fails closed. A supplied Origin must additionally
+/// match the host and effective port, including the scheme's default port.
 #[must_use]
 pub fn is_cross_origin(origin: Option<&HeaderValue>, host: Option<&HeaderValue>) -> bool {
-    let Some(origin) = origin else {
-        return false;
-    };
-    let Some(origin) = origin.to_str().ok() else {
-        return true;
-    };
-    let Some((scheme, origin_authority)) = origin_endpoint(origin) else {
-        return true;
-    };
     let Some(host) = host.and_then(|host| host.to_str().ok()) else {
         return true;
     };
@@ -52,6 +24,12 @@ pub fn is_cross_origin(origin: Option<&HeaderValue>, host: Option<&HeaderValue>)
     if !is_loopback_name(host_name) {
         return true;
     }
+    let Some(origin) = origin else {
+        return false;
+    };
+    let Some((scheme, origin_authority)) = origin.to_str().ok().and_then(origin_endpoint) else {
+        return true;
+    };
     let (origin_host, origin_port) = split_authority(origin_authority);
     let origin_effective_port = origin_port.unwrap_or(if scheme == "https" { 443 } else { 80 });
     let same_endpoint = match host_port {
@@ -79,26 +57,30 @@ fn origin_endpoint(origin: &str) -> Option<(&str, &str)> {
 /// and port. The port is `None` when absent or not a bare decimal below
 /// 65536; a bracketed IPv6 literal keeps its brackets.
 fn split_authority(authority: &str) -> (&str, Option<u16>) {
-    match authority.rsplit_once(':') {
-        Some((host, port))
-            if port.parse::<u16>().is_ok() && (host.starts_with('[') || !host.contains(':')) =>
-        {
-            (host, port.parse().ok())
-        }
-        _ => (authority, None),
+    if let Some((host, port)) = authority.rsplit_once(':')
+        && (host.starts_with('[') || !host.contains(':'))
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(port) = port.parse::<u16>()
+    {
+        return (host, Some(port));
     }
+    (authority, None)
 }
 
 /// Whether a host names this server's loopback interface.
 fn is_loopback_name(host: &str) -> bool {
-    let host = host.strip_prefix('[').unwrap_or(host);
-    let host = host.strip_suffix(']').unwrap_or(host);
-    if host.eq_ignore_ascii_case("localhost") || host == "::1" {
-        return true;
+    if let Some(ipv6) = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
+        return ipv6
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
     }
-    host.strip_prefix("127.").is_some_and(|rest| {
-        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-    })
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Whether one live request is a browser cross-origin call.
@@ -241,7 +223,7 @@ mod tests {
         assert!(is_loopback_name("127.0.0.1"));
         assert!(is_loopback_name("127.1.2.3"));
         assert!(is_loopback_name("[::1]"));
-        assert!(is_loopback_name("::1"));
+        assert!(!is_loopback_name("::1"));
         assert!(!is_loopback_name("evil.example"));
         assert!(!is_loopback_name("127"));
         assert!(!is_loopback_name("1270.0.0.1"));
@@ -249,8 +231,35 @@ mod tests {
     }
 
     #[test]
+    fn origin_is_optional_only_for_valid_loopback_authorities() {
+        for host in [
+            "localhost",
+            "127.2.3.4:7396",
+            "[::1]:443",
+            "[0:0:0:0:0:0:0:1]",
+        ] {
+            assert!(!is_cross_origin(None, Some(&header(host))), "{host}");
+        }
+        assert!(is_cross_origin(None, None));
+        let opaque = HeaderValue::from_bytes(&[0xff]).unwrap();
+        assert!(is_cross_origin(None, Some(&opaque)));
+        for host in [
+            "viewer.example",
+            "192.0.2.1",
+            "127.999.0.1",
+            "127..",
+            "localhost:+80",
+            "[localhost]",
+            "[::1",
+            "127.0.0.1:65536",
+        ] {
+            assert!(is_cross_origin(None, Some(&header(host))), "{host}");
+        }
+    }
+
+    #[test]
     fn cross_origin_classification_fails_closed() {
-        // No Origin header: not a browser call.
+        // A local client can omit Origin when it names the loopback endpoint.
         assert!(!is_cross_origin(None, Some(&header("127.0.0.1:7396"))));
         // Same loopback endpoint in the usual spellings: not cross-origin.
         assert!(!is_cross_origin(

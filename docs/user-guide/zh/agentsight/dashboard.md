@@ -39,6 +39,9 @@ Dashboard 凭据。规则模式偏好查询、`/api/preferences/export` 和 `/ap
 无令牌本地查看器则返回 `403 cross_origin_forbidden`。`Origin` 与 `Host` 恰好一致也不受信任——
 `Host` 必须命名回环端点本身，因此 DNS 重绑定域名或反向代理的公网名字不会继承回环捷径。
 
+即使浏览器或命令行客户端省略 `Origin`，服务也会检查 `Host`。本机访问可使用 `localhost`、有效的 IPv4 回环地址或带方括号的 IPv6 回环地址。
+通过本机连接检查健康状态或采集指标时，也需要使用回环主机名或地址。
+
 ![Dashboard 登录页](../../../images/agentsight/zh/dashboard-login.png)
 
 令牌在首次启动 `serve` 时生成（64 位十六进制），保存在数据库旁边的

@@ -8,6 +8,7 @@ use actix_web::{App, HttpResponse, test as awtest, web};
 use super::{AuthMiddleware, DashboardAuth};
 use crate::config::ServerAuthConfig;
 
+const LOCAL_HOST: (&str, &str) = ("Host", "localhost:7396");
 const CONTAINMENT_ROUTE: &str = "/api/audit/cases/{case_id}/contain";
 const CANONICAL: &str = "/api/audit/cases/case-1/contain";
 const ENCODED_API: &str = "/%61pi/audit/cases/case-1/contain";
@@ -38,6 +39,7 @@ async fn workspace_snapshot_routes_require_credentials_on_loopback() {
             &app,
             awtest::TestRequest::post()
                 .uri(uri)
+                .insert_header(LOCAL_HOST)
                 .peer_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345))
                 .to_request(),
         )
@@ -48,6 +50,7 @@ async fn workspace_snapshot_routes_require_credentials_on_loopback() {
         &app,
         awtest::TestRequest::get()
             .uri("/api/ws-ckpt/session/fixture/snapshots")
+            .insert_header(LOCAL_HOST)
             .peer_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345))
             .to_request(),
     )
@@ -62,6 +65,7 @@ async fn workspace_snapshot_routes_require_credentials_on_loopback() {
             awtest::TestRequest::default()
                 .method(actix_web::http::Method::HEAD)
                 .uri("/api/ws-ckpt/session/fixture/snapshots")
+                .insert_header(LOCAL_HOST)
                 .peer_addr(SocketAddr::new(IpAddr::V4(ip), 12345))
                 .to_request(),
         )
@@ -98,6 +102,7 @@ async fn containment_mutation_variants_fail_closed_without_credentials() {
             &app,
             awtest::TestRequest::post()
                 .uri(uri)
+                .insert_header(LOCAL_HOST)
                 .peer_addr(loopback)
                 .to_request(),
         )
@@ -124,6 +129,7 @@ async fn case_review_mutation_fails_closed_without_credentials() {
         &app,
         awtest::TestRequest::post()
             .uri(REVIEW)
+            .insert_header(LOCAL_HOST)
             .peer_addr(loopback)
             .to_request(),
     )
@@ -153,6 +159,7 @@ async fn storage_config_mutation_fails_closed_without_credentials() {
         &app,
         awtest::TestRequest::post()
             .uri("/api/storage/config")
+            .insert_header(LOCAL_HOST)
             .peer_addr(loopback)
             .to_request(),
     )
@@ -165,6 +172,7 @@ async fn storage_config_mutation_fails_closed_without_credentials() {
         &app,
         awtest::TestRequest::post()
             .uri("/api/storage/config")
+            .insert_header(LOCAL_HOST)
             .peer_addr(loopback)
             .insert_header(("Authorization", format!("Bearer {token}")))
             .to_request(),
@@ -209,6 +217,7 @@ async fn llm_preferences_get_fails_closed_without_credentials() {
             &app,
             awtest::TestRequest::get()
                 .uri(uri)
+                .insert_header(LOCAL_HOST)
                 .peer_addr(loopback)
                 .to_request(),
         )
@@ -219,6 +228,7 @@ async fn llm_preferences_get_fails_closed_without_credentials() {
             &app,
             awtest::TestRequest::get()
                 .uri(uri)
+                .insert_header(LOCAL_HOST)
                 .peer_addr(loopback)
                 .insert_header(("Authorization", format!("Bearer {token}")))
                 .to_request(),
@@ -237,6 +247,7 @@ async fn llm_preferences_get_fails_closed_without_credentials() {
             &app,
             awtest::TestRequest::get()
                 .uri(uri)
+                .insert_header(LOCAL_HOST)
                 .peer_addr(loopback)
                 .to_request(),
         )
@@ -275,6 +286,7 @@ async fn authenticated_encoded_mutations_only_reach_matching_routes() {
             &app,
             awtest::TestRequest::post()
                 .uri(uri)
+                .insert_header(LOCAL_HOST)
                 .peer_addr(loopback)
                 .insert_header(("Authorization", format!("Bearer {token}")))
                 .to_request(),
@@ -292,6 +304,7 @@ async fn authenticated_encoded_mutations_only_reach_matching_routes() {
             &app,
             awtest::TestRequest::post()
                 .uri(uri)
+                .insert_header(LOCAL_HOST)
                 .peer_addr(loopback)
                 .insert_header(("Authorization", format!("Bearer {token}")))
                 .to_request(),
@@ -347,6 +360,7 @@ async fn privileged_mutations_fail_closed_without_credentials() {
             &app,
             awtest::TestRequest::post()
                 .uri(uri)
+                .insert_header(LOCAL_HOST)
                 .peer_addr(loopback)
                 .to_request(),
         )
@@ -360,6 +374,7 @@ async fn privileged_mutations_fail_closed_without_credentials() {
         &app,
         awtest::TestRequest::get()
             .uri("/api/optimize/config")
+            .insert_header(LOCAL_HOST)
             .peer_addr(loopback)
             .to_request(),
     )
@@ -408,6 +423,7 @@ async fn privileged_mutations_accept_a_valid_credential() {
             &app,
             awtest::TestRequest::post()
                 .uri(uri)
+                .insert_header(LOCAL_HOST)
                 .peer_addr(loopback)
                 .insert_header(("Authorization", format!("Bearer {token}")))
                 .to_request(),
@@ -460,6 +476,7 @@ async fn llm_spending_mutations_fail_closed_without_credentials() {
             &app,
             awtest::TestRequest::post()
                 .uri(uri)
+                .insert_header(LOCAL_HOST)
                 .peer_addr(loopback)
                 .to_request(),
         )
@@ -470,6 +487,7 @@ async fn llm_spending_mutations_fail_closed_without_credentials() {
             &app,
             awtest::TestRequest::post()
                 .uri(uri)
+                .insert_header(LOCAL_HOST)
                 .peer_addr(loopback)
                 .insert_header(("Authorization", format!("Bearer {token}")))
                 .to_request(),
@@ -483,6 +501,7 @@ async fn llm_spending_mutations_fail_closed_without_credentials() {
         &app,
         awtest::TestRequest::post()
             .uri("/api/optimize/sessions/session-1")
+            .insert_header(LOCAL_HOST)
             .peer_addr(loopback)
             .to_request(),
     )
@@ -568,6 +587,7 @@ async fn tokenless_record_routes_require_a_dashboard_credential() {
     ] {
         let request = awtest::TestRequest::get()
             .uri(uri)
+            .insert_header(LOCAL_HOST)
             .peer_addr(loopback)
             .to_request();
         assert_eq!(
@@ -576,6 +596,7 @@ async fn tokenless_record_routes_require_a_dashboard_credential() {
         );
         let request = awtest::TestRequest::get()
             .uri(uri)
+            .insert_header(LOCAL_HOST)
             .peer_addr(loopback)
             .insert_header(("Authorization", format!("Bearer {token}")))
             .to_request();
@@ -620,6 +641,7 @@ async fn configured_tokenless_savings_queries_require_credentials() {
     ] {
         let request = awtest::TestRequest::get()
             .uri(uri)
+            .insert_header(LOCAL_HOST)
             .peer_addr(loopback)
             .to_request();
         assert_eq!(
@@ -629,6 +651,7 @@ async fn configured_tokenless_savings_queries_require_credentials() {
         );
         let request = awtest::TestRequest::get()
             .uri(uri)
+            .insert_header(LOCAL_HOST)
             .peer_addr(loopback)
             .insert_header(("Authorization", format!("Bearer {token}")))
             .to_request();

@@ -537,8 +537,10 @@ where
             .map(|addr| addr.ip().is_loopback())
             .unwrap_or(false);
 
-        // Localhost-only endpoints: reject non-loopback requests with 403.
-        if path.matches(is_localhost_only) && !is_loopback {
+        let local_authority = !crate::http_origin::request_is_cross_origin(&req);
+
+        // Health and metrics require both a loopback peer and a trusted authority.
+        if path.matches(is_localhost_only) && !(is_loopback && local_authority) {
             let response = req.into_response(
                 HttpResponse::Forbidden()
                     .json(serde_json::json!({"error": "forbidden", "message": "This endpoint is only accessible from localhost"}))
@@ -588,23 +590,9 @@ where
             return Box::pin(async move { Ok(response) });
         }
 
-        // If auth is disabled, pass through immediately — but a disabled token
-        // layer must not turn the API into a cross-origin data source for
-        // visited web pages: only requests that are not browser cross-origin
-        // calls keep the convenience opening. CLI tools and the dashboard's
-        // own same-origin calls carry no foreign Origin.
-        if !self.auth.enabled && !crate::http_origin::request_is_cross_origin(&req) {
-            let fut = self.service.call(req);
-            return Box::pin(async move { fut.await.map(|res| res.map_into_left_body()) });
-        }
-
-        // Localhost (loopback) requests bypass authentication — under the same
-        // condition: a loopback address is not an authorization boundary for
-        // web content, and browsers attach an `Origin` header to every
-        // cross-origin request, so a foreign web page falls through to the
-        // normal credential checks while local non-browser callers keep the
-        // bypass.
-        if is_loopback && !crate::http_origin::request_is_cross_origin(&req) {
+        // Both credential shortcuts require a loopback Host and, when present,
+        // a matching Origin. Other callers continue through normal authentication.
+        if (!self.auth.enabled || is_loopback) && local_authority {
             let fut = self.service.call(req);
             return Box::pin(async move { fut.await.map(|res| res.map_into_left_body()) });
         }
@@ -1052,6 +1040,7 @@ mod tests {
         .await;
         let req = actix_web::test::TestRequest::get()
             .uri("/api/test")
+            .insert_header(("Host", "localhost:7396"))
             .to_request();
         let resp = actix_web::test::call_service(&app, req).await;
         assert_eq!(resp.status(), 200);
@@ -1090,6 +1079,7 @@ mod tests {
 
         let unauthenticated_apply = actix_web::test::TestRequest::post()
             .uri("/api/enforcement/file-bindings")
+            .insert_header(("Host", "localhost:7396"))
             .peer_addr(loopback)
             .to_request();
         let response = actix_web::test::call_service(&app, unauthenticated_apply).await;
@@ -1097,6 +1087,7 @@ mod tests {
 
         let unauthenticated_read_apply = actix_web::test::TestRequest::post()
             .uri("/api/enforcement/file-read-bindings")
+            .insert_header(("Host", "localhost:7396"))
             .peer_addr(loopback)
             .to_request();
         let response = actix_web::test::call_service(&app, unauthenticated_read_apply).await;
@@ -1104,6 +1095,7 @@ mod tests {
 
         let unauthenticated_detach = actix_web::test::TestRequest::delete()
             .uri("/api/enforcement/bindings/00000000-0000-0000-0000-000000000001")
+            .insert_header(("Host", "localhost:7396"))
             .peer_addr(loopback)
             .to_request();
         let response = actix_web::test::call_service(&app, unauthenticated_detach).await;
@@ -1111,6 +1103,7 @@ mod tests {
 
         let authenticated_apply = actix_web::test::TestRequest::post()
             .uri("/api/enforcement/file-bindings")
+            .insert_header(("Host", "localhost:7396"))
             .peer_addr(loopback)
             .insert_header(("Authorization", format!("Bearer {token}")))
             .to_request();
@@ -1137,6 +1130,7 @@ mod tests {
         .await;
         let request = actix_web::test::TestRequest::post()
             .uri("/api/enforcement/bindings")
+            .insert_header(("Host", "localhost:7396"))
             .peer_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345))
             .to_request();
 
@@ -1164,6 +1158,7 @@ mod tests {
         .await;
         let request = actix_web::test::TestRequest::post()
             .uri("/api/enforcement/file-bindings")
+            .insert_header(("Host", "localhost:7396"))
             .peer_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345))
             .insert_header(("Origin", "https://attacker.example"))
             .to_request();
@@ -1226,6 +1221,7 @@ mod tests {
         // Local non-browser callers (no Origin header) keep the bypass.
         let local = actix_web::test::TestRequest::get()
             .uri("/api/sessions")
+            .insert_header(("Host", "localhost:7396"))
             .peer_addr(loopback)
             .to_request();
         let response = actix_web::test::call_service(&app, local).await;
@@ -1257,6 +1253,7 @@ mod tests {
         // Auth disabled: a local non-browser caller still passes.
         let local = actix_web::test::TestRequest::get()
             .uri("/api/sessions")
+            .insert_header(("Host", "localhost:7396"))
             .peer_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345))
             .to_request();
         let response = actix_web::test::call_service(&app, local).await;
@@ -1369,9 +1366,18 @@ mod tests {
             "/metrics should be forbidden from remote"
         );
 
+        // A loopback peer alone does not identify the requested service.
+        let unnamed = actix_web::test::TestRequest::get()
+            .uri("/health")
+            .peer_addr(loopback_addr)
+            .to_request();
+        let response = actix_web::test::call_service(&app, unnamed).await;
+        assert_eq!(response.status(), 403);
+
         // Loopback request to /health should pass
         let req = actix_web::test::TestRequest::get()
             .uri("/health")
+            .insert_header(("Host", "localhost:7396"))
             .peer_addr(loopback_addr)
             .to_request();
         let resp = actix_web::test::call_service(&app, req).await;
@@ -1380,6 +1386,7 @@ mod tests {
         // Loopback request to /metrics should pass
         let req = actix_web::test::TestRequest::get()
             .uri("/metrics")
+            .insert_header(("Host", "localhost:7396"))
             .peer_addr(loopback_addr)
             .to_request();
         let resp = actix_web::test::call_service(&app, req).await;
