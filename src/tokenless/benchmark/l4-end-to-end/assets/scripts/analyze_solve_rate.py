@@ -30,29 +30,37 @@ L4 = os.path.normpath(os.path.join(HERE, "..", ".."))
 
 
 def selected_tasks(run_dir):
-    finished = None
-    for path in (
-        os.path.join(os.path.dirname(run_dir), "selection.json"),
-        os.path.join(run_dir, "run_metadata.json"),
-    ):
-        if os.path.isfile(path):
+    selection = os.path.join(os.path.dirname(run_dir), "selection.json")
+    metadata = os.path.join(run_dir, "run_metadata.json")
+    for path, is_selection in ((selection, True), (metadata, False)):
+        try:
             with open(path, encoding="utf-8") as selection_file:
                 evidence = json.load(selection_file)
-            if finished is None:
-                # The sweep's selection describes its current attempt. Only fall
-                # back to the runner's end time in a metadata-only collection.
-                finished = (
-                    evidence.get("attempt_complete") is True
-                    if os.path.basename(path) == "selection.json"
-                    else bool(evidence.get("ended_at"))
-                )
-            ids = evidence.get("instance_ids")
-            if (
-                isinstance(ids, list)
-                and ids
-                and all(isinstance(iid, str) and iid for iid in ids)
-            ):
-                return set(ids), finished
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            raise SystemExit(
+                f"invalid selected tasks in {path}: not readable as JSON"
+            ) from None
+        if not isinstance(evidence, dict):
+            raise SystemExit(f"invalid selected tasks in {path}: expected an object")
+        ids = evidence.get("instance_ids")
+        if not isinstance(ids, list) or not ids:
+            reason = "expected a non-empty instance_ids list"
+        elif not all(isinstance(iid, str) and iid for iid in ids):
+            reason = "expected non-empty string IDs"
+        elif len(set(ids)) != len(ids):
+            reason = "duplicate instance IDs"
+        else:
+            reason = None
+        if reason:
+            raise SystemExit(f"invalid selected tasks in {path}: {reason}")
+        finished = (
+            evidence.get("attempt_complete") is True
+            if is_selection
+            else bool(evidence.get("ended_at"))
+        )
+        return set(ids), finished
     return None, False
 
 
@@ -73,11 +81,6 @@ def unscored_cells(evals, runs, seen_runs):
         run_dir = os.path.join(arm_dir, "run")
         if os.path.abspath(run_dir) in seen_runs:
             continue
-        if not (
-            os.path.isfile(os.path.join(arm_dir, "selection.json"))
-            or os.path.isfile(os.path.join(run_dir, "run_metadata.json"))
-        ):
-            continue
         match = re.fullmatch(
             r"repeat-(\d+)", os.path.basename(os.path.dirname(arm_dir))
         )
@@ -86,7 +89,7 @@ def unscored_cells(evals, runs, seen_runs):
             continue
         selected, finished = selected_tasks(run_dir)
         if selected is None:
-            raise SystemExit(f"selected task denominator is missing: {arm_dir}")
+            continue
         preds_path = os.path.join(run_dir, "preds.json")
         submitted = 0
         if os.path.isfile(preds_path):

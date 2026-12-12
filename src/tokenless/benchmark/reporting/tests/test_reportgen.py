@@ -20,6 +20,15 @@ from reportgen.semantic import attach
 from reportgen.statistics import summary
 
 
+@pytest.mark.parametrize("source", ["selection.json", "run/run_metadata.json"])
+def test_l4_rejects_array_manifest(tmp_path: Path, source: str) -> None:
+    from reportgen.l4 import selected_ids
+
+    save(tmp_path / source, ["case"])
+    with pytest.raises(ReportError):
+        selected_ids(tmp_path)
+
+
 def test_source_aggregate_contracts_do_not_invent_row_measurements(tmp_path):
     l1_file = save(
         tmp_path / "legacy-l1.json",
