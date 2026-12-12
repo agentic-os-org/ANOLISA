@@ -14,6 +14,8 @@ SOLVE_RATE = (
     Path(__file__).resolve().parents[1] / "assets" / "scripts" / "analyze_solve_rate.py"
 )
 
+OUTPUT = Path("reports") / "solve_rate.json"
+
 
 def write_json(path: Path, data: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -43,10 +45,9 @@ def seed_run_tree(evals_root: Path, runs_root: Path, case_name: str) -> None:
     )
 
 
-def solve_rate_cells(
+def run_solve_rate(
     work: Path, evals: str, runs: str | None = None
-) -> dict[str, dict[str, object]]:
-    output = Path("reports") / "solve_rate.json"
+) -> subprocess.CompletedProcess[str]:
     command = [
         sys.executable,
         "-X",
@@ -55,11 +56,11 @@ def solve_rate_cells(
         "--evals",
         evals,
         "--out",
-        str(output),
+        str(OUTPUT),
     ]
     if runs is not None:
         command.extend(("--runs", runs))
-    result = subprocess.run(
+    return subprocess.run(
         command,
         cwd=work,
         capture_output=True,
@@ -68,9 +69,74 @@ def solve_rate_cells(
         timeout=15,
         check=False,
     )
+
+
+def solve_rate_cells(
+    work: Path, evals: str, runs: str | None = None
+) -> dict[str, dict[str, object]]:
+    result = run_solve_rate(work, evals, runs)
     assert result.returncode == 0, result.stderr or result.stdout
-    report = json.loads((work / output).read_text(encoding="utf-8"))
+    report = json.loads((work / OUTPUT).read_text(encoding="utf-8"))
     return report["per_repeat_arm"]
+
+
+def write_evaluation(root: Path, report: object) -> Path:
+    seed_run_tree(root, root, "target")
+    path = root / "host1" / "eval" / "repeat-1-arm-a" / "evaluate" / "model.local-run.json"
+    write_json(path, report)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("fields", "diagnostic"),
+    [
+        pytest.param([], "invalid evaluation report object", id="non-object"),
+        pytest.param({}, "invalid resolved_ids", id="missing"),
+        pytest.param({"resolved_ids": None}, "invalid resolved_ids", id="null"),
+        pytest.param(
+            {"resolved_ids": {"target-solved": False}}, "invalid resolved_ids", id="object"
+        ),
+        pytest.param(
+            {"resolved_ids": ["target-solved", "target-solved"]},
+            "invalid resolved_ids",
+            id="duplicate",
+        ),
+        pytest.param({"resolved_ids": [["target-solved"]]}, "invalid resolved_ids", id="nested"),
+    ],
+)
+def test_solve_rate_preserves_output_for_invalid_verdicts(
+    tmp_path: Path, fields: object, diagnostic: str
+) -> None:
+    evals = tmp_path / "collected"
+    report = (
+        {"submitted_instances": 1, "completed_instances": 1, **fields}
+        if isinstance(fields, dict)
+        else fields
+    )
+    source = write_evaluation(evals, report)
+    output = tmp_path / OUTPUT
+    output.parent.mkdir()
+    previous = b'{"previous": true}\n'
+    output.write_bytes(previous)
+
+    result = run_solve_rate(tmp_path, str(evals))
+    assert result.returncode == 1, result.stderr or result.stdout
+    assert diagnostic in result.stderr
+    assert source.name in result.stderr
+    assert output.read_bytes() == previous
+
+
+def test_solve_rate_accepts_an_explicit_empty_verdict_list(tmp_path: Path) -> None:
+    evals = tmp_path / "collected"
+    write_evaluation(
+        evals, {"submitted_instances": 1, "completed_instances": 1, "resolved_ids": []}
+    )
+
+    scored = solve_rate_cells(tmp_path, str(evals))["repeat1-arma"]
+    assert scored["selected"] == 2
+    assert scored["resolved"] == 0
+    assert scored["evaluation_complete"] is True
+    assert scored["solve_rate_pct"] == 0.0
 
 
 def assert_target_cells(cells: dict[str, dict[str, object]]) -> None:

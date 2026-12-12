@@ -181,10 +181,21 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             doc = json.load(open(path))
         except (OSError, json.JSONDecodeError):
             continue
+        if not isinstance(doc, dict):
+            raise SystemExit(f"invalid evaluation report object: {path}")
         selected, _ = selected_tasks(run_dir)
         if selected is None and not allow_legacy:
             raise SystemExit(f"selected task denominator is missing: {run_dir}")
-        resolved = set(doc.get("resolved_ids") or [])
+        resolved_ids = doc.get("resolved_ids")
+        if not isinstance(resolved_ids, list) or not all(
+            isinstance(iid, str) and iid for iid in resolved_ids
+        ):
+            raise SystemExit(
+                f"invalid resolved_ids in {path} (expected an array of nonempty task IDs)"
+            )
+        resolved = set(resolved_ids)
+        if len(resolved) != len(resolved_ids):
+            raise SystemExit(f"invalid resolved_ids in {path} (duplicate task IDs)")
         if selected is not None and not resolved <= selected:
             raise SystemExit(
                 f"evaluation resolved IDs are outside the selected task set: {path}"
