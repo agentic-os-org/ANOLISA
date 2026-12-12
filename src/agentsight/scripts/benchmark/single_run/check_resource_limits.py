@@ -91,6 +91,11 @@ def evaluate(summary: Any) -> tuple[bool, str]:
             errors.append(f"Missing or invalid metric: runs.run.{key}.")
         elif not passed:
             errors.append(f"{label} exceeds its limit: {value} {unit} > {maximum} {unit}.")
+    if not errors:
+        average, peak = run["rss_average_mib"], run["rss_peak_mib"]
+        # Averaging identical float samples can round just above their maximum.
+        if average > peak and not math.isclose(average, peak, rel_tol=1e-12):
+            errors.append(f"Average RSS exceeds peak RSS: {average} MiB > {peak} MiB.")
     lines.extend(["", *(f"- {error}" for error in errors)])
     lines.extend(["", f"Result: {'FAIL' if errors else 'PASS'}", ""])
     return not errors, "\n".join(lines)

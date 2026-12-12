@@ -62,6 +62,26 @@ def test_exact_limits_pass(summary: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize(
+    ("average", "peak", "expected"),
+    [
+        (120, 200, True),
+        (200, 200, True),
+        (0.10000000000000002, 0.1, True),
+        (200.000001, 200, False),
+        (200, 100, False),
+        (300, 310, False),
+    ],
+)
+def test_rss_ordering(
+    summary: dict[str, Any], average: float, peak: float, expected: bool
+) -> None:
+    summary["runs"]["run"].update(rss_average_mib=average, rss_peak_mib=peak)
+    passed, text = check_resource_limits.evaluate(summary)
+    assert passed is expected
+    assert f"Result: {'PASS' if expected else 'FAIL'}" in text
+
+
+@pytest.mark.parametrize(
     ("metric", "value"),
     [
         ("rss_average_mib", 265.000001),
@@ -196,13 +216,15 @@ def test_missing_rss_evidence_cannot_pass_the_resource_gate(
     assert "Benchmark is INVALID" in reason
 
 
-@pytest.mark.parametrize("case", ["pass", "exceeded", "missing", "malformed", "invalid"])
+@pytest.mark.parametrize("case", ["pass", "inverted", "exceeded", "missing", "malformed", "invalid"])
 def test_cli_exit_status_and_job_summary(
     tmp_path: Path, summary: dict[str, Any], case: str
 ) -> None:
     report = tmp_path / "resource-summary.json"
     job_summary = tmp_path / "job-summary.md"
     job_summary.write_text("Existing summary\n", encoding="utf-8")
+    if case == "inverted":
+        summary["runs"]["run"].update(rss_average_mib=200, rss_peak_mib=100)
     if case == "exceeded":
         summary["runs"]["run"]["cpu_average_pct"] = 25.1
     if case == "invalid":
@@ -226,3 +248,5 @@ def test_cli_exit_status_and_job_summary(
     assert "Traceback" not in result.stderr
     assert f"Result: {'PASS' if case == 'pass' else 'FAIL'}" in result.stdout
     assert job_summary.read_text(encoding="utf-8") == "Existing summary\n" + result.stdout
+    if case == "inverted":
+        assert "Average RSS exceeds peak RSS: 200 MiB > 100 MiB" in result.stdout
