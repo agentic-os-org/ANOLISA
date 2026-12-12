@@ -847,6 +847,20 @@ def test_token_report_fails_when_the_two_readings_disagree(tmp_path: Path) -> No
     assert report["totals"]["instances_with_disagreeing_aggregate"] == ["instance-a"]
 
 
+def test_token_report_preserves_previous_report_when_profiles_root_is_empty(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    output = tmp_path / "report.json"
+    previous = b'{"totals": {"instances": 1}}'
+    output.write_bytes(previous)
+
+    result = runner.invoke(app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "-o", str(output)])
+
+    assert result.exit_code == 1
+    assert "no profiles" in result.output
+    assert output.read_bytes() == previous
+
+
 def test_token_report_fails_on_a_missing_profiles_root(tmp_path: Path) -> None:
     result = runner.invoke(
         app,
