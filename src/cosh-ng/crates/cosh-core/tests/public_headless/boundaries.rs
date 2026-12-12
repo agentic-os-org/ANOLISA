@@ -167,10 +167,87 @@ fn provider_tool_result<'a>(request: &'a serde_json::Value, id: &str) -> &'a str
         .expect("tool result text")
 }
 
-#[test]
-fn public_command_retention_failures_keep_the_preview() {
+fn limit_child_file_size(command: &mut Command) {
+    use nix::libc;
     use std::os::unix::process::CommandExt;
 
+    // Apply the signal disposition and file limit only in the child.
+    unsafe {
+        command.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 8192,
+                rlim_max: 8192,
+            };
+            if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn failed_memory_save_preserves_context_for_retry() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path().join(".copilot-shell");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("CONTEXT.md");
+    let original = format!("# Project rules\n{}\n", "keep this rule\n".repeat(600));
+    std::fs::write(&path, &original).unwrap();
+
+    for limited in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        configure_mock(home.path());
+        let call = retained_output_tool_call(
+            "memory",
+            "save_memory",
+            serde_json::json!({"fact":"a new fact","scope":"project"}),
+        );
+        let (requests, worker) = provider_fixture(home.path(), vec![call, text_reply()]);
+        // save_memory belongs to the legacy tool set, outside public-headless-v1.
+        let mut command = common::cosh_core_command(home.path());
+        command
+            .args(["--headless", "--tools=save_memory", "--approval-mode=trust"])
+            .arg("--workspace")
+            .arg(workspace.path())
+            .arg("remember one fact")
+            .current_dir(workspace.path())
+            .env_remove("COSH_AI_PROVIDER")
+            .env_remove("COSH_MODEL")
+            .env_remove("COSH_MAX_TURNS")
+            .env_remove("OPENAI_BASE_URL")
+            .env_remove("OPENAI_API_KEY")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .stdin(Stdio::null());
+        if limited {
+            limit_child_file_size(&mut command);
+        }
+        let output = command.output().expect("run headless save_memory");
+        worker.join().unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "headless status: {}", output.status);
+        let result = provider_tool_result(&requests[1], "memory");
+        let content = std::fs::read_to_string(&path).unwrap();
+        if limited {
+            assert!(result.contains("Failed to write"), "{result}");
+            assert_eq!(content.len(), original.len());
+            assert_eq!(content, original);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        } else {
+            assert!(result.contains("Saved memory"), "{result}");
+            assert_eq!(
+                content,
+                format!("{original}## Saved Memories\n- a new fact\n")
+            );
+        }
+    }
+}
+
+#[test]
+fn public_command_retention_failures_keep_the_preview() {
     let long_output =
         r#"printf 'EARLY-DIAGNOSTIC\n'; head -c 32768 /dev/zero | tr '\000' x; exit 7"#;
     let incomplete_output = r#"printf 'EARLY-DIAGNOSTIC\n'; head -c 12000000 /dev/zero | LC_ALL=C tr '\000' '\377'; exit 7"#;
@@ -207,23 +284,7 @@ fn public_command_retention_failures_keep_the_preview() {
         if scenario == "create" {
             command.env("TMPDIR", home.path().join("missing-tmpdir"));
         } else if scenario == "write" {
-            use nix::libc;
-
-            // Apply the signal disposition and file limit only in the child.
-            unsafe {
-                command.pre_exec(|| {
-                    let limit = libc::rlimit {
-                        rlim_cur: 8192,
-                        rlim_max: 8192,
-                    };
-                    if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
-                        || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
-                    {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
+            limit_child_file_size(&mut command);
         }
         let output = command.output().expect("run public Headless command");
         worker.join().expect("provider exit");

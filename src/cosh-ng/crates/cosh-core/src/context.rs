@@ -177,6 +177,9 @@ impl ContextBuilder {
         paths: impl IntoIterator<Item = (ContextScope, PathBuf)>,
     ) -> Option<String> {
         let mut contexts = paths.into_iter().filter_map(|(scope, path)| {
+            // Use the same stable lock as save_memory without creating any files on read.
+            let directory = std::fs::File::open(path.parent()?).ok()?;
+            fs2::FileExt::lock_shared(&directory).ok()?;
             std::fs::read_to_string(path)
                 .ok()
                 .filter(|content| !content.trim().is_empty())
