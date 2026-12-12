@@ -1368,6 +1368,21 @@ fn normalize_params(params: &[String]) -> Vec<String> {
     params.iter().map(|param| normalize_param(param)).collect()
 }
 
+/// The `--exclude` names the engine reported unmatched, in the spelling the
+/// caller gave. The engine only ever sees the [`normalize_params`] form, so its
+/// inert-name report comes back normalized (`VM/Typo` as `vm.typo`), while
+/// `tune --exclude` and `check --exclude` echo the name as typed — the rule
+/// the rollback report promises to follow. A name addresses a ledger entry by
+/// its normalized form alone, so it is inert exactly when that form is in the
+/// engine's report; walking the given names keeps their order and repeats.
+fn given_spellings(exclude: &[String], unmatched: &[String]) -> Vec<String> {
+    exclude
+        .iter()
+        .filter(|name| unmatched.contains(&normalize_param(name)))
+        .cloned()
+        .collect()
+}
+
 /// Attach the inert-name report to a body when there is one. Same key and
 /// shape `tune --exclude` uses, and it appears only when a name addressed no
 /// ledger entry, so a run whose exclusions all matched keeps exactly the keys
@@ -1448,11 +1463,15 @@ fn cmd_rollback(
         // filters what remains.
         let (unmatched, unclassified, entries) = if !cats.is_empty() {
             let preview = tuner::rollback_preview_categories(cats, &normalize_params(exclude))?;
-            (preview.unmatched, preview.unclassified, preview.entries)
+            (
+                given_spellings(exclude, &preview.unmatched),
+                preview.unclassified,
+                preview.entries,
+            )
         } else if !exclude.is_empty() {
             let (unmatched, entries) =
                 tuner::rollback_preview_excluding(&normalize_params(exclude))?;
-            (unmatched, Vec::new(), entries)
+            (given_spellings(exclude, &unmatched), Vec::new(), entries)
         } else if params.is_empty() {
             (Vec::new(), Vec::new(), tuner::rollback_preview()?)
         } else {
@@ -1483,7 +1502,7 @@ fn cmd_rollback(
         let output = with_unclassified(
             with_unmatched_exclude(
                 rollback_body(0, &[], &selection.outcome),
-                &selection.unmatched,
+                &given_spellings(exclude, &selection.unmatched),
             ),
             &selection.unclassified,
         );
@@ -1495,7 +1514,10 @@ fn cmd_rollback(
         // full-rollback keys and adds the inert-name report only when a name
         // addressed no ledger entry.
         let (unmatched, outcome) = tuner::rollback_excluding(&normalize_params(exclude))?;
-        let output = with_unmatched_exclude(rollback_body(0, &[], &outcome), &unmatched);
+        let output = with_unmatched_exclude(
+            rollback_body(0, &[], &outcome),
+            &given_spellings(exclude, &unmatched),
+        );
         print_json(&output)?;
         return Ok(rollback_exit_code(&outcome));
     }
@@ -1599,6 +1621,26 @@ mod tests {
             normalize_param("block/Disk.0/scheduler"),
             "block/Disk.0/scheduler"
         );
+    }
+
+    #[test]
+    fn rollback_unmatched_exclude_keeps_the_spelling_given() {
+        let exclude: Vec<String> = ["VM/Typo", "vm/swappiness", "net/IPV4/conf/Br0/x", "vm.typo"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        // What the engine answers for those names when only vm.swappiness is
+        // recorded: the misses, normalized, in the order given.
+        let unmatched = vec![
+            "vm.typo".to_string(),
+            "net.ipv4.conf.Br0.x".to_string(),
+            "vm.typo".to_string(),
+        ];
+        assert_eq!(
+            given_spellings(&exclude, &unmatched),
+            ["VM/Typo", "net/IPV4/conf/Br0/x", "vm.typo"]
+        );
+        assert!(given_spellings(&exclude, &[]).is_empty());
     }
 
     #[test]
