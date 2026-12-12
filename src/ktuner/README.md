@@ -17,8 +17,11 @@ ktuner check --conservative    # high-confidence only
 ktuner check --only vm.swappiness   # report only the named parameters
 ktuner check --exclude vm.dirty_ratio   # report everything but this one
 
+# Preview changes without applying (no root required)
+ktuner tune --dry-run
+ktuner fix vm.swappiness --dry-run
+
 # Apply recommendations (requires root)
-sudo ktuner tune --dry-run     # preview, no changes
 sudo ktuner tune               # apply all
 sudo ktuner tune --conservative
 sudo ktuner tune --category net --category mem   # apply only these categories
@@ -27,7 +30,6 @@ sudo ktuner tune --only vm.swappiness   # apply only the named parameters
 
 # Fix a single parameter (requires root)
 sudo ktuner fix <param>        # e.g. sudo ktuner fix vm.swappiness
-sudo ktuner fix <param> --dry-run   # preview one parameter, no changes
 
 # Explain why one or more parameters should change (one diagnosis per run)
 ktuner why <param> [<param>…]  # e.g. ktuner why net.core.somaxconn vm.swappiness
@@ -732,7 +734,7 @@ Network `net.ipv4.conf` and `net.ipv6.conf` names preserve interface case and li
 - **Runtime-dangerous knobs**: knobs unsafe to change on a live host (`vm.nr_hugepages`) are refused at the same write choke point, for every caller — tune leaves them out of the plan (named in `would_skip` as `runtime_dangerous`), fix refuses them with the advice to persist, and a library import cannot apply them either. Slash/dot spellings of the same knob are both caught.
 - **Concurrent operations**: tune, fix, library imports, and rollback share a lock through original-value reads, writes, recording, and persistence. Originals are read after locking; an unreadable ledger blocks new writes. This coordinates KTuner operations, not external sysctl writers or crash recovery.
 - **Rollback safety**: Partial failures preserve the rollback ledger; originals are never lost.
-- **No autonomous root**: ktuner checks `euid == 0` and errors out if not root. cosh's sandbox-guard + permission prompt ensure the human approves before any `sudo ktuner tune` executes.
+- **No autonomous root**: applying or rolling back changes requires root. cosh's sandbox-guard + permission prompt ensure the human approves before any `sudo ktuner tune` executes.
 
 ## Installation
 
