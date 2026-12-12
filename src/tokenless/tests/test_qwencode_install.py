@@ -5,10 +5,16 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows has no POSIX resource limits
+    resource = None
 
 INSTALLER = (
     Path(__file__).resolve().parents[1]
@@ -204,7 +210,9 @@ esac
                 self.assertEqual(self.installed.read_text(), "registration")
                 self.assertFalse(self.log.exists(), "dry-run invoked the Qwen CLI")
 
-    def run_install(self, dry_run: bool) -> subprocess.CompletedProcess[str]:
+    def run_install(
+        self, dry_run: bool, *, preexec_fn: object | None = None
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["bash", str(INSTALLER)],
             env={
@@ -222,6 +230,7 @@ esac
             text=True,
             timeout=10,
             check=False,
+            preexec_fn=preexec_fn,
         )
 
     def test_dry_run_preserves_existing_extension_and_settings(self) -> None:
@@ -268,6 +277,51 @@ esac
         self.assertIn("qwen-extension.json missing", result.stderr)
         self.assertFalse(self.log.exists())
         self.assertFalse(self.manifest.exists())
+
+    @unittest.skipUnless(
+        resource is not None and hasattr(resource, "RLIMIT_FSIZE"),
+        "requires POSIX file-size limits",
+    )
+    def test_settings_rewrite_failure_preserves_the_file(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        hooks = [{"hooks": [{"name": "tokenless-pretool"}]}]
+        hooks.extend(
+            {"hooks": [{"name": f"user-hook-{index}"}]} for index in range(400)
+        )
+        self.settings.write_text(
+            json.dumps({"model": "qwen3", "hooks": {"PostToolUse": hooks}}),
+            encoding="utf-8",
+        )
+        before = self.settings.read_bytes()
+        self.assertGreater(len(before), 8192)
+
+        def limit_file_size() -> None:
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (8192, 8192))
+
+        result = self.run_install(False, preexec_fn=limit_file_size)
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("could not rewrite", result.stderr)
+        self.assertEqual(self.settings.read_bytes(), before)
+
+    def test_cleanup_keeps_a_dotfiles_symlink(self) -> None:
+        target = self.root / "dotfiles" / "settings.json"
+        target.parent.mkdir(parents=True)
+        target.write_text(
+            json.dumps({"hooks": {"PostToolUse": [{"hooks": [{"name": "tokenless-pretool"}]}]}}),
+            encoding="utf-8",
+        )
+        self.settings.unlink()
+        self.settings.symlink_to(target)
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+
+        result = self.run_install(False)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.settings.is_symlink(), "settings symlink was replaced")
+        cleaned = json.loads(target.read_text(encoding="utf-8"))
+        self.assertNotIn("hooks", cleaned)
 
     def test_real_install_stamps_links_and_cleans_legacy_hooks(self) -> None:
         self.template.write_text(

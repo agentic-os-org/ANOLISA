@@ -102,8 +102,9 @@ fi
 # Qwen Code stores global settings under ~/.qwen/settings.json.
 SETTINGS_JSON="$HOME/.qwen/settings.json"
 if [ -f "$SETTINGS_JSON" ] && command -v python3 &>/dev/null; then
-    if python3 -c "
-import json, sys
+    settings_rc=0
+    python3 -c "
+import json, os, stat, sys, tempfile
 path = sys.argv[1]
 with open(path) as f:
     d = json.load(f)
@@ -137,11 +138,38 @@ for event, definitions in d['hooks'].items():
 if all(isinstance(v, list) and not v for v in d['hooks'].values()):
     del d['hooks']
 if changed:
-    with open(path, 'w') as f:
-        json.dump(d, f, indent=2)
+    # Never rewrite the live file in place: a failed or partial write would
+    # truncate the user's hooks, model, and permission settings. Publish a
+    # complete sibling file atomically, and replace the symlink target rather
+    # than the link so a dotfiles-managed settings file stays a symlink.
+    target = os.path.realpath(path)
+    tmp = None
+    try:
+        mode = stat.S_IMODE(os.stat(target).st_mode)
+        fd, tmp = tempfile.mkstemp(prefix='.settings.', dir=os.path.dirname(target) or '.')
+        with os.fdopen(fd, 'w') as f:
+            json.dump(d, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+        tmp = None
+    except OSError as exc:
+        print(f'failed to rewrite {path}: {exc}', file=sys.stderr)
+        sys.exit(2)
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
     sys.exit(0)
 sys.exit(1)
-" "$SETTINGS_JSON" 2>/dev/null; then
+" "$SETTINGS_JSON" || settings_rc=$?
+    if [ "$settings_rc" -eq 0 ]; then
         echo "[${COMPONENT}] Cleaned up tokenless hook entries from ${SETTINGS_JSON} (extension provides them via qwen-extension.json)."
+    elif [ "$settings_rc" -gt 1 ]; then
+        echo "[${COMPONENT}] ERROR: could not rewrite ${SETTINGS_JSON}; the file was left unchanged." >&2
+        exit 1
     fi
 fi
