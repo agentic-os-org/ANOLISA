@@ -608,6 +608,127 @@ fn isolated_candidate_repaints_do_not_add_status_lines() {
     );
 }
 
+#[test]
+fn path_prompt_intercept_timing_matches_line_owner() {
+    let mut parser = parser_for_test("path-prompt-boundary");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    let mut echoed = 0usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+
+    sender
+        .send(crate::raw_input::RawInputEvent::NativePathPromptIntercept {
+            input: "打开./missing".to_string(),
+            cwd: "/tmp".to_string(),
+            sensitive: false,
+            hold_until_prompt_boundary: Some(0),
+        })
+        .expect("queue path prompt intercept");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "prompt> ",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("drain path prompt intercept");
+
+    assert!(
+        !parser
+            .events
+            .iter()
+            .any(|event| event.kind == ShellEventKind::UserInputIntercepted),
+        "intercept became visible before the shell echo reached its prompt boundary"
+    );
+
+    feed_enhanced_prompt_ready(&mut parser);
+    let intercept = parser
+        .events
+        .iter()
+        .find(|event| event.kind == ShellEventKind::UserInputIntercepted)
+        .expect("intercept after prompt boundary");
+    assert_eq!(intercept.input.as_deref(), Some("打开./missing"));
+    assert_eq!(intercept.cwd.as_deref(), Some("/tmp"));
+
+    sender
+        .send(crate::raw_input::RawInputEvent::NativePathPromptIntercept {
+            input: "candidate".to_string(),
+            cwd: "/tmp".to_string(),
+            sensitive: false,
+            hold_until_prompt_boundary: None,
+        })
+        .expect("queue committed candidate intercept");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "prompt> ",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("drain committed candidate intercept");
+    assert_eq!(
+        parser
+            .events
+            .iter()
+            .filter(|event| event.kind == ShellEventKind::UserInputIntercepted)
+            .count(),
+        2,
+        "CandidateCommit already owns the candidate's fresh line"
+    );
+}
+
+#[test]
+fn path_prompt_intercept_releases_when_boundary_precedes_drain() {
+    let mut parser = parser_for_test("path-prompt-boundary-before-drain");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    let mut echoed = 0usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+
+    sender
+        .send(crate::raw_input::RawInputEvent::NativePathPromptIntercept {
+            input: "打开./missing".to_string(),
+            cwd: "/tmp".to_string(),
+            sensitive: true,
+            hold_until_prompt_boundary: Some(0),
+        })
+        .expect("queue path prompt intercept");
+    feed_enhanced_prompt_ready(&mut parser);
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "prompt> ",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("drain path prompt intercept after its boundary");
+
+    let intercepts: Vec<_> = parser
+        .events
+        .iter()
+        .filter(|event| event.kind == ShellEventKind::UserInputIntercepted)
+        .collect();
+    assert_eq!(
+        intercepts.len(),
+        1,
+        "a held intercept must not wait for an unrelated second prompt boundary"
+    );
+    assert_eq!(intercepts[0].input.as_deref(), Some("打开./missing"));
+    assert_eq!(intercepts[0].cwd.as_deref(), Some("/tmp"));
+    assert!(intercepts[0]
+        .routing
+        .as_ref()
+        .is_some_and(|routing| routing.sensitive));
+}
+
 // A wrapped hint tail would land below the erase-to-EOL reach of the next
 // redraw/commit, so the hint write must keep auto-wrap disabled in both
 // the native and the prompt-owned branches.

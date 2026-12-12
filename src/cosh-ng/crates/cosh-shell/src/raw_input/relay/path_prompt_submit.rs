@@ -61,6 +61,17 @@ pub(super) fn route_missing_path_submission(
     let _ = relay
         .input_events
         .send(RawInputEvent::SyntheticPromptRepaint);
+    let sensitive = redact_sensitive_text(&input).1;
+    // Register before replay so a drain-before-feed host queues the intercept;
+    // its starting epoch also releases it after a feed-before-drain boundary.
+    let _ = relay
+        .input_events
+        .send(RawInputEvent::NativePathPromptIntercept {
+            input,
+            cwd,
+            sensitive,
+            hold_until_prompt_boundary: Some(relay.main_prompt_gate.prompt_epoch()),
+        });
     // Bytes typed in this read have not reached Readline yet. Write them
     // before Ctrl-U so Bash echoes the exact user submission, then accept
     // the cleared line to repaint PS1. The command itself never executes.
@@ -76,14 +87,6 @@ pub(super) fn route_missing_path_submission(
         &repaint,
     )?;
     relay.native_line_state.clear();
-    let sensitive = redact_sensitive_text(&input).1;
-    let _ = relay
-        .input_events
-        .send(RawInputEvent::NativePathPromptIntercept {
-            input,
-            cwd,
-            sensitive,
-        });
     send_shell_input_state(true, relay.input_events);
     Ok(true)
 }
@@ -136,6 +139,7 @@ pub(super) fn route_candidate_missing_path_submission(
             input,
             cwd,
             sensitive,
+            hold_until_prompt_boundary: None,
         }
     };
     let _ = relay.input_events.send(event);
