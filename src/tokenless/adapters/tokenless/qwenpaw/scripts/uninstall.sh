@@ -25,8 +25,10 @@ PLUGIN_SRC="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
 echo "[${COMPONENT}] Uninstalling ${AGENT} plugin..."
 
-if [ -z "$QWENPAW_BIN" ]; then
-    QWENPAW_BIN="$(command -v qwenpaw 2>/dev/null || true)"
+# Bare names must resolve to external files on PATH, even for defaults.
+# type -P ignores shell functions and builtins; explicit paths stay literal.
+if [[ "$QWENPAW_BIN" != */* ]]; then
+    QWENPAW_BIN="$(type -P -- "${QWENPAW_BIN:-qwenpaw}" 2>/dev/null || true)"
 fi
 
 if [ ! -d "$PLUGIN_DST" ] && [ ! -L "$PLUGIN_DST" ]; then
