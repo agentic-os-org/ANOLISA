@@ -248,6 +248,7 @@ test-detect-scripts:
 	@echo "==> Testing tokenless adapter detectors (no external dependencies)..."
 	bash tests/test-detect-unset-home.sh
 	bash tests/test-openclaw-adapter-detect.sh
+	bash tests/test-detect-cli-overrides.sh
 
 test-claude-code-detect:
 	@echo "==> Testing claude-code detect.sh first-run retry..."
