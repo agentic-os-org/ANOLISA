@@ -63,7 +63,7 @@ RestrictNamespaces=user mnt
 # tree read-only inside the unit's namespace, so a RuntimeDirectory= that
 # systemd creates outside it is still unwritable from inside.
 ReadOnlyPaths=/
-ReadWritePaths=~/.anolisa /run/anolisa %t/anolisa /sys/fs/cgroup
+ReadWritePaths=%h/.anolisa /run/anolisa %t/anolisa /sys/fs/cgroup
 
 # P6.4: delegate cgroup controllers so [memory.cgroup].enabled=true can
 # create a child cgroup under our scope and apply memory.max. Without

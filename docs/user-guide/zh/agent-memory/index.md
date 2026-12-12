@@ -62,6 +62,16 @@ RPM 安装到系统级 FHS 路径：
 | OpenClaw 适配器 bundle | `/usr/share/anolisa/adapters/agent-memory/` |
 | 文档 | `/usr/share/doc/agent-memory/` |
 
+如果选择启用 `anolisa-memory@.service` 用户服务，请在首次启动前以运行该服务的用户创建状态目录，
+不要使用 `sudo`：
+
+```bash
+mkdir -p -m 700 "$HOME/.anolisa"
+```
+
+如果目录不存在，systemd 无法应用服务的可写路径，可能在启动 Agent Memory 之前报
+`status=226/NAMESPACE`。
+
 ### 源码构建（开发者）
 
 ```bash

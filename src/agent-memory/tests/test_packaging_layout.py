@@ -187,6 +187,10 @@ class PackagingLayout(unittest.TestCase):
         )
         unit = (self.destination / "usr/lib/systemd/user/anolisa-memory@.service").read_text()
         self.assertIn("ExecStart=/opt/memory/bin/agent-memory serve", unit)
+        self.assertIn("%h/.anolisa", next(
+            line.removeprefix("ReadWritePaths=").split()
+            for line in unit.splitlines() if line.startswith("ReadWritePaths=")
+        ))
         self.assertNotIn("{bindir}", unit)
         descriptor = json.loads(
             (
