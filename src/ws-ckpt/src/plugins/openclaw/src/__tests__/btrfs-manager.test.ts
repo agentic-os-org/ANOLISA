@@ -879,4 +879,88 @@ describe("BtrfsManager with mocked executor", () => {
     expect((await cl).success).toBe(true);
     expect(mgr4.getStore().getAll().map((item) => item.snapshot)).toEqual(["new"]);
   });
+
+  it("ensureWorkspace binds a registered bare workspace ID without calling init", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.status = vi.fn().mockResolvedValue(ok("workspace registered"));
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(listWith("s1"));
+
+    expect(await mgr.ensureWorkspace("ws-default")).toBe(true);
+    expect(exec.status).toHaveBeenCalledWith("ws-default");
+    expect(exec.init).not.toHaveBeenCalled();
+    expect(mgr.getWorkspacePath()).toBe("ws-default");
+    expect(mgr.getStore().getAll().map((item) => item.snapshot)).toEqual(["s1"]);
+  });
+
+  it.each([
+    { label: "stderr", output: { exitCode: 1, stdout: "", stderr: "workspace not found" }, expected: "workspace not found" },
+    { label: "stdout", output: { exitCode: 1, stdout: "status stdout error", stderr: "" }, expected: "status stdout error" },
+    { label: "exit code", output: { exitCode: 2, stdout: "", stderr: "" }, expected: "exit 2" },
+  ])(
+    "ensureWorkspace does not fall back to init when bare workspace ID status fails ($label)",
+    async ({ output, expected }) => {
+      const mgr = new BtrfsManager(cfg);
+      const exec = (mgr as any).executor;
+      exec.status = vi.fn()
+        .mockResolvedValueOnce(ok())
+        .mockResolvedValueOnce(output);
+      exec.init = vi.fn().mockResolvedValue(ok("should not run"));
+      exec.list = vi.fn().mockResolvedValue(listWith("previous"));
+
+      expect(await mgr.ensureWorkspace("/ws-a")).toBe(true);
+      expect(mgr.getWorkspacePath()).toBe("/ws-a");
+      expect(mgr.getStore().count).toBe(1);
+
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        expect(await mgr.ensureWorkspace("ws-missing")).toBe(false);
+        expect(exec.init).not.toHaveBeenCalled();
+        expect(mgr.getWorkspacePath()).toBeNull();
+        expect(mgr.getStore().count).toBe(0);
+        expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(expected));
+      } finally {
+        errorSpy.mockRestore();
+      }
+    },
+  );
+
+  it.each(["ws-default", "project"])(
+    "initialize rejects bare workspace ID %s without calling init",
+    async (selector) => {
+      const mgr = new BtrfsManager(cfg);
+      const exec = (mgr as any).executor;
+      exec.status = vi.fn().mockResolvedValue(ok());
+      exec.init = vi.fn().mockResolvedValue(ok());
+      exec.list = vi.fn().mockResolvedValue(listWith("previous"));
+
+      expect(await mgr.ensureWorkspace("/ws-a")).toBe(true);
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        expect(await mgr.initialize(selector)).toBe(false);
+        expect(exec.init).not.toHaveBeenCalled();
+        expect(mgr.getWorkspacePath()).toBeNull();
+        expect(mgr.getStore().count).toBe(0);
+        expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(selector));
+      } finally {
+        errorSpy.mockRestore();
+      }
+    },
+  );
+
+  it.each([".", "..", "./rel-ws", "/abs/ws", "dir\\ws"])(
+    "ensureWorkspace still falls back to init for path selector %s when status fails",
+    async (selector) => {
+      const mgr = new BtrfsManager(cfg);
+      const exec = (mgr as any).executor;
+      exec.status = vi.fn().mockResolvedValue(fail("not initialized"));
+      exec.init = vi.fn().mockResolvedValue(ok());
+      exec.list = vi.fn().mockResolvedValue(ok("[]"));
+
+      expect(await mgr.ensureWorkspace(selector)).toBe(true);
+      expect(exec.init).toHaveBeenCalledWith(selector);
+      expect(mgr.getWorkspacePath()).toBe(selector);
+    },
+  );
 });
