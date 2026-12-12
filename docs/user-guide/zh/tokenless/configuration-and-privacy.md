@@ -338,6 +338,10 @@ Stage 1 剥离 ANSI SGR 帧、Git CLI 用法提示行与冗余尾提醒，同时
 `yes`（不区分大小写）表示开启。此开关独立于总压缩开关，不是 `config.json` 字段。
 开启时，设置 `TOKENLESS_COMPRESSION_ENABLED=0` 会测量候选，但仍返回原文。
 
+对于已识别的差异补丁、构建日志和搜索结果，即使对应的压缩功能已关闭或不处理当前输入来源，
+混合压缩也会跳过整个结果。例如，设置 `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 后，
+混合压缩会保留补丁上下文行中的 JSON 数组，确保补丁仍能应用。
+
 Python `TokenlessConfig` 默认读取该环境变量，显式传入的 `mixed_content_enabled` 参数
 优先。Rust 与直接使用原生绑定的调用方将 `RuntimeConfig.mixed_content_enabled` 设为
 `true`，或传入原生 `TokenlessRuntime(mixed_content_enabled=True)` 参数。
