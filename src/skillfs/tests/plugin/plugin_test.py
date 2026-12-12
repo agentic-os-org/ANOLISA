@@ -1,5 +1,6 @@
-"""Exercise the real Hermes CLI against a SkillFS package and a loopback model."""
+"""Test a mounted plugin with Hermes and optionally compare it with the shell."""
 
+import argparse
 import json
 import os
 import shutil
@@ -85,18 +86,27 @@ def mounted(command, mountpoint):
                     raise RuntimeError(f"Mount failed: {command}")
                 time.sleep(0.05)
             yield
-        finally:
-            try:
-                if mountpoint.is_mount():
-                    subprocess.run(
-                        ["fusermount3", "-u", "--", mountpoint], check=True, timeout=5
-                    )
-                process.wait(timeout=10)
-            finally:
-                if process.poll() is None:
-                    process.kill()
-            if process.returncode:
+            subprocess.run(
+                ["fusermount3", "-u", "--", mountpoint], check=True, timeout=5
+            )
+            if process.wait(timeout=10):
                 raise RuntimeError(f"Mount exited with {process.returncode}: {command}")
+            assert not mountpoint.is_mount(), f"Still mounted: {mountpoint}"
+        except BaseException:
+            process.kill()
+            process.wait(timeout=5)
+            detach(mountpoint)
+            raise
+
+
+def detach(path):
+    # A disconnected FUSE mount can appear absent to Path.is_mount().
+    subprocess.run(
+        ["fusermount3", "-uz", "--", path],
+        check=False,
+        stderr=subprocess.DEVNULL,
+        timeout=5,
+    )
 
 
 def verify(data, package):
@@ -183,7 +193,55 @@ def hermes(home, package):
     return verify(wire.parent, package)
 
 
+def shell(skillfs, home, package, native):
+    data = home / "shell-data"
+    tools = home / "docs"
+    failed = home / "offline"
+    tools.mkdir()
+    failed.mkdir()
+    launch = [skillfs, "tools", package, "--data-dir", data]
+    with mounted([*launch, "docs", tools], tools):
+        lookup = tools / "tools/lookup"
+        help_text = subprocess.check_output([lookup, "--help"], text=True, timeout=10)
+        assert "query" in help_text, help_text
+        assert "tools/call" not in (data / "wire.jsonl").read_text(), "help ran a tool"
+        assert not (data / "offline").exists(), "unselected server started"
+
+        try:
+            sibling = subprocess.run(
+                [*launch, "offline", failed],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert sibling.returncode != 0, "offline server unexpectedly succeeded"
+            assert (data / "offline").exists(), sibling.stderr
+            assert not failed.is_mount(), f"Still mounted: {failed}"
+        except BaseException:
+            detach(failed)
+            raise
+
+        assert (package / "skills/summarize/SKILL.md").read_text() == native["skill"]
+        output = subprocess.check_output(
+            [lookup], input=json.dumps(QUERY), text=True, timeout=10
+        )
+        assert native["result"] in output, output
+        # Both clients must use the same mount, with separate persistent data.
+        result = verify(data, package)
+        assert result == dict(native, data=str(data)), result
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--with-tools",
+        action="store_true",
+        help="also check the shell consumer with mcpfs-fusefs",
+    )
+    args = parser.parse_args()
+    if args.with_tools and not shutil.which("mcpfs-fusefs"):
+        parser.error("put mcpfs-fusefs on PATH to run the shell check")
     if not __debug__:
         raise SystemExit("Run without -O to enable assertions.")
     if not shutil.which("hermes"):
@@ -202,8 +260,13 @@ def main():
             f"[[packages]]\nroot = {json.dumps(str(HERE / 'reports'))}\n"
         )
         with mounted([skillfs, "mount", "--config", config, "--foreground"], mount):
-            hermes(home, mount / "plugins/reports")
-            print("Hermes read the mounted report and called lookup.")
+            package = mount / "plugins/reports"
+            native = hermes(home, package)
+            if args.with_tools:
+                shell(skillfs, home, package, native)
+    print("Hermes read the mounted report and called lookup.")
+    if args.with_tools:
+        print("Shell and Hermes results match.")
 
 
 if __name__ == "__main__":
