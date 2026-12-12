@@ -92,14 +92,17 @@ if ! PLUGIN_LIST_OUT="$("$QODERCLI" plugins list --json)"; then
     exit 1
 fi
 
-if ! QODER_PLUGIN_LIST="$PLUGIN_LIST_OUT" python3 - <<'PYEOF'
+# Keep the JSON on stdin. Avoid apostrophes in the single-quoted Python below.
+if ! python3 -c '
 import json
-import os
 import sys
 
 expected_id = "tokenless@local"
 try:
-    inventory = json.loads(os.environ["QODER_PLUGIN_LIST"])
+    inventory = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+except UnicodeDecodeError as error:
+    print(f"invalid UTF-8 from qodercli plugins list at byte {error.start}", file=sys.stderr)
+    sys.exit(1)
 except json.JSONDecodeError as error:
     print(f"invalid JSON from qodercli plugins list: {error}", file=sys.stderr)
     sys.exit(1)
@@ -134,7 +137,7 @@ hooks = resources.get("hooks") if isinstance(resources, dict) else None
 if not isinstance(hooks, list) or not hooks:
     print(f"{expected_id} loaded no hook resources", file=sys.stderr)
     sys.exit(1)
-PYEOF
+' <<<"$PLUGIN_LIST_OUT"
 then
     echo "[${COMPONENT}] ERROR: installed Qoder plugin failed inventory verification" >&2
     exit 1

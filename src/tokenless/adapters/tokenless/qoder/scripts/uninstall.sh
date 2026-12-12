@@ -67,19 +67,21 @@ fi
 
 read_plugin_state() {
     local plugin_list_out
-    if ! plugin_list_out="$("$QODERCLI" plugins list --json 2>&1)"; then
+    if ! plugin_list_out="$("$QODERCLI" plugins list --json)"; then
         echo "[${COMPONENT}] ERROR: qodercli plugins list failed during uninstall" >&2
-        echo "    Output: $plugin_list_out" >&2
         return 1
     fi
 
-    QODER_PLUGIN_LIST="$plugin_list_out" python3 - <<'PYEOF'
+    # Keep the JSON on stdin. Avoid apostrophes in the single-quoted Python below.
+    python3 -c '
 import json
-import os
 import sys
 
 try:
-    inventory = json.loads(os.environ["QODER_PLUGIN_LIST"])
+    inventory = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+except UnicodeDecodeError as error:
+    print(f"invalid UTF-8 from qodercli plugins list at byte {error.start}", file=sys.stderr)
+    sys.exit(1)
 except json.JSONDecodeError as error:
     print(f"invalid JSON from qodercli plugins list: {error}", file=sys.stderr)
     sys.exit(1)
@@ -101,7 +103,7 @@ if len(matches) > 1:
     print("multiple user-scoped tokenless@local entries found", file=sys.stderr)
     sys.exit(1)
 print("present" if matches else "absent")
-PYEOF
+' <<<"$plugin_list_out"
 }
 
 if ! PLUGIN_STATE="$(read_plugin_state)"; then
