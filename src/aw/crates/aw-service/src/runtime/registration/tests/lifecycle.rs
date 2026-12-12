@@ -229,6 +229,66 @@ fn model_attempts_share_steps_but_never_replay_a_decision() {
 }
 
 #[test]
+fn session_end_rejects_reopening_before_the_event_loop_retires() {
+    let directory = tempfile::tempdir().unwrap();
+    let (f, h, id) = lifecycle_scope(
+        json!({
+            "transport":{"type":"stdio","location":"agent","argv":["/bin/sh","-c",
+                "cat >/dev/null; echo end >> \"$1/calls\"; while [ ! -f \"$1/finish\" ]; do sleep 0.01; done; echo false",
+                "observe",directory.path()]},
+            "timeout_ms":3000,"max_output_bytes":32
+        }),
+        json!({"session.end":{"enabled":true,"steps":[
+            {"id":"end","provider":"gate","effects":["observe"],"on_error":"report"}
+        ]}}),
+    );
+    let invoke = || {
+        f.runtime.sdk_callback(
+            &id,
+            "session.end",
+            "end",
+            json!({"api_version":"aw-hook-source/v1","event":"session.end",
+                "session_id":"one","session_epoch":"epoch","reason":"owner_closed"}),
+            false,
+            Instant::now() + Duration::from_secs(5),
+            None,
+        )
+    };
+    let calls = directory.path().join("calls");
+    thread::scope(|threads| {
+        let first = threads.spawn(invoke);
+        wait_for(|| calls.exists());
+        let (event_id, sender) = {
+            let events = f.runtime.events.lock().unwrap();
+            let (event_id, entry) = events.first_key_value().unwrap();
+            (event_id.clone(), entry.sender.clone())
+        };
+        // Hold the dispatch loop on an overlapping duplicate's reply while
+        // the original Provider finishes and the SDK receives its result.
+        let (reply, blocked) = std::sync::mpsc::sync_channel(0);
+        sender
+            .try_send(crate::runtime::Job::Invoke {
+                step: "end".into(),
+                native_environment: None,
+                reply,
+            })
+            .unwrap();
+        fs::write(directory.path().join("finish"), "").unwrap();
+        assert_eq!(first.join().unwrap().unwrap()["code"], 0);
+        code(invoke(), "native_event_closed");
+        assert!(
+            f.runtime.events.lock().unwrap().contains_key(&event_id),
+            "event retired before the duplicate was rejected"
+        );
+        drop(blocked);
+    });
+    wait_for(|| f.runtime.events.lock().unwrap().is_empty());
+    code(invoke(), "native_event_closed");
+    assert_eq!(fs::read_to_string(calls).unwrap(), "end\n");
+    f.call(RegistrationCommand::Release { handle: h }).unwrap();
+}
+
+#[test]
 fn semantic_lifecycle_dispatch_retains_actual_reasons_and_scope_identity() {
     let (f, h, id) = lifecycle_scope(
         json!({
