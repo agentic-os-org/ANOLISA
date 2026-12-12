@@ -133,6 +133,24 @@ warn() { printf '\033[1;33mWARN:\033[0m %s\n' "$*" >&2; }
 err()  { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; }
 die()  { err "$@"; exit 1; }
 
+# Paths that end up in the receipt and in shell rc files must be absolute: a
+# relative one is resolved against whatever directory the next command runs in,
+# so an uninstall from another directory skips the file, deletes the receipt,
+# and still reports success.
+require_absolute_path() {
+  local name="$1" value="$2"
+  if [ -z "$value" ]; then
+    return 0
+  fi
+  case "$value" in
+    /*) ;;
+    *) die "${name} must be an absolute path (got: ${value})" ;;
+  esac
+  case "/${value}/" in
+    */../*|*/./*) die "${name} must not contain '.' or '..' segments (got: ${value})" ;;
+  esac
+}
+
 # SRC_TMPDIR is a global, not a `local` inside try_source_build(), so the EXIT
 # trap still sees a bound value after that function has returned. Under
 # `set -u` a trap referencing an out-of-scope local aborts with
@@ -1707,6 +1725,9 @@ ensure_path() {
 
 main() {
   info "Tokenless Installer"
+  require_absolute_path "TOKENLESS_INSTALL_DIR" "${TOKENLESS_INSTALL_DIR:-}"
+  require_absolute_path "TOKENLESS_RECEIPT" "${TOKENLESS_RECEIPT:-}"
+  require_absolute_path "XDG_DATA_HOME" "${XDG_DATA_HOME:-}"
   detect_platform
   resolve_version
 
