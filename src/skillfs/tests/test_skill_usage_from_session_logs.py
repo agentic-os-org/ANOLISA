@@ -78,6 +78,52 @@ class SessionLogsTestCase(unittest.TestCase):
         )
 
 
+class TestWorkspaceFallback(SessionLogsTestCase):
+    def test_config_is_agent_specific_and_cwd_wins(self) -> None:
+        ws = self.logs_dir / "configured"
+        (ws / "skills/web").mkdir(parents=True)
+        (ws / "skills/LICENSE").touch()
+        other = self.logs_dir / "empty"
+        (other / "skills").mkdir(parents=True)
+        agents = [
+            {"id": "agent-1", "workspace": str(ws)},
+            {"id": "agent-2", "workspace": str(other)},
+        ]
+        config = self.logs_dir / "openclaw.json"
+        config.write_text(json.dumps({"agents": {"list": agents}}), encoding="utf-8")
+        calls = [tool_call("ls /skills/web"), tool_call("cat /skills/LICENSE")]
+        self.write_log(["{}", *calls])
+        self.log.with_name("override.jsonl").write_text(
+            "\n".join([json.dumps({"cwd": str(other)}), *calls]), encoding="utf-8"
+        )
+        second = self.logs_dir / "agents/agent-2/sessions/s2.jsonl"
+        second.parent.mkdir(parents=True)
+        second.write_bytes(self.log.read_bytes())
+        output = self.logs_dir / "out.json"
+        proc = self.run_cli("--output", str(output))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["by_agent"], {"agent-1": {"web": 1}})
+        self.assertEqual(report["by_date"], {"2026-01-01": {"web": 1}})
+        (session,) = report["by_session"]
+        self.assertEqual(session["workspace"], str(ws))
+        self.assertEqual(session["calls"], 1)
+        self.assertEqual(session["skills"], {"web": 1})
+
+    def test_missing_config_never_borrows_another_session_cwd(self) -> None:
+        (self.logs_dir / "skills").mkdir()
+        self.write_log([json.dumps({"cwd": str(self.logs_dir)})])
+        self.log.with_name("later.jsonl").write_text(
+            tool_call("ls /skills/web"), encoding="utf-8"
+        )
+        for invalid_config in (False, True):
+            if invalid_config:
+                (self.logs_dir / "openclaw.json").mkdir()
+            proc = self.run_cli()
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("web: 1", proc.stdout)
+
+
 class TestSessionLogDiscovery(SessionLogsTestCase):
     def test_non_regular_entries_are_skipped(self):
         self.write_log([tool_call("cat /skills/web/SKILL.md")])
