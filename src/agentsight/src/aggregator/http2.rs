@@ -424,29 +424,56 @@ impl Http2Stream {
         result
     }
 
-    /// One response header value, preferring the stateful HPACK decode.
+    /// Join repeated header values in wire order, preferring the stateful HPACK decode.
     ///
     /// The stateless fallback resolves static-table entries only, so a header
     /// the peer added to the dynamic table and referenced by index on a later
     /// response of the same connection comes back valueless there.
-    fn response_header(&self, name: &str) -> Option<String> {
+    fn joined_response_header(&self, name: &str) -> Option<String> {
         if let Some(ref headers) = self.decoded_response_headers {
-            if let Some((_, value)) = headers
-                .iter()
-                .find(|(header, _)| header.eq_ignore_ascii_case(name))
-            {
-                return Some(value.clone());
+            if let Some(value) = join_header_values(
+                headers
+                    .iter()
+                    .filter(|(header, _)| header.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.as_str()),
+            ) {
+                return Some(value);
             }
         }
         self.response_headers.as_ref().and_then(|h| {
-            h.decode_headers_stateless()
-                .into_iter()
-                .find(|(header, _)| header.eq_ignore_ascii_case(name))
-                .and_then(|(_, value)| value)
+            let raw = h.decode_headers_stateless();
+            join_header_values(
+                raw.iter()
+                    .filter(|(header, _)| header.eq_ignore_ascii_case(name))
+                    .filter_map(|(_, value)| value.as_deref()),
+            )
+        })
+    }
+
+    /// Join repeated request header values in wire order, preferring the stateful HPACK decode.
+    fn joined_request_header(&self, name: &str) -> Option<String> {
+        if let Some(ref headers) = self.decoded_request_headers {
+            if let Some(value) = join_header_values(
+                headers
+                    .iter()
+                    .filter(|(header, _)| header.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.as_str()),
+            ) {
+                return Some(value);
+            }
+        }
+        self.request_headers.as_ref().and_then(|h| {
+            let raw = h.decode_headers_stateless();
+            join_header_values(
+                raw.iter()
+                    .filter(|(header, _)| header.eq_ignore_ascii_case(name))
+                    .filter_map(|(_, value)| value.as_deref()),
+            )
         })
     }
 
     /// One request header value, preferring the stateful HPACK decode.
+    #[cfg(test)]
     fn request_header(&self, name: &str) -> Option<String> {
         if let Some(ref headers) = self.decoded_request_headers {
             if let Some((_, value)) = headers
@@ -464,14 +491,14 @@ impl Http2Stream {
         })
     }
 
-    /// Content-Encoding header from response headers (e.g. "gzip", "deflate")
+    /// Content-Encoding header from response headers (e.g. "gzip", "gzip, br")
     pub fn content_encoding(&self) -> Option<String> {
-        self.response_header("content-encoding")
+        self.joined_response_header("content-encoding")
     }
 
     /// Content-Encoding header from request headers
     pub fn request_content_encoding(&self) -> Option<String> {
-        self.request_header("content-encoding")
+        self.joined_request_header("content-encoding")
     }
 
     /// Get request body as decompressed string (concatenates all data frames)
@@ -518,7 +545,7 @@ impl Http2Stream {
         if !self.response_body_decoded
             && self
                 .content_encoding()
-                .is_some_and(|encoding| !encoding.eq_ignore_ascii_case("identity"))
+                .is_some_and(|encoding| has_non_identity_coding(&encoding))
         {
             return None;
         }
@@ -721,18 +748,19 @@ impl Http2Stream {
     /// table).
     pub fn request_headers_json(&self) -> String {
         if let Some(ref headers) = self.decoded_request_headers {
-            let decoded = headers
-                .iter()
-                .cloned()
-                .collect::<std::collections::HashMap<_, _>>();
+            let decoded = collect_headers_map(
+                headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str())),
+            );
             return serde_json::to_string(&decoded).unwrap_or_default();
         }
         if let Some(ref headers) = self.request_headers {
-            let decoded = headers
-                .decode_headers_stateless()
-                .into_iter()
-                .filter_map(|(name, value)| value.map(|v| (name, v)))
-                .collect::<std::collections::HashMap<String, String>>();
+            let raw = headers.decode_headers_stateless();
+            let decoded = collect_headers_map(
+                raw.iter()
+                    .filter_map(|(name, value)| value.as_deref().map(|v| (name.as_str(), v))),
+            );
             serde_json::to_string(&decoded).unwrap_or_default()
         } else {
             String::new()
@@ -744,18 +772,19 @@ impl Http2Stream {
     /// Prefers the stateful HPACK decode, like [`Self::request_headers_json`].
     pub fn response_headers_json(&self) -> String {
         if let Some(ref headers) = self.decoded_response_headers {
-            let decoded = headers
-                .iter()
-                .cloned()
-                .collect::<std::collections::HashMap<_, _>>();
+            let decoded = collect_headers_map(
+                headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str())),
+            );
             return serde_json::to_string(&decoded).unwrap_or_default();
         }
         if let Some(ref headers) = self.response_headers {
-            let decoded = headers
-                .decode_headers_stateless()
-                .into_iter()
-                .filter_map(|(name, value)| value.map(|v| (name, v)))
-                .collect::<std::collections::HashMap<String, String>>();
+            let raw = headers.decode_headers_stateless();
+            let decoded = collect_headers_map(
+                raw.iter()
+                    .filter_map(|(name, value)| value.as_deref().map(|v| (name.as_str(), v))),
+            );
             serde_json::to_string(&decoded).unwrap_or_default()
         } else {
             String::new()
@@ -799,6 +828,50 @@ impl Http2Stream {
             })
             .unwrap_or(0)
     }
+}
+
+/// Join repeated header values in wire order with `", "`.
+fn join_header_values<'a>(values: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut joined = String::new();
+    let mut found = false;
+    for value in values {
+        if found {
+            joined.push_str(", ");
+        }
+        joined.push_str(value);
+        found = true;
+    }
+    found.then_some(joined)
+}
+
+/// Whether a comma-separated `content-encoding` value carries any real coding beyond `identity`.
+fn has_non_identity_coding(encoding: &str) -> bool {
+    encoding
+        .split(',')
+        .map(str::trim)
+        .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
+}
+
+/// Collect HTTP/2 headers into a map, combining repeated `content-encoding` values
+/// in wire order while keeping last-wins semantics for other headers.
+fn collect_headers_map<'a>(
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> HashMap<String, String> {
+    let mut parsed = HashMap::<String, String>::new();
+    for (name, value) in headers {
+        // Content codings form an ordered list even across separate field lines.
+        if name.eq_ignore_ascii_case("content-encoding") {
+            if let Some(existing) = parsed.get_mut("content-encoding") {
+                existing.push_str(", ");
+                existing.push_str(value);
+            } else {
+                parsed.insert("content-encoding".to_string(), value.to_string());
+            }
+        } else {
+            parsed.insert(name.to_string(), value.to_string());
+        }
+    }
+    parsed
 }
 
 /// Decoded headers pair for a stream (request + response)
@@ -1559,6 +1632,76 @@ impl Http2StreamAggregator {
         }
     }
 
+    /// Whether the response body is compressed according to its headers or
+    /// magic prefix (when stateful HPACK could not resolve dynamic headers).
+    ///
+    /// Compressed DATA payloads cannot be scanned as plaintext SSE markers
+    /// (`data: [DONE]`), since compressed bytes can legitimately contain those
+    /// literal bytes mid-stream (for example in a stored gzip block).
+    fn response_is_compressed(
+        &self,
+        stream_id: &StreamId,
+        response_headers: Option<&ParsedHttp2Frame>,
+        prior_data_frames: &[ParsedHttp2Frame],
+        current_payload: &[u8],
+    ) -> bool {
+        if let Some(headers) = self
+            .decoded_headers_store
+            .get(stream_id)
+            .and_then(|pair| pair.response.as_ref())
+            .filter(|headers| {
+                // An interim 1xx block (e.g. 103 Early Hints) never carries the
+                // final body's content-encoding; if the real final HEADERS block
+                // failed stateful HPACK decoding, fall through to magic/stateless
+                // checks instead of trusting the stale 1xx headers.
+                !headers
+                    .iter()
+                    .any(|(name, value)| name == ":status" && value.starts_with('1'))
+            })
+        {
+            return join_header_values(
+                headers
+                    .iter()
+                    .filter(|(header, _)| header.eq_ignore_ascii_case("content-encoding"))
+                    .map(|(_, value)| value.as_str()),
+            )
+            .is_some_and(|encoding| has_non_identity_coding(&encoding));
+        }
+        // Mirror `decompress_body()` / `SseStream::new()`: when mid-connection
+        // HPACK leaves `content-encoding` unresolved in the dynamic table,
+        // gzip (`1f 8b`) and zstd (`28 b5 2f fd`) prefixes still identify a
+        // compressed stream, even when split across DATA frame boundaries.
+        let mut magic = [0u8; 4];
+        let mut magic_len = 0usize;
+        for chunk in prior_data_frames
+            .iter()
+            .map(|frame| strip_data_padding(frame.payload(), frame.flags))
+            .chain(std::iter::once(current_payload))
+        {
+            let take = chunk.len().min(magic.len() - magic_len);
+            magic[magic_len..magic_len + take].copy_from_slice(&chunk[..take]);
+            magic_len += take;
+            if magic_len == magic.len() {
+                break;
+            }
+        }
+        if (magic_len >= 2 && magic[..2] == [0x1f, 0x8b])
+            || (magic_len == 4 && magic == [0x28, 0xb5, 0x2f, 0xfd])
+        {
+            return true;
+        }
+        response_headers
+            .and_then(|frame| {
+                let raw = frame.decode_headers_stateless();
+                join_header_values(
+                    raw.iter()
+                        .filter(|(header, _)| header.eq_ignore_ascii_case("content-encoding"))
+                        .filter_map(|(_, value)| value.as_deref()),
+                )
+            })
+            .is_some_and(|encoding| has_non_identity_coding(&encoding))
+    }
+
     /// Process a single frame within the context of a stream state.
     fn process_frame_in_state(
         &self,
@@ -1665,10 +1808,14 @@ impl Http2StreamAggregator {
                             return Http2StreamState::Complete(stream);
                         }
                     } else if frame.is_data() {
-                        let sse_ended = response_sse_stream_ended(strip_data_padding(
-                            frame.payload(),
-                            frame.flags,
-                        ));
+                        let payload = strip_data_padding(frame.payload(), frame.flags);
+                        let sse_ended = response_sse_stream_ended(payload)
+                            && !self.response_is_compressed(
+                                stream_id,
+                                response_headers.as_ref(),
+                                &[],
+                                payload,
+                            );
                         response_data_frames.push(frame.clone());
                         if frame.has_end_stream() || sse_ended {
                             // Response is complete
@@ -1739,10 +1886,14 @@ impl Http2StreamAggregator {
                             return Http2StreamState::Complete(stream);
                         }
                     } else if frame.is_data() {
-                        let sse_ended = response_sse_stream_ended(strip_data_padding(
-                            frame.payload(),
-                            frame.flags,
-                        ));
+                        let payload = strip_data_padding(frame.payload(), frame.flags);
+                        let sse_ended = response_sse_stream_ended(payload)
+                            && !self.response_is_compressed(
+                                stream_id,
+                                response_headers.as_ref(),
+                                &response_data_frames,
+                                payload,
+                            );
                         response_data_frames.push(frame.clone());
                         if frame.has_end_stream() || sse_ended {
                             // Response is complete
@@ -4029,5 +4180,628 @@ mod tests {
         )]);
 
         assert_decoder_survived_dropped_block(&mut aggregator, conn_id, &mut req_encoder);
+    }
+
+    fn gzip_then_brotli(plaintext: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(plaintext).unwrap();
+        let gzipped = gzip.finish().unwrap();
+
+        let mut brotli = Vec::new();
+        {
+            let mut writer = brotli::CompressorWriter::new(&mut brotli, 4096, 3, 22);
+            writer.write_all(&gzipped).unwrap();
+        }
+        brotli
+    }
+
+    #[test]
+    fn repeated_content_encoding_headers_decompress_request_and_response_bodies() {
+        let mut aggregator = Http2StreamAggregator::new();
+        let mut req_encoder = Encoder::new();
+        let mut resp_encoder = Encoder::new();
+
+        let req_headers = req_encoder.encode([
+            (&b":method"[..], &b"POST"[..]),
+            (&b":path"[..], &b"/v1/chat/completions"[..]),
+            (&b"content-encoding"[..], &b"gzip"[..]),
+            (&b"content-encoding"[..], &b"br"[..]),
+            (&b"x-custom"[..], &b"first"[..]),
+            (&b"x-custom"[..], &b"last"[..]),
+        ]);
+        let resp_headers = resp_encoder.encode([
+            (&b":status"[..], &b"200"[..]),
+            (&b"content-type"[..], &b"application/json"[..]),
+            (&b"content-encoding"[..], &b"gzip"[..]),
+            (&b"content-encoding"[..], &b"br"[..]),
+            (&b"x-custom"[..], &b"first"[..]),
+            (&b"x-custom"[..], &b"last"[..]),
+        ]);
+
+        let req_payload = gzip_then_brotli(br#"{"model":"gpt-4o","messages":[]}"#);
+        let resp_payload = gzip_then_brotli(br#"{"id":"chatcmpl-stacked","choices":[]}"#);
+
+        let completed = aggregator.process_frames(vec![
+            create_test_frame(
+                1,
+                0x01,
+                0x04,
+                req_headers,
+                create_test_event(840, 0x8400, 1, 100),
+            ),
+            create_test_frame(
+                1,
+                0x00,
+                0x01,
+                req_payload,
+                create_test_event(840, 0x8400, 1, 150),
+            ),
+            create_test_frame(
+                1,
+                0x01,
+                0x04,
+                resp_headers,
+                create_test_event(840, 0x8400, 0, 200),
+            ),
+            create_test_frame(
+                1,
+                0x00,
+                0x01,
+                resp_payload,
+                create_test_event(840, 0x8400, 0, 250),
+            ),
+        ]);
+
+        assert_eq!(completed.len(), 1);
+        let stream = &completed[0];
+        assert_eq!(
+            stream.request_content_encoding().as_deref(),
+            Some("gzip, br")
+        );
+        assert_eq!(stream.content_encoding().as_deref(), Some("gzip, br"));
+        assert_eq!(
+            stream.request_json_body().unwrap()["model"],
+            serde_json::json!("gpt-4o")
+        );
+        assert_eq!(
+            stream.response_json_body().unwrap()["id"],
+            serde_json::json!("chatcmpl-stacked")
+        );
+
+        let req_json: serde_json::Value =
+            serde_json::from_str(&stream.request_headers_json()).unwrap();
+        assert_eq!(req_json["content-encoding"], "gzip, br");
+        assert_eq!(req_json["x-custom"], "last");
+
+        let resp_json: serde_json::Value =
+            serde_json::from_str(&stream.response_headers_json()).unwrap();
+        assert_eq!(resp_json["content-encoding"], "gzip, br");
+        assert_eq!(resp_json["x-custom"], "last");
+    }
+
+    #[test]
+    fn repeated_content_encoding_headers_join_in_stateless_fallback() {
+        // Two literal content-encoding headers (static name index 26 -> 0x40 | 26 = 0x5A)
+        // in wire order: `gzip` followed by `br`.
+        let block: Vec<u8> = vec![0x5A, 0x04, b'g', b'z', b'i', b'p', 0x5A, 0x02, b'b', b'r'];
+        let conn_id = ConnectionId {
+            pid: 841,
+            ssl_ptr: 0x8410,
+        };
+        let mut stream = Http2Stream::new(StreamId::new(conn_id, 1), 0);
+        stream.request_headers = Some(create_test_frame(
+            1,
+            0x01,
+            0x04,
+            block.clone(),
+            create_test_event(conn_id.pid, conn_id.ssl_ptr, 1, 100),
+        ));
+        stream.response_headers = Some(create_test_frame(
+            1,
+            0x01,
+            0x04,
+            block,
+            create_test_event(conn_id.pid, conn_id.ssl_ptr, 0, 200),
+        ));
+        let compressed = gzip_then_brotli(br#"{"ok":true}"#);
+        stream.response_data_frames.push(create_test_frame(
+            1,
+            0x00,
+            0x01,
+            compressed,
+            create_test_event(conn_id.pid, conn_id.ssl_ptr, 0, 250),
+        ));
+
+        assert_eq!(
+            stream.request_content_encoding().as_deref(),
+            Some("gzip, br")
+        );
+        assert_eq!(stream.content_encoding().as_deref(), Some("gzip, br"));
+        assert_eq!(
+            stream.response_json_body().unwrap()["ok"],
+            serde_json::json!(true)
+        );
+        let req_json: serde_json::Value =
+            serde_json::from_str(&stream.request_headers_json()).unwrap();
+        let resp_json: serde_json::Value =
+            serde_json::from_str(&stream.response_headers_json()).unwrap();
+        assert_eq!(req_json["content-encoding"], "gzip, br");
+        assert_eq!(resp_json["content-encoding"], "gzip, br");
+    }
+
+    #[test]
+    fn first_output_timestamp_ns_handles_stacked_identity_and_compressed_codings() {
+        use std::io::Write;
+
+        let conn_id = ConnectionId {
+            pid: 842,
+            ssl_ptr: 0x8420,
+        };
+        let sse = br#"data: {"choices":[{"index":0,"delta":{"content":"hi"}}]}
+
+"#;
+
+        // `identity` followed by `gzip` is still compressed: raw DATA bytes must not
+        // be scanned as plaintext SSE.
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(sse).unwrap();
+        let mut compressed = Http2Stream::new(StreamId::new(conn_id, 1), 0);
+        compressed.decoded_response_headers = Some(vec![
+            (":status".to_string(), "200".to_string()),
+            ("content-type".to_string(), "text/event-stream".to_string()),
+            ("content-encoding".to_string(), "identity".to_string()),
+            ("content-encoding".to_string(), "gzip".to_string()),
+        ]);
+        compressed.response_data_frames.push(create_test_frame(
+            1,
+            0x00,
+            0x01,
+            gzip.finish().unwrap(),
+            create_test_event(conn_id.pid, conn_id.ssl_ptr, 0, 2500),
+        ));
+        assert_eq!(compressed.first_output_timestamp_ns(), None);
+
+        // Repeated `identity` headers leave the body plaintext, so timestamp extraction works.
+        let mut identity_only = Http2Stream::new(StreamId::new(conn_id, 3), 0);
+        identity_only.decoded_response_headers = Some(vec![
+            (":status".to_string(), "200".to_string()),
+            ("content-type".to_string(), "text/event-stream".to_string()),
+            ("content-encoding".to_string(), "identity".to_string()),
+            ("content-encoding".to_string(), "identity".to_string()),
+        ]);
+        identity_only.response_data_frames.push(create_test_frame(
+            3,
+            0x00,
+            0x01,
+            sse.to_vec(),
+            create_test_event(conn_id.pid, conn_id.ssl_ptr, 0, 2500),
+        ));
+        assert_eq!(identity_only.first_output_timestamp_ns(), Some(2500));
+    }
+
+    #[test]
+    fn compact_http2_sse_decodes_repeated_content_encoding_headers() {
+        let mut aggregator = Http2StreamAggregator::new();
+        aggregator.set_compact_sse(true);
+        let mut req_encoder = Encoder::new();
+        let mut resp_encoder = Encoder::new();
+
+        let req_headers = req_encoder.encode([
+            (&b":method"[..], &b"POST"[..]),
+            (&b":path"[..], &b"/v1/chat/completions"[..]),
+        ]);
+        let resp_headers = resp_encoder.encode([
+            (&b":status"[..], &b"200"[..]),
+            (&b"content-type"[..], &b"text/event-stream"[..]),
+            (&b"content-encoding"[..], &b"gzip"[..]),
+            (&b"content-encoding"[..], &b"br"[..]),
+        ]);
+        let sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello stacked h2\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let payload = gzip_then_brotli(sse.as_bytes());
+
+        let completed = aggregator.process_frames(vec![
+            create_test_frame(
+                1,
+                0x01,
+                0x05,
+                req_headers,
+                create_test_event(843, 0x8430, 1, 100),
+            ),
+            create_test_frame(
+                1,
+                0x01,
+                0x04,
+                resp_headers,
+                create_test_event(843, 0x8430, 0, 200),
+            ),
+            create_test_frame(
+                1,
+                0x00,
+                0x01,
+                payload,
+                create_test_event(843, 0x8430, 0, 300),
+            ),
+        ]);
+
+        assert_eq!(completed.len(), 1);
+        let stream = &completed[0];
+        assert!(stream.response_body_decoded);
+        assert_eq!(stream.captured_sse_event_count, Some(2));
+        let events = stream
+            .response_sse_json_array()
+            .expect("compact HTTP/2 SSE with stacked encodings must decode");
+        assert_eq!(
+            events[0]["choices"][0]["delta"]["content"],
+            "hello stacked h2"
+        );
+    }
+
+    #[test]
+    fn compact_http2_sse_native_incremental_decodes_stacked_request_encoding() {
+        let mut aggregator = Http2StreamAggregator::new();
+        aggregator.set_compact_sse(true);
+        let mut req_encoder = Encoder::new();
+        let mut resp_encoder = Encoder::new();
+
+        let req_headers = req_encoder.encode([
+            (&b":method"[..], &b"POST"[..]),
+            (
+                &b":path"[..],
+                &b"/api/v1/services/aigc/text-generation/generation"[..],
+            ),
+            (&b"content-encoding"[..], &b"gzip"[..]),
+            (&b"content-encoding"[..], &b"br"[..]),
+        ]);
+        let req_body = gzip_then_brotli(br#"{"parameters":{"incremental_output":true}}"#);
+        let resp_headers = resp_encoder.encode([
+            (&b":status"[..], &b"200"[..]),
+            (&b"content-type"[..], &b"text/event-stream"[..]),
+        ]);
+        let sse = concat!(
+            "data: {\"output\":{\"text\":\"a\"}}\n\n",
+            "data: {\"output\":{\"text\":\"aa\",\"finish_reason\":\"stop\"}}\n\n",
+        );
+
+        let completed = aggregator.process_frames(vec![
+            create_test_frame(
+                1,
+                0x01,
+                0x04,
+                req_headers,
+                create_test_event(844, 0x8440, 1, 100),
+            ),
+            create_test_frame(
+                1,
+                0x00,
+                0x01,
+                req_body,
+                create_test_event(844, 0x8440, 1, 150),
+            ),
+            create_test_frame(
+                1,
+                0x01,
+                0x04,
+                resp_headers,
+                create_test_event(844, 0x8440, 0, 200),
+            ),
+            create_test_frame(
+                1,
+                0x00,
+                0x01,
+                sse.as_bytes().to_vec(),
+                create_test_event(844, 0x8440, 0, 300),
+            ),
+        ]);
+
+        assert_eq!(completed.len(), 1);
+        let events = completed[0]
+            .response_sse_json_array()
+            .expect("DashScope native SSE must decode");
+        // With `incremental_output: true` parsed from the stacked-encoded request,
+        // `"a"` + `"aa"` concatenates to `"aaa"` instead of replacing with `"aa"`.
+        assert_eq!(events[0]["output"]["text"], "aaa");
+    }
+
+    #[test]
+    fn raw_compressed_data_with_embedded_done_marker_does_not_close_stream_early() {
+        use std::io::Write;
+
+        let mut aggregator = Http2StreamAggregator::new();
+        let mut req_encoder = Encoder::new();
+        let mut resp_encoder = Encoder::new();
+
+        let req_headers = req_encoder.encode([
+            (&b":method"[..], &b"POST"[..]),
+            (&b":path"[..], &b"/v1/chat/completions"[..]),
+        ]);
+        let resp_headers = resp_encoder.encode([
+            (&b":status"[..], &b"200"[..]),
+            (&b"content-type"[..], &b"text/event-stream"[..]),
+            (&b"content-encoding"[..], &b"identity"[..]),
+            (&b"content-encoding"[..], &b"gzip"[..]),
+        ]);
+
+        // Use stored (level 0) gzip so the literal `\ndata: [DONE]` bytes
+        // appear verbatim inside the compressed first DATA frame before the
+        // trailing DATA frame delivers the remaining event.
+        let sse = concat!(
+            ": comment\n\n",
+            "data: [DONE]\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"after-marker\"}}]}\n\n",
+        );
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        gzip.write_all(sse.as_bytes()).unwrap();
+        let compressed = gzip.finish().unwrap();
+        let split = compressed
+            .windows(b"\ndata: [DONE]".len())
+            .position(|window| window == b"\ndata: [DONE]")
+            .expect("stored gzip payload contains the literal marker")
+            + b"\ndata: [DONE]".len();
+        let (first_chunk, second_chunk) = compressed.split_at(split);
+        assert!(
+            response_sse_stream_ended(first_chunk),
+            "precondition: naive scan of the first compressed frame matches [DONE]"
+        );
+
+        let early = aggregator.process_frames(vec![
+            create_test_frame(
+                1,
+                0x01,
+                0x05,
+                req_headers,
+                create_test_event(845, 0x8450, 1, 100),
+            ),
+            create_test_frame(
+                1,
+                0x01,
+                0x04,
+                resp_headers,
+                create_test_event(845, 0x8450, 0, 200),
+            ),
+            create_test_frame(
+                1,
+                0x00,
+                0x00,
+                first_chunk.to_vec(),
+                create_test_event(845, 0x8450, 0, 250),
+            ),
+        ]);
+        assert!(
+            early.is_empty(),
+            "compressed DATA frame must not complete the stream on an embedded [DONE]"
+        );
+
+        let completed = aggregator.process_frames(vec![create_test_frame(
+            1,
+            0x00,
+            0x01,
+            second_chunk.to_vec(),
+            create_test_event(845, 0x8450, 0, 300),
+        )]);
+        assert_eq!(completed.len(), 1);
+        let events = completed[0]
+            .response_sse_json_array()
+            .expect("full compressed SSE stream must decode after END_STREAM");
+        assert_eq!(events[0]["choices"][0]["delta"]["content"], "after-marker");
+    }
+
+    #[test]
+    fn repeated_content_encoding_headers_above_layer_cap_fall_back_to_raw() {
+        use std::io::Write;
+
+        let mut aggregator = Http2StreamAggregator::new();
+        let mut req_encoder = Encoder::new();
+        let mut resp_encoder = Encoder::new();
+
+        let req_headers = req_encoder.encode([
+            (&b":method"[..], &b"POST"[..]),
+            (&b":path"[..], &b"/v1/chat/completions"[..]),
+        ]);
+        let mut resp_fields: Vec<(&[u8], &[u8])> = vec![
+            (&b":status"[..], &b"200"[..]),
+            (&b"content-type"[..], &b"application/json"[..]),
+        ];
+        for _ in 0..9 {
+            resp_fields.push((&b"content-encoding"[..], &b"gzip"[..]));
+        }
+        let resp_headers = resp_encoder.encode(resp_fields);
+
+        let mut payload = br#"{"id":"too-deep"}"#.to_vec();
+        for _ in 0..9 {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(&payload).unwrap();
+            payload = enc.finish().unwrap();
+        }
+
+        let completed = aggregator.process_frames(vec![
+            create_test_frame(
+                1,
+                0x01,
+                0x05,
+                req_headers,
+                create_test_event(846, 0x8460, 1, 100),
+            ),
+            create_test_frame(
+                1,
+                0x01,
+                0x04,
+                resp_headers,
+                create_test_event(846, 0x8460, 0, 200),
+            ),
+            create_test_frame(
+                1,
+                0x00,
+                0x01,
+                payload.clone(),
+                create_test_event(846, 0x8460, 0, 250),
+            ),
+        ]);
+
+        assert_eq!(completed.len(), 1);
+        assert_eq!(
+            completed[0].response_json_body(),
+            None,
+            "9 stacked content-encoding headers must not be decoded past the 8-layer cap"
+        );
+    }
+
+    #[test]
+    fn raw_gzip_data_with_unresolved_dynamic_hpack_does_not_close_stream_early() {
+        use std::io::Write;
+
+        let mut aggregator = Http2StreamAggregator::new();
+        let req_headers = Encoder::new().encode([
+            (&b":method"[..], &b"POST"[..]),
+            (&b":path"[..], &b"/v1/chat/completions"[..]),
+        ]);
+        // Simulate mid-connection capture: `:status: 200` (0x88) plus an
+        // unresolved dynamic-table index 62 (0xBE) where `content-encoding: gzip`
+        // lived prior to capture start.
+        let unresolved_resp_headers = vec![0x88, 0xBE];
+
+        let sse = concat!(
+            ": comment\n\n",
+            "data: [DONE]\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"magic-guarded\"}}]}\n\n",
+        );
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        gzip.write_all(sse.as_bytes()).unwrap();
+        let compressed = gzip.finish().unwrap();
+        let split = compressed
+            .windows(b"\ndata: [DONE]".len())
+            .position(|window| window == b"\ndata: [DONE]")
+            .expect("stored gzip payload contains literal marker")
+            + b"\ndata: [DONE]".len();
+        let (first_chunk, second_chunk) = compressed.split_at(split);
+
+        let early = aggregator.process_frames(vec![
+            create_test_frame(
+                1,
+                0x01,
+                0x05,
+                req_headers,
+                create_test_event(847, 0x8470, 1, 100),
+            ),
+            create_test_frame(
+                1,
+                0x01,
+                0x04,
+                unresolved_resp_headers,
+                create_test_event(847, 0x8470, 0, 200),
+            ),
+            create_test_frame(
+                1,
+                0x00,
+                0x00,
+                first_chunk.to_vec(),
+                create_test_event(847, 0x8470, 0, 250),
+            ),
+        ]);
+        assert!(
+            early.is_empty(),
+            "magic-detected gzip stream must not close early when dynamic HPACK is unresolved"
+        );
+
+        let completed = aggregator.process_frames(vec![create_test_frame(
+            1,
+            0x00,
+            0x01,
+            second_chunk.to_vec(),
+            create_test_event(847, 0x8470, 0, 300),
+        )]);
+        assert_eq!(completed.len(), 1);
+        let events = completed[0]
+            .response_sse_json_array()
+            .expect("gzip body must still auto-detect and decode on END_STREAM");
+        assert_eq!(events[0]["choices"][0]["delta"]["content"], "magic-guarded");
+    }
+
+    #[test]
+    fn split_gzip_magic_with_unresolved_hpack_does_not_close_stream_early() {
+        use std::io::Write;
+
+        let mut aggregator = Http2StreamAggregator::new();
+        let req_headers = Encoder::new().encode([
+            (&b":method"[..], &b"POST"[..]),
+            (&b":path"[..], &b"/v1/chat/completions"[..]),
+        ]);
+        let unresolved_resp_headers = vec![0x88, 0xBE];
+
+        let sse = concat!(
+            ": comment\n\n",
+            "data: [DONE]\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"split-magic\"}}]}\n\n",
+        );
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        gzip.write_all(sse.as_bytes()).unwrap();
+        let compressed = gzip.finish().unwrap();
+        let split = compressed
+            .windows(b"\ndata: [DONE]".len())
+            .position(|window| window == b"\ndata: [DONE]")
+            .expect("stored gzip payload contains literal marker")
+            + b"\ndata: [DONE]".len();
+
+        // Split the 2-byte gzip magic (0x1f | 0x8b ...) across the first two
+        // DATA frames after an empty DATA frame, with the marker at the end of
+        // the second frame and the gzip trailer in the third.
+        let early = aggregator.process_frames(vec![
+            create_test_frame(
+                1,
+                0x01,
+                0x05,
+                req_headers,
+                create_test_event(848, 0x8480, 1, 100),
+            ),
+            create_test_frame(
+                1,
+                0x01,
+                0x04,
+                unresolved_resp_headers,
+                create_test_event(848, 0x8480, 0, 200),
+            ),
+            create_test_frame(
+                1,
+                0x00,
+                0x00,
+                Vec::new(),
+                create_test_event(848, 0x8480, 0, 210),
+            ),
+            create_test_frame(
+                1,
+                0x00,
+                0x00,
+                compressed[..1].to_vec(),
+                create_test_event(848, 0x8480, 0, 220),
+            ),
+            create_test_frame(
+                1,
+                0x00,
+                0x00,
+                compressed[1..split].to_vec(),
+                create_test_event(848, 0x8480, 0, 250),
+            ),
+        ]);
+        assert!(
+            early.is_empty(),
+            "split gzip magic bytes must still suppress premature raw SSE completion"
+        );
+
+        let completed = aggregator.process_frames(vec![create_test_frame(
+            1,
+            0x00,
+            0x01,
+            compressed[split..].to_vec(),
+            create_test_event(848, 0x8480, 0, 300),
+        )]);
+        assert_eq!(completed.len(), 1);
+        let events = completed[0]
+            .response_sse_json_array()
+            .expect("split-magic gzip body must decode cleanly on END_STREAM");
+        assert_eq!(events[0]["choices"][0]["delta"]["content"], "split-magic");
     }
 }
