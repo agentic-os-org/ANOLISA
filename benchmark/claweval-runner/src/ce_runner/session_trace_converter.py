@@ -409,7 +409,6 @@ def convert_session_to_trace(
             wall_end = time.time()
 
             ce_content = []
-            has_tool_call = False
 
             for block in content:
                 btype = block.get("type", "")
@@ -419,7 +418,6 @@ def convert_session_to_trace(
 
                 elif btype == "toolCall":
                     # Convert to claw-eval tool_use block
-                    has_tool_call = True
                     tool_name = block.get("name", "")
                     tool_id = block.get("id", str(uuid.uuid4()))
                     tool_input = parse_openclaw_arguments(block.get("arguments", {}))
@@ -461,8 +459,8 @@ def convert_session_to_trace(
                 "timestamp": timestamp,
             })
 
-            if has_tool_call:
-                total_turns += 1
+            # ClawEval counts each assistant response as one model turn.
+            total_turns += 1
 
         elif role == "toolResult":
             # Convert tool result to tool_result block in a user message
