@@ -13,6 +13,49 @@ import {exists, repoRoot, walkFiles} from './lib.mjs';
 import {loadDocumentRedirects, redirectDestination, writeDocumentRedirects} from './document-routes.mjs';
 
 const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
+
+test('preserves rendered inline code pipes in both locales', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'inline-code-pipes-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  await mkdir(path.join(root, 'website/scripts'), {recursive: true});
+  for (const name of ['prepare-docs.mjs', 'lib.mjs', 'navigation.mjs', 'document-routes.mjs']) {
+    await copyFile(path.join(scriptsDir, name), path.join(root, 'website/scripts', name));
+  }
+  await symlink(path.join(scriptsDir, '../node_modules'), path.join(root, 'website/node_modules'),
+    process.platform === 'win32' ? 'junction' : 'dir');
+  const source = '# Pipe examples\n\n'
+    + 'Use `CODE_SCANNER_MODE=observe|ask|block` and `--ffi-api typed|v2`.\n\n'
+    + '## Regex `yes|no`\n\n'
+    + '- Literal backslash: `a\\|b`\n\n'
+    + '> Quoted command: `left | right`\n\n'
+    + '| Option | Value |\n| --- | --- |\n| Mode | `human\\|jsonl` |\n'
+    + '| Existing repair | `human|jsonl` |\n\n'
+    + '```sh\nleft | right\n```\n';
+  for (const locale of ['en', 'zh']) {
+    const directory = path.join(root, 'docs/user-guide', locale);
+    await mkdir(directory, {recursive: true});
+    await writeFile(path.join(directory, 'pipes.md'), source);
+  }
+  await writeFile(path.join(root, 'docs/navigation.yaml'), 'version: 1\ngroups: []\n');
+  const result = spawnSync(process.execPath, [path.join(root, 'website/scripts/prepare-docs.mjs')], {
+    cwd: root, encoding: 'utf8', timeout: 30_000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  async function render(markdown) {
+    const {default: Document} = await evaluate(markdown, {...jsxRuntime, remarkPlugins: [remarkGfm]});
+    return renderToStaticMarkup(jsxRuntime.jsx(Document, {}));
+  }
+  // Retain the generator's existing repair for unescaped pipes in table cells.
+  const expected = await render(source.replace('`human|jsonl`', '`human\\|jsonl`'));
+  assert.ok(expected.includes('<code>CODE_SCANNER_MODE=observe|ask|block</code>'));
+  assert.ok(expected.includes('<td><code>human|jsonl</code></td>'));
+  for (const output of ['docs', 'i18n/zh/docusaurus-plugin-content-docs/current']) {
+    const generated = await readFile(path.join(root, 'website/.generated', output, 'user-guide/pipes.md'), 'utf8');
+    assert.equal(await render(generated.replace(/^---\n[\s\S]*?\n---\n/, '')), expected);
+  }
+});
+
 const gridExampleFences = ['```', '~~~', '````', '~~~~'];
 const gridMarkerExamples = gridExampleFences.map((fence) => `${fence}markdown\n`
   + '<!-- aw-regression-matrix:start -->\n<!-- aw-regression-matrix:end -->\n'

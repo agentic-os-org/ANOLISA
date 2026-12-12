@@ -157,12 +157,12 @@ const fenceParser = unified().use(remarkParse).use(remarkGfm).use(function () {
   this.data().micromarkExtensions.push({disable: {null: ['codeIndented']}});
 });
 
-function fencedCodeLines(markdown) {
+function markdownNodeLines(markdown, type) {
   const lines = new Set();
   let line = 1;
   let nextBreak = markdown.indexOf('\n');
 
-  // Code nodes occur in source order. Count only LF to match split('\n'),
+  // Nodes occur in source order. Count only LF to match split('\n'),
   // even when CommonMark advances its own line counter for a lone CR.
   function lineAt(offset) {
     while (nextBreak !== -1 && nextBreak < offset) {
@@ -173,7 +173,7 @@ function fencedCodeLines(markdown) {
   }
 
   function visit(node) {
-    if (node.type === 'code') {
+    if (node.type === type) {
       const start = lineAt(node.position.start.offset);
       const end = lineAt(node.position.end.offset - 1);
       for (let number = start; number <= end; number++) lines.add(number);
@@ -186,7 +186,7 @@ function fencedCodeLines(markdown) {
 }
 
 function stripLocaleSwitchLinks(markdown) {
-  const fencedLines = fencedCodeLines(markdown);
+  const fencedLines = markdownNodeLines(markdown, 'code');
   let dropFollowingBlank = false;
   return markdown
     .split('\n')
@@ -210,7 +210,7 @@ function stripLocaleSwitchLinks(markdown) {
 }
 
 function stripGeneratedGridMarkers(markdown) {
-  const fencedLines = fencedCodeLines(markdown);
+  const fencedLines = markdownNodeLines(markdown, 'code');
   return markdown
     .split('\n')
     .map((line, index) => {
@@ -223,22 +223,26 @@ function stripGeneratedGridMarkers(markdown) {
 }
 
 function makeMdxSafe(markdown) {
-  const fencedLines = fencedCodeLines(markdown);
+  const fencedLines = markdownNodeLines(markdown, 'code');
+  const tableLines = markdownNodeLines(markdown, 'table');
   return markdown
     .split('\n')
     .map((line, index) => {
       if (fencedLines.has(index + 1)) return line;
       // Preserve explicit fragment targets used by published section links.
       if (/^ {0,3}<a id="[\p{L}\p{M}\p{N}_-]+"><\/a>[ \t]*$/u.test(line)) return line;
+      const inTable = tableLines.has(index + 1);
       return line
         .replace(/\\`/g, '&#96;')
         .split(/(`+[^`]*`+)/g)
         .map((segment, index) => {
           if (index % 2 === 1) {
-            const content = segment
+            let content = segment
               .replace(/^`+|`+$/g, '')
-              .replace(/&#96;/g, '`')
-              .replace(/(?<!\\)\|/g, '\\|');
+              .replace(/&#96;/g, '`');
+            // GFM consumes escaped pipes in tables; elsewhere code spans
+            // display the backslash literally, changing the authored example.
+            if (inTable) content = content.replace(/(?<!\\)\|/g, '\\|');
             const delimiter = content.includes('`') ? '``' : '`';
             return `${delimiter}${content}${delimiter}`;
           }
