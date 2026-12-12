@@ -78,6 +78,20 @@ tokenless stats disable
 
 An environment override still wins after these commands. For example, `TOKENLESS_STATS_ENABLED=0 tokenless stats enable` saves `true` to the file, but recording remains disabled for processes that keep the environment override.
 
+These commands publish a complete configuration only after writing and syncing
+it successfully. A write or replacement failure reports an error and leaves the
+previous file unchanged, so existing compression, SLS, retention and command
+exclusions remain available for a retry. Saving does not recover an already
+corrupted file or guarantee persistence across a power loss.
+
+Saving requires write access to the existing file and its parent directory.
+Final symbolic links are retained and their targets are updated. Unix saves
+create private `0600` files and reject targets with multiple hard links. Atomic
+replacement changes the file identity; custom ownership, ACLs and extended
+attributes are not copied. On Windows, use ordinary configuration files rather
+than depending on custom file ACLs or hard-link relationships. Concurrent saves
+still publish whole snapshots; they do not merge independent edits.
+
 ## Optional Git Diff compression
 
 Git Diff compression is enabled by default. Set `TOKENLESS_DIFF_COMPRESSION_ENABLED=0`
