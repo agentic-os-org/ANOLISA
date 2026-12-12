@@ -381,7 +381,7 @@ procfs 和容纳完整新内容的空闲空间。临时文件位于 `.anolisa/` 
 | `memory_task_resume` | `id` | — | 恢复任务上下文（格式化为新会话续作用） |
 | `memory_task_close` | `id` | `reason` | 关闭任务（标记 done） |
 | `memory_summary` | — | `recent_limit`（默认 10） | 记忆仓统计概览 JSON |
-| `memory_session_context` | — | `limit` | 会话启动上下文注入 |
+| `memory_session_context` | — | `limit` | 会话启动上下文，含标题最多 8 KiB，每组最多保留 `limit` 条完整记录 |
 | `mem_dream` | — | — | 用户画像合成 JSON |
 
 使用 `memory_consent` 的 `{"action":"deny","scope":"capture"}`（或 scope `all`）

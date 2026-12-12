@@ -422,7 +422,7 @@ you need the restored tree to remain unchanged.
 | `memory_task_resume` | `id` | — | resume task context (formatted for continuing in a new session) |
 | `memory_task_close` | `id` | `reason` | close a task (mark done) |
 | `memory_summary` | — | `recent_limit` (default 10) | memory store statistics overview JSON |
-| `memory_session_context` | — | `limit` | session-start context injection |
+| `memory_session_context` | — | `limit` | session-start context up to 8 KiB including headings, with up to `limit` complete entries per group |
 | `mem_dream` | — | — | user profile synthesis JSON |
 
 `memory_consent` with `{"action":"deny","scope":"capture"}` (or scope `all`)
