@@ -119,62 +119,90 @@ def strings_in(path: Path):
         yield path.read_text(errors="replace")
 
 
+# StatsRecorder uses i64::MAX for timestamps it cannot parse during backfill.
+UNPARSEABLE_INSTANT_NS = 2**63 - 1
+
+
+def _whole_seconds(when: datetime.datetime) -> int:
+    """Floor epoch seconds so callers can add the non-negative fraction."""
+    delta = when - datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+    return delta.days * 86400 + delta.seconds
+
+
+def in_window(stamp: object, recorded_ns: object, since_ns: int) -> bool:
+    if recorded_ns == UNPARSEABLE_INSTANT_NS:
+        recorded_ns = None
+    if isinstance(recorded_ns, int):
+        return recorded_ns >= since_ns
+    # Legacy or unkeyed rows can still carry offset-aware RFC3339 text.
+    if not isinstance(stamp, str):
+        return False
+    try:
+        # Parse the fraction separately to preserve all nine digits.
+        whole = re.sub(r"(?<=:\d\d:\d\d)[.,]\d+", "", stamp, count=1)
+        when = datetime.datetime.fromisoformat(whole.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        # Naive text is ambiguous in stored stats; only the proxy reader assumes UTC.
+        return False
+    seconds = _whole_seconds(when)
+    fraction = re.search(r"[.,](\d+)", stamp)
+    nanos = int(fraction[1][:9].ljust(9, "0")) if fraction else 0
+    return seconds * 10**9 + nanos >= since_ns
+
+
+def _sqlite_id_sort_key(value: int | float | str | bytes | None) -> tuple:
+    # Match SQLite's default ascending order across storage classes.
+    if value is None:
+        return (0, 0)
+    if isinstance(value, str):
+        return (2, value)
+    if isinstance(value, bytes):
+        return (3, value)
+    return (1, value)
+
+
 def recovery_events(
     connection: sqlite3.Connection, since_ns: int, session: str | None
 ) -> list[dict] | None:
     if session is None:
         return None
-    since = datetime.datetime.fromtimestamp(
-        since_ns / 1_000_000_000, datetime.timezone.utc
-    )
-    # Recorder backfill stores malformed/overflowing legacy timestamps under
-    # this sentinel. Fall back to the text timestamp for that value so a
-    # malformed legacy row is skipped both before and after backfill.
-    unparseable_instant_ns = 2**63 - 1
     try:
-        columns = {
-            row[1] for row in connection.execute("PRAGMA table_info(retrieve_events)")
-        }
-        if "timestamp_ns" in columns:
-            records = connection.execute(
-                "SELECT hash, outcome, tool_use_id, timestamp, timestamp_ns "
-                "FROM retrieve_events WHERE session_id = ? "
-                "AND (timestamp_ns >= ? OR timestamp_ns IS NULL)",
-                (session, since_ns),
-            ).fetchall()
-        else:
-            records = connection.execute(
-                "SELECT hash, outcome, tool_use_id, timestamp, NULL "
-                "FROM retrieve_events WHERE session_id = ?",
-                (session,),
-            ).fetchall()
+        columns = connection.execute("PRAGMA table_info(retrieve_events)")
+        names = {row[1] for row in columns}
+        if not {"timestamp", "timestamp_ns"} & names:
+            return None  # No usable instant: unobservable, not an observed empty store.
+        ns_col = "timestamp_ns" if "timestamp_ns" in names else "NULL"
+        stamp_col = "timestamp" if "timestamp" in names else "NULL"
+        order_col = "id"
+        if "id" not in names:
+            try:
+                connection.execute("SELECT rowid FROM retrieve_events LIMIT 0")
+                order_col = "rowid"
+            except sqlite3.Error:
+                order_col = ""
+        key_col = f"{order_col}, " if order_col else ""
+        # Keep both OR terms indexable and sort only the matching rows.
+        records = connection.execute(
+            f"SELECT {key_col}hash, outcome, tool_use_id, {stamp_col}, {ns_col} FROM retrieve_events "
+            f"WHERE session_id = ? AND ({ns_col} >= ? OR {ns_col} IS NULL)",
+            (session, since_ns),
+        ).fetchall()
+        if order_col:
+            records = [
+                row[1:]
+                for row in sorted(records, key=lambda row: _sqlite_id_sort_key(row[0]))
+            ]
     except sqlite3.Error:
         return None
     events = []
-    for key, outcome, call_id, timestamp, event_ns in records:
-        instant_ns = None
-        if event_ns is not None:
-            try:
-                instant_ns = int(event_ns)
-            except (TypeError, ValueError):
-                instant_ns = None
-        if instant_ns is not None and instant_ns != unparseable_instant_ns:
-            if instant_ns < since_ns:
-                continue
-            events.append({"key": key, "outcome": outcome, "call_id": call_id})
-            continue
-        if not isinstance(timestamp, str):
-            continue
-        try:
-            when = datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=datetime.timezone.utc)
-        if when < since:
+    for key, outcome, call_id, stamp, recorded_ns in records:
+        if not in_window(stamp, recorded_ns, since_ns):
             continue
         events.append({"key": key, "outcome": outcome, "call_id": call_id})
     return events
+
 
 def from_stats(
     db: Path, since_ns: int, arm: str, attribution: Attribution
@@ -182,6 +210,8 @@ def from_stats(
     connection = sqlite3.connect(_readonly_uri(db), uri=True)
     # Match CompressionMode::from_db: a missing or NULL mode means active.
     columns = {row[1] for row in connection.execute("PRAGMA table_info(stats)")}
+    ns_col = "timestamp_ns" if "timestamp_ns" in columns else "NULL"
+    stamp_col = "timestamp" if "timestamp" in columns else "NULL"
     mode_filter = (
         "AND COALESCE(mode, 'active') NOT IN ('dry-run', 'dryrun') "
         if "mode" in columns
@@ -189,11 +219,13 @@ def from_stats(
     )
     rows = connection.execute(
         "SELECT id, session_id, tool_use_id, before_text, after_text, content_type, recoverability, "
-        "applied_operations, before_tokens, after_tokens FROM stats "
+        "applied_operations, before_tokens, after_tokens, "
+        f"{stamp_col}, {ns_col} FROM stats "
         "WHERE operation IN ('compress-response', 'compress-toon') AND before_text IS NOT NULL AND after_text IS NOT NULL "
-        f"AND COALESCE(timestamp_ns, 0) >= ? {mode_filter}ORDER BY id",
+        f"AND ({ns_col} >= ? OR typeof({ns_col}) != 'integer') {mode_filter}ORDER BY id",
         (since_ns,),
     ).fetchall()
+    by_session = {}
     out = []
     for (
         rid,
@@ -206,11 +238,17 @@ def from_stats(
         operations,
         bt,
         at,
+        stamp,
+        recorded_ns,
     ) in rows:
+        if not in_window(stamp, recorded_ns, since_ns):
+            continue
         instance = attribution.instance_of(session)
         if instance == "unknown":
             instance = attribution.instance_of_call(tool_use)
-        events = recovery_events(connection, since_ns, session)
+        if session not in by_session:
+            by_session[session] = recovery_events(connection, since_ns, session)
+        events = by_session[session]
         out.append(
             {
                 "instance": instance,
@@ -405,7 +443,7 @@ def main() -> int:
             print(f"[capture] arm {args.arm}: no stats store at {args.stats_db}")
             return 1
         # Integer nanoseconds: a float product would round away the boundary.
-        since_ns = int(since.timestamp()) * 1_000_000_000 + since.microsecond * 1000
+        since_ns = _whole_seconds(since) * 10**9 + since.microsecond * 1000
         rows = from_stats(args.stats_db, since_ns, args.arm, attribution)
         origin = "tokenless stats store (compress-response/compress-toon before_text/after_text)"
     else:
