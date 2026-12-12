@@ -110,9 +110,7 @@ impl<R: CommandRunner> Systemd<R> {
     /// Returns [`SystemdError::NotFound`] for an empty or missing unit and a
     /// typed command error when `systemctl` cannot run or exits unsuccessfully.
     pub fn unit_status(&self, unit: &str) -> Result<UnitStatus, SystemdError> {
-        if unit.trim().is_empty() {
-            return Err(SystemdError::NotFound("<empty>".to_string()));
-        }
+        validate_unit_name("show", unit)?;
         let out = self.run_systemctl(
             "show",
             &[
@@ -250,9 +248,7 @@ impl<R: CommandRunner> Systemd<R> {
     /// Returns a typed systemd error when the unit is empty, missing, or the
     /// authoritative `disable` command cannot complete.
     pub fn disable_unit_deferred(&self, unit: &str) -> Result<(), SystemdError> {
-        if unit.trim().is_empty() {
-            return Err(SystemdError::NotFound("<empty>".to_string()));
-        }
+        validate_unit_name("disable", unit)?;
         let _ = self.run_systemctl("stop", &["stop", "--no-block", unit]);
         let result = self.run_unit_operation("disable", &["disable", unit], unit);
         if matches!(&result, Err(SystemdError::NonZeroExit(_)))
@@ -269,9 +265,7 @@ impl<R: CommandRunner> Systemd<R> {
         args: &[&str],
         unit: &str,
     ) -> Result<(), SystemdError> {
-        if unit.trim().is_empty() {
-            return Err(SystemdError::NotFound("<empty>".to_string()));
-        }
+        validate_unit_name(operation, unit)?;
         let out = self.run_systemctl(operation, args)?;
         if out.code == Some(0) {
             return Ok(());
@@ -286,6 +280,31 @@ impl<R: CommandRunner> Systemd<R> {
         }
         Err(command_failure(operation, None, out))
     }
+}
+
+fn validate_unit_name(operation: &str, unit: &str) -> Result<(), SystemdError> {
+    if unit.trim().is_empty() {
+        return Err(SystemdError::NotFound("<empty>".to_string()));
+    }
+    let reason = if unit.starts_with('-') {
+        format!("invalid systemd unit name {unit:?}: must not start with '-'")
+    } else if unit.contains('/') {
+        format!("invalid systemd unit name {unit:?}: must not contain '/'")
+    } else if unit.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        format!(
+            "invalid systemd unit name {unit:?}: must not contain whitespace or control characters"
+        )
+    } else {
+        return Ok(());
+    };
+    Err(SystemdError::NonZeroExit(Box::new(SystemdCommandFailure {
+        operation: operation.to_string(),
+        unit: Some(unit.to_string()),
+        code: None,
+        stdout: String::new(),
+        stderr: reason.clone(),
+        detail: reason,
+    })))
 }
 
 fn command_failure(operation: &str, unit: Option<&str>, out: CommandOutput) -> SystemdError {
@@ -706,5 +725,57 @@ mod tests {
             Err(SystemdError::NotFound(unit)) if unit == "missing.service"
         ));
         assert_finished(&systemd);
+    }
+
+    #[test]
+    fn rejects_option_injection_and_path_unit_names_before_spawning() {
+        for bad in [
+            "--root=/tmp/evil",
+            "--host=attacker",
+            "-M",
+            "/tmp/evil.service",
+            "foo bar.service",
+            "foo\nbar.service",
+            "foo\0bar.service",
+        ] {
+            let s = systemd(vec![]);
+            assert!(matches!(
+                s.unit_status(bad),
+                Err(SystemdError::NonZeroExit(f)) if f.code.is_none()
+            ));
+            assert!(matches!(
+                s.enable_unit(bad),
+                Err(SystemdError::NonZeroExit(f)) if f.code.is_none()
+            ));
+            assert!(matches!(
+                s.enable_unit_file(bad),
+                Err(SystemdError::NonZeroExit(f)) if f.code.is_none()
+            ));
+            assert!(matches!(
+                s.enable_unit_offline(bad),
+                Err(SystemdError::NonZeroExit(f)) if f.code.is_none()
+            ));
+            assert!(matches!(
+                s.start_unit(bad),
+                Err(SystemdError::NonZeroExit(f)) if f.code.is_none()
+            ));
+            assert!(matches!(
+                s.restart_unit(bad),
+                Err(SystemdError::NonZeroExit(f)) if f.code.is_none()
+            ));
+            assert!(matches!(
+                s.stop_unit(bad),
+                Err(SystemdError::NonZeroExit(f)) if f.code.is_none()
+            ));
+            assert!(matches!(
+                s.disable_unit_file(bad),
+                Err(SystemdError::NonZeroExit(f)) if f.code.is_none()
+            ));
+            assert!(matches!(
+                s.disable_unit_deferred(bad),
+                Err(SystemdError::NonZeroExit(f)) if f.code.is_none()
+            ));
+            assert_finished(&s);
+        }
     }
 }
