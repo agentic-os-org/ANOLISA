@@ -227,7 +227,7 @@ def json_lines(path: Path) -> Iterable[dict[str, Any]]:
         for line in handle:
             try:
                 item = json.loads(line.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (ValueError, RecursionError):
                 skipped += 1
                 continue
             if isinstance(item, dict):
