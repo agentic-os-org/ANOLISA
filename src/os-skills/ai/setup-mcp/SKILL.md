@@ -113,6 +113,7 @@ python3 __SKILL_DIR__/scripts/validate_mcp.py '<json>' --merge <config_path>
 
 脚本遇到以下情况时，分别处理：
 
+- `duplicate JSON key` —— 同一个 JSON 对象里有重复的键，检查或合并会停止，原文件和备份都保持不变。先确认要保留哪些设置，合并重复的配置块或给不同的服务器取不同的名字，再重试。用新配置更新已有的同名服务器仍然可以正常执行。
 - `ERROR: Config in ... is not a JSON object; refusing to overwrite it` —— 已有配置虽是合法 JSON，但根是数组、字符串、数字、布尔值或 `null`，无法安全合并。脚本返回 1，原文件保持不变。停下来把路径和错误原文告诉用户，**不要自行清空、改写或重建这个文件**；由用户确认如何修复已有内容后再重试。
 - `ERROR: Cannot decode ... as UTF-8` —— 文件里有非 UTF-8 字节，不是 JSON 语法问题，**重复重试也一定同样失败**。停下来把这个路径和错误原文告诉用户，让他自己决定，**不要自行改写或重建这个文件**：脚本正是为了不误删里面的设置才拒绝写入的。
 - `WARNING: Could not parse ...` + `WARNING: Original kept at <path>.bak` —— JSON 语法非法，脚本会以原子方式把原文件备份到 `<path>.bak`（权限固定为 `0600`，仅文件所有者可读写），若该路径已存在文件或符号链接会直接替换而不会跟随目标，随后按新条目重写正本。修好语法后重试即可；确认无误后可以删掉那个 `.bak`（它在 `.copilot-shell/` 下，不在仓库 `.gitignore` 里，会出现在 `git status` 中）。
