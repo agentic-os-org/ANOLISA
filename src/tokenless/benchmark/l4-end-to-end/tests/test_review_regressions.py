@@ -639,6 +639,7 @@ def test_tokenless_capture_keeps_changed_results_from_this_arm_only(
     assert result.returncode == 0, result.stderr
     document = json.loads(output.read_text())
     assert document["changed_results"] == 2
+    assert "incomparable_tool_results" not in document
     assert [(row["call_id"], row["instance"]) for row in document["rows"]] == [
         ("call_new", "django__django-13158")
     ]
@@ -830,6 +831,47 @@ def test_proxy_capture_requires_unambiguous_tool_result_pairs(
     assert captured["changed_results"] == len(expected)
     assert captured["unpaired_tool_results"] == unpaired
     assert f"{unpaired} original tool results unpaired" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "counts"),
+    [
+        (["data"], [[{"type": "image_url"}]], (0, 0, 1)),
+        ([[{"type": "text", "text": 123}]], ["data"], (0, 0, 1)),
+        ([[{"type": "text", "text": "data"}, {"type": "image_url"}]], ["data"], (0, 0, 0)),
+        ([[{"type": "text", "text": "data"}, {"type": "text"}]], ["data"], (0, 0, 1)),
+        ([None], ["data"], (0, 0, 1)),
+        ([[{"type": "text"}]], ["data"], (0, 0, 1)),
+        ([[{"type": "text", "text": ""}]], [""], (0, 0, 0)),
+        ([None], [None], (0, 0, 1)),
+        (["data"], ["data"], (0, 0, 0)),
+        (["data"], ["short"], (1, 0, 0)),
+        ([""], [""], (0, 0, 0)),
+        ([""], ["data"], (1, 0, 0)),
+        ([None, None], ["data"], (0, 2, 0)),
+    ],
+)
+def test_proxy_pairs_without_text(tmp_path, before, after, counts):
+    def messages(values):
+        return [{"role": "tool", "tool_call_id": "x", "content": v} for v in values]
+
+    entry = {
+        "timestamp": "2027-01-15T08:01:00Z",
+        "request_messages": messages(before),
+        "compressed_messages": messages(after),
+    }
+    log = tmp_path / "proxy.jsonl"
+    log.write_text((json.dumps(entry) + "\n") * 2, encoding="utf-8")
+    output = tmp_path / "tool-results.json"
+    result = run_capture(
+        "--arm", "c", "--since", "2027-01-15T08:00:00Z",
+        "--output", str(output), "--proxy-log", str(log), "--min-chars", "0",
+    )
+    assert result.returncode == 0, result.stderr
+    capture = json.loads(output.read_text(encoding="utf-8"))
+    keys = ("changed_results", "unpaired_tool_results", "incomparable_tool_results")
+    assert tuple(capture[k] for k in keys) == tuple(2 * n for n in counts)
+    assert len(capture["rows"]) == counts[0]
 
 
 def test_capture_reports_a_missing_source_instead_of_an_empty_sample(

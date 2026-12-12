@@ -207,8 +207,14 @@ def l4_rows(rows):
         changed = value.get("changed_results")
         unpaired = value.get("unpaired_tool_results")
         captured_changes = str(changed) if changed is not None else "未记录"
-        if unpaired:
-            captured_changes += f"（另有 {unpaired} 条未配对）"
+        details = []
+        if unpaired is not None:
+            details.append(f"另有 {unpaired} 条未配对")
+        incomparable = value.get("incomparable_tool_results")
+        if incomparable is not None:
+            details.append(f"{incomparable} 条无法比较")
+        if details:
+            captured_changes += "（" + "，".join(details) + "）"
         lines.append(
             [
                 anonymous(row.sample)

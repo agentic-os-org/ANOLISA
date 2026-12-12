@@ -997,6 +997,12 @@ def test_l4_zero_prediction_tasks_stay_in_denominator(tmp_path):
     [
         ({}, "未记录"),
         ({"changed_results": 0}, "0"),
+        ({"changed_results": 0, "unpaired_tool_results": 0}, "0（另有 0 条未配对）"),
+        ({"changed_results": 0, "incomparable_tool_results": 0}, "0（0 条无法比较）"),
+        (
+            {"changed_results": 1, "unpaired_tool_results": 2, "incomparable_tool_results": 3},
+            "1（另有 2 条未配对，3 条无法比较）",
+        ),
         ({"changed_results": 0, "unpaired_tool_results": 2}, "0（另有 2 条未配对）"),
     ],
 )

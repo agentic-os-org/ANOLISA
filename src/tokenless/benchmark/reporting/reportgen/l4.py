@@ -232,6 +232,9 @@ def load(path, input_index=1):
                     "duration_s": number(duration),
                     "changed_results": count(capture.get("changed_results")),
                     "unpaired_tool_results": count(capture.get("unpaired_tool_results")),
+                    "incomparable_tool_results": count(
+                        capture.get("incomparable_tool_results")
+                    ),
                 }
                 row.notes = [
                     meter_note,
