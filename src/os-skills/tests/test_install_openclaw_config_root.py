@@ -14,6 +14,7 @@ import json
 import sys
 import tempfile
 import unittest
+from codecs import BOM_UTF8
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -80,6 +81,34 @@ class TestNonObjectOpenClawConfigRoot(unittest.TestCase):
         self.assertEqual(merged["gateway"], {"port": 18789})
         self.assertEqual(merged["models"], {"mode": "merge"})
         self.assertTrue(self.backup_path.exists())
+
+    def test_utf8_bom_preserves_content_and_original_backup(self) -> None:
+        label = "alpha\ufeff测试"
+        text = json.dumps({"label": label}, ensure_ascii=False) + "\r\n"
+        raw = BOM_UTF8 + text.encode("utf-8")
+        self.config_path.write_bytes(raw)
+        with redirect_stdout(io.StringIO()):
+            self.ioc.apply_config(self.new_config, self.config_path)
+        merged = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(merged, {"label": label, **self.new_config})
+        self.assertEqual(self.backup_path.read_bytes(), raw)
+
+    def test_invalid_bom_inputs_leave_the_config_untouched(self) -> None:
+        cases = (
+            BOM_UTF8 + b"{",
+            BOM_UTF8 + b'{"label":"\xff"}',
+            BOM_UTF8 + BOM_UTF8 + b"{}",
+            "{}".encode("utf-16"),
+        )
+        for raw in cases:
+            with self.subTest(raw=raw):
+                self.config_path.write_bytes(raw)
+                with redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as err:
+                        self.ioc.apply_config(self.new_config, self.config_path)
+                self.assertIn(f"Invalid JSON in {self.config_path}", str(err.exception))
+                self.assertEqual(self.config_path.read_bytes(), raw)
+                self.assertFalse(self.backup_path.exists())
 
     def test_dry_run_skips_reading_non_object_root(self) -> None:
         self.config_path.write_text("[1, 2]", encoding="utf-8")
