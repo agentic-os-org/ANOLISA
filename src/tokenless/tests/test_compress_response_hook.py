@@ -2080,6 +2080,44 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
 
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
+class TestSerializedToolResponse(unittest.TestCase):
+    def setUp(self) -> None:
+        adapters = os.path.join(os.path.dirname(__file__), "..", "adapters", "tokenless")
+        hooks = os.path.join(adapters, "common", "hooks")
+        paths = mock.patch.object(sys, "path", [adapters, hooks, *sys.path])
+        paths.start()
+        self.addCleanup(paths.stop)
+        import hook_dispatch
+
+        self.load_adapter = hook_dispatch.load_adapter
+
+    def test_error_wrappers_and_business_json(self) -> None:
+        for host in ("codex", "copilot-shell", "cosh-ng", "unknown"):
+            with self.subTest(host=host), mock.patch.dict(
+                os.environ, {"COSH_NG_VERSION": "0.21.0"}
+            ):
+                adapter = self.load_adapter(host)
+                for key in ("llmContent", "returnDisplay"):
+                    self.check_wrapper(adapter, host, key)
+                raw = json.dumps({"isError": True, "count": 3})
+                result = adapter.response({"tool_response": raw})
+                self.assertEqual(result.status, "success")
+                self.assertEqual(result.value, raw)
+
+    def check_wrapper(self, adapter, host: str, key: str) -> None:
+        for flag in (True, False, None):
+            wrapper = {key: "busy"}
+            if flag is not None:
+                wrapper["isError"] = flag
+            for raw in (wrapper, json.dumps(wrapper)):
+                with self.subTest(raw=raw):
+                    result = adapter.response({"tool_response": raw})
+                    self.assertEqual(result.status, "error" if flag else "success")
+                    self.assertEqual(result.value, "busy")
+                    self.assertEqual(result.replace_output, host == "cosh-ng")
+
+
+@unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
 class TestQwenWorkExitCode(unittest.TestCase):
     def setUp(self) -> None:
         adapters = os.path.join(os.path.dirname(__file__), "..", "adapters", "tokenless")
