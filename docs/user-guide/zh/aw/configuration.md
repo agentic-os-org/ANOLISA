@@ -95,7 +95,7 @@ aw run --config "$AW_HOME/aw.yaml" --agent qoder
 `aw.deployment.json` 为私有文件，目标或 Provider 安装变化时重新生成。
 非标准绑定位置使用 `--binding FILE`。可在 `hooks` 中追加本地命令或已绑定的 Provider 操作。
 
-Qoder SDK 的 `qoder-public-hooks` Profile 使用 `providers.sec-core.tool_output_mask: best_effort`。成功的 `PostToolUse` 可以替换受支持的输出，`PostToolUseFailure` 只能报告失败。仅启用脱敏时，Descriptor 的可用性为 `native_fallback`。该入口无法扣留失败结果，`aw config descriptor` 会拒绝 `tool_output_mask: enforce`。
+Qoder SDK 的 `qoder-public-hooks` Profile 使用 `providers.sec-core.tool_output_mask: best_effort`。AW 可脱敏受支持的成功输出和以 `Exit code N` 开头的[前台 Bash 失败结果](../../../developer-guide/zh/aw/deployment/native-sdk.md#按配置接入-qoder)。Worker 截断诊断或检查失败时，`best_effort` 可能交付原文。仅启用脱敏时，Descriptor 的可用性为 `native_fallback`。该入口无法扣留失败结果，`aw config descriptor` 会拒绝 `tool_output_mask: enforce`。
 
 SDK 应用单独安装 [Ask Provider](../../../../providers/ask/README_zh.md) 并注册审批回调后，
 在短策略中设置 `providers.ask.shell_approval: enforce`，即可对每次匹配的 Shell 调用请求确认。

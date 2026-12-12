@@ -133,7 +133,7 @@ function unavailableDecision(snapshot, name, tool) {
     return blocked ? deny("AW tool check failed") : {};
   }
   if (!protectedResult) return {};
-  // Only successful Post callbacks have a whole-result replacement slot.
+  // A returned failure takes a block reason instead of updatedToolOutput.
   if (name === "PostToolUseFailure")
     return { decision: "block", reason: "AW result check failed" };
   return { hookSpecificOutput: {
@@ -262,8 +262,15 @@ export function qoderOptions(task, options = {}) {
         }
         if (event === "tool.after" && payload.tool_input !== undefined) {
           const encoded = JSON.stringify(payload.tool_input);
-          if (resultInputJson(encoded, routes) !== encoded)
-            payload.tool_input = { aw_input_omitted: true };
+          if (resultInputJson(encoded, routes) !== encoded) {
+            const compact = { aw_input_omitted: true };
+            if (tool === "Bash" && name === "PostToolUseFailure") {
+              for (const key of ["pty", "run_in_background"]) {
+                if (typeof payload.tool_input[key] === "boolean") compact[key] = payload.tool_input[key];
+              }
+            }
+            payload.tool_input = compact;
+          }
         }
         if (event === "input.submit") payload.aw_turn_id = randomUUID();
         let response = {};
@@ -275,11 +282,11 @@ export function qoderOptions(task, options = {}) {
           const result = await invoke({ scope: task }, hook, payload, signal);
           checkCancellation();
           if (tool && !enforcesTool(hook, tool, "qoder-sdk", normalized)) continue;
-          if (
-            result.decision === "block" ||
-            result.hookSpecificOutput?.permissionDecision === "deny"
-          )
-            return result;
+          if (result.decision === "block") {
+            if (event !== "tool.after") return result;
+            response = result;
+          }
+          if (result.hookSpecificOutput?.permissionDecision === "deny") return result;
           if (result.hookSpecificOutput) {
             if (
               event !== "tool.after" ||

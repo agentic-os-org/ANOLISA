@@ -103,7 +103,26 @@ test("a preinstalled native wrapper uses the acknowledged Admission replacement 
   assert.deepEqual(records.map(({ operation }) => operation), ["record", "scan"]);
 });
 
-test("clean failures are observed and sensitive failures have no replaceable slot", async (t) => {
+test("a returned Bash exit uses the reviewed reason and keeps application cleanup", async (t) => {
+  const f = await fixture();
+  t.after(() => f.close());
+  await f.configureReplacement();
+  const bridge = await f.bridge();
+  await f.attach();
+  const seen = [];
+  const cleanup = async input => { seen.push(input.error); return {}; };
+  const options = { hooks: { PostToolUseFailure: [{ matcher: "Bash", hooks: [cleanup] }] } };
+  assert.deepEqual(await consume(bridge.query({ prompt: "bash-exit", options })), ["model", "result"]);
+  assert.deepEqual(seen, [`Exit code 7\n${rawResult}`]);
+  assert.deepEqual(f.postOutputs, [{}, { decision: "block", reason: `Exit code 7\n${reviewedResult}` }]);
+  const records = await observeResults(f.root);
+  assert.deepEqual(records.map(r => r.operation), ["record", "scan"]);
+  assert.equal(records[1].tool.result.is_error, true);
+  assert.equal(records[1].tool.result_projection.status, "error");
+  assert.equal(records[1].tool.result_projection.text, seen[0]);
+});
+
+test("failures outside the Bash exit envelope have no replaceable slot", async (t) => {
   const f = await fixture();
   t.after(() => f.close());
   await f.configureReplacement();
@@ -119,6 +138,78 @@ test("clean failures are observed and sensitive failures have no replaceable slo
     assert.equal(tool.result.is_error, true);
     assert.equal(tool.result_projection, undefined);
   }
+});
+
+async function bestEffortPost(t, run) {
+  const f = await fixture(false);
+  t.after(() => f.close());
+  await f.configureReplacement();
+  const { spec } = f.configuration;
+  spec.execution.explicit_hooks = true;
+  delete spec.events["tool.before"];
+  for (const step of spec.events["tool.after"].steps) {
+    step.assurance = "best_effort";
+    step.optional_tool_input = true;
+  }
+  await writeFile(f.configFile, JSON.stringify(f.configuration));
+  const bridge = await f.bridge({
+    query: ({ options: { hooks } }) => ({
+      async close() {},
+      async *[Symbol.asyncIterator]() {
+        await run((id, fields) => {
+          const name = fields.error ? "PostToolUseFailure" : "PostToolUse";
+          return hooks[name].at(-1).hooks[0]({
+            ...before, cwd: f.root + "/work", hook_event_name: name, tool_use_id: id, ...fields,
+          }, id);
+        }, f.root);
+        yield { type: "result" };
+      },
+    }),
+  });
+  await f.attach();
+  assert.deepEqual(await consume(bridge.query({ prompt: "tool" })), ["result"]);
+  return observeResults(f.root);
+}
+
+test("best-effort failed Bash checks recover on the next tool in the same Query", async (t) => {
+  const records = await bestEffortPost(t, async (post, root) => {
+    await writeFile(root + "/fail", "");
+    assert.deepEqual(await post("call", { error: `Exit code 7\n${rawResult}` }), {});
+    await unlink(root + "/fail");
+    assert.deepEqual(await post("next", { tool_response: rawResult }), replacementOutput);
+  });
+  assert.deepEqual(records.map(r => r.operation), ["record", "scan", "record", "scan"]);
+});
+
+test("clipped failures keep the original result without scanning a partial diagnostic", async (t) => {
+  const full = `Exit code 7\n${rawResult}`.padEnd(10_000, "a");
+  const clip = text => text.slice(0, 10_000) + "\n[truncated]";
+  const records = await bestEffortPost(t, async post => {
+    assert.deepEqual(await post("prefix", { error: clip(full + "safe-end") }), {});
+    assert.deepEqual(await post("tail", { error: clip("Exit code 7\n".padEnd(10_000) + rawResult) }), {});
+    assert.deepEqual(await post("split", { error: clip(full.slice(0, -1) + "🦀") }), {});
+    assert.deepEqual(await post("complete", { error: full }),
+      { decision: "block", reason: `Exit code 7\n${reviewedResult}` });
+  });
+  assert.deepEqual(records.map(r => [r.operation, r.tool.call_id]), [
+    ["record", "prefix"], ["record", "tail"], ["record", "split"],
+    ["record", "complete"], ["scan", "complete"],
+  ]);
+});
+
+test("omitting large Bash inputs preserves the failure's execution mode", async (t) => {
+  const modes = [{ pty: true }, { run_in_background: true }, { pty: false, run_in_background: false }];
+  const records = await bestEffortPost(t, async post => {
+    for (const [i, mode] of modes.entries()) {
+      const tool_input = { command: "run", description: "x".repeat(270_000), ...mode };
+      const reply = await post(String(i), { tool_input, error: `Exit code 7\n${rawResult}` });
+      if (mode.pty || mode.run_in_background) assert.deepEqual(reply, {});
+      else assert.deepEqual(reply, { decision: "block", reason: `Exit code 7\n${reviewedResult}` });
+    }
+  });
+  const scans = records.filter(r => r.operation === "scan");
+  assert.deepEqual(scans.map(r => r.tool.input), modes.map(mode => ({ aw_input_omitted: true, ...mode })));
+  assert.deepEqual(scans.map(r => !!r.tool.result_projection), [false, false, true]);
 });
 
 test("a failed result check replaces the whole output and allows the next tool in the same Query", async (t) => {

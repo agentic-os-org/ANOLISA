@@ -1,4 +1,4 @@
-//! Project one model-visible text slot and preserve its native envelope on replacement.
+//! Project one model-visible text slot and encode its native replacement.
 
 use super::{adapter::HookOutput, Exit, Result};
 use crate::{
@@ -31,12 +31,52 @@ pub(crate) fn project_within_limit(event: &mut Value, projection: Value) -> Resu
     Ok(())
 }
 
+enum BashExit<'a> {
+    Complete(&'a str),
+    Truncated,
+}
+
+// Worker 1.1.78 accepts a block reason for returned failures but rethrows exceptions.
+fn qoder_bash_exit(native: &Value) -> Option<BashExit<'_>> {
+    if native["hook_event_name"] != "PostToolUseFailure"
+        || native["tool_name"] != "Bash"
+        || native["is_interrupt"] == true
+        || native["tool_input"]["run_in_background"] == true
+        || native["tool_input"]["pty"] == true
+    {
+        return None;
+    }
+    let error = native["error"].as_str()?;
+    let header = error.split('\n').next()?;
+    let digits = header.strip_prefix("Exit code ")?;
+    let code = digits.parse::<u8>().ok()?;
+    if code == 0 || digits != code.to_string() {
+        return None;
+    }
+    // The Worker appends a notice after slicing the first 10,000 UTF-16 units.
+    Some(if error.encode_utf16().nth(10_000).is_some() {
+        BashExit::Truncated
+    } else {
+        BashExit::Complete(header)
+    })
+}
+
+/// A partial callback cannot establish that the original result passed a check.
+pub fn incomplete_result(event: &Value) -> bool {
+    event["name"] == "tool.after"
+        && event["agent"]["adapter"] == "qoder-sdk"
+        && matches!(qoder_bash_exit(&event["native"]), Some(BashExit::Truncated))
+}
+
 fn result<'a>(adapter: &str, native: &'a Value) -> &'a Value {
     match adapter {
         "sdk" => &native["result"],
         "deepseek-harness" if native["nested"] != true => &native["tool_response"],
         "qoder" | "qwenpaw" | "pi" | "agentscope" | "codex" => &native["tool_response"],
         "qoder-sdk" if native["hook_event_name"] == "PostToolUse" => &native["tool_response"],
+        "qoder-sdk" if matches!(qoder_bash_exit(native), Some(BashExit::Complete(_))) => {
+            &native["error"]
+        }
         "claude-sdk"
             if native["hook_event_name"] == "PostToolUse"
                 && native["tool_name"] == "Bash"
@@ -277,6 +317,7 @@ pub fn project(adapter: &str, native: &Value) -> Option<Value> {
     let status = match adapter {
         // A replaceable text slot can lack native completion evidence.
         "codex" => codex_result_status(result(adapter, native), native).unwrap_or("success"),
+        "qoder-sdk" if native["hook_event_name"] == "PostToolUseFailure" => "error",
         "qwenpaw" | "agentscope" => value["state"].as_str()?,
         "openclaw" if openclaw_result_failed(&value) => "error",
         "hermes" => crate::completion::hermes_result_status(native)?,
@@ -321,6 +362,19 @@ pub fn reply(adapter: &str, native: &Value, text: &str) -> Result<HookOutput> {
     if adapter == "deepseek-harness" && !deepseek::replaceable(native) {
         return Err("DeepSeek result has no replaceable single-text success slot".into());
     }
+    if adapter == "qoder-sdk" && native["hook_event_name"] == "PostToolUseFailure" {
+        let Some(BashExit::Complete(header)) = qoder_bash_exit(native) else {
+            return Err("missing complete Bash exit diagnostic".into());
+        };
+        text_slot(adapter, native, &native["error"]).ok_or("unsupported Bash error slot")?;
+        // Whole-result notices can omit the original exit status.
+        let reason = if text.lines().next() == Some(header) {
+            text.to_owned()
+        } else {
+            format!("{header}\n{text}")
+        };
+        return encode(json!({"decision":"block", "reason":reason}));
+    }
     let mut value = decoded_result(adapter, native);
     if adapter == "codex" && !value.is_string() {
         return Err("Codex result has no trusted whole-text projection".into());
@@ -349,6 +403,10 @@ pub fn reply(adapter: &str, native: &Value, text: &str) -> Result<HookOutput> {
         }
         _ => return Err("unsupported result replacement adapter".into()),
     };
+    encode(response)
+}
+
+fn encode(response: Value) -> Result<HookOutput> {
     Ok(HookOutput {
         exit: Exit::Code(0),
         stdout: serde_json::to_vec(&response)?,

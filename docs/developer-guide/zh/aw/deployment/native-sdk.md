@@ -81,17 +81,25 @@ await aw.close();
 
 可用性属于 SDK 生命周期选项，策略统一留在文件中。`qoder-public-hooks` 支持已配置输入和工具前的
 观察与阻断，以及工具后的观察与 `replace_result`。替换步骤使用 `on_error: report`，排在观察步骤之后。
-所有步骤接收原始工具结果。Adapter 在 `PostToolUse` 中通过 `hookSpecificOutput.updatedToolOutput`
-替换受支持的文本槽，保留结果的其他字段。命中的替换 Provider 发生可恢复故障时，
+各步骤调用时接收原始回调结果。Adapter 在 `PostToolUse` 中通过 `hookSpecificOutput.updatedToolOutput`
+替换受支持的文本槽，保留结果的其他字段。对于受保护的成功结果，命中的替换 Provider 发生可恢复故障时，
 Service 确认并审计故障后，AW 用固定错误提示替换整份结果，包括元数据。工具已经执行，
 当前 Query 可以继续调用其他工具。仅观察且配置为 `report` 的步骤失败后，后续检查继续执行。
 工具执行后失联时，接入层同样会替换整份未经检查的受保护成功结果。
 AW 清理失败保留原生完成、取消和迭代异常。
 
-**失败输出限制**。受保护的 `PostToolUseFailure` 检查不可用时，接入层返回
-`decision: "block"`。Worker 1.1.78 会替换工具返回的错误结果。工具直接抛出异常时，
-Worker 在回调后仍会重新抛出原异常。工具自身必须对异常脱敏。可能抛出敏感内容的工具
-需要额外验证输出保护，无法保证时应避免使用公开 Hook 接入。
+**Bash 失败结果**。SDK 1.0.56 / Worker 1.1.78 通过 `PostToolUseFailure` 回传前台 Bash
+非零退出时的合并诊断。AW 可替换首行为 `Exit code N`（1–255）且含首行在内不超过
+**10,000 个 UTF-16 代码单元**的诊断。需要替换时，
+AW 返回 `decision: "block"`，将检查后的错误文本放入 `reason`。Worker 加上 `Error:` 前缀后
+交付给 SDK 和模型。SDK 保留 `is_error: true` 和正文中的退出码，结构化退出信息改为
+`isHardFailure: true`。无需替换的失败结果保留原始元数据。应用回调仍会收到原始错误，可执行清理。
+
+超限时，Worker 只回传前段和截断提示。AW 为命中的替换步骤记录 `incomplete_input`，
+跳过该步骤的 Provider 调用。使用 `tool_output_mask: best_effort` 时，检查失败可能放行
+含敏感信息的完整原文。常驻 Query 配置 `on_error: withhold_result` 时会在交付前关闭。
+公开接入中受保护的检查不可用时，接入层返回阻断决定。Worker 在回调后仍会重新抛出工具直接抛出的异常，需在源头脱敏。
+覆盖范围排除中断、PTY 和后台输出，包括超时后转入后台的命令。
 
 工具某个阶段没有配置检查时，辅助观察达到大小或次数上限，AW 核实调用身份后记录审计缺口，
 工具继续执行。超限回调未命中任何工具选择器时，Service 核实关联身份及受管调用参数，

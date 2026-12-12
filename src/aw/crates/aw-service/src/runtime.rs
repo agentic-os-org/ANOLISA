@@ -419,7 +419,9 @@ impl Runtime {
             });
             match event {
                 Ok(event) => {
-                    let event = event.with_obligation_audit(&obligation_audit);
+                    let event = event
+                        .with_incomplete_result(aw_adapter::projection::incomplete_result(&candidate))
+                        .with_obligation_audit(&obligation_audit);
                     let seed = runtime.contexts.seed(json!({
                         "generation":runtime.identity.generation,"config_revision":host.revision(),
                         "binding_id":host.target(),"instance_id":instance_id,"event_id":thread_key,
