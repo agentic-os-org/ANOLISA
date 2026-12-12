@@ -249,6 +249,19 @@ def _coerce_optional_status(status: Any) -> int | None:
         return None
 
 
+def outcome_count(value: Any) -> int:
+    """Invalid k6 samples contribute nothing to outcome totals or success IDs."""
+    if type(value) is int:
+        return max(value, 0)
+    if not isinstance(value, (str, float)):
+        return 0
+    try:
+        count = float(value)
+    except ValueError:
+        return 0
+    return int(count) if count >= 0 and count.is_integer() else 0
+
+
 def load_expected(path: Path) -> tuple[set[str], set[str]]:
     """Return request IDs from legacy k6 output containing per-request tags."""
     expected: set[str] = set()
@@ -271,7 +284,7 @@ def load_expected(path: Path) -> tuple[set[str], set[str]]:
         metric = item.get("metric")
         value = data.get("value")
         status = data.get("status")
-        if metric == "benchmark_http_success" and value:
+        if metric == "benchmark_http_success" and outcome_count(value) > 0:
             successful.add(request_id)
         status_code = _coerce_optional_status(status)
         if status_code is not None and 200 <= status_code < 300:
