@@ -502,9 +502,9 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
   const navigate = useNavigate();
   const [complaint, setComplaint] = useState('');
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<CausalError | null>(null);
-  const [caseData, setCaseData] = useState<CausalCase | null>(null);
-  const [cached, setCached] = useState(false);
+  const [runError, setError] = useState<CausalError | null>(null);
+  const [runCase, setCaseData] = useState<CausalCase | null>(null);
+  const [runCached, setCached] = useState(false);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [selectedAltIdx, setSelectedAltIdx] = useState<number | null>(null);
   const [stageIdx, setStageIdx] = useState(0);
@@ -515,6 +515,13 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
   // the new one's result.
   const requestVersion = useRef(0);
   const runTimerRef = useRef<number | null>(null);
+
+  // Editing the draft leaves the submitted run available for history.
+  const [submitted, setSubmitted] = useState('');
+  const matches = submitted === complaint.trim();
+  const caseData = matches ? runCase : null;
+  const cached = matches && runCached;
+  const error = matches ? runError : null;
 
   const retireRun = () => {
     requestVersion.current += 1;
@@ -560,6 +567,7 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
       const latest = past[past.length - 1];
       setCaseData(latest.caseData);
       setComplaint(latest.complaint);
+      setSubmitted(latest.complaint.trim());
       setCached(true);
     } else {
       setCaseData(null);
@@ -576,6 +584,11 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
   const run = async (force: boolean) => {
     if (!canRun) return;
     const version = ++requestVersion.current;
+    if (!matches) {
+      setCaseData(null);
+      setCached(false);
+    }
+    setSubmitted(complaint.trim());
     setLoading(true);
     setError(null);
     setStageIdx(0);
@@ -649,6 +662,7 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
   const loadFromHistory = (entry: HistoryEntry) => {
     leaveRun();
     setComplaint(entry.complaint);
+    setSubmitted(entry.complaint.trim());
     setCaseData(entry.caseData);
     setCached(true);
     setSelectedAltIdx(null);
