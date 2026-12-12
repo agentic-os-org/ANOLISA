@@ -72,6 +72,12 @@ async fn cli_runs_full_core_workflow_and_emits_safe_public_audit() {
                 state_dir: state.clone(),
                 managed_skill_dirs: vec![
                     asc_capability_skill_sec::ManagedSkillDir::new(&skill).unwrap(),
+                    asc_capability_skill_sec::ManagedSkillDir::new(directory.0.join("missing"))
+                        .unwrap(),
+                    asc_capability_skill_sec::ManagedSkillDir::new(directory.0.join("regular"))
+                        .unwrap(),
+                    asc_capability_skill_sec::ManagedSkillDir::new(directory.0.join("empty"))
+                        .unwrap(),
                     asc_capability_skill_sec::ManagedSkillDir::new(
                         directory.0.join("user-owned-skill"),
                     )
@@ -124,8 +130,29 @@ async fn cli_runs_full_core_workflow_and_emits_safe_public_audit() {
         1 + u64::from(rustix::process::geteuid().as_raw() == 0)
     );
     assert_public_audit(&events);
+    assert_analyze_input_errors(&socket, &directory.0).await;
     shutdown.request();
     task.await.unwrap();
+}
+
+async fn assert_analyze_input_errors(socket: &Path, base: &Path) {
+    let file = base.join("regular");
+    let empty = base.join("empty");
+    fs::write(&file, "").unwrap();
+    fs::create_dir(&empty).unwrap();
+    for (root, code) in [
+        (base.join("missing"), "root-not-found"),
+        (file, "root-not-directory"),
+        (empty, "skill-manifest-missing"),
+    ] {
+        let (exit, data, stderr) = invoke(socket, &["analyze", root.to_str().unwrap()]).await;
+        assert_eq!(exit, 2, "{data} {stderr}");
+        assert_eq!(data["schema_version"], "1");
+        assert_eq!(data["scanners"], json!([]));
+        assert_eq!(data["errors"][0]["code"], code);
+    }
+    let offline = base.join("offline.sock");
+    assert_eq!(invoke(&offline, &["analyze", "/missing"]).await.0, 1);
 }
 
 fn assert_public_audit(events: &Events) {
