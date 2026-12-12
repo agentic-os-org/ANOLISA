@@ -90,6 +90,40 @@ class TestValidateMcpHardening(unittest.TestCase):
                         merged["mcpServers"], {"fresh": {"command": "npx"}}
                     )
 
+    def test_check_stdio_args(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "config.json"
+            local = {"command": "node"}
+            servers = {
+                "local": local,
+                "http": {"httpUrl": "https://example.org", "args": None},
+                "sse": {"url": "https://example.org", "args": "ignored"},
+            }
+
+            def check() -> subprocess.CompletedProcess:
+                target.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+                return _run("--check", str(target))
+
+            self.assertEqual(check().returncode, 0)
+            for args in ([], [""], ["one argument"], ["server.js"]):
+                with self.subTest(args=args):
+                    local["args"] = args
+                    self.assertEqual(check().returncode, 0)
+
+            for args in ("private.js", ["private.js", 2], None, {"private.js": 1}):
+                with self.subTest(args=args):
+                    local["args"] = args
+                    result = check()
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("[local]", result.stderr)
+                    self.assertIn("args", result.stderr)
+                    self.assertNotIn("private.js", result.stdout + result.stderr)
+
+            servers["second"] = {"command": "node", "args": False}
+            result = check()
+            self.assertIn("[local]", result.stderr)
+            self.assertIn("[second]", result.stderr)
+
     def test_check_reports_clean_error_on_directory_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             res = _run("--check", tmp)

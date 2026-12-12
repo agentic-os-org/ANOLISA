@@ -236,6 +236,11 @@ def check(config_path):
             print(f"ERROR: [{name}] has multiple transport fields ({', '.join(has)}); "
                   f"use exactly one of command/httpUrl/url", file=sys.stderr)
             ok = False
+        elif "command" in cfg and "args" in cfg:
+            args = cfg["args"]
+            if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+                print(f"ERROR: [{name}] args must be an array of strings", file=sys.stderr)
+                ok = False
 
         # No forbidden fields
         bad = FORBIDDEN_FIELDS & cfg.keys()
