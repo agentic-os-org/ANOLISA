@@ -238,6 +238,7 @@ class RpmSplitTests(unittest.TestCase):
                     self.assertEqual(installed.stat().st_mode & 0o777, 0o755, relative)
                 for relative in (
                     "codex/scripts/_common.sh",
+                    "claude-code/scripts/find-claude.sh",
                     "qwenwork/hooks/shared/tool_categories.json",
                 ):
                     self.assertEqual(
@@ -290,6 +291,52 @@ class RpmSplitTests(unittest.TestCase):
                 set(result.stdout.splitlines()),
                 {"tokenless", "tokenless-core", "tokenless-plugins"},
             )
+
+    def test_rpm_staged_claude_code_scripts_resolve_packaged_helper(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            _, stage, macros = install_fixture(work, self.source, custom=False)
+            plugin_root = stage / macros["_adapterdir_tokenless"].lstrip("/")
+            fake_home = work / "home"
+            # Each staged entry point searches this before /usr/local/bin.
+            fake_bin = fake_home / ".local/bin"
+            (fake_home / ".claude").mkdir(parents=True)
+            fake_bin.mkdir(parents=True)
+            claude = fake_bin / "claude"
+            claude.write_text(
+                "#!/usr/bin/env bash\n"
+                "case \"$*\" in\n"
+                "  --version) echo '1.0.0 (Claude Code)' ;;\n"
+                "  'plugin list') echo 'tokenless@anolisa-tokenless' ;;\n"
+                "esac\n"
+                "exit 0\n"
+            )
+            claude.chmod(0o755)
+            env = {
+                "HOME": str(fake_home),
+                "PATH": f"{fake_bin}:{stage / 'usr/bin'}:/usr/bin:/bin",
+                "ANOLISA_ADAPTER_DIR": str(plugin_root),
+                "ANOLISA_DRY_RUN": "1",
+                "TOKENLESS_DETECT_RETRIES": "0",
+                "TOKENLESS_DETECT_PLUGIN_RELISTS": "0",
+            }
+            expected = {
+                "detect.sh": ((0, 2), f"present ({claude}, v1.0.0)"),
+                "install.sh": ((0,), f"DRY-RUN: {claude} plugin install"),
+                "uninstall.sh": ((0,), f"DRY-RUN: {claude} plugin uninstall"),
+            }
+            for script, (allowed_rcs, marker) in expected.items():
+                result = subprocess.run(
+                    ["bash", str(plugin_root / "claude-code/scripts" / script)],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertIn(result.returncode, allowed_rcs, (script, result.stdout, result.stderr))
+                self.assertIn(marker, result.stdout, (script, result.stdout, result.stderr))
+                self.assertNotIn("find-claude.sh", result.stderr)
 
 
 if __name__ == "__main__":

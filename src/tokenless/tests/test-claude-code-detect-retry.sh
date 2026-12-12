@@ -64,8 +64,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-DETECT="$SCRIPT_DIR/../adapters/tokenless/claude-code/scripts/detect.sh"
+CLAUDE_SCRIPTS="$SCRIPT_DIR/../adapters/tokenless/claude-code/scripts"
 TEST_DIR="$(mktemp -d)"
+DETECT="$TEST_DIR/detect.sh"
 
 FAKE_HOME="$TEST_DIR/home"
 FAKE_BIN="$FAKE_HOME/.local/bin"
@@ -99,6 +100,11 @@ cleanup() {
     rm -rf "$TEST_DIR"
 }
 trap cleanup EXIT
+
+# The detector prepends /usr/local/bin itself. Keep a host CLI out of
+# the simulated interval before the stub appears in the fake home.
+sed '/^export PATH=/s|/usr/local/bin:||' "$CLAUDE_SCRIPTS/detect.sh" > "$DETECT"
+cp "$CLAUDE_SCRIPTS/find-claude.sh" "$TEST_DIR/"
 
 mkdir -p "$FAKE_BIN" "$SHARED_HOOKS"
 
@@ -261,11 +267,10 @@ run_detect() { # run_detect <retries> <retry-delay> <plugin-relists> [relist-win
     : >"$CALL_LOG"
     : >"$SLEEP_LOG"
     rm -f "$FLAKY_MARKER" "$LATE_COUNT_FILE"
-    # Inherit only /usr/local/bin:/usr/bin:/bin (detect.sh itself prepends
-    # $HOME/.local/bin): a claude installed elsewhere in the CI PATH must
-    # not leak into the window while the stub is not yet provisioned.
+    # detect.sh prepends the fake home's .local/bin for the delayed stub.
     HOME="$FAKE_HOME" \
-    PATH="/usr/local/bin:/usr/bin:/bin" \
+    PATH="/usr/bin:/bin" \
+    TOKENLESS_HOMEBREW_DIRS="" \
     CALL_LOG="$CALL_LOG" \
     STUB_MODE_FILE="$STUB_MODE_FILE" \
     PLUGIN_LISTING_FILE="$PLUGIN_LISTING_FILE" \
