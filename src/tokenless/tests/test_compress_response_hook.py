@@ -18,6 +18,7 @@ avoiding Python version issues with the hook_utils module.
 
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import stat
@@ -2077,6 +2078,136 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
         self.assertEqual(content, "command failed")
         self.assertEqual(exit_code, 1)
         self.assertFalse(replace_output)
+
+
+@unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
+class TestQwenWorkNativeBashPreview(unittest.TestCase):
+    def setUp(self) -> None:
+        adapters = os.path.join(os.path.dirname(__file__), "..", "adapters", "tokenless")
+        hooks = os.path.join(adapters, "common", "hooks")
+        with mock.patch.object(sys, "path", [adapters, hooks, *sys.path]):
+            import hook_dispatch
+            import hook_runtime
+
+            self.adapter = hook_dispatch.load_adapter("qwenwork")
+            self.runtime = hook_runtime
+
+    def test_native_bash_previews_preserve_host_output_on_macos(self) -> None:
+        utf8_at_limit = "\u00e9" * 8192
+        utf8_below_limit = "\u00e9" * 8191 + "a"
+        ascii_at_limit = "a" * 16384
+        ascii_below_limit = "a" * 16383
+        lines_over_with_nl = "x\n" * 2001
+        lines_over_no_nl = "\n".join(["x"] * 2001)
+        lines_at_with_nl = "x\n" * 2000
+        lines_at_no_nl = "\n".join(["x"] * 2000)
+        lines_below_with_nl = "x\n" * 1999
+        lines_below_no_nl = "\n".join(["x"] * 1999)
+
+        def run_case(
+            platform: str,
+            tool: str,
+            tool_response: object,
+            passthrough: bool,
+        ) -> None:
+            data = {
+                "tool_name": tool,
+                "tool_response": tool_response,
+                "cwd": tempfile.gettempdir(),
+                "tool_use_id": "toolu_native_preview",
+            }
+            output = io.StringIO()
+            with (
+                mock.patch.object(sys, "platform", platform),
+                mock.patch.object(
+                    self.adapter,
+                    "resolve_data_directory",
+                    return_value=tempfile.gettempdir(),
+                ),
+                mock.patch.object(self.adapter.hook_utils, "_OPTIMIZATION_STATE_DIR"),
+                mock.patch.object(
+                    self.runtime, "consume_output_optimization", return_value="none"
+                ),
+                mock.patch.object(
+                    self.runtime, "resolve_binary", return_value="/fixture/tokenless"
+                ),
+                mock.patch.object(
+                    self.runtime,
+                    "run_compress",
+                    return_value={"disposition": "applied", "output": "short result"},
+                ) as compress,
+                mock.patch.object(sys, "stdin", io.StringIO(json.dumps(data))),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                if passthrough:
+                    with self.assertRaises(SystemExit) as exited:
+                        self.runtime.post_tool(self.adapter, "qwenwork")
+                    self.assertEqual(exited.exception.code, 0)
+                    self.assertEqual(json.loads(output.getvalue()), {})
+                    compress.assert_not_called()
+                else:
+                    self.runtime.post_tool(self.adapter, "qwenwork")
+                    self.assertEqual(
+                        json.loads(output.getvalue())["hookSpecificOutput"][
+                            "updatedToolOutput"
+                        ],
+                        "short result",
+                    )
+                    compress.assert_called_once()
+
+        for name, platform, tool, stdout, stderr, passthrough in (
+            ("utf8_at_limit", "darwin", "Bash", utf8_at_limit, "", True),
+            ("utf8_below_limit", "darwin", "Bash", utf8_below_limit, "", False),
+            ("ascii_at_limit", "darwin", "Bash", ascii_at_limit, "", True),
+            ("ascii_below_limit", "darwin", "Bash", ascii_below_limit, "", False),
+            ("lines_over_with_nl", "darwin", "Bash", lines_over_with_nl, "", True),
+            ("lines_over_no_nl", "darwin", "Bash", lines_over_no_nl, "", True),
+            ("lines_at_with_nl", "darwin", "Bash", lines_at_with_nl, "", True),
+            ("lines_at_no_nl", "darwin", "Bash", lines_at_no_nl, "", True),
+            ("lines_below_with_nl", "darwin", "Bash", lines_below_with_nl, "", False),
+            ("lines_below_no_nl", "darwin", "Bash", lines_below_no_nl, "", False),
+            ("stderr_only", "darwin", "Bash", "", ascii_at_limit, True),
+            ("stderr_dominant", "darwin", "Bash", "ok\n", ascii_at_limit, True),
+            ("combined_bytes", "darwin", "Bash", "a" * 8192, "\u00e9" * 4096, True),
+            ("combined_lines", "darwin", "Bash", "x\n" * 1000, "y\n" * 1000, True),
+            ("workspace_shell", "darwin", "mcp__workspace__bash", utf8_at_limit, "", False),
+            ("non_macos", "linux", "Bash", utf8_at_limit, "", False),
+        ):
+            envelope = {
+                "stdout": stdout,
+                "stderr": stderr,
+                "exitCode": 0,
+                "kind": "completed",
+            }
+            with self.subTest(case=name, encoding="dict"):
+                run_case(platform, tool, envelope, passthrough)
+
+        for name, stdout, passthrough in (
+            ("utf8_at_limit", utf8_at_limit, True),
+            ("lines_at_no_nl", lines_at_no_nl, True),
+            ("below_limit", utf8_below_limit, False),
+        ):
+            envelope = {
+                "stdout": stdout,
+                "stderr": "",
+                "exitCode": 0,
+                "kind": "completed",
+            }
+            encoded = json.dumps(envelope)
+            for encoding, payload in (
+                ("json_string", encoded),
+                ("double_json_string", json.dumps(encoded)),
+            ):
+                with self.subTest(case=name, encoding=encoding):
+                    run_case("darwin", "Bash", payload, passthrough)
+
+        for name, payload, passthrough in (
+            ("plain_at_limit", ascii_at_limit, True),
+            ("plain_below_limit", ascii_below_limit, False),
+            ("truncated_json", '{"stdout":"' + ascii_at_limit, True),
+        ):
+            with self.subTest(case=name):
+                run_case("darwin", "Bash", payload, passthrough)
 
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")

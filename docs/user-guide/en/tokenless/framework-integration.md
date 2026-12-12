@@ -197,6 +197,15 @@ their types when the delivered replacement decreases both characters and estimat
 tokens. File-content protection and unsupported-content passthrough apply.
 Statistics use the separate Agent ID `qwenwork`.
 
+On macOS, native `Bash` results pass through unchanged without creating a
+compression record when their output reaches 16 KiB in UTF-8 or 2,000 lines.
+The adapter counts `stdout` and `stderr` together and applies the same limits
+to plain-text results.
+Because the desktop `PostToolUse` payload omits the truncation flag and
+saved-output path, keeping the original result preserves any host-rendered
+`Full output saved to: …` reference; shorter native `Bash` outputs and
+workspace Shell results still use normal compression.
+
 A workspace Shell result containing exactly one plain MCP text block enters the
 text slot, enabling JSON-to-TOON compression. Multi-block, multimodal, or annotated
 block arrays pass through. Other MCP tools retain their existing structured-output

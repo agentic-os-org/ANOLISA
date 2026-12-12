@@ -41,6 +41,11 @@ _QWENWORK_WORKSPACE_SHELLS = frozenset(
         "mcp__qw-builtin__mcp__workspace__bash",
     }
 )
+# Observed QwenWorkCN 2.3.4 / 2.5.2 macOS desktop Bash preview defaults
+# (16 KiB UTF-8 in some modes; default 2,000-line cap). A lower host-configured
+# line limit is not visible in the PostToolUse payload.
+_NATIVE_BASH_PREVIEW_BYTES = 16 * 1024
+_NATIVE_BASH_PREVIEW_LINES = 2000
 _EXIT_CODE_KEYS = ("exit_code", "exitCode", "returncode", "return_code")
 _SHELL_ENVELOPE_KEYS = frozenset(
     {
@@ -170,10 +175,38 @@ def is_retrieve_result(tool_name: str, arguments: object) -> bool:
     return command == _qwenwork_retrieve_command(arguments[-1])
 
 
+def _is_native_bash_preview(tool_name: object, response: object) -> bool:
+    if sys.platform != "darwin" or tool_name != "Bash":
+        return False
+    envelope = process_result(response)
+    parts = (
+        (envelope.get("stdout"), envelope.get("stderr"))
+        if envelope is not None
+        else (response,)
+    )
+    streams = tuple(part for part in parts if isinstance(part, str) and part)
+    # The desktop limits the combined output. Avoid encoding large streams
+    # just to measure them, and tolerate lone surrogates in JSON input.
+    if sum(map(len, streams)) >= _NATIVE_BASH_PREVIEW_BYTES:
+        return True
+    if sum(len(stream.encode("utf-8", errors="replace")) for stream in streams) >= (
+        _NATIVE_BASH_PREVIEW_BYTES
+    ):
+        return True
+    return sum(
+        stream.count("\n") + (not stream.endswith("\n")) for stream in streams
+    ) >= _NATIVE_BASH_PREVIEW_LINES
+
+
 def prepare_hook_input(input_data: dict) -> dict:
     """Map QwenWork workspace shell events to the shared Bash contract."""
     global _QWENWORK_RECOVERY, _QWENWORK_SHELL_RECOVERY
     tool_name = input_data.get("tool_name")
+    response = input_data.get("tool_response")
+    if _is_native_bash_preview(tool_name, response):
+        # The desktop hook projection omits Bash truncation metadata.
+        # At or past its preview limits, keep the native result and saved-output path.
+        skip()
     workspace_shell = (
         isinstance(tool_name, str) and tool_name in _QWENWORK_WORKSPACE_SHELLS
     )
@@ -207,7 +240,6 @@ def prepare_hook_input(input_data: dict) -> dict:
         skip()
     hook_utils._OPTIMIZATION_STATE_DIR = os.path.join(data_dir, "hook-state")
     normalized = {**input_data, "tool_name": "Bash"}
-    response = input_data.get("tool_response")
     if isinstance(response, list):
         if not (
             len(response) == 1
