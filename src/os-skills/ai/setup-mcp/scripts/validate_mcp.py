@@ -17,6 +17,20 @@ import tempfile
 FORBIDDEN_FIELDS = {"type", "transport", "disabled", "alwaysAllow", "scope"}
 
 
+class _DuplicateKeyError(ValueError):
+    """Keep ambiguous settings out of the malformed-file recovery path."""
+
+
+def _unique_object(pairs: list) -> dict:
+    # The default decoder silently drops every occurrence except the last.
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise _DuplicateKeyError(f"duplicate JSON key {key!a}")
+        obj[key] = value
+    return obj
+
+
 def _backup_privately(src_path, dst_path):
     """Copy ``src_path`` to ``dst_path`` via a private (0600) staging file and atomic replace."""
     dst_dir = os.path.dirname(os.path.abspath(dst_path)) or "."
@@ -62,8 +76,8 @@ def merge(json_str, config_path):
         sys.exit(1)
 
     try:
-        new = json.loads(json_str)
-    except json.JSONDecodeError as e:
+        new = json.loads(json_str, object_pairs_hook=_unique_object)
+    except (json.JSONDecodeError, _DuplicateKeyError) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
     if not isinstance(new, dict):
@@ -83,7 +97,13 @@ def merge(json_str, config_path):
     if os.path.exists(config_path):
         try:
             with open(config_path, "r", encoding="utf-8") as f:
-                existing = json.load(f)
+                existing = json.load(f, object_pairs_hook=_unique_object)
+        except _DuplicateKeyError as e:
+            print(
+                f"ERROR: {e} in {config_path}; refusing to overwrite it",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         except UnicodeDecodeError as e:
             # This merge rewrites the file, so an undecodable one is fatal:
             # the settings it holds may be ones this script cannot represent,
@@ -201,8 +221,8 @@ def check(config_path):
 
     try:
         with open(config_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            data = json.load(f, object_pairs_hook=_unique_object)
+    except (UnicodeDecodeError, json.JSONDecodeError, _DuplicateKeyError) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
     except OSError as e:
