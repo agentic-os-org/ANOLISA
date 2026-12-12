@@ -248,7 +248,7 @@ def main():
         return 0
     
     # 4. 爬取失败，使用静态文档兜底
-    if STATIC_DIR.exists():
+    if STATIC_DIR.is_dir() and any(page.is_file() for page in STATIC_DIR.glob("*.md")):
         print("[兜底] 使用静态文档")
         print(STATIC_DIR)
         return 0
