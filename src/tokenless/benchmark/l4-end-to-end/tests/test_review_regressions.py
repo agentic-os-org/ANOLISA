@@ -13,6 +13,7 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import Mock
 
 import pytest
 
@@ -1417,8 +1418,141 @@ exit 0
     assert (tmp_path / "called").exists() == (phase != "pre-clean")
 
 
+CAPTURE_SINCE_NS = 1_790_812_800_000_000_000  # 2026-10-01T00:00:00Z
+
+
+def test_capture_pre_epoch_since(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    capture = load_analysis("extract_tool_results")
+    db = tmp_path / "stats.db"
+    db.touch()
+    reader = Mock(return_value=[])
+    monkeypatch.setattr(capture, "from_stats", reader)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "extract_tool_results.py",
+            "--arm",
+            "B",
+            "--since",
+            "1969-12-31T23:59:59.5Z",
+            "--stats-db",
+            str(db),
+            "--output",
+            str(tmp_path / "capture.json"),
+        ],
+    )
+    assert capture.main() == 0
+    assert reader.call_args.args[1] == -500_000_000
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_capture_recovery_window(legacy: bool) -> None:
+    capture = load_analysis("extract_tool_results")
+    since = CAPTURE_SINCE_NS
+    with sqlite3.connect(":memory:") as db:
+        assert capture.recovery_events(db, since, "s") is None
+        extra = "" if legacy else ", timestamp_ns INTEGER"
+        db.execute(
+            "CREATE TABLE retrieve_events (id INTEGER, hash, outcome, tool_use_id, "
+            f"session_id, timestamp{extra})"
+        )
+        assert capture.recovery_events(db, since, "s") == []
+        for key, stamp, ns in [
+            ("early", "2026-10-01T07:59:59+08:00", since - 10**9),
+            ("edge", "2026-10-01T00:00:00+00:00", since),
+            ("late", "2026-09-30T20:00:01-04:00", None),
+            ("before", "2026-09-30T23:59:59.999999999Z", since - 1),
+            ("unknown", "invalid", None),
+            ("naive", "2026-10-05T00:00:00", None),
+            ("backfilled", "invalid", 2**63 - 1),
+            ("backfilled_naive", "2026-10-05T00:00:00", 2**63 - 1),
+            ("zulu", "2026-10-01T00:00:00.000000001Z", None),
+        ]:
+            db.execute(
+                "INSERT INTO retrieve_events (hash, outcome, tool_use_id, session_id, "
+                "timestamp) VALUES (?, 'hit', 'call', 's', ?)",
+                (key, stamp),
+            )
+            if not legacy:
+                db.execute("UPDATE retrieve_events SET timestamp_ns=? WHERE hash=?", (ns, key))
+        db.execute(
+            "INSERT INTO retrieve_events (session_id, timestamp) "
+            "VALUES ('other', '2027-01-01T00:00:00Z')"
+        )
+        if not legacy:
+            # The integer takes precedence even when the text rounds up.
+            db.execute("UPDATE retrieve_events SET timestamp='2026-10-01T00:00:00Z' WHERE hash='before'")
+        # Make ID order differ from insertion order.
+        db.execute("UPDATE retrieve_events SET id = 100 - rowid")
+        events = capture.recovery_events(db, since, "s")
+        assert [event["key"] for event in events] == ["zulu", "late", "edge"]
+
+
+@pytest.mark.parametrize(
+    "instant, rows_per_session",
+    [
+        ("absent", 2),
+        (None, 2),
+        ("invalid", 2),
+        (0.5, 2),
+        # Integer instants override all three text values, even across the cutoff.
+        (CAPTURE_SINCE_NS - 1, 0),
+        (CAPTURE_SINCE_NS, 3),
+        (2**63 - 1, 0),
+    ],
+)
+def test_capture_recovery_sessions(tmp_path, monkeypatch, instant, rows_per_session):
+    capture = load_analysis("extract_tool_results")
+    store = tmp_path / "stats.db"
+    extra = "" if instant == "absent" else ", timestamp_ns"
+    with sqlite3.connect(store) as db:
+        db.execute(
+            "CREATE TABLE stats (id, session_id, tool_use_id, before_text, after_text, "
+            "content_type, recoverability, applied_operations, before_tokens, after_tokens, "
+            f"operation, timestamp{extra})"
+        )
+        db.execute(f"CREATE TABLE retrieve_events (hash, outcome, tool_use_id, session_id, timestamp{extra})")
+        for session in ("one", "two"):
+            for index, stamp in enumerate(["2026-09-30T23:59:59Z", "2026-10-01T08:00:00+08:00",
+                                           "2026-09-30T20:00:01-04:00"]):
+                db.execute(
+                    "INSERT INTO stats (id, session_id, before_text, after_text, operation, timestamp) "
+                    "VALUES (?, ?, 'original', 'compact', 'compress-response', ?)",
+                    (index, session, stamp),
+                )
+            db.execute("INSERT INTO retrieve_events (hash, session_id, timestamp) VALUES (?, ?, ?)",
+                       (session, session, "2026-10-01T00:00:00Z"))
+        if extra:
+            db.execute("UPDATE stats SET timestamp_ns=?", (instant,))
+            db.execute("UPDATE retrieve_events SET timestamp_ns=?", (instant,))
+
+    reads = []
+    original = capture.recovery_events
+
+    def track(connection, since_ns, session):
+        reads.append(session)
+        return original(connection, since_ns, session)
+
+    monkeypatch.setattr(capture, "recovery_events", track)
+    rows = capture.from_stats(store, CAPTURE_SINCE_NS, "b", capture.Attribution(["one", "two"], None))
+    assert sorted(reads) == (["one", "two"] if rows_per_session else [])
+    assert sorted(row["instance"] for row in rows) == ["one"] * rows_per_session + ["two"] * rows_per_session
+    for row in rows:
+        assert [event["key"] for event in row["recovery_events"]] == [row["instance"]]
+
+
+@pytest.mark.parametrize(
+    "column, instant",
+    [
+        ("timestamp TEXT", "2027-01-15T08:00:00+00:00"),
+        ("timestamp_ns INTEGER", 20),
+        ("unrelated INTEGER", 20),
+    ],
+    ids=["legacy", "ns-only", "neither-column"],
+)
 def test_capture_includes_toon_and_marks_missing_recovery_as_unobservable(
-    tmp_path: Path,
+    tmp_path: Path, column: str, instant: str | int,
 ) -> None:
     capture = load_analysis("extract_tool_results")
     db = tmp_path / "stats.db"
@@ -1441,22 +1575,78 @@ def test_capture_includes_toon_and_marks_missing_recovery_as_unobservable(
     with sqlite3.connect(db) as connection:
         connection.execute(
             "CREATE TABLE retrieve_events (hash TEXT, outcome TEXT, tool_use_id TEXT, "
-            "session_id TEXT, timestamp TEXT)"
+            f"session_id TEXT, {column})"
         )
         connection.execute(
-            "INSERT INTO retrieve_events VALUES ('key-1', 'hit', 'retrieve-1', 'case', "
-            "'2027-01-15T08:00:00+00:00')"
+            "INSERT INTO retrieve_events VALUES ('key-1', 'hit', 'retrieve-1', 'case', ?)",
+            (instant,),
         )
         connection.execute(
-            "INSERT INTO retrieve_events VALUES ('key-2', 'hit', 'retrieve-2', 'other', "
-            "'2027-01-15T08:00:00+00:00')"
+            "INSERT INTO retrieve_events VALUES ('key-2', 'hit', 'retrieve-2', 'other', ?)",
+            (instant,),
         )
     rows = capture.from_stats(db, 0, "b", capture.Attribution(["case"], None))
+    if column == "unrelated INTEGER":
+        assert rows[0]["recovery_observation"] == "unobservable"
+        assert rows[0]["recovery_events"] is None
+        assert rows[0]["retrieval"] is None
+        return
     assert rows[0]["recovery_observation"] == "events_only"
     assert rows[0]["recovery_events"] == [
         {"key": "key-1", "outcome": "hit", "call_id": "retrieve-1"}
     ]
     assert rows[0]["retrieval"] is None
+
+
+@pytest.mark.parametrize("suffix", ["WITHOUT ROWID", "without  rowid"])
+def test_capture_recovery_without_id_or_rowid(suffix: str) -> None:
+    capture = load_analysis("extract_tool_results")
+    with sqlite3.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE retrieve_events (hash TEXT PRIMARY KEY, outcome TEXT, "
+            f"tool_use_id TEXT, session_id TEXT, timestamp_ns INTEGER) {suffix}"
+        )
+        connection.execute(
+            "INSERT INTO retrieve_events VALUES ('key', 'hit', 'retrieve', 'case', 20)"
+        )
+        assert capture.recovery_events(connection, 20, "case") == [
+            {"key": "key", "outcome": "hit", "call_id": "retrieve"}
+        ]
+
+
+def test_capture_recovery_from_view() -> None:
+    capture = load_analysis("extract_tool_results")
+    with sqlite3.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE events (hash, outcome, tool_use_id, session_id, timestamp)"
+        )
+        connection.execute(
+            "INSERT INTO events VALUES ('key', 'hit', 'retrieve', 'case', '1970-01-01T00:00:00Z')"
+        )
+        connection.execute("CREATE VIEW retrieve_events AS SELECT * FROM events")
+        assert capture.recovery_events(connection, 0, "case") == [
+            {"key": "key", "outcome": "hit", "call_id": "retrieve"}
+        ]
+
+
+def test_capture_recovery_mixed_case_rowid_order_ignores_decoy_ddl() -> None:
+    capture = load_analysis("extract_tool_results")
+    with sqlite3.connect(":memory:") as connection:
+        # Make a missing ORDER BY observable even on a full table scan.
+        connection.execute("PRAGMA reverse_unordered_selects = ON")
+        connection.execute(
+            "CREATE TABLE Retrieve_Events (hash, outcome, tool_use_id, session_id, "
+            "timestamp_ns INTEGER, "
+            # Decoy DDL text: a reader that greps sqlite_master.sql for "without rowid"
+            # must not mistake this DEFAULT for a WITHOUT ROWID table.
+            "note TEXT DEFAULT 'without rowid')"
+        )
+        connection.executemany(
+            "INSERT INTO Retrieve_Events (hash, session_id, timestamp_ns) VALUES (?, 'case', 20)",
+            [("zulu",), ("alpha",), ("middle",)],
+        )
+        events = capture.recovery_events(connection, 20, "case")
+        assert [event["key"] for event in events] == ["zulu", "alpha", "middle"]
 
 
 @pytest.mark.parametrize("launched", [True, False])
