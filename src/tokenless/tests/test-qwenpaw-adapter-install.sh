@@ -40,11 +40,30 @@ plugins="${QWENPAW_WORKING_DIR:-$HOME/.qwenpaw}/plugins"
 
 if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "install" ]; then
     src="${3:?plugin path required}"
+    if [ -n "${QWENPAW_STUB_INTERRUPT_PARENT:-}" ]; then
+        kill -s "$QWENPAW_STUB_INTERRUPT_PARENT" "$PPID"
+        exit 1
+    fi
     if [ "${QWENPAW_STUB_FAIL_INSTALL:-0}" = "1" ]; then
         echo "❌ Failed to install plugin: simulated" >&2
         exit 0
     fi
     dst="$plugins/tokenless"
+    if [ -n "${QWENPAW_STUB_REPLACE_DEST:-}" ]; then
+        mv "$QWENPAW_STUB_REPLACE_DEST" "$QWENPAW_STUB_REPLACE_DEST.old"
+        mkdir -p "$QWENPAW_STUB_REPLACE_DEST"
+        printf 'replacement during staging\n' > "$QWENPAW_STUB_REPLACE_DEST/user-data.txt"
+    fi
+    # Simulate another installer claiming the real destination while this
+    # isolated QwenPaw invocation is preparing its bundle.
+    if [ -n "${QWENPAW_STUB_RACE_DEST:-}" ]; then
+        if [ "${QWENPAW_STUB_RACE_SYMLINK:-0}" = 1 ]; then
+            ln -s "$QWENPAW_STUB_RACE_LINK" "$QWENPAW_STUB_RACE_DEST"
+        else
+            mkdir -p "$QWENPAW_STUB_RACE_DEST"
+            printf 'concurrent user data\n' > "$QWENPAW_STUB_RACE_DEST/user-data.txt"
+        fi
+    fi
     if [ -d "$dst" ] && [ "${4:-}" != "--force" ]; then
         echo "❌ Plugin 'tokenless' already installed. Use --force to overwrite." >&2
         exit 0
@@ -124,9 +143,24 @@ else
     fail "installed bundle is missing plugin.json or requirements.txt"
 fi
 
-if grep -Fqx "plugin install $ADAPTER_DIR/qwenpaw --force" "$STUB_LOG" && \
-        grep -Fqx "WORKING_DIR=$FAKE_HOME/.qwenpaw" "$STUB_LOG"; then
-    pass "installer hands the bundle root to qwenpaw with the working directory set"
+if [ "$(cat "$PLUGIN_DST/.tokenless-owner" 2>/dev/null)" = 'anolisa:qwenpaw:1' ] && \
+        python3 - "$ADAPTER_DIR/qwenpaw" "$PLUGIN_DST" <<'PY'
+import os
+import stat
+import sys
+
+assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == stat.S_IMODE(os.stat(sys.argv[2]).st_mode)
+PY
+then
+    pass "new bundle has an ownership marker and retains its source directory mode"
+else
+    fail "new bundle is missing its marker or changed its directory mode"
+fi
+
+if grep -Fqx "plugin install $ADAPTER_DIR/qwenpaw" "$STUB_LOG" && \
+        grep -Fq "WORKING_DIR=$FAKE_HOME/.qwenpaw/plugins/.anolisa-tokenless." "$STUB_LOG" && \
+        ! grep -Fq -- '--force' "$STUB_LOG"; then
+    pass "installer uses an isolated profile without --force"
 else
     fail "installer used an unexpected qwenpaw invocation"
 fi
@@ -137,11 +171,17 @@ else
     fail "detect did not report ready after installation"
 fi
 
-if run bash "$INSTALL_SH" >/dev/null; then
-    pass "plugin reinstallation is idempotent"
+printf 'user-created data\n' > "$PLUGIN_DST/user-data.txt"
+calls_before="$(wc -l < "$STUB_LOG")"
+if run bash "$INSTALL_SH" >"$SANDBOX/matching.out" 2>&1 && \
+        [ "$(cat "$PLUGIN_DST/user-data.txt")" = 'user-created data' ] && \
+        [ "$(wc -l < "$STUB_LOG")" -eq "$calls_before" ] && \
+        grep -q 'did not reinstall their dependencies' "$SANDBOX/matching.out"; then
+    pass "matching reinstallation leaves extra files untouched and does not call QwenPaw"
 else
     fail "plugin reinstallation failed"
 fi
+rm -f "$PLUGIN_DST/user-data.txt"
 
 rm -rf "$PLUGIN_DST"
 if run env QWENPAW_STUB_FAIL_INSTALL=1 bash "$INSTALL_SH" >/dev/null 2>&1; then
@@ -174,13 +214,376 @@ fi
 
 run bash "$INSTALL_SH" >/dev/null || fail "failed to reinstall plugin for stale-bundle coverage"
 printf 'plugin = "previous"\n' > "$PLUGIN_DST/plugin.py"
-if run env QWENPAW_STUB_FAIL_INSTALL=1 bash "$INSTALL_SH" >/dev/null 2>&1; then
-    fail "installer accepted the previous bundle left behind by a failed reinstall"
+printf 'keep on upgrade\n' > "$PLUGIN_DST/user-data.txt"
+if run env QWENPAW_STUB_FAIL_INSTALL=1 bash "$INSTALL_SH" >/dev/null 2>&1 || \
+        [ "$(cat "$PLUGIN_DST/plugin.py")" != 'plugin = "previous"' ] || \
+        [ "$(cat "$PLUGIN_DST/user-data.txt")" != 'keep on upgrade' ]; then
+    fail "a failed staging install changed the previous plugin"
 else
-    pass "installer fails when a failed reinstall leaves the previous bundle in place"
+    pass "a failed staging install leaves the previous plugin in place"
+fi
+calls_before="$(wc -l < "$STUB_LOG")"
+if run bash "$INSTALL_SH" >"$SANDBOX/upgrade.out" 2>&1; then
+    backup="$(sed -n 's/^Preserving the existing plugin at //p' "$SANDBOX/upgrade.out")"
+    if [ "$(cat "$backup/user-data.txt" 2>/dev/null)" = 'keep on upgrade' ] && \
+            [ "$(cat "$backup/plugin.py" 2>/dev/null)" = 'plugin = "previous"' ] && \
+            [ "$(cat "$backup/.tokenless-owner" 2>/dev/null)" = 'anolisa:qwenpaw:1' ] && \
+            [ ! -e "$(dirname "$backup")/plugin.json" ] && \
+            cmp -s "$ADAPTER_DIR/qwenpaw/plugin.py" "$PLUGIN_DST/plugin.py" && \
+            [ "$(wc -l < "$STUB_LOG")" -gt "$calls_before" ]; then
+        pass "owned upgrade publishes a new bundle and keeps the complete old directory in a hidden backup"
+    else
+        fail "owned upgrade did not retain the complete previous bundle"
+    fi
+else
+    fail "owned upgrade failed"
 fi
 cp "$ADAPTER_DIR/qwenpaw/plugin.py" "$PLUGIN_DST/plugin.py"
 run bash "$UNINSTALL_SH" >/dev/null || fail "failed to uninstall plugin before working-directory coverage"
+
+# A same-ID plugin, a modified managed bundle, regular files and symlinks are
+# never ownership evidence. Refuse them before invoking the QwenPaw CLI.
+mkdir -p "$PLUGIN_DST"
+printf '{"id":"tokenless","name":"foreign"}\n' > "$PLUGIN_DST/plugin.json"
+printf 'do not delete\n' > "$PLUGIN_DST/user-data.txt"
+calls_before="$(wc -l < "$STUB_LOG")"
+if run bash "$INSTALL_SH" >"$SANDBOX/foreign.out" 2>&1 || \
+        [ "$(cat "$PLUGIN_DST/user-data.txt")" != 'do not delete' ] || \
+        [ "$(wc -l < "$STUB_LOG")" -ne "$calls_before" ] || \
+        ! grep -q 'left unchanged' "$SANDBOX/foreign.out"; then
+    fail "installer did not preserve the foreign plugin and report the conflict"
+else
+    pass "installer refuses an existing foreign plugin without calling QwenPaw"
+fi
+rm -rf "$PLUGIN_DST"
+
+# Force permits a deliberate replacement of an unowned directory, but still
+# retains every old file and never follows a symlink.
+mkdir -p "$PLUGIN_DST"
+printf 'foreign manifest\n' > "$PLUGIN_DST/plugin.json"
+printf 'foreign data\n' > "$PLUGIN_DST/user-data.txt"
+if run env ANOLISA_TOKENLESS_FORCE_ADAPTERS=1 bash "$INSTALL_SH" >"$SANDBOX/forced.out" 2>&1; then
+    backup="$(sed -n 's/^Preserving the existing plugin at //p' "$SANDBOX/forced.out")"
+    if [ "$(cat "$backup/user-data.txt" 2>/dev/null)" = 'foreign data' ] && \
+            [ "$(cat "$backup/plugin.json" 2>/dev/null)" = 'foreign manifest' ] && \
+            cmp -s "$ADAPTER_DIR/qwenpaw/plugin.py" "$PLUGIN_DST/plugin.py"; then
+        pass "explicit force backs up an unowned directory before installation"
+    else
+        fail "forced installation lost foreign files"
+    fi
+else
+    fail "forced installation refused an unowned real directory"
+fi
+rm -rf "$PLUGIN_DST"
+
+mkdir -p "$PLUGIN_DST"
+printf 'foreign plugin\n' > "$PLUGIN_DST/plugin.json"
+printf 'anolisa:qwenpaw:1\n' > "$SANDBOX/foreign-marker"
+ln -s "$SANDBOX/foreign-marker" "$PLUGIN_DST/.tokenless-owner"
+if run bash "$INSTALL_SH" >/dev/null 2>&1 || [ ! -L "$PLUGIN_DST/.tokenless-owner" ]; then
+    fail "a symlinked ownership marker was treated as proof of ownership"
+else
+    pass "a symlinked ownership marker cannot authorize an upgrade"
+fi
+rm -rf "$PLUGIN_DST"
+
+mkdir -p "$PLUGIN_DST"
+if run bash "$INSTALL_SH" >/dev/null 2>&1 && [ -f "$PLUGIN_DST/plugin.json" ]; then
+    pass "an empty destination can be safely installed"
+else
+    fail "an empty destination blocked installation"
+fi
+rm -rf "$PLUGIN_DST"
+FOREIGN_DIR="$SANDBOX/foreign-plugin"
+mkdir -p "$FOREIGN_DIR"
+printf 'outside data\n' > "$FOREIGN_DIR/user-data.txt"
+ln -s "$FOREIGN_DIR" "$PLUGIN_DST"
+if run bash "$INSTALL_SH" >/dev/null 2>&1 || [ ! -L "$PLUGIN_DST" ] || \
+        [ "$(cat "$FOREIGN_DIR/user-data.txt")" != 'outside data' ]; then
+    fail "installer did not preserve an existing symlink and its target"
+else
+    pass "installer refuses a symlink without modifying its target"
+fi
+if run env ANOLISA_TOKENLESS_FORCE_ADAPTERS=1 bash "$INSTALL_SH" >/dev/null 2>&1 || \
+        [ ! -L "$PLUGIN_DST" ] || [ "$(cat "$FOREIGN_DIR/user-data.txt")" != 'outside data' ]; then
+    fail "force followed or replaced a destination symlink"
+else
+    pass "force still refuses a destination symlink"
+fi
+rm "$PLUGIN_DST"
+ln -s "$SANDBOX/missing-target" "$PLUGIN_DST"
+if run bash "$INSTALL_SH" >/dev/null 2>&1 || [ ! -L "$PLUGIN_DST" ]; then
+    fail "installer did not preserve a dangling symlink"
+else
+    pass "installer refuses a dangling symlink"
+fi
+rm "$PLUGIN_DST"
+printf 'existing file\n' > "$PLUGIN_DST"
+if run bash "$INSTALL_SH" >/dev/null 2>&1 || [ "$(cat "$PLUGIN_DST")" != 'existing file' ]; then
+    fail "installer did not preserve an existing regular file"
+else
+    pass "installer refuses an existing regular file"
+fi
+rm "$PLUGIN_DST"
+
+if run env QWENPAW_STUB_RACE_DEST="$PLUGIN_DST" bash "$INSTALL_SH" >"$SANDBOX/race.out" 2>&1 || \
+        [ "$(cat "$PLUGIN_DST/user-data.txt")" != 'concurrent user data' ] || \
+        ! grep -q 'appeared during installation' "$SANDBOX/race.out"; then
+    fail "installer overwrote a destination created during installation"
+else
+    pass "exclusive publication preserves a concurrently created directory"
+fi
+if compgen -G "$(dirname "$PLUGIN_DST")/.anolisa-tokenless.*" >/dev/null; then
+    fail "failed publication left its temporary profile behind"
+else
+    pass "failed publication cleans up the temporary profile"
+fi
+rm -rf "$PLUGIN_DST"
+if run env QWENPAW_STUB_RACE_DEST="$PLUGIN_DST" QWENPAW_STUB_RACE_SYMLINK=1 \
+        QWENPAW_STUB_RACE_LINK="$SANDBOX/missing-race-target" bash "$INSTALL_SH" >"$SANDBOX/race-link.out" 2>&1 || \
+        [ ! -L "$PLUGIN_DST" ] || ! grep -q 'appeared during installation' "$SANDBOX/race-link.out"; then
+    fail "installer did not preserve a concurrently created dangling symlink"
+else
+    pass "exclusive publication preserves a concurrently created dangling symlink"
+fi
+rm "$PLUGIN_DST"
+
+# A normal interruption cleans up this process's temporary profile only.
+for interrupt in INT TERM HUP; do
+    if run env QWENPAW_STUB_INTERRUPT_PARENT="$interrupt" bash "$INSTALL_SH" >/dev/null 2>&1 || \
+            [ -e "$PLUGIN_DST" ] || \
+            compgen -G "$(dirname "$PLUGIN_DST")/.anolisa-tokenless.*" >/dev/null; then
+        fail "$interrupt did not clean up the isolated profile"
+    else
+        pass "$interrupt cleans up the isolated profile without publishing"
+    fi
+done
+
+# A directory replaced while the new bundle is prepared must not be backed
+# up or overwritten as if it were the originally inspected directory.
+run bash "$INSTALL_SH" >/dev/null || fail "failed to prepare owned plugin for replacement race"
+printf 'original data\n' > "$PLUGIN_DST/user-data.txt"
+printf 'old version\n' > "$PLUGIN_DST/plugin.py"
+if run env QWENPAW_STUB_REPLACE_DEST="$PLUGIN_DST" bash "$INSTALL_SH" >"$SANDBOX/upgrade-race.out" 2>&1 || \
+        [ "$(cat "$PLUGIN_DST/user-data.txt")" != 'replacement during staging' ] || \
+        [ "$(cat "$PLUGIN_DST.old/user-data.txt")" != 'original data' ] || \
+        ! grep -q 'changed during installation' "$SANDBOX/upgrade-race.out"; then
+    fail "upgrade did not preserve a concurrently replaced plugin directory"
+else
+    pass "upgrade refuses a directory replaced during staging"
+fi
+rm -rf "$PLUGIN_DST" "$PLUGIN_DST.old"
+
+# Inject failures at actual native rename calls. These cases distinguish a
+# recoverable publication failure from a concurrent claimant of the target.
+if [ "$(uname -s)" = Linux ]; then
+    UPGRADE_FAULT_DIR="$SANDBOX/upgrade-fault"
+    mkdir -p "$UPGRADE_FAULT_DIR"
+    cat > "$UPGRADE_FAULT_DIR/sitecustomize.py" <<'PY'
+import ctypes
+import errno
+import os
+import signal
+
+original = ctypes.CDLL
+calls = 0
+
+
+class Rename:
+    def __init__(self, real):
+        self.real = real
+        self.argtypes = None
+
+    def __call__(self, *args):
+        global calls
+        calls += 1
+        mode = os.environ.get("QWEN_TEST_RENAME_FAULT")
+        if calls == 1 and mode == "backup_collision":
+            path = os.fsdecode(args[3])
+            os.mkdir(path)
+            with open(os.path.join(path, "other.txt"), "w") as handle:
+                handle.write("other backup")
+        if calls == 2 and mode == "publish_race":
+            path = os.fsdecode(args[3])
+            os.mkdir(path)
+            with open(os.path.join(path, "user-data.txt"), "w") as handle:
+                handle.write("concurrent claim")
+        if calls == 2 and mode == "publish_error":
+            ctypes.set_errno(errno.EIO)
+            return -1
+        if calls == 1 and mode == "interrupt_after_backup":
+            result = self.real(*args)
+            if result == 0:
+                os.kill(os.getpid(), signal.SIGTERM)
+            return result
+        return self.real(*args)
+
+
+class Library:
+    def __init__(self, library):
+        self.library = library
+        self.renameat2 = Rename(library.renameat2)
+
+    def __getattr__(self, name):
+        return getattr(self.library, name)
+
+
+ctypes.CDLL = lambda *args, **kwargs: Library(original(*args, **kwargs))
+PY
+    for mode in backup_collision publish_error publish_race interrupt_after_backup; do
+        run bash "$INSTALL_SH" >/dev/null || fail "failed to prepare plugin for $mode"
+        printf 'old version\n' > "$PLUGIN_DST/plugin.py"
+        printf 'important old data\n' > "$PLUGIN_DST/user-data.txt"
+        if run env PYTHONPATH="$UPGRADE_FAULT_DIR${PYTHONPATH:+:$PYTHONPATH}" \
+                QWEN_TEST_RENAME_FAULT="$mode" bash "$INSTALL_SH" >"$SANDBOX/$mode.out" 2>&1; then
+            fail "$mode unexpectedly succeeded"
+        else
+            backup="$(sed -n 's/^Preserving the existing plugin at //p' "$SANDBOX/$mode.out")"
+            case "$mode" in
+                backup_collision)
+                    if [ "$(cat "$PLUGIN_DST/user-data.txt")" = 'important old data' ] && \
+                            [ "$(cat "$backup/other.txt")" = 'other backup' ]; then
+                        pass "a backup collision preserves both existing directories"
+                    else
+                        fail "backup collision lost or moved existing data"
+                    fi
+                    ;;
+                publish_error|interrupt_after_backup)
+                    if [ "$(cat "$PLUGIN_DST/user-data.txt")" = 'important old data' ] && \
+                            grep -q 'Previous plugin restored' "$SANDBOX/$mode.out"; then
+                        pass "$mode restores the previous plugin"
+                    else
+                        fail "publication failure did not restore the previous plugin"
+                    fi
+                    ;;
+                publish_race)
+                    if [ "$(cat "$PLUGIN_DST/user-data.txt")" = 'concurrent claim' ] && \
+                            [ "$(cat "$backup/user-data.txt")" = 'important old data' ] && \
+                            grep -q 'remains at' "$SANDBOX/$mode.out"; then
+                        pass "a concurrent claimant and the previous plugin are both preserved"
+                    else
+                        fail "publication race lost a concurrent claimant or its backup"
+                    fi
+                    ;;
+            esac
+        fi
+        rm -rf "$PLUGIN_DST"
+    done
+fi
+
+# Exercise the macOS branch on Linux with the real Linux exclusive rename
+# standing in for renamex_np, and verify that the helper requests RENAME_EXCL.
+if [ "$(uname -s)" = Linux ]; then
+    DARWIN_DIR="$SANDBOX/darwin-rename"
+    DARWIN_LOG="$SANDBOX/darwin-rename.log"
+    mkdir -p "$DARWIN_DIR"
+    cat > "$DARWIN_DIR/sitecustomize.py" <<'PY'
+import ctypes
+import os
+import sys
+
+original = ctypes.CDLL
+sys.platform = "darwin"
+
+
+class Rename:
+    def __init__(self, real):
+        self.real = real
+        self.argtypes = None
+
+    def __call__(self, source, target, flags):
+        with open(os.environ["QWEN_TEST_DARWIN_LOG"], "a") as handle:
+            handle.write(f"{flags}\n")
+        assert flags == 4
+        return self.real(-100, source, -100, target, 1)
+
+
+class Library:
+    def __init__(self, library):
+        self.renamex_np = Rename(library.renameat2)
+
+
+ctypes.CDLL = lambda *args, **kwargs: Library(original(*args, **kwargs))
+PY
+    if run env PYTHONPATH="$DARWIN_DIR${PYTHONPATH:+:$PYTHONPATH}" QWEN_TEST_DARWIN_LOG="$DARWIN_LOG" \
+            bash "$INSTALL_SH" >/dev/null 2>&1; then
+        printf 'old plugin\n' > "$PLUGIN_DST/plugin.py"
+        if run env PYTHONPATH="$DARWIN_DIR${PYTHONPATH:+:$PYTHONPATH}" QWEN_TEST_DARWIN_LOG="$DARWIN_LOG" \
+                bash "$INSTALL_SH" >/dev/null 2>&1 && \
+                [ "$(wc -l < "$DARWIN_LOG")" -eq 3 ] && \
+                [ "$(grep -cx 4 "$DARWIN_LOG")" -eq 3 ]; then
+            pass "Darwin publication and backup request RENAME_EXCL"
+        else
+            fail "Darwin exclusive rename upgrade failed"
+        fi
+    else
+        fail "Darwin exclusive rename publication failed"
+    fi
+    rm -rf "$PLUGIN_DST"
+fi
+
+# Inject an unavailable native exclusive rename into the actual publication
+# helper. The installer must fail closed instead of falling back to rename().
+FAULT_DIR="$SANDBOX/rename-fault"
+mkdir -p "$FAULT_DIR"
+cat > "$FAULT_DIR/sitecustomize.py" <<'PY'
+import ctypes
+from types import SimpleNamespace
+
+ctypes.CDLL = lambda *args, **kwargs: SimpleNamespace()
+PY
+if run env PYTHONPATH="$FAULT_DIR${PYTHONPATH:+:$PYTHONPATH}" bash "$INSTALL_SH" >"$SANDBOX/rename-fault.out" 2>&1 || \
+        [ -e "$PLUGIN_DST" ] || [ -L "$PLUGIN_DST" ] || \
+        ! grep -q 'libc exposes neither renameat2 nor syscall' "$SANDBOX/rename-fault.out"; then
+    fail "installer did not fail closed when exclusive rename was unavailable"
+else
+    pass "installer fails closed when exclusive rename is unavailable"
+fi
+
+if [ "$(uname -s)/$(uname -m)" = Linux/x86_64 ] || [ "$(uname -s)/$(uname -m)" = Linux/aarch64 ]; then
+    FALLBACK_DIR="$SANDBOX/rename-fallback"
+    mkdir -p "$FALLBACK_DIR"
+    cat > "$FALLBACK_DIR/sitecustomize.py" <<'PY'
+import ctypes
+
+original = ctypes.CDLL
+
+
+class WithoutRenameAt2:
+    def __init__(self, library):
+        self.library = library
+
+    def __getattr__(self, name):
+        if name == "renameat2":
+            raise AttributeError(name)
+        return getattr(self.library, name)
+
+
+ctypes.CDLL = lambda *args, **kwargs: WithoutRenameAt2(original(*args, **kwargs))
+PY
+    if run env PYTHONPATH="$FALLBACK_DIR${PYTHONPATH:+:$PYTHONPATH}" bash "$INSTALL_SH" >/dev/null 2>&1 && \
+            [ -f "$PLUGIN_DST/plugin.json" ]; then
+        pass "Linux uses the exclusive rename syscall when libc lacks its wrapper"
+    else
+        fail "Linux could not publish without the libc renameat2 wrapper"
+    fi
+    rm -rf "$PLUGIN_DST"
+fi
+
+PUBLISH_BIN="$SANDBOX/publish-bin"
+mkdir -p "$PUBLISH_BIN"
+cat > "$PUBLISH_BIN/python3" <<'STUBEOF'
+#!/usr/bin/env bash
+exit 0  # Simulate a helper that claims success without publishing.
+STUBEOF
+chmod +x "$PUBLISH_BIN/python3"
+if run env PATH="$PUBLISH_BIN:$PATH" \
+        bash "$INSTALL_SH" >"$SANDBOX/publish-fault.out" 2>&1 || \
+        [ -e "$PLUGIN_DST" ] || ! grep -q 'Could not verify the published plugin' "$SANDBOX/publish-fault.out"; then
+    fail "installer trusted a publication helper that did not publish"
+else
+    pass "installer checks that a successful helper actually published the bundle"
+fi
 
 COPAW_ENV_DIR="$SANDBOX/copaw-env"
 if run env COPAW_WORKING_DIR="$COPAW_ENV_DIR" bash "$INSTALL_SH" >/dev/null && \
@@ -625,6 +1028,13 @@ if [ -z "$PYTHON3" ]; then
 else
     make_sdk_fixture "$SANDBOX/sdk-ok" "0.0.0-test"
     make_sdk_fixture "$SANDBOX/sdk-stale" "0.0.0-test" 1
+    rm -rf "$PLUGIN_DST"
+    if run env QWENPAW_PYTHON="$PYTHON3" PYTHONPATH="$SANDBOX/sdk-old" bash "$INSTALL_SH" >/dev/null 2>&1 || \
+            [ -e "$PLUGIN_DST" ] || [ -L "$PLUGIN_DST" ]; then
+        fail "installer published a bundle with a rejected SDK"
+    else
+        pass "installer verifies the SDK before publishing a new bundle"
+    fi
     run env QWENPAW_PYTHON="$PYTHON3" PYTHONPATH="$SANDBOX/sdk-ok" bash "$INSTALL_SH" >"$SANDBOX/install-sdk-ok.out"
     if [ "$?" -eq 0 ] && grep -q 'anolisa_tokenless 0.0.0-test is importable' "$SANDBOX/install-sdk-ok.out"; then
         pass "installer verifies the SDK through QwenPaw's Python"
@@ -654,6 +1064,7 @@ else
     # plugin's own registration check.
     cp "$ADAPTER_DIR/qwenpaw/plugin.py" "$SANDBOX/plugin.py.orig"
     printf 'import definitely_not_installed\n' > "$ADAPTER_DIR/qwenpaw/plugin.py"
+    rm -rf "$PLUGIN_DST"
     run env QWENPAW_PYTHON="$PYTHON3" PYTHONPATH="$SANDBOX/sdk-ok" \
         bash "$INSTALL_SH" >"$SANDBOX/install-unloadable.out" 2>&1
     if [ "$?" -eq 0 ] && grep -q 'could not check the SDK surface' "$SANDBOX/install-unloadable.out"; then
@@ -663,6 +1074,7 @@ else
     fi
     cp "$SANDBOX/plugin.py.orig" "$ADAPTER_DIR/qwenpaw/plugin.py"
     # The case above installed the broken bundle, so put the real one back.
+    rm -rf "$PLUGIN_DST"
     run bash "$INSTALL_SH" >/dev/null \
         || fail "failed to reinstall plugin after unverifiable-bundle coverage"
     run env QWENPAW_PYTHON="$PYTHON3" PYTHONPATH="$SANDBOX/sdk-old" bash "$DETECT_SH" >"$SANDBOX/detect-old.out" 2>&1
@@ -742,13 +1154,18 @@ status="${PROBE_STATUS:-000}"
 CURLEOF
     cat > "$PROBE_BIN/python3" <<'PYSTUBEOF'
 #!/usr/bin/env bash
+if [ -d "${2:-}" ] && [ "${2##*/}" = tokenless ]; then
+    exec "$TEST_REAL_PYTHON3" "$@"
+fi
 cat > /dev/null
 printf '%s\n' "python3 $*" >> "${PROBE_LOG:-/dev/null}"
 printf '%s\n' "${PROBE_STATUS:-000}"
 PYSTUBEOF
     chmod +x "$PROBE_BIN/curl" "$PROBE_BIN/python3"
     cp "$PROBE_BIN/python3" "$PY_BIN/python3"
-    for tool in bash cat cmp cp dirname env grep head mkdir rm sed uname; do
+    TEST_REAL_PYTHON3="$(command -v python3 2>/dev/null || true)"
+    export TEST_REAL_PYTHON3
+    for tool in bash cat cmp cp dirname env grep head mkdir mktemp rm sed uname; do
         tool_path="$(command -v "$tool" 2>/dev/null || true)"
         [ -n "$tool_path" ] && ln -sf "$tool_path" "$MIN_BIN/$tool"
     done
@@ -805,6 +1222,7 @@ PYSTUBEOF
     MACOS_PROBE_BIN="$SANDBOX/macos-probebin"
     mkdir -p "$MACOS_PROBE_BIN"
     cp "$PROBE_BIN/curl" "$MACOS_PROBE_BIN/curl"
+    cp "$PROBE_BIN/python3" "$MACOS_PROBE_BIN/python3"
     cat > "$MACOS_PROBE_BIN/uname" <<'UNAMEEOF'
 #!/usr/bin/env bash
 case "$1" in
@@ -917,10 +1335,11 @@ UNAMEEOF
         echo "[SKIP] this suite cannot shadow; the no-probe-tool case is not exercised"
     else
         status="$(probe_case 404 "")"
-        if [ "$status" -eq 0 ] && [ -f "$PLUGIN_DST/plugin.json" ] && [ ! -s "$PROBE_LOG" ]; then
-            pass "installer skips the probe when no probe tool is available"
+        if [ "$status" -ne 0 ] && [ ! -e "$PLUGIN_DST" ] && [ ! -s "$PROBE_LOG" ] && \
+                grep -q 'Python 3 is required' "$SANDBOX/preflight.out"; then
+            pass "installer skips the probe and fails safely without Python 3"
         else
-            fail "installer required a wheel probe tool (rc=$status)"
+            fail "installer did not fail safely without Python 3 (rc=$status)"
         fi
     fi
 

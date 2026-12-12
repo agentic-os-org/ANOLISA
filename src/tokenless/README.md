@@ -913,12 +913,24 @@ AgentScope middleware through `api.register_middleware` and a
 make qwenpaw-install
 ```
 
-The installer runs `qwenpaw plugin install <bundle> --force`; QwenPaw copies the
-bundle into `<working dir>/plugins/tokenless/` (`QWENPAW_WORKING_DIR`, else
-`COPAW_WORKING_DIR`, else an existing `~/.copaw`, else `~/.qwenpaw`) and installs
-the `anolisa_tokenless` wheel listed in `requirements.txt` from the matching
-GitHub Release. Records are written under `<workspace>/.tokenless` by default;
-set an absolute `TOKENLESS_DATA_DIR` in QwenPaw's environment to override it.
+The bundled installer prepares the plugin in an isolated profile and publishes
+it to `<working dir>/plugins/tokenless/` (`QWENPAW_WORKING_DIR`, else
+`COPAW_WORKING_DIR`, else an existing `~/.copaw`, else `~/.qwenpaw`). New installs
+carry a `.tokenless-owner` marker. Upgrades retain the old directory, including
+user files, in a printed backup location. An unmarked or foreign directory with
+different files is refused; after inspecting it, set
+`ANOLISA_TOKENLESS_FORCE_ADAPTERS=1` to preserve it in a backup and install the
+new bundle. Symlinks and regular files are always refused. An unmarked legacy
+conflict also stops `make setup`. Start or restart QwenPaw to load the plugin.
+
+The separate `anolisa adapter enable tokenless qwenpaw` command does not use this
+script's ownership and backup protections and can overwrite an existing plugin.
+Back up the directory before using that command. The script's frozen QwenPaw
+desktop compatibility has not been verified; dependencies installed in the
+temporary profile may be removed with it. See the
+[framework guide](../../docs/user-guide/en/tokenless/framework-integration.md#qwenpaw)
+for details. Records are written under `<workspace>/.tokenless` by default; set
+an absolute `TOKENLESS_DATA_DIR` in QwenPaw's environment to override it.
 
 Before the bundle is handed over, the installer probes that pinned wheel URL and
 stops with an explanatory error when the asset answers `404`. Set

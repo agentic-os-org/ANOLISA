@@ -618,20 +618,23 @@ Extension 在新的 Qwen Code 会话中加载。重启后执行一次工具调�
 
 ### QwenPaw
 
-该 Adapter 是一个 QwenPaw Plugin：`anolisa adapter enable tokenless qwenpaw` 和自带的安装脚本都会执行
-`qwenpaw plugin install <bundle> --force`，由 QwenPaw 把插件复制到 `<工作目录>/plugins/tokenless/`，
-并把其 `requirements.txt` 安装进 QwenPaw 自己的 Python 环境。该依赖是对应 GitHub Release 中的
-`anolisa_tokenless` wheel，因此首次安装需要联网。QwenPaw 只在其解释器的包元数据里找不到 `anolisa_tokenless`
-时才运行 pip，所以离线主机可先用 `pip install` 把 wheel 装进 QwenPaw 的 Python 环境；同样的规则意味着已装过的旧版
-wheel 不会被 `plugin install` 升级。因此安装脚本会通过 `qwenpaw` 命令背后的解释器确认 `anolisa_tokenless`
-可导入且具备插件需要的 SDK 接口，没有 wheel 匹配当前平台（`requirements.txt` 列出 Linux x86_64、Linux aarch64
-以及 macOS arm64 和 x86_64）时安装失败。插件本身也会拒绝在旧版 wheel 上注册并在日志中给出所需的 release，而不是在第一次模型
-调用时报错。插件需要 Tokenless 0.8.0 引入的恢复入口。请在 QwenPaw 的 Python 环境中安装与插件 Release 匹配的
-SDK Wheel；0.7.14 Wheel 不提供这些 API。工作目录与 QwenPaw 本身的解析一致：`QWENPAW_WORKING_DIR`，否则 `COPAW_WORKING_DIR`，否则已存在的
+该 Adapter 是一个 QwenPaw Plugin。自带安装脚本及 `make qwenpaw-install` 会先让
+QwenPaw 在隔离的临时工作目录中准备插件，再将其发布到 `<工作目录>/plugins/tokenless/`。
+发布需要 Python 3 和文件系统支持不覆盖已有路径的重命名。独立的
+`anolisa adapter enable tokenless qwenpaw` 命令使用 ANOLISA 内置驱动，不具备此脚本的
+归属检查与备份保护，可能覆盖已有插件；使用该命令前请检查并备份目标目录。
+
+依赖固定为对应 GitHub Release 中的 `anolisa_tokenless` wheel，支持 Linux x86_64、aarch64 和 macOS arm64、x86_64。若能找到 `qwenpaw` 命令背后的 Python 解释器，安装脚本会确认 `anolisa_tokenless` 可导入且具备插件需要的 SDK 接口；否则会提示 SDK 尚未验证。插件本身也会拒绝在旧版 wheel 上注册并在日志中给出所需的 release，而不是在第一次模型调用时报错。插件需要 Tokenless 0.8.0 引入的恢复入口；0.7.14 Wheel 不提供这些 API。工作目录与 QwenPaw 本身的解析一致：`QWENPAW_WORKING_DIR`，否则 `COPAW_WORKING_DIR`，否则已存在的
 `~/.copaw`，否则 `~/.qwenpaw`。没有 `qwenpaw` 命令时安装脚本打印提示并以 0 退出，`make setup` 在未安装 QwenPaw
 的主机上可以完整跑完。
 
-正在运行的 QwenPaw 会热加载插件；否则启动 QwenPaw 即可。Schema 压缩和 `tokenless_retrieve` 工具从下一次
+新安装的插件带有 `.tokenless-owner` 归属标记。升级时，安装脚本会将整个旧目录保留在 `<工作目录>/plugins/.anolisa-tokenless-backup.<随机值>/tokenless` 并打印备份位置；用户添加的文件保留在备份中，不会自动复制到新插件。如果三个插件文件已经匹配，目录和额外文件保持不变，此时不会重新安装依赖。旧安装没有标记或目录属于其他插件时，如果文件不同，脚本会保持原目录不变；若明确要替换并保留备份，可在安装命令中设置 `ANOLISA_TOKENLESS_FORCE_ADAPTERS=1`。目标为符号链接或普通文件时始终拒绝安装。如果发布失败，脚本会尝试恢复旧目录；若目标路径已被占用而无法恢复，会报告备份位置。卸载前请保存需要的内容。
+
+没有标记且文件不同的旧目录也会使 `make setup` 在安装 Adapter 时停止。检查内容后，可将
+目录移走，或使用上述会保留备份的覆盖选项。冻结打包的 QwenPaw 桌面版本尚未验证；若其把
+依赖安装在临时工作目录中，这些依赖可能随临时目录清理而丢失。
+
+启动或重启 QwenPaw 后加载插件。Schema 压缩和 `tokenless_retrieve` 工具从下一次
 模型调用开始生效；命令重写发生在 QwenPaw 的审批步骤之后，因此已批准的 `execute_shell_command` 会执行改写后的
 命令。工具分类与其他 Tokenless 宿主适配器一致：`execute_shell_command` 为命令输出（启用 PreTool RTK 改写），显式的文件读取、媒体查看与上下文回溯内置工具（`read_file`、`migration_compat_read_file`、`recall_context`、`recall_history`、`recall_history_python`、`view_image`、`view_video`、`view_audio`）作为文件内容原样透传，`tokenless_retrieve` 跳过 PostTool 压缩，其余所有工具（其他内置工具、MCP 工具、Skill、自定义插件工具以及后续 QwenPaw 版本新增的工具）默认按 API 响应压缩且不启用 PreTool RTK 改写（纯文本与源码在 Core 中仍原样透传）。QwenPaw 自己的工具结果裁剪在 Tokenless 之后运行，且保留结果头部（最近两条工具结果 50000 字节，更早的 3000
 字节，溢出部分写入 `tool_results/`），因此压缩结果末尾的恢复指令只在结果未超出该预算时可见；被省略的内容仍可用

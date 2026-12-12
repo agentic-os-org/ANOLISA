@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # install.sh — Install the tokenless plugin into QwenPaw through its own CLI.
 #
-# `qwenpaw plugin install` copies the bundle into the QwenPaw working
-# directory, validates plugin.py, installs requirements.txt into QwenPaw's
-# Python environment, and hot-loads when QwenPaw is running. It exits 0 even
-# when it fails, so the installed files are compared with the source afterwards.
-# requirements.txt pins the SDK wheel to a GitHub Release asset for this exact
-# version, so that asset is probed before the bundle is handed over.
+# Run QwenPaw's offline installer in an empty temporary profile to validate the
+# bundle and install its requirements. QwenPaw 2.0.0 copies the bundle and runs
+# pip; its agent-config sync returns immediately for our general plugin (whose
+# meta has no tool_name). At startup its loader scans plugin directories rather
+# than a separate installation registry. These conclusions are specific to:
+# https://github.com/agentscope-ai/QwenPaw/blob/d0b9194d7cb90d6ade1d6f99fadf1a0fb7c7670d/src/qwenpaw/cli/plugin_commands.py#L341-L352
+# https://github.com/agentscope-ai/QwenPaw/blob/d0b9194d7cb90d6ade1d6f99fadf1a0fb7c7670d/src/qwenpaw/cli/plugin_commands.py#L552-L640
+# https://github.com/agentscope-ai/QwenPaw/blob/d0b9194d7cb90d6ade1d6f99fadf1a0fb7c7670d/src/qwenpaw/plugins/loader.py#L132-L165
+# The empty profile also avoids the destructive live-install path. Publish only
+# with an exclusive rename; upgrades retain the old directory as a backup.
 set -euo pipefail
 
 AGENT="${ANOLISA_TARGET:-qwenpaw}"
@@ -25,6 +29,7 @@ export PATH="${QWENPAW_HOME:-$HOME/.qwenpaw}/bin:$HOME/.local/bin:/usr/local/bin
 PLUGIN_ID="tokenless"
 PLUGIN_SRC="$ADAPTER_DIR/qwenpaw"
 PLUGIN_DST="${QWENPAW_WORKING_DIR%/}/plugins/${PLUGIN_ID}"
+OWNER_MARKER="anolisa:qwenpaw:1"
 
 # QwenPaw installs requirements.txt with its own interpreter (the CLI's
 # shebang). On a platform without a matching wheel pip installs nothing and
@@ -241,37 +246,294 @@ if [ -z "$QWENPAW_BIN" ] || [ ! -x "$QWENPAW_BIN" ]; then
 fi
 
 if [ "$DRY_RUN" = "1" ]; then
-    echo "DRY-RUN: QWENPAW_WORKING_DIR=${QWENPAW_WORKING_DIR%/} $QWENPAW_BIN plugin install $PLUGIN_SRC --force"
+    echo "DRY-RUN: prepare $PLUGIN_SRC in an isolated QwenPaw profile and safely publish to $PLUGIN_DST"
     exit 0
 fi
 
-# Fail before QwenPaw copies anything: an unpublishable wheel leaves a bundle
-# that is installed but cannot run.
-if ! preflight_wheel; then
-    echo "[${COMPONENT}] Not handing QwenPaw a bundle whose SDK wheel cannot be downloaded." >&2
-    exit 1
+already_present=0
+expected_identity=""
+# An empty real directory contains no plugin data; rmdir is atomic and refuses
+# to remove a non-empty directory. Do not follow a symlink, including a dangling
+# one, even when the caller has opted into replacing an unowned plugin.
+if [ -d "$PLUGIN_DST" ] && [ ! -L "$PLUGIN_DST" ]; then
+    rmdir "$PLUGIN_DST" 2>/dev/null || true
+fi
+if [ -e "$PLUGIN_DST" ] || [ -L "$PLUGIN_DST" ]; then
+    # Matching files are enough for a no-op, not proof of ownership. Never
+    # delete or rewrite the directory, including additional user files.
+    if [ -d "$PLUGIN_DST" ] && [ ! -L "$PLUGIN_DST" ]; then
+        already_present=1
+        for file in plugin.json plugin.py requirements.txt; do
+            if [ -L "$PLUGIN_DST/$file" ] || ! cmp -s "$PLUGIN_SRC/$file" "$PLUGIN_DST/$file"; then
+                already_present=0
+                break
+            fi
+        done
+    fi
+    if [ "$already_present" -eq 0 ]; then
+        if [ ! -d "$PLUGIN_DST" ] || [ -L "$PLUGIN_DST" ]; then
+            echo "[${COMPONENT}] $PLUGIN_DST is not a real directory and was left unchanged." >&2
+            exit 1
+        fi
+        if { [ ! -f "$PLUGIN_DST/.tokenless-owner" ] || [ -L "$PLUGIN_DST/.tokenless-owner" ] ||
+             [ "$(cat "$PLUGIN_DST/.tokenless-owner" 2>/dev/null)" != "$OWNER_MARKER" ]; } &&
+             [ "${ANOLISA_TOKENLESS_FORCE_ADAPTERS:-0}" != "1" ]; then
+            echo "[${COMPONENT}] $PLUGIN_DST already exists and was left unchanged; ownership is unverified." >&2
+            echo "[${COMPONENT}] Move it aside, or set ANOLISA_TOKENLESS_FORCE_ADAPTERS=1 to preserve it in a backup and install the new bundle." >&2
+            exit 1
+        fi
+        if ! command -v python3 >/dev/null 2>&1; then
+            echo "[${COMPONENT}] Python 3 is required to safely upgrade the plugin." >&2
+            exit 1
+        fi
+        # Remember this particular directory, so a replacement that appears
+        # while QwenPaw prepares the bundle is not treated as our upgrade.
+        expected_identity="$(python3 - "$PLUGIN_DST" <<'PY'
+import os
+import stat
+import sys
+
+entry = os.lstat(sys.argv[1])
+if not stat.S_ISDIR(entry.st_mode):
+    sys.exit("Existing plugin is no longer a directory")
+print(f"{entry.st_dev}:{entry.st_ino}")
+PY
+)"
+    else
+        echo "[${COMPONENT}] Matching plugin files already exist at $PLUGIN_DST; leaving all files unchanged."
+    fi
 fi
 
-QWENPAW_WORKING_DIR="${QWENPAW_WORKING_DIR%/}" "$QWENPAW_BIN" plugin install "$PLUGIN_SRC" --force
-
-# A failed install may leave the previous bundle in place, so the installed
-# files must match the source bundle, not merely exist.
-for file in plugin.json plugin.py requirements.txt; do
-    if ! cmp -s "$PLUGIN_SRC/$file" "$PLUGIN_DST/$file"; then
-        echo "[${COMPONENT}] qwenpaw plugin install did not install $PLUGIN_SRC/$file into $PLUGIN_DST — see the output above." >&2
+if [ "$already_present" -eq 0 ]; then
+    # QwenPaw may replace the destination even without --force when its API is
+    # running. An empty profile has no last_api and cannot contact that API.
+    if ! preflight_wheel; then
+        echo "[${COMPONENT}] Not handing QwenPaw a bundle whose SDK wheel cannot be downloaded." >&2
         exit 1
     fi
-done
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "[${COMPONENT}] Python 3 is required to publish the plugin without replacing existing files." >&2
+        exit 1
+    fi
+    mkdir -p "${QWENPAW_WORKING_DIR%/}/plugins"
+    stage="$(mktemp -d "${QWENPAW_WORKING_DIR%/}/plugins/.anolisa-tokenless.XXXXXXXX")"
+    trap 'rm -rf -- "$stage"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    QWENPAW_WORKING_DIR="$stage" "$QWENPAW_BIN" plugin install "$PLUGIN_SRC"
+    staged_plugin="$stage/plugins/$PLUGIN_ID"
+
+    # QwenPaw may report a failed installation with status 0.
+    if [ ! -d "$staged_plugin" ] || [ -L "$staged_plugin" ]; then
+        echo "[${COMPONENT}] QwenPaw did not install the plugin in its temporary profile." >&2
+        exit 1
+    fi
+    for file in plugin.json plugin.py requirements.txt; do
+        if [ -L "$staged_plugin/$file" ] || ! cmp -s "$PLUGIN_SRC/$file" "$staged_plugin/$file"; then
+            echo "[${COMPONENT}] QwenPaw did not install the expected $file; see the output above." >&2
+            exit 1
+        fi
+    done
+fi
 
 sdk_version="$(check_sdk)" && sdk_status=0 || sdk_status=$?
 case "$sdk_status" in
     0) echo "[${COMPONENT}] anolisa_tokenless ${sdk_version} is importable by QwenPaw's Python." ;;
-    2) echo "[${COMPONENT}] Could not find QwenPaw's Python interpreter; anolisa_tokenless import left unverified." >&2 ;;
+    2)
+        echo "[${COMPONENT}] Could not find QwenPaw's Python interpreter; anolisa_tokenless import left unverified." >&2
+        if [ "$already_present" -eq 1 ]; then
+            echo "[${COMPONENT}] Matching files were retained; this run did not reinstall their dependencies." >&2
+        fi
+        ;;
     *)
         echo "[${COMPONENT}] ${sdk_version}" >&2
-        echo "[${COMPONENT}] The plugin is copied but cannot run; install a matching anolisa_tokenless wheel into QwenPaw's Python environment (see $PLUGIN_SRC/requirements.txt for the supported platforms)." >&2
+        echo "[${COMPONENT}] Install a matching anolisa_tokenless wheel into QwenPaw's Python environment (see $PLUGIN_SRC/requirements.txt for the supported platforms)." >&2
         exit 1
         ;;
 esac
 
-echo "[${COMPONENT}] ${AGENT} plugin installed to $PLUGIN_DST (from $PLUGIN_SRC)."
+if [ "$already_present" -eq 0 ]; then
+    # rename(2) may replace an empty destination directory, so use the native
+    # exclusive rename on Linux/macOS. If unavailable, fail closed. Staging is
+    # under the destination's parent, so source and target share a filesystem.
+    if ! python3 - "$staged_plugin" "$PLUGIN_DST" "$PLUGIN_SRC" "$expected_identity" "${ANOLISA_TOKENLESS_FORCE_ADAPTERS:-0}" "$OWNER_MARKER" <<'PY'
+import ctypes
+import errno
+import filecmp
+import os
+import signal
+import stat
+import sys
+import tempfile
+
+source, target, original, expected, force, marker = sys.argv[1:]
+files = ("plugin.json", "plugin.py", "requirements.txt")
+backup_root = None
+backup = None
+backed_up = False
+staged_identity = None
+
+
+def identity(path):
+    entry = os.lstat(path)
+    if not stat.S_ISDIR(entry.st_mode):
+        raise RuntimeError(f"Not a real directory: {path}")
+    return f"{entry.st_dev}:{entry.st_ino}"
+
+
+def owned(path):
+    # Do not accept an ownership marker reached through a symlink.
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        descriptor = os.open(
+            ".tokenless-owner", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory
+        )
+        with os.fdopen(descriptor, "rb") as handle:
+            return handle.read(128) == (marker + "\n").encode()
+    finally:
+        os.close(directory)
+
+
+def rename_exclusive(old, new):
+    old, new = map(os.fsencode, (old, new))
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform.startswith("linux"):
+        try:
+            rename = libc.renameat2
+        except AttributeError:
+            number = {"x86_64": 316, "aarch64": 276}.get(os.uname().machine)
+            if number is None:
+                raise RuntimeError("no exclusive rename syscall for this architecture")
+            try:
+                syscall = libc.syscall
+            except AttributeError:
+                raise RuntimeError("libc exposes neither renameat2 nor syscall") from None
+            syscall.restype = ctypes.c_long
+            result = syscall(
+                ctypes.c_long(number), ctypes.c_long(-100), ctypes.c_char_p(old),
+                ctypes.c_long(-100), ctypes.c_char_p(new), ctypes.c_uint(1),
+            )
+        else:
+            rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            result = rename(-100, old, -100, new, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    elif sys.platform == "darwin":
+        try:
+            rename = libc.renamex_np
+        except AttributeError:
+            raise RuntimeError("libc does not expose renamex_np") from None
+        rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        result = rename(old, new, 4)  # RENAME_EXCL
+    else:
+        raise RuntimeError("exclusive rename is unsupported on this platform")
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), os.fsdecode(new))
+
+
+def verify(path):
+    if identity(path) != staged_identity:
+        raise RuntimeError("the published directory changed during installation")
+    if not owned(path):
+        raise RuntimeError("the ownership marker could not be verified")
+    for name in files:
+        installed = os.path.join(path, name)
+        if os.path.islink(installed) or not filecmp.cmp(
+            os.path.join(original, name), installed, shallow=False
+        ):
+            raise RuntimeError(f"could not verify published {name}")
+
+
+def interrupt(signum, _frame):
+    raise InterruptedError(f"interrupted by signal {signum}")
+
+
+for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(sig, interrupt)
+
+try:
+    staged_identity = identity(source)
+    marker_path = os.path.join(source, ".tokenless-owner")
+    descriptor = os.open(
+        marker_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644
+    )
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write((marker + "\n").encode())
+    verify(source)
+
+    if expected:
+        if identity(target) != expected:
+            raise RuntimeError("the existing plugin changed during installation")
+        if force != "1" and not owned(target):
+            raise RuntimeError("the existing plugin's ownership could not be verified")
+        # A hidden container without a direct plugin.json is ignored by both
+        # QwenPaw discovery and its plugin list command. Never delete its backup.
+        backup_root = tempfile.mkdtemp(
+            prefix=".anolisa-tokenless-backup.", dir=os.path.dirname(target)
+        )
+        backup = os.path.join(backup_root, "tokenless")
+        print(f"Preserving the existing plugin at {backup}", flush=True)
+        rename_exclusive(target, backup)
+        backed_up = True
+        if identity(backup) != expected:
+            raise RuntimeError("the existing plugin changed while being backed up")
+        if force != "1" and not owned(backup):
+            raise RuntimeError("the backed-up plugin's ownership could not be verified")
+
+    rename_exclusive(source, target)
+    verify(target)
+except (Exception, KeyboardInterrupt) as error:
+    if isinstance(error, OSError) and error.errno in (errno.EEXIST, errno.ENOTEMPTY):
+        print("The plugin destination appeared during installation; it was left unchanged.", file=sys.stderr)
+    else:
+        print(f"Cannot publish safely: {error}", file=sys.stderr)
+
+    # If interrupted immediately after rename, infer completion only when the
+    # backup has the expected identity and the destination is still vacant.
+    if backup and os.path.lexists(backup) and not backed_up:
+        try:
+            backed_up = not os.path.lexists(target) and identity(backup) == expected
+        except (OSError, RuntimeError):
+            pass
+    if backup and backed_up and os.path.lexists(backup):
+        # A failed verification can leave our own new directory at the target.
+        # Preserve it too before restoring; never move a competing directory.
+        try:
+            if os.path.lexists(target) and identity(target) == staged_identity:
+                quarantine = os.path.join(backup_root, "unverified-new-plugin")
+                rename_exclusive(target, quarantine)
+                print(f"Unverified new plugin preserved at {quarantine}", file=sys.stderr)
+        except (OSError, RuntimeError) as restore_error:
+            print(f"Could not preserve the new plugin: {restore_error}", file=sys.stderr)
+        try:
+            rename_exclusive(backup, target)
+            print(f"Previous plugin restored to {target}", file=sys.stderr)
+        except (OSError, RuntimeError) as restore_error:
+            print(f"Previous plugin remains at {backup}; restore it manually: {restore_error}", file=sys.stderr)
+    if backup_root:
+        try:
+            os.rmdir(backup_root)  # only removes an empty container we created
+        except OSError:
+            pass
+    sys.exit(1)
+PY
+    then
+        echo "[${COMPONENT}] Plugin was not published to $PLUGIN_DST." >&2
+        exit 1
+    fi
+    # Do not trust a successful helper exit alone. A broken interpreter or a
+    # concurrent change must not turn a missing or different bundle into a
+    # success report. Leave anything now at the destination untouched.
+    if [ ! -d "$PLUGIN_DST" ] || [ -L "$PLUGIN_DST" ]; then
+        echo "[${COMPONENT}] Could not verify the published plugin at $PLUGIN_DST." >&2
+        exit 1
+    fi
+    for file in plugin.json plugin.py requirements.txt; do
+        if [ -L "$PLUGIN_DST/$file" ] || ! cmp -s "$PLUGIN_SRC/$file" "$PLUGIN_DST/$file"; then
+            echo "[${COMPONENT}] Could not verify $PLUGIN_DST/$file after publication; it was left unchanged." >&2
+            exit 1
+        fi
+    done
+    echo "[${COMPONENT}] ${AGENT} plugin installed to $PLUGIN_DST (from $PLUGIN_SRC)."
+fi
+echo "[${COMPONENT}] Start or restart QwenPaw to load the plugin."
