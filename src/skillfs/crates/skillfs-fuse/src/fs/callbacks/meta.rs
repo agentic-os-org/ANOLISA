@@ -26,7 +26,9 @@ impl SkillFs {
             return;
         };
         debug!(parent, ?name, "lookup");
-        if self.package_only && path_str == "/.skillfs-inbox" {
+        if (self.package_only && path_str == "/.skillfs-inbox")
+            || self.projected_inbox_path(&path_str)
+        {
             return reply.error(libc::ENOENT);
         }
         if let Some(key) = self.package_path(&path_str) {

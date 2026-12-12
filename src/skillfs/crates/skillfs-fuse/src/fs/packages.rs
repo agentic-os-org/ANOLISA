@@ -14,14 +14,44 @@ use crate::{attr::file_attr_from_stat, symlink_policy, sys::errno};
 
 type Entries = Vec<(u64, FileType, String)>;
 
+/// The backing path is always package-relative. A flat projection has
+/// a shallower link boundary, so links cannot leave the projected Skill.
+#[derive(Clone, Copy)]
+pub(super) struct PackagePath<'a> {
+    pub(super) id: &'a str,
+    pub(super) relative: &'a Path,
+    pub(super) link_path: &'a Path,
+}
+
 impl SkillFs {
-    pub(super) fn package_path<'a>(&self, path: &'a str) -> Option<&'a str> {
+    pub(super) fn package_path<'a>(&'a self, path: &'a str) -> Option<PackagePath<'a>> {
         self.packages.iter().next()?;
-        if path == "/plugins" {
-            Some("")
-        } else {
-            path.strip_prefix("/plugins/")
+        if let Some(rest) = path.strip_prefix("/skills/") {
+            let (name, child) = rest.split_once('/').unwrap_or((rest, ""));
+            return Some(PackagePath {
+                id: self.packages.projected_package(name)?,
+                relative: Path::new(&path[1..]),
+                link_path: Path::new(child),
+            });
         }
+        let rest = if path == "/plugins" {
+            ""
+        } else {
+            path.strip_prefix("/plugins/")?
+        };
+        let (id, relative) = rest.split_once('/').unwrap_or((rest, ""));
+        let relative = Path::new(relative);
+        Some(PackagePath {
+            id,
+            relative,
+            link_path: relative,
+        })
+    }
+
+    pub(super) fn projected_inbox_path(&self, path: &str) -> bool {
+        path.strip_prefix("/.skillfs-inbox/")
+            .and_then(|rest| rest.split('/').next())
+            .is_some_and(|name| self.packages.projected_package(name).is_some())
     }
 
     pub(super) fn package_readonly(&self, ino: u64, name: Option<&OsStr>) -> bool {
@@ -32,7 +62,9 @@ impl SkillFs {
             Some(name) => self.build_fuse_path(ino, name).ok(),
             None => self.inodes.get_path(ino),
         };
-        path.is_some_and(|path| self.package_path(&path).is_some())
+        path.is_some_and(|path| {
+            self.package_path(&path).is_some() || self.projected_inbox_path(&path)
+        })
     }
 
     // A named operation can create a hidden entry without a successful
@@ -63,17 +95,15 @@ impl SkillFs {
         Some(libc::EROFS)
     }
 
-    pub(super) fn package_node(&self, path: &str) -> Result<PackageNode<'_>, i32> {
-        if path.is_empty() {
+    pub(super) fn package_node(&self, path: PackagePath<'_>) -> Result<PackageNode<'_>, i32> {
+        if path.id.is_empty() {
             return Ok(PackageNode::Directory);
         }
-        let (id, relative) = path.split_once('/').unwrap_or((path, ""));
-        let package = self.packages.get(id).ok_or(libc::ENOENT)?;
-        let relative = Path::new(relative);
-        let node = package.lookup_node(relative).map_err(|e| errno(&e))?;
+        let package = self.packages.get(path.id).ok_or(libc::ENOENT)?;
+        let node = package.lookup_node(path.relative).map_err(|e| errno(&e))?;
         match node {
             PackageNode::Link(ref target)
-                if !symlink_policy::target_stays_in_view(relative, target) =>
+                if !symlink_policy::target_stays_in_view(path.link_path, target) =>
             {
                 Err(libc::EPERM)
             }
@@ -81,7 +111,7 @@ impl SkillFs {
         }
     }
 
-    pub(super) fn package_attr(&self, path: &str) -> Result<FileAttr, i32> {
+    pub(super) fn package_attr(&self, path: PackagePath<'_>) -> Result<FileAttr, i32> {
         let mut attr = match self.package_node(path)? {
             PackageNode::Directory => self.dir_attr(),
             PackageNode::Json(bytes) => self.virtual_file_attr(bytes.len() as u64),
@@ -133,7 +163,7 @@ impl SkillFs {
         &self,
         ino: u64,
         path: &str,
-        relative: &str,
+        key: PackagePath<'_>,
         req: &Request,
     ) -> Result<Entries, i32> {
         let parent = self.inodes.get(ino).ok_or(libc::ENOENT)?.parent;
@@ -141,14 +171,13 @@ impl SkillFs {
             (ino, FileType::Directory, ".".to_owned()),
             (parent, FileType::Directory, "..".to_owned()),
         ];
-        let names = if relative.is_empty() {
+        let names = if key.id.is_empty() {
             self.packages.iter().map(|(id, _)| id.to_owned()).collect()
         } else {
-            let (id, dir) = relative.split_once('/').unwrap_or((relative, ""));
             self.packages
-                .get(id)
+                .get(key.id)
                 .ok_or(libc::ENOENT)?
-                .child_names(Path::new(dir))
+                .child_names(key.relative)
                 .map_err(|e| errno(&e))?
         };
         for name in names {

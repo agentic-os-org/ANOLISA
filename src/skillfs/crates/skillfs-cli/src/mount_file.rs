@@ -34,6 +34,17 @@ pub(super) struct MountFile {
 pub(super) struct PackageConfig {
     pub(super) root: PathBuf,
     pub(super) id: Option<String>,
+    /// Exact names to expose in the flat Skill namespace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) project: Vec<String>,
+}
+
+/// Origin of a selected Skill in both configuration and worker reports.
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct PackageOrigin {
+    pub(super) package_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) version: Option<String>,
 }
 
 /// Borrowed observations of the existing validation and merge decisions.
@@ -43,7 +54,13 @@ pub(super) trait Observer {
     /// Record one validated, canonical, deduplicated source.
     fn source(&mut self, _path: &Path) {}
     /// Record an accepted whole-skill winner.
-    fn selected(&mut self, _source: &Path, _name: &str, _entry: &skillfs_core::SkillEntry) {}
+    fn selected(
+        &mut self,
+        _source: &Path,
+        _entry: &skillfs_core::SkillEntry,
+        _origin: Option<PackageOrigin>,
+    ) {
+    }
     /// Record a loaded copy hidden by an earlier source.
     fn shadowed(&mut self, _source: &Path, _name: &str, _entry: &skillfs_core::SkillEntry) {}
     /// Record a nonblocking failed copy hidden by an earlier source.
@@ -58,7 +75,7 @@ pub(super) trait Observer {
     fn rejected(&mut self, _name: Option<&str>) {}
 }
 
-struct IgnoreObservations;
+pub(super) struct IgnoreObservations;
 
 impl Observer for IgnoreObservations {}
 
@@ -164,7 +181,11 @@ impl MountFile {
 }
 
 /// Keep diagnostics for individual components without rejecting valid siblings.
-pub(super) fn load_packages(packages: &[PackageConfig]) -> Result<PackageStore> {
+pub(super) fn load_packages(
+    packages: &[PackageConfig],
+    flat: &mut SkillStore,
+    observer: &mut impl Observer,
+) -> Result<PackageStore> {
     let mut store = PackageStore::new();
     for config in packages {
         let validation = load_package(&config.root, None);
@@ -190,8 +211,28 @@ pub(super) fn load_packages(packages: &[PackageConfig]) -> Result<PackageStore> 
         package
             .check_single_links()
             .map_err(|e| format!("package {:?}: {e}", config.root))?;
-        tracing::info!(package_id = ?config.id.as_ref().unwrap_or(&package.manifest.name), root = ?config.root, version = ?package.manifest.version, "loaded package");
-        store.register(package, config.id.as_deref())?;
+        let id = config.id.as_ref().unwrap_or(&package.manifest.name).clone();
+        let version = package.manifest.version.clone();
+        tracing::info!(package_id = ?id, root = ?config.root, ?version, "loaded package");
+        store.register(package, Some(&id))?;
+        for name in &config.project {
+            let entry = store.project(&id, name, flat)?;
+            if flat.len() >= ParseConfig::default().max_skills {
+                return Err(format!(
+                    "projecting '{name}' from package '{id}' exceeds the combined skill limit"
+                )
+                .into());
+            }
+            observer.selected(
+                &config.root,
+                &entry,
+                Some(PackageOrigin {
+                    package_id: id.clone(),
+                    version: version.clone(),
+                }),
+            );
+            flat.upsert(entry);
+        }
     }
     Ok(store)
 }
@@ -320,7 +361,7 @@ pub(super) fn load_sources_observed(
                 )
                 .into());
             }
-            observer.selected(root, name, entry);
+            observer.selected(root, entry, None);
             merged.upsert(entry.clone());
         }
         // The loader reports a failed SKILL.md (e.g. oversized) without

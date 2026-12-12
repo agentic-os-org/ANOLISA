@@ -288,6 +288,22 @@ SkillFS 不启动服务。重启挂载可刷新发现结果和 JSON。重新打�
 混合挂载时在首个包之前添加 `sources`。仅传统来源提供视图配置和安装收件箱。
 纯包挂载为只读。该模式不支持原地挂载和 Skill 激活。
 
+如果 Agent 只读取扁平 Skill 目录，且包内有 `skills/summarize`，请在上述
+`[[packages]]` 条目中添加一行。
+
+```toml
+project = ["summarize"]
+```
+
+运行 `skillfs explain --config mount.toml --skill summarize`，核对包 ID、
+声明的版本（如有）和根目录。挂载后读取 `/mnt/skillfs/skills/summarize/SKILL.md`，
+即可获得与包视图相同的转换结果。访问指向 Skill 目录外的链接时，请使用包视图。
+省略 `project` 时，所有包内 Skill 仅在包视图中可用。
+
+请填写精确的 Skill 目录名。名称无效、重复、与传统 Skill 或其他投影冲突，
+或使用保留名称 `skill-discover`，都会导致启动失败。移除冲突项后重新挂载。
+投影沿用现有视图配置，只读并保留名称直至重新挂载，安装收件箱也会保留该名称。
+
 ## CLI 工具
 
 ### explain
@@ -312,8 +328,8 @@ JSON 对象。日志默认写入 stderr，显式指定 `--log-file` 时写入对
 也不会启动 supervisor、watcher 或 FUSE session。显式请求的日志文件仍遵循现有的
 创建/追加规则。诊断结束后无需执行 stop 或回退操作。
 
-处理顺序固定为：解析配置，验证并规范化**全部**来源，按来源顺序加载 skills，最后读取
-首个规范化来源的 `skillfs-views.toml`。阻断错误会停止后续阶段，例如后续来源验证
+诊断依次解析配置、验证并规范化**全部**来源、按来源顺序加载 skills、应用包投影，
+最后读取首个规范化来源的 `skillfs-views.toml`。阻断错误会停止后续阶段，例如后续来源验证
 失败时，不会报告之前来源的 skill 加载证据。筛选在诊断后进行，不能隐藏其他 skill
 的阻断错误。同名 skill 整体选用较早来源；被遮蔽的损坏副本保持现有的非阻断处理，
 扫描深度和加载上限不变，规范化后相同的来源去重。完整报告按名称排序 skills，按来源
@@ -332,13 +348,17 @@ stdout 可写。
 | --- | --- |
 | `schema_version`、`target`、`status` | `1`、`"configuration"`，以及 `"complete"` 或 `"incomplete"` |
 | `config_path`、`mountpoint`、`sources` | 输入配置路径、规范化挂载点（或 `null`），以及已确认的 canonical 来源顺序 |
-| `phase`、`blocker` | 不完整报告中提供：`config`、`source_validation`、`source_loading` 或 `views_loading`，以及带上下文的错误 |
+| `phase`、`blocker` | 不完整报告中提供：`config`、`source_validation`、`source_loading`、`package_loading` 或 `views_loading`，以及带上下文的错误 |
 | `requested_skill`、`selection_status` | 请求的精确名称（或 `null`）；状态为 `all`、`discovered`、`not_discovered` 或 `unknown` |
 | `views` | 首个来源的 views `path`、`status`，以及有效默认 view 名称（或 `null`） |
 | `skills` | 已确认的胜出副本，仅在全部诊断工作结束后筛选 |
 | `skills[].selected`、`skills[].shadowed` | 副本的 canonical `source`、`SKILL.md` `path`、`parse_status`、`parse_message` 和 `enabled` 元数据 |
 | `skills[].effective_default`、`default_reason` | 布尔成员关系或 `"unknown"`，以及下表中的原因 |
 | `skills[].configured_views`、`secondary_views` | 按配置顺序排列的全部 configured/secondary view 名称；未知时为 `null` |
+
+投影的 `selected.source` 是包根目录的规范路径。配置报告和支持的运行报告都包含
+`selected.package_id` 及清单中声明的 `selected.version`（如有）。
+仅在包视图中可用的 Skill 没有扁平视图选中记录。
 
 选中副本的 parse status 为 `ok` 或 `degraded`。遮蔽副本还可能是 `error` 或
 `unloadable`；无法加载的副本使用 `enabled: null`。Parse message 为字符串或 `null`。
