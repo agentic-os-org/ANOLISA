@@ -35,6 +35,17 @@ _RUN_METADATA_FILE = "run_metadata.json"
 _predictions_lock = threading.Lock()
 
 
+class OutputAgentMismatchError(ValueError):
+    """An existing run contains artifacts from another adapter."""
+
+
+def _check_agent(expected: str, recorded: object) -> None:
+    if isinstance(recorded, str) and recorded.strip() and recorded != expected:
+        raise OutputAgentMismatchError(
+            "Existing run data belongs to another agent. Use a separate --output directory for each agent."
+        )
+
+
 def _write_json_atomic(path: Path, payload: Any) -> None:
     """Replace *path* with *payload* without leaving a truncated file behind."""
     tmp_path = path.with_name(f"{path.name}.tmp")
@@ -74,7 +85,7 @@ class RunOutputStore:
     def _load_predictions(self) -> dict[str, Any]:
         """Load ``preds.json``, ignoring a file a previous run left incomplete."""
         try:
-            loaded = json.loads(self.predictions_path.read_text(encoding="utf-8"))
+            loaded = json.loads(self.predictions_path.read_text(encoding="utf-8-sig"))
         except FileNotFoundError:
             return {}
         except ValueError as exc:
@@ -121,8 +132,34 @@ class RunOutputStore:
             result_file,
         )
 
-    def load_attempted_instance_ids(self, *, successful_only: bool = False) -> set[str]:
-        """Load saved result IDs, optionally restricted to explicitly successful runs."""
+    def _check_run_agent(self, agent_name: str) -> None:
+        # A previous batch can stop between writing a manifest, a prediction,
+        # the result summary and the final batch metadata.
+        metadata = self._load_existing_run_metadata() or {}
+        _check_agent(agent_name, metadata.get("agent_name"))
+        history = metadata.get("agent_names")
+        if isinstance(history, list):
+            for name in history:
+                _check_agent(agent_name, name)
+
+        for prediction in self._load_predictions().values():
+            if isinstance(prediction, dict):
+                _check_agent(agent_name, prediction.get("model_name_or_path"))
+
+        for path in self.output_dir.glob("input-manifests/*/input_manifest.json"):
+            try:
+                manifest = json.loads(path.read_text(encoding="utf-8-sig"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                logger.warning("OUTPUT_LOAD_MANIFEST_SKIP file=%s", path)
+                continue
+            if isinstance(manifest, dict):
+                _check_agent(agent_name, manifest.get("agent_name"))
+
+    def load_attempted_instance_ids(self, *, successful_only: bool = False, agent_name: str | None = None) -> set[str]:
+        """Check run ownership before selecting the attempted or successful IDs."""
+        if agent_name is not None:
+            self._check_run_agent(agent_name)
+
         if not self.results_dir.exists():
             logger.info("OUTPUT_LOAD_ATTEMPTED_IDS instance=global count=0 output_dir=%s", self.output_dir)
             return set()
@@ -130,10 +167,15 @@ class RunOutputStore:
         ids: set[str] = set()
         for result_file in self.results_dir.glob("*.json"):
             try:
-                data = json.loads(result_file.read_text(encoding="utf-8"))
-                if successful_only and (not isinstance(data, dict) or data.get("success") is not True):
+                data = json.loads(result_file.read_text(encoding="utf-8-sig"))
+                if not isinstance(data, dict):
                     continue
-                instance_id = data.get("instance_id") if isinstance(data, dict) else None
+                # A failed attempt can still leave a prediction or a manifest.
+                if agent_name is not None:
+                    _check_agent(agent_name, data.get("agent_name"))
+                if successful_only and data.get("success") is not True:
+                    continue
+                instance_id = data.get("instance_id")
                 if isinstance(instance_id, str) and instance_id:
                     ids.add(instance_id)
             except (json.JSONDecodeError, OSError, UnicodeDecodeError):
@@ -173,7 +215,7 @@ class RunOutputStore:
 
 def load_run_metadata(path: Path) -> dict[str, Any]:
     """Load run metadata JSON from disk."""
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(payload, dict):
         raise ValueError(f"Run metadata must be a JSON object: {path}")
     return payload
