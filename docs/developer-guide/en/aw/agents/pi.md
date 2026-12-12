@@ -241,6 +241,49 @@ and `closeSession` in `context`. Close every active session before updating the
 instance; remaining sessions are closed when `run` returns. `input.submit`
 continues to require `runWorker`, including after a policy update.
 
+## Check Chat Completions requests
+
+Pin Coding Agent, Agent Core and `@earendil-works/pi-ai` to 1.3.0. For a
+`runWorker` application using an `openai-completions` model, export the public
+`streamSimple` or `stream` as `awModelStream` and assign that same function to
+each session before returning it. The application supplies authentication.
+This factory example assumes an existing OpenAI Chat Completions model
+selection and an `OPENAI_API_KEY` in the worker environment.
+
+```js
+import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
+
+export const awModelStream = streamSimple;
+
+export async function createSession({ sdk, cwd }) {
+  const result = await sdk.createAgentSession({ cwd });
+  result.session.agent.getApiKey = () => process.env.OPENAI_API_KEY;
+  result.session.agent.streamFunction = awModelStream;
+  return result;
+}
+```
+
+Use the existing managed launcher or select `modelRequests: true` in
+`runPiWorker` for cooperative attachment. Compile its descriptor with
+`--profile pi-worker-model`. The ordinary and approval profiles keep their
+existing scope. A missing or mismatched sender prevents guarded work.
+A cooperative model worker refuses prompts until its Task acknowledges the
+policy, even when startup tool rules are available. After attachment, open a
+new session to submit the prompt again.
+
+Enable `model.before_request` with a Provider step supporting `observe` and
+`block`. For enforcement, require the event and use `on_error: block`.
+With `report`, a Provider error may allow the send. A denial ends the native
+stream with an error before HTTP dispatch. Each transport retry receives a
+new attempt number under the same request ID. AW passes the final model name
+and SHA-256 digest of the serialized body without sending the body or headers
+to the Provider.
+
+Coverage follows the selected session stream through the main conversation
+and tool continuations. Default model routing, custom fetch functions, HTTP
+redirects, compaction summaries, background jobs and independent model calls
+are outside this contract.
+
 ## Check user submissions
 
 Use the [Pi submission example](../../../../../src/aw/crates/aw-service/examples/aw.pi-submission.yaml)

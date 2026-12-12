@@ -520,3 +520,45 @@ fn strict_output_requires_event_seam_before_application_import() {
     assert!(!stderr.contains("business module imported"), "{stderr}");
     service.released(&fixture);
 }
+
+#[test]
+fn model_checks_require_an_explicit_verified_sender() {
+    let fixture = Fixture::new();
+    let mut document = setup(&fixture);
+    document["spec"]["providers"]["model"] = json!({
+        "protocol":"aw-provider/v1alpha2",
+        "transport":{"type":"stdio","location":"agent","argv":[fixture.python,
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pi/model-smoke.py"),
+            "--provider",fixture.root]},
+        "timeout_ms":2000,"max_output_bytes":4096,"config":{}});
+    document["spec"]["events"]["model.before_request"] = json!({
+        "enabled":true,"required":true,"steps":[{"id":"check","provider":"model",
+            "operation":"check","effects":["observe","block"],"on_error":"block"}]});
+    fs::write(
+        fixture.root.join("app.mjs"),
+        r#"
+        export function createSession() { throw Error("unexpected session"); }
+        export function runWorker() { throw Error("unexpected worker"); }
+    "#,
+    )
+    .unwrap();
+    let service = Service::start(&fixture, &document);
+    assert!(!fixture.run(launch(&fixture)).status.success());
+    for name in ["pi-agent-core", "pi-coding-agent"] {
+        let package = fixture
+            .root
+            .join("node_modules/@earendil-works")
+            .join(name)
+            .join("package.json");
+        let metadata = fs::read_to_string(&package).unwrap();
+        fs::write(package, metadata.replace("0.84.2", "1.3.0")).unwrap();
+    }
+    let output = fixture.run(launch(&fixture));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && error.contains("awModelStream"),
+        "{error}"
+    );
+    assert!(!fixture.root.join("check").exists());
+    service.released(&fixture);
+}

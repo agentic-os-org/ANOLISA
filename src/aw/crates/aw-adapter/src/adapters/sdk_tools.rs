@@ -158,7 +158,7 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
         entrypoint: Some("sdk"),
         options: Some(|_| super::pi::route_options()),
         project_after_validation: false,
-        validate: Some(super::pi::validate_approvals),
+        validate: Some(super::pi::validate_capabilities),
         budget_errors: (
             "invalid Pi event budget",
             "Pi event budget must be 1..55000 ms",

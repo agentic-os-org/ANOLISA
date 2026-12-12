@@ -28,6 +28,7 @@ const maximumRelease = release(releases?.maximum);
 if (!minimumRelease || !maximumRelease || compare(minimumRelease, maximumRelease) > 0)
   throw new Error("AW Pi capability declaration has invalid strict-output bounds");
 
+export const piModelProfile = Object.freeze({ ...piProfile, version: "worker-model/v1" });
 export const piApprovalProfile = Object.freeze({ ...piProfile, version: "worker-approvals/v1" });
 
 export function approvalRelease({ version, coreVersion }) {
@@ -50,7 +51,7 @@ export function strictOutputRelease({ version, coreVersion }) {
  * Unsupported effects stay out of the ceiling, so Service admission rejects any
  * policy that needs them instead of the worker silently dropping a Hook.
  */
-export function workerBinding({ worker, inputEnabled, strictOutput, interactive }) {
+export function workerBinding({ worker, inputEnabled, strictOutput, interactive, modelStream }) {
   const events = {
     "compact.before": ["observe"],
     "session.start": ["observe"],
@@ -65,9 +66,10 @@ export function workerBinding({ worker, inputEnabled, strictOutput, interactive 
       throw new Error("AW Pi input.submit requires the runWorker factory");
     events["input.submit"] = ["observe", "block"];
   }
+  if (modelStream) events["model.before_request"] = ["observe", "block"];
   if (interactive) events["tool.before"].push("ask");
   const capabilities = {
-    ...(interactive ? piApprovalProfile : piProfile),
+    ...(interactive ? piApprovalProfile : modelStream ? piModelProfile : piProfile),
     post_permission: true,
     events,
     ...(strictOutput

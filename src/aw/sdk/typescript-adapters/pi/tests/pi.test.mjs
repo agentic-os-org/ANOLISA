@@ -355,6 +355,16 @@ test(
       okApplication,
       "export function createSession() {}\nexport async function runWorker() {}\n",
     );
+    await compile("pi-worker-model");
+    await assert.rejects(
+      runPiWorker({ ...options, application: okApplication }),
+      (error) => error.code === "sdk_descriptor_profile_mismatch",
+    );
+    await assert.rejects(
+      runPiWorker({ ...options, application: okApplication, modelRequests: true }),
+      (error) => error.code === "pi_model_stream_mismatch",
+    );
+    await compile("pi-worker-hooks");
     const listened = [];
     const originalListen = Instance.prototype.listen;
     Instance.prototype.listen = function (opts) {

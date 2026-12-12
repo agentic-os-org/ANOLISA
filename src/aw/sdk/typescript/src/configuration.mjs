@@ -55,6 +55,7 @@ export async function loadConfiguration({
     target: document.target,
     endpoint,
     inputEnabled: document.input_enabled,
+    ...(document.model_enabled === true ? { modelEnabled: true } : {}),
     ...(document.tool_policy ? {toolPolicy: document.tool_policy} : {}),
     ...(document.observe_session_start ? { sessionStartEnabled: true } : {}),
     availability:

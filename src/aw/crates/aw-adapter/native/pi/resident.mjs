@@ -17,12 +17,15 @@ async function bounded(promise, milliseconds) {
 
 export async function runWorker(app, sdk, core, args, {
   startup = configuration(),
+  modelStream,
   createScope = () => new Scope(),
   ready = async () => {
     if (startup.resident_policy_reload) await new Scope().ready();
     publishReady(startup);
   },
 } = {}) {
+  if (!modelStream && startup.hooks.some(hook => hook.event === "model.before_request"))
+    throw new Error("AW Pi model.before_request requires an explicit awModelStream sender");
   const active = new Map();
   const closed = new WeakSet();
   let poisoned = false;
@@ -89,6 +92,9 @@ export async function runWorker(app, sdk, core, args, {
             throw new Error("AW strict Pi output requires a verified SDK pair");
         }
       }
+      const checksModel = policy.hooks.some(hook => hook.event === "model.before_request");
+      if (checksModel && !modelStream)
+        throw new Error("AW Pi model.before_request requires an explicit awModelStream sender");
       if (typeof app.run === "function" && policy.hooks.some(hook => hook.event === "input.submit"))
         throw new Error("AW Pi input.submit requires the runWorker factory");
       const result = await app.createSession({ ...options, cwd, sdk, args });
@@ -99,6 +105,8 @@ export async function runWorker(app, sdk, core, args, {
       if (poisoned) throw new Error("AW worker requires restart after failed task cleanup");
       const nativeStream = session.agent.streamFunction;
       if (typeof nativeStream !== "function") throw new Error("Pi requires its public model stream function");
+      if (checksModel && nativeStream !== modelStream)
+        throw new Error("AW Pi session must use its verified awModelStream");
       const bridge = installSessionBridge(session, cwd, scope, policy);
       scope.onFailure = () => session.agent.abort();
       const stream = bridge.model(nativeStream);
@@ -154,6 +162,9 @@ export async function runWorker(app, sdk, core, args, {
       Object.defineProperty(session, "prompt", { value: (...arguments_) => {
         const execute = async () => {
           scope.check();
+          // Startup tool selectors cannot authorize a model send before Task acknowledgement.
+          if (modelStream && scope.attached === false)
+            throw new Error("AW Pi model policy unavailable");
           if (scope.unknownPolicy && scope.inputEnabled) {
             arguments_[1]?.preflightResult?.(false);
             throw new Error("AW input policy unavailable");

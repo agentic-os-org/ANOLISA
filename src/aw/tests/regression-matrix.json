@@ -1041,6 +1041,14 @@
       "target": "aw-cli/test/claude_sdk",
       "test": "submission::submission_client_checks_and_cleanup_contracts"
     },
+    "pi-model-request": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::pi::tests::model_requests_are_scoped_to_the_model_worker"
+    },
+    "pi-model-sender": {
+      "target": "aw-cli/test/pi",
+      "test": "model_checks_require_an_explicit_verified_sender"
+    },
     "pi-submission": {
       "target": "aw-cli/test/pi",
       "test": "submission::text_submission_denial_recovers_and_preserves_session_turn_identity"
@@ -1833,6 +1841,16 @@
           "replace_result": [
             "final-replacement",
             "scope-pi-result"
+          ]
+        },
+        "model.before_request": {
+          "observe": [
+            "pi-model-request",
+            "pi-model-sender"
+          ],
+          "block": [
+            "pi-model-request",
+            "pi-model-sender"
           ]
         },
         "input.submit": {

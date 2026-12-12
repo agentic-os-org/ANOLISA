@@ -220,6 +220,7 @@ pub(crate) const PI: Profile = Profile {
         ("session.end", &["observe"]),
         ("input.submit", &["observe", "block"]),
         ("tool.before", &["observe", "block", "replace_input"]),
+        ("model.before_request", &["observe", "block"]),
         ("tool.after", &["observe", "replace_result"]),
     ],
 };
