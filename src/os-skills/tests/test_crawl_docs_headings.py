@@ -83,6 +83,14 @@ class TestCrawlDocsPostProcessHeadings(unittest.TestCase):
         )
         self.assertEqual(self.crawl_docs.post_process_markdown(doc), expected)
 
+    def test_heading_preserves_link_destination_and_title(self) -> None:
+        target = '(https://example.org/a(b)?pattern=**/*.py "keep **  here")'
+        raw = f"## **Use** [**files**]{target}  `**` **now**"
+        self.assertEqual(
+            self.crawl_docs.post_process_markdown(raw),
+            f"## Use [files]{target} `**` now",
+        )
+
     def test_heading_inline_code_keeps_literal_markers_and_spacing(self) -> None:
         cases = [
             ("## Match `**/*.log`", "## Match `**/*.log`"),
