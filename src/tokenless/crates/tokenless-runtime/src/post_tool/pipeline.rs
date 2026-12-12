@@ -18,7 +18,7 @@ use tokenless_protocol::{
 };
 
 use super::arbitration::{ArbitrationInput, Verdict, decide};
-use super::content::detect;
+use super::content::{detect, starts_with_markdown_table};
 use super::mixed;
 use super::stash_ledger::StashLedger;
 
@@ -421,6 +421,11 @@ impl PostToolPipeline {
                 lossless_fallback: None,
             }
         } else if tabular_candidate {
+            // Protect leading Markdown rows before CSV/TSV parsing interprets
+            // literal quotes as field delimiters.
+            if starts_with_markdown_table(&request.content) {
+                return passthrough(request, before_tokens, content_type);
+            }
             let outcome = TabularCompressor.compress(&request.content);
             DomainCandidate {
                 output: outcome.output,

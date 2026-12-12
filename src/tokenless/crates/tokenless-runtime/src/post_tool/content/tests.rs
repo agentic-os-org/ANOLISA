@@ -603,6 +603,30 @@ fn detects_tabular_content() {
 }
 
 #[test]
+fn markdown_table_guard_requires_adjacent_matching_rows() {
+    for input in [
+        "> | id | status |\r\n\r\n> | --- | --- |\r\n",
+        "> | id | status |\n| --- | --- |\n",
+        "| id | status |\r| --- |\r",
+    ] {
+        assert!(!starts_with_markdown_table(input), "{input:?}");
+    }
+}
+
+#[test]
+fn markdown_table_guard_uses_only_complete_rows_within_the_scan() {
+    let header = "| id | status |\r";
+    let delimiter = "| --- | --- |";
+    let padding = MAX_SCAN_BYTES - header.len() - delimiter.len();
+
+    assert!(starts_with_markdown_table(&format!("{header}{delimiter}")));
+    let complete = format!("{header}{delimiter}{}\rnext", " ".repeat(padding - 1));
+    assert!(starts_with_markdown_table(&complete));
+    let truncated = format!("{header}{delimiter}{} unexpected", " ".repeat(padding));
+    assert!(!starts_with_markdown_table(&truncated));
+}
+
+#[test]
 fn detects_markdown_table_with_inline_backticks_in_first_cell() {
     let table = "| a | b |\n|---|---|\n| 1 | 2 |\n";
     assert_eq!(

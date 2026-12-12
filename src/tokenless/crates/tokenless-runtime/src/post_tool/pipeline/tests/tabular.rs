@@ -34,6 +34,61 @@ fn tabular_pipeline_preserves_all_rows_without_storing_originals() {
 }
 
 #[test]
+fn tab_padded_markdown_tables_keep_their_literal_cell_quotes() {
+    for (prefix, bom, line_ending, rows) in [
+        ("", "", "\n", 64),
+        ("", "\u{feff}", "\r\n", 64),
+        ("", "", "\n", 240),
+        ("    ", "", "\n", 64),
+        ("\t", "", "\n", 64),
+        ("> ", "", "\n", 64),
+        ("> > ", "", "\r\n", 64),
+        ("", "", "\r", 64),
+    ] {
+        let mut input = format!(
+            "{bom}{prefix}|\t\"check\"\t|\t\"message\"\t|{line_ending}{prefix}|\t:-------\t|\t-------:\t|{line_ending}"
+        );
+        for row in 0..rows {
+            input.push_str(&format!(
+                "{prefix}|\t\"{row:03}\"\t|\t\"result {row}\"\t|{line_ending}"
+            ));
+        }
+
+        let run = PostToolPipeline::run(&request(&input), &build_log_config(), None);
+        assert_eq!(run.response.content_type, Some(ContentType::Tabular));
+        assert_eq!(
+            run.response.disposition,
+            Disposition::Passthrough,
+            "{rows} rows with prefix {prefix:?} and line ending {line_ending:?}"
+        );
+        assert_eq!(run.response.output, input);
+        assert!(run.response.applied_operations.is_empty());
+        assert!(run.response.stash_keys.is_empty());
+        assert_eq!(run.response.before_tokens, run.response.after_tokens);
+    }
+}
+
+#[test]
+fn tsv_fields_with_literal_pipes_still_compact() {
+    let input = format!(
+        "\"id\"\t\"status | detail\"\r\n{}",
+        (0..64)
+            .map(|i| format!("\"{i:03}\"\t\"| ready {i} |\"\r\n"))
+            .collect::<String>()
+    );
+    let expected = input.replace('"', "").replace("\r\n", "\n");
+    let run = PostToolPipeline::run(&request(&input), &build_log_config(), None);
+
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::Tabular));
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::TabularCompaction]
+    );
+    assert_eq!(run.response.output, expected.trim_end_matches('\n'));
+}
+
+#[test]
 fn rectangular_source_and_prose_never_lose_lines() {
     for origin in [ContentOrigin::CommandOutput, ContentOrigin::ApiResponse] {
         for template in [
