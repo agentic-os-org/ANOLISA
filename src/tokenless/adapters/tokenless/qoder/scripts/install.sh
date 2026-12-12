@@ -10,10 +10,24 @@ PLUGIN_DIR="$ADAPTER_DIR/qoder"
 PLUGIN_JSON="$PLUGIN_DIR/.qoder-plugin/plugin.json"
 
 find_qodercli() {
-    local versioned_glob latest_versioned candidate
-    versioned_glob="$HOME/.qoder/bin/qodercli/qodercli-${ANOLISA_QODER_VERSION:-*}"
-    # shellcheck disable=SC2086 # Intentional version glob expansion.
-    latest_versioned="$(ls -d $versioned_glob 2>/dev/null | sort -V | tail -1 || true)"
+    local latest_versioned candidate versioned_bin
+    local -a versioned_bins=()
+    if [ -n "${ANOLISA_QODER_VERSION:-}" ]; then
+        versioned_bin="$HOME/.qoder/bin/qodercli/qodercli-$ANOLISA_QODER_VERSION"
+        if [ -f "$versioned_bin" ] && [ -x "$versioned_bin" ]; then
+            versioned_bins+=("$versioned_bin")
+        fi
+    else
+        for versioned_bin in "$HOME/.qoder/bin/qodercli/qodercli-"*; do
+            if [ -f "$versioned_bin" ] && [ -x "$versioned_bin" ]; then
+                versioned_bins+=("$versioned_bin")
+            fi
+        done
+    fi
+    latest_versioned=""
+    if [ ${#versioned_bins[@]} -gt 0 ]; then
+        latest_versioned="$(printf '%s\n' "${versioned_bins[@]}" | sort -V | tail -1)"
+    fi
 
     for candidate in "$latest_versioned" \
                      "$HOME/.qoder/bin/qodercli/qodercli" \

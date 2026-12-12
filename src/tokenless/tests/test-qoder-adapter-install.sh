@@ -343,6 +343,32 @@ else
     fail "real uninstall stopped working after the dry-run coverage"
 fi
 
+# A version-managed qodercli under a HOME containing spaces must still be
+# found: the version glob must not be word-split by the shell.
+SPACE_HOME="$SANDBOX/home with space"
+SPACE_CLI="$SPACE_HOME/.qoder/bin/qodercli/qodercli-1.2.3"
+mkdir -p "$(dirname "$SPACE_CLI")"
+cp "$QODERCLI" "$SPACE_CLI"
+chmod +x "$SPACE_CLI"
+
+if HOME="$SPACE_HOME" ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" bash "$DETECT_SH" >/dev/null 2>&1; then
+    pass "detect finds a versioned qodercli under a HOME containing spaces"
+else
+    fail "detect missed a versioned qodercli under a HOME containing spaces"
+fi
+
+if HOME="$SPACE_HOME" ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" bash "$INSTALL_SH" >/dev/null 2>&1; then
+    pass "install finds a versioned qodercli under a HOME containing spaces"
+else
+    fail "install missed a versioned qodercli under a HOME containing spaces"
+fi
+
+if HOME="$SPACE_HOME" ANOLISA_ADAPTER_DIR="$ADAPTER_DIR" bash "$UNINSTALL_SH" >/dev/null 2>&1; then
+    pass "uninstall finds a versioned qodercli under a HOME containing spaces"
+else
+    fail "uninstall missed a versioned qodercli under a HOME containing spaces"
+fi
+
 echo ""
 echo "Qoder adapter tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
