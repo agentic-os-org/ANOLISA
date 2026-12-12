@@ -1344,6 +1344,8 @@ def cached_operator_has_write_scope(args):
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
+    if not isinstance(data, dict):
+        return False
 
     scopes = []
     if isinstance(data.get("tokens"), dict):
@@ -1353,6 +1355,14 @@ def cached_operator_has_write_scope(args):
     elif data.get("role") == "operator" and isinstance(data.get("scopes"), list):
         scopes = data["scopes"]
     return has_write_scope(scopes)
+
+
+def _backup_and_remove_device_auth(path, raw, label):
+    backup = path.with_name(path.name + ".bak")
+    # The unreadable-but-retained bytes still carry the operator tokens.
+    write_private_bytes(backup, raw)
+    path.unlink()
+    print(f"  cleared {label} cached device auth: {path}")
 
 
 def clear_cached_operator_device_auth(args):
@@ -1366,11 +1376,10 @@ def clear_cached_operator_device_auth(args):
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        backup = path.with_name(path.name + ".bak")
-        # The unreadable-but-retained bytes still carry the operator tokens.
-        write_private_bytes(backup, raw)
-        path.unlink()
-        print(f"  cleared unreadable cached device auth: {path}")
+        _backup_and_remove_device_auth(path, raw, "unreadable")
+        return
+    if not isinstance(data, dict):
+        _backup_and_remove_device_auth(path, raw, "malformed")
         return
 
     changed = False
