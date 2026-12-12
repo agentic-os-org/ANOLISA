@@ -299,6 +299,7 @@ test-integration: test-hook-parity test-claude-code-detect test-stale-helper-cle
                   test-detect-scripts
 	@echo "==> Testing hook integration (Python)..."
 	python3 tests/run-parallel.py -- \
+		'python3 tests/test_codex_detect.py' \
 		'python3 tests/test_codex_response_diagnostics.py' \
 		'python3 tests/test_codex_rewrite_hook.py' \
 		'python3 tests/test_hermes_lifecycle.py' \
