@@ -59,6 +59,11 @@ fi
 
 if [ -f "$PLUGIN_SRC/qwen-extension.json" ]; then
     field "qwen-extension.json"   "present"
+elif [ -f "$PLUGIN_SRC/qwen-extension.json.in" ]; then
+    # install.sh stamps the manifest from this template, so an unstamped
+    # checkout is installable rather than blocked by a missing prerequisite.
+    field "qwen-extension.json"   "missing (run: make stamp-adapter-templates)"
+    note_install_missing "qwen-extension.json"
 else
     field "qwen-extension.json"   "missing"
     note_prereq_missing "qwen-extension.json"
