@@ -462,6 +462,8 @@ fn is_credential_required_path(method: &actix_web::http::Method, path: &str) -> 
                 || path
                     .strip_prefix("/api/tokenless/records/")
                     .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+                || path == "/api/security"
+                || path.starts_with("/api/security/")
         }
         actix_web::http::Method::DELETE => path
             .strip_prefix("/api/enforcement/bindings/")

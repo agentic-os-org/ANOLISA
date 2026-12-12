@@ -855,7 +855,12 @@ fn parse_security_query_value(key: &str, raw_value: &str) -> Result<Value, HttpR
         "include_details" | "include_security" => parse_bool(raw_value)
             .map(Value::Bool)
             .ok_or_else(|| bad_request_response(format!("{key} must be a boolean"))),
-        _ => Ok(Value::String(raw_value.to_string())),
+        "event_type" | "category" | "result" | "verdict" | "trace_id" | "session_id" | "run_id"
+        | "call_id" | "tool_call_id" | "workspace_id" | "group_by" | "agent_id" | "agent_name"
+        | "source" => Ok(Value::String(raw_value.to_string())),
+        _ => Err(bad_request_response(format!(
+            "unsupported security query parameter: {key}"
+        ))),
     }
 }
 
@@ -1179,6 +1184,24 @@ mod tests {
             body["error"]["message"]
                 .as_str()
                 .is_some_and(|message| message.contains("include_security"))
+        );
+    }
+
+    #[actix_web::test]
+    async fn query_to_params_rejects_unknown_security_query_keys() {
+        let query = web::Query(HashMap::from([(
+            "unexpected_param".to_string(),
+            "value".to_string(),
+        )]));
+
+        let response = query_to_params(&query).expect_err("unknown query key should fail");
+        let body = response_json(response).await;
+
+        assert_eq!(body["error"]["code"], "bad_request");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("unexpected_param"))
         );
     }
 
