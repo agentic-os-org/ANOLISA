@@ -144,17 +144,18 @@ pub fn memory_export(svc: &MemoryService, filter: &ExportFilter) -> Result<Strin
     let mut tasks = Vec::new();
     let mut stats = ExportStats::default();
 
-    let meta_dir = svc.mount.meta_dir.clone();
-    let tasks_dir = svc.mount.root.join("tasks");
-
     for entry in WalkDir::new(&svc.mount.root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| {
-            // Prune excluded subtrees before descent so their I/O failures
-            // cannot prevent exporting the requested memories.
-            !e.path().starts_with(&meta_dir)
-                && (filter.include_tasks || !e.path().starts_with(&tasks_dir))
+        .filter_entry(|entry| {
+            // Match the importer's first-segment rule before descending.
+            // Nested names such as notes/.git/ are ordinary user paths.
+            if entry.depth() != 1 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            !crate::ns::is_reserved_first_segment(&name)
+                && (filter.include_tasks || name != "tasks")
         })
     {
         let entry = entry.map_err(|e| {

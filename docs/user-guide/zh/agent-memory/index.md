@@ -438,6 +438,8 @@ allow/deny 修复。所有在运行时读取授权的校验（采集与整合一
 
 Rust API 调用者使用 `ExportFilter.include_tasks = false` 时，会在遍历或读取前排除 `tasks/` 子树，因此不可读的任务目录或文件不会阻止所请求的导出。MCP `mem_export` 工具包含任务，并继续报告这些任务的读取或遍历错误。
 
+`mem_export` 和覆盖导入前的自动备份会在遍历前跳过存储根目录下的保留项，包括 `.anolisa` 和以 `.git` 开头的名称，但以 `.github` 开头的名称除外。`.github/template.md` 和 `notes/.git/keep.md` 等文件仍可导出。如果需要迁移保留位置中的笔记，请先将笔记复制到 `notes/` 目录。
+
 `mem_import` 会在 `overwrite` 清空已有 Markdown 文件之前检查记忆和任务路径。
 空路径、非 Markdown 路径、重复路径、绝对路径、遍历路径、保留路径及符号链接路径
 会使本次导入跳过整库清空。合法条目仍逐项导入，也会替换同路径文件；非法条目列入
