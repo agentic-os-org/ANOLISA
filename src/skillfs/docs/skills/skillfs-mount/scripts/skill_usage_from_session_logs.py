@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+from codecs import BOM_UTF8
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,7 +53,7 @@ def get_workspace_from_session(session_file: Path) -> str | None:
         with open(session_file, "rb") as f:
             first_line = f.readline()
             if first_line.strip():
-                data = json.loads(first_line.decode("utf-8"))
+                data = json.loads(first_line.decode("utf-8-sig"))
                 cwd = data.get("cwd", "")
                 if isinstance(cwd, str) and cwd:
                     return cwd
@@ -255,7 +256,9 @@ def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
     try:
         # Decode each physical line separately so corrupt bytes cannot abort the file.
         with open(session_file, "rb") as f:
-            for line in f:
+            for index, line in enumerate(f):
+                if index == 0 and line.startswith(BOM_UTF8):
+                    line = line[len(BOM_UTF8) :]
                 if not line.strip():
                     continue
                 try:

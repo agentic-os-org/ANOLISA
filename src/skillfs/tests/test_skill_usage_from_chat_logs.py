@@ -98,6 +98,30 @@ class TestMalformedEntries(ChatLogsTestCase):
         self.assertIn("after: 1", proc.stdout)
         self.assertNotIn("bad:", proc.stdout)
 
+    def test_bom_only_at_file_start(self):
+        first = event([skill_call("first")])
+        last = event([skill_call("last")])
+        args = ("--all-tools",)
+        self.write_log([first, last])
+        plain = self.run_cli(*args)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertIn("first: 1", plain.stdout)
+        self.assertIn("last: 1", plain.stdout)
+        self.write_log(["\ufeff" + first, "\ufeff" + last, last])
+        marked = self.run_cli(*args)
+        self.assertEqual(marked.returncode, 0, marked.stderr)
+        self.assertEqual(marked.stdout, plain.stdout)
+
+    def test_bom_after_leading_space_is_not_a_file_signature(self) -> None:
+        self.write_log([
+            " \ufeff" + event([skill_call("invalid")]),
+            event([skill_call("after")]),
+        ])
+        proc = self.run_cli("--all-tools")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("invalid: 1", proc.stdout)
+        self.assertIn("after: 1", proc.stdout)
+
     def test_empty_function_call_is_not_an_unnamed_tool(self):
         self.write_log(
             [

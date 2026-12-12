@@ -17,6 +17,7 @@ import glob
 import json
 import os
 import sys
+from codecs import BOM_UTF8
 from collections import Counter
 from pathlib import Path
 
@@ -30,7 +31,9 @@ def parse_function_calls(file_path):
     """Yield (tool_name, skill_name_or_None, timestamp) from a chat log."""
     # Decode each physical line separately so corrupt bytes cannot abort the file.
     with open(file_path, "rb") as f:
-        for line in f:
+        for index, line in enumerate(f):
+            if index == 0 and line.startswith(BOM_UTF8):
+                line = line[len(BOM_UTF8) :]
             line = line.strip()
             if not line:
                 continue

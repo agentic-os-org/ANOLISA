@@ -79,6 +79,27 @@ class SessionLogsTestCase(unittest.TestCase):
 
 
 class TestSessionLogDiscovery(SessionLogsTestCase):
+    def test_bom_only_at_file_start(self):
+        first = tool_call("cat /skills/first/SKILL.md")
+        last = tool_call("cat /skills/last/SKILL.md")
+        args = ("--mode", "date")
+        self.write_log([first, last])
+        plain = self.run_cli(*args)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertIn("first: 1", plain.stdout)
+        self.assertIn("last: 1", plain.stdout)
+        self.write_log(["\ufeff" + first, "\ufeff" + last, last])
+        marked = self.run_cli(*args)
+        self.assertEqual(marked.returncode, 0, marked.stderr)
+        self.assertEqual(marked.stdout, plain.stdout)
+
+    def test_bom_workspace_header(self):
+        import runpy
+
+        reader = runpy.run_path(str(SCRIPT))
+        self.write_log(["\ufeff" + json.dumps({"cwd": "/example"})])
+        self.assertEqual(reader["get_workspace_from_session"](self.log), "/example")
+
     def test_non_regular_entries_are_skipped(self):
         self.write_log([tool_call("cat /skills/web/SKILL.md")])
         os.mkfifo(self.log.with_name("pipe.jsonl"))
