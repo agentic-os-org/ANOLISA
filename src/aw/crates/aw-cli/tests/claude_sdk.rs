@@ -52,7 +52,9 @@ fn final_factory_rejects_uncovered_delivery_paths() {
         .arg("-B")
         .arg(root.join("tests/fixtures/claude-sdk/final_contract.py"))
         .arg(root.join("../aw-adapter/native/claude-sdk"));
-    let output = fixture.run(command);
+    // One process exercises all three modes up to the 1,024-record limit.
+    let output = support::Process::spawn(&fixture, command)
+        .finish_with_timeout(std::time::Duration::from_secs(45));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success() && stderr.contains("Ran 5 tests") && stderr.contains("\nOK\n"),
