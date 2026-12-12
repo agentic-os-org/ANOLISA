@@ -14,6 +14,7 @@
 //! legacy file keep reading (and re-migrating) the v4 bytes forever.
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anolisa_platform::fs_layout::{FsLayout, InstallMode as LayoutInstallMode};
@@ -389,12 +390,29 @@ impl StateStore {
         if backup.exists() {
             return Ok(()); // first backup wins — it holds the original bytes
         }
-        fs::copy(path, &backup)
-            .map(|_| ())
-            .map_err(|source| StateError::Io {
-                path: backup,
-                source,
-            })
+        let result = (|| -> io::Result<()> {
+            let directory = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+            staged.write_all(content.as_bytes())?;
+            staged
+                .as_file()
+                .set_permissions(fs::metadata(path)?.permissions())?;
+            staged.as_file().sync_all()?;
+            // A final backup name must never identify a partial copy. Keep
+            // the original first-backup-wins rule if another save published it.
+            match staged.persist_noclobber(&backup) {
+                Ok(_) => Ok(()),
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                Err(error) => Err(error.error),
+            }
+        })();
+        result.map_err(|source| StateError::Io {
+            path: backup,
+            source,
+        })
     }
 
     /// Active installation for `(kind, name)`, if any.
