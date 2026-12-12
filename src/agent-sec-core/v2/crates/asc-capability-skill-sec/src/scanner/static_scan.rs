@@ -120,13 +120,8 @@ pub(super) fn scan(
                 continue;
             }
         };
-        if raw.contains(&0) {
-            continue;
-        }
-        match String::from_utf8(raw) {
-            Ok(text) => files.push(TextFile { path: entry.path.clone(), is_code: is_code(&entry.path, &text), text }),
-            Err(_) => findings.push(item("file-decode-error", "medium", "File is not valid UTF-8 text and could not be scanned.", Some(&entry.path), None,
-                json!({"category":"scanner_error","title":"File decode error","remediation":"Store text-like Skill files as UTF-8 text."}))),
+        if let Some(file) = decode_text_file(&entry.path, raw, &mut findings) {
+            files.push(file);
         }
     }
     for rule in &rules {
@@ -172,6 +167,44 @@ pub(super) fn scan(
     }
     network(&metadata, &files, &mut findings, deadline)?;
     Ok(findings)
+}
+
+fn decode_text_file(path: &str, raw: Vec<u8>, findings: &mut Vec<Finding>) -> Option<TextFile> {
+    if raw.contains(&0) {
+        findings.push(item(
+            "file-decode-error",
+            "high",
+            "Expected a text file, but it contains NUL bytes and could not be scanned.",
+            Some(path),
+            None,
+            json!({
+                "category": "scanner_error",
+                "title": "File decode error",
+                "remediation": "Store text-like Skill files as UTF-8 text without NUL bytes.",
+            }),
+        ));
+        return None;
+    }
+    let Ok(text) = String::from_utf8(raw) else {
+        findings.push(item(
+            "file-decode-error",
+            "medium",
+            "File is not valid UTF-8 text and could not be scanned.",
+            Some(path),
+            None,
+            json!({
+                "category": "scanner_error",
+                "title": "File decode error",
+                "remediation": "Store text-like Skill files as UTF-8 text.",
+            }),
+        ));
+        return None;
+    };
+    Some(TextFile {
+        path: path.to_owned(),
+        is_code: is_code(path, &text),
+        text,
+    })
 }
 
 fn load_rules() -> Result<Vec<Rule>, SkillSecError> {

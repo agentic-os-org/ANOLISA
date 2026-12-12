@@ -230,6 +230,8 @@ agent-sec-cli skillsec status --verbose
 可用 `scan --scanners code-scanner,static-scanner` 显式选择。内容变化时创建新版本；
 内容不变时补齐缺少的扫描结果。`scan --force` 可替换相同内容的扫描结果，不凭空增加内容版本。
 
+若纳入文本扫描的文件含 NUL 字节，`analyze` 会报告覆盖不完整，`scan` 会为该文件记录拒绝发现项。
+
 完整性状态共有六种：
 
 | 状态 | 含义 |
