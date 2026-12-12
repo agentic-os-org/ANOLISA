@@ -88,9 +88,15 @@ def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
 
 
 def _iter_selected_trace_files(trace_files: list[Path]) -> Iterator[tuple[str, Path]]:
-    """Yield explicitly selected trace files."""
+    """Count a selected path once per instance, even across overlapping selections."""
+    seen: set[tuple[str, Path]] = set()
     for trace_file in sorted(trace_files):
-        yield trace_file.parent.name, trace_file
+        instance_id = trace_file.absolute().parent.name
+        key = (instance_id, trace_file.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        yield instance_id, trace_file
 
 
 def _json_counter_value(value: Any) -> str:
