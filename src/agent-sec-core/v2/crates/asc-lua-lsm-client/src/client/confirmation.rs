@@ -19,6 +19,9 @@ pub(super) struct Confirmation {
     #[serde(rename = "active")]
     pub(super) initialized: bool,
     pub(super) instance: String,
+    // Absent in receipts written before template revisions were recorded.
+    #[serde(default)]
+    pub(super) template: Option<u32>,
 }
 
 pub(super) fn valid_instance(value: &str) -> bool {
