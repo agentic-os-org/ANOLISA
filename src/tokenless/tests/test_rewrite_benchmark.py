@@ -250,6 +250,60 @@ class RewriteBenchmarkTest(unittest.TestCase):
                     )
 
 
+@unittest.skipUnless(os.name == "posix", "POSIX executable lookup required")
+class BenchmarkHookPathTest(unittest.TestCase):
+    def setUp(self) -> None:
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        self.root = Path(fixture.name).resolve()
+        self.tools = self.root / "hook tools"
+        self.tools.mkdir()
+        for name in ("bash", "python3"):
+            self.make_executable(self.tools / name)
+        self.variants = {label: self.root / label for label in ("before", "after")}
+        for plugin in self.variants.values():
+            (plugin / "bin").mkdir(parents=True)
+            self.make_executable(plugin / "bin/tokenless")
+
+    def make_executable(self, path: Path) -> None:
+        path.write_text("#!/bin/sh\nexit 0\n")
+        path.chmod(0o755)
+
+    def test_reports_python_selected_from_benchmark_cwd(self) -> None:
+        version = subprocess.CompletedProcess([], 0, "tokenless fixture\n", "")
+        with (
+            patch.dict(os.environ, {"PATH": self.tools.name}),
+            patch.object(bench, "CASES", {}),
+            patch.object(bench, "run_process", return_value=(0, version)) as run,
+        ):
+            report = bench.benchmark(self.variants, self.root, 1, 0, 1)
+
+        self.assertEqual(report["hook_python"], str(self.tools / "python3"))
+        run.assert_called()
+        for call in run.call_args_list:
+            path = call.args[2]["PATH"]
+            self.assertEqual(shutil.which("python3", path=path), str(self.tools / "python3"))
+
+    def test_rejects_staged_hook_executables_before_running_processes(self) -> None:
+        for name in ("dirname", "uname"):
+            self.make_executable(self.tools / name)
+
+        for name in ("bash", "python3", "dirname", "uname"):
+            with self.subTest(name=name):
+                staged = self.variants["after"] / "bin" / name
+                self.make_executable(staged)
+                try:
+                    with (
+                        patch.dict(os.environ, {"PATH": str(self.tools)}),
+                        patch.object(bench, "run_process") as run,
+                        self.assertRaisesRegex(ValueError, f"after: staged bin selects {name}"),
+                    ):
+                        bench.benchmark(self.variants, self.root, 1, 0, 1)
+                    run.assert_not_called()
+                finally:
+                    staged.unlink()
+
+
 @unittest.skipUnless(os.name == "posix" and BINARY.is_file(), "POSIX Core required")
 class BenchmarkStateIsolationTest(unittest.TestCase):
     def stage_plugin(self, tree: Path) -> Path:
