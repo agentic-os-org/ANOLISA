@@ -4,7 +4,7 @@ export function validateRoutes(config) {
     throw new Error("AW hooks must be an array");
   for (const hook of config.hooks) {
     if (
-      !["compact.before", "session.start", "input.submit", "tool.before", "tool.after", "turn.stop", "session.end"].includes(hook.event) ||
+      !["compact.before", "compact.after", "session.start", "input.submit", "tool.before", "tool.after", "turn.stop", "session.end"].includes(hook.event) ||
       typeof hook.step !== "string" ||
       !hook.step ||
       !["report", "block", "withhold_result"].includes(hook.on_error) ||

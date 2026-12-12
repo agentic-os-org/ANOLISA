@@ -39,7 +39,7 @@ if method == "describe":
         {"name": operation, "events": ["tool.before", "tool.after"], "effects": ["observe", "block"]}
         for operation in ["check", "second", "record"]
     ]
-    reply["operations"].append({"name": "compact", "events": ["compact.before"], "effects": ["observe"]})
+    reply["operations"].append({"name": "compact", "events": ["compact.before", "compact.after"], "effects": ["observe"]})
 elif method == "validate_config" and request["config"].get("reject"):
     reply["status"] = "error"
     reply["error_code"] = "fixture.configuration_rejected"

@@ -534,6 +534,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   agent[installed] = true;
   const lifecycle = {
     "compact.before": config.hooks.filter(hook => hook.event === "compact.before"),
+    "compact.after": config.hooks.filter(hook => hook.event === "compact.after"),
     "session.start": config.hooks.filter(hook => hook.event === "session.start"),
     "turn.stop": config.hooks.filter(hook => hook.event === "turn.stop"),
     "session.end": config.hooks.filter(hook => hook.event === "session.end"),
@@ -557,7 +558,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       }
     }
   }
-  const restoreCompact = observeCompaction(session, lifecycle["compact.before"], observeLifecycle);
+  const restoreCompact = observeCompaction(session, lifecycle, observeLifecycle);
   // Immediate abort and native errors may skip afterToolCall; the completion event still closes state.
   const unsubscribe = agent.subscribe((event) => {
     if (event.type === "tool_execution_end") {

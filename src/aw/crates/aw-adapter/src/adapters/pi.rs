@@ -198,6 +198,13 @@ pub(super) fn validate_approvals(caps: &Capabilities) -> Result<()> {
     Ok(())
 }
 
+fn releases() -> &'static Value {
+    static RELEASES: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../native/pi/capabilities.json")).unwrap_or_default()
+    });
+    &RELEASES
+}
+
 fn strict_output_release(sdk: &str, core: &str) -> bool {
     if sdk != core {
         return false;
@@ -210,11 +217,7 @@ fn strict_output_release(sdk: &str, core: &str) -> bool {
     }
     // Bound admission to published releases covered by native acceptance. Managed
     // launch and the SDK worker read the same range; extending it is a data change.
-    let Ok(range) =
-        serde_json::from_str::<Value>(include_str!("../../native/pi/capabilities.json"))
-    else {
-        return false;
-    };
+    let range = releases();
     let bound = |name: &str| {
         range["strict_output_releases"][name]
             .as_str()
@@ -230,6 +233,13 @@ impl PreparedLaunch for Prepared {
     fn capabilities(&self) -> Capabilities {
         let mut capabilities =
             super::super::adapter::catalog::PI.capabilities(&self.version, "sdk");
+        if self.version != self.core_version
+            || !releases()["compact_after_releases"]
+                .as_array()
+                .is_some_and(|versions| versions.iter().any(|version| version == &self.version))
+        {
+            capabilities.events.remove("compact.after");
+        }
         if self.strict_output {
             capabilities
                 .failure_actions
@@ -336,6 +346,7 @@ pub(crate) const fn route_options() -> aw_core::routes::RouteOptions<'static> {
     aw_core::routes::RouteOptions {
         events: &[
             "compact.before",
+            "compact.after",
             "session.start",
             "input.submit",
             "tool.before",
@@ -415,6 +426,15 @@ mod tests {
         let value = Pi.normalize(&binding, "compact.before", &compact).unwrap();
         assert_eq!(value["compaction"], compact["compaction"]);
         assert_eq!(value["native"], json!({}));
+        let mut after = compact;
+        after["event"] = json!("compact.after");
+        assert!(Pi.normalize(&binding, "compact.after", &after).is_err());
+        after["compaction"]["context_revision"] = json!("revision");
+        let value = Pi.normalize(&binding, "compact.after", &after).unwrap();
+        assert_eq!(value["compaction"], after["compaction"]);
+        assert_eq!(value["native"], json!({}));
+        after["compaction_context"] = json!({"messages":[]});
+        assert!(Pi.normalize(&binding, "compact.after", &after).is_err());
         for (event, reason) in [
             ("session.start", Value::Null),
             ("turn.stop", json!("aborted")),

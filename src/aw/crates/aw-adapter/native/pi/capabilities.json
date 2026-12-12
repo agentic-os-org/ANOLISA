@@ -1,4 +1,5 @@
 {
+  "compact_after_releases": ["1.3.0"],
   "approval_releases": ["0.84.2", "1.3.0", "1.5.2"],
   "strict_output_releases": {
     "minimum": "0.84.2",

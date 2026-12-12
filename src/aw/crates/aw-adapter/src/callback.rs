@@ -40,7 +40,7 @@ pub fn supports_event_close(adapter: &str) -> bool {
 pub fn lifecycle(event: &str) -> bool {
     matches!(
         event,
-        "compact.before" | "session.start" | "turn.stop" | "session.end"
+        "compact.before" | "compact.after" | "session.start" | "turn.stop" | "session.end"
     )
 }
 

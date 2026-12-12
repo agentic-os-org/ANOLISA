@@ -12,7 +12,11 @@ export const piProfile = Object.freeze({
 
 // Managed launch reads the same declaration, so both entry modes admit the
 // same verified releases and extending acceptance needs no code change.
-const { strict_output_releases: releases, approval_releases: approvalReleases } = JSON.parse(
+const {
+  strict_output_releases: releases,
+  approval_releases: approvalReleases,
+  compact_after_releases: compactAfterReleases,
+} = JSON.parse(
   readFileSync(new URL("./capabilities.json", import.meta.url), "utf8"),
 );
 const release = (text) => {
@@ -50,7 +54,7 @@ export function strictOutputRelease({ version, coreVersion }) {
  * Unsupported effects stay out of the ceiling, so Service admission rejects any
  * policy that needs them instead of the worker silently dropping a Hook.
  */
-export function workerBinding({ worker, inputEnabled, strictOutput, interactive }) {
+export function workerBinding({ worker, inputEnabled, strictOutput, interactive, installed }) {
   const events = {
     "compact.before": ["observe"],
     "session.start": ["observe"],
@@ -59,6 +63,8 @@ export function workerBinding({ worker, inputEnabled, strictOutput, interactive 
     "tool.before": ["observe", "block", "replace_input"],
     "tool.after": ["observe", "replace_result"],
   };
+  if (installed && installed.version === installed.coreVersion && compactAfterReleases.includes(installed.version))
+    events["compact.after"] = ["observe"];
   if (inputEnabled) {
     // Input capture wraps the runWorker factory; a run-only worker has no seam.
     if (typeof worker.run === "function")

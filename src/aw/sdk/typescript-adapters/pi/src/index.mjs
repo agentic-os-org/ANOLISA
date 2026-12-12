@@ -69,6 +69,7 @@ export async function runPiWorker({
   );
   const binding = workerBinding({
     worker,
+    installed,
     inputEnabled: configured.inputEnabled,
     interactive: Boolean(onApprovalRequested),
     strictOutput,
