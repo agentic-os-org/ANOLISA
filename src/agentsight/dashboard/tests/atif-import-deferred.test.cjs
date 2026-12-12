@@ -147,8 +147,16 @@ const atifDoc = (sessionId) => ({
   steps: [],
 });
 
+class SnapshotApiError extends Error {
+  constructor(status) {
+    super('Snapshot request failed');
+    this.status = status;
+  }
+}
+
 function renderViewerPage() {
   const snapshotRequests = [];
+  const probes = [];
   const { calls, stubs } = deferredFetchStubs([
     'fetchAtifBySession',
     'fetchAtifByConversation',
@@ -170,9 +178,12 @@ function renderViewerPage() {
     },
     '../utils/roundModel': roundModel,
     '../utils/savings': savingsModule,
-    '../utils/apiClient': { ...stubs },
+    '../utils/apiClient': { ...stubs, ApiRequestError: SnapshotApiError },
     '../utils/wsCkpt': {
-      fetchWorkspaceSnapshots: (kind, id, signal) => new Promise((resolve) => snapshotRequests.push({ kind, id, signal, resolve })),
+      fetchWorkspaceSnapshots: (kind, id, signal) => new Promise((resolve, reject) => {
+        snapshotRequests.push({ kind, id, signal, resolve, reject });
+      }),
+      canUnlockWorkspaceSnapshots: async (...args) => { probes.push(args); return false; },
       snapshotsMatchDocument: (batch, doc) => JSON.stringify(batch.trajectory.steps) === JSON.stringify(doc.steps),
     },
     '../components/WorkspaceSnapshotDialog': componentStub('WorkspaceSnapshotDialog'),
@@ -197,7 +208,7 @@ function renderViewerPage() {
   assert.equal(typeof driver.slots[14].value.current, 'number',
     'slot 14 must be the load request-id ref');
   return {
-    calls, driver, rendered, urlParams, snapshotRequests,
+    calls, driver, rendered, urlParams, snapshotRequests, probes,
     render: () => driver.render(page),
     handleLoad: rendered.callbacks[3],
     handleFileImport: rendered.callbacks[4],
@@ -390,6 +401,86 @@ const snapshotBatch = (doc, id) => ({
 });
 const loadedSnapshotBatch = (driver) => driver.slots.find((slot) => slot?.value?.scope?.ws_id === 'ws-1'
   && slot.value.step_snapshots)?.value;
+
+async function requestSnapshots(ctx, id) {
+  const doc = atifDoc(id);
+  const pending = ctx.handleLoad('conversation', id);
+  ctx.calls.fetchAtifByConversation.at(-1).resolve(doc);
+  await pending;
+  return { ...ctx.snapshotRequests.at(-1), trajectory: doc };
+}
+
+function viewerText(ctx) {
+  const text = (node) => {
+    if (typeof node === 'string') return node;
+    if (Array.isArray(node)) return node.map(text).join(' ');
+    return node?.children ? text(node.children) : '';
+  };
+  return text(ctx.render().element);
+}
+
+test('snapshot availability distinguishes missing bindings, missing service and empty associations', async () => {
+  const ctx = renderViewerPage();
+  for (const [reason, key] of [
+    ['workspace_unresolved', 'snapshot.unresolved'],
+    ['ws_ckpt_incompatible', 'snapshot.incompatible'],
+  ]) {
+    const { resolve, trajectory } = await requestSnapshots(ctx, reason);
+    resolve({ trajectory, scope: null, reason, step_snapshots: {} });
+    await settle();
+    assert.ok(viewerText(ctx).includes(key));
+    assert.doesNotMatch(viewerText(ctx), /snapshot\.workspace/);
+  }
+
+  const empty = await requestSnapshots(ctx, 'empty');
+  assert.doesNotMatch(viewerText(ctx), /snapshot\./);
+  empty.resolve({ ...snapshotBatch(empty.trajectory, 'unused'), step_snapshots: {} });
+  await settle();
+  // The workspace contains a snapshot but none are associated with this trajectory.
+  assert.match(viewerText(ctx), /snapshot\.noMatches/);
+  assert.match(viewerText(ctx), /snapshot\.workspace/);
+
+  const populated = await requestSnapshots(ctx, 'populated');
+  populated.resolve(snapshotBatch(populated.trajectory, 'snap'));
+  await settle();
+  assert.doesNotMatch(viewerText(ctx), /snapshot\.noMatches/);
+  assert.match(viewerText(ctx), /snapshot\.workspace/);
+});
+
+test('only a current snapshot list failure reports an error on the trajectory', async () => {
+  const ctx = renderViewerPage();
+  const stale = await requestSnapshots(ctx, 'stale');
+  const failed = await requestSnapshots(ctx, 'failed');
+  failed.reject(new SnapshotApiError(502));
+  await settle();
+  assert.match(viewerText(ctx), /snapshot\.listFailed/);
+  assert.match(viewerText(ctx), /atif\.interactionTrajectory/);
+
+  const replaced = await requestSnapshots(ctx, 'replacement');
+  replaced.resolve({ ...snapshotBatch({ steps: [{ step_id: 2 }] }, 'other'), step_snapshots: {} });
+  stale.reject(new SnapshotApiError(502));
+  await settle();
+  assert.doesNotMatch(viewerText(ctx), /snapshot\./);
+
+  const partial = await requestSnapshots(ctx, 'partial');
+  partial.resolve({
+    ...snapshotBatch(partial.trajectory, 'unused'),
+    step_snapshots: {},
+    completeness: { complete: false, next_cursor: null },
+  });
+  await settle();
+  assert.match(viewerText(ctx), /snapshot\.listFailed/);
+  assert.doesNotMatch(viewerText(ctx), /snapshot\.(?:noMatches|workspace)/);
+
+  for (const status of [403, 404, 401]) {
+    const request = await requestSnapshots(ctx, String(status));
+    request.reject(new SnapshotApiError(status));
+    await settle();
+    assert.doesNotMatch(viewerText(ctx), /snapshot\./);
+  }
+  assert.equal(ctx.probes.length, 1);
+  assert.equal(ctx.probes[0][1], '401');
+});
 
 test('clearing the URL aborts pending snapshots and discards visible snapshot associations', async () => {
   const ctx = renderViewerPage();
