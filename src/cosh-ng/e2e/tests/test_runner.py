@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import json
 import pathlib
 import tempfile
@@ -129,6 +131,120 @@ class ManifestTests(unittest.TestCase):
             runner = RUNNER.Runner(args, RUNNER.load_manifest(RUNNER_PATH.parent / "manifest.json"))
             self.assertEqual(runner.cleanup()["status"], "PASS")
             self.assertFalse(home.exists())
+
+
+class CleanupOnlyExitCodeTests(unittest.TestCase):
+    """Issue #10458: `--cleanup-only` must mirror the standard acceptance run's
+    exit-code rule, returning 0 for PASS and 1 for FAIL, instead of always
+    exiting zero. Each test drives the real argument parsing and cleanup
+    handling through RUNNER.main() with private temporary state and a
+    simulated session-close exit code; no live shell-use session, cosh
+    launcher, or Cosh service is used.
+    """
+
+    def prepare_state(self, directory: str, sessions: list[str]) -> tuple[pathlib.Path, pathlib.Path]:
+        root = pathlib.Path(directory)
+        bundle = root / "bundle"
+        home = root / "home"
+        bundle.mkdir()
+        home.mkdir()
+        (bundle / "cleanup-state.json").write_text(
+            json.dumps({"home": str(home), "sessions": sessions}), encoding="utf-8"
+        )
+        return bundle, home
+
+    def run_cleanup_only(self, bundle: pathlib.Path) -> tuple[int, dict, str]:
+        argv = ["--cleanup-only", "--artifact-dir", str(bundle)]
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = RUNNER.main(argv)
+        return code, json.loads(stdout.getvalue()), argv
+
+    def test_cleanup_only_returns_zero_when_cleanup_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bundle, home = self.prepare_state(directory, sessions=[])
+            with mock.patch.object(RUNNER.subprocess, "run") as fake_run:
+                code, report, _ = self.run_cleanup_only(bundle)
+            self.assertEqual(code, 0)
+            self.assertEqual(report["status"], "PASS")
+            self.assertEqual(fake_run.call_count, 0)
+            self.assertFalse(home.exists())
+            state = json.loads((bundle / "cleanup-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["status"], "PASS")
+
+    def test_cleanup_only_closes_sessions_and_returns_zero(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bundle, _ = self.prepare_state(directory, sessions=["cosh-e2e-case-42"])
+            successful_close = mock.Mock(returncode=0, stdout="", stderr="")
+            with mock.patch.object(RUNNER.subprocess, "run", return_value=successful_close) as fake_run:
+                code, report, _ = self.run_cleanup_only(bundle)
+            self.assertEqual(code, 0)
+            self.assertEqual(report["status"], "PASS")
+            self.assertEqual(fake_run.call_count, 1)
+            self.assertEqual(
+                fake_run.call_args.args[0][:4],
+                ["shell-use", "--session", "cosh-e2e-case-42", "close"],
+            )
+            self.assertIn("close shell-use session cosh-e2e-case-42", report["actions"])
+            state = json.loads((bundle / "cleanup-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["status"], "PASS")
+
+    def test_cleanup_only_returns_one_when_session_close_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bundle, home = self.prepare_state(directory, sessions=["cosh-e2e-broken"])
+            failed_close = mock.Mock(returncode=1, stdout="", stderr="simulated close failure")
+            with mock.patch.object(RUNNER.subprocess, "run", return_value=failed_close) as fake_run:
+                code, report, _ = self.run_cleanup_only(bundle)
+            # The JSON already reported the failure correctly on the old code,
+            # but the process exit code stayed 0 and hid it from wrappers.
+            self.assertEqual(report["status"], "FAIL")
+            self.assertEqual(fake_run.call_count, 1)
+            self.assertIn("close shell-use session cosh-e2e-broken", report["actions"])
+            self.assertTrue(home.exists() or report["status"] == "FAIL")
+            self.assertEqual(code, 1)
+            state = json.loads((bundle / "cleanup-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["status"], "FAIL")
+
+    def test_cleanup_only_requires_persisted_state(self):
+        # The runner must refuse a cleanup-only invocation that has no
+        # persisted state instead of improvising a temporary HOME: the whole
+        # point of the mode is to finish a previously interrupted run.
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = pathlib.Path(directory) / "bundle"
+            bundle.mkdir()
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = RUNNER.main(["--cleanup-only", "--artifact-dir", str(bundle)])
+            self.assertEqual(code, 2)
+            self.assertIn("cleanup state does not exist", stderr.getvalue())
+
+    def test_cleanup_only_does_not_require_cosh_launcher(self):
+        # Cleanup must stay reachable even when the cosh launcher is gone
+        # (e.g. uninstalled between a failed run and its cleanup), so the
+        # cleanup-only branch runs before the executable check in main().
+        with tempfile.TemporaryDirectory() as directory:
+            bundle, home = self.prepare_state(directory, sessions=[])
+            argv = ["--cleanup-only", "--artifact-dir", str(bundle), "--cosh-bin", "/definitely/missing/cosh"]
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = RUNNER.main(argv)
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(stdout.getvalue())["status"], "PASS")
+            self.assertFalse(home.exists())
+
+    def test_cleanup_only_tolerates_session_close_exit_code_3(self):
+        # cleanup() treats exit code 3 (session already gone) as success, so
+        # the cleanup-only exit code must stay 0 for that case too.
+        with tempfile.TemporaryDirectory() as directory:
+            bundle, _ = self.prepare_state(directory, sessions=["cosh-e2e-gone"])
+            gone_close = mock.Mock(returncode=3, stdout="", stderr="")
+            with mock.patch.object(RUNNER.subprocess, "run", return_value=gone_close) as fake_run:
+                code, report, _ = self.run_cleanup_only(bundle)
+            self.assertEqual(code, 0)
+            self.assertEqual(report["status"], "PASS")
+            self.assertEqual(fake_run.call_count, 1)
+            state = json.loads((bundle / "cleanup-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["status"], "PASS")
 
 
 if __name__ == "__main__":
