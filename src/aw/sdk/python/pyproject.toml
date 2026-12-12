@@ -17,4 +17,8 @@ where = ["src"]
 aw_sdk = ["py.typed"]
 
 [tool.setuptools.data-files]
-"share/anolisa-aw-sdk/examples" = ["examples/application.py", "examples/language_source.py"]
+"share/anolisa-aw-sdk/examples" = [
+    "examples/application.py",
+    "examples/language_source.py",
+    "examples/kimi_pre_tool.py",
+]
