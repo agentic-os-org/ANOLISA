@@ -544,3 +544,114 @@ def test_risk_summary_uses_finding_severity_and_verdict_fallback() -> None:
     assert hook._risk_summary("warn", findings) == (
         "Detected 3 sensitive data findings (1 high risk, 2 general risk)"
     )
+
+
+@pytest.mark.parametrize(
+    "hook_input",
+    [
+        {"hook_event_name": "UserPromptSubmit", "prompt": "alice@example.com"},
+        {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo alice@example.com"},
+        },
+        {
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Read",
+            "tool_response": {"content": "alice@example.com"},
+        },
+    ],
+)
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"verdict": "deny", "findings": ["bad"]},
+        {"verdict": "warn", "findings": [None, 42, "not-a-dict"]},
+        {
+            "verdict": "deny",
+            "findings": [],
+            "summary": {
+                "findings_truncated": True,
+                "total": 0,
+                "by_severity": {"deny": 0, "warn": 0},
+            },
+        },
+        {
+            "verdict": "deny",
+            "findings": ["bad"],
+            "summary": {
+                "findings_truncated": True,
+                "total": 0,
+                "by_severity": {"deny": 0, "warn": 0},
+            },
+        },
+    ],
+)
+def test_non_dict_or_zero_truncated_findings_fail_open(
+    mock_cli, hook_input: dict[str, object], payload: dict[str, object]
+) -> None:
+    env, _capture = mock_cli(
+        output=json.dumps(payload),
+        extra={"PII_CHECKER_MODE": "deny"},
+    )
+
+    proc = _run_hook(hook_input, env)
+
+    assert proc.returncode == 0
+    assert proc.stdout == ""
+
+
+def test_valid_positive_truncated_summary_still_enforces_with_empty_findings(
+    mock_cli,
+) -> None:
+    env, _capture = mock_cli(
+        output=json.dumps(
+            {
+                "verdict": "deny",
+                "findings": [],
+                "summary": {
+                    "findings_truncated": True,
+                    "total": 2,
+                    "by_severity": {"deny": 1, "warn": 1},
+                },
+            }
+        ),
+        extra={"PII_CHECKER_MODE": "deny"},
+    )
+
+    proc = _run_hook(
+        {"hook_event_name": "UserPromptSubmit", "prompt": "alice@example.com"},
+        env,
+    )
+
+    output = _stdout_json(proc)
+    assert output["decision"] == "deny"
+    assert (
+        "Detected 2 sensitive data findings (1 high risk, 1 general risk; details omitted)"
+        in output["systemMessage"]
+    )
+
+
+def test_mixed_malformed_and_valid_findings_ignore_non_dicts(mock_cli) -> None:
+    env, _capture = mock_cli(
+        output=json.dumps(
+            {
+                "verdict": "deny",
+                "findings": [
+                    "bad",
+                    None,
+                    {"type": "api_key", "severity": "deny"},
+                ],
+            }
+        ),
+        extra={"PII_CHECKER_MODE": "deny"},
+    )
+
+    proc = _run_hook(
+        {"hook_event_name": "UserPromptSubmit", "prompt": "sk-secret"},
+        env,
+    )
+
+    output = _stdout_json(proc)
+    assert output["decision"] == "deny"
+    assert "Detected 1 high-risk sensitive data finding" in output["systemMessage"]
