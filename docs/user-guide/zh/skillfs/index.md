@@ -482,6 +482,46 @@ MCP 消费端在运行时校验。此实验功能使用 `serde_yaml` 读取 skil
 skill 和 server。退出码 1 表示包被拒绝。指定 `--format json` 后，两种结果都会输出
 包含 `accepted` 和 `diagnostics` 的报告。
 
+### 从 Shell 运行插件工具（实验功能）
+
+只有 Shell 能力的 Agent 也可以用命令调用可信的本地 stdio 服务。此功能需要 Linux、
+FUSE 3、Bash、支持 `skillfs tools` 的构建，以及单独安装在 `PATH` 中的
+[mcpfs-fusefs](https://github.com/openai/mcpfs/tree/48b359f59fb58b7d679594d42dadaa205fd2e62c)。
+请只使用可信的插件包和服务。选定服务后，服务代码会以你的账号运行并继承环境变量，
+与 Skill 激活相互独立。启动前先检查 `mcp.json` 中的配置和服务依赖。
+
+以 `/mnt/agent/plugins/reports` 包中的 `docs` stdio 服务为例，先确认服务名，
+再启动前台挂载。
+
+```bash
+skillfs tools --help
+skillfs validate --package /mnt/agent/plugins/reports
+mkdir -p "$HOME/mcp/reports/docs"
+skillfs tools /mnt/agent/plugins/reports docs "$HOME/mcp/reports/docs" \
+  --data-dir "$HOME/.local/share/reports"
+```
+
+每个服务使用一个独立的空目录作为挂载点。每个已安装的插件包使用一个持久数据目录。
+两个目录都放在包外，路径互不包含。SkillFS 会按需创建数据目录并将其设为
+`PLUGIN_DATA`，将解析后的包路径设为 `PLUGIN_ROOT` 和默认工作目录。
+单个服务启动失败时，其他工具挂载仍可使用。
+
+在另一个终端查看可用工具。若服务提供带有 `query` 参数的 `lookup`，
+可以运行以下命令并在用完后卸载。
+
+```bash
+cd "$HOME/mcp/reports/docs/tools"
+ls
+./lookup --help
+printf '%s\n' '{"query":"quarterly report"}' | ./lookup
+cd "$HOME"
+fusermount3 -u -- "$HOME/mcp/reports/docs"
+```
+
+查看帮助只读取工具说明，不会触发调用。工具将结果输出到 stdout，出错时返回非零退出码。
+后端还可能在 `tools/` 同级提供 `resources/` 和 `skills/`，这些文件不参与 SkillFS 的
+发现和激活。卸载后前台会话结束。重新启动可刷新工具目录。
+
 ### list 和 classify
 
 ```bash

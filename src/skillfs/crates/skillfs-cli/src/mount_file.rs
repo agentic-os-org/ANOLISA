@@ -146,7 +146,7 @@ fn push_components(stack: &mut Vec<PathPart>, path: &Path) {
 
 /// Resolve an absolute mountpoint component-by-component without `Path::exists()`
 /// so dangling symlinks, loops, non-directories, and I/O errors are not masked.
-fn resolve_mountpoint(path: &Path) -> Result<PathBuf> {
+pub(super) fn resolve_mountpoint(path: &Path) -> Result<PathBuf> {
     let mut resolved = PathBuf::new();
     let mut pending = Vec::new();
     push_components(&mut pending, path);

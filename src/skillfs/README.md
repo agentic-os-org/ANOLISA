@@ -53,7 +53,7 @@ mounted filesystem while ordinary skill files remain backed by the source tree.
 
 ## Scope
 
-- Public CLI commands are `mount`, `stop`, `explain`, `classify`, `validate`, and `list`.
+- Public CLI commands are `mount`, `stop`, `explain`, `classify`, `validate`, `list`, and `tools` (experimental, requires mcpfs-fusefs).
 - Skill visibility is controlled by `skillfs-views.toml`.
 - FUSE write passthrough is supported while mounted, but only `SKILL.md`
   changes trigger store synchronization.
@@ -464,7 +464,7 @@ silently disabled adapter.
 crates/
   skillfs-core/   parser, store, views, compiler, env, watcher
   skillfs-fuse/   FUSE filesystem and POSIX passthrough layer
-  skillfs-cli/    mount / stop / explain / classify / validate / list
+  skillfs-cli/    mount / stop / explain / classify / validate / list / tools
 container/        sidecar image: Dockerfile, entrypoint, preflight, mount probe
 deploy/kubernetes/  Kubernetes sidecar manifests and example skill source
 docs/specs/       implementation specifications

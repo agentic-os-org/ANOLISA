@@ -50,7 +50,7 @@ SkillFS 是面向 agent skill 的本地 FUSE 文件系统。它解析 `SKILL.md`
 
 ## 范围
 
-- 公开 CLI 命令是 `mount`、`stop`、`explain`、`classify`、`validate` 和 `list`。
+- 公开 CLI 命令是 `mount`、`stop`、`explain`、`classify`、`validate`、`list` 和 `tools`（实验功能，需安装 mcpfs-fusefs）。
 - skill 可见性由 `skillfs-views.toml` 控制。
 - FUSE 支持挂载期间写透传，但只有 `SKILL.md` 变化会触发 store 同步。
 - 权威 skill key 是目录名，不是 rename 后可能滞后的 frontmatter `name:`。
@@ -414,7 +414,7 @@ YAML 格式错误、非法的 `direction`/`auto_apply`/`match` 值、重复或�
 crates/
   skillfs-core/   parser, store, views, compiler, env, watcher
   skillfs-fuse/   FUSE 文件系统与 POSIX passthrough 层
-  skillfs-cli/    mount / stop / explain / classify / validate / list
+  skillfs-cli/    mount / stop / explain / classify / validate / list / tools
 container/        Sidecar 镜像：Dockerfile、entrypoint、preflight、mount probe
 deploy/kubernetes/  Kubernetes Sidecar manifest 与示例 Skill source
 docs/specs/       实现规格
