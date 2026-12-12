@@ -43,7 +43,6 @@ Usage:
 import argparse
 import json
 import os
-import glob
 import sys
 from pathlib import Path
 
@@ -379,7 +378,10 @@ def main():
 
     os.makedirs(output_dir, exist_ok=True)
 
-    trace_files = sorted(glob.glob(os.path.join(trace_dir, "*.jsonl")))
+    # Match only filenames and keep skipping hidden traces as glob.glob did.
+    trace_files = sorted(
+        str(path) for path in Path(trace_dir).glob("*.jsonl") if not path.name.startswith(".")
+    )
     print(f"Found {len(trace_files)} trace files")
 
     succ_count = 0

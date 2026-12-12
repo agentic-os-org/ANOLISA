@@ -233,3 +233,44 @@ def test_generated_report_uses_declared_task_rubric(
     assert report["task_name"] == "Check appointments"
     assert report["task_judge_rubric"] == "Check appointments"
     assert captured == ["Check appointments"]
+
+
+@pytest.mark.parametrize("reporter", ["generate_trial_reports"], indirect=True)
+def test_trial_report_directory_is_literal(
+    reporter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    traces = tmp_path / "trial[ab]"
+    reports = tmp_path / "reports"
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    for directory, task in [(traces, "expected"), (tmp_path / "triala", "unrelated")]:
+        directory.mkdir()
+        grading = {"type": "grading_result", "task_id": task, "passed": False}
+        (directory / f"{task}_0000.jsonl").write_text(json.dumps(grading))
+
+    (traces / ".hidden_0000.jsonl").write_text("{}")
+    inputs = []
+    judged = []
+    load = reporter.load_grading_result
+
+    def record_input(path: str) -> tuple:
+        inputs.append(Path(path))
+        return load(path)
+
+    def classify(task_info: dict, *args: object) -> dict:
+        judged.append(task_info["task_id"])
+        return {"category": "tool_error"}
+
+    monkeypatch.setattr(reporter, "load_grading_result", record_input)
+    monkeypatch.setattr(reporter, "llm_classify_failure", classify)
+    monkeypatch.setattr(sys, "argv", [
+        "generate_trial_reports.py", "--trace-dir", str(traces),
+        "--tasks-dir", str(tasks), "--output-dir", str(reports),
+        "--judge-model", "fixture", "--judge-api-key", "unused",
+    ])
+    reporter.main()
+
+    assert inputs == [traces / "expected_0000.jsonl"]
+    assert judged == ["expected"]
+    assert list(reports.iterdir()) == [reports / "expected_0000.json"]
+    assert json.loads((reports / "expected_0000.json").read_text())["task_id"] == "expected"
