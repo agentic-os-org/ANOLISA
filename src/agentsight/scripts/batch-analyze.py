@@ -224,9 +224,18 @@ def _entries_to_atif(entries: Iterable[dict], filepath: Path) -> Optional[dict]:
     message_session_id = ""
     message_version = ""
     model_name = None
-    # Only known Qoder sources use partial accounting. Unidentified exports
-    # retain the existing snapshot convention for backward compatibility.
-    partial_usage = ".qoder" in filepath.parts or ".qoderwork" in filepath.parts
+    # Use the same directory markers for identity and accounting. Encoded
+    # project names and copied filenames can contain another agent's name.
+    directories = filepath.parent.parts
+    if ".qoderwork" in directories:
+        path_agent = "qoderwork"
+    elif ".qoder" in directories:
+        path_agent = "qoder"
+    elif ".claude" in directories:
+        path_agent = "claude-code"
+    else:
+        path_agent = "unknown"
+    partial_usage = path_agent in ("qoder", "qoderwork")
 
     pending_steps = []
     unmatched_tool_results = []
@@ -396,19 +405,11 @@ def _entries_to_atif(entries: Iterable[dict], filepath: Path) -> Optional[dict]:
     if not agent_version:
         agent_version = message_version
 
-    # Detect agent name from path when the transcript names none.
-    path_str = str(filepath)
-    if not agent_name:
-        if ".claude" in path_str:
-            agent_name = "claude-code"
-        elif ".qoder" in path_str:
-            agent_name = "qoder"
-
     trajectory = {
         "schema_version": "ATIF-v1.7",
         "session_id": session_id or filepath.stem,
         "agent": {
-            "name": agent_name or "unknown",
+            "name": agent_name or path_agent,
             "version": agent_version,
             "model_name": model_name,
         },

@@ -33,7 +33,7 @@ class BatchSourceAccountingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             path = root / directory / "session.jsonl"
-            path.parent.mkdir()
+            path.parent.mkdir(parents=True)
             path.write_text(
                 "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
             )
@@ -59,6 +59,7 @@ class BatchSourceAccountingTests(unittest.TestCase):
     def test_accounting_follows_declared_source(self) -> None:
         cases = [
             (".qoder", None, 140, "qoder"),
+            (".qoderwork", "claude-code", 40, "claude-code"),
             (".qoder", "qoder", 140, "qoder"),
             (".claude", None, 40, "claude-code"),
             (".claude", "qoder", 140, "qoder"),
@@ -75,6 +76,16 @@ class BatchSourceAccountingTests(unittest.TestCase):
                     if entrypoint is not None:
                         events.insert(position, runtime_config(entrypoint))
                     self.check_export(events, directory, expected, name)
+
+    def test_source_fallback_uses_exact_directory_names(self) -> None:
+        for directory, expected, name in [
+            (".qoderwork/projects/sample/transcript", 140, "qoderwork"),
+            (".qoderwork/projects/-my-.claude-example/transcript", 140, "qoderwork"),
+            ("backup/.qoder-archive", 40, "unknown"),
+            ("backup/.claude-archive", 40, "unknown"),
+        ]:
+            with self.subTest(directory=directory):
+                self.check_export(assistant_records(), directory, expected, name)
 
     def test_anonymous_qoder_records_keep_independent_measurements(self) -> None:
         events = assistant_records()
