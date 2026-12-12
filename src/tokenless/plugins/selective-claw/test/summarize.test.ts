@@ -36,7 +36,7 @@ describe("createSummarizer", () => {
     const mockLlm: RuntimeLlmCompleteFn = async () => ({ text: "" });
     const summarize = createSummarizer(mockLlm);
     const result = await summarize("user: hello world");
-    expect(result).toBe("hello world");
+    expect(result).toEqual({ preview: "hello world" });
   });
 
   it("falls back when LLM throws", async () => {
@@ -45,6 +45,6 @@ describe("createSummarizer", () => {
     };
     const summarize = createSummarizer(mockLlm);
     const result = await summarize("user: hello world");
-    expect(result).toBe("hello world");
+    expect(result).toEqual({ preview: "hello world" });
   });
 });
