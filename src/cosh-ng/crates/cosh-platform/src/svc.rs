@@ -4,6 +4,8 @@ use std::process::Command;
 
 use cosh_types::error::{CoshError, ErrorCode};
 use cosh_types::svc::*;
+use nix::sys::time::TimeValLike;
+use nix::time::{clock_gettime, ClockId};
 
 use crate::{run_command, SVC_TIMEOUT};
 
@@ -43,7 +45,7 @@ pub fn svc_status(name: &str) -> Result<SvcStatus, CoshError> {
         enabled,
         state,
         pid,
-        uptime_secs: parse_uptime_secs(&props),
+        uptime_secs: monotonic_now_us().and_then(|now_us| parse_uptime_secs(&props, now_us)),
         memory_bytes,
         description,
         recent_logs,
@@ -284,29 +286,28 @@ fn parse_systemctl_show(output: &str) -> std::collections::HashMap<String, Strin
     map
 }
 
-/// Compute service uptime from `ActiveEnterTimestampMonotonic` and `/proc/uptime`.
-///
-/// `ActiveEnterTimestampMonotonic` is microseconds since boot when the service
-/// last entered the active state. We subtract it from the current system uptime
-/// (also measured since boot) to get the service running duration.
-fn parse_uptime_secs(props: &std::collections::HashMap<String, String>) -> Option<u64> {
-    let monotonic_us = props
+/// Compute the current activation's age using systemd's monotonic time base.
+fn parse_uptime_secs(
+    props: &std::collections::HashMap<String, String>,
+    now_us: u64,
+) -> Option<u64> {
+    if props.get("ActiveState")?.as_str() != "active" {
+        return None;
+    }
+    let entered_us = props
         .get("ActiveEnterTimestampMonotonic")?
         .parse::<u64>()
         .ok()
-        .filter(|&v| v > 0)?;
-
-    let system_uptime_secs = read_system_uptime_secs()?;
-    let active_enter_secs = monotonic_us / 1_000_000;
-
-    system_uptime_secs.checked_sub(active_enter_secs)
+        .filter(|&value| value > 0)?;
+    now_us
+        .checked_sub(entered_us)
+        .map(|elapsed| elapsed / 1_000_000)
 }
 
-/// Read system uptime in whole seconds from `/proc/uptime`.
-fn read_system_uptime_secs() -> Option<u64> {
-    let content = std::fs::read_to_string("/proc/uptime").ok()?;
-    let secs_str = content.split_whitespace().next()?;
-    secs_str.parse::<f64>().ok().map(|s| s as u64)
+fn monotonic_now_us() -> Option<u64> {
+    // ActiveEnterTimestampMonotonic uses CLOCK_MONOTONIC, which excludes suspend time.
+    let now = clock_gettime(ClockId::CLOCK_MONOTONIC).ok()?;
+    u64::try_from(now.num_microseconds()).ok()
 }
 
 fn fetch_journal_lines(unit: &str, count: usize) -> Vec<String> {
@@ -513,64 +514,35 @@ mod tests {
     // --- parse_uptime_secs tests ---
 
     #[test]
-    fn test_parse_uptime_active_service() {
-        // Simulate: system uptime = 10000s, service entered active at 5000s since boot
-        // We can't easily mock /proc/uptime, so test the logic with a known-good
-        // monotonic value by reading actual /proc/uptime
-        let sys_uptime = super::read_system_uptime_secs();
-        if sys_uptime.is_none() {
-            // Skip test if /proc/uptime is unavailable (e.g., non-Linux CI)
-            return;
-        }
-        let sys_uptime = sys_uptime.unwrap();
-
-        if sys_uptime <= 1 {
-            return;
-        }
-
-        let expected_age = 120.min(sys_uptime - 1);
-        let active_enter_mono = (sys_uptime - expected_age) * 1_000_000;
-        let mut props = std::collections::HashMap::new();
-        props.insert(
-            "ActiveEnterTimestampMonotonic".to_string(),
-            active_enter_mono.to_string(),
-        );
-
-        let uptime = parse_uptime_secs(&props);
-        assert!(uptime.is_some());
-        let val = uptime.unwrap();
-        assert!(
-            (expected_age..=expected_age + 2).contains(&val),
-            "unexpected uptime: {}",
-            val
-        );
+    fn test_parse_uptime_rounds_the_elapsed_time() {
+        let props =
+            parse_systemctl_show("ActiveState=active\nActiveEnterTimestampMonotonic=9990000");
+        assert_eq!(parse_uptime_secs(&props, 10_010_000), Some(0));
+        assert_eq!(parse_uptime_secs(&props, 10_990_000), Some(1));
+        assert_eq!(parse_uptime_secs(&props, 12_989_999), Some(2));
     }
 
     #[test]
-    fn test_parse_uptime_inactive_service() {
-        // ActiveEnterTimestampMonotonic=0 means never activated
-        let mut props = std::collections::HashMap::new();
-        props.insert("ActiveEnterTimestampMonotonic".to_string(), "0".to_string());
-
-        let uptime = parse_uptime_secs(&props);
-        assert!(uptime.is_none());
-    }
-
-    #[test]
-    fn test_parse_uptime_na_value() {
-        // Missing key entirely
-        let props = std::collections::HashMap::new();
-        let uptime = parse_uptime_secs(&props);
-        assert!(uptime.is_none());
-
-        // Non-numeric value
-        let mut props2 = std::collections::HashMap::new();
-        props2.insert(
-            "ActiveEnterTimestampMonotonic".to_string(),
-            "n/a".to_string(),
-        );
-        let uptime2 = parse_uptime_secs(&props2);
-        assert!(uptime2.is_none());
+    fn test_parse_uptime_requires_active_state_with_a_recorded_transition() {
+        for state in ["inactive", "failed", "activating", "deactivating"] {
+            let props = parse_systemctl_show(&format!(
+                "ActiveState={state}\nActiveEnterTimestampMonotonic=1000000"
+            ));
+            assert_eq!(parse_uptime_secs(&props, 3_000_000), None, "state: {state}");
+        }
+        for props in [
+            "ActiveState=active",
+            "ActiveEnterTimestampMonotonic=1000000",
+            "ActiveState=active\nActiveEnterTimestampMonotonic=0",
+            "ActiveState=active\nActiveEnterTimestampMonotonic=n/a",
+            "ActiveState=active\nActiveEnterTimestampMonotonic=3000001",
+        ] {
+            assert_eq!(
+                parse_uptime_secs(&parse_systemctl_show(props), 3_000_000),
+                None,
+                "{props}"
+            );
+        }
     }
 
     // --- MemoryCurrent parsing edge cases ---

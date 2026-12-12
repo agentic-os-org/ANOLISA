@@ -25,7 +25,7 @@ cosh-cli svc list --state running
 cosh-cli svc list --state failed
 ```
 
-`status` 和 `list` 会在系统能够提供时返回 active/enabled 状态、PID、运行时长、内存、描述和最近日志等字段。响应封装见[输出格式](../output-format.md)。
+`status` 和 `list` 会在系统能够提供时返回 active/enabled 状态、PID、运行时长、内存、描述和最近日志等字段。对已激活的服务，`status` 的 `uptime_secs` 以整秒报告自进入 active 状态以来的时长。未激活或已失败的服务在该字段返回 `null`。响应封装见[输出格式](../output-format.md)。
 
 ## 修改服务
 
