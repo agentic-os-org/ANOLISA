@@ -84,7 +84,7 @@ def discover_arms(runs: str, hosts_map: dict[str, str]) -> list[str]:
     for hdir in hosts_map.values():
         for d in glob_under(f"{runs}/{hdir}/out/repeat-{REPEAT}", "arm-*"):
             letter = os.path.basename(d).split("-", 1)[1]
-            if letter:
+            if os.path.isdir(d) and re.fullmatch("[a-z]", letter):
                 found.add(letter)
     return sorted(found)
 
@@ -1010,7 +1010,7 @@ def report_date(runs, hosts_map):
     latest = None
     for hdir in hosts_map.values():
         for mf in glob_under(
-            f"{runs}/{hdir}/out/repeat-{REPEAT}", "arm-*/run/run_metadata.json"
+            f"{runs}/{hdir}/out/repeat-{REPEAT}", "arm-[a-z]/run/run_metadata.json"
         ):
             try:
                 ended = json.load(open(mf)).get("ended_at")

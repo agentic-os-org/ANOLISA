@@ -208,6 +208,7 @@ def test_evaluation_completion_tracks_predictions(tmp_path: Path) -> None:
     work = tmp_path / "work"
     preds = work / "out" / "repeat-1" / "arm-a" / "run" / "preds.json"
     preds.parent.mkdir(parents=True)
+    (preds.parents[2] / "arm-a.backup").mkdir()
     preds.write_text('{"revision":1}')
     (preds.parent / "run_metadata.json").write_text('{"instance_ids":["fixture"]}')
     runner = work / "venv-swe" / "bin" / "swe-runner"
@@ -229,7 +230,7 @@ exit "${STUB_EVAL_RC:-0}"
 """)
     runner.chmod(0o755)
     env = dict(
-        os.environ, L4_REMOTE_WORK=str(work), L4_EVAL_REPEATS="1", L4_EVAL_ARMS="a"
+        os.environ, L4_REMOTE_WORK=str(work), L4_EVAL_REPEATS="1", L4_EVAL_ARMS=""
     )
 
     def evaluate(rc: str = "0") -> subprocess.CompletedProcess[str]:
@@ -1242,7 +1243,7 @@ def test_interrupted_sweep_revokes_previous_clean_verdict(
     ("root_name", "host", "arm", "decoy_root"),
     [
         ("runs[ab]", "hostX-1", "a", "runsa"),
-        ("runs", "host[Y]-1", "b[z]", None),
+        ("runs", "host[Y]-1", "b", None),
     ],
 )
 def test_reproducibility_reads_literal_run_paths(
@@ -1255,7 +1256,7 @@ def test_reproducibility_reads_literal_run_paths(
             results = base / "run" / "results"
             results.mkdir(parents=True)
             (run / "sweep-summary.txt").write_text(
-                f"[sweep] sweep repeat={repeat} arms={arm_name} instances=1\n"
+                f"[sweep] sweep repeat={repeat} arms={arm},{arm}.backup,b[z] instances=1\n"
                 "[sweep] all arms produced evidence-backed results\n",
                 encoding="utf-8",
             )
@@ -1272,6 +1273,12 @@ def test_reproducibility_reads_literal_run_paths(
 
     runs = tmp_path / root_name
     write_runs(runs, host, arm, 100)
+    write_runs(runs, host, arm + ".backup", 200)
+    write_runs(runs, host, "b[z]", 300)
+    # Explicit paths still treat glob characters literally.
+    repro = load_analysis("analyze_reproducibility")
+    assert repro.read_cell(str(runs), host, 1, "b[z]")["case"]["prompt_tokens"] == 300
+    assert load_analysis().discover_arms(str(runs), {"host": host}) == [arm]
     if decoy_root is not None:
         write_runs(tmp_path / decoy_root, "hostDECOY-1", "decoy", 999)
 

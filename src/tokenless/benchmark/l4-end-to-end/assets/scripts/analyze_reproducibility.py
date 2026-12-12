@@ -168,7 +168,7 @@ def main():
             for d in glob.glob(
                 f"{glob.escape(args.runs)}/{glob.escape(hdir)}/out/repeat-{r}/arm-*"
             )
-            if os.path.basename(d).split("-", 1)[1]
+            if os.path.isdir(d) and re.fullmatch("arm-[a-z]", os.path.basename(d))
         }
     )
 
