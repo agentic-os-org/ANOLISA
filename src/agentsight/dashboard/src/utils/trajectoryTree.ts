@@ -113,18 +113,20 @@ function buildNode(doc: AtifDocument, path: string[], depth: number): TrajNode {
 
   // Refs that name a session but have no embedded document become external
   // nodes: reachable, but explicitly marked as living outside this page.
-  const embeddedIds = new Set<string>();
-  embedded.forEach((sub, i) => {
-    embeddedIds.add(subagentKey(sub, i));
-    if (sub.trajectory_id) embeddedIds.add(sub.trajectory_id);
-    if (sub.session_id) embeddedIds.add(sub.session_id);
-  });
+  // Path segments only identify graph nodes. Compare references with the
+  // matching document field, even when the two kinds of id share a value.
+  const embeddedTrajectoryIds = new Set<string>();
+  const embeddedSessionIds = new Set<string>();
+  for (const sub of embedded) {
+    if (sub.trajectory_id) embeddedTrajectoryIds.add(sub.trajectory_id);
+    if (sub.session_id) embeddedSessionIds.add(sub.session_id);
+  }
   const externalBySession = new Map<string, TrajNode>();
   for (const ref of collectRefs(doc)) {
-    // Match `subagentKey` and `findNodeByRef`: an empty trajectory_id counts as absent.
-    const refId = ref.trajectory_id || ref.session_id;
-    if (!refId || embeddedIds.has(refId)) continue;
     if (!ref.session_id) continue;
+    const refId = ref.trajectory_id || ref.session_id;
+    const embeddedIds = ref.trajectory_id ? embeddedTrajectoryIds : embeddedSessionIds;
+    if (embeddedIds.has(refId)) continue;
     const existing = externalBySession.get(ref.session_id);
     if (existing) {
       if (ref.trajectory_id) {

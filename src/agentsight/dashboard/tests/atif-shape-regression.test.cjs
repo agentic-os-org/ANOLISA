@@ -368,6 +368,55 @@ test('an embedded subagent with an empty id keeps its own key and row', () => {
   }
 });
 
+test('the viewer draws an external session whose trajectory id matches an embedded session', () => {
+  const ref = { trajectory_id: 'run-a', session_id: 'run-b' };
+  const page = viewer();
+  page.import(document({
+    subagent_trajectories: [document({ trajectory_id: 'worker', session_id: 'run-a' })],
+    steps: [step({ observation: { results: [{ subagent_trajectory_ref: [ref] }] } })],
+  }));
+  const titles = page.find(page.renderAll(), (node) => node.type === 'title');
+  assert.ok(titles.some((node) => node.props.children === page.t('comp.externalTrajectoryDetail', { id: 'run-b' })));
+});
+
+test('external trajectories survive a matching embedded session and keep their aliases', () => {
+  const child = document({ trajectory_id: 'worker', session_id: 'run-a' });
+  const refs = [
+    { trajectory_id: 'run-a', session_id: 'run-b' },
+    { trajectory_id: 'other', session_id: 'run-b' },
+    { trajectory_id: 'worker', session_id: 'run-c' },
+    { session_id: 'run-a' },
+  ];
+  const tree = buildTrajectoryTree(document({
+    subagent_trajectories: [child],
+    steps: [step({ observation: { results: [{ subagent_trajectory_ref: refs }] } })],
+  }));
+  assert.equal(tree.children.length, 2);
+  const [embedded, external] = tree.children;
+  assert.equal(external.externalSessionId, 'run-b');
+  assert.equal(findNodeByRef(tree, refs[0]), external);
+  assert.equal(findNodeByRef(tree, refs[1]), external);
+  assert.equal(findNodeByRef(tree, refs[2]), embedded);
+  assert.equal(findNodeByRef(tree, refs[3]), embedded);
+});
+
+test('an embedded trajectory name or generated segment cannot hide an external session', () => {
+  const refs = [{ session_id: 'worker' }, { trajectory_id: '', session_id: '#1' }];
+  const tree = buildTrajectoryTree(document({
+    subagent_trajectories: [
+      document({ trajectory_id: 'worker', session_id: 'run-a' }),
+      document({ trajectory_id: '', session_id: '' }),
+    ],
+    steps: [step({ observation: { results: [{ subagent_trajectory_ref: refs }] } })],
+  }));
+  assert.equal(tree.children.length, 4);
+  for (const ref of refs) {
+    const target = findNodeByRef(tree, ref);
+    assert.equal(target.externalSessionId, ref.session_id);
+    assert.equal(findNodeByPath(tree, decodeNodePath(encodeNodePath(target.path))), target);
+  }
+});
+
 test('external subagent ref with empty trajectory_id is preserved instead of silently dropped', () => {
   const tree = buildTrajectoryTree(document({
     trajectory_id: 'parent',
