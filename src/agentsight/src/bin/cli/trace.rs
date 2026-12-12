@@ -19,7 +19,7 @@ pub struct TraceCommand {
     pub daemon: bool,
     /// PID file path for daemon mode (Linux only)
     #[cfg(target_os = "linux")]
-    #[structopt(long, default_value = "/tmp/agentsight.pid")]
+    #[structopt(long, default_value = "/run/agentsight/agentsight.pid")]
     pub pid_file: String,
 
     /// Enable file watch probe (monitors .jsonl file opens from traced processes)
@@ -116,6 +116,83 @@ impl TraceCommand {
         resolved
     }
 
+    /// Validate and prepare the daemon PID file parent directory so a root
+    /// daemon never writes or `chown`s a PID file inside a world-writable
+    /// directory (such as `/tmp`) or through a pre-planted symlink.
+    fn prepare_daemon_pid_file(pid_file: &std::path::Path) -> Result<(), String> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+        let parent = pid_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "PID file path has no parent directory: {}",
+                    pid_file.display()
+                )
+            })?;
+
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "PID file parent must be a real directory: {}",
+                        parent.display()
+                    ));
+                }
+                if meta.mode() & 0o002 != 0 {
+                    return Err(format!(
+                        "refusing to place daemon PID file in world-writable directory: {}",
+                        parent.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o755)
+                    .create(parent)
+                    .map_err(|e| {
+                        format!(
+                            "failed to create PID file directory {}: {e}",
+                            parent.display()
+                        )
+                    })?;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect PID file directory {}: {err}",
+                    parent.display()
+                ));
+            }
+        }
+
+        match std::fs::symlink_metadata(pid_file) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing to use symlink as daemon PID file: {}",
+                    pid_file.display()
+                ));
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(format!(
+                    "daemon PID file path is not a regular file: {}",
+                    pid_file.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect PID file {}: {err}",
+                    pid_file.display()
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
     /// Run as daemon process
     fn run_as_daemon(&self) {
         use daemonize::Daemonize;
@@ -123,13 +200,17 @@ impl TraceCommand {
         let cwd = std::env::current_dir().ok();
         let resolved = self.with_resolved_daemon_paths(cwd.as_deref());
 
+        if let Err(err) = Self::prepare_daemon_pid_file(std::path::Path::new(&resolved.pid_file)) {
+            eprintln!("Unsafe daemon PID file: {err}");
+            std::process::exit(1);
+        }
+
         println!("Starting agentsight in daemon mode...");
         println!("PID file: {}", resolved.pid_file);
 
         let daemonize = Daemonize::new()
             .pid_file(&resolved.pid_file)
-            .chown_pid_file(true)
-            .working_directory("/tmp");
+            .working_directory("/");
 
         match daemonize.start() {
             Ok(_) => {
@@ -410,5 +491,34 @@ impl TraceCommand {
             return false;
         }
         true
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod daemon_pid_tests {
+    use super::TraceCommand;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn prepare_daemon_pid_file_rejects_world_writable_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let writable_dir = tmp.path().join("world_writable");
+        std::fs::create_dir(&writable_dir).unwrap();
+        std::fs::set_permissions(&writable_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(
+            TraceCommand::prepare_daemon_pid_file(&writable_dir.join("agentsight.pid")).is_err()
+        );
+
+        let safe_dir = tmp.path().join("safe_run");
+        std::fs::create_dir(&safe_dir).unwrap();
+        std::fs::set_permissions(&safe_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pid_path = safe_dir.join("agentsight.pid");
+        assert!(TraceCommand::prepare_daemon_pid_file(&pid_path).is_ok());
+
+        let target = tmp.path().join("target");
+        std::fs::write(&target, b"keep").unwrap();
+        symlink(&target, &pid_path).unwrap();
+        assert!(TraceCommand::prepare_daemon_pid_file(&pid_path).is_err());
     }
 }
