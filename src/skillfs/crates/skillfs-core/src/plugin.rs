@@ -145,6 +145,24 @@ pub enum PluginError {
     /// The identifier cannot be used as a package path segment.
     #[error("invalid package ID {0:?}: expected a single safe non-dot path segment")]
     InvalidPackageId(String),
+    /// An explicit projection must match an accepted Skill in this package.
+    #[error("package '{id}' has no valid Skill named '{name}'")]
+    MissingPackageSkill {
+        /// Configured package ID.
+        id: String,
+        /// Requested Skill name.
+        name: String,
+    },
+    /// A projection cannot replace another owner of its flat name.
+    #[error("cannot project '{name}' from package '{id}': already claimed by {existing}")]
+    ProjectionConflict {
+        /// Configured package ID.
+        id: String,
+        /// Requested Skill name.
+        name: String,
+        /// Existing owner of the flat name.
+        existing: String,
+    },
     /// A package identifier was already registered.
     #[error(
         "package ID {id:?} is already registered for {existing:?}; cannot register {incoming:?}"

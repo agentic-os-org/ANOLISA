@@ -1483,10 +1483,11 @@ async fn cmd_mount(
     info!("loading skills from source directory");
     let mut store = SkillStore::new();
     let mut listing_observer = None;
+    let mut packages = Default::default();
     let config = ParseConfig::default();
     let errors = if let Some(file) = &mount_file {
-        (store, listing_observer) =
-            managed::live::load_sources(&mountpoint, &file.sources, &config)?;
+        (store, packages, listing_observer) =
+            managed::live::load_sources(&mountpoint, file, &config)?;
         Vec::new()
     } else {
         store.load_from_directory(runtime_roots.physical_source_root(), &config)
@@ -1504,10 +1505,6 @@ async fn cmd_mount(
     // Default membership is resolved from the store in memory. Rewriting a
     // loaded views snapshot here would overwrite concurrent operator edits.
 
-    let packages = match &mount_file {
-        Some(file) => mount_file::load_packages(&file.packages)?,
-        None => Default::default(),
-    };
     let shared_store: SharedSkillStore = Arc::new(parking_lot::RwLock::new(store));
 
     if in_place

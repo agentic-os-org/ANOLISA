@@ -602,6 +602,17 @@ fn non_utf8_name_error(path: &Path) -> LoadError {
 /// directory — are not loadable, and a rename landing there has removed
 /// the skill from the loadable set.
 pub fn is_loadable_categorized_skill(source: &Path, dest: &Path) -> bool {
+    would_load_categorized_skill(source, dest, dest)
+        && dest.parent().is_some_and(|category| {
+            std::fs::read_dir(category).is_ok_and(|mut entries| {
+                entries.any(|entry| entry.is_ok_and(|entry| entry.path() == dest))
+            })
+        })
+}
+
+/// Whether moving a directory to the destination would put its Skill in
+/// a category. Inspect the marker at the old path before a rename commits.
+pub fn would_load_categorized_skill(source: &Path, dir: &Path, dest: &Path) -> bool {
     let Some(category) = dest.parent() else {
         return false;
     };
@@ -633,11 +644,7 @@ pub fn is_loadable_categorized_skill(source: &Path, dest: &Path) -> bool {
     }
     // The parent must be a genuine category container and the
     // destination a skill directory with a regular-file `SKILL.md`.
-    matches!(probe_regular_skill_md(category), Ok(false))
-        && has_regular_skill_md(dest)
-        && std::fs::read_dir(category).is_ok_and(|mut entries| {
-            entries.any(|entry| entry.is_ok_and(|entry| entry.path() == dest))
-        })
+    matches!(probe_regular_skill_md(category), Ok(false)) && has_regular_skill_md(dir)
 }
 
 /// The store exposes every skill under its directory name; that adopted

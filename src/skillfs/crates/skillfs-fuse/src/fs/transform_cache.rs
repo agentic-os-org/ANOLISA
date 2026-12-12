@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tracing::debug;
 
+use super::packages::PackagePath;
 use crate::security::ActiveTarget;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -44,7 +45,10 @@ enum Origin {
         path: PathBuf,
         target: Option<ActiveTarget>,
     },
-    Package(String),
+    Package {
+        id: String,
+        relative: PathBuf,
+    },
 }
 
 #[derive(PartialEq, Eq)]
@@ -157,7 +161,7 @@ impl TransformCache {
     // even when a same-size edit preserves the timestamps.
     pub(super) fn package_size(
         &self,
-        path: &str,
+        path: PackagePath<'_>,
         doc: &PackageDocument<'_>,
         pipeline: &TransformPipeline,
     ) -> io::Result<u64> {
@@ -167,7 +171,8 @@ impl TransformCache {
             .entries
             .iter()
             .find(|entry| {
-                matches!(&entry.key.origin, Origin::Package(name) if name == path)
+                matches!(&entry.key.origin, Origin::Package { id, relative }
+                    if id == path.id && relative == path.relative)
                     && entry.key.pipeline == pipeline.identity()
             })
             .map(|entry| (entry.key.source.clone(), entry.content.len()));
@@ -181,13 +186,16 @@ impl TransformCache {
 
     pub(super) fn load_package(
         &self,
-        path: &str,
+        path: PackagePath<'_>,
         doc: &PackageDocument<'_>,
         pipeline: &TransformPipeline,
     ) -> io::Result<Arc<str>> {
         let (raw, metadata) = doc.read()?;
         let key = Key {
-            origin: Origin::Package(path.into()),
+            origin: Origin::Package {
+                id: path.id.into(),
+                relative: path.relative.into(),
+            },
             source: SourceIdentity::from(&metadata),
             source_digest: Sha256::digest(raw.as_bytes()).into(),
             pipeline: pipeline.identity(),
@@ -295,16 +303,17 @@ mod tests {
         };
         let cache = TransformCache::default();
         let pipeline = TransformPipeline::directive_only(EnvironmentProfile::detect());
-        let size = || {
-            cache
-                .package_size("docs/skills/demo/SKILL.md", &doc, &pipeline)
-                .unwrap()
+        let package_path = PackagePath {
+            id: "docs",
+            relative: Path::new(path),
+            link_path: Path::new(path),
         };
-        let open = || {
-            cache
-                .load_package("docs/skills/demo/SKILL.md", &doc, &pipeline)
-                .unwrap()
+        let projection = PackagePath {
+            link_path: Path::new("SKILL.md"),
+            ..package_path
         };
+        let size = || cache.package_size(package_path, &doc, &pipeline).unwrap();
+        let open = || cache.load_package(projection, &doc, &pipeline).unwrap();
         assert_eq!(size(), text.len() as u64);
         assert_eq!(size(), text.len() as u64);
         assert_eq!(cache.events(), [0, 1, 0, 0]);
@@ -494,7 +503,7 @@ mod tests {
                     .iter()
                     .filter_map(|e| match &e.key.origin {
                         Origin::Legacy { skill, .. } => Some(skill.as_str()),
-                        Origin::Package(_) => None,
+                        Origin::Package { .. } => None,
                     })
                     .collect::<Vec<_>>(),
                 ["a", "c"]
