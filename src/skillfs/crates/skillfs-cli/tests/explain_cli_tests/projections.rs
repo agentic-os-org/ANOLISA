@@ -1,0 +1,185 @@
+//! Package projection identity, view membership and read-only behavior.
+use super::*;
+
+fn package(root: &Path, id: &str, project: &[&str]) -> String {
+    let dir = root.join(id);
+    for name in ["demo", "other", "skill-discover"] {
+        skill(
+            &dir.join("skills"),
+            name,
+            &format!("---\nname: {name}\ndescription: From {id}\n---\n# {id} body\n"),
+        );
+    }
+    fs::write(
+        dir.join("plugin.json"),
+        r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"example","version":"1.2"}"#,
+    ).unwrap();
+    format!("\n[[packages]]\nroot = {dir:?}\nid = {id:?}\nproject = {project:?}\n")
+}
+
+fn configure(root: &Path, sources: &[PathBuf], packages: &str) -> PathBuf {
+    let path = config(root, sources);
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str(packages);
+    fs::write(&path, text).unwrap();
+    path
+}
+
+#[test]
+fn projections_require_an_unclaimed_valid_skill_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("source");
+    let legacy = skill(&source, "demo", VALID);
+    let a = package(root, "a", &["demo"]);
+    let b = package(root, "b", &["demo"]);
+    let conflict = |sources: &[PathBuf], packages: &str, names: &[&str]| {
+        let path = configure(root, sources, packages);
+        let r = report(root, &path, &[], 1);
+        assert_eq!(r["phase"], "package_loading");
+        let reason = r["blocker"].as_str().unwrap();
+        for name in names {
+            assert!(reason.contains(name), "{reason}");
+        }
+        assert!(!root.join("new-mount").exists());
+    };
+    conflict(&[source], &a, &["demo", "'a'", legacy.to_str().unwrap()]);
+    conflict(&[], &(a.clone() + &b), &["demo", "'a'", "'b'"]);
+    conflict(
+        &[],
+        &a.replace("demo", "skill-discover"),
+        &["skill-discover", "virtual"],
+    );
+    conflict(&[], &a.replace("demo", "missing"), &["missing", "'a'"]);
+    let path = configure(root, &[], &(a + &package(root, "b", &[])));
+    let r = report(root, &path, &[], 0);
+    assert_eq!(r["skills"].as_array().unwrap().len(), 1);
+    assert_eq!(named(&r, "demo")["selected"]["package_id"], "a");
+}
+
+#[test]
+fn secondary_projection_keeps_its_origin_and_mounted_discovery_path() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path();
+    let sources = [root.join("legacy"), root.join("extra")];
+    for source in &sources {
+        skill(source, "ordinary", VALID);
+    }
+    fs::write(
+        sources[0].join("skillfs-views.toml"),
+        "[[view]]\nname='extra'\nskills=['demo']\n",
+    )
+    .unwrap();
+    let path = configure(root, &sources, &package(root, "reports", &["demo"]));
+    let r = report(root, &path, &[], 0);
+    let demo = named(&r, "demo");
+    assert_eq!(demo["selected"]["package_id"], "reports");
+    assert_eq!(demo["selected"]["source"], json!(root.join("reports")));
+    assert_eq!(demo["selected"]["version"], "1.2");
+    assert_eq!(demo["secondary_views"], json!(["extra"]));
+    assert_eq!(demo["effective_default"], false);
+    assert!(
+        named(&r, "ordinary")["selected"]
+            .get("package_id")
+            .is_none()
+    );
+    if !live_fuse_available() {
+        return;
+    }
+    let mount = root.join("new-mount");
+    let _stop = StopMount(root, &mount);
+    start_mount(root, &path);
+    let live = runtime_report(root, "demo", 0);
+    for key in ["package_id", "version", "source", "path"] {
+        assert_eq!(live["selected"][key], demo["selected"][key]);
+    }
+    assert_eq!(live["effective_default"], false);
+    let discover = fs::read_to_string(mount.join("skills/skill-discover/SKILL.md")).unwrap();
+    assert!(discover.contains("From reports"));
+    assert!(discover.contains(mount.join("skills/demo/SKILL.md").to_str().unwrap()));
+    assert!(!discover.contains(root.join("reports/skills").to_str().unwrap()));
+}
+
+#[test]
+fn projected_slot_survives_inbox_promotions_and_host_additions_until_remount() {
+    if !live_fuse_available() {
+        return;
+    }
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path();
+    let source = root.join("legacy");
+    skill(&source, "ordinary", VALID);
+    fs::create_dir(source.join("catalog")).unwrap();
+    let path = configure(
+        root,
+        std::slice::from_ref(&source),
+        &package(root, "reports", &["demo"]),
+    );
+    let dir = root.join("reports/skills/demo");
+    fs::create_dir(dir.join(".skill-meta")).unwrap();
+    fs::write(dir.join("readme"), "resource").unwrap();
+    symlink("readme", dir.join("local")).unwrap();
+    symlink("../../plugin.json", dir.join("manifest")).unwrap();
+    let mount = root.join("new-mount");
+    let _stop = StopMount(root, &mount);
+    start_mount(root, &path);
+    let pkg = mount.join("plugins/reports/skills/demo");
+    let flat = mount.join("skills/demo");
+    let inbox = mount.join(".skillfs-inbox");
+    for view in [&pkg, &flat] {
+        assert!(!view.join(".skill-meta").exists());
+        assert_eq!(
+            fs::create_dir(view.join(".skill-meta"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EACCES)
+        );
+    }
+    assert_eq!(fs::read_to_string(flat.join("local")).unwrap(), "resource");
+    assert!(fs::read(pkg.join("manifest")).is_ok());
+    assert!(fs::read(flat.join("manifest")).is_err());
+    assert!(fs::read(mount.join("skills/other/SKILL.md")).is_err());
+    let original = fs::read(pkg.join("SKILL.md")).unwrap();
+    assert_eq!(fs::read(flat.join("SKILL.md")).unwrap(), original);
+    let readonly = |result: std::io::Result<()>| {
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EROFS));
+    };
+    readonly(fs::write(flat.join("SKILL.md"), "blocked"));
+    readonly(fs::write(flat.join("new"), "blocked"));
+    readonly(fs::create_dir(flat.join("subdir")));
+    readonly(fs::create_dir(inbox.join("demo")));
+    fs::create_dir(inbox.join("candidate")).unwrap();
+    readonly(fs::rename(inbox.join("candidate"), &flat));
+    readonly(fs::rename(inbox.join("candidate"), inbox.join("demo")));
+    assert!(source.join("candidate").exists());
+    assert!(!source.join("demo").exists());
+    // The same leaf identifies a Skill in a category, but a resource
+    // inside an existing Skill carries no such claim.
+    readonly(fs::rename(
+        inbox.join("ordinary"),
+        inbox.join("catalog/demo"),
+    ));
+    assert!(source.join("ordinary/SKILL.md").exists());
+    assert!(!source.join("catalog/demo").exists());
+    fs::rename(inbox.join("candidate"), inbox.join("catalog/demo")).unwrap();
+    fs::rename(inbox.join("catalog/demo"), inbox.join("ordinary/demo")).unwrap();
+    assert!(source.join("ordinary/demo").is_dir());
+    let added = skill(&source, "demo", VALID);
+    assert!(!inbox.join("demo").exists());
+    assert!(
+        !fs::read_dir(&inbox)
+            .unwrap()
+            .any(|e| e.unwrap().file_name() == "demo")
+    );
+    assert_eq!(fs::read(flat.join("SKILL.md")).unwrap(), original);
+    assert_eq!(fs::read_to_string(&added).unwrap(), VALID);
+    let discover = fs::read_to_string(mount.join("skills/skill-discover/SKILL.md")).unwrap();
+    assert!(discover.contains("From reports"));
+    drop(_stop);
+    assert!(
+        report(root, &path, &[], 1)["blocker"]
+            .as_str()
+            .unwrap()
+            .contains("demo")
+    );
+}

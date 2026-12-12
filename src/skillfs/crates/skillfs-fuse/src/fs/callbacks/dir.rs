@@ -384,7 +384,9 @@ impl SkillFs {
                 ];
                 if let Ok(dir_iter) = std::fs::read_dir(self.source_base()) {
                     for (entry, name) in dir_iter.flatten().filter_map(named_entry) {
-                        if !Self::is_inbox_skill_name_allowed(&name) {
+                        if !Self::is_inbox_skill_name_allowed(&name)
+                            || self.packages.projected_package(&name).is_some()
+                        {
                             continue;
                         }
                         let meta = match entry.metadata() {
@@ -1109,7 +1111,9 @@ impl SkillFs {
                     let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
                     phys_entries.sort_by_key(|e| e.file_name());
                     for (entry, name) in phys_entries.into_iter().filter_map(named_entry) {
-                        if !Self::is_inbox_skill_name_allowed(&name) {
+                        if !Self::is_inbox_skill_name_allowed(&name)
+                            || self.packages.projected_package(&name).is_some()
+                        {
                             continue;
                         }
                         let meta = match entry.metadata() {
