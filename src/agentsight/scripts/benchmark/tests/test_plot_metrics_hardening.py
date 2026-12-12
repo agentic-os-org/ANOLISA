@@ -240,3 +240,11 @@ def test_invalid_fault_count_does_not_claim_a_total(tmp_path, case, bad):
     report = fault_section(tmp_path)
     assert f"<code>{case}</code></td><td>—</td>" in report
     assert "<code>valid</code></td><td>3</td>" in report
+
+
+def test_utf8_signature_preserves_plot_time_axis(tmp_path):
+    from plot_metrics import read_metrics
+
+    path = tmp_path / "metrics.csv"
+    path.write_text("timestamp,rss_mb\n100,10\n103,15\n", encoding="utf-8-sig")
+    assert read_metrics(path)[1] == [0.0, 3.0]
