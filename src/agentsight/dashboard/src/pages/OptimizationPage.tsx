@@ -255,12 +255,27 @@ Please output the updated Skill content (or a patch) and explain your changes.`;
 function CopyBtn({ text }: { text: string }) {
   const { t } = useI18n();
   const [done, setDone] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
   const handleCopy = useCallback(
     (e: React.MouseEvent) => {
       e.stopPropagation();
       const ok = () => {
+        if (timerRef.current !== null) {
+          clearTimeout(timerRef.current);
+        }
         setDone(true);
-        setTimeout(() => setDone(false), 2000);
+        timerRef.current = setTimeout(() => {
+          timerRef.current = null;
+          setDone(false);
+        }, 2000);
       };
       copyText(text, ok);
     },
@@ -283,7 +298,15 @@ function CopyBtn({ text }: { text: string }) {
 
 function IssueTable({ issues }: { issues: AccIssue[] }) {
   const { t } = useI18n();
-  const [open, setOpen] = useState<number | null>(0);
+  const [open, setOpen] = useState<number | null>(issues.length > 0 ? 0 : null);
+  const prevIssuesRef = useRef(issues);
+
+  useEffect(() => {
+    if (prevIssuesRef.current !== issues) {
+      prevIssuesRef.current = issues;
+      setOpen(issues.length > 0 ? 0 : null);
+    }
+  }, [issues]);
   return (
     <div className="overflow-x-auto">
       <table className="w-full min-w-[720px] text-sm">
@@ -508,7 +531,8 @@ function PerfIssueTable({ issues, state }: { issues: PerfReport | null; state: D
     );
   }
 
-  if (issues.items.length === 0) {
+  const perfItems = issues.items ?? [];
+  if (perfItems.length === 0) {
     return (
       <div className="bg-white rounded-lg shadow border border-gray-200 p-5 mt-4">
         <p className="text-green-600 font-mono text-[13px]">
@@ -539,7 +563,7 @@ function PerfIssueTable({ issues, state }: { issues: PerfReport | null; state: D
             </tr>
           </thead>
           <tbody className="divide-y divide-gray-100">
-            {issues.items.map((it, i) => (
+            {perfItems.map((it, i) => (
               <tr key={i} className="align-top">
                 <td className="py-3 pr-4 text-[13px] text-gray-800 leading-relaxed">
                   {it.symptom}
@@ -645,14 +669,14 @@ function PerfSection({ perf, issues, issuesState }: { perf: PerfStats; issues: P
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {perf.top_slow.length === 0 ? (
+              {(perf.top_slow ?? []).length === 0 ? (
                 <tr>
                   <td colSpan={3} className="py-6 text-center text-gray-400 text-xs">
                     {t('opt.perf.noToolCalls')}
                   </td>
                 </tr>
               ) : (
-                perf.top_slow.slice(0, 5).map((call, i) => (
+                (perf.top_slow ?? []).slice(0, 5).map((call, i) => (
                   <tr key={i}>
                     <td
                       title={call.name}
@@ -693,7 +717,9 @@ function CostSection({ cost, waste, wasteState }: { cost: CostStats; waste: Wast
   // findings 只渲染数据质量警告（采集退化）。旧落库 payload 里还带着已删除的
   // 启发式观察条（工具返回占比/重复调用/思考占比，与火焰图和浪费诊断表重复），
   // 按内容过滤掉，不必等重新分析。
-  const qualityFindings = cost.findings.filter((f) => f.html.includes('\u91c7\u96c6\u4e0d\u5b8c\u6574'));
+  const qualityFindings = (cost.findings ?? []).filter(
+    (f) => typeof f?.html === 'string' && f.html.includes('\u91c7\u96c6\u4e0d\u5b8c\u6574'),
+  );
 
   const hrSavePct = h?.headroom_save_pct ?? 0;
   const isReal = hrSavePct > 0;
@@ -801,7 +827,8 @@ function AnalysisView({ report, progress }: { report: AnalysisReport; progress: 
     if (s1 === 'loading') return { indicator: 'loading', doneCount: 0, totalCount: 2 };
     // s1 done
     if (s2 === 'done') return { indicator: 'done', doneCount: 2, totalCount: 2 };
-    if (s2 === 'error' || s2 === 'idle') return { indicator: 'done', doneCount: 2, totalCount: 2 }; // partial error/idle still shows content
+    if (s2 === 'error') return { indicator: 'error', doneCount: 1, totalCount: 2 };
+    if (s2 === 'idle') return { indicator: 'done', doneCount: 1, totalCount: 2 };
     return { indicator: 'partial', doneCount: 1, totalCount: 2 };
   }
 
@@ -920,6 +947,7 @@ function SessionAnalysisView({ sessionId }: { sessionId: string }) {
   // 进入分析页时先加载历史结果展示
   useEffect(() => {
     ++visitGenerationRef.current;
+    const controller = new AbortController();
     let cancelled = false;
     setLoadingResults(true);
     setReport(EMPTY_REPORT);
@@ -929,17 +957,17 @@ function SessionAnalysisView({ sessionId }: { sessionId: string }) {
     setResultsUnavailable(false);
     (async () => {
       try {
-        const data = await fetchOptimizeResults(sessionId);
+        const data = await fetchOptimizeResults(sessionId, controller.signal);
         if (cancelled) return;
         setReport({
           extraction: data.accuracy?.extraction ?? { final_answer: '' },
           failures: data.accuracy?.failures ?? [],
           issues: data.accuracy?.issues ?? [],
-          perf: data.perf,
-          perf_issues: data.perf_issues,
-          cost: data.cost,
-          cost_waste: data.cost_waste,
-          summary: data.summary,
+          perf: data.perf ?? null,
+          perf_issues: data.perf_issues ?? null,
+          cost: data.cost ?? null,
+          cost_waste: data.cost_waste ?? null,
+          summary: data.summary ?? null,
         });
         setProgress({
           summary: data.summary ? 'done' : 'idle',
@@ -962,6 +990,7 @@ function SessionAnalysisView({ sessionId }: { sessionId: string }) {
     return () => {
       cancelled = true;
       ++visitGenerationRef.current;
+      controller.abort();
     };
   }, [sessionId]);
 
@@ -998,6 +1027,9 @@ function SessionAnalysisView({ sessionId }: { sessionId: string }) {
         handleDimError(e);
         setProgress((prev) => ({ ...prev, [dim]: 'error' }));
       };
+      if (has('accuracy')) {
+        setAnalyzeError(null);
+      }
       setProgress((prev) => {
         const next = { ...prev };
         dims.forEach((d) => {
@@ -1011,6 +1043,7 @@ function SessionAnalysisView({ sessionId }: { sessionId: string }) {
         runOptimizeDimension<TrajectorySummary>(sessionId, 'summary')
           .then(
             forSession<TrajectorySummary>((data) => {
+              setLlmNotConfigured(false);
               setReport((prev) => ({ ...prev, summary: data }));
               setProgress((prev) => ({ ...prev, summary: 'done' }));
             }),
@@ -1033,6 +1066,7 @@ function SessionAnalysisView({ sessionId }: { sessionId: string }) {
         runOptimizeDimension<PerfReport>(sessionId, 'perf-issues')
           .then(
             forSession<PerfReport>((data) => {
+              setLlmNotConfigured(false);
               setReport((prev) => ({ ...prev, perf_issues: data }));
               setProgress((prev) => ({ ...prev, perfIssues: 'done' }));
             }),
@@ -1055,6 +1089,7 @@ function SessionAnalysisView({ sessionId }: { sessionId: string }) {
         runOptimizeDimension<WasteReport>(sessionId, 'cost-waste')
           .then(
             forSession<WasteReport>((data) => {
+              setLlmNotConfigured(false);
               setReport((prev) => ({ ...prev, cost_waste: data }));
               setProgress((prev) => ({ ...prev, costWaste: 'done' }));
             }),
@@ -1066,10 +1101,12 @@ function SessionAnalysisView({ sessionId }: { sessionId: string }) {
         runOptimizeDimension<AccuracyResult>(sessionId, 'accuracy')
           .then(
             forSession<AccuracyResult>((data) => {
+              setLlmNotConfigured(false);
+              setAnalyzeError(null);
               setReport((prev) => ({
                 ...prev,
                 extraction: data.extraction,
-                failures: data.failures,
+                failures: data.failures ?? [],
                 issues: data.issues ?? [],
               }));
               setProgress((prev) => ({ ...prev, accuracy: 'done' }));
@@ -1270,18 +1307,28 @@ function SessionEntryView() {
 
   useEffect(() => {
     let cancelled = false;
-    fetchOptimizeHistory(HISTORY_FETCH_LIMIT)
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
+    fetchOptimizeHistory(HISTORY_FETCH_LIMIT, controller.signal)
       .then((data) => {
-        if (!cancelled) setHistory(data);
+        if (!cancelled) {
+          setHistory(Array.isArray(data) ? data : []);
+          setError(null);
+        }
       })
       .catch((e) => {
-        if (!cancelled) setError(userFacingError(e, t));
+        if (!cancelled) {
+          setHistory([]);
+          setError(userFacingError(e, t));
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [t]);
 

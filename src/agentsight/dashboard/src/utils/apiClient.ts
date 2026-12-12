@@ -2328,15 +2328,24 @@ export interface OptimizeHistoryEntry {
  * List previously analyzed sessions, newest first. The server defaults to the
  * last 30 days and caps `limit` at 200.
  */
-export async function fetchOptimizeHistory(limit?: number): Promise<OptimizeHistoryEntry[]> {
+export async function fetchOptimizeHistory(
+  limit?: number,
+  signal?: AbortSignal,
+): Promise<OptimizeHistoryEntry[]> {
   const qs = limit === undefined ? '' : `?limit=${limit}`;
-  return apiFetch<OptimizeHistoryEntry[]>(`${API_BASE}/api/optimize/results${qs}`);
+  const init: RequestInit = signal === undefined ? {} : { signal };
+  return apiFetch<OptimizeHistoryEntry[]>(`${API_BASE}/api/optimize/results${qs}`, init);
 }
 
 /** Load persisted analysis results for a session (each dimension may be null). */
-export async function fetchOptimizeResults(sessionId: string): Promise<OptimizeSessionResults> {
+export async function fetchOptimizeResults(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<OptimizeSessionResults> {
+  const init: RequestInit = signal === undefined ? {} : { signal };
   return apiFetch<OptimizeSessionResults>(
-    `${API_BASE}/api/optimize/sessions/${encodeURIComponent(sessionId)}/results`
+    `${API_BASE}/api/optimize/sessions/${encodeURIComponent(sessionId)}/results`,
+    init,
   );
 }
 
@@ -2345,13 +2354,18 @@ export async function fetchOptimizeResults(sessionId: string): Promise<OptimizeS
  * perf/cost return in milliseconds; perf-issues/cost-waste take 10-30s;
  * accuracy can take 30-60s+ — callers must not set a short timeout.
  */
+/**
+ * Run a single optimization dimension (`POST`). Intentionally omits
+ * `AbortSignal` because each call triggers a server-side analysis/LLM job
+ * that should not be cancelled merely because the user navigated away.
+ */
 export async function runOptimizeDimension<T>(
   sessionId: string,
-  dimension: OptimizeDimension
+  dimension: OptimizeDimension,
 ): Promise<T> {
   return apiFetch<T>(
     `${API_BASE}/api/optimize/sessions/${encodeURIComponent(sessionId)}/${dimension}`,
-    { method: 'POST' }
+    { method: 'POST' },
   );
 }
 
