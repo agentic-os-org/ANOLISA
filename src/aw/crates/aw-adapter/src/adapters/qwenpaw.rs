@@ -75,6 +75,10 @@ impl OwnedPlugin {
                 include_bytes!("../../native/qwenpaw/plugin.py").as_slice(),
             ),
             (
+                "aw_model.py",
+                include_bytes!("../../native/agentscope/aw_model.py").as_slice(),
+            ),
+            (
                 "aw_submission.py",
                 include_bytes!("../../native/qwenpaw/aw_submission.py").as_slice(),
             ),
@@ -226,6 +230,7 @@ impl PreparedLaunch for Prepared {
             super::super::adapter::catalog::QWENPAW.capabilities(&self.version, "app");
         if self.input.options.reloadable || self.version != "2.2.2.post1" {
             capabilities.events.remove("compact.before");
+            capabilities.events.remove("model.before_request");
         }
         if self.input.options.reloadable {
             capabilities.events.remove("input.submit");
@@ -450,6 +455,7 @@ pub(crate) const fn route_options(observe: bool) -> aw_core::routes::RouteOption
             "tool.before",
             "session.start",
             "input.submit",
+            "model.before_request",
             "turn.stop",
             "compact.before",
         ],
@@ -501,6 +507,9 @@ fn normalize(binding: &NativeContext, event: &str, native: &Value) -> Result<Val
             || (event == "session.start" && native["seam"] == "on_reply"))
     {
         return super::lifecycle::normalize(binding, "qwenpaw", event, native);
+    }
+    if event == "model.before_request" {
+        return super::sdk::model_request(binding, "qwenpaw", native);
     }
     if event == "input.submit" && native["event"] == event {
         return super::submission::normalize(binding, native, "qwenpaw", "input_text");

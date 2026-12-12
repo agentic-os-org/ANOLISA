@@ -50,9 +50,43 @@ fn turn_stop_retains_native_reply_identity_and_reason() {
 }
 
 #[test]
+fn model_requests_use_the_resident_decision_dialect() {
+    let binding = NativeContext {
+        target: "app".into(),
+        instance_id: "instance".into(),
+        cwd: "/work".into(),
+    };
+    let event = "model.before_request";
+    let mut native = json!({"event":event,"session_id":"session","turn_id":"reply",
+        "model_request":{"request_id":"logical","attempt":2,"model":"fallback",
+            "api":"chat-completions","body_sha256":"b".repeat(64)}});
+    let normalized = normalize(&binding, event, &native).unwrap();
+    assert_eq!(normalized["agent"]["adapter"], "qwenpaw");
+    assert_eq!(normalized["turn_id"], "reply");
+    assert_eq!(normalized["model_request"], native["model_request"]);
+    assert_eq!(normalized["native"], json!({}));
+    for (effects, expected) in [(json!([]), 0), (json!([{"type":"block"}]), 2)] {
+        let output = crate::callback::response(
+            &QwenPaw,
+            event,
+            "block",
+            json!({"kind":"provider","status":"ok","effects":effects}),
+            "qwenpaw",
+            &native,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(matches!(output.exit, Exit::Code(code) if code == expected));
+        assert!(output.stdout.is_empty());
+    }
+    native["model_request"]["messages"] = json!([]);
+    assert!(normalize(&binding, event, &native).is_err());
+}
+
+#[test]
 fn withholding_is_limited_to_the_ordinary_resident_launch() {
     for reloadable in [false, true] {
-        let prepared = Prepared {
+        let mut prepared = Prepared {
             version: "2.2.3".into(),
             input: LaunchInput {
                 document: json!({}),
@@ -77,6 +111,18 @@ fn withholding_is_limited_to_the_ordinary_resident_launch() {
                 .capabilities()
                 .failure_actions
                 .contains_key("tool.after"),
+            !reloadable
+        );
+        assert!(!prepared
+            .capabilities()
+            .events
+            .contains_key("model.before_request"));
+        prepared.version = "2.2.2.post1".into();
+        assert_eq!(
+            prepared
+                .capabilities()
+                .events
+                .contains_key("model.before_request"),
             !reloadable
         );
     }

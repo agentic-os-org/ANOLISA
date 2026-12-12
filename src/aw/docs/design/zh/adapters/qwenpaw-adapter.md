@@ -49,6 +49,17 @@ Coordinator 保留原始请求。AW 在派发前登记最终参数，后置检�
 记录；历史累计 512 次限制仅保留在旧 reloadable 路径。活跃容量饱和时拒绝新调用，
 已有调用排空后可恢复准入。
 
+## 模型发送
+
+启用检查的常驻回复临时包装本 Agent 的 `_call_model`，并在末尾追加 `on_model_call`
+中间件。共享的 AgentScope 传输层将每次完整缓冲的 Chat Completions POST
+绑定到一次推理。回复已确认的 Scope 依次执行 `model.before_request` 步骤，
+用正文摘要和请求元数据完成检查后发送同一个请求。
+App 工厂在 OpenAI 模型外包装用量统计、重试和可选的备用模型链。
+中间件为本次推理复制这些包装，在各 OpenAI 模型上绑定受检客户端，直到流消费结束。
+流内重试和备用模型发送均经过同一检查，拒绝时终止这两条路径。
+回复结束、拒绝或取消时恢复原绑定。参见[验证版本与限制](../../../../../../docs/developer-guide/zh/aw/agents/qwenpaw.md#检查模型请求)。
+
 ## 原生结果与取消
 
 Before Hook 按配置顺序执行；After Hook 按注册逆序执行，保持最终结果替换顺序。
