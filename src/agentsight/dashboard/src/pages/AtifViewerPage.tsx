@@ -1034,6 +1034,7 @@ export const AtifViewerPage: React.FC = () => {
         // document. Node-only URL changes must keep the imported root.
         setSearchParams(nextParams, { replace: true });
         setError(null);
+        setQueryType('session');
         setQueryId(parsed.session_id ?? '');
         setLoadedQuery({ type: 'session', id: parsed.session_id ?? '' });
         setExpandedSections(new Set());
