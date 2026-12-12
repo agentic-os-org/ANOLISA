@@ -78,8 +78,8 @@ pub enum Failure {
     /// A native nonzero or signal exit, checked before parsing stdout.
     #[error("Provider process did not exit successfully")]
     Exit,
-    /// The process closed stdin before the entire message was written.
-    #[error("Provider request was not completely written")]
+    /// The native result was truncated or the process closed stdin early.
+    #[error("incomplete Provider input")]
     IncompleteInput,
     /// A correlated, structured Provider error response.
     #[error("Provider returned an error response")]

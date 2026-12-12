@@ -503,10 +503,11 @@ result. Changes outside either authorized path in a full JSON redaction fail the
 Set the Provider's `max_output_bytes` for the expected masked reply, for example
 65536–524288 bytes. If the reply exceeds this configured Host limit, the step
 follows `on_error`. Results that pass the initial checks return `observe/pii_pass`
-without a redaction request. Replacement preserves native error state and metadata.
-Safe failed-tool results retain their original error semantics; a Qoder
-`PostToolUseFailure` containing PII is withheld because that callback cannot
-replace the native error text.
+without a redaction request. Safe failures retain their original metadata.
+For [Qoder SDK foreground Bash exits](../deployment/native-sdk.md#configuration-driven-qoder-integration),
+a replacement preserves the error flag and the exit code in the text.
+The Worker drops the structured exit code. If the Worker clips the diagnostic,
+AW fails the selected replacement step before invoking the Provider.
 
 Configure input `on_error: block` and output `on_error: withhold_result` for
 required checks. CLI/backend unavailability (including a non-root peer with
@@ -518,8 +519,8 @@ over the root-owned daemon's Unix socket. A mask response carries the selected
 replacement text. Scan findings stay with the backend. The shared PII transport also supports `Source::UserInput` for
 submission consumers.
 
-Qoder SDK ordinary resident Queries return the native `updatedToolOutput` directive;
-restricted `--reloadable` mode rejects replacement at admission. QwenPaw ordinary
+On success, ordinary Qoder SDK resident Queries return `updatedToolOutput`.
+Restricted `--reloadable` mode rejects replacement at admission. QwenPaw ordinary
 App replies buffer selected replacement/withholding tool streams, including the
 Coordinator's public stream, until final adoption. Select supported native tools
 explicitly for production. Multiple text blocks, media, managed MCP and background

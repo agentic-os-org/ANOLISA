@@ -298,7 +298,9 @@ Adapter 向两处同时写入同一个替换文本，保留其他字段。
 
 `replace_result` 效果要求字符串 `text`；`block` 可携带非空、有界的 `text` 原因，其他效果拒绝该字段。响应最多包含一个
 替换，且要求输入中存在投影。缺少投影时只允许不替换的结果。Adapter 替换选定文本
-槽并保留原生 envelope 和失败状态。这是候选效果，不证明模型已消费；AW Journal 不记录文本。
+槽并保留失败状态。原生结果结构通常保持不变。[Qoder SDK 前台 Bash 非零退出](../deployment/native-sdk.md#按配置接入-qoder)
+时，Worker 在替换后仅在正文中保留退出码，移除结构化的 `exitCode` 字段。
+AW Journal 不记录替换文本。模型实际收到的内容需另行验证。
 CLI、服务和 Provider 须按同一验证构建配套部署。
 Host 在每个 invoke 请求中写入 `event.cwd`。按旧版 Schema 校验的 Provider 会拒绝该字段，即使没有启用沙箱策略也须同步升级。
 

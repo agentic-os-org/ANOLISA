@@ -98,8 +98,9 @@ clean residual yields the fixed safety-message replacement. Other shapes fail
 through the configured output failure action.
 
 The Adapter projects and adopts the result. Qoder SDK ordinary resident Post
-returns `updatedToolOutput`; failed-tool callbacks retain native error semantics
-and cannot adopt that directive. QwenPaw buffers selected replacement streams
+returns `updatedToolOutput` on success. For returned foreground Bash failures,
+the Adapter uses the reviewed text as a block reason and retains the exit code
+in the message. QwenPaw buffers selected replacement streams
 before Coordinator/public delivery. AW admission still permits one final result
 replacement per event. A PII replacement policy must occupy that final step.
 

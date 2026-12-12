@@ -92,6 +92,10 @@ AgentScope 2.0.6 在 `reply` / `reply_stream` 检查原生用户 `Msg` 文本，
 
 工具 PII 已在 Qoder SDK 1.0.56 / Worker 1.1.78 普通常驻 Query，以及 QwenPaw 2.2.2.post1 / AgentScope 2.0.10 App 回复中验收。输入检查先于工具执行；输出检查扫描完整结果，检查保留字段后替换一个获准文本槽，必需检查失败时停止交付。QwenPaw 对选中工具的流在 SSE/模型交付前缓冲。Qoder SDK 的受限 `--reloadable` 模式拒绝结果替换。多文本块、媒体、托管 MCP 与后台 PII 结果交付需分别验收。参见 [PII 配置](security.md#在-qoder-sdk-或-qwenpaw-中检查工具-pii)和[原生验收用例](../../../../contribute/zh/aw/testing.md#工具-pii-验收)。
 
+[Qoder SDK 前台 Bash 非零退出](../../../developer-guide/zh/aw/deployment/native-sdk.md#按配置接入-qoder)时，
+Worker 会截断含退出码首行在内超过 10,000 个 UTF-16 代码单元的诊断。
+此时命中的替换检查失败，使用 `best_effort` 时模型可能收到原文。
+
 Qoder SDK 前台 `Read` 的文本结果支持 PII 内容替换，并保留文件元数据；图像及其他非文本 Read 结果需分别验收。
 
 Pi 输入检查要求 `runWorker` 工厂和 interactive 字面量文本。启用后拒绝媒体、`input`/`context`/`before_provider_request` 扩展处理器、展开的斜杠命令及队列/其他输入入口。输入拒绝或 block 检查故障后，同一会话可在清理完成后继续 prompt；取消和清理失败会终止任务。直接回调改写用户消息或序列化 Provider 请求也会被拒绝。
@@ -305,5 +309,5 @@ Hook，SDK 注册的 AW callbacks 仍执行。仅配置输出检查时，setting
 
 配置式 Qoder SDK 接入使用原生公开 Hook 与协作 PID attach。关闭 `session.start` 和
 `input.submit` 时，模型推理可先于挂接开始，首次工具准入固定 Scope。`qoder-public-hooks` 支持输入和工具前的
-观察与阻断，也支持工具后观察和替换 `PostToolUse` 的受支持文本槽。`PostToolUseFailure` 提供
-错误详情供观察。故障扣留和最终结果检查使用受管入口。见 [SDK 部署](../../../developer-guide/zh/aw/deployment/native-sdk.md#按配置接入-qoder)。
+观察与阻断，也支持工具后观察和替换 `PostToolUse` 的受支持文本槽。前台 Bash 非零退出时，
+`PostToolUseFailure` 可替换诊断文本，保留正文中的退出码和错误标志。故障扣留和最终结果检查使用受管入口。见 [SDK 部署](../../../developer-guide/zh/aw/deployment/native-sdk.md#按配置接入-qoder)。
