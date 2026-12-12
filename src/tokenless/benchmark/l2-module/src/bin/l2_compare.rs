@@ -32,6 +32,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use tokenless_l2_bench::l2::report::{
     CategoryComparison, GapStats, Report, RunSummary, SideAggregate, TaskComparison,
@@ -125,7 +126,7 @@ struct Measure {
     /// Side-report rate under cl100k_base (tokenizer-sensitivity check;
     /// never gated, o200k stays the headline metric).
     compression_rate_cl100k: f64,
-    latency_s: f64,
+    latency_s: Option<f64>,
     latency_basis: &'static str,
     tokens_before: usize,
     tokens_after: usize,
@@ -136,6 +137,13 @@ struct Measure {
     retention_passed: usize,
     retention_total: usize,
     retention_failures: Vec<String>,
+}
+
+/// Retains finite, non-negative durations, including a measured zero.
+fn valid_timing(seconds: f64) -> Option<f64> {
+    Duration::try_from_secs_f64(seconds)
+        .is_ok()
+        .then_some(seconds)
 }
 
 /// `1 - after/before` guarded against an empty input.
@@ -297,6 +305,16 @@ fn main() -> Result<()> {
             probe_client.as_ref(),
             questions.as_deref(),
         );
+        for (side, aggregate) in [("tokenless", &tokenless), ("headroom", &headroom)] {
+            if let Some(agg) = aggregate.as_ref().filter(|agg| agg.latency_missing > 0) {
+                degradations.push(format!(
+                    "{side} {}: {} of {} observations had no usable timing (excluded from latency estimates)",
+                    data.category,
+                    agg.latency_missing,
+                    agg.latency_missing + agg.latency_samples,
+                ));
+            }
+        }
         categories.push(CategoryComparison {
             category: data.category,
             // Withhold the gap outright when the sides were fed different
@@ -426,7 +444,7 @@ fn collect_static(
             match measure_tokenless(record) {
                 Ok((mut m, original, compressed)) => {
                     m.rep = rep;
-                    rep_latency.push(m.latency_s);
+                    rep_latency.extend(m.latency_s);
                     data.tokenless.record(m, &original, &compressed);
                 }
                 Err(e) => {
@@ -455,7 +473,9 @@ fn collect_static(
         // Compression output is deterministic here, so latency is the only
         // metric with run-to-run variance worth sizing for.
         if fixed_n.is_none() {
-            pilot_latency.push(stats::mean(&rep_latency));
+            if !rep_latency.is_empty() {
+                pilot_latency.push(stats::mean(&rep_latency));
+            }
             if rep == stats::PILOT_N {
                 target = stats::infer_n(&pilot_latency);
             }
@@ -537,7 +557,7 @@ fn collect_dynamic(
                 match measure_rtk(&spec.id, &pair, &ground_truth) {
                     Ok(mut m) => {
                         m.rep = rep;
-                        rep_latency.push(m.latency_s);
+                        rep_latency.extend(m.latency_s);
                         data.tokenless.record(m, &pair.raw_text, &pair.rtk_text);
                     }
                     Err(e) => {
@@ -559,7 +579,9 @@ fn collect_dynamic(
         }
         rep += 1;
         if fixed_n.is_none() {
-            pilot_latency.push(stats::mean(&rep_latency));
+            if !rep_latency.is_empty() {
+                pilot_latency.push(stats::mean(&rep_latency));
+            }
             if rep == stats::PILOT_N {
                 target = stats::infer_n(&pilot_latency);
             }
@@ -602,7 +624,7 @@ fn measure_tokenless(record: &SampleRecord) -> Result<(Measure, String, String),
         payload_hash: payload_hash(&before_wire),
         compression_rate: compression_rate(before.o200k, after.o200k),
         compression_rate_cl100k: compression_rate(before.cl100k, after.cl100k),
-        latency_s: output.latency_s,
+        latency_s: valid_timing(output.latency_s),
         latency_basis: tokenless_side::LATENCY_BASIS,
         tokens_before: before.o200k,
         tokens_after: after.o200k,
@@ -634,7 +656,7 @@ fn measure_headroom(
         payload_hash: payload_hash(content),
         compression_rate: compression_rate(before.o200k, after.o200k),
         compression_rate_cl100k: compression_rate(before.cl100k, after.cl100k),
-        latency_s: resp.wall_time_s.unwrap_or(0.0),
+        latency_s: resp.wall_time_s.and_then(valid_timing),
         latency_basis: headroom_side::LATENCY_BASIS,
         tokens_before: before.o200k,
         tokens_after: after.o200k,
@@ -661,7 +683,7 @@ fn measure_rtk(
         payload_hash: payload_hash(&pair.raw_text),
         compression_rate: compression_rate(before.o200k, after.o200k),
         compression_rate_cl100k: compression_rate(before.cl100k, after.cl100k),
-        latency_s: pair.rtk_overhead_s(),
+        latency_s: valid_timing(pair.rtk_overhead_s()),
         latency_basis: rtk_side::LATENCY_BASIS,
         tokens_before: before.o200k,
         tokens_after: after.o200k,
@@ -721,7 +743,7 @@ fn aggregate_side(
     let latencies_ms: Vec<f64> = series
         .measures
         .iter()
-        .map(|m| m.latency_s * 1000.0)
+        .filter_map(|m| m.latency_s.map(|seconds| seconds * 1000.0))
         .collect();
     let retention_passed: usize = obs.iter().map(|m| m.retention_passed).sum();
     let retention_total: usize = obs.iter().map(|m| m.retention_total).sum();
@@ -819,7 +841,9 @@ fn aggregate_side(
         semantic_score,
         probed_samples,
         unprobed_samples,
-        latency_ms: stats::latency_percentiles(&latencies_ms),
+        latency_ms: (!latencies_ms.is_empty()).then(|| stats::latency_percentiles(&latencies_ms)),
+        latency_samples: latencies_ms.len(),
+        latency_missing: series.measures.len() - latencies_ms.len(),
         latency_basis: series
             .measures
             .first()
@@ -882,28 +906,37 @@ fn side_lookup<F>(collected: &[CategoryData], pick: F) -> SideLookup
 where
     F: Fn(&CategoryData) -> &SideSeries,
 {
+    #[derive(Default)]
+    struct SampleTotals {
+        tokens_before: f64,
+        tokens_after: f64,
+        count: usize,
+        time_s: f64,
+        timed_count: usize,
+    }
+
     let mut lookup: SideLookup = HashMap::new();
     for data in collected {
         let series = pick(data);
-        // Per-sample means over all repetitions.
-        let mut sums: HashMap<&str, (f64, f64, f64, usize)> = HashMap::new();
+        let mut sums: HashMap<&str, SampleTotals> = HashMap::new();
         for m in &series.measures {
-            let entry = sums
-                .entry(m.sample_id.as_str())
-                .or_insert((0.0, 0.0, 0.0, 0));
-            entry.0 += m.tokens_before as f64;
-            entry.1 += m.tokens_after as f64;
-            entry.2 += m.latency_s;
-            entry.3 += 1;
+            let total = sums.entry(m.sample_id.as_str()).or_default();
+            total.tokens_before += m.tokens_before as f64;
+            total.tokens_after += m.tokens_after as f64;
+            total.count += 1;
+            if let Some(latency_s) = m.latency_s {
+                total.time_s += latency_s;
+                total.timed_count += 1;
+            }
         }
-        for (sample_id, (before, after, lat, count)) in sums {
-            let c = count as f64;
+        for (sample_id, total) in sums {
             lookup.insert(
                 (data.category.name().to_string(), sample_id.to_string()),
                 SampleSideStats {
-                    tokens_before: before / c,
-                    tokens_after: after / c,
-                    latency_s: lat / c,
+                    tokens_before: total.tokens_before / total.count as f64,
+                    tokens_after: total.tokens_after / total.count as f64,
+                    latency_s: (total.timed_count > 0)
+                        .then(|| total.time_s / total.timed_count as f64),
                 },
             );
         }
@@ -1038,7 +1071,7 @@ mod tests {
             payload_hash: payload_hash(payload),
             compression_rate: rate,
             compression_rate_cl100k: rate,
-            latency_s: 0.001,
+            latency_s: Some(0.001),
             latency_basis: "in-process",
             tokens_before: 100,
             tokens_after: 50,
@@ -1048,6 +1081,83 @@ mod tests {
             retention_total: 11,
             retention_failures: Vec::new(),
         }
+    }
+
+    #[test]
+    fn latency_percentiles_distinguish_missing_measurements_and_zero() {
+        let mut series = SideSeries::default();
+        let mut untimed = measure("a", 0, 0.4);
+        untimed.latency_s = None;
+        series.record(untimed, "original", "compressed");
+
+        let aggregate = aggregate_side(&series, 1, None, None).unwrap();
+        assert!(aggregate.latency_ms.is_none());
+        assert_eq!(aggregate.latency_samples, 0);
+        assert_eq!(aggregate.latency_missing, 1);
+        assert_eq!(aggregate.n, 1);
+
+        let mut zero = measure("a", 1, 0.4);
+        zero.latency_s = Some(0.0);
+        series.record(zero, "original", "compressed");
+        let mut timed = measure("a", 2, 0.4);
+        timed.latency_s = Some(0.006);
+        series.record(timed, "original", "compressed");
+
+        let aggregate = aggregate_side(&series, 3, None, None).unwrap();
+        assert_eq!(aggregate.latency_samples, 2);
+        assert_eq!(aggregate.latency_missing, 1);
+        assert_eq!(aggregate.latency_ms.unwrap().p50, 3.0);
+        assert_eq!(aggregate.n, 1);
+    }
+
+    #[test]
+    fn task_replay_uses_timed_repetitions_and_keeps_token_coverage() {
+        const STEPS: &[task_sim::TaskStep] = &[
+            task_sim::TaskStep {
+                category: Category::Json,
+                sample_id: "a",
+            },
+            task_sim::TaskStep {
+                category: Category::Json,
+                sample_id: "b",
+            },
+        ];
+        let task = task_sim::TaskDef {
+            name: "timing",
+            steps: STEPS,
+            notes: "",
+        };
+        let mut data = CategoryData {
+            category: Category::Json,
+            reps: 2,
+            tokenless: SideSeries::default(),
+            headroom: SideSeries::default(),
+        };
+
+        let mut missing = measure("a", 0, 0.4);
+        missing.latency_s = None;
+        let mut measured = measure("a", 1, 0.4);
+        measured.latency_s = Some(0.006);
+        data.headroom.record(missing, "original-a", "compressed-a");
+        data.headroom.record(measured, "original-a", "compressed-a");
+        let mut missing = measure("b", 0, 0.4);
+        missing.latency_s = None;
+        data.headroom.record(missing, "original-b", "compressed-b");
+
+        let mut lookup = side_lookup(&[data], |d| &d.headroom);
+        let key = (Category::Json.name().to_string(), "a".to_string());
+        assert_eq!(lookup[&key].latency_s, Some(0.006));
+        let replay = task_sim::replay(&task, &lookup);
+        assert_eq!(replay.covered_steps, 2);
+        assert_eq!(replay.tokens_before_total, 200.0);
+        assert_eq!(replay.compression_time_s, None);
+
+        let key = (Category::Json.name().to_string(), "b".to_string());
+        lookup.get_mut(&key).unwrap().latency_s = Some(0.0);
+        assert_eq!(
+            task_sim::replay(&task, &lookup).compression_time_s,
+            Some(0.006)
+        );
     }
 
     /// Two samples repeated five times each with identical payloads. Only the 2

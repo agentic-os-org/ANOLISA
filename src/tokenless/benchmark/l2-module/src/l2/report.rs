@@ -105,8 +105,12 @@ pub struct SideAggregate {
     /// content and still be absent from the score: without this count a reader
     /// would take the `S` column as covering every sample in the category.
     pub unprobed_samples: usize,
-    /// Latency percentiles in milliseconds.
-    pub latency_ms: LatencyPercentiles,
+    /// Latency percentiles in milliseconds, when at least one observation was timed.
+    pub latency_ms: Option<LatencyPercentiles>,
+    /// Timed observations, including repetitions.
+    pub latency_samples: usize,
+    /// Successful observations with missing or invalid timing.
+    pub latency_missing: usize,
     /// Which timing basis produced the latency numbers.
     pub latency_basis: String,
     /// headroom's self-reported (before, after) token counts averaged over
@@ -339,7 +343,10 @@ impl Report {
                 }
             }
             for (side, agg) in [("tokenless", &cat.tokenless), ("headroom", &cat.headroom)] {
-                assessment.coverage.latency.record(agg.is_some());
+                assessment
+                    .coverage
+                    .latency
+                    .record(agg.as_ref().is_some_and(|side| side.latency_ms.is_some()));
                 assessment.coverage.semantic.record(
                     agg.as_ref()
                         .is_some_and(|side| side.semantic_score.is_some()),
@@ -359,12 +366,12 @@ impl Report {
                     assessment.findings.push(finding);
                 }
                 let budget = cat.category.p99_budget_ms();
-                if agg.latency_ms.p99 > budget {
+                if let Some(latency) = agg.latency_ms.filter(|latency| latency.p99 > budget) {
                     assessment.findings.push(json!({
                         "kind": "latency_flag",
                         "category": cat.category.name(),
                         "side": side,
-                        "p99_ms": agg.latency_ms.p99,
+                        "p99_ms": latency.p99,
                         "budget_ms": budget,
                         "basis": agg.latency_basis,
                     }));
@@ -447,10 +454,10 @@ impl Report {
              and retention statistics. Deterministic (static) categories\n\
              contribute one observation per sample no matter how many\n\
              repetitions ran, so the intervals are not narrowed by\n\
-             pseudo-replication; `reps` records the repetitions, which latency\n\
-             still uses in full. The `before tok` column is the mean original\n\
-             token count, so any input asymmetry between the two sides is\n\
-             visible directly in the numbers.\n\n\
+             pseudo-replication. `reps` records the number of repetitions. The\n\
+             denominator in `(x/y timed)` includes repetitions among all\n\
+             successful observations. The `before tok` column is the mean\n\
+             original token count, making input asymmetry visible.\n\n\
              Each side is de-duplicated on its own output, so the two rows of a\n\
              category can carry different N: a side whose output varies across\n\
              repetitions keeps more observations than one that is byte-stable.\n\
@@ -514,13 +521,32 @@ impl Report {
                                     "None".to_string()
                                 }
                             });
-                        let p99 = if a.latency_ms.p99 > cat.category.p99_budget_ms() {
-                            format!("**{:.3} ⚠**", a.latency_ms.p99)
+                        let (p50, p95, p99) = match a.latency_ms {
+                            Some(latency) => {
+                                let p99 = if latency.p99 > cat.category.p99_budget_ms() {
+                                    format!("**{:.3} ⚠**", latency.p99)
+                                } else {
+                                    format!("{:.3}", latency.p99)
+                                };
+                                (
+                                    format!("{:.3}", latency.p50),
+                                    format!("{:.3}", latency.p95),
+                                    p99,
+                                )
+                            }
+                            None => ("—".to_string(), "—".to_string(), "—".to_string()),
+                        };
+                        let timing_coverage = if a.latency_missing > 0 {
+                            format!(
+                                " ({}/{} timed)",
+                                a.latency_samples,
+                                a.latency_samples + a.latency_missing
+                            )
                         } else {
-                            format!("{:.3}", a.latency_ms.p99)
+                            String::new()
                         };
                         md.push_str(&format!(
-                            "| {} | {} | {:.1}% ± [{:.1}%, {:.1}%] (N={}, reps={}) | {:.0} | {:.1}% [{:.1}%, {:.1}%] | {} | {} | {:.3} | {:.3} | {} | {} |\n",
+                            "| {} | {} | {:.1}% ± [{:.1}%, {:.1}%] (N={}, reps={}) | {:.0} | {:.1}% [{:.1}%, {:.1}%] | {} | {} | {} | {} | {} | {}{} |\n",
                             cat.category.name(),
                             side,
                             a.compression_mean * 100.0,
@@ -534,10 +560,11 @@ impl Report {
                             a.compression_ci_cl100k.1 * 100.0,
                             retention,
                             s,
-                            a.latency_ms.p50,
-                            a.latency_ms.p95,
+                            p50,
+                            p95,
                             p99,
                             a.latency_basis,
+                            timing_coverage,
                         ));
                     }
                     None => {
@@ -637,7 +664,7 @@ impl Report {
             for (side, replay) in [("tokenless", &task.tokenless), ("headroom", &task.headroom)] {
                 match replay {
                     Some(r) => md.push_str(&format!(
-                        "| {} | {} | {} ({}) | {:.0} | {:.0} | {:.0} | {:.1}% | {:.4} |\n",
+                        "| {} | {} | {} ({}) | {:.0} | {:.0} | {:.0} | {:.1}% | {} |\n",
                         task.name,
                         side,
                         r.interactions,
@@ -646,7 +673,8 @@ impl Report {
                         r.tokens_after_total,
                         r.tokens_saved,
                         r.saving_rate * 100.0,
-                        r.compression_time_s,
+                        r.compression_time_s
+                            .map_or_else(|| "—".to_string(), |seconds| format!("{seconds:.4}")),
                     )),
                     None => md.push_str(&format!(
                         "| {} | {} | — degraded — | — | — | — | — | — |\n",
