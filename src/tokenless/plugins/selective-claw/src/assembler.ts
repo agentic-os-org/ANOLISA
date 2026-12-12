@@ -64,6 +64,13 @@ export class Assembler {
   constructor(private defaultFreshTailTurns: number = 3) {}
 
   assemble(input: AssembleInput): AssembleResult {
+    return this.prepare(input)(input.summaries);
+  }
+
+  /** Check the protected tail before the caller does work for older turns. */
+  prepare(
+    input: Omit<AssembleInput, "summaries">,
+  ): (summaries: AssembleInput["summaries"]) => AssembleResult {
     if (!Number.isFinite(input.tokenBudget) || input.tokenBudget <= 0) {
       throw new TypeError(
         `Invalid token budget (${input.tokenBudget}); expected a finite positive number`,
@@ -73,7 +80,7 @@ export class Assembler {
     const turns = deriveTurns(input.messages);
 
     if (turns.length === 0) {
-      return {
+      return () => ({
         messages: [],
         estimatedTokens: 0,
         stats: {
@@ -84,20 +91,19 @@ export class Assembler {
           droppedTurns: 0,
           omittedTurns: 0,
         },
-      };
+      });
     }
 
-    if (turns.length <= freshTailTurns) {
-      const allTokens = turns.reduce((s, t) => s + t.tokenCount, 0);
-      assertTailFits(
-        allTokens,
-        input.tokenBudget,
-        turns.length,
-        input.messages.length,
-      );
-      return {
+    const allFresh = turns.length <= freshTailTurns;
+    const tail = allFresh ? turns : turns.slice(-freshTailTurns);
+    const tailTokens = tail.reduce((sum, turn) => sum + turn.tokenCount, 0);
+    const tailMessageCount = tail.reduce((sum, turn) => sum + turn.messages.length, 0);
+    assertTailFits(tailTokens, input.tokenBudget, tail.length, tailMessageCount);
+
+    if (allFresh) {
+      return () => ({
         messages: input.messages,
-        estimatedTokens: allTokens,
+        estimatedTokens: tailTokens,
         stats: {
           totalTurns: turns.length,
           freshTailTurnCount: turns.length,
@@ -106,19 +112,22 @@ export class Assembler {
           droppedTurns: 0,
           omittedTurns: 0,
         },
-      };
+      });
     }
 
-    const tail = turns.slice(-freshTailTurns);
     const older = turns.slice(0, -freshTailTurns);
+    return (summaries) =>
+      this.assembleHistory(older, tail, tailTokens, tailMessageCount, input.tokenBudget, summaries);
+  }
 
-    const tailTokens = tail.reduce((sum, turn) => sum + turn.tokenCount, 0);
-    assertTailFits(
-      tailTokens,
-      input.tokenBudget,
-      tail.length,
-      tail.reduce((sum, turn) => sum + turn.messages.length, 0),
-    );
+  private assembleHistory(
+    older: Turn[],
+    tail: Turn[],
+    tailTokens: number,
+    tailMessageCount: number,
+    tokenBudget: number,
+    summaries: AssembleInput["summaries"],
+  ): AssembleResult {
     const summaryLines: string[] = [];
     let droppedTurns = 0;
     const header = "[summary] Earlier conversation context:";
@@ -126,7 +135,7 @@ export class Assembler {
       JSON.stringify({ role: "user", content: header }),
     );
     for (const turn of [...older].reverse()) {
-      const summary = input.summaries.get(turn.turnSeq);
+      const summary = summaries.get(turn.turnSeq);
       const preview = summary
         ? ""
         : turn.messages
@@ -136,7 +145,7 @@ export class Assembler {
       const lineWeight = escapedContentWeight("\n" + line);
       if (
         tailTokens + Math.ceil(summaryWeight + lineWeight) >
-        input.tokenBudget
+        tokenBudget
       ) {
         // Preserve a contiguous newest suffix rather than hiding a gap in history.
         break;
@@ -152,7 +161,7 @@ export class Assembler {
       omittedTurns > 0 &&
       tailTokens +
         Math.ceil(summaryWeight + escapedContentWeight("\n" + marker)) <=
-        input.tokenBudget;
+        tokenBudget;
 
     summaryLines.reverse();
     const result: AgentMessage[] = [];
@@ -181,9 +190,9 @@ export class Assembler {
       messages: result,
       estimatedTokens,
       stats: {
-        totalTurns: turns.length,
+        totalTurns: older.length + tail.length,
         freshTailTurnCount: tail.length,
-        freshTailMessageCount: tail.reduce((s, t) => s + t.messages.length, 0),
+        freshTailMessageCount: tailMessageCount,
         summaryCount: summaryLines.length,
         droppedTurns,
         omittedTurns,
