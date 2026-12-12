@@ -57,7 +57,9 @@ from report_formatting import (
 
 try:
     import yaml
-    from report_evidence import index_report_tasks, load_grading_result, load_task_info
+    from report_evidence import (
+        grading_error, index_report_tasks, load_grading_result, load_task_info,
+    )
 except ImportError:
     print("Error: pyyaml is required. Install with: pip install pyyaml", file=sys.stderr)
     sys.exit(1)
@@ -247,6 +249,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         task_id = resolve_task_id(trace_filename)
         task_info = load_task_info(task_id, tasks_dir, selected=task_info_by_id)
         grading, trace_end = load_grading_result(trace_path)
+        error = grading_error(grading, task_id)
 
         # Regrading rewrites a trace in place. Only the inputs used to build
         # this report, including the judge selection, authorize cache reuse.
@@ -255,7 +258,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
             json.dumps(evidence, sort_keys=True).encode()
         ).hexdigest()
         out_path = Path(report_dir) / trace_path.with_suffix(".json").name
-        if out_path.is_file():
+        if not error and out_path.is_file():
             try:
                 cached = json.loads(out_path.read_text(encoding="utf-8"))
             except (ValueError, UnicodeError):
@@ -271,6 +274,8 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                 ):
                     continue
 
+        if error:
+            grading = None
         scores = grading.get("scores", {}) if grading else {}
         passed = grading.get("passed", False) if grading else False
         task_score = grading.get("task_score", 0) if grading else 0
@@ -287,9 +292,9 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
             "scores": scores,
         }
 
-        if not grading:
+        if error:
             report["status"] = "error"
-            report["failure_reason"] = [{"message": "No grading_result found in trace"}]
+            report["failure_reason"] = [{"message": error}]
         elif not passed:
             report["failure_reason"] = infer_failure_reason(grading, scores)
             report["task_scoring_components"] = task_info.get("scoring_components", [])
