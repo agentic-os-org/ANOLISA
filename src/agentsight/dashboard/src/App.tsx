@@ -18,7 +18,7 @@ import { LoginPage } from './pages/LoginPage';
 import { useI18n } from './i18n';
 import { fetchAuthStatus, fetchAuthVerify, login } from './utils/apiClient';
 import type { AppCapability, AuthStatusResponse } from './utils/apiClient';
-import { ALL_CAPABILITIES, HEALTH_PATH, OBSERVABILITY_PATH, defaultPath, pathAllowed } from './utils/navigation';
+import { ALL_CAPABILITIES, HEALTH_PATH, OBSERVABILITY_PATH, defaultPath, pathAllowed, savingsRouteKey } from './utils/navigation';
 
 // Used when /api/auth/status is unreachable, so an offline dashboard still
 // offers every page it ships. Derived from the nav model to stay complete.
@@ -157,7 +157,7 @@ const AppShell: React.FC<{ status: AuthStatusResponse | null }> = ({ status }) =
             <Route path="/" element={<Navigate to={fallbackPath} replace />} />
             <Route path={OBSERVABILITY_PATH} element={<ConversationList />} />
             <Route path="/sessions" element={<AgentSessionsPage />} />
-            <Route path="/savings" element={<TokenSavingsPage />} />
+            <Route path="/savings" element={<TokenSavingsPage key={savingsRouteKey(location.search)} />} />
             <Route path="/optimization" element={<OptimizationPage />} />
             <Route path="/optimization/:sessionId" element={<OptimizationPage />} />
             <Route path="/skills" element={<SkillMetricsPage />} />
