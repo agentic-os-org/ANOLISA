@@ -57,7 +57,7 @@ pub(super) async fn commit_with_candidate_health(
             .map_err(|error| format!("{}: {error}", error.code()));
     }
 
-    ext_manager.refresh();
+    ext_manager.refresh_locked(pending.store_lock());
     let next_generation = candidate_generation(live_runtime);
     let workspace = ext_manager.workspace_dir().to_path_buf();
     let builder = RuntimeSnapshotBuilder::new(ext_manager, config, workspace, next_generation);
@@ -117,7 +117,7 @@ pub(super) async fn uninstall_with_candidate_health(
     let pending = installer
         .uninstall_pending(name)
         .map_err(|error| format!("{}: {error}", error.code()))?;
-    ext_manager.refresh();
+    ext_manager.refresh_locked(pending.store_lock());
     let next_generation = candidate_generation(live_runtime);
     let workspace = ext_manager.workspace_dir().to_path_buf();
     let builder = RuntimeSnapshotBuilder::new(ext_manager, config, workspace, next_generation);
@@ -204,16 +204,16 @@ pub(super) async fn catalog_state_with_candidate_health(
         .begin_state_mutation()
         .map_err(|error| format!("{}: {error}", error.code()))?;
     let applied = match mutation {
-        CatalogStateMutation::SetEnabled { name, enabled } => {
-            ext_manager.set_enabled(&name, enabled).map(|_| ())
-        }
+        CatalogStateMutation::SetEnabled { name, enabled } => ext_manager
+            .set_enabled_locked(&name, enabled, pending.store_lock())
+            .map(|_| ()),
         CatalogStateMutation::ClearUserSource {
             name,
             source_identity,
-        } => ext_manager.clear_user_source(&name, &source_identity),
-        CatalogStateMutation::SelectSource { name, selection } => {
-            ext_manager.select_source(&name, selection).map(|_| ())
-        }
+        } => ext_manager.clear_user_source_locked(&name, &source_identity, pending.store_lock()),
+        CatalogStateMutation::SelectSource { name, selection } => ext_manager
+            .select_source_locked(&name, selection, pending.store_lock())
+            .map(|_| ()),
     };
     if let Err(error) = applied {
         let rollback = installer.rollback_state_mutation(pending);

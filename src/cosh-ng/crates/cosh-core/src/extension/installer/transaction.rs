@@ -75,12 +75,22 @@ impl PendingUninstall {
     pub fn result(&self) -> &ExtensionMutationResult {
         &self.result
     }
+
+    pub(crate) fn store_lock(&self) -> &StoreLock {
+        &self.lock
+    }
 }
 
 /// Desired-state mutation held under the package store lock until candidate health passes.
 pub struct PendingStateMutation {
     operation_id: String,
     lock: StoreLock,
+}
+
+impl PendingStateMutation {
+    pub(crate) fn store_lock(&self) -> &StoreLock {
+        &self.lock
+    }
 }
 
 /// Settings mutation held under the package store lock until candidate health passes.
@@ -100,6 +110,10 @@ impl PendingMutation {
     /// Returns the provisional typed result used to build a runtime candidate.
     pub fn result(&self) -> &ExtensionMutationResult {
         &self.result
+    }
+
+    pub(crate) fn store_lock(&self) -> &StoreLock {
+        &self.lock
     }
 }
 
@@ -297,7 +311,8 @@ impl ExtensionInstaller {
                     source_identity: expected.source_identity.clone(),
                 },
             );
-            if let Err(error) = state::save(&next_state, self.state_dir_override.as_deref()) {
+            if let Err(error) = state::save(&next_state, self.state_dir_override.as_deref(), &lock)
+            {
                 let rollback_error = fs::rename(&destination, &staging).err();
                 let detail = match rollback_error {
                     Some(rollback) => format!(
@@ -323,7 +338,7 @@ impl ExtensionInstaller {
         let mut journal = self.read_pending_commit_journal(&operation_id)?;
         journal.phase = PendingCommitPhase::CommitIntent;
         write_json_atomic(&journal_path, &journal)?;
-        self.finalize_pending_locked(&pending.result)?;
+        self.finalize_pending_locked(&pending.result, &pending.lock)?;
         let result = pending.result;
         drop(pending.lock);
         Ok(result)
@@ -332,7 +347,7 @@ impl ExtensionInstaller {
     /// Restores package and state after candidate construction or health validation fails.
     pub fn rollback_pending(&self, pending: PendingMutation) -> Result<(), InstallerError> {
         let operation_id = pending.result.operation_id.clone();
-        self.rollback_pending_locked(&operation_id)?;
+        self.rollback_pending_locked(&operation_id, &pending.lock)?;
         drop(pending.lock);
         Ok(())
     }
@@ -379,7 +394,7 @@ impl ExtensionInstaller {
         &self,
         pending: PendingStateMutation,
     ) -> Result<(), InstallerError> {
-        self.rollback_state_mutation_locked(&pending.operation_id)?;
+        self.rollback_state_mutation_locked(&pending.operation_id, &pending.lock)?;
         drop(pending.lock);
         Ok(())
     }
@@ -461,8 +476,9 @@ impl ExtensionInstaller {
             )
         })?;
 
-        let next_state = self.state_without_user_selection(name, &metadata.source_identity)?;
-        if let Err(error) = state::save(&next_state, self.state_dir_override.as_deref()) {
+        let next_state =
+            self.state_without_user_selection(name, &metadata.source_identity, &lock)?;
+        if let Err(error) = state::save(&next_state, self.state_dir_override.as_deref(), &lock) {
             return Err(InstallerError::new(
                 "extension_uninstall_recovery_required",
                 format!(
@@ -498,14 +514,14 @@ impl ExtensionInstaller {
     /// Restores a provisionally removed package and its exact prior state.
     pub fn rollback_uninstall(&self, pending: PendingUninstall) -> Result<(), InstallerError> {
         let operation_id = pending.result.operation_id.clone();
-        self.rollback_uninstall_locked(&operation_id)?;
+        self.rollback_uninstall_locked(&operation_id, &pending.lock)?;
         drop(pending.lock);
         Ok(())
     }
 
     /// Recovers interrupted transactions according to their persisted intent.
     pub fn recover(&self) -> Result<RecoveryResult, InstallerError> {
-        let _lock = self
+        let lock = self
             .store
             .lock(STORE_LOCK_TIMEOUT)
             .map_err(InstallerError::from_source)?;
@@ -545,7 +561,7 @@ impl ExtensionInstaller {
             let journal = self.read_pending_state_journal(operation_id)?;
             match journal.phase {
                 PendingCommitPhase::PublishedUnvalidated => {
-                    self.rollback_state_mutation_locked(operation_id)?;
+                    self.rollback_state_mutation_locked(operation_id, &lock)?;
                     result.rolled_back_state_mutations += 1;
                 }
                 PendingCommitPhase::CommitIntent => {
@@ -575,7 +591,7 @@ impl ExtensionInstaller {
             let journal = self.read_pending_commit_journal(operation_id)?;
             match journal.phase {
                 PendingCommitPhase::PublishedUnvalidated => {
-                    self.rollback_pending_locked(operation_id)?;
+                    self.rollback_pending_locked(operation_id, &lock)?;
                     result.rolled_back_pending_commits += 1;
                 }
                 PendingCommitPhase::CommitIntent => {
@@ -585,7 +601,7 @@ impl ExtensionInstaller {
                         let operation = self.read_operation(operation_id)?;
                         mutation_result(operation_id, &operation.preflight)
                     };
-                    self.finalize_pending_locked(&mutation)?;
+                    self.finalize_pending_locked(&mutation, &lock)?;
                     result.finalized_pending_commits += 1;
                 }
             }
@@ -629,13 +645,16 @@ impl ExtensionInstaller {
             let rollback = self.store.rollback(&journal.operation_id);
             match journal.phase {
                 UninstallPhase::Rollback => {
-                    self.rollback_uninstall_locked(&journal.operation_id)?;
+                    self.rollback_uninstall_locked(&journal.operation_id, &lock)?;
                     result.restored_uninstalls += 1;
                 }
                 UninstallPhase::CommitIntent => {
-                    let next_state =
-                        self.state_without_user_selection(&journal.name, &journal.source_identity)?;
-                    state::save(&next_state, self.state_dir_override.as_deref())
+                    let next_state = self.state_without_user_selection(
+                        &journal.name,
+                        &journal.source_identity,
+                        &lock,
+                    )?;
+                    state::save(&next_state, self.state_dir_override.as_deref(), &lock)
                         .map_err(|error| InstallerError::new(error.code(), error.to_string()))?;
                     if !self.store.receipt(&journal.operation_id).exists() {
                         let metadata = read_installation_metadata(&rollback)?;
@@ -781,6 +800,7 @@ impl ExtensionInstaller {
         &self,
         name: &str,
         source_identity: &str,
+        _lock: &StoreLock,
     ) -> Result<super::super::state::ExtensionState, InstallerError> {
         let mut next_state = state::load(self.state_dir_override.as_deref())
             .map_err(|error| InstallerError::new(error.code(), error.to_string()))?
@@ -882,20 +902,31 @@ impl ExtensionInstaller {
         Ok(journal)
     }
 
-    fn rollback_state_mutation_locked(&self, operation_id: &str) -> Result<(), InstallerError> {
+    fn rollback_state_mutation_locked(
+        &self,
+        operation_id: &str,
+        lock: &StoreLock,
+    ) -> Result<(), InstallerError> {
         let journal = self.read_pending_state_journal(operation_id)?;
-        state::save(&journal.previous_state, self.state_dir_override.as_deref()).map_err(
-            |error| {
-                InstallerError::new(
-                    "extension_state_transaction_rollback_failed",
-                    format!("failed to restore previous extension state: {error}"),
-                )
-            },
-        )?;
+        state::save(
+            &journal.previous_state,
+            self.state_dir_override.as_deref(),
+            lock,
+        )
+        .map_err(|error| {
+            InstallerError::new(
+                "extension_state_transaction_rollback_failed",
+                format!("failed to restore previous extension state: {error}"),
+            )
+        })?;
         remove_file_if_exists(&self.store.pending_state_journal(operation_id))
     }
 
-    fn rollback_uninstall_locked(&self, operation_id: &str) -> Result<(), InstallerError> {
+    fn rollback_uninstall_locked(
+        &self,
+        operation_id: &str,
+        lock: &StoreLock,
+    ) -> Result<(), InstallerError> {
         let journal = self.read_uninstall_journal(operation_id)?;
         let rollback = self.store.rollback(operation_id);
         let installation = self.store.installation(&journal.name);
@@ -914,12 +945,14 @@ impl ExtensionInstaller {
             })?;
         }
         if let Some(previous_state) = &journal.previous_state {
-            state::save(previous_state, self.state_dir_override.as_deref()).map_err(|error| {
-                InstallerError::new(
-                    "extension_uninstall_rollback_failed",
-                    format!("failed to restore previous extension state: {error}"),
-                )
-            })?;
+            state::save(previous_state, self.state_dir_override.as_deref(), lock).map_err(
+                |error| {
+                    InstallerError::new(
+                        "extension_uninstall_rollback_failed",
+                        format!("failed to restore previous extension state: {error}"),
+                    )
+                },
+            )?;
         }
         remove_file_if_exists(&self.store.rollback_journal(operation_id))
     }
@@ -927,6 +960,7 @@ impl ExtensionInstaller {
     fn finalize_pending_locked(
         &self,
         result: &ExtensionMutationResult,
+        _lock: &StoreLock,
     ) -> Result<(), InstallerError> {
         let operation_id = &result.operation_id;
         self.write_receipt(operation_id, result)?;
@@ -936,7 +970,11 @@ impl ExtensionInstaller {
         remove_file_if_exists(&self.store.pending_commit_journal(operation_id))
     }
 
-    fn rollback_pending_locked(&self, operation_id: &str) -> Result<(), InstallerError> {
+    fn rollback_pending_locked(
+        &self,
+        operation_id: &str,
+        lock: &StoreLock,
+    ) -> Result<(), InstallerError> {
         let journal = self.read_pending_commit_journal(operation_id)?;
         let staging = self.store.staging(operation_id);
         let destination = self.store.installation(&journal.name);
@@ -986,14 +1024,17 @@ impl ExtensionInstaller {
             _ => {}
         }
 
-        state::save(&journal.previous_state, self.state_dir_override.as_deref()).map_err(
-            |error| {
-                InstallerError::new(
-                    "extension_pending_rollback_failed",
-                    format!("failed to restore previous extension state: {error}"),
-                )
-            },
-        )?;
+        state::save(
+            &journal.previous_state,
+            self.state_dir_override.as_deref(),
+            lock,
+        )
+        .map_err(|error| {
+            InstallerError::new(
+                "extension_pending_rollback_failed",
+                format!("failed to restore previous extension state: {error}"),
+            )
+        })?;
         remove_file_if_exists(&self.store.pending_commit_journal(operation_id))
     }
 }
