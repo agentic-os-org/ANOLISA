@@ -37,6 +37,107 @@ ALLOWED_STORE_ENTRYPOINTS = {
 }
 
 
+RAW_STRING_RE = re.compile(r'(?<![A-Za-z0-9_])(?:b|c)?r(#*)"')
+CHAR_RE = re.compile(
+    r"(?<![A-Za-z0-9_])b?'(?:\\(?:u\{[0-9A-Fa-f_]+\}|x[0-9A-Fa-f]{2}|.)|[^'\\\n])'"
+)
+# Jump straight to the next possible comment/literal start instead of
+# walking every byte of every production file.
+NON_CODE_START_RE = re.compile(
+    r"""//|/\*|"|(?<![A-Za-z0-9_])(?:[bc]"|(?:b|c)?r#*"|b?')"""
+)
+
+
+def mask_non_code(text: str) -> str:
+    """Blank comments and literals, preserving length and line breaks.
+
+    Brace depth and the call patterns below must only see Rust code: a
+    ``"{"`` inside a ``#[cfg(test)]`` module otherwise keeps the depth
+    positive forever and hides every production line after the module,
+    while a call named in a comment or string is not a call at all.
+
+    An unterminated string or block comment (invalid Rust) is masked
+    only to the end of its first line, so scanning resyncs on the next
+    line instead of blanking the rest of the file and passing silently.
+    """
+    masked = list(text)
+    index = 0
+    end = len(text)
+
+    def blank(start: int, stop: int) -> None:
+        stop = min(stop, end)
+        segment = text[start:stop]
+        if "\n" not in segment:
+            masked[start:stop] = " " * len(segment)
+        else:
+            masked[start:stop] = "".join(
+                "\n" if character == "\n" else " " for character in segment
+            )
+
+    def first_line_end(start: int) -> int:
+        stop = text.find("\n", start)
+        return end if stop == -1 else stop
+
+    while index < end:
+        start = NON_CODE_START_RE.search(text, index)
+        if start is None:
+            break
+        index = start.start()
+        pair = text[index : index + 2]
+        if pair == "//":
+            stop = first_line_end(index)
+            blank(index, stop)
+            index = stop
+        elif pair == "/*":
+            depth = 1
+            stop = index + 2
+            while stop < end and depth:
+                if text[stop : stop + 2] == "/*":
+                    depth += 1
+                    stop += 2
+                elif text[stop : stop + 2] == "*/":
+                    depth -= 1
+                    stop += 2
+                else:
+                    stop += 1
+            if depth:  # unterminated: resync on the next line
+                stop = first_line_end(index)
+            blank(index, stop)
+            index = stop
+        elif match := RAW_STRING_RE.match(text, index):
+            closing = '"' + match.group(1)
+            stop = text.find(closing, match.end())
+            stop = first_line_end(index) if stop == -1 else stop + len(closing)
+            blank(index, stop)
+            index = stop
+        elif text[index] == '"' or (
+            text[index] in "bc"
+            and text[index + 1 : index + 2] == '"'
+            and not (index and (text[index - 1].isalnum() or text[index - 1] == "_"))
+        ):
+            stop = index + (1 if text[index] == '"' else 2)
+            terminated = False
+            while stop < end:
+                if text[stop] == "\\":
+                    stop += 2
+                elif text[stop] == '"':
+                    stop += 1
+                    terminated = True
+                    break
+                else:
+                    stop += 1
+            if not terminated:  # resync on the next line
+                stop = first_line_end(index)
+            blank(index, stop)
+            index = stop
+        elif match := CHAR_RE.match(text, index):
+            blank(index, match.end())
+            index = match.end()
+        else:
+            index += 1
+    return "".join(masked)
+
+
 def is_test_file(relative: Path) -> bool:
     value = relative.as_posix()
     return (
@@ -48,16 +149,24 @@ def is_test_file(relative: Path) -> bool:
 
 
 def production_lines(text: str):
+    """Yield ``(line_number, masked_line)`` outside ``#[cfg(test)]`` mods.
+
+    The line is masked text (see ``mask_non_code``), not source text:
+    comments and literals are spaces. Match call patterns against it,
+    but never print it as a code snippet. Comment-only lines mask to
+    blank, so a comment between ``#[cfg(test)]`` and its ``mod`` does
+    not cancel the pending test module.
+    """
     in_test_block = False
     test_depth = 0
     depth = 0
     pending_test = False
 
-    for line_number, line in enumerate(text.splitlines(), start=1):
+    for line_number, line in enumerate(mask_non_code(text).splitlines(), start=1):
         stripped = line.lstrip()
         if CFG_TEST_RE.search(line):
             pending_test = True
-        elif pending_test and stripped and not stripped.startswith("//") and not MOD_RE.search(line):
+        elif pending_test and stripped and not MOD_RE.search(line):
             pending_test = False
 
         if pending_test and not in_test_block and MOD_RE.search(line) and "{" in line:
@@ -82,17 +191,20 @@ def scan(root: Path):
         if is_test_file(relative):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
-        for line_number, line in production_lines(text):
-            if OPEN_RE.search(line) and relative.as_posix() not in ALLOWED_OPENERS:
+        for line_number, masked_line in production_lines(text):
+            if (
+                OPEN_RE.search(masked_line)
+                and relative.as_posix() not in ALLOWED_OPENERS
+            ):
                 violations.append((relative, line_number, "direct SQLite open"))
             if (
-                STORE_OPEN_RE.search(line)
+                STORE_OPEN_RE.search(masked_line)
                 and relative.as_posix() not in ALLOWED_STORE_ENTRYPOINTS
             ):
                 violations.append(
                     (relative, line_number, "typed Store opened outside DatabaseManager")
                 )
-            if VACUUM_CALL_RE.search(line):
+            if VACUUM_CALL_RE.search(masked_line):
                 violations.append((relative, line_number, "automatic VACUUM call"))
     return violations
 
