@@ -1377,6 +1377,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::deepseek::tests::lifecycle_preserves_the_committed_turn_reason"
     },
+    "hermes-compact": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::hermes::tests::lifecycle::compact_requires_summary_dispatch_and_projects_only_metadata"
+    },
     "hermes-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::hermes::tests::lifecycle::lifecycle_distinguishes_hermes_turn_end_from_session_finalization"
@@ -1673,6 +1677,11 @@
           "observe": [
             "hermes-lifecycle-hooks",
             "shared-session-start-policy"
+          ]
+        },
+        "compact.before": {
+          "observe": [
+            "hermes-compact"
           ]
         },
         "turn.stop": {

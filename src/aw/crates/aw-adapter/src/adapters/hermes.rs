@@ -2,13 +2,12 @@
 
 mod install;
 mod preflight;
-use preflight::check_submission_args;
 mod sdk;
 pub(super) use sdk::{sdk_routes, validate_sdk};
 
 #[cfg(test)]
 use preflight::python_entrypoint;
-use preflight::{callback_timeout, checked_profile_command, python_args};
+use preflight::{callback_timeout, check_submission_args, checked_profile_command, python_args};
 #[cfg(test)]
 mod tests;
 
@@ -27,6 +26,17 @@ use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, time::Duration};
 pub(crate) struct Hermes;
 
 const VERIFIED_GATEWAY: &str = "3b421578588243f920886e6fe79a6faa87ea026e";
+
+const COMPACT: &str = "compact.before";
+const NATIVE_EVENTS: [&str; 7] = [
+    "session.start",
+    "input.submit",
+    "tool.before",
+    "tool.after",
+    "turn.stop",
+    COMPACT,
+    "session.end",
+];
 
 struct Prepared {
     input: LaunchInput,
@@ -349,6 +359,9 @@ impl PreparedLaunch for Prepared {
                 .failure_actions
                 .insert("tool.after".into(), vec!["withhold_result".into()]);
         }
+        if self.gateway || self.revision != VERIFIED_GATEWAY || self.input.options.reloadable {
+            capabilities.events.remove(COMPACT);
+        }
         if self.gateway {
             capabilities.events.remove("input.submit");
         }
@@ -380,17 +393,12 @@ impl PreparedLaunch for Prepared {
                 );
             }
         }
-        if !self.native_steps(steps, "input.submit").is_empty() {
-            check_submission_args(&self.input.command.args)?;
-        }
-        for event in [
-            "session.start",
-            "tool.before",
-            "tool.after",
-            "turn.stop",
-            "session.end",
-        ] {
+        for event in NATIVE_EVENTS {
             if !self.native_steps(steps, event).is_empty() {
+                if event == "input.submit" {
+                    check_submission_args(&self.input.command.args)?;
+                    continue;
+                }
                 let budget = self.budget(event)?;
                 if self.callback_timeout > 0.0
                     && (budget.div_ceil(1000) + 4) as f64 > self.callback_timeout
@@ -407,14 +415,7 @@ impl PreparedLaunch for Prepared {
         let mut hooks = Vec::new();
         let mut submissions = Vec::new();
         let document = &self.input.document;
-        for event in [
-            "session.start",
-            "input.submit",
-            "tool.before",
-            "tool.after",
-            "turn.stop",
-            "session.end",
-        ] {
+        for event in NATIVE_EVENTS {
             let selected = self.native_steps(context.steps, event);
             if selected.is_empty() {
                 continue;
@@ -565,7 +566,7 @@ impl PreparedLaunch for Prepared {
                 path: ready,
                 token,
                 adapter: "hermes".into(),
-                hooks: hooks.len(),
+                hooks: hooks.iter().filter(|h| h["event"] != COMPACT).count(),
                 timeout: Duration::from_secs(30),
             }),
         })
@@ -610,6 +611,7 @@ fn identifier<'a>(value: &'a Value, label: &str) -> Result<&'a str> {
 fn event_name(event: &str) -> Result<&'static str> {
     match event {
         "session.start" => Ok("on_session_start"),
+        COMPACT => Ok("summary_dispatch"),
         "turn.stop" => Ok("on_session_end"),
         "session.end" => Ok("on_session_finalize"),
         "input.submit" => Ok("AWInputSubmit"),

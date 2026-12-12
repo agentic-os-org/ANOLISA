@@ -183,6 +183,7 @@ pub(crate) const HERMES: Profile = Profile {
     reload_selection: ReloadSelection::Step,
     adapter: &super::super::adapters::hermes::Hermes,
     events: &[
+        ("compact.before", &["observe"]),
         ("session.start", &["observe"]),
         ("turn.stop", &["observe"]),
         ("session.end", &["observe"]),
