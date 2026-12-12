@@ -136,7 +136,7 @@ pub(crate) fn parse_frontmatter(content: &str) -> (HashMap<String, String>, Opti
 /// Export the memory store to AMA JSON format.
 ///
 /// Returns an error if an included directory cannot be traversed or a Markdown
-/// file cannot be read as UTF-8, rather than returning an incomplete archive.
+/// file cannot be read as UTF-8, or an included path is not UTF-8.
 /// A missing mount root is an error, not an empty store. Failures are audited
 /// best-effort; an unavailable store may also prevent persisting the audit.
 pub fn memory_export(svc: &MemoryService, filter: &ExportFilter) -> Result<String> {
@@ -181,23 +181,24 @@ pub fn memory_export(svc: &MemoryService, filter: &ExportFilter) -> Result<Strin
             continue;
         }
 
-        let rel_path = path
-            .strip_prefix(&svc.mount.root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string();
+        let relative = path.strip_prefix(&svc.mount.root).unwrap_or(path);
 
         let mut content = std::fs::read_to_string(path)
-            .map_err(|e| export_io_error(svc, &rel_path, "cannot read", e))?;
+            .map_err(|e| export_io_error(svc, &relative.to_string_lossy(), "cannot read", e))?;
 
         let (frontmatter, body) = parse_frontmatter(&content);
 
         // Apply category filter
         if let Some(ref cat) = filter.category {
             let entry_cat = frontmatter.get("category").cloned().unwrap_or_default();
-            // Also check path-based category (facts/<category>/...)
-            let path_cat = rel_path.split('/').nth(1).unwrap_or("").to_string();
-            if &entry_cat != cat && &path_cat != cat {
+            // Match facts/<category>/... by its displayed name. The archive
+            // path check below still sees the original filename bytes.
+            let path_cat = relative
+                .iter()
+                .nth(1)
+                .map(|segment| segment.to_string_lossy())
+                .unwrap_or_default();
+            if &entry_cat != cat && path_cat.as_ref() != cat.as_str() {
                 continue;
             }
         }
@@ -210,6 +211,16 @@ pub fn memory_export(svc: &MemoryService, filter: &ExportFilter) -> Result<Strin
             }
         }
 
+        // AMA stores paths as JSON strings. Two distinct filenames may map
+        // to the same string if their invalid bytes are replaced with U+FFFD.
+        let rel_path = relative.to_str().ok_or_else(|| {
+            export_io_error(
+                svc,
+                &format!("{relative:?}"),
+                "cannot encode path",
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "AMA paths must be UTF-8"),
+            )
+        })?;
         let entries = if rel_path.starts_with("tasks/") {
             &mut tasks
         } else {
@@ -231,7 +242,7 @@ pub fn memory_export(svc: &MemoryService, filter: &ExportFilter) -> Result<Strin
             HashMap::new()
         };
         entries.push(ExportedMemory {
-            path: rel_path,
+            path: rel_path.to_owned(),
             frontmatter: fields,
             content,
         });
