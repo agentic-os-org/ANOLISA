@@ -13,6 +13,7 @@ import html.parser
 import importlib.util
 import io
 import json
+import runpy
 import sys
 import tempfile
 import types
@@ -338,6 +339,32 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
                     target,
                 )
             self.assertEqual(target.read_text(encoding="utf-8"), CACHED_VALID_MD)
+
+    def test_redirected_gbk_progress_keeps_the_full_crawl(self) -> None:
+        pages = self.crawl_docs.DOC_URLS
+        html = VALID_DOC_HTML.replace("Agentic OS", "Agentic OS ✓")
+        for failures in (0, 1):
+            responses = [self._response(502, ERROR_502_HTML)] * failures
+            responses += [self._response(200, html)] * (len(pages) - failures)
+            with self.subTest(failures=failures), tempfile.TemporaryDirectory() as tmp:
+                with (
+                    mock.patch.dict(sys.modules, _build_stub_modules()),
+                    mock.patch("requests.get", side_effect=responses),
+                    mock.patch("time.sleep"),
+                    mock.patch.object(sys, "argv", [str(SCRIPT), "--output-dir", tmp]),
+                    io.TextIOWrapper(io.BytesIO(), encoding="gbk", errors="strict") as stdout,
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    with self.assertRaises(SystemExit) as result:
+                        runpy.run_path(str(SCRIPT), run_name="__main__")
+                    self.assertEqual(stdout.encoding, "gbk")
+                self.assertEqual(result.exception.code, failures)
+                summary = json.loads((Path(tmp) / "crawl_summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["success_count"], len(pages) - failures)
+                self.assertEqual(summary["failed_count"], failures)
+                last = Path(tmp) / f"{pages[-1][0]}.md"
+                self.assertIn("Agentic OS ✓", last.read_text(encoding="utf-8"))
 
     def test_main_returns_nonzero_on_failure_and_zero_on_full_success(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

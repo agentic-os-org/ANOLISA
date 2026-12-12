@@ -525,4 +525,8 @@ def main(argv=None):
     return 0
 
 if __name__ == '__main__':
+    # A redirected GBK stream cannot encode the progress icons. Escaping
+    # those characters keeps the pipe readable by check_docs.py.
+    if getattr(sys.stdout, "errors", None) == "strict" and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     sys.exit(main())
