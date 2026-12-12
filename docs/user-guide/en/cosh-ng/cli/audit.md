@@ -45,7 +45,9 @@ cosh-cli audit prune --dry-run
 
 Inside `cosh-shell`, `/audit status`, `/audit trace current`, and `/audit export current <dir>` provide bounded wrappers for the same operations.
 
-An export contains `events.jsonl`, `summary.json`, `manifest.json`, and `SHA256SUMS`. The export is redacted and published atomically; `--force` replaces only a directory containing a valid cosh audit manifest. Version 1 supports retention preview only, so `audit prune` must include `--dry-run` and does not delete data.
+An export contains `events.jsonl`, `summary.json`, `manifest.json`, and `SHA256SUMS`. Cosh redacts the export and publishes it atomically. `--force` replaces an intact export containing only these four regular files with matching checksums. If you added attachments or edited a bundle file, choose a new output directory.
+
+Version 1 supports retention preview only, so `audit prune` must include `--dry-run` and does not delete data.
 
 The default audit budget is 100 MiB per user across active and closed v1
 segments. Write-time admission counts buffered bytes under a shared lock, so
