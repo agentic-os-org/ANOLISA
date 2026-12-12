@@ -356,3 +356,21 @@ def test_cli_keeps_healthy_trials_after_invalid_optional_count(
         ("a-invalid", "insufficient_evidence"),
         ("b-healthy", "ok"),
     ]
+
+
+@pytest.mark.parametrize("reader", ["session_totals", "trace_totals"])
+def test_bom_and_invalid_bytes(
+    tmp_path: Path, reader: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "audit.jsonl"
+    row = json.dumps(_record(reader)).encode() + b"\n"
+    path.write_bytes(b"\xef\xbb\xbf" + row + row)
+    result = getattr(MODULE, reader)(path)
+    assert (result["input"], result["output"]) == (6, 4)
+    assert result["has_usage_evidence"]
+
+    path.write_bytes(row + b"\xff\n" + row)
+    result = getattr(MODULE, reader)(path)
+    assert (result["input"], result["output"]) == (6, 4)
+    assert not result["has_usage_evidence"]
+    assert f"{path}:2" in capsys.readouterr().err
