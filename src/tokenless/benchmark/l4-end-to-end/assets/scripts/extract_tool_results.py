@@ -119,25 +119,54 @@ def strings_in(path: Path):
         yield path.read_text(errors="replace")
 
 
+# StatsRecorder uses i64::MAX for timestamps it cannot parse during backfill.
+UNPARSEABLE_INSTANT_NS = 2**63 - 1
+
+
 def recovery_events(
     connection: sqlite3.Connection, since_ns: int, session: str | None
 ) -> list[dict] | None:
     if session is None:
         return None
-    since = datetime.datetime.fromtimestamp(
-        since_ns / 1_000_000_000, datetime.timezone.utc
-    ).isoformat()
     try:
+        columns = connection.execute("PRAGMA table_info(retrieve_events)")
+        # SQL NULL sends every legacy row through the text fallback.
+        ns = "timestamp_ns" if any(row[1] == "timestamp_ns" for row in columns) else "NULL"
         records = connection.execute(
-            "SELECT hash, outcome, tool_use_id FROM retrieve_events WHERE session_id = ? AND timestamp >= ?",
-            (session, since),
+            f"SELECT hash, outcome, tool_use_id, timestamp, {ns} FROM retrieve_events "
+            f"WHERE session_id = ? AND ({ns} >= ? OR {ns} IS NULL)",
+            (session, since_ns),
         ).fetchall()
     except sqlite3.Error:
         return None
-    return [
-        {"key": key, "outcome": outcome, "call_id": call_id}
-        for key, outcome, call_id in records
-    ]
+    events = []
+    for key, outcome, call_id, stamp, recorded_ns in records:
+        if recorded_ns is None:
+            # Older databases only stored local RFC3339 text.
+            if not isinstance(stamp, str):
+                continue
+            try:
+                # Parse the fraction separately to preserve all nine digits.
+                whole = re.sub(r"(?<=:\d\d:\d\d)[.,]\d+", "", stamp, count=1)
+                when = datetime.datetime.fromisoformat(whole.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if when.tzinfo is None:
+                continue
+            delta = when - datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+            seconds = delta.days * 86400 + delta.seconds
+            fraction = re.search(r"[.,](\d+)", stamp)
+            nanos = int(fraction[1][:9].ljust(9, "0")) if fraction else 0
+            if seconds * 10**9 + nanos < since_ns:
+                continue
+        elif (
+            not isinstance(recorded_ns, int)
+            or recorded_ns < since_ns
+            or recorded_ns == UNPARSEABLE_INSTANT_NS
+        ):
+            continue
+        events.append({"key": key, "outcome": outcome, "call_id": call_id})
+    return events
 
 
 def from_stats(
@@ -151,6 +180,7 @@ def from_stats(
         "AND COALESCE(timestamp_ns, 0) >= ? ORDER BY id",
         (since_ns,),
     ).fetchall()
+    by_session = {}
     out = []
     for (
         rid,
@@ -167,7 +197,9 @@ def from_stats(
         instance = attribution.instance_of(session)
         if instance == "unknown":
             instance = attribution.instance_of_call(tool_use)
-        events = recovery_events(connection, since_ns, session)
+        if session not in by_session:
+            by_session[session] = recovery_events(connection, since_ns, session)
+        events = by_session[session]
         out.append(
             {
                 "instance": instance,
