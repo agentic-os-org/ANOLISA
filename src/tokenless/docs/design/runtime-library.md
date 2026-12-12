@@ -205,8 +205,11 @@ PostTool routes native `Grep` and recognized shell `grep`/`rg` output directly t
 Other tools retain content-based routing: numbered records require `api_response` origin,
 and plain path lists also accept command output. Successful `path:line:text` listings with at least three records can share full
 paths across consecutive rows. Line numbers, row text, order and line endings remain byte-reversible.
-The input contract excludes colons in paths and context listings. Unsupported rows reject the whole
-candidate; byte length and estimated tokens must both decrease before normal Runtime arbitration.
+The only colon allowed in a numbered match's path is in an absolute Windows drive prefix
+(a single ASCII letter, a colon, then a slash or backslash). PostTool uses that grammar for explicit search
+output and API responses so compiler diagnostics and tables from other shell commands retain
+their usual routes. Context listings and extra colons such as NTFS stream names reject the
+whole candidate. Byte length and estimated tokens must both decrease before Runtime arbitration.
 The applied operation is `search_path_sharing` (`AppliedOperation.SEARCH_PATH_SHARING` in the
 Python SDK), with `lossless` recoverability and no Stash writes.
 

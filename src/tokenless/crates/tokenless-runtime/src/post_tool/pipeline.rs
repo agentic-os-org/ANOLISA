@@ -18,7 +18,7 @@ use tokenless_protocol::{
 };
 
 use super::arbitration::{ArbitrationInput, Verdict, decide};
-use super::content::detect;
+use super::content::detect_with_drive_path_matches;
 use super::mixed;
 use super::stash_ledger::StashLedger;
 
@@ -84,7 +84,21 @@ impl PostToolPipeline {
             return run;
         }
         let before_tokens = estimate_tokens(&request.content) as u64;
-        let detected = detect(&request.content);
+        // Grep without line prefixes can return CSV matches classified as
+        // Tabular. Shape detection does not remove the need to retain every
+        // match; other domain compressors may drop rows or rewrite source text.
+        // Compound commands have no per-command output boundaries. Protect the
+        // complete result when any segment searches, even a quiet condition.
+        let protect_search_output = request.tool_name == "Grep"
+            || (request.content_origin == ContentOrigin::CommandOutput
+                && request.command.as_deref().is_some_and(|command| {
+                    crate::entry::is_search_command(command, &request.tool_name)
+                }));
+        // A drive-prefixed compiler diagnostic can look like a numbered match.
+        // Use the extended grammar only where PostTool can apply it.
+        let allow_drive_paths =
+            protect_search_output || request.content_origin == ContentOrigin::ApiResponse;
+        let detected = detect_with_drive_path_matches(&request.content, allow_drive_paths);
         // The kill switch gates the wire label too: passthrough responses
         // carry the detected type, and strict parsers without a fallback
         // variant reject unknown values. Disabled means zero new wire values.
@@ -114,17 +128,6 @@ impl PostToolPipeline {
             return passthrough(request, before_tokens, content_type);
         }
 
-        // Grep without line prefixes can return CSV matches classified as
-        // Tabular. Shape detection does not remove the need to retain every
-        // match; other domain compressors may drop rows or rewrite source text.
-        // Compound commands have no per-command output boundaries. Protect the
-        // complete result when any segment searches, even a quiet condition.
-        let protect_search_output = request.tool_name == "Grep"
-            || (request.content_origin == ContentOrigin::CommandOutput
-                && request
-                    .command
-                    .as_deref()
-                    .is_some_and(crate::entry::is_search_command));
         // Data printed by a shell file read (`cat build.log`) compresses like
         // command output; a page printed that way is source the agent may edit,
         // so only HTML keeps it verbatim. Read tool results were excluded above.

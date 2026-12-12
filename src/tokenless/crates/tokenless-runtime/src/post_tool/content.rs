@@ -39,8 +39,16 @@ pub const MAX_SCAN_LINES: usize = 200;
 /// Checks run from the most distinctive shape to the most general one, so a
 /// build log that merely *contains* a traceback stays [`ContentType::BuildLog`]
 /// while content that *starts as* a traceback is [`ContentType::StackTrace`].
+#[cfg(test)]
 #[must_use]
 pub fn detect(content: &str) -> ContentType {
+    detect_with_drive_path_matches(content, true)
+}
+
+pub(super) fn detect_with_drive_path_matches(
+    content: &str,
+    allow_drive_paths: bool,
+) -> ContentType {
     // One leading byte-order mark is format, not content, for every domain's
     // reader — the HTML tokenizer ignores it, JSON parsers skip it, and a
     // spreadsheet exports its CSV with one. `trim_start` cannot strip it
@@ -81,7 +89,7 @@ pub fn detect(content: &str) -> ContentType {
     if html::is_html_document(scan) {
         return ContentType::Html;
     }
-    if search_results::is_search_results(scan) {
+    if search_results::is_search_results(scan, allow_drive_paths) {
         return ContentType::SearchResults;
     }
     if build_log::is_build_log(content) {
