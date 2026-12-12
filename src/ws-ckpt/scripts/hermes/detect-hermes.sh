@@ -49,9 +49,15 @@ fi
 
 # Plugin link under HERMES_HOME/plugins/ws-ckpt (preferred install path).
 plugin_dst="${HERMES_HOME%/}/plugins/${PLUGIN_ID}"
-if [ -L "$plugin_dst" ] || [ -d "$plugin_dst" ]; then
+if [ -d "$plugin_dst" ] && [ -f "$plugin_dst/plugin.yaml" ] && [ -f "$plugin_dst/__init__.py" ]; then
     field "${PLUGIN_ID} plugin" "installed (${plugin_dst})"
     PLUGIN_INSTALLED=1
+elif [ -L "$plugin_dst" ] && [ ! -e "$plugin_dst" ]; then
+    field "${PLUGIN_ID} plugin" "broken symlink (${plugin_dst})"
+    PLUGIN_INSTALLED=0
+elif [ -e "$plugin_dst" ] || [ -L "$plugin_dst" ]; then
+    field "${PLUGIN_ID} plugin" "incomplete (${plugin_dst})"
+    PLUGIN_INSTALLED=0
 else
     field "${PLUGIN_ID} plugin" "missing (${plugin_dst})"
     PLUGIN_INSTALLED=0
