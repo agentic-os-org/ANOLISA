@@ -36,8 +36,20 @@ use std::task::{Context, Poll};
 /// always names a non-default server port explicitly.
 #[must_use]
 pub fn is_cross_origin(origin: Option<&HeaderValue>, host: Option<&HeaderValue>) -> bool {
+    let host_str = match host {
+        Some(h) => match h.to_str() {
+            Ok(s) => Some(s.trim()),
+            Err(_) => return true,
+        },
+        None => None,
+    };
     let Some(origin) = origin else {
-        return false;
+        // Browsers omit `Origin` on same-origin GETs, including DNS-rebound
+        // pages that carry a foreign `Host`. Reject any non-loopback `Host`.
+        return host_str.is_some_and(|h| {
+            let (host_name, _) = split_authority(h);
+            !is_loopback_name(host_name)
+        });
     };
     let Some(origin) = origin.to_str().ok() else {
         return true;
@@ -45,10 +57,10 @@ pub fn is_cross_origin(origin: Option<&HeaderValue>, host: Option<&HeaderValue>)
     let Some((scheme, origin_authority)) = origin_endpoint(origin) else {
         return true;
     };
-    let Some(host) = host.and_then(|host| host.to_str().ok()) else {
+    let Some(host) = host_str else {
         return true;
     };
-    let (host_name, host_port) = split_authority(host.trim());
+    let (host_name, host_port) = split_authority(host);
     if !is_loopback_name(host_name) {
         return true;
     }
@@ -91,14 +103,15 @@ fn split_authority(authority: &str) -> (&str, Option<u16>) {
 
 /// Whether a host names this server's loopback interface.
 fn is_loopback_name(host: &str) -> bool {
-    let host = host.strip_prefix('[').unwrap_or(host);
-    let host = host.strip_suffix(']').unwrap_or(host);
-    if host.eq_ignore_ascii_case("localhost") || host == "::1" {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    host.strip_prefix("127.").is_some_and(|rest| {
-        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-    })
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Whether one live request is a browser cross-origin call.
@@ -246,12 +259,24 @@ mod tests {
         assert!(!is_loopback_name("127"));
         assert!(!is_loopback_name("1270.0.0.1"));
         assert!(!is_loopback_name("localhost.evil.example"));
+        assert!(!is_loopback_name("127.999.0.1"));
+        assert!(!is_loopback_name("127.."));
     }
 
     #[test]
     fn cross_origin_classification_fails_closed() {
-        // No Origin header: not a browser call.
+        // No Origin header with loopback Host: not a cross-origin browser call.
         assert!(!is_cross_origin(None, Some(&header("127.0.0.1:7396"))));
+        // No Origin header with foreign or malformed Host (DNS rebinding GET): rejected.
+        assert!(is_cross_origin(
+            None,
+            Some(&header("attacker.example:7396"))
+        ));
+        assert!(is_cross_origin(None, Some(&header("127.999.0.1:7396"))));
+        assert!(is_cross_origin(
+            None,
+            Some(&HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap())
+        ));
         // Same loopback endpoint in the usual spellings: not cross-origin.
         assert!(!is_cross_origin(
             Some(&header("http://127.0.0.1:7396")),
