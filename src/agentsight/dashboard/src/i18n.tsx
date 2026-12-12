@@ -117,6 +117,8 @@ const enUSMessages = {
     'Judge exactly the selected rows — including ones the automatic pick would skip. Each judgement is a paid request.',
   'reuse.rejudge': 'Re-judge',
   'reuse.openTrajectoryHint': 'Open this trajectory in the viewer',
+  'reuse.stopJudge': 'Stop after current',
+  'reuse.stoppingJudge': 'Stopping after current…',
   'reuse.judging': 'Judging…',
   'reuse.rejudgeHint':
     'Ask the model to judge this one trajectory again. Each judgement is a paid request. A human decision still takes precedence.',
@@ -1313,6 +1315,8 @@ export const messages: Record<Locale, Record<MessageKey, string>> = {
       '只判定选中的行——包括自动挑选会跳过的那些。每次判定都是付费请求。',
     'reuse.rejudge': '重判',
     'reuse.openTrajectoryHint': '在轨迹查看器中打开这条轨迹',
+    'reuse.stopJudge': '当前项完成后停止',
+    'reuse.stoppingJudge': '等待当前项完成…',
     'reuse.judging': '判定中…',
     'reuse.rejudgeHint':
       '让模型对这一条轨迹重新判定。每次判定都是一次付费请求。人工定案的标签仍然优先。',

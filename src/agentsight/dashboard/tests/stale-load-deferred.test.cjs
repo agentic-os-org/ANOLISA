@@ -436,6 +436,36 @@ test('reuse page survives React 18 StrictMode mount-unmount-remount without load
   cleanup2();
 });
 
+test('reuse judge stops after the submitted row and allows another run', async () => {
+  const { driver, page, calls, original, unmount } = await renderReuseReview('unknown');
+  driver.slots[3].setter(new Set(['target', 'other', 'third']));
+  const action = (key) => findElement(driver.render(page).element,
+    (node) => node.type === 'button' && elementText(node).join('').includes(key));
+  const result = { judged: 1, skipped: 0, failed: 0, downgraded: 0,
+    judged_good: 1, judged_bad: 0, judged_unclear: 0 };
+  const pending = action('reuse.runJudgeSelected').props.onClick();
+  calls.runReuseJudgements[0].resolve(result);
+  await settle();
+  assert.equal(calls.runReuseJudgements.length, 2);
+  const stop = action('reuse.stopJudge');
+  assert.ok(stop, 'stop control must be available during the second request');
+  stop.props.onClick();
+  assert.equal(calls.runReuseJudgements[1].args[1].signal.aborted, false);
+  calls.runReuseJudgements[1].resolve(result);
+  await settle();
+  assert.equal(calls.runReuseJudgements.length, 2);
+  calls.fetchReuseSessions[1].resolve({ sessions: [original] });
+  await pending;
+  assert.equal(driver.slots[9].value.examined, 2);
+  assert.equal(driver.slots[9].value.judged, 2);
+  driver.slots[3].setter(new Set(['target']));
+  const next = action('reuse.runJudgeSelected').props.onClick();
+  assert.equal(calls.runReuseJudgements.length, 3);
+  unmount();
+  calls.runReuseJudgements[2].resolve(result);
+  await next;
+});
+
 test('reuse batch judge aborts in-flight loop on unmount and stops firing paid requests', async () => {
   const { driver, page, calls, unmount } = await renderReuseReview('unknown', 'unconfirmed');
   driver.slots[3].setter(new Set(['target', 'other', 'third']));
