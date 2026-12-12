@@ -191,6 +191,11 @@ tool_name, original, compressed}` — the input of the LLM semantic evaluation.
 Tokenless capture includes both `compress-response` and `compress-toon`.
 The `--stats-db` extractor excludes predictions (`dry-run` or legacy `dryrun`)
 before counting and sampling changes. A missing or null mode counts as active.
+Proxy tool names are trimmed. The label is null if no declaration exists,
+any declaration lacks a usable name, or names disagree for that call ID
+across the captured requests in the proxy log. For duplicate rows within the
+same instance and session with the same call ID and text pair, sampling
+prefers a known name.
 When recovery payloads cannot be exported, `retrieval` is null and
 `recovery_observation` is `unobservable`, not an observed empty recovery store.
 Tokenless retrieval-event rows, where available, are recorded separately as
