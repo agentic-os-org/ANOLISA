@@ -43,13 +43,24 @@ def bounded_measurement(
     return number
 
 
-def lifecycle_gate(value: float | bool | None) -> bool | None:
+def lifecycle_gate(value: object) -> bool | None:
     """Return an exact boolean lifecycle value.
 
     Integer stand-ins such as 1 are not booleans and must be reported as
     missing rather than satisfying the ``== True`` lifecycle gates.
     """
     return value if isinstance(value, bool) else None
+
+
+def verdict_gate(verdict: object) -> bool | None:
+    """Return True for PASS, False for FAIL, and None for missing or INCONCLUSIVE."""
+    if not isinstance(verdict, str):
+        return None
+    if verdict == "PASS":
+        return True
+    if verdict == "FAIL":
+        return False
+    return None
 
 
 def evaluate(
