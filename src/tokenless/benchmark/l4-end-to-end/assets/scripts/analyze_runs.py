@@ -356,17 +356,24 @@ def prompt_corpus(runs, hosts_map):
     Counting the instances the loader actually served is stronger evidence than
     the absence of a PER_CASE_PROMPT_SKIPPED warning, so both are recorded.
     """
-    sizes, loaded, prov = {}, {}, {}
-    pat = re.compile(r"CUSTOM_PROMPT_LOADED instance=(\S+) file=(\S+) size=(\d+)")
+    byte_counts, loaded, prov = {}, {}, {}
+    pat = re.compile(
+        r"CUSTOM_PROMPT_LOADED instance=(\S+) file=.+ size=\d+(?: bytes=(\d+))?",
+    )
     for host, hdir in hosts_map.items():
         for arm in ARMS:
             lf = f"{runs}/{hdir}/out/repeat-{REPEAT}/arm-{arm}/run/swe-runner.run.log"
             if not os.path.exists(lf):
                 continue
             seen = set()
-            for m in pat.finditer(open(lf, errors="ignore").read()):
-                seen.add(m.group(1))
-                sizes[m.group(1)] = int(m.group(3))
+            with open(lf, encoding="utf-8", errors="replace") as log:
+                for m in pat.finditer(log.read()):
+                    seen.add(m[1])
+                    if m[2] is not None:
+                        byte_counts[m[1]] = int(m[2])
+                    else:
+                        # A later character count cannot replace measured bytes.
+                        byte_counts.setdefault(m[1], None)
             loaded[f"{host}/arm-{arm}"] = len(seen)
         pf = f"{runs}/{hdir}/prompts.provenance"
         if os.path.exists(pf):
@@ -376,16 +383,19 @@ def prompt_corpus(runs, hosts_map):
                     for line in provenance_file
                     if "=" in line
                 )
-    v = sorted(sizes.values())
+    # Legacy size counts characters. A partial sum would understate the corpus.
+    v = sorted(count for count in byte_counts.values() if count is not None)
+    missing = len(byte_counts) - len(v)
     return {
         "provenance_by_host": prov,
         "custom_prompt_loaded_per_host_arm": loaded,
-        "instances_with_prompt": len(sizes),
+        "instances_with_prompt": len(byte_counts),
+        "instances_without_byte_measurement": missing,
         "prompt_bytes": {
             "min": v[0],
             "median": int(st.median(v)),
             "max": v[-1],
-            "total": sum(v),
+            "total": None if missing else sum(v),
         }
         if v
         else None,

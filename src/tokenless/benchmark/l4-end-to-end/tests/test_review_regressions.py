@@ -2106,3 +2106,56 @@ def test_disclosure_audit_uses_the_cached_runner_dataset(
     )
     audit.main()
     assert requested == ["SWE-bench/SWE-bench_Lite"]
+
+
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize("directory", ["plain", "with spaces"])
+def test_prompt_corpus_counts_utf8_bytes(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, required: bool, directory: str
+) -> None:
+    analysis = load_analysis()
+    path = SWE_RUNNER_SRC / "swe_runner/run/prompting/prompt_resources.py"
+    spec = importlib.util.spec_from_file_location("prompt_resources", path)
+    prompts = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prompts)
+    load = prompts.load_required_custom_prompt if required else prompts.load_custom_prompt
+    root = tmp_path / directory
+    root.mkdir()
+    caplog.set_level("INFO", logger=prompts.__name__)
+    for case, content in [("one", "中文ab"), ("two", "A!Z"), ("one", "中文ab")]:
+        (root / case).write_text(content + "\n", encoding="utf-8")
+        assert load(case, prompts_dir=root) == content
+        assert content not in caplog.messages[-1]
+    assert "size=4 bytes=8" in caplog.messages[0]
+    prefix = "2026-12-12 06:15:30 [INFO] swe_runner.run.prompting.prompt_resources: "
+    hosts = {"first": "host1", "second": "host2"}
+    for host in hosts.values():
+        for arm in ("a", "b"):
+            log = tmp_path / host / f"out/repeat-1/arm-{arm}/run/swe-runner.run.log"
+            log.parent.mkdir(parents=True)
+            lines = [prefix + msg + " pid=1234" for msg in caplog.messages]
+            lines.append(prefix + "CUSTOM_PROMPT_LOADED instance=one file=/one size=4")
+            log.write_text("\n".join(lines), encoding="utf-8")
+    result = analysis.prompt_corpus(tmp_path, hosts)
+    assert result["custom_prompt_loaded_per_host_arm"] == {
+        f"{host}/arm-{arm}": 2 for host in hosts for arm in ("a", "b")
+    }
+    assert result["instances_without_byte_measurement"] == 0
+    assert result["instances_with_prompt"] == 2
+    assert result["prompt_bytes"] == {"min": 3, "median": 5, "max": 8, "total": 11}
+
+
+def test_prompt_corpus_legacy_sizes_are_not_bytes(tmp_path: Path) -> None:
+    log = tmp_path / "host/out/repeat-1/arm-a/run/swe-runner.run.log"
+    log.parent.mkdir(parents=True)
+    log.write_text(
+        "CUSTOM_PROMPT_LOADED instance=old file=/a b/old size=4\n"
+        "CUSTOM_PROMPT_LOADED instance=new file=/new size=3 bytes=3\n",
+        encoding="utf-8",
+    )
+    result = load_analysis().prompt_corpus(tmp_path, {"test": "host"})
+    assert result["instances_with_prompt"] == 2
+    assert result["instances_without_byte_measurement"] == 1
+    assert result["prompt_bytes"] == {"min": 3, "median": 3, "max": 3, "total": None}
+    log.write_text("CUSTOM_PROMPT_LOADED instance=old file=/old size=4")
+    assert load_analysis().prompt_corpus(tmp_path, {"test": "host"})["prompt_bytes"] is None
