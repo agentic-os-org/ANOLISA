@@ -472,8 +472,10 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
     rc = proc.returncode
     if timed_out:
         _set_agent_error(f"cli_timeout_after_{proc_timeout}s")
+        return ""
     elif rc is not None and rc != 0:
         _set_agent_error(f"cli_exit_{rc}: {_read_err_tail(err_log)}")
+        return ""
 
     # Extract actual session ID and find the session file
     actual_session_id = _extract_session_id_from_result(result_json)
@@ -726,8 +728,10 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
     rc = proc.returncode
     if timed_out:
         _set_agent_error(f"cli_timeout_after_{proc_timeout}s")
+        return ""
     elif rc is not None and rc != 0:
         _set_agent_error(f"cli_exit_{rc}: {_read_err_tail(err_log)}")
+        return ""
 
     actual_id = _extract_session_id_from_result(result_json)
     session_file = _find_session_file(actual_id or target_id, agent_id=agent_id,

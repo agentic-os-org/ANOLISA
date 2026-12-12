@@ -24,7 +24,7 @@ from pathlib import Path
 
 import httpx
 
-from .agent import run_agent, run_agent_with_user_agent
+from .agent import last_agent_error, run_agent, run_agent_with_user_agent
 from ._common import (DEFAULT_AGENT_TIMEOUT_S, OPENCLAW_CONFIG, load_task_yaml,
                        log)
 
@@ -221,7 +221,7 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                                          agent_id=agent_id)
 
             if not session_file:
-                return {"task_id": task_id, "error": "No session file found"}
+                return {"task_id": task_id, "error": last_agent_error() or "No session file found"}
 
             # --- Inject grader-only files AFTER agent loop ---
             n_grader = runner.inject_grader_files(handle, task_def, task_dir=task_dir)
