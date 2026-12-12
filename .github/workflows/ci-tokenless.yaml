@@ -169,11 +169,11 @@ jobs:
 
       - uses: extractions/setup-just@v2
 
+      # An npm cache restore can consume half of this job's time budget.
+      # Adapter and packaging tests can install dependencies from the registry.
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-          cache: npm
-          cache-dependency-path: src/tokenless/adapters/tokenless/openclaw/package-lock.json
 
       - name: Build debug CLI for integration tests
         run: cargo build --locked --manifest-path src/tokenless/Cargo.toml -p tokenless-cli
