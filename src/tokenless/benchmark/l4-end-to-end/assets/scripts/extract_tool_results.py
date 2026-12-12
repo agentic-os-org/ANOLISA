@@ -12,7 +12,7 @@ Two sources, one output shape:
   (`compressed_messages`) compression. Tool messages are paired by a
   `tool_call_id` that appears once in each list. Equal-length tool message
   lists with no ids on either side are paired by position. The proxy capture
-  counts unpaired original tool-message occurrences before thinning.
+  counts unpaired messages and pairs without comparable text before thinning.
 
 Only results the side actually changed are kept, deduplicated (a conversation
 resends earlier tool results on every turn) and thinned evenly to `--max-rows`.
@@ -48,12 +48,13 @@ def text_of(content) -> str | None:
         return content
     if isinstance(content, list):
         parts = [
-            part.get("text", "")
+            part.get("text")
             for part in content
             if isinstance(part, dict)
             and part.get("type") in ("text", "input_text", "output_text")
         ]
-        return "".join(parts) if parts else None
+        if parts and all(isinstance(part, str) for part in parts):
+            return "".join(parts)
     return None
 
 
@@ -201,8 +202,8 @@ def tool_messages(messages: list) -> list[tuple[object, str | None]]:
 
 def pair_tool_results(
     before: list, after: list
-) -> tuple[list[tuple[str | None, str, str]], int]:
-    """Return changed pairs and the count of unpaired original tool messages."""
+) -> tuple[list[tuple[str | None, str, str]], int, int]:
+    """Count missing text only after establishing an unambiguous match."""
     original, compressed = tool_messages(before), tool_messages(after)
     pairs = []
     # An invalid id still makes positional matching ambiguous.
@@ -226,14 +227,15 @@ def pair_tool_results(
         for call, o, c in pairs
         if o is not None and c is not None and o != c
     ]
-    return changed, len(original) - len(pairs)
+    incomparable = sum(o is None or c is None for _, o, c in pairs)
+    return changed, len(original) - len(pairs), incomparable
 
 
 def from_proxy_log(
     path: Path, since: datetime.datetime, arm: str, attribution: Attribution
-) -> tuple[list[dict], int]:
+) -> tuple[list[dict], int, int]:
     out = []
-    unpaired = 0
+    unpaired = incomparable = 0
     for line in path.read_text(errors="replace").splitlines():
         try:
             entry = json.loads(line)
@@ -263,7 +265,8 @@ def from_proxy_log(
             ):
                 if isinstance(call, dict) and isinstance(call_id := call.get("id"), str):
                     names[call_id] = (call.get("function") or {}).get("name")
-        pairs, skipped = pair_tool_results(before, after)
+        pairs, skipped, missing = pair_tool_results(before, after)
+        incomparable += missing
         unpaired += skipped
         for call_id, original, compressed in pairs:
             out.append(
@@ -280,7 +283,7 @@ def from_proxy_log(
                     "recovery_observation": "unobservable",
                 }
             )
-    return out, unpaired
+    return out, unpaired, incomparable
 
 
 def thin(rows: list[dict], maximum: int, min_chars: int) -> list[dict]:
@@ -332,7 +335,7 @@ def main() -> int:
             if line.strip()
         ]
     attribution = Attribution(known, args.profiles_dir)
-    unpaired = None
+    unpaired = incomparable = None
     if args.stats_db:
         if not args.stats_db.exists():
             print(f"[capture] arm {args.arm}: no stats store at {args.stats_db}")
@@ -345,7 +348,9 @@ def main() -> int:
         if not args.proxy_log.exists():
             print(f"[capture] arm {args.arm}: no proxy log at {args.proxy_log}")
             return 1
-        rows, unpaired = from_proxy_log(args.proxy_log, since, args.arm, attribution)
+        rows, unpaired, incomparable = from_proxy_log(
+            args.proxy_log, since, args.arm, attribution
+        )
         origin = "headroom proxy --log-messages (request_messages/compressed_messages)"
     kept = thin(rows, args.max_rows, args.min_chars)
     capture = {
@@ -359,7 +364,11 @@ def main() -> int:
     pairing_note = ""
     if unpaired is not None:
         capture["unpaired_tool_results"] = unpaired
-        pairing_note = f", {unpaired} original tool results unpaired"
+        capture["incomparable_tool_results"] = incomparable
+        pairing_note = (
+            f", {unpaired} original tool results unpaired"
+            f", {incomparable} pairs without comparable text"
+        )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(capture, ensure_ascii=False, indent=1) + "\n")
     unattributed = sum(1 for row in kept if row["instance"] == "unknown")
