@@ -23,3 +23,22 @@ python3 tests/plugin/plugin_test.py
 Skill 发现、非法服务诊断、同包其他服务启动失败时的可用性、stdio 消息、
 包路径和包外数据目录。退出时自动卸载并删除临时配置。`$work` 中的检出
 可留作后续验证。
+
+## 对比 Shell 与原生调用
+
+使用同时支持包挂载和 `skillfs tools` 的构建。在上面的终端中准备一次
+可选的 Linux mcpfs 后端。构建需要当前稳定版 Rust 工具链、C 编译器、
+pkg-config 和 OpenSSL 开发头文件。生成的工具脚本依赖 Bash。
+
+```sh
+git clone https://github.com/openai/mcpfs.git "$work/mcpfs"
+git -C "$work/mcpfs" checkout --detach 48b359f59fb58b7d679594d42dadaa205fd2e62c
+cargo +stable build --locked --manifest-path "$work/mcpfs/Cargo.toml" -p mcpfs-fusefs
+export PATH="$work/mcpfs/target/debug:$PATH"
+python3 tests/plugin/plugin_test.py --with-tools
+```
+
+离线测试先运行 Hermes，再通过 mcpfs 从同一挂载包启动所选服务。
+两个消费者分别使用自己的数据目录。测试比对 Skill 内容、工具名、参数、
+路径和结果，成功时输出 `Shell and Hermes results match.`。同包其他服务
+启动失败后，正常工具仍须可用。查看 `--help` 时工具调用次数应为零。
