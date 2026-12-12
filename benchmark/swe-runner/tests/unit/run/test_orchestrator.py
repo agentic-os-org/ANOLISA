@@ -548,7 +548,7 @@ def test_run_batch_redo_flag(tmp_path: Path) -> None:
                 "error": None,
                 "duration_seconds": 10.0,
                 "patch_produced": True,
-                "agent_name": "old",
+                "agent_name": "fake",
             }
         )
     )

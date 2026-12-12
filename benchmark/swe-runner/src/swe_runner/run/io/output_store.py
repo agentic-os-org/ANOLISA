@@ -35,6 +35,17 @@ _RUN_METADATA_FILE = "run_metadata.json"
 _predictions_lock = threading.Lock()
 
 
+class OutputAgentMismatchError(ValueError):
+    """An existing run contains artifacts from another adapter."""
+
+
+def _check_agent(expected: str, recorded: object) -> None:
+    if isinstance(recorded, str) and recorded.strip() and recorded != expected:
+        raise OutputAgentMismatchError(
+            "Existing run data belongs to another agent. Use a separate --output directory for each agent."
+        )
+
+
 def _write_json_atomic(path: Path, payload: Any) -> None:
     """Replace *path* with *payload* without leaving a truncated file behind."""
     tmp_path = path.with_name(f"{path.name}.tmp")
@@ -121,8 +132,34 @@ class RunOutputStore:
             result_file,
         )
 
-    def load_attempted_instance_ids(self) -> set[str]:
-        """Load instance IDs that already have per-instance result files."""
+    def _check_run_agent(self, agent_name: str) -> None:
+        # A previous batch can stop between writing a manifest, a prediction,
+        # the result summary and the final batch metadata.
+        metadata = self._load_existing_run_metadata() or {}
+        _check_agent(agent_name, metadata.get("agent_name"))
+        history = metadata.get("agent_names")
+        if isinstance(history, list):
+            for name in history:
+                _check_agent(agent_name, name)
+
+        for prediction in self._load_predictions().values():
+            if isinstance(prediction, dict):
+                _check_agent(agent_name, prediction.get("model_name_or_path"))
+
+        for path in self.output_dir.glob("input-manifests/*/input_manifest.json"):
+            try:
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                logger.warning("OUTPUT_LOAD_MANIFEST_SKIP file=%s", path)
+                continue
+            if isinstance(manifest, dict):
+                _check_agent(agent_name, manifest.get("agent_name"))
+
+    def load_attempted_instance_ids(self, *, agent_name: str | None = None) -> set[str]:
+        """Load attempted IDs, rejecting known foreign artifacts when resuming a batch."""
+        if agent_name is not None:
+            self._check_run_agent(agent_name)
+
         if not self.results_dir.exists():
             logger.info("OUTPUT_LOAD_ATTEMPTED_IDS instance=global count=0 output_dir=%s", self.output_dir)
             return set()
@@ -133,6 +170,8 @@ class RunOutputStore:
                 data = json.loads(result_file.read_text(encoding="utf-8"))
                 instance_id = data.get("instance_id") if isinstance(data, dict) else None
                 if isinstance(instance_id, str) and instance_id:
+                    if agent_name is not None:
+                        _check_agent(agent_name, data.get("agent_name"))
                     ids.add(instance_id)
             except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                 # UnicodeDecodeError keeps the read strict: a results/*.json
