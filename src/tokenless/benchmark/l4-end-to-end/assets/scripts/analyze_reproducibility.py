@@ -10,16 +10,19 @@ the agent's own reaction to it (tool ordering, retries, wall-clock). That makes
 this the right tool to answer "how stable is a single L4 number", and the wrong
 tool to answer "what is the variance of the model".
 
-For every arm and every instance measured in two or more repeats it reports the
-spread of prompt tokens and requests as a coefficient of variation, plus how often
-the agent's success/patch verdict itself flipped between repeats -- a verdict flip
-matters more than a token wobble, because it changes which instances survive the
+For every arm and every instance with valid billing evidence in two or more
+repeats on the same host (series lengths within one arm may therefore differ
+when a row is excluded in one repeat) it reports the spread of prompt tokens
+and requests as a coefficient of variation, plus how often the agent's
+success/patch verdict itself flipped between repeats -- a verdict flip matters
+more than a token wobble, because it changes which instances survive the
 pairing filter and therefore moves every downstream ratio.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import glob
 import json
 import os
@@ -125,6 +128,9 @@ def summarise(series):
     )
     return {
         "instances_compared": len(series),
+        "instances_by_repeat_count": {
+            str(k): v for k, v in sorted(Counter(len(i) for i in series).items())
+        },
         "instances_bit_identical_prompt_tokens": identical,
         "verdict_flips": flips,
         "prompt_tokens_cv_pct": {
@@ -190,12 +196,16 @@ def main():
                             "reason": "incomplete or invalid attempt/report",
                         }
                     )
-            present[host] = sorted(cells)
-            common = (
-                set.intersection(*(set(c) for c in cells.values())) if cells else set()
+            repeat_order = sorted(cells)
+            present[host] = repeat_order
+            # Compare every instance with valid observations in at least two
+            # repeats: excluding a corrupt row (e.g. aggregate_agrees=False) in
+            # one repeat must not discard valid observations from other repeats.
+            seen_instances = (
+                set.union(*(set(c) for c in cells.values())) if cells else set()
             )
-            for iid in sorted(common):
-                obs = [cells[r][iid] for r in sorted(cells)]
+            for iid in sorted(seen_instances):
+                obs = [cells[r][iid] for r in repeat_order if iid in cells[r]]
                 if len(obs) >= 2:
                     series.append(obs)
         coverage[arm] = present
@@ -203,7 +213,9 @@ def main():
 
     doc = {
         "method": "per-instance spread across repeats of the same greedy (temp=0) "
-        "sweep; measures reproducibility and server-side nondeterminism, "
+        "sweep (instances with >=2 valid repeats on the same host are included, "
+        "so series lengths within an arm may differ; see instances_by_repeat_count); "
+        "measures reproducibility and server-side nondeterminism, "
         "NOT sampling variance -- the seed is inert at temperature 0",
         "excluded_cells": excluded_cells,
         "repeats_requested": repeats,
