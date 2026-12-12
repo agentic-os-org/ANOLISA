@@ -211,6 +211,69 @@ fn malformed_and_unsupported_regions_stay_byte_for_byte() {
 }
 
 #[test]
+fn html_text_bodies_keep_their_original_bytes_in_a_fragment() {
+    let json = record_array(16);
+    let mut config = mixed_config();
+    config.allow_toon = true;
+    config.min_toon_chars = 0;
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    for input in [
+        format!("<script type=\"application/ld+json\">\n {json}\n</script>"),
+        format!(
+            "<!-- preview -->\n<html><script\n data-example='> </script>'>\n{json}\n</SCRIPT >"
+        ),
+        format!("[excerpt] <script>\n</scripture>\n{json}\n"),
+        format!("Report\n<style>\n/*\n{json}\n*/\n</style>"),
+        format!("Field <textarea>\r\n~~~json\r\n{json}\r\n~~~\r\n</textarea>"),
+        format!("Document <title>\n{json}\n</title>"),
+    ] {
+        assert_eq!(detect(&input), ContentType::PlainText);
+        let run = PostToolPipeline::run(&request(&input), &config, Some(&store));
+        assert_eq!(run.response.disposition, Disposition::Passthrough);
+        assert_eq!(run.response.output, input);
+        assert!(run.response.applied_operations.is_empty());
+    }
+    assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn html_text_bodies_do_not_hide_independent_regions() {
+    let before = mixed_json_region(12);
+    let after = mixed_json_region(14);
+    let fragment = format!(
+        "Excerpt <script></script><ScRiPt type=\"application/json\">\n{}\n</script>",
+        mixed_json_region(10)
+    );
+    let input = format!("Before\n{before}\n{fragment}\nAfter\n{after}\nEnd");
+    let run = PostToolPipeline::run(&request(&input), &mixed_config(), None);
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert!(run.response.output.contains(&fragment));
+    assert!(!run.response.output.contains(&before));
+    assert!(!run.response.output.contains(&after));
+
+    // Tag-like text in an explicit block or JSON string is data.
+    let control = "~~~html\n<script>\n~~~\n<scripture>\n{\"tag\":\"<style>\"}\n[1]";
+    assert_eq!(mixed::regions(control).len(), 2);
+}
+
+#[test]
+fn html_text_bodies_count_toward_the_scan_limits() {
+    // The first region starts on the last eligible physical line.
+    let block = format!("<script>\n{}</script>\n", "x\n".repeat(MAX_SCAN_LINES - 3));
+    assert_eq!(
+        mixed::regions(&format!("{block}[1]\n[2]\n")),
+        [("[1]", mixed::RegionKind::Json)]
+    );
+    // The byte window ends inside a multibyte character before the close.
+    let long = format!(
+        "<style>\n[1]\n{}\n</style>\n[2]",
+        "界".repeat(MAX_SCAN_BYTES / 3)
+    );
+    assert!(mixed::regions(&long).is_empty());
+}
+
+#[test]
 fn protected_code_blocks_are_never_extracted_from() {
     // A ```json fence that contains a fenced csv block: the outer block is
     // one region whose body is not valid JSON — nothing inside it may be
