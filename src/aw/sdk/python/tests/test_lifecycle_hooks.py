@@ -2,6 +2,7 @@
 
 import unittest
 
+from aw_sdk import AwError
 from aw_sdk.sources import source_capabilities
 from source_fixture import fake_source
 
@@ -27,3 +28,24 @@ class LifecycleHooks(unittest.IsolatedAsyncioTestCase):
             ("turn.stop", {"session_id": "session", "turn_id": "turn", "reason": "timeout", "attempt_id": "retry"}),
             ("session.end", {"session_id": "session", "reason": "cancelled"}),
         ])
+
+    async def test_model_request_requires_explicit_immutable_input(self) -> None:
+        event = "model.before_request"
+        self.assertNotIn(event, source_capabilities()["events"])
+
+        async def decide(name: str, payload: dict) -> dict:
+            return {"decision": "block", "coverage": "checked"}
+
+        source, tasks = fake_source(decide, events=[event])
+        async with source.session("session") as session:
+            options = dict(request_id="logical", model="test", api="anthropic-messages",
+                           attempt=1, body=b"{}", turn_id="turn")
+            for bad in ({"attempt": True}, {"attempt": 0}, {"attempt": 2**53},
+                        {"body": bytearray()}, {"api": "custom"}):
+                with self.assertRaises(AwError):
+                    await session.before_model_request(**(options | bad))
+            self.assertEqual((await session.before_model_request(**options))["decision"], "block")
+        [(name, payload)] = tasks[0].events
+        self.assertEqual(name, event)
+        self.assertEqual(payload["turn_id"], "turn")
+        self.assertNotIn("body", payload["model_request"])
