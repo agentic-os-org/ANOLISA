@@ -268,6 +268,61 @@ fn whole_content_routes_take_precedence_over_mixed() {
 }
 
 #[test]
+fn mixed_regions_cannot_rewrite_protected_html_or_snapshots() {
+    let json = mixed_json_region(12);
+    let html = format!(
+        "<!doctype html>\n<html><script type=\"application/ld+json\">\n{json}\n</script></html>"
+    );
+    let snapshot = format!(
+        "## Latest page snapshot\nuid=1_0 RootWebArea \"Page\"\n  uid=1_1 StaticText \"Items\n{json}\nend\""
+    );
+    let mut config = mixed_config();
+    config.allow_toon = true;
+    config.min_toon_chars = 0;
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+
+    for (input, kind) in [
+        (&html, ContentType::Html),
+        (&snapshot, ContentType::BrowserSnapshot),
+    ] {
+        assert_eq!(detect(input), kind);
+        for origin in [ContentOrigin::FileRead, ContentOrigin::ApiResponse] {
+            // File reads skip the whole-document compressor. For API responses
+            // disable it explicitly, which also hides the snapshot wire label.
+            config.html_extraction_enabled = origin == ContentOrigin::FileRead;
+            config.browser_snapshot_enabled = origin == ContentOrigin::FileRead;
+            let mut req = request(input);
+            req.content_origin = origin;
+            let run = PostToolPipeline::run(&req, &config, Some(&store));
+            let label = match (kind, origin) {
+                (ContentType::BrowserSnapshot, ContentOrigin::ApiResponse) => {
+                    ContentType::PlainText
+                }
+                _ => kind,
+            };
+            assert_eq!(run.response.content_type, Some(label));
+            assert_eq!(
+                run.response.disposition,
+                Disposition::Passthrough,
+                "{kind:?} {origin:?}"
+            );
+            assert_eq!(&run.response.output, input);
+            assert!(run.response.applied_operations.is_empty());
+            assert!(run.response.stash_keys.is_empty());
+        }
+    }
+    assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+
+    // A plain report read from disk can still contain an independent region.
+    let mut req = request(&format!("Items\n{json}\nend"));
+    req.content_origin = ContentOrigin::FileRead;
+    let run = PostToolPipeline::run(&req, &config, None);
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::PlainText));
+}
+
+#[test]
 fn mixed_route_respects_the_switch() {
     let table = mixed_tabular_region(40);
     let input = format!("prose\n\n```csv\n{table}\n```\n\nprose\n");
