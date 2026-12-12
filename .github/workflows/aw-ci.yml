@@ -65,6 +65,7 @@ jobs:
     outputs:
       selected: ${{ steps.scope.outputs.selected }}
       tokenless: ${{ steps.scope.outputs.tokenless }}
+      adapters: ${{ steps.scope.outputs.adapters }}
       candidate_sha: ${{ steps.scope.outputs.candidate_sha }}
     steps:
       - uses: actions/checkout@v4
@@ -86,6 +87,9 @@ jobs:
     if: needs.scope.outputs.selected == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    env:
+      # Reduce link and cache size without changing the test optimization level.
+      CARGO_PROFILE_DEV_DEBUG: '0'
     outputs:
       tested_sha: ${{ steps.checks.outputs.tested_sha }}
     steps:
@@ -134,6 +138,7 @@ jobs:
       - name: Run AW checks
         id: checks
         env:
+          AW_ADAPTER_TESTS: ${{ needs.scope.outputs.adapters }}
           CARGO_TARGET_DIR: ${{ github.workspace }}/src/aw/target/cargo-contracts
           CHECK_MODE: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'daily' || 'check' }}
         run: '"${pythonLocation}/bin/python3" src/aw/scripts/check.py "$CHECK_MODE"'

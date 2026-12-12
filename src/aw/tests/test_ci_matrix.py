@@ -165,7 +165,9 @@ class MatrixTests(GateFixture):
 
             with self.subTest(mode=mode), patch("check_inventory.collect", side_effect=collected) as build:
                 if mode == "valid":
-                    check_inventory(self.root, metadata, object())
+                    targets = check_inventory(self.root, metadata, object())
+                    self.assertEqual(targets, {key for key in self.runnable
+                                               if key.split("/")[0] not in providers})
                     self.assertEqual(build.call_count, 3)
                 else:
                     with self.assertRaises(ValueError):
