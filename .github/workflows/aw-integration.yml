@@ -73,6 +73,7 @@ jobs:
           sparse-checkout: |
             src/aw
             providers/agent-sec-core
+            providers/ask
             providers/tokenless
             docs/developer-guide/en/aw
       - name: Require a trusted candidate before executing repository code

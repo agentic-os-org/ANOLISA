@@ -128,10 +128,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: aw-checks
-          # All three lockfiles contribute registry dependencies to the shared build.
+          # All workspace lockfiles contribute registry dependencies to the shared build.
           workspaces: |
             src/aw -> target/cargo-contracts
             providers/agent-sec-core
+            providers/ask
             providers/tokenless
           # Main warms the dependency cache; PRs avoid uploading disposable caches.
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}

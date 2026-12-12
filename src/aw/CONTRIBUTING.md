@@ -18,7 +18,7 @@ Logs identify failing commands; each command has a deadline and owned-process cl
 
 For an Adapter-only PR, CI selects the affected CLI suites and their shared
 consumers from the full diff. A Pi change also runs the Qoder SDK suite because
-both test tool selection across the two Adapters. Shared tests, both Provider
+both test tool selection across the two Adapters. Shared tests, all Provider
 workspaces and the compiled regression inventory always run for AW changes.
 The local command above, merge queue, main and release pushes and manual runs
 keep every suite. See the [CI selection rules](docs/design/en/development/validation.md).

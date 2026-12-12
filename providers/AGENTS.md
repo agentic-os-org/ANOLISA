@@ -28,7 +28,7 @@ backend software are delivered outside that API. Native installations retain
 native ownership and use explicit `transport.argv` without AW package records.
 
 Run `python3 src/aw/scripts/check.py` from the repository root. The gate audits
-all three workspaces and their combined runnable regression matrix. Keep Provider
+all framework and Provider workspaces and their combined runnable regression matrix. Keep Provider
 paths in AW CI scope and nightly package validation, and retain negative tests for
 missing workspaces, omitted suites and invalid source layout. See the
 [contribution guide](README.md) for protocol and distribution entrypoints.

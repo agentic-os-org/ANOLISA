@@ -104,6 +104,11 @@ private and regenerate it when target or Provider installations change. Use
 
 For the Qoder SDK `qoder-public-hooks` profile, use `providers.sec-core.tool_output_mask: best_effort`. A successful `PostToolUse` can replace supported output. `PostToolUseFailure` can only report failure. With masking as the only policy, the descriptor selects `native_fallback`. `aw config descriptor` rejects `tool_output_mask: enforce` because this profile cannot withhold a failed result.
 
+For an SDK application with the separately installed [Ask Provider](../../../../providers/ask/README.md)
+and an approval callback, set `providers.ask.shell_approval: enforce` in the
+short policy to request confirmation on each mapped shell call. Remove the
+`ask` entry to disable it. [Apply the change between sessions](../../../developer-guide/en/aw/deployment/policy-updates.md).
+
 ## Edit configuration
 
 Exit Agents using this configuration, then stop the service and make a backup.

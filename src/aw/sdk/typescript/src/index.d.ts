@@ -72,6 +72,8 @@ export function presentApprovals(endpoint: string, identity: { generation: strin
   instanceId: string, callback: ApprovalPresenter, signal: AbortSignal): Promise<void>;
 export interface InstanceOptions {
   onApprovalRequested?: ApprovalPresenter;
+  /** Accept policy updates between sdk/application sessions. */
+  reloadable?: boolean;
   endpoint: string;
   target: string;
   capabilities: Capabilities;

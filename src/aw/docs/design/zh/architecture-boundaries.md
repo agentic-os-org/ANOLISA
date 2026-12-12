@@ -75,6 +75,7 @@ ANOLISA/
 │   ├── tests/                     # 回归矩阵、原生验收清单与共享检查
 │   └── scripts/                   # 统一检查入口
 ├── providers/                     # 具体 Provider 的独立协作目录
+│   ├── ask/                       # Shell 审批
 │   ├── agent-sec-core/            # 独立 workspace、锁文件、源码与测试
 │   └── tokenless/                 # 独立 workspace、锁文件、源码与测试
 ├── src/agent-sec-core/            # 安全引擎及公开产品接口
@@ -84,7 +85,7 @@ ANOLISA/
 ```
 
 `providers/` 接受第一方和社区实现，也允许 Provider 在外部仓库维护、使用其他语言。
-两个收录的 Rust 实现保留 `aw-provider-sec-core`、`aw-provider-tokenless` 包名和二进制名。
+收录的 Rust 实现使用 `aw-provider-ask`、`aw-provider-sec-core`、`aw-provider-tokenless` 包名和二进制名。
 AW workspace 的普通依赖和测试依赖均不引用它们。
 
 短策略解析与确定性展开归 `aw-config`，原生 Shell／结果声明归 `aw-adapter`，
@@ -165,7 +166,7 @@ core 与后端安装不属于 AW 的 Provider 管理 API。
 
 ## 回归边界
 
-从仓库根运行 `python3 src/aw/scripts/check.py`。入口分别检查三个 workspace 的
+从仓库根运行 `python3 src/aw/scripts/check.py`。入口分别检查框架与各个 Provider workspace 的
 格式、Clippy、locked 测试和 rustdoc，再核对合并后的可运行用例、能力矩阵和
 Python/JavaScript 摘要向量。缺失 Provider workspace、反向依赖、漏掉矩阵用例、
 被忽略的必跑测试或越界源码都必须失败。

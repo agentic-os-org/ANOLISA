@@ -29,6 +29,8 @@ export class Instance {
       throw new AwError("availability_required");
     if (typeof options.install !== "function")
       throw new AwError("ready_confirmation_required");
+    if (options.reloadable !== undefined && typeof options.reloadable !== "boolean")
+      throw new AwError("invalid_reloadable");
     const capabilities = structuredClone(options.capabilities);
     if (options.onApprovalRequested !== undefined && typeof options.onApprovalRequested !== "function")
       throw new AwError("approval_presenter_required");
@@ -104,6 +106,7 @@ export class Instance {
             action: "register_sdk",
             sdk_version: SDK,
             availability: o.availability,
+            ...(o.reloadable && { scope_reload: true }),
             key,
             target: o.target,
             capabilities: o.capabilities,

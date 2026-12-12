@@ -231,6 +231,7 @@ class GateTests(GateFixture):
         core = self.root / "crates/aw-core"
         provider_directories = {
             "aw-provider-sec-core": self.root.parents[1] / "providers/agent-sec-core",
+            "aw-provider-ask": self.root.parents[1] / "providers/ask",
             "aw-provider-tokenless": self.root.parents[1] / "providers/tokenless",
         }
         local_directories = provider_directories
@@ -281,6 +282,7 @@ class GateTests(GateFixture):
                  "aw-provider", "aw-service", "clap", "clap_complete", "libc", "serde", "serde_json",
                  "serde_yaml_ng", "sha2", "tempfile", "reqwest"],
             ),
+            ("aw-provider-ask", self.root.parents[1] / "providers/ask", ["aw-provider", "serde_json"]),
         ):
             (directory / "src").mkdir(parents=True)
             (directory / "src/lib.rs").write_text("//! Fixture.\n", encoding="utf-8")

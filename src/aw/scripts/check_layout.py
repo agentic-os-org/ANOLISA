@@ -30,6 +30,7 @@ def structure(metadata: dict, root: Path) -> None:
             "sha2",
             "thiserror",
         },
+        "aw-provider-ask": {"aw-provider", "serde_json"},
         "aw-provider-tokenless": {
             "aw-exec",
             "aw-provider",
@@ -92,7 +93,7 @@ def structure(metadata: dict, root: Path) -> None:
     members = {
         p["name"]: p for p in metadata["packages"] if p["id"] in metadata["workspace_members"]
     }
-    providers = {"aw-provider-sec-core": "agent-sec-core", "aw-provider-tokenless": "tokenless"}
+    providers = {"aw-provider-ask": "ask", "aw-provider-sec-core": "agent-sec-core", "aw-provider-tokenless": "tokenless"}
     if members.keys() != allowed.keys() - providers.keys():
         raise ValueError("AW workspace members changed; review the crate boundaries")
     independent = metadata.get("provider_workspaces", [])

@@ -77,6 +77,7 @@ class DailyWorkflowTests(GateFixture):
             "          workspaces: |\n"
             "            src/aw -> target/cargo-contracts\n"
             "            providers/agent-sec-core\n"
+            "            providers/ask\n"
             "            providers/tokenless\n",
             checks,
         )

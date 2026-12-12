@@ -474,6 +474,8 @@ export class SourceSession {
 }
 
 export interface LanguageSourceCreateOptions extends SourceCapabilityOptions {
+  /** Accept policy updates between sdk/application sessions. */
+  reloadable?: boolean;
   endpoint: string;
   target: string;
   availability?: Availability;

@@ -8,6 +8,7 @@ The deployer pauses and resumes task dispatch; AW activates a complete policy af
 
 | Mode | Readiness | Wait before updating |
 | --- | --- | --- |
+| Python or TypeScript SDK application | `LanguageSource.create` with `reloadable` enabled and a confirmed connection | All sessions closed, including pending approvals and cleanup |
 | Ordinary or prepared native Qoder SDK 1.0.56 / Worker 1.1.78 | Managed `startDaemon()`; without an explicit daemon, initialize `createQuery()` within 30 seconds | All Queries fully closed, callbacks and leases cleaned up |
 | Ordinary or prepared native AgentScope 2.0.6 factory | First `AwBridge.create_agent()` | All replies, tool tasks and Scope cleanup completed |
 | Ordinary or prepared native QwenPaw 2.2.2.post1 / AgentScope 2.0.10 App | Managed App plugin startup | All replies and cleanup completed |
@@ -18,12 +19,13 @@ The deployer pauses and resumes task dispatch; AW activates a complete policy af
 | Prepared native Qoder CLI (TUI or print), or Qoder TUI in `--reloadable` / external attachment mode | Installed startup Hooks confirm each process; external TUI attachment requires [attachment before the first request](process-attach.md) in an exclusive profile | All native requests and background cleanup completed |
 | Qoder SDK / QwenPaw `--reloadable`, or externally attached QwenPaw App | Native stable bridge; SDK also needs an explicit daemon and initialized Query | Same restricted bridge boundary |
 
-Follow the framework's [startup instructions](../native-agents.md) once. SDK
-applications call `aw instance prepare` from their own startup and retain the
-existing AW factory; OpenClaw, Hermes and QwenPaw install a startup component and
-restart. Preparation creates a pending instance; native confirmation makes it
-ready. A running process without these connections cannot gain Hook coverage
-through a policy update. Qoder can install startup Hooks before its next native
+Generic `sdk/application` workers connect directly through `LanguageSource`.
+For native integrations, follow the framework's [startup instructions](../native-agents.md).
+Only supported native integrations use `aw instance prepare`. SDK applications
+using this command keep their existing AW factory. OpenClaw, Hermes and
+QwenPaw install a startup component and restart. Native confirmation makes
+the prepared instance ready. A policy update cannot add Hook coverage to
+an unconnected process. Qoder can install startup Hooks before its next native
 launch; an existing TUI retains its pre-request attachment route.
 
 Ordinary Qoder SDK and QwenPaw retain strict Post, managed MCP and private execution
@@ -40,6 +42,22 @@ Gateway runs, excluding `tools.invoke`; Hermes supports local chat, with
 the same source selection and pinned manifest contract across policy updates. Ordinary `aw run` Pi, Claude SDK, OpenClaw and
 Hermes retain their existing restart requirement. See each Agent guide for
 remaining native input and result limits.
+
+For an `sdk/application` target, pass `reloadable=True` in Python or
+`reloadable: true` in TypeScript. The default keeps the existing registration
+unchanged. Opting in requires a Service that accepts `scope_reload` on
+`register_sdk`. Python `async with source.session()` and TypeScript
+`source.withSession()` pin the policy before handing control to the application.
+For manual sessions, call `await session.prepare()` before starting work and
+`await session.close()` in a `finally` block. Updates can change any policy
+within the registered capabilities. Install callbacks before connecting,
+even if they start inactive. See the [Ask example](../../../../../providers/ask/README.md)
+to switch shell approval on and off.
+
+Updates apply only to the selected instance. A new registration uses the
+Service startup configuration unless the application supplies its own snapshot.
+Before resuming dispatch, check the new instance's policy revision and reapply
+the intended policy if needed.
 
 ## Use one default configuration
 
