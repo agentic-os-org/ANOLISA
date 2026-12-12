@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -487,22 +488,45 @@ def is_skill_file(text: str) -> bool:
 
 
 def secure_write_text(path: str, content: str) -> None:
-    """Write a private hook state file (0o600, symlink-safe).
+    """Write a private hook state file atomically (0o600, symlink-safe).
 
-    Shared hardening for state files under ~/.tokenless: the parent directory
-    is created 0o700, symlinks are refused (unlink + O_NOFOLLOW) and the file
-    stays owner-readable only, so hook state never leaks through a shared or
-    mounted HOME.
+    Shared hardening for state files under ~/.tokenless: the immediate parent
+    directory is created 0o700, writes are flushed and fsynced to a 0o600
+    temporary file in the same directory, and os.replace() swaps it into place
+    without following any pre-existing symlink or leaving partially written or
+    world-readable state. On Windows, os.replace() may raise OSError if another
+    process holds the destination open; callers fail open on OSError.
     """
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    if os.path.islink(path):
-        os.unlink(path)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(path, flags, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(content)
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(abs_path)}.",
+        suffix=".tmp",
+        dir=parent,
+    )
+    fd_owned = True
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        f = os.fdopen(fd, "w", encoding="utf-8")
+        fd_owned = False
+        with f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, abs_path)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _optimization_state_path(agent_id: str, session_id: str, tool_use_id: str) -> str:

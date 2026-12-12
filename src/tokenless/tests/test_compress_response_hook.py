@@ -1103,6 +1103,92 @@ class TestClaudeVersionCacheHardening(unittest.TestCase):
             ".claude-version must be owner-only",
         )
 
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes are required")
+    def test_secure_write_text_tightens_existing_file_and_replaces_symlink(self):
+        secure_write_text = TestBinaryFallbackPaths._hook_utils().secure_write_text
+
+        target = os.path.join(self.isolated_home, ".tokenless", "state.txt")
+        os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("old")
+        os.chmod(target, 0o644)
+
+        observed_modes = []
+        real_replace = os.replace
+
+        def spy_replace(src, dst):
+            observed_modes.append(stat.S_IMODE(os.stat(src).st_mode))
+            return real_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=spy_replace):
+            secure_write_text(target, "new-content")
+        self.assertEqual(observed_modes, [0o600])
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+        with open(target, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "new-content")
+
+        victim = os.path.join(self.isolated_home, "victim.txt")
+        with open(victim, "w", encoding="utf-8") as f:
+            f.write("untouched")
+        link_path = os.path.join(self.isolated_home, ".tokenless", "link.txt")
+        os.symlink(victim, link_path)
+
+        secure_write_text(link_path, "replaced")
+        self.assertFalse(os.path.islink(link_path))
+        self.assertEqual(stat.S_IMODE(os.stat(link_path).st_mode), 0o600)
+        with open(victim, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "untouched")
+
+    def test_secure_write_text_relative_bare_filename(self):
+        secure_write_text = TestBinaryFallbackPaths._hook_utils().secure_write_text
+
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(self.isolated_home)
+            secure_write_text("bare.txt", "bare-content")
+        finally:
+            os.chdir(prev_cwd)
+
+        bare_path = os.path.join(self.isolated_home, "bare.txt")
+        with open(bare_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "bare-content")
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(bare_path).st_mode), 0o600)
+
+    def test_secure_write_text_cleans_up_temp_file_on_replace_failure(self):
+        secure_write_text = TestBinaryFallbackPaths._hook_utils().secure_write_text
+
+        state_dir = os.path.join(self.isolated_home, ".tokenless")
+        target = os.path.join(state_dir, "keep.txt")
+        secure_write_text(target, "original")
+
+        with mock.patch("os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                secure_write_text(target, "partial")
+
+        with open(target, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "original")
+        leftovers = [n for n in os.listdir(state_dir) if n.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_secure_write_text_cleans_up_when_close_fails(self):
+        secure_write_text = TestBinaryFallbackPaths._hook_utils().secure_write_text
+
+        state_dir = os.path.join(self.isolated_home, ".tokenless")
+        target = os.path.join(state_dir, "state.txt")
+        secure_write_text(target, "original")
+
+        with mock.patch("os.fdopen", side_effect=OSError(28, "No space left on device")), \
+             mock.patch("os.close", side_effect=OSError(4, "Interrupted system call")):
+            with self.assertRaises(OSError) as ctx:
+                secure_write_text(target, "new")
+
+        self.assertEqual(ctx.exception.errno, 28)
+        with open(target, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "original")
+        leftovers = [n for n in os.listdir(state_dir) if n.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
 class TestClaudeVersionProbeFailure(unittest.TestCase):
