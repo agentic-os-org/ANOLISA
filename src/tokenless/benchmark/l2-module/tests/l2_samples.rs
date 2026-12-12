@@ -17,13 +17,79 @@
 //! not mid-run on the remote host.
 
 use std::path::PathBuf;
-use tokenless_l2_bench::l2::Category;
 use tokenless_l2_bench::l2::samples::{
     load_code_samples, load_command_specs, load_json_samples, load_probe_questions, probe_file_stem,
 };
+use tokenless_l2_bench::l2::{Category, L2Error};
 
 fn l2_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets")
+}
+
+fn write_sample_asset(name: &str, filename: &str, value: &serde_json::Value) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("l2_samples_{}_{name}", std::process::id()));
+    let samples = root.join("samples");
+    std::fs::create_dir_all(&samples).expect("create sample asset directory");
+    std::fs::write(samples.join(filename), value.to_string()).expect("write sample asset");
+    root
+}
+
+#[test]
+fn static_sample_assets_reject_duplicate_ids() {
+    let asset = serde_json::json!({
+        "category": "json",
+        "samples": [
+            {"id": "copied", "content_json": {"count": 1}},
+            {"id": "copied", "content_json": {"count": 2}},
+        ],
+    });
+    let root = write_sample_asset("duplicate_json", "json_api.json", &asset);
+    let error = load_json_samples(&root).expect_err("duplicate JSON sample IDs must fail");
+    assert!(
+        matches!(&error, L2Error::InvalidSample(message)
+            if message.contains("json_api.json")
+                && message.contains("category \"json\"")
+                && message.contains("duplicate sample ID \"copied\"")),
+        "{error}",
+    );
+}
+
+#[test]
+fn command_sample_ids_must_be_unique_within_each_category() {
+    let command = serde_json::json!({
+        "category": "command",
+        "id": "same-name",
+        "argv": ["echo", "command fixture"],
+        "cwd_rel": ".",
+        "ground_truth_source": "dynamic",
+    });
+    let grep = serde_json::json!({
+        "category": "grep",
+        "id": "same-name",
+        "argv": ["rg", "pattern", "."],
+        "cwd_rel": ".",
+        "ground_truth_source": "dynamic",
+    });
+    let asset = serde_json::json!([command, grep]);
+    let root = write_sample_asset("command_scopes", "command_specs.json", &asset);
+    let specs = load_command_specs(&root).expect("each category has its own ID scope");
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[0].id, specs[1].id);
+
+    let mut duplicated = asset;
+    let entries = duplicated.as_array_mut().expect("fixture array");
+    let mut copy = entries[0].clone();
+    copy["argv"][1] = serde_json::json!("another command fixture");
+    entries.push(copy);
+    let root = write_sample_asset("duplicate_command", "command_specs.json", &duplicated);
+    let error = load_command_specs(&root).expect_err("duplicate command sample IDs must fail");
+    assert!(
+        matches!(&error, L2Error::InvalidSample(message)
+            if message.contains("command_specs.json")
+                && message.contains("category \"command\"")
+                && message.contains("duplicate sample ID \"same-name\"")),
+        "{error}",
+    );
 }
 
 #[test]

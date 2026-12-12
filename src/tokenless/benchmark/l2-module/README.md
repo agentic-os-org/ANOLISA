@@ -108,6 +108,12 @@ conclusion for a run with complete quality measurements and no findings.
 In `report.json`, `quality_gate` lists findings and `quality_gate_coverage`
 contains the evaluated and unavailable counts for each check.
 
+## Sample IDs
+
+Use each sample ID once within its category. L2 pairs the two compressors'
+measurements by sample ID and repetition. The static sample and command
+spec loaders report a duplicate ID with the asset path and category.
+
 ## Security note
 
 > The remote scripts authenticate non-interactive SSH/rsync with
