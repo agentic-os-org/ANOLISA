@@ -110,3 +110,7 @@ from the candidate commit, stages the commit's SDK archives into `Source0`
 (`aw-<version>.tar.gz`), and vendors Cargo dependencies across those workspaces
 into `Source1` (`aw-<version>-vendor.tar.gz`) so `rpmbuild` runs completely
 offline from `src/aw/packaging/rpm/aw.spec.in`.
+
+The stager validates the spec before publishing the source and vendor archives,
+optional checksums, and spec. If publication fails, it restores the previous
+output files so the same build can be retried.

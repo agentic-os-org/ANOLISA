@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -17,6 +18,7 @@ import tempfile
 from typing import BinaryIO
 
 from common import Cancellation, digest, run
+from rpm_publication import publish_outputs
 import sdk_candidate
 
 DEFAULT_REPOSITORY_URL = "https://github.com/agentic-os-org/ANOLISA"
@@ -365,26 +367,6 @@ def render_spec_template(template_path: Path, output_path: Path, version: str) -
     )
 
 
-def _atomic_install(source: Path, destination: Path, overwrite: bool) -> Path:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if not overwrite and destination.exists():
-        raise ValueError(f"refusing to overwrite existing artifact: {destination}")
-    with tempfile.NamedTemporaryFile(
-        "wb", dir=destination.parent, prefix=f".{destination.name}.", delete=False
-    ) as handle:
-        tmp_path = Path(handle.name)
-        try:
-            with source.open("rb") as incoming:
-                while chunk := incoming.read(1024 * 1024):
-                    handle.write(chunk)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
-    tmp_path.chmod(0o644)
-    os.replace(tmp_path, destination)
-    return destination
-
-
 def _resolve_spec_and_package_name(
     repo: Path,
     commit: str,
@@ -513,8 +495,15 @@ def stage_rpm_inputs(
         stage_pkg = stage / archive_prefix
         raw_pkg.rename(stage_pkg)
 
-        if spec_text is not None:
+        target_spec = (
+            spec_output.resolve()
+            if spec_output is not None
+            else (spec_dir.resolve() / f"{resolved_pkg_name}.spec" if spec_dir is not None else None)
+        )
+        pending_spec = None
+        if spec_text is not None and target_spec is not None:
             validate_spec_components(spec_text, resolved_pkg_name, selected_components, stage_pkg)
+            pending_spec = render_spec_text(spec_text, spec_label, stage / "rendered.spec", resolved_version)
 
         toolchain = read_toolchain(stage_pkg, selected_components)
 
@@ -598,25 +587,22 @@ def stage_rpm_inputs(
         )
 
         source_sha, vendor_sha = digest(source_tar, active_cancel), digest(vendor_tar, active_cancel)
-        installed_source = _atomic_install(source_tar, sources_dir / source_tar.name, overwrite)
-        installed_vendor = _atomic_install(vendor_tar, sources_dir / vendor_tar.name, overwrite)
+        archives_and_checksums = [source_tar, vendor_tar]
         if write_checksums:
             sums_stage = stage / "SHA256SUMS"
             sums_stage.write_text(
                 f"{source_sha}  {source_tar.name}\n{vendor_sha}  {vendor_tar.name}\n", "utf-8"
             )
-            _atomic_install(sums_stage, sources_dir / "SHA256SUMS", overwrite)
+            archives_and_checksums.append(sums_stage)
 
-        target_spec = (
-            spec_output.resolve()
-            if spec_output is not None
-            else (spec_dir.resolve() / f"{resolved_pkg_name}.spec" if spec_dir is not None else None)
-        )
-        rendered_spec = (
-            render_spec_text(spec_text, spec_label, target_spec, resolved_version)
-            if spec_text is not None and target_spec is not None
-            else None
-        )
+        outputs = []
+        for artifact in archives_and_checksums:
+            artifact.chmod(0o644)
+            outputs.append((artifact, sources_dir / artifact.name, overwrite))
+        if pending_spec is not None and target_spec is not None:
+            outputs.append((pending_spec, target_spec, True))
+        publish_outputs(outputs, active_cancel)
+
         return {
             "package_name": resolved_pkg_name,
             "version": resolved_version,
@@ -624,11 +610,11 @@ def stage_rpm_inputs(
             "tag": tag,
             "toolchain": toolchain,
             "components": list(selected_components),
-            "source_archive": str(installed_source),
+            "source_archive": str(sources_dir / source_tar.name),
             "source_sha256": source_sha,
-            "vendor_archive": str(installed_vendor),
+            "vendor_archive": str(sources_dir / vendor_tar.name),
             "vendor_sha256": vendor_sha,
-            "spec_file": str(rendered_spec) if rendered_spec is not None else None,
+            "spec_file": str(target_spec) if pending_spec is not None else None,
         }
 
 
