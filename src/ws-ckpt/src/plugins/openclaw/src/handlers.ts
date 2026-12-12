@@ -219,7 +219,13 @@ export async function handleListCheckpoints(): Promise<{
     return { text: workspaceError, isError: true };
   }
   try {
-    const checkpoints = await pluginState.manager!.listCheckpoints();
+    const manager = pluginState.manager!;
+    const store = manager.getStore();
+    const deletions = store.deletionCount;
+    const checkpoints = await manager.listCheckpoints();
+    if (deletions !== store.deletionCount) {
+      return { text: "Checkpoint deleted while listing. Retry to get the current list.", isError: true };
+    }
     if (checkpoints.length === 0) {
       return {
         text: "No checkpoints found. The workspace is active and daemon is responding — there are simply no snapshots yet.",
