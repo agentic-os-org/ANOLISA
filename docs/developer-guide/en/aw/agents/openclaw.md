@@ -38,6 +38,16 @@ runs commands before and after tools; it installs no security policy. Use the
 same `aw-provider/v1alpha2` policy configuration across supported adapters.
 The native Hook output dialect and event coverage remain framework-specific.
 
+## Tool result replacement
+
+AW applies `tool.after` replacements through OpenClaw's tool-result middleware.
+It can replace a plain string or the text of a single text block. For `exec`
+(including its `bash` alias), AW updates `details.aggregated` together with
+`content[0].text` when the two strings match exactly. A different aggregate
+stays in the result and remains subject to the Provider's retained-field checks.
+Paired replacement was verified with OpenClaw 2026.9.6 and Node 24.16.0
+on the foreground Gateway.
+
 ## Final tool result checks
 
 The development implementation supports experimental `security.violation`

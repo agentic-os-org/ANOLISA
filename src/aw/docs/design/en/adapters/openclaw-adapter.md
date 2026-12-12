@@ -52,7 +52,8 @@ seconds terminates only the new owned Gateway process group.
 | Boundary | Native scheduling | AW behavior |
 | --- | --- | --- |
 | `before_tool_call` | Serial, descending plugin priority; equal priority retains registration order | One callback per AW step at native default priority; block ends the native chain |
-| `after_tool_call` | Concurrent handlers; returned values are discarded | One callback per AW step; records observation without rewriting tool results |
+| `after_tool_call` | Concurrent handlers; returned values are discarded | Records observations of the original result |
+| `registerAgentToolResultMiddleware` | Runs before model delivery | Applies the [authorized replacement](../../../../../../docs/developer-guide/en/aw/agents/openclaw.md#tool-result-replacement) to the native result |
 
 OpenClaw clones the original before-event arguments for each handler. Existing
 plugins' returned argument replacements are merged by OpenClaw and are not
@@ -119,6 +120,6 @@ are normally consumed per completed tool call. Subsequent event failures follow
 `on_error` and remain visible in diagnostics. Production retention and
 session-level instance renewal are separate work.
 
-This adapter does not cover existing-Gateway takeover, tool-result persistence
-or result middleware, a portable approval dialog, OS enforcement, or a final
+This adapter does not cover existing-Gateway takeover, tool-result persistence,
+a portable approval dialog, OS enforcement, or a final
 protected security checkpoint.

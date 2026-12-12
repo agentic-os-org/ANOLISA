@@ -161,6 +161,11 @@ registrations when AW owns those phases; keep user-submit checks as required.
 The [integration reference](../../../developer-guide/en/aw/providers/sec-core.md#tool-pii-policy)
 explains configuration, unsupported result shapes and native mode limits.
 
+For [OpenClaw](../../../developer-guide/en/aw/agents/openclaw.md#tool-result-replacement),
+a successful replacement covers both matching copies of `exec` output.
+With `on_error: report`, a failed scan or replacement leaves the original result
+available to the model.
+
 For headless DSH, use its [sec-core example and integration guide](../../../developer-guide/en/aw/agents/deepseek-harness.md).
 Its strict output path returns a generic tool error if the original result cannot be
 safely replaced or the backend fails.

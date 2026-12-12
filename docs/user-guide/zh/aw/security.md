@@ -129,6 +129,9 @@ git -c http.sslVerify=false --version
 
 各工具阶段明确选择 PII 的检查方。AW 接管时移除原生 PII 的 PreToolUse/PostToolUse 注册，按需保留用户提交检查。[集成参考](../../../developer-guide/zh/aw/providers/sec-core.md#工具-pii-策略)说明配置、不支持的结果结构和原生模式限制。
 
+[OpenClaw](../../../developer-guide/zh/aw/agents/openclaw.md#工具结果替换) 的 `exec` 在两处返回相同输出时，替换成功会同步更新两处文本。
+使用 `on_error: report` 时，扫描或替换失败后，模型仍可收到原始结果。
+
 headless DSH 的 sec-core 示例和接入步骤见
 [DSH 接入指南](../../../developer-guide/zh/aw/agents/deepseek-harness.md)。
 原始结果无法安全替换或后台失败时，严格输出检查只返回通用工具错误。

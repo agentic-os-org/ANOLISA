@@ -33,6 +33,13 @@ target/debug/aw run --config crates/aw-service/examples/aw.openclaw.yaml --agent
 在工具前后执行命令，不安装安全策略。受支持的适配器可复用同一份
 `aw-provider/v1alpha2` 策略配置；原生 Hook 的输出格式与事件覆盖仍按框架分别说明。
 
+## 工具结果替换
+
+AW 通过 OpenClaw 的工具结果中间件应用 `tool.after` 替换，可替换整个字符串或单个文本块的正文。
+对 `exec`（含别名 `bash`），当 `details.aggregated` 与 `content[0].text` 的字符串完全相同时，
+AW 同步更新两处文本。两者不同时，AW 保留 `details.aggregated`，Provider 仍会检查该字段。
+两处文本同步替换已在 OpenClaw 2026.9.6、Node 24.16.0 的前台 Gateway 上验证。
+
 ## 工具结果最终检查
 
 当前开发实现对 OpenClaw 2026.9.5、2026.9.6、2026.9.7 精确构建提供实验性的 `security.violation` 观察与阻断，验证环境为 Node 24.16.0。使用受管前台 Gateway，显式将主模型 Provider 配置为 `openai-completions`，不配置模型 fallback，策略采用 `on_error: block`。启动器仅在配置最终事件时装配私有 preload，第三方安装文件保持完整。
