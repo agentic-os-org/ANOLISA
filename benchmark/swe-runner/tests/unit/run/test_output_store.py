@@ -16,8 +16,11 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -160,3 +163,73 @@ def test_write_run_metadata_merges_existing_payload(tmp_path: Path) -> None:
     assert payload["attempt_count"] == 2
     assert payload["run_count"] == 2
     assert payload["session_ids"] == {"inst-2": "sess-2"}
+
+
+@pytest.mark.parametrize("artifact", ["prediction", "instance", "metadata"])
+def test_partial_rewrite_preserves_published_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, artifact: str
+) -> None:
+    store = RunOutputStore(tmp_path)
+    path = {
+        "prediction": store.predictions_path,
+        "instance": store.results_dir / "inst-1.json",
+        "metadata": store.run_metadata_path,
+    }[artifact]
+
+    def write_revision(revision: int) -> None:
+        if artifact == "prediction":
+            store.write_prediction(
+                Prediction(instance_id="inst-1", model_name_or_path="test", model_patch=f"revision {revision}")
+            )
+        elif artifact == "instance":
+            store.write_instance_result_file(
+                InstanceResult(
+                    instance=_instance(),
+                    prediction=None,
+                    agent_result=AgentResult(raw_output="ok", patch=None, success=True, duration_seconds=revision),
+                    success=True,
+                )
+            )
+        else:
+            store.write_run_metadata(
+                RunMetadataSnapshot(
+                    started_at_ns=revision * 10,
+                    ended_at_ns=revision * 10 + 1,
+                    agent_name="cosh",
+                    workers=1,
+                    instance_ids=[f"inst-{revision}"],
+                    succeeded=1,
+                )
+            )
+
+    write_revision(1)
+    if os.name != "nt":
+        path.chmod(0o640)
+    original_mode = stat.S_IMODE(path.stat().st_mode)
+    original = path.read_bytes()
+    write_text = Path.write_text
+
+    def interrupted_write(destination: Path, text: str, *, encoding: str) -> int:
+        write_text(destination, text[:8], encoding=encoding)
+        raise OSError(errno.ENOSPC, "injected partial write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_text", interrupted_write)
+        with pytest.raises(OSError, match="injected partial write"):
+            write_revision(2)
+
+    assert path.read_bytes() == original
+    assert list(path.parent.iterdir()) == [path]
+
+    write_revision(2)
+    written = json.loads(path.read_text(encoding="utf-8"))
+    if artifact == "prediction":
+        assert written["inst-1"]["model_patch"] == "revision 2"
+    elif artifact == "instance":
+        assert written["duration_seconds"] == 2
+        assert store.load_attempted_instance_ids() == {"inst-1"}
+    else:
+        assert written["instance_ids"] == ["inst-1", "inst-2"]
+        assert written["run_count"] == 2
+    assert stat.S_IMODE(path.stat().st_mode) == original_mode
+    assert list(path.parent.iterdir()) == [path]

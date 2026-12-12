@@ -19,6 +19,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -36,10 +38,17 @@ _predictions_lock = threading.Lock()
 
 
 def _write_json_atomic(path: Path, payload: Any) -> None:
-    """Replace *path* with *payload* without leaving a truncated file behind."""
-    tmp_path = path.with_name(f"{path.name}.tmp")
-    tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp_path, path)
+    """Publish a complete JSON file and clean up staging on failure."""
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".run-output-") as scratch:
+        staged = Path(scratch) / "payload"
+        staged.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except FileNotFoundError:
+            pass
+        else:
+            staged.chmod(mode)
+        os.replace(staged, path)
 
 
 class RunOutputStore:
@@ -95,7 +104,7 @@ class RunOutputStore:
         """Write batch-level run timing metadata for later trace export."""
         self.output_dir.mkdir(parents=True, exist_ok=True)
         payload = merge_run_metadata(self._load_existing_run_metadata(), snapshot.to_payload())
-        self.run_metadata_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        _write_json_atomic(self.run_metadata_path, payload)
         logger.info(
             "OUTPUT_WRITE_RUN_METADATA file=%s started_at_ns=%s ended_at_ns=%s instances=%s runs=%s",
             self.run_metadata_path,
@@ -111,7 +120,7 @@ class RunOutputStore:
         self.results_dir.mkdir(parents=True, exist_ok=True)
         summary = build_instance_result_summary(result)
         result_file = self.results_dir / f"{result.instance.instance_id}.json"
-        result_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        _write_json_atomic(result_file, summary)
 
         logger.info(
             "OUTPUT_WRITE_INSTANCE_RESULT instance=%s success=%s patch_produced=%s file=%s",
