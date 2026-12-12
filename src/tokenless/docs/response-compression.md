@@ -199,6 +199,11 @@ Stash 写入与可恢复性按各区域结果合并，取最弱可恢复性。
 `protect_search_output` 为真的请求（Grep 工具输出与已识别的 Shell `grep`/`rg` 命令输出）
 不进入该路由，关闭搜索路径共享也不例外；`replace_with_text` 为假的请求同样不进入。
 
+在 fence 与已识别的 JSON 文档之外，扫描器遇到 `script`、`style`、`textarea` 或
+`title` 起始标签时，会跳过元素内部的所有行，匹配到同名结束标签后从下一行继续。
+标签名不区分 ASCII 大小写。扫描窗口内没有结束标签时，剩余内容保持原样。
+这项保护依赖片段中可见的起始标签。
+
 ## 四、集成路径
 
 ### 路径 1：OpenClaw 插件（实时工具结果 middleware）

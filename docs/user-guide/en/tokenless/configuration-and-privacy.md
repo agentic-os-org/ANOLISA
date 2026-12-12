@@ -444,7 +444,15 @@ logs, and separators around regions stay byte-for-byte; a region the compressor
 rejects stays verbatim; a fenced JSON region that selects TOON has its fence label
 rewritten to `toon` (only the info word is replaced; the remaining attributes keep
 their text and order); an unclosed fence or an unbalanced document protects its
-remainder. Regions are recognized only inside the same 64 KiB / 200-line detection
+remainder.
+
+When a page excerpt includes an opening `<script>`, `<style>`, `<textarea>` or
+`<title>` tag, mixed compression skips the element body. For example, a JSON-LD
+script keeps its original JSON. Independent regions on later lines can still
+compress after the matching end tag. An unmatched opener protects the rest of
+the excerpt. Include the start tag when reading a range of lines.
+
+Regions are recognized only inside the same 64 KiB / 200-line detection
 window the other domains use; a region opening past it is preserved verbatim. Regions
 run only when the output is neither from Grep nor a recognized shell `grep`/`rg`
 command and the host can replace output with text. Search output stays excluded even

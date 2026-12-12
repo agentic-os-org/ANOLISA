@@ -381,7 +381,7 @@ fn boundaries(content: &str) -> Vec<Boundary<'_>> {
                     fence_indent: 0,
                     fence_marker_run: 0,
                 });
-                cursor = after;
+                cursor = after_html_text(prefix, state.scan, after);
             } else {
                 doc = Some(state);
                 cursor = line_end;
@@ -441,14 +441,14 @@ fn boundaries(content: &str) -> Vec<Boundary<'_>> {
                     fence_indent: 0,
                     fence_marker_run: 0,
                 });
-                cursor = after;
+                cursor = after_html_text(prefix, state.scan, after);
             } else {
                 doc = Some(state);
                 cursor = line_end;
             }
             continue;
         }
-        cursor = line_end;
+        cursor = after_html_text(prefix, cursor, line_end);
     }
     boundaries
 }
@@ -461,6 +461,61 @@ pub(crate) fn regions(content: &str) -> Vec<(&str, RegionKind)> {
         .into_iter()
         .map(|boundary| (boundary.body, boundary.kind))
         .collect()
+}
+
+/// Skip HTML text elements in excerpts that have no document header. An
+/// opening tag can follow a log label, and a closing line can open another
+/// element. Resume only at a physical line boundary. Each search advances
+/// past the bytes it inspected, within the existing scan window.
+fn after_html_text(prefix: &str, mut start: usize, mut end: usize) -> usize {
+    let bytes = prefix.as_bytes();
+    while let Some(offset) = prefix[start..end].find('<') {
+        start += offset + 1;
+        let Some(name) = ["script", "style", "textarea", "title"]
+            .into_iter()
+            .find(|name| tag_name_matches(&bytes[start..], name))
+        else {
+            continue;
+        };
+        // A quoted attribute can itself contain '>' or even '</script>'.
+        let Some(body) = tag_end(bytes, start + name.len()) else {
+            return prefix.len();
+        };
+        let Some((close, _)) = prefix[body..]
+            .match_indices("</")
+            .find(|(at, _)| tag_name_matches(&bytes[body + at + 2..], name))
+        else {
+            return prefix.len();
+        };
+        let Some(after) = tag_end(bytes, body + close + 2 + name.len()) else {
+            return prefix.len();
+        };
+        start = after;
+        if start > end {
+            end = next_line_end(bytes, start).unwrap_or(prefix.len());
+        }
+    }
+    end
+}
+
+fn tag_name_matches(bytes: &[u8], name: &str) -> bool {
+    bytes.get(name.len()).is_some_and(|b| {
+        (b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+            && bytes[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+    })
+}
+
+fn tag_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut quote = None;
+    for (i, &b) in bytes.iter().enumerate().skip(from) {
+        match (quote, b) {
+            (Some(q), _) if b == q => quote = None,
+            (None, b'\'' | b'"') => quote = Some(b),
+            (None, b'>') => return Some(i + 1),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn next_line_end(bytes: &[u8], from: usize) -> Option<usize> {
