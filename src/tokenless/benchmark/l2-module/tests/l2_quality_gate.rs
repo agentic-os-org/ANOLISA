@@ -62,11 +62,13 @@ fn side(semantic_score: Option<f64>) -> SideAggregate {
         semantic_score,
         probed_samples: if semantic_score.is_some() { 2 } else { 0 },
         unprobed_samples: if semantic_score.is_none() { 2 } else { 0 },
-        latency_ms: LatencyPercentiles {
+        latency_ms: Some(LatencyPercentiles {
             p50: 0.5,
             p95: 0.5,
             p99: 0.5,
-        },
+        }),
+        latency_samples: 2,
+        latency_missing: 0,
         latency_basis: "fixture".to_string(),
         hr_tokens_evidence: None,
     }
@@ -124,6 +126,8 @@ fn partial_benchmark_assesses_only_available_checks() {
         .as_mut()
         .unwrap()
         .latency_ms
+        .as_mut()
+        .unwrap()
         .p99 = 3.0;
     let data = report.to_json();
     assert_eq!(data["quality_gate"][0]["kind"], "latency_flag");
@@ -133,9 +137,8 @@ fn partial_benchmark_assesses_only_available_checks() {
     assert!(!markdown.contains("All checks passed"));
 }
 
-#[test]
-fn complete_benchmark_can_report_a_pass() {
-    let report = report(CategoryComparison {
+fn complete_report() -> Report {
+    report(CategoryComparison {
         category: Category::Json,
         compression_gap: Some(GapStats {
             mean: 0.0,
@@ -145,7 +148,31 @@ fn complete_benchmark_can_report_a_pass() {
         input_asymmetry: None,
         tokenless: Some(side(Some(0.98))),
         headroom: Some(side(Some(0.98))),
-    });
+    })
+}
+
+#[test]
+fn missing_timing_alone_prevents_a_full_pass() {
+    let mut report = complete_report();
+    let headroom = report.categories[0].headroom.as_mut().unwrap();
+    headroom.latency_ms = None;
+    headroom.latency_samples = 0;
+    headroom.latency_missing = 2;
+
+    let data = report.to_json();
+    assert_eq!(data["quality_gate"], json!([]));
+    assert_eq!(
+        data["quality_gate_coverage"]["latency"],
+        json!({"evaluated": 1, "unavailable": 1})
+    );
+    let markdown = report.to_markdown();
+    assert!(markdown.contains("| p99 latency | 1 | 1 |"));
+    assert!(!markdown.contains("All checks passed"));
+}
+
+#[test]
+fn complete_benchmark_can_report_a_pass() {
+    let report = complete_report();
     let data = report.to_json();
     assert_eq!(
         data["quality_gate_coverage"],

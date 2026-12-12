@@ -181,3 +181,81 @@ fn rtk_paired_run_fails_on_raw_command_failure() {
         .expect_err("raw failure must surface");
     assert!(matches!(err, L2Error::Command(_)), "got {err:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn partial_headroom_timing_is_reported_as_a_degradation() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let worker = write_script(
+        "missing_timing",
+        r#"#!/bin/sh
+echo '{"ready":true}'
+n=0
+while IFS= read -r line; do
+  n=$((n+1))
+  if [ "$n" -eq 1 ]; then
+    printf '{"id":"s%s","compressed":"{}","wall_time_s":0.0}\n' "$n"
+  else
+    printf '{"id":"s%s","compressed":"{}"}\n' "$n"
+  fi
+done
+"#,
+    );
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).expect("executable worker");
+    let report_dir = worker.parent().expect("fixture directory").join("report");
+    let output = Command::new(env!("CARGO_BIN_EXE_l2_compare"))
+        .args([
+            "--categories",
+            "json",
+            "--n",
+            "1",
+            "--no-probe",
+            "--report-dir",
+        ])
+        .arg(&report_dir)
+        .env("HEADROOM_PYTHON", &worker)
+        .output()
+        .expect("run l2_compare");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let json = fs::read(report_dir.join("report.json")).expect("read JSON report");
+    let report: serde_json::Value = serde_json::from_slice(&json).expect("parse JSON report");
+    let side = &report["categories"][0]["headroom"];
+    let untimed = side["latency_missing"].as_u64().expect("untimed count");
+    assert!(untimed > 0);
+    assert_eq!(side["latency_samples"], 1);
+    assert_eq!(side["latency_ms"]["p99"], 0.0);
+
+    let warning = format!(
+        "headroom json: {untimed} of {} observations had no usable timing",
+        untimed + 1
+    );
+    let degradations = report["summary"]["degradations"]
+        .as_array()
+        .expect("degradations list");
+    assert!(
+        degradations
+            .iter()
+            .any(|entry| entry.as_str().is_some_and(|s| s.starts_with(&warning))),
+        "missing timing degradation: {degradations:?}"
+    );
+
+    let markdown = fs::read_to_string(report_dir.join("L2_MODULE_COMPARISON_REPORT.md"))
+        .expect("read Markdown report");
+    let (_, summary) = markdown
+        .split_once("## Degradations\n")
+        .expect("degradation section");
+    assert!(
+        summary
+            .split("\n## ")
+            .next()
+            .unwrap_or("")
+            .contains(&warning)
+    );
+}

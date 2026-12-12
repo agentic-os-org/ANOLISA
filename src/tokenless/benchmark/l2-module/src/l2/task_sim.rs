@@ -124,8 +124,8 @@ pub struct SampleSideStats {
     pub tokens_before: f64,
     /// Mean o200k tokens of the compressed payload.
     pub tokens_after: f64,
-    /// Mean latency in seconds (basis inherited from the side).
-    pub latency_s: f64,
+    /// Mean of the valid timings in seconds (basis inherited from the side).
+    pub latency_s: Option<f64>,
 }
 
 /// Lookup table: `(category name, sample id) → stats` for one side.
@@ -147,8 +147,9 @@ pub struct TaskSideReplay {
     pub tokens_saved: f64,
     /// `1 - after/before` over the totals; 0.0 when nothing was covered.
     pub saving_rate: f64,
-    /// Total compression time in seconds over covered steps.
-    pub compression_time_s: f64,
+    /// Total compression time in seconds across covered steps.
+    /// Unavailable if no step was covered or a covered step has no usable timing.
+    pub compression_time_s: Option<f64>,
 }
 
 /// Replays `task` against one side's per-sample statistics.
@@ -160,14 +161,16 @@ pub fn replay(task: &TaskDef, lookup: &SideLookup) -> TaskSideReplay {
     let mut covered = 0usize;
     let mut before = 0.0f64;
     let mut after = 0.0f64;
-    let mut time_s = 0.0f64;
+    let mut time_s = Some(0.0);
     for step in task.steps {
         let key = (step.category.name().to_string(), step.sample_id.to_string());
         if let Some(stats) = lookup.get(&key) {
             covered += 1;
             before += stats.tokens_before;
             after += stats.tokens_after;
-            time_s += stats.latency_s;
+            time_s = time_s
+                .zip(stats.latency_s)
+                .map(|(total, latency)| total + latency);
         }
     }
     let saving_rate = if before > 0.0 {
@@ -182,6 +185,6 @@ pub fn replay(task: &TaskDef, lookup: &SideLookup) -> TaskSideReplay {
         tokens_after_total: after,
         tokens_saved: before - after,
         saving_rate,
-        compression_time_s: time_s,
+        compression_time_s: time_s.filter(|_| covered > 0),
     }
 }
