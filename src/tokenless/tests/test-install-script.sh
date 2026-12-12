@@ -1304,6 +1304,31 @@ assert_eq "uninstall after the overlapping switch exits 0" "$RUN_STATUS" "0"
 assert_no_file "removes the source-built CLI" "$S15_HOME/.local/bin/tokenless"
 
 # =============================================================================
+# Scenario 15b — a dangling recorded launcher is removed, not called a takeover
+# =============================================================================
+# Removing the npm package by hand leaves the recorded launcher naming the
+# target this receipt wrote. Its digest is unreadable, which used to be read as
+# "another installation took over": the link survived, the receipt was deleted
+# and the run reported success.
+run_script "$INSTALL_SH" dangling-launcher "TOKENLESS_VERSION=$FAKE_VERSION"
+assert_eq "dangling launcher setup: install exits 0" "$RUN_STATUS" "0"
+S15B_NPM="$TEST_DIR/dangling-launcher/npm-prefix"
+S15B_LINK="$TEST_DIR/dangling-launcher/home/.local/bin/tokenless"
+assert_eq "dangling launcher setup: link names the recorded target" \
+  "$(readlink "$S15B_LINK")" \
+  "$S15B_NPM/lib/node_modules/anolisa-tokenless/bin/tokenless"
+rm -rf "$S15B_NPM/lib/node_modules/anolisa-tokenless"
+if [ ! -L "$S15B_LINK" ] || [ -e "$S15B_LINK" ]; then
+  fail "dangling launcher setup: expected a dangling symlink"
+fi
+run_script "$UNINSTALL_SH" dangling-launcher
+assert_eq "dangling launcher: uninstall exits 0" "$RUN_STATUS" "0"
+assert_no_file "dangling launcher: removes the dangling link" "$S15B_LINK"
+assert_contains "dangling launcher: reports the removal" "$RUN_OUTPUT" \
+  "Removed dangling launcher"
+assert_no_file "dangling launcher: removes the receipt" "$(receipt_of dangling-launcher)"
+
+# =============================================================================
 # Scenario 16 — macOS has no source-build route, so no cargo and no false success
 # =============================================================================
 run_script "$INSTALL_SH" darwin-x64-npm-failure \
