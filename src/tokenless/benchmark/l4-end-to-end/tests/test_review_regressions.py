@@ -741,6 +741,67 @@ def test_proxy_capture_pairs_tool_results_by_call_id(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    "functions, expected",
+    [
+        ([{"name": "read"}], "read"),
+        ([{"name": " read "}], "read"),
+        ([{"name": "read"}, {"name": "read"}], "read"),
+        ([{"name": "read"}, {"name": "read "}], "read"),
+        ([{"name": "read"}, {"name": "list"}], None),
+        ([{"name": "list"}, {"name": "read"}], None),
+        ([{"name": "read"}, {"name": "list"}, {"name": "read"}], None),
+        ([...], None),
+        ([{}, {"name": "read"}], None),
+        ([{"name": "read"}, {}], None),
+        (["read"], None),
+        ([None], None),
+        ([{"name": 42}], None),
+        ([{"name": "  "}], None),
+        ([], None),
+    ],
+)
+def test_proxy_tool_names_require_agreement(
+    tmp_path: Path, functions: list, expected: str | None
+) -> None:
+    calls = [{"id": "a"} if f is ... else {"id": "a", "function": f} for f in functions]
+    calls.append({"id": "b", "function": {"name": "exec"}})
+    messages = [
+        {"role": "tool", "tool_call_id": key, "content": key} for key in ("a", "b")
+    ]
+    entry = {
+        "timestamp": "2027-01-01T00:00:00Z",
+        "request_messages": [
+            {"role": "assistant", "tool_calls": calls},
+            *(dict(msg, content="before-" + msg["content"]) for msg in messages),
+        ],
+        "compressed_messages": messages,
+    }
+    log, output = tmp_path / "proxy.jsonl", tmp_path / "results.json"
+    log.write_text(json.dumps(entry))
+    result = run_capture(
+        "--arm", "c", "--since", entry["timestamp"], "--output", str(output),
+        "--proxy-log", str(log), "--min-chars", "0",
+    )
+    assert result.returncode == 0, result.stderr
+    data = json.loads(output.read_text())
+    assert data["changed_results"] == 2
+    assert data["unpaired_tool_results"] == 0
+    rows = {row["call_id"]: row for row in data["rows"]}
+    for key, name in [("a", expected), ("b", "exec")]:
+        assert rows[key]["tool_name"] == name
+        assert rows[key]["original"] == "before-" + key
+        assert rows[key]["compressed"] == key
+
+
+def test_thin_prefers_named_duplicate() -> None:
+    capture = load_analysis("extract_tool_results")
+    unknown = {"original": "before", "compressed": "after", "tool_name": None}
+    known = dict(unknown, tool_name="read")
+    for rows in ([unknown, known], [known, unknown]):
+        assert capture.thin(rows, 1, 0) == [known]
+
+
+@pytest.mark.parametrize(
     ("before", "after", "expected", "unpaired"),
     [
         (

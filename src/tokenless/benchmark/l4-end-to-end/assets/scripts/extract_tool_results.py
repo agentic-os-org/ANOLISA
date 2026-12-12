@@ -18,6 +18,9 @@ Only results the side actually changed are kept, deduplicated (a conversation
 resends earlier tool results on every turn) and thinned evenly to `--max-rows`.
 The output feeds `llm-eval`'s L4 loader: rows of {instance, arm, call_id,
 tool_name, original, compressed, retrieval}.
+Proxy tool names are trimmed. The label is null if no declaration exists,
+any declaration lacks a usable name, or names disagree for that call ID.
+For duplicate text pairs, sampling prefers a row with a known name.
 
 Instance attribution: a stats row names its OpenClaw session, whose id embeds
 the instance id; a proxy row is matched through its tool call id against the
@@ -262,7 +265,14 @@ def from_proxy_log(
                 (message.get("tool_calls") or []) if isinstance(message, dict) else []
             ):
                 if isinstance(call, dict) and isinstance(call_id := call.get("id"), str):
-                    names[call_id] = (call.get("function") or {}).get("name")
+                    function = call.get("function")
+                    name = function.get("name") if isinstance(function, dict) else None
+                    name = (name.strip() or None) if isinstance(name, str) else None
+                    # Once declarations disagree, later repeats cannot resolve the ID.
+                    if call_id not in names:
+                        names[call_id] = name
+                    elif names[call_id] != name:
+                        names[call_id] = None
         pairs, skipped = pair_tool_results(before, after)
         unpaired += skipped
         for call_id, original, compressed in pairs:
@@ -284,7 +294,7 @@ def from_proxy_log(
 
 
 def thin(rows: list[dict], maximum: int, min_chars: int) -> list[dict]:
-    unique, seen = [], set()
+    unique, seen = [], {}
     for row in rows:
         if row["original"] == row["compressed"] or len(row["original"]) < min_chars:
             continue
@@ -292,8 +302,10 @@ def thin(rows: list[dict], maximum: int, min_chars: int) -> list[dict]:
             (row["original"] + "\0" + row["compressed"]).encode()
         ).hexdigest()
         if key not in seen:
-            seen.add(key)
+            seen[key] = len(unique)
             unique.append(row)
+        elif row.get("tool_name") and not unique[seen[key]].get("tool_name"):
+            unique[seen[key]] = row
     if len(unique) <= maximum:
         return unique
     if maximum == 1:

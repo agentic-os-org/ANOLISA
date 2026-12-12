@@ -180,6 +180,9 @@ identical for C–F; it only enlarges the line each proxy already logs per reque
 a cost A and B do not carry, so per-request latency is not compared across that
 boundary. Each row is one changed tool result — `{instance, arm, call_id,
 tool_name, original, compressed}` — the input of the LLM semantic evaluation.
+Proxy tool names are trimmed. The label is null if no declaration exists,
+any declaration lacks a usable name, or names disagree for that call ID.
+For duplicate text pairs, sampling prefers a row with a known name.
 Tokenless capture includes both `compress-response` and `compress-toon`. When
 recovery payloads cannot be exported, `retrieval` is null and
 `recovery_observation` is `unobservable`, not an observed empty recovery store.
