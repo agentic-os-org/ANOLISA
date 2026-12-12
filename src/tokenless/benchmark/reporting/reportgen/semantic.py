@@ -52,6 +52,12 @@ def attach(rows, directories):
             original, compressed = originals.get(key, (None, None))
             if not isinstance(original, str) or len(original) != 64:
                 raise ReportError("模型测题统计不能绑定实际输入")
+            # Stats may omit the hashes, but must not contradict the plan.
+            for field, expected in (("original", original), ("compressed", compressed)):
+                if field in row and row[field] != expected:
+                    raise ReportError(
+                        f"模型测题目录 {directory_index} 的 plan/stats.{field} 指纹不一致"
+                    )
             base_key = layer, *key, original, compressed
             seen.setdefault(base_key, set()).add(provenance)
             lookup = *base_key, provenance
