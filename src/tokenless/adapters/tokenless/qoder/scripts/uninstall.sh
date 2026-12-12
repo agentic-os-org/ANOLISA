@@ -6,14 +6,38 @@ AGENT="${ANOLISA_TARGET:-qoder}"
 COMPONENT="${ANOLISA_COMPONENT:-tokenless}"
 DRY_RUN="${ANOLISA_DRY_RUN:-0}"
 
+# Treat an unset, empty or relative HOME as unknown, as codex/scripts/_common.sh
+# does. qodercli is then looked up on PATH only, and QODER_STORE stays empty.
+USER_HOME="${HOME:-}"
+case "$USER_HOME" in
+    /*) ;;
+    *) USER_HOME="" ;;
+esac
+QODER_STORE="${USER_HOME:+$USER_HOME/.qoder}"
+
 find_qodercli() {
-    local versioned_glob latest_versioned candidate
-    versioned_glob="$HOME/.qoder/bin/qodercli/qodercli-${ANOLISA_QODER_VERSION:-*}"
-    # shellcheck disable=SC2086 # Intentional version glob expansion.
-    latest_versioned="$(ls -d $versioned_glob 2>/dev/null | sort -V | tail -1 || true)"
+    local qoder_bin_dir latest_versioned candidate
+    local -a versioned=()
+    qoder_bin_dir="${QODER_STORE:+$QODER_STORE/bin/qodercli}"
+    # Glob only the version suffix: an unquoted "$HOME/..." is split at spaces
+    # in the home path. This script is executed, never sourced, so switching
+    # nullglob off afterwards cannot affect a caller's shell.
+    if [ -n "$qoder_bin_dir" ]; then
+        shopt -s nullglob
+        # shellcheck disable=SC2206 # Intentional version glob expansion.
+        versioned=("$qoder_bin_dir"/qodercli-${ANOLISA_QODER_VERSION:-*})
+        shopt -u nullglob
+    fi
+    latest_versioned=""
+    # The length check keeps the pipeline away from an empty list, which is
+    # why it needs no `|| true` under pipefail.
+    if [ "${#versioned[@]}" -gt 0 ]; then
+        latest_versioned="$(printf '%s\n' "${versioned[@]}" |
+            sort -V | tail -1)"
+    fi
 
     for candidate in "$latest_versioned" \
-                     "$HOME/.qoder/bin/qodercli/qodercli" \
+                     "${qoder_bin_dir:+$qoder_bin_dir/qodercli}" \
                      "qodercli"; do
         [ -n "$candidate" ] || continue
         if [ -x "$candidate" ] || command -v "$candidate" >/dev/null 2>&1; then
@@ -31,10 +55,9 @@ echo "[${COMPONENT}] Removing ${AGENT} plugin..."
 # its own store under ~/.qoder, and it references this adapter directory, so the
 # CLI is the only way to remove it — but its absence is not evidence about it.
 qoder_registration_present() {
-    local qoder_home="${HOME}/.qoder"
-    [ -d "$qoder_home" ] || return 1
+    [ -d "$QODER_STORE" ] || return 1
     # bin/ holds the CLI itself, never a plugin registration.
-    grep -rq --exclude-dir=bin "tokenless@local" "$qoder_home" 2>/dev/null
+    grep -rq --exclude-dir=bin "tokenless@local" "$QODER_STORE" 2>/dev/null
 }
 
 if [ -z "$QODERCLI" ]; then
@@ -43,15 +66,23 @@ if [ -z "$QODERCLI" ]; then
     # Reporting success while a registration survives would leave it aimed at a
     # path that no longer exists, and take the receipt — the only way back — with
     # it. Fail closed instead, and keep the plugin files so this can be retried.
+    if [ -z "$QODER_STORE" ]; then
+        # Without a usable HOME the store cannot be inspected, so its absence
+        # proves nothing; do not fall through to the success exit below.
+        echo "[${COMPONENT}] ERROR: qodercli not found and HOME is unset or not absolute, so the" >&2
+        echo "[${COMPONENT}] ERROR: Qoder store cannot be checked for a tokenless@local registration." >&2
+        echo "[${COMPONENT}] Plugin files were left in place; re-run with HOME set or qodercli on PATH." >&2
+        exit 1
+    fi
     if qoder_registration_present; then
         echo "[${COMPONENT}] ERROR: qodercli not found and a tokenless@local registration is still" >&2
-        echo "[${COMPONENT}] ERROR: present under ${HOME}/.qoder, so it cannot be confirmed removed." >&2
+        echo "[${COMPONENT}] ERROR: present under ${QODER_STORE}, so it cannot be confirmed removed." >&2
         echo "[${COMPONENT}] Plugin files were left in place; put qodercli back on PATH and re-run:" >&2
         echo "[${COMPONENT}]   qodercli plugins uninstall tokenless --scope user" >&2
         exit 1
     fi
     echo "[${COMPONENT}] qodercli not found and no tokenless registration is present under"
-    echo "[${COMPONENT}] ${HOME}/.qoder; nothing to unregister."
+    echo "[${COMPONENT}] ${QODER_STORE}; nothing to unregister."
     exit 0
 fi
 for subcommand in list uninstall; do
