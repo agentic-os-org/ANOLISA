@@ -1049,6 +1049,29 @@ assert_contains "reports the mkdir failure" "$RUN_OUTPUT" "Cannot create the ins
 assert_no_file "uncreatable install dir writes no receipt" "$(receipt_of blocked-dir)"
 
 # =============================================================================
+# Scenario 8b — a relative install directory is refused before anything is written
+# =============================================================================
+# The receipt and the rc PATH entry would otherwise record the relative value,
+# and an uninstall from another directory would skip the file, drop the receipt,
+# and still report success.
+run_script "$INSTALL_SH" relative-install-dir \
+  "TOKENLESS_VERSION=$FAKE_VERSION" \
+  "TOKENLESS_INSTALL_DIR=relbin" \
+  "NPM_STUB_FAIL=1"
+[ "$RUN_STATUS" -ne 0 ] || fail "relative install dir: expected a non-zero exit"
+pass "a relative install directory fails the run"
+assert_contains "names the offending variable" "$RUN_OUTPUT" "TOKENLESS_INSTALL_DIR must be an absolute path"
+assert_no_file "relative install dir writes no receipt" "$(receipt_of relative-install-dir)"
+
+run_script "$INSTALL_SH" dot-segment-install-dir \
+  "TOKENLESS_VERSION=$FAKE_VERSION" \
+  "TOKENLESS_INSTALL_DIR=$TEST_DIR/relative/../bin" \
+  "NPM_STUB_FAIL=1"
+[ "$RUN_STATUS" -ne 0 ] || fail "dot-segment install dir: expected a non-zero exit"
+pass "an install directory with dot segments fails the run"
+assert_contains "rejects dot segments" "$RUN_OUTPUT" "must not contain '.' or '..' segments"
+
+# =============================================================================
 # Scenario 9 — a failed ln must not adopt a pre-existing foreign binary
 # =============================================================================
 S9_DIR="$TEST_DIR/stale-link/home/.local/bin"
