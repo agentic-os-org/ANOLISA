@@ -19,6 +19,20 @@
 OpenClaw 自动验收覆盖官方 loader/Hook runner，完整 Gateway 模型流程需另验。
 Qoder SDK 托管 MCP 仍有手工容器证据要求。以清单记录的实际边界报告结果。
 
+## 用一份工具策略验证两套部署
+
+在安装了 AW 开发依赖的 Linux 环境中，从 `src/aw` 执行以下命令。
+测试使用本地 Python、Node 应用和模拟 Provider。
+
+```bash
+cargo test -p aw-cli --test profile_launcher profile_launch_uses_explicit_short_policy_binding
+```
+
+测试分别用两份显式绑定检查 `aw plan` 中 `tool.before` 的来源和效果，
+再用同一份短策略启动应用。它核对放行时的实际返回值、拒绝时工具未执行，
+以及每次尝试只调用一次 Provider。Python 绑定加入只能观察的 Profile 后，
+准入应失败。静态覆盖检查保留运行时就绪状态为 `unknown`。
+
 ## Qoder 执行资产覆盖
 
 `qoder-sdk` 原生目标包含以下必需用例组：

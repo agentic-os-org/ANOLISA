@@ -24,6 +24,21 @@ that commit.
 OpenClaw automation covers the official loader/Hook runner; validate complete Gateway model flow separately.
 Qoder SDK hosted MCP still requires manual container evidence. Report the actual boundary recorded in the manifest.
 
+## Check a tool policy against two deployments
+
+On Linux with the AW development prerequisites, run this from `src/aw`.
+The test uses local Python and Node applications and a synthetic Provider.
+
+```bash
+cargo test -p aw-cli --test profile_launcher profile_launch_uses_explicit_short_policy_binding
+```
+
+For each explicit binding, the test checks the `tool.before` owner and effects
+in `aw plan`, then launches the application with the same short policy.
+It checks the returned value, denial before execution and one Provider call per
+attempt. A Python binding with an observe-only profile must fail admission.
+Static coverage alone leaves live readiness unknown.
+
 ## Qoder execution-asset coverage
 
 The `qoder-sdk` manifest target includes these required suites:
