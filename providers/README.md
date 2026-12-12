@@ -9,6 +9,7 @@ and protocol libraries remain in `../src/aw/crates/`.
 | Provider | Capability | Source |
 | --- | --- | --- |
 | [Ask](ask/README.md) | Per-call shell approval | Application approval callback |
+| [model-policy](model-policy/README.md) | Exact API and model allowlist | Standalone Python 3 example |
 | [sec-core](agent-sec-core/README.md) | Command security checks | First-party sec-core CLI/backend |
 | [Tokenless](tokenless/README.md) | Tool output compression and command suggestions | Separately installed Tokenless CLI |
 

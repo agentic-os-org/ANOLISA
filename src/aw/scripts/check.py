@@ -327,6 +327,8 @@ def check(*, daily: bool = False) -> None:
         run(["cargo", "fmt", "--all", "--", "--check"], root)
     selftest()
     run([sys.executable, "-B", "-m", "unittest", "discover", "-s",
+         "providers/model-policy/tests"], REPO, timeout=30)
+    run([sys.executable, "-B", "-m", "unittest", "discover", "-s",
          "distribution/packaging/aw/tests"], REPO, timeout=120)
     from check_native import load
 
