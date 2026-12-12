@@ -22,10 +22,16 @@ fi
 
 # --- 2. en/zh tree parity for docs/user-guide --------------------------------
 exemptions_file=".github/docs-lint-exemptions.txt"
-exemptions=$(grep -v '^\s*#' "$exemptions_file" 2>/dev/null | grep -v '^\s*$' || true)
+# Entries are documented as paths relative to docs/user-guide/<lang>/ (for
+# example `agent-sec-core/playbook.md`), while `find` prints the same file as
+# `./agent-sec-core/playbook.md`. Normalize both sides — leading `./`, trailing
+# whitespace and CRLF — so a documented entry actually matches its file.
+exemptions=$(grep -v '^[[:space:]]*#' "$exemptions_file" 2>/dev/null \
+  | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's#^\./##' \
+  | grep -v '^$' || true)
 
 list_tree() {
-  (cd "docs/user-guide/$1" && find . -name '*.md' | sort)
+  (cd "docs/user-guide/$1" && find . -name '*.md' | sed 's#^\./##' | sort)
 }
 
 filter_exempt() {
