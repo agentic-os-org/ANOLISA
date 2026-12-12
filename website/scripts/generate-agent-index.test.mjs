@@ -97,6 +97,19 @@ function generate(root, env = {}) {
   return result;
 }
 
+test('normalizes a deployment base URL without a trailing slash', async (t) => {
+  const {root} = await createFixture(t, true);
+  const result = generate(root, {BASE_URL: '/preview'});
+  assert.equal(result.status, 0, result.stderr);
+  const index = JSON.parse(
+    await readFile(path.join(root, 'website/.generated/static/agents/repo-index.json'), 'utf8'),
+  );
+  assert.equal(
+    index.documentation.find(({source}) => source.endsWith('/quickstart.md')).url,
+    'https://example.com/preview/docs/user-guide/getting-started/quickstart/',
+  );
+});
+
 test('assigns every registered component to exactly one architecture layer', async (t) => {
   const {root} = await createFixture(t, true);
   // Small fixtures miss registry additions, so check the current component table.
