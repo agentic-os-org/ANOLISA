@@ -56,3 +56,21 @@ def test_object_payload_still_processed() -> None:
         timeout=15,
     )
     assert proc.returncode == 0, f"stderr: {proc.stderr}"
+
+
+@pytest.mark.parametrize(
+    "tool_input",
+    [None, "not-a-dict", ["echo", "hi"], 42, True],
+    ids=["null", "string", "array", "number", "boolean"],
+)
+def test_code_scanner_non_dict_tool_input_fails_open(tool_input: object) -> None:
+    """A dict payload whose ``tool_input`` is not an object must fail open."""
+    proc = subprocess.run(
+        [sys.executable, str(_HOOKS_DIR / "code_scanner_hook.py")],
+        input=json.dumps({"tool_name": "Bash", "tool_input": tool_input}),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    assert proc.stdout == ""
