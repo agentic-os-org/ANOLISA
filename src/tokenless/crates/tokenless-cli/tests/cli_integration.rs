@@ -8525,6 +8525,48 @@ fn scope_record(mode: CompressionMode) -> StatsRecord {
 }
 
 #[test]
+fn stats_summary_compare_rejects_partial_sessions() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("stats.db");
+    let recorder = StatsRecorder::new(&path).unwrap();
+    let active = scope_record(CompressionMode::Active).with_session_id("active");
+    let older = recorder.record(&active).unwrap();
+    // Identical timestamps exercise the ID tie-breaker for --limit 1.
+    recorder.record(&active).unwrap();
+    recorder
+        .record(&scope_record(CompressionMode::DryRun).with_session_id("base"))
+        .unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE stats SET applied_operations = '[' WHERE id = ?",
+            [older],
+        )
+        .unwrap();
+
+    let compare = |args: &[&str]| {
+        tokenless_bin()
+            .env("TOKENLESS_DATA_DIR", temp.path())
+            .env_remove("TOKENLESS_STATS_DB")
+            .args(["stats", "summary", "--compare", "base", "active"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let limited = compare(&["--limit", "1", "--json"]);
+    assert!(limited.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&limited.stdout).unwrap();
+    assert_eq!(report["tokenless_tokens"], active.after_tokens);
+
+    for args in [&[][..], &["--json"][..]] {
+        let output = compare(args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to query tokenless"));
+    }
+}
+
+#[test]
 fn summary_limited_window_does_not_mix_global_retrieval_costs() {
     let temp = tempfile::tempdir().unwrap();
     let recorder = StatsRecorder::new(temp.path().join("stats.db")).unwrap();
