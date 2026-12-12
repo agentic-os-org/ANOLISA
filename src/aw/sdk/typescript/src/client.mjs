@@ -110,6 +110,7 @@ export class Instance {
             key,
             target: o.target,
             capabilities: o.capabilities,
+            ...(o.toolSources && { tool_sources: o.toolSources }),
             ...(o.profileDigests && { profile_digests: o.profileDigests }),
             cwd: this.cwd,
             environment: this.environment,
@@ -402,6 +403,14 @@ export class Task {
       instance_id: binding.instance_id,
     });
     if (!routes && !this.fallback) throw new AwError("scope_policy_unavailable");
+    if (this.instance.options.toolSources) {
+      const owners = routes?.tool_owners;
+      if (!owners || !routes.hooks.every(({ event }) =>
+        !["tool.before", "tool.after"].includes(event) ||
+        ["native", "js"].includes(owners[event])))
+        throw new AwError("sdk_tool_source_incomplete");
+      Object.freeze(owners);
+    }
     if (routes) this.routes = routes;
     // Updates can change routes between tasks. Confirm the current snapshot.
     if (!this.fallback) {
