@@ -13,11 +13,13 @@ import random
 import re
 import shlex
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 
 CASES = {
@@ -338,6 +340,22 @@ def resolve_argument_path(parser: argparse.ArgumentParser, path: Path, label: st
         parser.error(f"{label} is not resolvable: {error}")
 
 
+def write_report(output: Path, report: dict) -> None:
+    """Publish only a completely written report, even on a late I/O failure."""
+    stream = tempfile.NamedTemporaryFile(
+        dir=output.parent, mode="w", encoding="utf-8", delete=False
+    )
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(json.dumps(report, indent=2) + "\n")
+        if output.exists():
+            temporary.chmod(stat.S_IMODE(output.stat().st_mode))
+        os.replace(temporary, output)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -373,9 +391,44 @@ def main() -> None:
                 parser.error(f"missing plugin resource: {root / name}")
         variants[label] = root
     cwd = resolve_argument_path(parser, args.cwd, "--cwd")
-    report = benchmark(variants, cwd, args.samples, args.warmup, args.seed)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, indent=2) + "\n")
+    created = []
+    try:
+        try:
+            output = args.output.resolve()
+            if output.is_dir():
+                parser.error(f"--output is a directory: {output}")
+            if output.exists():
+                if not output.is_file():
+                    parser.error(f"--output is not a regular file: {output}")
+                if not os.access(output, os.W_OK):
+                    parser.error(f"--output is not writable: {output}")
+            missing = []
+            for parent in output.parents:
+                if parent.is_dir():
+                    break
+                if parent.exists():
+                    parser.error(f"--output parent is not a directory: {parent}")
+                missing.append(parent)
+            for parent in reversed(missing):
+                parent.mkdir()
+                created.append(parent)
+            if not os.access(output.parent, os.W_OK | os.X_OK):
+                parser.error(f"--output parent is not writable: {output.parent}")
+        except (OSError, RuntimeError) as error:
+            parser.error(f"cannot prepare --output {args.output}: {error}")
+
+        report = benchmark(variants, cwd, args.samples, args.warmup, args.seed)
+        try:
+            write_report(output, report)
+            created.clear()
+        except OSError as error:
+            raise SystemExit(f"cannot write --output {output}: {error}") from error
+    finally:
+        # Only remove empty directories created by this invocation.
+        for parent in reversed(created):
+            with suppress(OSError):
+                parent.rmdir()
+
     print("variant\tcase/layer\tmedian_ms\tp90_ms")
     for label, variant in report["variants"].items():
         for name, result in variant["measurements"].items():
