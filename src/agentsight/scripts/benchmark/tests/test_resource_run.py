@@ -1121,6 +1121,15 @@ def test_invalid_binary_reports_specific_cause(
         ["--ffi-api", "v2"],
         ["--ffi", "--agentsight-bin", "observer"],
         ["--ffi", "--baseline-lib", "missing.so"],
+        # Integer options accept arbitrary-precision values; ones too large
+        # to convert to float must be usage errors, not OverflowError crashes.
+        ["--agents", "1" + "0" * 400],
+        ["--port", "1" + "0" * 400],
+        ["--connection-capacity", "1" + "0" * 400],
+        ["--ring-buffer-mb", "1" + "0" * 400],
+        ["--cpu-budget-percent", "1" + "0" * 400],
+        ["--max-results-gb", "1" + "0" * 400],
+        ["--agents", "-" + "1" + "0" * 400],
     ],
 )
 def test_invalid_arguments_fail_before_build(options: list[str]) -> None:
@@ -1128,6 +1137,7 @@ def test_invalid_arguments_fail_before_build(options: list[str]) -> None:
         ["bash", str(SINGLE_RUN / "resource_run.sh"), *options], capture_output=True, text=True
     )
     assert result.returncode == 2 and "error:" in result.stderr
+    assert "Traceback" not in result.stderr
 
 
 def test_reduction_reports_regressions_and_zero_baselines() -> None:
