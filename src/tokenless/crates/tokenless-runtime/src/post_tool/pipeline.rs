@@ -178,6 +178,12 @@ impl PostToolPipeline {
                         || (request.content_origin == ContentOrigin::CommandOutput
                             && SearchResultsCompressor.is_path_list(&request.content)))))
             && request.capabilities.replace_with_text;
+        // A disabled or ineligible command route still owns the whole result.
+        // A patch context line, for example, can look like a bare JSON array.
+        let command_document = matches!(
+            detected,
+            ContentType::Diff | ContentType::BuildLog | ContentType::SearchResults
+        );
         // Mixed-content routing fires only when no whole-content domain
         // matched: standalone documents keep their existing routes and
         // eligibility checks untouched. Per-region compression reuses the
@@ -189,14 +195,12 @@ impl PostToolPipeline {
         let mixed_candidate = config.mixed_content_enabled
             && !is_error
             && !protect_search_output
-            && !diff_candidate
+            && !command_document
             && !vcs_status_candidate
             && !html_candidate
             && !browser_snapshot_candidate
             && !json_candidate
-            && !build_log_candidate
             && !tabular_candidate
-            && !search_candidate
             && request.capabilities.replace_with_text;
         if !diff_candidate
             && !vcs_status_candidate

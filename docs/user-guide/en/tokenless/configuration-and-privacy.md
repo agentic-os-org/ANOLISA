@@ -429,6 +429,11 @@ host agent to enable it; unset the variable or set it to `0` to disable it. `1`,
 general compression switch and is not a `config.json` field. With it enabled,
 `TOKENLESS_COMPRESSION_ENABLED=0` measures candidates but returns the original.
 
+Mixed compression skips recognized diffs, build logs and search results even when
+their own route is disabled or does not handle the input source. For example, with
+`TOKENLESS_DIFF_COMPRESSION_ENABLED=0`, it leaves JSON arrays in patch context
+lines intact so the patch can still be applied.
+
 Python `TokenlessConfig` reads this environment variable by default; an explicit
 `mixed_content_enabled` argument takes precedence. Rust and direct native binding
 callers set `RuntimeConfig.mixed_content_enabled` to `true` or pass the native
