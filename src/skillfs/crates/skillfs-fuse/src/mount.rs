@@ -808,6 +808,7 @@ fn mount_inner_with_outcome(
         in_place,
         TransformPipeline::empty(),
         staging_matcher.clone(),
+        options.packages,
     );
     // This session's readiness signal: FUSE_INIT sets it, the background
     // entry's wait loop polls it, and the lifecycle lock is released on it.

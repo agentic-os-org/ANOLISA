@@ -1,6 +1,8 @@
 //! Mount-local, bounded reuse of exact transformed SKILL.md results.
 
 use skillfs_core::backing::BackingPath;
+use skillfs_core::plugin::PackageDocument;
+use skillfs_core::transform::TransformPipeline;
 use std::collections::VecDeque;
 use std::fs::Metadata;
 use std::io;
@@ -36,10 +38,18 @@ impl From<&Metadata> for SourceIdentity {
 }
 
 #[derive(PartialEq, Eq)]
+enum Origin {
+    Legacy {
+        skill: String,
+        path: PathBuf,
+        target: Option<ActiveTarget>,
+    },
+    Package(String),
+}
+
+#[derive(PartialEq, Eq)]
 struct Key {
-    skill: String,
-    path: PathBuf,
-    target: Option<ActiveTarget>,
+    origin: Origin,
     source: SourceIdentity,
     source_digest: [u8; 32],
     pipeline: [u8; 32],
@@ -120,13 +130,85 @@ impl TransformCache {
         // buffered whole.
         let raw = super::read_resolution::read_skill_md_limited(&file, &metadata, max_skill_size)?;
         let key = Key {
-            skill: skill.into(),
-            path: path.into(),
-            target: target.cloned(),
+            origin: Origin::Legacy {
+                skill: skill.into(),
+                path: path.into(),
+                target: target.cloned(),
+            },
             source: SourceIdentity::from(&metadata),
             source_digest: Sha256::digest(raw.as_bytes()).into(),
             pipeline,
         };
+        let content = self.get_or_insert(
+            key,
+            || transform(&raw),
+            |id| {
+                Ok(SourceIdentity::from(&file.metadata()?) == *id
+                    && source
+                        .open(libc::O_PATH, 0)
+                        .and_then(|f| f.metadata())
+                        .is_ok_and(|meta| SourceIdentity::from(&meta) == *id))
+            },
+        )?;
+        Ok((content, metadata))
+    }
+
+    // Only size queries can skip the read. Open always checks the digest,
+    // even when a same-size edit preserves the timestamps.
+    pub(super) fn package_size(
+        &self,
+        path: &str,
+        doc: &PackageDocument<'_>,
+        pipeline: &TransformPipeline,
+    ) -> io::Result<u64> {
+        let cached = self
+            .state
+            .lock()
+            .entries
+            .iter()
+            .find(|entry| {
+                matches!(&entry.key.origin, Origin::Package(name) if name == path)
+                    && entry.key.pipeline == pipeline.identity()
+            })
+            .map(|entry| (entry.key.source.clone(), entry.content.len()));
+        if let Some((source, size)) = cached {
+            if SourceIdentity::from(&doc.metadata()?) == source {
+                return Ok(size as u64);
+            }
+        }
+        Ok(self.load_package(path, doc, pipeline)?.len() as u64)
+    }
+
+    pub(super) fn load_package(
+        &self,
+        path: &str,
+        doc: &PackageDocument<'_>,
+        pipeline: &TransformPipeline,
+    ) -> io::Result<Arc<str>> {
+        let (raw, metadata) = doc.read()?;
+        let key = Key {
+            origin: Origin::Package(path.into()),
+            source: SourceIdentity::from(&metadata),
+            source_digest: Sha256::digest(raw.as_bytes()).into(),
+            pipeline: pipeline.identity(),
+        };
+        self.get_or_insert(
+            key,
+            || pipeline.run(&raw),
+            |id| {
+                Ok(doc
+                    .metadata()
+                    .is_ok_and(|meta| SourceIdentity::from(&meta) == *id))
+            },
+        )
+    }
+
+    fn get_or_insert(
+        &self,
+        key: Key,
+        transform: impl FnOnce() -> String,
+        unchanged: impl FnOnce(&SourceIdentity) -> io::Result<bool>,
+    ) -> io::Result<Arc<str>> {
         {
             let mut state = self.state.lock();
             // ponytail: linear lookup is bounded to 128 entries; index if this grows.
@@ -135,15 +217,11 @@ impl TransformCache {
                     let content = entry.content.clone();
                     state.entries.push_back(entry);
                     state.event(0);
-                    return Ok((content, metadata));
+                    return Ok(content);
                 }
             }
             let before = state.entries.len();
-            state.entries.retain(|entry| {
-                !(entry.key.skill == key.skill
-                    && entry.key.path == key.path
-                    && entry.key.target == key.target)
-            });
+            state.entries.retain(|entry| entry.key.origin != key.origin);
             if state.entries.len() != before {
                 state.bytes = state.entries.iter().map(|entry| entry.content.len()).sum();
                 state.event(2);
@@ -151,19 +229,15 @@ impl TransformCache {
             state.event(1);
         }
         // No cache lock is held across file I/O or transformation.
-        let content: Arc<str> = transform(&raw).into();
-        let unchanged = SourceIdentity::from(&file.metadata()?) == key.source
-            && source
-                .open(libc::O_PATH, 0)
-                .and_then(|f| f.metadata())
-                .is_ok_and(|meta| SourceIdentity::from(&meta) == key.source);
+        let content: Arc<str> = transform().into();
+        let unchanged = unchanged(&key.source)?;
         let mut state = self.state.lock();
         if !unchanged {
             state.event(2);
         } else if self.max_entries > 0 && content.len() <= self.max_bytes {
             // A concurrent miss may already have populated this exact key.
             if let Some(entry) = state.entries.iter().find(|entry| entry.key == key) {
-                return Ok((entry.content.clone(), metadata));
+                return Ok(entry.content.clone());
             }
             while state.entries.len() >= self.max_entries
                 || state.bytes > self.max_bytes - content.len()
@@ -179,7 +253,7 @@ impl TransformCache {
                 content: content.clone(),
             });
         }
-        Ok((content, metadata))
+        Ok(content)
     }
 }
 
@@ -194,6 +268,55 @@ mod tests {
     }
 
     const LIMIT: u64 = skillfs_core::DEFAULT_MAX_SKILL_SIZE as u64;
+
+    #[test]
+    fn package_size_and_open_share_transforms_and_recheck_replacements() {
+        use skillfs_core::env::EnvironmentProfile;
+        use skillfs_core::plugin::{PackageNode, load_package};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("plugin.json"),
+            r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"docs"}"#,
+        ).unwrap();
+        let path = "skills/demo/SKILL.md";
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let text = "---\nname: demo\ndescription: Example\n---\nvisible\n";
+        std::fs::write(
+            &file,
+            format!("{text}<!-- @if os == plan9 -->\nhidden\n<!-- @endif -->\n"),
+        )
+        .unwrap();
+        let package = load_package(root, None).package.unwrap();
+        let PackageNode::Skill(doc) = package.lookup_node(Path::new(path)).unwrap() else {
+            panic!("expected a Skill document")
+        };
+        let cache = TransformCache::default();
+        let pipeline = TransformPipeline::directive_only(EnvironmentProfile::detect());
+        let size = || {
+            cache
+                .package_size("docs/skills/demo/SKILL.md", &doc, &pipeline)
+                .unwrap()
+        };
+        let open = || {
+            cache
+                .load_package("docs/skills/demo/SKILL.md", &doc, &pipeline)
+                .unwrap()
+        };
+        assert_eq!(size(), text.len() as u64);
+        assert_eq!(size(), text.len() as u64);
+        assert_eq!(cache.events(), [0, 1, 0, 0]);
+        let pinned = open();
+        assert_eq!(&*pinned, text);
+        assert_eq!(cache.events(), [1, 1, 0, 0]);
+        std::fs::write(root.join("next"), "new").unwrap();
+        std::fs::rename(root.join("next"), file).unwrap();
+        assert_eq!(size(), 3);
+        assert_eq!(&*open(), "new");
+        assert_eq!(&*pinned, text);
+    }
 
     #[test]
     fn exact_reuse_and_every_key_dimension() {
@@ -369,7 +492,10 @@ mod tests {
                 state
                     .entries
                     .iter()
-                    .map(|e| e.key.skill.as_str())
+                    .filter_map(|e| match &e.key.origin {
+                        Origin::Legacy { skill, .. } => Some(skill.as_str()),
+                        Origin::Package(_) => None,
+                    })
                     .collect::<Vec<_>>(),
                 ["a", "c"]
             );

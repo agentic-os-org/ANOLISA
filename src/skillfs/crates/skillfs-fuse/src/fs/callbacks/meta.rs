@@ -26,6 +26,24 @@ impl SkillFs {
             return;
         };
         debug!(parent, ?name, "lookup");
+        if self.package_only && path_str == "/.skillfs-inbox" {
+            return reply.error(libc::ENOENT);
+        }
+        if let Some(key) = self.package_path(&path_str) {
+            if name == crate::security::SKILL_META_DIR
+                && !self.should_show_skill_meta_in_listing(&path_str, _req)
+            {
+                return reply.error(libc::ENOENT);
+            }
+            return match self.package_attr(key) {
+                Ok(mut attr) => {
+                    attr.ino = self.inodes.allocate(&path_str, attr.kind, parent);
+                    self.inodes.remember(attr.ino);
+                    reply.entry(&Duration::ZERO, &attr, 0);
+                }
+                Err(e) => reply.error(e),
+            };
+        }
         let path = Path::new(&path_str);
         let path_type = self.parse_fuse_path(path);
 
@@ -153,6 +171,10 @@ impl SkillFs {
                 skill_name,
                 relative_path,
             } => {
+                // A package-only mount has no legacy backing for virtual discovery.
+                if self.package_only {
+                    return reply.error(libc::ENOENT);
+                }
                 // S3: lifecycle namespaces are hidden — every descendant
                 // of a reserved root is treated as if it does not exist,
                 // even if it is physically present in the source tree.
@@ -515,6 +537,15 @@ impl SkillFs {
             }
         };
 
+        if let Some(key) = self.package_path(&path) {
+            return match self.package_attr(key) {
+                Ok(mut attr) => {
+                    attr.ino = ino;
+                    reply.attr(&Duration::ZERO, &attr);
+                }
+                Err(e) => reply.error(e),
+            };
+        }
         let path_type = self.parse_fuse_path(Path::new(&path));
 
         match path_type {
@@ -962,6 +993,16 @@ impl SkillFs {
             None => return reply.error(libc::ENOENT),
         };
 
+        if let Some(key) = self.package_path(&path) {
+            return match self.package_attr(key) {
+                Err(e) => reply.error(e),
+                Ok(_) if mask & libc::W_OK != 0 => reply.error(libc::EROFS),
+                Ok(attr) if mask & libc::X_OK != 0 && attr.perm & 0o111 == 0 => {
+                    reply.error(libc::EACCES)
+                }
+                Ok(_) => reply.ok(),
+            };
+        }
         let path_type = self.parse_fuse_path(Path::new(&path));
 
         match path_type {
