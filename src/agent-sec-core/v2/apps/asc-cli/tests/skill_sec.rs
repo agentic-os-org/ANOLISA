@@ -72,6 +72,7 @@ async fn cli_runs_full_core_workflow_and_emits_safe_public_audit() {
                 state_dir: state.clone(),
                 managed_skill_dirs: vec![
                     asc_capability_skill_sec::ManagedSkillDir::new(&skill).unwrap(),
+                    asc_capability_skill_sec::ManagedSkillDir::new(skill.join("*")).unwrap(),
                     asc_capability_skill_sec::ManagedSkillDir::new(
                         directory.0.join("user-owned-skill"),
                     )
@@ -135,6 +136,8 @@ fn assert_public_audit(events: &Events) {
         "check",
         "audit",
         "analyze",
+        "analyze",
+        "analyze",
         "init",
         "scan",
         "check",
@@ -183,6 +186,18 @@ async fn assert_core_scan_contract(socket: &Path, path: &str, state: &Path, skil
     assert_eq!(audited.0, 0);
     assert_eq!(audited.1["valid"], true);
     assert_eq!(invoke(socket, &["analyze", path]).await.0, 0);
+    for (root, expected) in [
+        (skill.join("missing"), "root-not-found"),
+        (skill.join("SKILL.md"), "root-not-directory"),
+    ] {
+        let (code, output, stderr) = invoke(socket, &["analyze", root.to_str().unwrap()]).await;
+        assert_eq!(code, 2, "{output} {stderr}");
+        assert_eq!(output["schema_version"], "1");
+        assert_eq!(output["status"], "error");
+        assert_eq!(output["coverage_complete"], false);
+        assert_eq!(output["scanners"], json!([]));
+        assert_eq!(output["errors"][0]["code"], expected);
+    }
     assert!(!state.join("signing-key.pk8").exists());
     assert!(!skill.join(".skill-meta").exists());
     assert_eq!(

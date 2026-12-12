@@ -693,7 +693,18 @@ fn event_verdict(command: &SkillSecCommand, output: &Value) -> Option<&'static s
 fn analyze(root: &SkillRoot, deadline: Instant) -> Result<(Value, i64), SkillSecError> {
     // Analyze consumes the very descriptor authorization was evaluated on; a path swapped
     // between preparation and execution cannot redirect the read.
-    let directory = root.open_verified()?;
+    let directory = root.open_verified();
+    if let Err(SkillSecError::Io { source, .. }) = &directory
+        && root.is_unpinned_input()
+        && matches!(
+            source.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+        && let Some(result) = crate::scanner::invalid_root(&root.io_dir)
+    {
+        return Ok((result.data, i64::from(result.exit_code)));
+    }
+    let directory = directory?;
     root.revalidate(&directory, deadline)?;
     let result = crate::scanner::analyze_directory(&root.io_dir, directory.file, deadline)?;
     root.verify_mapping()?;
@@ -934,6 +945,24 @@ mod tests {
                 .exists()
         );
         assert!(!root.io_dir.join(".skill-meta").exists());
+    }
+
+    #[test]
+    fn analyze_keeps_lost_pinned_and_mapped_roots_as_execution_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("skill");
+        std::fs::create_dir(&path).unwrap();
+        let mut pinned = SkillRoot::direct(&path).unwrap();
+        pinned.pin().unwrap();
+        let mapped = SkillRoot::resolved(pinned.identity.clone(), path.clone()).unwrap();
+        std::fs::remove_dir(&path).unwrap();
+
+        for root in [pinned, mapped] {
+            assert!(matches!(
+                analyze(&root, deadline()),
+                Err(SkillSecError::Io { .. })
+            ));
+        }
     }
 
     struct MappedEnvironment(SkillRoot);
