@@ -469,6 +469,12 @@ to load still completes tasks and still reports tokens — it just silently beco
 another baseline. Any arm claiming compression needs positive evidence from the
 proxy's own counters, and a run without it is void rather than a data point.
 
+Read `instances_without_byte_measurement` together with `instances_with_prompt`.
+If no prompts were observed, both counts are zero and there is no size evidence.
+Legacy logs record characters only. With no byte measurements, `prompt_bytes`
+is null. Mixed logs give the minimum, median and maximum for measured instances
+and a null total. Each instance contributes once across hosts and arms.
+
 ## Offline regression checks
 
 The component target `make test-benchmark-l4 L4_TEST_PYTHON=<venv-python>` runs the
