@@ -489,10 +489,15 @@ skillfs list /path/to/skills
 skillfs list /path/to/skills --enabled-only
 skillfs classify /path/to/skills --primary-count 6
 skillfs classify /path/to/skills --dry-run
+skillfs classify /path/to/skills --diff /path/to/candidate.toml
 ```
 
 `list` 输出发现的 skills 及其元数据。`classify` 生成或预览
 `skillfs-views.toml`；前 N 个 skills 进入 default view，其余进入 secondary view。
+
+使用 `--diff` 可以只读预览配置差异。SkillFS 在同一次源目录扫描上比较现有的
+`skillfs-views.toml` 和候选配置，显示这两个文件会如何改变默认视图和命名次要视图
+中可见的技能。
 
 选择默认视图中的技能时，可使用 `skillfs-mount` 技能附带的
 `skill_usage_from_session_logs.py` 分析 OpenClaw 日志。报告会统计

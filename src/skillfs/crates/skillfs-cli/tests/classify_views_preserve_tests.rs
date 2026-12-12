@@ -45,6 +45,205 @@ fn run_classify(source: &Path) -> std::process::Output {
         .expect("invoke skillfs classify")
 }
 
+fn run_classify_diff(source: &Path, candidate: &Path) -> std::process::Output {
+    Command::new(bin_path())
+        .arg("classify")
+        .arg(source)
+        .arg("--diff")
+        .arg(candidate)
+        .output()
+        .expect("invoke skillfs classify --diff")
+}
+
+#[test]
+fn classify_diff_reports_effective_changes_and_preserves_files() {
+    let source = tempfile::tempdir().expect("source tempdir");
+    let skills = ["unassigned", "gamma", "beta", "alpha"];
+    for skill in skills {
+        create_skill_dir(source.path(), skill, VALID_SKILL);
+    }
+    let current = source.path().join("skillfs-views.toml");
+    let proposed = source.path().join("proposed views.toml");
+    let current_text = r#"[[view]]
+name = "core"
+default = true
+skills = ["alpha"]
+[[view]]
+name = "tools"
+skills = ["beta"]
+[[view]]
+name = "research"
+skills = ["gamma"]
+"#;
+    let proposed_text = r#"[[view]]
+name = "review"
+skills = ["gamma"]
+[[view]]
+name = "tools"
+skills = ["alpha"]
+[[view]]
+name = "core"
+default = true
+skills = ["beta", "unassigned"]
+"#;
+    std::fs::write(&current, current_text).expect("write current config");
+    std::fs::write(&proposed, proposed_text).expect("write candidate config");
+
+    let out = run_classify_diff(source.path(), &proposed);
+    assert!(out.status.success(), "{:?}", out);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "Configuration preview for discovered skills",
+            r#"Default view: - "alpha""#,
+            r#"Secondary views for "alpha": {} -> {"tools"}"#,
+            r#"Default view: + "beta""#,
+            r#"Secondary views for "beta": {"tools"} -> {}"#,
+            r#"Secondary views for "gamma": {"research"} -> {"review"}"#,
+        ]
+    );
+    assert_eq!(
+        std::fs::read(&current).expect("current config"),
+        current_text.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(&proposed).expect("candidate config"),
+        proposed_text.as_bytes()
+    );
+    for skill in skills {
+        let path = source.path().join(skill).join("SKILL.md");
+        assert_eq!(
+            std::fs::read(path).expect("skill source"),
+            VALID_SKILL.as_bytes()
+        );
+    }
+    assert_eq!(
+        std::fs::read_dir(source.path())
+            .expect("source tree")
+            .count(),
+        6
+    );
+}
+
+#[test]
+fn classify_diff_reports_no_change_for_reordering() {
+    let source = tempfile::tempdir().expect("source tempdir");
+    for skill in ["alpha", "beta", "unassigned"] {
+        create_skill_dir(source.path(), skill, VALID_SKILL);
+    }
+    let current = source.path().join("skillfs-views.toml");
+    let proposed = source.path().join("candidate.toml");
+    std::fs::write(
+        &current,
+        r#"[[view]]
+name = "core"
+default = true
+skills = ["alpha", "beta"]
+[[view]]
+name = "tools"
+skills = ["alpha", "beta"]
+"#,
+    )
+    .expect("write current config");
+    std::fs::write(
+        &proposed,
+        r#"[[view]]
+name = "tools"
+skills = ["beta", "alpha"]
+[[view]]
+name = "core"
+description = "A different description"
+default = true
+skills = ["beta", "alpha"]
+"#,
+    )
+    .expect("write candidate config");
+
+    let out = run_classify_diff(source.path(), &proposed);
+    assert!(out.status.success(), "{:?}", out);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "Configuration preview for discovered skills\nNo effective view membership changes."
+    );
+}
+
+#[test]
+fn classify_diff_detects_visibility_changes_when_marked_defaults_are_reordered() {
+    let source = tempfile::tempdir().expect("source tempdir");
+    create_skill_dir(source.path(), "alpha", VALID_SKILL);
+    create_skill_dir(source.path(), "beta", VALID_SKILL);
+    let current = source.path().join("skillfs-views.toml");
+    let candidate = source.path().join("candidate.toml");
+    let alpha = r#"[[view]]
+name = "alpha-view"
+default = true
+skills = ["alpha"]
+"#;
+    let beta = r#"[[view]]
+name = "beta-view"
+default = true
+skills = ["beta"]
+"#;
+    std::fs::write(&current, format!("{alpha}{beta}")).expect("write current config");
+    std::fs::write(&candidate, format!("{beta}{alpha}")).expect("write candidate config");
+
+    let out = run_classify_diff(source.path(), &candidate);
+    assert!(out.status.success(), "{:?}", out);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "Configuration preview for discovered skills",
+            r#"Default view: - "alpha""#,
+            r#"Secondary views for "alpha": {} -> {"alpha-view"}"#,
+            r#"Default view: + "beta""#,
+            r#"Secondary views for "beta": {"beta-view"} -> {}"#,
+        ]
+    );
+}
+
+#[test]
+fn classify_diff_reports_missing_or_invalid_configs_without_writing() {
+    let workspace = tempfile::tempdir().expect("workspace tempdir");
+    let source = workspace.path().join("source");
+    std::fs::create_dir(&source).expect("create empty source");
+    let current = source.join("skillfs-views.toml");
+    let proposed = workspace.path().join("candidate.toml");
+    std::fs::write(&proposed, CUSTOM_VIEWS).expect("write candidate");
+
+    let missing_current = run_classify_diff(&source, &proposed);
+    assert!(!missing_current.status.success());
+    assert!(String::from_utf8_lossy(&missing_current.stderr).contains("skillfs-views.toml"));
+    assert!(!current.exists());
+
+    std::fs::write(&current, CUSTOM_VIEWS).expect("write current");
+    let missing_path = workspace.path().join("missing.toml");
+    let missing_proposed = run_classify_diff(&source, &missing_path);
+    assert!(!missing_proposed.status.success());
+    assert!(String::from_utf8_lossy(&missing_proposed.stderr).contains("missing.toml"));
+    assert!(!missing_path.exists());
+
+    std::fs::write(&proposed, MALFORMED_VIEWS).expect("write malformed candidate");
+    let malformed_proposed = run_classify_diff(&source, &proposed);
+    assert!(!malformed_proposed.status.success());
+    let stderr = String::from_utf8_lossy(&malformed_proposed.stderr);
+    assert!(
+        stderr.contains("Cannot parse") && stderr.contains("candidate.toml"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&current).expect("current config"),
+        CUSTOM_VIEWS.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(&proposed).expect("candidate config"),
+        MALFORMED_VIEWS.as_bytes()
+    );
+}
+
 #[test]
 fn classify_refuses_to_overwrite_an_unparseable_views_config() {
     let source = tempfile::tempdir().expect("source tempdir");

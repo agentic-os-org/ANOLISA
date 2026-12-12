@@ -130,6 +130,9 @@ cargo run -p skillfs -- list /path/to/skills
 # 生成或查看 skillfs-views.toml
 cargo run -p skillfs -- classify /path/to/skills
 
+# 对照候选配置预览实际视图变化
+cargo run -p skillfs -- classify /path/to/skills --diff /path/to/candidate.toml
+
 # 不挂载，解释源优先级与视图归属
 cargo run -p skillfs -- explain --config /path/to/skillfs-mount.toml
 
