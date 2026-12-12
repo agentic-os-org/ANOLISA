@@ -291,14 +291,11 @@ anolisa adapter enable tokenless dsh --profile <profile>
 dsh --profile <profile>
 ```
 
-Developers building from source can use:
+For a full development setup on Linux, run these commands as a regular user.
 
 ```bash
-# Clone repo (no submodules needed)
-git clone <repo-url>
-cd Token-Less
-
-# Full setup: build + install binaries + deploy all adapters
+git clone https://github.com/agentic-os-org/ANOLISA.git anolisa
+cd anolisa/src/tokenless
 make setup
 ```
 

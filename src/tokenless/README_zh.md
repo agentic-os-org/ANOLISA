@@ -295,13 +295,11 @@ printf 'name: Alice\nage: 30\n' | tokenless decompress-toon
 # {"name":"Alice","age":30}
 ```
 
-从源码构建适合开发者。
+在 Linux 上搭建完整开发环境时，请以普通用户身份运行以下命令。
 
 ```bash
-git clone <repo-url>
-cd Token-Less
-
-# 完整安装，构建并安装二进制，随后部署所有 adapter
+git clone https://github.com/agentic-os-org/ANOLISA.git anolisa
+cd anolisa/src/tokenless
 make setup
 ```
 
