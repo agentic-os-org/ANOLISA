@@ -419,6 +419,20 @@ if [ "${#FILES[@]}" -gt 0 ]; then
     if [ -n "$digest" ]; then
       current="$(file_digest "$f")"
       if [ "$current" != "$digest" ]; then
+        # A launcher that still names the target this receipt recorded, but
+        # whose target is gone, belongs to this receipt: the package was
+        # removed, and no newer installation took the path over. Removing the
+        # dangling link is exactly the cleanup the caller asked for.
+        if [ -L "$f" ] && [ ! -e "$f" ] && [ -n "$target" ] \
+           && [ "$(readlink "$f" 2>/dev/null || true)" = "$target" ]; then
+          if [ "$DRY_RUN" = "1" ]; then
+            info "[dry-run] would remove dangling launcher ${f}"
+          else
+            rm -f "$f"
+            info "Removed dangling launcher ${f}"
+          fi
+          continue
+        fi
         warn "Skipping ${f}: its content no longer matches the receipt,"
         warn "  so another installation has taken over that path."
         continue
