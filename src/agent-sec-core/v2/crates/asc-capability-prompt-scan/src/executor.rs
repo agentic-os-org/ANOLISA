@@ -40,11 +40,28 @@ pub trait ScannerProvider: Send + Sync {
     ) -> Result<Arc<PromptScanner>, ScannerError>;
 }
 
-/// Cache identity: one scanner per mode and L2 backend override.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Cache identity: one scanner per mode and canonical L2 backend override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ScannerKey {
     mode: ScanMode,
-    model: Option<String>,
+    model: Option<&'static str>,
+}
+
+fn canonical_cache_model(
+    mode: ScanMode,
+    model: Option<&str>,
+) -> Result<Option<&'static str>, ScannerError> {
+    match mode {
+        ScanMode::Fast | ScanMode::MultiTurn => Ok(None),
+        ScanMode::Standard | ScanMode::Strict => match model {
+            None => Ok(None),
+            Some(name) => crate::models::canonical_l2_model(name)
+                .map(Some)
+                .ok_or_else(|| {
+                    ScannerError::Config(format!("unsupported L2 classifier model: {name}"))
+                }),
+        },
+    }
 }
 
 /// Builds one scanner per mode/model pair and reuses it across invocations.
@@ -63,9 +80,10 @@ impl ScannerProvider for CachingScannerProvider {
         mode: ScanMode,
         model: Option<&str>,
     ) -> Result<Arc<PromptScanner>, ScannerError> {
+        let canonical_model = canonical_cache_model(mode, model)?;
         let key = ScannerKey {
             mode,
-            model: model.map(str::to_owned),
+            model: canonical_model,
         };
         // A poisoned lock only means a panic raced a construction; the map is
         // still structurally valid, so the cached entries remain usable.
@@ -84,7 +102,7 @@ impl ScannerProvider for CachingScannerProvider {
         // Rule-set compilation dominates construction and can take tens of
         // milliseconds; holding the mutex through it would serialize every
         // concurrent scan of a different mode behind one mode's cold start.
-        let scanner = Arc::new(PromptScanner::with_mode_and_model(mode, model)?);
+        let scanner = Arc::new(PromptScanner::with_mode_and_model(mode, canonical_model)?);
         let mut scanners = self
             .scanners
             .lock()
@@ -604,5 +622,38 @@ mod tests {
         assert!(!outcome.success);
         assert_eq!(outcome.error_type, "ErrScannerUnavailable");
         assert!(outcome.data.is_empty());
+    }
+
+    #[test]
+    fn caching_provider_bounds_cache_keys_against_arbitrary_model_strings() {
+        let provider = CachingScannerProvider::default();
+        let baseline = provider
+            .scanner(ScanMode::Fast, None)
+            .expect("fast scanner");
+        for i in 0..32 {
+            let attacker_model = format!("attacker-model-{i}-{}", "x".repeat(64));
+            let reused = provider
+                .scanner(ScanMode::Fast, Some(&attacker_model))
+                .expect("fast mode ignores model override");
+            assert!(Arc::ptr_eq(&baseline, &reused));
+        }
+        assert_eq!(provider.scanners.lock().unwrap().len(), 1);
+
+        // Case variations of a supported L2 model share one canonical entry.
+        let upper = provider
+            .scanner(ScanMode::Standard, Some(&MODEL_WARDEN_GEN.to_uppercase()))
+            .expect("supported model");
+        let canonical = provider
+            .scanner(ScanMode::Standard, Some(MODEL_WARDEN_GEN))
+            .expect("canonical model");
+        assert!(Arc::ptr_eq(&upper, &canonical));
+        assert_eq!(provider.scanners.lock().unwrap().len(), 2);
+
+        // Unsupported models fail closed without polluting the cache.
+        assert!(matches!(
+            provider.scanner(ScanMode::Standard, Some("not-a-supported-model")),
+            Err(ScannerError::Config(_))
+        ));
+        assert_eq!(provider.scanners.lock().unwrap().len(), 2);
     }
 }
