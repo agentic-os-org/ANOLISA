@@ -1,14 +1,20 @@
 //! Persistent project or user memory stored in context files.
 
-use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::{File, OpenOptions};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 use async_trait::async_trait;
 use fs2::FileExt;
+use rustix::fs::{openat, Mode, OFlags};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::context::{context_path, ContextScope};
 
+use super::atomic_file::{self, FileSnapshot};
+use super::workspace_fs::WorkspaceWriteTarget;
 use super::{Tool, ToolContext, ToolKind, ToolResult};
 
 const MEMORY_HEADER: &str = "## Saved Memories";
@@ -91,34 +97,120 @@ enum SaveOutcome {
     AlreadyExists,
 }
 
-fn update_memory_file(path: &std::path::Path, entry: &str) -> Result<SaveOutcome, String> {
-    let mut file = OpenOptions::new()
+fn update_memory_file(path: &Path, entry: &str) -> Result<SaveOutcome, String> {
+    let target = memory_target(path)?;
+    let _lock = lock_memory_target(&target)?;
+    // Reopen after acquiring the stable lock: a previous save may have replaced
+    // the inode that existed while this caller was resolving its target.
+    let file = openat(
+        &target.parent,
+        &target.name,
+        OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|error| format!("Failed to open {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("Failed to inspect {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "Memory context is not a regular file: {}",
+            path.display()
+        ));
+    }
+    let snapshot = FileSnapshot::read(&target)
+        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    let existing = std::str::from_utf8(snapshot.bytes())
+        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    if existing.lines().any(|line| line.trim() == entry) {
+        return Ok(SaveOutcome::AlreadyExists);
+    }
+    if metadata.nlink() > 1 {
+        return Err(format!(
+            "Cannot atomically update {}: context has multiple hard links; no changes were written",
+            path.display()
+        ));
+    }
+    let updated = add_memory(existing, entry);
+    atomic_file::replace_blocking(&target, updated.as_bytes(), Some(&snapshot))
+        .map_err(|error| format!("Failed to save memory: {error}"))?;
+    Ok(SaveOutcome::Saved)
+}
+
+fn memory_target(path: &Path) -> Result<WorkspaceWriteTarget, String> {
+    // Keep the existing creation and final-symlink behavior, including a dangling
+    // link whose target can be created. The replacement updates its referent.
+    OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
         .open(path)
         .map_err(|error| format!("Failed to open {}: {error}", path.display()))?;
-    file.lock_exclusive()
-        .map_err(|error| format!("Failed to lock {}: {error}", path.display()))?;
+    let resolved = std::fs::canonicalize(path)
+        .map_err(|error| format!("Failed to resolve {}: {error}", path.display()))?;
+    let parent = resolved
+        .parent()
+        .ok_or_else(|| format!("Memory context has no parent: {}", path.display()))?;
+    let name = resolved
+        .file_name()
+        .ok_or_else(|| format!("Memory context has no filename: {}", path.display()))?
+        .to_owned();
+    let parent = File::open(parent).map_err(|error| {
+        format!(
+            "Failed to open memory directory for {}: {error}",
+            path.display()
+        )
+    })?;
+    Ok(WorkspaceWriteTarget {
+        parent,
+        name,
+        display_path: resolved,
+    })
+}
 
-    let mut existing = String::new();
-    file.read_to_string(&mut existing)
-        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
-    if existing.lines().any(|line| line.trim() == entry) {
-        return Ok(SaveOutcome::AlreadyExists);
+fn lock_memory_target(target: &WorkspaceWriteTarget) -> Result<File, String> {
+    // Aliases to one target share a lock; unrelated files in a shared directory
+    // must not inherit each other's private locks. Hashing keeps long names valid.
+    let name = format!(
+        ".cosh-memory-{:x}.lock",
+        Sha256::digest(target.name.as_bytes())
+    );
+    let flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    // Darwin can return ENOENT for concurrent openat(CREATE) of an absent name.
+    // Exclusive creation distinguishes the winner from opening its existing lock.
+    let lock = match openat(
+        &target.parent,
+        name.as_str(),
+        flags | OFlags::CREATE | OFlags::EXCL,
+        Mode::from_raw_mode(0o600),
+    ) {
+        Ok(lock) => Ok(lock),
+        Err(rustix::io::Errno::EXIST) => {
+            openat(&target.parent, name.as_str(), flags, Mode::empty())
+        }
+        Err(error) => Err(error),
     }
-
-    let updated = add_memory(&existing, entry);
-    file.seek(SeekFrom::Start(0))
-        .map_err(|error| format!("Failed to seek {}: {error}", path.display()))?;
-    file.set_len(0)
-        .map_err(|error| format!("Failed to truncate {}: {error}", path.display()))?;
-    file.write_all(updated.as_bytes())
-        .map_err(|error| format!("Failed to write {}: {error}", path.display()))?;
-    file.sync_data()
-        .map_err(|error| format!("Failed to sync {}: {error}", path.display()))?;
-    Ok(SaveOutcome::Saved)
+    .map(File::from)
+    .map_err(|error| {
+        format!(
+            "Failed to open memory lock for {}: {error}",
+            target.display_path.display()
+        )
+    })?;
+    if !lock
+        .metadata()
+        .map_err(|error| format!("Failed to inspect memory lock: {error}"))?
+        .is_file()
+    {
+        return Err("Memory lock is not a regular file".to_owned());
+    }
+    // Never unlink this sidecar: waiters must keep coordinating on one inode
+    // while successful saves replace the context file itself.
+    lock.lock_exclusive()
+        .map_err(|error| format!("Failed to lock memory directory: {error}"))?;
+    Ok(lock)
 }
 
 fn add_memory(existing: &str, entry: &str) -> String {
@@ -169,92 +261,4 @@ fn normalize_fact(fact: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::Path;
-
-    fn context(dir: &Path) -> ToolContext {
-        ToolContext::new(dir.to_path_buf(), "test".to_string(), dir.to_path_buf())
-    }
-
-    #[tokio::test]
-    async fn saves_project_memory_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let params = serde_json::json!({
-            "fact": "  - prefer   cargo nextest  ",
-            "scope": "project"
-        });
-
-        let first = SaveMemoryTool
-            .invoke(params.clone(), &context(dir.path()))
-            .await
-            .unwrap();
-        let second = SaveMemoryTool
-            .invoke(params, &context(dir.path()))
-            .await
-            .unwrap();
-
-        assert!(!first.is_error);
-        assert!(second.output.contains("already exists"));
-        let content =
-            std::fs::read_to_string(dir.path().join(".copilot-shell/CONTEXT.md")).unwrap();
-        assert_eq!(content, "## Saved Memories\n- prefer cargo nextest\n");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn preserves_concurrent_memories() {
-        let dir = tempfile::tempdir().unwrap();
-        let project_root = dir.path().to_path_buf();
-        let mut tasks = Vec::new();
-
-        for index in 0..8 {
-            let project_root = project_root.clone();
-            tasks.push(tokio::spawn(async move {
-                SaveMemoryTool
-                    .invoke(
-                        serde_json::json!({
-                            "fact": format!("concurrent fact {index}"),
-                            "scope": "project"
-                        }),
-                        &context(&project_root),
-                    )
-                    .await
-                    .unwrap()
-            }));
-        }
-        for task in tasks {
-            assert!(!task.await.unwrap().is_error);
-        }
-
-        let content =
-            std::fs::read_to_string(dir.path().join(".copilot-shell/CONTEXT.md")).unwrap();
-        for index in 0..8 {
-            assert!(content.contains(&format!("- concurrent fact {index}")));
-        }
-    }
-
-    #[test]
-    fn inserts_memory_before_the_next_section() {
-        let existing = "# Context\n\n## Saved Memories\n- existing\n\n## Rules\nKeep this.";
-
-        let updated = add_memory(existing, "- new fact");
-
-        assert_eq!(
-            updated,
-            "# Context\n\n## Saved Memories\n- existing\n- new fact\n\n## Rules\nKeep this."
-        );
-    }
-
-    #[test]
-    fn ignores_saved_memories_text_outside_an_exact_header() {
-        let existing = "### Saved Memories\nMention ## Saved Memories inline.";
-
-        let updated = add_memory(existing, "- new fact");
-
-        assert_eq!(
-            updated,
-            "### Saved Memories\nMention ## Saved Memories inline.\n\n\
-             ## Saved Memories\n- new fact\n"
-        );
-    }
-}
+mod tests;

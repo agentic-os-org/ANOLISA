@@ -25,6 +25,31 @@ leaves the file unchanged. Include more surrounding text to identify one
 occurrence. With `replace_all=true`, `edit` replaces non-overlapping matches
 from left to right: replacing `aba` with `X` in `ababa` produces `Xba`.
 
+## Persistent memories
+
+`save_memory` adds a fact to `.copilot-shell/CONTEXT.md` under the project root
+by default. With `scope="global"`, it uses the home directory instead. An
+already saved fact is not added again.
+
+Saves stage and sync the updated context before replacing the existing file.
+An error before replacement preserves the existing bytes, so a later retry can
+add the fact after storage recovers. If replacement succeeds but syncing the
+parent directory fails, the error explicitly says that the update was committed.
+
+Concurrent saves coordinate through `.cosh-memory-<target-name-hash>.lock`
+beside the resolved context file, using a hash of its filename. Keep this empty
+lock file while any Core instance is running.
+Use the updated version and the same OS account for all concurrent writers;
+the lock is private to its owner. Older versions lock the context inode and do
+not share this coordination. Final symbolic links keep
+pointing to their updated target. A context with multiple hard links is refused
+before its contents change, rather than silently separating the linked files.
+
+Atomic replacement requires read, creation and replacement permission in the target
+directory. It preserves Unix mode bits; owner/group, ACLs and extended attributes
+are not copied to the new inode. The Markdown format is unchanged, so rollback
+needs no data migration; stop concurrent writers before downgrading.
+
 ## Approval choices
 
 | Core mode | ReadOnly | FileEdit | Shell, network, MCP, external |
