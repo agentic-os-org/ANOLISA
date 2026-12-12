@@ -1,8 +1,8 @@
 //! Typed-region recognition for mixed-content tool outputs.
 //!
-//! A mixed output is prose, headers, or logs surrounding structured
-//! regions: fenced code blocks and bracket-delimited JSON documents embedded
-//! in surrounding text. Recognition is conservative and structural only —
+//! A mixed output can contain fenced code blocks and bracket-delimited
+//! JSON documents embedded in prose, or a search followed by a build log
+//! with an independently verifiable boundary. Recognition is structural —
 //! a region exists when an explicit, verifiable boundary marks it, never
 //! because its shape merely looks like data. Full-input parsing stays inside
 //! the domain compressors, exactly as for standalone documents, and a region
@@ -10,18 +10,21 @@
 
 use tokenless_ccr::{RecoveryMethod, StashStore};
 use tokenless_compressors::{
-    JsonCompressionContext, JsonCompressor, Recoverability, TabularCompressor, TabularOperation,
+    BuildLogCompressor, BuildLogMode, BuildLogOutcome, JsonCompressionContext, JsonCompressor,
+    Recoverability, SearchResultsCompressor, TabularCompressor, TabularOperation,
 };
 use tokenless_protocol::AppliedOperation;
 
 use super::content::{MAX_SCAN_LINES, scan_prefix};
-use super::pipeline::{PostToolPipelineConfig, json_operations};
+use super::pipeline::{PostToolPipelineConfig, build_log_operations, json_operations};
 
 /// The compression domain a region routes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegionKind {
     Json,
     Tabular,
+    Search,
+    BuildLog,
 }
 
 /// Per-region compression results for one mixed-content candidate.
@@ -57,13 +60,14 @@ pub(crate) struct MixedResult {
 /// produced, and no Stash error occurred. Otherwise an unchanged result or
 /// any Stash error returns an operation-free candidate so the caller's
 /// ledger rolls back all tentative writes before reporting the failures.
-pub(crate) fn compress_regions(
+pub(super) fn compress_regions(
     content: &str,
     config: &PostToolPipelineConfig,
     stash: Option<&dyn StashStore>,
     recovery: &RecoveryMethod,
     allow_toon: bool,
     embedded_html: bool,
+    search_regions: Option<Vec<Boundary<'_>>>,
 ) -> Option<MixedResult> {
     let json_compressor = JsonCompressor::new(config.json.clone());
     let mut output = String::with_capacity(content.len());
@@ -76,7 +80,7 @@ pub(crate) fn compress_regions(
     let mut changed = false;
     let mut cursor = 0usize;
 
-    for boundary in boundaries(content) {
+    for boundary in search_regions.unwrap_or_else(|| boundaries(content)) {
         // Compress first: whether the opening fence needs relabeling depends
         // on the body's outcome. The prose before the fence and the fence
         // line are separate slices — the label rewrite touches only the
@@ -88,6 +92,8 @@ pub(crate) fn compress_regions(
         enum Applied {
             Json(tokenless_compressors::JsonOutcome),
             Tabular(tokenless_compressors::TabularOutcome),
+            Search(String),
+            BuildLog(BuildLogOutcome),
         }
         let outcome = match boundary.kind {
             RegionKind::Json => {
@@ -129,6 +135,18 @@ pub(crate) fn compress_regions(
                             Some(Applied::Json(outcome))
                         }
                     })
+            }
+            RegionKind::Search => SearchResultsCompressor
+                .compress(region)
+                .filter(|view| view.len() < region.len())
+                .map(Applied::Search),
+            RegionKind::BuildLog => {
+                Some(Applied::BuildLog(BuildLogCompressor.compress_with_options(
+                    region,
+                    stash,
+                    recovery,
+                    BuildLogMode::Success,
+                )))
             }
             RegionKind::Tabular => {
                 let outcome = TabularCompressor.compress(region);
@@ -172,6 +190,19 @@ pub(crate) fn compress_regions(
                     truncated = true;
                     unrecoverable_truncations += outcome.metrics.unrecoverable_truncations;
                 }
+            }
+            Some(Applied::Search(view)) => {
+                changed = true;
+                output.push_str(&view);
+                operations.push(AppliedOperation::SearchPathSharing);
+            }
+            Some(Applied::BuildLog(outcome)) => {
+                changed |= !outcome.operations.is_empty() && outcome.output != region;
+                output.push_str(&outcome.output);
+                operations.extend(build_log_operations(&outcome.operations));
+                recoverability = weakest(recoverability, outcome.recoverability);
+                stash_writes.extend(outcome.stash_writes);
+                stash_errors += outcome.metrics.stash_errors;
             }
             Some(Applied::Tabular(outcome)) => {
                 changed = true;
@@ -329,7 +360,7 @@ pub(super) fn opening_fence(trimmed: &str) -> Option<(u8, usize, &str)> {
 
 /// Where one region starts and ends in the source, including the fence lines
 /// around a fenced body.
-struct Boundary<'a> {
+pub(super) struct Boundary<'a> {
     /// Offset of the opening fence line, or of the JSON document when bare.
     open_start: usize,
     /// Offset just past the opening fence line (or at the JSON document).
@@ -344,6 +375,91 @@ struct Boundary<'a> {
     /// instead of re-deriving the fence grammar.
     fence_indent: usize,
     fence_marker_run: usize,
+}
+
+/// Only accept a complete, literal two-command form. Shell syntax alone
+/// gives no byte offsets. Quiet searches emit no matches, and single-file
+/// numbered grep emits exactly one prefixed line per match. Pipelines,
+/// wrappers, globs, context output and unnumbered hits have no such contract.
+pub(super) fn search_log_boundaries<'a>(
+    command: &str,
+    content: &'a str,
+) -> Option<Vec<Boundary<'a>>> {
+    let (search, producer) = command
+        .split_once("&&")
+        .or_else(|| command.split_once(';'))?;
+    let producer = producer.trim_matches([' ', '\t']);
+    let producer = producer.strip_suffix(" 2>&1").unwrap_or(producer);
+    if !matches!(producer, "cargo build" | "cargo check" | "cargo test") {
+        return None;
+    }
+    let mut words = search.split([' ', '\t']).filter(|word| !word.is_empty());
+    let (program, flag, pattern, file) =
+        (words.next()?, words.next()?, words.next()?, words.next()?);
+    let literal = |word: &str| {
+        !word.starts_with('-')
+            && word
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"./_-".contains(&b))
+    };
+    if words.next().is_some() || !literal(pattern) || !literal(file) {
+        return None;
+    }
+    let split = match (program, flag) {
+        ("grep" | "rg", "-q" | "--quiet") => 0,
+        ("grep", "-n") => numbered_prefix(content, None)?,
+        ("grep", "-Hn" | "-nH") => numbered_prefix(content, Some(file))?,
+        _ => return None,
+    };
+    let (hits, log) = content.split_at(split);
+    if !BuildLogCompressor::detect(log) {
+        return None;
+    }
+    let bare = |open_start, body, kind| Boundary {
+        open_start,
+        open_end: open_start,
+        body,
+        kind,
+        fence_label: None,
+        fence_indent: 0,
+        fence_marker_run: 0,
+    };
+    let mut regions = Vec::new();
+    if !hits.is_empty() {
+        regions.push(bare(0, hits, RegionKind::Search));
+    }
+    regions.push(bare(split, log, RegionKind::BuildLog));
+    Some(regions)
+}
+
+fn numbered_prefix(content: &str, path: Option<&str>) -> Option<usize> {
+    let is_hit = |line: &str| {
+        let row = match path {
+            Some(path) => line.strip_prefix(path).and_then(|s| s.strip_prefix(':')),
+            None => Some(line),
+        };
+        row.and_then(|s| s.split_once(':'))
+            .is_some_and(|(number, _)| {
+                !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+            })
+    };
+    // The scan limit bounds discovery only. Never treat the scan edge as
+    // a boundary or feed a clipped region to a compressor. A later match
+    // could mean stdout/stderr were interleaved, so veto the whole split.
+    let mut offset = 0;
+    for line in scan_prefix(content)
+        .split_inclusive('\n')
+        .take(MAX_SCAN_LINES)
+    {
+        if !line.ends_with('\n') {
+            return None;
+        }
+        if !is_hit(line) {
+            return (offset != 0 && !content[offset..].lines().any(is_hit)).then_some(offset);
+        }
+        offset += line.len();
+    }
+    None
 }
 
 /// Walks the content once, yielding one [`Boundary`] per recognized region.
