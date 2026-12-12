@@ -157,7 +157,14 @@ export class Task {
   close(): Promise<void>;
 }
 
+export type ModelApi = "responses" | "chat-completions" | "anthropic-messages";
+
 export interface SemanticLifecycle {
+  "model.before_request": {
+    session_id: string;
+    turn_id?: string;
+    model_request: { request_id: string; attempt: number; model: string; api: ModelApi; body_sha256: string };
+  };
   "session.start": { session_id: string; session_epoch?: string };
   "turn.stop": { session_id: string; turn_id: string; reason: string; attempt_id?: string };
   "session.end": { session_id: string; reason: string; session_epoch?: string };
