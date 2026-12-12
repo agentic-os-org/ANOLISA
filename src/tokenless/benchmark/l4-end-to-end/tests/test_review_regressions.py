@@ -1241,8 +1241,8 @@ def test_interrupted_sweep_revokes_previous_clean_verdict(
 @pytest.mark.parametrize(
     ("root_name", "host", "arm", "decoy_root"),
     [
-        ("runs[ab]", "hostX-1", "a", "runsa"),
-        ("runs", "host[Y]-1", "b[z]", None),
+        ("runs[ab]", "host1-X", "a", "runsa"),
+        ("runs", "host1-[Y]", "b[z]", None),
     ],
 )
 def test_reproducibility_reads_literal_run_paths(
@@ -1273,7 +1273,7 @@ def test_reproducibility_reads_literal_run_paths(
     runs = tmp_path / root_name
     write_runs(runs, host, arm, 100)
     if decoy_root is not None:
-        write_runs(tmp_path / decoy_root, "hostDECOY-1", "decoy", 999)
+        write_runs(tmp_path / decoy_root, "host2-DECOY", "decoy", 999)
 
     output = tmp_path / "output" / "reproducibility.json"
     result = subprocess.run(
