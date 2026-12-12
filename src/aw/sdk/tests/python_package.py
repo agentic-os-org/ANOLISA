@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from prompt_contract import check_prompt
 from semantic_contract import run as semantic
 from event_contract import run as events
 from source_contract import run as language_source
@@ -135,6 +136,7 @@ def main(binary: str, packages: tuple[Path, Path, Path] | None = None) -> None:
             environment,
         )
         core_env = dict(environment, PYTHONPATH=str(core_installed))
+        check_prompt(binary, root / "prompt", core_env)
         # Core-only install loads zero framework adapters and gives actionable install errors.
         run(
             [

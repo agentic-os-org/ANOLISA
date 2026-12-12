@@ -181,6 +181,55 @@ finally:
 
 执行中的工具创建 asyncio 子 Task 时，`install_executor()` 会记录当前会话槽号。子 Task 每次恢复执行时按单步绑定该槽号，即使多个任务共享显式 `contextvars.Context` 也不会跨挂起点泄漏 AW 上下文变量。工具或其子 Task 通过 `asyncio.to_thread` 或 `run_in_executor` 提交到默认或显式线程池的任务也继承该槽号。Harness 创建的 Task 保持 Harness 身份。独立调度的回调（包括 C 扩展回调）需要单独的执行边界。如果应用替换了事件循环上的任一钩子，下次安装会返回 `tid_carrier_executor_in_use`。fork 子进程通过内核任务继承获得归属。Python 映射使用 `MADV_DONTFORK`，子进程调用会被拒绝。共享表要求进程内的生产者可信。插件关闭前应等待请求、子 Task 和线程池任务结束。在事件循环清理异步生成器前，使用 `aclose()` 显式关闭尚未耗尽的工具流。生产者异常退出后，需要等待继承归属的任务结束，再更换共享表并启动新生产者。
 
+## 为单次 CLI 提示复用一个 SDK 任务
+
+Linux 上可用 [observe_prompt.py](../../../../../src/aw/sdk/python/examples/observe_prompt.py)
+执行一条非交互式 `-p` 提示。启动器在原生 CLI 启动期间准备一个 SDK 任务。
+匹配的回调共用该任务的策略快照，下次启动时获取新快照。交互式会话、额外参数和
+标准输入仍使用原有 CLI 入口。
+
+在 Python 3.11 或更高版本的环境中安装核心 SDK，从当前检出复制脚本到可信位置，
+并将目标 CLI 放入 `PATH`。启动本地 AW Service，为目标 `app` 设置
+`adapter: sdk`。**只启用所选 CLI 对应行的事件**。启动器只声明当前 CLI 支持的事件，
+同时启用表中三种事件会导致注册失败。为观察步骤配置 `effects: [observe]` 和
+`on_error: report`。工具参数可能包含文件路径，请选择可信的 Provider。
+
+| 已验证的 CLI | 原生命令 Hook | AW 事件 | 可选的 `match.tools` 过滤条件 |
+| --- | --- | --- | --- |
+| Gemini CLI 0.73.0 | `SessionStart` 和 `SessionEnd` | `session.start` 和 `session.end` | 省略 |
+| Antigravity CLI 1.5.25 | 匹配 `read_file` 的 `PreToolUse` | `tool.before` | `["native:sdk:read_file"]` |
+| Kimi Code CLI 2.10.0 | 匹配 `^Read$` 的 `PreToolUse` | `tool.before` | `["native:sdk:Read"]` |
+
+将对应 Hook 的命令设置为以下 shell 文本。替换绝对路径，并按配置格式转义引号。
+同一个事件只配置一个观察器，避免重复观察。
+
+```sh
+if [ -n "$AW_PROMPT_OBSERVER" ]; then exec /absolute/venv/bin/python -I -S /absolute/observe_prompt.py capture; fi
+```
+
+在包含 `sample.txt` 的目录中选择对应的启动命令。
+
+```sh
+/absolute/venv/bin/python -I /absolute/observe_prompt.py /absolute/state/aw.sock gemini 'Read sample.txt'
+/absolute/venv/bin/python -I /absolute/observe_prompt.py /absolute/state/aw.sock agy 'Read sample.txt'
+/absolute/venv/bin/python -I /absolute/observe_prompt.py /absolute/state/aw.sock kimi 'Read sample.txt'
+```
+
+在审计日志或 Provider 记录中确认 Gemini 的两个事件具有相同的会话 ID，
+或每次匹配的读取请求都对应一个工具事件。`capture` 成功只表示 SDK 返回了
+`checked` 和 `continue`。过滤条件可能跳过某个步骤，`on_error: report`
+也允许提示在 Provider 失败后继续执行。工具观察发生在执行之前。
+权限、执行结果和退出码由原生 CLI 决定。
+
+启动器通过私有套接字接收本次 CLI 进程树内同一用户发出的回调，单次最多 1 MiB。
+它会拒绝第二个会话、重复的调用 ID 和重复的会话边界。使用此方案的前提是信任该
+CLI 进程树。若套接字创建失败，启动器会在标准错误中提示，并关闭观察功能，
+只启动一次 CLI。
+
+命令等待 SDK 回复，投递结果不确定时不会重试。策略被拒绝、会话事件不完整或
+未收到匹配回调时，启动器会在标准错误中提示。没有回调也可能是模型未请求指定工具。
+如需停用，移除对应的命令条目并使用原来的 CLI 入口。
+
 ## 异步生命周期与可用性
 
 `await instance.connect()` 执行一次连接尝试；`instance.start()` 启动单一后台重连流程。
