@@ -118,10 +118,13 @@ fn parse_tree_body_with_gaps(body: &str, allow_gaps: bool) -> Option<ParsedTreeB
         if let Some(url) = rest.strip_prefix("/url: ") {
             let parent_depth = depth.checked_sub(1)?;
             let parent = records.iter_mut().rev().find(|r| r.depth <= parent_depth)?;
-            // Reject orphan /url rows whose enclosing record is not at the
-            // immediate parent depth, is a structural `...` gap marker, or
-            // already carries a URL (keeping the last would drop a URL).
-            if parent.depth != parent_depth || parent.role == "..." || !parent.url.is_empty() {
+            // An empty Record URL means no URL row. Rejecting blank properties
+            // keeps the original row available through the caller's passthrough.
+            if url.trim().is_empty()
+                || parent.depth != parent_depth
+                || parent.role == "..."
+                || !parent.url.is_empty()
+            {
                 return None;
             }
             parent.url = url.to_owned();
