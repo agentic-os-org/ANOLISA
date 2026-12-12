@@ -59,6 +59,9 @@ _SHELL_ENVELOPE_KEYS = frozenset(
 _MULTIMODAL_BLOCK_TYPES = frozenset(
     {"image", "audio", "resource", "resource_link", "embedded_resource"}
 )
+_WORKSPACE_SHELL_MARKER = "_qwenwork_workspace_shell"
+_MACOS_BASH_OUTPUT_LIMIT_BYTES = 16 * 1024
+_MACOS_BASH_OUTPUT_LIMIT_LINES = 2_000
 _QWENWORK_RECOVERY: dict[str, str] | None = None
 _QWENWORK_SHELL_RECOVERY = False
 
@@ -206,7 +209,11 @@ def prepare_hook_input(input_data: dict) -> dict:
         warn(f"{error}. Passing through unchanged.")
         skip()
     hook_utils._OPTIMIZATION_STATE_DIR = os.path.join(data_dir, "hook-state")
-    normalized = {**input_data, "tool_name": "Bash"}
+    normalized = {
+        **input_data,
+        "tool_name": "Bash",
+        _WORKSPACE_SHELL_MARKER: True,
+    }
     response = input_data.get("tool_response")
     if isinstance(response, list):
         if not (
@@ -330,6 +337,49 @@ def _replaceable_shell_slot(envelope: dict, status: str) -> tuple[str, str] | No
     return select_text_field(envelope, ("stdout", "stderr"), 200)
 
 
+def _count_preview_lines(text: str) -> int:
+    if not text:
+        return 0
+    return text.count("\n") + (0 if text.endswith("\n") else 1)
+
+
+def _preserve_native_bash_preview(data: dict, value: object) -> bool:
+    """Keep large macOS native Bash previews intact for QwenWork's full-output link.
+
+    QwenWorkCN (observed in 2.3.4 / 2.5.2 on macOS) truncates native Bash previews
+    at 16 KiB or 2,000 lines and attaches a full-output link outside updatedToolOutput.
+    """
+    if (
+        sys.platform != "darwin"
+        or data.get("tool_name") != "Bash"
+        or data.get(_WORKSPACE_SHELL_MARKER) is True
+        or not isinstance(value, dict)
+        or not value.keys() <= _SHELL_ENVELOPE_KEYS
+        or value.get("kind") not in (None, "completed", "shell")
+    ):
+        return False
+    parts = [
+        value[key]
+        for key in ("stdout", "stderr")
+        if isinstance(value.get(key), str) and value[key]
+    ]
+    if not parts:
+        return False
+    total_chars = sum(len(part) for part in parts)
+    if total_chars >= _MACOS_BASH_OUTPUT_LIMIT_BYTES:
+        return True
+    if (
+        total_chars * 4 >= _MACOS_BASH_OUTPUT_LIMIT_BYTES
+        and sum(len(part.encode("utf-8")) for part in parts)
+        >= _MACOS_BASH_OUTPUT_LIMIT_BYTES
+    ):
+        return True
+    return (
+        sum(_count_preview_lines(part) for part in parts)
+        >= _MACOS_BASH_OUTPUT_LIMIT_LINES
+    )
+
+
 def _is_multimodal_block(item: object) -> bool:
     if not isinstance(item, dict):
         return False
@@ -429,6 +479,10 @@ def response(data: dict) -> ToolResult:
         or (exit_code is not None and exit_code != 0),
         process,
     )
+    if _preserve_native_bash_preview(data, raw):
+        # updatedToolOutput cannot carry QwenWork's truncated/outputPath metadata.
+        # Exiting here preserves the original response and avoids creating a Stash record.
+        skip()
     field = None
     can_replace = True
     if is_shell:
