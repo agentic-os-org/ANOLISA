@@ -197,25 +197,35 @@ test-tokenless:
 # is a merge conflict waiting to happen.
 .PHONY: test-hook-scripts
 
-# The two suites below are the only members of `test-hooks` that CI can run:
+# The suites below are the only members of `test-hooks` that CI can run:
 # tests/run-all-tests.sh drives the release binary installed on PATH on purpose
 # (see the note above its test 5.0b), so `test-hooks` as a whole needs an
 # installed tokenless and stays a developer-machine target. No workflow calls
-# it -- grepping .github/ for test-hooks and for the two file names returns
-# nothing -- so two contracts only ever ran on developer machines: run-hook.sh
-# must resolve a hook from its own adapter tree before the FHS and
-# home-directory fallbacks, and tool_ready_hook.sh must keep its hard bypass so
-# the dormant legacy four-phase flow (which runs any readable env-fix script)
-# stays unreachable. Both suites are plain bash over a mktemp sandbox with
-# generated fixtures -- no cargo build output, node, jq, rtk, python3 or
-# network, verified by running them under a PATH that holds only bash and
-# coreutils -- so they cost well under a second. They ride on
-# `test-integration` for the same reason test-claude-code-detect and
-# test-stale-helper-cleanup do: that is the hook-contract target the Test tokenless job
-# already calls, so the pair reaches CI with no workflow edit and no new setup.
+# any of them -- grepping .github/workflows/ for test-hooks and for these
+# script names returns nothing -- so every contract pinned here only ever ran
+# on developer machines: run-hook.sh must resolve a hook from its own adapter
+# tree before the FHS and home-directory fallbacks, run-hook.sh must still fail
+# open with {} and exit 0 when the host omits HOME (its `set -u` candidate list
+# must not expand an unbound variable before reaching fail_open),
+# tool_ready_hook.sh must keep its hard bypass so the dormant legacy four-phase
+# flow (which runs any readable env-fix script) stays unreachable, and the
+# codex installer must skip registration -- exit 0, no marketplace written --
+# when the host omits both HOME and XDG_DATA_HOME. Each suite is plain bash
+# over a mktemp sandbox with generated fixtures: no cargo build output, node,
+# rtk, python3 or network, and together they cost well under a second. None of
+# that makes them bash-plus-coreutils, so the recipe's "no external
+# dependencies" banner is not a portability promise: the tool-ready suite needs
+# awk to carve its resolver out of the hook, and jq for that resolver's
+# precedence assertions to run at all -- without jq it exits at its own
+# dependency check and every assertion after it is silently skipped -- while
+# the codex-install suite needs find and grep. They ride on `test-integration`
+# for the same reason test-claude-code-detect and test-stale-helper-cleanup do:
+# that is the hook-contract target the Test tokenless job already calls, so
+# they reach CI with no workflow edit and no new setup.
 test-hook-scripts:
 	@echo "==> Testing tokenless hook scripts (no external dependencies)..."
 	bash tests/test-run-hook-install-scope.sh
+	bash tests/test-run-hook-home-fail-open.sh
 	bash tests/test-tool-ready-readable-fixer.sh
 	bash tests/test-codex-install-home-unset.sh
 
@@ -263,13 +273,14 @@ test-claude-code-detect:
 # `make test` aggregate that no workflow ever called (grepping .github/ for the
 # targets and for the script names behind them returns nothing), so detect.sh's
 # first-run plugin re-list retry, the stale-helper ownership rules in
-# install-helpers/uninstall and the hook-script pair above only ran on developer
-# machines. All of them are plain bash over a mktemp sandbox with stub binaries
-# (the two older ones also recurse into make) -- no cargo, node or jq, and no
-# rtk build -- so they cost about a second and are safe to run ahead of the
-# Python contract below. They cannot
-# go on `test-rtk-integration` instead: that target's own recipe is what fetches
-# the vendored rtk, and this one runs earlier in the CI job.
+# install-helpers/uninstall and the hook-script suites above only ran on
+# developer machines. All of them are plain bash over a mktemp sandbox with
+# stub binaries (the two older ones also recurse into make) -- no cargo, node
+# or rtk build, and the extra tools the hook suites need are listed above -- so
+# they cost about a second and are safe to run ahead of the Python contract
+# below. They cannot go on `test-rtk-integration` instead: that target's
+# own recipe is what fetches the vendored rtk, and this one runs earlier in
+# the CI job.
 # tests/test_verify_release_versions.py guards the PEP 440 wheel-version
 # contract of packaging/raw/verify-release.py: a normalized wheel filename
 # (0.9.0rc1) must match a Cargo 0.9.0-rc.1, a filename keeping the
