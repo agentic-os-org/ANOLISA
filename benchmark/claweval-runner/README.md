@@ -298,6 +298,14 @@ readiness fails or is interrupted, before any handle reaches the caller.
 Shutdown also attempts removal after a failed stop. Cleanup warnings expose
 unreleased resources, and the original startup failure remains visible.
 
+`prompt_task.py` returns only a newly created or changed regular session JSONL
+after a successful prompt, using before/after file identity, size and timestamp
+snapshots in the selected agent's directory. Unchanged historical files and
+trajectory files cannot become the response; absent/unreadable fresh evidence
+produces a clear diagnostic. The HTTP request still runs when observation is
+unavailable. This checks file freshness; concurrent writers sharing an agent
+directory cannot be uniquely correlated to a request by these snapshots.
+
 ## Troubleshooting
 
 `list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default
