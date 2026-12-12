@@ -4,8 +4,13 @@ param(
     [string]$Python = 'python'
 )
 $ErrorActionPreference = 'Stop'
-$interpreter = & $Python -c 'import sys; assert sys.version_info >= (3, 10); print(sys.executable)'
-if ($LASTEXITCODE -ne 0 -or !$interpreter) { throw 'Python 3.10 or newer is required; pass -Python with its executable path.' }
+# Keep the launcher-selected executable intact across different Windows code pages.
+$interpreterJson = & $Python -c 'import json, sys
+if sys.version_info < (3, 10):
+    sys.exit(1)
+print(json.dumps(sys.executable))'
+if ($LASTEXITCODE -ne 0 -or !$interpreterJson) { throw 'Python 3.10 or newer is required; pass -Python with its executable path.' }
+$interpreter = ConvertFrom-Json -InputObject $interpreterJson
 $arguments = @('-X', 'utf8', '-B', (Join-Path $PSScriptRoot 'lifecycle.py'), $Action)
 if ($DryRun) { $arguments += '--dry-run' }
 & $interpreter @arguments
