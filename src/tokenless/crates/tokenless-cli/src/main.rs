@@ -14,7 +14,7 @@ use tokenless_protocol::{Disposition, Request, RequestEnvelope, Response};
 use tokenless_runtime::{
     CompressOptions, CompressResult, EntryOptions, MAX_INPUT_BYTES, MIN_TOON_CHARS,
     compress_response_with_store, compress_toon, dispatch_with_store, normalize_hash,
-    record_compression, retrieve_recorded,
+    numbers_are_exact, record_compression, retrieve_recorded,
 };
 use tokenless_schema::SchemaCompressor;
 use tokenless_stats::config::parse_retention_env_override;
@@ -935,6 +935,10 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
             let input = read_input(&file).map_err(|e| (e, 2))?;
             let value: serde_json::Value =
                 serde_json::from_str(&input).map_err(|e| (format!("JSON parse error: {e}"), 2))?;
+            if batch && !value.is_array() {
+                return Err(("Expected a JSON array for --batch mode".to_string(), 1));
+            }
+            let exact_numbers = numbers_are_exact(&input);
 
             // Load config before deciding on the stash so we can skip it
             // entirely when compression is disabled (dry-run). Attaching the
@@ -944,7 +948,7 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
             let config = TokenlessConfig::load();
             let database_paths = DatabasePathResolver::default();
             let compression_on = config.is_compression_enabled();
-            let expect_stash = compression_on && !no_stash;
+            let expect_stash = compression_on && !no_stash && exact_numbers;
             let stash = expect_stash
                 .then(|| open_stash_store_with(&database_paths, stash_db.as_deref()))
                 .flatten();
@@ -953,10 +957,9 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                 compressor = compressor.with_stash_store(store.clone());
             }
 
-            if batch && !value.is_array() {
-                return Err(("Expected a JSON array for --batch mode".to_string(), 1));
-            }
-            let after_compact = if expect_stash && stash.is_none() {
+            // Description recovery cannot restore rounded numeric constraints.
+            // Keep every source literal through the existing lossless fallback.
+            let after_compact = if !exact_numbers || (expect_stash && stash.is_none()) {
                 compact_schema_json(&input)
             } else {
                 let result = match &value {
