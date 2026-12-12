@@ -76,10 +76,10 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
     if preds_path.suffix == ".jsonl":
         # swebench's parser accepts .jsonl records the same way; one
         # JSON object per line.
-        with preds_path.open(encoding="utf-8") as f:
+        with preds_path.open(encoding="utf-8-sig") as f:
             data = [json.loads(line) for line in f if line.strip()]
     else:
-        with preds_path.open(encoding="utf-8") as f:
+        with preds_path.open(encoding="utf-8-sig") as f:
             data = json.load(f)
 
     if not data:
