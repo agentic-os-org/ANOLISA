@@ -78,7 +78,6 @@ export class BtrfsManager {
   private workspacePath: string | null = null;
   private targetWorkspacePath: string | null = null;
   private workspaceGeneration = 0;
-  private cacheRevision = 0;
 
   /**
    * Create a new BtrfsManager.
@@ -187,7 +186,6 @@ export class BtrfsManager {
       };
       if (generation === this.workspaceGeneration) {
         this.store.add(info);
-        ++this.cacheRevision;
       }
 
       return {
@@ -267,7 +265,7 @@ export class BtrfsManager {
     }
 
     const generation = this.workspaceGeneration;
-    const cacheRevision = this.cacheRevision;
+    const cacheRevision = this.store.revision;
     try {
       const output = await this.executor.list(this.workspacePath, "json");
       if (generation !== this.workspaceGeneration) {
@@ -281,8 +279,8 @@ export class BtrfsManager {
       }
 
       const parsed = this.parseSnapshotList(output.stdout);
-      if (cacheRevision === this.cacheRevision) {
-        this.replaceSnapshotCache(parsed);
+      if (cacheRevision === this.store.revision) {
+        this.store.setAll(parsed);
         return this.store.getAll();
       }
       return parsed;
@@ -451,7 +449,7 @@ export class BtrfsManager {
       // operations cannot continue using the old workspace or leak its cache.
       this.targetWorkspacePath = workspacePath;
       this.workspacePath = null;
-      this.replaceSnapshotCache([]);
+      this.store.setAll([]);
       ++this.workspaceGeneration;
     }
     const generation = this.workspaceGeneration;
@@ -474,27 +472,22 @@ export class BtrfsManager {
   }
 
   private async activateWorkspace(workspacePath: string, generation: number): Promise<boolean> {
-    const cacheRevision = this.cacheRevision;
+    const cacheRevision = this.store.revision;
     const snapshots = await this.fetchSnapshotCache(workspacePath);
     if (generation !== this.workspaceGeneration) return false;
     this.workspacePath = workspacePath;
     // Preserve newer cache updates from overlapping same-workspace operations.
-    if (snapshots && cacheRevision === this.cacheRevision) this.replaceSnapshotCache(snapshots);
+    if (snapshots && cacheRevision === this.store.revision) this.store.setAll(snapshots);
     return true;
   }
 
   private async refreshSnapshotCache(workspacePath: string, generation: number): Promise<void> {
     if (generation !== this.workspaceGeneration) return;
-    const cacheRevision = this.cacheRevision;
+    const cacheRevision = this.store.revision;
     const snapshots = await this.fetchSnapshotCache(workspacePath);
-    if (snapshots && generation === this.workspaceGeneration && cacheRevision === this.cacheRevision) {
-      this.replaceSnapshotCache(snapshots);
+    if (snapshots && generation === this.workspaceGeneration && cacheRevision === this.store.revision) {
+      this.store.setAll(snapshots);
     }
-  }
-
-  private replaceSnapshotCache(snapshots: SnapshotInfo[]): void {
-    this.store.setAll(snapshots);
-    ++this.cacheRevision;
   }
 
   private async fetchSnapshotCache(workspacePath: string): Promise<SnapshotInfo[] | undefined> {

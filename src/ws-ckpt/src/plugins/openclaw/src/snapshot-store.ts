@@ -17,6 +17,12 @@ import type { SnapshotInfo } from "./types.js";
  */
 export class SnapshotStore {
   private snapshots: SnapshotInfo[] = [];
+  private cacheRevision = 0;
+
+  /** A pending list may replace the cache only while this revision is unchanged. */
+  public get revision(): number {
+    return this.cacheRevision;
+  }
 
   /**
    * Replace the entire snapshot list (e.g. after a `list` command).
@@ -25,6 +31,7 @@ export class SnapshotStore {
    */
   public setAll(snapshots: SnapshotInfo[]): void {
     this.snapshots = [...snapshots];
+    ++this.cacheRevision;
   }
 
   /**
@@ -49,6 +56,7 @@ export class SnapshotStore {
     } else {
       this.snapshots.push(snapshot);
     }
+    ++this.cacheRevision;
   }
 
   /**
@@ -58,6 +66,9 @@ export class SnapshotStore {
    * @returns `true` if found and removed, `false` otherwise.
    */
   public remove(snapshotId: string): boolean {
+    // A confirmed deletion also invalidates a pending list when the ID
+    // has not reached the local cache yet.
+    ++this.cacheRevision;
     const idx = this.snapshots.findIndex((s) => s.snapshot === snapshotId);
     if (idx >= 0) {
       this.snapshots.splice(idx, 1);
