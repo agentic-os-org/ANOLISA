@@ -516,6 +516,10 @@ preparation failures, timeouts and patch-extraction failures remain unresolved.
 Shards with only `run/run_metadata.json` stay in the pool before an evaluation
 arrives. Its `ended_at` records completion when there is no selection manifest.
 When both files exist, the selection manifest describes the current attempt.
+An unreadable or invalid selection stops analysis without falling back to
+metadata. `--allow-legacy` does not waive this check. Whichever source is
+used must list unique, non-empty string IDs in a non-empty
+`instance_ids` array, including on metadata-only runs.
 A completed attempt with no predictions contributes zero resolved tasks; an
 unfinished attempt or patches lacking a current evaluation remain `unscored`
 and suppress the pooled rate. Within a current evaluation report, submitted
