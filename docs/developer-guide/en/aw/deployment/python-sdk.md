@@ -258,6 +258,62 @@ worker jobs before plugin shutdown. Explicitly close unfinished async tool strea
 `aclose()` before event-loop async-generator shutdown. After a producer crash, drain inherited tasks
 and replace its table before starting a new producer.
 
+## Share one SDK task across a CLI prompt
+
+Use [observe_prompt.py](../../../../../src/aw/sdk/python/examples/observe_prompt.py)
+for a single non-interactive `-p` prompt on Linux. The launcher starts the native
+CLI and prepares one SDK task while the CLI starts. Matching callbacks share
+the task's policy snapshot. The next launch obtains a new snapshot. Keep the
+ordinary CLI entry point for interactive sessions, additional flags and stdin.
+
+Install the core SDK in a Python 3.11+ environment. Copy the script from this
+checkout to a trusted location. Put the selected CLI on `PATH`. Start a local
+AW Service with target `app` and `adapter: sdk`. Enable **only the events in
+the selected CLI's row** for this target. Enabling all three events together
+causes registration to fail because each launcher declares only its own events.
+Use `effects: [observe]` and `on_error: report` with a trusted Provider.
+Tool arguments can include file paths.
+
+| CLI tested | Native command Hook | AW events | Optional `match.tools` filter |
+| --- | --- | --- | --- |
+| Gemini CLI 0.73.0 | `SessionStart` and `SessionEnd` | `session.start` and `session.end` | Omit |
+| Antigravity CLI 1.5.25 | `PreToolUse` matching `read_file` | `tool.before` | `["native:sdk:read_file"]` |
+| Kimi Code CLI 2.10.0 | `PreToolUse` matching `^Read$` | `tool.before` | `["native:sdk:Read"]` |
+
+Set the matching Hook's command to the following shell text. Replace the
+absolute paths and escape the quotes for your settings format. Use a single
+observer per event to avoid duplicate observations.
+
+```sh
+if [ -n "$AW_PROMPT_OBSERVER" ]; then exec /absolute/venv/bin/python -I -S /absolute/observe_prompt.py capture; fi
+```
+
+Run the command for your host in a directory containing `sample.txt`.
+
+```sh
+/absolute/venv/bin/python -I /absolute/observe_prompt.py /absolute/state/aw.sock gemini 'Read sample.txt'
+/absolute/venv/bin/python -I /absolute/observe_prompt.py /absolute/state/aw.sock agy 'Read sample.txt'
+/absolute/venv/bin/python -I /absolute/observe_prompt.py /absolute/state/aw.sock kimi 'Read sample.txt'
+```
+
+Check the audit log or the Provider's records for two Gemini events with the
+same session ID, or one tool event per matching read request. A successful
+`capture` means the SDK returned `checked` and `continue`. A filter can skip a
+step, and `on_error: report` allows the prompt to proceed if the Provider fails.
+A tool observation precedes execution. The CLI controls permissions, results
+and its exit status.
+
+The launcher accepts up to 1 MiB per callback over a private socket from
+same-user descendants of the launched process. It rejects a second session,
+repeated call IDs and repeated session boundaries. Use a trusted CLI process
+tree. If socket setup fails, the launcher prints a diagnostic to stderr and
+starts the CLI once without the observer.
+
+The command waits for the SDK reply and never retries an uncertain delivery.
+A rejected policy, incomplete session or lack of matching callbacks produces a
+diagnostic on stderr. The model may have skipped the selected tool. To stop
+observing, remove the command entries and use the original CLI.
+
 ## Async lifecycle and availability
 
 Call `await instance.connect()` for one connection attempt, or `instance.start()`
