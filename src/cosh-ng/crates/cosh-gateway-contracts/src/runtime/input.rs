@@ -41,6 +41,9 @@ pub enum RuntimeInputError {
     /// Repeated indices could otherwise be misread as multiple answers.
     #[error("input response contains duplicate option indices")]
     DuplicateSelection,
+    /// No valid request can contain an option at this zero-based index.
+    #[error("input response option index must be less than {MAX_RUNTIME_INPUT_OPTIONS}")]
+    SelectionOutOfRange,
 }
 
 /// One bounded user-presentable choice for a Runtime input request.
@@ -245,6 +248,12 @@ impl RuntimeInputSelections {
             .any(|(index, selection)| selections[..index].iter().any(|prior| prior == selection))
         {
             return Err(RuntimeInputError::DuplicateSelection);
+        }
+        if selections
+            .iter()
+            .any(|&index| usize::from(index) >= MAX_RUNTIME_INPUT_OPTIONS)
+        {
+            return Err(RuntimeInputError::SelectionOutOfRange);
         }
         Ok(Self(selections))
     }
