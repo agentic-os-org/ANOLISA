@@ -174,7 +174,11 @@ fn parse_legacy_manifest(
     validate_package_name(&config.name)
         .map_err(|error| ManifestError::new(error.code(), error.to_string()))?;
 
-    let mut records = legacy_hook_records(&config);
+    let mut host_executables = std::collections::BTreeSet::new();
+    for skill_dir in &config.skills.0 {
+        v1::validate_relative_package_path(package_root, skill_dir)?;
+    }
+    let mut records = legacy_hook_records(package_root, &config, &mut host_executables)?;
     records.extend(discover_skill_records(
         &config.name,
         package_root,
@@ -186,7 +190,7 @@ fn parse_legacy_manifest(
     let projection = json!({
         "capabilities": records.into_iter().map(|record| record.projection).collect::<Vec<_>>(),
         "extension": config.name,
-        "hostExecutables": [],
+        "hostExecutables": host_executables,
         "policyVersion": 1,
         "settings": []
     });
@@ -231,6 +235,20 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.schema_version, ManifestSchemaVersion::LegacyV0);
         assert_eq!(parsed.diagnostics[0].code, "legacy_manifest");
+
+        // Legacy manifests must still enforce package path confinement and hook validation.
+        for bad_manifest in [
+            r#"{"name":"legacy-ext","version":"1.0.0","skills":["/etc"]}"#,
+            r#"{"name":"legacy-ext","version":"1.0.0","skills":["../outside"]}"#,
+            r#"{"name":"legacy-ext","version":"1.0.0","hooks":{"PreToolUse":[{"hooks":[{"command":"echo a\nrm -rf /"}]}]}}"#,
+            r#"{"name":"legacy-ext","version":"1.0.0","hooks":{"PreToolUse":[{"hooks":[{"command":"${extensionPath}/../escape.sh"}]}]}}"#,
+            r#"{"name":"legacy-ext","version":"1.0.0","hooks":{"PreToolUse":[{"hooks":[{"command":"echo ok","env":{"BAD=NAME":"1"}}]}]}}"#,
+        ] {
+            assert!(
+                parse_manifest(bad_manifest, root.path()).is_err(),
+                "legacy manifest should be rejected: {bad_manifest}"
+            );
+        }
     }
 
     #[test]
