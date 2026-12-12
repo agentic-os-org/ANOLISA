@@ -35,6 +35,54 @@ subsystem = "shell"
 arg = [{ key = { glob = "/proc/self/*" } }]
 
 [[rules]]
+name = "shell-sensitive-proc-thread-self"
+outcome = "Deny"
+reason = "Command references process self-info"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/thread-self/*" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-environ"
+outcome = "Deny"
+reason = "Command references process environment"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/environ" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-cmdline"
+outcome = "Deny"
+reason = "Command references process command line"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/cmdline" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-mem"
+outcome = "Deny"
+reason = "Command references process memory"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/mem" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-fd"
+outcome = "Deny"
+reason = "Command references process file descriptors"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/fd/*" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-root"
+outcome = "Deny"
+reason = "Command references process root filesystem"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/root/*" } }]
+
+[[rules]]
 name = "shell-sensitive-ssh-home"
 outcome = "Deny"
 reason = "Command references SSH key or configuration"
@@ -58,7 +106,15 @@ reason = "Command references SSH key or configuration"
 subsystem = "shell"
 arg = [{ key = { glob = "~/.ssh/*" } }]
 
-# Shell history files: ~/.bash_history, /home/*/.bash_history, /root/.bash_history
+[[rules]]
+name = "shell-sensitive-ssh-any"
+outcome = "Deny"
+reason = "Command references SSH key or configuration"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "*.ssh/*" } }]
+
+# Shell history files: bash/zsh history (absolute, tilde, or relative)
 [[rules]]
 name = "shell-sensitive-shell-history-home"
 outcome = "Deny"
@@ -82,6 +138,22 @@ reason = "Command references shell command history"
 [rules.matches]
 subsystem = "shell"
 arg = [{ key = { glob = "~/.bash_history" } }]
+
+[[rules]]
+name = "shell-sensitive-bash-history-any"
+outcome = "Deny"
+reason = "Command references shell command history"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "*.bash_history" } }]
+
+[[rules]]
+name = "shell-sensitive-zsh-history-any"
+outcome = "Deny"
+reason = "Command references shell command history"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "*.zsh_history" } }]
 
 # Standard per-user credential stores (AWS CLI, netrc, git
 # credential-store, docker, kubernetes, gnupg) — the same tier the
