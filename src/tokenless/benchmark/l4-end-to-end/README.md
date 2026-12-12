@@ -121,6 +121,17 @@ use the slot (for example, `host1`) to identify a shard. If both `host1-east`
 and `host1-west` contributed data, point `--runs` and, for the solve-rate
 report, `--evals` at the intended collection before generating the report.
 
+For `analyze_reproducibility.py`, use ASCII decimal digits for each index.
+Leading zeros are allowed and `0000000001` selects `repeat-1`.
+Both `--repeats 1` and `--repeats "1, 10"` are valid. Any invalid item,
+including a sign, underscore, word, non-ASCII digit or empty item, stops
+analysis before the report is written. Only Python's integer conversion limit
+applies after leading zeros are stripped.
+
+`repeats_requested` preserves duplicates. `repeats_present_by_arm_host` lists
+each present repeat once per host and arm. Repeating an index can produce
+duplicate entries in `excluded_cells`.
+
 `remote_setup.sh` is safe to re-run: output checks resume completed steps, but
 Tokenless is rebuilt incrementally and a changed Headroom revision or constraints
 fingerprint recreates its venv. The resolved dependency freeze is recorded.
