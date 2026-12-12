@@ -614,6 +614,14 @@ SGR 控制字符、位于 Markdown 代码围栏内，或无法同时减少字符
 
 `FAILED:`、`ninja: build stopped:`、`make[N]: ***`、编译器告警/错误/注释诊断、源码摘录、编译启动器包装（`ccache`、`sccache`）、目标三元组编译器名（如 `x86_64-linux-gnu-gcc`）、含 shell 元字符的命令、手写短 `Makefile`（保留走既有 `Make` 路由）、非冗长 CMake/Ninja 进度（输出为 `CMake/Ninja templates`）、全部采用 CRLF 换行、含非 SGR 控制字符以及位于 Markdown 代码围栏内的文本均不进入编译模板压紧；单行超过 4 KiB 或 64 KiB 时仅关闭当前活动范围，不会禁用其余有效块的 Stage 1 模板编辑，无法同时减少字符数与估算 token 数的块在无损模式下保持原样。开启 Stash 与恢复通道时，混合输出会在已压紧的编译块、未处理计数步骤、Markdown 围栏与非 SGR 控制字符行之外保留可恢复常规省略（包括 `Make`、`Cargo` 等评分格式以及带命令/退出码锚点的 `Generic` 进度），同时保持既有 `Make` 路由的裸编译器常规行分类不变（`cd <dir> &&` 与绝对路径形式的串联命令不被省略，而符合条件的裸 `cc`/`gcc`/`clang`/`c++`/`g++` 连续行——即使超过 Stage 1 的 4 KiB/64 KiB 模板阈值——仍按既有 `Make` 回退策略进入可恢复省略）。除非宿主显式传入 `exit_code`（进入 Level E1 透传或经事实守卫的 Level E2 压缩），否则 `Tool Error` 继续保持原文；PreTool RTK 命令改写行为不变。
 
+### Go 测试 JSONL 输出
+
+当首个测试事件为 `start` 时，PostTool 可在原生 `go test -json` 输出中共享重复的包名。测试事件之前或之间的 Go 构建事件原样保留。`build_log_reduction` 操作是无损的，无需恢复通道或 Stash。事件顺序、动作、测试名、时间戳、输出文本和原始换行均原位保留。
+
+每个压缩块以 `Go test JSONL packages (1-based Package IDs): ` 开头，随后是包含 `rows` 和 `packages` 的 JSON 对象。还原时移除头行，并将接下来 `rows` 行中数字形式的 `Package` 字段替换为 `packages` 中相应的 JSON 字符串字面量，编号从 1 开始。逐字复制字面量可保留转义。字符串形式的包名原样保留。
+
+每个块最多 256 条完整事件和 64 KiB 输入。出现 `fail` 事件时，该事件及同一包的所有 `output` 事件均逐字节保留，包括断言文本和 panic 堆栈。Go 提供 `OutputType` 时，显式标记的错误输出也原样保留。未识别的行、超过 4 KiB 的行以及 Markdown 示例原样保留。只有同时减少字节数和估算 token 数的块才会压缩。将压缩输出交给读取 Go JSONL 的程序前，须将数字包 ID 还原为字符串包名。宿主须支持文本替换，命令失败时还须传入 `exit_code`。
+
 ### CSV/TSV 压紧保留完整表格
 
 宿主支持用文本替换输出时，成功的 CSV/TSV 工具结果可以被压紧。文件来源结果、失败工具、

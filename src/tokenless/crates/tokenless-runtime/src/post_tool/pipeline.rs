@@ -390,12 +390,15 @@ impl PostToolPipeline {
             } else {
                 BuildLogMode::Success
             };
-            let outcome = BuildLogCompressor.compress_with_options(
+            let Some(outcome) = BuildLogCompressor.compress_for_host(
                 &request.content,
                 attached_store,
                 &request.capabilities.recovery,
                 mode,
-            );
+                request.capabilities.replace_with_text,
+            ) else {
+                return passthrough(request, before_tokens, content_type);
+            };
             DomainCandidate {
                 output: outcome.output,
                 operations: build_log_operations(&outcome.operations),

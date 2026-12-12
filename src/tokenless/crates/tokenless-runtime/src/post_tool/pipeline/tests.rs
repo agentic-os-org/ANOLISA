@@ -1734,6 +1734,182 @@ fn native_go_test_rows_reach_build_log_reduction() {
 }
 
 #[test]
+fn native_go_test_jsonl_reaches_lossless_build_log_reduction() {
+    let package = "example.com/tokenless/evaluation/agents/diagnostic-output/ledger";
+    let start = format!("{{\"Action\":\"start\",\"Package\":\"{package}\"}}\r\n");
+    let passing = start
+        + &format!("{{\"Action\":\"run\",\"Package\":\"{package}\"}}\r\n").repeat(25)
+        + &format!("{{\"Action\":\"pass\",\"Package\":\"{package}\"}}\r\n");
+    // Go 1.26.5 emits the assertion and continuation as ordinary output.
+    let failing = include_str!("fixtures/go1_26_assertion_failure.jsonl");
+    let build_output = concat!(
+        r#"{"ImportPath":"example.com/test/build","Action":"build-output","Output":"config.go:4: invalid value\n"}"#,
+        "\n",
+        r#"{"ImportPath":"example.com/test/build","Action":"build-fail"}"#,
+        "\n"
+    );
+    let config = build_log_config();
+    for (failed, prefix, events) in [
+        (false, "", passing.as_str()),
+        (true, "", failing),
+        (true, build_output, failing),
+    ] {
+        let input = prefix.to_owned() + events;
+        let mut req = request(&input);
+        req.command = Some("go test -json ./...".into());
+        req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+        if failed {
+            req.status = ToolResultStatus::Error;
+            req.exit_code = Some(1);
+        }
+        let run = PostToolPipeline::run(&req, &config, None);
+        assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+        assert_eq!(run.response.disposition, Disposition::Applied);
+        assert_eq!(run.operations, [AppliedOperation::BuildLogReduction]);
+        assert_eq!(run.response.recoverability, Recoverability::Lossless);
+        assert!(run.response.stash_keys.is_empty());
+        assert!(run.response.after_tokens < run.response.before_tokens);
+        assert!(run.response.output.starts_with(prefix));
+        if failed {
+            let expected = failing.lines().filter(|line| {
+                line.contains(r#""Action":"output""#) || line.contains(r#""Action":"fail""#)
+            });
+            let actual = run.response.output.lines().filter(|line| {
+                line.contains(r#""Action":"output""#) || line.contains(r#""Action":"fail""#)
+            });
+            assert!(actual.eq(expected));
+        }
+        req.capabilities.replace_with_text = false;
+        let unchanged = PostToolPipeline::run(&req, &config, None);
+        assert_eq!(unchanged.response.output, input);
+        assert!(unchanged.operations.is_empty());
+    }
+}
+
+#[test]
+fn native_go_jsonl_keeps_testmain_failure_output_without_final_lf() {
+    let package = "example.com/tokenless/evaluation/agents/diagnostic-output/setup";
+    let start = format!("{{\"Action\":\"start\",\"Package\":\"{package}\"}}\n");
+    let output = format!(
+        "{{\"Action\":\"output\",\"Package\":\"{package}\",\"Output\":\"setup failed\\n\"}}\n"
+    );
+    let fail = format!("{{\"Action\":\"fail\",\"Package\":\"{package}\"}}");
+    let config = build_log_config();
+    for ending in ["\n", ""] {
+        let input = start.clone() + &output.repeat(20) + &fail + ending;
+        let mut req = request(&input);
+        req.command = Some("go test -json ./...".into());
+        req.status = ToolResultStatus::Error;
+        req.exit_code = Some(1);
+        req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+
+        let run = PostToolPipeline::run(&req, &config, None);
+        assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+        assert_eq!(run.response.output, input);
+        assert!(run.operations.is_empty());
+    }
+}
+
+#[test]
+fn native_go_jsonl_preserves_interleaved_terminal_text() {
+    let package = "example.com/tokenless/evaluation/agents/diagnostic-output/ledger";
+    let start = format!("{{\"Action\":\"start\",\"Package\":\"{package}\"}}\n");
+    let event = format!("{{\"Action\":\"run\",\"Package\":\"{package}\"}}\n");
+    let text = "\x1b[31mexternal diagnostic\x1b[0m\n";
+    let input = start + &event.repeat(16) + text + &event.repeat(16);
+    let mut req = request(&input);
+    req.command = Some("go test -json ./...".into());
+    req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let config = build_log_config();
+
+    let run = PostToolPipeline::run(&req, &config, None);
+    assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.operations, [AppliedOperation::BuildLogReduction]);
+    assert_eq!(run.response.recoverability, Recoverability::Lossless);
+    assert!(run.response.stash_keys.is_empty());
+    assert!(
+        run.response
+            .output
+            .split_inclusive('\n')
+            .any(|line| line == text)
+    );
+
+    req.content = run.response.output;
+    let repeated = PostToolPipeline::run(&req, &config, None);
+    assert_eq!(repeated.response.output, req.content);
+    assert!(repeated.operations.is_empty());
+}
+
+#[test]
+fn native_go_jsonl_preserves_pnpm_examples_and_is_idempotent() {
+    let package = "example.com/tokenless/evaluation/agents/diagnostic-output/ledger";
+    let start = format!("{{\"Action\":\"start\",\"Package\":\"{package}\"}}\n");
+    let rows = format!("{{\"Action\":\"run\",\"Package\":\"{package}\"}}\n").repeat(16);
+    let pass = format!("{{\"Action\":\"pass\",\"Package\":\"{package}\"}}\n");
+    let progress = concat!(
+        "\x1b[32mProgress: resolved 1, reused 0, downloaded 1, added 0\x1b[0m\n",
+        "Progress: resolved 2, reused 0, downloaded 2, added 0\n",
+        "Progress: resolved 3, reused 0, downloaded 3, added 1\n",
+        "Packages: +3\n",
+    );
+    let fenced = format!("~~~text\n{progress}~~~\n");
+    let colored_start = format!("\x1b[32m{}\x1b[0m\n", start.trim_end_matches('\n'));
+    let config = build_log_config();
+    for (label, bom, first_event, example) in [
+        ("unfenced", "", start.as_str(), progress),
+        ("fenced", "", start.as_str(), fenced.as_str()),
+        ("leading BOM", "\u{feff}", start.as_str(), fenced.as_str()),
+        ("SGR", "", colored_start.as_str(), fenced.as_str()),
+    ] {
+        let input = format!("{bom}{first_event}{rows}{example}{rows}{pass}");
+        let mut req = request(&input);
+        req.command = Some("go test -json ./...".into());
+        req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+
+        let run = PostToolPipeline::run(&req, &config, None);
+        assert_eq!(
+            run.response.content_type,
+            Some(ContentType::BuildLog),
+            "{label}"
+        );
+        assert_eq!(
+            run.operations,
+            [AppliedOperation::BuildLogReduction],
+            "{label}"
+        );
+        assert_eq!(
+            run.response.recoverability,
+            Recoverability::Lossless,
+            "{label}"
+        );
+        assert!(run.response.output.contains(example), "{label}");
+        assert!(run.response.output.starts_with(bom), "{label}");
+        if !bom.is_empty() || first_event == colored_start {
+            assert!(run.response.output.contains(first_event), "{label}");
+        }
+        assert!(run.response.stash_keys.is_empty(), "{label}");
+
+        req.capabilities.replace_with_text = false;
+        let unchanged = PostToolPipeline::run(&req, &config, None);
+        assert_eq!(
+            unchanged.response.disposition,
+            Disposition::Passthrough,
+            "{label}"
+        );
+        assert_eq!(unchanged.response.output, input, "{label}");
+        assert!(unchanged.response.applied_operations.is_empty(), "{label}");
+        assert!(unchanged.response.stash_keys.is_empty(), "{label}");
+
+        req.capabilities.replace_with_text = true;
+        req.content = run.response.output;
+        let repeated = PostToolPipeline::run(&req, &config, None);
+        assert_eq!(repeated.response.output, req.content, "{label}");
+        assert!(repeated.operations.is_empty(), "{label}");
+    }
+}
+
+#[test]
 fn build_log_dry_run_uses_only_the_temporary_store() {
     let concrete = Arc::new(CountingStore::default());
     let store: Arc<dyn StashStore> = concrete.clone();

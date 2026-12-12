@@ -234,6 +234,40 @@ fn go_test_rows_are_build_logs_before_generic_tabular_data() {
 }
 
 #[test]
+fn detects_go_test_events_before_generic_json() {
+    let start = r#"{"Action":"start","Package":"example.com/test/pkg"}"#;
+    let pass = r#"{"Action":"pass","Package":"example.com/test/pkg","Elapsed":0.1}"#;
+    let build_output = r#"{"ImportPath":"example.com/test/build","Action":"build-output","Output":"build text\n"}"#;
+    assert_eq!(
+        detect(&format!("{start}\r\n{pass}\r\n")),
+        ContentType::BuildLog
+    );
+    assert_eq!(detect(&format!("{start}\n")), ContentType::Json);
+    assert_eq!(detect(&format!("{start}\n{pass}")), ContentType::Json);
+    assert_eq!(
+        detect(&format!("{build_output}\n{start}\n{pass}\n")),
+        ContentType::BuildLog
+    );
+    assert_eq!(
+        detect(&format!("{build_output}\n{start}\n")),
+        ContentType::Json
+    );
+    assert_eq!(
+        detect(&format!("{build_output}\n{build_output}\n")),
+        ContentType::Json
+    );
+    let malformed = build_output.replace("\"build text\\n\"", "42");
+    assert_eq!(
+        detect(&format!("{malformed}\n{start}\n{pass}\n")),
+        ContentType::Json
+    );
+    assert_eq!(
+        detect(&format!("{start}\n{{\"unrelated\":true}}\n")),
+        ContentType::Json
+    );
+}
+
+#[test]
 fn log_containing_a_traceback_stays_build_log() {
     let pytest = "$ pytest -q\n\
                   ...F\n\
