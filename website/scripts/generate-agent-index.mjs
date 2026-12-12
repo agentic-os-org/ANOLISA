@@ -28,20 +28,6 @@ function git(...args) {
   }).trim();
 }
 
-function repositoryUrl() {
-  for (const remote of ['origin', 'up']) {
-    try {
-      const raw = git('remote', 'get-url', remote);
-      return raw
-        .replace(/^git@github\.com:/, 'https://github.com/')
-        .replace(/\.git$/, '');
-    } catch {
-      // Try the next repository remote.
-    }
-  }
-  return overrides.repository;
-}
-
 function parseOverview(agentsMarkdown) {
   const components = [];
   const rowPattern = /^\|\s*\*\*([^*]+)\*\*(?:\s*\(`([^`]+)`\))?\s*\|\s*`([^`]+)`\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|$/gm;
@@ -283,7 +269,7 @@ for (const source of [
 }
 
 const sourceCommit = process.env.GITHUB_SHA || git('rev-parse', 'HEAD');
-const repoUrl = repositoryUrl();
+const repoUrl = overrides.repository;
 const index = {
   schema_version: '1.5.0',
   project: {
