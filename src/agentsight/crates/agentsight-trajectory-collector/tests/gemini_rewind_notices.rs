@@ -132,6 +132,43 @@ fn patch_set_and_empty_metadata_clear_old_turns() {
 }
 
 #[test]
+fn scan_retains_replayed_media_questions_without_storing_the_attachment() {
+    for (part, display, expected) in [
+        (
+            json!({"inlineData":{"mimeType":"image/png","data":"private-pixel-bytes"}}),
+            json!([{"text":"Review attached tile"}]),
+            "Review attached tile",
+        ),
+        (
+            json!({"fileData":{"mimeType":"application/pdf","fileUri":"gs://private/report"}}),
+            Value::Null,
+            "[attachment]",
+        ),
+    ] {
+        let chat = Chat::new("info");
+        chat.append(json!({"$set":{"messages":[
+            {"id":"question","type":"user","content":[part],"displayContent":display},
+            {"id":"reply","type":"gemini","content":"The tile is blue",
+             "tokens":{"input":12,"output":4}}
+        ]}}));
+        chat.scan();
+        let record = chat.store.get(ID).unwrap().unwrap();
+        assert_eq!(record.num_steps, 2);
+        assert_eq!(record.first_user_message.as_deref(), Some(expected));
+        let document: Value = serde_json::from_str(&record.atif_json).unwrap();
+        assert_eq!(document["steps"][0]["source"], "user");
+        assert_eq!(document["steps"][1]["message"], "The tile is blue");
+        assert_eq!(document["extra"]["user_message_count"], 1);
+        assert_eq!(record.total_completion_tokens, Some(4));
+        assert!(!record.atif_json.contains("private-"));
+        assert!(!record.atif_json.contains("gs://"));
+        let written = chat.state();
+        chat.scan();
+        assert_eq!(chat.state(), written);
+    }
+}
+
+#[test]
 fn unknown_record_or_missing_rewind_target_preserves_snapshot() {
     for (kind, target) in [("future-kind", "u"), ("info", "missing")] {
         let chat = Chat::new(kind);
@@ -140,6 +177,41 @@ fn unknown_record_or_missing_rewind_target_preserves_snapshot() {
         chat.scan();
         assert_eq!(chat.store.get_atif_json(ID).unwrap(), before);
     }
+}
+
+#[test]
+fn unchanged_media_chat_is_recollected_after_upgrading_the_converter() {
+    use sha2::{Digest, Sha256};
+
+    let chat = Chat::new("info");
+    chat.append(json!({"$set":{"messages":[
+        {"id":"u","type":"user","content":[{"inlineData":{"mimeType":"image/png","data":"bytes"}}]},
+        {"id":"a","type":"gemini","content":"The tile is red"}
+    ]}}));
+    let meta = fs::metadata(&chat.file).unwrap();
+    let mtime = meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let mut digest = Sha256::new();
+    digest.update(b"agentsight-gemini-project-v3\0");
+    digest.update((meta.len() as i64).to_le_bytes());
+    digest.update(mtime.to_le_bytes());
+    digest.update(chat.store.get(ID).unwrap().unwrap().project.as_bytes());
+    let old_size = i64::from_le_bytes(digest.finalize()[..8].try_into().unwrap()) | i64::MIN;
+    chat.store
+        .set_file_state(chat.file.to_str().unwrap(), old_size, mtime)
+        .unwrap();
+    chat.scan();
+    let record = chat.store.get(ID).unwrap().unwrap();
+    assert_eq!(record.first_user_message.as_deref(), Some("[attachment]"));
+    assert_ne!(chat.state().0, old_size);
+    let collected = || chat.store.list_summaries(None, None, None, 1).unwrap()[0].collected_at_ns;
+    let first_scan = collected();
+    chat.scan();
+    assert_eq!(collected(), first_scan);
 }
 
 #[test]
