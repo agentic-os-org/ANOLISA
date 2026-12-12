@@ -106,11 +106,18 @@ export class EnvironmentChecker {
   }
 
   /**
-   * Check whether the `ws-ckpt` CLI binary is on PATH.
+   * Check whether the `ws-ckpt` CLI binary is available and executable on PATH.
+   *
+   * Probes `ws-ckpt --version` directly rather than shelling out to `which`,
+   * which is absent on minimal RHEL 9 / Alibaba Cloud Linux 4 container images
+   * and does not verify that `ws-ckpt` itself can be executed.
    */
   private async checkCli(): Promise<boolean> {
     try {
-      await execFileAsync("which", ["ws-ckpt"], { timeout: 5000 });
+      await execFileAsync("ws-ckpt", ["--version"], {
+        timeout: 5000,
+        encoding: "utf-8",
+      });
       return true;
     } catch {
       return false;
