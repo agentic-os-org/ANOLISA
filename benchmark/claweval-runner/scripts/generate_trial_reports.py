@@ -49,7 +49,9 @@ from pathlib import Path
 
 try:
     import yaml
-    from report_evidence import index_report_tasks, load_grading_result, load_task_info
+    from report_evidence import (
+        grading_error, index_report_tasks, load_grading_result, load_task_info,
+    )
 except ImportError:
     print("Error: pyyaml is required. Install with: pip install pyyaml", file=sys.stderr)
     sys.exit(1)
@@ -302,7 +304,10 @@ def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | N
         task_info_by_id = index_report_tasks(settings["tasks_dir"], {task_id})
     task_info = load_task_info(task_id, settings["tasks_dir"], selected=task_info_by_id)
     grading, trace_end = load_grading_result(trace_path)
+    error = grading_error(grading, task_id)
 
+    if error:
+        grading = None
     scores = grading.get("scores", {}) if grading else {}
     passed = grading.get("passed", False) if grading else False
     task_score = grading.get("task_score", 0) if grading else 0
@@ -318,9 +323,9 @@ def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | N
         "scores": scores,
     }
 
-    if not grading:
+    if error:
         report["status"] = "error"
-        report["failure_reason"] = [{"message": "No grading_result found in trace"}]
+        report["failure_reason"] = [{"message": error}]
         return trace_filename, report
 
     if not passed:

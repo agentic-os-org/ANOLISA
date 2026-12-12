@@ -233,3 +233,57 @@ def test_generated_report_uses_declared_task_rubric(
     assert report["task_name"] == "Check appointments"
     assert report["task_judge_rubric"] == "Check appointments"
     assert captured == ["Check appointments"]
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_conflicting_grade_is_isolated(reporter, tmp_path, monkeypatch, passed):
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    reports = tmp_path / "reports"
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    for name, fields in (
+        ("calendar", {"task_id": "notes", "passed": passed}),
+        ("notes", {"task_id": "notes"}),
+        ("legacy", {}),
+    ):
+        grade = {
+            "type": "grading_result",
+            "passed": True,
+            "task_score": 1,
+            "scores": {"accuracy": 1},
+            **fields,
+        }
+        (traces / f"{name}_ab12.jsonl").write_text(json.dumps(grade))
+
+    def unexpected_call(*args):
+        pytest.fail("A conflicting grade must not reach the classifier")
+
+    monkeypatch.setattr(reporter, "llm_classify_failure", unexpected_call)
+    if hasattr(reporter, "process_one_trace"):
+        settings = {
+            "tasks_dir": str(tasks),
+            "judge_api_key": "unused",
+            "judge_base_url": "",
+            "judge_model_id": "fixture",
+        }
+        results = {
+            path.stem: reporter.process_one_trace(str(path), settings)[1]
+            for path in traces.glob("*.jsonl")
+        }
+    else:
+        args = (str(traces), str(tasks), str(reports), "unused", "", "fixture")
+        reporter.generate_reports(*args)
+        # Simulate an older reader caching a success for the same evidence.
+        cached = reports / "calendar_ab12.json"
+        cached.write_text(
+            json.dumps({**json.loads(cached.read_text()), "status": "succ"})
+        )
+        reporter.generate_reports(*args)
+        results = {p.stem: json.loads(p.read_text()) for p in reports.glob("*.json")}
+
+    assert results["notes_ab12"]["status"] == results["legacy_ab12"]["status"] == "succ"
+    bad = results["calendar_ab12"]
+    assert bad["status"] == "error"
+    assert bad["scores"] == {} and bad["task_score"] == 0
+    assert "task_id" in bad["failure_reason"][0]["message"]
