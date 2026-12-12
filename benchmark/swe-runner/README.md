@@ -482,7 +482,7 @@ swe-runner analyze-traces \
 |---|---:|---|
 | `--trace-root` | `<output>/analyze-traces/traces` | Trace JSON root directory |
 | `--output, -o` | `./output` | Output root |
-| `--trim-ratio` | `0.1` | Tail trim ratio, in `[0, 0.5)` |
+| `--trim-ratio` | `0.1` | Tail trim ratio in `[0, 0.5)`. Both normal and dry runs reject invalid values before writing logs or collecting traces. |
 | `--openclaw-profiles-dir` | inferred from `--run-metadata` | OpenClaw local profiles directory |
 | `--start` | none | Trace collection window start, ISO-8601 or epoch |
 | `--end` | `now` | Trace collection window end |

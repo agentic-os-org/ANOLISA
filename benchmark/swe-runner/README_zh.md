@@ -467,7 +467,7 @@ swe-runner analyze-traces \
 |---|---:|---|
 | `--trace-root` | `<output>/analyze-traces/traces` | trace JSON 根目录 |
 | `--output, -o` | `./output` | 输出根目录 |
-| `--trim-ratio` | `0.1` | 截尾平均比例，范围 `[0, 0.5)` |
+| `--trim-ratio` | `0.1` | 截尾平均比例，范围 `[0, 0.5)`。正常运行和预演都会在写入日志或采集 trace 前拒绝无效值。 |
 | `--openclaw-profiles-dir` | 根据 `--run-metadata` 推导 | OpenClaw local profiles 目录 |
 | `--start` | 无 | 补录窗口开始时间，ISO-8601 或 epoch |
 | `--end` | `now` | 补录窗口结束时间 |

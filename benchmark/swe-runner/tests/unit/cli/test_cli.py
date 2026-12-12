@@ -404,6 +404,23 @@ def _forbid_side_effects():
     )
 
 
+@pytest.mark.parametrize("ratio", ["-0.1", "0.5", "nan"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_analyze_traces_rejects_invalid_trim_ratio_before_collection(tmp_path, ratio, dry_run):
+    output = tmp_path / "out"
+    args = ["analyze-traces", "--output", str(output), "--start", "1000", "--trim-ratio", ratio]
+    if dry_run:
+        args.append("--dry-run")
+
+    patches = _forbid_side_effects()
+    with patches[0], patches[1], patches[2]:
+        result = runner.invoke(app, args)
+
+    assert result.exit_code == 1
+    assert "trim_ratio must be in [0, 0.5)" in result.output
+    assert not output.exists()
+
+
 def test_analyze_traces_dry_run_previews_existing_trace_mode_without_side_effects(tmp_path):
     trace_root = tmp_path / "traces"
     output = tmp_path / "out"
