@@ -274,7 +274,8 @@ agent-sec-cli skillsec activate /path/to/skill
 
 `show` 展示 `active`、`pending` 或 `hidden` 选择。在 `pass_warn_only` 下，符合条件的已认证
 `pass` 或 `warn` 版本可以自动暴露；最新内容不安全时可保留符合条件的旧版本，或呈现待审视图。
-人工决策参与版本选择。`activation.activationPending=true` 表示账本已提交，但发布尚未完成。
+自动回退在遇到首个带显式 `block` 决策的已认证版本时停止。
+`activation.activationPending=true` 表示账本已提交，但发布尚未完成。
 检查 `show`，修复所报告的原因后用 `activate` 重试。daemon 重启会恢复支持的中断发布和回滚状态，
 不承诺持久化通知队列。
 

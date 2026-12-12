@@ -102,9 +102,17 @@ fn choose(
     }
     // Re-read only when policy fallback is needed, rather than retaining every findings body.
     for id in ids.iter().rev() {
-        if let Some(manifest) = read(id)?
-            && matches!(manifest.scan_status, ScanStatus::Pass | ScanStatus::Warn)
+        let Some(manifest) = read(id)? else {
+            continue;
+        };
+        if manifest
+            .user_decision
+            .as_ref()
+            .is_some_and(|decision| decision.action == DecisionAction::Block)
         {
+            break;
+        }
+        if matches!(manifest.scan_status, ScanStatus::Pass | ScanStatus::Warn) {
             return Ok(Choice::Policy(Some(manifest)));
         }
     }
