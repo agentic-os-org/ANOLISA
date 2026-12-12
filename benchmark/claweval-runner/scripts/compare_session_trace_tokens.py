@@ -25,10 +25,16 @@ from pathlib import Path
 from typing import Any
 
 
-def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any]]:
+def _iter_jsonl_records(path: Path) -> Iterator[dict[str, Any] | None]:
     """Stream physical records without buffering the complete transcript."""
-    with path.open(encoding="utf-8") as source:
-        for line in source:
+    with path.open("rb") as source:
+        for number, raw in enumerate(source, 1):
+            try:
+                line = raw.decode("utf-8-sig" if number == 1 else "utf-8")
+            except UnicodeDecodeError:
+                print(f"{path}:{number}: invalid UTF-8", file=sys.stderr)
+                yield None
+                continue
             if not line.strip():
                 continue
             try:
@@ -55,7 +61,11 @@ def session_totals(path: Path) -> dict:
     measured = 0
     in_sum = out_sum = total_sum = cache_r = cache_w = 0
     last_total = None
+    readable = True
     for rec in _iter_jsonl_records(path):
+        if rec is None:
+            readable = False
+            continue
         msg = rec.get("message")
         if not isinstance(msg, dict) or msg.get("role") != "assistant":
             continue
@@ -82,7 +92,7 @@ def session_totals(path: Path) -> dict:
         last_total = total_tokens if "totalTokens" in u else None
     return {
         "assistants": n_assist,
-        "has_usage_evidence": n_assist > 0 and measured == n_assist,
+        "has_usage_evidence": readable and n_assist > 0 and measured == n_assist,
         "input": in_sum,
         "output": out_sum,
         "total": total_sum,
@@ -97,7 +107,11 @@ def trace_totals(path: Path) -> dict:
     measured = 0
     in_sum = out_sum = 0
     end = None
+    readable = True
     for rec in _iter_jsonl_records(path):
+        if rec is None:
+            readable = False
+            continue
         t = rec.get("type")
         if t == "message":
             msg = rec.get("message")
@@ -116,7 +130,7 @@ def trace_totals(path: Path) -> dict:
             end = rec
     out = {
         "assistants": n_assist,
-        "has_usage_evidence": n_assist > 0 and measured == n_assist,
+        "has_usage_evidence": readable and n_assist > 0 and measured == n_assist,
         "input": in_sum,
         "output": out_sum,
         "end_input": None,
