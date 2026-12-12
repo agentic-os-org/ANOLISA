@@ -30,7 +30,6 @@ from .checkpoint_manager import (
     map_error_to_message,
 )
 
-
 # Cached once per process: ws-ckpt is a system-installed binary, so a path
 # lookup at first call survives the rest of the session.
 _ws_ckpt_available: Optional[bool] = None
@@ -41,7 +40,9 @@ _ws_ckpt_available: Optional[bool] = None
 # ---------------------------------------------------------------------------
 
 
-_NO_WORKSPACE_MSG = "No workspace configured. Tell me the workspace path and I'll set it up."
+_NO_WORKSPACE_MSG = (
+    "No workspace configured. Tell me the workspace path and I'll set it up."
+)
 
 
 def _require_workspace() -> Tuple[str, Optional[str]]:
@@ -57,17 +58,21 @@ def _reject_if_cwd_inside_workspace(workspace: str) -> Optional[str]:
     try:
         inside, cwd = cwd_inside_workspace(workspace)
     except (OSError, RuntimeError, ValueError) as error:
-        return _json({
-            "success": False,
-            "error": f"Refused: cannot resolve workspace path {workspace!r}: {error}",
-            "retryable": False,
-        })
+        return _json(
+            {
+                "success": False,
+                "error": f"Refused: cannot resolve workspace path {workspace!r}: {error}",
+                "retryable": False,
+            }
+        )
     if inside:
-        return _json({
-            "success": False,
-            "error": cwd_inside_workspace_reason(cwd, workspace),
-            "retryable": False,
-        })
+        return _json(
+            {
+                "success": False,
+                "error": cwd_inside_workspace_reason(cwd, workspace),
+                "retryable": False,
+            }
+        )
     return None
 
 
@@ -75,7 +80,10 @@ def _run_ws_ckpt_cmd(cmd: list) -> Tuple[bool, str]:
     """Execute a ws-ckpt CLI command and return (success, output)."""
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=DEFAULT_TIMEOUT_S,
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=DEFAULT_TIMEOUT_S,
             env={**os.environ, "WS_CKPT_AGENT_NAME": "hermes"},
         )
         return result.returncode == 0, result.stdout.strip() or result.stderr.strip()
@@ -125,20 +133,29 @@ def _parse_workspace_policy_json(stdout: str) -> Dict[str, Any]:
         return {"kind": "disabled"}
     keep = eff.get("auto_cleanup_keep")
     if not isinstance(keep, dict):
-        return {"kind": "parse-error", "reason": "missing `effective.auto_cleanup_keep`"}
+        return {
+            "kind": "parse-error",
+            "reason": "missing `effective.auto_cleanup_keep`",
+        }
     mode = keep.get("mode")
     if mode == "count":
         n = keep.get("count")
         # bool is a subclass of int in Python — exclude explicitly so {"count": true} doesn't slip through.
         if isinstance(n, bool) or not isinstance(n, int) or n < 0:
-            return {"kind": "parse-error", "reason": f"`count` must be a non-negative int, got {n!r}"}
+            return {
+                "kind": "parse-error",
+                "reason": f"`count` must be a non-negative int, got {n!r}",
+            }
         return {"kind": "count", "num": n}
     if mode == "age":
         raw = keep.get("raw")
         if not isinstance(raw, str):
             return {"kind": "parse-error", "reason": "`raw` is not a string"}
         return {"kind": "age", "duration": raw}
-    return {"kind": "parse-error", "reason": f"unknown auto_cleanup_keep.mode: {mode!r}"}
+    return {
+        "kind": "parse-error",
+        "reason": f"unknown auto_cleanup_keep.mode: {mode!r}",
+    }
 
 
 def _render_workspace_policy(stdout: str, ws: str) -> list:
@@ -184,6 +201,16 @@ def _err(msg: str) -> str:
     return _json({"success": False, "error": msg})
 
 
+def _optional_str_arg(args: Dict[str, Any], field: str) -> Tuple[str, Optional[str]]:
+    """Return (stripped_value, None) or ("", error_json) for non-string args."""
+    val = args.get(field)
+    if val is None:
+        return "", None
+    if not isinstance(val, str):
+        return "", _err(f"'{field}' must be a string")
+    return val.strip(), None
+
+
 # ---------------------------------------------------------------------------
 # Runtime gate
 # ---------------------------------------------------------------------------
@@ -221,7 +248,7 @@ WS_CKPT_CONFIG_SCHEMA: Dict[str, Any] = {
         "if the user's scheduling intent cannot be exactly expressed as a cron expression, "
         "do NOT write an approximate/degraded schedule — present the closest option and await confirmation), "
         "maxSnapshotsNum (number of snapshots to keep when auto-cleanup is by count), "
-        "maxSnapshotsDuration (duration to keep when auto-cleanup is by time, e.g. \"7d\"/\"24h\"). "
+        'maxSnapshotsDuration (duration to keep when auto-cleanup is by time, e.g. "7d"/"24h"). '
         "Only update the specific key requested by the user."
     ),
     "parameters": {
@@ -242,11 +269,11 @@ WS_CKPT_CONFIG_SCHEMA: Dict[str, Any] = {
                 "type": "string",
                 "description": (
                     "New value as a string. Formats: "
-                    "autoCheckpoint = \"true\"/\"false\"; "
+                    'autoCheckpoint = "true"/"false"; '
                     "workspace = absolute path; "
                     "cronSchedules = 'add \"CRON_EXPR\"' / 'remove \"CRON_EXPR\"' / 'set [\"CRON_EXPR\"]'; "
-                    "maxSnapshotsNum = positive integer (or \"unset\" to restore inherit-global); "
-                    "maxSnapshotsDuration = e.g. \"7d\"/\"24h\" (or \"unset\" to restore inherit-global)."
+                    'maxSnapshotsNum = positive integer (or "unset" to restore inherit-global); '
+                    'maxSnapshotsDuration = e.g. "7d"/"24h" (or "unset" to restore inherit-global).'
                 ),
             },
         },
@@ -464,7 +491,9 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
         cfg = load_config()
         runtime_auto_checkpoint = get_manager().config.auto_checkpoint
         runtime_note = (
-            " (disabled at runtime)" if cfg.auto_checkpoint and not runtime_auto_checkpoint else ""
+            " (disabled at runtime)"
+            if cfg.auto_checkpoint and not runtime_auto_checkpoint
+            else ""
         )
         lines = [
             "Current ws-ckpt plugin configuration:",
@@ -479,11 +508,13 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
         else:
             lines.append("  cronSchedules:  (disabled)")
         if ws_err:
-            return _json({
-                "success": False,
-                "error": _NO_WORKSPACE_MSG,
-                "output": "\n".join(lines),
-            })
+            return _json(
+                {
+                    "success": False,
+                    "error": _NO_WORKSPACE_MSG,
+                    "output": "\n".join(lines),
+                }
+            )
         lines.append("")
         lines.append(f"Workspace policy (from `ws-ckpt config -w {ws} --format json`):")
         # Use `--format json`, not raw daemon text: text isn't a contract,
@@ -501,7 +532,9 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
     if action not in ("update", "set"):
         return _err(f'Unknown action: {action}. Use "view" or "update".')
 
-    key = (args.get("key") or "").strip()
+    key, key_err = _optional_str_arg(args, "key")
+    if key_err:
+        return key_err
     value = args.get("value")
     if not key:
         return _err(
@@ -519,7 +552,7 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
 
         if value is None:
             return _err(
-                f"{key} requires a value (or \"unset\" to restore inherit-global)"
+                f'{key} requires a value (or "unset" to restore inherit-global)'
             )
         value = str(value).strip()
 
@@ -546,8 +579,15 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
             keep = value  # daemon parses duration strings like "7d", "24h"
 
         success, output = _run_ws_ckpt_cmd(
-            ["ws-ckpt", "config", "-w", ws, "--enable-auto-cleanup",
-             "--auto-cleanup-keep", keep]
+            [
+                "ws-ckpt",
+                "config",
+                "-w",
+                ws,
+                "--enable-auto-cleanup",
+                "--auto-cleanup-keep",
+                keep,
+            ]
         )
         if not success:
             return _err(f"Failed to configure workspace {ws}: {output}")
@@ -611,6 +651,7 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
         mgr = get_manager()
         old_path = mgr.config.workspace
         from .cron import CrontabManager
+
         cron_map = mgr.config.cron_schedules
         err = _persist_plugin_yaml(workspace=new_path, cronSchedules=cron_map)
         if err:
@@ -625,10 +666,11 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
     if key == "cronSchedules":
         if value is None:
             return _err(
-                'cronSchedules requires a value. '
+                "cronSchedules requires a value. "
                 'Use: add "EXPR", remove "EXPR", or set \'["EXPR"]\''
             )
         from .cron import CrontabManager, parse_schedules_update
+
         mgr = get_manager()
         ws = mgr.config.workspace
         if not ws:
@@ -648,8 +690,7 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
                 "Config saved but cron snapshots will not run until next session start or manual retry."
             )
         return _ok(
-            f"cronSchedules updated: {new_schedules or '(disabled)'}"
-            + cron_note
+            f"cronSchedules updated: {new_schedules or '(disabled)'}" + cron_note
         )
 
     return _err(
@@ -699,7 +740,9 @@ def _persist_plugin_yaml(**fields: Any) -> str:
 
 def _resolve_workspace(args: Dict[str, Any]) -> Tuple[str, Optional[str]]:
     """Resolve workspace from args (explicit override) or config (fallback)."""
-    explicit = (args.get("workspace") or "").strip()
+    explicit, ws_err = _optional_str_arg(args, "workspace")
+    if ws_err:
+        return "", ws_err
     if explicit:
         return explicit, None
     return _require_workspace()
@@ -707,7 +750,9 @@ def _resolve_workspace(args: Dict[str, Any]) -> Tuple[str, Optional[str]]:
 
 def handle_ws_ckpt_checkpoint(args: Dict[str, Any], **_kwargs) -> str:
     """Handle ws-ckpt-checkpoint tool call."""
-    snapshot_id = (args.get("id") or "").strip()
+    snapshot_id, id_err = _optional_str_arg(args, "id")
+    if id_err:
+        return id_err
     if not snapshot_id:
         return _err("'id' is required")
 
@@ -718,10 +763,12 @@ def handle_ws_ckpt_checkpoint(args: Dict[str, Any], **_kwargs) -> str:
     if rejection:
         return rejection
 
-    message = (args.get("message") or "").strip() or "manual checkpoint"
+    raw_message, msg_err = _optional_str_arg(args, "message")
+    if msg_err:
+        return msg_err
+    message = raw_message or "manual checkpoint"
 
-    cmd = ["ws-ckpt", "checkpoint", "-w", workspace, "-s", snapshot_id,
-           "-m", message]
+    cmd = ["ws-ckpt", "checkpoint", "-w", workspace, "-s", snapshot_id, "-m", message]
     success, output = _run_ws_ckpt_cmd(cmd)
     return _ok(output) if success else _err(output)
 
@@ -730,7 +777,9 @@ def handle_ws_ckpt_rollback(
     args: Dict[str, Any], session_id: str = "", **_kwargs: Any
 ) -> str:
     """Handle ws-ckpt-rollback tool call."""
-    target = (args.get("target") or "").strip()
+    target, target_err = _optional_str_arg(args, "target")
+    if target_err:
+        return target_err
     num_ancestors = args.get("num_ancestors")
     preview_arg = args.get("preview", False)
     if isinstance(preview_arg, str):
@@ -796,7 +845,11 @@ def handle_ws_ckpt_list(args: Dict[str, Any], **_kwargs) -> str:
     # Presence is significant: null must not silently request a full listing.
     if "limit" in args:
         limit = args["limit"]
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10000:
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= 10000
+        ):
             return _err("'limit' must be an integer from 1 to 10000")
     if "cursor" in args:
         cursor = args["cursor"]
@@ -824,13 +877,19 @@ def handle_ws_ckpt_list(args: Dict[str, Any], **_kwargs) -> str:
     if not isinstance(page, dict):
         return _err("Invalid snapshot page: JSON root must be an object")
     snapshots = page.get("snapshots")
-    if not isinstance(snapshots, list) or not all(isinstance(item, dict) for item in snapshots):
+    if not isinstance(snapshots, list) or not all(
+        isinstance(item, dict) for item in snapshots
+    ):
         return _err("Invalid snapshot page: 'snapshots' must be an array of objects")
     if "next_cursor" not in page:
         return _err("Invalid snapshot page: missing 'next_cursor'")
     next_cursor = page["next_cursor"]
-    if next_cursor is not None and (not isinstance(next_cursor, str) or not next_cursor):
-        return _err("Invalid snapshot page: 'next_cursor' must be null or a non-empty string")
+    if next_cursor is not None and (
+        not isinstance(next_cursor, str) or not next_cursor
+    ):
+        return _err(
+            "Invalid snapshot page: 'next_cursor' must be null or a non-empty string"
+        )
     # Snapshot objects belong to the daemon contract, including summary and
     # extension fields. Only the top-level Hermes response is projected here.
     return _json({"success": True, "snapshots": snapshots, "next_cursor": next_cursor})
@@ -838,8 +897,12 @@ def handle_ws_ckpt_list(args: Dict[str, Any], **_kwargs) -> str:
 
 def handle_ws_ckpt_diff(args: Dict[str, Any], **_kwargs) -> str:
     """Handle ws-ckpt-diff tool call."""
-    from_id = (args.get("from") or "").strip()
-    to_id = (args.get("to") or "").strip()
+    from_id, from_err = _optional_str_arg(args, "from")
+    if from_err:
+        return from_err
+    to_id, to_err = _optional_str_arg(args, "to")
+    if to_err:
+        return to_err
     if not from_id:
         return _err("'from' is required")
 
@@ -855,7 +918,9 @@ def handle_ws_ckpt_diff(args: Dict[str, Any], **_kwargs) -> str:
 
 def handle_ws_ckpt_delete(args: Dict[str, Any], **_kwargs) -> str:
     """Handle ws-ckpt-delete tool call."""
-    snapshot = (args.get("snapshot") or "").strip()
+    snapshot, snap_err = _optional_str_arg(args, "snapshot")
+    if snap_err:
+        return snap_err
     if not snapshot:
         return _err("'snapshot' is required")
 
