@@ -13,6 +13,22 @@ fn starts_request(bytes: &[u8]) -> bool {
             .any(|method| bytes.starts_with(method) || method.starts_with(bytes))
 }
 
+fn starts_complete_request(bytes: &[u8], max_headers: usize) -> bool {
+    if !SslEvent::HTTP_REQUEST_METHODS
+        .iter()
+        .any(|method| bytes.starts_with(method))
+        || header_end(bytes).is_none()
+    {
+        return false;
+    }
+    let mut headers = vec![httparse::EMPTY_HEADER; max_headers.max(1)];
+    let mut request = httparse::Request::new(&mut headers);
+    matches!(request.parse(bytes), Ok(httparse::Status::Complete(_)))
+        && request.method.is_some()
+        && request.path.is_some()
+        && request.version.is_some()
+}
+
 fn header_end(bytes: &[u8]) -> Option<usize> {
     memchr::memchr_iter(b'\n', bytes).find_map(|offset| {
         let rest = &bytes[offset + 1..];
@@ -70,7 +86,9 @@ impl HttpConnectionAggregator {
             return false;
         }
         match self.connections.peek(&ConnectionId::from_ssl_event(event)) {
-            Some(ConnectionState::RequestHeadersPending { event: first }) => first.rw == event.rw,
+            Some(ConnectionState::RequestHeadersPending { event: first }) => {
+                first.rw == event.rw && !starts_complete_request(&event.buf, self.max_headers)
+            }
             None | Some(ConnectionState::Idle) => {
                 starts_request(&event.buf) && header_end(&event.buf).is_none()
             }
