@@ -52,7 +52,7 @@ def close_lazy_result(value: Any) -> None:
     if callable(closer):
         try:
             closer()
-        except BaseException:
+        except Exception:
             pass
 
 
@@ -63,7 +63,7 @@ async def aclose_lazy_result(value: Any) -> None:
         try:
             await acloser()
             return
-        except BaseException:
+        except Exception:
             return
     close_lazy_result(value)
 
