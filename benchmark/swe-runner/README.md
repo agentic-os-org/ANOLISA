@@ -452,6 +452,9 @@ Analysis can run during recording and reads only numbered traces whose contents 
 been written and closed. On filesystems without hard links, run the same version of
 the recorder across concurrent writers so they share the same reservation protocol.
 
+Approximate tool-output token metrics use `cl100k_base` and count literal
+tokenizer markers, such as `<|endoftext|>`, as ordinary text.
+
 Analyze existing traces:
 
 ```bash
