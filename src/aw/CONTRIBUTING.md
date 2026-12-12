@@ -16,6 +16,13 @@ python3 src/aw/scripts/check.py
 The gate runs Python behavior tests, formatting, Clippy, locked Rust tests, digest vectors, rustdoc, layout and capability inventory checks.
 Logs identify failing commands; each command has a deadline and owned-process cleanup. AW implementation changes require the complete Linux gate. See [building](../../contribute/en/aw/building.md) for packages.
 
+For an Adapter-only PR, CI selects the affected CLI suites and their shared
+consumers from the full diff. A Pi change also runs the Qoder SDK suite because
+both test tool selection across the two Adapters. Shared tests, both Provider
+workspaces and the compiled regression inventory always run for AW changes.
+The local command above, merge queue, main and release pushes and manual runs
+keep every suite. See the [CI selection rules](docs/design/en/development/validation.md).
+
 | Change | Minimal local verification |
 | --- | --- |
 | Documentation and links | `bash scripts/docs-lint.sh && python3 scripts/docs-link-check.py && python3 -B -m unittest src/aw/tests/test_ci_scope_docs.py` |

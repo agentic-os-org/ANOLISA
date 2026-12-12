@@ -69,6 +69,10 @@ class DailyWorkflowTests(GateFixture):
 
     def test_contract_build_and_cache_share_a_single_target(self) -> None:
         checks = self.jobs["checks"]
+        self.assertIn("adapters: ${{ steps.scope.outputs.adapters }}", self.jobs["scope"])
+        self.assertIn("AW_ADAPTER_TESTS: ${{ needs.scope.outputs.adapters }}", checks)
+        # Faster optimized CLI clients exposed busy updates after native callbacks.
+        self.assertNotIn("CARGO_PROFILE_TEST_OPT_LEVEL", checks)
         self.assertIn(
             "          workspaces: |\n"
             "            src/aw -> target/cargo-contracts\n"

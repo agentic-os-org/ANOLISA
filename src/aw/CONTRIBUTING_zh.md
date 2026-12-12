@@ -16,6 +16,11 @@ python3 src/aw/scripts/check.py
 门禁执行 Python 行为测试、格式、Clippy、locked Rust 测试、摘要向量、rustdoc、布局与能力清单检查。
 日志标出失败命令，每条命令有期限和所属进程清理。修改 AW 实现需通过完整 Linux 门禁；打包流程见[源码构建](../../contribute/zh/aw/building.md)。
 
+仅涉及 Adapter 的 PR 按完整差异选择对应的 CLI 专属测试和关联消费者。例如 Pi 和
+Qoder SDK 相互验证工具选择，修改 Pi 时两组都会运行。AW 变更始终保留公共测试、
+两个 Provider 工作区和完整编译清单。上面的本地命令、合并队列、主线与发行分支推送
+及手动检查均运行全部测试。详见 [CI 选择规则](docs/design/zh/development/validation.md)。
+
 | 改动范围 | 最小本地验证命令 |
 | --- | --- |
 | 文档与链接 | `bash scripts/docs-lint.sh && python3 scripts/docs-link-check.py && python3 -B -m unittest src/aw/tests/test_ci_scope_docs.py` |

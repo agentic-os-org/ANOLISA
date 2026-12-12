@@ -96,7 +96,7 @@ class ScopeTests(GateFixture):
         self.commit("src/aw/schema with spaces.json", "{}")
         head = self.commit("other.txt", "unrelated last commit")
         event = {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}
-        self.assertTrue(gate.scope("pull_request", event, head, self.root))
+        self.assertTrue(gate.scope("pull_request", event, head, self.root).selected)
 
         self.git("checkout", "-qb", "unrelated", base)
         head = self.commit("other.txt", "unrelated")
@@ -105,34 +105,50 @@ class ScopeTests(GateFixture):
         self.git("merge", "--no-edit", "unrelated")
         candidate = self.git("rev-parse", "HEAD")
         event["pull_request"] = {"base": {"sha": advanced}, "head": {"sha": head}}
-        self.assertFalse(gate.scope("pull_request", event, candidate, self.root))
+        self.assertFalse(gate.scope("pull_request", event, candidate, self.root).selected)
 
         self.git("checkout", "-qb", "workflow-only", advanced)
         workflow_head = self.commit(".github/workflows/aw-ci.yml", "workflow only")
         event["pull_request"] = {"base": {"sha": advanced}, "head": {"sha": workflow_head}}
-        self.assertTrue(gate.scope("pull_request", event, workflow_head, self.root))
+        self.assertTrue(gate.scope("pull_request", event, workflow_head, self.root).selected)
         integration_head = self.commit(".github/workflows/aw-integration.yml", "integration only")
         event["pull_request"]["head"]["sha"] = integration_head
-        self.assertTrue(gate.scope("pull_request", event, integration_head, self.root))
+        self.assertTrue(gate.scope("pull_request", event, integration_head, self.root).selected)
+
+    def test_adapter_selection_covers_both_sides_of_moves_and_earlier_commits(self) -> None:
+        self.init_git()
+        source = "src/aw/crates/aw-adapter/src/adapters/pi.rs"
+        base = self.commit(source, "adapter")
+        self.git("mv", source, source.replace("pi.rs", "codex.rs"))
+        self.git("commit", "-qm", "move")
+        head = self.commit("src/aw/crates/aw-adapter/native/codex/setup.mjs", "setup")
+        event = {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}
+        self.assertEqual(gate.scope("pull_request", event, head, self.root),
+                         gate.Scope(True, False, "codex,pi,qoder_sdk"))
+        push = {"before": base, "after": head}
+        self.assertEqual(gate.scope("push", push, head, self.root).adapters, "all")
+        self.commit("src/aw/crates/aw-core/src/lib.rs", "shared")
+        head = self.commit(source, "new adapter")
+        event["pull_request"]["head"]["sha"] = head
+        self.assertEqual(gate.scope("pull_request", event, head, self.root).adapters, "all")
 
     def test_release_tag_requires_both_gates(self) -> None:
-        for compatibility in (False, True):
-            self.assertTrue(gate.scope("push", {"ref": "refs/tags/aw/v1.2.3"},
-                                       "a" * 40, compatibility=compatibility))
+        plan = gate.scope("push", {"ref": "refs/tags/aw/v1.2.3"}, "a" * 40)
+        self.assertEqual(plan, gate.Scope(True, True))
 
     def test_scope_handles_removal_noop_and_event_errors(self) -> None:
         base = self.init_git()
         head = self.commit("other.txt", "no AW change")
-        self.assertFalse(gate.scope("push", {"before": base, "after": head}, head, self.root))
+        self.assertFalse(gate.scope("push", {"before": base, "after": head}, head, self.root).selected)
         before = self.commit("src/aw/schema.json", "{}")
         self.git("mv", "src/aw/schema.json", "schema.json")
         self.git("commit", "-qm", "move out of AW")
         after = self.git("rev-parse", "HEAD")
-        self.assertTrue(gate.scope("push", {"before": before, "after": after}, after, self.root))
-        self.assertTrue(gate.scope("workflow_dispatch", {}, after, self.root))
-        self.assertTrue(gate.scope("push", {"before": "0" * 40, "after": after}, after, self.root))
+        self.assertTrue(gate.scope("push", {"before": before, "after": after}, after, self.root).selected)
+        self.assertTrue(gate.scope("workflow_dispatch", {}, after, self.root).selected)
+        self.assertTrue(gate.scope("push", {"before": "0" * 40, "after": after}, after, self.root).selected)
         forced = {"before": "1" * 40, "after": after, "forced": True}
-        self.assertTrue(gate.scope("push", forced, after, self.root))
+        self.assertTrue(gate.scope("push", forced, after, self.root).selected)
         with self.assertRaises(ValueError):
             gate.scope("push", forced, base, self.root)
         with self.assertRaises(subprocess.CalledProcessError):
@@ -153,27 +169,28 @@ class ScopeTests(GateFixture):
         base = self.init_git()
         head = self.commit("providers/tokenless/src/lib.rs", "Provider change")
         event = {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}
-        self.assertTrue(gate.scope("pull_request", event, head, self.root))
+        self.assertTrue(gate.scope("pull_request", event, head, self.root).selected)
         self.git("rm", "providers/tokenless/src/lib.rs")
         self.git("commit", "-qm", "remove Provider")
         removed = self.git("rev-parse", "HEAD")
-        self.assertTrue(gate.scope("push", {"before": head, "after": removed}, removed, self.root))
+        self.assertTrue(gate.scope("push", {"before": head, "after": removed}, removed, self.root).selected)
 
     def test_store_and_delivery_changes_select_the_gate(self) -> None:
         base = self.init_git()
         for path in ("src/aw/crates/aw-package/src/store/plan.rs", "distribution/packaging/aw/package.py", "distribution/Makefile"):
             head = self.commit(path, "shared change")
-            self.assertTrue(gate.scope("pull_request", {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}, head, self.root))
+            event = {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}
+            self.assertTrue(gate.scope("pull_request", event, head, self.root).selected)
             base = head
 
     def test_merge_group_selects_only_aw_changes(self) -> None:
         base = self.init_git()
         head = self.commit("src/tokenless/unrelated.txt", "unrelated")
         event = {"merge_group": {"base_sha": base, "head_sha": head}}
-        self.assertFalse(gate.scope("merge_group", event, head, self.root))
+        self.assertFalse(gate.scope("merge_group", event, head, self.root).selected)
         head = self.commit(".github/workflows/aw-ci.yml", "gate change")
         event["merge_group"]["head_sha"] = head
-        self.assertTrue(gate.scope("merge_group", event, head, self.root))
+        self.assertTrue(gate.scope("merge_group", event, head, self.root).selected)
         with self.assertRaises(ValueError):
             gate.scope("merge_group", event, base, self.root)
 
