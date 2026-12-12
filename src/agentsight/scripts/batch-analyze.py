@@ -73,13 +73,17 @@ def extract_tool_calls(content) -> list:
         return calls
     for block in content:
         if isinstance(block, dict) and block.get("type") == "tool_use":
-            calls.append(
-                {
-                    "tool_call_id": block.get("id", ""),
-                    "function_name": block.get("name", ""),
-                    "arguments": block.get("input", {}),
-                }
-            )
+            call_id = block.get("id")
+            call = {
+                "tool_call_id": call_id,
+                "function_name": block.get("name", ""),
+                "arguments": block.get("input", {}),
+            }
+            # Empty IDs are never indexed. Stringifying a number could steal a real ID.
+            if not isinstance(call_id, str) or not call_id:
+                call["tool_call_id"] = ""
+                call["extra"] = {"invalid_call_id": True}
+            calls.append(call)
     return calls
 
 
@@ -124,6 +128,10 @@ def extract_tool_results(content) -> list:
                     pass
             if outcome is not None:
                 result["extra"] = {"is_error": outcome}
+            call_id = result["source_call_id"]
+            if "tool_use_id" in block and (not isinstance(call_id, str) or not call_id):
+                result["source_call_id"] = None
+                result.setdefault("extra", {})["invalid_call_id"] = True
             results.append(result)
     return results
 
