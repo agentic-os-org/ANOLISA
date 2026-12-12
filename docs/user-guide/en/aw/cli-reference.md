@@ -235,6 +235,22 @@ Runtime and inspection commands that load a short policy, including `run`,
 `.deployment.json`. `aw config descriptor` accepts the same option. Existing
 v1alpha1 input and configuration edit commands are unchanged.
 
+### `aw plan`
+
+Check static Hook coverage before launching an agent. Pass one `--source FILE`
+per candidate `SourceCapability` JSON document. Use `--binding FILE` to select
+a deployment for a short policy.
+
+```bash
+aw plan --config ./aw.yaml --agent qoder --source ./native-source.json --require-complete > plan.json
+```
+
+By default, a resolved plan exits with status 0. With `--require-complete`, AW
+writes the same JSON and exits with status 1 if `hook_plan.coverage.gaps`
+has entries or any satisfied Hook lists `unavailable_optional_steps`.
+Missing required Hooks remain errors in both modes. Planning starts no agent
+or Provider and leaves `source_readiness` set to `unknown`.
+
 ### Configuration edit commands
 
 All commands below require `--config ABS_FILE`. Definition files contain one complete YAML/JSON object. Edits validate and publish the complete configuration; they can rewrite comments and formatting, so back up first. All mutation commands in this table accept [shared output options](#output-options).
