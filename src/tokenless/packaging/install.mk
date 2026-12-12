@@ -37,7 +37,7 @@ define clean-stale-toon
 rm -f $(DESTDIR)$(LIBEXECDIR)/toon
 if [ -L "$(DESTDIR)$(BINDIR)/toon" ]; then \
     case "$$(readlink "$(DESTDIR)$(BINDIR)/toon")" in \
-        */anolisa/tokenless/toon|*/anolisa/libexec/tokenless/toon) \
+        "$(LIBEXECDIR)/toon"|*/anolisa/tokenless/toon|*/libexec/tokenless/toon|*/anolisa/libexec/tokenless/toon) \
             rm -f "$(DESTDIR)$(BINDIR)/toon" ;; \
     esac; \
 fi
@@ -51,7 +51,7 @@ define clean-stale-rtk
 rm -f $(DESTDIR)$(LIBEXECDIR)/rtk
 if [ -L "$(DESTDIR)$(BINDIR)/rtk" ]; then \
     case "$$(readlink "$(DESTDIR)$(BINDIR)/rtk")" in \
-        "$(LIBEXECDIR)/rtk"|*/anolisa/tokenless/rtk|*/libexec/tokenless/rtk) \
+        "$(LIBEXECDIR)/rtk"|*/anolisa/tokenless/rtk|*/libexec/tokenless/rtk|*/anolisa/libexec/tokenless/rtk) \
             rm -f "$(DESTDIR)$(BINDIR)/rtk" ;; \
     esac; \
 fi

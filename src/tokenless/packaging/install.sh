@@ -174,8 +174,10 @@ remove_stale_helpers() {
         [ -L "$root$BINDIR/$helper" ] || continue
         link="$(readlink "$root$BINDIR/$helper")" || continue
         case "$helper:$link" in
-            "rtk:$LIBEXECDIR/rtk"|rtk:*/anolisa/tokenless/rtk|rtk:*/libexec/tokenless/rtk|\
-            toon:*/anolisa/tokenless/toon|toon:*/anolisa/libexec/tokenless/toon) ;;
+            "$helper:$LIBEXECDIR/$helper"|\
+            "$helper":*/anolisa/tokenless/"$helper"|\
+            "$helper":*/libexec/tokenless/"$helper"|\
+            "$helper":*/anolisa/libexec/tokenless/"$helper") ;;
             *) continue ;;
         esac
         # A link can point to the managed layout even when LIBEXECDIR differs.
