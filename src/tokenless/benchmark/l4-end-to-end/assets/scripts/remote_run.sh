@@ -142,6 +142,8 @@ PY
 INSTANCE_IDS=$(grep '[^[:space:]]' "$L4_INSTANCE_LIST" | tr -d '\r' | paste -sd,)
 INSTANCE_COUNT=$(grep -c '[^[:space:]]' "$L4_INSTANCE_LIST")
 [ "$INSTANCE_COUNT" -gt 0 ] || die "instance list is empty"
+duplicate_ids=$(printf '%s\n' "$INSTANCE_IDS" | tr ',' '\n' | LC_ALL=C sort | LC_ALL=C uniq -d)
+[ -z "$duplicate_ids" ] || die "duplicate instance IDs: $duplicate_ids"
 
 # A missing prompt is not an error to openclaw: build_openclaw_prompt calls the
 # soft loader, logs PER_CASE_PROMPT_SKIPPED and falls back to the generic prompt.
