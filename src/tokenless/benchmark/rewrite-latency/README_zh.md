@@ -49,7 +49,7 @@ python3 benchmark/rewrite-latency/bench.py \
 Git 和复合命令样本必须替换参数；当前版本的 `find`、`grep`、不支持的命令和空输入
 必须透传。v0.9.1 必须改写 grep 样本；不能将其改为透传带来的耗时变化归因于改写
 性能。find 和 grep 输入分别与原报告的直接 Core 输入和完整 Hook 输入一致。
-异常退出、stderr、格式错误的响应、参数丢失或改写结果变化都会使基准失败。
+异常退出、stderr、格式错误的响应、参数丢失、RTK 启动器错误或改写结果变化都会使基准失败。
 比较改写结果时，只归一化运行时路径、执行凭据 ID、入口对应的调用 ID，以及独立
 `rtk` 与 `tokenless rtk` 启动方式。
 

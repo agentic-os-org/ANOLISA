@@ -61,6 +61,58 @@ def hook_payload(request: dict, cwd: Path) -> dict:
     }
 
 
+def validate_rewrite(command: str, original: str) -> None:
+    """Check the fixed benchmark commands without executing shell output."""
+    try:
+        _check_stages(command, original)
+    except ValueError as exc:
+        raise ValueError(f"{exc}: {command!r}") from exc
+
+
+def _check_stages(command: str, original: str) -> None:
+    words = shlex.split(command)
+    # Each git/ls segment gets its own launcher and attribution variables.
+    # The legacy grep case can keep its input stage native.
+    for part in re.split(r" (&&|\|) ", original):
+        if part in ("&&", "|"):
+            if words[:1] != [part]:
+                raise ValueError("rewrite changed the command separator")
+            words.pop(0)
+            continue
+        payload = shlex.split(part)
+        if not payload:
+            raise ValueError("empty requested command")
+        native_stage = payload[0] == "cat" and words[:1] == payload[:1]
+        if not native_stage:
+            if words[:1] == ["env"]:
+                words.pop(0)
+            while words and words[0].startswith(
+                # Keep in sync with the POSIX launcher in tokenless-runtime/src/entry.rs.
+                (
+                    "TOKENLESS_AGENT_ID=",
+                    "TOKENLESS_SESSION_ID=",
+                    "TOKENLESS_TOOL_USE_ID=",
+                    "TOKENLESS_DATA_DIR=",
+                    "TOKENLESS_RTK_RUN_ID=",
+                    "TOKENLESS_RTK_ORDINAL=",
+                )
+            ):
+                words.pop(0)
+            launcher = Path(words.pop(0)).name if words else ""
+            if launcher == "tokenless" and words[:1] == ["rtk"]:
+                words.pop(0)
+            elif launcher != "rtk":
+                raise ValueError("rewrite missing RTK launcher")
+            if payload[0] == "cat":
+                # RTK exposes a rewritten cat stage as read.
+                payload[0] = "read"
+        if words[: len(payload)] != payload:
+            raise ValueError("rewrite changed the requested command")
+        del words[: len(payload)]
+    if words:
+        raise ValueError("rewrite added unexpected arguments")
+
+
 def validate_response(layer: str, raw: str, request: dict, expected: str) -> str:
     """Reject fail-open hooks and protocol errors masquerading as fast rewrites."""
     value = json.loads(raw)
@@ -95,12 +147,12 @@ def validate_response(layer: str, raw: str, request: dict, expected: str) -> str
     if not isinstance(command, str):
         raise ValueError("command is not a string")
     if expected == "replace_arguments":
-        if (
-            not command
-            or command == original["command"]
-            or not any(Path(token).name == "rtk" for token in shlex.split(command))
-        ):
-            raise ValueError("rewrite was not applied")
+        try:
+            validate_rewrite(command, original["command"])
+        except ValueError as exc:
+            raise ValueError(
+                f"{layer} rewrite of {original['command']!r}: {exc}"
+            ) from exc
     elif arguments != original:
         raise ValueError("passthrough changed the original arguments")
     return command
@@ -291,14 +343,17 @@ def benchmark(
                         f"{label}/{name}/{layer}: "
                         f"exit {result.returncode}: {result.stderr}"
                     )
-                if layer == "rtk_cli":
-                    rewritten = result.stdout.strip()
-                    if not rewritten or rewritten == command:
-                        raise ValueError(f"{label}/{name}: RTK did not rewrite")
-                else:
-                    rewritten = validate_response(
-                        layer, result.stdout, request, expected
-                    )
+                try:
+                    if layer == "rtk_cli":
+                        rewritten = result.stdout.strip()
+                        validate_rewrite(rewritten, command)
+                    else:
+                        rewritten = validate_response(
+                            layer, result.stdout, request, expected
+                        )
+                except ValueError as exc:
+                    raise ValueError(f"{label}/{name}/{layer}: {exc}") from exc
+                if layer != "rtk_cli":
                     rewritten = normalize_command(rewritten, plugin, state)
                     # The correlation IDs differ only by entrypoint; compare
                     # the actual rewritten command across layers and builds.
