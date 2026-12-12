@@ -30,9 +30,9 @@
 
 /// Strip ANSI SGR (colour and style) sequences from a terminal capture.
 ///
-/// Matches `ESC [` followed by parameter bytes and a final `m`. An
-/// unterminated or non-SGR sequence is left in place — this function removes
-/// only what it positively recognizes.
+/// Matches `ESC [` followed by SGR parameter bytes (digits, `;`, `:`)
+/// and a final `m`. An unterminated or non-SGR sequence is left in
+/// place — this function removes only what it positively recognizes.
 pub fn clean_terminal(text: &str) -> String {
     if !text.contains('\x1b') {
         return text.to_string();
@@ -54,13 +54,17 @@ pub fn clean_terminal(text: &str) -> String {
 }
 
 /// Byte length of the SGR sequence at the start of `s`, or `None` when `s`
-/// does not begin with one. Parameter bytes are digits and `;`, per ECMA-48
-/// SGR; anything else disqualifies the sequence so it stays verbatim.
+/// does not begin with one. Parameter bytes are digits, `;` and the ECMA-48
+/// sub-parameter separator `:` (ITU-T T.416 colour forms such as
+/// `ESC [ 38:2::255:0:0 m` and styled underlines such as `ESC [ 4:3 m`).
+/// Anything else, including the private markers `<=>?` that turn `m` into a
+/// non-SGR control (`ESC [ > 4 ; 2 m` sets xterm key modifiers), disqualifies
+/// the sequence so it stays verbatim.
 fn sgr_sequence_len(s: &str) -> Option<usize> {
     let body = s.strip_prefix("\x1b[")?;
     let params = body
         .bytes()
-        .take_while(|b| b.is_ascii_digit() || *b == b';')
+        .take_while(|b| matches!(b, b'0'..=b'9' | b';' | b':'))
         .count();
     (body.as_bytes().get(params) == Some(&b'm')).then_some(2 + params + 1)
 }

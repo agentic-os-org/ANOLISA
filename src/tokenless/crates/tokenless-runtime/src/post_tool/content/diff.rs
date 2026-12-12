@@ -35,6 +35,8 @@ const GIT_OTHER_PREAMBLE_HEADERS: &[&str] = &[
 ];
 
 /// Skips leading ANSI SGR (`ESC [ ... m`) sequences so colored diff headers match.
+/// Deliberately `;`-only: Git's own framing is always `;`-form, so a literal
+/// colon-form sequence in file content must not be treated as framing.
 pub(super) fn strip_leading_sgr(mut line: &str) -> &str {
     while let Some(body) = line.strip_prefix("\x1b[") {
         let params = body
