@@ -155,6 +155,11 @@ $(AGENTSCOPE_PACKAGE_DIR)/pyproject.toml: \
 	@echo "==> Generating agentscope/pyproject.toml (version=$(VERSION))..."
 	sed 's/@VERSION@/$(VERSION)/g' $< > $@
 
+.PHONY: test-selective-claw
+test-selective-claw:
+	cd plugins/selective-claw && npm ci --ignore-scripts --no-audit --no-fund
+	cd plugins/selective-claw && npm test
+
 # Build the tokenless OpenClaw plugin (TypeScript -> dist/index.js).
 # Produces $(OPENCLAW_PLUGIN_SRC_DIR)/dist/index.js, which install-adapter-resources
 # then copies into $(SHARE_DIR)/openclaw/dist/index.js. This file is referenced by
@@ -430,7 +435,7 @@ test-hook-parity:
 # Under `make -j` the suite must not run beside the two plugin builds whose
 # directories it rewrites through its own recursive make; test-npm-package
 # declares them as prerequisites for exactly that reason.
-test-adapters: build-openclaw-plugin build-dsh-plugin test-npm-package
+test-adapters: build-openclaw-plugin build-dsh-plugin test-npm-package test-selective-claw
 	@echo "==> Testing adapter installers and lifecycle suites..."
 	cargo build --locked -p tokenless-cli
 	python3 tests/run-parallel.py -- \

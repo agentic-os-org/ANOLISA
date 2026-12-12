@@ -588,6 +588,10 @@ this plugin does not enforce a host-wide request limit.
 
 #### Selective-Claw archive write failures
 
+If schema migration fails during activation, Selective-Claw closes the
+archive and propagates the original error. It registers neither the context
+engine nor the recall tool.
+
 Selective-Claw groups the message inserts of each bootstrap or history-reconciliation
 batch in one SQLite savepoint. A failed batch rolls back its inserts and propagates
 the original error, so an empty archive remains eligible for the initial import.
