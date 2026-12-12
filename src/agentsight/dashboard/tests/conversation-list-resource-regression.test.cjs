@@ -370,6 +370,37 @@ test('conversation list: TraceSubTable key includes endNs and resets rows/panels
   assert.equal(sub.driver.slots[5].value, null);
 });
 
+test('committed interruption counts ignore a resolve from a previous query', async () => {
+  const { driver, calls, page, resolveQuery } = createConversationListHarness('agent=agent');
+  const count = { total: 1, by_severity: { high: 1 }, types: [] };
+  const info = { session_id: 's', conversation_id: 'c', severity: 'high', interruption_type: 'loop' };
+  const session = {
+    session_id: 's', agent_name: 'agent', conversation_count: 1, first_seen_ns: 1, last_seen_ns: 2,
+    total_input_tokens: 1, total_output_tokens: 1, model: 'm',
+  };
+  const data = { sessions: [session], interruptionCount: count, sessionCounts: [{ ...count, session_id: 's' }],
+    convCounts: [{ ...count, session_id: 's', conversation_id: 'c' }] };
+  const render = () => driver.render(page.ConversationList);
+  for (const effect of render().effects) effect();
+  calls.fetchAgentNames[0].resolve(['agent', 'other']);
+  resolveQuery(0, data);
+  await settle();
+  const oldResolve = render().callbacks[0];
+  driver.slots[4].setter('other');
+  driver.slots[19].setter('s');
+  const sub = collectElements(render().element, n => n.type?.name === 'TraceSubTable')[0];
+  assert.equal(sub.props.agent, 'agent', 'unsubmitted edits must leave the panel filter intact');
+  const pending = render().callbacks[4]();
+  resolveQuery(1, data);
+  await pending;
+  oldResolve(info);
+  const totals = () => [driver.slots[14].value.total, driver.slots[16].value.get('s')?.total ?? 0,
+    driver.slots[17].value.get('s\u0000c')?.total ?? 0];
+  assert.deepEqual(totals(), [1, 1, 1]);
+  render().callbacks[0](info);
+  assert.deepEqual(totals(), [0, 0, 0]);
+});
+
 test('conversation list: canonicalizes agent case-insensitively and guards handleResolvedEvent from NaN', async () => {
   const { driver, calls, page, resolveQuery } = createConversationListHarness('agent=qoder');
   const sev = { critical: 0, high: 2, medium: 0, low: 0 };

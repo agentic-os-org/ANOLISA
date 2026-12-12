@@ -88,12 +88,13 @@ interface TraceSubTableProps {
   conversationInterruptionCounts: Map<string, ConversationInterruptionCount>;
   startNs?: number;
   endNs?: number;
+  agent?: string;
   onResolvedEvent?: (info: ResolvedEventInfo) => void;
 }
 
 const PAGE_SIZE = 10;
 
-const TraceSubTable: React.FC<TraceSubTableProps> = ({ sessionId, detailsId, conversationInterruptionCounts, startNs, endNs, onResolvedEvent }) => {
+const TraceSubTable: React.FC<TraceSubTableProps> = ({ sessionId, detailsId, conversationInterruptionCounts, startNs, endNs, agent, onResolvedEvent }) => {
   const { t } = useI18n();
   const locale = useLocaleTag();
   const navigate = useNavigate();
@@ -411,6 +412,10 @@ const TraceSubTable: React.FC<TraceSubTableProps> = ({ sessionId, detailsId, con
               <td colSpan={10} className="px-4 lg:px-8 pb-3 pt-0">
                 <div className="border border-gray-200 rounded-lg overflow-hidden">
                   <InterruptionPanel
+                    key={agent}
+                    startNs={startNs}
+                    endNs={endNs}
+                    agent={agent}
                     sessionId={sessionId}
                     conversationId={tr.conversation_id}
                     onClose={() => setExpandedTracePanel(null)}
@@ -751,6 +756,8 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
   // Called when a single interruption event is resolved inside InterruptionPanel.
   // Decrements counts in all relevant state maps so badges update without re-query.
   const handleResolvedEvent = useCallback((info: ResolvedEventInfo) => {
+    // Each successful query commits a fresh range, even on an agent-only change.
+    if (committedRange.current !== queryRangeNs) return;
     // 1. Update overview card total + by_severity
     setInterruptionCount(prev => {
       if (!prev) return prev;
@@ -819,7 +826,7 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
         return next;
       });
     }
-  }, []);
+  }, [queryRangeNs]);
 
   // Sync filter state to URL so back-navigation restores it
   const syncParams = useCallback((sMs: number, eMs: number, agent: string) => {
@@ -900,7 +907,8 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
     ]);
       if (requestId !== loadRequestIdRef.current) return { ok: true, requestId };
       setSessions(sessData);
-      setQueryRangeNs([startNs, endNs]);
+      committedRange.current = [startNs, endNs];
+      setQueryRangeNs(committedRange.current);
       setQueriedAgent(agent ?? '');
       setTokenSeries(tsData.token_series);
       setModelSeries(tsData.model_series);
@@ -945,6 +953,7 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
 
   // Auto-load on mount: show all records for the default time range immediately
   const hasRestoredRef = React.useRef(false);
+  const committedRange = useRef(queryRangeNs);
   useEffect(() => {
     if (!hasRestoredRef.current) {
       hasRestoredRef.current = true;
@@ -1341,6 +1350,7 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
                             conversationInterruptionCounts={conversationInterruptionCounts}
                             startNs={queryRangeNs[0]}
                             endNs={queryRangeNs[1]}
+                            agent={queriedAgent}
                             onResolvedEvent={handleResolvedEvent}
                           />
                         )}
