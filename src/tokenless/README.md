@@ -67,13 +67,18 @@ and handwritten short `Makefile` routing. See
 [C/C++ compiler invocation output](../../docs/user-guide/en/tokenless/index.md#cc-compiler-invocation-output)
 for scope boundaries, output reconstruction, and validation limits.
 
+Recognized Terraform validation output reaching PostTool can share identical leading detail
+paragraphs without Stash, keeping each diagnostic's source location and context. See
+[Terraform validation output](../../docs/user-guide/en/tokenless/index.md#terraform-validation-output)
+for supported formats and how to expand references.
+
 ## Features
 
 | Capability | Savings indicator | Details |
 |---|---|---|
 | Schema compression | 47.3% on reference fixture | Compresses OpenAI Function Calling tool schemas |
 | Content-aware response compression | workload-dependent | Routes successful JSON through `JsonCompressor`; complete candidates retain all fields and empty values; those saving at least 15% take priority, while recoverable record arrays can be reduced to a 32-record base budget |
-| Build-log compression | workload-dependent | Cleans SGR colors and reduces retrievable routine progress in recognized Cargo, pytest, unittest/Django, npm/Jest, Vitest, pnpm, Go, Make/C, and generic command logs; pnpm also compacts recognized notification, dependency-list and decorative-bar layouts without recovery, retaining all task-relevant facts |
+| Build-log compression | workload-dependent | Cleans SGR colors and reduces retrievable routine progress in recognized Cargo, pytest, unittest/Django, npm/Jest, Vitest, pnpm, Go, Make/C, and generic command logs. It also compacts recognized pnpm notification, dependency-list and decorative-bar layouts and shares repeated Terraform detail paragraphs without recovery. |
 | Search path sharing | workload-dependent | Enabled by default: API search records and recognized native shell searches share consecutive paths; pure path lists from commands or APIs share a directory prefix, retaining every received path and byte. File reads skip the path-list strategy. Disable with `TOKENLESS_SEARCH_PATH_SHARING_ENABLED=0` or SDK `search_path_sharing_enabled=False` |
 | Git Diff compression | workload-dependent | Enabled by default; disable with `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` or SDK `diff_compression_enabled=False`; handles Git diffs (`git diff`, `git show`, `git log -p`, inline `git format-patch`) and bare unified `diff -u` / `diff -ru`. Stage 1 losslessly strips unambiguous outer framing ANSI without Stash (colored Git diffs with residual SGR after outer framing cleanup pass through intact); Stage 2 preserves all changed lines, reduces distant context per hunk, and provides original recovery. Stable whole-Agent token savings have not been established |
 | Mixed-content region compression | workload-dependent | Opt in with `TOKENLESS_MIXED_CONTENT_ENABLED=1`; recognizes explicitly bounded typed regions — fenced `json`/`csv`/`tsv` code blocks and bracket-balanced bare JSON documents — in tool outputs that are neither a whole structured document nor handled by another domain, and compresses each region with the same compressor and policy as the standalone route. Surrounding text stays byte-for-byte, a region the compressor rejects stays verbatim, and a JSON region that selects TOON has its fence label updated. Disabled by default |

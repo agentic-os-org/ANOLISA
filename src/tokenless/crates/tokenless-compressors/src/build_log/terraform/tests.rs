@@ -1,0 +1,198 @@
+use tokenless_ccr::RecoveryMethod;
+
+use crate::Recoverability;
+use crate::build_log::{BuildLogCompressor, BuildLogMode, BuildLogOperation};
+use crate::terminal_cleanup::clean_terminal;
+
+const DETAIL: &str = "An input variable with the name \"subnet_cidr\" has not been declared. This\nvariable can be declared with a variable \"subnet_cidr\" {} block.";
+const TITLE: &str = "Error: Reference to undeclared input variable";
+const FIRST_DETAIL: &str = "[same detail as Terraform diagnostic #1]";
+
+fn record(title: &str, line: usize, detail: &str) -> String {
+    format!(
+        "\n{title}\n\n  on network.tf line {line}, in output \"subnet{line}\":\n{line:>4}: output \"subnet{line}\" {{ value = var.subnet_cidr }}\n\n{detail}\n"
+    )
+}
+
+fn boxed(record: &str) -> String {
+    let mut boxed = String::from("\x1b[31m╷\x1b[0m\n");
+    for line in record.trim_matches('\n').lines() {
+        boxed.push('│');
+        if !line.is_empty() {
+            boxed.push(' ');
+            boxed.push_str(line);
+        }
+        boxed.push('\n');
+    }
+    boxed.push_str("\x1b[31m╵\x1b[0m\n");
+    boxed
+}
+
+fn compress(input: &str) -> super::super::BuildLogOutcome {
+    BuildLogCompressor.compress_with_options(
+        input,
+        None,
+        &RecoveryMethod::None,
+        BuildLogMode::DiagnosticFailure,
+    )
+}
+
+#[test]
+fn shares_detail_in_order_and_preserves_original_diagnostics() {
+    let other = record("Warning: A different diagnostic", 2, DETAIL);
+    let input = record(TITLE, 1, DETAIL) + &other + &record(TITLE, 3, DETAIL);
+    assert!(BuildLogCompressor::detect(&input));
+    let outcome = compress(&input);
+    assert_eq!(outcome.recoverability, Recoverability::Lossless);
+    assert!(outcome.stash_writes.is_empty());
+    assert_eq!(outcome.operations, [BuildLogOperation::Reduction]);
+    assert_eq!(
+        outcome.output,
+        record(TITLE, 1, DETAIL) + &other + &record(TITLE, 3, FIRST_DETAIL)
+    );
+    assert_eq!(compress(&outcome.output).output, outcome.output);
+}
+
+#[test]
+fn shares_details_in_colorized_boxes_without_losing_locations() {
+    let first = boxed(&record(TITLE, 1, DETAIL));
+    let second = boxed(&record(TITLE, 2, DETAIL));
+    let input = first + &second;
+    assert!(BuildLogCompressor::detect(&input));
+    let outcome = compress(&input);
+    assert_eq!(
+        outcome.operations,
+        [
+            BuildLogOperation::TerminalCleanup,
+            BuildLogOperation::Reduction
+        ]
+    );
+    assert_eq!(
+        outcome
+            .output
+            .replace(FIRST_DETAIL, &DETAIL.replace('\n', "\n│ ")),
+        clean_terminal(&input),
+    );
+}
+
+#[test]
+fn only_compacts_profitable_details() {
+    let short_title = "Error: Short detail";
+    let short_records = record(short_title, 3, "Nope.") + &record(short_title, 4, "Nope.");
+    let first = record(TITLE, 1, DETAIL);
+    let input = first.clone() + &record(TITLE, 2, DETAIL) + &short_records;
+    let outcome = compress(&input);
+    assert_eq!(outcome.operations, [BuildLogOperation::Reduction]);
+    assert_eq!(
+        outcome.output,
+        first + &record(TITLE, 2, FIRST_DETAIL) + &short_records
+    );
+}
+
+#[test]
+fn limits_rewrites_and_retains_remaining_diagnostics() {
+    use super::scope::{MAX_BYTES, MAX_EDITS};
+
+    let fixture = |line, detail| {
+        format!("\nError: Same detail\n\n  on m.tf line {line}:\n{line:>4}: x\n\n{detail}\n")
+    };
+    let input: String = (1..=MAX_EDITS + 14)
+        .map(|line| fixture(line, DETAIL))
+        .collect();
+    assert!(input.len() <= MAX_BYTES);
+    let outcome = compress(&input);
+    assert_eq!(outcome.operations, [BuildLogOperation::Reduction]);
+    assert_eq!(outcome.output.matches(FIRST_DETAIL).count(), MAX_EDITS);
+    assert!(
+        outcome
+            .output
+            .contains(&fixture(MAX_EDITS + 1, FIRST_DETAIL))
+    );
+    assert!(outcome.output.contains(&fixture(MAX_EDITS + 2, DETAIL)));
+    assert_eq!(outcome.output.replace(FIRST_DETAIL, DETAIL), input);
+    assert_eq!(compress(&outcome.output).output, outcome.output);
+}
+
+#[test]
+fn leaves_later_paragraphs_and_trailing_output_in_place() {
+    let first = record(
+        TITLE,
+        1,
+        &format!("{DETAIL}\n\nFirst diagnostic extra information."),
+    );
+    let suffix = "Second diagnostic extra information.\n\nTerraform exited with code 1.";
+    let input = first.clone() + &record(TITLE, 2, &format!("{DETAIL}\n\n{suffix}"));
+    let outcome = compress(&input);
+    assert_eq!(outcome.operations, [BuildLogOperation::Reduction]);
+    assert_eq!(
+        outcome.output,
+        first + &record(TITLE, 2, &format!("{FIRST_DETAIL}\n\n{suffix}"))
+    );
+    assert_eq!(outcome.output.replace(FIRST_DETAIL, DETAIL), input);
+}
+
+#[test]
+fn shares_warnings_with_resource_addresses_and_expression_values() {
+    let warning = |line| {
+        format!(
+            "\nWarning: Deprecated value\n\n  with terraform_data.sample_{line},\n  on main.tf.json line {line}:\n{line:>4}: \"input\": \"${{var.example}}\"\n    ├────────────────\n    │ var.example is {line}\n\n{DETAIL}\n"
+        )
+    };
+    let first = warning(1234);
+    let second = warning(1235);
+    for (input, marker_detail) in [
+        (first.clone() + &second, DETAIL.to_owned()),
+        (
+            boxed(&first) + &boxed(&second),
+            DETAIL.replace('\n', "\n│ "),
+        ),
+    ] {
+        assert!(BuildLogCompressor::detect(&input));
+        let outcome = BuildLogCompressor.compress_with_options(
+            &input,
+            None,
+            &RecoveryMethod::None,
+            BuildLogMode::Success,
+        );
+        assert!(outcome.operations.contains(&BuildLogOperation::Reduction));
+        assert_eq!(outcome.recoverability, Recoverability::Lossless);
+        assert!(outcome.stash_writes.is_empty());
+        assert_eq!(outcome.output.matches(FIRST_DETAIL).count(), 1);
+        assert_eq!(
+            outcome.output.replace(FIRST_DETAIL, &marker_detail),
+            clean_terminal(&input)
+        );
+    }
+}
+
+#[test]
+fn retains_distinct_or_incomplete_diagnostics() {
+    let first = record(TITLE, 1, DETAIL);
+    let different = first.clone() + &record(TITLE, 2, &format!("{DETAIL} Check the module input."));
+    assert_eq!(compress(&different).output, different);
+
+    let mixed = format!(
+        "provider initialization log\n{first}{}",
+        record(TITLE, 2, DETAIL)
+    );
+    assert!(!BuildLogCompressor::detect(&mixed));
+    assert_eq!(compress(&mixed).output, mixed);
+
+    let complete = boxed(&first);
+    let partial = boxed(&record(TITLE, 2, DETAIL));
+    let incomplete = complete + partial.split('╵').next().expect("box has a body");
+    assert!(!BuildLogCompressor::detect(&incomplete));
+}
+
+#[test]
+fn preserves_crlf_between_diagnostics() {
+    let input = (record(TITLE, 1, DETAIL) + &record(TITLE, 2, DETAIL)).replace('\n', "\r\n");
+    let outcome = compress(&input);
+    assert_eq!(outcome.operations, [BuildLogOperation::Reduction]);
+    assert_eq!(
+        outcome
+            .output
+            .replace(FIRST_DETAIL, &DETAIL.replace('\n', "\r\n")),
+        input,
+    );
+}

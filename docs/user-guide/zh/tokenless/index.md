@@ -389,6 +389,7 @@ Python SDK 分为两层。`anolisa-tokenless` 包开放通用 `TokenlessSdk`、�
 | Content-aware 响应压缩 | 成功的或携带 `exit_code` 的失败 PostTool JSON 路由给 `JsonCompressor`；已识别的成功或携带 `exit_code` 失败构建/测试/包安装输出路由给 `BuildLogCompressor`，用于 SGR 清理、无需恢复的 pnpm、Maven、Gradle、CTest、CMake/Ninja 与 C/C++ 编译命令行布局压紧和可恢复进度缩减（错误状态启用 `DiagnosticFailure` 模式）；CSV/TSV 路由给 `TabularCompressor`；支持的搜索列表交给 `SearchResultsCompressor`；标准英文 `git status` 命令输出由 `VcsStatusCompressor` 无需恢复地无损压紧；HTML 页面、Git Diff 与浏览器无障碍快照由各自领域处理（HTML 与浏览器快照排除错误状态），完整原文经 Stash 可取回；只接受端到端更小的结果 | 其他内容域透传；未携带 `exit_code` 的 Tool Error 同样透传，仅在宿主显式传入 `exit_code` 时才进入 Level E1 硬退出/短错误透传或经 `FactInvariantGuard` 守卫的 Level E2 压缩（任一类别超过 256 锚点或丢失诊断事实即回滚）；可恢复缩减需要受 Marker 授权的 Framework 恢复或受支持的 Marker 命令路径 |
 | 搜索路径共享 | 在带行号的 API 搜索记录（含 Claude 原生 Grep）及已识别的原生 Shell 搜索中共享连续路径，或在命令与 API 的纯路径列表中共享目录前缀；保留全部已收到记录 | 默认开启；要求文本替换和更小的字节可逆视图；文件读取跳过路径列表策略 |
 | TOON 编码 | 编码 JSON；估算 Token 没有下降时保留 JSON 输入 | 宿主支持文本替换时替换原文；无替换能力的宿主透传 |
+| Terraform 诊断压缩 | 共享可识别的 Terraform 校验输出中完全相同的首段说明。 | 适用于符合条件的完整源码诊断流。参见 [Terraform 校验输出](#terraform-校验输出)。 |
 | 命令重写 | 有匹配规则时使用 RTK 改写，再向框架提交通过 `tokenless rtk` 执行的 Shell 输入 | 当宿主的 `post_tool_replacement` 能力允许时，已识别的构建/测试命令（默认 `full_retrievable`）以及直接或经内置 Wrapper 调用的 `find`、`head`、`tail`、`grep`、`rg`（`full_retrievable` 或 `lossless_only`）使整条命令保持原生形式；声明为 `none` 时关闭上述豁免并恢复 RTK 改写（仅关闭搜索路径共享不会恢复改写）；RTK 自定义 Wrapper 前缀不在此保护范围 |
 | Tool Ready | 旧版调用前能力，用于检查声明的二进制、版本、配置、权限和可选依赖 | 已硬关闭；不会检查、修复或阻断工具调用 |
 | Stash | 保存因字符串、数组、深度或 Schema 描述截断而省略的内容、Record Reduction 背后的完整原始数组，被省略的 Build Log 进度区间 | 默认 TTL 一小时、最多 10,000 个有效条目；JSON 字段名称和空值本身不会触发 Stash 写入 |
@@ -601,6 +602,12 @@ SGR 颜色清理后逐字还原串行 `Start`/结果成对行（`SP`、`SK`、`S
 SGR 控制字符、位于 Markdown 代码围栏内，或无法同时减少字符数与估算 token 数的输出均保持原样；
 若没有可应用的 CTest 布局编辑，带命令或退出码锚点的日志在 Stash 与恢复通道可用时仍可使用既有的
 `retrievable` 通用进度缩减。除非宿主显式传入 `exit_code`（进入 Level E1 透传或经事实守卫的 Level E2 压缩），否则 `Tool Error` 继续保持原文；PreTool RTK 命令改写行为不变。
+
+### Terraform 校验输出
+
+对于可识别且定位到 `.tf` 或 `.tf.json` 的 Terraform 诊断，PostTool 可以共享完全相同的首段说明，支持默认框线输出和 `terraform validate -no-color`。每条诊断仍在原位显示严重级别、标题、资源地址（如有）、文件、行号、源码摘录、表达式取值及后续段落。展开 `[same detail as Terraform diagnostic #1]` 时，从输出顶部开始将每条错误和警告依次编号，从 1 起算，再复制指定诊断的首段说明。操作为 `build_log_reduction`（`lossless`），无需恢复通道或 Stash。仅含警告、退出码为 0 的输出也可压缩。命令失败时，宿主须传入 `exit_code`。
+
+输入须以完整的 Terraform 诊断开头。不完整或混用格式的诊断流、框线诊断之外未加框的文本，以及超过 64 KiB 的输入均跳过此压缩。纯文本说明末尾以空行隔开的后续输出保持原位。每份输入最多应用 256 次同时节省字符和估算 token 的替换。
 
 ### CMake 与 Ninja 构建输出
 
