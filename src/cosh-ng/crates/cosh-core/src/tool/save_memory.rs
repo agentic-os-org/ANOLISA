@@ -1,7 +1,9 @@
 //! Persistent project or user memory stored in context files.
 
-use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::{File, OpenOptions, Permissions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
 
 use async_trait::async_trait;
 use fs2::FileExt;
@@ -91,34 +93,80 @@ enum SaveOutcome {
     AlreadyExists,
 }
 
-fn update_memory_file(path: &std::path::Path, entry: &str) -> Result<SaveOutcome, String> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
-        .map_err(|error| format!("Failed to open {}: {error}", path.display()))?;
-    file.lock_exclusive()
-        .map_err(|error| format!("Failed to lock {}: {error}", path.display()))?;
+fn update_memory_file(path: &Path, entry: &str) -> Result<SaveOutcome, String> {
+    let parent = path.parent().ok_or("Missing context directory")?;
+    // A lock on CONTEXT.md would stay with the old inode after replacement.
+    // Lock its directory before opening the current generation, through sync.
+    let directory = File::open(parent)
+        .map_err(|error| format!("Failed to open {}: {error}", parent.display()))?;
+    directory
+        .lock_exclusive()
+        .map_err(|error| format!("Failed to lock {}: {error}", parent.display()))?;
 
-    let mut existing = String::new();
-    file.read_to_string(&mut existing)
-        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    let (existing, permissions) = read_for_update(path)?;
     if existing.lines().any(|line| line.trim() == entry) {
         return Ok(SaveOutcome::AlreadyExists);
     }
 
     let updated = add_memory(&existing, entry);
-    file.seek(SeekFrom::Start(0))
-        .map_err(|error| format!("Failed to seek {}: {error}", path.display()))?;
-    file.set_len(0)
-        .map_err(|error| format!("Failed to truncate {}: {error}", path.display()))?;
-    file.write_all(updated.as_bytes())
+    let mut staged = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("Failed to stage {}: {error}", path.display()))?;
+    staged
+        .write_all(updated.as_bytes())
         .map_err(|error| format!("Failed to write {}: {error}", path.display()))?;
-    file.sync_data()
-        .map_err(|error| format!("Failed to sync {}: {error}", path.display()))?;
+    if let Some(mode) = permissions {
+        staged.as_file().set_permissions(mode).map_err(|error| {
+            format!(
+                "Failed to preserve permissions on {}: {error}",
+                path.display()
+            )
+        })?;
+    }
+    staged
+        .as_file()
+        .sync_all()
+        .map_err(|error| format!("Failed to sync staged {}: {error}", path.display()))?;
+    staged
+        .persist(path)
+        .map_err(|error| format!("Failed to replace {}: {error}", path.display()))?;
+    directory.sync_all().map_err(|error| {
+        format!(
+            "Saved memory to {}, but directory sync failed and durability is uncertain: {error}",
+            path.display()
+        )
+    })?;
     Ok(SaveOutcome::Saved)
+}
+
+fn read_for_update(path: &Path) -> Result<(String, Option<Permissions>), String> {
+    // Require the same write access as an in-place update. A missing file
+    // stays absent until the staged copy is complete.
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok((String::new(), None)),
+        Err(error) => return Err(format!("Failed to open {}: {error}", path.display())),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("Failed to inspect {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if metadata.nlink() != 1 {
+        return Err(format!(
+            "Cannot replace {} with multiple hard links",
+            path.display()
+        ));
+    }
+    let mut existing = String::new();
+    file.read_to_string(&mut existing)
+        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    Ok((existing, Some(metadata.permissions())))
 }
 
 fn add_memory(existing: &str, entry: &str) -> String {
@@ -171,7 +219,6 @@ fn normalize_fact(fact: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     fn context(dir: &Path) -> ToolContext {
         ToolContext::new(dir.to_path_buf(), "test".to_string(), dir.to_path_buf())
@@ -231,6 +278,44 @@ mod tests {
         for index in 0..8 {
             assert!(content.contains(&format!("- concurrent fact {index}")));
         }
+    }
+
+    #[test]
+    fn replacement_keeps_mode_and_open_readers_see_the_original() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("CONTEXT.md");
+        std::fs::write(&path, "project rules\n").unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
+        let mut reader = File::open(&path).unwrap();
+        update_memory_file(&path, "- fact").unwrap();
+
+        let mut prior = String::new();
+        reader.read_to_string(&mut prior).unwrap();
+        assert_eq!(prior, "project rules\n");
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o640);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "project rules\n\n## Saved Memories\n- fact\n"
+        );
+    }
+
+    #[test]
+    fn refuses_to_split_hard_linked_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("CONTEXT.md");
+        let alias = dir.path().join("shared");
+        std::fs::write(&path, "project rules").unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+
+        let error = update_memory_file(&path, "- fact").err().unwrap();
+        assert!(error.contains("hard links"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "project rules");
+        assert_eq!(
+            path.metadata().unwrap().ino(),
+            alias.metadata().unwrap().ino()
+        );
     }
 
     #[test]
