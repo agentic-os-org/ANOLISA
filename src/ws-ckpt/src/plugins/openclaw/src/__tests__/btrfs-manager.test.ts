@@ -395,6 +395,23 @@ describe("BtrfsManager with mocked executor", () => {
     expect(list[0].snapshot).toBe("s1");
   });
 
+  it("preserves snapshot flags and prefers nested false over legacy true", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok(JSON.stringify([
+      { id: "daily", missing: true, meta: { missing: false, pinned: true } },
+      { id: "brief", detail: "summary", meta: { missing: true, pinned: false } },
+      { id: "legacy", missing: true, pinned: true },
+      { id: "unknown", pinned: "false" },
+    ])));
+    await mgr.initialize("/ws");
+    const list = await mgr.listCheckpoints();
+    expect(list.map(({ missing, pinned }) => [missing, pinned])).toEqual([
+      [false, true], [true, false], [true, true], [undefined, undefined],
+    ]);
+  });
+
   it("listCheckpoints preserves summary markers", async () => {
     const mgr = new BtrfsManager(cfg);
     const exec = (mgr as any).executor;
