@@ -59,7 +59,7 @@ measurements exist. Timing descriptions retain their actual measurement bases.
 Optional model-result directories contain `plan.json` and `stats.json` generated
 by the evaluator. Only matching layer, row, product, mode and both original-input
 and processed-output hashes are attached. A score for the same name but different input is not reused.
-Declared input/output hashes must match any available actual text. A model result
+Declared input/output hashes must match any available actual text. Rows in `stats.json` may omit `original`/`compressed` hashes, but any non-null value must be a 64-character lowercase-hex SHA-256 digest and any declared plan hash must not be contradicted by `stats.json` (including explicit `null`); otherwise the CLI exits with status 2 before writing reports, reporting only the score directory and row ordinals and field name without paths or raw hashes. When `plan.json` itself omits or sets `compressed` to `null`, a valid or `null` stats `compressed` value stays on the non-fatal unbound path. A model result
 for L3 must carry the same `source_run` in both plan and stats: SHA-256 of the
 UTF-8 `json.dumps(report_document, sort_keys=True, ensure_ascii=False)` text.
 Missing provenance remains unmeasured, including single-source imports;
