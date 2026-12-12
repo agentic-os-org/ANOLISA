@@ -263,7 +263,7 @@ export function parseSchedulesUpdate(value: string, current: string[]): ParseRes
     subVal = subVal.slice(1, -1);
   }
 
-  const result = [...current];
+  const result = [...new Set(current)];
   if (subAction === "add") {
     const normalized = trimCronPadding(subVal);
     if (!normalized) return { error: "add requires a cron expression" };
@@ -293,7 +293,7 @@ export function parseSchedulesUpdate(value: string, current: string[]): ParseRes
         }
         normalizedList.push(trimCronPadding(e));
       }
-      return { schedules: normalizedList };
+      return { schedules: [...new Set(normalizedList)] };
     } catch {
       return { error: "set requires a JSON array, e.g. '[\"0 * * * *\"]'" };
     }

@@ -217,7 +217,7 @@ def parse_schedules_update(value: str, current: List[str]) -> tuple[Optional[Lis
     if len(sub_val) >= 2 and sub_val[0] == sub_val[-1] and sub_val[0] in ('"', "'"):
         sub_val = sub_val[1:-1]
 
-    result = list(current)
+    result = list(dict.fromkeys(current))
     if sub_action == "add":
         normalized = _trim_cron_padding(sub_val)
         if not normalized:
@@ -248,7 +248,7 @@ def parse_schedules_update(value: str, current: List[str]) -> tuple[Optional[Lis
                 if not validate_cron_expr(e):
                     return None, f'Invalid cron expression in array: "{e}"'
                 normalized_list.append(_trim_cron_padding(e))
-            result = normalized_list
+            result = list(dict.fromkeys(normalized_list))
         except (ValueError, _json.JSONDecodeError):
             return None, "set requires a JSON array, e.g. '[\"0 * * * *\"]'"
     else:
