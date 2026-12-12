@@ -6,7 +6,10 @@ const test = require('node:test');
 // Exercise the compiled cards through the handles used by the page's Save
 // button. Delay only configuration I/O; keep state and effect dependencies.
 async function card(kind, { refreshStatus, persistLimit } = {}) {
-  const states = [], effects = [], callbacks = [], pending = [], submitted = [];
+  const pending = [], submitted = [];
+  const storageHooks = { states: [], effects: [], callbacks: [] };
+  const pageHooks = { states: [], effects: [], callbacks: [] };
+  let states, effects, callbacks;
   let stateIndex, effectIndex, callbackIndex, renderCard;
   let resolveLoad, rejectLoad;
   let reads = 0;
@@ -16,10 +19,16 @@ async function card(kind, { refreshStatus, persistLimit } = {}) {
   const react = {
     forwardRef(render) { renderCard = () => render({}, ref); return renderCard; },
     useImperativeHandle(handle, create) { handle.current = create(); },
+    useRef(initial) {
+      const index = stateIndex++;
+      if (!(index in states)) states[index] = { current: initial };
+      return states[index];
+    },
     useState(initial) {
       const index = stateIndex++;
-      if (!(index in states)) states[index] = initial;
-      return [states[index], (value) => { states[index] = typeof value === 'function' ? value(states[index]) : value; }];
+      const slots = states;
+      if (!(index in slots)) slots[index] = initial;
+      return [slots[index], (value) => { slots[index] = typeof value === 'function' ? value(slots[index]) : value; }];
     },
     useEffect(callback, deps) {
       const index = effectIndex++;
@@ -34,16 +43,18 @@ async function card(kind, { refreshStatus, persistLimit } = {}) {
       return callbacks[index].callback;
     },
   };
-  runInNewContext(readFileSync(kind === 'storage'
+  const exports = {};
+  const ModelCard = () => null;
+  runInNewContext(readFileSync(kind !== 'llm'
     ? process.env.AGENTSIGHT_SETTINGS_PAGE_BUILD : process.env.AGENTSIGHT_LLM_CONFIG_BUILD, 'utf8'), {
-    exports: {},
+    exports,
     require(name) {
       if (name === 'react') return react;
       if (name === 'react/jsx-runtime') return {
         jsx: (type, props) => ({ type, props }), jsxs: (type, props) => ({ type, props }),
       };
       if (name === '../i18n') return { useI18n: () => ({ t }) };
-      if (name === '../components/OptimizationSettings') return { LlmConfigForm: () => null };
+      if (name === '../components/OptimizationSettings') return { LlmConfigForm: ModelCard };
       if (name === '../utils/apiClient') return {
         fetchStorageStatus: () => reads++ === 0 ? loaded
           : refreshStatus ? refreshStatus() : Promise.resolve({ total_physical_bytes: 1024 }),
@@ -54,8 +65,24 @@ async function card(kind, { refreshStatus, persistLimit } = {}) {
       throw new Error(`Unexpected card dependency: ${name}`);
     },
   });
-  function render() {
+  function beginRender(hooks) {
+    ({ states, effects, callbacks } = hooks);
     stateIndex = effectIndex = callbackIndex = 0;
+  }
+  function render() {
+    if (kind === 'page') {
+      beginRender(pageHooks);
+      const page = exports.SettingsPage();
+      beginRender(storageHooks);
+      const storage = nodes(page).find((node) => node.type === renderCard);
+      storage.props.children = renderCard();
+      storage.props.ref.current = ref.current;
+      nodes(page).find((node) => node.type === ModelCard).props.ref.current = {
+        save: async () => true,
+      };
+      return page;
+    }
+    beginRender(storageHooks);
     return renderCard();
   }
   async function settle() {
@@ -79,9 +106,24 @@ async function card(kind, { refreshStatus, persistLimit } = {}) {
     async fail() { rejectLoad('configuration unavailable'); await settle(); },
     async save() { render(); const result = await ref.current.save(); await settle(); return result; },
     input(value) {
-      nodes(render()).find((node) => node.props?.id === 'storage-limit-mb')
-        .props.onChange({ target: { value } });
+      const page = render();
+      const input = nodes(page).find((node) => node.props?.id === 'storage-limit-mb');
+      const event = { target: { value } };
+      if (kind === 'page') {
+        for (const ancestor of nodes(page).filter((node) => node !== input && nodes(node).includes(input))) {
+          ancestor.props?.onChangeCapture?.(event);
+        }
+      }
+      input.props.onChange(event);
     },
+    clickSave() {
+      const button = nodes(render()).find((node) => node.type === 'button'
+        && node.props.children === 'comp.settings.save');
+      assert.ok(button);
+      button.props.onClick();
+    },
+    value: () => nodes(render()).find((node) => node.props?.id === 'storage-limit-mb').props.value,
+    settle,
     text: () => JSON.stringify(render()),
   };
 }
@@ -160,4 +202,32 @@ test('storage: a rejected configuration write remains a failed save', async () =
   assert.equal(await form.save(), false);
   assert.equal(reads, 0);
   assert.match(form.text(), /configuration read-only/);
+});
+
+test('settings: a completed write does not confirm an edit made while saving', async () => {
+  let completeWrite;
+  const write = new Promise((resolve) => { completeWrite = resolve; });
+  const page = await card('page', { persistLimit: () => write });
+  await page.load({ max_total_size_mb: 512, total_physical_bytes: 1024 });
+  page.input('128');
+  page.clickSave();
+  assert.match(page.text(), /comp\.settings\.saving/);
+  page.input('256');
+  completeWrite();
+  await page.settle();
+  assert.deepEqual(page.submitted, [128]);
+  assert.equal(page.value(), '256');
+  assert.doesNotMatch(page.text(), /comp\.settings\.(saved|saving)/);
+});
+
+test('settings: a new edit clears a successful save message', async () => {
+  const page = await card('page');
+  await page.load({ max_total_size_mb: 512, total_physical_bytes: 1024 });
+  page.input('128');
+  page.clickSave();
+  await page.settle();
+  assert.match(page.text(), /comp\.settings\.saved/);
+  page.input('300');
+  assert.equal(page.value(), '300');
+  assert.doesNotMatch(page.text(), /comp\.settings\.saved/);
 });
