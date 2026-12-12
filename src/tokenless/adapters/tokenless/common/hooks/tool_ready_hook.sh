@@ -211,13 +211,27 @@ log_v "Phase 1: $TOOL_NAME → $SPEC_KEY found in spec dict"
 
 normalize_deps() {
   local array="$1"
-  echo "$array" | jq -c '[.[] | if type == "string" then
-    (if (test(">=") or test("[^<]<[^=]") or test("=")) then
-      {binary: (capture("^(?<b>[^>=<]+)") | .b), version: (match("[>=<]+[0-9.]+").string), package: (capture("^(?<b>[^>=<]+)") | .b), manager: "auto"}
+  local result
+  if ! result=$(printf '%s\n' "$array" | jq -c '[.[] |
+    if type == "string" then
+      if test("[>=<]") then
+        (gsub("[[:space:]]"; "") | capture("^(?<bn>[^>=<]+)(?<vc>[>=<]+v?[0-9]+(?:\\.[0-9]+)*)") // null) as $m |
+        if $m != null then
+          {binary: $m.bn, version: $m.vc, package: $m.bn, manager: "auto"}
+        else
+          {binary: ., package: ., manager: "auto"}
+        end
+      else
+        {binary: ., package: ., manager: "auto"}
+      end
     else
-      {binary: ., package: ., manager: "auto"}
-    end)
-  else . end]' 2>/dev/null || echo '[]'
+      .
+    end]'); then
+    echo "[tool-ready-hook] warning: failed to normalize deps array" >&2
+    echo "[]"
+    return 0
+  fi
+  printf '%s\n' "$result"
 }
 
 REQUIRED=$(normalize_deps "$(jq -c --arg key "$SPEC_KEY" '.[$key].required // []' "$SPEC_FILE")")
@@ -338,7 +352,7 @@ check_dep() {
 
   local constraint_ver installed_version
   constraint_ver=$(echo "$version" | sed 's/[>=<]//g')
-  installed_version=$("$binary" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo "0.0.0")
+  installed_version=$("$binary" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)*' | head -1 || echo "0.0.0")
   [ -z "$installed_version" ] && installed_version="0.0.0"
 
   if version_ge "$installed_version" "$constraint_ver"; then
