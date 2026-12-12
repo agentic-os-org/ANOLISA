@@ -15,7 +15,7 @@ use tokenless_ccr::{
 use tokenless_compressors::{
     BrowserSnapshotCompressor, BuildLogCompressor, BuildLogOperation, BuildLogOutcome,
     HtmlExtractor, JsonCompressionContext, JsonCompressor, JsonOperation, SearchResultsCompressor,
-    TabularCompressor, TabularOperation,
+    TabularCompressor, TabularOperation, vcs,
 };
 
 const FIXTURES: &[&str] = &[
@@ -292,6 +292,8 @@ fn check_snapshot(name: &str, input: &str, output: &str) {
         "TOON"
     } else if name.starts_with("json_") {
         "JSON"
+    } else if name.starts_with("git_diff") {
+        "GIT DIFF"
     } else if name.starts_with("html_") {
         "HTML"
     } else if name.ends_with(".tsv") {
@@ -316,6 +318,48 @@ fn input(name: &str) -> String {
         .join("tests/fixtures/content")
         .join(name);
     fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
+#[test]
+fn git_diff_goldens() {
+    let source = input("git_diff.patch");
+    let rendered = vcs::diff::render(&source).expect("standard a/b Git patch must render");
+    for edit in [
+        "-old alpha",
+        "+new alpha",
+        "-old beta",
+        "+new beta",
+        "-old gamma",
+        "+new gamma",
+    ] {
+        assert!(rendered.lines().any(|line| line == edit), "missing {edit}");
+    }
+    // Cropping adjusts coordinates but preserves the original section heading.
+    check("git_diff", &source, &rendered);
+
+    // An unterminated final line must decline rendering even after a croppable section.
+    let truncated = source.trim_end_matches('\n');
+    assert!(vcs::diff::render(truncated).is_none());
+    let store = InMemoryStore::new();
+    let outcome = tokenless_compressors::DiffCompressor.compress(truncated, Some(&store));
+    assert_eq!(
+        outcome.operations,
+        [tokenless_compressors::DiffOperation::Reduction]
+    );
+    assert_eq!(
+        outcome.recoverability,
+        tokenless_compressors::Recoverability::Retrievable
+    );
+    assert_eq!(outcome.stash_writes.len(), 1);
+    let fresh = InMemoryStore::new();
+    let repeated = tokenless_compressors::DiffCompressor.compress(truncated, Some(&fresh));
+    assert_eq!(outcome.output, repeated.output);
+    assert!(!outcome.output.contains("[End diff]"));
+    assert!(
+        outcome
+            .output
+            .ends_with(" unchanged sample row 13 for checking context boundaries")
+    );
 }
 
 #[test]
