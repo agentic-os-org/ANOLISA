@@ -7,7 +7,7 @@
 //! left only L1 answering, still produces the structured result callers act
 //! on; only input and configuration failures become error outcomes.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use asc_action_runtime::{CapabilityExecutor, CapabilityWarmup, ExecutionControl, WarmupStatus};
@@ -41,20 +41,39 @@ pub trait ScannerProvider: Send + Sync {
 }
 
 /// Cache identity: one scanner per mode and L2 backend override.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ScannerKey {
     mode: ScanMode,
     model: Option<String>,
 }
 
-/// Builds one scanner per mode/model pair and reuses it across invocations.
+// Bound both the number and size of retained caller-controlled cache keys.
+// Longer model names still go through normal scanner validation, without being
+// retained. Modes without an L2 classifier do not use the override at all.
+const MAX_CACHED_SCANNERS: usize = 16;
+const MAX_CACHED_MODEL_BYTES: usize = 256;
+
+type ScannerCache = VecDeque<(ScannerKey, Arc<PromptScanner>)>;
+
+/// Return a cached scanner and mark its entry as recently used.
+fn cached_scanner(scanners: &mut ScannerCache, key: &ScannerKey) -> Option<Arc<PromptScanner>> {
+    let index = scanners
+        .iter()
+        .position(|(candidate, _)| candidate == key)?;
+    let entry = scanners.remove(index)?;
+    let scanner = Arc::clone(&entry.1);
+    scanners.push_back(entry);
+    Some(scanner)
+}
+
+/// Builds scanners per mode/model pair and reuses them across invocations.
 ///
 /// Rule-set compilation dominates construction, so the daemon pays it once
-/// per pair instead of once per request. Scanners are shared: every detector
-/// is `Send + Sync` and `scan` takes `&self`.
+/// per cached pair instead of once per request. The bounded cache evicts the
+/// least recently used entry, and in-flight requests retain their own `Arc`.
 #[derive(Default)]
 pub struct CachingScannerProvider {
-    scanners: Mutex<HashMap<ScannerKey, Arc<PromptScanner>>>,
+    scanners: Mutex<ScannerCache>,
 }
 
 impl ScannerProvider for CachingScannerProvider {
@@ -63,22 +82,31 @@ impl ScannerProvider for CachingScannerProvider {
         mode: ScanMode,
         model: Option<&str>,
     ) -> Result<Arc<PromptScanner>, ScannerError> {
+        // Fast and multi-turn scanners never use the L2 override. Passing an
+        // arbitrary override into construction would retain it in ScanConfig.
+        let model = match mode {
+            ScanMode::Fast | ScanMode::MultiTurn => None,
+            ScanMode::Standard | ScanMode::Strict => normalize_model(model),
+        };
+        if model.is_some_and(|model| model.len() > MAX_CACHED_MODEL_BYTES) {
+            return PromptScanner::with_mode_and_model(mode, model).map(Arc::new);
+        }
         let key = ScannerKey {
             mode,
             model: model.map(str::to_owned),
         };
-        // A poisoned lock only means a panic raced a construction; the map is
+        // A poisoned lock only means a panic raced a construction; the cache is
         // still structurally valid, so the cached entries remain usable.
         //
         // The fast path re-checks under the lock and returns immediately;
         // construction happens below, outside the lock.
         {
-            let scanners = self
+            let mut scanners = self
                 .scanners
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(scanner) = scanners.get(&key) {
-                return Ok(Arc::clone(scanner));
+            if let Some(scanner) = cached_scanner(&mut scanners, &key) {
+                return Ok(scanner);
             }
         }
         // Rule-set compilation dominates construction and can take tens of
@@ -89,10 +117,15 @@ impl ScannerProvider for CachingScannerProvider {
             .scanners
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Another thread may have raced us to the same key; the cached
-        // instance wins so one identity always means one shared scanner.
-        let cached = scanners.entry(key).or_insert(scanner);
-        Ok(Arc::clone(cached))
+        // Another thread may have raced us to the same key while we built.
+        if let Some(cached) = cached_scanner(&mut scanners, &key) {
+            return Ok(cached);
+        }
+        if scanners.len() >= MAX_CACHED_SCANNERS {
+            scanners.pop_front();
+        }
+        scanners.push_back((key, Arc::clone(&scanner)));
+        Ok(scanner)
     }
 }
 
@@ -572,6 +605,216 @@ mod tests {
             .scanner(ScanMode::Standard, Some(MODEL_WARDEN_GEN))
             .expect("overridden scanner");
         assert!(!Arc::ptr_eq(&standard, &overridden));
+    }
+
+    #[test]
+    fn fast_mode_does_not_retain_arbitrary_model_overrides() {
+        let provider = Arc::new(CachingScannerProvider::default());
+        let expected = provider
+            .scanner(ScanMode::Fast, None)
+            .expect("fast scanner");
+
+        std::thread::scope(|scope| {
+            for index in 0..4 {
+                let provider = Arc::clone(&provider);
+                let expected = Arc::clone(&expected);
+                scope.spawn(move || {
+                    let model = format!("unused-model-{index}");
+                    let actual = provider
+                        .scanner(ScanMode::Fast, Some(&model))
+                        .expect("the unused override is accepted");
+                    assert!(Arc::ptr_eq(&expected, &actual));
+                });
+            }
+        });
+
+        let cache = provider.scanners.lock().expect("scanner cache");
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn fast_scan_and_warmup_share_the_bounded_cache() {
+        let provider = Arc::new(CachingScannerProvider::default());
+        let executor = PromptScanExecutor::new(provider.clone());
+        let warmup = PromptScanWarmup::new(provider.clone());
+
+        for index in 0..4 {
+            let model = format!("unused-model-{index}");
+            let warmup_request = PromptScanWarmupRequest {
+                mode: Some("fast".to_owned()),
+                model: Some(model.clone()),
+            };
+            assert!(matches!(
+                warmup.warmup(&warmup_request),
+                WarmupStatus::Ready
+            ));
+
+            let mut scan_request = request("hello", Some("fast"), None);
+            scan_request.model = Some(model);
+            assert!(execute(&executor, &scan_request).success);
+        }
+        assert_eq!(provider.scanners.lock().expect("scanner cache").len(), 1);
+    }
+
+    #[test]
+    fn multi_turn_mode_reuses_scanner_for_unused_model_overrides() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        // Isolate the service environment from the other tests, which may run
+        // concurrently and use their own default model-service settings.
+        const CHILD_ENV: &str = "ASC_SCANNER_CACHE_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let provider = CachingScannerProvider::default();
+            let first = provider
+                .scanner(ScanMode::MultiTurn, None)
+                .expect("multi-turn scanner");
+            for index in 0..4 {
+                let model = format!("unused-model-{index}");
+                let actual = provider
+                    .scanner(ScanMode::MultiTurn, Some(&model))
+                    .expect("unused override is accepted");
+                assert!(Arc::ptr_eq(&first, &actual));
+            }
+            assert_eq!(provider.scanners.lock().expect("scanner cache").len(), 1);
+            return;
+        }
+
+        // An Ollama-compatible local stub supplies only the model-presence
+        // endpoint needed to construct a multi-turn scanner.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock service");
+        let address = listener.local_addr().expect("mock address");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let done = Arc::new(AtomicBool::new(false));
+        let server_done = Arc::clone(&done);
+        let server = std::thread::spawn(move || {
+            while !server_done.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .expect("mock read timeout");
+                        let mut request = [0; 1024];
+                        let _ = stream.read(&mut request);
+                        let body = r#"{"models":[{"name":"warden"}]}"#;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("mock accept failed: {error}"),
+                }
+            }
+        });
+        let result = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .arg("--exact")
+            .arg("executor::tests::multi_turn_mode_reuses_scanner_for_unused_model_overrides")
+            .env(CHILD_ENV, "1")
+            .env("AGENT_SEC_MODEL_SERVICE_BACKEND", "ollama")
+            .env(
+                "AGENT_SEC_MODEL_SERVICE_BASE_URL",
+                format!("http://{address}"),
+            )
+            .env("AGENT_SEC_OLLAMA_MODEL", "warden")
+            .status()
+            .expect("run isolated test");
+        done.store(true, Ordering::Relaxed);
+        server.join().expect("mock server");
+        assert!(result.success(), "isolated multi-turn regression failed");
+    }
+
+    #[test]
+    fn cache_bounds_case_variants_and_evicts_the_least_recently_used() {
+        let provider = CachingScannerProvider::default();
+        let variants: Vec<String> = (0..=MAX_CACHED_SCANNERS)
+            .map(|bits| {
+                let mut letter = 0;
+                MODEL_WARDEN_GEN
+                    .chars()
+                    .map(|character| {
+                        if character.is_ascii_alphabetic() && letter < 5 {
+                            let upper = bits & (1 << letter) != 0;
+                            letter += 1;
+                            if upper {
+                                character.to_ascii_uppercase()
+                            } else {
+                                character.to_ascii_lowercase()
+                            }
+                        } else {
+                            character
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let first = provider
+            .scanner(ScanMode::Standard, Some(&variants[0]))
+            .expect("first variant");
+        let second = provider
+            .scanner(ScanMode::Standard, Some(&variants[1]))
+            .expect("second variant");
+        assert!(!Arc::ptr_eq(&first, &second));
+        for variant in &variants[2..MAX_CACHED_SCANNERS] {
+            provider
+                .scanner(ScanMode::Standard, Some(variant))
+                .expect("supported case variant");
+        }
+
+        // A hit makes the first entry recent; inserting the next distinct
+        // model spelling then evicts the second entry, not the first.
+        let first_again = provider
+            .scanner(ScanMode::Standard, Some(&variants[0]))
+            .expect("cached first variant");
+        assert!(Arc::ptr_eq(&first, &first_again));
+        provider
+            .scanner(ScanMode::Standard, Some(&variants[MAX_CACHED_SCANNERS]))
+            .expect("extra case variant");
+        let first_after_eviction = provider
+            .scanner(ScanMode::Standard, Some(&variants[0]))
+            .expect("recent entry remains cached");
+        assert!(Arc::ptr_eq(&first, &first_after_eviction));
+        let second_after_eviction = provider
+            .scanner(ScanMode::Standard, Some(&variants[1]))
+            .expect("evicted entry is rebuilt");
+        assert!(!Arc::ptr_eq(&second, &second_after_eviction));
+        assert_eq!(
+            provider.scanners.lock().expect("scanner cache").len(),
+            MAX_CACHED_SCANNERS
+        );
+    }
+
+    #[test]
+    fn cache_preserves_model_spelling_and_rejects_long_invalid_models() {
+        let provider = CachingScannerProvider::default();
+        let model = MODEL_WARDEN_GEN.to_ascii_lowercase();
+        let padded = format!("  {model}  ");
+        let first = provider
+            .scanner(ScanMode::Standard, Some(&padded))
+            .expect("padded model");
+        let second = provider
+            .scanner(ScanMode::Standard, Some(&model))
+            .expect("trimmed model");
+        let canonical = provider
+            .scanner(ScanMode::Standard, Some(MODEL_WARDEN_GEN))
+            .expect("canonical spelling");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &canonical));
+
+        let oversized = "x".repeat(MAX_CACHED_MODEL_BYTES + 1);
+        assert!(matches!(
+            provider.scanner(ScanMode::Standard, Some(&oversized)),
+            Err(ScannerError::Config(_))
+        ));
+        assert_eq!(provider.scanners.lock().expect("scanner cache").len(), 2);
     }
 
     #[test]
