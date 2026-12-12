@@ -225,8 +225,8 @@ The view is exposed at `/mnt/skillfs/skills`, and discovery advertises mounted
 paths. The existing directory-name identity is retained; this does not implement
 OpenClaw's frontmatter-name precedence rules.
 
-The file accepts only `mountpoint` and `sources`. Supply at least one source and
-absolute paths (no `~` or environment expansion). Sources must exist and be
+Supply `mountpoint` and at least one source or package. Use absolute paths
+(no `~` or environment expansion). Sources must exist and be
 readable; canonical duplicate roots are removed, preserving order. Sources and
 the mountpoint must not contain one another. Invalid skills or a combined skill
 count above the existing limit fail startup.
@@ -246,7 +246,7 @@ Mount configuration cannot be mixed with positional paths or security,
 activation, installation, or layout options. The supported optional flags are
 `--foreground`, `--managed`, `--allow-other`, `--read-only`, `--verbose`, and
 `--log-file`. Existing positional `mount SOURCE MOUNTPOINT --config security.toml`
-usage is unchanged for files without `sources` or `mountpoint`.
+usage is unchanged for files without `sources`, `packages` or `mountpoint`.
 
 To keep this mount running across launcher restarts, use the same TOML file
 with `--managed`:
@@ -285,6 +285,44 @@ replace higher-priority original sources. Direct source access remains outside
 this mount's coverage. To roll back, stop a managed mount with
 `skillfs stop /mnt/skillfs`, or unmount a foreground mount with
 `fusermount3 -u /mnt/skillfs`, then return to the existing single-source command.
+
+### Mount Agent Plugins packages (Experimental)
+
+Use a build with `[[packages]]` support to give a client a complete
+Agent Plugins 1.0.0 directory. Released builds through v0.6.1 lack this
+mount option. Save the following as `mount.toml`, replacing the paths with
+your mountpoint and the directory containing `plugin.json`.
+
+```toml
+mountpoint = "/mnt/skillfs"
+
+[[packages]]
+root = "/srv/plugins/reports"
+id = "reports"
+```
+
+```bash
+skillfs validate --package /srv/plugins/reports
+skillfs mount --config mount.toml --managed
+ls /mnt/skillfs/plugins/reports
+skillfs stop /mnt/skillfs
+```
+
+The read-only directory contains the original manifest, valid Skills and
+their resources. SkillFS applies the usual read transforms to `SKILL.md`.
+Top-level dot entries and extension directories are hidden. The mount
+keeps the original bytes of a valid `mcp.json`, including any skipped
+server entries. Review diagnostics before enabling a server in your client.
+SkillFS starts no servers. Restart the mount to refresh discovery and JSON.
+Reopening an indexed Skill reads its current source. Open handles keep the
+transformed text they received at open.
+
+Repeat `[[packages]]` for more plugins. Each `id` defaults to the manifest
+name and must be a unique path segment. Package roots must be separate
+from each other, sources and the mountpoint. Avoid hard links and bind aliases.
+To mix legacy Skills with packages, add `sources` before the first package.
+Only legacy sources supply views and an installation inbox. Package-only mounts
+are read-only. This mode does not support in-place mounts or Skill activation.
 
 ## CLI Utilities
 

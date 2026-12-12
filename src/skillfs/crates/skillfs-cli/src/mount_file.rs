@@ -6,7 +6,11 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use skillfs_core::{ParseConfig, store::SkillStore};
+use skillfs_core::{
+    ParseConfig,
+    plugin::{PackageStore, load_package},
+    store::SkillStore,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -17,7 +21,19 @@ pub(super) struct MountFile {
     /// Dedicated output directory, outside all sources.
     pub(super) mountpoint: PathBuf,
     /// Highest-precedence source first.
+    #[serde(default)]
     pub(super) sources: Vec<PathBuf>,
+    /// Explicit plugin roots, independent of legacy source ordering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) packages: Vec<PackageConfig>,
+}
+
+/// A package keeps its own namespace even when its Skills share names.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PackageConfig {
+    pub(super) root: PathBuf,
+    pub(super) id: Option<String>,
 }
 
 /// Borrowed observations of the existing validation and merge decisions.
@@ -52,7 +68,10 @@ pub(super) fn load(path: &Path) -> Result<Option<MountFile>> {
         .map_err(|e| format!("cannot read config '{}': {e}", path.display()))?;
     let value: toml::Value =
         toml::from_str(&text).map_err(|e| format!("invalid config '{}': {e}", path.display()))?;
-    if value.get("sources").is_none() && value.get("mountpoint").is_none() {
+    if value.get("packages").is_none()
+        && value.get("sources").is_none()
+        && value.get("mountpoint").is_none()
+    {
         return Ok(None);
     }
     Ok(Some(value.try_into().map_err(|e| {
@@ -91,7 +110,7 @@ impl MountFile {
 
     /// Validate every source before callers may start observing skill loads.
     pub(super) fn validate_observed(mut self, observer: &mut impl Observer) -> Result<Self> {
-        if self.sources.is_empty() {
+        if self.sources.is_empty() && self.packages.is_empty() {
             return Err("mount config sources must not be empty".into());
         }
         if !self.mountpoint.is_absolute() || self.sources.iter().any(|p| !p.is_absolute()) {
@@ -118,9 +137,63 @@ impl MountFile {
                 roots.push(root);
             }
         }
+        let mut claimed = vec![("mountpoint", self.mountpoint.as_path())];
+        claimed.extend(roots.iter().map(|p| ("source", p.as_path())));
+        for package in &mut self.packages {
+            if !package.root.is_absolute() {
+                return Err(format!("package root must be absolute: {:?}", package.root).into());
+            }
+            package.root = package
+                .root
+                .canonicalize()
+                .map_err(|e| format!("cannot resolve package root {:?}: {e}", package.root))?;
+            for (kind, path) in &claimed {
+                if package.root.starts_with(path) || path.starts_with(&package.root) {
+                    return Err(format!(
+                        "package root {:?} and {kind} {path:?} must not overlap",
+                        package.root
+                    )
+                    .into());
+                }
+            }
+            claimed.push(("package root", &package.root));
+        }
         self.sources = roots;
         Ok(self)
     }
+}
+
+/// Keep diagnostics for individual components without rejecting valid siblings.
+pub(super) fn load_packages(packages: &[PackageConfig]) -> Result<PackageStore> {
+    let mut store = PackageStore::new();
+    for config in packages {
+        let validation = load_package(&config.root, None);
+        for d in &validation.diagnostics {
+            tracing::warn!(root = ?config.root, effect = d.severity.as_str(),
+                path = ?d.path, field = ?d.json_pointer, "{}", d.message);
+        }
+        let package = validation.package.ok_or_else(|| {
+            format!(
+                "invalid package {:?}: {}",
+                config.root,
+                validation
+                    .diagnostics
+                    .first()
+                    .map_or("invalid manifest", |d| d.message)
+            )
+        })?;
+        if package.root != config.root {
+            return Err(
+                format!("package root changed during validation: {:?}", config.root).into(),
+            );
+        }
+        package
+            .check_single_links()
+            .map_err(|e| format!("package {:?}: {e}", config.root))?;
+        tracing::info!(package_id = ?config.id.as_ref().unwrap_or(&package.manifest.name), root = ?config.root, version = ?package.manifest.version, "loaded package");
+        store.register(package, config.id.as_deref())?;
+    }
+    Ok(store)
 }
 
 const MAX_SYMLINK_DEPTH: usize = 40;
@@ -480,6 +553,7 @@ mod tests {
         std::os::unix::fs::symlink(&root, &alias).unwrap();
         let file = MountFile {
             mountpoint: temp.path().join("new/mount"),
+            packages: vec![],
             sources: vec![root.clone(), alias.clone()],
         }
         .validate()
@@ -489,6 +563,7 @@ mod tests {
             assert!(
                 MountFile {
                     mountpoint,
+                    packages: vec![],
                     sources: vec![root.clone()]
                 }
                 .validate()
@@ -663,6 +738,7 @@ mod tests {
     fn validate_with(mountpoint: PathBuf, root: &Path) -> Result<MountFile> {
         MountFile {
             mountpoint,
+            packages: vec![],
             sources: vec![root.to_path_buf()],
         }
         .validate()

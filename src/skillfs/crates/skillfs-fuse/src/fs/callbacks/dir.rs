@@ -88,30 +88,21 @@ impl SkillFs {
             }
         };
 
+        if let Some(key) = self.package_path(&path) {
+            let entries = match self.package_entries(ino, &path, key, req) {
+                Ok(entries) => entries,
+                Err(e) => return reply.error(e),
+            };
+            for (i, (child, kind, name)) in entries.iter().enumerate().skip(offset as usize) {
+                if reply.add(*child, (i + 1) as i64, *kind, name) {
+                    break;
+                }
+            }
+            return reply.ok();
+        }
         let path_type = self.parse_fuse_path(Path::new(&path));
         let entries: Vec<(u64, FileType, String)> = match path_type {
-            PathType::Root => {
-                let inbox_ino = self
-                    .inodes
-                    .lookup_by_path("/.skillfs-inbox")
-                    .unwrap_or_else(|| {
-                        self.inodes
-                            .allocate("/.skillfs-inbox", FileType::Directory, FUSE_ROOT_ID)
-                    });
-                vec![
-                    (FUSE_ROOT_ID, FileType::Directory, ".".to_string()),
-                    (FUSE_ROOT_ID, FileType::Directory, "..".to_string()),
-                    (
-                        // Single resolution point (paths::skills_dir_ino):
-                        // reallocates after FORGET; a dangling constant would
-                        // bind the "skills" dentry to a dead inode.
-                        self.skills_dir_ino(),
-                        FileType::Directory,
-                        "skills".to_string(),
-                    ),
-                    (inbox_ino, FileType::Directory, INBOX_DIR_NAME.to_string()),
-                ]
-            }
+            PathType::Root => self.root_entries(),
             PathType::SkillsDir if self.skill_layout == crate::path::SkillLayout::Hermes => {
                 let skills_dir_ino = self.skills_dir_ino();
                 let mut entries: Vec<(u64, FileType, String)> = vec![
@@ -780,31 +771,16 @@ impl SkillFs {
             None => return reply.error(libc::ENOENT),
         };
 
+        if let Some(key) = self.package_path(&path) {
+            return match self.package_entries(ino, &path, key, _req) {
+                Ok(entries) => reply.opened(self.handles.allocate_dir(ino, entries, None), 0),
+                Err(e) => reply.error(e),
+            };
+        }
         let path_type = self.parse_fuse_path(Path::new(&path));
 
         let (entries, dir_file) = match path_type {
-            PathType::Root => {
-                let skills_ino = self.inodes.lookup_by_path("/skills").unwrap_or_else(|| {
-                    self.inodes
-                        .allocate("/skills", FileType::Directory, FUSE_ROOT_ID)
-                });
-                let inbox_ino = self
-                    .inodes
-                    .lookup_by_path("/.skillfs-inbox")
-                    .unwrap_or_else(|| {
-                        self.inodes
-                            .allocate("/.skillfs-inbox", FileType::Directory, FUSE_ROOT_ID)
-                    });
-                (
-                    vec![
-                        (FUSE_ROOT_ID, FileType::Directory, ".".to_string()),
-                        (FUSE_ROOT_ID, FileType::Directory, "..".to_string()),
-                        (skills_ino, FileType::Directory, "skills".to_string()),
-                        (inbox_ino, FileType::Directory, INBOX_DIR_NAME.to_string()),
-                    ],
-                    None,
-                )
-            }
+            PathType::Root => (self.root_entries(), None),
             PathType::SkillsDir if self.skill_layout == crate::path::SkillLayout::Hermes => {
                 let skills_dir_ino = self.skills_dir_ino();
                 let mut entries = vec![

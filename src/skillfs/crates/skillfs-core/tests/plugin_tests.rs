@@ -34,6 +34,62 @@ fn load(root: &Path) -> LoadedPackage {
 }
 
 #[test]
+fn mcp_commands_and_cwd_follow_package_visibility() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    manifest(root, "reports");
+    for name in [".payload", "runtime.v1", "local-client", "bin/runtime.v1"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    symlink(".payload", root.join("alias")).unwrap();
+    fs::create_dir_all(root.join(".payload/skills")).unwrap();
+    let dir = root.join(".payload/data");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Example\n---\n",
+    )
+    .unwrap();
+    fs::write(dir.join("run"), "script").unwrap();
+    symlink(".payload/skills", root.join("skills")).unwrap();
+    symlink("../data", root.join("skills/demo")).unwrap();
+    symlink("../../.payload/data/run", dir.join("hidden")).unwrap();
+    let config = json!({
+        "$schema": MCP_SCHEMA,
+        "mcpServers": {
+            "ok": {"type":"stdio","command":"./bin/runtime.v1/server","cwd":"./bin/runtime.v1"},
+            "skill": {"type":"stdio","command":"./skills/demo/run","cwd":"./skills/demo"},
+            "hidden": {"type":"stdio","command":"./skills/demo/hidden"},
+            "alias": {"type":"stdio","command":"./alias/server"},
+            "dot": {"type":"stdio","command":"tool","cwd":"${PLUGIN_ROOT}/.payload"},
+            "extension": {"type":"stdio","command":"tool","cwd":"./local-client"},
+            "namespace": {"type":"stdio","command":"./runtime.v1/server"}
+        }
+    })
+    .to_string();
+    fs::write(root.join("mcp.json"), &config).unwrap();
+    let result = load_package(root, None);
+    let package = result.package.unwrap();
+    assert_eq!(
+        package
+            .servers
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        ["ok", "skill"]
+    );
+    assert_eq!(package.mcp_bytes().unwrap().as_ref(), config.as_bytes());
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::SkipServer)
+            .count(),
+        5
+    );
+}
+
+#[test]
 fn package_store_uses_manifest_name_and_allows_distinct_overrides() {
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
