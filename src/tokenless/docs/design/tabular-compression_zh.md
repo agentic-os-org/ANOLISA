@@ -36,7 +36,8 @@ Runtime 负责最终收益仲裁、dry-run 和超时拒绝。Dry-run 与超时�
 工具执行成功，且宿主同时支持结果替换与任意文本。文件来源、RTK 和 Retrieve 的现有
 旁路保持生效；只接受 JSON 的替换槽不接收表格视图。
 
-生效的全量压紧报告 `tabular` 内容类型和 `tabular_compaction` 操作。Rust 操作变体、
+生效的全量压紧报告 `tabular` 内容类型和 `tabular_compaction` 操作。混合输出中的
+Markdown 竖线表格压紧后也报告该操作，保留外层内容类型。Rust 操作变体、
 协议值 `tabular_row_reduction` 和 Python SDK 对应枚举保留，用于兼容历史记录；当前
 表格压缩不再产生该操作。此前保存的原文仍按现有授权及过期规则取回。无需新增配置、
 命令或存储 Schema。

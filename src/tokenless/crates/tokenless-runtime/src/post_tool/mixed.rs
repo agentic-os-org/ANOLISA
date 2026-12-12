@@ -5,8 +5,10 @@
 //! in surrounding text. Recognition is conservative and structural only —
 //! a region exists when an explicit, verifiable boundary marks it, never
 //! because its shape merely looks like data. Full-input parsing stays inside
-//! the domain compressors, exactly as for standalone documents, and a region
-//! the compressor rejects is preserved verbatim.
+//! the domain compressors. Blank-delimited Markdown tables use a private
+//! mixed-region renderer. A rejected region is preserved verbatim.
+
+mod markdown;
 
 use tokenless_ccr::{RecoveryMethod, StashStore};
 use tokenless_compressors::{
@@ -20,6 +22,7 @@ use super::pipeline::{PostToolPipelineConfig, json_operations};
 /// The compression domain a region routes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegionKind {
+    Markdown,
     Json,
     Tabular,
 }
@@ -86,10 +89,12 @@ pub(crate) fn compress_regions(
         cursor = boundary.open_end;
         let region = boundary.body;
         enum Applied {
+            Markdown(String),
             Json(tokenless_compressors::JsonOutcome),
             Tabular(tokenless_compressors::TabularOutcome),
         }
         let outcome = match boundary.kind {
+            RegionKind::Markdown => markdown::compact(region).map(Applied::Markdown),
             RegionKind::Json => {
                 let context = JsonCompressionContext {
                     recovery,
@@ -154,6 +159,11 @@ pub(crate) fn compress_regions(
             _ => output.push_str(fence_line),
         }
         match outcome {
+            Some(Applied::Markdown(view)) => {
+                changed = true;
+                output.push_str(&view);
+                operations.push(AppliedOperation::TabularCompaction);
+            }
             Some(Applied::Json(outcome)) => {
                 changed = true;
                 output.push_str(&outcome.output);
@@ -273,8 +283,8 @@ fn relabeled_fence_line(fence_line: &str, indent_len: usize, marker_run: usize) 
 /// Cheap precheck for the pipeline gate: does the content carry at least
 /// one region boundary a conservative recognizer would trust? A fenced
 /// block with a supported info word, or a line whose first non-tab
-/// character opens a bracket-balanced document. Bounded like the other
-/// detectors: only the first [`MAX_SCAN_BYTES`] / [`MAX_SCAN_LINES`] are
+/// character opens a bracket-balanced document, or an unindented pipe row.
+/// Bounded like the other detectors: only the first [`MAX_SCAN_BYTES`] / [`MAX_SCAN_LINES`] are
 /// inspected.
 pub(crate) fn has_recognizable_regions(content: &str) -> bool {
     for (indent, trimmed) in scan_lines_prefixed(content) {
@@ -282,7 +292,8 @@ pub(crate) fn has_recognizable_regions(content: &str) -> bool {
             && !trimmed.starts_with('\t')
             && (opening_fence(trimmed).is_some()
                 || trimmed.starts_with('{')
-                || trimmed.starts_with('['))
+                || trimmed.starts_with('[')
+                || (indent == 0 && trimmed.starts_with('|')))
         {
             return true;
         }
@@ -367,6 +378,7 @@ fn boundaries(content: &str) -> Vec<Boundary<'_>> {
     // A bare document opened on a candidate line: its byte state lives until
     // the document balances or the walk ends. Each byte feeds it exactly once.
     let mut doc: Option<OpenDoc> = None;
+    let mut table_limit = markdown::opening_limit(&prefix[..opening_limit]);
     while let Some(line_end) = next_line_end(bytes, cursor) {
         if let Some(mut state) = doc.take() {
             // The document spans this line: feed its bytes to the balance
@@ -397,6 +409,25 @@ fn boundaries(content: &str) -> Vec<Boundary<'_>> {
         // to a four-column indent (CommonMark), past the three-space bound.
         let trimmed = line.trim_start_matches(' ');
         let indent = line.len() - trimmed.len();
+        if cursor < table_limit && markdown::may_span_html(trimmed, &prefix[line_end..]) {
+            table_limit = cursor;
+        }
+        if cursor < table_limit
+            && line.starts_with('|')
+            && let Some(body) = markdown::block(prefix, cursor, prefix.len() == content.len())
+        {
+            boundaries.push(Boundary {
+                open_start: cursor,
+                open_end: cursor,
+                body,
+                kind: RegionKind::Markdown,
+                fence_label: None,
+                fence_indent: 0,
+                fence_marker_run: 0,
+            });
+            cursor += body.len();
+            continue;
+        }
         if indent <= 3
             && !trimmed.starts_with('\t')
             && let Some((marker, run, info)) = opening_fence(trimmed)

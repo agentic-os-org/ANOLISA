@@ -182,8 +182,8 @@ impl PostToolPipeline {
         // matched: standalone documents keep their existing routes and
         // eligibility checks untouched. Per-region compression reuses the
         // same compressors, arbitration and stash lifecycle as those routes.
-        // Tabular regions are recognized only inside explicit fences (a bare
-        // CSV block has no verifiable boundary); bare regions are JSON only.
+        // CSV and TSV require explicit fences. Bare JSON needs balanced
+        // brackets and pipe tables need complete paragraph boundaries.
         // Search output stays out even when the search route itself is
         // switched off: path-sharing off means do-not-touch, not free rein.
         let mixed_candidate = config.mixed_content_enabled
