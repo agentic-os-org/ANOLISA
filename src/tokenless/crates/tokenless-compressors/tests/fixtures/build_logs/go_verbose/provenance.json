@@ -1,0 +1,82 @@
+[
+  {
+    "file": "encoding_json.txt",
+    "environment": {
+      "platform": "Debian Linux (WSL), amd64",
+      "tool_version": "go version go1.27.5 linux/amd64",
+      "go_archive_sha256": "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+    },
+    "capture": {
+      "command": [
+        "go",
+        "test",
+        "-v",
+        "-count=1",
+        "encoding/json"
+      ],
+      "exit_code": 0,
+      "sha256": {
+        "stdout": "ab377a9e420f875ea32402895de231889390de1cb538d29fe81dbc9d28e98777",
+        "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    "stream": "stdout",
+    "sha256": "ab377a9e420f875ea32402895de231889390de1cb538d29fe81dbc9d28e98777",
+    "golden_sha256": "827e0955f94e3fcad2957f62d8ba21f0e178bb672c63a12364b0d5f73a45716e"
+  },
+  {
+    "file": "archive_zip.txt",
+    "environment": {
+      "platform": "Debian Linux (WSL), amd64",
+      "tool_version": "go version go1.27.5 linux/amd64",
+      "go_archive_sha256": "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+    },
+    "capture": {
+      "command": [
+        "go",
+        "test",
+        "-v",
+        "-count=1",
+        "-skip",
+        "^TestZip64",
+        "archive/zip"
+      ],
+      "exit_code": 0,
+      "sha256": {
+        "stdout": "70c1a2531afd904fb7560fc565e43cf59ca791510e3110c800ca82a1f70dca2e",
+        "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    "stream": "stdout",
+    "sha256": "70c1a2531afd904fb7560fc565e43cf59ca791510e3110c800ca82a1f70dca2e",
+    "golden_sha256": "22e2bb2b7e05477cf7dc59e0810b08874633a0ca81cd00a469e850448e1d75c6"
+  },
+  {
+    "file": "serial_failure.txt",
+    "environment": {
+      "platform": "Debian Linux (WSL), amd64",
+      "tool_version": "go version go1.27.5 linux/amd64",
+      "go_archive_sha256": "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+    },
+    "capture": {
+      "command": [
+        "go",
+        "test",
+        "-v",
+        "-count=1",
+        "."
+      ],
+      "exit_code": 1,
+      "sha256": {
+        "stdout": "107b65a8c8859aa630d30a3371c3a743fa65d9b633e8acfd471035ce612b2997",
+        "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "env": {
+        "ANOLISA_GO_FIXTURE_FAILURE": "1"
+      }
+    },
+    "stream": "stdout",
+    "sha256": "107b65a8c8859aa630d30a3371c3a743fa65d9b633e8acfd471035ce612b2997",
+    "golden_sha256": "063b572152ff1d67b5dafcb5bf7cf33c1479f7a34aa77388389836b55581700d"
+  }
+]

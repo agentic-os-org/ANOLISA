@@ -602,6 +602,19 @@ SGR 控制字符、位于 Markdown 代码围栏内，或无法同时减少字符
 若没有可应用的 CTest 布局编辑，带命令或退出码锚点的日志在 Stash 与恢复通道可用时仍可使用既有的
 `retrievable` 通用进度缩减。除非宿主显式传入 `exit_code`（进入 Level E1 透传或经事实守卫的 Level E2 压缩），否则 `Tool Error` 继续保持原文；PreTool RTK 命令改写行为不变。
 
+### Go 测试输出
+
+识别 `go test -v` 日志后，PostTool 通过 `build_log_reduction` 压缩相邻的顶层
+`=== RUN` 和 `--- PASS:` 记录。此布局在清理 SGR 后为 `lossless`，无需恢复能力或 Stash。
+块头为 ``Go passing tests (name<TAB>seconds; each row expands to `=== RUN   {name}` and `--- PASS: {name} ({seconds}s)`): ``，
+随后给出行数和 `rows`。每行以制表符分隔测试名和秒数。还原时，第一行输出 `=== RUN`、
+三个空格及测试名，第二行输出 `--- PASS: {name} ({seconds}s)`，两行都以 LF 结束。
+
+失败用例、诊断、交错的并行与嵌套用例、包汇总、代码围栏内的片段以及非 SGR 控制符保留原文。
+如果两条记录之间有 `t.Log` 等输出，或耗时采用 `1m05s` 等分钟格式，也保留原文。
+这项布局压缩适用于采用 LF 换行且字符数、估算 token 数都能减少的记录段。宿主支持恢复时，
+既有 Go 路由仍可对压缩块之外符合条件的常规输出使用 Stash。
+
 ### CMake 与 Ninja 构建输出
 
 已识别的成功 Ninja（`[k/N] <action>`）与非冗长 CMake Unix Makefiles（`[PPP%] <action>`）构建进度输出会通过现有 PostTool 内容路由压紧连续的编译、链接、符号链接、目标完成、代码生成及 Qt AutoMOC/UIC/RCC 进度行，沿用 `build_log_reduction` 操作并报告 `lossless`，无需恢复能力且不写入 Stash。压缩块以 `CMake/Ninja templates (id<TAB>fields; interleave with literals): ` 与包含模板字面量及行数的 JSON 头部开始；将后续每行的步数/百分比字段及目标短名按模板编号与字面量交错拼接，即可在既有 SGR 颜色清理后按原顺序逐字还原每条步数、动态 `/total`、空格对齐百分比、目标路径与扩展名后缀。

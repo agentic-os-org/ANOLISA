@@ -243,6 +243,14 @@ class HookParity(unittest.TestCase):
             "CTest templates",
         )
 
+    def test_go_verbose_keeps_shell_metadata_and_uses_existing_replacement_slots(self):
+        self._assert_lossless_build_log_envelope(
+            "crates/tokenless-compressors/tests/fixtures/build_logs/go_verbose/serial_failure.txt",
+            "go test -v -count=1 .",
+            "go-verbose",
+            "Go passing tests",
+        )
+
     def test_cmake_build_keeps_shell_metadata_and_uses_existing_replacement_slots(self):
         self._assert_lossless_build_log_envelope(
             "crates/tokenless-compressors/tests/fixtures/build_logs/cmake_build/brotli_ninja_cold.txt",
