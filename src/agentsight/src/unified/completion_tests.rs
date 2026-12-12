@@ -648,3 +648,61 @@ fn shutdown_overflow_drains_retries_and_preserves_inflight_capture() {
         }
     }
 }
+
+#[test]
+#[ignore = "measures wall time under sustained SQLite contention"]
+fn measure_shutdown_backlog() {
+    for overflow in [false, true] {
+        for count in [1usize, 10, 50] {
+            for mode in ["free", "brief", "held"] {
+                let mut fixture = RuntimeFixture::new(0);
+                let store = fixture.genai_sqlite_store.clone().unwrap();
+                store.set_test_busy_timeout(Duration::ZERO);
+                let mut aggregator = Aggregator::new();
+                for i in 0..count {
+                    let raw = capture(&mut aggregator, &format!("queued-{i}"), "payload");
+                    assert!(
+                        fixture
+                            .completions
+                            .try_push(raw, usize::MAX, count)
+                            .is_none()
+                    );
+                }
+                // Force the overflow path independently of the default retry capacity.
+                if overflow {
+                    fixture.runtime_limits.pending_genai_max_bytes = 1;
+                }
+                let lock =
+                    rusqlite::Connection::open(fixture.directory.join("genai_events.db")).unwrap();
+                if mode != "free" {
+                    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+                }
+                let (release, wait) = std::sync::mpsc::channel::<()>();
+                let worker = std::thread::spawn(move || {
+                    match mode {
+                        "brief" => std::thread::sleep(Duration::from_millis(100)),
+                        "held" => {
+                            let _ = wait.recv();
+                        }
+                        _ => return,
+                    }
+                    lock.execute_batch("COMMIT").unwrap();
+                });
+                let start = Instant::now();
+                fixture.shutdown();
+                let elapsed = start.elapsed().as_millis();
+                drop(release);
+                worker.join().unwrap();
+                let saved = fixture.rows().len();
+                let pending = fixture.pending_genai.local_retries.len();
+                println!(
+                    "DRAIN overflow={overflow} count={count} mode={mode} ms={elapsed} saved={saved} pending={pending} dropped={}",
+                    count - saved - pending
+                );
+                if mode == "free" {
+                    assert_eq!(saved, count);
+                }
+            }
+        }
+    }
+}
