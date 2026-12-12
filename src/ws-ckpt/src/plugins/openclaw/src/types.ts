@@ -17,7 +17,7 @@ export interface SnapshotInfo {
   message?: string;
   /** Additional metadata JSON. */
   metadata?: Record<string, unknown>;
-  /** ISO 8601 creation timestamp. */
+  /** ISO 8601 creation timestamp or "unknown" for undated list entries. */
   createdAt: string;
   /** Detail level returned by ws-ckpt. Summary entries omit large optional fields. */
   detail?: "full" | "summary";
