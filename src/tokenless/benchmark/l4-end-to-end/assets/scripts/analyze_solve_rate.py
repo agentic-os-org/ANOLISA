@@ -101,6 +101,7 @@ def unscored_cells(evals, runs, seen_runs):
         no_predictions = finished and submitted == 0
         host_dir = os.path.dirname(os.path.dirname(os.path.dirname(arm_dir)))
         yield {
+            "_source": arm_dir,
             "host": os.path.basename(host_dir),
             "repeat": int(match.group(1)),
             "arm": arm_match.group(1),
@@ -202,6 +203,7 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         seen_runs.add(run_key)
         out.append(
             {
+                "_source": cell_root,
                 "host": os.path.basename(host_dir),
                 "evaluation_status": "scored",
                 "unscored": [],
@@ -237,6 +239,20 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 f"ambiguous fleet slot {slot}: {', '.join(sorted(names))}; "
                 "select a single fleet collection"
             )
+    task_hosts = {}
+    for r in out:
+        source = r.pop("_source")
+        k = (r["repeat"], r["arm"])
+        # These three outcomes partition the selection, including pending shards.
+        for outcome in ("resolved", "unresolved", "unscored"):
+            for iid in r[outcome]:
+                key = (*k, iid)
+                if key in task_hosts:
+                    raise SystemExit(
+                        f"overlapping task {iid!r} in repeat {k[0]} arm {k[1]}: "
+                        f"{task_hosts[key]} and {source}"
+                    )
+                task_hosts[key] = source
     return out
 
 
