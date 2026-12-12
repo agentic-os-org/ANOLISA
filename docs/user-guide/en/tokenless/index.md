@@ -653,6 +653,27 @@ Recognized successful CTest output compacts contiguous non-failing test-progress
 
 `***Failed`, `***Timeout`, `***Exception: ...`, `***Not Run`, assertion failures, unpaired `Start` lines, `\t`-indented `The following tests FAILED:` / `did not run:` summaries, CRLF-only output, non-SGR control characters, Markdown-fenced snippets, and blocks without net character and estimated-token savings remain verbatim. If no CTest layout edits apply, command/exit-anchored logs can still use retrievable `Generic` progress reduction when Stash and recovery are available; Tool Errors keep their original output unless the host supplies `exit_code` (opting into Level E1 passthrough or fact-guarded Level E2 compression), and PreTool RTK rewriting is unchanged.
 
+### MSBuild console output
+
+Tokenless compacts exact diagnostic repeats in MSBuild console output through
+PostTool `build_log_reduction` with `lossless` recoverability. It recognizes
+identical minimal-logger blocks and completed English or Simplified Chinese
+build summaries, including a final host exit-status line. Each reference lists
+one-based positions within the earlier matching diagnostics and records the
+indentation of the repeated lines. A matching diagnostic uses an English
+`warning` or `error` marker, an uppercase letter prefix followed by a numeric
+code, and a bracketed path ending in `proj` or `.sln`. The message text can
+be localized. Copy each referenced diagnostic with its own line ending and
+apply the recorded indentation. Diagnostic totals, elapsed time, exit status
+and any summary with an unmatched diagnostic remain verbatim.
+
+For `[MSBuild repeats diagnostic lines 1,3 with 2 leading spaces.]`, count earlier
+warning and error records carrying a diagnostic code and a project suffix. Copy
+the first and third records in order, replace their leading spaces with two
+spaces, and keep each original line ending. This restores the stream after SGR
+cleanup and requires no Stash. When MSBuild compaction yields no edit, any
+other recognized log format can still use its regular compression path.
+
 ### CMake and Ninja build output
 
 Recognized successful Ninja (`[k/N] <action>`) and non-verbose CMake Unix Makefiles (`[PPP%] <action>`) build-progress output compacts contiguous compilation, linking, symlink, target-completion, code-generation, and Qt AutoMOC/UIC/RCC lines through the existing PostTool content route under `build_log_reduction` (`lossless`), without requiring recovery or writing to Stash. A compact block starts with `CMake/Ninja templates (id<TAB>fields; interleave with literals): ` and a JSON header of template literals and row count; interleaving each row's step or percentage field and target stem with its literal template restores every step, dynamic `/total`, space-padded percentage, target path, and extension suffix in order after SGR color cleanup.
