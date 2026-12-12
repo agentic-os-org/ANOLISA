@@ -176,7 +176,12 @@ done
 # hermes and openclaw accept one; openclaw takes it from two variables
 # (OPENCLAW_STATE_DIR, falling back to OPENCLAW_HOME).
 EXPLICIT_STATE="$TEST_DIR/explicit-state"
-mkdir -p "$EXPLICIT_STATE/bin" "$EXPLICIT_STATE/extensions/tokenless"
+mkdir -p "$EXPLICIT_STATE/bin" "$EXPLICIT_STATE/extensions/tokenless/dist"
+# The three entries the detector requires: this fixture is about path
+# normalization, not install state, so seed a complete plugin.
+for entry in package.json openclaw.plugin.json dist/index.js; do
+    : >"$EXPLICIT_STATE/extensions/tokenless/$entry"
+done
 # `command -v tokenless` resolves this stub, and the detector never runs it: it
 # shows that "<state dir>/bin" survives normalization and still precedes
 # /usr/local/bin.
@@ -206,7 +211,10 @@ expect_report "$stdout" "present ($EXPLICIT_STATE)" \
 # trailing newlines from $(...) -- so the detector would probe a directory that
 # does not exist and report a configured state dir as missing.
 NEWLINE_STATE="$TEST_DIR/newline-state"$'\n'
-mkdir -p "$NEWLINE_STATE/extensions/tokenless"
+mkdir -p "$NEWLINE_STATE/extensions/tokenless/dist"
+for entry in package.json openclaw.plugin.json dist/index.js; do
+    : >"$NEWLINE_STATE/extensions/tokenless/$entry"
+done
 detect openclaw HOME="$EMPTY_HOME" OPENCLAW_STATE_DIR="$NEWLINE_STATE/"
 expect_report "$stdout" "present ($NEWLINE_STATE)" \
     "openclaw dropped the trailing newline of an explicit OPENCLAW_STATE_DIR"
