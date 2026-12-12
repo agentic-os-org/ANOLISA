@@ -152,7 +152,7 @@ def _post_process_prose(segment, re_mod):
     segment = re_mod.sub(r'\n\n(- |\* |\d+\. )', r'\n\1', segment)
 
     # 5. 修复 Markdown 链接文本末尾多余空格（不改普通方括号或行内代码）
-    spans = iter(_inline_code_spans(segment))
+    spans = iter(_protected_inline_spans(segment))
     span = next(spans, None)
 
     def _clean_links(match):
@@ -168,8 +168,8 @@ def _post_process_prose(segment, re_mod):
     return segment
 
 
-def _inline_code_spans(text: str) -> Iterator[Tuple[int, int]]:
-    """Find same-line backtick pairs without treating escaped openers as code."""
+def _protected_inline_spans(text: str) -> Iterator[Tuple[int, int]]:
+    """Protect inline code and link targets from prose cleanup."""
     runs = list(re.finditer(r'`+|\n', text))
     next_run = {}
     code_ends = {}
@@ -206,6 +206,7 @@ def _inline_code_spans(text: str) -> Iterator[Tuple[int, int]]:
             if text[cursor + 1:cursor + 2] == '(':
                 target_end = _link_target_end(text, cursor + 2)
                 if target_end is not None:
+                    yield cursor + 1, target_end
                     cursor = target_end
                     continue
         cursor += 1
@@ -245,10 +246,10 @@ def _link_target_end(text: str, start: int) -> Optional[int]:
 
 
 def _transform_inline_prose(text: str, transform: Callable[[str], str]) -> str:
-    """Apply cleanup only to text outside inline code spans."""
+    """Apply cleanup only to text outside inline code and link targets."""
     parts = []
     cursor = 0
-    for start, end in _inline_code_spans(text):
+    for start, end in _protected_inline_spans(text):
         parts.append(transform(text[cursor:start]))
         parts.append(text[start:end])
         cursor = end
@@ -257,7 +258,7 @@ def _transform_inline_prose(text: str, transform: Callable[[str], str]) -> str:
 
 
 def _normalize_heading(title: str) -> str:
-    """Clean heading prose without rewriting matched inline code spans."""
+    """Clean heading prose without rewriting inline code or link targets."""
     return _transform_inline_prose(
         title, lambda prose: re.sub(r'\s+', ' ', prose.replace('**', ''))
     ).strip()
