@@ -1643,3 +1643,25 @@ fn injected_only_user_step_is_not_mistaken_for_task_or_contra_intent() {
     assert!(case_.nodes.iter().all(|n| n.step != Some(1)));
     assert!(case_.contra.is_none());
 }
+
+#[test]
+fn rendered_user_step_keeps_authored_request_after_long_context() {
+    let mut doc = partial_move_trajectory();
+    let step = &mut doc.steps[0];
+    let prefix = format!("<system-reminder>{}</system-reminder>", "文".repeat(2100));
+    step.message = format!("{prefix}\nExplain 这段日志");
+    let steps = std::slice::from_ref(step);
+    assert_eq!(extract_task(steps), "Explain 这段日志");
+    assert!(render_steps(steps).starts_with("step1 [user] Explain 这段日志\n"));
+
+    step.message = prefix.clone();
+    let rendered = render_steps(std::slice::from_ref(step));
+    assert!(rendered.contains(&truncate(&prefix, 2000)));
+
+    step.message = "<system-reminder>short</system-reminder> request".to_string();
+    assert!(render_steps(std::slice::from_ref(step)).contains(&step.message));
+
+    step.message = format!("{prefix}{}", "问".repeat(2100));
+    let rendered = render_steps(std::slice::from_ref(step));
+    assert!(rendered.contains(&truncate(&"问".repeat(2100), 2000)));
+}
