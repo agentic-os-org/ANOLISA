@@ -98,11 +98,20 @@ echo ""
 # Verify installation
 echo -e "${BLUE}Step 5: Verification${NC}"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
-if [ -L "$BUILD_DIR" ] || [ -d "$BUILD_DIR" ]; then
+if [ -d "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ]; then
     REAL_PATH=$(readlink -f "$BUILD_DIR" 2>/dev/null || echo "$BUILD_DIR")
     echo -e "  ${GREEN}✓${NC} Kernel build directory: $REAL_PATH"
+elif [ -L "$BUILD_DIR" ] && [ ! -e "$BUILD_DIR" ]; then
+    echo -e "  ${RED}✗${NC} Kernel build directory symlink is broken: $BUILD_DIR" >&2
+    exit 1
+elif [ -d "$BUILD_DIR" ]; then
+    echo -e "  ${RED}✗${NC} Kernel build directory is incomplete (missing Makefile): $BUILD_DIR" >&2
+    exit 1
+elif [ -e "$BUILD_DIR" ]; then
+    echo -e "  ${RED}✗${NC} Kernel build directory is not a directory: $BUILD_DIR" >&2
+    exit 1
 else
-    echo -e "  ${RED}✗${NC} Kernel build directory not found"
+    echo -e "  ${RED}✗${NC} Kernel build directory not found: $BUILD_DIR" >&2
     exit 1
 fi
 
