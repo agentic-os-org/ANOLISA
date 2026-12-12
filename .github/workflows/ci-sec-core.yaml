@@ -321,6 +321,7 @@ jobs:
           test "$V2_RESULT" = success
           test "$SANDBOX_RESULT" = success
       - uses: actions/checkout@v4
+        id: coverage-checkout
         with:
           # diff-cover needs the merge-base, so keep full history but not blobs.
           fetch-depth: 0
@@ -358,7 +359,7 @@ jobs:
             src/agent-sec-core/openclaw-plugin/coverage/cobertura-coverage.xml
 
       - name: Generate Rust coverage summary
-        if: always()
+        if: ${{ !cancelled() && steps.coverage-checkout.outcome == 'success' }}
         shell: bash
         run: |
           cd src/agent-sec-core
