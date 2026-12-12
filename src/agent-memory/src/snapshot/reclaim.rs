@@ -9,7 +9,8 @@
 //! 2. sidecar-less `*.tar.gz` — the rename landed but the sidecar write
 //!    failed or the process died first. `list_tarballs` enumerates
 //!    `*.json` only, so the archive is invisible to every user-facing
-//!    operation while still occupying disk.
+//!    operation while still occupying disk. A sidecar that cannot be opened
+//!    or read is retained with its archive for a later sweep.
 //! 3. orphan `*.json` — a sidecar without a regular archive file. With no archive
 //!    there is no restore path (`restore_tarball` checks the archive
 //!    first), so the sidecar is dead weight.
@@ -59,8 +60,10 @@ enum SidecarState {
     Parseable,
     /// Readable but unparseable — repairable.
     Corrupt,
-    /// Resolvable but unreadable, or not there at all — not repairable.
+    /// No sidecar file exists at the expected path.
     Absent,
+    /// The sidecar could not be opened or read; retain the pair.
+    Unreadable(MemoryError),
     /// A symlink on the resolution path (or a mount crossing) — the name
     /// was not put there by `create_tarball`. Not repairable; the archive
     /// is discarded and the pair is reported as `tampered_pairs` so
@@ -92,7 +95,7 @@ pub struct ReclaimReport {
     pub archives_removed: usize,
     /// Invalid archives discarded, included in `archives_removed`.
     pub invalid_archives_removed: usize,
-    /// Archives retained because opening or reading them failed.
+    /// Archives retained because opening or reading either file failed.
     pub validation_failures: usize,
     /// `*.json` sidecars removed for having no regular archive file.
     pub sidecars_removed: usize,
@@ -413,11 +416,12 @@ pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport
                 // trusted, and the honest outcome is to discard the pair
                 // and surface it as a failure rather than repair through
                 // the link.
-                Err(crate::error::MemoryError::PathOutsideMount(_)) => SidecarState::Tampered,
-                // Unreadable or unresolvable (dangling symlink, permissions,
-                // vanished inode): not repairable — treated like an absent
-                // sidecar. The link itself is never followed.
-                Err(_) => SidecarState::Absent,
+                Err(MemoryError::PathOutsideMount(_)) => SidecarState::Tampered,
+                Err(MemoryError::NotFound(_)) => SidecarState::Absent,
+                Err(MemoryError::Io(error)) if error.kind() == io::ErrorKind::IsADirectory => {
+                    SidecarState::Absent
+                }
+                Err(error) => SidecarState::Unreadable(error),
             };
         match sidecar_state {
             SidecarState::Parseable | SidecarState::Corrupt => {
@@ -525,10 +529,8 @@ pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport
                 }
             }
             SidecarState::Absent => {
-                // No readable sidecar (absent, dangling, or unreadable):
-                // the archive is invisible to list/restore; past the age
-                // guard it is dead weight. The link itself is never
-                // followed and never repaired through.
+                // A missing sidecar or a directory at its path leaves the
+                // archive invisible to list and restore.
                 if !older_than_anchored(mount.root_fd.as_fd(), &archive_rel, min_age, now) {
                     report.kept_young += 1;
                     continue;
@@ -543,6 +545,13 @@ pub fn reclaim_artifacts(mount: &MountPoint, min_age: Duration) -> ReclaimReport
                         report.removal_failures += 1;
                     }
                 }
+            }
+            SidecarState::Unreadable(error) => {
+                report.validation_failures += 1;
+                tracing::warn!(
+                    "snapshot reclaim: cannot read {}; retaining archive and sidecar: {error}",
+                    sidecar.display()
+                );
             }
             SidecarState::Tampered => {
                 // A symlinked (or mount-crossing) sidecar: the same
