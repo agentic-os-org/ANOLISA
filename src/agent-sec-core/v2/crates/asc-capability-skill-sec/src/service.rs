@@ -118,6 +118,11 @@ impl SkillRoot {
         self.host_backed
     }
 
+    /// A lost directory that was already verified or resolved is an execution failure.
+    pub(crate) fn accepts_input_diagnostics(&self) -> bool {
+        self.host_backed && self.file_identity.is_none() && self.access.is_none()
+    }
+
     pub(crate) fn open_verified(&self) -> Result<Directory, SkillSecError> {
         if [self.identity.path(), self.io_dir.as_path()]
             .iter()

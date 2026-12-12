@@ -41,7 +41,7 @@ pub fn analyze(root: &Path, deadline: Instant) -> Result<AnalyzeResult, SkillSec
         _ => None,
     };
     if let Some((code, message)) = invalid {
-        return Ok(failure(vec![json!({"code":code,"message":message})], 2));
+        return Ok(input_error(code, message));
     }
     match open_directory(root) {
         Ok(directory) => analyze_directory(root, directory, deadline),
@@ -205,6 +205,10 @@ fn sort_errors(errors: &mut [Value]) {
                 b["code"].as_str().unwrap_or(""),
             ))
     });
+}
+
+pub(crate) fn input_error(code: &str, message: &str) -> AnalyzeResult {
+    failure(vec![json!({"code":code,"message":message})], 2)
 }
 
 fn failure(errors: Vec<Value>, exit_code: i32) -> AnalyzeResult {
