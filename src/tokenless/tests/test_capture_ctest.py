@@ -3,14 +3,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
+import itertools
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TESTS_DIR = Path(__file__).resolve().parent
 COMPONENT_ROOT = TESTS_DIR.parent
@@ -33,6 +38,83 @@ def init_repo(repo: Path, filename: str, content: str) -> str:
     git(repo, "add", filename)
     git(repo, "commit", "--quiet", "-m", f"add {filename}")
     return git(repo, "rev-parse", "HEAD").strip()
+
+
+class _FakeSelectorKey:
+    def __init__(self, fileobj: object, data: object) -> None:
+        self.fileobj = fileobj
+        self.data = data
+
+
+class _FakeSelector:
+    """POSIX-independent selector with level-triggered readiness.
+
+    It always reports every registered pipe as ready and ignores ``timeout``,
+    so it cannot exercise the read-phase deadline; use a selector whose
+    ``select()`` returns no events for that case.
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[object, object] = {}
+
+    def __enter__(self) -> "_FakeSelector":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def register(self, fileobj: object, _events: int, data: object) -> None:
+        self._entries[fileobj] = data
+
+    def unregister(self, fileobj: object) -> None:
+        del self._entries[fileobj]
+
+    def get_map(self) -> dict[object, object]:
+        return self._entries
+
+    def select(self, timeout: float = 1.0) -> list[tuple[_FakeSelectorKey, int]]:
+        # Level-triggered like the real selector: a registered pipe stays
+        # reported until capture() unregisters it at EOF.
+        return [
+            (_FakeSelectorKey(fileobj, data), 1)
+            for fileobj, data in list(self._entries.items())
+        ]
+
+
+class _ExitedProcess:
+    """Child that has already exited, with both output pipes at EOF."""
+
+    def __init__(self) -> None:
+        self.stdout = io.BytesIO(b"")
+        self.stderr = io.BytesIO(b"")
+
+    def __enter__(self) -> "_ExitedProcess":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def poll(self) -> int:
+        return 0
+
+    def kill(self) -> None:
+        raise AssertionError("an already-exited child must not be killed")
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+
+class _NoReadySelector(_FakeSelector):
+    """Fake selector that never reports readiness, to drive the read deadline.
+
+    ``select()`` returns immediately instead of blocking for ``timeout``, so
+    capture()'s read loop hot-spins. Only pair it with a mocked clock that
+    reaches the deadline; against a real clock it burns a core for the whole
+    budget (RUN_TIMEOUT_SECONDS by default).
+    """
+
+    def select(self, timeout: float = 1.0) -> list[tuple[_FakeSelectorKey, int]]:
+        return []
 
 
 class TestCaptureCtestSourcePinning(unittest.TestCase):
@@ -336,6 +418,209 @@ class TestCaptureCtestSourcePinning(unittest.TestCase):
             self.assertIn(image_id, recorded_cmd)
             img_idx = recorded_cmd.index(image_id)
             self.assertEqual(recorded_cmd[img_idx + 1 :], expected_cmd)
+
+
+class TestCaptureCtestDeadline(unittest.TestCase):
+    def test_final_wait_is_bounded_after_both_pipes_close(self) -> None:
+        # A child that closes both output pipes before exiting used to leave the
+        # selector loop while capture() then waited forever at proc.wait().
+        timeout_seconds = 2
+        script = "import os, time; os.close(1); os.close(2); time.sleep(30)"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                mock.patch.object(
+                    capture_ctest.selectors, "DefaultSelector", _FakeSelector
+                ),
+                mock.patch.object(capture_ctest.subprocess, "run") as cleanup,
+            ):
+                started = time.monotonic()
+                with self.assertRaises(TimeoutError) as ctx:
+                    capture_ctest.capture(
+                        [sys.executable, "-c", script],
+                        ["python", "-c", "<close pipes and sleep>"],
+                        root / "capture",
+                        container_name="tokenless-deadline-test",
+                        timeout_seconds=timeout_seconds,
+                    )
+                elapsed = time.monotonic() - started
+
+            self.assertIn(f"exceeded {timeout_seconds}s", str(ctx.exception))
+            # Far below the child's 30s sleep; the 8s allowance covers startup.
+            self.assertLess(elapsed, timeout_seconds + 8)
+            cleanup.assert_called_once()
+            self.assertEqual(
+                cleanup.call_args.args[0],
+                ["docker", "rm", "-f", "tokenless-deadline-test"],
+            )
+            self.assertFalse((root / "capture" / "capture.json").exists())
+
+    def test_zero_remaining_after_pipes_close_expires(self) -> None:
+        # Land exactly on the budget boundary after both pipes reach EOF while
+        # the child is still alive: the strict loop check cannot fire at 0.0,
+        # so only the explicit remaining <= 0 guard can expire this capture.
+        timeout_seconds = 2
+        clock = mock.Mock()
+        clock.time.side_effect = itertools.chain(
+            [0.0, 0.0], itertools.repeat(float(timeout_seconds))
+        )
+        script = "import os, time; os.close(1); os.close(2); time.sleep(30)"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                mock.patch.object(capture_ctest, "time", clock),
+                mock.patch.object(
+                    capture_ctest.selectors, "DefaultSelector", _FakeSelector
+                ),
+                mock.patch.object(capture_ctest.subprocess, "run") as cleanup,
+            ):
+                with self.assertRaises(TimeoutError) as ctx:
+                    capture_ctest.capture(
+                        [sys.executable, "-c", script],
+                        ["python", "-c", "<close pipes and sleep>"],
+                        root / "capture",
+                        container_name="tokenless-zero-budget-test",
+                        timeout_seconds=timeout_seconds,
+                    )
+            self.assertIn(f"exceeded {timeout_seconds}s", str(ctx.exception))
+            # started, loop-top check, final remaining check. An extra loop
+            # iteration (e.g. a stray stderr byte) reads the clock again, so
+            # only assert a floor, not an exact count.
+            self.assertGreaterEqual(clock.time.call_count, 3)
+            cleanup.assert_called_once()
+            self.assertFalse((root / "capture" / "capture.json").exists())
+
+    def test_exited_child_past_budget_keeps_record(self) -> None:
+        # A child that already exited before the budget is spent must keep its
+        # record: proc.poll() reaps it instead of sending the whole capture
+        # down the remaining <= 0 / TimeoutError path.
+        timeout_seconds = 2
+        clock = mock.Mock()
+        # Stay on the boundary: extra loop iterations cannot trip the strict
+        # loop-top check, so only proc.poll() can keep this record alive. A
+        # deterministic process stub is needed because a real child on Windows
+        # may not be reapable at the exact moment its pipes reach EOF.
+        clock.time.side_effect = itertools.chain(
+            [0.0, 0.0], itertools.repeat(float(timeout_seconds))
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                mock.patch.object(capture_ctest, "time", clock),
+                mock.patch.object(
+                    capture_ctest.selectors, "DefaultSelector", _FakeSelector
+                ),
+                mock.patch.object(
+                    capture_ctest.subprocess, "Popen", lambda *a, **k: _ExitedProcess()
+                ),
+                mock.patch.object(capture_ctest.subprocess, "run") as cleanup,
+            ):
+                record = capture_ctest.capture(
+                    ["python", "-c", "pass"],
+                    ["python", "-c", "pass"],
+                    root / "capture",
+                    container_name="tokenless-exited-past-budget",
+                    timeout_seconds=timeout_seconds,
+                )
+            self.assertEqual(record["exit_code"], 0)
+            self.assertTrue((root / "capture" / "capture.json").exists())
+            cleanup.assert_not_called()
+
+    def test_read_phase_deadline_expires_when_no_pipe_is_ready(self) -> None:
+        # _FakeSelector always reports the pipes ready, so it cannot reach the
+        # loop-top deadline check. A selector with no ready events can, and
+        # keeps this deterministic without a real 2s selector wait (Windows'
+        # default selector cannot register pipes at all).
+        clock = mock.Mock()
+        clock.time.side_effect = [0.0, 0.0, 5.0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                mock.patch.object(capture_ctest, "time", clock),
+                mock.patch.object(
+                    capture_ctest.selectors, "DefaultSelector", _NoReadySelector
+                ),
+                mock.patch.object(capture_ctest.subprocess, "run") as cleanup,
+            ):
+                with self.assertRaises(TimeoutError) as ctx:
+                    capture_ctest.capture(
+                        [sys.executable, "-c", "import time; time.sleep(20)"],
+                        ["python", "-c", "<sleep>"],
+                        root / "capture",
+                        container_name="tokenless-read-phase-test",
+                        timeout_seconds=2,
+                    )
+            self.assertIn("exceeded 2s", str(ctx.exception))
+            cleanup.assert_called_once()
+            self.assertFalse((root / "capture" / "capture.json").exists())
+
+    def test_completed_capture_still_writes_a_record(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.object(
+                capture_ctest.selectors, "DefaultSelector", _FakeSelector
+            ):
+                record = capture_ctest.capture(
+                    [sys.executable, "-c", "pass"],
+                    ["python", "-c", "pass"],
+                    root / "capture",
+                    container_name="tokenless-completed-test",
+                    timeout_seconds=10,
+                )
+            capture_dir = root / "capture"
+            self.assertEqual(record["exit_code"], 0)
+            self.assertEqual(record["observed_bytes"], 0)
+            self.assertEqual((capture_dir / "stdout.txt").read_bytes(), b"")
+            self.assertEqual((capture_dir / "stderr.txt").read_bytes(), b"")
+            self.assertTrue((capture_dir / "capture.json").exists())
+            self.assertEqual(
+                json.loads((capture_dir / "capture.json").read_text(encoding="utf-8")),
+                record,
+            )
+            raw = json.loads(
+                (capture_dir / "raw_bytes.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(raw, {"command": ["python", "-c", "pass"], "exit_code": 0})
+            self.assertEqual(
+                record["sha256"]["observed"],
+                hashlib.sha256((capture_dir / "observed.txt").read_bytes()).hexdigest(),
+            )
+            self.assertEqual(
+                record["sha256"]["stderr"], hashlib.sha256(b"").hexdigest()
+            )
+
+    def test_child_output_is_recorded_with_level_triggered_selector(self) -> None:
+        # A real selector keeps reporting a registered pipe until EOF. With an
+        # edge-triggered fake, read1() consuming data without unregistering left
+        # capture() spinning until the deadline instead of recording the output.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.object(
+                capture_ctest.selectors, "DefaultSelector", _FakeSelector
+            ):
+                record = capture_ctest.capture(
+                    [sys.executable, "-c", "print('hello world', end='')"],
+                    ["python", "-c", "print('hello world', end='')"],
+                    root / "capture",
+                    container_name="tokenless-output-test",
+                    timeout_seconds=10,
+                )
+            self.assertEqual(record["exit_code"], 0)
+            self.assertEqual(record["observed_bytes"], 11)
+            stdout = (root / "capture" / "stdout.txt").read_bytes()
+            self.assertEqual(stdout, b"hello world")
+            self.assertTrue((root / "capture" / "capture.json").exists())
+            self.assertEqual(
+                record["sha256"]["stdout"], hashlib.sha256(stdout).hexdigest()
+            )
+            observed = (root / "capture" / "observed.txt").read_bytes()
+            self.assertEqual(
+                record["sha256"]["observed"], hashlib.sha256(observed).hexdigest()
+            )
+            stderr_bytes = (root / "capture" / "stderr.txt").read_bytes()
+            self.assertEqual(
+                record["sha256"]["stderr"], hashlib.sha256(stderr_bytes).hexdigest()
+            )
 
 
 if __name__ == "__main__":
