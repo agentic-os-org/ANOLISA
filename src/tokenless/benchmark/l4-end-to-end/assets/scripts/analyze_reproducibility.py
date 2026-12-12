@@ -87,6 +87,7 @@ def _load_json_file(path):
 def read_cell(runs, hdir, repeat, arm):
     """Per-instance token/verdict facts for one host x arm x repeat, or None.
 
+    Invalid flag types abort analysis instead of excluding just this cell.
     Instances whose per-turn sum disagrees with OpenClaw's own session aggregate
     are dropped here rather than downstream: their token pair is known-corrupt, so
     including them would report harness drift as model drift.
@@ -146,7 +147,7 @@ def read_cell(runs, hdir, repeat, arm):
     excluded.update(disputed_instances(report))
     inst = report.get("instances", {})
     out = {}
-    for f in glob.glob(f"{glob.escape(base)}/run/results/*.json"):
+    for f in sorted(glob.glob(f"{glob.escape(base)}/run/results/*.json")):
         ok, res = _load_json_file(f)
         if not ok or not isinstance(res, dict):
             print(f"skipping unreadable result document: {f}", file=sys.stderr)
@@ -154,6 +155,9 @@ def read_cell(runs, hdir, repeat, arm):
         if not isinstance(res.get("instance_id"), str):
             print(f"skipping result document without string instance_id: {f}", file=sys.stderr)
             continue
+        for field in ("success", "patch_produced"):
+            if field in res and not isinstance(res[field], bool):
+                raise SystemExit(f"{f}: {field} must be a JSON boolean, got {res[field]!r}")
         iid = res["instance_id"]
         tok = inst.get(iid)
         if iid in excluded or not tok:
