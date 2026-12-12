@@ -452,6 +452,10 @@ Analysis can run during recording and reads only numbered traces whose contents 
 been written and closed. On filesystems without hard links, run the same version of
 the recorder across concurrent writers so they share the same reservation protocol.
 
+Malformed timestamps in session entries emit a warning and use another supported
+timestamp field when available. Messages and token usage are retained even when
+an entry has no usable timestamp; explicit analysis time bounds remain validated.
+
 Analyze existing traces:
 
 ```bash
