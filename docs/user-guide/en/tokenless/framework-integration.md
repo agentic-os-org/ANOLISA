@@ -615,6 +615,13 @@ successful recovery result is returned without another compression pass. For fai
 without a separate host `error` envelope field, Hermes forwards `exit_code`
 so Core can compress large diagnostic output while preserving facts cleanly.
 
+Uninstall disables the plugin and removes the installed `plugin.yaml` and
+`__init__.py` links. Other files in the plugin directory are preserved.
+If either entry has been replaced, or a broken link points to a different
+installation prefix, the adapter stops before disabling the plugin. Inspect the
+reported path and move any local customization aside before retrying. Hermes
+may keep `tokenless` in `plugins.disabled` until the next enable.
+
 ### Qoder
 
 Qoder IDE and qodercli may cache plugin configuration. Fully restart the IDE after enabling or upgrading. If an old hook path is reported, see [Qoder plugin cache issue](troubleshooting.md#qoder-plugin-cache-issue).

@@ -367,12 +367,12 @@ if [ $1 -eq 0 ]; then
             .plugins.allow = $allow | .plugins.entries = $entries' \
             "$OPENCLAW_CFG" > "${OPENCLAW_CFG}.tmp" && mv "${OPENCLAW_CFG}.tmp" "$OPENCLAW_CFG"
     fi
-    # Uninstall hermes plugin (disable + remove via hermes CLI or manual cleanup)
+    # The Hermes adapter checks ownership before removing installed links.
     HERMES_SCRIPT="%{_adapterdir_tokenless}/hermes/scripts/uninstall.sh"
     if [ -f "$HERMES_SCRIPT" ]; then
         bash "$HERMES_SCRIPT" || true
-    elif [ -d "$HOME/.hermes/plugins/tokenless" ]; then
-        rm -rf "$HOME/.hermes/plugins/tokenless" 2>/dev/null || true
+    elif [ -d "${HERMES_HOME:-$HOME/.hermes}/plugins/tokenless" ]; then
+        echo "WARN: Hermes uninstall script missing; inspect ${HERMES_HOME:-$HOME/.hermes}/plugins/tokenless for leftover files." >&2
     fi
     # Uninstall qwenpaw plugin (via qwenpaw CLI or manual cleanup)
     QWENPAW_SCRIPT="%{_adapterdir_tokenless}/qwenpaw/scripts/uninstall.sh"

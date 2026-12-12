@@ -626,9 +626,6 @@ case "$1 $2" in
       grep -v '^[[:space:]]*-[[:space:]]*tokenless[[:space:]]*$' "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"
     fi
     exit 0 ;;
-  "plugins remove")
-    [ "${HERMES_STUB_REFUSE:-0}" = "1" ] && exit 1
-    exit 0 ;;
 esac
 exit 0
 STUB
@@ -2150,7 +2147,7 @@ if [ "$HOST_YAML" = "1" ]; then
 else
   pin_hermes_python "$TEST_DIR/hermes-refuses/home" "$S33_HOME" noyaml
 fi
-printf 'name: tokenless\n' > "$S33_HOME/plugins/tokenless/plugin.yaml"
+ln -s "$S33_ADAPTERS/hermes/__init__.py" "$S33_HOME/plugins/tokenless/__init__.py"
 run_script "$UNINSTALL_SH" hermes-refuses "HERMES_STUB_REFUSE=1"
 assert_eq "uninstall exits non-zero when hermes refuses to disable" "$RUN_STATUS" "1"
 # The wording differs by branch: with a parser the entry is provably still under
@@ -2163,7 +2160,7 @@ else
   assert_contains "the real hermes script reports it could not determine the state" \
     "$RUN_OUTPUT" "could not be"
 fi
-assert_file "keeps the plugin files so the retry can work" "$S33_HOME/plugins/tokenless/plugin.yaml"
+assert_file "keeps the plugin files so the retry can work" "$S33_HOME/plugins/tokenless/__init__.py"
 assert_file "keeps the adapter resources for the retry" "$S33_ADAPTERS/hermes/scripts/uninstall.sh"
 assert_file "keeps the receipt so the retry can find them" "$(receipt_of hermes-refuses)"
 run_script "$UNINSTALL_SH" hermes-refuses
@@ -3086,7 +3083,6 @@ case "$1 $2" in
   "plugins disable")
     printf 'plugins:\n  enabled: []\n  disabled: [tokenless]\n' > "$HERMES_HOME/config.yaml"
     exit 0 ;;
-  "plugins remove") exit 0 ;;
 esac
 exit 0
 GOODCLI
@@ -3122,7 +3118,7 @@ hermes_state_case() {
   local mode="$1" label="$2" cfg="$3" cli="$4" want="$5" wantfiles="$6"
   local h="$S55_DIR/case-$$-$RANDOM"
   rm -rf "$h"; mkdir -p "$h/home" "$h/hhome/plugins/tokenless" "$h/hhome/bin"
-  printf 'plugin-payload\n' > "$h/hhome/plugins/tokenless/plugin.yaml"
+  ln -s "$TOKENLESS_ROOT/adapters/tokenless/hermes/__init__.py" "$h/hhome/plugins/tokenless/__init__.py"
   if [ "$cfg" != "NONE" ]; then printf '%b' "$cfg" > "$h/hhome/config.yaml"; fi
   # Both modes pin the interpreter, so neither depends on what the adapter would
   # otherwise happen to resolve; pin_hermes_python self-checks the result.
@@ -3133,9 +3129,9 @@ hermes_state_case() {
     bash "$TOKENLESS_ROOT/adapters/tokenless/hermes/scripts/uninstall.sh" >/dev/null 2>&1 || st=$?
   assert_eq "hermes: $label" "$st" "$want"
   if [ "$wantfiles" = "kept" ]; then
-    assert_file "hermes: $label - plugin files kept" "$h/hhome/plugins/tokenless/plugin.yaml"
+    assert_file "hermes: $label - plugin files kept" "$h/hhome/plugins/tokenless/__init__.py"
   else
-    assert_no_file "hermes: $label - plugin files removed" "$h/hhome/plugins/tokenless/plugin.yaml"
+    assert_no_file "hermes: $label - plugin files removed" "$h/hhome/plugins/tokenless/__init__.py"
   fi
   rm -rf "$h"
 }
@@ -3200,7 +3196,7 @@ S55_HOME="$TEST_DIR/hermes-e2e/home"
 rm -rf "${S55_ADAPTERS:?}/hermes"
 cp -R "$TOKENLESS_ROOT/adapters/tokenless/hermes" "$S55_ADAPTERS/hermes"
 mkdir -p "$S55_HOME/.hermes/plugins/tokenless"
-printf 'plugin-payload\n' > "$S55_HOME/.hermes/plugins/tokenless/plugin.yaml"
+ln -s "$S55_ADAPTERS/hermes/__init__.py" "$S55_HOME/.hermes/plugins/tokenless/__init__.py"
 printf 'plugins:\n  enabled:\n  - tokenless\n' > "$S55_HOME/.hermes/config.yaml"
 if [ "$HOST_YAML" = "1" ]; then
   pin_hermes_python "$S55_HOME" "$S55_HOME/.hermes" yaml
@@ -3209,7 +3205,7 @@ else
 fi
 run_script "$UNINSTALL_SH" hermes-e2e "HERMES_BIN=/bin/false" "CLAUDE_BIN=$S55_ABSENT"
 assert_eq "a still-enabled registration blocks the whole uninstall" "$RUN_STATUS" "1"
-assert_file "keeps the hermes plugin files" "$S55_HOME/.hermes/plugins/tokenless/plugin.yaml"
+assert_file "keeps the hermes plugin files" "$S55_HOME/.hermes/plugins/tokenless/__init__.py"
 assert_file "keeps the shared adapter resources" "$S55_ADAPTERS/hermes/scripts/uninstall.sh"
 assert_file "keeps the receipt for the retry" "$(receipt_of hermes-e2e)"
 assert_not_contains "does not report a completed uninstall" "$RUN_OUTPUT" "uninstall complete"
@@ -3220,7 +3216,7 @@ if [ "$S55_YAML" = "1" ]; then
   printf 'plugins:\n  enabled: []\n  disabled: [tokenless]\n' > "$S55_HOME/.hermes/config.yaml"
   run_script "$UNINSTALL_SH" hermes-e2e "HERMES_BIN=$S55_ABSENT" "CLAUDE_BIN=$S55_ABSENT"
   assert_eq "a normal disabled entry lets the uninstall finish" "$RUN_STATUS" "0"
-  assert_no_file "the plugin files are removed" "$S55_HOME/.hermes/plugins/tokenless/plugin.yaml"
+  assert_no_file "the plugin files are removed" "$S55_HOME/.hermes/plugins/tokenless/__init__.py"
   assert_no_file "the adapter resources are removed" "$S55_ADAPTERS"
   assert_no_file "and so is the receipt" "$(receipt_of hermes-e2e)"
 else
