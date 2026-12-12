@@ -587,6 +587,19 @@ token 数的输出保持原样；若没有可应用的 Gradle 布局编辑，带
 与恢复通道可用时仍可使用既有的 `retrievable` 通用进度缩减。除非宿主显式传入 `exit_code`（进入 Level E1 透传或经事实守卫的 Level E2 压缩），否则 `Tool Error` 继续保持原文；
 PreTool RTK 命令改写行为不变。
 
+### pytest 详细输出
+
+当 Stash 不可用时，PostTool 会通过 `build_log_reduction` 压缩完整 pytest 详细日志中连续通过的
+用例，恢复等级为 `lossless`。块头写明还原方法，并用 JSON 对象记录模块路径 `path` 和行数
+`rows`。只展开指定数量的数组。对于每条 `[suffix, pad, progress]`，依次拼接
+`path::suffix PASSED`、`pad` 个空格、带方括号的进度原文和该块的换行符。失败、跳过、
+预期失败、意外通过、诊断与汇总原样保留。
+
+支持带命令回显或宿主退出状态的日志、筛选后的收集计数，以及 pytest 的 `--no-header` 输出。
+诊断标题即使使用不同换行符也会结束进度区间。每块使用同一种换行符，最多 256 行或 64 KiB，
+每份结果最多压缩 256 处。代码围栏中的示例原样保留。仅在字符数和估算 Token 数都减少时压缩，
+已压缩的结果在再次处理时保持原样。
+
 ### CTest 测试输出
 
 已识别的成功原生 CTest 输出会通过现有 PostTool 内容路由压紧连续的非失败测试进度段，沿用

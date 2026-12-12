@@ -647,6 +647,22 @@ can still use retrievable Generic progress reduction when Stash and recovery are
 available. Tool Errors keep their original output unless the host supplies `exit_code` (opting into Level E1 passthrough or fact-guarded Level E2 compression), and PreTool RTK rewriting is
 unchanged.
 
+### pytest verbose output
+
+When Stash is unavailable, PostTool applies `build_log_reduction` with `lossless`
+recoverability to consecutive passes in a complete pytest verbose log. The header
+describes how to expand each JSON array and carries a JSON object with `path` and
+`rows`. Expand exactly that many arrays. For each `[suffix, pad, progress]`, join
+`path::suffix PASSED`, `pad` spaces, the bracketed progress text, and the block's
+line ending. Failure, skip, xfail, xpass, diagnostics and summaries stay verbatim.
+
+The input may include a leading command echo, a trailing host status, filtered
+collection counts, or pytest's `--no-header` output. Diagnostic headings end the
+progress scope even when their line endings differ. Each block uses one line
+ending and holds at most 256 rows or 64 KiB, with up to 256 edits per result.
+Fenced examples pass through. A block must reduce both characters and estimated
+tokens, and a compacted result is kept as-is on later passes.
+
 ### CTest output
 
 Recognized successful CTest output compacts contiguous non-failing test-progress runs through the existing PostTool content route under `build_log_reduction` (`lossless`), without requiring recovery or writing to Stash. A compact block starts with `CTest templates (kind<TAB>fields; SP/SK/SD=start+result, P/K/D=result, s/S=start, B=blank): ` and a JSON header of fixed counts, column widths, and shared `/` or `::` test-name prefixes; expanding each row reconstructs serial `Start`/`Result` pairs (`SP`, `SK`, `SD`), `-j` parallel interleaved streams (`s`/`S` plus `P`/`K`/`D`), dot-leader columns, status suffixes (`   Passed`, `***Skipped`, `***Not Run (Disabled)`), and elapsed times after SGR color cleanup.

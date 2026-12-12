@@ -8,6 +8,7 @@ mod ctest;
 mod gradle;
 mod maven;
 mod pnpm;
+mod pytest_verbose;
 mod scope;
 mod template;
 mod trace;
@@ -151,6 +152,12 @@ impl BuildLogCompressor {
         let detected = detect_log_with_mode(&cleaned, mode);
         let Some(route) = detected.route else {
             return lossless_outcome(cleaned, lossless_operations, Vec::new(), 0);
+        };
+        let route = match (route, store) {
+            (DetectedRoute::Scored(BuildLogFormat::Pytest), None) => {
+                DetectedRoute::Stage1(Stage1Selection::PytestVerbose)
+            }
+            _ => route,
         };
         if matches!(route, DetectedRoute::Scored(_)) && store.is_none() {
             return lossless_outcome(cleaned, lossless_operations, Vec::new(), 0);
@@ -420,6 +427,7 @@ enum Stage1Selection {
     Ctest,
     BuildSteps,
     Vitest,
+    PytestVerbose,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -462,7 +470,7 @@ fn has_scoped_compacted_header(lines: &[&str]) -> bool {
             build_steps::CMAKE_HEADER,
             build_steps::COMPILE_HEADER,
         ],
-    )
+    ) || pytest_verbose::is_compacted(lines)
 }
 
 fn overlaps_diagnostic(diagnostic_mask: &[bool], range: Range<usize>) -> bool {
@@ -552,6 +560,10 @@ fn plan_stage1(
                 },
             }
         }
+        DetectedRoute::Stage1(Stage1Selection::PytestVerbose) => Stage1Plan {
+            layouts: pytest_verbose::plan(lines, diagnostic_mask),
+            residual: ResidualPolicy::KeepResidual,
+        },
         DetectedRoute::Scored(format) => Stage1Plan {
             layouts: Vec::new(),
             residual: ResidualPolicy::Scored(format),
