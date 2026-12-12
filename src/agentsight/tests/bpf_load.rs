@@ -745,6 +745,70 @@ fn udpdns_bpf_loads() {
     UdpDns::new_with_shared(&shared).expect("udpdns BPF should load on this kernel");
 }
 
+/// `send()` and `write()` on a socket reach `udp_sendmsg` with an ITER_UBUF
+/// iterator. Its `enum iter_type` value differs between kernels (6 on
+/// 6.0-6.4, 5 on 6.5-6.6, 0 from 6.7), so the probe must resolve it via
+/// CO-RE; a hard-coded value silently drops every such query.
+#[test]
+#[ignore]
+fn udpdns_captures_query_sent_with_send() {
+    use libbpf_rs::RingBufferBuilder;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipping: udpdns eBPF attach requires root");
+        return;
+    }
+
+    let (pt, shared) = make_shared_maps();
+    let rb_handle = pt.rb_handle().expect("rb handle");
+    let mut dns = UdpDns::new_with_shared(&shared).expect("udpdns BPF should load on this kernel");
+    dns.attach().expect("attach udpdns probe");
+
+    let domain = format!("iterubuf-{}.agentsight.test", std::process::id());
+    let mut query = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+    for label in domain.split('.') {
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0x00, 0x01, 0x00, 0x01]);
+
+    let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+    let seen_cb = Rc::clone(&seen);
+    let mut builder = RingBufferBuilder::new();
+    builder
+        .add(&rb_handle, move |data: &[u8]| {
+            const EVENT_SOURCE_UDPDNS: u32 = 6;
+            if data.len() >= 4
+                && u32::from_ne_bytes(data[0..4].try_into().expect("4-byte source prefix"))
+                    == EVENT_SOURCE_UDPDNS
+                && let Some(event) = agentsight::probes::udpdns::UdpDnsEvent::from_bytes(data)
+            {
+                seen_cb.borrow_mut().push(event.domain);
+            }
+            0
+        })
+        .expect("add shared ringbuf to builder");
+    let rb = builder.build().expect("build ringbuf");
+
+    // A connected UDP socket, as glibc's resolver uses; `send()` builds an
+    // ITER_UBUF iterator on current kernels. Nothing has to listen on :53.
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp socket");
+    socket.connect("127.0.0.1:53").expect("connect udp socket");
+    socket.send(&query).expect("send dns query");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline && !seen.borrow().contains(&domain) {
+        let _ = rb.poll(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        seen.borrow().contains(&domain),
+        "udpdns missed a DNS query sent with send(); saw {:?}",
+        seen.borrow()
+    );
+}
+
 #[test]
 #[ignore]
 fn tcpsniff_bpf_loads() {
