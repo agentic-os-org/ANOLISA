@@ -452,6 +452,9 @@ Analysis can run during recording and reads only numbered traces whose contents 
 been written and closed. On filesystems without hard links, run the same version of
 the recorder across concurrent writers so they share the same reservation protocol.
 
+Trace files must contain UTF-8 JSON objects. Unreadable files, invalid JSON,
+and non-object roots are reported as analysis errors with the affected path.
+
 Analyze existing traces:
 
 ```bash
