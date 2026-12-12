@@ -511,6 +511,8 @@ output/
 ├── evaluate/
 │   ├── swe-runner.evaluate.log
 │   ├── <model>.<run_id>.json
+│   ├── prediction-inputs/<sha256>.json
+│   ├── predictions.normalized.json
 │   └── logs/run_evaluation/<run_id>/<model>/<instance_id>/
 └── analyze-traces/
     ├── swe-runner.analyze-traces.log
@@ -541,7 +543,9 @@ directories are removed automatically.
 | `run/openclaw-profiles/` | OpenClaw local per-instance profiles and session artifacts |
 | `run/openclaw-errors/*.log` | stdout/stderr for non-zero OpenClaw local exits |
 | `run/openclaw-tokenless-evidence/*.json` | Configuration and runtime evidence for `--tokenless` runs |
-| `evaluate/*.json` | SWE-bench evaluation summary report |
+| `evaluate/<model>.<run_id>.json` | SWE-bench evaluation summary report |
+| `evaluate/prediction-inputs/<sha256>.json` | Exact normalized predictions passed to the harness. The evaluation log records the path and run ID. |
+| `evaluate/predictions.normalized.json` | Latest published normalized predictions, for compatibility |
 | `analyze-traces/trace_details/*.csv` | Per-trace basic metrics |
 | `analyze-traces/trace_summary.csv` | Per-instance summary metrics |
 | `analyze-traces/trace_metrics/trace_metrics.csv` | Detailed trace, tool-call, and token metrics |
