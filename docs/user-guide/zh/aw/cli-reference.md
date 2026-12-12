@@ -181,11 +181,12 @@ AW 可按需启动本地服务；Agent 退出后，服务可能保留供后续�
 
 ### `aw config descriptor`
 
-要求 `--config FILE --agent TARGET --profile PROFILE`。可选
-`--write-config ABS_FILE` 将精确有效 JSON 写为新的私有文件，供 SDK 注册使用；
-短策略的 SDK 配置输入应指向该文件。支持
-`qoder-public-hooks`、`qwenpaw-installed-native-hooks`、`hermes-installed-native-hooks`、`claude-resident-hooks` 和
-`pi-worker-hooks` 四种 Profile。
+必须指定 `--config FILE --agent TARGET`。未配置插桩 Profile 的目标必须指定
+`--profile PROFILE`；已配置插桩 Profile 的目标可以省略该选项。运行
+`aw config descriptor --help` 查看支持的完整列表。
+
+可选 `--write-config ABS_FILE` 将精确有效 JSON 写为新的私有文件，供 SDK 注册使用；
+短策略的 SDK 配置输入应指向该文件。
 输出 `aw-deployment/v1alpha1` JSON Descriptor，无需 `--json`。输入沿用
 `aw config show` 的文件归属、路径和 ACL 检查；配置使用绝对路径，输出应发布为
 应用用户持有的私有文件。
