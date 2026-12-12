@@ -464,6 +464,8 @@ Extension 在启动时发现。启用后重启 Cosh-NG，并运行一个 Shell �
 
 ### OpenClaw
 
+检测时，`OPENCLAW_BIN` 可指定 `PATH` 中的可执行命令名或可执行文件路径。
+
 要求 OpenClaw 2026.6.6 或更高版本，并显式启用 Tokenless 插件。插件通过声明的工具结果
 middleware，在同轮模型请求之前替换支持的文本结果；不另外压缩持久化副本。
 
@@ -547,6 +549,8 @@ Plugin 在 Hermes 新会话中生效。重启 Hermes 后可执行返回 JSON 或
 Qoder IDE 和 qodercli 可能缓存 Plugin 配置。启用或升级后应完全重启 IDE。若出现旧 Hook 路径错误，参阅[Qoder Plugin 缓存问题](troubleshooting.md#qoder-plugin-缓存问题)。
 
 ### Claude Code
+
+检测时，`CLAUDE_BIN` 可指定 `PATH` 中的可执行命令名或可执行文件路径。
 
 Marketplace Plugin 在 Claude Code 重启后生效，也可以按照安装脚本提示刷新 Plugin。
 

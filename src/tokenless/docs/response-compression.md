@@ -696,8 +696,9 @@ PATH 上的 `tokenless`，因此要求该二进制与本 checkout 同版本（`T
 OpenClaw、GNU `timeout`（coreutils，用于给每次模型调用限时），且必须显式设置
 `TOKENLESS_TOON_FULL_LIVE=1` 才会真实调用模型。OpenClaw 的状态目录按
 `OPENCLAW_STATE_DIR` → `OPENCLAW_HOME` → `~/.openclaw` 解析（与
-`adapters/tokenless/openclaw/scripts/` 下的 install/detect 脚本一致），CLI 路径可用
-`OPENCLAW_BIN` 覆盖。可选前置条件缺失记为 SKIP，不计入失败；但一旦设置了
+`adapters/tokenless/openclaw/scripts/` 下的 install/detect 脚本一致），可通过
+`OPENCLAW_BIN` 指定 `PATH` 中的可执行命令名或可执行文件路径。
+可选前置条件缺失记为 SKIP，不计入失败；但一旦设置了
 `TOKENLESS_TOON_FULL_LIVE=1`，场景 3 的前置条件缺失会直接报错退出，不会以"全部跳过"
 的姿态给出绿色结果。
 
