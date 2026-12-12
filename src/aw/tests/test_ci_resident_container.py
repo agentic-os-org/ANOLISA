@@ -325,8 +325,10 @@ class ResidentContainerTests(GateFixture):
         expected = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=AW, text=True
         ).strip()
+        output = self.root / "output"
         environment = {
             **os.environ,
+            "GITHUB_OUTPUT": str(output),
             "CANDIDATE_SHA": expected,
             "WORKFLOW_SHA": expected,
             "WORKFLOW_REF": "refs/heads/feature/example",
@@ -341,6 +343,7 @@ class ResidentContainerTests(GateFixture):
             ({"EVENT_NAME": "pull_request"}, False),
             ({"WORKFLOW_REF": "refs/tags/fixture"}, False),
         ):
+            output.write_text("")
             result = subprocess.run(
                 ["bash", "-euo", "pipefail", "-c", script],
                 cwd=AW,
@@ -349,6 +352,7 @@ class ResidentContainerTests(GateFixture):
                 capture_output=True,
             )
             self.assertEqual(result.returncode == 0, passed, result.stderr)
+            self.assertEqual(output.read_text(), "package_runner=ubuntu-24.04\n" if passed else "")
         self.assertIn("!inputs.credential_free && (matrix.agent", workflow)
         caller = (AW.parents[1] / ".github/workflows/aw-ci.yml").read_text()
         self.assertIn(

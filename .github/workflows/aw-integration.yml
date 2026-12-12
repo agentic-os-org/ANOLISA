@@ -55,6 +55,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.candidate.outputs.sha }}
+      package_runner: ${{ steps.trusted.outputs.package_runner }}
       matrix: ${{ steps.matrix.outputs.matrix }}
       resident_matrix: ${{ steps.matrix.outputs.resident_matrix }}
     steps:
@@ -77,6 +78,7 @@ jobs:
             providers/tokenless
             docs/developer-guide/en/aw
       - name: Require a trusted candidate before executing repository code
+        id: trusted
         env:
           CANDIDATE_SHA: ${{ steps.candidate.outputs.sha }}
           WORKFLOW_REF: ${{ github.ref }}
@@ -86,6 +88,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          runner=anolisa-k8s-general-ci-x64
           if test "${CREDENTIAL_FREE:-false}" = true; then
             test "$EVENT_NAME" = workflow_dispatch
             test "$REPOSITORY" != agentic-os-org/ANOLISA
@@ -93,6 +96,7 @@ jobs:
             test "$WORKFLOW_SHA" = "$CANDIDATE_SHA"
           else
             if [[ "$WORKFLOW_REF" = refs/tags/aw/v* ]]; then
+              runner=anolisa-k8s-amd-release
               test "$EVENT_NAME" = push
               test "$WORKFLOW_SHA" = "$CANDIDATE_SHA"
             else
@@ -100,6 +104,10 @@ jobs:
             fi
             git merge-base --is-ancestor "$CANDIDATE_SHA" refs/remotes/origin/main
           fi
+          if [[ "$REPOSITORY" != agentic-os-org/ANOLISA ]]; then
+            runner=ubuntu-24.04
+          fi
+          echo "package_runner=$runner" >> "$GITHUB_OUTPUT"
       - name: Validate native coverage and select pinned runtimes
         if: ${{ !inputs.packages_only }}
         id: matrix
@@ -117,9 +125,7 @@ jobs:
       native_artifact: ${{ steps.upload-native.outputs.artifact-id }}
       archive_id: ${{ steps.upload-archives.outputs.artifact-id }}
     name: AW / Package install tests
-    runs-on: >-
-      ${{ github.repository == 'agentic-os-org/ANOLISA' &&
-      'anolisa-k8s-general-ci-x64' || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.plan.outputs.package_runner }}
     container:
       image: ubuntu:24.04
       # Package transactions require O_TMPFILE; the runner's overlay /tmp
@@ -141,7 +147,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.97.1'
+      # Build published archives without restoring integration build outputs.
       - uses: Swatinem/rust-cache@v2
+        if: needs.plan.outputs.package_runner != 'anolisa-k8s-amd-release'
         with:
           save-if: ${{ github.event_name == 'schedule' }}
           workspaces: |

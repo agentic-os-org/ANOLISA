@@ -137,29 +137,44 @@ class NativeTests(GateFixture):
         feature = commit("candidate.py", "raise RuntimeError('untrusted')")
         git("checkout", "-qb", "release/unmerged", head)
         release = commit("candidate.py", "raise RuntimeError('unmerged release')")
-        for candidate, ref, passed in (
-            (base, "refs/heads/main", True),
-            (head, "refs/heads/main", True),
-            (feature, "refs/heads/main", False),
-            (release, "refs/heads/main", False),
-            (head, "refs/heads/feature", False),
-            (head, "refs/tags/release", False),
-            (head, "refs/tags/aw/v1.0.0", True),
-            (base, "refs/tags/aw/v1.0.0", False),
-            (feature, "refs/tags/aw/v1.0.0", False),
+        general = "anolisa-k8s-general-ci-x64"
+        tag = "refs/tags/aw/v1.0.0"
+        for candidate, ref, event, runner in (
+            (base, "refs/heads/main", "workflow_dispatch", general),
+            (head, "refs/heads/main", "schedule", general),
+            (feature, "refs/heads/main", "workflow_dispatch", None),
+            (release, "refs/heads/main", "workflow_dispatch", None),
+            (head, "refs/heads/feature", "workflow_dispatch", None),
+            (head, "refs/tags/release", "push", None),
+            (head, tag, "push", "anolisa-k8s-amd-release"),
+            (head, tag, "workflow_dispatch", None),
+            (base, tag, "push", None),
+            (feature, tag, "push", None),
         ):
-            with self.subTest(candidate=candidate, ref=ref):
+            with self.subTest(candidate=candidate, ref=ref, event=event):
                 git("checkout", "--detach", candidate)
+                output = self.root / "output"
+                output.write_text("")
                 result = subprocess.run(
                     ["bash", "-euo", "pipefail", "-c", script],
                     cwd=self.root,
                     env={**os.environ, "CANDIDATE_SHA": candidate, "WORKFLOW_REF": ref,
-                         "WORKFLOW_SHA": feature if candidate == feature else head, "EVENT_NAME": "push"},
+                         "REPOSITORY": "agentic-os-org/ANOLISA", "GITHUB_OUTPUT": str(output),
+                         "CREDENTIAL_FREE": "false",
+                         "WORKFLOW_SHA": feature if candidate == feature else head, "EVENT_NAME": event},
                     capture_output=True,
                     text=True,
                     timeout=10,
                 )
-                self.assertEqual(result.returncode == 0, passed, result.stderr)
+                self.assertEqual(result.returncode == 0, runner is not None, result.stderr)
+                self.assertEqual(output.read_text(), f"package_runner={runner}\n" if runner else "")
+        self.assertIn("package_runner: ${{ steps.trusted.outputs.package_runner }}", workflow)
+        self.assertIn("runs-on: ${{ needs.plan.outputs.package_runner }}", workflow)
+        self.assertIn(
+            "uses: Swatinem/rust-cache@v2\n"
+            "        if: needs.plan.outputs.package_runner != 'anolisa-k8s-amd-release'",
+            workflow,
+        )
         result_job = workflow.split("  result:\n", 1)[1]
         self.assertLess(
             result_job.index("Require a trusted integration plan"),
