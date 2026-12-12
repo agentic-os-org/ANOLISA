@@ -58,12 +58,16 @@ _TRACE_COUNTER_FIELDS = ("tool_call_counts", "tool_result_counts")
 def _extract_model_value(trace_data: dict[str, Any]) -> str:
     """Extract a stable model display value from trace JSON."""
     models = trace_data.get("models") or []
-    if models:
-        return ";".join(str(model) for model in models)
+    if isinstance(models, str) and models.strip():
+        return models
+    if isinstance(models, list):
+        names = [name for name in models if isinstance(name, str) and name.strip()]
+        if names:
+            return ";".join(names)
 
     single_model = trace_data.get("model")
-    if single_model:
-        return str(single_model)
+    if isinstance(single_model, str) and single_model.strip():
+        return single_model
 
     steps = trace_data.get("steps") or []
     step_models: list[str] = []

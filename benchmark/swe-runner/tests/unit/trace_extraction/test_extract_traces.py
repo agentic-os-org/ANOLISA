@@ -691,6 +691,18 @@ class TestRecordOpenClawJsonlTracesInWindow:
 
 
 class TestTraceAnalysis:
+    @pytest.mark.parametrize(
+        ("models", "expected"),
+        [("model-1", "model-1"), ([None, "model-2", 7], "model-2"), (42, "fallback"), ([" "], "fallback")],
+    )
+    def test_model_labels_survive_non_list_metadata(self, tmp_path, models, expected):
+        directory = tmp_path / "case"
+        directory.mkdir()
+        trace = {"models": models, "model": "fallback"}
+        (directory / "trace1.json").write_text(json.dumps(trace), encoding="utf-8")
+        rows, _ = analyze_trace_files(tmp_path)
+        assert rows[0]["model"] == expected
+
     def test_analyze_trace_files_returns_per_trace_and_summary_rows(self, tmp_path):
         trace_root = tmp_path / "traces"
         case_dir = trace_root / "django__django-12345"
