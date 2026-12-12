@@ -35,6 +35,7 @@ import re
 import sqlite3
 import sys
 from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 
 INSTANCE = re.compile(
@@ -229,12 +230,19 @@ def pair_tool_results(
     return changed, len(original) - len(pairs)
 
 
+def _proxy_lines(path: Path) -> Iterator[str]:
+    # str.splitlines() also splits on Unicode separators inside JSON strings.
+    # Keep line terminators, normalizing CRLF and CR to LF.
+    with path.open(encoding="utf-8-sig", errors="replace") as stream:
+        yield from stream
+
+
 def from_proxy_log(
     path: Path, since: datetime.datetime, arm: str, attribution: Attribution
 ) -> tuple[list[dict], int]:
     out = []
     unpaired = 0
-    for line in path.read_text(errors="replace").splitlines():
+    for line in _proxy_lines(path):
         try:
             entry = json.loads(line)
         except ValueError:
@@ -361,7 +369,9 @@ def main() -> int:
         capture["unpaired_tool_results"] = unpaired
         pairing_note = f", {unpaired} original tool results unpaired"
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(capture, ensure_ascii=False, indent=1) + "\n")
+    args.output.write_text(
+        json.dumps(capture, ensure_ascii=False, indent=1) + "\n", encoding="utf-8"
+    )
     unattributed = sum(1 for row in kept if row["instance"] == "unknown")
     print(
         f"[capture] arm {args.arm}: {len(rows)} changed tool results, {len(kept)} kept "
