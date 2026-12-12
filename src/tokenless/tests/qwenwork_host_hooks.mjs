@@ -13,7 +13,7 @@ for (const [key, value] of Object.entries(engineEnv)) {
     .replaceAll('${processArch}', process.arch).replaceAll('${processPath}', processPath);
 }
 const configuration = JSON.parse(await readFile(path.join(plugin, 'hooks/hooks.json'), 'utf8'));
-assert.deepEqual(Object.keys(configuration.hooks), ['PostToolUse']);
+assert.deepEqual(Object.keys(configuration.hooks), ['PreToolUse', 'PostToolUse']);
 const plan = { plugins: [{ pluginId: 'tokenless', rootPath: plugin }], hooks: [] };
 for (const [event, groups] of Object.entries(configuration.hooks)) {
   for (const group of groups) for (const hook of group.hooks) {
@@ -27,8 +27,17 @@ const host = await adapter.server({ directory: workspace }, { planPath });
 const input = { tool: 'bash', sessionID: 'host-runner', callID: 'host-git-status', cwd: workspace };
 const output = { args: { command: 'git status' } };
 await host['tool.execute.prepare'](input, output);
+// The registered recovery-only PreTool hook passes ordinary commands through.
 assert.equal(output.args.command, 'git status');
 assert.equal(output.hookEffects, undefined);
+
+// A standalone Marker retrieve is rewritten by the installed PreTool hook
+// into the private runtime's retrieve command.
+const retrieveKey = 'a'.repeat(24);
+const retrieveResult = { args: { command: retrieveKey } };
+await host['tool.execute.prepare']({ ...input, callID: 'host-retrieve' }, retrieveResult);
+assert.notEqual(retrieveResult.args.command, retrieveKey);
+assert.match(retrieveResult.args.command, /retrieve/);
 
 const records = JSON.stringify(Array.from({ length: 100 }, (_, id) => ({ id, name: 'example', enabled: true })), null, 2);
 const jsonResult = { args: { command: 'Write-Output $records' }, output: records, hookFacts: { kind: 'shell', stdout: records, stderr: '', exitCode: 0 } };
@@ -47,4 +56,4 @@ const missingResource = { output: records, hookFacts: { kind: 'shell', stdout: r
 await host['tool.execute.after']({ ...input, callID: 'host-missing-resource', args: { command: 'Write-Output $records' } }, missingResource);
 assert.equal(missingResource.hookEffects?.replacementPresent, undefined);
 assert.equal(missingResource.output, records);
-console.log('Installed host: PostTool-only registration, compression, Read protection and fail-open passed');
+console.log('Installed host: recovery-only PreTool registration and rewrite, PostTool compression, Read protection and fail-open passed');
