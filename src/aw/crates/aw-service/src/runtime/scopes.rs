@@ -25,6 +25,9 @@ pub(super) struct Owner {
     pub(super) independent: bool,
     pub(super) native: bool,
     pub(super) sdk: Option<crate::Availability>,
+    /// A fixed SDK root retains declarations. Each child freezes its discovered owners.
+    pub(super) tool_sources: Option<Arc<[aw_contracts::source::SourceCapability]>>,
+    pub(super) tool_owners: Option<Arc<std::collections::BTreeMap<String, String>>>,
     pub(super) callback_windows: std::collections::BTreeMap<String, crate::CallbackWindow>,
     pub(super) cancelled: Arc<AtomicBool>,
     pub(super) acknowledge_by: Option<Instant>,
@@ -176,6 +179,8 @@ impl Runtime {
                 independent: false,
                 native: false,
                 sdk: None,
+                tool_sources: None,
+                tool_owners: None,
                 callback_windows: Default::default(),
                 acknowledge_by: None,
                 policy_confirmed: true,
@@ -198,7 +203,7 @@ impl Runtime {
         let process = Process::read(pid)?.watch()?;
         let id = self.identifier()?;
         let cancellation = Arc::new(AtomicBool::new(false));
-        let (bytes, target, capabilities, prepared_host) = {
+        let (bytes, target, capabilities, prepared_host, tool_sources) = {
             // Match close's lock order. The reservation is visible before preparation starts.
             let mut instances = self
                 .instances
@@ -252,6 +257,7 @@ impl Runtime {
                 instance.host.capabilities().clone().into(),
                 (owner.native && context.cwd == instance.context.cwd)
                     .then(|| Arc::clone(&instance.host)),
+                owner.tool_sources.clone(),
             );
             instances.insert(id.clone(), None);
             owners.insert(
@@ -262,6 +268,8 @@ impl Runtime {
                     independent,
                     native: false,
                     sdk,
+                    tool_sources: None,
+                    tool_owners: None,
                     callback_windows: Default::default(),
                     acknowledge_by: Some(deadline + Duration::from_secs(5)),
                     policy_confirmed,
@@ -303,12 +311,32 @@ impl Runtime {
                 result.map(Arc::new)
             })
         };
+        let prepared = prepared.and_then(|host| {
+            let instance = Instance::prepared(bytes, context, host);
+            let tool_owners = if let Some(sources) = tool_sources {
+                let host = &instance.host;
+                let routes = instance
+                    .routes
+                    .as_deref()
+                    .ok_or_else(|| rejected("native_policy_unsupported"))?;
+                Some(Arc::new(super::registration::tool_sources::select(
+                    host.configuration(),
+                    host.target(),
+                    &host.capabilities().adapter,
+                    &sources,
+                    routes,
+                )?))
+            } else {
+                None
+            };
+            Ok((instance, tool_owners))
+        });
         let mut instances = self
             .instances
             .lock()
             .map_err(|_| rejected("state_poisoned"))?;
         let mut owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
-        let result = prepared.and_then(|host| {
+        let result = prepared.and_then(|(instance, tool_owners)| {
             if cancelled.load(Ordering::Acquire)
                 || cancellation.load(Ordering::Acquire)
                 || self.stopped.load(Ordering::Acquire)
@@ -335,18 +363,19 @@ impl Runtime {
             self.lifecycle_record(
                 "task_scope",
                 &id,
-                json!({"parent_instance_id": parent, "process": owners[&id].process.metadata(), "policy_revision": host.revision()}),
+                json!({"parent_instance_id": parent, "process": owners[&id].process.metadata(), "policy_revision": instance.host.revision()}),
             )?;
             self.contexts.activate(&id)?;
-            Ok(host)
+            Ok((instance, tool_owners))
         });
         match result {
-            Ok(host) => {
-                owners
+            Ok((instance, tool_owners)) => {
+                let owner = owners
                     .get_mut(&id)
-                    .ok_or_else(|| rejected("scope_cancelled"))?
-                    .acknowledge_by = Some(Instant::now() + Duration::from_secs(5));
-                instances.insert(id.clone(), Some(Instance::prepared(bytes, context, host)));
+                    .ok_or_else(|| rejected("scope_cancelled"))?;
+                owner.tool_owners = tool_owners;
+                owner.acknowledge_by = Some(Instant::now() + Duration::from_secs(5));
+                instances.insert(id.clone(), Some(instance));
                 Ok(json!(Binding {
                     identity: self.identity.clone(),
                     instance_id: id.clone(),
@@ -489,6 +518,8 @@ impl Owner {
             independent: true,
             native,
             sdk,
+            tool_sources: None,
+            tool_owners: None,
             callback_windows,
             acknowledge_by: Some(deadline),
             policy_confirmed: true,
