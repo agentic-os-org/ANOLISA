@@ -298,6 +298,13 @@ readiness fails or is interrupted, before any handle reaches the caller.
 Shutdown also attempts removal after a failed stop. Cleanup warnings expose
 unreleased resources, and the original startup failure remains visible.
 
+To inspect existing trials without a second model request, run
+`python scripts/generate_trial_reports.py --no-llm --trace-dir /path/to/traces --tasks-dir /path/to/tasks --output-dir /path/to/reports`.
+This mode exports UTF-8 JSON with the recorded status, scores, task metadata,
+failure reasons, and execution timing. It omits `failure_classification` and
+requires neither judge credentials nor the OpenAI SDK. Classification remains
+enabled by default.
+
 ## Troubleshooting
 
 `list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default
