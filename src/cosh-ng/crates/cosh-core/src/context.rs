@@ -70,8 +70,11 @@ fn open_confined_context_read(root: &Path) -> std::io::Result<File> {
         Mode::empty(),
     )
     .map_err(std::io::Error::from)?;
+    // Once opened, this descriptor keeps its generation across a rename.
+    let directory = File::from(dir_fd);
+    fs2::FileExt::lock_shared(&directory)?;
     let file_fd = openat(
-        &dir_fd,
+        &directory,
         CONTEXT_BASENAME,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
@@ -107,10 +110,18 @@ fn open_confined_context_read(root: &Path) -> std::io::Result<File> {
     File::open(path)
 }
 
-/// Opens `<root>/.copilot-shell/CONTEXT.md` for read/write without traversing
-/// symlinks at either `.copilot-shell` or `CONTEXT.md`.
+/// Holds the directory lock across the read, replacement and directory sync.
 #[cfg(unix)]
-pub(crate) fn open_confined_context_write(root: &Path) -> Result<File, String> {
+pub(crate) struct ContextUpdate {
+    directory: File,
+    pub(crate) current: Option<File>,
+}
+
+/// Opens the current generation without creating an empty destination.
+#[cfg(unix)]
+pub(crate) fn open_confined_context_write(root: &Path) -> Result<ContextUpdate, String> {
+    use std::os::unix::fs::MetadataExt;
+
     use rustix::fs::{mkdirat, openat, Mode, OFlags, CWD};
     use rustix::io::Errno;
 
@@ -157,19 +168,31 @@ pub(crate) fn open_confined_context_write(root: &Path) -> Result<File, String> {
         }
     };
 
-    let file_fd = openat(
-        &dir_fd,
+    // A lock on CONTEXT.md would stay with the old inode after a rename.
+    let directory = File::from(dir_fd);
+    fs2::FileExt::lock_exclusive(&directory)
+        .map_err(|error| format!("Failed to lock {}: {error}", display.display()))?;
+    let file_fd = match openat(
+        &directory,
         CONTEXT_BASENAME,
-        OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::from_bits_truncate(0o644),
-    )
-    .map_err(|error| {
-        if error == Errno::LOOP {
-            format!("Refusing to follow symlink at {}", display.display())
-        } else {
-            format!("Failed to open {}: {error}", display.display())
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => {
+            return Ok(ContextUpdate {
+                directory,
+                current: None,
+            })
         }
-    })?;
+        Err(Errno::LOOP) => {
+            return Err(format!(
+                "Refusing to follow symlink at {}",
+                display.display()
+            ))
+        }
+        Err(error) => return Err(format!("Failed to open {}: {error}", display.display())),
+    };
     let file = File::from(file_fd);
     let meta = file
         .metadata()
@@ -180,7 +203,56 @@ pub(crate) fn open_confined_context_write(root: &Path) -> Result<File, String> {
             display.display()
         ));
     }
-    Ok(file)
+    if meta.nlink() > 1 {
+        return Err(format!(
+            "Refusing to replace {} with multiple hard links",
+            display.display()
+        ));
+    }
+    Ok(ContextUpdate {
+        directory,
+        current: Some(file),
+    })
+}
+
+#[cfg(unix)]
+impl ContextUpdate {
+    /// Stage and replace relative to the same verified directory descriptor.
+    pub(crate) fn replace(self, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        use rustix::fs::{openat, renameat, unlinkat, AtFlags, Mode, OFlags};
+        use std::io::Write;
+
+        let dir = &self.directory;
+        let name = format!(".CONTEXT.{}.tmp", uuid::Uuid::new_v4());
+        let staged = openat(
+            dir,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(|error| format!("Failed to stage {}: {error}", path.display()))?;
+        let mut staged = File::from(staged);
+        let mut publish = || -> std::io::Result<()> {
+            staged.write_all(bytes)?;
+            if let Some(file) = &self.current {
+                staged.set_permissions(file.metadata()?.permissions())?;
+            }
+            staged.sync_all()?;
+            renameat(dir, name.as_str(), dir, CONTEXT_BASENAME)?;
+            Ok(())
+        };
+        if let Err(error) = publish() {
+            let _ = unlinkat(dir, name.as_str(), AtFlags::empty());
+            return Err(format!("Failed to write {}: {error}", path.display()));
+        }
+
+        dir.sync_all().map_err(|error| {
+            format!(
+                "Saved memory to {}, but directory sync failed: {error}",
+                path.display()
+            )
+        })
+    }
 }
 
 #[cfg(not(unix))]

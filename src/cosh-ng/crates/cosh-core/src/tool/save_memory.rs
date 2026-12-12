@@ -1,9 +1,8 @@
 //! Persistent project or user memory stored in context files.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Read;
 
 use async_trait::async_trait;
-use fs2::FileExt;
 use serde_json::Value;
 
 use crate::context::{context_path, context_root, open_confined_context_write, ContextScope};
@@ -88,11 +87,34 @@ enum SaveOutcome {
     AlreadyExists,
 }
 
+#[cfg(unix)]
 fn update_memory_file(
     root: &std::path::Path,
     path: &std::path::Path,
     entry: &str,
 ) -> Result<SaveOutcome, String> {
+    let mut update = open_confined_context_write(root)?;
+    let mut existing = String::new();
+    if let Some(file) = &mut update.current {
+        file.read_to_string(&mut existing)
+            .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    }
+    if existing.lines().any(|line| line.trim() == entry) {
+        return Ok(SaveOutcome::AlreadyExists);
+    }
+    update.replace(path, add_memory(&existing, entry).as_bytes())?;
+    Ok(SaveOutcome::Saved)
+}
+
+#[cfg(not(unix))]
+fn update_memory_file(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    entry: &str,
+) -> Result<SaveOutcome, String> {
+    use fs2::FileExt;
+    use std::io::{Seek, SeekFrom, Write};
+
     let mut file = open_confined_context_write(root)?;
     file.lock_exclusive()
         .map_err(|error| format!("Failed to lock {}: {error}", path.display()))?;
@@ -226,6 +248,53 @@ mod tests {
         for index in 0..8 {
             assert!(content.contains(&format!("- concurrent fact {index}")));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_keeps_mode_and_open_readers_see_the_original() {
+        use std::fs::{File, Permissions};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".copilot-shell/CONTEXT.md");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "project rules\n").unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
+        let mut reader = File::open(&path).unwrap();
+        update_memory_file(dir.path(), &path, "- fact").unwrap();
+
+        let mut prior = String::new();
+        reader.read_to_string(&mut prior).unwrap();
+        assert_eq!(prior, "project rules\n");
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o640);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "project rules\n\n## Saved Memories\n- fact\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_to_split_hard_linked_context() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".copilot-shell/CONTEXT.md");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        let alias = dir.path().join("shared");
+        std::fs::write(&path, "project rules").unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+
+        let error = update_memory_file(dir.path(), &path, "- fact")
+            .err()
+            .unwrap();
+        assert!(error.contains("hard links"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "project rules");
+        assert_eq!(
+            path.metadata().unwrap().ino(),
+            alias.metadata().unwrap().ino()
+        );
     }
 
     #[test]
