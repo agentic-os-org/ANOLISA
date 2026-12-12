@@ -426,3 +426,37 @@ class TestFirstTurnWallClock:
         assert session_file == ""
         assert error.startswith("http_wall_clock_timeout_")
         client_factory.assert_not_called()
+
+
+def test_string_reply_supersedes_tool_call(tmp_path):
+    from ce_runner.agent import _get_last_assistant_has_tool_calls
+
+    session = tmp_path / "session.jsonl"
+    session.write_text(
+        '{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall"}]}}\n'
+        '{"type":"message","message":{"role":"assistant","content":"Finished"}}\n',
+        encoding="utf-8",
+    )
+    assert not _get_last_assistant_has_tool_calls(str(session))
+
+
+def test_session_readers_keep_valid_blocks_and_later_turns(tmp_path):
+    from ce_runner.agent import (
+        _build_conversation_for_user_agent,
+        _get_last_assistant_has_tool_calls,
+    )
+
+    session = tmp_path / "session.jsonl"
+    session.write_text(
+        'null\n{"type":"message","message":null}\n'
+        '{"type":"message","message":{"role":"user","content":[null,'
+        '{"type":"text","text":42},{"type":"text","text":"Check"}]}}\n'
+        '{"type":"message","message":{"role":"assistant","content":'
+        '[null,{"type":"text","text":"Checking"},{"type":"toolCall"}]}}\n',
+        encoding="utf-8",
+    )
+    assert _get_last_assistant_has_tool_calls(str(session))
+    assert _build_conversation_for_user_agent(str(session)) == [
+        {"role": "user", "text": "Check"},
+        {"role": "assistant", "text": "Checking"},
+    ]
