@@ -149,14 +149,25 @@ export const SettingsPage: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [result, setResult] = useState<'idle' | 'saved' | 'failed'>('idle');
 
+  const revision = useRef(0);
+  const onEdit = () => {
+    revision.current += 1;
+    setResult('idle');
+  };
+
   const saveAll = async () => {
+    const submitted = revision.current;
     setSaving(true);
     setResult('idle');
     const [storageOk, llmOk] = await Promise.all([
       storageRef.current?.save() ?? Promise.resolve(true),
       llmRef.current?.save() ?? Promise.resolve(true),
     ]);
-    setResult(storageOk && llmOk ? 'saved' : 'failed');
+    if (!storageOk || !llmOk) {
+      setResult('failed');
+    } else if (revision.current === submitted) {
+      setResult('saved');
+    }
     setSaving(false);
   };
 
@@ -167,7 +178,7 @@ export const SettingsPage: React.FC = () => {
         <p className="text-sm text-gray-500 mt-1">{t('comp.settings.description')}</p>
       </div>
 
-      <div className="space-y-6">
+      <div className="space-y-6" onChangeCapture={onEdit}>
         <StorageCard ref={storageRef} />
         <LlmConfigForm ref={llmRef} />
 
