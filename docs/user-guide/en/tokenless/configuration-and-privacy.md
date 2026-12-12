@@ -559,7 +559,7 @@ TTL means that `retrieve` no longer returns an entry after one hour. Expired row
 
 ### SLS excludes original text
 
-Tokenless SLS JSONL includes the component, operation, session/tool-use identifiers, the host trace identity when one was propagated, and character/token metrics. It does not include `before_text` or `after_text`. Identifiers can still be organizational runtime metadata and should follow the platform's log policy.
+Tokenless SLS JSONL includes the component, operation, session/tool-use identifiers, the host trace identity when one was propagated, the compression mode (`active` or `dry-run`), and character/token metrics. It does not include `before_text` or `after_text`. Identifiers can still be organizational runtime metadata and should follow the platform's log policy.
 
 ## Guidance for sensitive workloads
 

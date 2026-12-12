@@ -334,6 +334,7 @@ Default behavior:
 - Tokenless appends only when the target file already exists; otherwise it skips the write.
 - ANOLISA SLS/Logtail infrastructure creates, rotates, and removes the file.
 - SLS records contain metrics and identifiers, never the original before/after text.
+- Each record carries `tokenless.compression.mode`: `active` when the compressed text was emitted, `dry-run` when the original was emitted and the saving is only predicted. Leave `dry-run` records out of savings totals, as `stats summary` does. Records written before this field existed do not carry the key; treat an absent value as `active` instead of dropping the row, so historical savings are not under-reported.
 - When the agent host or adapter injects a W3C `traceparent` into the environment Tokenless runs in, records also carry `tokenless.trace_id` and `tokenless.span_id` so an observability backend such as AgentLoop can attribute the savings to the trace that produced them. Nothing sets that variable automatically — OpenTelemetry keeps the active span in an in-process carrier — so both keys are omitted unless the launcher injected a usable context.
 - The bundled RTK statistics writer records `rewrite-command` rows only in local SQLite; it does not call the SLS writer.
 
