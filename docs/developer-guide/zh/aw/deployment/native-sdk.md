@@ -33,7 +33,7 @@ AW 应与语言包采用同一候选源码版本构建。未提供 `aw-sdk/v1` �
 | TypeScript / Node (`>=22.19`) | `@anolisa/aw-sdk-deepseek-harness` | [Cordis Bridge](../agents/deepseek-harness.md) | `createDeepSeekBridge` | `deepseek-cordis-hooks` |
 | TypeScript / Node（`>=22`） | `@anolisa/aw-sdk`（核心包） | 传输、`Instance`/`Task`/`Admission`/`TaskScope`、Descriptor 加载、协作控制、`LanguageSource` | `@anolisa/aw-sdk`、`@anolisa/aw-sdk/sources` | —（`adapter: sdk`） |
 | TypeScript / Node（`>=22`） | `@anolisa/aw-sdk-qoder`（可选） | Qoder Agent SDK 公开 Hook 桥接 | `@anolisa/aw-sdk-qoder`（`createQoderBridge`） | `qoder-public-hooks` |
-| TypeScript / Node（`>=22.19`） | `@anolisa/aw-sdk-pi`（可选） | 常驻 Pi 编程 Agent Worker | `@anolisa/aw-sdk-pi`（`runPiWorker`） | `pi-worker-hooks` |
+| TypeScript / Node（`>=22.19`） | `@anolisa/aw-sdk-pi`（可选） | 常驻 Pi 编程 Agent Worker | `@anolisa/aw-sdk-pi`（`runPiWorker`） | `pi-worker-hooks`, `pi-worker-model` |
 
 按接入场景选择路径：
 
@@ -121,6 +121,9 @@ Descriptor，变更任一启动事件后重启接入模块。
 同一 Query 保留一种 AW 接线。该路径使用公开 Hook，不向原 SDK 添加模块补丁或 preload。
 
 ## Pi Worker 接入
+
+对 Pi 1.3.0 Chat Completions，使用 `modelRequests: true`、`pi-worker-model` Profile
+和[已验证的会话发送函数](../agents/pi.md#检查-chat-completions-请求)。下面示例使用普通 Worker Profile。
 
 在 Node.js 22.19 及以上同时安装核心包 `@anolisa/aw-sdk` 与可选适配包 `@anolisa/aw-sdk-pi`
 （兼容子路径 `@anolisa/aw-sdk/pi` 会在已安装该可选包时转发调用）。业务模块导出
@@ -365,7 +368,7 @@ SDK 监听并确认 Ready，不启动 Agent，也不会向任意 PID 注入。
 | Qoder SDK | `qoder-public-hooks` | `createQoderBridge(..., descriptorFile)`（`@anolisa/aw-sdk-qoder`） |
 | Codex 0.166.0 网关 | `codex-gateway-hooks` | [协作 worker](../agents/codex.md#在-app-server-初始化后挂接)（`@anolisa/aw-sdk/codex-worker`） |
 | DeepSeek Harness | `deepseek-cordis-hooks` | `createDeepSeekBridge({ configFile, descriptorFile })` |
-| Pi SDK | `pi-worker-hooks` | `runPiWorker({ ..., descriptorFile })`（`@anolisa/aw-sdk-pi`） |
+| Pi SDK | `pi-worker-hooks`, `pi-worker-model` | `runPiWorker({ ..., descriptorFile })`（`@anolisa/aw-sdk-pi`） |
 | QwenPaw | `qwenpaw-installed-native-hooks` | `QwenPawPlugin.from_config(..., descriptor_file=...)`（`anolisa-aw-sdk-qwenpaw`） |
 | Claude SDK | `claude-resident-hooks` | `ResidentClaude.from_config(..., descriptor_file=...)`（`anolisa-aw-sdk-claude`） |
 

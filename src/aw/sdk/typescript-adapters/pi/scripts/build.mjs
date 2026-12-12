@@ -35,6 +35,7 @@ for (const [directory, files] of [
       "compaction.mjs",
       "tool-hooks.mjs",
       "producer.mjs",
+      "model.mjs",
       "responses.mjs",
       "scope.mjs",
       "skills.mjs",

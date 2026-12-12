@@ -60,6 +60,21 @@ The worker releases installed callbacks and disposes its sessions on exit;
 AW releases the binding and removes its generated files. The shared daemon and
 durable journal remain until explicitly stopped/removed.
 
+## Model requests
+
+The Pi 1.3.0 worker verifies the application export against the installed
+public Chat Completions functions and checks each session's stream identity.
+The existing producer wraps a per-stream fetch callback. Each attempt hashes
+the serialized UTF-8 body after payload callbacks and sends the shared model
+envelope through its active Scope. A non-retryable local HTTP error stops a
+denied send. Cancellation and execution ownership are checked again before
+dispatch. Each independent stream has its own request ID and attempt counter.
+Only `pi-worker-model` registers the cooperative capability. The parser flags
+configured model checks so unattached ordinary workers cannot run a prompt
+before Service admission. Startup selectors cover only tools. The model worker
+requires an active, acknowledged Task for every prompt, even when the startup
+tool table is present and empty.
+
 ## User submission boundary
 
 Configured `input.submit` requires `runWorker`; a legacy `run` application fails

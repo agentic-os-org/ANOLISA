@@ -243,7 +243,10 @@ pub(super) fn invoke_bound(
     });
     // SDK loops stop on vetoes or fail-closed errors; unvisited steps cannot complete the event.
     if !replayed
-        && matches!(event, "input.submit" | "tool.before" | "turn.stop")
+        && matches!(
+            event,
+            "input.submit" | "model.before_request" | "tool.before" | "turn.stop"
+        )
         && handle.steps.last().map(String::as_str) != Some(step)
         && aw_adapter::callback::stops_before(&binding.adapter, result.as_ref().ok(), on_error)
     {

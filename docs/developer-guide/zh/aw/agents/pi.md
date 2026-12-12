@@ -200,6 +200,42 @@ try {
 `createSession` 和 `closeSession`。更新实例前需要关闭所有活动会话；`run` 返回时
 清理尚未关闭的会话。`input.submit` 继续要求 `runWorker`，策略更新后也遵守该限制。
 
+## 检查 Chat Completions 请求
+
+将 Coding Agent、Agent Core 和 `@earendil-works/pi-ai` 都锁到 1.3.0。
+使用 `openai-completions` 模型的 `runWorker` 应用需把公开的 `streamSimple`
+或 `stream` 导出为 `awModelStream`，并在返回每个会话前将同一函数赋给
+`streamFunction`。应用负责认证。下例假设已选好 OpenAI Chat Completions
+模型，且 Worker 环境中已有 `OPENAI_API_KEY`。
+
+```js
+import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
+
+export const awModelStream = streamSimple;
+
+export async function createSession({ sdk, cwd }) {
+  const result = await sdk.createAgentSession({ cwd });
+  result.session.agent.getApiKey = () => process.env.OPENAI_API_KEY;
+  result.session.agent.streamFunction = awModelStream;
+  return result;
+}
+```
+
+沿用托管启动方式。协作挂接时给 `runPiWorker` 传入 `modelRequests: true`，
+编译 Descriptor 时选择 `--profile pi-worker-model`。普通和审批 Profile 维持原有范围。
+缺少发送函数或会话实际函数与声明不符时，检查入口拒绝运行。选择该入口后，
+即使已有启动工具规则，协作 Worker 也会在当前 Task 确认策略前拒绝提交。
+挂接成功后，请创建新会话重新提交。
+
+启用 `model.before_request`，配置支持 `observe` 和 `block` 的 Provider 步骤。
+强制检查需将事件设为必需，并使用 `on_error: block`。使用 `report` 时，
+Provider 故障可能允许发送。拒绝会让原生流在发出 HTTP 请求前以错误结束。
+每次传输重试沿用请求 ID 并递增尝试序号。Provider 收到最终模型名和序列化正文的
+SHA-256 摘要，正文和请求头留在应用内。
+
+检查覆盖主对话和工具执行后经该函数发起的续轮请求。默认模型路由、自定义 fetch、
+HTTP 重定向、压缩摘要、后台任务和独立模型调用均在范围外。
+
 ## 检查用户输入
 
 [Pi 输入检查示例](../../../../../src/aw/crates/aw-service/examples/aw.pi-submission.yaml)

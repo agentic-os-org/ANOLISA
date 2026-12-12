@@ -11,7 +11,7 @@ pub(crate) struct Sdk;
 
 #[derive(Deserialize)]
 struct Envelope {
-    api_version: String,
+    api_version: Option<String>,
     session_id: String,
     #[serde(flatten)]
     event: Event,
@@ -94,12 +94,44 @@ impl Adapter for Sdk {
 
     fn normalize(&self, context: &NativeContext, event: &str, native: &Value) -> Result<Value> {
         let envelope: Envelope = serde_json::from_value(native.clone())?;
-        if envelope.api_version != SDK_PROTOCOL || native["event"] != event {
+        if envelope.api_version.as_deref() != Some(SDK_PROTOCOL) || native["event"] != event {
             return Err("SDK semantic callback protocol or event differs from its route".into());
         }
+        Self::normalize_envelope(envelope, context, "sdk", native)
+    }
+
+    fn reply(&self, blocked: bool) -> HookOutput {
+        HookOutput {
+            exit: NativeExit::Code(if blocked { 2 } else { 0 }),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }
+    }
+}
+
+/// Native senders share the SDK metadata contract. The route owns the adapter identity.
+pub(super) fn model_request(
+    binding: &NativeContext,
+    adapter: &str,
+    native: &Value,
+) -> Result<Value> {
+    if native["event"] != "model.before_request" || native.get("api_version").is_some() {
+        return Err("invalid native model request envelope".into());
+    }
+    let envelope: Envelope = serde_json::from_value(native.clone())?;
+    Sdk::normalize_envelope(envelope, binding, adapter, native)
+}
+
+impl Sdk {
+    fn normalize_envelope(
+        envelope: Envelope,
+        context: &NativeContext,
+        adapter: &str,
+        native: &Value,
+    ) -> Result<Value> {
         identity(&envelope.session_id)?;
-        let mut output = json!({"name":event,"session_id":envelope.session_id,
-            "agent":{"adapter":"sdk","binding_id":context.target,"instance_id":context.instance_id},
+        let mut output = json!({"name":native["event"],"session_id":envelope.session_id,
+            "agent":{"adapter":adapter,"binding_id":context.target,"instance_id":context.instance_id},
             "native":native});
         match envelope.event {
             Event::Compact {
@@ -213,14 +245,6 @@ impl Adapter for Sdk {
             }
         }
         Ok(output)
-    }
-
-    fn reply(&self, blocked: bool) -> HookOutput {
-        HookOutput {
-            exit: NativeExit::Code(if blocked { 2 } else { 0 }),
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        }
     }
 }
 
@@ -366,5 +390,45 @@ mod tests {
             .failure_actions
             .insert("tool.after".into(), vec!["block".into()]);
         assert!(crate::reload::scope_policy(&document, "app", &[], &capabilities).is_err());
+    }
+
+    #[test]
+    fn model_senders_share_metadata_but_cannot_supply_binding_identity() {
+        let binding = NativeContext {
+            target: "app".into(),
+            instance_id: "owned".into(),
+            cwd: "/tmp".into(),
+        };
+        let event = "model.before_request";
+        let native = json!({"event":event, "session_id":"session", "turn_id":"turn",
+            "model_request":{"request_id":"request", "attempt":1, "api":"chat-completions",
+                "model":"chosen", "body_sha256":"a".repeat(64)}});
+        let output = model_request(&binding, "pi", &native).unwrap();
+        assert_eq!(
+            output["agent"],
+            json!({"adapter":"pi","binding_id":"app","instance_id":"owned"})
+        );
+        assert_eq!(output["native"], json!({}));
+        assert_eq!(output["model_request"], native["model_request"]);
+        assert_eq!(output["turn_id"], "turn");
+        assert!(Sdk.normalize(&binding, event, &native).is_err());
+
+        let mut sdk = native.clone();
+        sdk["api_version"] = json!(SDK_PROTOCOL);
+        assert!(model_request(&binding, "pi", &sdk).is_err());
+        let mut expected = Sdk.normalize(&binding, event, &sdk).unwrap();
+        expected["agent"]["adapter"] = json!("pi");
+        assert_eq!(output, expected);
+
+        for (field, value) in [
+            ("event", json!("session.start")),
+            ("agent", json!({"instance_id":"other"})),
+            ("body", json!("private")),
+            ("session_id", json!(" ")),
+        ] {
+            let mut invalid = native.clone();
+            invalid[field] = value;
+            assert!(model_request(&binding, "pi", &invalid).is_err(), "{field}");
+        }
     }
 }

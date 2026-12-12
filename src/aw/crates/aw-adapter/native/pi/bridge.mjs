@@ -4,6 +4,7 @@ import { NativeInputLimit, run } from "./transport.mjs";
 import { observeCompaction } from "./compaction.mjs";
 import { validateRoutes } from "./routes.mjs";
 export { validateRoutes } from "./routes.mjs";
+import { checkedModelStream } from "./model.mjs";
 import { modelProducer } from "./producer.mjs";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -627,7 +628,18 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
         }
       }
     },
-    model: (stream) => producer.wrap(stream),
+    model(stream) {
+      const hooks = config.hooks.filter(hook => hook.event === "model.before_request");
+      if (!hooks.length) return producer.wrap(stream);
+      const sessionId = () => identifier(session.sessionManager.getSessionId(), "session id");
+      return producer.wrap(checkedModelStream(stream, scope, sessionId, async (payload, signal) => {
+        for (const hook of hooks) {
+          const directive = await invoke(config, hook, payload, signal);
+          if (directive.block) return false;
+        }
+        return true;
+      }));
+    },
     ready() {
       if (agent.beforeToolCall !== before || agent.afterToolCall !== after)
         throw new Error("Pi callbacks replaced before readiness");

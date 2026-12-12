@@ -14,6 +14,7 @@ import {
   approvalRelease,
   piApprovalProfile,
   piProfile,
+  piModelProfile,
   strictOutputRelease,
   workerBinding,
 } from "../../../../crates/aw-adapter/native/pi/sdk.mjs";
@@ -28,6 +29,7 @@ export async function runPiWorker({
   executable = "aw",
   attachTimeoutMs = 5000,
   automatic = false,
+  modelRequests = false,
   onApprovalRequested,
 }) {
   if (
@@ -45,6 +47,8 @@ export async function runPiWorker({
   if (typeof automatic !== "boolean")
     throw new AwError("invalid_automatic_option");
 
+  if (typeof modelRequests !== "boolean" || (modelRequests && onApprovalRequested))
+    throw new AwError("pi_model_profile_unavailable");
   application = await realpath(application);
   // Resolve wiring before importing the business factory and Pi packages.
   const configured = await loadConfiguration({
@@ -52,23 +56,29 @@ export async function runPiWorker({
     descriptorFile,
     target,
     executable,
-    profile: onApprovalRequested ? piApprovalProfile : piProfile,
+    profile: onApprovalRequested ? piApprovalProfile : modelRequests ? piModelProfile : piProfile,
     requiresService: true,
   });
+  // Unattached workers may answer text prompts before their first Task policy arrives.
+  if (configured.modelEnabled && !modelRequests)
+    throw new AwError("pi_model_profile_unavailable");
   const installed = packages(application);
   if (onApprovalRequested !== undefined &&
       (typeof onApprovalRequested !== "function" || !approvalRelease(installed)))
     throw new AwError("pi_approval_profile_unavailable");
   if (onApprovalRequested) await import("../../../../crates/aw-adapter/native/pi/responses.mjs");
   const strictOutput = strictOutputRelease(installed);
-  const { worker, sdk, core } = await loadWorker(
+  const { worker, sdk, core, modelStream } = await loadWorker(
     application,
     args,
     installed,
     strictOutput,
   );
+  if (modelRequests !== Boolean(modelStream))
+    throw new AwError("pi_model_stream_mismatch");
   const binding = workerBinding({
     worker,
+    modelStream,
     inputEnabled: configured.inputEnabled,
     interactive: Boolean(onApprovalRequested),
     strictOutput,
@@ -88,6 +98,7 @@ export async function runPiWorker({
   try {
     await runWorker(worker, sdk, core, args, {
       startup: binding.startup,
+      modelStream,
       createScope: () => new PiAttachment(instance, attachTimeoutMs, configured.inputEnabled),
       ready: () => instance.listen({ automatic }),
     });
@@ -127,8 +138,7 @@ class PiAttachment extends Scope {
       this.remote.invalidate();
       this.startupRoutes = this.remote.admission?.startupRoutes;
       this.unknownPolicy = !this.startupRoutes;
-      // The session keeps unknownPolicy: text continues, protected tools and
-      // configured input are refused locally.
+      // Startup tool selectors can still govern tools while the Task is offline.
       if (!error?.unavailable && error?.code !== "attachment_unavailable" &&
           !degradesAttachment(this.remote.instance, error)) throw error;
     }

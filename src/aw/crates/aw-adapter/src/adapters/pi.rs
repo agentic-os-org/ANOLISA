@@ -108,6 +108,9 @@ impl Adapter for Pi {
         if native["event"] != event {
             return Err("Pi event does not match binding".into());
         }
+        if event == "model.before_request" {
+            return super::sdk::model_request(binding, "pi", native);
+        }
         if crate::callback::lifecycle(event) {
             return super::lifecycle::normalize(binding, "pi", event, native);
         }
@@ -185,7 +188,13 @@ pub(crate) fn paired_output(result: &Value) -> bool {
         && block["text"] == result["structuredContent"]["output"]
 }
 
-pub(super) fn validate_approvals(caps: &Capabilities) -> Result<()> {
+pub(super) fn validate_capabilities(caps: &Capabilities) -> Result<()> {
+    if caps.events.contains_key("model.before_request")
+        && caps.version != crate::deployment::PI_MODEL_VERSION
+        && caps.version != "1.3.0"
+    {
+        return Err("Pi model checks require the verified model worker".into());
+    }
     if caps.events.contains_key("permission.request")
         || caps.events.iter().any(|(event, effects)| {
             effects.iter().any(|effect| effect == "ask")
@@ -230,6 +239,9 @@ impl PreparedLaunch for Prepared {
     fn capabilities(&self) -> Capabilities {
         let mut capabilities =
             super::super::adapter::catalog::PI.capabilities(&self.version, "sdk");
+        if self.version != self.core_version || self.version != "1.3.0" {
+            capabilities.events.remove("model.before_request");
+        }
         if self.strict_output {
             capabilities
                 .failure_actions
@@ -277,6 +289,10 @@ impl PreparedLaunch for Prepared {
             (
                 "submission.mjs",
                 include_bytes!("../../native/pi/submission.mjs").as_slice(),
+            ),
+            (
+                "model.mjs",
+                include_bytes!("../../native/pi/model.mjs").as_slice(),
             ),
             (
                 "tool-hooks.mjs",
@@ -337,6 +353,7 @@ pub(crate) const fn route_options() -> aw_core::routes::RouteOptions<'static> {
         events: &[
             "compact.before",
             "session.start",
+            "model.before_request",
             "input.submit",
             "tool.before",
             "tool.after",
@@ -373,13 +390,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn model_requests_are_scoped_to_the_model_worker() {
+        let profile = crate::deployment::profile("pi-worker-model", true).unwrap();
+        let mut caps = profile.capabilities;
+        assert_eq!(caps.events["model.before_request"], ["observe", "block"]);
+        assert!(validate_capabilities(&caps).is_ok());
+        for worker in ["pi-worker-hooks", "pi-worker-approvals"] {
+            let old = crate::deployment::profile(worker, true)
+                .unwrap()
+                .capabilities;
+            assert!(!old.events.contains_key("model.before_request"));
+            caps.version = old.version;
+            assert!(validate_capabilities(&caps).is_err());
+        }
+    }
+
+    #[test]
     fn approval_binds_the_opt_in_profile_and_original_bash_call() {
         let profile = crate::deployment::profile("pi-worker-approvals", true).unwrap();
         let mut caps = profile.capabilities;
         assert!(caps.post_permission && caps.events["tool.before"].iter().any(|e| e == "ask"));
-        assert!(validate_approvals(&caps).is_ok());
+        assert!(validate_capabilities(&caps).is_ok());
         caps.version = "worker-hooks/v1".into();
-        assert!(validate_approvals(&caps).is_err());
+        assert!(validate_capabilities(&caps).is_err());
 
         let binding = NativeContext {
             target: "pi".into(),

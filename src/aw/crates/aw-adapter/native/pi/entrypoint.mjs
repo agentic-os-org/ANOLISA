@@ -4,24 +4,29 @@ import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
+function installedPackage(require, fullName) {
+  const directory = require.resolve
+    .paths(fullName)
+    .map((base) => join(base, fullName))
+    .find((base) => existsSync(join(base, "package.json")));
+  if (!directory)
+    throw new Error(`Cannot resolve installed ${fullName} from application`);
+  const metadata = JSON.parse(
+    readFileSync(join(directory, "package.json"), "utf8"),
+  );
+  if (metadata.name !== fullName || typeof metadata.version !== "string" ||
+      !/^[0-9][0-9A-Za-z.+_!-]{0,127}$/.test(metadata.version)) {
+    throw new Error(`AW requires ${fullName} with valid version metadata`);
+  }
+  return { directory, metadata };
+}
+
 export function packages(application) {
   let require = createRequire(pathToFileURL(application));
   const resolved = {};
   for (const name of ["pi-coding-agent", "pi-agent-core"]) {
     const fullName = `@earendil-works/${name}`;
-    const directory = require.resolve
-      .paths(fullName)
-      .map((base) => join(base, fullName))
-      .find((base) => existsSync(join(base, "package.json")));
-    if (!directory)
-      throw new Error(`Cannot resolve installed ${fullName} from application`);
-    const metadata = JSON.parse(
-      readFileSync(join(directory, "package.json"), "utf8"),
-    );
-    if (metadata.name !== fullName || typeof metadata.version !== "string" ||
-        !/^[0-9][0-9A-Za-z.+_!-]{0,127}$/.test(metadata.version)) {
-      throw new Error(`AW requires ${fullName} with valid version metadata`);
-    }
+    const { directory, metadata } = installedPackage(require, fullName);
     const entry = metadata.exports?.["."]?.import ?? metadata.main;
     if (entry !== "./dist/index.js")
       throw new Error(`Unsupported ${fullName} module layout`);
@@ -41,6 +46,25 @@ export function packages(application) {
   return resolved;
 }
 
+// An arbitrary stream function can ignore options.fetch or route elsewhere.
+// Resolve the application-selected public sender once, before advertising the Hook.
+async function modelSender(app, resolved) {
+  const sender = app.awModelStream;
+  if (sender === undefined) return;
+  if (typeof app.runWorker !== "function" || typeof sender !== "function" ||
+      resolved.version !== "1.3.0" || resolved.coreVersion !== resolved.version)
+    throw new Error("AW Pi model checks require a Pi 1.3.0 runWorker");
+  const { directory, metadata } = installedPackage(
+    createRequire(resolved["pi-coding-agent"]), "@earendil-works/pi-ai",
+  );
+  if (metadata.version !== resolved.version || metadata.exports?.["./api/*"]?.import !== "./dist/api/*.js")
+    throw new Error("AW Pi model checks require the matching pi-ai package");
+  const api = await import(pathToFileURL(join(directory, "dist/api/openai-completions.js")).href);
+  if (sender !== api.stream && sender !== api.streamSimple)
+    throw new Error("AW Pi model checks require the public Chat Completions sender");
+  return sender;
+}
+
 /** Run an already prepared native host in its existing process. */
 export async function runNativeWorker({ application, args = [] }) {
   const resolved = packages(application);
@@ -53,9 +77,9 @@ export async function runNativeWorker({ application, args = [] }) {
   if (startup.hooks.some(hook => hook.on_error === "withhold_result") &&
       startup.strict_output_supported !== true)
     throw new Error("AW strict Pi output requires a verified SDK pair");
-  const { worker, sdk, core } = await loadWorker(application, args, resolved, startup.strict_output_supported);
+  const { worker, sdk, core, modelStream } = await loadWorker(application, args, resolved, startup.strict_output_supported);
   const { runWorker } = await import(new URL("./resident.mjs", import.meta.url));
-  await runWorker(worker, sdk, core, args);
+  await runWorker(worker, sdk, core, args, { modelStream });
 }
 
 export async function loadWorker(application, args, resolved, strictOutput) {
@@ -79,7 +103,7 @@ export async function loadWorker(application, args, resolved, strictOutput) {
       await app.run(session, { args, createSession, closeSession });
     },
   };
-  return { worker, sdk, core };
+  return { worker, sdk, core, modelStream: await modelSender(app, resolved) };
 }
 
 if (process.env.AW_PI_PROBE === "1") {
@@ -114,8 +138,10 @@ if (process.env.AW_PI_PROBE === "1") {
   if (typeof app.runWorker === "function") {
     if (typeof app.run === "function") throw new Error("Choose runWorker or run, not both");
     const { runWorker } = await import(new URL("./resident.mjs", import.meta.url));
-    await runWorker(app, sdk, core, args);
+    await runWorker(app, sdk, core, args, { modelStream: await modelSender(app, resolved) });
   } else {
+  if (startup.hooks.some(hook => hook.event === "model.before_request"))
+    throw new Error("AW Pi model.before_request requires the runWorker factory");
   if (startup.hooks.some(hook => hook.event === "input.submit"))
     throw new Error("AW Pi input.submit requires the runWorker factory");
   const cwd = JSON.parse(readFileSync(startup.binding, "utf8")).cwd;

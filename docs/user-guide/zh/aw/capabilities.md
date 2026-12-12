@@ -41,7 +41,7 @@ JSON 字符串编码。可写路径支持内置字典、列表和元组，只读
 | `deepseek-harness` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | ✓ | ✓ | × |
 | `hermes` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | × |
 | `openclaw` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | × |
-| `pi` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | × |
+| `pi` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | × |
 | `qoder` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | ✓ | ✓ | × | × |
 | `qoder-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | × | × |
 | `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | × | ✓ | ✓ | × |
@@ -119,12 +119,15 @@ Qoder SDK 1.0.57 / Worker 1.1.81 在 Linux arm64/x64 上支持单次前台 Bash 
 | `deepseek-harness` | o | o b | o b | o rr | × | o | × | × | × | o | × | × | o b |
 | `hermes` | o | o b | o b ri | o rr | × | × | × | × | × | o | o | × | × |
 | `openclaw` | o | o b | o b | o rr | × | o | × | × | × | o | o | × | × |
-| `pi` | o | o b | o b ri | o rr | × | o | × | × | × | o | o | × | × |
+| `pi` | o | o b | o b ri | o rr | × | o | × | × | × | o | o | o b | × |
 | `qoder` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
 | `qoder-sdk` | o | o b | o b ri | o rr | × | o | × | × | × | × | o | × | × |
 | `qwenpaw` | o | o b | o b ri | o rr | × | × | × | × | × | o | × | × | × |
 | `sdk` | o | o b | o b ri | o rr | × | o | × | × | × | o b | o | o b | × |
 <!-- aw-hook-coverage:end -->
+
+[Pi 1.3.0](../../../developer-guide/zh/aw/agents/pi.md#检查-chat-completions-请求)
+仅检查经 `runWorker` 显式指定的 Chat Completions 函数发送的主对话请求，范围不含后台调用和压缩摘要。
 
 ## 生命周期边界
 
@@ -182,7 +185,7 @@ AgentScope 和 QwenPaw 需要应用持有明确的关闭动作。回复结束、
 | `subagent.stop` | 规划中 |
 | `turn.stop` | 观察能力见生命周期接点。Claude Python 和通用 SDK 支持阻断 |
 | `session.end` | 观察能力见生命周期接点 |
-| `model.before_request` | 显式接入的 `sdk/application` 发送者支持 `observe` 和 `block`。内置 Agent Adapter 待验收。 |
+| `model.before_request` | 显式接入的 `sdk/application` 发送者和上表已验证的 Agent 入口支持 `observe` 和 `block`。 |
 | `runtime.observed` | 规划中 |
 | `runtime.exited` | 规划中 |
 | `security.violation` | 已实现于固定版本的 DeepSeek Harness 0.2.1-rc.5；OpenClaw 2026.9.5–2026.9.7 已验证构建的显式 OpenAI-completions Gateway 路径提供实验性支持；支持观察和阻断 |

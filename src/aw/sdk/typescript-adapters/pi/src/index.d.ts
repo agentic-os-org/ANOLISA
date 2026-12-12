@@ -8,7 +8,9 @@ export interface PiWorkerOptions {
   args?: string[];
   /** Absolute AW configuration used by the deployment controller. */
   configFile: string;
-  /** Trusted descriptor for pi-worker-hooks or the presenter-equipped pi-worker-approvals profile. */
+  /** Require a Pi 1.3.0 runWorker exporting the public Chat Completions awModelStream. */
+  modelRequests?: boolean;
+  /** Trusted descriptor for pi-worker-hooks, pi-worker-model or pi-worker-approvals. */
   descriptorFile?: string;
   target?: string;
   executable?: string;

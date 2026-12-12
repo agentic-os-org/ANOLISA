@@ -277,6 +277,12 @@ pub(super) fn show_target(
             if !hosts.is_empty() {
                 view["allow_plaintext_http_hosts"] = serde_json::json!(hosts);
             }
+            if requirements
+                .iter()
+                .any(|event| event.event == "model.before_request")
+            {
+                view["model_enabled"] = serde_json::json!(true);
+            }
             if aw_adapter::deployment::emits_session_start_hint(adapter)
                 && requirements
                     .iter()

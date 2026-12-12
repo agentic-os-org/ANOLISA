@@ -229,11 +229,15 @@ const PROFILES: &[ProfileDefinition] = &[
     },
     ProfileDefinition {
         name: "pi-worker-hooks",
-        build: || pi_worker(false),
+        build: || pi_worker("worker-hooks/v1"),
+    },
+    ProfileDefinition {
+        name: "pi-worker-model",
+        build: || pi_worker(PI_MODEL_VERSION),
     },
     ProfileDefinition {
         name: "pi-worker-approvals",
-        build: || pi_worker(true),
+        build: || pi_worker(PI_APPROVAL_VERSION),
     },
 ];
 
@@ -301,17 +305,17 @@ pub(crate) fn openclaw_exec_approvals() -> DeploymentProfile {
 
 pub(crate) const PI_APPROVAL_VERSION: &str = "worker-approvals/v1";
 
-fn pi_worker(interactive: bool) -> DeploymentProfile {
-    let version = if interactive {
-        PI_APPROVAL_VERSION
-    } else {
-        "worker-hooks/v1"
-    };
+pub(crate) const PI_MODEL_VERSION: &str = "worker-model/v1";
+
+fn pi_worker(version: &str) -> DeploymentProfile {
     let mut capabilities = catalog::PI.capabilities(version, "sdk");
+    if version != PI_MODEL_VERSION {
+        capabilities.events.remove("model.before_request");
+    }
     capabilities
         .failure_actions
         .insert("tool.after".into(), vec!["withhold_result".into()]);
-    if interactive {
+    if version == PI_APPROVAL_VERSION {
         capabilities
             .events
             .entry("tool.before".into())

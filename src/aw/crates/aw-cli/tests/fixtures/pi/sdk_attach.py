@@ -54,12 +54,12 @@ def cooperative_run(aw, launcher, config, cwd, env, timeout):
                 worker.wait(timeout=5)
 
 
-def run_application(aw, application, config, cwd, env, *, bridge=None, timeout=45):
+def run_application(aw, application, config, cwd, env, *, bridge=None, timeout=45, model_requests=False):
     if bridge is None:
         return call([aw, 'run', '--config', config, '--agent', 'pi'], cwd, env, timeout=timeout)
     # Deployment compiles the descriptor once; the worker starts without the parser.
     code, out, err = call([aw, 'config', 'descriptor', '--config', config, '--agent', 'pi',
-                           '--profile', 'pi-worker-hooks'], cwd, env, timeout=15)
+                           '--profile', 'pi-worker-model' if model_requests else 'pi-worker-hooks'], cwd, env, timeout=15)
     if code:
         return code, out, err
     descriptor = cwd / 'descriptor.json'
@@ -68,8 +68,13 @@ def run_application(aw, application, config, cwd, env, *, bridge=None, timeout=4
     launcher = cwd / 'launcher.mjs'
     options = {"application": str(application), "configFile": str(config),
                "descriptorFile": str(descriptor), "executable": "/nonexistent/aw",
-               "attachTimeoutMs": 12000}
+               "attachTimeoutMs": 12000, "modelRequests": model_requests}
+    if model_requests:
+        # The model fixture attaches itself after testing the first offline session.
+        options.update(attachTimeoutMs=100, args=[aw, str(config)])
     module = json.dumps(Path(bridge).resolve().as_uri())
     launcher.write_text(f'import {{ runPiWorker }} from {module};\n'
                         f'await runPiWorker({json.dumps(options)});\n')
+    if model_requests:
+        return call([shutil.which('node'), launcher], cwd, env, timeout)
     return cooperative_run(aw, launcher, config, cwd, env, timeout)
