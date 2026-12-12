@@ -243,7 +243,7 @@ def load_samples(
         second = int(sample_time)
         if item.get("metric") == "benchmark_requests":
             requests[second] += value
-        elif item.get("metric") == "benchmark_latency":
+        elif item.get("metric") == "benchmark_latency" and value >= 0:
             latencies[second].append(value)
     throughput = []
     previous_second: int | None = None
