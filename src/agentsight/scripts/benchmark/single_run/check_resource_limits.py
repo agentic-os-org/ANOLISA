@@ -75,6 +75,7 @@ def evaluate(summary: Any) -> tuple[bool, str]:
         "| Metric | Observed | Limit | Result |",
         "|---|---:|---:|---|",
     ]
+    readings: dict[str, int | float] = {}
     for key, (label, maximum, unit) in LIMITS.items():
         value = run.get(key)
         numeric = (
@@ -89,8 +90,16 @@ def evaluate(summary: Any) -> tuple[bool, str]:
         )
         if not numeric:
             errors.append(f"Missing or invalid metric: runs.run.{key}.")
-        elif not passed:
+            continue
+        readings[key] = value
+        if not passed:
             errors.append(f"{label} exceeds its limit: {value} {unit} > {maximum} {unit}.")
+    average, peak = readings.get("rss_average_mib"), readings.get("rss_peak_mib")
+    if average is not None and peak is not None and average > peak:
+        # Averaging identical float samples can round just above their maximum.
+        # Huge JSON integers can make math.isclose raise OverflowError instead of reporting FAIL.
+        if average > sys.float_info.max or not math.isclose(average, peak, rel_tol=1e-12):
+            errors.append(f"Average RSS exceeds peak RSS: {average} MiB > {peak} MiB.")
     lines.extend(["", *(f"- {error}" for error in errors)])
     lines.extend(["", f"Result: {'FAIL' if errors else 'PASS'}", ""])
     return not errors, "\n".join(lines)
