@@ -551,6 +551,43 @@ class TestMcporterDispatchStatus:
 
         assert self._virtual_dispatch(events)["response_status"] == 500
 
+    def test_error_text_in_json_field_stays_200(self, tmp_path: Path) -> None:
+        events = self._convert(tmp_path, '{\n  "subject": "Error: nightly build"\n}')
+
+        assert self._virtual_dispatch(events)["response_status"] == 200
+
+    @pytest.mark.parametrize("sep", ["\u0085", "\u2028", "\u2029"])
+    def test_unicode_separator_in_json_stays_200(
+        self, tmp_path: Path, sep: str
+    ) -> None:
+        payload = {"subject": "Job" + sep + "Error: nightly build"}
+        body = json.dumps(payload, ensure_ascii=False)
+        assert sep in body
+        assert json.loads(body) == payload
+        events = self._convert(tmp_path, body)
+        statuses = {
+            e["tool_name"]: e["response_status"]
+            for e in events
+            if e["type"] == "tool_dispatch"
+        }
+        assert statuses == {"exec": 200, "search": 200}
+
+    @pytest.mark.parametrize("sep", ["\n", "\r\n", "\r"])
+    def test_indented_diagnostic_reports_500(self, tmp_path: Path, sep: str) -> None:
+        events = self._convert(tmp_path, "progress" + sep + "  Error: unknown tool")
+        assert self._virtual_dispatch(events)["response_status"] == 500
+
+    def test_explicit_tool_error_still_reports_500(self, tmp_path: Path) -> None:
+        events = self._convert(tmp_path, "Request failed", is_error=True)
+
+        assert self._virtual_dispatch(events)["response_status"] == 500
+
+    def test_validation_error_stays_422(self, tmp_path: Path) -> None:
+        body = '{"detail":[{"type":"missing","loc":["body"],"msg":"Field required"}]}'
+        events = self._convert(tmp_path, body)
+
+        assert self._virtual_dispatch(events)["response_status"] == 422
+
 
 class TestAuditSnapshotUrls:
     """Verify audit_snapshot URLs stay isolated per service and honor port offsets."""
