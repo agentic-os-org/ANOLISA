@@ -2106,3 +2106,54 @@ def test_disclosure_audit_uses_the_cached_runner_dataset(
     )
     audit.main()
     assert requested == ["SWE-bench/SWE-bench_Lite"]
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ("2026-12-02T00:01:00+09:00", "2026-12-01T17:10:00Z", "2026-12-01"),
+        ("2027-01-01T01:00:00+02:00", "2026-12-31T23:00:00Z", "2026-12-31"),
+        ("2026-12-31T21:00:00-05:00", "2026-12-31T23:00:00Z", "2027-01-01"),
+        ("2026-12-31T23:59:59", "2027-01-01T02:00:00+03:00", "2026-12-31"),
+        ("2027-01-01T00:30:00", "2026-12-31T12:00:00Z", "2027-01-01"),
+        ("invalid", "2026-12-31T23:59:59", "2026-12-31"),
+    ],
+)
+def test_report_date_utc(
+    tmp_path: Path, first: str, second: str, expected: str
+) -> None:
+    analysis = load_analysis()
+    for host, ended in zip(("host1", "host2"), (first, second)):
+        path = tmp_path / host / "out/repeat-1/arm-a/run"
+        path.mkdir(parents=True)
+        (path / "run_metadata.json").write_text(json.dumps({"ended_at": ended}))
+    for order in (["host1", "host2"], ["host2", "host1"]):
+        assert analysis.report_date(str(tmp_path), {h: h for h in order}) == expected
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="tzset requires POSIX")
+def test_report_date_naive_utc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    try:
+        with monkeypatch.context() as env:
+            env.setenv("TZ", "Asia/Shanghai")
+            time.tzset()
+            test_report_date_utc(tmp_path, "2027-01-01T00:30:00", "invalid", "2027-01-01")
+    finally:
+        time.tzset()
+
+
+@pytest.mark.parametrize("body", [None, '{"ended_at":123}', "[1,2,3]", "{"])
+def test_report_date_without_metadata(tmp_path: Path, body: str | None) -> None:
+    from datetime import timezone
+
+    if body is not None:
+        path = tmp_path / "host1/out/repeat-1/arm-a/run"
+        path.mkdir(parents=True)
+        (path / "run_metadata.json").write_text(body)
+
+    analysis = load_analysis()
+    before = datetime.now(timezone.utc).date().isoformat()
+    actual = analysis.report_date(str(tmp_path), {"host1": "host1"})
+    assert actual in (before, datetime.now(timezone.utc).date().isoformat())
