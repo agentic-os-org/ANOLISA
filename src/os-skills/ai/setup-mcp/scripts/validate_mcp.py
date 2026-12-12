@@ -152,7 +152,6 @@ def merge(json_str, config_path):
     else:
         target = os.path.realpath(config_path)
     target_dir = os.path.dirname(target) or "."
-    os.makedirs(target_dir, exist_ok=True)
     try:
         keep_mode = stat.S_IMODE(os.stat(target).st_mode)
     except OSError:
@@ -160,6 +159,7 @@ def merge(json_str, config_path):
     staging = None
     fd = None
     try:
+        os.makedirs(target_dir, exist_ok=True)
         fd, staging = tempfile.mkstemp(
             dir=target_dir,
             prefix=f".{os.path.basename(target)}.",
