@@ -208,6 +208,164 @@ fn compound_search_preserves_output_without_segment_boundaries() {
     }
 }
 
+fn mixed_search_config() -> PostToolPipelineConfig {
+    let mut config = build_log_config();
+    config.mixed_content_enabled = true;
+    config
+}
+
+#[test]
+fn mixed_search_reduces_only_the_build_after_the_hits() {
+    let hits = "1:TODO Compiling package v1.0\r\n2:{\"TODO\":true}\n";
+    for (command, prefix) in [
+        ("grep -n TODO src/a.py && cargo build", hits),
+        ("grep -n TODO src/a.py && cargo check", hits),
+        ("grep -q needle Cargo.toml && cargo build 2>&1", ""),
+        ("rg --quiet needle Cargo.toml; cargo test", ""),
+    ] {
+        let input = format!("{prefix}{}", build_log());
+        let mut req = request(&input);
+        req.command = Some(command.into());
+        let store: Arc<dyn StashStore> = Arc::new(CountingStore::default());
+        let run = PostToolPipeline::run(&req, &mixed_search_config(), Some(&store));
+        assert_eq!(
+            run.response.applied_operations,
+            [AppliedOperation::BuildLogReduction],
+            "{command}"
+        );
+        assert_eq!(run.response.recoverability, Recoverability::Retrievable);
+        assert!(run.response.output.starts_with(prefix));
+        assert!(run.response.output.contains("Finished"));
+        assert_eq!(run.response.stash_keys.len(), 1);
+        let saved = store
+            .retrieve(&run.response.stash_keys[0])
+            .unwrap()
+            .unwrap();
+        assert!(saved.contains("Compiling package-015"));
+        assert!(!saved.contains("TODO"));
+    }
+}
+
+#[test]
+fn mixed_search_shares_paths_losslessly_and_keeps_the_full_log_tail() {
+    let path = "crates/long_directory/src/search_file.rs";
+    let hits = search_input();
+    let tail = format!("{}\nlast diagnostic 🦀", "x".repeat(70_000));
+    let mut req = request(&format!("{hits}{}{tail}", build_log()));
+    req.command = Some(format!("grep -Hn value {path} && cargo build"));
+    let store: Arc<dyn StashStore> = Arc::new(CountingStore::default());
+    let run = PostToolPipeline::run(&req, &mixed_search_config(), Some(&store));
+    assert_eq!(
+        run.response.applied_operations,
+        [
+            AppliedOperation::SearchPathSharing,
+            AppliedOperation::BuildLogReduction
+        ]
+    );
+    let (view, _) = run.response.output.split_once("$ cargo build\n").unwrap();
+    let mut lines = view.split_inclusive('\n');
+    assert_eq!(
+        lines.next().unwrap(),
+        "[Search results grouped by file; all received lines retained]\n"
+    );
+    assert_eq!(lines.next().unwrap(), format!("File=\"{path}\"\n"));
+    let restored: String = lines.map(|line| format!("{path}:{line}")).collect();
+    assert_eq!(restored, hits);
+    assert!(run.response.output.ends_with(&tail));
+    assert_eq!(run.response.recoverability, Recoverability::Retrievable);
+}
+
+#[test]
+fn mixed_search_does_not_guess_from_log_shaped_matches() {
+    let log = build_log();
+    let command = "grep -n TODO src/a.py && cargo build";
+    let numbered = format!("1:TODO\n{log}");
+    for (cmd, input) in [
+        (
+            "grep -rh Compiling logs && cargo build",
+            format!("{}{log}", "Compiling a v1.0.0\n".repeat(40)),
+        ),
+        ("rg -l TODO src | xargs cat", log.clone()),
+        ("cargo build 2>&1 | grep -E 'error|warning'", log.clone()),
+        ("grep -c TODO src/a.py && cargo build", numbered.clone()),
+        ("env grep -n TODO src/a.py && cargo build", numbered.clone()),
+        (
+            "cd src && grep -n TODO a.py && cargo check",
+            numbered.clone(),
+        ),
+        ("grep -n TODO *.py && cargo build", numbered.clone()),
+        ("grep -n 'TODO' src/a.py && cargo build", numbered.clone()),
+        ("grep -q foo a; cat data; cargo build", log.clone()),
+        (command, log.clone()),
+        (command, format!("{numbered}2:TODO\n")),
+        (command, format!("1:TODO {}\n{log}", "x".repeat(70_000))),
+        (command, format!("{}{log}", "1:TODO\n".repeat(205))),
+    ] {
+        let mut req = request(&input);
+        req.command = Some(cmd.into());
+        let concrete = Arc::new(CountingStore::default());
+        let store: Arc<dyn StashStore> = concrete.clone();
+        let run = PostToolPipeline::run(&req, &mixed_search_config(), Some(&store));
+        assert!(run.response.output == input, "{cmd}");
+        assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn mixed_search_honors_gates_and_rolls_back_rejected_log_writes() {
+    let input = format!("1:TODO\n{}", build_log());
+    for mode in 0..12 {
+        let mut req = request(&input);
+        req.command = Some("grep -n TODO src/a.py && cargo build".into());
+        let mut config = mixed_search_config();
+        match mode {
+            0 => config.search_path_sharing_enabled = false,
+            1 => config.force_json = true,
+            2 => req.tool_name = "Grep".into(),
+            3 => req.capabilities.replace_with_text = false,
+            4 => req.exit_code = Some(1),
+            5 => req.status = ToolResultStatus::Error,
+            6 => req.original_command = Some("grep -rh TODO .".into()),
+            7 => req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None,
+            8 => config.stash_enabled = false,
+            9 => config.timeout = Duration::ZERO,
+            10 => req.status = ToolResultStatus::Interrupted,
+            11 => req.status = ToolResultStatus::Denied,
+            _ => unreachable!(),
+        }
+        let concrete = Arc::new(CountingStore::default());
+        let store: Arc<dyn StashStore> = concrete.clone();
+        let run = PostToolPipeline::run(&req, &config, Some(&store));
+        assert_eq!(run.response.output, input, "mode {mode}");
+        assert!(run.response.applied_operations.is_empty());
+        assert!(run.response.stash_keys.is_empty());
+        let writes = concrete.stash_calls.load(Ordering::Relaxed);
+        assert_eq!(writes, concrete.delete_calls.load(Ordering::Relaxed));
+        assert_eq!(writes, usize::from(mode == 9));
+    }
+}
+
+#[test]
+fn mixed_search_rolls_back_path_sharing_on_partial_build_stash_failure() {
+    let concrete = Arc::new(CountingStore {
+        fail_stashes_after: 1,
+        ..CountingStore::default()
+    });
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let input = format!("{}{}", search_input(), build_log_with_midway_diagnostic());
+    let mut req = request(&input);
+    req.command =
+        Some("grep -nH value crates/long_directory/src/search_file.rs && cargo build".into());
+    let run = PostToolPipeline::run(&req, &mixed_search_config(), Some(&store));
+    assert_eq!(run.response.output, input);
+    assert!(run.response.applied_operations.is_empty());
+    assert!(run.response.stash_keys.is_empty());
+    assert_eq!(run.stash_errors, Some(1));
+    assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(concrete.delete_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(concrete.len(), 0);
+}
+
 #[test]
 fn command_search_protection_requires_command_output() {
     let input = record_array(100);

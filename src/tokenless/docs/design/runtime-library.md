@@ -74,7 +74,7 @@ file-read policy.
 
 The same native-command recognition covers every `grep` and `rg` mode. `git grep`,
 `xargs grep`, and custom wrapper prefixes are outside this recognition. PostTool reuses
-that parser for `command_output` searches and routes them, like the native `Grep` tool, only to
+that parser for `command_output` searches and by default routes them, like native `Grep`, to
 `SearchResultsCompressor`. Its unified entry recognizes numbered path matches and path lists;
 format recognition and savings checks stay inside the compressor. Disabled search compression
 or no candidate returns the original, including with `force_json`, without trying another domain.
@@ -82,12 +82,13 @@ Qoder's native Bash adapter replaces only a string `stdout`, even when it is sho
 `stderr` is larger. A missing or non-string `stdout` disables replacement. Rewrapping preserves
 every other field.
 
-This protection covers the complete output of any compound command containing a recognized
-search. For example, `grep -q needle Cargo.toml && cargo build` also keeps its build log
-unchanged: the hook supplies no per-command output boundaries. This deliberately reduces
-existing build/test and other domain compression coverage until mixed-output regions can be
-handled without omitting search matches. Pipelines such as `rg -l TODO src | xargs cat` also
-retain their output, even though the final content is file text rather than a path list.
+By default this protection covers compound commands too. With mixed content and search
+path sharing enabled, successful Bash output can have a separate Cargo log region.
+A quiet search emits no matches. A single-file numbered grep must have a contiguous,
+complete hit prefix ending inside the detection window. The split is rejected if a later
+line looks like another hit. The log compressor receives the entire suffix, and the mixed
+candidate records all Stash writes and the weakest recoverability. Pipelines such as
+`rg -l TODO src | xargs cat` still have no provable file boundaries.
 Tokenless adds no truncation fallback; host output limits still apply. `max_input_bytes`
 limits compression work and passes oversized input through rather than capping returned text.
 
@@ -200,7 +201,7 @@ See [pnpm output boundaries](../../../../docs/user-guide/en/tokenless/index.md#p
 
 ## Search path sharing
 
-PostTool routes native `Grep` and recognized shell `grep`/`rg` output directly through
+By default, PostTool routes native `Grep` and recognized shell `grep`/`rg` output through
 `SearchResultsCompressor` when search path sharing and text replacement are available.
 Other tools retain content-based routing: numbered records require `api_response` origin,
 and plain path lists also accept command output. Successful `path:line:text` listings with at least three records can share full

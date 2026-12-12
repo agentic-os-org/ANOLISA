@@ -61,16 +61,17 @@ PreTool 使用与 `find` 相同的直接调用及内置 Wrapper 识别规则，�
 
 同一原生命令识别覆盖 `grep`、`rg` 的所有模式；`git grep`、`xargs grep` 和自定义 Wrapper
 前缀不在此识别范围。PostTool 复用该解析器识别 `command_output` 来源的搜索，
-与原生 `Grep` 工具一样，只调用 `SearchResultsCompressor`。统一入口识别带路径和行号的
+默认与原生 `Grep` 工具一样调用 `SearchResultsCompressor`。统一入口识别带路径和行号的
 匹配记录及纯路径列表，格式识别和收益判断都保留在压缩器内部。关闭搜索压缩或没有候选时
 原样返回，即使设置 `force_json` 也不尝试其他领域压缩器。Qoder 原生 Bash Adapter 只替换
 字符串 `stdout`，即使它较短、为空或 `stderr` 更长。`stdout` 缺失或不是字符串时禁用替换。
 回填结果时保留其他所有字段。
 
-此保护覆盖包含已识别搜索的复合命令的完整输出。例如，`grep -q needle Cargo.toml && cargo build`
-也会保留完整构建日志，因为 Hook 不提供各子命令的输出边界。在能保证搜索匹配完整的混合输出
-分块处理实现之前，这会有意降低既有构建/测试日志及其他领域的压缩覆盖率。
-`rg -l TODO src | xargs cat` 等 Pipeline 也保留输出，尽管最终内容是文件正文而非路径列表。
+默认情况下，复合命令也受此保护。同时开启混合内容和搜索路径共享时，成功的 Bash 输出
+可单独处理 Cargo 日志。静默搜索不输出命中。单文件带行号的 grep 必须有连续完整的命中前缀，
+并在检测窗口内找到分界。若后文再次出现疑似命中行，则放弃分段。日志压缩器接收完整后缀，
+混合候选汇总全部 Stash 写入并取最弱可恢复性。
+`rg -l TODO src | xargs cat` 等管道仍缺少可验证的文件边界。
 Tokenless 不增加截断回退，宿主自身的输出限制仍然有效。`max_input_bytes` 限制压缩工作量，
 超限时原样返回，不限制返回文本体积。
 
@@ -159,7 +160,7 @@ SGR 清理后，pnpm 在原始行坐标上规划互不重叠的布局替换和�
 ## 搜索路径共享
 
 PostTool 在搜索路径共享已开启且支持文本替换时，将识别为 `search_results` 的内容交给
-`SearchResultsCompressor`。原生 `Grep` 和识别出的 Shell `grep`、`rg` 直接调用此压缩器，
+`SearchResultsCompressor`。原生 `Grep` 和识别出的 Shell `grep`、`rg` 默认直接调用此压缩器，
 不要求内容检测先判为搜索结果。其他工具保留按内容派发：带行号记录要求 `api_response`
 来源，纯路径列表也接受命令输出。
 成功的 `path:line:text` 列表至少包含三条记录，连续记录可以共享完整文件路径。

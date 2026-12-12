@@ -445,15 +445,22 @@ rejects stays verbatim; a fenced JSON region that selects TOON has its fence lab
 rewritten to `toon` (only the info word is replaced; the remaining attributes keep
 their text and order); an unclosed fence or an unbalanced document protects its
 remainder. Regions are recognized only inside the same 64 KiB / 200-line detection
-window the other domains use; a region opening past it is preserved verbatim. Regions
-run only when the output is neither from Grep nor a recognized shell `grep`/`rg`
-command and the host can replace output with text. Search output stays excluded even
-when search path sharing is disabled. The whole candidate still passes the pipeline's
+window the other domains use. Later regions stay unchanged.
+The host must support text replacement. The generic
+JSON and table recognizer always excludes Grep and recognized shell searches.
+The whole candidate still passes the pipeline's
 character and token arbitration. A candidate with no changed region, no tentative
 Stash write, and no Stash error passes through; an unchanged candidate carrying
 tentative writes reports `no_savings` and rolls them back. Any region's Stash write
 failure rolls back all tentative writes from the request, including successful writes
 from other regions, before the runtime reports the storage error.
+
+With search path sharing enabled, successful Bash output also supports a limited
+two-command form. A quiet `grep` or `rg` (`-q` or `--quiet`) or a numbered single-file
+`grep` (`-n`, `-Hn`, `-nH`) can precede `cargo build`, `cargo check` or `cargo test`
+with optional trailing `2>&1`. Use one plain pattern and file, separated from Cargo
+by `&&` or `;`. Quoting, globs, extra options and pipes are outside this form.
+Only a proven log region can use recoverable reduction. Search hits remain lossless.
 
 Local region compression and reconstruction have been verified on finite samples.
 

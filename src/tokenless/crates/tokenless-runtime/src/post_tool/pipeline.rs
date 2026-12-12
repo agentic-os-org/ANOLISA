@@ -117,8 +117,8 @@ impl PostToolPipeline {
         // Grep without line prefixes can return CSV matches classified as
         // Tabular. Shape detection does not remove the need to retain every
         // match; other domain compressors may drop rows or rewrite source text.
-        // Compound commands have no per-command output boundaries. Protect the
-        // complete result when any segment searches, even a quiet condition.
+        // Protect the complete result from whole-document transforms.
+        // Only the dedicated mixed route can prove a narrower boundary.
         let protect_search_output = request.tool_name == "Grep"
             || (request.content_origin == ContentOrigin::CommandOutput
                 && request
@@ -171,14 +171,35 @@ impl PostToolPipeline {
             && !protect_search_output
             && content_type == ContentType::Tabular
             && request.capabilities.replace_with_text;
-        let search_candidate = config.search_path_sharing_enabled
+        let search_eligible = config.search_path_sharing_enabled
             && (protect_search_output
                 || (content_type == ContentType::SearchResults
                     && (request.content_origin == ContentOrigin::ApiResponse
                         || (request.content_origin == ContentOrigin::CommandOutput
                             && SearchResultsCompressor.is_path_list(&request.content)))))
             && request.capabilities.replace_with_text;
-        // Mixed-content routing fires only when no whole-content domain
+        // A protected search may opt into a narrower route only with
+        // independently established regions. Never hand its entire output
+        // to the generic mixed-content recognizer.
+        let search_regions = if search_eligible
+            && protect_search_output
+            && config.mixed_content_enabled
+            && !config.force_json
+            && request.status == ToolResultStatus::Success
+            && matches!(request.exit_code, None | Some(0))
+            && request.tool_name == "Bash"
+            && request.content_origin == ContentOrigin::CommandOutput
+            && (request.original_command.is_none() || request.original_command == request.command)
+        {
+            request
+                .command
+                .as_deref()
+                .and_then(|command| mixed::search_log_boundaries(command, &request.content))
+        } else {
+            None
+        };
+        let search_candidate = search_eligible && search_regions.is_none();
+        // Generic mixed-content routing fires only when no whole-content domain
         // matched: standalone documents keep their existing routes and
         // eligibility checks untouched. Per-region compression reuses the
         // same compressors, arbitration and stash lifecycle as those routes.
@@ -196,7 +217,7 @@ impl PostToolPipeline {
             && !json_candidate
             && !build_log_candidate
             && !tabular_candidate
-            && !search_candidate
+            && !search_eligible
             && request.capabilities.replace_with_text;
         if !diff_candidate
             && !vcs_status_candidate
@@ -205,7 +226,7 @@ impl PostToolPipeline {
             && !json_candidate
             && !build_log_candidate
             && !tabular_candidate
-            && !search_candidate
+            && !search_eligible
             && (!mixed_candidate || !mixed::has_recognizable_regions(&request.content))
         {
             return passthrough(request, before_tokens, content_type);
@@ -454,6 +475,7 @@ impl PostToolPipeline {
                 &request.capabilities.recovery,
                 config.allow_toon && request.capabilities.replace_with_text,
                 config.html_extraction_enabled && request.content_origin != ContentOrigin::FileRead,
+                search_regions,
             ) {
                 Some(outcome) => DomainCandidate {
                     output: outcome.output,
@@ -679,7 +701,7 @@ fn vcs_status_operations(operations: &[VcsStatusOperation]) -> Vec<AppliedOperat
         .collect()
 }
 
-fn build_log_operations(operations: &[BuildLogOperation]) -> Vec<AppliedOperation> {
+pub(super) fn build_log_operations(operations: &[BuildLogOperation]) -> Vec<AppliedOperation> {
     operations
         .iter()
         .map(|operation| match operation {
