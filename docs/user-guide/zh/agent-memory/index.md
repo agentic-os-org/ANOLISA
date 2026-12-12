@@ -557,6 +557,8 @@ BM25 + 稠密向量混合检索，通过 RRF（Reciprocal Rank Fusion, k=60）�
 
 服务关闭时自动从会话审计日志中提取原子事实（`mem_consolidate`），使用 6 条启发式规则（零 LLM 调用）识别高频路径、搜索模式等行为特征并持久化为结构化记忆。也可通过 `mem_consolidate` 工具手动触发。含情景记忆提取与冲突检测（BM25 阈值）。 编辑验证情景只有在搜索、首次读取、编辑和验证读取全部成功时才记为成功；任一步失败，即使最后读取成功，仍记为部分完成。
 
+提升情景仅在 `mem_promote` 成功时记为已提升，提升被拒绝则记为部分完成。错误数只统计保留的读取、scratch 写入和提升调用，不包含穿插的其他操作。新整理的被拒绝提升情景置信度较低：它们不进入 `memory_session_context` 返回的高置信度事实，并在整理过程按会话上限筛选事实时排在成功情景之后。已有事实不会被重写。
+
 ### 审计与可观测性
 
 每次成功工具调用向 `<mount>/.anolisa/audit.log` 追加 JSONL，启用会话还写入 `/run/anolisa/sessions/<sid>/log.jsonl`。`audit.journald=true` 时 fan-out 到 systemd-journald，带结构化字段（`MESSAGE_ID`、`AGENT_MEMORY_TOOL` 等），便于 `journalctl --user-unit=anolisa-memory@<user>` 过滤。

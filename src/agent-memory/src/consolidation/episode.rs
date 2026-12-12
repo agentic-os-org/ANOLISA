@@ -373,15 +373,14 @@ fn extract_promote_chain(entries: &[OwnedAuditEntry], session_id: &str) -> Vec<S
 
             let trigger = format!("promote: {}", entries[i].path);
             let duration = duration_between(&entries[ri].ts, &entries[i].ts);
+            let error_count = [ri, wi, i].iter().filter(|&&idx| !entries[idx].ok).count();
+            let outcome = if entries[i].ok {
+                EpisodeOutcome::Promoted
+            } else {
+                EpisodeOutcome::Partial
+            };
             episodes.push(SpannedEpisode::new(
-                Episode::new(
-                    session_id,
-                    trigger,
-                    chain,
-                    EpisodeOutcome::Promoted,
-                    0,
-                    duration,
-                ),
+                Episode::new(session_id, trigger, chain, outcome, error_count, duration),
                 // Only these three calls are retained; everything between
                 // `ri` and `i` belongs to whatever else the session did.
                 vec![ri, wi, i],
@@ -793,6 +792,52 @@ mod tests {
             vec![0, 1, 2],
             "the episode retains the source read, the scratch write and the promote"
         );
+    }
+
+    #[test]
+    fn promote_chain_tracks_retained_failures_and_final_result() {
+        for (failed_step, expected_outcome, expected_errors) in [
+            (None, EpisodeOutcome::Promoted, 0),
+            (Some(0), EpisodeOutcome::Promoted, 1),
+            (Some(1), EpisodeOutcome::Promoted, 1),
+            (Some(2), EpisodeOutcome::Partial, 1),
+        ] {
+            let mut entries = vec![
+                make_entry("mem_read", "notes/source.md", true, None, Some(100)),
+                make_entry("mem_write", "scratch/draft.md", true, None, Some(100)),
+                make_entry(
+                    "mem_promote",
+                    "draft.md -> saved/draft.md",
+                    true,
+                    None,
+                    Some(100),
+                ),
+            ];
+            if let Some(i) = failed_step {
+                entries[i].ok = false;
+                entries[i].error = Some("operation failed".into());
+            }
+            // This failed call is not part of the retained promotion chain.
+            entries.insert(
+                2,
+                make_entry(
+                    "mem_list",
+                    "unrelated/",
+                    false,
+                    Some("missing directory"),
+                    None,
+                ),
+            );
+            let episodes = extract_promote_chain(&entries, "test-sid");
+            assert_eq!(episodes.len(), 1);
+            assert_eq!(episodes[0].episode.outcome, expected_outcome);
+            assert_eq!(episodes[0].episode.error_count, expected_errors);
+            assert_eq!(episodes[0].episode.chain.len(), 3);
+            assert_eq!(
+                episodes[0].episode.to_fact().confidence,
+                if failed_step == Some(2) { 0.7 } else { 0.9 }
+            );
+        }
     }
 
     #[test]

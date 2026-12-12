@@ -624,6 +624,8 @@ BM25 + dense vector hybrid retrieval, fused via RRF (Reciprocal Rank Fusion, k=6
 
 On shutdown, automatically extracts atomic facts from the session audit log (`mem_consolidate`) using 6 heuristic rules (zero LLM calls) — identifies high-frequency paths, search patterns, etc., and persists them as structured memory. Also manually triggerable via the `mem_consolidate` tool. Includes episodic memory extraction and conflict detection (BM25 threshold). An edit-verify episode is successful only when the search, initial read, edit, and verification read all succeed; a failed step keeps the episode partial even if the final read succeeds.
 
+A promotion episode is marked promoted only when `mem_promote` succeeds; a rejected promotion is partial. Its error count covers only the retained read, scratch write, and promotion calls, excluding interleaved activity. Newly consolidated rejected-promotion episodes have lower confidence: they are excluded from the high-confidence facts returned by `memory_session_context` and rank below successful episodes when consolidation selects facts within its per-session limit. Existing stored facts are not rewritten.
+
 ### Audit & observability
 
 Every successful tool call appends a JSONL line to `<mount>/.anolisa/audit.log`; with sessions enabled, also to `/run/anolisa/sessions/<sid>/log.jsonl`. `audit.journald=true` fans out to systemd-journald with structured fields (`MESSAGE_ID`, `AGENT_MEMORY_TOOL`, etc.) for `journalctl --user-unit=anolisa-memory@<user>` filtering.
