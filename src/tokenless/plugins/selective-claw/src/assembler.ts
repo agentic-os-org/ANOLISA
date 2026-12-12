@@ -1,4 +1,5 @@
 import type { AgentMessage } from "./openclaw-bridge.js";
+import { transcriptSummary } from "./openclaw-bridge.js";
 import { estimateTokens, estimateTokenWeight } from "./estimate-tokens.js";
 import { TokenBudgetExceededError } from "./budget-error.js";
 
@@ -36,8 +37,7 @@ function deriveTurns(messages: AgentMessage[]): Turn[] {
   let current: Turn | null = null;
 
   for (const msg of messages) {
-    const role = normalizeRole(msg.role);
-    if (role === "user" || role === "system") {
+    if (msg.role === "user" || msg.role === "system" || transcriptSummary(msg) !== undefined) {
       turnSeq++;
       current = { turnSeq, messages: [], tokenCount: 0 };
       turns.push(current);
@@ -53,11 +53,6 @@ function deriveTurns(messages: AgentMessage[]): Turn[] {
   }
 
   return turns;
-}
-
-function normalizeRole(role: string): string {
-  if (role === "toolResult" || role === "tool_result") return "tool";
-  return role;
 }
 
 export class Assembler {
@@ -209,6 +204,8 @@ function escapedContentWeight(text: string): number {
 }
 
 function extractText(msg: AgentMessage): string {
+  const summary = transcriptSummary(msg);
+  if (summary !== undefined) return summary;
   if (typeof msg.content === "string") return msg.content;
   if (Array.isArray(msg.content)) {
     return msg.content

@@ -16,6 +16,7 @@ import type { MessageRecord } from "./store/message-store.js";
 import { Assembler } from "./assembler.js";
 import { TokenBudgetExceededError } from "./budget-error.js";
 import { estimateTokens } from "./estimate-tokens.js";
+import { transcriptSummary } from "./openclaw-bridge.js";
 
 const MAX_CACHED_SESSIONS = 10;
 const DEFAULT_TOKEN_BUDGET = 128_000;
@@ -288,7 +289,9 @@ export class SelectiveContextEngine implements ContextEngine {
     const storeMessages = this.store.getMessagesByTurnSeqs(sessionId, missingTurns);
     for (const m of storeMessages) {
       const arr = turnMap.get(m.turnSeq) ?? [];
-      arr.push({ role: m.role, content: m.content });
+      const message = this.restoreMessage(m);
+      const role = transcriptSummary(message) === undefined ? m.role : message.role;
+      arr.push({ role, content: m.content });
       turnMap.set(m.turnSeq, arr);
     }
 
@@ -301,16 +304,13 @@ export class SelectiveContextEngine implements ContextEngine {
 
   private reconcileMessages(sessionId: string, messages: AgentMessage[]): MessageRecord[] {
     const records = this.store.getMessages(sessionId);
-    const stored = records.map((message) => ({
-      role: message.role,
-      content: message.content,
-      toolIdentity: toolIdentity(this.restoreMessage(message)),
-    }));
-    const incoming = messages.map((message) => ({
-      role: this.normalizeRole(message.role),
-      content: this.extractContent(message),
+    const comparable = (message: AgentMessage, content: string): ReconcileMessage => ({
+      role: transcriptSummary(message) === undefined ? this.normalizeRole(message.role) : message.role,
+      content,
       toolIdentity: toolIdentity(message),
-    }));
+    });
+    const stored = records.map((row) => comparable(this.restoreMessage(row), row.content));
+    const incoming = messages.map((message) => comparable(message, this.extractContent(message)));
 
     let matchLen = 0;
     const minLen = Math.min(stored.length, messages.length);
@@ -531,6 +531,8 @@ export class SelectiveContextEngine implements ContextEngine {
   }
 
   private extractContent(message: AgentMessage): string {
+    const summary = transcriptSummary(message);
+    if (summary !== undefined) return summary;
     if (typeof message.content === "string") return message.content;
     if (Array.isArray(message.content)) {
       return message.content

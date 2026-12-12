@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { createConnection, closeConnection } from "../src/db/connection.js";
 import { runMigrations } from "../src/db/migration.js";
 import { MessageStore } from "../src/store/message-store.js";
@@ -240,6 +240,62 @@ describe("summary writes and the full-text index", () => {
     const before = changes(db);
     store.setTurnSummary("a", 1, "retried upgrade");
     expect(changes(db) - before).toBe(1);
+  });
+
+  it.each(["locked", "read-only"])(
+    "defers legacy checkpoint repair on a %s archive and retries on writable startup",
+    (mode) => {
+      const directory = mkdtempSync(join(tmpdir(), "selective-claw-checkpoint-"));
+      directories.push(directory);
+      const path = join(directory, "archive.db");
+      const { db, store } = open(path);
+      store.createMessage({
+        sessionId: "a", seq: 1, turnSeq: 1, role: "user", content: "", tokenCount: 0,
+        rawMessage: JSON.stringify({ role: "branchSummary", summary: "milestone" }),
+      });
+      store.setTurnSummary("a", 1, "old summary");
+      db.exec("PRAGMA user_version = 0");
+
+      const reader = new DatabaseSync(path, { readOnly: mode === "read-only" });
+      connections.push(reader);
+      reader.exec("PRAGMA busy_timeout = 0");
+      if (mode === "locked") db.exec("BEGIN IMMEDIATE");
+      try {
+        runMigrations(reader);
+        expect(reader.prepare("PRAGMA user_version").get()?.user_version).toBe(0);
+        expect(reader.prepare("SELECT content, summary FROM messages").get()).toEqual({
+          content: "", summary: "old summary",
+        });
+        // No leaked savepoint should prevent the caller starting a transaction.
+        reader.exec("BEGIN; ROLLBACK");
+      } finally {
+        if (mode === "locked") db.exec("ROLLBACK");
+      }
+
+      const reopened = open(path);
+      expect(reopened.db.prepare("PRAGMA user_version").get()?.user_version).toBe(1);
+      expect(reopened.store.getMessages("a")[0].content).toBe("milestone");
+      expect(reopened.store.getTurnSummaries("a")).toEqual([]);
+      expect(reopened.store.searchMessages("a", "milestone", 10)).toHaveLength(1);
+    },
+  );
+
+  it("propagates unexpected checkpoint repair failures and leaves the repair retryable", () => {
+    const { db, store } = open();
+    store.createMessage({
+      sessionId: "a", seq: 1, turnSeq: 1, role: "user", content: "", tokenCount: 0,
+      rawMessage: JSON.stringify({ role: "branchSummary", summary: "milestone" }),
+    });
+    db.exec(`PRAGMA user_version = 0;
+      CREATE TRIGGER reject_repair BEFORE UPDATE ON messages BEGIN
+        SELECT RAISE(ABORT, 'unexpected checkpoint failure');
+      END;`);
+    expect(() => runMigrations(db)).toThrow("unexpected checkpoint failure");
+    expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(0);
+    expect(store.getMessages("a")[0].content).toBe("");
+    db.exec("DROP TRIGGER reject_repair");
+    runMigrations(db);
+    expect(store.getMessages("a")[0].content).toBe("milestone");
   });
 
   it.each(["missing", "unknown"])(
