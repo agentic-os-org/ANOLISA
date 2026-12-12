@@ -27,6 +27,11 @@ cosh-cli svc list --state failed
 
 `status` and `list` return fields such as active/enabled state, PID, uptime, memory, description, and recent logs when the system provides them. See [Output format](../output-format.md) for the response envelope.
 
+`--state` selects the load, active or substate of runtime units. Use
+`systemctl list-unit-files --type=service --state=enabled` to query installed
+service files by enablement. An unsupported filter returns `InvalidInput`
+before Cosh queries systemd.
+
 ## Change a service
 
 Preview a state change first:

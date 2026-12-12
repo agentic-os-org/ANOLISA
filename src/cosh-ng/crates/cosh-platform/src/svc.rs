@@ -198,11 +198,6 @@ fn validate_state_filter(state: &str) -> Result<(), CoshError> {
         "listening",
         "mounted",
         "plugged",
-        "enabled",
-        "disabled",
-        "static",
-        "generated",
-        "indirect",
     ];
     if VALID_STATES.contains(&state) {
         Ok(())
@@ -215,6 +210,9 @@ fn validate_state_filter(state: &str) -> Result<(), CoshError> {
                 VALID_STATES.join(", ")
             ),
             "svc",
+        )
+        .with_hint(
+            "Use systemctl list-unit-files --type=service for unit-file enablement filters.",
         ))
     }
 }
@@ -638,7 +636,7 @@ mod tests {
         assert!(validate_state_filter("active").is_ok());
         assert!(validate_state_filter("failed").is_ok());
         assert!(validate_state_filter("dead").is_ok());
-        assert!(validate_state_filter("enabled").is_ok());
+        assert!(validate_state_filter("masked").is_ok());
     }
 
     #[test]

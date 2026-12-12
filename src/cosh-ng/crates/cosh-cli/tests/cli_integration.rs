@@ -2025,6 +2025,23 @@ fn test_svc_list_fixture_preserves_success_and_state_filter() {
 }
 
 #[test]
+fn test_svc_list_rejects_unit_file_states_before_querying_systemctl() {
+    for state in ["enabled", "disabled", "static", "generated", "indirect"] {
+        let (output, arguments) = svc_list_with_systemctl_fixture("", "", 0, Some(state));
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1), "state: {state}");
+        assert_eq!(json["ok"], false, "state: {state}");
+        assert_eq!(json["error"]["code"], "InvalidInput", "state: {state}");
+        assert_eq!(json["error"]["subsystem"], "svc");
+        assert!(json["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("systemctl list-unit-files --type=service"));
+        assert!(arguments.is_none(), "systemctl ran for state {state}");
+    }
+}
+
+#[test]
 fn test_svc_list_json_envelope() {
     if !systemctl_query_available() {
         eprintln!("skipping: systemctl service queries are unavailable");
