@@ -665,6 +665,24 @@ Recognized CMake `VERBOSE=1`, Ninja `-v`, and native GNU Make `V=1` compiler inv
 
 `FAILED:`, `ninja: build stopped:`, `make[N]: ***`, compiler warnings/errors/notes, source snippets, launcher-wrapped invocations (`ccache`, `sccache`), target-triple binaries (such as `x86_64-linux-gnu-gcc`), commands containing shell metacharacters, handwritten short `Makefile` logs (kept on `Make`), non-verbose CMake/Ninja progress (rendered under `CMake/Ninja templates`), CRLF-only output, non-SGR control characters, and Markdown-fenced snippets stay out of compile template compaction; lines exceeding 4 KiB or 64 KiB close only the current active scope rather than disabling Stage 1 template edits for surrounding valid blocks, and blocks without net character and estimated-token savings stay unchanged in lossless mode. When Stash and recovery are active, mixed logs keep retrievable routine omission (scored formats such as `Make` or `Cargo`, plus command/exit-anchored `Generic` progress) outside compacted compile blocks, unhandled counter steps, Markdown fences, and non-SGR control lines, while retaining existing `Make` bare-compiler routine classification (`cd <dir> &&` and absolute-path chained invocations stay unomitted, whereas qualifying runs of bare `cc`/`gcc`/`clang`/`c++`/`g++` lines—including runs exceeding the 4 KiB/64 KiB Stage 1 template limits—still retain existing `Make` retrievable fallback behavior). Tool Errors keep their original output unless the host supplies `exit_code` (opting into Level E1 passthrough or fact-guarded Level E2 compression), and PreTool RTK rewriting is unchanged.
 
+### BuildKit plain progress
+
+For `docker buildx build` and `docker build` with explicit
+`--progress=plain`, Tokenless keeps the command native when the host can
+replace its output and the build/test rollout uses PostTool.
+
+In a complete plain-progress transcript, Tokenless can compact numbered
+instruction lines immediately followed by a matching `DONE` or `CACHED` line. A
+template and tab-separated fields reconstruct each record, including the
+step number, stage, instruction, outcome, and elapsed time. In template
+patterns, `{{` and `}}` represent literal `{` and `}`. Field values are
+inserted verbatim. Export progress, error diagnostics, and interleaved or
+unrecognized records remain verbatim. When a failure footer supplies a named
+`RUN` or `COPY` stage and a verified Dockerfile line, the first compact block
+gives the stage and location and can include a short excerpt of the failure.
+The layout applies to LF records when it reduces both characters and
+estimated tokens. It uses `build_log_reduction` without Stash.
+
 ### CSV/TSV compaction preserves complete tables
 
 Successful CSV/TSV tool results can be compacted when the host can replace output with text.

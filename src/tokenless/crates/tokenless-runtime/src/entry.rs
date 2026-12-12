@@ -980,15 +980,21 @@ fn segment_keeps_native_for(
     };
     let raw_executable = unwrapped.raw_executable();
     let normalized_exe = normalized_exclude_executable(raw_executable);
-    let domain = if syntax == ShellSyntax::PowerShell
+    let normalized;
+    let executable = if syntax == ShellSyntax::PowerShell
         || raw_executable.contains('\\')
         || normalized_exe.len() != unwrapped.executable().len()
     {
-        let normalized = normalized_exe.to_ascii_lowercase();
-        classify_command_domain(&normalized, unwrapped.args())
+        normalized = normalized_exe.to_ascii_lowercase();
+        normalized.as_str()
     } else {
-        classify_command_domain(unwrapped.executable(), unwrapped.args())
+        unwrapped.executable()
     };
+    if native_output::is_plain_buildkit_build(executable, unwrapped.args()) {
+        return capability != PostToolReplacementCapability::None
+            && rtk_rollout.build_test == DomainRolloutMode::PosttoolNative;
+    }
+    let domain = classify_command_domain(executable, unwrapped.args());
     match capability {
         PostToolReplacementCapability::None => false,
         PostToolReplacementCapability::LosslessOnly => match domain {

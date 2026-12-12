@@ -614,6 +614,19 @@ SGR 控制字符、位于 Markdown 代码围栏内，或无法同时减少字符
 
 `FAILED:`、`ninja: build stopped:`、`make[N]: ***`、编译器告警/错误/注释诊断、源码摘录、编译启动器包装（`ccache`、`sccache`）、目标三元组编译器名（如 `x86_64-linux-gnu-gcc`）、含 shell 元字符的命令、手写短 `Makefile`（保留走既有 `Make` 路由）、非冗长 CMake/Ninja 进度（输出为 `CMake/Ninja templates`）、全部采用 CRLF 换行、含非 SGR 控制字符以及位于 Markdown 代码围栏内的文本均不进入编译模板压紧；单行超过 4 KiB 或 64 KiB 时仅关闭当前活动范围，不会禁用其余有效块的 Stage 1 模板编辑，无法同时减少字符数与估算 token 数的块在无损模式下保持原样。开启 Stash 与恢复通道时，混合输出会在已压紧的编译块、未处理计数步骤、Markdown 围栏与非 SGR 控制字符行之外保留可恢复常规省略（包括 `Make`、`Cargo` 等评分格式以及带命令/退出码锚点的 `Generic` 进度），同时保持既有 `Make` 路由的裸编译器常规行分类不变（`cd <dir> &&` 与绝对路径形式的串联命令不被省略，而符合条件的裸 `cc`/`gcc`/`clang`/`c++`/`g++` 连续行——即使超过 Stage 1 的 4 KiB/64 KiB 模板阈值——仍按既有 `Make` 回退策略进入可恢复省略）。除非宿主显式传入 `exit_code`（进入 Level E1 透传或经事实守卫的 Level E2 压缩），否则 `Tool Error` 继续保持原文；PreTool RTK 命令改写行为不变。
 
+### BuildKit 纯文本进度
+
+当宿主支持替换工具输出，且构建测试域使用 PostTool 时，Tokenless 会保留显式指定
+`--progress=plain` 的 `docker buildx build` 和 `docker build` 原生命令。
+
+在完整的纯文本进度日志中，Tokenless 可以压缩编号指令行及其相邻且编号匹配的
+`DONE` 或 `CACHED` 行。模板和制表符分隔的字段可还原步骤编号、阶段、指令、状态和耗时。
+模板中的 `{{` 和 `}}` 分别表示字面字符 `{` 和 `}`，字段值按原文插入。
+导出进度、失败诊断、交错或无法识别的记录保留原文。只有字符数和估算 token 数都能
+减少的 LF 记录段才会应用这项 `build_log_reduction`，无需 Stash。
+失败报告给出执行 `RUN` 或 `COPY` 的命名阶段和可核验的 Dockerfile 行号时，第一个
+压缩块也会给出阶段和位置，并可附上一小段原始诊断输出。
+
 ### CSV/TSV 压紧保留完整表格
 
 宿主支持用文本替换输出时，成功的 CSV/TSV 工具结果可以被压紧。文件来源结果、失败工具、
