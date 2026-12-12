@@ -192,6 +192,36 @@ mod tests {
     }
 
     #[test]
+    fn balanced_blocks_git_global_option_bypass() {
+        // Global flags like `-c`, `--exec-path`, `--config-env`, `--git-dir`,
+        // `--work-tree`, and `--ext-diff` must be explicitly denied.
+        for cmd in [
+            "git -c core.fsmonitor=/tmp/evil status",
+            "git -c core.pager=/tmp/evil log",
+            "git --exec-path=/tmp/evil status",
+            "git --config-env=core.sshCommand=EVIL status",
+            "git --git-dir=/tmp/repo reset --hard",
+            "git --work-tree=/tmp checkout .",
+            "git diff --ext-diff",
+        ] {
+            assert_outcome(cmd, Outcome::Deny);
+        }
+        // Global `-C` shifts the subcommand out of `target` and must never
+        // fall through to Allow.
+        for cmd in [
+            "git -C . push --force",
+            "git -C /tmp/repo reset --hard",
+            "git -C . status",
+        ] {
+            assert_outcome(cmd, Outcome::RequireApproval);
+        }
+        // Strict mode must also deny `--ext-diff` even on `git diff`.
+        let strict = builtin::strict();
+        let diff_ext = parse_action_string("git diff --ext-diff").unwrap();
+        assert_eq!(evaluate(&diff_ext, &strict).outcome, Outcome::Deny);
+    }
+
+    #[test]
     fn balanced_denies_git_branch_mutating() {
         for cmd in [
             "git branch -D feature",
