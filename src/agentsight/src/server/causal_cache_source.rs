@@ -38,29 +38,42 @@ pub(super) fn fingerprint(
 ///   injected context tags from extracted task/contra summaries.
 const SOURCE_IDENTITY_VERSION: u64 = 2;
 
+/// Outcome of loading and fingerprinting the live trajectory before cache lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SourceState<'a> {
+    /// Live trajectory loaded; `Some(hash)` when the requested round fingerprinted cleanly.
+    Loaded(Option<&'a str>),
+    /// Every eligible store confirmed the trajectory is absent (`404`), so a
+    /// previously paid cached case may still be served after purge.
+    ConfirmedMissing,
+    /// At least one store failed to read or decode (`500`); never serve stale cache.
+    LoadFailed,
+}
+
 /// Old rows have no source identity (or an older identity version). Keep them
 /// readable when the trajectory was purged; when a source exists, recompute
 /// once so stale task/round results are replaced under the current version.
-pub(super) fn restored_case(
-    mut value: Value,
-    source: Option<&str>,
-    available: bool,
-) -> Option<Value> {
+pub(super) fn restored_case(mut value: Value, source: SourceState<'_>) -> Option<Value> {
     let metadata = value.as_object_mut()?.remove("_agentsight_causal_source");
-    if let Some(metadata) = metadata {
-        let version = metadata.get("version").and_then(Value::as_u64);
-        if available {
+    match source {
+        SourceState::LoadFailed | SourceState::Loaded(None) => return None,
+        SourceState::Loaded(Some(hash)) => {
+            let metadata = metadata?;
+            let version = metadata.get("version").and_then(Value::as_u64);
             if version != Some(SOURCE_IDENTITY_VERSION)
-                || source.is_none()
-                || metadata.get("hash").and_then(Value::as_str) != source
+                || metadata.get("hash").and_then(Value::as_str) != Some(hash)
             {
                 return None;
             }
-        } else if !matches!(version, Some(1..=SOURCE_IDENTITY_VERSION)) {
-            return None;
         }
-    } else if available {
-        return None;
+        SourceState::ConfirmedMissing => {
+            if let Some(metadata) = metadata {
+                let version = metadata.get("version").and_then(Value::as_u64);
+                if !matches!(version, Some(1..=SOURCE_IDENTITY_VERSION)) {
+                    return None;
+                }
+            }
+        }
     }
     value.is_object().then_some(value)
 }
