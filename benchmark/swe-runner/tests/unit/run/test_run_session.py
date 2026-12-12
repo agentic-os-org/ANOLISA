@@ -177,6 +177,26 @@ class TestRunSession:
         assert report.total == 0
         assert report.metadata_path is None
 
+    def test_fully_skipped_resume_preserves_previous_run_metadata(self, tmp_path):
+        settings = self._make_settings(tmp_path)
+        result_dir = tmp_path / "results"
+        result_dir.mkdir()
+        (result_dir / "case.json").write_text('{"instance_id": "case", "success": true}')
+        metadata = tmp_path / "run_metadata.json"
+        previous = b'{"run_count": 1, "workers": 3, "ended_at_ns": 2000000000, "instance_ids": ["case"]}'
+        metadata.write_bytes(previous)
+
+        with (
+            patch("swe_runner.run.session.check_agent_environment"),
+            patch("swe_runner.run.session.get_agent") as agent,
+            patch("swe_runner.run.session.load_dataset", return_value=[_make_instance("case")]),
+        ):
+            report = RunSession(settings).execute()
+
+        agent.return_value.prepare_batch.assert_not_called()
+        assert report.total == 0
+        assert metadata.read_bytes() == previous
+
     def test_execute_success_writes_metadata(self, tmp_path):
         settings = self._make_settings(tmp_path)
         session = RunSession(settings)
