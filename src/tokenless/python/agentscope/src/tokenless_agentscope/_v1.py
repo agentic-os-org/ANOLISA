@@ -254,8 +254,16 @@ class TokenlessAgentScope:
         optimization = toolkit.output_optimizations.pop(tool_call["id"], OutputOptimization.NONE)
         command = None
         raw_input = tool_call.get("input")
-        if contract.command_field is not None and isinstance(raw_input, Mapping):
+        recovery_allowed = isinstance(raw_input, Mapping)
+        if contract.command_field is not None and recovery_allowed:
             command = raw_input.get(contract.command_field)
+        recovery = (
+            RecoveryMethod.tool(self.config.retrieve_tool_name)
+            if recovery_allowed
+            and status == ToolResultStatus.SUCCESS
+            and optimization == OutputOptimization.NONE
+            else RecoveryMethod()
+        )
         replacements: dict[int, TextBlock] = {}
         extra_context: str | None = None
         for index, block in enumerate(response.content):
@@ -272,12 +280,7 @@ class TokenlessAgentScope:
                         output_optimization=optimization,
                         capabilities=PostToolCapabilities(
                             replace_output=True,
-                            recovery=(
-                                RecoveryMethod.tool(self.config.retrieve_tool_name)
-                                if status == ToolResultStatus.SUCCESS
-                                and optimization == OutputOptimization.NONE
-                                else RecoveryMethod()
-                            ),
+                            recovery=recovery,
                             replace_with_text=True,
                         ),
                         attribution=attribution,
