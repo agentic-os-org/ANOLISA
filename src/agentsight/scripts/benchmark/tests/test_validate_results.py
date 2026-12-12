@@ -514,3 +514,16 @@ def test_streaming_cli_rejects_since_ns_outside_sqlite_integer_range(
     )
     with pytest.raises(SystemExit, match="signed 64-bit"):
         validate_results.main()
+
+
+def test_success_requires_positive_count_or_independent_status(tmp_path: Path) -> None:
+    path = tmp_path / "load.jsonl"
+    rows = [
+        {"request_id": str(i), "metric": "benchmark_http_success", "data": {"value": v}}
+        for i, v in enumerate(("0", True, 1.5, -1, 0, "1", 1))
+    ]
+    rows[4]["data"]["status"] = 204
+    path.write_text("\n".join(json.dumps(row) for row in rows))
+    expected, successful = validate_results.load_expected(path)
+    assert expected == set("0123456")
+    assert successful == {"4", "5", "6"}

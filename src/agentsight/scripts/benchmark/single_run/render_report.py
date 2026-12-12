@@ -20,7 +20,7 @@ from benchmark_stats import (
     stats,
 )
 from h2load_stats import summarize_h2load
-from validate_results import json_lines
+from validate_results import json_lines, outcome_count
 
 LOAD_METRICS = {
     "benchmark_latency": "custom latency (ms)",
@@ -112,10 +112,10 @@ def summarize_load(path: Path | None) -> dict[str, Any]:
         ):
             result["requests"] += int(value)
             result["requests_observed"] = True
-        elif metric == "benchmark_http_success" and value is not None:
-            result["http_success"] += int(value)
-        elif metric == "benchmark_timeouts" and value is not None:
-            result["timeouts"] += int(value)
+        elif metric == "benchmark_http_success":
+            result["http_success"] += outcome_count(data.get("value"))
+        elif metric == "benchmark_timeouts":
+            result["timeouts"] += outcome_count(data.get("value"))
         elif metric in LOAD_METRICS and value is not None:
             latency[metric].append(value)
             if metric == "benchmark_latency":

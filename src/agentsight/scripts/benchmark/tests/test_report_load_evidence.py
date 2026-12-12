@@ -199,3 +199,13 @@ def test_h2load_without_a_request_or_throughput_measurement_is_unknown(
         log.write_text("" if shape == "empty" else "unrecognized summary\n", encoding="utf-8")
     summary, _ = run_report(tmp_path / "output", log=log, protocol="h2")
     assert summary["effective_qps"] is None
+
+
+def test_invalid_outcomes_do_not_offset_valid_counts(tmp_path: Path) -> None:
+    points = [point("benchmark_requests", 2)]
+    for metric in ("benchmark_http_success", "benchmark_timeouts"):
+        points.extend(point(metric, v) for v in ("0", True, 1.5, -2, 1))
+    load = write_points(tmp_path / "load.jsonl", points, False)
+    summary, _ = run_report(tmp_path / "output", load=load)
+    assert summary["successful_http_requests"] == 1
+    assert summary["timeout_rate"] == 0.5
