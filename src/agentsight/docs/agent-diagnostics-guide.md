@@ -417,10 +417,7 @@ systemctl restart agentsight
 
 ### 10.1 本地存储
 
-所有诊断数据存储在 SQLite 数据库中：
-
-- 默认路径：`/var/log/sysak/.agentsight/agentsight.db`
-- 数据保留：默认 30 天自动清理
+默认数据目录为 `/var/log/sysak/.agentsight/`。模型调用记录在 `genai_events.db`，DeadLoop 等中断事件记录在 `interruption_events.db`。各数据库的用途和默认保留期限见[数据与存储](../../../docs/user-guide/zh/agentsight/data-and-storage.md)。
 
 ### 10.2 云端导出
 
