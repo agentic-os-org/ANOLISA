@@ -830,8 +830,14 @@ CI 跑 `fmt --check` + `clippy -D warnings` + `cargo test`，Rust 锁定 1.89。
 
 ### 交互式 `mcp-harness`
 
+在 Linux 上先构建服务端，再让测试工具使用刚构建的二进制文件。如果不指定
+`--binary`，测试工具会从 `PATH` 查找 `agent-memory`，可能启动的是另一个版本。
+
 ```bash
-cargo run --example mcp-harness -- /tmp/mem-test
+cd src/agent-memory
+cargo build --locked --bin agent-memory --target-dir target
+data_dir=$(mktemp -d)
+cargo run --locked --example mcp-harness -- "$data_dir" --binary ./target/debug/agent-memory
 ```
 
 | 命令 | 说明 |
@@ -841,7 +847,9 @@ cargo run --example mcp-harness -- /tmp/mem-test
 | `help` | 帮助 |
 | `quit` | 退出 |
 
-预置场景：`--scenario full` / `git --git` / `promote` / `--verbose`（打印 JSON-RPC）。
+若要运行预置场景而不是进入交互模式，在最后一条命令后加上 `--scenario full`、
+`--scenario git` 或 `--scenario promote`。`git` 场景会自动启用 Git 版本管理。
+加上 `--verbose` 可打印原始 JSON-RPC 消息。
 
 ### 直发 JSON-RPC（协议级调试）
 

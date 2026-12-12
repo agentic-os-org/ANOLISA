@@ -933,8 +933,15 @@ CI runs `fmt --check` + `clippy -D warnings` + `cargo test` on Rust 1.89.
 
 ### Interactive `mcp-harness`
 
+On Linux, build the server first and point the harness at that binary. Without
+`--binary`, the harness starts `agent-memory` from your `PATH`, which may be a
+different build.
+
 ```bash
-cargo run --example mcp-harness -- /tmp/mem-test
+cd src/agent-memory
+cargo build --locked --bin agent-memory --target-dir target
+data_dir=$(mktemp -d)
+cargo run --locked --example mcp-harness -- "$data_dir" --binary ./target/debug/agent-memory
 ```
 
 | Command | Description |
@@ -944,7 +951,9 @@ cargo run --example mcp-harness -- /tmp/mem-test
 | `help` | help |
 | `quit` | quit |
 
-Scenarios: `--scenario full` / `git --git` / `promote` / `--verbose` (prints JSON-RPC).
+To run a preset instead of the interactive prompt, append `--scenario full`,
+`--scenario git`, or `--scenario promote` to the last command. The `git` scenario
+enables Git versioning automatically. Add `--verbose` to print raw JSON-RPC.
 
 ### Raw JSON-RPC (protocol-level debugging)
 
