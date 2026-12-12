@@ -130,6 +130,8 @@ def _resolve_start_ns(start: str | None, metadata: dict[str, object] | None) -> 
         return parse_time_value(start)
     if metadata is not None:
         raw = metadata.get("started_at_ns")
+        if isinstance(raw, bool):
+            raise ExtractionError("started_at_ns must be an integer timestamp, not a boolean")
         if isinstance(raw, int):
             return raw
     return None
@@ -140,6 +142,8 @@ def _resolve_end_ns(end: str, metadata: dict[str, object] | None) -> int:
         return parse_time_value(end)
     if metadata is not None:
         raw = metadata.get("ended_at_ns")
+        if isinstance(raw, bool):
+            raise ExtractionError("ended_at_ns must be an integer timestamp, not a boolean")
         if isinstance(raw, int):
             return raw + 10_000_000_000
     return parse_time_value("now")
