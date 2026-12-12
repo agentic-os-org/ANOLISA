@@ -158,20 +158,29 @@ pub fn memory_export(svc: &MemoryService, filter: &ExportFilter) -> Result<Strin
         })
     {
         let entry = entry.map_err(|e| {
-            let path = e.path().unwrap_or(&svc.mount.root);
-            let relative = path.strip_prefix(&svc.mount.root).unwrap_or(path);
-            let relative = if relative.as_os_str().is_empty() {
-                ".".into()
-            } else {
-                relative.to_string_lossy().into_owned()
-            };
-            let kind = e.io_error().map_or(std::io::ErrorKind::Other, |e| e.kind());
-            let operation = if relative == "." && kind == std::io::ErrorKind::NotFound {
+            let at_root = e.depth() == 0;
+            let relative = e
+                .path()
+                .and_then(|path| path.strip_prefix(&svc.mount.root).ok())
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| if at_root { "." } else { "<unknown>" }.to_owned());
+            let is_loop = e.loop_ancestor().is_some();
+            // The Walker's display includes an absolute path. The diagnostic
+            // and the audit record only need the relative path and I/O cause.
+            let source = e.into_io_error().unwrap_or_else(|| {
+                std::io::Error::other(if is_loop {
+                    "directory traversal encountered a loop"
+                } else {
+                    "directory traversal could not read an entry"
+                })
+            });
+            let operation = if at_root && source.kind() == std::io::ErrorKind::NotFound {
                 "mount root is missing"
             } else {
                 "scan failed"
             };
-            export_io_error(svc, &relative, operation, std::io::Error::new(kind, e))
+            export_io_error(svc, &relative, operation, source)
         })?;
         if !entry.file_type().is_file() {
             continue;
