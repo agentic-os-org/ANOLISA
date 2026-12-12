@@ -754,3 +754,48 @@ fn unique_edits_after_multibyte_prefix_and_at_eof() {
         assert_eq!(svc.read("note.md").unwrap(), expected);
     }
 }
+
+// ---------- mem_edit concurrency ----------
+
+/// Two concurrent edits of different lines in one file must both survive.
+/// Before the write lock, both read the old body, both returned Ok, and the
+/// later atomic rename silently dropped the other edit.
+#[test]
+fn concurrent_edits_of_one_file_keep_both_changes() {
+    let (tmp, svc) = setup();
+    // A second service on the same store opens its own lock file description;
+    // separate processes are covered by file_write_concurrency_test.rs.
+    let mut cfg = AppConfig::default();
+    cfg.global.user_id = "tester".into();
+    cfg.memory.profile = Profile::Advanced;
+    cfg.memory.paths.base_dir = tmp.path().to_string_lossy().into();
+    cfg.memory.mount.strategy = agent_memory::mount::MountStrategyKind::Userland;
+    let other = MemoryService::new(cfg).unwrap();
+
+    let body: String = (0..40)
+        .map(|n| format!("line-{n:02} value=old\n"))
+        .collect();
+    for (round, second) in [&svc, &other].into_iter().cycle().take(40).enumerate() {
+        let path = format!("notes/concurrent{round}.md");
+        svc.write(&path, &body, false).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(|| {
+                barrier.wait();
+                svc.edit(&path, "line-03 value=old", "line-03 value=NEW-A")
+            });
+            let b = s.spawn(|| {
+                barrier.wait();
+                second.edit(&path, "line-37 value=old", "line-37 value=NEW-B")
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        a.unwrap();
+        b.unwrap();
+        let fin = svc.read(&path).unwrap();
+        assert!(
+            fin.contains("line-03 value=NEW-A") && fin.contains("line-37 value=NEW-B"),
+            "round {round}: a reported edit was lost:\n{fin}"
+        );
+    }
+}
