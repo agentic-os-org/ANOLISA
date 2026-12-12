@@ -396,6 +396,76 @@ def test_interceptor_arm_does_not_silently_run_on_a_disabled_rollout(
         assert "--intercept-tool-results" in result.stdout
 
 
+def write_proxy_log(root: Path, host: str, rows: list[dict]) -> None:
+    path = root / host / "logs" / "proxy_c.repeat1.requests.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+@pytest.mark.parametrize("after, expected", [(None, None), (80, 20), (100, 0), (0, 100)])
+def test_proxy_wire_measurement(tmp_path: Path, after: int | None, expected: int | None) -> None:
+    row = {"input_tokens_original": 100}
+    if after is not None:
+        row["input_tokens_optimized"] = after
+    write_proxy_log(tmp_path, "host1", [row])
+    result = load_analysis().proxy(str(tmp_path), {"host1": "host1"})["c"]
+    assert result["requests"] == 1
+    assert result["wire_savings_pct"] == expected
+    assert result["tokens_saved"] == expected
+    assert result["wire_savings_pct_by_host"] == {"host1": expected}
+    assert result["wire_savings_pct_range"] == (None if after is None else [expected, expected])
+    assert result["measured_requests"] == int(after is not None)
+    if after is None:
+        assert result["orig_input_tokens"] is None
+        assert result["optimized_input_tokens"] is None
+
+
+def test_proxy_wire_count_types(tmp_path: Path) -> None:
+    write_proxy_log(tmp_path, "host", [
+        {"input_tokens_original": 100.0, "input_tokens_optimized": value}
+        for value in (80.0, 80.5, "80", False, -1.0)
+    ])
+    path = tmp_path / "host/logs/proxy_c.repeat1.requests.jsonl"
+    with path.open("a", encoding="utf-8") as log:
+        log.write("[]\n{\n")
+    result = load_analysis().proxy(str(tmp_path), {"host": "host"})["c"]
+    assert result["requests"] == 5
+    assert result["skipped_rows"] == 2
+    assert result["measured_requests"] == 1
+    assert result["optimized_input_tokens"] == 80
+
+
+def test_proxy_wire_coverage_across_hosts(tmp_path: Path) -> None:
+    analyze = load_analysis()
+    hosts = {"a": "host1", "b": "host2"}
+    write_proxy_log(tmp_path, "host1", [])
+    empty = analyze.proxy(str(tmp_path), hosts)["c"]
+    assert not empty["has_data"]
+    assert empty["wire_savings_pct"] is None
+    assert empty["orig_input_tokens"] is None
+    assert empty["optimized_input_tokens"] is None
+    write_proxy_log(tmp_path, "host1", [
+        {"input_tokens_original": 100, "tokens_saved": 10},
+        {"input_tokens_optimized": 60},
+        {"input_tokens_original": -1, "input_tokens_optimized": 2},
+        {"input_tokens_original": 50, "input_tokens_optimized": False},
+    ])
+    write_proxy_log(tmp_path, "host2", [
+        {"input_tokens_original": 100, "input_tokens_optimized": 80},
+        {"input_tokens_original": True, "input_tokens_optimized": 10},
+    ])
+    result = analyze.proxy(str(tmp_path), hosts)["c"]
+    assert result["requests"] == 6
+    assert result["measured_requests_by_host"] == {"a": 0, "b": 1}
+    assert result["measured_requests"] == 1
+    assert result["requests_active_pct"] == 16.7
+    assert result["orig_input_tokens"] == 100
+    assert result["optimized_input_tokens"] == 80
+    assert result["wire_savings_pct"] == 20
+    assert result["wire_savings_pct_by_host"] == {"a": None, "b": 20}
+    assert result["wire_savings_pct_range"] == [20, 20]
+
+
 def test_proxy_default_mode_expectation_matches_current_cache_default() -> None:
     source = (SCRIPTS / "remote_run.sh").read_text()
     harness = ""

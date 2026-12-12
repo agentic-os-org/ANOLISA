@@ -290,33 +290,59 @@ def totals(runs, hosts_map):
     return out
 
 
+def token_count(value: object) -> int | None:
+    """Accept nonnegative whole tokens, excluding JSON booleans."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    if isinstance(value, float) and value.is_integer() and value >= 0:
+        return int(value)
+    return None
+
+
 def proxy(runs, hosts_map):
     """Wire-level savings from the comparison side's own per-request proxy log."""
     out = {}
     for arm in [a for a in ARMS if a in PROXY_ARMS]:
-        orig = opt = n = active = 0
+        orig = opt = n = active = skipped = 0
+        coverage = {}
         per_host = {}
         for host, hdir in hosts_map.items():
             jf = f"{runs}/{hdir}/logs/proxy_{arm}.repeat{REPEAT}.requests.jsonl"
             if not os.path.exists(jf):
                 continue
             ho = hp = 0
-            for line in open(jf):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    r = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                n += 1
-                ho += r.get("input_tokens_original") or 0
-                hp += r.get("input_tokens_optimized") or 0
-                if (r.get("tokens_saved") or 0) > 0:
-                    active += 1
+            coverage[host] = 0
+            with open(jf, encoding="utf-8") as log:
+                for line in log:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        r = json.loads(line)
+                    except json.JSONDecodeError:
+                        skipped += 1
+                        continue
+                    if not isinstance(r, dict):
+                        skipped += 1
+                        continue
+                    n += 1
+                    saved = r.get("tokens_saved")
+                    # Exact numeric types exclude JSON booleans.
+                    if type(saved) in (int, float) and saved > 0:
+                        active += 1
+                    # Both sums must describe exactly the same requests.
+                    before = token_count(r.get("input_tokens_original"))
+                    after = token_count(r.get("input_tokens_optimized"))
+                    if before is not None and after is not None:
+                        ho += before
+                        hp += after
+                        coverage[host] += 1
             orig += ho
             opt += hp
             per_host[host] = round((ho - hp) / ho * 100, 2) if ho else None
+        measured = sum(coverage.values())
         vals = sorted(v for v in per_host.values() if v is not None)
         # No requests and "ran but saved nothing" must not both read as 0.0: an
         # arm with no proxy log has no data (null), a different verdict from a
@@ -325,9 +351,12 @@ def proxy(runs, hosts_map):
         out[arm] = {
             "has_data": n > 0,
             "requests": n,
-            "orig_input_tokens": orig,
-            "optimized_input_tokens": opt,
-            "tokens_saved": (orig - opt) if orig else None,
+            "measured_requests": measured,
+            "measured_requests_by_host": coverage,
+            "skipped_rows": skipped,
+            "orig_input_tokens": orig if measured else None,
+            "optimized_input_tokens": opt if measured else None,
+            "tokens_saved": (orig - opt) if measured else None,
             "wire_savings_pct": round((orig - opt) / orig * 100, 2) if orig else None,
             "requests_active_pct": round(active / n * 100, 1) if n else None,
             "wire_savings_pct_by_host": per_host,
