@@ -270,6 +270,7 @@ def summarize(args: argparse.Namespace, window: dict[str, float]) -> dict[str, A
                     "error": f"unusable worker result: {error}",
                 }
             agents.append(agent)
+            intervals: list[tuple[float, float]] = []
             path = args.output_dir / f"agent-{index}.jsonl"
             try:
                 with path.open(encoding="utf-8", errors="replace") as log:
@@ -288,11 +289,27 @@ def summarize(args: argparse.Namespace, window: dict[str, float]) -> dict[str, A
                                 raise ValueError("invalid worker stream interval")
                             start, end = max(window["start"], start), min(window["end"], end)
                             if end > start:
-                                transitions.extend(((start, 1), (end, -1)))
+                                intervals.append((start, end))
                         except ValueError as error:
                             agent["error"] = f"unusable worker log: {error}"
             except OSError as error:
                 agent["error"] = f"unreadable worker log: {error}"
+            if not intervals:
+                agent.setdefault("error", "no worker stream in measurement window")
+                continue
+
+            # Workers issue requests serially. Keep the union for diagnostics
+            # even when overlapping records invalidate this worker.
+            intervals.sort()
+            start, end = intervals[0]
+            for next_start, next_end in intervals[1:]:
+                if next_start < end:
+                    agent.setdefault("error", "overlapping worker streams")
+                    end = max(end, next_end)
+                else:
+                    transitions.extend(((start, 1), (end, -1)))
+                    start, end = next_start, next_end
+            transitions.extend(((start, 1), (end, -1)))
     active = peak = 0
     area = 0.0
     previous = window["start"]
