@@ -7,53 +7,17 @@ use super::{GenericSpec, PathMode, ReadonlySpec, SubcommandSpec, Validator};
 // can re-enable specific forms through shell.readonly overrides.
 
 // ── Subcommand dispatch: cargo ──
+// `cargo metadata` and `cargo tree` are intentionally NOT auto-allowed: both
+// load `.cargo/config.toml` from the workspace or ancestor directories and
+// invoke `[build] rustc` / `rustc-wrapper` / `rustc-workspace-wrapper` (as well
+// as credential providers or git fetchers), enabling arbitrary code execution
+// in untrusted repositories without user approval. Operators can re-enable
+// specific forms through `shell.readonly` overrides.
 pub(super) const CARGO: ReadonlySpec = ReadonlySpec {
     command: "cargo",
     validator: Validator::Subcommand(SubcommandSpec {
         deny_args: &[],
-        subcommands: &[
-            ("--version", Validator::Bare),
-            (
-                "tree",
-                Validator::Generic(GenericSpec {
-                    short_flags: "eidp",
-                    long_flags: &[
-                        "--workspace",
-                        "--all-features",
-                        "--no-default-features",
-                        "--no-dedupe",
-                        "--duplicates",
-                        "--invert",
-                    ],
-                    value_flags: &[
-                        ("--depth", Some(100)),
-                        ("--target", None),
-                        ("--features", None),
-                        ("--format", None),
-                        ("-p", None),
-                        ("--package", None),
-                    ],
-                    deny_flags: &[],
-                    path_mode: PathMode::None,
-                    bare_number_max: 0,
-                }),
-            ),
-            (
-                "metadata",
-                Validator::Generic(GenericSpec {
-                    short_flags: "",
-                    long_flags: &["--no-deps", "--all-features", "--no-default-features"],
-                    value_flags: &[
-                        ("--format-version", None),
-                        ("--features", None),
-                        ("--filter-platform", None),
-                    ],
-                    deny_flags: &[],
-                    path_mode: PathMode::None,
-                    bare_number_max: 0,
-                }),
-            ),
-        ],
+        subcommands: &[("--version", Validator::Bare)],
     }),
 };
 
