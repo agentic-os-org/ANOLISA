@@ -171,7 +171,8 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          # Selective-Claw adapter tests use node:sqlite.
+          node-version: '24'
           cache: npm
           cache-dependency-path: src/tokenless/adapters/tokenless/openclaw/package-lock.json
 
