@@ -445,6 +445,9 @@ Rust API 调用者使用 `ExportFilter.include_tasks = false` 时，会在遍历
 对于合法归档的覆盖导入，将被清空的普通 Markdown 文件可以转换为目录，例如将
 `notes/old.md` 转换为目录以导入 `notes/old.md/new.md`。预览也会考虑这类转换；
 符号链接祖先路径仍会被拒绝。
+如果记忆或任务的目标路径本身是目录或命名管道等特殊文件，预览和覆盖导入都会
+报告路径错误。导入会跳过整库清空，仍会处理其他合法条目。请先移走冲突的对象
+或改用其他目标路径，再重试导入。默认的 `skip-existing` 策略仍会跳过已有目标。
 
 对合法归档执行清空之前，`overwrite` 会将 AMA 备份保存到
 `<mount>/.anolisa/import-backup-<ULID>.json`，仅文件所有者可读。
