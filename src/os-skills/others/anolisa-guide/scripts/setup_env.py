@@ -32,20 +32,24 @@ VENV_DIR = USER_CACHE_DIR / ".venv"
 # 需要安装的依赖
 DEPENDENCIES = ["requests", "beautifulsoup4", "markdownify"]
 
+# 子进程超时配置（秒）
+VENV_CREATE_TIMEOUT = 60
+PIP_INSTALL_TIMEOUT = 120
+
 
 def check_venv() -> bool:
     """检查虚拟环境是否存在且依赖已安装"""
-    if not VENV_DIR.exists():
+    if VENV_DIR.is_symlink() or not VENV_DIR.is_dir():
         return False
-    
-    venv_python = VENV_DIR / "bin" / "python"
+
+    venv_python = get_venv_python()
     if not venv_python.exists():
         return False
-    
+
     # 尝试导入依赖
     try:
         result = subprocess.run(
-            [str(venv_python), "-c", 
+            [str(venv_python), "-c",
              "import requests, bs4, markdownify"],
             capture_output=True,
             timeout=5
@@ -57,32 +61,46 @@ def check_venv() -> bool:
 
 def create_venv() -> bool:
     """创建虚拟环境"""
+    if VENV_DIR.is_symlink() or (VENV_DIR.exists() and not VENV_DIR.is_dir()):
+        return False
+
     try:
+        VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
     except OSError:
         return False
-    
-    result = subprocess.run(
-        [sys.executable, "-m", "venv", str(VENV_DIR)],
-        capture_output=True
-    )
-    
+
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "venv", str(VENV_DIR)],
+            capture_output=True,
+            timeout=VENV_CREATE_TIMEOUT
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
     return result.returncode == 0
 
 
 def install_dependencies() -> bool:
     """安装依赖"""
-    venv_pip = VENV_DIR / "bin" / "pip"
-    
-    if not venv_pip.exists():
+    if VENV_DIR.is_symlink() or not VENV_DIR.is_dir():
         return False
-    
-    result = subprocess.run(
-        [str(venv_pip), "install", "--quiet", "--disable-pip-version-check"] + DEPENDENCIES,
-        capture_output=True,
-        timeout=120
-    )
-    
+
+    venv_python = get_venv_python()
+    if not venv_python.exists():
+        return False
+
+    try:
+        result = subprocess.run(
+            [str(venv_python), "-m", "pip", "install", "--quiet", "--disable-pip-version-check"]
+            + DEPENDENCIES,
+            capture_output=True,
+            timeout=PIP_INSTALL_TIMEOUT
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
     return result.returncode == 0
 
 
