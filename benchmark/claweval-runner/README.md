@@ -8,7 +8,7 @@ Orchestrate [claw-eval](https://github.com/claw-eval/claw-eval) evaluation tasks
 
 ```bash
 # 1. Clone the anolisa monorepo and enter this runner
-git clone <anolisa-repo-url>
+git clone https://github.com/agentic-os-org/ANOLISA.git anolisa
 cd anolisa/benchmark/claweval-runner
 
 # 2. One-shot environment setup (see below for what it does).
