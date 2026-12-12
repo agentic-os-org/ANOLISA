@@ -728,6 +728,40 @@ Ready 记录应用对路由安装的确认；后续每个 Query 是否实际安�
 命令输出简短诊断并以退出码 1 结束。缺失的回调会在观察记录中留下空缺。
 如需停用，移除这两条命令并重启 Gemini CLI。
 
+## 观察 Antigravity CLI 工具请求
+
+在 Linux 上使用 Node.js 22 或更高版本，安装从当前提交构建的核心包。
+[Antigravity CLI 示例](../../../../../src/aw/sdk/typescript/examples/antigravity-pre-tool.mjs)
+要求本地 AW Service 的目标 `app` 使用 `adapter: sdk`，并为 `tool.before`
+配置 `effects: [observe]`、`on_error: report`。观察器会收到包含路径在内的
+工具参数，请选择可信的观察器。
+
+在 Antigravity CLI 1.5.25 中，将以下条目合并到 `~/.gemini/config/hooks.json`。
+保留限定工具范围的匹配条件，将脚本和 Service 套接字的示例路径替换为实际绝对路径。
+
+```json
+{
+  "aw-read": {
+    "PreToolUse": [{
+      "matcher": "read_file",
+      "hooks": [{
+        "type": "command",
+        "command": "node /absolute/project/node_modules/@anolisa/aw-sdk/examples/antigravity-pre-tool.mjs /absolute/state/aw.sock"
+      }]
+    }]
+  }
+}
+```
+
+请 CLI 读取一个示例文件。每次请求匹配时，检查观察器收到的 `tool.before`
+是否保留原始工具名和参数。`session_id` 来自 `conversationId`，
+`tool.call_id` 来自 `toolCall.id`。示例省略提示词与会话记录路径。
+事件记录拟执行的工具请求，权限判断、执行和结果处理均由 Antigravity CLI 负责。
+
+每次匹配都会启动 Node 并创建一个 SDK 任务。命令最多接收 1 MiB 标准输入。
+回调无效、套接字不可用或路由要求控制能力时，命令输出简短诊断并以退出码 1 结束。
+此示例仅用于观察。如需停用，移除 `aw-read` 条目并重启 CLI。
+
 ## 可用性与任务归属
 
 | 模式 | 服务缺席或连接丢失 | 明确错误或拒绝 |

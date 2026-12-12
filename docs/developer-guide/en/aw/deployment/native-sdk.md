@@ -910,6 +910,44 @@ and connection errors produce a generic diagnostic and exit code 1. A missing
 callback leaves a gap in observations. To stop forwarding, remove these two
 command entries and restart Gemini CLI.
 
+## Observe Antigravity CLI tool requests
+
+On Linux with Node.js 22 or newer, install the core tarball built from this
+revision. The [Antigravity CLI example](../../../../../src/aw/sdk/typescript/examples/antigravity-pre-tool.mjs)
+requires a local AW Service with target `app`, `adapter: sdk` and a
+`tool.before` step using `effects: [observe]` and `on_error: report`.
+Choose a trusted observer because it receives tool arguments, including paths.
+
+For Antigravity CLI 1.5.25, merge this entry into `~/.gemini/config/hooks.json`.
+Keep the matcher narrow and substitute absolute paths for the installed script
+and the Service socket.
+
+```json
+{
+  "aw-read": {
+    "PreToolUse": [{
+      "matcher": "read_file",
+      "hooks": [{
+        "type": "command",
+        "command": "node /absolute/project/node_modules/@anolisa/aw-sdk/examples/antigravity-pre-tool.mjs /absolute/state/aw.sock"
+      }]
+    }]
+  }
+}
+```
+
+Ask the CLI to read a sample file. For each matching request, check the
+observer for `tool.before` with the original tool name and arguments.
+`session_id` comes from `conversationId` and `tool.call_id` from `toolCall.id`.
+The example omits the prompt and transcript path. The event records a proposed
+call. Antigravity CLI still handles permissions, execution and the result.
+
+Each match starts Node and opens one SDK task. The command accepts at most
+1 MiB on stdin. Invalid callbacks, unavailable sockets and routes requiring
+control produce a generic diagnostic and exit code 1. Use this example for
+observation only. Remove the `aw-read` entry and restart the CLI to stop
+forwarding.
+
 ## Availability and task ownership
 
 | Mode | Service absent or connection lost | Explicit error or denial |

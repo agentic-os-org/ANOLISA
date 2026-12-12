@@ -15,7 +15,8 @@ request = json.load(sys.stdin)
 reply = {k: request[k] for k in ("api_version", "request_id")}
 reply["status"] = "ok"
 if request["method"] == "describe":
-    reply["operations"] = [{"name": "record", "events": sys.argv[2:], "effects": ["observe"]}]
+    effects = ["observe", "block"] if "tool.before" in sys.argv[2:] else ["observe"]
+    reply["operations"] = [{"name": "record", "events": sys.argv[2:], "effects": effects}]
 elif request["method"] == "invoke":
     assert request["allowed_effects"] == ["observe"]
     with open(sys.argv[1], "a") as log:
@@ -26,7 +27,7 @@ json.dump(reply, sys.stdout)
 
 
 @contextmanager
-def observer(binary: str, events: list[str]):
+def observer(binary: str, events: list[str], *, require_block: bool = False):
     with tempfile.TemporaryDirectory(prefix="aw-command-") as temporary:
         root = Path(temporary)
         provider = root / "record.py"
@@ -54,7 +55,8 @@ def observer(binary: str, events: list[str]):
                 "events": {
                     name: {"enabled": True, "required": True, "steps": [{
                         "id": "record", "provider": "observer", "operation": "record",
-                        "effects": ["observe"], "on_error": "report",
+                        "effects": ["block"] if require_block else ["observe"],
+                        "on_error": "block" if require_block else "report",
                     }]} for name in events
                 },
             },
@@ -101,3 +103,37 @@ def check_gemini(app: Path, binary: str) -> None:
         assert opened["session_id"] == closed["session_id"] == start["session_id"]
         assert closed["native"]["reason"] == end["reason"]
     invoke(script, endpoint, start, valid=False)
+
+
+def check_antigravity(app: Path, binary: str) -> None:
+    script = app / "node_modules/@anolisa/aw-sdk/examples/antigravity-pre-tool.mjs"
+    tool = {"id": "call_1", "name": "read_file", "args": {"Path": "example.txt"}}
+    callback = {
+        "hookEventName": "PreToolUse", "conversationId": "conversation_1",
+        "rootConversationId": "parent", "toolCall": tool,
+        "lastUserInput": "private prompt", "transcriptPath": "private.jsonl",
+    }
+    with observer(binary, ["tool.before"]) as (endpoint, log):
+        for change in (
+            {"hookEventName": "PostToolUse"},
+            {"conversationId": None},
+            {"toolCall": None},
+            {"toolCall": {**tool, "id": None}},
+            {"toolCall": {**tool, "id": ""}},
+            {"toolCall": {**tool, "name": " "}},
+            {"toolCall": {**tool, "args": []}},
+        ):
+            invoke(script, endpoint, {**callback, **change}, valid=False)
+        assert not log.exists()
+        invoke(script, endpoint, callback, valid=True)
+        contents = log.read_text()
+        assert "private" not in contents
+        event = json.loads(contents)
+        assert event["name"] == "tool.before"
+        assert event["session_id"] == callback["conversationId"]
+        assert event["tool"]["call_id"] == tool["id"]
+        assert event["tool"]["name"] == tool["name"]
+        assert event["tool"]["input"] == tool["args"]
+    with observer(binary, ["tool.before"], require_block=True) as (endpoint, log):
+        invoke(script, endpoint, callback, valid=False)
+        assert not log.exists()
