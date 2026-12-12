@@ -191,6 +191,14 @@ anolisa adapter enable tokenless openclaw \
 
 npm/手动安装脚本的区别在于“如何同意”而非“是否同意”：在安装器仍声明该参数有效时（旧版宿主），脚本会自动附加 `--dangerously-force-unsafe-install`，因为 Plugin 会启动固定的 `tokenless` 子进程。将该参数标记为 deprecated no-op 的宿主（OpenClaw 2026.6.5+）不会收到该参数——此时安全扫描由 `security.installPolicy` 决定，安装被拒时应由运维放宽该策略解决，而不是重跑脚本。应先审查 Adapter 和安全策略；策略禁止该覆盖参数时不要启用。
 
+## RPM 卸载时提示缺少 QwenPaw 卸载脚本
+
+如果缺少 QwenPaw 卸载脚本，卸载 `tokenless-plugins` 时会保留插件目录。
+空目录也会保留。只有 RPM 脚本按环境变量或自身主目录（通常为 root 的主目录）
+找到非空插件目录时才会告警。各用户应自行检查安装目录，如有
+`qwenpaw/scripts/uninstall.sh`，请在卸载软件包前运行。
+请检查警告中的路径，保留自己的文件后再清理残留的插件文件。
+
 ## QwenPaw 安装提示 SDK wheel 不可用
 
 QwenPaw 插件包会从 GitHub Release 资产安装原生 Python SDK，该资产的版本与软件包版本严格一致，

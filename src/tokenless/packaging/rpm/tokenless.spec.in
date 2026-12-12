@@ -374,18 +374,29 @@ if [ $1 -eq 0 ]; then
     elif [ -d "$HOME/.hermes/plugins/tokenless" ]; then
         rm -rf "$HOME/.hermes/plugins/tokenless" 2>/dev/null || true
     fi
-    # Uninstall qwenpaw plugin (via qwenpaw CLI or manual cleanup)
+    # Only the QwenPaw helper can verify ownership of plugin files.
     QWENPAW_SCRIPT="%{_adapterdir_tokenless}/qwenpaw/scripts/uninstall.sh"
     if [ -f "$QWENPAW_SCRIPT" ]; then
         bash "$QWENPAW_SCRIPT" || true
     else
-        # Same resolution as uninstall.sh: QWENPAW_WORKING_DIR, COPAW_WORKING_DIR,
-        # an existing ~/.copaw, else ~/.qwenpaw.
+        # Only the RPM caller's home (normally root) is visible here.
+        # As in uninstall.sh, prefer the default that holds the plugin.
         QWENPAW_WD="${QWENPAW_WORKING_DIR:-${COPAW_WORKING_DIR:-}}"
         if [ -z "$QWENPAW_WD" ]; then
-            if [ -d "$HOME/.copaw" ]; then QWENPAW_WD="$HOME/.copaw"; else QWENPAW_WD="$HOME/.qwenpaw"; fi
+            QWENPAW_WD="$HOME/.qwenpaw"
+            if [ -d "$HOME/.copaw" ] && { [ -d "$HOME/.copaw/plugins/tokenless" ] || [ ! -d "$QWENPAW_WD/plugins/tokenless" ]; }; then
+                QWENPAW_WD="$HOME/.copaw"
+            fi
         fi
-        rm -rf "$QWENPAW_WD/plugins/tokenless" 2>/dev/null || true
+        # RPM does not own this directory, even when empty.
+        QWENPAW_DIR="${QWENPAW_WD%/}/plugins/tokenless"
+        for entry in "$QWENPAW_DIR"/* "$QWENPAW_DIR"/.[!.]* "$QWENPAW_DIR"/..?*; do
+            if [ -e "$entry" ] || [ -L "$entry" ]; then
+                echo "WARN: QwenPaw uninstall helper missing. Please review $QWENPAW_DIR manually." >&2
+                echo "Per-user installs require separate cleanup by each user." >&2
+                break
+            fi
+        done
     fi
     # Uninstall claude-code plugin (remove via claude CLI or strip settings.json).
     # Note: %preun runs as root so this only touches root's ~/.claude — per-user
