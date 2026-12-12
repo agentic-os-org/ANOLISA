@@ -155,6 +155,11 @@ and includes its collected subagent trajectories in the ATIF viewer. A captured 
 can resolve children under one matching collected rollout parent; ambiguous rollout parents
 are not combined. If collected children are unavailable, the captured session remains readable.
 
+In the ATIF graph, a step with a trajectory ID matches an embedded child by that ID.
+A step with only a session ID matches by session. If a reference has a session but no
+matching child, the graph shows an external node. Multiple links to the same external
+session share one node.
+
 ### Workspace snapshots in execution Steps
 
 When a recorded ws-ckpt operation identifies a registered workspace, the ATIF viewer shows its
