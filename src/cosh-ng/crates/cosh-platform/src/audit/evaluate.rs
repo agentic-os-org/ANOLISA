@@ -221,9 +221,54 @@ mod tests {
         for cmd in ["sed -i s/a/b/ file", "sed --in-place s/a/b/ f"] {
             assert_outcome(cmd, Outcome::Deny);
         }
-        // sed without -i is allowed (single-token readonly)
-        assert_outcome("sed s/old/new/ file.txt", Outcome::Allow);
-        assert_outcome("sed -n 1,10p file.txt", Outcome::Allow);
+        // GNU sed supports command execution (`e`) and file writes (`w`), so
+        // non-`-i` sed invocations must require approval instead of Allow.
+        assert_outcome("sed s/old/new/ file.txt", Outcome::RequireApproval);
+        assert_outcome("sed -n 1,10p file.txt", Outcome::RequireApproval);
+    }
+
+    #[test]
+    fn balanced_and_strict_do_not_auto_allow_command_exec_singletons() {
+        use crate::audit::action::shell_action_from_argv;
+
+        for policy in [builtin::balanced(), builtin::strict()] {
+            for (program, raw_args) in [
+                ("env", vec!["rm", "-rf", "/"]),
+                ("env", vec!["sudo", "id"]),
+                ("env", vec!["sh", "-c", "id"]),
+                ("awk", vec!["BEGIN { system(\"id\") }"]),
+                ("sed", vec!["1e id", "file.txt"]),
+                ("sed", vec!["s/a/b/w /tmp/out", "file.txt"]),
+                ("hg", vec!["commit", "-m", "x"]),
+                ("svn", vec!["commit", "-m", "x"]),
+            ] {
+                let args: Vec<String> = raw_args.into_iter().map(String::from).collect();
+                let action = shell_action_from_argv(program, &args);
+                let d = evaluate(&action, &policy);
+                assert_ne!(
+                    d.outcome,
+                    Outcome::Allow,
+                    "command {program} {:?} must not be Allow under {:?} (matched={:?})",
+                    args,
+                    policy.source,
+                    d.matched_rule
+                );
+            }
+        }
+
+        let strict = builtin::strict();
+        for cmd in [
+            "find . -delete",
+            "find . -fprint /tmp/log",
+            "sed -i s/a/b/ file",
+            "sed --in-place=.bak s/a/b/ file",
+        ] {
+            let action = parse_action_string(cmd).expect("cmd parses");
+            let d = evaluate(&action, &strict);
+            assert_eq!(d.outcome, Outcome::Deny, "{cmd} must be Deny under strict");
+        }
+        let find_action = parse_action_string("find . -name *.rs").unwrap();
+        assert_eq!(evaluate(&find_action, &strict).outcome, Outcome::Deny);
     }
 
     #[test]

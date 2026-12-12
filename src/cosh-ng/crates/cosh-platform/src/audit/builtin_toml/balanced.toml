@@ -664,11 +664,10 @@ operation = { one_of = [
   "uptime", "uname", "hostname", "whoami", "id", "pwd",
   "ls", "ll", "la", "cat", "head", "tail", "wc",
   "ps", "top", "htop", "df", "du", "free", "vm_stat",
-  "date", "env", "printenv", "which", "whereis", "type",
+  "date", "printenv", "which", "whereis", "type",
   "echo", "file", "stat", "readlink", "realpath",
-  "find", "locate", "grep", "rg", "ag", "awk", "sed",
+  "find", "locate", "grep", "rg", "ag",
   "sort", "uniq", "cut", "tr", "column",
-  "hg", "svn",
   "netstat", "ss", "ifconfig", "ip", "lsof", "nslookup", "dig",
   "journalctl"
 ] }
