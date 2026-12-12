@@ -78,6 +78,36 @@ def test_checksum_and_version_are_checked(candidate: Path) -> None:
         verify_release.verify(candidate, version="99.0.0")
 
 
+@pytest.mark.parametrize("sec_core_version", ["1.2.1", "1.2.10", "11.2.1", "1.2.1-rc.1"])
+def test_verify_programs_compares_complete_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sec_core_version: str
+) -> None:
+    versions = {"aw": "0.2.4", "cosh-ng": "0.30.0", "sec-core": "1.2.1", "tokenless": "0.9.8"}
+    versions_by_path = {
+        "bin/aw": versions["aw"],
+        "libexec/anolisa/cosh-ng/cosh-core": versions["cosh-ng"],
+        "bin/agent-sec-cli": sec_core_version,
+        "bin/tokenless": versions["tokenless"],
+    }
+    outputs = {}
+    for relative, version in versions_by_path.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\x7fELF\x02\x01" + b"\0" * 12 + b"\x3e\x00")
+        outputs[str(path)] = f"{path.name} {version}\n"
+
+    def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert command[1:] == ["--version"]
+        return subprocess.CompletedProcess(command, 0, outputs[command[0]], "")
+
+    monkeypatch.setattr(release.subprocess, "run", run)
+    if sec_core_version == versions["sec-core"]:
+        release.verify_programs(tmp_path, versions)
+    else:
+        with pytest.raises(ValueError, match="version differs.*sec-core"):
+            release.verify_programs(tmp_path, versions)
+
+
 def test_changed_payload_is_not_accepted(candidate: Path) -> None:
     def corrupt(records: list) -> None:
         index = next(
