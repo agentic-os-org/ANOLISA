@@ -595,6 +595,10 @@ MCP server configurations, and reports diagnostics. It runs offline and leaves
 the package files untouched. MCP validation checks configuration without
 starting servers or connecting to endpoints.
 
+For stdio servers, each `env` key must be nonempty and must exclude `=` and NUL.
+SkillFS reserves `PLUGIN_ROOT` and `PLUGIN_DATA`. If a key violates these rules,
+SkillFS skips that server and reports the key in `diagnostics`.
+
 The validator caps each `plugin.json`, `mcp.json`, and `SKILL.md` file at 1 MiB.
 It checks `${PLUGIN_DATA}` paths against a virtual data root, and the MCP
 consumer must enforce containment in the actual data directory at runtime.
@@ -605,6 +609,51 @@ Exit code 0 means the package root and manifest were accepted. The report may
 still contain warnings, disabled components, or skipped skills and servers.
 Exit code 1 means the package was rejected. With `--format json`, both cases
 produce a report with `accepted` and `diagnostics`.
+
+### Run plugin tools from a shell (experimental)
+
+A shell agent can run tools from a trusted local stdio server as commands.
+This Linux workflow requires FUSE 3, Bash, a build with `skillfs tools` and
+a separately installed [mcpfs-fusefs](https://github.com/openai/mcpfs/tree/48b359f59fb58b7d679594d42dadaa205fd2e62c)
+on `PATH`. Use only packages and servers you trust. Selecting a server runs
+its code with your account and inherited environment, independently of Skill
+activation. Review its `mcp.json` entry and dependencies first.
+
+For example, given a package at `/mnt/agent/plugins/reports` with a `docs`
+stdio server, check its name and start the foreground mount.
+
+```bash
+skillfs tools --help
+skillfs validate --package /mnt/agent/plugins/reports
+mkdir -p "$HOME/mcp/reports/docs"
+skillfs tools /mnt/agent/plugins/reports docs "$HOME/mcp/reports/docs" \
+  --data-dir "$HOME/.local/share/reports"
+```
+
+Use an existing empty mountpoint for each server and a persistent data
+directory per installed package. Keep both outside the package and separate
+from each other. SkillFS creates the data directory if needed, sets
+`PLUGIN_DATA` to that directory and uses the resolved package path for
+`PLUGIN_ROOT` and the default working directory. A failed server leaves
+other tool mounts running.
+
+In another terminal, inspect the available tools. If the server provides
+`lookup` with a `query` field, run it and unmount when finished.
+
+```bash
+cd "$HOME/mcp/reports/docs/tools"
+ls
+./lookup --help
+printf '%s\n' '{"query":"quarterly report"}' | ./lookup
+cd "$HOME"
+fusermount3 -u -- "$HOME/mcp/reports/docs"
+```
+
+Help reads the tool description without calling it. The tool writes the
+result to stdout and returns a nonzero status on error. The backend may
+also expose its own `resources/` and `skills/` beside `tools/`. Those files
+remain outside SkillFS discovery and activation. Unmounting ends the
+foreground session. Restart it to refresh the catalog.
 
 ### list and classify
 
