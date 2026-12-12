@@ -452,6 +452,10 @@ Analysis can run during recording and reads only numbered traces whose contents 
 been written and closed. On filesystems without hard links, run the same version of
 the recorder across concurrent writers so they share the same reservation protocol.
 
+Per-step and session cost fields use recorded scalar costs or OpenClaw's
+structured `usage.cost.total`. Missing totals stay unknown; component costs
+are not recomputed because a recorded total may reflect provider billing.
+
 Analyze existing traces:
 
 ```bash
