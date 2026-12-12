@@ -331,6 +331,79 @@ fn overwrite_stops_when_backup_cannot_be_persisted() {
 }
 
 #[test]
+fn overwrite_checks_the_destination_before_clearing_the_store() {
+    for path in ["notes/plan.md", "tasks/plan.md"] {
+        let (_src, source) = setup();
+        let (_dst, destination) = setup();
+        let note = "---\ncategory: release\n---\n\nPlan\n";
+        source.write(path, note, false).unwrap();
+        let exported = memory_export(
+            &source,
+            &ExportFilter {
+                category: Some("release".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Clearing removes Markdown files, but the directory itself survives.
+        let child = format!("{path}/current.md");
+        destination.write(&child, "CURRENT\n", false).unwrap();
+        destination.write("notes/keep.md", "KEEP\n", false).unwrap();
+        for dry_run in [true, false] {
+            let out =
+                memory_import(&destination, &exported, ImportStrategy::Overwrite, dry_run).unwrap();
+            assert!(out.contains("1 errors") && out.contains(path), "{out}");
+            assert!(!out.contains("Backup:"), "{out}");
+            let root = &destination.mount.root;
+            assert_eq!(std::fs::read(root.join(&child)).unwrap(), b"CURRENT\n");
+            assert_eq!(
+                std::fs::read(root.join("notes/keep.md")).unwrap(),
+                b"KEEP\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn import_preserves_non_regular_targets_and_applies_valid_entries() {
+    use std::os::unix::fs::FileTypeExt;
+
+    let (_tmp, svc) = setup();
+    svc.write("notes/keep.md", "KEEP\n", false).unwrap();
+    let root = &svc.mount.root;
+    let pipe = root.join("notes/stream.md");
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRUSR).unwrap();
+    let json = archive(&entry("notes//stream.md/"));
+    for dry_run in [true, false] {
+        let skipped = memory_import(&svc, &json, ImportStrategy::SkipExisting, dry_run).unwrap();
+        assert!(skipped.contains("1 skipped, 0 errors"), "{skipped}");
+        let merged = memory_import(&svc, &json, ImportStrategy::Merge, dry_run).unwrap();
+        assert!(merged.contains("1 errors"), "{merged}");
+    }
+
+    let mut mixed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    mixed["tasks"] = serde_json::json!([
+        {"path": "tasks/new.md", "frontmatter": {}, "content": "NEW"}
+    ]);
+    let out = memory_import(&svc, &mixed.to_string(), ImportStrategy::Overwrite, false).unwrap();
+    assert!(
+        out.contains("1 imported") && out.contains("1 errors"),
+        "{out}"
+    );
+    assert!(
+        out.contains("stream.md") && !out.contains("Backup:"),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read(root.join("notes/keep.md")).unwrap(),
+        b"KEEP\n"
+    );
+    assert_eq!(std::fs::read(root.join("tasks/new.md")).unwrap(), b"NEW");
+    assert!(pipe.metadata().unwrap().file_type().is_fifo());
+}
+
+#[test]
 fn overwrite_preserves_file_ancestors_excluded_from_the_wipe() {
     for ancestor in ["notes/data.txt", ".github/old.md"] {
         let (_tmp, svc) = setup();

@@ -507,6 +507,11 @@ replacing matching paths, while invalid entries appear in the error list.
 For a valid overwrite, an existing regular Markdown file that will be cleared
 may become a directory, such as `notes/old.md` for `notes/old.md/new.md`.
 The preview accounts for this conversion; symlink ancestors remain invalid.
+If the destination for a note or task is itself a directory or special file
+such as a named pipe, both the preview and the overwrite report a path error.
+The import skips the whole-store clear and still processes valid entries.
+Move the conflicting object or choose a different destination before retrying.
+The default `skip-existing` strategy continues to skip existing destinations.
 
 Before clearing a valid archive's destination, `overwrite` saves an AMA backup
 under `<mount>/.anolisa/import-backup-<ULID>.json`, readable only by its owner.
