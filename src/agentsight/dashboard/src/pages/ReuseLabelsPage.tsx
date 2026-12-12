@@ -182,6 +182,16 @@ export const ReuseLabelsPage: React.FC = () => {
     void load();
   }, [load, labelFilter, stateFilter]);
 
+  const clearFilteredRows = () => {
+    // A response for the previous filter may settle before the next effect.
+    ++loadRequestIdRef.current;
+    setRows([]);
+    setSelected(new Set());
+    setSelectMode('');
+    setError(null);
+    setLoading(true);
+  };
+
   const counts = useMemo(() => {
     const tally: Record<string, number> = {};
     rows.forEach((row) => {
@@ -477,7 +487,7 @@ export const ReuseLabelsPage: React.FC = () => {
         <button
           type="button"
           onClick={onJudge}
-          disabled={busy !== null}
+          disabled={loading || rows.length === 0 || busy !== null}
           title={
             selected.size > 0 ? t('reuse.runJudgeSelectedHint') : t('reuse.runJudgeHint')
           }
@@ -511,7 +521,12 @@ export const ReuseLabelsPage: React.FC = () => {
 
         <select
           value={labelFilter}
-          onChange={(e) => setLabelFilter(e.target.value as TrajectoryLabel | '')}
+          onChange={(e) => {
+            const value = e.target.value as TrajectoryLabel | '';
+            if (value === labelFilter) return;
+            clearFilteredRows();
+            setLabelFilter(value);
+          }}
           className="rounded border border-gray-300 px-2 py-1 text-sm"
         >
           <option value="">{t('reuse.filterAllLabels')}</option>
@@ -523,7 +538,12 @@ export const ReuseLabelsPage: React.FC = () => {
         </select>
         <select
           value={stateFilter}
-          onChange={(e) => setStateFilter(e.target.value as ConfirmState | '')}
+          onChange={(e) => {
+            const value = e.target.value as ConfirmState | '';
+            if (value === stateFilter) return;
+            clearFilteredRows();
+            setStateFilter(value);
+          }}
           className="rounded border border-gray-300 px-2 py-1 text-sm"
         >
           <option value="">{t('reuse.filterAllStates')}</option>
@@ -615,12 +635,14 @@ export const ReuseLabelsPage: React.FC = () => {
           <button
             type="button"
             onClick={toggleAllPending}
-            className="text-blue-700 hover:underline"
+            disabled={loading || !rows.length}
+            className="text-blue-700 hover:underline disabled:opacity-50"
           >
             {t('reuse.selectPending')}
           </button>
           <select
             value={selectMode}
+            disabled={loading || !rows.length}
             onChange={(e) => selectBy(e.target.value as 'all' | 'unknown' | 'judged' | 'none')}
             className="rounded border border-gray-300 px-2 py-1 text-xs text-gray-700"
             title={t('reuse.selectByHint')}
@@ -664,7 +686,7 @@ export const ReuseLabelsPage: React.FC = () => {
         {loading ? (
           <p className="p-4 text-sm text-gray-500">{t('reuse.loading')}</p>
         ) : rows.length === 0 ? (
-          <p className="p-4 text-sm text-gray-500">{t('reuse.empty')}</p>
+          !error && <p className="p-4 text-sm text-gray-500">{t('reuse.empty')}</p>
         ) : (
           <ul className="divide-y divide-gray-100">
             {rows.map((row) => (
