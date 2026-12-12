@@ -124,6 +124,7 @@ class OpenClawJsonlTraceRecorder:
         trace_root: str | Path,
         instance_ids: set[str] | None = None,
         session_ids: set[str] | None = None,
+        session_instances: dict[str, str] | None = None,
     ) -> list[Path]:
         """Record OpenClaw JSONL traces by explicit session id or time window."""
         recorded: list[Path] = []
@@ -135,6 +136,11 @@ class OpenClawJsonlTraceRecorder:
             instance_ids=instance_ids,
             session_ids=session_ids,
         ):
+            # Local agent IDs can lose punctuation or be truncated. Prefer the
+            # original task name when the runner recorded a session binding.
+            session_id = trace_data.get("session_id")
+            if session_instances and isinstance(session_id, str) and session_id in session_instances:
+                trace_data["issue_id"] = session_instances[session_id]
             instance_id = trace_data.get("issue_id")
             if not isinstance(instance_id, str) or not instance_id:
                 continue
@@ -150,6 +156,7 @@ def record_openclaw_jsonl_traces_in_window(
     trace_root: str | Path = DEFAULT_TRACE_OUTPUT_DIR,
     instance_ids: set[str] | None = None,
     session_ids: set[str] | None = None,
+    session_instances: dict[str, str] | None = None,
 ) -> list[Path]:
     """Record OpenClaw session JSONL traces into runner trace JSON files."""
     if end_ns < start_ns:
@@ -161,4 +168,5 @@ def record_openclaw_jsonl_traces_in_window(
         trace_root=trace_root,
         instance_ids=instance_ids,
         session_ids=session_ids,
+        session_instances=session_instances,
     )
