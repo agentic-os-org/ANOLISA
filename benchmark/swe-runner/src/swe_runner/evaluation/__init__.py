@@ -16,6 +16,7 @@
 
 from swe_runner.evaluation.models import EvalInstanceResult, EvalReport
 from swe_runner.evaluation.service import (
+    PredictionInputError,
     _load_normalized_predictions,
     generate_report_text,
     run_evaluation,
@@ -28,5 +29,6 @@ __all__ = [
     "save_report_json",
     "_load_normalized_predictions",
     "EvalReport",
+    "PredictionInputError",
     "EvalInstanceResult",
 ]
