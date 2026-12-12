@@ -299,3 +299,18 @@ def test_load_reports_skips_non_object_json(
     reports = entrypoint.load_reports(str(tmp_path))
 
     assert reports == {"T001_abc.jsonl": {"trace_file": "T001_abc.jsonl", "score": 1.0}}
+
+
+@pytest.mark.parametrize("key", [None, "", "  ", ["bad"], {"name": "bad"}, 7, True])
+def test_load_reports_warns_on_invalid_key(
+    entrypoint: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str], key: object
+) -> None:
+    valid = {"trace_file": "good.jsonl", "score": 1.0}
+    (tmp_path / "good.json").write_text(json.dumps(valid), encoding="utf-8")
+    (tmp_path / "bad.json").write_text(json.dumps({"trace_file": key}), encoding="utf-8")
+    (tmp_path / "metadata.json").write_text("{}", encoding="utf-8")
+
+    assert entrypoint.load_reports(str(tmp_path)) == {"good.jsonl": valid}
+    warning = capsys.readouterr().err
+    assert "bad.json" in warning and "trace_file" in warning
+    assert "metadata.json" not in warning
