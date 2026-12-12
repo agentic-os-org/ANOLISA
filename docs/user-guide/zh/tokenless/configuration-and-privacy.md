@@ -12,7 +12,7 @@ Tokenless 默认启用压缩、本地统计和 SLS 度量。由于本地统计�
 环境变量 > ~/.tokenless/config.json > 默认值
 ```
 
-空环境变量视为未设置。布尔环境变量中，`1`、`true`、`yes`（大小写不敏感）表示 true；其他非空值表示 false。为了可读性，建议明确使用 `true` 或 `false`。对于保留天数环境变量（`TOKENLESS_STATS_RETENTION_DAYS`、`TOKENLESS_STATS_TEXT_RETENTION_DAYS`），正整数设置保留天数，`0` 表示停用保留策略（覆盖 `config.json`），空值或非整数值则回退到 `config.json` 或默认值。
+空环境变量视为未设置。Tokenless 解析布尔环境变量前会去除首尾空白，去除后为空时会回退到 `config.json` 或默认值。`1`、`true`、`yes` 不区分大小写，均表示 true。其他非空值表示 false。为了可读性，建议明确使用 `true` 或 `false`。对于保留天数环境变量（`TOKENLESS_STATS_RETENTION_DAYS`、`TOKENLESS_STATS_TEXT_RETENTION_DAYS`），正整数设置保留天数，`0` 表示停用保留策略（覆盖 `config.json`），空值或非整数值则回退到 `config.json` 或默认值。
 
 当前实现有一个例外：在非命令路由子命令（`compress-schema`、`compress-toon`、`stats status`、`before_model`、`retrieve` 及 `TokenlessRuntime::new`）上，当五个基础配置项（`TOKENLESS_STATS_ENABLED`、`TOKENLESS_SLS_ENABLED`、`TOKENLESS_COMPRESSION_ENABLED`、`TOKENLESS_STATS_RETENTION_DAYS` 和 `TOKENLESS_STATS_TEXT_RETENTION_DAYS`）都提供了有效的非空环境变量覆盖时，代码会跳过配置文件读取，因为当前操作所需配置均已确定。对于 `PreTool`，仅当上述五个基础变量、包含全部 5 个域的合法 `TOKENLESS_RTK_ROLLOUT` 与合法 `TOKENLESS_EXCLUDE_COMMANDS` 均由环境变量提供时才跳过 `~/.tokenless/config.json`；对于 `PostTool`，只要五个基础变量与合法 `TOKENLESS_EXCLUDE_COMMANDS` 均由环境变量提供即跳过读盘（不依赖 `TOKENLESS_RTK_ROLLOUT`）。其余情况下仍会读取 `~/.tokenless/config.json` 补齐未覆盖的字段。
 

@@ -244,7 +244,7 @@ class Attribution:
 
 
 def _env_flag(name: str, default: bool) -> bool:
-    value = os.environ.get(name)
+    value = os.environ.get(name, "").strip()
     return default if not value else value.lower() in ("1", "true", "yes")
 
 

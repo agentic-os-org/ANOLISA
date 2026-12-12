@@ -555,6 +555,32 @@ class RtkIntegrationTest(unittest.TestCase):
         self.assertEqual(rows[0][:3], ("rtk-integration", "session-49", "tool-49"))
         self.assertGreater(rows[0][3], rows[0][4])
 
+    def test_stats_flag_trims_overrides_and_falls_back_on_blank(self) -> None:
+        self.fake_pytest(
+            "=== test session starts ===\ncollected 100 items\n"
+            + "tests/test_sample.py . [ 50%]\n" * 100
+            + "=== 100 passed in 0.10s ===\n"
+        )
+        del self.env["TOKENLESS_STATS_ENABLED"]
+        result = self.run_rtk("pytest")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        fallback_records_stats = Path(self.env["TOKENLESS_STATS_DB"]).is_file()
+
+        for index, (value, records_stats) in enumerate((
+            ("  YeS\t", True),
+            ("  FaLsE ", False),
+            ("", fallback_records_stats),
+            (" \t\n", fallback_records_stats),
+        )):
+            with self.subTest(value=value):
+                database = self.root / f"tokenless/stats-{index}.db"
+                self.env["TOKENLESS_STATS_DB"] = str(database)
+                self.env["TOKENLESS_STATS_ENABLED"] = value
+                result = self.run_rtk("pytest")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("100 passed", result.stdout)
+                self.assertEqual(database.is_file(), records_stats)
+
 
 if __name__ == "__main__":
     unittest.main()

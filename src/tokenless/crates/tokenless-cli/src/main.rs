@@ -17,7 +17,7 @@ use tokenless_runtime::{
     record_compression, retrieve_recorded,
 };
 use tokenless_schema::SchemaCompressor;
-use tokenless_stats::config::parse_retention_env_override;
+use tokenless_stats::config::{parse_env_bool, parse_retention_env_override};
 use tokenless_stats::{
     CompressionMode, DiffSort, OperationType, PruneReport, ReclaimReport, RetentionPolicy,
     StatsRecord, StatsRecorder, TokenlessConfig, estimate_tokens,
@@ -357,18 +357,13 @@ enum StatsCommands {
     Disable,
 }
 
-/// Boolean switch from the environment: `1`, `true`, or `yes` (case-insensitive)
-/// enable it; any other non-empty value disables it; unset or empty keeps
-/// `default`.
-// Empty counts as unset so that the recording toggles in `tokenless-stats`
-// and these switches follow one rule.
+/// Read a boolean environment override, treating blank values as unset.
+fn env_bool_override(name: &str) -> Option<bool> {
+    std::env::var(name).ok().as_deref().and_then(parse_env_bool)
+}
+
 fn env_flag(name: &str, default: bool) -> bool {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.is_empty())
-        .map_or(default, |value| {
-            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
-        })
+    env_bool_override(name).unwrap_or(default)
 }
 
 fn parse_positive_usize(value: &str) -> Result<usize, String> {
@@ -1384,12 +1379,8 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                     write_stdout("Statistics cleared.")?;
                 }
                 StatsCommands::Status => {
-                    let stats_env_set = std::env::var("TOKENLESS_STATS_ENABLED")
-                        .ok()
-                        .filter(|v| !v.is_empty());
-                    let sls_env_set = std::env::var("TOKENLESS_SLS_ENABLED")
-                        .ok()
-                        .filter(|v| !v.is_empty());
+                    let stats_env_set = env_bool_override("TOKENLESS_STATS_ENABLED");
+                    let sls_env_set = env_bool_override("TOKENLESS_SLS_ENABLED");
                     let retention_env_raw = std::env::var("TOKENLESS_STATS_RETENTION_DAYS").ok();
                     let text_retention_env_raw =
                         std::env::var("TOKENLESS_STATS_TEXT_RETENTION_DAYS").ok();
@@ -1398,22 +1389,15 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                     let text_retention_env_set =
                         parse_retention_env_override(text_retention_env_raw.as_deref());
                     let config = TokenlessConfig::load();
-                    let file_exists = TokenlessConfig::config_file_exists();
-                    let (file_has_retention, file_has_text_retention) =
-                        TokenlessConfig::file_retention_keys_present();
+                    let file_keys = TokenlessConfig::file_status_keys_present();
 
                     let stats_state = if config.is_stats_enabled() {
                         "ENABLED"
                     } else {
                         "DISABLED"
                     };
-                    let stats_source = if stats_env_set.is_some() {
-                        "env override"
-                    } else if file_exists {
-                        "config file"
-                    } else {
-                        "default"
-                    };
+                    let stats_source =
+                        config_source(stats_env_set.is_some(), file_keys.has_stats_enabled);
                     write_stdout(&format!(
                         "Stats recording: {stats_state} (via {stats_source})"
                     ))?;
@@ -1423,27 +1407,26 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                     } else {
                         "DISABLED"
                     };
-                    let sls_source = if sls_env_set.is_some() {
-                        "env override"
-                    } else if file_exists {
-                        "config file"
-                    } else {
-                        "default"
-                    };
+                    let sls_source =
+                        config_source(sls_env_set.is_some(), file_keys.has_sls_enabled);
                     write_stdout(&format!("SLS recording:   {sls_state} (via {sls_source})"))?;
 
                     let stats_retention_state =
                         format_retention_days(config.stats_retention_days());
-                    let stats_retention_source =
-                        retention_source(retention_env_set, file_has_retention);
+                    let stats_retention_source = config_source(
+                        retention_env_set.is_some(),
+                        file_keys.has_stats_retention_days,
+                    );
                     write_stdout(&format!(
                         "Stats retention: {stats_retention_state} (via {stats_retention_source})"
                     ))?;
 
                     let text_retention_state =
                         format_retention_days(config.stats_text_retention_days());
-                    let text_retention_source =
-                        retention_source(text_retention_env_set, file_has_text_retention);
+                    let text_retention_source = config_source(
+                        text_retention_env_set.is_some(),
+                        file_keys.has_stats_text_retention_days,
+                    );
                     write_stdout(&format!(
                         "Text retention:  {text_retention_state} (via {text_retention_source})"
                     ))?;
@@ -1704,8 +1687,8 @@ fn format_retention_days(days: Option<u32>) -> String {
     }
 }
 
-fn retention_source(env_override: Option<Option<u32>>, in_file: bool) -> &'static str {
-    if env_override.is_some() {
+fn config_source(in_env: bool, in_file: bool) -> &'static str {
+    if in_env {
         "env override"
     } else if in_file {
         "config file"
