@@ -719,3 +719,37 @@ def test_complete_settings_and_missing_ids_fallback_render_cleanly(
         "Load target: 4 agents x 20 output tok/s, 30s; 128 tokens/response, 4 KiB request padding"
         in (tmp_path / "resource-report.txt").read_text()
     )
+
+
+@pytest.mark.parametrize("field", ["returncode", "trace_returncode"])
+@pytest.mark.parametrize("code", [False, True, 0, 1, None, "0", 0.0])
+def test_exit_code_requires_integer_zero(
+    tmp_path: Path, field: str, code: object
+) -> None:
+    if field == "trace_returncode":
+        source = {"mode": "ffi"}
+        directory = _ffi_run_artifacts(tmp_path, "after")
+        _ffi_run_artifacts(tmp_path, "before")
+    else:
+        source = {}
+        directory = artifacts(tmp_path, "after", 25, 40)
+        artifacts(tmp_path, "before", 25, 80)
+    path = directory / "worker-result.json"
+    worker = json.loads(path.read_text())
+    worker[field] = code
+    path.write_text(json.dumps(worker))
+
+    valid = type(code) is int and code == 0
+    run = resource_report.summarize(directory, source)
+    assert run["valid"] is valid
+    assert resource_report.report(tmp_path, {"after": source}) is valid
+    assert (
+        resource_report.report(tmp_path, {"before": source, "after": source}) is valid
+    )
+    summary = json.loads((tmp_path / "resource-summary.json").read_text())
+    assert bool(summary["comparison"]) is valid
+    if type(code) is not int:
+        assert (
+            f"{field} must be an integer"
+            in (tmp_path / "resource-report.txt").read_text()
+        )

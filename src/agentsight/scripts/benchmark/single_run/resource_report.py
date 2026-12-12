@@ -234,6 +234,8 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
         resource_error = "missing or invalid RSS/CPU samples in the load window"
     elif resources["cpu_measurement_seconds"] < (end - start) * 0.95:
         resource_error = "CPU samples cover less than 95% of the load window"
+    elif type(worker.get("returncode")) is not int:
+        resource_error = "worker returncode must be an integer"
     raw_total = worker.get("host_memory_mib")
     total_mib = numeric(raw_total)
     total = raw_total if total_mib is not None and total_mib >= 0 else None
@@ -271,7 +273,9 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
         preflight_count = 0 if clients_ready_bad else len(request_ids)
         expected = (sent if type(sent) is int and sent > 0 else 0) + preflight_count
         llm_events = ffi.get("llm_events", 0)
-        if ffi.get("completed") is not True or worker.get("trace_returncode") != 0:
+        if type(worker.get("trace_returncode")) is not int:
+            ffi_error = "trace_returncode must be an integer"
+        elif ffi.get("completed") is not True or worker.get("trace_returncode") != 0:
             ffi_error = "FFI consumer did not finish successfully"
         elif clients_ready_bad:
             ffi_error = "invalid clients-ready artifact"
