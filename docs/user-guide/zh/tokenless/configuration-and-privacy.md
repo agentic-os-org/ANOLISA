@@ -411,6 +411,10 @@ Python `TokenlessConfig` 默认读取该环境变量，显式传入的 `mixed_co
 区域周围的散文、日志和分隔符逐字节保留；压缩器拒绝的区域保持原样；选择 TOON 的
 fenced JSON 区域其 fence label 改写为 `toon`（仅改写 info word，其余属性保留原文与顺序）；未闭合的 fence 或不平衡的文档保护其余输出。
 
+混合压缩会跳过已识别的 HTML 文档和浏览器快照，即使对应的压缩开关已关闭或内容来自文件
+读取。例如，`cat page.html` 会原样保留 `<pre>` 中的 JSON 示例。读取纯文本报告时，
+其中的独立 JSON 片段仍可压缩。
+
 按行截取网页时，请包含起始标签。混合压缩会保留 `script`、`style`、`textarea`、
 `title`、`xmp`、`noscript`、`iframe`、`noembed` 和 `noframes` 内的原文，
 也会跳过 HTML 注释和 CDATA 区段。
