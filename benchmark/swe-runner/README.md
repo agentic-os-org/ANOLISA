@@ -452,6 +452,10 @@ Analysis can run during recording and reads only numbered traces whose contents 
 been written and closed. On filesystems without hard links, run the same version of
 the recorder across concurrent writers so they share the same reservation protocol.
 
+If different case IDs map to the same portable detail CSV filename (including case-only
+differences), their filenames receive deterministic hash suffixes. Ordinary non-colliding
+filenames stay unchanged, and CSV rows always retain the original case ID.
+
 Analyze existing traces:
 
 ```bash
