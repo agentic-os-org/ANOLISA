@@ -266,6 +266,27 @@ class TestHandlers:
         result = json.loads(handle_ws_ckpt_status({}))
         assert result["success"] is False
 
+    @pytest.mark.parametrize("handler, args, ids", [
+        (handle_ws_ckpt_checkpoint, {"id": " snap"}, [" snap"]),
+        (handle_ws_ckpt_rollback, {"target": "snap ", "preview": True}, ["snap "]),
+        (handle_ws_ckpt_diff, {"from": "snap", "to": " snap "}, ["snap", " snap "]),
+        (handle_ws_ckpt_delete, {"snapshot": " s nap "}, [" s nap "]),
+    ])
+    def test_exact_snapshot_ids(self, handler, args, ids):
+        with patch("hermes.tools._resolve_workspace", return_value=("/ws", None)), \
+             patch("hermes.tools._require_workspace", return_value=("/ws", None)), \
+             patch("hermes.tools._reject_if_cwd_inside_workspace", return_value=None), \
+             patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "ok")) as run:
+            handler(args)
+            for snapshot_id in ids:
+                assert snapshot_id in run.call_args.args[0]
+
+    @pytest.mark.parametrize("value", ["   ", 42])
+    def test_invalid_snapshot_id(self, value):
+        with patch("hermes.tools._run_ws_ckpt_cmd") as run:
+            assert "error" in json.loads(handle_ws_ckpt_delete({"snapshot": value}))
+            run.assert_not_called()
+
     def test_diff_missing_from(self):
         with patch("hermes.tools._require_workspace", return_value=("/ws", None)):
             result = json.loads(handle_ws_ckpt_diff({"to": "b"}))

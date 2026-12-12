@@ -183,6 +183,16 @@ describe("handlers — validation", () => {
     expect(r.text).toContain("Empty workspace");
   });
 
+  it.each([" snap", "snap ", "s nap", "snap"])("passes %j unchanged to rollback", async (id) => {
+    mockManager.rollback.mockResolvedValue({ success: true, target: id, message: "preview" });
+    await handleRollback(id, undefined, undefined, true);
+    expect(mockManager.rollback).toHaveBeenCalledWith(id, undefined, true);
+  });
+
+  it("rejects a non-string rollback target", async () => {
+    expect((await handleRollback(42 as any)).isError).toBe(true);
+  });
+
   it("handleRollback requires target", async () => {
     const r = await handleRollback();
     expect(r.isError).toBe(true);
@@ -414,7 +424,8 @@ describe("handlers — explicit workspace", () => {
       stdout: "\u001b[1mRollback preview\u001b[0m\nM  file.txt\n",
       stderr: "",
     });
-    const r = await handleRollback("snap1", "/explicit", undefined, true);
+    const r = await handleRollback(" snap1 ", " /explicit ", undefined, true);
+    expect(promisifiedMock.mock.calls[0][1]).toContain(" snap1 ");
     expect(r.isError).toBe(false);
     expect(r.text).toContain("M  file.txt");
     const args = promisifiedMock.mock.calls[0][1];

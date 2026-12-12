@@ -120,12 +120,15 @@ export async function handleRollback(
   if (typeof preview !== "boolean") {
     return { text: "'preview' must be a boolean", isError: true };
   }
-  const trimmed = target?.trim();
+  if (target !== undefined && typeof target !== "string") {
+    return { text: "'target' must be a string", isError: true };
+  }
+  const snapshotId = target?.trim() ? target : undefined;
 
-  if (trimmed && numAncestors !== undefined) {
+  if (snapshotId && numAncestors !== undefined) {
     return { text: "'target' and 'numAncestors' are mutually exclusive", isError: true };
   }
-  if (!trimmed && numAncestors === undefined) {
+  if (!snapshotId && numAncestors === undefined) {
     return {
       text: "Either 'target' or 'numAncestors' is required.\n  target: snapshot id\n  numAncestors: number of ancestors to traverse (>=1)",
       isError: true,
@@ -168,14 +171,14 @@ export async function handleRollback(
     registration = workspaceRegistrationPath(registrationPath);
   }
   if (explicitWs) {
-    const execResult = await runRollbackViaExecutor(resolvedWs, trimmed || undefined, numAncestors, preview);
+    const execResult = await runRollbackViaExecutor(resolvedWs, snapshotId, numAncestors, preview);
     if (!execResult.isError && registration !== undefined) {
       rememberRollback(registration, context);
     }
     return execResult;
   }
 
-  const result = await rollbackManager.rollback(trimmed || undefined, numAncestors, preview);
+  const result = await rollbackManager.rollback(snapshotId, numAncestors, preview);
   if (result.success && registration !== undefined) {
     rememberRollback(registration, context);
   }

@@ -705,9 +705,14 @@ def _resolve_workspace(args: Dict[str, Any]) -> Tuple[str, Optional[str]]:
     return _require_workspace()
 
 
+def _snapshot_id(value: Any) -> str:
+    # Spaces are significant in exact snapshot lookups.
+    return value if isinstance(value, str) and value.strip() else ""
+
+
 def handle_ws_ckpt_checkpoint(args: Dict[str, Any], **_kwargs) -> str:
     """Handle ws-ckpt-checkpoint tool call."""
-    snapshot_id = (args.get("id") or "").strip()
+    snapshot_id = _snapshot_id(args.get("id"))
     if not snapshot_id:
         return _err("'id' is required")
 
@@ -730,7 +735,9 @@ def handle_ws_ckpt_rollback(
     args: Dict[str, Any], session_id: str = "", **_kwargs: Any
 ) -> str:
     """Handle ws-ckpt-rollback tool call."""
-    target = (args.get("target") or "").strip()
+    if "target" in args and not isinstance(args["target"], str):
+        return _err("'target' must be a string")
+    target = _snapshot_id(args.get("target"))
     num_ancestors = args.get("num_ancestors")
     preview_arg = args.get("preview", False)
     if isinstance(preview_arg, str):
@@ -838,8 +845,10 @@ def handle_ws_ckpt_list(args: Dict[str, Any], **_kwargs) -> str:
 
 def handle_ws_ckpt_diff(args: Dict[str, Any], **_kwargs) -> str:
     """Handle ws-ckpt-diff tool call."""
-    from_id = (args.get("from") or "").strip()
-    to_id = (args.get("to") or "").strip()
+    from_id = _snapshot_id(args.get("from"))
+    if "to" in args and not isinstance(args["to"], str):
+        return _err("'to' must be a string")
+    to_id = _snapshot_id(args.get("to"))
     if not from_id:
         return _err("'from' is required")
 
@@ -855,7 +864,7 @@ def handle_ws_ckpt_diff(args: Dict[str, Any], **_kwargs) -> str:
 
 def handle_ws_ckpt_delete(args: Dict[str, Any], **_kwargs) -> str:
     """Handle ws-ckpt-delete tool call."""
-    snapshot = (args.get("snapshot") or "").strip()
+    snapshot = _snapshot_id(args.get("snapshot"))
     if not snapshot:
         return _err("'snapshot' is required")
 
