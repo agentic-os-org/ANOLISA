@@ -136,6 +136,13 @@ def combine(rows):
             grouped[key] = deepcopy(row)
         else:
             existing = grouped[key]
+            if existing.facts is None:
+                existing.facts = row.facts
+            elif row.facts is not None and existing.facts != row.facts:
+                raise ReportError(
+                    f"{row.layer.upper()} 同一测量的重要信息检查计数不一致："
+                    f"{existing.facts[0]}/{existing.facts[1]} 与 {row.facts[0]}/{row.facts[1]}"
+                )
             existing.latency_ms.extend(row.latency_ms)
             existing.observations += row.observations
             existing.notes = list(dict.fromkeys([*existing.notes, *row.notes]))
