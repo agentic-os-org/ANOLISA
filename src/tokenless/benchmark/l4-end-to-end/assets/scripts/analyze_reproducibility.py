@@ -26,6 +26,8 @@ import os
 import re
 import statistics as st
 
+from l4_run_results import load_instance_results
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 L4 = os.path.normpath(os.path.join(HERE, "..", ".."))
 
@@ -79,9 +81,7 @@ def read_cell(runs, hdir, repeat, arm):
         return None
     inst = json.load(open(rep_path)).get("instances", {})
     out = {}
-    for f in glob.glob(f"{glob.escape(base)}/run/results/*.json"):
-        res = json.load(open(f))
-        iid = res["instance_id"]
+    for iid, res in load_instance_results(base).items():
         tok = inst.get(iid)
         if not tok or tok.get("aggregate_agrees") is False:
             continue
