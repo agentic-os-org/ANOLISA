@@ -265,6 +265,22 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             with self.subTest(case=label), contextlib.redirect_stdout(io.StringIO()):
                 self.assertIsNone(self.crawl_docs.extract_markdown(html_doc, "/zh/alinux/faq"))
 
+    def test_embedded_fences_stay_inside_their_example(self) -> None:
+        if not hasattr(self.crawl_docs.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        for length in (3, 4):
+            with self.subTest(length=length):
+                ticks = chr(96) * length
+                outer = ticks + chr(96)
+                body = f"before\n{ticks}\n\n\n\n- next"
+                html = (
+                    '<div class="markdown-body"><pre><code class="language-md">'
+                    f"{body}\n</code></pre><pre><code>plain</code></pre></div>"
+                )
+                content = self.crawl_docs.extract_markdown(html, "/guide")["content"]
+                self.assertIn(f"{outer}md\n{body}\n{outer}\n", content)
+                self.assertTrue(content.rstrip().endswith("```\nplain\n```"))
+
     def test_extract_markdown_supports_fallback_container(self) -> None:
         html_doc = '<html><head><title>Guide</title></head><body><div class="doc-content"><p>Fallback body.</p></div></body></html>'
         with contextlib.redirect_stdout(io.StringIO()):

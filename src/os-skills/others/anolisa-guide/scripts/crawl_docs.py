@@ -12,7 +12,7 @@ import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Iterator, Optional, Tuple
+from typing import Any, Callable, Iterator, Optional, Tuple
 from urllib.parse import urljoin
 
 import markdownify
@@ -124,9 +124,7 @@ def extract_markdown(html, url):
     # 使用 markdownify 转换
     # heading_style='ATX' 使用 # 标题格式
     # bullets='- 使用 - 作为无序列表
-    content = markdownify.markdownify(
-        str(markdown_body), heading_style="ATX", bullets="-", strip=["script", "style"]
-    )
+    content = _convert_guide(str(markdown_body))
 
     # 后处理：优化格式
     content = post_process_markdown(content)
@@ -141,6 +139,30 @@ def extract_markdown(html, url):
         "last_modified": last_mod,
         "content": content,
     }
+
+
+def _convert_guide(html: str) -> str:
+    """Choose fences while each pre element still has a known boundary."""
+    options = dict(heading_style="ATX", bullets="-", strip=["script", "style"])
+    if "<pre" not in html:
+        return markdownify.markdownify(html, **options)
+
+    class GuideConverter(markdownify.MarkdownConverter):
+        def convert_pre(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            if "```" not in text:
+                return super().convert_pre(el, text, *args, **kwargs)
+            fence = "`" * (1 + max(map(len, re.findall(r"`+", text))))
+            language = ""
+            code = el.find("code")
+            for name in code.get("class", []) if code else []:
+                if re.fullmatch(r"language-[\w.+#-]+", name):
+                    language = name[len("language-"):]
+                    break
+            body = text.strip("\n")
+            return f"\n\n{fence}{language}\n{body}\n{fence}\n\n"
+
+    return GuideConverter(**options).convert(html)
+
 
 def _post_process_prose(segment, re_mod):
     """Apply Markdown prose cleanup outside fenced code blocks."""
