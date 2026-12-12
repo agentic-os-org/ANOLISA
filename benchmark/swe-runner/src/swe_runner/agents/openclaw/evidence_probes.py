@@ -23,9 +23,12 @@ result rather than raising, and record the path they inspected.
 from __future__ import annotations
 
 import json
+import os
+import stat
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 
 def string_bool(value: bool) -> str:
@@ -35,89 +38,185 @@ def string_bool(value: bool) -> str:
 
 def safe_int(value: object, default: int = 0) -> int:
     """Coerce a probe counter back to int after round-tripping through ``object``."""
-    return value if isinstance(value, int) else default
+    return value if isinstance(value, int) and not isinstance(value, bool) else default
 
 
-def iter_json_line_objects(path: Path) -> Iterator[dict[str, Any]]:
-    """Yield JSON objects from a JSONL file, skipping unparsable lines.
+def safe_is_file(path: Path | None) -> bool:
+    """Return whether ``path`` is an accessible regular file without raising on OS errors."""
+    if path is None:
+        return False
+    try:
+        return path.is_file()
+    except OSError:
+        return False
 
-    Session and trajectory files are appended to by a live agent, so a truncated
-    final line is normal and must not abort evidence collection.
-    """
-    if not path.is_file():
-        return
-    with path.open(encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            if not line.strip():
+
+def _safe_stat(path: Path) -> os.stat_result | None:
+    try:
+        return path.stat()
+    except OSError:
+        return None
+
+
+def _safe_is_symlink(path: Path) -> bool:
+    try:
+        return path.is_symlink()
+    except OSError:
+        return False
+
+
+def _safe_realpath(path: Path, *, exists: bool, is_symlink: bool) -> str | None:
+    if not (exists or is_symlink):
+        return None
+    try:
+        return str(path.resolve(strict=False))
+    except (OSError, RuntimeError):
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class JsonlReadResult:
+    """Structured outcome of reading a JSONL file without hiding open or partial failures."""
+
+    exists: bool
+    status: Literal["missing", "unreadable", "partial", "clean"]
+    items: tuple[dict[str, Any], ...]
+    malformed_lines: int = 0
+    read_error: bool = False
+
+
+def _json_line_records(path: Path) -> Iterator[dict[str, Any] | None]:
+    """Stream nonblank records, using None for each malformed record."""
+    with path.open("rb") as handle:
+        while raw_line := handle.readline():
+            if not raw_line.strip():
                 continue
             try:
+                line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
                 item = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
+                yield None
                 continue
-            if isinstance(item, dict):
+            yield item if isinstance(item, dict) else None
+
+
+def read_json_lines(path: Path | None) -> JsonlReadResult:
+    """Report incomplete session evidence separately from an empty session."""
+    if path is None or not safe_is_file(path):
+        return JsonlReadResult(exists=False, status="missing", items=())
+    items: list[dict[str, Any]] = []
+    malformed_lines = 0
+    try:
+        for item in _json_line_records(path):
+            if item is None:
+                malformed_lines += 1
+            else:
+                items.append(item)
+    except (OSError, UnicodeDecodeError):
+        return JsonlReadResult(
+            exists=True,
+            status="partial" if items or malformed_lines else "unreadable",
+            items=tuple(items),
+            malformed_lines=malformed_lines,
+            read_error=True,
+        )
+    return JsonlReadResult(
+        exists=True,
+        status="partial" if malformed_lines else "clean",
+        items=tuple(items),
+        malformed_lines=malformed_lines,
+    )
+
+
+def iter_json_line_objects(path: Path | None) -> Iterator[dict[str, Any]]:
+    """Let trajectory probes stop at the first match without reading the tail."""
+    if path is None or not safe_is_file(path):
+        return
+    try:
+        for item in _json_line_records(path):
+            if item is not None:
                 yield item
+    except (OSError, UnicodeDecodeError):
+        return
 
 
-def file_probe(path: Path) -> dict[str, object]:
+def file_probe(path: Path | None) -> dict[str, object]:
     """Describe a file, distinguishing a missing path from a dangling symlink."""
+    if path is None:
+        return {"path": None, "exists": False, "is_symlink": False, "realpath": None, "size": None}
+    is_symlink, stat_result = _safe_is_symlink(path), _safe_stat(path)
+    is_file = stat_result is not None and stat.S_ISREG(stat_result.st_mode)
     return {
         "path": str(path),
-        "exists": path.is_file(),
-        "is_symlink": path.is_symlink(),
-        "realpath": str(path.resolve(strict=False)) if path.exists() or path.is_symlink() else None,
-        "size": path.stat().st_size if path.is_file() else None,
+        "exists": is_file,
+        "is_symlink": is_symlink,
+        "realpath": _safe_realpath(path, exists=stat_result is not None, is_symlink=is_symlink),
+        "size": stat_result.st_size if is_file and stat_result is not None else None,
     }
 
 
-def dir_probe(path: Path) -> dict[str, object]:
+def dir_probe(path: Path | None) -> dict[str, object]:
     """Describe an OpenClaw extension directory and its plugin manifests."""
+    if path is None:
+        return {
+            "path": None,
+            "exists": False,
+            "is_symlink": False,
+            "realpath": None,
+            "manifest_exists": False,
+            "package_exists": False,
+        }
+    is_symlink, stat_result = _safe_is_symlink(path), _safe_stat(path)
+    is_dir = stat_result is not None and stat.S_ISDIR(stat_result.st_mode)
     return {
         "path": str(path),
-        "exists": path.is_dir(),
-        "is_symlink": path.is_symlink(),
-        "realpath": str(path.resolve(strict=False)) if path.exists() or path.is_symlink() else None,
-        "manifest_exists": (path / "openclaw.plugin.json").is_file(),
-        "package_exists": (path / "package.json").is_file(),
+        "exists": is_dir,
+        "is_symlink": is_symlink,
+        "realpath": _safe_realpath(path, exists=stat_result is not None, is_symlink=is_symlink),
+        "manifest_exists": safe_is_file(path / "openclaw.plugin.json") if is_dir else False,
+        "package_exists": safe_is_file(path / "package.json") if is_dir else False,
     }
 
 
-def read_json_file(path: Path) -> dict[str, object]:
+def read_json_file(path: Path | None) -> dict[str, object]:
     """Read a JSON object file into a probe result, tolerating absence and corruption."""
+    exists = safe_is_file(path)
     summary: dict[str, object] = {
-        "path": str(path),
-        "exists": path.is_file(),
+        "path": str(path) if path is not None else None,
+        "exists": exists,
         "content": None,
     }
-    if not path.is_file():
+    if path is None or not exists:
         return summary
     try:
         content = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return summary
     if isinstance(content, dict):
         summary["content"] = content
     return summary
 
 
-def plugin_config_probe(config_path: Path, plugin_id: str) -> dict[str, object]:
+def plugin_config_probe(config_path: Path | None, plugin_id: str) -> dict[str, object]:
     """Report how one plugin is declared in a per-instance OpenClaw config.
 
     ``context_engine_slot`` is included because OpenClaw admits a single context
     engine: a plugin can be enabled yet inert if another plugin holds the slot.
     """
+    exists = safe_is_file(config_path)
     summary: dict[str, object] = {
-        "path": str(config_path),
-        "exists": config_path.is_file(),
+        "path": str(config_path) if config_path is not None else None,
+        "exists": exists,
         "entry_enabled": None,
         "allow_present": None,
         "allow_contains_plugin": None,
         "context_engine_slot": None,
     }
-    if not config_path.is_file():
+    if config_path is None or not exists:
         return summary
     try:
         config = json.loads(config_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return summary
     if not isinstance(config, dict):
         return summary
@@ -143,15 +242,15 @@ def plugin_config_probe(config_path: Path, plugin_id: str) -> dict[str, object]:
     return summary
 
 
-def plugin_trajectory_probe(path: Path, plugin_id: str) -> dict[str, object]:
+def plugin_trajectory_probe(path: Path | None, plugin_id: str) -> dict[str, object]:
     """Extract one plugin's load status from an OpenClaw trajectory file.
 
     This is the agent's own account of what it imported, so it is the strongest
     available signal that a plugin was live rather than merely configured.
     """
     summary: dict[str, object] = {
-        "path": str(path),
-        "exists": path.is_file(),
+        "path": str(path) if path is not None else None,
+        "exists": safe_is_file(path),
         "imported": None,
         "status": None,
         "activated": None,
