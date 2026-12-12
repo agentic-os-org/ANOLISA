@@ -647,6 +647,30 @@ can still use retrievable Generic progress reduction when Stash and recovery are
 available. Tool Errors keep their original output unless the host supplies `exit_code` (opting into Level E1 passthrough or fact-guarded Level E2 compression), and PreTool RTK rewriting is
 unchanged.
 
+### Node.js TAP test output
+
+Tokenless can compact consecutive passing Node.js TAP test records through PostTool
+`build_log_reduction` with `lossless` recoverability. For complete logs matching the
+built-in reporter layout, each JSON row stores the test number, the original
+`duration_ms` text, and the name. To expand a row, substitute those fields
+in this record and use the compact block's line ending. The header ends with `{"rows":N}`,
+so expand exactly the next N rows. The preceding command echo and text after the
+TAP summary are preserved by the layout, including an omitted final newline.
+
+```text
+# Subtest: NAME
+ok NUMBER - NAME
+  ---
+  duration_ms: DURATION
+  type: 'test'
+  ...
+```
+
+For blocks headed `Node TAP passing tests without type lines`, expand the duration
+directly before the closing `...` line.
+
+Failures, nested results, skip and TODO directives, and the TAP footer stay verbatim.
+
 ### CTest output
 
 Recognized successful CTest output compacts contiguous non-failing test-progress runs through the existing PostTool content route under `build_log_reduction` (`lossless`), without requiring recovery or writing to Stash. A compact block starts with `CTest templates (kind<TAB>fields; SP/SK/SD=start+result, P/K/D=result, s/S=start, B=blank): ` and a JSON header of fixed counts, column widths, and shared `/` or `::` test-name prefixes; expanding each row reconstructs serial `Start`/`Result` pairs (`SP`, `SK`, `SD`), `-j` parallel interleaved streams (`s`/`S` plus `P`/`K`/`D`), dot-leader columns, status suffixes (`   Passed`, `***Skipped`, `***Not Run (Disabled)`), and elapsed times after SGR color cleanup.

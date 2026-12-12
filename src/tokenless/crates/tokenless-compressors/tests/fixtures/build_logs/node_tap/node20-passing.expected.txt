@@ -1,0 +1,59 @@
+TAP version 13
+Node TAP passing tests without type lines (number, duration_ms, name): {"rows":48}
+["1","2.037","serializes job state and keeps item order 01"]
+["2","0.2054","serializes job state and keeps item order 02"]
+["3","0.1604","serializes job state and keeps item order 03"]
+["4","0.1324","serializes job state and keeps item order 04"]
+["5","0.1467","serializes job state and keeps item order 05"]
+["6","0.1376","serializes job state and keeps item order 06"]
+["7","0.2011","serializes job state and keeps item order 07"]
+["8","1.1528","serializes job state and keeps item order 08"]
+["9","0.3093","serializes job state and keeps item order 09"]
+["10","0.2525","serializes job state and keeps item order 10"]
+["11","0.1468","serializes job state and keeps item order 11"]
+["12","0.12","serializes job state and keeps item order 12"]
+["13","0.108","serializes job state and keeps item order 13"]
+["14","0.2428","serializes job state and keeps item order 14"]
+["15","0.1918","serializes job state and keeps item order 15"]
+["16","0.2337","serializes job state and keeps item order 16"]
+["17","0.1721","serializes job state and keeps item order 17"]
+["18","0.2223","serializes job state and keeps item order 18"]
+["19","0.1511","serializes job state and keeps item order 19"]
+["20","0.1818","serializes job state and keeps item order 20"]
+["21","0.1166","serializes job state and keeps item order 21"]
+["22","0.0971","serializes job state and keeps item order 22"]
+["23","0.0891","serializes job state and keeps item order 23"]
+["24","0.106","serializes job state and keeps item order 24"]
+["25","0.084","serializes job state and keeps item order 25"]
+["26","0.1019","serializes job state and keeps item order 26"]
+["27","0.0845","serializes job state and keeps item order 27"]
+["28","0.1032","serializes job state and keeps item order 28"]
+["29","0.0989","serializes job state and keeps item order 29"]
+["30","0.2187","serializes job state and keeps item order 30"]
+["31","0.0875","serializes job state and keeps item order 31"]
+["32","0.0871","serializes job state and keeps item order 32"]
+["33","0.1846","serializes job state and keeps item order 33"]
+["34","0.0884","serializes job state and keeps item order 34"]
+["35","0.0813","serializes job state and keeps item order 35"]
+["36","0.0816","serializes job state and keeps item order 36"]
+["37","0.0905","serializes job state and keeps item order 37"]
+["38","0.0873","serializes job state and keeps item order 38"]
+["39","0.0784","serializes job state and keeps item order 39"]
+["40","0.0783","serializes job state and keeps item order 40"]
+["41","0.0763","serializes job state and keeps item order 41"]
+["42","0.6071","serializes job state and keeps item order 42"]
+["43","0.1028","serializes job state and keeps item order 43"]
+["44","0.1511","serializes job state and keeps item order 44"]
+["45","0.1573","serializes job state and keeps item order 45"]
+["46","0.1051","serializes job state and keeps item order 46"]
+["47","0.0829","serializes job state and keeps item order 47"]
+["48","0.0995","serializes job state and keeps item order 48"]
+1..48
+# tests 48
+# suites 0
+# pass 48
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 170.0791
