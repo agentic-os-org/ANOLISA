@@ -31,13 +31,9 @@ use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 /// scans alongside the normalized text; stripping here keeps every other
 /// layer on clean text.
 static ZERO_WIDTH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        "[\u{200b}\u{200c}\u{200d}\u{2060}\u{feff}\
-         \u{2062}\u{2063}\u{2064}\
-         \u{00ad}\
-         \u{e0001}-\u{e007f}]+",
-    )
-    .expect("static regex is valid")
+    // Interlinear annotation and Egyptian hieroglyph format controls fall outside Di.
+    Regex::new(r"[\p{Di}\u{e0001}-\u{e007f}\u{fff9}-\u{fffb}\u{13430}-\u{1343f}]+")
+        .expect("static regex is valid")
 });
 
 /// Run of horizontal whitespace / mixed newlines → single space.
