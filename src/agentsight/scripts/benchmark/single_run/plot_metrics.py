@@ -724,19 +724,23 @@ def scan_stability(run_dir: Path, worker: dict[str, Any]) -> dict[str, Any]:
             cgroup_oom = values.get("oom_kill", 0)
     safety_stop = (run_dir / "safety-stop.json").is_file()
     status = worker.get("status")
-    trace_returncode = worker.get("trace_returncode")
-    restart_count: int | None
-    if status is None and trace_returncode is None:
+    exit_field = "trace_returncode" if "trace_returncode" in worker else "returncode"
+    exit_code = worker.get(exit_field)
+    restart_count: int | str | None
+    if exit_field not in worker:
         restart_count = None
+    elif type(exit_code) is not int:
+        exit_code = restart_count = "invalid"
     else:
-        restart_count = 0 if status == "complete" and trace_returncode in (0, None) else 1
+        restart_count = 0 if status == "complete" and exit_code == 0 else 1
     return {
         "panic": panic_count,
         "abort": abort_count,
         "oom": oom_kill,
         "cgroup_oom": cgroup_oom,
         "restarts": restart_count,
-        "exit_code": trace_returncode if isinstance(trace_returncode, int) else worker.get("returncode"),
+        "exit_code": exit_code,
+        "exit_field": exit_field,
         "trace_survived": worker.get("trace_survived"),
         "safety_stop": safety_stop,
         "oom_note": (
@@ -754,6 +758,13 @@ def stability_section(run_dir: Path, worker: dict[str, Any]) -> str:
     )
     restarts = info["restarts"] if info["restarts"] is not None else "—"
     exit_code = info["exit_code"] if info["exit_code"] is not None else "—"
+    status = worker.get("status")
+    if status not in ("complete", "failed", "interrupted"):
+        status = "invalid" if "status" in worker else "—"
+    returncode = worker.get("returncode")
+    if type(returncode) is not int:
+        returncode = "invalid" if "returncode" in worker else "—"
+    restart_label = {0: "无", 1: "有"}.get(restarts, "未知")
     survived = info["trace_survived"]
     survived_text = (
         str(survived).lower() if isinstance(survived, bool) else "—"
@@ -764,7 +775,7 @@ def stability_section(run_dir: Path, worker: dict[str, Any]) -> str:
 <div class="kpis" style="margin-top: 0">
   {kpi("Panic", str(info["panic"]), info["oom_note"], "good" if info["panic"] == 0 else "critical", "正常" if info["panic"] == 0 else "发现 panic")}
   {kpi("OOM kill", str(info["oom"]), info["oom_note"], "good" if info["oom"] == 0 else "critical", "正常" if info["oom"] == 0 else "发现 OOM")}
-  {kpi("进程重启", str(restarts), "worker-result.json", "good" if restarts == 0 else "warning", "无" if restarts == 0 else "有")}
+  {kpi("进程重启", str(restarts), "worker-result.json", "good" if restarts == 0 else "warning", restart_label)}
   {kpi("安全停止", safety_text, "safety-stop.json", "good" if not info["safety_stop"] else "critical", "无" if not info["safety_stop"] else "有")}
   {kpi("cgroup OOM", cgroup_value, "memory.events", "good" if cgroup_value == "0" else "warning", "N/A" if cgroup_value == "N/A" else "已记录")}
 </div>
@@ -773,8 +784,8 @@ def stability_section(run_dir: Path, worker: dict[str, Any]) -> str:
 <tr><td>Abort / SIGABRT</td><td>{info["abort"]}</td><td>logs</td><td>进程级 abort / core dump</td></tr>
 <tr><td>OOM kill</td><td>{info["oom"]}</td><td><code>trace.log</code> OOM recovery / dmesg</td><td>内核 OOM kill 次数</td></tr>
 <tr><td>cgroup oom / oom_kill</td><td>{cgroup_value}</td><td><code>memory.events</code></td><td>本次未在 cgroup 中运行时为 N/A</td></tr>
-<tr><td>进程重启</td><td>{restarts}</td><td><code>worker-result.json</code></td><td>status={worker.get("status", "—")}, returncode={worker.get("returncode", "—")}</td></tr>
-<tr><td>AgentSight exit</td><td>{exit_code}</td><td><code>worker-result.json</code></td><td>trace_returncode</td></tr>
+<tr><td>进程重启</td><td>{restarts}</td><td><code>worker-result.json</code></td><td>status={status}, returncode={returncode}</td></tr>
+<tr><td>AgentSight exit</td><td>{exit_code}</td><td><code>worker-result.json</code></td><td>{info["exit_field"]}</td></tr>
 <tr><td>Trace survived</td><td>{survived_text}</td><td><code>worker-result.json</code></td><td>采集进程是否一直存活</td></tr>
 <tr><td>安全停止</td><td>{safety_text}</td><td><code>safety-stop.json</code></td><td>内存/磁盘 guard 是否触发</td></tr>
 </tbody></table>

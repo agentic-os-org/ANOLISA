@@ -234,6 +234,11 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
         resource_error = "missing or invalid RSS/CPU samples in the load window"
     elif resources["cpu_measurement_seconds"] < (end - start) * 0.95:
         resource_error = "CPU samples cover less than 95% of the load window"
+    worker_error = worker.get("error")
+    returncode = worker.get("returncode")
+    if type(returncode) is not int:
+        message = "worker returncode must be an integer"
+        worker_error = f"{worker_error}; {message}" if worker_error else message
     raw_total = worker.get("host_memory_mib")
     total_mib = numeric(raw_total)
     total = raw_total if total_mib is not None and total_mib >= 0 else None
@@ -271,7 +276,11 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
         preflight_count = 0 if clients_ready_bad else len(request_ids)
         expected = (sent if type(sent) is int and sent > 0 else 0) + preflight_count
         llm_events = ffi.get("llm_events", 0)
-        if ffi.get("completed") is not True or worker.get("trace_returncode") != 0:
+        if ffi.get("completed") is not True:
+            ffi_error = "FFI consumer did not finish successfully"
+        elif type(worker.get("trace_returncode")) is not int:
+            ffi_error = "trace_returncode must be an integer"
+        elif worker["trace_returncode"] != 0:
             ffi_error = "FFI consumer did not finish successfully"
         elif clients_ready_bad:
             ffi_error = "invalid clients-ready artifact"
@@ -283,7 +292,8 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
             ffi_error = "FFI consumer queue dropped events"
     valid = (
         worker.get("status") == "complete"
-        and worker.get("returncode") == 0
+        and type(returncode) is int
+        and returncode == 0
         and worker.get("trace_survived") is True
         and resource_error is None
         and alive
@@ -318,7 +328,7 @@ def summarize(directory: Path, source: dict[str, Any]) -> dict[str, Any]:
     return {
         "source": source,
         "status": status if isinstance(status, str) else "not-run",
-        "error": worker.get("error"),
+        "error": worker_error,
         "valid": bool(valid),
         **resources,
         "measurement_window": window,
