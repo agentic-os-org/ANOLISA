@@ -141,7 +141,7 @@ def merge(json_str, config_path):
         print("ERROR: No mcpServers found in input", file=sys.stderr)
         sys.exit(1)
     # Reject the entire update before touching the settings or their backup.
-    if not _check_servers(servers, warn_unsupported=False):
+    if not _check_servers(servers, warn_unsupported=False, check_args=False):
         sys.exit(1)
 
     # Follow an existing dotfile link, but replace a dangling link itself.
@@ -329,13 +329,13 @@ def check(config_path):
         print(f"No mcpServers in {config_path}")
         return
 
-    ok = _check_servers(servers, warn_unsupported=True)
+    ok = _check_servers(servers, warn_unsupported=True, check_args=True)
     if ok:
         print(f"OK: {len(servers)} server(s) in {config_path}")
     sys.exit(0 if ok else 1)
 
 
-def _check_servers(servers: dict, *, warn_unsupported: bool) -> bool:
+def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -> bool:
     ok = True
     for name, cfg in servers.items():
         if not isinstance(cfg, dict):
@@ -359,6 +359,16 @@ def _check_servers(servers: dict, *, warn_unsupported: bool) -> bool:
                     f"ERROR: [{name}] {field} must be a non-empty string "
                     f"(got {type(value).__name__})",
                     file=sys.stderr,
+                )
+                ok = False
+
+        if check_args and has == ["command"] and "args" in cfg:
+            args = cfg["args"]
+            if not isinstance(args, list) or not all(
+                isinstance(arg, str) for arg in args
+            ):
+                print(
+                    f"ERROR: [{name}] args must be an array of strings", file=sys.stderr
                 )
                 ok = False
 
