@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Record the real stdio exchange outside the read-only package."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+data = Path(os.environ["PLUGIN_DATA"])
+if sys.argv[1:] == ["--offline"]:
+    (data / "offline").touch()
+    sys.exit(1)
+
+tool = {
+    "name": "lookup",
+    "description": "Find a report by topic.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+    },
+}
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    params = request.get("params", {})
+    with (data / "wire.jsonl").open("a") as stream:
+        print(json.dumps(request), file=stream)
+    if "id" not in request:
+        continue
+    response = {"jsonrpc": "2.0", "id": request["id"]}
+    if method == "initialize":
+        response["result"] = {
+            "protocolVersion": params["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "reports", "version": "1"},
+        }
+    elif method == "tools/list":
+        response["result"] = {"tools": [tool]}
+    elif method == "tools/call" and params["name"] == "lookup":
+        result = {
+            "root": os.environ["PLUGIN_ROOT"],
+            "cwd": os.getcwd(),
+            "data": sys.argv[1],
+            "skill": Path("skills/summarize/SKILL.md").read_text(),
+            "result": "Found " + params["arguments"]["query"],
+        }
+        (data / "result.json").write_text(json.dumps(result))
+        response["result"] = {"content": [{"type": "text", "text": result["result"]}]}
+    elif method == "ping":
+        response["result"] = {}
+    else:
+        response["error"] = {"code": -32601, "message": "Method not found"}
+    print(json.dumps(response), flush=True)
