@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
@@ -250,6 +251,56 @@ fn validate_stdio(entry: &JsonObject<'_>, root: &Path, data: &DataRoot) -> Resul
         return Err(Issue::config(&["cwd"], "invalid cwd form or containment"));
     }
     Ok(())
+}
+
+/// Validate a package and prepare one stdio command from its pinned configuration.
+///
+/// Pass the resolved data directory for this installation. The caller
+/// authorizes the selected server and owns execution and process lifetime.
+pub fn load_stdio_command(root: &Path, name: &str, data_dir: &Path) -> Option<Command> {
+    let package = super::load_package(root, Some(data_dir)).package?;
+    if !package
+        .servers
+        .iter()
+        .any(|s| s.name == name && s.transport == McpTransport::Stdio)
+    {
+        return None;
+    }
+    // Use the validator's raw maps so opaque numbers in skipped siblings
+    // and repeated keys have exactly the same interpretation at launch.
+    let config = json_object(read_json(package.mcp_bytes()?)?)?;
+    let servers = json_object(config.get("mcpServers")?)?;
+    let entry = json_object(servers.get(name)?)?;
+    let data = DataRoot::Physical(Some(data_dir.to_owned()));
+    let expand = |value: &str| expand(value, &package.root, &data);
+    let program: String = json_as(entry.get("command")?)?;
+    let mut command = Command::new(if program.starts_with("./") {
+        package.root.join(program)
+    } else {
+        PathBuf::from(program)
+    });
+    if let Some(args) = entry.get("args") {
+        for arg in json_as::<Vec<String>>(args)? {
+            command.arg(expand(&arg)?);
+        }
+    }
+    if let Some(env) = entry.get("env") {
+        for (key, value) in json_string_map(env)? {
+            if key.is_empty() || key.contains(['=', '\0']) {
+                return None;
+            }
+            command.env(key, expand(&value)?);
+        }
+    }
+    let cwd = match entry.get("cwd") {
+        Some(value) => package.root.join(expand(&json_as::<String>(value)?)?),
+        None => package.root.clone(),
+    };
+    command
+        .current_dir(cwd)
+        .env("PLUGIN_ROOT", &package.root)
+        .env("PLUGIN_DATA", data_dir);
+    Some(command)
 }
 
 fn valid_command(value: &str) -> bool {

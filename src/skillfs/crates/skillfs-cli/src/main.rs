@@ -55,6 +55,7 @@ mod mount_args;
 mod mount_file;
 mod package_validate;
 mod sls_ops;
+mod tools;
 
 use mount_args::Mount;
 
@@ -262,6 +263,23 @@ enum Commands {
         format: OutputFormat,
     },
 
+    /// Expose one trusted plugin's stdio server via mcpfs-fusefs [experimental, Linux]
+    #[command(
+        after_help = "Run in the foreground. Inspect MOUNTPOINT/tools after startup.
+Stop with 'fusermount3 -u -- MOUNTPOINT' from another terminal."
+    )]
+    Tools {
+        #[command(flatten)]
+        server: tools::Server,
+
+        /// Existing empty directory for the separate read-only tool mount
+        mountpoint: PathBuf,
+    },
+
+    /// Launched by mcpfs on its stdio pipes, with a private server environment.
+    #[command(hide = true)]
+    ToolsStdio(tools::Server),
+
     /// List all skills
     List {
         /// Source directory containing skills
@@ -319,6 +337,7 @@ async fn main() {
         Commands::Classify { .. } => Some(SlsOpsGuard::new("classify")),
         Commands::Validate { .. } => Some(SlsOpsGuard::new("validate")),
         Commands::List { .. } => Some(SlsOpsGuard::new("list")),
+        Commands::Tools { .. } | Commands::ToolsStdio(_) => None,
         Commands::Explain { .. } | Commands::Stop { .. } | Commands::Supervise { .. } => None,
     };
 
@@ -530,6 +549,8 @@ async fn run(
             }
             result
         }
+        Commands::Tools { server, mountpoint } => server.mount(&mountpoint),
+        Commands::ToolsStdio(server) => server.exec_stdio(),
         Commands::List {
             source,
             enabled_only,

@@ -20,7 +20,7 @@ use containment::{Kind, OpenError, Opened, PackageRoot};
 
 pub use containment::check_package_resource_path;
 pub use manifest::PluginManifest;
-pub use mcp::{McpServer, McpTransport};
+pub use mcp::{McpServer, McpTransport, load_stdio_command};
 pub use skill::PackageSkill;
 pub use store::{PackageStore, is_package_root_entry_visible};
 
