@@ -211,8 +211,9 @@ impl EnableProgress for () {
 /// Outcome of [`FrameworkDriver::disable`].
 #[derive(Debug, Clone, Serialize)]
 pub struct DisableReport {
-    /// True when every claimed resource was successfully released. When
-    /// false, the Manager keeps the receipt and marks it `cleanup_failed`.
+    /// True when the driver has released all resources that require cleanup.
+    /// A driver may retain user recovery copies after releasing the receipt.
+    /// When false, the Manager keeps the receipt and marks it `cleanup_failed`.
     pub cleanup_complete: bool,
     /// Human-readable notes (e.g. "openclaw CLI not found; assuming
     /// registry absent").
@@ -512,6 +513,36 @@ pub trait AdapterOps {
     /// [`AdapterError::Io`] on filesystem failure;
     /// [`AdapterError::ClaimValidation`] if `path` fails boundary check.
     fn remove_tree(&self, path: &Path) -> Result<bool, AdapterError>;
+
+    /// Create a uniquely named private directory below a validated root.
+    ///
+    /// # Errors
+    /// Returns an error when the path is outside the operation boundary or
+    /// the provider cannot create a private directory.
+    fn create_private_dir(&self, parent: &Path, _prefix: &str) -> Result<PathBuf, AdapterError> {
+        Err(AdapterError::Io {
+            path: parent.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "operation provider does not support private staging directories",
+            ),
+        })
+    }
+
+    /// Atomically move a directory without replacing any destination entry.
+    ///
+    /// # Errors
+    /// Returns an error when either path is outside the operation boundary,
+    /// the destination exists, or an exclusive rename is unsupported.
+    fn rename_dir_noreplace(&self, source: &Path, _dest: &Path) -> Result<(), AdapterError> {
+        Err(AdapterError::Io {
+            path: source.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "operation provider does not support exclusive directory renames",
+            ),
+        })
+    }
 
     /// Write `contents` to `path`, creating parent directories. The
     /// Manager validates that `path` is under an allowed external root
