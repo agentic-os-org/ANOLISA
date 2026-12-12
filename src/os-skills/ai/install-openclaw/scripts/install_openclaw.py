@@ -661,7 +661,7 @@ def apply_config(config, config_path, *, dry_run=False):
     if config_path.exists():
         try:
             raw_existing = config_path.read_bytes()
-            existing = json.loads(raw_existing.decode("utf-8"))
+            existing = json.loads(raw_existing.decode("utf-8-sig"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise SystemExit(f"Invalid JSON in {config_path}: {exc}") from exc
         if not isinstance(existing, dict):
