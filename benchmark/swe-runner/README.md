@@ -399,6 +399,12 @@ the instance profile and then adds the required sandbox config.
 `evaluate` wraps the official SWE-bench evaluation flow. It reads `preds.json`
 and evaluates only instances with non-empty `model_patch` values.
 
+Use UTF-8 and supply one non-empty patch per `instance_id`. In a JSON mapping,
+each key must match the ID in its prediction. In a JSON array or JSONL file,
+an empty patch does not replace a non-empty one. Repeated JSON keys, conflicting
+IDs or two non-empty patches for one task stop evaluation before the runner
+replaces `predictions.normalized.json`.
+
 Default evaluation:
 
 ```bash

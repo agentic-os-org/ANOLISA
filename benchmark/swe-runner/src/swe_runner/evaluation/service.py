@@ -51,6 +51,42 @@ def _pushd(path: Path) -> Iterator[None]:
 # Prediction loading
 # ---------------------------------------------------------------------------
 
+
+class PredictionIdentityError(ValueError):
+    """The input cannot identify a single prediction for each task."""
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject repeated keys before the JSON decoder discards a prediction or its ID."""
+    fields: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise PredictionIdentityError(f"Duplicate JSON key {key!r} in predictions")
+        fields[key] = value
+    return fields
+
+
+def _prediction_rows(data: object) -> Iterator[tuple[object, object]]:
+    if isinstance(data, dict):
+        yield from data.items()
+        return
+    if not isinstance(data, list):
+        raise ValueError(
+            "Predictions must be a JSON object keyed by instance_id or a "
+            f"list of prediction records, got {type(data).__name__}"
+        )
+
+    for pred in data:
+        if not isinstance(pred, dict):
+            logger.warning("EVAL_SKIP_MALFORMED_PREDICTION type=%s", type(pred).__name__)
+            continue
+        iid = pred.get("instance_id")
+        if not iid:
+            logger.warning("EVAL_SKIP_PREDICTION_MISSING_ID keys=%s", sorted(pred))
+            continue
+        yield iid, pred
+
+
 def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
     """Load predictions and return the instance_id-keyed entries worth evaluating.
 
@@ -69,44 +105,28 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
     if preds_path.suffix == ".jsonl":
         # swebench's parser accepts .jsonl records the same way; one
         # JSON object per line.
-        with open(preds_path) as f:
-            data = [json.loads(line) for line in f if line.strip()]
+        with preds_path.open(encoding="utf-8") as f:
+            data = [json.loads(line, object_pairs_hook=_unique_fields) for line in f if line.strip()]
     else:
-        with open(preds_path) as f:
-            data = json.load(f)
+        with preds_path.open(encoding="utf-8") as f:
+            data = json.load(f, object_pairs_hook=_unique_fields)
 
     if not data:
         return {}
 
-    if isinstance(data, list):
-        keyed: dict[str, dict] = {}
-        for pred in data:
-            if not isinstance(pred, dict):
-                logger.warning(
-                    "EVAL_SKIP_MALFORMED_PREDICTION type=%s", type(pred).__name__
-                )
-                continue
-            iid = pred.get("instance_id")
-            if not iid:
-                logger.warning(
-                    "EVAL_SKIP_PREDICTION_MISSING_ID keys=%s", sorted(pred)
-                )
-                continue
-            keyed[iid] = pred
-        data = keyed
-    elif not isinstance(data, dict):
-        raise ValueError(
-            "Predictions must be a JSON object keyed by instance_id or a "
-            f"list of prediction records, got {type(data).__name__}"
-        )
-
     normalized: dict[str, dict] = {}
-    for iid, pred in data.items():
+    for iid, pred in _prediction_rows(data):
         # A null/None entry follows the empty-patch skip path instead of
         # crashing on .get — swebench would reject it just the same.
         if not isinstance(pred, dict) or not pred.get("model_patch", ""):
             logger.warning("EVAL_SKIP_EMPTY_PATCH instance=%s", iid)
             continue
+        # The runner selects by map key, but SWE-bench indexes each record by
+        # its embedded ID. Validate both before either side can discard a row.
+        if not isinstance(iid, str) or not iid.strip() or pred.get("instance_id") != iid:
+            raise PredictionIdentityError(f"Expected a matching non-empty instance_id for prediction {iid!r}")
+        if iid in normalized:
+            raise PredictionIdentityError(f"Duplicate prediction for instance_id {iid!r}")
         normalized[iid] = pred
     return normalized
 
@@ -193,11 +213,6 @@ def run_evaluation(
     cache_level: str = "env",
     namespace: str | None = "swebench",
 ) -> None:
-    from swebench import run_evaluation as swebench_run_evaluation
-
-    _install_swebench_rootless_copy_patch()
-    _ensure_docker_host_for_rootless_context()
-
     output_dir = output_dir.resolve()
     preds_path = preds_path.resolve()
 
@@ -208,6 +223,11 @@ def run_evaluation(
     # subset is materialized next to the reports as an audit artifact of
     # what was actually evaluated.
     predictions = _load_normalized_predictions(preds_path)
+
+    from swebench import run_evaluation as swebench_run_evaluation
+
+    _install_swebench_rootless_copy_patch()
+    _ensure_docker_host_for_rootless_context()
     instance_ids = list(predictions)
     if not instance_ids:
         logger.warning("EVAL_NO_VALID_PREDICTIONS preds_path=%s", preds_path)

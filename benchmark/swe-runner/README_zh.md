@@ -385,6 +385,11 @@ OpenClaw profile、session 和 sandbox agent。
 `evaluate` 封装 SWE-bench 官方 evaluation 流程。它读取 `preds.json` 中
 非空的 `model_patch`，并只评估这些实例。
 
+使用 UTF-8 编码，每个 `instance_id` 只提供一个非空补丁。使用 JSON 对象时，键必须与预测记录中的
+实例 ID 一致。使用 JSON 数组或 JSONL 时，空补丁不会覆盖非空补丁。若 JSON
+键重复、实例 ID 不一致，或同一任务有多个非空补丁，评估会在替换
+`predictions.normalized.json` 前停止。
+
 默认评估：
 
 ```bash
