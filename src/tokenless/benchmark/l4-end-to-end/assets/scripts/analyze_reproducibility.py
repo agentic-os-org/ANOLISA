@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import re
 import statistics as st
@@ -94,17 +95,30 @@ def read_cell(runs, hdir, repeat, arm):
     return out
 
 
+def is_usable_measurement(value: object) -> bool:
+    """A nonnegative reading that can participate in report statistics."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return value >= 0 and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def cv(values):
-    """Coefficient of variation in percent; 0.0 for identical values."""
-    # Keep a genuine 0 (e.g. a zero-request instance); only None means "no datum".
-    # The old `and v` truthiness test dropped 0 together with None.
-    usable = [
-        v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)
-    ]
+    """Coefficient of variation in percent; 0.0 for identical nonzero values."""
+    usable = [v for v in values if is_usable_measurement(v)]
     if len(usable) < 2:
         return None
-    mean = st.mean(usable)
-    return round(st.pstdev(usable) / mean * 100, 2) if mean else None
+    try:
+        mean = st.mean(usable)
+        if not mean:
+            return None
+        spread = st.pstdev(usable) / mean * 100
+    except (OverflowError, AssertionError):
+        # Older statistics implementations can assert on subnormal readings.
+        return None
+    return round(spread, 2) if math.isfinite(spread) else None
 
 
 def summarise(series):
@@ -115,29 +129,43 @@ def summarise(series):
     req = [s for s in (cv(v["requests"] for v in i) for i in series) if s is not None]
     wall = [s for s in (cv(v["duration"] for v in i) for i in series) if s is not None]
     flips = sum(1 for i in series if len({v["ok"] for v in i}) > 1)
-    # A set of all-None prompt tokens has size 1 but is "no data", not "bit
-    # identical": require a single concrete (non-None) value.
-    identical = sum(
-        1
-        for i in series
-        if {v["prompt_tokens"] for v in i} != {None}
-        and len({v["prompt_tokens"] for v in i}) == 1
-    )
+    omitted_readings = {
+        name: sum(
+            not is_usable_measurement(observation[field])
+            for observations in series
+            for observation in observations
+        )
+        for name, field in (
+            ("prompt_tokens", "prompt_tokens"),
+            ("requests", "requests"),
+            ("wall_clock", "duration"),
+        )
+    }
+    # Bit-identical totals require a usable reading for every compared repeat.
+    identical = 0
+    for observations in series:
+        values = [v["prompt_tokens"] for v in observations]
+        if all(is_usable_measurement(v) for v in values) and len(set(values)) == 1:
+            identical += 1
     return {
         "instances_compared": len(series),
+        "omitted_readings": omitted_readings,
         "instances_bit_identical_prompt_tokens": identical,
         "verdict_flips": flips,
         "prompt_tokens_cv_pct": {
             "median": round(st.median(tok), 2) if tok else None,
             "max": max(tok) if tok else None,
+            "instances": len(tok),
         },
         "requests_cv_pct": {
             "median": round(st.median(req), 2) if req else None,
             "max": max(req) if req else None,
+            "instances": len(req),
         },
         "wall_clock_cv_pct": {
             "median": round(st.median(wall), 2) if wall else None,
             "max": max(wall) if wall else None,
+            "instances": len(wall),
         },
     }
 
@@ -209,7 +237,9 @@ def main():
         "repeats_requested": repeats,
         "repeats_present_by_arm_host": coverage,
         "excluded": "instances whose per-turn token sum disagrees with OpenClaw's "
-        "session aggregate (known upstream turn-row loss)",
+        "session aggregate (known upstream turn-row loss). Per-metric CV uses "
+        "at least two nonnegative finite readings. omitted_readings counts missing "
+        "and invalid readings across the compared repeats.",
         "by_arm": per_arm,
     }
     os.makedirs(os.path.dirname(args.out) or os.curdir, exist_ok=True)
