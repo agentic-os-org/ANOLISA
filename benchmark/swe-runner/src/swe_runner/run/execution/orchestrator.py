@@ -67,13 +67,12 @@ class Orchestrator:
             raise DuplicateInstanceError(f"Duplicate instance IDs in selected batch: {', '.join(duplicate_ids)}")
 
         output_store = RunOutputStore(output_dir)
-        if not self._redo:
-            attempted = output_store.load_attempted_instance_ids()
-            if attempted:
-                skipped = [i for i in instances if i.instance_id in attempted]
-                instances = [i for i in instances if i.instance_id not in attempted]
-                if skipped:
-                    logger.info("SKIP_ATTEMPTED instance=global skipped=%s", len(skipped))
+        attempted = output_store.load_attempted_instance_ids(agent_name=self._agent.name)
+        if not self._redo and attempted:
+            skipped = [i for i in instances if i.instance_id in attempted]
+            instances = [i for i in instances if i.instance_id not in attempted]
+            if skipped:
+                logger.info("SKIP_ATTEMPTED instance=global skipped=%s", len(skipped))
 
         if not instances:
             return []

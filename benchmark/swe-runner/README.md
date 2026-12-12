@@ -211,6 +211,11 @@ IDs absent from the selected dataset do not match any instance.
 
 ### Resume and Rerun
 
+Use a separate `--output` directory for each agent. If existing run metadata,
+predictions, results or input manifests identify a different agent, the runner
+stops before opening the run log, even with `--redo`. Older results without
+agent information still count as attempts by instance ID.
+
 By default, runner checks `<output>/run/results/*.json` and skips instances that
 already have result files. Use `--redo` to force a rerun:
 
