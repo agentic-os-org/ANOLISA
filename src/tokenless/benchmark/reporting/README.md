@@ -44,6 +44,14 @@ symlink and hard-link aliases, before any write.
 | L3 | `report.json` with scenarios and optional sibling `lifecycle.json` | Source-document fingerprints keep different runs separate. Lifecycle supplies actual input/output identity and mode. Only confirmed non-empty string entry arrays count as applicable; gap rows retain token counts but no efficacy, fact or model scores. Without lifecycle, model scores cannot be bound. Shared reference timing is labelled. |
 | L4 | Root containing `out/repeat-N/arm-X`, optional `eval/`; or collected host directories with that layout | Selection, prediction digest and matching scoring evidence determine solved counts. Missing recorded run identity is explicit: metadata-byte hashes identify an input window, not a stable production run; cumulative metadata and duplicate observations remain visible. Invalid recorded IDs are refused. Missing scoring stays unscored; completed zero-prediction tasks stay in the denominator. |
 
+For L2 rows with `input_ref` or `output_ref`, omit the corresponding inline
+field or set it to `null` to use only the referenced text. Any other inline
+value must be a string identical to the stored text. An empty string matches
+only empty stored text. On a mismatch the Python reader exits with status 2
+before writing either report and identifies the zero-based row and field.
+The separate Rust L1 shared-evidence reader uses the referenced input without
+comparing a redundant inline value.
+
 The reporting PR works independently against the current aggregate producers;
 row-based formats are optional and require the version of the producer that
 emits them. No unpublished branch or external converter is required for

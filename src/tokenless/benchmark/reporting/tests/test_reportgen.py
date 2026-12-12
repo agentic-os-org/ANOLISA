@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from reportgen import ReportError, Row
-from reportgen.__main__ import generate, parser
+from reportgen.__main__ import generate, main, parser
 from reportgen.loaders import l1, l2, l3
 from reportgen.model import combine, digest
 from reportgen.privacy import check_output
@@ -219,7 +219,8 @@ def test_l4_cumulative_metadata_keeps_identity_limits_visible(tmp_path):
     assert "多次运行" in text and "派生" in text and "运行标识未记录" in text
 
 
-def test_l2_schema2_text_store_is_bound_to_its_hashes(tmp_path):
+@pytest.mark.parametrize("inline", ["absent", "null", "matching"])
+def test_l2_schema2_text_store_is_bound_to_its_hashes(tmp_path, inline):
     path = data(tmp_path)["l2"]
     doc = json.loads(path.read_text())
     raw = doc["rows"][0]["row"]
@@ -230,13 +231,61 @@ def test_l2_schema2_text_store_is_bound_to_its_hashes(tmp_path):
         key = digest(text)
         doc["text_store"][key] = text
         raw[field + "_ref"] = key
+        if inline != "absent":
+            raw[field] = text if inline == "matching" else None
     save(path, doc)
     row = l2(path)[0]
     assert row.input_hash == digest("original")
+    assert row.output_hash == digest("short")
     doc["text_store"][raw["input_ref"]] = "wrong bytes"
     save(path, doc)
     with pytest.raises(ReportError, match="指纹"):
         l2(path)
+
+
+def test_l2_matching_empty_inline_text_is_valid(tmp_path):
+    path = data(tmp_path)["l2"]
+    doc = json.loads(path.read_text())
+    raw = doc["rows"][0]["row"]
+    raw.update(output="", output_ref=digest(""), tokens_after=0)
+    doc.update(schema_version=2, text_store={digest(""): ""})
+    save(path, doc)
+    assert l2(path)[0].output_hash == digest("")
+
+
+@pytest.mark.parametrize("field", ["input", "output"])
+@pytest.mark.parametrize(
+    "inline", ["private-inline-text", "", 0, False, ["private-list"], {"text": "private-object"}]
+)
+def test_l2_rejects_conflicting_inline_and_referenced_text(tmp_path, capsys, field, inline):
+    path = data(tmp_path)["l2"]
+    doc = json.loads(path.read_text())
+    doc["rows"].append(json.loads(json.dumps(doc["rows"][0])))
+    raw = doc["rows"][1]["row"]
+    raw["sample_id"] = "private-bad-row"
+    stored = "private-stored-text"
+    reference = digest(stored)
+    doc.update(schema_version=2, text_store={reference: stored})
+    raw[field + "_ref"] = reference
+    raw["payload_hash" if field == "input" else "output_hash"] = reference
+    raw[field] = inline
+    save(path, doc)
+
+    output = tmp_path / "reports"
+    assert main(["--l2", str(path), "--out", str(output)]) == 2
+    error = capsys.readouterr().err
+    assert "L2 行 1" in error and field in error and "不一致" in error
+    for value in (
+        stored,
+        "private-inline-text",
+        "private-list",
+        "private-object",
+        "private-bad-row",
+        reference,
+        str(path),
+    ):
+        assert value not in error
+    assert not output.exists()
 
 
 def test_group_labels_expose_dataset_and_tokenizer_without_raw_names(tmp_path):

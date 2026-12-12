@@ -111,15 +111,18 @@ def legacy_l2(doc):
     return rows
 
 
-def resolve_text(doc, raw, field):
+def resolve_text(doc, raw, field, index):
     reference = raw.get(f"{field}_ref")
     if reference is None:
         return raw.get(field)
     if not isinstance(reference, str) or not isinstance(doc.get("text_store"), dict):
-        raise ReportError(f"L2 text_store 的 {field} 引用无效")
+        raise ReportError(f"L2 行 {index} 的 {field} 引用无效")
     text = doc["text_store"].get(reference)
     if not isinstance(text, str) or digest(text) != reference:
-        raise ReportError(f"L2 text_store 的 {field} 引用或指纹无效")
+        raise ReportError(f"L2 行 {index} 的 {field} 引用或指纹无效")
+    inline = raw.get(field)
+    if inline is not None and inline != text:
+        raise ReportError(f"L2 行 {index} 的 {field} 引用与行内正文不一致")
     return text
 
 
@@ -211,8 +214,10 @@ def l2(path):
             text_field(entry.get("category"), "l2", index, "category", "unknown"),
             count(raw.get("tokens_before")),
             count(raw.get("tokens_after")),
-            input_hash=fingerprint(raw.get("payload_hash"), resolve_text(doc, raw, "input")),
-            output_hash=fingerprint(raw.get("output_hash"), resolve_text(doc, raw, "output")),
+            input_hash=fingerprint(raw.get("payload_hash"), resolve_text(doc, raw, "input", index)),
+            output_hash=fingerprint(
+                raw.get("output_hash"), resolve_text(doc, raw, "output", index)
+            ),
             tokenizer="o200k_base",
             disposition=post.get("disposition", "unknown"),
             recovery=post.get("recoverability", "unknown"),
