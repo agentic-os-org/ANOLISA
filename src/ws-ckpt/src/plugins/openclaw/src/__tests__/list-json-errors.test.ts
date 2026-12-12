@@ -73,3 +73,31 @@ it("does not erase the cache when a successful rollback's refresh is malformed",
   expect((await manager.rollback("snapshot-a")).success).toBe(true);
   expect(manager.getStore().getAll()[0].snapshot).toBe("snapshot-a");
 });
+
+it("keeps unknown dates stable after dated snapshots across refreshes", async () => {
+  executor.list.mockResolvedValue(ok(JSON.stringify([
+    { snapshot: "missing", detail: "summary" },
+    { id: "old", createdAt: "2020-01-01T00:00:00Z" },
+    { snapshot: "invalid", meta: { created_at: "bad-date" } },
+    ...good,
+    { id: "numeric", created_at: 1 },
+  ])));
+  const expected = [
+    ["snapshot-a", "2026-10-05T00:00:00Z"],
+    ["old", "2020-01-01T00:00:00Z"],
+    ["missing", "unknown"],
+    ["invalid", "unknown"],
+    ["numeric", "unknown"],
+  ];
+  vi.useFakeTimers();
+  try {
+    for (const year of [2027, 2028]) {
+      vi.setSystemTime(new Date(Date.UTC(year, 0, 1)));
+      const entries = await manager.listCheckpoints();
+      expect(entries.map((e) => [e.snapshot, e.createdAt])).toEqual(expected);
+      expect((await handleListCheckpoints()).text).toMatch(/missing +unknown/);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});

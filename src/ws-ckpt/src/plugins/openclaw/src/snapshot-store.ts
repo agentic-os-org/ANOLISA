@@ -8,6 +8,15 @@
 
 import type { SnapshotInfo } from "./types.js";
 
+/** Preserve CLI order among snapshots with unknown creation times. */
+export function newestFirst(a: SnapshotInfo, b: SnapshotInfo): number {
+  const left = Date.parse(a.createdAt);
+  const right = Date.parse(b.createdAt);
+  if (Number.isNaN(left)) return Number.isNaN(right) ? 0 : 1;
+  if (Number.isNaN(right)) return -1;
+  return right - left;
+}
+
 /**
  * In-memory snapshot store.
  *
@@ -31,9 +40,7 @@ export class SnapshotStore {
    * Return all cached snapshots, sorted newest-first by createdAt.
    */
   public getAll(): SnapshotInfo[] {
-    return [...this.snapshots].sort(
-      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-    );
+    return [...this.snapshots].sort(newestFirst);
   }
 
   /**
