@@ -336,8 +336,10 @@ exclusive-create behavior and their destination parent's default ACL and group.
 
 Replacement requires readable/writable destination and metadata directories on
 the same filesystem, Linux procfs, and enough free space for the complete new
-content. Temporary files stay under `.anolisa/`, outside ordinary listings,
-searches, Git history and snapshots. File mode, POSIX access ACLs and `user.*`
+content. Temporary files staged under `.anolisa/` stay outside ordinary
+listings, searches, Git history and snapshots. See the mount-open sweep in
+[Configuration](#configuration) for cleanup after an interruption.
+File mode, POSIX access ACLs and `user.*`
 attributes must be preserved; failures abort before replacement. Owner and group
 are preserved when permitted; otherwise a warning records that writer ownership
 or the staging group is retained. Changed ownership can change owner/group-based
@@ -707,6 +709,16 @@ archives, archives without a sidecar, sidecars without an archive, and hidden
 staging directory contains a full copy of the mount tree, so reclaim is also
 what keeps that failure mode from consuming disk.
 
+The same sweep removes stranded regular `.memory-write-*.tmp` files directly
+under `.anolisa/`, even when `.anolisa/snapshots/` does not exist. A file is
+eligible once its modification time is at least `min_artifact_age_secs` old
+(24 hours by default). This also protects in-flight foreground writes. If a
+write stalls after its last modification for longer than the configured age,
+another process opening the same mount can remove its staging file. Publishing then
+fails and the previous file stays in place. Set `enabled = false` in
+`[memory.snapshot_reclaim]` to disable the mount-open sweep, including this
+temporary-file cleanup.
+
 The sweep also repairs a truncated or unparseable sidecar when its archive is
 structurally valid — a full gzip stream whose entries all pass the same
 pre-extraction checks `restore` applies (only regular files and directories;
@@ -772,7 +784,7 @@ Every config key has a matching `MEMORY_*` env var. Priority: **env > config.tom
 | `MEMORY_MAX_EPISODES` | max episodes per session | 10 |
 | `MEMORY_CONFLICT_DETECTION` | conflict detection | true |
 | `MEMORY_CONFLICT_THRESHOLD` | BM25 conflict threshold | -2.0 |
-| `MEMORY_SNAPSHOT_RECLAIM_ENABLED` | reclaim orphaned snapshot artefacts at mount open | true |
+| `MEMORY_SNAPSHOT_RECLAIM_ENABLED` | enable mount-open cleanup of snapshot artefacts and stranded atomic-write temporary files | true |
 | `MEMORY_SNAPSHOT_RECLAIM_MIN_AGE` | minimum artefact age (seconds) before removal; values below the 60 s floor are ignored with a warning (a TOML value below 60 fails startup instead) | 86400 |
 
 Data storage: `~/.anolisa/memory/<namespace>/`.
