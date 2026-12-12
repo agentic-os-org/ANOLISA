@@ -148,8 +148,8 @@ def _post_process_prose(segment, re_mod):
     while '\n\n\n\n' in segment:
         segment = segment.replace('\n\n\n\n', '\n\n\n')
 
-    # 4. 确保列表项之间没有多余空行
-    segment = re_mod.sub(r'\n\n(- |\* |\d+\. )', r'\n\1', segment)
+    # Only an ordered list starting at 1 can interrupt a paragraph.
+    segment = re_mod.sub(r'\n\n(- |\* |1\. )', r'\n\1', segment)
 
     # 5. 修复 Markdown 链接文本末尾多余空格（不改普通方括号或行内代码）
     spans = iter(_inline_code_spans(segment))

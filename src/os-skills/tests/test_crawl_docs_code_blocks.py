@@ -48,6 +48,36 @@ class TestCrawlDocsCodeBlocksAndBrackets(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.crawl_docs = _load_crawl_docs()
 
+    def test_numbered_list_after_paragraph(self) -> None:
+        for start in (3, 10):
+            with self.subTest(start=start):
+                doc = f"Continue here.\n\n{start}. Install"
+                self.assertEqual(self.crawl_docs.post_process_markdown(doc), doc)
+
+    def test_html_list_start_survives_commonmark(self) -> None:
+        try:
+            for package in ('markdownify', 'requests', 'bs4'):
+                importlib.import_module(package)
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("Requires crawler dependencies and markdown-it-py")
+
+        crawler = _load_crawl_docs()
+        for start in (1, 3, 10):
+            with self.subTest(start=start):
+                html = (
+                    '<div class="markdown-body"><p>Continue here.</p>'
+                    f'<ol start="{start}"><li>Install</li><li>Run</li></ol>'
+                    "<ul><li>Check</li></ul></div>"
+                )
+                content = crawler.extract_markdown(html, "/guide")["content"]
+                tokens = MarkdownIt().parse(content)
+                lists = [t for t in tokens if t.type == "ordered_list_open"]
+                self.assertEqual(len(lists), 1)
+                self.assertEqual(lists[0].attrGet("start") or 1, start)
+                self.assertIn("bullet_list_open", [t.type for t in tokens])
+
+
     def test_fenced_shell_and_json_brackets_and_spacing_stay_intact(self) -> None:
         doc = (
             "## **示例**\n\n"
