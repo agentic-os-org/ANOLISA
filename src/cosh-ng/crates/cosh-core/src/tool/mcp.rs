@@ -2,6 +2,8 @@
 
 mod http;
 mod oauth;
+#[cfg(test)]
+mod stdio_tests;
 pub(crate) mod trust;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1308,6 +1310,8 @@ struct StdioConnection {
     child: tokio::process::Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    // Consumed bytes must outlive a cancelled request waiting for the rest of a frame.
+    pending_line: Vec<u8>,
     next_request_id: u64,
     workspace_root: std::path::PathBuf,
 }
@@ -1362,6 +1366,7 @@ impl StdioConnection {
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            pending_line: Vec::new(),
             next_request_id: 1,
             workspace_root,
         })
@@ -1416,8 +1421,6 @@ impl StdioConnection {
     /// Reads one newline-delimited MCP message without allowing a server to grow memory without
     /// bound before JSON parsing begins.
     async fn read_message(&mut self) -> Result<Option<Vec<u8>>, String> {
-        let mut line = Vec::new();
-
         loop {
             let (consumed, has_newline) = {
                 let buffer = self
@@ -1426,10 +1429,10 @@ impl StdioConnection {
                     .await
                     .map_err(|error| format!("failed to read MCP response: {error}"))?;
                 if buffer.is_empty() {
-                    return if line.is_empty() {
+                    return if self.pending_line.is_empty() {
                         Ok(None)
                     } else {
-                        Ok(Some(line))
+                        Ok(Some(std::mem::take(&mut self.pending_line)))
                     };
                 }
 
@@ -1437,18 +1440,18 @@ impl StdioConnection {
                     .iter()
                     .position(|byte| *byte == b'\n')
                     .map_or(buffer.len(), |position| position + 1);
-                if line.len() + take > MAX_MCP_MESSAGE_BYTES {
+                if self.pending_line.len() + take > MAX_MCP_MESSAGE_BYTES {
                     return Err(format!(
                         "MCP message exceeds maximum size of {MAX_MCP_MESSAGE_BYTES} bytes"
                     ));
                 }
-                line.extend_from_slice(&buffer[..take]);
-                (take, line.last() == Some(&b'\n'))
+                self.pending_line.extend_from_slice(&buffer[..take]);
+                (take, self.pending_line.last() == Some(&b'\n'))
             };
             self.stdout.consume(consumed);
             if has_newline {
-                line.pop();
-                return Ok(Some(line));
+                self.pending_line.pop();
+                return Ok(Some(std::mem::take(&mut self.pending_line)));
             }
         }
     }

@@ -26,6 +26,11 @@ SERVICE_TOKEN = "${FILESYSTEM_MCP_TOKEN}"
 
 `allowed_tools` 可以列出已发现的工具名；省略表示暴露全部工具，设为 `[]` 表示不暴露工具。
 
+`timeout_ms` 限制每次工具请求的等待时间。stdio 请求超时后仍会报告错误，
+但已读取的部分响应会保留，以便将后续响应匹配到正确的请求。Cosh 不会重放
+已超时的操作；重试会改变状态的工具前，请先确认服务端的执行结果。每条 stdio
+消息的大小上限仍为 1 MiB（含换行符），跨超时累计计算。
+
 ## 配置远程 server
 
 Streamable HTTP endpoint 使用 `url`，不使用 `command`：
