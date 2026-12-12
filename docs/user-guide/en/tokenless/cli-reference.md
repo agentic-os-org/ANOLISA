@@ -201,16 +201,14 @@ and follow mode. If a recognized call appears in a pipeline or compound command,
 bypasses rewriting. This avoids RTK's `head` → `read --max-lines` structural truncation, which can
 omit function bodies inside the requested line window. Explicit `rtk` commands remain explicit.
 This PreTool rule does not disable eligible PostTool compression; file-read policy is unchanged.
-Recognized `grep` and `rg` calls keep all modes native and use only the search compressor in
-PostTool. Disabled search compression, unsupported formats, and no savings preserve the output,
-including with `force_json`.
-
-The same protection covers the complete output of compound commands containing a recognized
-search, including `grep -q needle Cargo.toml && cargo build`: mixed build/test logs currently
-remain unchanged because output boundaries between commands are unavailable. This can produce
-larger results than the previous log-compression route. Tokenless does not truncate these
-results; only host output limits apply. `git grep`, `xargs grep`, and custom wrapper prefixes
-are outside the native grep/rg recognition described here.
+Recognized `grep` and `rg` calls keep all modes native. PostTool preserves all search hits.
+By default, only lossless search path sharing applies to the combined output.
+With `TOKENLESS_MIXED_CONTENT_ENABLED=1` and search path sharing enabled,
+`grep -q needle Cargo.toml && cargo build` can also compress the build log.
+For `grep -n TODO src/a.py && cargo build`, PostTool must first establish a complete
+numbered prefix. Pipelines, ambiguous boundaries and `force_json` keep the default
+search protection. Host output limits still apply. `git grep`, `xargs grep`, and custom
+wrapper prefixes are outside the native grep/rg recognition described here.
 
 Agent-facing `retrieve` authorizes the requested hash against `visible_markers` before reading Stash.
 The standalone `tokenless retrieve` command below is a separate trusted local operations path and
