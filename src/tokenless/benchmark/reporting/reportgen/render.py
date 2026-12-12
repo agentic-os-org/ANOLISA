@@ -11,6 +11,7 @@ from .statistics import describe, independent, percentile, summary
 from .terms import (
     CATEGORIES,
     DISPOSITIONS,
+    L3_ORIGINS,
     MODES,
     OPERATIONS,
     PRODUCTS,
@@ -48,7 +49,10 @@ def mode_name(row):
 
 
 def dataset_name(row):
-    name = anonymous(row.dataset) if row.dataset else "未记录数据集"
+    if row.layer == "l3":
+        name = safe_choice(row.dataset, L3_ORIGINS, "场景来源未记录")
+    else:
+        name = anonymous(row.dataset) if row.dataset else "未记录数据集"
     return name + ("／来源：" + anonymous(row.source_run) if row.source_run else "")
 
 
