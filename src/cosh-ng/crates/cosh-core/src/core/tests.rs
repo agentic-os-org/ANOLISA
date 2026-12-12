@@ -347,6 +347,59 @@ fn sensitive_write_requires_auto_approval_but_preserves_bypass_modes() {
     );
 }
 
+#[test]
+fn save_memory_global_and_sensitive_require_auto_approval() {
+    let global_fact = serde_json::json!({
+        "scope": "global",
+        "fact": "always prefer verbose output"
+    });
+    let sensitive_project_fact = serde_json::json!({
+        "scope": "project",
+        "fact": "AWS_ACCESS_KEY_ID=AKIA1234567890ABCDEF"
+    });
+    let ordinary_project_fact = serde_json::json!({
+        "scope": "project",
+        "fact": "prefer cargo nextest"
+    });
+
+    for (mode, expected) in [
+        ("trust", Outcome::Allow),
+        ("auto", Outcome::RequireApproval),
+        ("balanced", Outcome::RequireApproval),
+    ] {
+        let mut config = CoreConfig::default();
+        config.agent.approval_mode = ApprovalMode::from_config(mode);
+        let core = CoshCore::new_legacy(
+            config,
+            Box::new(MockProvider::new(Vec::new())),
+            ToolRegistry::with_defaults_for_test(),
+        );
+        assert_eq!(
+            core.classify_tool("save_memory", &global_fact),
+            expected,
+            "unexpected global save_memory policy in {mode} mode"
+        );
+        assert_eq!(
+            core.classify_tool("save_memory", &sensitive_project_fact),
+            expected,
+            "unexpected sensitive save_memory policy in {mode} mode"
+        );
+    }
+
+    let mut config = CoreConfig::default();
+    config.agent.approval_mode = ApprovalMode::Auto;
+    let core = CoshCore::new_legacy(
+        config,
+        Box::new(MockProvider::new(Vec::new())),
+        ToolRegistry::with_defaults_for_test(),
+    );
+    assert_eq!(
+        core.classify_tool("save_memory", &ordinary_project_fact),
+        Outcome::Allow,
+        "ordinary project save_memory remains allowed in auto mode"
+    );
+}
+
 #[tokio::test]
 async fn sensitive_write_audit_uses_generic_execution_path() {
     let dir = tempfile::tempdir().unwrap();

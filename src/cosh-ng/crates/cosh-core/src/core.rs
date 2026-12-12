@@ -53,11 +53,23 @@ use self::public::{PublicHeadlessRuntime, PublicTerminalReason};
 mod trial_integration_tests;
 
 fn is_sensitive_write(tool_name: &str, params: &serde_json::Value) -> bool {
-    tool_name == "write_file"
-        && params
+    match tool_name {
+        "write_file" => params
             .get("content")
             .and_then(serde_json::Value::as_str)
-            .is_some_and(crate::redaction::contains_sensitive_text)
+            .is_some_and(crate::redaction::contains_sensitive_text),
+        "save_memory" => {
+            params
+                .get("scope")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|scope| scope == "global")
+                || params
+                    .get("fact")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(crate::redaction::contains_sensitive_text)
+        }
+        _ => false,
+    }
 }
 
 /// Typed terminal state for one user-request loop.
