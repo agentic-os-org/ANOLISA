@@ -32,6 +32,8 @@ const cleanupUnconfirmed = (cause) =>
   new AwError("source_cleanup_unconfirmed", { cause });
 
 function wireCapabilities(hooks, targets, onApprovalRequested) {
+  // Function arguments do not establish the final bytes or retry boundary.
+  if (hooks["model.before_request"]) throw new AwError("semantic_event_unavailable");
   const base = sourceCapabilities(Object.keys(hooks), {
     onApprovalRequested,
     replaceInput: hooks["tool.before"]?.effects.includes("replace_input"),

@@ -11,6 +11,7 @@ const SUPPORTED_EVENTS = Object.freeze({
   "session.start": ["observe"],
   "turn.stop": ["observe", "block"],
   "session.end": ["observe"],
+  "model.before_request": ["observe", "block"],
   "input.submit": ["observe", "block"],
   "permission.request": ["observe", "block"],
   "tool.before": ["observe", "block"],

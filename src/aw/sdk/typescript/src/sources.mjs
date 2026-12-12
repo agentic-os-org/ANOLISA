@@ -1,5 +1,5 @@
 /** Framework-free language-level Hook Source runtime over aw-hook-source/v1. */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Admission } from "./admission.mjs";
 import { Instance } from "./client.mjs";
 import {
@@ -160,6 +160,24 @@ export class SourceSession {
 
   async sessionStart(options = {}) {
     return this._lifecycle("session.start", {}, options);
+  }
+
+  async beforeModelRequest({ requestId, attempt, model, api, body, turnId, sessionId, signal }) {
+    // Strings are immutable across the await. The sender must reuse the same UTF-8 body.
+    if (typeof body !== "string" || !Number.isSafeInteger(attempt) || attempt < 1 ||
+        !["responses", "chat-completions", "anthropic-messages"].includes(api))
+      throw new AwError("invalid_model_request");
+    const fields = {
+      model_request: {
+        request_id: validateIdentity(requestId),
+        attempt,
+        model: validateIdentity(model),
+        api,
+        body_sha256: createHash("sha256").update(body).digest("hex"),
+      },
+    };
+    if (turnId !== undefined) fields.turn_id = validateIdentity(turnId);
+    return this._lifecycle("model.before_request", fields, { sessionId, signal });
   }
 
   async turnStop(turnId, reason, { attemptId, sessionId, signal } = {}) {
