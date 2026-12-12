@@ -188,7 +188,15 @@ fn tool_response_has_error(map: &serde_json::Map<String, serde_json::Value>) -> 
     }
 
     for key in ["response", "output"] {
-        if let Some(serde_json::Value::Object(child)) = map.get(key) {
+        let parsed;
+        let child = match map.get(key) {
+            Some(serde_json::Value::String(raw)) => {
+                parsed = serde_json::from_str::<serde_json::Value>(raw).ok();
+                parsed.as_ref()
+            }
+            other => other,
+        };
+        if let Some(serde_json::Value::Object(child)) = child {
             if declared_failure(child).is_none()
                 && child.get("error").is_some_and(is_populated_error_value)
             {
@@ -550,6 +558,11 @@ mod tests {
             ),
             (json!({"error": null, "content": "12 rows returned"}), false),
             (json!({"error": {"message": "file locked"}}), true),
+            (json!(r#"{"error":{"message":"file locked"}}"#), true),
+            (json!(r#"{"success":true,"error":"file locked"}"#), false),
+            (json!(r#"{"error":{}}"#), false),
+            (json!(r#"{"data":{"error":"file locked"}}"#), false),
+            (json!("error counter reset"), false),
             (
                 json!({"is_error": true, "content": "12 rows returned"}),
                 true,
