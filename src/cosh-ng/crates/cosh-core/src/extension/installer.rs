@@ -23,7 +23,7 @@ use super::EXTENSION_CONFIG_FILENAME;
 
 const OPERATION_SCHEMA_VERSION: u32 = 1;
 const INSTALLATION_SCHEMA_VERSION: u32 = 1;
-const STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const OPERATION_TTL_MINUTES: i64 = 30;
 const CONSENT_POLICY_VERSION: u32 = 1;
 
@@ -521,7 +521,13 @@ mod tests {
         installer
             .commit(&preflight.operation_id, &preflight.capability_fingerprint)
             .unwrap();
-        state::set_enabled("example.keep", false, Some(&state_dir)).unwrap();
+        state::set_enabled(
+            "example.keep",
+            false,
+            Some(&state_dir),
+            &installer.store.lock(STORE_LOCK_TIMEOUT).unwrap(),
+        )
+        .unwrap();
         let before = state::load(Some(&state_dir)).unwrap().state;
 
         let pending = installer.uninstall_pending("example.keep").unwrap();
@@ -565,7 +571,13 @@ mod tests {
         let installer =
             ExtensionInstaller::new(temporary.path().join("extensions"), state_dir.clone());
         let pending = installer.begin_state_mutation().unwrap();
-        state::set_enabled("example.state", false, Some(&state_dir)).unwrap();
+        state::set_enabled(
+            "example.state",
+            false,
+            Some(&state_dir),
+            pending.store_lock(),
+        )
+        .unwrap();
         assert!(state::load(Some(&state_dir))
             .unwrap()
             .state
@@ -677,7 +689,13 @@ mod tests {
         let installed_at = read_installation_metadata(&installer.store.installation("example.git"))
             .unwrap()
             .installed_at;
-        state::set_enabled("example.git", false, Some(&state_dir)).unwrap();
+        state::set_enabled(
+            "example.git",
+            false,
+            Some(&state_dir),
+            &installer.store.lock(STORE_LOCK_TIMEOUT).unwrap(),
+        )
+        .unwrap();
 
         let unchanged = installer.preflight_update("example.git").unwrap();
         assert!(!unchanged.changed);
@@ -837,7 +855,13 @@ mod tests {
         installer
             .commit(&preflight.operation_id, &preflight.capability_fingerprint)
             .unwrap();
-        state::set_enabled("example.ops", false, Some(&state_dir)).unwrap();
+        state::set_enabled(
+            "example.ops",
+            false,
+            Some(&state_dir),
+            &installer.store.lock(STORE_LOCK_TIMEOUT).unwrap(),
+        )
+        .unwrap();
         installer.uninstall("example.ops").unwrap();
         let loaded = state::load(Some(&state_dir)).unwrap();
         assert!(loaded.state.disabled.contains("example.ops"));
