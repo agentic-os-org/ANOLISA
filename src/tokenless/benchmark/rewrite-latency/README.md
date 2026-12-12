@@ -20,6 +20,14 @@ unresolvable path produces an argument error before timing begins. Use
 `--variant before=.` to select the current directory explicitly.
 An unresolvable `--cwd` also produces an argument error before timing.
 
+Before timing, the script creates missing parent directories for `--output`.
+The script exits with an argument error (exit 2) if the destination is a
+directory, an existing file is unwritable, or the parent is inaccessible
+or unwritable. A later write failure exits with status 1. The script resolves
+symlinks and replaces the target only after writing a complete temporary
+file in the same directory. If sampling or writing fails, it tries to remove
+newly created empty directories. Other hard links keep the previous contents.
+
 For a source comparison, build each revision with the same Rust toolchain,
 release profile and target. Stage each binary alongside its matching adapter
 resources; the shared hooks must be copied, not left linked to the working tree:
