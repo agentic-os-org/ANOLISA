@@ -226,6 +226,7 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
     for cell in out:
         name = cell["host"]
         slot = name.split("-", 1)[0]
+        # Keep numbered slots in sync with analyze_runs and analyze_reproducibility.
         if re.fullmatch(r"host[0-9]+", slot):
             machines[slot].add(name)
             cell["host"] = slot
