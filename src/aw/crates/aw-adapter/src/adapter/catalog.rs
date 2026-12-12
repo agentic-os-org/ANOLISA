@@ -318,7 +318,7 @@ const POLICIES: &[AdapterPolicy] = &[
             provider_name: "exec",
             input_pointer: "/command",
         }],
-        result_pointers: &["/content/0/text"],
+        result_pointers: &["", "/content/0/text", "/details/aggregated"],
         allow_target_tools: false,
     },
     AdapterPolicy {

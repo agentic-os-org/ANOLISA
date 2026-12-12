@@ -36,6 +36,18 @@ pub(crate) fn policy_name(name: &str) -> String {
     }
 }
 
+pub(crate) const EXEC_TEXT_PATHS: [&str; 2] = ["/content/0/text", "/details/aggregated"];
+
+pub(crate) fn mirrored_exec(native: &Value) -> bool {
+    let event = &native["event"];
+    let result = &event["result"];
+    result["details"]["aggregated"].is_string()
+        && result["details"]["aggregated"] == result["content"][0]["text"]
+        && event["toolName"]
+            .as_str()
+            .is_some_and(|name| policy_name(name) == "exec")
+}
+
 pub(crate) struct OpenClaw;
 
 struct Prepared {

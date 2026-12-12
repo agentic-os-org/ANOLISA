@@ -337,6 +337,80 @@ fn qoder_sdk_read_projects_and_replaces_only_its_native_text_slot() {
 }
 
 #[test]
+fn paired_projections_match_the_selected_slot_and_short_policy_inventory() {
+    let inventory: Value =
+        serde_json::from_str(include_str!("../../../../tests/short-config-matrix.json")).unwrap();
+    let content = json!([{"type":"text","text":"output"}]);
+    let openclaw = json!({"event":{"toolName":"exec","result":{"content":content,
+        "details":{"aggregated":"output"}}}});
+    let pi = json!({"tool_response":{"content":content,"isError":false,
+        "structuredContent":{"output":"output"}}});
+    let deepseek = json!({"aw_result_gate":true,"nested":false,"tool_call":{"name":"bash"},
+        "tool_response":{"content":content,"isError":false,
+            "value":{"kind":"foreground","stdout":{"text":"output"}}}});
+    for (adapter, native) in [
+        ("openclaw", openclaw),
+        ("pi", pi),
+        ("deepseek-harness", deepseek),
+    ] {
+        let value = decoded_result(adapter, &native);
+        let (pointer, _) = text_slot(adapter, &native, &value).unwrap();
+        let projection = project(adapter, &native).unwrap();
+        let paths = &projection["text_paths"];
+        assert_eq!(paths[0], pointer, "{adapter}");
+        assert_eq!(
+            inventory["adapters"][adapter]["compression"]["paired_result_pointers"],
+            json!([paths]),
+            "{adapter}"
+        );
+    }
+}
+
+#[test]
+fn openclaw_replaces_a_plain_string_as_a_whole() {
+    let native = json!({"event":{"toolName":"custom","result":"original"}});
+    let projection = project("openclaw", &native).unwrap();
+    assert_eq!(projection["text"], "original");
+    assert!(projection.get("text_paths").is_none());
+    let output = reply("openclaw", &native, "safe").unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({"aw_replacement":"safe"})
+    );
+}
+
+#[test]
+fn openclaw_pairs_only_matching_exec_output() {
+    for (tool, aggregated, paired) in [
+        ("exec", "original", true),
+        ("Bash", "original", true),
+        ("exec", "different", false),
+        ("custom", "original", false),
+    ] {
+        let result = json!({"content":[{"type":"text","text":"original"}],
+            "details":{"status":"completed","exitCode":0,"aggregated":aggregated,"cwd":"/work"}});
+        let native = json!({"event":{"toolName":tool,"result":result}});
+        let projection = project("openclaw", &native).unwrap();
+        let mut expected = result;
+        expected["content"][0]["text"] = json!("safe");
+        if paired {
+            assert_eq!(
+                projection["text_paths"],
+                json!(["/content/0/text", "/details/aggregated"])
+            );
+            expected["details"]["aggregated"] = json!("safe");
+        } else {
+            assert!(projection.get("text_paths").is_none());
+        }
+        let output = reply("openclaw", &native, "safe").unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()["aw_replacement"],
+            expected
+        );
+    }
+}
+
+#[test]
 fn openclaw_details_failures_are_not_projected_as_success() {
     for details in [
         json!({"exitCode":127}),

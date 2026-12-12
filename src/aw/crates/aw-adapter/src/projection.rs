@@ -1,7 +1,10 @@
 //! Project one model-visible text slot and preserve its native envelope on replacement.
 
 use super::{adapter::HookOutput, Exit, Result};
-use crate::completion::codex_result_status;
+use crate::{
+    adapters::{deepseek, openclaw, pi},
+    completion::codex_result_status,
+};
 use serde_json::{json, Value};
 
 /// Add the bounded evaluation projection to a normalized post-tool callback.
@@ -73,7 +76,7 @@ fn text_slot<'a>(
 }
 
 // Only one text block is replaceable: media and multiple blocks retain their
-// native structure and ordering. Qoder/Hermes also expose whole string slots.
+// native structure and ordering.
 fn candidate_text_slot<'a>(
     adapter: &str,
     native: &Value,
@@ -227,9 +230,19 @@ pub(crate) fn openclaw_result_failed(value: &Value) -> bool {
         || details["exitCode"].as_f64().is_some_and(|code| code != 0.0)
 }
 
+// Projection and native adoption must agree on which copies form one slot.
+fn paired_text_paths(adapter: &str, native: &Value) -> Option<&'static [&'static str]> {
+    match adapter {
+        "deepseek-harness" if deepseek::mirrored_stdout(native) => Some(&deepseek::BASH_TEXT_PATHS),
+        "pi" if pi::paired_output(&native["tool_response"]) => Some(&pi::TEXT_PATHS),
+        "openclaw" if openclaw::mirrored_exec(native) => Some(&openclaw::EXEC_TEXT_PATHS),
+        _ => None,
+    }
+}
+
 /// Select the supported native text slot without modifying its envelope.
 pub fn project(adapter: &str, native: &Value) -> Option<Value> {
-    if adapter == "deepseek-harness" && !crate::adapters::deepseek::replaceable(native) {
+    if adapter == "deepseek-harness" && !deepseek::replaceable(native) {
         return None;
     }
     if adapter == "claude-sdk" && native.get("aw_source").is_some() {
@@ -288,11 +301,8 @@ pub fn project(adapter: &str, native: &Value) -> Option<Value> {
         return None;
     }
     let mut projection = json!({"text":text, "status":status, "content_origin":origin});
-    if adapter == "deepseek-harness" && crate::adapters::deepseek::mirrored_stdout(native) {
-        projection["text_paths"] = json!(crate::adapters::deepseek::BASH_TEXT_PATHS);
-    }
-    if adapter == "pi" && crate::adapters::pi::paired_output(&value) {
-        projection["text_paths"] = json!(crate::adapters::pi::TEXT_PATHS);
+    if let Some(paths) = paired_text_paths(adapter, native) {
+        projection["text_paths"] = json!(paths);
     }
     if let Some(command) = command {
         projection["command"] = json!(command);
@@ -308,7 +318,7 @@ pub fn reply(adapter: &str, native: &Value, text: &str) -> Result<HookOutput> {
     if adapter == "claude-sdk" && native.get("aw_source").is_some() {
         return crate::adapters::claude_mcp::reply(native, text);
     }
-    if adapter == "deepseek-harness" && !crate::adapters::deepseek::replaceable(native) {
+    if adapter == "deepseek-harness" && !deepseek::replaceable(native) {
         return Err("DeepSeek result has no replaceable single-text success slot".into());
     }
     let mut value = decoded_result(adapter, native);
@@ -317,15 +327,10 @@ pub fn reply(adapter: &str, native: &Value, text: &str) -> Result<HookOutput> {
     }
     let (pointer, _) =
         text_slot(adapter, native, &value).ok_or("native result has no replaceable text slot")?;
-    let pointer = pointer.to_owned();
-    *value
-        .pointer_mut(&pointer)
-        .ok_or("native result slot disappeared")? = json!(text);
-    if adapter == "deepseek-harness" && crate::adapters::deepseek::mirrored_stdout(native) {
-        value["value"]["stdout"]["text"] = json!(text);
-    }
-    if adapter == "pi" && crate::adapters::pi::paired_output(&native["tool_response"]) {
-        value["structuredContent"]["output"] = json!(text);
+    for path in paired_text_paths(adapter, native).unwrap_or(&[pointer]) {
+        *value
+            .pointer_mut(path)
+            .ok_or("native result slot disappeared")? = json!(text);
     }
     let response = match adapter {
         "codex" => json!({"continue":false,"reason":text}),

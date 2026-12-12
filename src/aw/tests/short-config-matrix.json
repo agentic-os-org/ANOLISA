@@ -145,7 +145,8 @@
         }
       ],
       "compression": {
-        "result_pointers": ["/content/0/text"],
+        "result_pointers": ["", "/content/0/text", "/details/aggregated"],
+        "paired_result_pointers": [["/content/0/text", "/details/aggregated"]],
         "consumer": "registerAgentToolResultMiddleware result in the OpenClaw Agent/model pipeline",
         "limitations": ["A later middleware needs a final gate when it can replace the AW-reviewed result"]
       },
