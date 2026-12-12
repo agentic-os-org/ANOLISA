@@ -275,6 +275,13 @@ OpenAI `{"function": {...}}` Wrapper、Gemini `{"functionDeclarations": [...]}` 
 或裸 `{name, description, parameters}` 定义。该结构不要传 `--batch`；非函数工具及
 `tools` 之外的字段会原样保留。
 
+如果任一数字在 Schema 解析时无法保留精确值（例如 `18446744073709551617`、
+`1.234567890123456789` 或 `1e-400`），CLI 仅在有 Token 收益时移除格式化空白。
+全部数字和字符串字面量、描述及批次条目都会保留。该规则也适用于 `--no-stash` 和
+dry-run 模式：不暂存描述，实际或预测节省仅来自无损压紧。字符串中的数字文本不会
+触发此检查。Rust/Python 的原始字符串 API `compress_schema` 以 `passthrough` 返回
+完整原始字节，不预测节省。两个入口均无法恢复调用方传入 JSON 前已经丢失的精度。
+
 ```bash
 tokenless compress-schema -f request.json
 ```
