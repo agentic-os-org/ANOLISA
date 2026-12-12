@@ -13,9 +13,10 @@ import unittest
 
 import native_resident as native
 from native_resident_policy import ResidentPolicyTests
+from native_model import ResidentModelTests
 
 
-class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTestCase):
+class NativeResidentServiceTests(ResidentPolicyTests, ResidentModelTests, unittest.IsolatedAsyncioTestCase):
     async def command(self, *args, operation=None):
         process = await asyncio.create_subprocess_exec(
             str(self.binary), *map(str, args), cwd=self.root,
@@ -118,7 +119,8 @@ class NativeResidentServiceTests(ResidentPolicyTests, unittest.IsolatedAsyncioTe
         binding = await self.rpc("bind", target="native", cwd=str(self.root), environment={}, capabilities={
             "adapter": "qwenpaw", "version": "2.2.2.post1", "entrypoint": "app",
             "events": {"tool.before": ["observe", "block"], "tool.after": ["observe", "replace_result"],
-                       "compact.before": ["observe"]},
+                       "compact.before": ["observe"],
+                       "model.before_request": ["observe", "block"]},
             "failure_actions": {"tool.after": ["withhold_result"]},
         })
         self.parent = binding["instance_id"]

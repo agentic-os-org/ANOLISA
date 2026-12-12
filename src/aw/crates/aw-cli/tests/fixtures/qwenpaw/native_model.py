@@ -1,0 +1,283 @@
+"""Real QwenPaw replies through the resident Scope and a local Chat Completions server."""
+
+import asyncio
+from contextlib import aclosing
+from copy import copy, deepcopy
+import gc
+import hashlib
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
+import weakref
+
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from agentscope.agent import ReActConfig
+from agentscope.event import TextBlockDeltaEvent
+from agentscope.message import UserMsg
+from agentscope.tool import Toolkit
+from qwenpaw.agents.model_factory import ProviderManager
+from qwenpaw.app.agent_context import scoped_session_id
+from qwenpaw.config.config import AgentProfileConfig
+from qwenpaw.providers.openai_provider import OpenAIProvider
+from qwenpaw.runtime.builder import AgentBuilder
+from qwenpaw.token_usage.model_wrapper import TokenRecordingModelWrapper
+
+import native_resident_support as native
+from aw_resident_test.aw_submission import SubmissionDenied
+
+
+class ResidentModelTests:
+    async def install_model_policy(self, *, on_error="block"):
+        if not hasattr(self, "document"):
+            await self.enable_policy_reload()
+            await native.PLUGIN.AwPlugin._startup({
+                **self.middleware.root_config, "ready_path": str(self.root / "ready"),
+                "ready_token": "prewarm",
+            })
+        doc = deepcopy(self.document)
+        step = {"id": "admit", "operation": "check", "provider": "policy",
+                "effects": ["observe", "block"], "on_error": on_error}
+        doc["spec"]["events"] = {"model.before_request": {
+            "enabled": True, "required": True, "steps": [step, dict(step, id="second")],
+        }}
+        await self.update_policy(doc)
+
+    async def make_provider(self, *names):
+        self.received = []
+
+        async def receive(request):
+            body = await request.read()
+            value = json.loads(body)
+            self.received.append(hashlib.sha256(body).hexdigest())
+            if value["model"] == "retry" and len(self.received) == 1:
+                return web.json_response({"error": {"message": "retry"}}, status=500)
+            if value["model"] == "primary":
+                return web.json_response({"error": {"message": "switch"}}, status=400)
+            if value["model"] == "stream" and len(self.received) <= 2:
+                # Return a successful HTTP response, then break the SSE stream
+                # before the first token. Only the native stream consumer retries.
+                response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await response.prepare(request)
+                await response.write(b": started\n\n")
+                request.transport.close()
+                return response
+            chunk = {"id": "chatcmpl-fixture", "model": value["model"], "created": 1,
+                     "object": "chat.completion.chunk", "choices": [
+                         {"index": 0, "delta": {"role": "assistant", "content": "ok"},
+                          "finish_reason": "stop"},
+                     ]}
+            if value["model"] == "backup":
+                chunk["usage"] = {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
+            return web.Response(content_type="text/event-stream",
+                                text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", receive)
+        server = TestServer(app)
+        await server.start_server()
+        self.addAsyncCleanup(server.close)
+        return OpenAIProvider(
+            id="local", name="local", base_url=str(server.make_url("/v1")),
+            api_key="fixture", is_custom=True, enabled=True,
+            models=[{"id": name, "name": name} for name in names],
+        )
+
+    async def factory_model(self, primary, *fallback):
+        provider = await self.make_provider(primary, *fallback)
+        config = AgentProfileConfig(
+            id="default", name="probe",
+            active_model={"provider_id": "local", "model": primary},
+            fallback_models=[{"provider_id": "local", "model": name} for name in fallback],
+            running={"llm_max_retries": 1, "llm_backoff_base": 0.1},
+        )
+        registry = SimpleNamespace(get_provider=lambda _: provider)
+        with patch.object(ProviderManager, "get_instance", return_value=registry):
+            model, _ = AgentBuilder().build_model(config)
+        for route in getattr(model, "_models", [model]):
+            self.addAsyncCleanup(route._inner._model.client.close)
+        return model, config
+
+    async def factory_agent(self, primary, *fallback):
+        model, config = await self.factory_model(primary, *fallback)
+        return self.make_agent(model, config)
+
+    async def make_model(self):
+        provider = await self.make_provider("retry")
+        model = provider.get_chat_model_instance("retry")
+        model.client.max_retries = 1
+        model.max_retries = 0
+        self.addAsyncCleanup(model.client.close)
+        return model
+
+    def make_agent(self, model, config=None):
+        mw = self.middleware
+        agent = native.QwenPawAgent(
+            name="probe", system_prompt="reply", model=model,
+            toolkit=Toolkit(tools=[]), middlewares=[mw],
+            react_config=ReActConfig(interruption_raise_cancelled_error=True),
+            agent_config=config or AgentProfileConfig(id="default", name="probe"),
+            workspace_dir=self.root, request_context={"session_id": "session"},
+        )
+        agent.state.session_id = "session"
+        native.bind_agent(agent)
+        return agent
+
+    def sends(self):
+        return [json.loads(line) for line in (self.root / "model.jsonl").read_text().splitlines()]
+
+    async def test_model_factory_early_close_releases_agents(self):
+        await self.install_model_policy()
+        model, config = await self.factory_model("allowed", "backup")
+        owner = self.middleware
+
+        async def partial_reply():
+            middleware = native.ResidentMiddleware(owner.root_config, owner.evaluate, owner.context)
+            with patch.object(self, "middleware", middleware):
+                agent = self.make_agent(model, config)
+                async with aclosing(agent.reply_stream(UserMsg("user", "hello"))) as stream:
+                    async for event in stream:
+                        if isinstance(event, TextBlockDeltaEvent):
+                            break
+                    else:
+                        self.fail("expected a streamed text delta")
+                await agent.close()
+                self.assertTrue(middleware.scope.closed)
+                return weakref.ref(agent)
+
+        # Keep the caller and the original fallback chain alive across replies.
+        agents = [await partial_reply() for _ in range(3)]
+        self.assertEqual(len(self.received), 3)
+        self.assertIs(model._active_model, model._models[0])
+        async with asyncio.timeout(3):
+            while any(ref() is not None for ref in agents):
+                await asyncio.sleep(0.02)
+                gc.collect()
+        await self.rpc("release_instance", instance_id=self.parent)
+
+    async def test_model_factory_after_handled_cancellation(self):
+        await self.install_model_policy()
+        agent = await self.factory_agent("allowed")
+        task = asyncio.current_task()
+        task.cancel()
+        try:
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.sleep(0)
+            await agent.reply(UserMsg("user", "next reply"))
+        finally:
+            task.uncancel()
+        first, second = self.sends()
+        self.assertEqual(first, second)
+        self.assertEqual(self.received, [first["model_request"]["body_sha256"]])
+        await self.rpc("release_instance", instance_id=self.parent)
+
+    async def test_model_factory_stream_retry_and_fallback(self):
+        await self.install_model_policy()
+        agent = await self.factory_agent("stream", "backup")
+        with scoped_session_id("factory"):
+            await agent.reply(UserMsg("user", "retry then switch"))
+        usage = TokenRecordingModelWrapper.pop_usage_for_session("factory")
+        self.assertEqual((usage["model_name"], usage["total_tokens"]), ("backup", 6))
+        events = self.sends()
+        self.assertEqual(events[::2], events[1::2])
+        sends = [event["model_request"] for event in events[::2]]
+        self.assertEqual([s["model"] for s in sends], ["stream", "stream", "backup"])
+        self.assertEqual([s["attempt"] for s in sends], [1, 2, 3])
+        self.assertEqual(len({s["request_id"] for s in sends}), 1)
+        self.assertEqual(self.received, [s["body_sha256"] for s in sends])
+        self.assertIs(agent.model._active_model, agent.model._models[0])
+        await self.rpc("release_instance", instance_id=self.parent)
+
+    async def test_model_factory_stream_denial_and_recovery(self):
+        await self.install_model_policy()
+        agent = await self.factory_agent("stream", "denied", "backup")
+        with self.assertRaises(SubmissionDenied):
+            await agent.reply(UserMsg("user", "reject fallback"))
+        sends = [event["model_request"] for event in self.sends()]
+        self.assertEqual([s["model"] for s in sends], ["stream"] * 4 + ["denied"])
+        self.assertEqual([s["attempt"] for s in sends], [1, 1, 2, 2, 3])
+        self.assertEqual(len({s["request_id"] for s in sends}), 1)
+        self.assertEqual(self.received, [sends[0]["body_sha256"], sends[2]["body_sha256"]])
+        self.assertIs(agent.model._active_model, agent.model._models[0])
+        self.assertTrue(self.middleware.scope.closed)
+        await agent.reply(UserMsg("user", "recover"))
+        self.assertNotEqual(sends[0]["request_id"], self.sends()[-1]["model_request"]["request_id"])
+        self.assertEqual(len(self.received), 3)
+        self.assertEqual(self.received[-1], self.sends()[-1]["model_request"]["body_sha256"])
+        await self.rpc("release_instance", instance_id=self.parent)
+
+    async def test_model_retry_fallback_and_recovery(self):
+        await self.install_model_policy()
+        model = await self.make_model()
+        agent = self.make_agent(model)
+        await agent.reply(UserMsg("user", "test"))
+        first, second, third, fourth = self.sends()
+        self.assertEqual((first, third), (second, fourth))
+        for event in (first, third):
+            self.assertEqual(event["native"], {})
+            self.assertEqual(event["session_id"], "session")
+            self.assertEqual(event["agent"]["adapter"], "qwenpaw")
+            self.assertTrue(event["turn_id"])
+        self.assertEqual(first["model_request"]["request_id"], third["model_request"]["request_id"])
+        self.assertEqual([e["model_request"]["attempt"] for e in (first, third)], [1, 2])
+        self.assertEqual(self.received, [e["model_request"]["body_sha256"] for e in (first, third)])
+        model.model = "primary"
+        fallback = copy(model)
+        fallback.model = "denied"
+        agent.model_config.fallback_model = fallback
+        with self.assertRaises(SubmissionDenied):
+            await agent.reply(UserMsg("user", "fallback"))
+        attempts = [event["model_request"] for event in self.sends()[4:]]
+        self.assertEqual([a["model"] for a in attempts], ["primary", "primary", "denied"])
+        self.assertEqual(attempts[0]["request_id"], attempts[-1]["request_id"])
+        self.assertNotEqual(first["model_request"]["request_id"], attempts[0]["request_id"])
+        self.assertEqual(len(self.received), 3)
+        self.assertTrue(self.middleware.scope.closed)
+        model.model = "denied"
+        fallback.model = "allowed"
+        with self.assertRaises(SubmissionDenied):
+            await agent.reply(UserMsg("user", "deny"))
+        self.assertEqual(len(self.sends()), 8)
+        self.assertEqual(len(self.received), 3)
+        model.model = "allowed"
+        async for _ in agent.reply_stream(UserMsg("user", "resume")):
+            pass
+        self.assertEqual(len(self.received), 4)
+        self.assertEqual(self.received[-1], self.sends()[-1]["model_request"]["body_sha256"])
+        self.assertEqual(len(self.sends()), 10)
+
+        await self.update_policy(self.document)
+        model.model = "denied"
+        await agent.reply(UserMsg("user", "without model policy"))
+        self.assertEqual(len(self.received), 5)
+        self.assertEqual(len(self.sends()), 10)
+        self.assertNotIn("_call_model", vars(agent))
+        await self.rpc("release_instance", instance_id=self.parent)
+
+    async def test_model_failure_action_and_cancellation(self):
+        await self.install_model_policy()
+        model = await self.make_model()
+        model.model = "fault"
+        agent = self.make_agent(model)
+        with self.assertRaises(SubmissionDenied):
+            await agent.reply(UserMsg("user", "stop"))
+        self.assertEqual(self.received, [])
+        await self.install_model_policy(on_error="report")
+        await agent.reply(UserMsg("user", "continue"))
+        self.assertEqual(len(self.received), 1)
+        model.model = "wait"
+        pending = asyncio.create_task(agent.reply(UserMsg("user", "cancel")))
+        try:
+            async with asyncio.timeout(5):
+                while not (self.root / "waiting").exists():
+                    await asyncio.sleep(0.01)
+        finally:
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+        self.assertEqual(len(self.received), 1)
+        self.assertEqual([e["model_request"]["model"] for e in self.sends()],
+                         ["fault", "fault", "fault", "wait"])
+        self.assertNotIn("_call_model", vars(agent))
+        self.assertTrue(self.middleware.scope.closed)
+        await self.rpc("release_instance", instance_id=self.parent)

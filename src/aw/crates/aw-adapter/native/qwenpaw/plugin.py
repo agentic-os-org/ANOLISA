@@ -78,7 +78,9 @@ def validate_hooks(config: dict[str, Any]) -> None:
     for hook in config["hooks"]:
         if not isinstance(hook, dict):
             raise ValueError("AW Hook route must be an object")
-        if hook.get("event") not in {"session.start", "input.submit", "tool.before", "tool.after", "turn.stop", "compact.before"}:
+        if hook.get("event") not in {
+            "session.start", "input.submit", "tool.before", "tool.after", "turn.stop", "model.before_request", "compact.before",
+        }:
             raise ValueError("Unsupported AW native event")
         if not isinstance(hook.get("step"), str) or not hook["step"]:
             raise ValueError("AW step must be a nonempty string")
@@ -410,6 +412,8 @@ class AwPlugin:
             if not isinstance(config.get(key), str) or not config[key]:
                 raise ValueError(f"AW plugin configuration requires {key}")
         validate_hooks(config)
+        if not config.get("resident") and any(h["event"] == "model.before_request" for h in config["hooks"]):
+            raise ValueError("AW model checks require resident App replies")
         if config.get("resident"):
             if config.get("reloadable"):
                 raise RuntimeError("AW resident task scopes require a non-reloadable QwenPaw binding")

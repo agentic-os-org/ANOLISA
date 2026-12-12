@@ -100,6 +100,26 @@ QwenPaw 2.1.1b3 的受管启动使用 libc `realpath` 解析插件隔离扫描�
 模块清理与导入隔离仍由 QwenPaw 执行。其他版本沿用原生路径实现。重复安装复用同一
 包装函数；ctypes 或所需 libc 符号不可用时保留原生路径解析，原生解析错误继续向上传播。
 
+## 检查模型请求
+
+使用 `aw run` 启动普通常驻 App，版本为 QwenPaw 2.2.2.post1、AgentScope 2.0.10、
+OpenAI Python 2.33.0 和 HTTPX 0.29.0。主模型和备用模型均需使用 OpenAI Provider 的
+`OpenAIChatModelCompat` 和默认异步客户端。请直接配置 Chat Completions 端点，
+受检请求会禁用自动重定向。
+
+为该 Agent 启用 `model.before_request`。要强制检查，请在事件上设置 `required: true`，
+并为匹配的 Provider 步骤配置 `effects: [observe, block]` 和 `on_error: block`。
+显式拒绝会停止本次发送和后续回退。`on_error: report` 允许在记录 Provider 故障后继续发送。
+
+每次发送都会提供 API、实际模型、请求 ID、尝试序号和序列化请求体的 SHA-256，
+正文保留在原生客户端。QwenPaw 保留原生用量统计、重试和备用模型切换机制。
+首个 Token 到达前发生断流时，每次重试或切换备用模型都会重新检查，保持请求 ID
+并递增尝试序号。停用事件后，下一次回复恢复原生发送。
+
+此入口只覆盖常驻 Agent 经 `_call_model` 发送的主回复请求及其重试和备用模型。
+绕开该路径的压缩摘要、标题生成和独立后台请求，以及 `--reloadable`、SDK 挂载、
+自定义客户端和其他 API 均在覆盖范围外。
+
 ## 分开统计 HTTP 启动与首个受保护操作
 
 分别统计启动到 HTTP、HTTP 到 Agent 就绪，以及首个 Hook 的延迟。HTTP 监听可以早于

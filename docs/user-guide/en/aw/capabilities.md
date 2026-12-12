@@ -50,7 +50,7 @@ remain available for read-only mappings.
 | `pi` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | × |
 | `qoder` | ✓ | ✓ | ✓ | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | ✓ | ✓ | × | × |
 | `qoder-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | × | × |
-| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | × | ✓ | ✓ | × |
+| `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
 
 > `agentscope-factory-approvals` (2.0.6) · `OpenAIChatModel(stream=False), local Toolkit` · `permission.request / ask`, `tool.before / ask`
@@ -139,7 +139,7 @@ Generated from [tests/regression-matrix.json](../../../../src/aw/tests/regressio
 | `pi` | o | o b | o b ri | o rr | × | o | × | × | × | o | o | × | × |
 | `qoder` | o | o b | o b ri | o rr | × | × | × | × | × | × | o | × | × |
 | `qoder-sdk` | o | o b | o b ri | o rr | × | o | × | × | × | × | o | × | × |
-| `qwenpaw` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | × | × |
+| `qwenpaw` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | o b | × |
 | `sdk` | o | o b | o b ri | o rr | × | o | × | × | × | o b | o | o b | × |
 <!-- aw-hook-coverage:end -->
 
@@ -209,7 +209,7 @@ Public Provider Hook status; see the matrix above for effects supported by each 
 | `subagent.stop` | Planned |
 | `turn.stop` | Observe in the lifecycle entries above. Block in Claude Python and explicit SDK integration |
 | `session.end` | Observe in the lifecycle entries above |
-| `model.before_request` | Explicit `sdk/application` senders support `observe` and `block`. Built-in Agent adapters await verification. |
+| `model.before_request` | Explicit `sdk/application` senders and the verified Agent entry points above support `observe` and `block`. |
 | `runtime.observed` | Planned |
 | `runtime.exited` | Planned |
 | `security.violation` | Implemented for pinned DeepSeek Harness 0.2.1-rc.5; experimental for verified OpenClaw 2026.9.5–2026.9.7 Gateway builds with explicit OpenAI-completions; supports observe and block |
@@ -228,6 +228,11 @@ unknown builds or paths reject the required policy. See the
 Qoder SDK 1.0.55/1.0.56 retain only the late-Post counterexample and ordinary
 Hook coverage. The verified 1.0.57 / Worker 1.1.81 foreground legacy profile
 provides final checking on Linux arm64/x64 as described above.
+
+[QwenPaw model checks](../../../developer-guide/en/aw/agents/qwenpaw.md#check-model-requests)
+cover resident App replies on QwenPaw 2.2.2.post1 and AgentScope 2.0.10
+with the default OpenAI Chat Completions client. SDK attachment,
+`--reloadable` and background clients are outside this entry point.
 
 ## Skill checks
 

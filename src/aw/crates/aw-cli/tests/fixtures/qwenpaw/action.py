@@ -14,7 +14,7 @@ if protocol == "provider":
     reply = {"api_version": "aw-provider/v1alpha2", "request_id": request["request_id"], "status": "ok"}
     if request["method"] == "describe":
         reply["operations"] = [
-            {"name": "check", "events": ["tool.before"], "effects": ["observe", "block"]},
+            {"name": "check", "events": ["tool.before", "model.before_request"], "effects": ["observe", "block"]},
             {"name": "compact", "events": ["compact.before"], "effects": ["observe"]},
             {"name": "record", "events": ["tool.after"], "effects": ["observe"]},
         ]
@@ -28,6 +28,17 @@ if protocol == "provider":
         reply["effects"] = [{"type": "block", "reason_code": "fixture_denial", "text": event["tool"]["input"].get("reason", "security policy denied the tool")}] if (
             event["name"] == "tool.before" and event["tool"]["input"]["deny"]
         ) else []
+        if event["name"] == "model.before_request":
+            with (root / "model.jsonl").open("a") as output:
+                print(json.dumps(event), file=output)
+            model = event["model_request"]["model"]
+            if model == "denied":
+                reply["effects"] = [{"type": "block", "reason_code": "policy_denied"}]
+            if model == "fault":
+                raise SystemExit(1)
+            if model == "wait":
+                (root / "waiting").touch()
+                time.sleep(0.5)
     print(json.dumps(reply))
 else:
     if label == "environment":

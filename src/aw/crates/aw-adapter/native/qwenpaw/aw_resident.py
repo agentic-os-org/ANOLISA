@@ -19,7 +19,7 @@ from agentscope.tool import ToolResponse, _toolkit
 
 from .aw_private import clear_execution, current_execution, public_execution, validate_execution
 from .aw_scope import Scope
-from .aw_submission import SubmissionDenied, check_submission, observe_compaction, observe_turn_stop
+from .aw_submission import SubmissionDenied, check_submission, model_boundary, observe_compaction, observe_turn_stop
 from .aw_skill import skill_context
 from .plugin import enforces_tool, final_chunk, holds_output, unavailable_tool, withheld_response
 
@@ -345,16 +345,17 @@ class ResidentMiddleware(MiddlewareBase):
             )
             await check_submission(self, input_kwargs)
             self.check()
-            stream = next_handler(**input_kwargs)
-            while True:
-                self.reply_task = asyncio.current_task()
-                try:
-                    value = await anext(stream)
-                except StopAsyncIteration:
-                    break
-                self.check()
-                await observe_turn_stop(self, value)
-                yield value
+            with model_boundary(self):
+                stream = next_handler(**input_kwargs)
+                while True:
+                    self.reply_task = asyncio.current_task()
+                    try:
+                        value = await anext(stream)
+                    except StopAsyncIteration:
+                        break
+                    self.check()
+                    await observe_turn_stop(self, value)
+                    yield value
         except SubmissionDenied:
             raise
         except BaseException:

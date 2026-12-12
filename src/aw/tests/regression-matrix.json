@@ -129,6 +129,10 @@
       "target": "aw-cli/test/launcher",
       "test": "hermes_trust::signals::hermes_probes_and_install_writers_cancel_and_reap_on_signals"
     },
+    "qwenpaw-model-attempts": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::qwenpaw::tests::model_requests_use_the_resident_decision_dialect"
+    },
     "qwenpaw-lifecycle": {
       "target": "aw-cli/test/qwenpaw",
       "test": "app_exit_before_readiness_releases_instance_and_owned_files"
@@ -2075,6 +2079,10 @@
           "observe": [
             "qwenpaw-compact"
           ]
+        },
+        "model.before_request": {
+          "observe": ["qwenpaw-model-attempts"],
+          "block": ["qwenpaw-model-attempts"]
         },
         "turn.stop": {
           "observe": [

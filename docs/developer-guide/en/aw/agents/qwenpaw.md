@@ -132,6 +132,32 @@ keep their native path implementation. Repeated installation reuses the same
 wrapper. If ctypes or the required libc symbols are unavailable, startup keeps
 the native normalizer; errors during native path resolution still propagate.
 
+## Check model requests
+
+For an ordinary resident `aw run` App, use QwenPaw 2.2.2.post1, AgentScope
+2.0.10, OpenAI Python 2.33.0 and HTTPX 0.29.0. Select the OpenAI provider's
+`OpenAIChatModelCompat` with its default asynchronous client for the primary
+and any fallback model. Use a direct Chat Completions endpoint. Redirects
+are disabled for checked sends.
+
+Enable `model.before_request` for this Agent. To require a decision, set
+`required: true` on the event and configure a matching Provider step with
+`effects: [observe, block]` and `on_error: block`. An explicit denial stops
+the attempt and its fallback. With `on_error: report`, a recorded Provider
+failure can still allow the send.
+
+Each send exposes the API, selected model, request ID, attempt number and
+SHA-256 of the serialized body. The body stays with the native client.
+QwenPaw keeps its native token accounting, retry and fallback behavior.
+If a stream fails before the first token, each retry or fallback send is
+checked again with the same request ID and a new attempt number.
+Disabling the event restores native delivery on the next reply.
+
+Coverage is limited to the resident Agent's main reply through `_call_model`,
+including its retries and fallback. Compression summaries, title generation
+and independent background clients outside that path are out of scope, as
+are `--reloadable`, SDK attachment, custom clients and other APIs.
+
 ## Separate HTTP startup and first protected work
 
 Measure launch-to-HTTP, HTTP-to-Agent-ready and first-Hook latency separately.

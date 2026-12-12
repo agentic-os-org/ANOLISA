@@ -1,4 +1,4 @@
-"""Check submissions and observe compression and completion in the active reply scope."""
+"""Check events within the active resident reply."""
 
 from __future__ import annotations
 
@@ -9,7 +9,110 @@ from uuid import uuid4
 
 
 class SubmissionDenied(RuntimeError):
-    """A rejected submission must never enter native reasoning."""
+    """An explicit refusal stops the reply while keeping the Agent reusable."""
+
+
+@contextmanager
+def model_boundary(owner):
+    """Bind only this reply's model retries to its acknowledged task."""
+    hooks = [h for h in owner.config["hooks"] if h["event"] == "model.before_request"]
+    if not hooks:
+        yield
+        return
+
+    from contextvars import Context
+    from copy import copy
+    from functools import partial
+    from importlib.metadata import version
+    from types import SimpleNamespace
+    from qwenpaw.agents.react_agent import QwenPawAgent
+    from qwenpaw.providers.fallback_chat_model import FallbackChatModel
+    from qwenpaw.providers.openai_chat_model_compat import OpenAIChatModelCompat
+    from qwenpaw.providers.retry_chat_model import RetryChatModel
+    from qwenpaw.token_usage.model_wrapper import TokenRecordingModelWrapper
+    from .aw_model import checked_client, checked_inference
+
+    agent = owner.agent
+    if (
+        type(agent) is not QwenPawAgent or "_call_model" in vars(agent)
+        or version("qwenpaw") != "2.2.2.post1" or version("agentscope") != "2.0.10"
+        or version("openai") != "2.33.0" or version("httpx") != "0.29.0"
+    ):
+        raise SubmissionDenied("AW requires the verified QwenPaw model stack")
+
+    original = agent._call_model
+    middlewares = agent._model_call_middlewares
+    scope = owner.scope
+
+    def verify():
+        owner.check()
+        if (
+            owner.scope is not scope or owner.request_done or owner.session != agent.state.session_id
+            or agent._call_model is not infer or agent._model_call_middlewares is not installed
+            or not installed or installed[-1] is not gate
+        ):
+            raise SubmissionDenied("AW model binding changed during the reply")
+
+    async def check(request):
+        verify()
+        payload = {"event": "model.before_request", "session_id": owner.session, "model_request": request}
+        if agent.state.reply_id:
+            payload["turn_id"] = agent.state.reply_id
+        for hook in hooks:
+            code, stdout, _ = await scope.invoke_native(hook, payload)
+            if code == 2:
+                raise SubmissionDenied("Model request blocked by AW policy")
+            if code or stdout.strip():
+                raise SubmissionDenied("AW model check failed")
+            verify()
+
+    async def guarded(model):
+        # Preserve the App factory's retry, usage and fallback behavior. Only
+        # private copies may reference a client bound to this inference.
+        if type(model) is OpenAIChatModelCompat:
+            return await checked_client(model, check)
+        if type(model) is RetryChatModel and type(model._inner) is TokenRecordingModelWrapper:
+            route = copy(model)
+            route._inner = copy(model._inner)
+            route._inner._model = await guarded(model._inner._model)
+            return route
+        if type(model) is FallbackChatModel:
+            chain = copy(model)
+            chain._models = [await guarded(route) for route in model._models]
+            # Early stream cleanup can run in another task. Keep the native
+            # route token and its reset in the same per-inference context.
+            context = Context()
+            active = model._active_model_var
+            context.run(active.set, chain._models[0])
+            chain._active_model_var = SimpleNamespace(
+                get=partial(context.run, active.get),
+                set=partial(context.run, active.set),
+                reset=partial(context.run, active.reset),
+            )
+            return chain
+        raise SubmissionDenied("AW requires QwenPaw OpenAI Chat Completions")
+
+    class FinalModel:
+        async def on_model_call(self, agent, input_kwargs, next_handler):
+            if agent is not owner.agent:
+                raise SubmissionDenied("AW model Agent changed during the reply")
+            return await next_handler(current_model=await guarded(input_kwargs["current_model"]))
+
+    async def infer(*args, **kwargs):
+        verify()
+        return await checked_inference(original, *args, **kwargs)
+
+    gate = FinalModel()
+    installed = [*middlewares, gate]
+    agent._model_call_middlewares = installed
+    agent._call_model = infer
+    try:
+        yield
+    finally:
+        if agent._call_model is infer:
+            del agent._call_model
+        if agent._model_call_middlewares is installed:
+            agent._model_call_middlewares = middlewares
 
 
 def submission_text(inputs):
