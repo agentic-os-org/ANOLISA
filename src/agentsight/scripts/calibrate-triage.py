@@ -126,6 +126,14 @@ def measure(atif_json):
     """
     doc = json.loads(atif_json)
     steps = doc.get("steps") or []
+    n_tool_calls = 0
+    for step in steps:
+        calls = step.get("tool_calls")
+        if calls is None:
+            continue
+        if not isinstance(calls, list):
+            raise TypeError("tool_calls must be an array or null")
+        n_tool_calls += len(calls)
     return {
         "n_steps": len(steps),
         "n_user_turns": sum(
@@ -133,7 +141,7 @@ def measure(atif_json):
             for s in steps
             if s.get("source") == "user" and has_user_authored_text(s.get("message"))
         ),
-        "n_tool_calls": sum(len(s.get("tool_calls") or []) for s in steps),
+        "n_tool_calls": n_tool_calls,
         "max_agent_len": max(
             (
                 message_length(s.get("message"))

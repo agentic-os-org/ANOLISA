@@ -259,3 +259,22 @@ def test_structured_content_part_arrays_ignore_injected_only_user_steps() -> Non
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_invalid_tool_arrays_are_unparsable(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.db"
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "CREATE TABLE collected_trajectories "
+            "(session_id TEXT, first_user_message TEXT, atif_json TEXT)"
+        )
+        for calls in ("none", {"name": "x"}, "", {}, None, [], [{"function_name": "x"}]):
+            doc = {"steps": [{"source": "agent", "tool_calls": calls}]}
+            connection.execute(
+                "INSERT INTO collected_trajectories VALUES (?, ?, ?)",
+                ("id", "", json.dumps(doc)),
+            )
+    output = subprocess.check_output([sys.executable, str(SCRIPT), str(path)], text=True)
+    assert "total=7 unparsable=4" in output
+    assert "substantive      1  (14.3%)" in output
+    assert "empty            2  (28.6%)" in output
