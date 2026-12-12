@@ -2291,6 +2291,30 @@ class TestQwenWorkExitCode(unittest.TestCase):
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
 class TestGrepEnvelopeUnwrap(unittest.TestCase):
+    def test_numbered_claude_context_only_replaces_the_content_slot(self) -> None:
+        for flag in ("-A", "-B", "-C", "context"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as directory:
+                binary = _create_mock_tokenless(directory, "compress-text")
+                _create_mock_claude(directory)
+                path = "workspace/src/very_long_file_name.rs"
+                content = f"{path}-1-before\n{path}:2:MATCH\n{path}-3-after\n" * 8
+                envelope = {
+                    "mode": "content", "content": content, "numLines": 24, "numFiles": 0,
+                    "filenames": [], "totalLines": 96, "appliedLimit": 24, "unknown": {"x": 5},
+                }
+                result = _run_hook(
+                    {"tool_name": "Grep", "tool_response": envelope, "tool_input": {
+                        "pattern": "MATCH", "output_mode": "content", "-n": True, flag: 1,
+                    }},
+                    "claude-code", binary, directory,
+                )
+                self.assertEqual(result["hookSpecificOutput"]["updatedToolOutput"],
+                                 dict(envelope, content=content[:40]))
+                with open(os.path.join(directory, "request.json")) as captured:
+                    request = json.load(captured)
+                self.assertEqual(request["content_origin"], "api_response")
+                self.assertEqual(request["content"], content)
+
     def test_claude_content_slot_is_replaced_without_changing_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             binary = _create_mock_tokenless(directory, "compress-text")
@@ -2331,7 +2355,37 @@ class TestGrepEnvelopeUnwrap(unittest.TestCase):
                     request = json.load(captured)
                 self.assertEqual(request["content_origin"], "file_content")
 
-    def test_other_modes_hosts_and_context_keep_the_existing_json_route(self) -> None:
+    def test_unverified_context_envelopes_keep_the_original_route(self) -> None:
+        args = {"pattern": "MATCH", "output_mode": "content", "-n": True, "-C": 1}
+        envelope = {
+            "mode": "content", "numLines": 15, "numFiles": 0, "filenames": [],
+            "content": "src/m.rs-1-before\nsrc/m.rs:2:MATCH\nsrc/m.rs-3-after\n" * 5,
+        }
+        for change, metadata in [
+            ({"-n": False}, {}), ({"-C": True}, {}), ({"-B": -2}, {}),
+            ({"output_mode": "count"}, {}), ({}, {"numLines": "15"}),
+            ({}, {"numFiles": None}), ({}, {"filenames": "file.rs"}),
+            ({}, {"appliedLimit": False}),
+        ]:
+            with self.subTest(change=change, metadata=metadata), tempfile.TemporaryDirectory() as d:
+                binary = _create_mock_tokenless(d, "no-savings")
+                _create_mock_claude(d)
+                warnings = []
+                result = _run_hook(
+                    {"tool_name": "Grep", "tool_input": {**args, **change},
+                     "tool_response": {**envelope, **metadata}},
+                    "claude-code", binary, d, stderr_sink=warnings,
+                )
+                self.assertEqual(result, {})
+                diagnostic = "".join(warnings)
+                self.assertEqual("Grep context metadata" in diagnostic, bool(metadata))
+                self.assertNotIn("src/m.rs", diagnostic)
+                with open(os.path.join(d, "request.json")) as captured:
+                    request = json.load(captured)
+                self.assertEqual(request["content_origin"], "file_content")
+                self.assertFalse(request["capabilities"]["replace_with_text"])
+
+    def test_other_modes_hosts_and_incomplete_queries_keep_the_existing_json_route(self) -> None:
         cases = [
             ("claude-code", "count", {}),
             ("claude-code", "files_with_matches", {}),
