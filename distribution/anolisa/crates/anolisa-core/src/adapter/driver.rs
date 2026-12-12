@@ -211,8 +211,9 @@ impl EnableProgress for () {
 /// Outcome of [`FrameworkDriver::disable`].
 #[derive(Debug, Clone, Serialize)]
 pub struct DisableReport {
-    /// True when every claimed resource was successfully released. When
-    /// false, the Manager keeps the receipt and marks it `cleanup_failed`.
+    /// True when the driver has released all resources that require cleanup.
+    /// A driver may retain user recovery copies after releasing the receipt.
+    /// When false, the Manager keeps the receipt and marks it `cleanup_failed`.
     pub cleanup_complete: bool,
     /// Human-readable notes (e.g. "openclaw CLI not found; assuming
     /// registry absent").

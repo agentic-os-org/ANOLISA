@@ -450,10 +450,10 @@ impl FrameworkDriver for QwenPawDriver {
         ctx: &DriverCtx,
     ) -> Result<DisableReport, AdapterError> {
         let Some(plugin_id) = claim.plugin_id.clone() else {
-            return Ok(DisableReport {
-                cleanup_complete: true,
-                messages: vec!["receipt records no plugin to uninstall".to_string()],
-            });
+            return Ok(completed_disable(
+                claim,
+                vec!["receipt records no plugin to uninstall".to_string()],
+            ));
         };
         // prepare_enable records both paths, so a receipt without them is
         // damaged: keep it rather than orphan an installed plugin.
@@ -468,29 +468,33 @@ impl FrameworkDriver for QwenPawDriver {
             });
         };
         validate_plugin_id(&plugin_id)?;
-        match ownership_token(claim).and_then(|token| owned_directory_identity(&dir, token)) {
+        let identity = match ownership_token(claim) {
+            Ok(token) => owned_directory_identity(&dir, token),
+            // Legacy receipts cannot authorize CLI or filesystem removal, but
+            // can be released after the operator removes the live tree.
+            Err(_)
+                if std::fs::symlink_metadata(&dir)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        };
+        match identity {
             Ok(Some(_)) => {}
-            Ok(None)
-                if matches!(
+            Ok(None) => {
+                let message = if matches!(
                     &claim.driver_payload,
                     DriverPayload::QwenPaw(payload) if payload.never_published
-                ) =>
-            {
-                return Ok(DisableReport {
-                    cleanup_complete: true,
-                    messages: vec![
-                        "QwenPaw plugin was never published; no plugin cleanup is needed"
-                            .to_string(),
-                    ],
-                });
-            }
-            Ok(None) => {
-                return Ok(DisableReport {
-                    cleanup_complete: false,
-                    messages: vec![
-                        "QwenPaw plugin directory is absent; the receipt was kept because an active server may still have the plugin loaded".to_string(),
-                    ],
-                });
+                ) {
+                    "QwenPaw plugin was never published; no plugin cleanup is needed".to_string()
+                } else {
+                    format!(
+                        "QwenPaw plugin directory {} is already absent; restart any running QwenPaw server to unload a previously loaded plugin",
+                        dir.display()
+                    )
+                };
+                return Ok(completed_disable(claim, vec![message]));
             }
             Err(error) => {
                 return Ok(DisableReport {
@@ -553,10 +557,33 @@ impl FrameworkDriver for QwenPawDriver {
                 ));
             }
         }
-        Ok(DisableReport {
-            cleanup_complete,
-            messages,
+        Ok(if cleanup_complete {
+            completed_disable(claim, messages)
+        } else {
+            DisableReport {
+                cleanup_complete: false,
+                messages,
+            }
         })
+    }
+}
+
+fn completed_disable(claim: &AdapterClaim, mut messages: Vec<String>) -> DisableReport {
+    // The manager will remove the receipt. Report its recorded backup paths
+    // before dropping the only record of copies intentionally left on disk.
+    for resource in &claim.resources {
+        if resource.purpose == BACKUP_PURPOSE
+            && let ClaimResourceKind::ExternalPath { path } = &resource.kind
+        {
+            messages.push(format!(
+                "QwenPaw backup location left untouched: {}",
+                path.display()
+            ));
+        }
+    }
+    DisableReport {
+        cleanup_complete: true,
+        messages,
     }
 }
 

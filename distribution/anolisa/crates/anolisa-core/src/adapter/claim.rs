@@ -777,9 +777,9 @@ pub struct QwenCodeClaim {
     pub plugin_resource: String,
 }
 
-/// QwenPaw driver payload. QwenPaw copies, validates and hot-loads the
-/// plugin through its own CLI; the receipt references the working directory
-/// and the installed plugin directory the CLI populated.
+/// QwenPaw driver payload. The CLI prepares the bundle in an isolated
+/// profile. The receipt references the live profile and the plugin directory
+/// ANOLISA publishes there.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QwenPawClaim {
     /// Resource id of the QwenPaw working directory
