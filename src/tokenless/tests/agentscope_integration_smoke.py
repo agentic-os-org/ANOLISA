@@ -13,7 +13,7 @@ from typing import ClassVar
 
 import agentscope
 from agentscope.agent import Agent
-from agentscope.message import TextBlock, ToolCallBlock
+from agentscope.message import TextBlock, ToolCallBlock, ToolResultState
 from agentscope.model import ChatResponse
 from agentscope.permission import PermissionBehavior, PermissionDecision
 from agentscope.tool import ToolBase, ToolChunk, Toolkit
@@ -194,6 +194,17 @@ async def main() -> None:
             toolkit=toolkit,
             middlewares=integration.middlewares,
         )
+
+        early_retrieve_call = ToolCallBlock(
+            id="call-before-model",
+            name="tenant_tokenless_retrieve",
+            input=json.dumps({"hash_or_marker": "0123456789abcdef01234567"}),
+        )
+        early_events = [
+            event async for event in toolkit.call_tool(early_retrieve_call, agent.state)
+        ]
+        assert early_events[-1].state == ToolResultState.ERROR, early_events
+        assert "Tokenless retrieval context" in early_events[-1].content[0].text, early_events
 
         model_input = await agent._prepare_model_input()
         await agent._call_model(**model_input)

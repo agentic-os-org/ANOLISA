@@ -46,19 +46,33 @@ logger = logging.getLogger(__name__)
 _STATE_KEY = "anolisa_tokenless"
 
 
-def _marker_state(state: Any, session_markers: dict[str, frozenset[str]]) -> frozenset[str]:
+def _retrieval_state(
+    state: Any,
+    session_markers: dict[str, frozenset[str]],
+    session_agents: dict[str, str],
+) -> tuple[Attribution, frozenset[str]] | None:
+    session_id = getattr(state, "session_id", None)
+    if not isinstance(session_id, str) or not session_id:
+        return None
     middle_context = getattr(state, "middle_context", None)
-    if middle_context is not None:
-        values = middle_context.get(_STATE_KEY, {}).get("visible_markers", [])
-        return frozenset(values)
-    return session_markers.get(state.session_id, frozenset())
-
-
-def _agent_state(state: Any, session_agents: dict[str, str]) -> str:
-    middle_context = getattr(state, "middle_context", None)
-    if middle_context is not None:
-        return middle_context[_STATE_KEY]["agent_id"]
-    return session_agents[state.session_id]
+    if middle_context is None:
+        agent_id = session_agents.get(session_id)
+        markers = session_markers.get(session_id)
+    else:
+        context = (
+            middle_context.get(_STATE_KEY) if isinstance(middle_context, Mapping) else None
+        )
+        if not isinstance(context, Mapping):
+            return None
+        agent_id = context.get("agent_id")
+        markers = context.get("visible_markers")
+    if not isinstance(agent_id, str) or not agent_id:
+        return None
+    if not isinstance(markers, (list, tuple, set, frozenset)) or not all(
+        isinstance(marker, str) for marker in markers
+    ):
+        return None
+    return Attribution(agent_id, session_id), frozenset(markers)
 
 
 def _set_marker_state(
@@ -117,12 +131,20 @@ class _RetrieveToolMixin:
         )
 
     async def _retrieve(self, hash_or_marker: str, state: Any) -> ToolChunk:
-        attribution = Attribution(_agent_state(state, self._session_agents), state.session_id)
+        scope = _retrieval_state(state, self._session_markers, self._session_agents)
+        if scope is None:
+            return ToolChunk(
+                content=[
+                    TextBlock(text="Tokenless retrieval context is unavailable for this session.")
+                ],
+                state=ToolResultState.ERROR,
+            )
+        attribution, visible_markers = scope
         try:
             response = await self._sdk.retrieve(
                 RetrieveRequest(
                     hash_or_marker,
-                    _marker_state(state, self._session_markers),
+                    visible_markers,
                     attribution,
                 )
             )
