@@ -126,14 +126,17 @@ pub async fn run(
             Arc::new(tools),
         )
     } else {
-        let generation_id =
-            crate::extension::state::publish_next_generation(None).unwrap_or_else(|error| {
-                tracing::error!(code = %error.code(), "failed to persist extension generation: {error}");
-                1
-            });
         let Some(manager) = ext_manager.as_mut() else {
             unreachable!("legacy profile always constructs its extension manager");
         };
+        let generation_id = (|| -> Result<u64, crate::extension::state::ExtensionStateError> {
+            let lock = manager.lock_store()?;
+            crate::extension::state::publish_next_generation(None, &lock)
+        })()
+        .unwrap_or_else(|error| {
+            tracing::error!(code = %error.code(), "failed to persist extension generation: {error}");
+            1
+        });
         RuntimeSnapshotBuilder::new(manager, &config, project_root.clone(), generation_id)
             .with_shell_evidence(args.enable_shell_evidence_tool)
             .with_skill_loading(!args.bare)

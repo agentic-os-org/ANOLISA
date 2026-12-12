@@ -9,6 +9,7 @@ use crate::extension::generation::ReloadOutcome;
 use crate::extension::installer::ExtensionInstaller;
 use crate::extension::scaffold::{scaffold_extension, ExtensionTemplate};
 use crate::extension::settings::{ExtensionSettings, SettingScope, SettingsError};
+use crate::extension::source::{SourceError, StoreLock, StorePaths};
 use crate::extension::{
     ExtensionManager, GenerationController, McpRuntime, RuntimeSnapshot, RuntimeSnapshotBuilder,
 };
@@ -33,6 +34,7 @@ pub(crate) struct LiveExtensionRuntime {
     tool_selection: Option<String>,
     workspace_file_tools: bool,
     state_dir_override: Option<std::path::PathBuf>,
+    store_root_override: Option<std::path::PathBuf>,
     settings_override: Option<std::sync::Arc<ExtensionSettings>>,
 }
 
@@ -59,6 +61,7 @@ impl LiveExtensionRuntime {
             tool_selection,
             workspace_file_tools: true,
             state_dir_override: None,
+            store_root_override: None,
             settings_override: None,
         }
     }
@@ -68,6 +71,7 @@ impl LiveExtensionRuntime {
         controller: GenerationController,
         enable_shell_evidence_tool: bool,
         state_dir: std::path::PathBuf,
+        store_root: std::path::PathBuf,
         settings: std::sync::Arc<ExtensionSettings>,
     ) -> Self {
         Self {
@@ -77,6 +81,7 @@ impl LiveExtensionRuntime {
             tool_selection: None,
             workspace_file_tools: true,
             state_dir_override: Some(state_dir),
+            store_root_override: Some(store_root),
             settings_override: Some(settings),
         }
     }
@@ -88,6 +93,14 @@ impl LiveExtensionRuntime {
 
     fn next_generation(&self) -> u64 {
         self.controller.status().current.saturating_add(1).max(1)
+    }
+
+    fn lock_store(&self) -> Result<StoreLock, SourceError> {
+        let store = match &self.store_root_override {
+            Some(root) => StorePaths::new(root.clone()),
+            None => StorePaths::for_current_user()?,
+        };
+        store.lock(crate::extension::installer::STORE_LOCK_TIMEOUT)
     }
 
     fn configure_builder<'a>(
@@ -122,9 +135,13 @@ impl LiveExtensionRuntime {
         }
         let status = self.controller.status();
         if outcome == ReloadOutcome::Activated {
+            let lock = self
+                .lock_store()
+                .map_err(|error| format!("{}: {error}", error.code()))?;
             crate::extension::state::persist_active_generation(
                 status.current,
                 self.state_dir_override.as_deref(),
+                &lock,
             )
             .map_err(|error| format!("{}: {error}", error.code()))?;
         }
@@ -143,9 +160,13 @@ impl LiveExtensionRuntime {
 
     pub(crate) fn persist_current_generation(&self) -> Result<u64, String> {
         let current = self.controller.status().current;
+        let lock = self
+            .lock_store()
+            .map_err(|error| format!("{}: {error}", error.code()))?;
         crate::extension::state::persist_active_generation(
             current,
             self.state_dir_override.as_deref(),
+            &lock,
         )
         .map_err(|error| format!("{}: {error}", error.code()))
     }
@@ -417,7 +438,7 @@ mod link_runtime_tests {
             .unwrap();
         let mut manager = ExtensionManager::new_isolated_with_state(
             workspace.clone(),
-            Some(user),
+            Some(user.clone()),
             Some(system),
             states.clone(),
         );
@@ -437,6 +458,7 @@ mod link_runtime_tests {
             GenerationController::new(initial),
             false,
             states,
+            user,
             settings,
         );
 
@@ -845,6 +867,7 @@ mod tests {
             GenerationController::new(runtime_snapshot(1, &[], true)),
             false,
             temporary.path().join("states"),
+            temporary.path().join("extensions"),
             settings.clone(),
         )
         .with_workspace_file_tools(false);
