@@ -101,6 +101,9 @@ def _timestamp_ns(entry: dict[str, Any]) -> int | None:
             return value
     for key in ("timestamp", "created_at", "createdAt", "time"):
         value = entry.get(key)
+        # JSON numbers and their decimal strings use the same epoch units.
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            value = str(value)
         if isinstance(value, str) and value.strip():
             return parse_time_value(value)
     return None
