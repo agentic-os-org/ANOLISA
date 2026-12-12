@@ -716,5 +716,29 @@ esac
         )
 
 
+    def test_detect_treats_an_unstamped_template_as_installable(self) -> None:
+        self.prepare_detector()
+        self.manifest.unlink()
+        self.template.write_text(
+            '{"name":"tokenless","version":"@VERSION@"}', encoding="utf-8"
+        )
+
+        result = self.run_adapter_script(DETECTOR, str(self.cli))
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("stamp-adapter-templates", result.stdout)
+        self.assertIn("not installed (ready to install)", result.stdout)
+
+    def test_detect_requires_the_manifest_or_its_template(self) -> None:
+        self.prepare_detector()
+        self.manifest.unlink()
+        self.template.unlink(missing_ok=True)
+
+        result = self.run_adapter_script(DETECTOR, str(self.cli))
+
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("qwen-extension.json", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
