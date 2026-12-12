@@ -265,3 +265,34 @@ class TestExtractPatch:
 
         assert (clean_checkout / "foo.py").read_text(encoding="utf-8") == "print('new')\n"
         assert (clean_checkout / "note.utf16").read_bytes() == original_bytes
+
+    def test_extract_patch_keeps_prefixes_with_noprefix_config(self, tmp_path: Path) -> None:
+        base_revision = _init_repo(tmp_path)
+        _run_git(tmp_path, "config", "diff.noprefix", "true")
+        (tmp_path / "foo.py").write_text("print('new')\n", encoding="utf-8")
+
+        result = extract_patch(work_dir=tmp_path, base_revision=base_revision)
+
+        assert result is not None
+        assert _SAMPLE_DIFF_FRAGMENT in result
+
+        clean_checkout = tmp_path / "clean"
+        subprocess.run(["git", "clone", str(tmp_path), str(clean_checkout)], capture_output=True, text=True, check=True)
+        _run_git(clean_checkout, "checkout", base_revision)
+        patch_file = tmp_path / "pred.patch"
+        patch_file.write_text(result, encoding="utf-8", newline="\n")
+        _run_git(clean_checkout, "apply", str(patch_file))
+
+        assert (clean_checkout / "foo.py").read_text(encoding="utf-8") == "print('new')\n"
+
+    def test_extract_patch_drops_root_helper_with_mnemonic_prefix_config(self, tmp_path: Path) -> None:
+        base_revision = _init_repo(tmp_path)
+        _run_git(tmp_path, "config", "diff.mnemonicPrefix", "true")
+        (tmp_path / "foo.py").write_text("print('new')\n", encoding="utf-8")
+        (tmp_path / "verify_local.py").write_text("print('temporary verification')\n", encoding="utf-8")
+
+        result = extract_patch(work_dir=tmp_path, base_revision=base_revision)
+
+        assert result is not None
+        assert _SAMPLE_DIFF_FRAGMENT in result
+        assert "verify_local.py" not in result
