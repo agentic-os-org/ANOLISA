@@ -1900,6 +1900,9 @@ for (const [ebpfFails, logsFail] of [[false, false], [true, false], [false, true
     initialSessionCall.resolve([]);
     initialLogCall.resolve([]);
     await initialLoad;
+    const emptyPage = elementText(driver.render(page).element).join('');
+    assert.ok(emptyPage.includes('as.noSessionsInRange'), 'successful empty responses remain empty');
+    assert.ok(!emptyPage.includes('as.fetchLogError'));
 
     const respond = (failEbpf, failLogs) => {
       const sessionCall = calls.fetchSessions.at(-1);
@@ -1933,10 +1936,10 @@ for (const [ebpfFails, logsFail] of [[false, false], [true, false], [false, true
         `${id} remains in the visible table`);
     }
     assert.equal(driver.slots[1].value, false);
-    assert.equal(driver.slots[2].value, ebpfFails ? 'GenAI store unavailable' : null);
-    if (ebpfFails) {
-      assert.ok(elementText(tree).join('').includes('GenAI store unavailable'));
-    }
+    const visible = elementText(tree).join('');
+    assert.equal(visible.includes('GenAI store unavailable'), ebpfFails);
+    assert.equal(visible.includes('as.fetchLogError'), logsFail,
+      'a failed log query must be visible even when the eBPF query succeeded');
 
     // An older healthy response must not replace a newer degraded result.
     const older = load();
@@ -1949,13 +1952,17 @@ for (const [ebpfFails, logsFail] of [[false, false], [true, false], [false, true
     oldLogs.resolve(logs);
     await older;
     assert.deepEqual(driver.slots[0].value.map((row) => row.session_id).sort(), expectedIds);
-    assert.equal(driver.slots[2].value, ebpfFails ? 'GenAI store unavailable' : null);
+    const afterStaleResponse = elementText(driver.render(page).element).join('');
+    assert.equal(afterStaleResponse.includes('GenAI store unavailable'), ebpfFails);
+    assert.equal(afterStaleResponse.includes('as.fetchLogError'), logsFail);
 
     loading = load();
     respond(false, false);
     await loading;
     assert.equal(driver.slots[0].value.length, 2);
-    assert.equal(driver.slots[2].value, null);
+    const recovered = elementText(driver.render(page).element).join('');
+    assert.ok(!recovered.includes('GenAI store unavailable'));
+    assert.ok(!recovered.includes('as.fetchLogError'));
   });
 }
 
