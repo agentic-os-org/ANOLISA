@@ -491,7 +491,9 @@ def validate_hooks(hooks: Any) -> None:
     if not isinstance(hooks, list):
         raise ValueError("AW bridge configuration requires hooks")
     for hook in hooks:
-        if hook.get("event") not in {"session.start", "input.submit", "tool.before", "tool.after", "turn.stop", "compact.before"}:
+        if hook.get("event") not in {
+            "session.start", "input.submit", "model.before_request", "compact.before", "tool.before", "tool.after", "turn.stop",
+        }:
             raise ValueError("Unsupported AW native event")
         if not isinstance(hook.get("step"), str) or not hook["step"]:
             raise ValueError("AW step must be a nonempty string")
@@ -566,7 +568,7 @@ class AwBridge:
         factory = Agent
         extra = {}
         if execution_factory is not None or self.config.get("resident_policy_reload") or any(
-                hook["event"] in {"session.start", "input.submit", "compact.before"} for hook in self.config["hooks"]):
+                hook["event"] in {"session.start", "input.submit", "model.before_request", "compact.before"} for hook in self.config["hooks"]):
             from aw_submission import AwSubmissionAgent, AwSubmissionMiddleware
 
             factory = AwSubmissionAgent
@@ -582,6 +584,8 @@ class AwBridge:
             **extra,
             **kwargs,
         )
+        if any(hook["event"] == "model.before_request" for hook in self.config["hooks"]):
+            agent._aw_validate_models()
         if not self._ready:
             self._publish_ready()
             self._ready = True

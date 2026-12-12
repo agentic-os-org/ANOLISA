@@ -8,6 +8,7 @@ import json
 import os
 import signal
 from contextvars import ContextVar
+from copy import deepcopy
 from typing import Any
 from uuid import uuid4
 
@@ -527,7 +528,12 @@ class AwTaskScope:
         self._check()
         from aw_execution import public_value
 
-        payload = public_value(payload)
+        if self.execution and hook["event"] == "model.before_request":
+            # Redaction may mutate its argument. Never check a substituted model or digest.
+            if public_value(deepcopy(payload)) != payload:
+                raise CallbackFailure("aw_model_metadata_changed")
+        else:
+            payload = public_value(payload)
         if hook.get("event") == "compact.before" and "compaction_context" in payload:
             # A lease can expand the selected prefix. Keep the public metadata
             # deliverable even when the Host would reject the whole event.

@@ -249,6 +249,7 @@ pub(crate) const AGENTSCOPE: Profile = Profile {
     adapter: &super::super::adapters::agentscope::AgentScope,
     events: &[
         ("compact.before", &["observe"]),
+        ("model.before_request", &["observe", "block"]),
         ("session.start", &["observe"]),
         ("turn.stop", &["observe"]),
         ("input.submit", &["observe", "block"]),

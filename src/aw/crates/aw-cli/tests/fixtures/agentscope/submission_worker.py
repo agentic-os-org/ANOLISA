@@ -265,11 +265,12 @@ async def main():
             if action != "close":
                 return await original_command(scope, action, *args, **kwargs)
             displaced = ROOT / "withheld.sock"
-            SOCKET.rename(displaced)
+            socket = Path(json.loads(Path(scope.config["binding"]).read_text())["socket"])
+            socket.rename(displaced)
             try:
                 response = await original_command(scope, action, *args, **kwargs)
             finally:
-                displaced.rename(SOCKET)
+                displaced.rename(socket)
             assert response[0] != 0, response
             failed_closes.append(scope)
             return response

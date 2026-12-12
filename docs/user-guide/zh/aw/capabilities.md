@@ -35,7 +35,7 @@ JSON 字符串编码。可写路径支持内置字典、列表和元组，只读
 <!-- aw-regression-matrix:start -->
 | Agent | `tool.before` / `observe` | `tool.before` / `block` | `tool.before` / `replace_input` | `tool.after` / `observe` | `tool.after` / `replace_result` | `compact.before` / `observe` | `input.submit` / `observe` | `input.submit` / `block` | `model.before_request` / `observe` | `model.before_request` / `block` | `security.violation` / `observe` | `security.violation` / `block` | `session.end` / `observe` | `session.start` / `observe` | `turn.stop` / `observe` | `turn.stop` / `block` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | × | ✓ | ✓ | × |
+| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `claude-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | ✓ |
 | `codex` | ✓ | ✓ | × | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | × | ✓ | ✓ | × |
 | `deepseek-harness` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | ✓ | ✓ | × |
@@ -90,6 +90,9 @@ Claude 支持字符串或单条异步文本消息，拒绝或取消后完成清�
 
 AgentScope 2.0.6 在 `reply` / `reply_stream` 检查原生用户 `Msg` 文本，消息与清理要求见[输入合同](../../../developer-guide/zh/aw/agents/agentscope.md#在回复前检查用户输入)。
 
+AgentScope 2.0.6 工厂检查主回复的 Chat Completions 发送、重试和备用模型调用，
+不覆盖压缩摘要和直接模型调用。详见[模型与客户端要求](../../../developer-guide/zh/aw/agents/agentscope.md#在发送前检查-chat-completions)。
+
 工具 PII 已在 Qoder SDK 1.0.56 / Worker 1.1.78 普通常驻 Query，以及 QwenPaw 2.2.2.post1 / AgentScope 2.0.10 App 回复中验收。输入检查先于工具执行；输出检查扫描完整结果，检查保留字段后替换一个获准文本槽，必需检查失败时停止交付。QwenPaw 对选中工具的流在 SSE/模型交付前缓冲。Qoder SDK 的受限 `--reloadable` 模式拒绝结果替换。多文本块、媒体、托管 MCP 与后台 PII 结果交付需分别验收。参见 [PII 配置](security.md#在-qoder-sdk-或-qwenpaw-中检查工具-pii)和[原生验收用例](../../../../contribute/zh/aw/testing.md#工具-pii-验收)。
 
 Qoder SDK 前台 `Read` 的文本结果支持 PII 内容替换，并保留文件元数据；图像及其他非文本 Read 结果需分别验收。
@@ -113,7 +116,7 @@ Qoder SDK 1.0.57 / Worker 1.1.81 在 Linux arm64/x64 上支持单次前台 Bash 
 <!-- aw-hook-coverage:start -->
 | Agent | `session.start` | `input.submit` | `tool.before` | `tool.after` | `permission.request` | `compact.before` | `compact.after` | `subagent.start` | `subagent.stop` | `turn.stop` | `session.end` | `model.before_request` | `security.violation` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `agentscope` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | × | × |
+| `agentscope` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | o b | × |
 | `claude-sdk` | o | o b | o b ri | o rr | × | o | × | × | × | o b | o | × | × |
 | `codex` | o | o b | o b | o rr | × | × | × | × | × | o | × | × | × |
 | `deepseek-harness` | o | o b | o b | o rr | × | o | × | × | × | o | × | × | o b |
@@ -182,7 +185,7 @@ AgentScope 和 QwenPaw 需要应用持有明确的关闭动作。回复结束、
 | `subagent.stop` | 规划中 |
 | `turn.stop` | 观察能力见生命周期接点。Claude Python 和通用 SDK 支持阻断 |
 | `session.end` | 观察能力见生命周期接点 |
-| `model.before_request` | 显式接入的 `sdk/application` 发送者支持 `observe` 和 `block`。内置 Agent Adapter 待验收。 |
+| `model.before_request` | 显式接入的 `sdk/application` 发送者和上表已验证的 Agent 入口支持 `observe` 和 `block`。 |
 | `runtime.observed` | 规划中 |
 | `runtime.exited` | 规划中 |
 | `security.violation` | 已实现于固定版本的 DeepSeek Harness 0.2.1-rc.5；OpenClaw 2026.9.5–2026.9.7 已验证构建的显式 OpenAI-completions Gateway 路径提供实验性支持；支持观察和阻断 |

@@ -41,7 +41,7 @@ remain available for read-only mappings.
 <!-- aw-regression-matrix:start -->
 | Agent | `tool.before` / `observe` | `tool.before` / `block` | `tool.before` / `replace_input` | `tool.after` / `observe` | `tool.after` / `replace_result` | `compact.before` / `observe` | `input.submit` / `observe` | `input.submit` / `block` | `model.before_request` / `observe` | `model.before_request` / `block` | `security.violation` / `observe` | `security.violation` / `block` | `session.end` / `observe` | `session.start` / `observe` | `turn.stop` / `observe` | `turn.stop` / `block` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | × | ✓ | ✓ | × |
+| `agentscope` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `claude-sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | × | ✓ | ✓ | ✓ | ✓ |
 | `codex` | ✓ | ✓ | × | ✓ | ✓ | × | ✓ | ✓ | × | × | × | × | × | ✓ | ✓ | × |
 | `deepseek-harness` | ✓ | ✓ | × | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | × | ✓ | ✓ | × |
@@ -104,6 +104,10 @@ configured; its Web, SDK and ACP input paths still need native acceptance.
 Restricted reloadable mode and Adapters without this capability reject this event.
 AgentScope 2.0.6 accepts native user `Msg` text via `reply` / `reply_stream`; see its
 [input contract](../../../developer-guide/en/aw/agents/agentscope.md#check-user-input-before-a-reply).
+
+AgentScope 2.0.6 factory replies check main Chat Completions sends, retries
+and fallback. Compression summaries and direct calls are excluded. See the
+[model and client requirements](../../../developer-guide/en/aw/agents/agentscope.md#check-chat-completions-before-sending).
 See [submission checks](security.md#check-user-submissions).
 
 Tool PII is verified with Qoder SDK 1.0.56 / Worker 1.1.78 ordinary resident
@@ -130,7 +134,7 @@ Generated from [tests/regression-matrix.json](../../../../src/aw/tests/regressio
 <!-- aw-hook-coverage:start -->
 | Agent | `session.start` | `input.submit` | `tool.before` | `tool.after` | `permission.request` | `compact.before` | `compact.after` | `subagent.start` | `subagent.stop` | `turn.stop` | `session.end` | `model.before_request` | `security.violation` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `agentscope` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | × | × |
+| `agentscope` | o | o b | o b ri | o rr | × | o | × | × | × | o | × | o b | × |
 | `claude-sdk` | o | o b | o b ri | o rr | × | o | × | × | × | o b | o | × | × |
 | `codex` | o | o b | o b | o rr | × | × | × | × | × | o | × | × | × |
 | `deepseek-harness` | o | o b | o b | o rr | × | o | × | × | × | o | × | × | o b |
@@ -209,7 +213,7 @@ Public Provider Hook status; see the matrix above for effects supported by each 
 | `subagent.stop` | Planned |
 | `turn.stop` | Observe in the lifecycle entries above. Block in Claude Python and explicit SDK integration |
 | `session.end` | Observe in the lifecycle entries above |
-| `model.before_request` | Explicit `sdk/application` senders support `observe` and `block`. Built-in Agent adapters await verification. |
+| `model.before_request` | Explicit `sdk/application` senders and the verified Agent entry points above support `observe` and `block`. |
 | `runtime.observed` | Planned |
 | `runtime.exited` | Planned |
 | `security.violation` | Implemented for pinned DeepSeek Harness 0.2.1-rc.5; experimental for verified OpenClaw 2026.9.5–2026.9.7 Gateway builds with explicit OpenAI-completions; supports observe and block |

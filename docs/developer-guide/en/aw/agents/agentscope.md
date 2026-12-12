@@ -183,6 +183,30 @@ chunks and publish the checked final content after all checks and invocation
 cleanup. Both `reply_stream` consumers and the model receive the adopted text or
 the withheld placeholder. Targets with no strict after route retain native intermediate chunks.
 
+## Check Chat Completions before sending
+
+For the main inference in `reply` and `reply_stream`, use the factory above with
+`agentscope==2.0.6`, `openai==3.46.0` and `httpx2==2.17.0`. Use the stock
+`OpenAIChatModel` with the default async client for both primary and fallback.
+The bridge checks streamed and non-streamed requests. Custom HTTP clients,
+authentication hooks and redirects are outside this entry point. Automatic
+compression summaries and direct model calls bypass the main inference path.
+
+Configure a Provider for `model.before_request`. For example, use the
+[model allowlist](../../../../../providers/model-policy/README.md) with
+`{"allow":{"chat-completions":["primary"]}}` in its `config`, replacing
+`primary` with the exact permitted model name. To enforce the check, enable
+a step with `block` and `on_error: block`, or use the example's
+`admission: enforce`. A reported Provider failure can still allow a send.
+
+AW checks each send, including SDK retries and fallback, using the final
+model name and a SHA-256 digest of the serialized body. One inference keeps
+its request ID and increments the attempt number. A denial raises
+`aw_submission.ModelRequestDenied` before that send and stops further retries
+and fallback. Cancelling a pending check stops that send. With AgentScope's
+default interruption handling, the reply ends as `interrupted` and the same
+task can start a new reply. Removing the route restores native model dispatch.
+
 ## Task-private tool credentials
 
 Pass `execution_factory` to `AwBridge.create_agent` to acquire one application

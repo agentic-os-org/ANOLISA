@@ -1,0 +1,239 @@
+"""Check final AgentScope request bytes and delivery against a real AW Service."""
+
+import argparse
+import asyncio
+from collections import Counter
+from copy import copy
+from hashlib import sha256
+from importlib.metadata import version
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sec_core"))
+from runtime import Processes, await_condition, checked, save
+
+EVENT = "model.before_request"
+
+
+def provider(root):
+    request = json.load(sys.stdin)
+    reply = {"api_version": request["api_version"], "request_id": request["request_id"], "status": "ok"}
+    if request["method"] == "describe":
+        reply["operations"] = [
+            {"name": op, "events": [EVENT], "effects": ["observe", "block"]}
+            for op in ["check", "record"]
+        ]
+    if request["method"] == "invoke":
+        event = request["event"]
+        assert event["name"] == EVENT and event["agent"]["adapter"] == "agentscope"
+        assert event["native"] == {} and "tool" not in event and event["turn_id"]
+        info = event["model_request"]
+        assert set(info) == {"model", "api", "body_sha256", "request_id", "attempt"}
+        assert info["api"] == "chat-completions"
+        with (root / (request["operation"] + ".jsonl")).open("a") as log:
+            print(json.dumps(dict(info, session=event["session_id"])), file=log)
+        if info["model"] == "cancel" and not (root / "waiting").exists():
+            (root / "waiting").touch()
+            time.sleep(15)
+        if info["model"] == "fault":
+            reply.update(status="error", error_code="model.failure")
+        else:
+            block = {"type": "block", "reason_code": "policy_denied"}
+            reply.update(input_digest=request["input_digest"],
+                         effects=[block] if info["model"] == "denied" else [])
+    print(json.dumps(reply))
+
+
+async def worker(root):
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from agentscope.agent import InjectionConfig, ModelConfig
+    from agentscope.credential import OpenAICredential
+    from agentscope.message import UserMsg
+    from agentscope.model import OpenAIChatModel
+    from agentscope.state import AgentState
+    from aw_agentscope import AwBridge
+    from aw_scope_ledger import CallbackFailure
+    from aw_submission import ModelRequestDenied
+
+    bridge = AwBridge()
+    received = []
+
+    async def infer(request):
+        body = await request.read()
+        data = json.loads(body)
+        name = data["model"]
+        received.append({"model": name, "body_sha256": sha256(body).hexdigest()})
+        if name == "retry" and sum(r["model"] == name for r in received) <= 2:
+            return web.json_response({"error": {"message": "retry"}}, status=500)
+        if name == "primary":
+            return web.json_response({"error": {"message": "try fallback"}}, status=400)
+        response = {"model": name, "id": "chatcmpl-wire", "created": 1}
+        message = {"role": "assistant", "content": "done"}
+        choice = {"index": 0, "finish_reason": "stop"}
+        if data["stream"]:
+            response.update(object="chat.completion.chunk", choices=[dict(choice, delta=message)])
+            return web.Response(content_type="text/event-stream",
+                                text="data: " + json.dumps(response) + "\n\ndata: [DONE]\n\n")
+        response.update(object="chat.completion", choices=[dict(choice, message=message)])
+        return web.json_response(response)
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", infer)
+    async with TestServer(app) as server:
+        base = OpenAIChatModel(
+            OpenAICredential(api_key="fixture", base_url=str(server.make_url("/v1"))),
+            model="allowed", stream=False, max_retries=1, retry_delay=0.01,
+        )
+        base.client.max_retries = 1
+
+        def model(name):
+            result = copy(base)
+            result.model = name
+            result.stream = name == "stream"
+            return result
+
+        def create_agent(session, name, fallback=None):
+            return bridge.create_agent(
+                name="probe", system_prompt="testing", model=model(name),
+                state=AgentState(session_id=session),
+                model_config=ModelConfig(fallback_model=model(fallback) if fallback else None),
+                injection_config=InjectionConfig(inject_runtime_state=False),
+            )
+
+        async def dispatch(session, name="allowed", fallback=None):
+            agent = create_agent(session, name, fallback)
+            msg = UserMsg("user", "request-测试")
+            if name == "stream":
+                async for _ in agent.reply_stream(msg):
+                    pass
+            else:
+                return await agent.reply(msg)
+
+        async def recover():
+            agent = create_agent("cancel", "cancel")
+            # AgentScope consumes cancellation but the calling task retains its count.
+            first = await agent.reply(UserMsg("user", "interrupt"))
+            assert first.finished_reason == "interrupted"
+            for label in ("second", "third"):
+                reply = await agent.reply(UserMsg("user", label))
+                assert reply.finished_reason == "completed"
+
+        try:
+            with patch("importlib.metadata.version", return_value="unsupported"):
+                try:
+                    await dispatch("unsupported")
+                except CallbackFailure:
+                    pass
+                else:
+                    raise AssertionError("accepted an unsupported client stack")
+            await asyncio.gather(dispatch("a"), dispatch("b"))
+            hooks = base.client._client.event_hooks
+            with patch.dict(hooks, request=[object()]):
+                try:
+                    await dispatch("custom")
+                except RuntimeError as error:
+                    assert "default OpenAI HTTP client" in str(error)
+                else:
+                    raise AssertionError("accepted a custom HTTP hook")
+            for _ in range(2):
+                await dispatch("same")
+            await dispatch("retry", "retry")
+            for name, fallback in [("primary", "denied"), ("denied", "allowed"), ("fault", "allowed")]:
+                try:
+                    await dispatch(name, name, fallback)
+                except ModelRequestDenied:
+                    pass
+                else:
+                    raise AssertionError("denial entered fallback")
+            pending = asyncio.create_task(recover())
+            async with asyncio.timeout(10):
+                while not (root / "waiting").exists():
+                    if pending.done():
+                        await pending
+                    await asyncio.sleep(0.02)
+            pending.cancel()
+            await pending
+            assert pending.cancelling() == 1
+            await dispatch("stream", "stream")
+        finally:
+            await base.client.close()
+    save(root / "received.json", received)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--aw", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    aw, output = args.aw.resolve(), args.output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    assert version("agentscope") == "2.0.6"
+    script = str(Path(__file__).resolve())
+    with tempfile.TemporaryDirectory(prefix="aw-as-model-", dir="/tmp") as tmp:
+        root = Path(tmp)
+        (root / "work").mkdir()
+        config = root / "aw.json"
+        socket = root / "state/aw.sock"
+        save(config, {"apiVersion": "aw/v1alpha1", "kind": "AWConfiguration",
+            "metadata": {"name": "agentscope-model"}, "spec": {
+                "daemon": {"startup": "external", "endpoint": "auto", "state_dir": str(root / "state")},
+                "execution": {"guarantee": "native_hook", "default_event_budget_ms": 5000},
+                "audit": {"enabled": True, "payload": "metadata_only"},
+                "agents": {"sdk": {"adapter": "agentscope", "argv": [sys.executable, script, "worker", tmp]}},
+                "providers": {"policy": {"protocol": "aw-provider/v1alpha2", "transport": {
+                    "type": "stdio", "location": "agent", "argv": [sys.executable, script, "provider", tmp]},
+                    "timeout_ms": 3000, "max_output_bytes": 4096, "config": {}}},
+                "events": {EVENT: {"enabled": True, "required": True, "steps": [
+                    {"id": op, "provider": "policy", "operation": op, "effects": ["observe", "block"],
+                     "on_error": "block"} for op in ["check", "record"]
+                ]}}
+            }})
+        processes = Processes(root, output, {
+            k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")
+        })
+        try:
+            processes.start("service", [aw, "service", "serve", "--config", config, "--state-dir", root / "state"])
+            await_condition(socket.exists, 10, "service startup")
+            child = processes.start("worker", [aw, "run", "--config", config, "--agent", "sdk"])
+            assert processes.wait(child, 90) == 0, (output / "worker.log").read_text()
+            status = json.loads(checked([aw, "service", "status", "--socket", socket]).stdout)["result"]
+            assert status["events"] == status["bindings"] == 0, status
+        finally:
+            processes.close()
+
+        checks = [json.loads(line) for line in (root / "check.jsonl").read_text().splitlines()]
+        recorded = [json.loads(line) for line in (root / "record.jsonl").read_text().splitlines()]
+        received = json.loads((root / "received.json").read_text())
+        save(output / "evidence.json", {"checks": checks, "recorded": recorded, "received": received})
+        assert len(checks) == 15 and len(recorded) == len(received) == 11
+        recovery = [row for row in checks if row["session"] == "cancel"]
+        assert len(recovery) == len({row["request_id"] for row in recovery}) == 3
+        eligible = [row for row in checks if row["model"] not in {"denied", "fault"} and row != recovery[0]]
+        assert Counter(json.dumps(r, sort_keys=True) for r in recorded) == Counter(
+            json.dumps(r, sort_keys=True) for r in eligible
+        )
+        assert Counter(r["body_sha256"] for r in recorded) == Counter(r["body_sha256"] for r in received)
+        for session, attempts in [("retry", [1, 2, 3]), ("primary", [1, 2])]:
+            rows = [row for row in checks if row["session"] == session]
+            assert [row["attempt"] for row in rows] == attempts
+            assert len({row["request_id"] for row in rows}) == 1
+        same = [row for row in checks if row["session"] == "same"]
+        assert len({row["request_id"] for row in same}) == 2
+        assert {row["session"] for row in recorded} == {"a", "b", "same", "retry", "primary", "cancel", "stream"}
+        assert all("request-测试" not in journal.read_text() for journal in root.rglob("*.jsonl"))
+        save(output / "result.json", {"checks": len(checks), "delivered": len(received), "bindings": 0})
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "provider":
+        provider(Path(sys.argv[2]))
+    elif sys.argv[1] == "worker":
+        asyncio.run(worker(Path(sys.argv[2])))
+    else:
+        main()
