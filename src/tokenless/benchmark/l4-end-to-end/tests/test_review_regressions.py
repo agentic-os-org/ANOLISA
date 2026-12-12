@@ -1577,29 +1577,33 @@ def test_report_shared_config_matches_the_snapshot_and_rejects_drift(
 
 
 @pytest.mark.parametrize(
-    ("gap_seconds", "displayed_gaps", "contiguous"),
+    ("gaps", "displayed_gaps", "has_overlap", "contiguous"),
     [
-        pytest.param(-2700, [-2700], False, id="overlap"),
-        pytest.param(-0.1, [0], False, id="subsecond-overlap"),
-        pytest.param(0, [0], True, id="touching"),
-        pytest.param(1800, [1800], True, id="thirty-minute-gap"),
-        pytest.param(1800.25, [1800], True, id="rounded-thirty-minute-gap"),
-        pytest.param(1801, [1801], False, id="long-gap"),
-        pytest.param(None, [], None, id="single-arm"),
+        pytest.param([-2700], [-2700], True, False, id="overlap"),
+        pytest.param([-0.1], [0], True, False, id="subsecond-overlap"),
+        pytest.param([-0.25], [0], True, False, id="quarter-second-overlap"),
+        pytest.param([-0.25, 5400], [0, 5400], True, False, id="mixed-gaps"),
+        pytest.param([0], [0], False, True, id="touching"),
+        pytest.param([1800], [1800], False, True, id="thirty-minute-gap"),
+        pytest.param([1800.25], [1800], False, True, id="rounded-limit"),
+        pytest.param([1801], [1801], False, False, id="long-gap"),
+        pytest.param([], [], None, None, id="single-arm"),
     ],
 )
 def test_run_integrity_contiguity(
     tmp_path: Path,
-    gap_seconds: float | None,
+    gaps: list[float],
     displayed_gaps: list[int],
+    has_overlap: bool | None,
     contiguous: bool | None,
 ) -> None:
     analysis = load_analysis()
-    first_start = datetime.fromisoformat("2026-11-15T09:00:00+00:00")
+    start = datetime.fromisoformat("2026-11-15T09:00:00+00:00")
     duration = timedelta(hours=1)
-    starts = {"a": first_start}
-    if gap_seconds is not None:
-        starts["b"] = first_start + duration + timedelta(seconds=gap_seconds)
+    starts = {"a": start}
+    for arm, gap in zip("bc", gaps):
+        start += duration + timedelta(seconds=gap)
+        starts[arm] = start
 
     for arm, started_at in starts.items():
         run_dir = tmp_path / "host1" / "out" / "repeat-1" / f"arm-{arm}" / "run"
@@ -1616,6 +1620,8 @@ def test_run_integrity_contiguity(
 
     host = analysis.run_integrity(str(tmp_path), {"host1": "host1"})["by_host"]["host1"]
     assert host["inter_arm_gap_seconds"] == displayed_gaps
+    assert host["has_overlap"] is has_overlap
+    assert host["min_gap_seconds"] == pytest.approx(min(gaps, default=None))
     assert host["contiguous"] is contiguous
 
 

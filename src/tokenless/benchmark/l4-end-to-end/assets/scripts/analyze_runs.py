@@ -590,13 +590,17 @@ def run_integrity(runs, hosts_map):
         ]
         gaps = [round(gap) for gap in raw_gaps]
         max_gap = max(gaps) if gaps else None
+        min_gap = min(raw_gaps, default=None)
+        has_overlap = min_gap < 0 if min_gap is not None else None
         out[host] = {
             "arms": rows,
             "arm_order": [a for a, _ in seq],
             "inter_arm_gap_seconds": gaps,
             "max_gap_seconds": max_gap,
+            "min_gap_seconds": min_gap,
             # With fewer than two arms, there is no gap to judge.
-            "contiguous": min(raw_gaps) >= 0 and max_gap <= 1800
+            "has_overlap": has_overlap,
+            "contiguous": (has_overlap is False and max_gap <= 1800)
             if max_gap is not None
             else None,
         }
