@@ -536,6 +536,7 @@ export class LanguageSource {
     target,
     availability = "required",
     onApprovalRequested,
+    reloadable = false,
     events = onApprovalRequested ? [...DEFAULT_SOURCE_EVENTS, "permission.request"] : DEFAULT_SOURCE_EVENTS,
     replaceInput = false,
     replaceResult = false,
@@ -553,6 +554,7 @@ export class LanguageSource {
       withholdResult,
     });
     const instance = new Instance({
+      reloadable,
       onApprovalRequested,
       endpoint,
       target,
@@ -591,6 +593,7 @@ export class LanguageSource {
   async withSession(options, callback) {
     const session = this.session(options);
     try {
+      if (this.instance.options.reloadable) await session.prepare();
       return await callback(session);
     } finally {
       await session.close();

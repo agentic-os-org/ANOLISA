@@ -18,7 +18,7 @@ python3 src/aw/scripts/check.py
 
 仅涉及 Adapter 的 PR 按完整差异选择对应的 CLI 专属测试和关联消费者。例如 Pi 和
 Qoder SDK 相互验证工具选择，修改 Pi 时两组都会运行。AW 变更始终保留公共测试、
-两个 Provider 工作区和完整编译清单。上面的本地命令、合并队列、主线与发行分支推送
+所有 Provider 工作区和完整编译清单。上面的本地命令、合并队列、主线与发行分支推送
 及手动检查均运行全部测试。详见 [CI 选择规则](docs/design/zh/development/validation.md)。
 
 | 改动范围 | 最小本地验证命令 |

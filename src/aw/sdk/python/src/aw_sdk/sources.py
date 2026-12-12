@@ -544,6 +544,13 @@ class SourceSession:
         return errors[0] if errors else None
 
     async def __aenter__(self) -> "SourceSession":
+        if self._source.instance.reloadable:
+            try:
+                await self.prepare()
+            except BaseException:
+                # Python skips __aexit__ when entry fails or is cancelled.
+                await self.close()
+                raise
         return self
 
     async def __aexit__(self, *_: Any) -> None:
@@ -571,6 +578,7 @@ class LanguageSource:
         target: str,
         availability: str = "required",
         on_approval_requested: Callable | None = None,
+        reloadable: bool = False,
         events: Iterable[str] | None = None,
         replace_input: bool = False,
         replace_result: bool = False,
@@ -596,6 +604,7 @@ class LanguageSource:
             withhold_result=withhold_result,
         )
         instance = Instance(
+            reloadable=reloadable,
             on_approval_requested=on_approval_requested,
             endpoint=endpoint,
             target=target,

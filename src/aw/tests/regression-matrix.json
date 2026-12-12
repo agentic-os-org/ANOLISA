@@ -23,6 +23,7 @@
     "aw-host/test/host",
     "aw-cli/test/installation",
     "aw-package/lib/aw_package",
+    "aw-provider-ask/bin/aw-provider-ask",
     "aw-provider-sec-core/test/provider",
     "aw-provider-tokenless/test/linked_rtk",
     "aw-provider-tokenless/test/pretool",

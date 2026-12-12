@@ -8,6 +8,7 @@
 
 | 模式 | 就绪条件 | 更新前等待 |
 | --- | --- | --- |
+| Python 或 TypeScript SDK 应用 | 在 `LanguageSource.create` 开启 `reloadable` 并完成连接确认 | 所有会话均已关闭，审批和清理均已结束 |
 | 普通或已准备的原生 Qoder SDK 1.0.56 / Worker 1.1.78 | 受管 `startDaemon()`；无显式 daemon 时须在 30 秒内初始化 `createQuery()` | 全部 Query 完整关闭，回调和租约清理结束 |
 | 普通或已准备的原生 AgentScope 2.0.6 工厂 | 首次 `AwBridge.create_agent()` | 全部 reply、工具任务与 Scope 清理结束 |
 | 普通或已准备的原生 QwenPaw 2.2.2.post1 / AgentScope 2.0.10 App | 受管 App 插件启动 | 全部 reply 和清理结束 |
@@ -18,10 +19,11 @@
 | 已准备的原生 Qoder CLI（TUI 或 print），以及 `--reloadable`／外部 attach 的 Qoder TUI | 预装启动 Hook 确认每个进程；外部 TUI attach 使用独占 profile，并在[首请求前 attach](process-attach.md) | 所有原生请求及后台清理结束 |
 | Qoder SDK / QwenPaw 的 `--reloadable`，或外部 attach 的 QwenPaw App | 原生稳定桥接；SDK 另需显式 daemon 和初始化的 Query | 同受限桥接 |
 
-先按框架的[启动说明](../native-agents.md)完成一次准备。SDK 应用在自身启动流程中调用
-`aw instance prepare`，保留已有 AW 工厂；OpenClaw、Hermes 和 QwenPaw 安装启动组件并
-重启。准备先创建待就绪实例，原生确认后才就绪。尚未接线的运行中进程无法通过策略更新
-获得 Hook 覆盖。Qoder 可在下次原生启动前安装启动 Hook，已有 TUI 仍可使用首请求前
+通用 `sdk/application` 应用直接通过 `LanguageSource` 连接。
+原生集成按框架的[启动说明](../native-agents.md)接入。仅支持原生准备流程的入口使用
+`aw instance prepare`。使用该命令的 SDK 应用保留已有 AW 工厂。OpenClaw、Hermes 和
+QwenPaw 安装启动组件后重启。实例在原生确认后就绪。未接入的进程无法通过策略更新获得
+Hook 覆盖。Qoder 可在下次原生启动前安装启动 Hook，已有 TUI 仍可使用首请求前
 attach 的接入方式。
 
 普通 Qoder SDK、QwenPaw 保留严格 Post、受管 MCP 和私有执行租约；受限模式不提供
@@ -35,6 +37,17 @@ Session 或客户端关闭前保留原策略。
 入口。Hermes Skill 检查在策略更新前后沿用相同的来源选择与清单固定合同。
 普通 `aw run` 启动的 Pi、Claude SDK、OpenClaw 和 Hermes 仍沿用原有重启要求。
 其余原生输入与结果限制见各 Agent 指南。
+
+使用 `sdk/application` 时，Python 传入 `reloadable=True`，TypeScript 传入
+`reloadable: true`。默认沿用原有注册方式。开启后需要 Service 支持
+`register_sdk` 的 `scope_reload` 字段。Python 的 `async with source.session()` 和
+TypeScript 的 `source.withSession()` 会在业务代码运行前固定策略版本。
+手动创建会话时，先执行 `await session.prepare()`，在 `finally` 中执行 `await session.close()`。
+更新范围包括已注册能力允许的其他策略。启动时应装好所有需要的回调，即使初始策略尚未启用它们。
+[Ask 示例](../../../../../providers/ask/README_zh.md) 演示了如何热切换 Shell 审批。
+
+更新只作用于指定实例。重新注册时，若应用未传入配置快照，新实例默认使用服务启动时的配置。
+恢复派发前先核对新实例的策略版本，必要时重新下发期望策略。
 
 ## 使用一份默认配置
 

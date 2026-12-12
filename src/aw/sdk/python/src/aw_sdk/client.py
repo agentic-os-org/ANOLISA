@@ -39,6 +39,7 @@ class Instance:
         availability: str,
         install: Callable,
         on_approval_requested: Callable | None = None,
+        reloadable: bool = False,
         callback_windows: dict | None = None,
         profile_digests: dict[str, str] | None = None,
         cwd: str | None = None,
@@ -53,6 +54,9 @@ class Instance:
             raise AwError("ready_confirmation_required")
         if type(reconnect_ms) is not int or not 100 <= reconnect_ms <= 60000:
             raise AwError("invalid_reconnect_interval")
+        if type(reloadable) is not bool:
+            raise AwError("invalid_reloadable")
+        self.reloadable = reloadable
         self.endpoint, self.target = endpoint, target
         self.capabilities = presenter_capabilities(capabilities, on_approval_requested)
         self.on_approval_requested = on_approval_requested

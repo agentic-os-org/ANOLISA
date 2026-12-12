@@ -97,6 +97,10 @@ aw run --config "$AW_HOME/aw.yaml" --agent qoder
 
 Qoder SDK 的 `qoder-public-hooks` Profile 使用 `providers.sec-core.tool_output_mask: best_effort`。成功的 `PostToolUse` 可以替换受支持的输出，`PostToolUseFailure` 只能报告失败。仅启用脱敏时，Descriptor 的可用性为 `native_fallback`。该入口无法扣留失败结果，`aw config descriptor` 会拒绝 `tool_output_mask: enforce`。
 
+SDK 应用单独安装 [Ask Provider](../../../../providers/ask/README_zh.md) 并注册审批回调后，
+在短策略中设置 `providers.ask.shell_approval: enforce`，即可对每次匹配的 Shell 调用请求确认。
+删除 `ask` 条目即可关闭。两种变更都需在[会话间隙应用](../../../developer-guide/zh/aw/deployment/policy-updates.md)。
+
 ## 修改配置
 
 先退出使用这份配置的 Agent，再停止服务并备份。

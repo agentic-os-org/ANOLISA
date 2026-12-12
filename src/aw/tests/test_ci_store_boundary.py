@@ -27,11 +27,12 @@ class StoreBoundaryGateTests(GateFixture):
             self.assertNotIn("distribution/crates/", text)
             self.assertIn("providers/agent-sec-core", text)
             self.assertIn("providers/tokenless", text)
+            self.assertIn("providers/ask", text)
 
-    def test_three_workspaces_have_full_checks_and_compiled_inventory(self) -> None:
+    def test_all_workspaces_have_full_checks_and_compiled_inventory(self) -> None:
         repo = self.root
         aw = repo / "src/aw"
-        providers = [repo / "providers" / name for name in ("agent-sec-core", "tokenless")]
+        providers = [repo / "providers" / name for name in ("agent-sec-core", "tokenless", "ask")]
         calls = []
 
         def run(command: list[str], cwd: Path, **kwargs: object) -> str:
@@ -64,6 +65,7 @@ class StoreBoundaryGateTests(GateFixture):
                     any(args[:2] == ["cargo", command] and cwd == root for args, cwd in calls),
                     f"missing {command} for {root}",
                 )
+        self.assertIn((["make", "check-switch"], repo / "providers/ask"), calls)
         metadata = inventory.call_args.args[0]
         self.assertNotIn("shared_workspaces", metadata)
         self.assertEqual([Path(row["workspace_root"]) for row in metadata["provider_workspaces"]], providers)

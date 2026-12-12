@@ -322,7 +322,7 @@ def workspace_tests(targets: set[str], adapters: str) -> None:
 def check(*, daily: bool = False) -> None:
     """Run the existing contract checks and the gate's own behavior tests."""
     actual = candidate()
-    provider_roots = [REPO / "providers" / name for name in ("agent-sec-core", "tokenless")]
+    provider_roots = [REPO / "providers" / name for name in ("agent-sec-core", "tokenless", "ask")]
     for root in [AW, *provider_roots]:
         run(["cargo", "fmt", "--all", "--", "--check"], root)
     selftest()
@@ -355,6 +355,7 @@ def check(*, daily: bool = False) -> None:
     if daily and os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
         adapters = os.environ.get("AW_ADAPTER_TESTS", "all")
     workspace_tests(targets, adapters)
+    run(["make", "check-switch"], REPO / "providers/ask")
     run([sys.executable, "tests/check_canonical.py"], AW, timeout=30)
     if not daily:
         package_permissions()

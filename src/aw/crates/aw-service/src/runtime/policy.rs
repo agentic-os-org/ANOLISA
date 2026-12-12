@@ -20,7 +20,9 @@ mod execution;
 mod tests;
 pub(super) use execution::Execution;
 
+#[derive(Default)]
 pub(super) struct Reload {
+    scope_only: bool,
     pub(super) resident: bool,
     pub(super) process: Option<Process>,
     ready: bool,
@@ -42,6 +44,18 @@ struct SessionHook {
 }
 
 impl Reload {
+    // Language Sources open a Service scope for each session. The scope itself
+    // pins the policy until release, including any pending approval.
+    pub(super) fn for_sdk(process: Process) -> Self {
+        Self {
+            resident: true,
+            scope_only: true,
+            process: Some(process),
+            ready: true,
+            ..Self::default()
+        }
+    }
+
     fn reap_session_hooks(&mut self) {
         self.session_hooks.retain(|_, lease| {
             Arc::strong_count(&lease.workers) > 1 || lease.owner.check().is_ok()
@@ -64,7 +78,7 @@ impl Reload {
     }
 
     pub(super) fn admit_scope(&self, pid: u32) -> Result<()> {
-        if !self.resident || !self.ready || self.requests.is_empty() {
+        if !self.resident || !self.ready || (!self.scope_only && self.requests.is_empty()) {
             return Err(rejected("request_not_admitted"));
         }
         self.process
@@ -105,16 +119,7 @@ impl Runtime {
         }
         instance.reload = Some(Reload {
             resident,
-            process: None,
-            ready: false,
-            pending_bridge: None,
-            process_audit: None,
-            bridge_audit: None,
-            session_hooks: BTreeMap::new(),
-            requests: BTreeMap::new(),
-            tools: BTreeMap::new(),
-            next_claim: 0,
-            preparation_cancelled: None,
+            ..Reload::default()
         });
         Ok(json!({"reloadable":true,"policy_revision":instance.host.revision()}))
     }

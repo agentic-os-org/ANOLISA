@@ -36,7 +36,7 @@ Local entrypoints retain the same checks without requiring Actions orchestration
 Scope selection must use the complete change and preserve candidate/tested SHA
 identity.
 
-Compile the full inventory once and run both Provider workspaces in full.
+Compile the full inventory once and run all Provider workspaces in full.
 Reuse the build for two concurrent AW groups, shared tests and dedicated CLI
 Adapter suites. Both groups and the subsequent doctests share 600 seconds.
 
