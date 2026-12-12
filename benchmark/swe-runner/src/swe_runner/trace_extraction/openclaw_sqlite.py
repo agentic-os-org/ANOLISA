@@ -171,7 +171,9 @@ def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, 
         except (TypeError, ValueError):
             continue
         message = event.get("message") if isinstance(event, dict) else None
-        usage = message.get("usage") if isinstance(message, dict) else None
+        if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
+            continue
+        usage = message.get("usage")
         if not isinstance(usage, dict):
             continue
         if not turns:

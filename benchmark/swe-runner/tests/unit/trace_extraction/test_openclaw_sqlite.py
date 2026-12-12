@@ -307,3 +307,23 @@ def test_required_billing_fields_never_become_fabricated_zeroes(
         connection.execute(f"UPDATE {table} SET event_json = ? WHERE event_json LIKE '%usage%'", (json.dumps(event),))
     with pytest.raises(SqliteUsageError, match="billing field"):
         read_store_usage(store)
+
+
+@pytest.mark.parametrize(("role", "session"), [("user", "session-1"), ("toolResult", "other")])
+def test_non_assistant_usage_is_not_a_billed_turn(tmp_path: Path, role: str, session: str) -> None:
+    store = _write_store(
+        tmp_path / "openclaw-agent.sqlite",
+        turns=[{"input": 10, "output": 2, "cacheRead": 3}],
+        aggregate={"input": 10, "output": 2, "cacheRead": 3, "total": 15},
+    )
+    message = {"role": role, "usage": {"input": 90, "output": 8, "cacheRead": 7}}
+    with sqlite3.connect(store) as connection:
+        connection.execute(
+            "INSERT INTO transcript_events VALUES (?, ?, ?, ?)",
+            (session, 2, json.dumps({"message": message}), "2026-07-28T00:00:02Z"),
+        )
+
+    usage = read_store_usage(store)
+    assert usage.requests == 1
+    assert usage.prompt_tokens == 13
+    assert usage.aggregate_agrees is True
