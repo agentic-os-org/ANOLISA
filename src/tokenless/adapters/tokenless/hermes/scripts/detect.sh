@@ -70,10 +70,44 @@ else
 fi
 
 plugin_dst="${HERMES_HOME:+${HERMES_HOME%/}/plugins/${PLUGIN_ID}}"
-if [ -d "$plugin_dst" ] || [ -L "$plugin_dst" ]; then
-    field "${PLUGIN_ID} plugin" "installed (${plugin_dst})"
+if [ -z "$plugin_dst" ]; then
+    field "${PLUGIN_ID} plugin" "missing (HOME is unset)"
+    note_install_missing "${PLUGIN_ID} plugin"
+elif [ -d "$plugin_dst" ]; then
+    # The installer links these two entries into the plugin directory and the
+    # host loads both. A destination directory that exists but lacks either
+    # entry is an incomplete install: reporting it as ready would skip the
+    # repair install that fixes a missing entry, and would hide the states
+    # that need manual cleanup before the installer can run. Only regular
+    # files count: a directory, or a link to one, cannot be loaded.
+    plugin_missing=()
+    plugin_invalid=()
+    for name in plugin.yaml __init__.py; do
+        entry="$plugin_dst/$name"
+        if [ ! -e "$entry" ]; then
+            plugin_missing+=("$name")
+        elif [ ! -f "$entry" ]; then
+            plugin_invalid+=("$name")
+        fi
+    done
+    if [ ${#plugin_missing[@]} -eq 0 ] && [ ${#plugin_invalid[@]} -eq 0 ]; then
+        field "${PLUGIN_ID} plugin" "installed (${plugin_dst})"
+    else
+        detail=""
+        if [ ${#plugin_missing[@]} -gt 0 ]; then
+            detail="$detail; missing ${plugin_missing[*]}"
+        fi
+        if [ ${#plugin_invalid[@]} -gt 0 ]; then
+            detail="$detail; not a regular file: ${plugin_invalid[*]}"
+        fi
+        field "${PLUGIN_ID} plugin" "incomplete (${plugin_dst})${detail}"
+        note_install_missing "${PLUGIN_ID} plugin"
+    fi
+elif [ -e "$plugin_dst" ] || [ -L "$plugin_dst" ]; then
+    field "${PLUGIN_ID} plugin" "incomplete (${plugin_dst}); expected a plugin directory"
+    note_install_missing "${PLUGIN_ID} plugin"
 else
-    field "${PLUGIN_ID} plugin" "missing (${plugin_dst:-HOME is unset})"
+    field "${PLUGIN_ID} plugin" "missing (${plugin_dst})"
     note_install_missing "${PLUGIN_ID} plugin"
 fi
 
