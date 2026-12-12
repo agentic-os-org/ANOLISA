@@ -979,6 +979,53 @@ describe("registered rollback and turn-end workspace scope", () => {
     await end();
     expect(checkpoints()).toEqual([workspace]);
   });
+
+  it("never falls back to init for a bare workspace ID even when a same-named directory exists in cwd", async () => {
+    const decoyDir = path.join(root, "ws-default");
+    fs.mkdirSync(decoyDir);
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(root);
+    const baseRun = run.getMockImplementation()!;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // Initial JSON status succeeds for cwd check, but ensureWorkspace's
+      // subsequent status check fails (e.g., unregistered or transient error).
+      // Mirror the CLI's relative symlink_metadata check for init against cwd.
+      run.mockImplementation(async (bin: string, args: string[]) => {
+        if (args[0] === "status" && !args.includes("json") && args.includes("ws-default")) {
+          calls.push(args);
+          throw Object.assign(new Error("workspace not found"), {
+            code: 1,
+            stdout: "",
+            stderr: "workspace not found",
+          });
+        }
+        if (args[0] === "init") {
+          calls.push(args);
+          const target = args[args.indexOf("--workspace") + 1];
+          if (fs.existsSync(path.resolve(process.cwd(), target))) {
+            return { stdout: "initialized", stderr: "" };
+          }
+          const stderr = `path does not exist: ${target}`;
+          throw Object.assign(new Error(stderr), { code: 1, stdout: "", stderr });
+        }
+        return baseRun(bin, args);
+      });
+
+      const result = await updateWorkspace("ws-default");
+      expect(result.content[0].text).toContain("WARNING: workspace setup failed for ws-default");
+      expect(targets("init")).toEqual([]);
+      expect(pluginState.manager!.getWorkspacePath()).toBeNull();
+
+      // session_start retry must also fail cleanly without invoking init.
+      await start();
+      expect(targets("init")).toEqual([]);
+      expect(checkpoints()).toEqual([]);
+      expect(pluginState.manager!.getWorkspacePath()).toBeNull();
+    } finally {
+      cwd.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
 });
 
 

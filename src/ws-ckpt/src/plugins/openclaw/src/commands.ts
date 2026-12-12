@@ -207,7 +207,7 @@ export class CommandExecutor {
   public async resolveWorkspacePath(workspace: string): Promise<string> {
     // Mirror the CLI's ID-or-path distinction; a local directory with the
     // same name must not override the daemon's ID lookup. Dot entries are paths.
-    if (workspace === "." || workspace === ".." || /[/\\]/.test(workspace)) return workspace;
+    if (isWorkspacePathSelector(workspace)) return workspace;
     try {
       const output = await this.status(workspace, "json");
       if (output.exitCode !== 0) throw new Error(output.stderr || output.stdout);
@@ -325,6 +325,10 @@ export class CommandExecutor {
     }
   }
 
+}
+
+export function isWorkspacePathSelector(workspace: string): boolean {
+  return workspace === "." || workspace === ".." || /[/\\]/.test(workspace);
 }
 
 export function extractTiming(stdout: string): string {

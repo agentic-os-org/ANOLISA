@@ -6,7 +6,7 @@
  * {@link CommandExecutor} and maintaining a local {@link SnapshotStore} cache.
  */
 
-import { CommandExecutor, extractTiming } from "./commands.js";
+import { CommandExecutor, extractTiming, isWorkspacePathSelector } from "./commands.js";
 import { SnapshotStore } from "./snapshot-store.js";
 import type {
   CheckpointResult,
@@ -460,6 +460,21 @@ export class BtrfsManager {
       const status = await this.executor.status(workspacePath);
       if (generation !== this.workspaceGeneration) return false;
       if (status.exitCode === 0) return this.activateWorkspace(workspacePath, generation);
+      // Only filesystem paths can be initialized via `ws-ckpt init`. Falling
+      // through with a bare workspace ID would invoke `ws-ckpt init` against a
+      // same-named local directory in cwd instead of failing the ID lookup.
+      if (!isWorkspacePathSelector(workspacePath)) {
+        const detail = status.stderr.trim() || status.stdout.trim() || `exit ${status.exitCode}`;
+        console.error(
+          `[ws-ckpt] Workspace ID is not registered or status check failed (${workspacePath}): ${detail}`,
+        );
+        return false;
+      }
+    } else if (!isWorkspacePathSelector(workspacePath)) {
+      console.error(
+        `[ws-ckpt] Cannot initialize bare workspace ID without a filesystem path: ${workspacePath}`,
+      );
+      return false;
     }
 
     const output = await this.executor.init(workspacePath);
