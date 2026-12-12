@@ -182,7 +182,7 @@ AgentScope 和 QwenPaw 需要应用持有明确的关闭动作。回复结束、
 | `subagent.stop` | 规划中 |
 | `turn.stop` | 观察能力见生命周期接点。Claude Python 和通用 SDK 支持阻断 |
 | `session.end` | 观察能力见生命周期接点 |
-| `model.before_request` | 已定义元数据合同，待原生 Profile 验收。 |
+| `model.before_request` | 显式接入的 `sdk/application` 发送者支持 `observe` 和 `block`。内置 Agent Adapter 待验收。 |
 | `runtime.observed` | 规划中 |
 | `runtime.exited` | 规划中 |
 | `security.violation` | 已实现于固定版本的 DeepSeek Harness 0.2.1-rc.5；OpenClaw 2026.9.5–2026.9.7 已验证构建的显式 OpenAI-completions Gateway 路径提供实验性支持；支持观察和阻断 |

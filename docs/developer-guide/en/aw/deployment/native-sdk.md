@@ -745,8 +745,7 @@ observation and release their task. The configured policy determines the decisio
 
 Declare only the installed semantic boundaries, using `version: aw-hook-source/v1`
 and `entrypoint: application`. `install(routes)` confirms every requested route
-before Ready. `task.emit` accepts input submission, tool-before and tool-after
-payloads and returns a decision plus coverage. Applications adopt `block` before
+before Ready. `task.emit` returns a decision plus coverage for each callback. Applications adopt `block` before
 native execution, preserve native permission checks and close tasks after work
 has drained. Exact fields and supported effects are in the
 [semantic ingress contract](../../../../../src/aw/docs/design/en/runtime/native-sdk.md#shared-semantic-ingress).
@@ -756,6 +755,51 @@ Automatic Source discovery and coverage selection remain planned. Adding an
 application with these semantics needs only the core SDK and no framework-specific
 Rust Adapter. For richer native effects, install the optional framework adapter
 packages below and see the [Python/QwenPaw guide](python-sdk.md).
+
+### Check each model send
+
+With matching SDK and Service builds, explicitly include `model.before_request`
+in the events passed to `LanguageSource.create`. The application owns the final
+send and every retry. Keep a unique request ID per logical inference within
+a session, number its attempts from 1, and check the effective model again on
+fallback. Supply `turn_id` or `turnId` only when known.
+
+For mandatory checks, set `availability` to `required` so the application
+requires a reachable Service. Bind an active policy that can block the send,
+such as the [`admission: enforce` example](../../../../../providers/model-policy/README.md).
+In a full configuration, include `block` in the step's effects and set
+`on_error: block` for every mandatory check. Even with a required event,
+`checked` and `continue` can also mean that the step only observed the request
+or that AW recorded a recoverable Provider failure under `on_error: report`.
+
+With that policy in place, check the final serialized body after all edits.
+In Python, pass the same immutable `bytes` to the SDK and the sender.
+
+```python
+result = await session.before_model_request(
+    request_id=request_id, attempt=attempt, model=model, api="responses", body=body
+)
+if result["coverage"] == "checked" and result["decision"] == "continue":
+    await send(body)
+```
+
+In TypeScript, keep the serialized UTF-8 JSON string immutable through the send.
+
+```typescript
+const result = await session.beforeModelRequest({
+  requestId, attempt, model, api: "responses", body, signal,
+});
+signal?.throwIfAborted();
+if (result.coverage === "checked" && result.decision === "continue") {
+  await send(body, signal);
+}
+```
+
+Handle a denial as terminal for this attempt. Disable transparent retries and
+redirects below the check or place the check inside their dispatch loop.
+The SDK computes SHA-256 locally. Only [model metadata](../providers/protocol.md#model-sends-and-context-compaction)
+goes to AW. A generic function Profile cannot infer this boundary from a
+request object. Built-in Agent adapters require separate verification.
 
 ## Install and connect
 

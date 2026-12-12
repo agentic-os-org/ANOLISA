@@ -588,7 +588,7 @@ TypeScript 与异步 Python SDK 共用注册、Ready、Task/Scope、Provider 执
 `install(routes)` 确认所有路由已安装后才进入 Ready。应用保留原生权限检查，等任务
 执行结束后再释放 Scope。
 
-通用入口支持输入提交、工具调用前和工具调用后，字段与效果见
+通用入口的事件字段与效果见
 [通用语义入口](../../../../../src/aw/docs/design/zh/runtime/native-sdk.md#通用语义入口)。
 具有这些语义的应用只需核心 SDK 即可复用，无需新增框架专属 Rust Adapter。原生 Hook 或语言级
 插桩来源可向同一入口供给事件；自动发现与覆盖选择属于后续交付。
@@ -596,6 +596,45 @@ Qoder 的丰富原生效果继续安装下述可选适配包，Python/QwenPaw �
 
 生命周期 RPC 默认超时 1000 ms；回调 RPC 至少容纳准入事件预算加 1000 ms 传输余量。
 Service 在有序步骤间持续使用同一事件截止时间。
+
+### 在模型发送前检查每次尝试
+
+使用支持此事件的同版 SDK 和 Service。创建 `LanguageSource` 时在 `events` 中显式加入
+`model.before_request`。应用负责最终发送和每次重试。
+同一会话内每次独立推理分配唯一请求 ID，重试沿用该 ID，尝试序号从 1 开始递增。
+切换模型时重新核对实际模型。只有已知轮次时才传入 `turn_id` 或 `turnId`。
+
+强制检查时，将 `availability` 设为 `required`，要求 Service 可用。同时绑定实际生效的阻断策略，
+例如 [`admission: enforce` 示例](../../../../../providers/model-policy/README_zh.md)。
+使用完整配置时，每个强制检查步骤的 `effects` 都要包含 `block`，并设置 `on_error: block`。
+仅观察的策略和使用 `on_error: report` 记录可恢复 Provider 故障后继续执行的策略，
+即使事件设为 `required: true`，也可能返回 `checked` 和 `continue`。
+
+配置好强制策略后，完成所有改写和序列化再检查。Python 将同一份不可变的 `bytes` 交给 SDK 和发送函数。
+
+```python
+result = await session.before_model_request(
+    request_id=request_id, attempt=attempt, model=model, api="responses", body=body
+)
+if result["coverage"] == "checked" and result["decision"] == "continue":
+    await send(body)
+```
+
+TypeScript 检查和发送同一个按 UTF-8 编码的 JSON 字符串。
+
+```typescript
+const result = await session.beforeModelRequest({
+  requestId, attempt, model, api: "responses", body, signal,
+});
+signal?.throwIfAborted();
+if (result.coverage === "checked" && result.decision === "continue") {
+  await send(body, signal);
+}
+```
+
+收到拒绝后终止本次发送。关闭检查点下游的自动重试与重定向，或在各次发送前重新检查。
+SDK 在本地计算 SHA-256，AW 只收到[模型元数据](../providers/protocol.md#模型发送与上下文压缩)。
+通用函数 Profile 仅凭请求对象无法确认实际发送位置。各内置 Agent 入口另行验收。
 
 ## 安装与连接
 

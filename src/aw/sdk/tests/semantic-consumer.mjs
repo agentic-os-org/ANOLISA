@@ -6,6 +6,7 @@ const capabilities = {
   version: "aw-hook-source/v1",
   entrypoint: "application",
   events: {
+    "model.before_request": ["observe", "block"],
     "session.start": ["observe"],
     "turn.stop": ["observe", "block"],
     "session.end": ["observe"],
@@ -63,6 +64,19 @@ async function main() {
         await session.sessionEnd("owner_closed", { sessionEpoch });
         await assert.rejects(session.sessionEnd("owner_closed", { sessionEpoch }),
           error => ["native_event_closed", "step_unknown_or_claimed"].includes(error.code));
+      }
+    });
+    await source.withSession({ sessionId: "model" }, async (session) => {
+      for (const [index, model] of ["allowed", "fault", "denied", "allowed"].entries()) {
+        const body = '{"model": "' + model + '", "input": "测试"}';
+        const result = await session.beforeModelRequest({
+          requestId: "logical", attempt: index + 1, api: "responses", model, body,
+        });
+        assert.equal(result.coverage, "checked");
+        if (result.decision === "continue") {
+          const response = await fetch(process.argv[3], { method: "POST", body });
+          assert.equal(response.status, 204);
+        } else assert.equal(result.decision, "block");
       }
     });
     await source.close();

@@ -1,29 +1,39 @@
 """Run installed, framework-free consumers against the shared semantic protocol."""
 
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 
 from direct_contract import exchange
 
 
 def run(binary: str, command: list[str], root: Path, environment: dict[str, str]) -> None:
-    for empty in (False, True):
-        case = root / ("semantic-empty" if empty else "semantic-configured")
+    for mode in ("block", "report", "empty"):
+        case = root / f"semantic-{mode}"
         case.mkdir(mode=0o700)
         with tempfile.TemporaryDirectory(prefix="aws-", dir="/tmp") as state:
             run_case(
                 binary,
                 command,
                 case,
-                dict(environment, AW_SEMANTIC_EMPTY=str(int(empty))),
-                empty,
+                environment,
+                mode,
                 Path(state) / "s",
             )
+
+
+def model_call(attempt: int, body: bytes) -> str:
+    return "model.before_request/" + json.dumps({
+        "request_id": "logical", "attempt": attempt, "api": "responses",
+        "model": json.loads(body)["model"], "body_sha256": sha256(body).hexdigest(),
+    }, sort_keys=True)
 
 
 def run_case(
@@ -31,9 +41,10 @@ def run_case(
     command: list[str],
     root: Path,
     environment: dict[str, str],
-    empty: bool,
+    mode: str,
     state: Path,
 ) -> None:
+    empty = mode == "empty"
     state.mkdir(mode=0o700)
     provider = root / "policy.py"
     provider.write_text("""import json, sys
@@ -41,18 +52,26 @@ from pathlib import Path
 r = json.load(sys.stdin)
 out = {'api_version':r['api_version'],'request_id':r['request_id'],'status':'ok'}
 if r['method'] == 'describe':
-    out['operations'] = [{'name':'check','events':['input.submit','tool.before','turn.stop'],'effects':['observe','block']}, {'name':'record','events':['tool.after','session.start','session.end'],'effects':['observe']}]
+    out['operations'] = [{'name':'check','events':['input.submit','tool.before','turn.stop','model.before_request'],'effects':['observe','block']}, {'name':'record','events':['tool.after','session.start','session.end'],'effects':['observe']}]
 elif r['method'] == 'invoke':
     event = r['event']
     label = event['name']
     if 'session_epoch' in event['native']:
         label += '/' + event['session_id'] + '/' + event['native']['session_epoch']
         if label.startswith('session.end/'): label += '/' + event['native']['reason']
+    if label == 'model.before_request':
+        assert event['native'] == {}
+        label += '/' + json.dumps(event['model_request'], sort_keys=True)
     with Path(r['config']['calls']).open('a') as f: f.write(label+'\\n')
     deny = event.get('input', {}).get('text') == 'deny' or event.get('tool', {}).get('input', {}).get('command') == 'deny'
     deny = deny or (event['name'] == 'turn.stop' and event['native']['reason'] == 'timeout')
-    out['input_digest'] = r['input_digest']
-    out['effects'] = [{'type':'block','reason_code':'policy_denied'}] if deny else []
+    model = event.get('model_request', {}).get('model')
+    if model == 'fault':
+        out.update(status='error', error_code='example.failure')
+    else:
+        deny = deny or model == 'denied'
+        out['input_digest'] = r['input_digest']
+        out['effects'] = [{'type':'block','reason_code':'policy_denied'}] if deny else []
 print(json.dumps(out))
 """)
     calls = root / "calls"
@@ -95,13 +114,15 @@ print(json.dumps(out))
                         }
                     ],
                 }
-                for event in ["session.start", "input.submit", "tool.before", "tool.after", "turn.stop", "session.end"]
+                for event in ["session.start", "model.before_request", "input.submit", "tool.before", "tool.after", "turn.stop", "session.end"]
             },
         },
     }
     if empty:
         for event in config["spec"]["events"].values():
             event["steps"] = []
+    else:
+        config["spec"]["events"]["model.before_request"]["steps"][0]["on_error"] = mode
     path = root / "semantic.json"
     path.write_text(json.dumps(config))
     endpoint = state / "aw.sock"
@@ -117,15 +138,33 @@ print(json.dumps(out))
                 if service.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError((root / "semantic.log").read_text())
                 time.sleep(0.01)
-            result = subprocess.run(
-                [*command, str(endpoint)],
-                cwd=root,
-                env=environment,
-                text=True,
-                capture_output=True,
-                timeout=30,
-            )
+            received = []
+
+            class Model(BaseHTTPRequestHandler):
+                def do_POST(self) -> None:
+                    self.connection.settimeout(3)
+                    received.append(self.rfile.read(int(self.headers["Content-Length"])))
+                    self.send_response(204)
+                    self.end_headers()
+
+            with HTTPServer(("127.0.0.1", 0), Model) as server:
+                worker = Thread(target=server.serve_forever, args=(0.05,))
+                worker.start()
+                try:
+                    result = subprocess.run(
+                        [*command, str(endpoint), f"http://127.0.0.1:{server.server_port}/v1/responses"],
+                        cwd=root, env=dict(environment, AW_SEMANTIC_EMPTY=str(int(empty))),
+                        text=True, capture_output=True, timeout=30,
+                    )
+                finally:
+                    server.shutdown()
+                    worker.join()
             assert result.returncode == 0, result.stdout + result.stderr
+            allowed = '{"model": "allowed", "input": "测试"}'.encode()
+            denied = '{"model": "denied", "input": "测试"}'.encode()
+            fault = '{"model": "fault", "input": "测试"}'.encode()
+            expected = [allowed, fault, allowed] if mode == "report" else [allowed, allowed]
+            assert received == ([] if empty else expected), received
             status = exchange(endpoint, None, {"method": "status"})
             assert status["result"]["bindings"] == 0, status
             assert (calls.read_text().splitlines() if calls.exists() else []) == (
@@ -136,6 +175,10 @@ print(json.dumps(out))
                     "session.end/restored/first-open/owner_closed",
                     "session.start/restored/resumed",
                     "session.end/restored/resumed/owner_closed",
+                    model_call(1, allowed),
+                    model_call(2, fault),
+                    model_call(3, denied),
+                    model_call(4, allowed),
                     "session.start",
                     "input.submit",
                     "tool.before",
@@ -147,11 +190,20 @@ print(json.dumps(out))
             )
             if not empty:
                 reasons = {}
+                failures = []
                 for journal in state.rglob("*.jsonl"):
-                    first = journal.read_text().splitlines()[0]
-                    event = json.loads(first)["record"].get("plan", {}).get("event", {})
+                    records = journal.read_text()
+                    assert "测试" not in records
+                    entries = [json.loads(line)["record"] for line in records.splitlines()]
+                    event = entries[0].get("plan", {}).get("event", {})
+                    if event.get("name") == "model.before_request":
+                        failures.extend(
+                            entry["failure_action"] for entry in entries
+                            if entry.get("kind") == "provider" and entry.get("status") == "error"
+                        )
                     if event.get("session_id") == "session" and event.get("name") in {"turn.stop", "session.end"}:
                         reasons[event["name"]] = event["reason"]
+                assert failures == [mode], failures
                 assert reasons == {"turn.stop": "timeout", "session.end": "cancelled"}, reasons
         finally:
             service.terminate()
