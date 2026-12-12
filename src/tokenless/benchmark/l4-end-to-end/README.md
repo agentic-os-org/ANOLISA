@@ -121,6 +121,12 @@ use the slot (for example, `host1`) to identify a shard. If both `host1-east`
 and `host1-west` contributed data, point `--runs` and, for the solve-rate
 report, `--evals` at the intended collection before generating the report.
 
+For `analyze_reproducibility.py`, use 1 to 9 ASCII digits per repeat index.
+Both `--repeats 1` and `--repeats "1, 10"` are valid. Any invalid item,
+including a sign, underscore, word, non-ASCII digit or empty item, stops
+analysis before the report is written. The request list preserves duplicates
+while each repeat contributes at most once per host and arm.
+
 `remote_setup.sh` is safe to re-run: output checks resume completed steps, but
 Tokenless is rebuilt incrementally and a changed Headroom revision or constraints
 fingerprint recreates its venv. The resolved dependency freeze is recorded.
