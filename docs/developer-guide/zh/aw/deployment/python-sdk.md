@@ -212,6 +212,69 @@ Service 仍可达时，回调取消或失败先等待事件清理，再传播原
 向 owner 锁存桥接失败，并在原生排空后关闭 Task 时停止、汇合监视任务。
 配置式 QwenPaw 插件复用这项公共 Task 能力。
 
+### 原生回调与 Python 包装共用一个工具
+
+两个回调都能收到同一次工具调用时，可由 Service 为每个阶段选择一个执行方。
+使用版本匹配的 SDK 和 Service，注册固定策略的 `sdk/application` 并指定
+`availability="required"`。应用负责安装并验证两个回调，对这些工具显式调用
+SDK。双来源模式下调用 `wrap_tool`（含流式工具）或使用带工具方法的
+`instrument`，都会在安装包装前报 `sdk_tool_sources_unsupported`，即使策略只检查
+工具结果也一样。仅对输入方法插桩仍可用。自动工具包装、可重载会话和可选降级
+沿用单来源接入。
+
+下例用原生输入检查包住 Python 函数，策略已配置工具前后两个阶段。原生回调
+支持阻断，只有 Python 能采纳输入改写或过滤结果。将 Service 端点传给
+`connect_tools`，在 `async with connect_tools(endpoint) as source` 和
+`async with source.session() as session` 中调用
+`await invoke(session, run, data, call_id)`，传入异步工具、输入字典和唯一调用 ID。
+
+```python
+from aw_sdk.sources import LanguageSource
+
+
+def connect_tools(endpoint):
+    return LanguageSource.create(
+        endpoint=endpoint, target="app", availability="required",
+        replace_input=True, replace_result=True, withhold_result=True,
+        native_tool_hooks={
+            "tool.before": {
+                "mode": "control", "effects": ["observe", "block"], "failure_actions": [],
+            },
+        },
+    )
+
+
+async def invoke(session, run, data, call_id):
+    owners = session.tool_owners
+
+    async def wrapped(args):
+        if owners["tool.before"] == "python":
+            _, args, _ = await session.before_tool(
+                "run", args, call_id=call_id, tool_source="python"
+            )
+        result = await run(args)
+        reply = await session.after_tool(
+            "run", args, result, call_id=call_id, tool_source="python"
+        )
+        return reply.get("replaced_result", result)
+
+    if owners["tool.before"] == "native":
+        _, data, _ = await session.before_tool(
+            "run", data, call_id=call_id, tool_source="native"
+        )
+    return await wrapped(data)
+```
+
+进入会话后即可读取只读映射 `session.tool_owners`。在上下文管理器之外使用时，
+先执行 `await session.prepare()`。上例中，阻断检查会选中 `native`。策略要求输入
+改写时，整个工具前阶段都交给 `python`。只有 Python 声明了工具后阶段。
+每个回调传入自己的固定 ID，两个阶段共用同一调用 ID 和实际执行的输入。
+拒绝和错误向上传递，避免重复执行工具。分配缺失会阻止进入会话，来源 ID 缺失
+或不匹配时不会派发。
+
+恢复单来源接入时，等待在途任务结束并关闭 Source，移除 `native_tool_hooks` 和
+`tool_source`，仅保留一条回调路径并重新连接。
+
 ## 协作式控制
 
 原生回调安装后调用 `instance.listen(automatic=False)`，发布初始未接入的应用；

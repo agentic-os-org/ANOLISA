@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+from types import MappingProxyType
 from typing import Any, Callable, Iterable, Mapping
 
 from aw_sdk.transport import AwError
@@ -101,6 +103,58 @@ def source_capabilities(
     if withhold_result:
         caps["failure_actions"] = {"tool.after": ["withhold_result"]}
     return caps
+
+
+def tool_sources(capabilities: dict, native: dict) -> list[dict]:
+    """Describe both callbacks without selecting an owner in the client."""
+    hooks = {
+        event: {
+            "mode": "control",
+            "effects": effects,
+            "failure_actions": capabilities.get("failure_actions", {}).get(event, []),
+        }
+        for event, effects in capabilities["events"].items()
+        if event in ("tool.before", "tool.after")
+    }
+    return [
+        {
+            "version": "aw-source-capability/v1alpha1",
+            "source_id": kind,
+            "kind": kind,
+            "adapter": capabilities["adapter"],
+            "contract": capabilities["version"],
+            "entrypoint": capabilities["entrypoint"],
+            "hooks": declared,
+        }
+        for kind, declared in (("native", deepcopy(native)), ("python", hooks))
+    ]
+
+
+def confirm_tool_owners(routes: dict, sources: list[dict]) -> Mapping[str, str]:
+    """Require a declared owner for each installed tool phase before acknowledgement."""
+    owners = routes.get("tool_owners")
+    hooks = routes.get("hooks")
+    if not isinstance(owners, dict) or not isinstance(hooks, list):
+        raise AwError("sdk_tool_source_incomplete")
+    phases = {
+        hook["event"] for hook in hooks
+        if isinstance(hook, dict) and hook.get("event") in ("tool.before", "tool.after")
+    }
+    if owners.keys() != phases or any(
+        not any(owner == s["source_id"] and event in s["hooks"] for s in sources)
+        for event, owner in owners.items()
+    ):
+        raise AwError("sdk_tool_source_incomplete")
+    return MappingProxyType(owners.copy())
+
+
+def verify_route_coverage(capabilities: dict, routes: dict, events: tuple[str, ...]) -> None:
+    """Ensure narrowed session events never skip an admitted Task route."""
+    for hook in routes.get("hooks", []):
+        if hook.get("event") not in events:
+            raise AwError("source_route_coverage_incomplete")
+        if not confirm_source_routes(capabilities, {"hooks": [hook]}):
+            raise AwError("source_route_effect_unsupported")
 
 
 def confirm_source_routes(capabilities: Mapping[str, Any], routes: Mapping[str, Any]) -> bool:

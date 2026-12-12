@@ -484,6 +484,8 @@ def build_tool_wrapper(
     instrumented_attr: str,
 ) -> Callable[..., Any]:
     """Construct a wrapped tool callable or async generator bound to one SourceSession."""
+    if session._source.instance.tool_sources is not None:
+        raise AwError("sdk_tool_sources_unsupported")
     if not callable(fn):
         raise AwError("source_callable_required")
     if (
@@ -650,6 +652,7 @@ async def emit_tool_gate(
     session_id: str | None = None,
     raw_input_json: str | None = None,
     verify_native: Callable | None = None,
+    tool_source: str | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, Any]]:
     """Adopt a pre-execution decision for a native prompt or tool check."""
     session._require_open()
@@ -669,6 +672,7 @@ async def emit_tool_gate(
                     "call_id": resolved_call,
                     "name": tool_name,
                     "input": snapshot,
+                    **({"aw_tool_source": tool_source} if tool_source is not None else {}),
                     **({"raw_input_json": raw_input_json} if raw_input_json is not None else {}),
                 },
                 **({"verify_native": verify_native} if verify_native else {}),

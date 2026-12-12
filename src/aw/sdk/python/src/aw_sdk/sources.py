@@ -37,6 +37,8 @@ from aw_sdk._source_profile import (
     confirm_source_routes,
     route_has_strict_after,
     source_capabilities,
+    tool_sources,
+    verify_route_coverage,
 )
 from aw_sdk.admission import Admission
 from aw_sdk.client import Instance, Task
@@ -114,6 +116,11 @@ class SourceSession:
     def fallback(self) -> bool:
         return self.admission.fallback
 
+    @property
+    def tool_owners(self) -> Mapping[str, str] | None:
+        """Return the fixed tool assignments after a dual-source session prepares."""
+        return self.task.tool_owners if self.task is not None else None
+
     def _observe_after(self) -> bool:
         if self.task is None or self.fallback:
             return False
@@ -156,22 +163,11 @@ class SourceSession:
         finally:
             settled.set_result(None)
 
-    def _verify_route_coverage(self) -> None:
-        """Ensure narrowed session events never skip an admitted Task route."""
-        task = self.admission.task
-        if self.fallback or task is None:
-            return
-        caps = self._source.instance.capabilities
-        for hook in task.routes.get("hooks", []):
-            if hook.get("event") not in self.events:
-                raise AwError("source_route_coverage_incomplete")
-            if not confirm_source_routes(caps, {"hooks": [hook]}):
-                raise AwError("source_route_effect_unsupported")
-
     async def prepare(self) -> None:
         self._require_open()
         await self.admission.prepare()
-        self._verify_route_coverage()
+        if self.task is not None and not self.fallback:
+            verify_route_coverage(self._source.instance.capabilities, self.task.routes, self.events)
         self._require_open()
 
     def _session_identity(self, session_id: str | None) -> str:
@@ -274,10 +270,12 @@ class SourceSession:
         session_id: str | None = None,
         raw_input_json: str | None = None,
         verify_native: Callable | None = None,
+        tool_source: str | None = None,
     ) -> tuple[str, dict[str, Any], dict[str, Any]]:
         return await emit_tool_gate(
             self,
             "tool.before", name, tool_input, call_id=call_id, session_id=session_id,
+            tool_source=tool_source,
             raw_input_json=raw_input_json, verify_native=verify_native,
         )
 
@@ -304,6 +302,7 @@ class SourceSession:
     async def after_tool(
         self, name: str, tool_input: Mapping[str, Any], result: Any, *, call_id: str,
         session_id: str | None = None,
+        tool_source: str | None = None,
     ) -> dict[str, Any]:
         """Emit tool.after with original snapshot and normalized result; enforce withholding."""
         with tool_executed():
@@ -314,7 +313,8 @@ class SourceSession:
             await self.prepare()
             return await self._run_admitted_call(
                 lambda: self._after_admitted_tool(
-                    name, tool_input, result, call_id=call_id, session_id=resolved_session
+                    name, tool_input, result, call_id=call_id, session_id=resolved_session,
+                    tool_source=tool_source,
                 )
             )
 
@@ -326,6 +326,7 @@ class SourceSession:
         *,
         call_id: str,
         normalized: bool = False,
+        tool_source: str | None = None,
         session_id: str | None = None,
     ) -> dict[str, Any]:
         with tool_executed():
@@ -347,17 +348,12 @@ class SourceSession:
                     "name": tool_name,
                     "input": snapshot,
                     "result": result if normalized else normalize_json(result),
+                    **({"aw_tool_source": tool_source} if tool_source is not None else {}),
                 },
             )
-            if decision["decision"] == "withhold":
-                raise SourceResultWithheld(
-                    "tool.after",
-                    session_id=resolved_session,
-                    call_id=resolved_call,
-                    tool_name=tool_name,
-                )
-            if decision["decision"] == "block":
-                raise SourceDenied(
+            if decision["decision"] in ("withhold", "block"):
+                error = SourceResultWithheld if decision["decision"] == "withhold" else SourceDenied
+                raise error(
                     "tool.after",
                     session_id=resolved_session,
                     call_id=resolved_call,
@@ -471,6 +467,8 @@ class SourceSession:
         """Patch methods until restored, with a default snapshot callback for their arguments."""
         self._require_open()
         input_spec, tool_spec = instrumentation_specs(input_methods, tool_methods)
+        if tool_spec and self._source.instance.tool_sources is not None:
+            raise AwError("sdk_tool_sources_unsupported")
         patched: list[tuple[Any, str, str, Any, Any]] = []
         try:
             for attr, opts in input_spec.items():
@@ -544,7 +542,7 @@ class SourceSession:
         return errors[0] if errors else None
 
     async def __aenter__(self) -> "SourceSession":
-        if self._source.instance.reloadable:
+        if self._source.instance.reloadable or self._source.instance.tool_sources is not None:
             try:
                 await self.prepare()
             except BaseException:
@@ -579,6 +577,7 @@ class LanguageSource:
         availability: str = "required",
         on_approval_requested: Callable | None = None,
         reloadable: bool = False,
+        native_tool_hooks: dict[str, dict[str, Any]] | None = None,
         events: Iterable[str] | None = None,
         replace_input: bool = False,
         replace_result: bool = False,
@@ -617,6 +616,10 @@ class LanguageSource:
             timeout_ms=timeout_ms,
             reconnect_ms=reconnect_ms,
         )
+        if native_tool_hooks is not None:
+            if reloadable or availability != "required":
+                raise AwError("sdk_tool_sources_unsupported")
+            instance.tool_sources = tool_sources(capabilities, native_tool_hooks)
         return cls(instance, owns_instance=True)
 
     async def connect(self) -> bool:

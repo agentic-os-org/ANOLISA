@@ -48,6 +48,7 @@ def register_sdk_command(instance: "Instance") -> dict:
         "key": {"request_id": str(uuid4()), "owner": {"pid": os.getpid(), "start_ticks": ticks}},
         "target": instance.target,
         "capabilities": instance.capabilities,
+        **({"tool_sources": instance.tool_sources} if instance.tool_sources is not None else {}),
         "cwd": instance.cwd,
         "environment": instance.environment,
         **({"profile_digests": instance.profile_digests} if instance.profile_digests else {}),
