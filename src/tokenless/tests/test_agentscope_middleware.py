@@ -461,6 +461,45 @@ class MiddlewareTest(unittest.IsolatedAsyncioTestCase):
             "agent-2",
         )
 
+    async def test_model_rejects_invalid_function_names(self) -> None:
+        for name in (" api ", 123):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "model-visible tool"):
+                await self.middleware.on_model_call(
+                    self.agent,
+                    {"messages": [], "tools": [{"function": {"name": name}}]},
+                    mock.AsyncMock(),
+                )
+
+    async def test_model_and_acting_share_agent_and_marker_handling(self) -> None:
+        self.agent.name = "   "
+        marker = "0123456789abcdef01234567"
+        self.middleware.sdk.before_model = mock.AsyncMock(
+            return_value=core.BeforeModelResponse(
+                tools=(), visible_markers=frozenset({marker, "", 123})
+            )
+        )
+        self.middleware.sdk.post_tool = mock.AsyncMock(return_value=_post_response("short"))
+
+        async def run_tool(**kwargs):
+            yield _ToolResponse([_TextBlock("original text")])
+
+        with self.assertLogs("tokenless_agentscope._contracts", level="WARNING") as logs:
+            for _ in range(2):
+                await self.middleware.on_model_call(
+                    self.agent, {"messages": [], "tools": []}, mock.AsyncMock()
+                )
+            await _collect(
+                self.middleware.on_acting(
+                    self.agent, {"tool_call": _Call("call-1", "api", "{}")}, run_tool
+                )
+            )
+        self.assertEqual(len(logs.records), 2)
+        for operation in (self.middleware.sdk.before_model, self.middleware.sdk.post_tool):
+            self.assertEqual(operation.await_args.args[0].attribution.agent_id, "unknown")
+        context = self.agent.state.middle_context["anolisa_tokenless"]
+        self.assertEqual(context["visible_markers"], [marker])
+        self.assertEqual(context["agent_id"], "unknown")
+
     async def test_acting_preserves_stream_and_transforms_final_text(self) -> None:
         observed = []
 

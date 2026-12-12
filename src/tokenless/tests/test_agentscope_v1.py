@@ -193,6 +193,7 @@ def _install_stubs() -> None:
 _install_stubs()
 core = importlib.import_module("anolisa_tokenless")
 api = importlib.import_module("tokenless_agentscope")
+contracts_mod = importlib.import_module("tokenless_agentscope._contracts")
 
 
 class _Model:
@@ -700,10 +701,256 @@ class AgentScopeV1Test(unittest.IsolatedAsyncioTestCase):
         other = api.TokenlessAgentScope(api.TokenlessConfig(rtk_enabled=False))
         with self.assertRaisesRegex(RuntimeError, "installed before use"):
             other._attribution()
-        with self.assertRaisesRegex(ValueError, "session_id"):
-            other.install(_Agent(other.create_toolkit()), session_id="")
+        for bad_session in ("", "   ", " tenant ", 123):
+            with self.subTest(session_id=bad_session), self.assertRaisesRegex(ValueError, "session_id"):
+                other.install(_Agent(other.create_toolkit()), session_id=bad_session)
         with self.assertRaisesRegex(TypeError, "create_toolkit"):
             other.install(_Agent(_Toolkit()), session_id="session")
+
+    def test_contracts_reject_padded_keys(self) -> None:
+        with self.assertRaisesRegex(ValueError, "command_field"):
+            api.ToolContract(core.ContentOrigin.COMMAND_OUTPUT, " command ")
+        contract = api.ToolContract(core.ContentOrigin.API_RESPONSE)
+        with self.assertRaisesRegex(ValueError, "tool contract name"):
+            contracts_mod.build_tool_contracts({" api ": contract})
+        with self.assertRaisesRegex(ValueError, "name"):
+            self.integration.contract_for(" api ")
+
+    def test_contracts_validate_types(self) -> None:
+        api_contract = api.ToolContract(core.ContentOrigin.API_RESPONSE)
+        with self.assertRaisesRegex(TypeError, "command_field"):
+            api.ToolContract(core.ContentOrigin.COMMAND_OUTPUT, 123)
+        with self.assertRaisesRegex(ValueError, "command_field"):
+            api.ToolContract(core.ContentOrigin.COMMAND_OUTPUT, "   ")
+        with self.assertRaisesRegex(ValueError, "command_output"):
+            api.ToolContract(core.ContentOrigin.API_RESPONSE, "command")
+        for bad_overrides in ([], [("api", api_contract)]):
+            with self.assertRaisesRegex(TypeError, "tool_contracts"):
+                contracts_mod.build_tool_contracts(bad_overrides)
+        with self.assertRaisesRegex(TypeError, "strings"):
+            contracts_mod.build_tool_contracts({123: api_contract})
+        with self.assertRaisesRegex(ValueError, "empty"):
+            contracts_mod.build_tool_contracts({"   ": api_contract})
+        with self.assertRaisesRegex(TypeError, "ToolContract"):
+            contracts_mod.build_tool_contracts({"custom": "invalid"})
+
+    def test_retrieve_schema_is_isolated(self) -> None:
+        decl = contracts_mod.retrieve_tool_declaration("tokenless_retrieve")
+        decl.input_schema["required"].clear()
+        self.assertEqual(decl.input_schema["required"], ["hash_or_marker"])
+        first = decl.as_function_tool()
+        first["function"]["parameters"]["properties"]["extra"] = {"type": "string"}
+        del first["function"]["parameters"]["additionalProperties"]
+        second = decl.as_function_tool()
+        self.assertNotIn("extra", second["function"]["parameters"]["properties"])
+        self.assertFalse(second["function"]["parameters"]["additionalProperties"])
+
+    def test_schema_name_handles_non_function_tools(self) -> None:
+        for bad in (None, "tool", {"function": None}, {"function": "bad"}):
+            self.assertIsNone(contracts_mod.tool_schema_name(bad))
+        self.assertIsNone(contracts_mod.tool_schema_name({"function": {"name": 1}}))
+        self.assertEqual(
+            contracts_mod.tool_schema_name({"type": "function", "function": {"name": "shell"}}),
+            "shell",
+        )
+
+    def test_register_tool_function_rejects_malformed_schema_and_blank_name(self) -> None:
+        async def custom() -> _Response:
+            return _Response([])
+
+        for bad_schema in ({"type": "function", "function": None}, {"function": "bad"}):
+            with self.assertRaisesRegex(ValueError, "non-empty name"):
+                self.toolkit.register_tool_function(custom, json_schema=bad_schema)
+        with self.assertRaisesRegex(ValueError, "non-empty name"):
+            self.toolkit.register_tool_function(custom, func_name="   ")
+
+    async def test_model_proxy_handles_messages_kwarg_and_non_function_tools(self) -> None:
+        marker = "0123456789abcdef01234567"
+        seen_contexts: list[str] = []
+
+        async def before_model(request: Any) -> Any:
+            seen_contexts.append(request.visible_context)
+            return core.BeforeModelResponse(
+                tools=request.tools, visible_markers=frozenset({marker})
+            )
+
+        self.integration.sdk.before_model = before_model
+        tools = [
+            {"type": "web_search", "function": None},
+            {"type": "function", "function": {"name": "api", "parameters": {}}},
+            self.integration._retrieve_declaration.as_function_tool(),
+        ]
+        msgs = [{"role": "user", "content": marker}]
+        _, first = await self.agent.model(messages=msgs, tools=tools)
+        self.assertIn(marker, json.loads(seen_contexts[0])[0]["content"])
+        self.assertEqual(self.toolkit.visible_markers, frozenset({marker}))
+        first["tools"][-1]["function"]["parameters"]["additionalProperties"] = True
+
+        _, second = await self.agent.model(prompt="fallback-prompt", tools=tools)
+        self.assertEqual(json.loads(seen_contexts[1]), "fallback-prompt")
+        self.assertFalse(second["tools"][-1]["function"]["parameters"]["additionalProperties"])
+
+    def test_install_rolls_back_on_hook_error_and_retries(self) -> None:
+        other = api.TokenlessAgentScope(api.TokenlessConfig(rtk_enabled=False))
+        toolkit = other.create_toolkit()
+        agent = _Agent(toolkit)
+        original_model = agent.model
+        attempts = 0
+
+        def flaky_register(kind: str, name: str, hook: Any) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("hook registration failed")
+            agent.hooks[(kind, name)] = hook
+
+        agent.register_instance_hook = flaky_register
+        with self.assertRaisesRegex(RuntimeError, "hook registration failed"):
+            other.install(agent, session_id="session-retry")
+        self.assertIs(agent.model, original_model)
+        self.assertIsNone(other._installed_agent)
+        self.assertIsNone(other._session_id)
+        self.assertIsNone(toolkit._agent)
+
+        other.install(agent, session_id="session-retry")
+        self.assertIn(("pre_acting", "tokenless"), agent.hooks)
+
+    def test_blank_agent_name_warns_once(self) -> None:
+        with self.assertLogs("tokenless_agentscope._contracts", level="WARNING") as logs:
+            for name in ("", "   ", None):
+                self.agent.name = name
+                self.assertEqual(self.integration._attribution().agent_id, "unknown")
+            del self.agent.name
+            self.assertEqual(self.integration._attribution().agent_id, "unknown")
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("unknown", logs.output[0])
+
+    async def test_retrieve_receives_only_valid_model_markers(self) -> None:
+        marker = "0123456789abcdef01234567"
+        self.integration.sdk.before_model = mock.AsyncMock(
+            return_value=core.BeforeModelResponse(
+                tools=(), visible_markers=frozenset({marker, 123, None, ""})
+            )
+        )
+        with self.assertLogs("tokenless_agentscope._contracts", level="WARNING") as logs:
+            for _ in range(2):
+                await self.agent.model(messages=[], tools=[])
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("marker", logs.output[0])
+        retrieve = self.toolkit.tools["tokenless_retrieve"].original_func
+        self.integration.sdk.retrieve = mock.AsyncMock(
+            return_value=core.RetrieveResponse(hash=marker, payload="restored-payload")
+        )
+        self.assertEqual((await retrieve(marker)).content[0]["text"], "restored-payload")
+        request = self.integration.sdk.retrieve.await_args.args[0]
+        self.assertEqual(request.visible_markers, frozenset({marker}))
+
+    async def test_retrieve_rejects_invalid_arguments_before_sdk(self) -> None:
+        retrieve = self.toolkit.tools["tokenless_retrieve"].original_func
+        self.integration.sdk.retrieve = mock.AsyncMock()
+        for bad_arg in (None, 123, ["marker"], {"hash": "marker"}, "", "   "):
+            with self.subTest(argument=bad_arg):
+                self.assertTrue((await retrieve(bad_arg)).content[0]["text"].startswith("Error:"))
+        self.integration.sdk.retrieve.assert_not_awaited()
+
+    async def test_retrieve_reports_sdk_errors(self) -> None:
+        marker = "0123456789abcdef01234567"
+        retrieve = self.toolkit.tools["tokenless_retrieve"].original_func
+        self.integration.sdk.retrieve = mock.AsyncMock(
+            side_effect=core.TokenlessError("marker not visible")
+        )
+        self.assertEqual((await retrieve(marker)).content[0]["text"], "Error: marker not visible")
+        self.integration.sdk.retrieve = mock.AsyncMock(side_effect=ValueError("invalid payload"))
+        with self.assertLogs("tokenless_agentscope._v1", level="ERROR"):
+            failed = await retrieve(marker)
+        self.assertEqual(failed.content[0]["text"], "Error: invalid payload")
+
+    async def test_retrieve_rejects_non_text_payload(self) -> None:
+        marker = "0123456789abcdef01234567"
+        retrieve = self.toolkit.tools["tokenless_retrieve"].original_func
+        self.integration.sdk.retrieve = mock.AsyncMock(
+            return_value=core.RetrieveResponse(hash=marker, payload=None)
+        )
+        with self.assertLogs("tokenless_agentscope._v1", level="ERROR"):
+            failed = await retrieve(marker)
+        self.assertIn("payload must be a string", failed.content[0]["text"])
+
+    async def test_retrieve_preserves_cancellation_and_install_guard(self) -> None:
+        marker = "0123456789abcdef01234567"
+        retrieve = self.toolkit.tools["tokenless_retrieve"].original_func
+        self.integration.sdk.retrieve = mock.AsyncMock(side_effect=asyncio.CancelledError())
+        with self.assertRaises(asyncio.CancelledError):
+            await retrieve(marker)
+        self.integration._installed_agent = None
+        with self.assertRaisesRegex(RuntimeError, "must be installed before use"):
+            await retrieve(marker)
+
+    async def test_before_acting_clears_stale_optimization_for_malformed_input(self) -> None:
+        self.integration.config = replace(self.integration.config, rtk_enabled=True)
+        pre_tool = mock.AsyncMock()
+        self.integration.sdk.pre_tool = pre_tool
+        hook = self.agent.hooks[("pre_acting", "tokenless")]
+
+        bad_kwargs = {"tool_call": None}
+        self.assertIs(await hook(self.agent, bad_kwargs), bad_kwargs)
+
+        self.toolkit.output_optimizations["call-stale"] = core.OutputOptimization.RTK
+        await hook(self.agent, {"tool_call": {"name": "shell", "id": "call-stale", "input": "raw"}})
+        self.assertNotIn("call-stale", self.toolkit.output_optimizations)
+        pre_tool.assert_not_awaited()
+
+    async def test_after_tool_preserves_non_text_blocks(self) -> None:
+        seen_texts: list[str] = []
+
+        async def post_tool(request: Any) -> Any:
+            seen_texts.append(request.content)
+            return _post_response("short")
+
+        self.integration.sdk.post_tool = post_tool
+        response = _Response(
+            ["raw-item", {"type": "text", "text": None}, {"type": "text", "text": "compressible"}],
+            metadata="non-mapping",
+        )
+        updated = await self.integration._after_tool(
+            self.toolkit, {"name": "large_result", "id": "call-mixed", "input": {}}, response
+        )
+        self.assertEqual(seen_texts, ["compressible"])
+        self.assertEqual(updated.content[:2], ["raw-item", {"type": "text", "text": None}])
+        self.assertEqual(updated.content[2]["text"], "short")
+        self.assertEqual(
+            self.integration._status(_Response([{"type": "text", "text": " Error: boom"}])),
+            core.ToolResultStatus.ERROR,
+        )
+
+    async def test_unusable_tool_call_id_skips_optimization(self) -> None:
+        self.integration.config = replace(self.integration.config, rtk_enabled=True)
+
+        async def shell(command: str) -> _Response:
+            return _Response([])
+
+        self.toolkit.register_tool_function(shell)
+        hook = self.agent.hooks[("pre_acting", "tokenless")]
+        postprocess = self.toolkit.tools["shell"].postprocess_func
+        self.integration.sdk.pre_tool = mock.AsyncMock()
+        self.integration.sdk.post_tool = mock.AsyncMock()
+        self.integration._post_tool_failures = 2
+        response = _Response([{"type": "text", "text": "keep-me"}])
+        ids = ({}, {"id": None}, {"id": ""}, {"id": "  "}, {"id": 42})
+        for index, fields in enumerate(ids):
+            with self.subTest(fields=fields):
+                call = {"name": "shell", "input": {"command": "ls"}, **fields}
+                forwarded = (await hook(self.agent, {"tool_call": call}))["tool_call"]
+                self.assertEqual(forwarded, call)
+                self.assertEqual(self.toolkit.output_optimizations, {})
+                with self.assertLogs("tokenless_agentscope._v1", level="DEBUG") as logs:
+                    self.assertIs(await postprocess(forwarded, response), response)
+                self.assertEqual(self.integration._post_tool_failures, 2)
+                self.assertEqual(
+                    [record.levelname for record in logs.records],
+                    ["WARNING" if index == 0 else "DEBUG"],
+                )
+        self.integration.sdk.pre_tool.assert_not_called()
+        self.integration.sdk.post_tool.assert_not_called()
 
 
 if __name__ == "__main__":

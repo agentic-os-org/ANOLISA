@@ -138,6 +138,11 @@ The integration includes explicit contracts for known AgentScope shell, file, an
 registration in AgentScope 1.x and at the model boundary in AgentScope 2.x; output text is never
 used to guess origin.
 
+Use tool contract names, command fields, and 1.x session IDs without leading or
+trailing whitespace. Both adapters attribute a missing or blank agent name to
+`unknown`. They discard blank or non-string markers before storing the visible
+set. Each condition produces one warning per integration instance.
+
 `TokenlessConfig` includes `data_dir`, `retrieve_tool_name`, `rtk_enabled`, and the
 [shared compression switches](index.md#configuration). Environment defaults also apply to
 AgentScope; explicit configuration wins. Compression thresholds, content detection, TOON selection,
@@ -179,7 +184,12 @@ markers are exposed to the model.
 
 ### Non-mapping or malformed tool-call inputs
 
-When a tool call reaches the adapter with `input` missing, non-mapping (1.x), or
+On AgentScope 1.x, if the tool call's `id` is missing, blank, or not a string,
+Tokenless skips both PreTool and PostTool and returns the original response.
+The first skipped final response per integration instance logs a warning;
+subsequent skips log at DEBUG. These skips do not count as compression failures.
+
+Otherwise, when a tool call reaches the adapter with `input` missing, non-mapping (1.x), or
 not decoding to a JSON object (2.x), Tokenless fails open: it skips PreTool
 rewriting, forwards the copied call payload untouched to the host `Toolkit`
 without retaining per-call state, and applies lossless-only PostTool handling

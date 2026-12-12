@@ -149,6 +149,16 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             AppliedOperation("unknown_operation")
 
+    async def test_retrieve_rejects_malformed_runtime_responses(self) -> None:
+        marker = "0123456789abcdef01234567"
+        sdk = self.sdk(rtk_enabled=False)
+        request = RetrieveRequest(marker, frozenset({marker}), self.attribution)
+        with patch.object(sdk, "runtime") as runtime:
+            for raw, error in (("[]", TypeError), ("{", ValueError), ("{}", KeyError)):
+                with self.subTest(raw=raw), self.assertRaises(error):
+                    runtime._retrieve_authorized_json.return_value = raw
+                    await sdk.retrieve(request)
+
     async def test_before_model_compresses_schema_and_scopes_retrieve(self) -> None:
         sdk = self.sdk(rtk_enabled=False)
         description = "SCHEMA_SENTINEL " + "details " * 500

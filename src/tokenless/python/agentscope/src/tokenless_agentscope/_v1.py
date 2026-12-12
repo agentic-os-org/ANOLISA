@@ -31,13 +31,20 @@ from anolisa_tokenless import (
     ToolResultStatus,
 )
 from tokenless_agentscope._contracts import (
+    AdapterContext,
     ToolContract,
     build_tool_contracts,
     retrieve_tool_declaration,
+    tool_schema_name,
 )
 
 
 logger = logging.getLogger(__name__)
+
+
+def _tool_call_id(raw_id: Any) -> str | None:
+    # Match the host's exact identifier across both hooks, never a synthesized ID.
+    return raw_id if isinstance(raw_id, str) and raw_id.strip() else None
 
 
 class _TokenlessToolkit(Toolkit):
@@ -68,8 +75,8 @@ class _TokenlessToolkit(Toolkit):
             arguments = {**variadic, **arguments}
         schema = arguments.get("json_schema")
         name = (
-            schema.get("function", {}).get("name")
-            if isinstance(schema, dict)
+            tool_schema_name(schema)
+            if isinstance(schema, Mapping)
             else arguments.get("func_name") or getattr(tool_func, "__name__", None)
         )
         if name == self._integration.config.retrieve_tool_name:
@@ -111,17 +118,15 @@ class _ModelProxy:
         tools = kwargs.get("tools")
         if tools is not None:
             retrieve_name = self._integration.config.retrieve_tool_name
-            model_tools = [
-                tool for tool in tools if tool.get("function", {}).get("name") != retrieve_name
-            ]
-            prompt = args[0] if args else kwargs.get("prompt", "")
+            model_tools = [tool for tool in tools if tool_schema_name(tool) != retrieve_name]
+            prompt = args[0] if args else kwargs.get("messages", kwargs.get("prompt", ""))
             transformed = await self._integration.sdk.before_model(
                 BeforeModelRequest(
                     tools=tuple(model_tools),
                     visible_context=json.dumps(prompt, ensure_ascii=False, default=str),
                     capabilities=BeforeModelCapabilities(
                         replace_tools=True,
-                        recovery=RecoveryMethod.tool(self._integration.config.retrieve_tool_name),
+                        recovery=RecoveryMethod.tool(retrieve_name),
                     ),
                     attribution=self._integration._attribution(),
                 )
@@ -130,7 +135,9 @@ class _ModelProxy:
             model_tools.append(self._integration._retrieve_declaration.as_function_tool())
             kwargs = dict(kwargs)
             kwargs["tools"] = model_tools
-            self._toolkit.visible_markers = transformed.visible_markers
+            self._toolkit.visible_markers = self._integration._adapter_context.visible_markers(
+                transformed.visible_markers
+            )
         return await self._model(*args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
@@ -154,7 +161,9 @@ class TokenlessAgentScope:
     ) -> None:
         self.config = config or TokenlessConfig()
         self.sdk = TokenlessSdk(self.config)
+        self._adapter_context = AdapterContext()
         self._post_tool_failures = 0
+        self._missing_call_id_reported = False
         self._tool_contracts = build_tool_contracts(tool_contracts)
         self._retrieve_declaration = retrieve_tool_declaration(self.config.retrieve_tool_name)
         self._installed_agent: Any | None = None
@@ -172,8 +181,10 @@ class TokenlessAgentScope:
 
     def install(self, agent: Any, *, session_id: str) -> None:
         """Bind one Agent, its model boundary, and acting hook."""
-        if not session_id:
-            raise ValueError("session_id must not be empty")
+        if not isinstance(session_id, str) or not session_id or session_id != session_id.strip():
+            raise ValueError(
+                "session_id must be a non-empty string without surrounding whitespace"
+            )
         if self._installed_agent is agent:
             if self._session_id != session_id:
                 raise ValueError("Tokenless session_id cannot change after installation")
@@ -188,16 +199,21 @@ class TokenlessAgentScope:
         toolkit = agent.toolkit
         if toolkit._integration is not self:
             raise ValueError("The Agent toolkit belongs to a different Tokenless integration")
+        original_model = agent.model
+        agent.model = _ModelProxy(self, toolkit, original_model)
+        try:
+            agent.register_instance_hook("pre_acting", "tokenless", self._before_acting)
+        except BaseException:
+            agent.model = original_model
+            raise
         self._installed_agent = agent
         self._session_id = session_id
         toolkit.bind(agent, session_id)
-        agent.model = _ModelProxy(self, toolkit, agent.model)
-        agent.register_instance_hook("pre_acting", "tokenless", self._before_acting)
 
     def contract_for(self, tool_name: Any) -> ToolContract:
         """Returns the explicit lifecycle contract for a registered tool."""
-        if not isinstance(tool_name, str) or not tool_name:
-            raise ValueError("registered tool must have a non-empty name")
+        if not isinstance(tool_name, str) or not tool_name or tool_name != tool_name.strip():
+            raise ValueError("registered tool must have a non-empty name without padding")
         try:
             return self._tool_contracts[tool_name]
         except KeyError as error:
@@ -206,16 +222,20 @@ class TokenlessAgentScope:
             ) from error
 
     async def _before_acting(self, agent: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
-        if kwargs["tool_call"]["name"] == self.config.retrieve_tool_name:
+        raw_call = kwargs.get("tool_call")
+        if not isinstance(raw_call, Mapping):
             return kwargs
-        tool_call = copy.deepcopy(kwargs["tool_call"])
-        contract = self.contract_for(tool_call["name"])
+        if raw_call.get("name") == self.config.retrieve_tool_name:
+            return kwargs
+        tool_call = copy.deepcopy(dict(raw_call))
+        contract = self.contract_for(tool_call.get("name"))
+        call_id = _tool_call_id(tool_call.get("id"))
         raw_input = tool_call.get("input")
-        if not isinstance(raw_input, Mapping):
-            # Fail open: Tokenless must never be the component that raises on a
-            # malformed tool_call. Forward the payload untouched and keep lossless
-            # post-tool handling; what the host does with a non-mapping input is
-            # the host's contract, not ours.
+        if not isinstance(raw_input, Mapping) or call_id is None:
+            # Malformed input still allows lossless PostTool with a usable ID.
+            # Without an ID neither hook can attribute the call.
+            if call_id is not None:
+                agent.toolkit.output_optimizations.pop(call_id, None)
             return {**kwargs, "tool_call": tool_call}
         arguments = dict(raw_input)
         optimization = OutputOptimization.NONE
@@ -229,7 +249,7 @@ class TokenlessAgentScope:
                         replace_arguments=True,
                         block_and_suggest=False,
                     ),
-                    attribution=self._attribution(tool_call["id"]),
+                    attribution=self._attribution(call_id),
                 )
             )
             if transformed.action is PreToolAction.BLOCK_AND_SUGGEST:
@@ -237,7 +257,7 @@ class TokenlessAgentScope:
             arguments = transformed.arguments
             optimization = transformed.output_optimization
         tool_call["input"] = arguments
-        agent.toolkit.output_optimizations[tool_call["id"]] = optimization
+        agent.toolkit.output_optimizations[call_id] = optimization
         return {**kwargs, "tool_call": tool_call}
 
     async def _after_tool(
@@ -248,10 +268,22 @@ class TokenlessAgentScope:
     ) -> ToolResponse:
         if not response.is_last:
             return response
-        contract = self.contract_for(tool_call["name"])
-        attribution = self._attribution(tool_call["id"])
+        tool_name = tool_call.get("name")
+        contract = self.contract_for(tool_name)
+        call_id = _tool_call_id(tool_call.get("id"))
+        attribution = self._attribution(call_id)
+        if call_id is None:
+            level = logging.DEBUG if self._missing_call_id_reported else logging.WARNING
+            self._missing_call_id_reported = True
+            logger.log(
+                level,
+                "tokenless: skipping PostTool for %s; expected a non-blank "
+                "string tool-call id",
+                tool_name,
+            )
+            return response
         status = self._status(response)
-        optimization = toolkit.output_optimizations.pop(tool_call["id"], OutputOptimization.NONE)
+        optimization = toolkit.output_optimizations.pop(call_id, OutputOptimization.NONE)
         command = None
         raw_input = tool_call.get("input")
         if contract.command_field is not None and isinstance(raw_input, Mapping):
@@ -259,14 +291,17 @@ class TokenlessAgentScope:
         replacements: dict[int, TextBlock] = {}
         extra_context: str | None = None
         for index, block in enumerate(response.content):
-            if block.get("type") != "text":
+            if not isinstance(block, Mapping) or block.get("type") != "text":
+                continue
+            text = block.get("text")
+            if not isinstance(text, str):
                 continue
             try:
                 transformed = await self.sdk.post_tool(
                     PostToolRequest(
                         result_kind=ResultKind.TOOL,
-                        tool_name=tool_call["name"],
-                        content=block.get("text", ""),
+                        tool_name=tool_name,
+                        content=text,
                         status=status,
                         content_origin=contract.content_origin,
                         output_optimization=optimization,
@@ -291,13 +326,13 @@ class TokenlessAgentScope:
                 logger.exception(
                     "tokenless: post_tool failed for %s; preserving original result "
                     "(failures=%d, tool_use_id=%r)",
-                    tool_call["name"],
+                    tool_name,
                     self._post_tool_failures,
                     attribution.tool_use_id,
                 )
                 return response
             extra_context = extra_context or transformed.additional_context
-            if transformed.output != block.get("text", ""):
+            if transformed.output != text:
                 replacements[index] = TextBlock(type="text", text=transformed.output)
         content = [replacements.get(index, block) for index, block in enumerate(response.content)]
         if extra_context is not None:
@@ -308,15 +343,20 @@ class TokenlessAgentScope:
 
     def _build_retrieve_tool(self, toolkit: _TokenlessToolkit) -> Any:
         async def retrieve(hash_or_marker: str) -> ToolResponse:
+            attribution = self._attribution()
+            if not isinstance(hash_or_marker, str) or not hash_or_marker.strip():
+                msg = "Error: hash_or_marker must be a non-empty string"
+                return ToolResponse(content=[TextBlock(type="text", text=msg)])
             try:
                 response = await self.sdk.retrieve(
-                    RetrieveRequest(
-                        hash_or_marker,
-                        toolkit.visible_markers,
-                        self._attribution(),
-                    )
+                    RetrieveRequest(hash_or_marker, toolkit.visible_markers, attribution)
                 )
+                if not isinstance(response.payload, str):
+                    raise TypeError("Core retrieve response payload must be a string")
             except TokenlessError as error:
+                return ToolResponse(content=[TextBlock(type="text", text=f"Error: {error}")])
+            except Exception as error:
+                logger.exception("tokenless: retrieve failed for %r", hash_or_marker)
                 return ToolResponse(content=[TextBlock(type="text", text=f"Error: {error}")])
             return ToolResponse(content=[TextBlock(type="text", text=response.payload)])
 
@@ -328,17 +368,20 @@ class TokenlessAgentScope:
     def _attribution(self, tool_use_id: str | None = None) -> Attribution:
         if self._installed_agent is None or self._session_id is None:
             raise RuntimeError("TokenlessAgentScope must be installed before use")
-        return Attribution(str(self._installed_agent.name), self._session_id, tool_use_id)
+        return Attribution(
+            self._adapter_context.agent_id(self._installed_agent), self._session_id, tool_use_id
+        )
 
     @staticmethod
     def _status(response: ToolResponse) -> ToolResultStatus:
         if response.is_interrupted:
             return ToolResultStatus.INTERRUPTED
-        if response.metadata is not None and response.metadata.get("success") is False:
+        if isinstance(response.metadata, Mapping) and response.metadata.get("success") is False:
             return ToolResultStatus.ERROR
-        if any(
-            block.get("type") == "text" and block.get("text", "").lstrip().startswith("Error:")
-            for block in response.content
-        ):
-            return ToolResultStatus.ERROR
+        for block in response.content:
+            if not isinstance(block, Mapping) or block.get("type") != "text":
+                continue
+            text = block.get("text")
+            if isinstance(text, str) and text.lstrip().startswith("Error:"):
+                return ToolResultStatus.ERROR
         return ToolResultStatus.SUCCESS
