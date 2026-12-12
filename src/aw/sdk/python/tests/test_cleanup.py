@@ -397,6 +397,74 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         await self.task.close()
 
 
+    async def test_service_rejected_input_fails_only_its_own_callback(self) -> None:
+        import os
+
+        sibling = await self.instance.task()
+        hook = self.task.routes["hooks"][0]
+        base = {**test_client.FIXTURE["native_before"], "cwd": os.getcwd()}
+        code, _, _ = await self.task.invoke_native(hook, base)
+        self.assertEqual(code, 0)
+        attempts = []
+
+        def recording(endpoint, identity, operation, timeout_ms):
+            attempts.append(operation.get("close"))
+            return rpc(endpoint, identity, operation, timeout_ms)
+
+        # An out-of-range integer, and a lone surrogate such as os.listdir()
+        # yields for a non-UTF-8 file name.
+        for probe in (1 << 64, "caf\udce9.txt"):
+            attempts.clear()
+            with patch("aw_sdk.client.rpc", recording), self.assertRaises(AwError) as raised:
+                await self.task.invoke_native(hook, {**base, "probe": probe})
+            self.assertEqual(raised.exception.code, "sdk_input_invalid")
+            self.assertFalse(raised.exception.unavailable)
+            self.assertFalse(raised.exception.request_sent)
+            # The callback and its abort close_event were both refused before any write.
+            self.assertEqual(attempts, [False, True])
+        self.assertEqual(self.instance.state, "ready")
+        self.assertIsNone(self.task.connection_error)
+        self.assertIsNone(sibling.connection_error)
+        self.assertTrue(self.task._active_scope())
+        for _ in range(2):
+            code, _, _ = await self.task.invoke_native(hook, base)
+            self.assertEqual(code, 0)
+        code, _, _ = await sibling.invoke_native(hook, base)
+        self.assertEqual(code, 0)
+        await asyncio.gather(self.task.close(), sibling.close())
+
+    async def test_real_connection_drop_on_callback_still_retires_the_registration(self) -> None:
+        import os
+        from pathlib import Path
+
+        hook = self.task.routes["hooks"][0]
+        base = {**test_client.FIXTURE["native_before"], "cwd": os.getcwd()}
+
+        async def drop(reader, writer) -> None:
+            writer.close()
+
+        # A peer that accepts and closes without replying, standing in at the Service endpoint.
+        endpoint = self.fixture.endpoint
+        os.rename(endpoint, f"{endpoint}.real")
+        try:
+            stub = await asyncio.start_unix_server(drop, endpoint)
+            Path(endpoint).chmod(0o600)
+            with self.assertRaises(AwError) as raised:
+                await self.task.invoke_native(hook, base)
+            stub.close()
+            await stub.wait_closed()
+        finally:
+            if os.path.exists(endpoint):
+                os.unlink(endpoint)
+            os.rename(f"{endpoint}.real", endpoint)
+        self.assertTrue(raised.exception.unavailable)
+        self.assertEqual(self.instance.state, "unavailable")
+        self.assertTrue(self.task.connection_error.unavailable)
+        with self.assertRaises(AwError) as fenced:
+            await self.task.call({"method": "status"})
+        self.assertTrue(fenced.exception.unavailable)
+
+
 class CleanupUnitTests(unittest.IsolatedAsyncioTestCase):
     async def test_root_failure_preserves_an_earlier_cleanup_error(self) -> None:
         class FakeInstance:

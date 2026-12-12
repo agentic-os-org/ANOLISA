@@ -22,6 +22,65 @@ export class AwError extends Error {
     this.requestSent = Boolean(requestSent);
   }
 }
+const I64_MIN = -(2n ** 63n);
+const U64_MAX = 2n ** 64n - 1n;
+const isDigit = (byte) => byte >= 0x30 && byte <= 0x39;
+const isNumberByte = (byte) =>
+  isDigit(byte) || byte === 0x2d || byte === 0x2b || byte === 0x2e || byte === 0x65 || byte === 0x45;
+/**
+ * Apply aw-service `ipc::check_integer_range` to a serialized request frame.
+ * The Service closes the connection without a reply when an unquoted integer
+ * token does not fit i64 (negative) or u64. String contents (including object
+ * keys) stay opaque; tokens with `.`, `e` or `E` are floating-point syntax.
+ * The check runs on the bytes actually written, so it also sees what
+ * JSON.stringify makes of a Number (1e20 becomes 100000000000000000000).
+ */
+export function integersFit(frame) {
+  let index = 0;
+  while (index < frame.length) {
+    const byte = frame[index];
+    if (byte === 0x22) {
+      index++;
+      while (index < frame.length && frame[index] !== 0x22) index += frame[index] === 0x5c ? 2 : 1;
+      index++;
+    } else if (byte === 0x2d || isDigit(byte)) {
+      const start = index;
+      while (index < frame.length && isNumberByte(frame[index])) index++;
+      const negative = byte === 0x2d;
+      const first = negative ? start + 1 : start;
+      // Every integer outside i64/u64 has at least 19 digits.
+      if (index - first >= 19) {
+        let digits = true;
+        for (let at = first; at < index && digits; at++) digits = isDigit(frame[at]);
+        if (digits) {
+          const value = BigInt(frame.toString("latin1", start, index));
+          if (negative ? value < I64_MIN : value > U64_MAX) return false;
+        }
+      }
+    } else index++;
+  }
+  return true;
+}
+// Strict JSON (serde_json in aw-service) rejects a \uD800-\uDFFF escape that is
+// not part of a high+low pair. JSON.stringify writes an unpaired surrogate as
+// such an escape. Only escapes after an even run of backslashes are escapes.
+const SURROGATE_ESCAPE = /(?<!\\)(?:\\\\)*\\u[dD][89a-fA-F][0-9a-fA-F]{2}/g;
+/** Reject escaped lone surrogates, which aw-service drops without a reply. */
+export function surrogatesPaired(frame) {
+  const text = frame.toString("latin1");
+  if (!/\\u[dD]/.test(text)) return true;
+  let pending = -1; // end offset of a high surrogate escape awaiting its low half
+  for (const match of text.matchAll(SURROGATE_ESCAPE)) {
+    const end = match.index + match[0].length;
+    const unit = Number.parseInt(match[0].slice(-4), 16);
+    if (unit < 0xdc00) {
+      if (pending !== -1) return false;
+      pending = end;
+    } else if (pending !== end - 6) return false;
+    else pending = -1;
+  }
+  return pending === -1;
+}
 export function parseExactJson(text) {
   return JSON.parse(text, (_key, value, ctx) =>
     typeof value === "number" &&
@@ -68,6 +127,9 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
     `{"api_version":${JSON.stringify(SERVICE)},"identity":${JSON.stringify(identity ?? null)},"deadline_ns":${expires},"operation":${JSON.stringify(operation)}}`,
   );
   if (payload.length > MAX_FRAME) throw new AwError("frame_limit");
+  // The Service would drop this frame without a reply, which reads as transport
+  // loss; reject it locally as input the Service cannot accept.
+  if (!integersFit(payload) || !surrogatesPaired(payload)) throw new AwError("sdk_input_invalid");
   const prefix = Buffer.alloc(4);
   prefix.writeUInt32BE(payload.length);
   return await new Promise((resolve, reject) => {

@@ -4,7 +4,7 @@ import net from "node:net";
 import { mkdtemp, chmod, rm, readFile } from "node:fs/promises";
 import { once } from "node:events";
 import { Instance, presentApprovals } from "../src/client.mjs";
-import { rpc } from "../src/transport.mjs";
+import { integersFit, rpc, surrogatesPaired } from "../src/transport.mjs";
 
 const contract = JSON.parse(
   await readFile(
@@ -126,6 +126,121 @@ test("remote policy and Provider failures cannot impersonate transport loss", as
       await peer.close();
     }
   }
+});
+
+test("out-of-range integers fail locally instead of impersonating transport loss", async () => {
+  const seen = [];
+  const peer = await server((operation, reply) => {
+    seen.push(operation);
+    reply({ available: true });
+  });
+  try {
+    const rejected = [
+      1e20, // JSON.stringify emits 100000000000000000000
+      2 ** 64,
+      -(2 ** 63), // JSON.stringify emits -9223372036854776000, below i64
+      JSON.rawJSON("18446744073709551616"),
+      JSON.rawJSON("-9223372036854775809"),
+      { a: { b: [1, 1.5, JSON.rawJSON("18446744073709551616")] } },
+      { "k\\": JSON.rawJSON("18446744073709551616") },
+    ];
+    for (const n of rejected) {
+      await assert.rejects(
+        rpc(peer.endpoint, identity, { method: "status", input: { n } }, 500),
+        (error) => error.code === "sdk_input_invalid" && !error.unavailable && !error.requestSent,
+      );
+    }
+    assert.equal(seen.length, 0);
+    const accepted = [
+      JSON.rawJSON("-9223372036854775808"),
+      JSON.rawJSON("9223372036854775807"),
+      JSON.rawJSON("9223372036854775808"),
+      JSON.rawJSON("18446744073709551615"),
+      2 ** 63,
+      0,
+      -0,
+      JSON.rawJSON("-0"),
+      1.0,
+      1e21,
+      1e-20,
+      -1e30,
+      1.7976931348623157e308,
+      "18446744073709551616",
+      { "18446744073709551616": "9223372036854775808" },
+      { a: { b: [1, 1.5, JSON.rawJSON("18446744073709551615"), "999999999999999999999999"] } },
+      'q"18446744073709551616"',
+      "b\\",
+      '\\"18446744073709551616',
+    ];
+    for (const n of accepted) {
+      const response = await rpc(peer.endpoint, identity, { method: "status", input: { n } }, 500);
+      assert.deepEqual(response.result, { available: true });
+    }
+    assert.equal(seen.length, accepted.length);
+  } finally {
+    await peer.close();
+  }
+});
+
+test("integer scan matches the Service token rule", () => {
+  const cases = [
+    ['{"n":-0}', true],
+    ['{"n":0}', true],
+    ["[-9223372036854775808]", true],
+    ["[-9223372036854775809]", false],
+    ["[9223372036854775807,9223372036854775808]", true],
+    ["[18446744073709551615]", true],
+    ["[18446744073709551616]", false],
+    ["[1E+20,1e+20,1e-20,-1e30,1.0,1.7976931348623157e308]", true],
+    ["[100000000000000000000.0,1000000000000000000000e0]", true],
+    ['{"18446744073709551616":"9223372036854775808"}', true],
+    ['{"a\\"":18446744073709551616}', false],
+    ['{"a\\\\":18446744073709551616}', false],
+    ['{"a":"\\"18446744073709551616\\""}', true],
+  ];
+  for (const [frame, expected] of cases) assert.equal(integersFit(Buffer.from(frame)), expected, frame);
+});
+
+test("lone surrogates fail locally instead of impersonating transport loss", async () => {
+  const seen = [];
+  const peer = await server((operation, reply) => {
+    seen.push(operation);
+    reply({ available: true });
+  });
+  try {
+    for (const n of ["x\ud800", "\udcff", "a\udc00\ud800b", { "\ud800k": 1 }, ["ok", "\ud83d"]]) {
+      await assert.rejects(
+        rpc(peer.endpoint, identity, { method: "status", input: { n } }, 500),
+        (error) => error.code === "sdk_input_invalid" && !error.unavailable && !error.requestSent,
+      );
+    }
+    assert.equal(seen.length, 0);
+    const accepted = ["\u{1F600}", "\ud83d\ude00", "\\ud800", "\\\u{1F600}", "x\u00e9", "\uffff", JSON.rawJSON('"\\ud83d\\ude00"')];
+    for (const n of accepted) {
+      const response = await rpc(peer.endpoint, identity, { method: "status", input: { n } }, 500);
+      assert.deepEqual(response.result, { available: true });
+    }
+    assert.equal(seen.length, accepted.length);
+  } finally {
+    await peer.close();
+  }
+});
+
+test("surrogate scan matches strict JSON escapes", () => {
+  const cases = [
+    ['["\\ud83d\\ude00"]', true],
+    ['["\\uD83D\\uDE00"]', true],
+    ['["\\ud83d"]', false],
+    ['["\\ude00"]', false],
+    ['["\\ude00\\ud83d"]', false],
+    ['["\\ud83d","\\ude00"]', false],
+    ['["\\ud83d\\ud83d\\ude00"]', false],
+    ['["\\\\ud83d"]', true],
+    ['["\\\\\\ud83d"]', false],
+    ['{"\\udcff":1}', false],
+    ['["\\u00e9\\uffff"]', true],
+  ];
+  for (const [frame, expected] of cases) assert.equal(surrogatesPaired(Buffer.from(frame)), expected, frame);
 });
 
 test("lost registration response is recovered by query without a second registration", async () => {
