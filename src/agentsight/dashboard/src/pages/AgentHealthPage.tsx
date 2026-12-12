@@ -157,6 +157,25 @@ const ActivityMetric: React.FC<{ label: string; value: number; locale: string }>
   </div>
 );
 
+// A slow read may span several polling ticks. Bound its lifetime independently
+// of the polling cadence, even if the transport ignores cancellation.
+async function withHealthDeadline<T>(
+  controller: AbortController,
+  request: Promise<T>,
+  failureMessage: string,
+): Promise<T> {
+  const { signal } = controller;
+  const timer = setTimeout(() => controller.abort(new Error(failureMessage)), 60_000);
+  const aborted = new Promise<never>((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+  try {
+    return await Promise.race([request, aborted]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const AgentActivitySection: React.FC = () => {
   const { t } = useI18n();
   const locale = useLocaleTag();
@@ -174,7 +193,11 @@ const AgentActivitySection: React.FC = () => {
     const controller = new AbortController();
     abortControllerRef.current = controller;
     try {
-      const data = await fetchAgentHealth({ signal: controller.signal });
+      const data = await withHealthDeadline(
+        controller,
+        fetchAgentHealth({ signal: controller.signal }),
+        t('ah.requestFailed'),
+      );
       if (version !== pollVersionRef.current) return;
       setAgents(Array.isArray(data?.agents) ? data.agents : []);
       setWarnings(Array.isArray(data?.warnings) ? data.warnings : []);
@@ -194,7 +217,9 @@ const AgentActivitySection: React.FC = () => {
 
   useEffect(() => {
     void refresh();
-    const timer = setInterval(refresh, 30_000);
+    const timer = setInterval(() => {
+      if (!abortControllerRef.current) void refresh();
+    }, 30_000);
     return () => {
       clearInterval(timer);
       pollVersionRef.current += 1;
@@ -971,10 +996,11 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
     refreshAbortRef.current = controller;
     try {
       // Fetch all at once (including client/worker), then group by parent_pid under each main card
-      const data = await fetchAgentProcessHealth({
-        includeClients: true,
-        signal: controller.signal,
-      });
+      const data = await withHealthDeadline(
+        controller,
+        fetchAgentProcessHealth({ includeClients: true, signal: controller.signal }),
+        t('ah.requestFailed'),
+      );
       if (version !== refreshVersionRef.current) return;
       const agentRows = Array.isArray(data?.agents) ? data.agents : [];
       setAgents(agentRows.filter(a => a.role === 'gateway'));
@@ -1081,7 +1107,9 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
 
   useEffect(() => {
     void refresh();
-    const timer = setInterval(refresh, 10_000);
+    const timer = setInterval(() => {
+      if (!refreshAbortRef.current) void refresh();
+    }, 10_000);
     return () => {
       clearInterval(timer);
       refreshVersionRef.current += 1;
