@@ -3494,8 +3494,56 @@ fn wait_bounded(
 }
 
 /// Build a `PATH` value with `prepend` dirs in front of the current one.
+///
+/// When running as root (`euid == 0`), drop any `prepend` directory that is
+/// not owned by root or is group/world-writable (`mode & 0o022 != 0`), so
+/// `sudo anolisa` with a preserved user `HOME` never executes an unprivileged
+/// user's binary ahead of system `PATH`.
 fn prepend_path(prepend: &[PathBuf]) -> std::ffi::OsString {
-    prepend_path_with_existing(prepend, std::env::var_os("PATH"))
+    prepend_path_for_euid(prepend, std::env::var_os("PATH"), running_as_root())
+}
+
+fn running_as_root() -> bool {
+    #[cfg(unix)]
+    {
+        nix::unistd::Uid::effective().is_root()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn is_trusted_root_path_dir(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = std::fs::metadata(dir) else {
+            return false;
+        };
+        meta.is_dir() && meta.uid() == 0 && (meta.mode() & 0o022 == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        true
+    }
+}
+
+fn prepend_path_for_euid(
+    prepend: &[PathBuf],
+    existing: Option<std::ffi::OsString>,
+    is_root: bool,
+) -> std::ffi::OsString {
+    if !is_root {
+        return prepend_path_with_existing(prepend, existing);
+    }
+    let trusted: Vec<PathBuf> = prepend
+        .iter()
+        .filter(|dir| is_trusted_root_path_dir(dir))
+        .cloned()
+        .collect();
+    prepend_path_with_existing(&trusted, existing)
 }
 
 fn prepend_path_with_existing(
@@ -9788,5 +9836,42 @@ dest = "{datadir}/skills"
             "must NOT claim to remove the hermes home: {:#?}",
             report.messages
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepend_path_for_root_drops_untrusted_writable_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let writable = tmp.path().join("user_bin");
+        std::fs::create_dir(&writable).unwrap();
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let missing = tmp.path().join("missing_bin");
+
+        let joined = prepend_path_for_euid(
+            &[writable.clone(), missing.clone()],
+            Some(std::ffi::OsString::from("/usr/bin")),
+            true,
+        );
+        let dirs: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert!(
+            !dirs.contains(&writable),
+            "world-writable dir must be dropped for root"
+        );
+        assert!(
+            !dirs.contains(&missing),
+            "non-existent dir must be dropped for root"
+        );
+        assert_eq!(dirs, vec![PathBuf::from("/usr/bin")]);
+
+        // Non-root preserves user-scoped prepend dirs.
+        let non_root = prepend_path_for_euid(
+            std::slice::from_ref(&writable),
+            Some(std::ffi::OsString::from("/usr/bin")),
+            false,
+        );
+        let non_root_dirs: Vec<PathBuf> = std::env::split_paths(&non_root).collect();
+        assert_eq!(non_root_dirs, vec![writable, PathBuf::from("/usr/bin")]);
     }
 }
