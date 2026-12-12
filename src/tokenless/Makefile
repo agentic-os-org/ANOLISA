@@ -366,10 +366,16 @@ test-benchmark-rtk-probe:
 	@echo "==> Testing benchmark RTK version probe..."
 	bash tests/test-benchmark-rtk-version-probe.sh
 
+# Share the existing offline benchmark CI job and its pytest environment.
+.PHONY: test-benchmark-terraform-validate
+TERRAFORM_TEST_PYTHON ?= $(L4_TEST_PYTHON)
+test-benchmark-terraform-validate:
+	$(TERRAFORM_TEST_PYTHON) -m pytest -q benchmark/terraform-validate/tests
+
 # L4 离线测试仅使用临时夹具，不启动 Docker 或模型调用。
 .PHONY: test-benchmark-l4
 L4_TEST_PYTHON ?= python3
-test-benchmark-l4:
+test-benchmark-l4: test-benchmark-terraform-validate
 	PYTHONPATH="$(abspath ../../benchmark/swe-runner/src)" $(L4_TEST_PYTHON) -m pytest -q \
 	    benchmark/l4-end-to-end/tests ../../benchmark/swe-runner/tests/unit/trace_extraction/test_openclaw_sqlite.py
 	@for script in benchmark/l4-end-to-end/assets/scripts/*.sh; do bash -n "$$script" || exit 1; done
@@ -769,6 +775,7 @@ help:
 	@echo "  test-rtk-integration  Test the embedded RTK's Tokenless patches"
 	@echo "  test-benchmark-rtk-probe  Test the L1 runner's bounded rtk --version probe"
 	@echo "  test-benchmark-l4  Test the offline L4 harness and SQLite billing (L4_TEST_PYTHON)"
+	@echo "  test-benchmark-terraform-validate  Test Terraform replay offline (TERRAFORM_TEST_PYTHON)"
 	@echo "  test-hook-scripts  Test the dependency-free hook bash suites (run in CI)"
 	@echo "  test-openclaw-host-contract  Replay the installed host contract (OPENCLAW_TEST_DIST required)"
 	@echo "  lint              Run clippy checks"
