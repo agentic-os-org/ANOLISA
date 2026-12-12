@@ -8,6 +8,10 @@ const siteUrl = process.env.SITE_URL ?? 'https://agentic-os.sh';
 const htmlFiles = await walkFiles(buildDir, (file) => file.endsWith('.html'));
 const errors = [];
 
+function htmlIds(html) {
+  return [...html.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]);
+}
+
 async function targetFile(urlPath) {
   let decoded = decodeURIComponent(urlPath).replace(/^\//, '');
   if (basePath && decoded === basePath) decoded = '';
@@ -31,7 +35,7 @@ for (const htmlFile of htmlFiles) {
     : relativeHtmlPath === 'index.html'
       ? '/'
       : `/${relativeHtmlPath}`;
-  const ids = [...html.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]);
+  const ids = htmlIds(html);
   const duplicates = ids.filter((id, index) => ids.indexOf(id) !== index);
   for (const id of new Set(duplicates)) {
     errors.push(`${path.relative(buildDir, htmlFile)}: duplicate DOM id "${id}"`);
@@ -60,9 +64,9 @@ for (const htmlFile of htmlFiles) {
       continue;
     }
     if (parsed.hash && target.endsWith('.html')) {
-      const targetHtml = target === htmlFile ? html : await readFile(target, 'utf8');
       const id = decodeURIComponent(parsed.hash.slice(1));
-      if (id && !targetHtml.includes(`id="${id}"`)) {
+      const targetIds = target === htmlFile ? ids : htmlIds(await readFile(target, 'utf8'));
+      if (id && !targetIds.includes(id)) {
         errors.push(`${path.relative(buildDir, htmlFile)}: missing fragment ${href}`);
       }
     }
