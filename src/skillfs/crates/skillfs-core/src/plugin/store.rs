@@ -4,11 +4,13 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use std::path::{Component, Path};
 
 use super::{LoadedPackage, PluginError};
+use crate::{SkillEntry, store::SkillStore};
 
 /// Registry of accepted packages, keyed by their configured ID or manifest name.
 #[derive(Debug, Default)]
 pub struct PackageStore {
     packages: BTreeMap<String, LoadedPackage>,
+    projections: BTreeMap<String, String>,
 }
 
 impl PackageStore {
@@ -50,6 +52,49 @@ impl PackageStore {
         }
     }
 
+    /// Claim a flat name and return its validated entry for the view index.
+    ///
+    /// Package roots never become writable backing roots of the flat store.
+    /// Only the accepted metadata enters its view and discovery index.
+    pub fn project(
+        &mut self,
+        id: &str,
+        name: &str,
+        store: &SkillStore,
+    ) -> Result<SkillEntry, PluginError> {
+        let skill = self
+            .get(id)
+            .and_then(|package| package.skills.iter().find(|s| s.name == name))
+            .ok_or_else(|| PluginError::MissingPackageSkill {
+                id: id.to_owned(),
+                name: name.to_owned(),
+            })?;
+        let existing = if name == "skill-discover" {
+            Some("the virtual /skills/skill-discover entry".to_owned())
+        } else if let Some(owner) = self.projected_package(name) {
+            Some(format!("package '{owner}'"))
+        } else {
+            store
+                .get(name)
+                .map(|e| format!("source '{}'", e.source_path.display()))
+        };
+        if let Some(existing) = existing {
+            return Err(PluginError::ProjectionConflict {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                existing,
+            });
+        }
+        let entry = skill.to_skill_entry();
+        self.projections.insert(name.to_owned(), id.to_owned());
+        Ok(entry)
+    }
+
+    /// Package owning this flat Skill name until remount.
+    pub fn projected_package(&self, name: &str) -> Option<&str> {
+        self.projections.get(name).map(String::as_str)
+    }
+
     /// Get an accepted package by its registered ID.
     pub fn get(&self, id: &str) -> Option<&LoadedPackage> {
         self.packages.get(id)
@@ -78,7 +123,11 @@ pub fn is_package_root_entry_visible(pkg: &LoadedPackage, name: &str, is_dir: bo
         _ if !is_dir => return true,
         _ => {}
     }
-    !pkg.manifest
+    visible_directory(&pkg.manifest, name)
+}
+
+pub(super) fn visible_directory(manifest: &super::PluginManifest, name: &str) -> bool {
+    !manifest
         .extensions
         .as_ref()
         .is_some_and(|fields| fields.contains_key(name))

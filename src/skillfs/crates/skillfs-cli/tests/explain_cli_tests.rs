@@ -8,6 +8,9 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
 
+#[path = "explain_cli_tests/projections.rs"]
+mod projections;
+
 #[path = "explain_cli_tests/covered_mount.rs"]
 mod covered_mount;
 

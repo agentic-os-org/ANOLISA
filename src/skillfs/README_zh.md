@@ -148,6 +148,8 @@ cargo run -p skillfs -- stop /path/to/mountpoint
 使用 `skillfs mount --config /path/to/skillfs-mount.toml`，通过 `mountpoint` 和
 有序 `sources` 数组聚合目录。同名 skill 整体选用较早的来源，多个不同来源的挂载
 强制只读；单源默认可写，除非指定 `--read-only`。路径必须为绝对路径。
+实验选项 `[[packages]]` 可在 `/plugins/<id>/` 提供只读 Agent Plugins 目录，
+可单独使用，也可与 `sources` 同时配置。
 添加 `--managed` 可启用 supervisor 恢复：
 
 ```bash

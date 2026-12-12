@@ -409,7 +409,15 @@ async fn run(
                 let inputs = if let Some(file) = mount_file {
                     let file = file.validate()?;
                     options.config = None;
-                    (file.sources[0].clone(), file.mountpoint, Some(file.sources))
+                    // Package-only mounts use the first package for managed
+                    // identity only. It never becomes a legacy source.
+                    let source = file
+                        .sources
+                        .first()
+                        .or_else(|| file.packages.first().map(|p| &p.root))
+                        .ok_or("missing mount inputs")?
+                        .clone();
+                    (source, file.mountpoint.clone(), Some(file))
                 } else {
                     (
                         options
@@ -425,15 +433,15 @@ async fn run(
                 };
                 Ok(inputs)
             })();
-            let (source, mountpoint, sources) = match inputs {
+            let (source, mountpoint, mount_file) = match inputs {
                 Ok(inputs) => inputs,
                 Err(error) => {
                     finish_sls(guard, Some(error.to_string()));
                     return Err(error);
                 }
             };
-            if let Some(roots) = &sources {
-                options.read_only |= roots.len() > 1;
+            if let Some(file) = &mount_file {
+                options.read_only |= file.sources.len() != 1;
                 options.skill_discover_root = Some(mountpoint.join("skills"));
                 options.skill_layout = Some("flat".to_owned());
             }
@@ -454,8 +462,9 @@ async fn run(
                 // as a foreground worker, freezing resolved config inputs.
                 // Log this public mount invocation too — the detached worker's
                 // own mount record is separate.
-                let mount_config = sources.map(|sources| managed::ManagedMountConfig {
-                    sources,
+                let mount_config = mount_file.map(|file| managed::ManagedMountConfig {
+                    sources: file.sources,
+                    packages: file.packages,
                     allow_other: options.allow_other,
                     read_only: options.read_only,
                 });
@@ -474,7 +483,7 @@ async fn run(
             // Log the mount startup attempt as a best-effort ops record. The
             // mount may be long-running, so this captures startup success or
             // failure; the mount-session summary writer remains untouched.
-            let result = cmd_mount(source, sources, mountpoint, options).await;
+            let result = cmd_mount(source, mount_file, mountpoint, options).await;
             finish_sls(guard, err_reason(&result));
             result
         }
@@ -772,7 +781,7 @@ fn daemon_facing_arg_under_private_tmp(path: &Path) -> bool {
 
 async fn cmd_mount(
     source: PathBuf,
-    sources: Option<Vec<PathBuf>>,
+    mount_file: Option<mount_file::MountFile>,
     mountpoint: PathBuf,
     mut options: Mount,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1460,9 +1469,11 @@ async fn cmd_mount(
     info!("loading skills from source directory");
     let mut store = SkillStore::new();
     let mut listing_observer = None;
+    let mut packages = Default::default();
     let config = ParseConfig::default();
-    let errors = if let Some(roots) = &sources {
-        (store, listing_observer) = managed::live::load_sources(&mountpoint, roots, &config)?;
+    let errors = if let Some(file) = &mount_file {
+        (store, packages, listing_observer) =
+            managed::live::load_sources(&mountpoint, file, &config)?;
         Vec::new()
     } else {
         store.load_from_directory(runtime_roots.physical_source_root(), &config)
@@ -1969,6 +1980,7 @@ async fn cmd_mount(
 
     // Mount options
     let options = MountOptions {
+        packages: Arc::new(packages),
         allow_other,
         read_only,
         foreground,
@@ -2009,6 +2021,14 @@ async fn cmd_mount(
             }
         }
         eprintln!();
+    } else if options.packages.iter().next().is_some() {
+        eprintln!(
+            "Experimental read-only plugin view: {:?}",
+            mountpoint.join("plugins")
+        );
+        eprintln!(
+            "SkillFS does not start MCP servers. Direct host edits remain outside the mount."
+        );
     } else {
         // Non-in-place / "compatibility" mount. SkillFS still serves the
         // virtual skill view at '{mountpoint}/skills/...', but the physical
@@ -2300,7 +2320,14 @@ async fn cmd_mount(
         // Load ViewsConfig once; derive all metrics from a single canonical set.
         let store_guard = shared_store.read();
         let total_skills = store_guard.len() as u64;
-        let views_config = ViewsConfig::load(runtime_roots.physical_source_root());
+        let views_config = if mount_file
+            .as_ref()
+            .is_some_and(|file| file.sources.is_empty())
+        {
+            None
+        } else {
+            ViewsConfig::load(runtime_roots.physical_source_root())
+        };
 
         // Build the canonical "real existing default-view skills" set.
         // Deduplicates and filters out stale/typo names not in the store.

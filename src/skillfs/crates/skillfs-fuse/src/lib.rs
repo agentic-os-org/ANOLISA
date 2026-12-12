@@ -80,6 +80,8 @@ pub enum FuseError {
 /// Mount options for the FUSE filesystem.
 #[derive(Debug, Clone)]
 pub struct MountOptions {
+    /// Validated, read-only package namespaces for this mount.
+    pub packages: std::sync::Arc<skillfs_core::plugin::PackageStore>,
     /// Allow other users to access the mount (requires allow_other in fuse.conf)
     pub allow_other: bool,
     /// Reject mutations through the FUSE mount at the kernel boundary.
@@ -93,6 +95,7 @@ pub struct MountOptions {
 impl Default for MountOptions {
     fn default() -> Self {
         Self {
+            packages: Default::default(),
             allow_other: false,
             read_only: false,
             foreground: false,

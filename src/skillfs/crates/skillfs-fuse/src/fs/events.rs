@@ -285,6 +285,11 @@ impl SkillFs {
 
     /// Send a sync event to the background worker (non-blocking).
     pub(super) fn send_sync(&self, event: SyncEvent) {
+        // A legacy reparse cannot take ownership of a projected slot.
+        let SyncEvent::Reparse { skill_name, .. } = &event;
+        if self.packages.projected_package(skill_name).is_some() {
+            return;
+        }
         if let Some(ref tx) = self.sync_tx {
             let _ = tx.send(event);
         }
