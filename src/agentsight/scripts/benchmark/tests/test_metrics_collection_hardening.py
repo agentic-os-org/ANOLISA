@@ -411,3 +411,15 @@ class TestBenchmarkStatsHardening(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_timestamped_prometheus_samples_keep_counts(tmp_path):
+    path = tmp_path / "metrics.txt"
+    path.write_text(
+        "agentsight_events_completed_total 13 1700000000000\n"
+        'agentsight_ffi_dropped_total{reason="bytes"} 4 1700000000000\n'
+        'agentsight_ffi_dropped_total{reason="count"} 2\n'
+        "agentsight_event_channel_length 9 invalid\n",
+        encoding="utf-8",
+    )
+    assert collect_metrics.read_internal_metrics(path) == {"completed": "13", "ffi_dropped": "6.0"}
