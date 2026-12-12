@@ -33,20 +33,24 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from collections.abc import Iterable, Mapping
+from contextlib import closing
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote_from_bytes
 
 from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts
 from swe_runner.agents.openclaw.evidence_probes import (
     dir_probe,
-    iter_json_line_objects,
     plugin_config_probe,
     plugin_trajectory_probe,
-    safe_int,
+    read_json_lines,
+    safe_is_file,
     string_bool,
 )
 from swe_runner.agents.openclaw.identifiers import safe_session_component
 from swe_runner.run.io.artifacts import RunArtifacts
+from swe_runner.trace_extraction.helpers import ExtractionError, parse_time_value
 
 logger = logging.getLogger(__name__)
 
@@ -59,36 +63,14 @@ _CONTEXT_ENGINE_SLOT_VALUE = "headroom"
 _HEADROOM_TOOL_NAME = "headroom_retrieve"
 
 
-def _summarize_session_jsonl(path: Path, store: Path, session_id: str) -> dict[str, object]:
-    summary: dict[str, object] = {
-        "path": str(path),
-        "exists": path.is_file(),
-        "source": "unobservable",
-        "line_count": None,
-        "tool_call_count": None,
-        "headroom_tool_call_count": None,
-    }
-    if path.is_file():
-        items = list(iter_json_line_objects(path))
-        summary["source"] = "jsonl"
-    elif store.is_file():
-        try:
-            uri = f"file:{quote_from_bytes(bytes(store))}?mode=ro"
-            with sqlite3.connect(uri, uri=True) as connection:
-                records = connection.execute(
-                    "SELECT event_json FROM transcript_events WHERE session_id = ? ORDER BY seq", (session_id,)
-                ).fetchall()
-            items = [json.loads(record[0]) for record in records]
-            summary.update(source="sqlite", path=str(store), exists=True)
-        except (sqlite3.Error, ValueError, TypeError):
-            return summary
-    else:
-        return summary
-    summary.update(line_count=0, tool_call_count=0, headroom_tool_call_count=0)
+def _count_session_items(items: Iterable[dict[str, Any]]) -> tuple[int, int, int]:
+    line_count = 0
+    tool_call_count = 0
+    headroom_tool_call_count = 0
     for item in items:
         if not isinstance(item, dict):
             continue
-        summary["line_count"] = safe_int(summary["line_count"]) + 1
+        line_count += 1
         message = item.get("message")
         if not isinstance(message, dict):
             continue
@@ -98,10 +80,209 @@ def _summarize_session_jsonl(path: Path, store: Path, session_id: str) -> dict[s
         for part in content:
             if not isinstance(part, dict) or part.get("type") != "toolCall":
                 continue
-            summary["tool_call_count"] = safe_int(summary["tool_call_count"]) + 1
+            tool_call_count += 1
             if part.get("name") == _HEADROOM_TOOL_NAME:
-                summary["headroom_tool_call_count"] = safe_int(summary["headroom_tool_call_count"]) + 1
+                headroom_tool_call_count += 1
+    return line_count, tool_call_count, headroom_tool_call_count
 
+
+def _parse_time_ns(value: object, *, assume_ns: bool = False) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        if assume_ns:
+            return value
+        value = str(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    normalized = value.strip()
+    try:
+        if assume_ns and normalized.removeprefix("-").isdigit():
+            return int(normalized)
+        return parse_time_value(normalized)
+    except (ExtractionError, ValueError):
+        return None
+
+
+def _parse_metadata_ns(metadata: Mapping[str, str], ns_key: str, iso_key: str) -> int | None:
+    ns = _parse_time_ns(metadata.get(ns_key), assume_ns=True)
+    return ns if ns is not None else _parse_time_ns(metadata.get(iso_key))
+
+
+def _extract_event_timestamp_ns(item: dict[str, Any], row_timestamp: object, *, row_is_ns: bool = False) -> int | None:
+    for key in ("timestamp_ns", "timestampNs", "created_at_ns", "createdAtNs"):
+        parsed = _parse_time_ns(item.get(key), assume_ns=True)
+        if parsed is not None:
+            return parsed
+    for key in ("timestamp", "created_at", "createdAt", "time"):
+        parsed = _parse_time_ns(item.get(key))
+        if parsed is not None:
+            return parsed
+    return _parse_time_ns(row_timestamp, assume_ns=row_is_ns)
+
+
+def _matches_optional_id(actual: object, expected: str | None) -> bool:
+    if not expected or not isinstance(actual, str):
+        return True
+    normalized = actual.strip()
+    return not normalized or normalized == expected
+
+
+def _read_sqlite_session_events(
+    store: Path,
+    *,
+    session_id: str,
+    agent_id: str | None,
+    instance_id: str | None,
+    window_start_ns: int | None,
+    window_end_ns: int | None,
+) -> tuple[list[dict[str, Any]], bool] | None:
+    try:
+        uri = f"file:{quote_from_bytes(bytes(store))}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as connection:
+            columns = {
+                str(row[1])
+                for row in connection.execute("PRAGMA table_info(transcript_events)").fetchall()
+                if len(row) > 1
+            }
+            if "session_id" not in columns or "event_json" not in columns:
+                return None
+            select_cols = ["event_json"]
+            for opt_col in ("agent_id", "instance_id", "created_at_ns", "timestamp_ns", "created_at", "timestamp"):
+                if opt_col in columns:
+                    select_cols.append(opt_col)
+            order_col = "seq" if "seq" in columns else "rowid"
+            query = f"SELECT {', '.join(select_cols)} FROM transcript_events WHERE session_id = ? ORDER BY {order_col}"
+            records = connection.execute(query, (session_id,)).fetchall()
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return None
+
+    if not records:
+        return None
+
+    col_index = {name: idx for idx, name in enumerate(select_cols)}
+    matched_items: list[dict[str, Any]] = []
+    partial = False
+    has_window = window_start_ns is not None or window_end_ns is not None
+
+    for record in records:
+        row_agent = record[col_index["agent_id"]] if "agent_id" in col_index else None
+        row_instance = record[col_index["instance_id"]] if "instance_id" in col_index else None
+        if not _matches_optional_id(row_agent, agent_id) or not _matches_optional_id(row_instance, instance_id):
+            continue
+
+        try:
+            item = json.loads(record[0])
+        except (ValueError, TypeError):
+            partial = True
+            continue
+        if not isinstance(item, dict):
+            partial = True
+            continue
+
+        ev_session = item.get("session_id") or item.get("sessionId")
+        if not _matches_optional_id(ev_session, session_id):
+            continue
+        ev_agent = item.get("agent_id") or item.get("agentId")
+        ev_instance = item.get("instance_id") or item.get("instanceId")
+        if not _matches_optional_id(ev_agent, agent_id) or not _matches_optional_id(ev_instance, instance_id):
+            continue
+
+        if has_window:
+            row_ts = None
+            row_is_ns = False
+            for ts_col in ("created_at_ns", "timestamp_ns", "created_at", "timestamp"):
+                if ts_col in col_index and record[col_index[ts_col]] is not None:
+                    row_ts = record[col_index[ts_col]]
+                    row_is_ns = ts_col.endswith("_ns")
+                    break
+            event_ts = _extract_event_timestamp_ns(item, row_ts, row_is_ns=row_is_ns)
+            if event_ts is None:
+                continue
+            if window_start_ns is not None and event_ts < window_start_ns:
+                continue
+            if window_end_ns is not None and event_ts > window_end_ns:
+                continue
+
+        matched_items.append(item)
+
+    if not matched_items:
+        return None
+    return matched_items, partial
+
+
+def _summarize_session_jsonl(
+    path: Path | None,
+    store: Path | None,
+    session_id: str,
+    *,
+    agent_id: str | None = None,
+    instance_id: str | None = None,
+    window_start_ns: int | None = None,
+    window_end_ns: int | None = None,
+) -> dict[str, object]:
+    jsonl_result = read_json_lines(path)
+    summary: dict[str, object] = {
+        "path": str(path) if path is not None else None,
+        "exists": jsonl_result.exists,
+        "source": "unobservable",
+        "observation_status": "unobservable",
+        "line_count": None,
+        "tool_call_count": None,
+        "headroom_tool_call_count": None,
+    }
+    if jsonl_result.status == "clean":
+        line_count, tool_call_count, headroom_calls = _count_session_items(jsonl_result.items)
+        summary.update(
+            source="jsonl",
+            observation_status="observed",
+            line_count=line_count,
+            tool_call_count=tool_call_count,
+            headroom_tool_call_count=headroom_calls,
+        )
+        return summary
+
+    if jsonl_result.status == "partial":
+        line_count, tool_call_count, headroom_calls = _count_session_items(jsonl_result.items)
+        summary.update(
+            source="jsonl",
+            observation_status="partial",
+            line_count=line_count if line_count > 0 else None,
+            tool_call_count=tool_call_count if tool_call_count > 0 else None,
+            headroom_tool_call_count=headroom_calls if headroom_calls > 0 else None,
+        )
+        return summary
+
+    if store is not None and session_id and safe_is_file(store):
+        sqlite_result = _read_sqlite_session_events(
+            store,
+            session_id=session_id,
+            agent_id=agent_id,
+            instance_id=instance_id,
+            window_start_ns=window_start_ns,
+            window_end_ns=window_end_ns,
+        )
+        if sqlite_result is not None:
+            matched_items, sqlite_partial = sqlite_result
+            line_count, tool_call_count, headroom_calls = _count_session_items(matched_items)
+            if sqlite_partial:
+                summary.update(
+                    source="sqlite",
+                    observation_status="partial",
+                    path=str(store),
+                    exists=True,
+                    line_count=line_count if line_count > 0 else None,
+                    tool_call_count=tool_call_count if tool_call_count > 0 else None,
+                    headroom_tool_call_count=headroom_calls if headroom_calls > 0 else None,
+                )
+            else:
+                summary.update(
+                    source="sqlite",
+                    observation_status="observed",
+                    path=str(store),
+                    exists=True,
+                    line_count=line_count,
+                    tool_call_count=tool_call_count,
+                    headroom_tool_call_count=headroom_calls,
+                )
     return summary
 
 
@@ -126,19 +307,28 @@ def write_headroom_evidence(
     """
     run_artifacts = RunArtifacts.from_metadata(metadata)
     openclaw_artifacts = OpenClawArtifacts.from_metadata(metadata)
-    profile_dir = Path(openclaw_artifacts.openclaw_profile_dir or "")
-    config_path = Path(openclaw_artifacts.openclaw_config_path or "")
-    agent_id = run_artifacts.agent_id or ""
-    session_id = run_artifacts.session_id or ""
-    session_file = profile_dir / "agents" / agent_id / "sessions" / f"{session_id}.jsonl"
-    trajectory_file = profile_dir / "agents" / agent_id / "sessions" / f"{session_id}.trajectory.jsonl"
-    plugin_extension_dir = profile_dir / "extensions" / _HEADROOM_PLUGIN_ID
+    config_path = openclaw_artifacts.config_file_path
+    agent_id = run_artifacts.agent_id
+    session_id = (run_artifacts.session_id or "").strip()
+    session_file = openclaw_artifacts.session_file(agent_id, session_id)
+    trajectory_file = openclaw_artifacts.trajectory_file(agent_id, session_id)
+    plugin_extension_dir = openclaw_artifacts.plugin_extension_dir(_HEADROOM_PLUGIN_ID)
 
     config = plugin_config_probe(config_path, _HEADROOM_PLUGIN_ID)
     plugin_extension = dir_probe(plugin_extension_dir)
     trajectory = plugin_trajectory_probe(trajectory_file, _HEADROOM_PLUGIN_ID)
-    store = profile_dir / "agents" / agent_id / "agent" / "openclaw-agent.sqlite"
-    session = _summarize_session_jsonl(session_file, store, session_id)
+    store = openclaw_artifacts.agent_sqlite_store(agent_id)
+    window_start_ns = _parse_metadata_ns(metadata, "started_at_ns", "started_at")
+    window_end_ns = _parse_metadata_ns(metadata, "ended_at_ns", "ended_at")
+    session = _summarize_session_jsonl(
+        session_file,
+        store,
+        session_id,
+        agent_id=agent_id,
+        instance_id=instance_id,
+        window_start_ns=window_start_ns,
+        window_end_ns=window_end_ns,
+    )
 
     config_enabled = config.get("entry_enabled") is True
     context_engine_active = config.get("context_engine_slot") == _CONTEXT_ENGINE_SLOT_VALUE
@@ -202,10 +392,11 @@ def write_headroom_evidence(
     if configured and not proxy_traffic_observed:
         # Loud on purpose: this is the shape of an arm that quietly became a
         # duplicate of the baseline, and it is invisible in the run summary.
+        before = delta.get("before")
         logger.error(
             "OPENCLAW_HEADROOM_NO_PROXY_TRAFFIC instance=%s proxy=%s",
             instance_id,
-            delta.get("before", {}).get("proxy_url") if isinstance(delta.get("before"), dict) else None,
+            before.get("proxy_url") if isinstance(before, dict) else None,
         )
 
     return {
