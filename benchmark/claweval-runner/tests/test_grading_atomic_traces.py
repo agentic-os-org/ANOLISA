@@ -262,3 +262,26 @@ def test_symlink_trace_keeps_link_and_updates_target(
         json.loads(trace.read_text(encoding="utf-8").splitlines()[-1])["type"]
         == "grading_result"
     )
+
+
+@pytest.mark.parametrize("replace_file", [True, False])
+def test_grading_preserves_changed_evidence(
+    grader_module: ModuleType, trace: Path, monkeypatch: pytest.MonkeyPatch, replace_file: bool
+) -> None:
+    updated = trace.read_bytes().replace(b"original evidence", b"new evidence from a retry")
+    score = grader_module.compute_task_score
+
+    def retry_during_grading(scores: Any) -> float:
+        if replace_file:
+            retry = trace.with_suffix(".retry")
+            retry.write_bytes(updated)
+            retry.replace(trace)
+        else:
+            trace.write_bytes(updated)
+        return score(scores)
+
+    monkeypatch.setattr(grader_module, "compute_task_score", retry_during_grading)
+    with pytest.raises(RuntimeError, match="trace changed"):
+        grader_module.grade_trace(str(trace), "task.yaml")
+    assert trace.read_bytes() == updated
+    assert not list(trace.parent.glob(".ce-grade-*.tmp"))

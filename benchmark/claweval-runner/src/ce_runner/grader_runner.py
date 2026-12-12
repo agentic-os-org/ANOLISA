@@ -59,7 +59,15 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _publish_graded_trace(trace_path: Path, events: list[dict[str, Any]]) -> None:
+def _trace_version(path: Path) -> tuple[int, int, int, int, int]:
+    """Detect path replacement and in-place changes while the judge runs."""
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _publish_graded_trace(
+    trace_path: Path, events: list[dict[str, Any]], version: tuple[int, int, int, int, int]
+) -> None:
     """Publish complete JSONL while keeping the previous trace on write failure."""
     target = trace_path.resolve()
     original_mode = stat.S_IMODE(target.stat().st_mode)
@@ -77,6 +85,9 @@ def _publish_graded_trace(trace_path: Path, events: list[dict[str, Any]]) -> Non
             for event in events:
                 output.write(json.dumps(event, ensure_ascii=False) + "\n")
         temporary.chmod(original_mode)
+        # Check as late as possible, including changes during serialization.
+        if _trace_version(trace_path) != version:
+            raise RuntimeError("trace changed during grading; retry with the latest evidence")
         os.replace(temporary, target)
     finally:
         if temporary is not None:
@@ -95,6 +106,7 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
 
     # Load trace
     print(f"[grader] Loading trace: {trace_path}", file=sys.stderr)
+    version = _trace_version(trace_path)
     start, messages, dispatches, media_events, end, audit_data = load_trace(str(trace_path))
 
     print(f"[grader]   trace_id={start.trace_id}", file=sys.stderr)
@@ -195,7 +207,7 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
             ev["scores"] = merged_scores
             ev["task_score"] = task_score
             ev["passed"] = passed
-    _publish_graded_trace(trace_path, [*_existing, grading_result])
+    _publish_graded_trace(trace_path, [*_existing, grading_result], version)
 
     print(f"[grader] Grading result appended to trace; trace_end synced", file=sys.stderr)
 
