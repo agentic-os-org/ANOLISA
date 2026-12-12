@@ -608,6 +608,64 @@ Qoder 的丰富原生效果继续安装下述可选适配包，Python/QwenPaw �
 生命周期 RPC 默认超时 1000 ms；回调 RPC 至少容纳准入事件预算加 1000 ms 传输余量。
 Service 在有序步骤间持续使用同一事件截止时间。
 
+### 在 Node.js 中为每个工具阶段选择一个回调
+
+应用同时持有原生回调和同一组工具的 JavaScript 包装函数时，可以显式启用选源。
+使用配套的 SDK 与 Service、固定配置的 `sdk/application` 注册和
+`availability: "required"`。可热更新的注册、受管插桩 Profile 和只使用原生回调
+的宿主沿用已有单来源方式。
+
+原生回调只声明已经验证的效果。`LanguageSource.create` 的常规工具能力代表包装
+函数可以采纳的效果。示例假设各来源覆盖所有选中工具，策略检查工具输入并观察结果。
+
+```js
+const source = LanguageSource.create({
+  endpoint, target: "app", availability: "required",
+  nativeToolHooks: {
+    "tool.before": {
+      mode: "control", effects: ["observe", "block"], failure_actions: [],
+    },
+  },
+});
+try {
+  await source.connect();
+  await source.withSession({ sessionId }, async (session) => {
+    const owners = session.toolOwners;
+    // Each callback supplies its own fixed source ID.
+    async function wrapped(input, callId) {
+      if (owners["tool.before"] === "js")
+        input = (await session.beforeTool("echo", input, { callId, toolSource: "js" })).input;
+      const result = await echo(input);
+      if (owners["tool.after"] === "js") {
+        const reply = await session.afterTool("echo", input, result, { callId, toolSource: "js" });
+        if (Object.hasOwn(reply, "replaced_result")) return reply.replaced_result;
+      }
+      return result;
+    }
+    if (owners["tool.before"] === "native")
+      args = (await session.beforeTool("echo", args, { callId, toolSource: "native" })).input;
+    return wrapped(args, callId);
+  });
+} finally {
+  await source.close();
+}
+```
+
+应用提供连接地址、会话 ID、每次调用唯一的调用 ID、可重新赋值的局部变量
+`args` 和 `echo` 函数。直接使用 `source.session()` 时，先等待
+`session.prepare()` 完成再读取归属。原生回调满足该阶段的全部效果和故障处理
+要求时优先选用。原生回调只能观察而策略需要阻断时，由包装函数处理。各阶段只通过
+选中的回调派发。Service 在派发前拒绝标识缺失或不符的回调。应用负责核实回调
+确实安装在相应位置。
+
+启用 `nativeToolHooks` 后，显式调用 `beforeTool` 和 `afterTool`。
+自动包装无法跨阶段关联外部原生调用。此时使用 `wrapTool`、`wrapToolStream`
+或通过 `instrument` 包装工具方法，会在安装前报 `sdk_tool_sources_unsupported`。
+
+前后阶段沿用同一调用 ID 和实际生效的输入。拒绝、取消和异常均向调用方传递，
+禁止重放工具或在调用过程中换源。变更接线前先排空并关闭旧来源，再重新注册。
+恢复单来源时移除 `nativeToolHooks` 和回调来源标记，恢复原有回调。
+
 ### 在模型发送前检查每次尝试
 
 使用支持此事件的同版 SDK 和 Service。创建 `LanguageSource` 时在 `events` 中显式加入

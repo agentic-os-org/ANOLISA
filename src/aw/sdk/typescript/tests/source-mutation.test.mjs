@@ -10,7 +10,7 @@ import {
   confirmSourceRoutes,
   sourceCapabilities,
 } from "../src/sources.mjs";
-import { BINARY, startAwService } from "./source-mutation-fixture.mjs";
+import { BINARY, readProviderLog, startAwService } from "./source-mutation-fixture.mjs";
 
 test("opt-in sourceCapabilities and lifecycle compatibility", () => {
   const base = sourceCapabilities(["tool.before", "tool.after"]);
@@ -201,5 +201,65 @@ test(
       await service.stop();
       rmSync(root, { recursive: true, force: true });
     }
+  },
+);
+
+test(
+  "one callback owns each tool phase across native and wrapped calls",
+  { skip: !BINARY, timeout: 25000 },
+  async (t) => {
+    const root = mkdtempSync(path.join("/tmp", "aw-owners-"));
+    const service = await startAwService(root);
+    t.after(async () => {
+      await service.stop();
+      rmSync(root, { recursive: true, force: true });
+    });
+    for (const rewrite of [false, true]) {
+      const source = LanguageSource.create({
+        endpoint: service.endpoint,
+        target: "app",
+        replaceInput: true,
+        replaceResult: true,
+        withholdResult: true,
+        nativeToolHooks: {
+          "tool.before": {
+            mode: "control",
+            effects: rewrite ? ["observe", "block", "replace_input"] : ["observe", "block"],
+            failure_actions: [],
+          },
+        },
+      });
+      try {
+        await source.connect();
+        await source.withSession({ sessionId: "mixed" }, async (session) => {
+          const owners = session.toolOwners;
+          assert.deepEqual(owners, {
+            "tool.before": rewrite ? "native" : "js",
+            "tool.after": "js",
+          });
+          const calls = [];
+          async function wrapped(input, callId) {
+            if (owners["tool.before"] === "js")
+              input = (await session.beforeTool("echo", input, { callId, toolSource: "js" })).input;
+            calls.push(input.command);
+            const result = "echo:" + input.command;
+            const reply = await session.afterTool("echo", input, result, { callId, toolSource: "js" });
+            return Object.hasOwn(reply, "replaced_result") ? reply.replaced_result : result;
+          }
+          async function invoke(input, callId) {
+            if (owners["tool.before"] === "native")
+              input = (await session.beforeTool("echo", input, { callId, toolSource: "native" })).input;
+            return wrapped(input, callId);
+          }
+          await assert.rejects(invoke({ command: "rewrite-to-deny" }, "first"), SourceDenied);
+          assert.equal(await invoke({ command: "raw:SECRET" }, "second"), "echo:safe:[REDACTED]");
+          assert.deepEqual(calls, ["safe:SECRET"]);
+        });
+      } finally {
+        await source.close();
+      }
+    }
+    const expected = ["rewrite", "guard", "rewrite", "guard", "filter"];
+    assert.deepEqual(readProviderLog(service.logPath).map(({ op }) => op), [...expected, ...expected]);
   },
 );

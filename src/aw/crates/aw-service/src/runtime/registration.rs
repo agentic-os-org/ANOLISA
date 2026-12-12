@@ -17,6 +17,7 @@ use std::{
 mod peer;
 #[cfg(test)]
 mod tests;
+mod tool_sources;
 
 const CONFIRMATION_WINDOW: Duration = Duration::from_secs(30);
 // Retain replay fences for the whole generation. Saturation rejects new keys;
@@ -247,12 +248,14 @@ impl Runtime {
                 serde_json::to_vec(&command).map_err(|_| rejected("registration_encoding"))?
             )
         );
+        let mut tool_sources = None;
         let (sdk, callback_windows, profile_digests, scope_reload) = match &mut command {
             RegistrationCommand::RegisterSdk {
                 sdk_version,
                 scope_reload,
                 capabilities,
                 profile_digests,
+                tool_sources: declarations,
                 callback_windows,
                 availability,
                 ..
@@ -265,6 +268,7 @@ impl Runtime {
                 {
                     return Err(rejected("registration_adapter_unsupported"));
                 }
+                tool_sources = declarations.take();
                 (
                     Some(*availability),
                     std::mem::take(callback_windows),
@@ -363,14 +367,14 @@ impl Runtime {
             super::sdk::validate_availability(&document, &target, sdk)?;
             // Use the ordinary factory's route projection, including native input,
             // Skill and result handling constraints; no restricted reload profile.
-            let routes = if native {
+            let (routes, tool_owners) = if native {
                 aw_adapter::reload::validate(
                     document.as_value(),
                     &target,
                     &capabilities.clone().into(),
                 )
                 .map_err(|_| rejected("registration_adapter_unsupported"))?;
-                json!({"events": aw_adapter::reload::routes()})
+                (json!({"events": aw_adapter::reload::routes()}), None)
             } else {
                 let routes = aw_adapter::reload::scope_routes(
                     document.as_value(),
@@ -380,7 +384,24 @@ impl Runtime {
                 )
                 .map_err(|_| rejected("registration_adapter_unsupported"))?;
                 super::sdk::validate_callback_windows(&routes, &callback_windows)?;
-                routes.to_policy_value()
+                let tool_owners = if let Some(sources) = tool_sources {
+                    if scope_reload
+                        || !candidate.profiles().is_empty()
+                        || sdk != Some(crate::Availability::Required)
+                    {
+                        return Err(rejected("sdk_tool_sources_unsupported"));
+                    }
+                    Some(Arc::new(tool_sources::select(
+                        &document,
+                        &target,
+                        &capabilities,
+                        sources,
+                        &routes,
+                    )?))
+                } else {
+                    None
+                };
+                (routes.to_policy_value(), tool_owners)
             };
             if !std::path::Path::new(&cwd).is_absolute() {
                 return Err(rejected("registration_cwd"));
@@ -458,6 +479,7 @@ impl Runtime {
                 &record.id,
                 json!({"process":process.metadata(),"request_id":handle.key.request_id}),
             )?;
+            owner.tool_owners = tool_owners;
             owner.acknowledge_by = Some(Instant::now() + CONFIRMATION_WINDOW);
             *record
                 .snapshot

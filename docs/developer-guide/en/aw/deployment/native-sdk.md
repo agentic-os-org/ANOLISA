@@ -771,6 +771,72 @@ application with these semantics needs only the core SDK and no framework-specif
 Rust Adapter. For richer native effects, install the optional framework adapter
 packages below and see the [Python/QwenPaw guide](python-sdk.md).
 
+### Choose one tool callback per phase in Node.js
+
+Use this opt-in mode when an application owns both native callbacks and a
+JavaScript wrapper around the same tools. Use matching SDK and Service builds,
+a fixed `sdk/application` registration, and `availability: "required"`.
+Keep the existing single-source setup for reloadable registrations, managed
+instrumentation profiles, or a native-only host.
+
+Declare only verified native effects. The ordinary tool capabilities on
+`LanguageSource.create` describe what the wrapper can adopt. The following
+example assumes both callbacks cover every selected tool and the policy checks
+inputs and observes results.
+
+```js
+const source = LanguageSource.create({
+  endpoint, target: "app", availability: "required",
+  nativeToolHooks: {
+    "tool.before": {
+      mode: "control", effects: ["observe", "block"], failure_actions: [],
+    },
+  },
+});
+try {
+  await source.connect();
+  await source.withSession({ sessionId }, async (session) => {
+    const owners = session.toolOwners;
+    // Each callback supplies its own fixed source ID.
+    async function wrapped(input, callId) {
+      if (owners["tool.before"] === "js")
+        input = (await session.beforeTool("echo", input, { callId, toolSource: "js" })).input;
+      const result = await echo(input);
+      if (owners["tool.after"] === "js") {
+        const reply = await session.afterTool("echo", input, result, { callId, toolSource: "js" });
+        if (Object.hasOwn(reply, "replaced_result")) return reply.replaced_result;
+      }
+      return result;
+    }
+    if (owners["tool.before"] === "native")
+      args = (await session.beforeTool("echo", args, { callId, toolSource: "native" })).input;
+    return wrapped(args, callId);
+  });
+} finally {
+  await source.close();
+}
+```
+
+Supply the endpoint, session ID, unique call ID, mutable local `args` binding
+and `echo` function from your application. With explicit `source.session()`,
+await `session.prepare()` before reading the owners. The Service selects the
+native callback when it satisfies the whole phase, including its failure
+actions. A native observer alone cannot block, so a blocking policy selects
+the wrapper. Each phase dispatches through its selected callback only.
+Missing or mismatched IDs are rejected before dispatch. A source ID describes
+the calling boundary, not a proof that the application installed it.
+
+Use explicit `beforeTool` and `afterTool` callbacks with `nativeToolHooks`.
+Automatic tool wrappers (`wrapTool`, `wrapToolStream` and `instrument` with tool
+methods) cannot correlate an external native call across phases. This combination
+raises `sdk_tool_sources_unsupported` before installing a wrapper.
+
+Keep the same call ID and effective input across phases. Propagate every
+denial, cancellation or error. Never replay a tool or change owners mid-call.
+To change the wiring, drain and close the source and create a new registration.
+To return to a single source, remove `nativeToolHooks` and the callback tags,
+then restore the original callback set.
+
 ### Check each model send
 
 With matching SDK and Service builds, explicitly include `model.before_request`

@@ -110,6 +110,9 @@ impl Runtime {
             .as_ref()
             .ok_or_else(|| rejected("native_policy_unsupported"))?
             .to_policy_value();
+        if let Some(assigned) = &owner.tool_owners {
+            snapshot["tool_owners"] = json!(assigned.as_ref());
+        }
         snapshot["policy_revision"] = json!(instance.host.revision());
         owners
             .get_mut(id)

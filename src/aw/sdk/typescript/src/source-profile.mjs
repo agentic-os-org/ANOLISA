@@ -90,3 +90,27 @@ export function confirmSourceRoutes(capabilities, routes) {
     return true;
   });
 }
+
+/** The application supplies the native surface. The SDK wrapper covers the declared tool slots. */
+export function toolSources(capabilities, native) {
+  const hooks = {};
+  for (const event of ["tool.before", "tool.after"]) {
+    const effects = capabilities.events[event];
+    if (!effects) continue;
+    hooks[event] = {
+      mode: "control",
+      effects,
+      failure_actions: capabilities.failure_actions?.[event] ?? [],
+    };
+  }
+  const document = (kind, hooks) => ({
+    version: "aw-source-capability/v1alpha1",
+    source_id: kind,
+    kind,
+    adapter: capabilities.adapter,
+    contract: capabilities.version,
+    entrypoint: capabilities.entrypoint,
+    hooks,
+  });
+  return [document("native", structuredClone(native)), document("js", hooks)];
+}

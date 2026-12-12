@@ -346,7 +346,12 @@ export interface SourceSessionOptions {
   environment?: Record<string, string>;
 }
 
+type ToolOwner = "native" | "js";
+type ToolPhase = "tool.before" | "tool.after";
+
 export class SourceSession {
+  /** Fixed per phase after prepare() for a registration with nativeToolHooks. */
+  readonly toolOwners?: Readonly<Partial<Record<ToolPhase, ToolOwner>>>;
   readonly sessionId: string;
   readonly events: readonly SourceEvent[];
   readonly admission: Admission;
@@ -389,7 +394,7 @@ export class SourceSession {
   beforeTool(
     name: string,
     input: Record<string, unknown>,
-    options?: { callId?: string; sessionId?: string; signal?: AbortSignal },
+    options?: { callId?: string; sessionId?: string; signal?: AbortSignal; toolSource?: ToolOwner },
   ): Promise<{
     callId: string;
     input: Record<string, unknown>;
@@ -399,7 +404,7 @@ export class SourceSession {
     name: string,
     input: Record<string, unknown>,
     result: unknown,
-    options: { callId: string; sessionId?: string; signal?: AbortSignal },
+    options: { callId: string; sessionId?: string; signal?: AbortSignal; toolSource?: ToolOwner },
   ): Promise<SemanticDecision>;
   wrapInputStream<Args extends unknown[], Yield>(
     fn: (...args: Args) => AsyncIterable<Yield> | Promise<AsyncIterable<Yield>>,
@@ -493,6 +498,12 @@ export class SourceSession {
 }
 
 export interface LanguageSourceCreateOptions extends SourceCapabilityOptions {
+  /** Opt in to fixed native/JS tool ownership. Requires the Service. */
+  nativeToolHooks?: Partial<Record<ToolPhase, {
+    mode: "observe" | "control";
+    effects: readonly ("observe" | "block" | "replace_input" | "replace_result" | "ask")[];
+    failure_actions: readonly ("report" | "block" | "withhold_result")[];
+  }>>;
   /** Accept policy updates between sdk/application sessions. */
   reloadable?: boolean;
   endpoint: string;

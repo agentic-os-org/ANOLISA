@@ -58,6 +58,7 @@ mod claude;
 mod codex;
 mod connections;
 mod qoder;
+mod tool_sources;
 
 #[test]
 fn sdk_negotiates_without_relaxing_the_old_registration_shape() {
