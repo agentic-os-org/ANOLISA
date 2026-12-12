@@ -4,14 +4,10 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs::{File, Permissions};
 use std::io::{self, Read, Write};
-#[cfg(target_os = "linux")]
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
 use rustix::fs::{openat, renameat, unlinkat, AtFlags, Mode, OFlags};
-#[cfg(target_os = "linux")]
-use rustix::fs::{openat2, ResolveFlags, CWD};
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -82,7 +78,8 @@ pub(super) struct FileSnapshot {
 }
 
 impl FileSnapshot {
-    fn read(target: &WorkspaceWriteTarget) -> io::Result<Self> {
+    /// Reads bytes and identity for a later replacement conflict check.
+    pub(super) fn read(target: &WorkspaceWriteTarget) -> io::Result<Self> {
         let mut file = open_target(target, OFlags::RDONLY | OFlags::CLOEXEC)?;
         let metadata = file.metadata()?;
         let mut bytes = Vec::with_capacity(metadata.len().try_into().unwrap_or(0));
@@ -149,22 +146,29 @@ pub(super) async fn replace(
         path: error_path.clone(),
         source,
     })?;
-    tokio::task::spawn_blocking(move || {
-        replace_with_hooks(
-            &target,
-            &bytes,
-            expected.as_ref(),
-            |_, _| Ok(()),
-            |_, _| Ok(()),
-            |_| Ok(()),
-        )
-    })
-    .await
-    .map_err(|error| ReplaceError::Io {
-        operation: "join atomic replacement for",
-        path: error_path,
-        source: io::Error::other(error),
-    })?
+    tokio::task::spawn_blocking(move || replace_blocking(&target, &bytes, expected.as_ref()))
+        .await
+        .map_err(|error| ReplaceError::Io {
+            operation: "join atomic replacement for",
+            path: error_path,
+            source: io::Error::other(error),
+        })?
+}
+
+/// Replaces a file for callers that already run in a blocking task.
+pub(super) fn replace_blocking(
+    target: &WorkspaceWriteTarget,
+    bytes: &[u8],
+    expected: Option<&FileSnapshot>,
+) -> Result<(), ReplaceError> {
+    replace_with_hooks(
+        target,
+        bytes,
+        expected,
+        |_, _| Ok(()),
+        |_, _| Ok(()),
+        |_| Ok(()),
+    )
 }
 
 fn replace_with_hooks<BeforeWrite, BeforeCommit, BeforeDirectorySync>(
@@ -373,22 +377,9 @@ fn open_target(target: &WorkspaceWriteTarget, flags: OFlags) -> io::Result<File>
     .map_err(errno_to_io)
 }
 
-#[cfg(target_os = "linux")]
 fn open_parent_for_lock(parent: &File) -> io::Result<File> {
-    let descriptor_path = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()));
-    openat2(
-        CWD,
-        descriptor_path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::empty(),
-    )
-    .map(File::from)
-    .map_err(errno_to_io)
-}
-
-#[cfg(target_os = "macos")]
-fn open_parent_for_lock(parent: &File) -> io::Result<File> {
+    // Reopen the pinned inode, including Linux O_PATH handles, without adding
+    // an openat2 requirement to callers that only need ordinary file operations.
     openat(
         parent,
         ".",
@@ -464,6 +455,66 @@ mod tests {
             .unwrap()
             .prepare_write(parent, name, false)
             .unwrap()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn opath_parent_lock_and_replacement_survive_directory_rename() {
+        let directory = tempfile::tempdir().unwrap();
+        let original_parent = directory.path().join("parent");
+        let moved_parent = directory.path().join("renamed-parent");
+        fs::create_dir(&original_parent).unwrap();
+        let target = original_parent.join("context.md");
+        fs::write(&target, b"original").unwrap();
+        let parent = File::from(
+            openat(
+                rustix::fs::CWD,
+                original_parent.as_path(),
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap(),
+        );
+        let original_metadata = parent.metadata().unwrap();
+        fs::rename(&original_parent, &moved_parent).unwrap();
+        fs::create_dir(&original_parent).unwrap();
+        fs::write(&target, b"unrelated replacement directory").unwrap();
+
+        let reopened = open_parent_for_lock(&parent).unwrap();
+        let reopened_metadata = reopened.metadata().unwrap();
+        assert_eq!(reopened_metadata.dev(), original_metadata.dev());
+        assert_eq!(reopened_metadata.ino(), original_metadata.ino());
+        assert_ne!(
+            reopened_metadata.ino(),
+            fs::metadata(&original_parent).unwrap().ino()
+        );
+        reopened.lock_exclusive().unwrap();
+        let contender = File::open(&moved_parent).unwrap();
+        assert_eq!(
+            contender.try_lock_exclusive().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(reopened);
+        contender.try_lock_exclusive().unwrap();
+        drop(contender);
+
+        let write_target = WorkspaceWriteTarget {
+            parent,
+            name: OsString::from("context.md"),
+            display_path: target.clone(),
+        };
+        let snapshot = FileSnapshot::read(&write_target).unwrap();
+        replace_blocking(&write_target, b"updated", Some(&snapshot)).unwrap();
+
+        assert_eq!(
+            fs::read(moved_parent.join("context.md")).unwrap(),
+            b"updated"
+        );
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"unrelated replacement directory"
+        );
+        assert!(temporary_entries(&moved_parent).is_empty());
     }
 
     #[test]

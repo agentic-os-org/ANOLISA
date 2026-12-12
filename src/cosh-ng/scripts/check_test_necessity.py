@@ -28,6 +28,7 @@ SUBPROCESS_ENTRIES = (
     'crates/cosh-shell/src/diagnostics/health/runtime/job/tests.rs::deadline_job_child',
     'crates/cosh-shell/src/diagnostics/health/collectors/command/tests.rs::controlling_terminal_child',
     'crates/cosh-core/src/oauth_login/task/subprocess_tests.rs::private_subprocess_child',
+    'crates/cosh-core/src/tool/save_memory/tests/subprocess.rs::memory_subprocess_fixture',
 )
 PROVISIONED_HEALTH_MATRIX = (
     'crates/cosh-shell/src/diagnostics/health/runtime/acceptance_tests.rs::live_report_matrix'
