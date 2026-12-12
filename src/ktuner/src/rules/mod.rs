@@ -522,7 +522,7 @@ fn eval_swappiness_at(
             1,
             "数据库/缓存场景，swap 会导致严重的延迟抖动，建议几乎禁用",
         )
-    } else if info.memory_total_gb >= 64 {
+    } else if info.memory_at_least_gb(64) {
         (
             10,
             "大内存机器（≥64GB）通常不需要积极 swap，降低可减少不必要的页面换出",
@@ -655,7 +655,7 @@ fn eval_dirty_ratio(
     // rules (eval_dirty_bytes / eval_dirty_background_bytes, which require
     // >=64GB); cap the percentage-based advice to <64GB so no host ever gets
     // both a *_ratio and a *_bytes recommendation for the same dimension.
-    if !is_latency_sensitive || info.memory_total_gb >= 64 {
+    if !is_latency_sensitive || info.memory_at_least_gb(64) {
         return 2;
     }
 
@@ -2025,9 +2025,9 @@ fn eval_nf_conntrack_max_at(
     let Some(current) = read_switch(path) else {
         return 1;
     };
-    let recommended = if info.memory_total_gb >= 128 {
+    let recommended = if info.memory_at_least_gb(128) {
         2097152
-    } else if info.memory_total_gb >= 32 {
+    } else if info.memory_at_least_gb(32) {
         1048576
     } else {
         262144
@@ -2406,7 +2406,7 @@ fn eval_watermark_scale_factor_at(
     if !info.param_exists(path) {
         return 1;
     }
-    if info.memory_total_gb < 32 {
+    if !info.memory_at_least_gb(32) {
         return 1;
     }
     let Some(current) = read_switch(path) else {
@@ -4057,9 +4057,9 @@ fn eval_tcp_max_orphans_at(
     let Some(current) = read_switch(path) else {
         return 1;
     };
-    let recommended = if info.memory_total_gb >= 128 {
+    let recommended = if info.memory_at_least_gb(128) {
         262144
-    } else if info.memory_total_gb >= 32 {
+    } else if info.memory_at_least_gb(32) {
         131072
     } else {
         65536
@@ -4169,7 +4169,7 @@ fn eval_nr_hugepages_at(
         return 1;
     }
     let recommended = quarter_memory_hugepages(info.memory_total_gb, hugepage_kb);
-    if read_switch(path) == Some(0) && info.memory_total_gb >= 16 && recommended > 0 {
+    if read_switch(path) == Some(0) && info.memory_at_least_gb(16) && recommended > 0 {
         recs.push(Recommendation {
             param: "vm.nr_hugepages".to_string(),
             current_value: "0".to_string(),
@@ -4884,7 +4884,7 @@ fn eval_dirty_background_ratio_at(
     }
     // >=64GB hosts use dirty_background_bytes instead (mutually exclusive with
     // the ratio form in the kernel); avoid recommending both.
-    if info.memory_total_gb >= 64 {
+    if info.memory_at_least_gb(64) {
         return 1;
     }
     let current = info.sysctl.dirty_background_ratio;
@@ -5892,7 +5892,7 @@ fn eval_dirty_bytes_at(
     if !info.param_exists(path) {
         return 1;
     }
-    if info.memory_total_gb < 64 {
+    if !info.memory_at_least_gb(64) {
         return 1;
     }
     let Some(current) = read_switch(path) else {
@@ -7179,7 +7179,7 @@ fn eval_admin_reserve_kbytes_at(
     if !info.param_exists(path) {
         return 1;
     }
-    if info.memory_total_gb < 64 {
+    if !info.memory_at_least_gb(64) {
         return 1;
     }
     // A host the overcommit_memory rule moves off strict mode in the same plan
@@ -7402,7 +7402,7 @@ fn eval_laptop_mode_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, path: 
     }
     if let Some(rec) = laptop_mode_recommendation(
         read_sysctl_i64(path),
-        info.memory_total_gb,
+        info.memory_at_least_gb(16),
         &info.kernel_version,
     ) {
         recs.push(rec);
@@ -7441,13 +7441,13 @@ fn eval_laptop_mode_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, path: 
 /// about.
 fn laptop_mode_recommendation(
     current: i64,
-    memory_total_gb: u64,
+    at_least_16gb: bool,
     kernel_version: &str,
 ) -> Option<Recommendation> {
     if kernel_at_least(kernel_version, 7, 0) {
         return None;
     }
-    if current == 0 || memory_total_gb < 16 {
+    if current == 0 || !at_least_16gb {
         return None;
     }
     Some(Recommendation {
@@ -7869,7 +7869,7 @@ fn eval_dirty_background_bytes_at(
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if info.memory_total_gb < 64 {
+    if !info.memory_at_least_gb(64) {
         return 1;
     }
     let Some(bytes) = read_switch(path) else {
@@ -8758,7 +8758,7 @@ fn eval_extfrag_threshold(info: &SystemInfo, recs: &mut Vec<Recommendation>) -> 
     if !std::path::Path::new(path).exists() {
         return 1;
     }
-    if info.memory_total_gb < 32 {
+    if !info.memory_at_least_gb(32) {
         return 1;
     }
     let current = read_sysctl_u64(path);
@@ -8887,7 +8887,7 @@ fn eval_user_reserve_kbytes_at(
     if !info.param_exists(path) {
         return 1;
     }
-    if info.memory_total_gb < 64 {
+    if !info.memory_at_least_gb(64) {
         return 1;
     }
     // A host the overcommit_memory rule moves off strict mode in the same plan
@@ -9039,7 +9039,7 @@ fn eval_shmmni_at(info: &SystemInfo, recs: &mut Vec<Recommendation>, path: &str)
     // comms are role-suffixed ("postgres: writer") and collectors are not
     // the database — is_database_present already encodes both.
     let has_db = is_database_present(info);
-    if !has_db && info.memory_total_gb < 128 {
+    if !has_db && !info.memory_at_least_gb(128) {
         return 1;
     }
     let Some(current) = read_switch(path) else {
@@ -9267,7 +9267,7 @@ fn eval_percpu_pagelist_high_fraction_at(
     recs: &mut Vec<Recommendation>,
     path: &str,
 ) -> usize {
-    if info.memory_total_gb < 64 {
+    if !info.memory_at_least_gb(64) {
         return 1;
     }
     if read_switch(path) == Some(0) {
@@ -11184,7 +11184,7 @@ fn eval_min_slab_ratio_at(
     if !info.param_exists(path) {
         return 1;
     }
-    if info.memory_total_gb < 64 {
+    if !info.memory_at_least_gb(64) {
         return 1;
     }
     if read_sysctl_u64(zone_reclaim_path) == 0 {
@@ -11866,7 +11866,7 @@ fn eval_compact_unevictable_at(
     path: &str,
     version_path: &str,
 ) -> usize {
-    if info.memory_total_gb < 64 {
+    if !info.memory_at_least_gb(64) {
         return 1;
     }
     // 0 is a PREEMPT_RT build's deliberate default, not an unset switch.
@@ -14132,6 +14132,7 @@ mod tests {
             numa_nodes: 1,
             memory_total_gb: 64,
             memory_gb_host: 64,
+            memtotal_kb: None,
             disks: vec![DiskInfo {
                 name: "nvme0n1".to_string(),
                 disk_type: DiskType::NVMe,
@@ -22575,20 +22576,20 @@ mod tests {
     #[test]
     fn laptop_mode_recommendation_gates_on_kernel_version() {
         // Through 6.19 the knob still defers writeback, so the advice holds.
-        let rec = laptop_mode_recommendation(5, 64, "6.19.0")
+        let rec = laptop_mode_recommendation(5, true, "6.19.0")
             .expect("pre-7.0 kernels still consume the vm.laptop_mode knob");
         assert_eq!(rec.current_value, "5");
         assert_eq!(rec.recommended_value, "0");
         assert_eq!(rec.category, Category::Performance);
-        assert!(laptop_mode_recommendation(5, 64, "5.15.0-microsoft-standard-WSL2").is_some());
+        assert!(laptop_mode_recommendation(5, true, "5.15.0-microsoft-standard-WSL2").is_some());
         // 7.0 removed laptop mode (commit 64dd89ae01f2): the sysctl survives
         // only as a deprecated write-without-effect knob, so the advice would
         // promise less write delay that can no longer happen.
-        assert!(laptop_mode_recommendation(5, 64, "7.0.0").is_none());
-        assert!(laptop_mode_recommendation(5, 64, "7.3.0-rc6").is_none());
+        assert!(laptop_mode_recommendation(5, true, "7.0.0").is_none());
+        assert!(laptop_mode_recommendation(5, true, "7.3.0-rc6").is_none());
         // Already off, or not a big-memory host: no advice on any version.
-        assert!(laptop_mode_recommendation(0, 64, "6.19.0").is_none());
-        assert!(laptop_mode_recommendation(5, 8, "6.19.0").is_none());
+        assert!(laptop_mode_recommendation(0, true, "6.19.0").is_none());
+        assert!(laptop_mode_recommendation(5, false, "6.19.0").is_none());
     }
 
     #[test]
@@ -28906,5 +28907,101 @@ mod tests {
         assert_eq!(advice(&v4, &v6), 1, "above 80 the delay is excessive");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The tiers the rules name ("大内存机器（≥64GB）") must count the hosts
+    /// they are written for, although MemTotal sits a few percent under the
+    /// installed size: a 64 GiB x86-64 server reports `MemTotal: 65113764 kB`,
+    /// 62.1 GiB, floored to 62.
+    #[test]
+    fn memory_tiers_count_hosts_by_their_memtotal() {
+        let host = |kb: u64| {
+            let mut info = info_with_processes(&[]);
+            info.memory_total_gb = kb / 1024 / 1024;
+            info.memory_gb_host = info.memory_total_gb;
+            info.memtotal_kb = Some(kb);
+            info
+        };
+        let swappiness = |info: &SystemInfo| {
+            let mut recs = Vec::new();
+            swappiness_on_a_swap_host(info, &WorkloadType::Mixed, &mut recs);
+            recs.into_iter()
+                .find(|r| r.param == "vm.swappiness")
+                .map(|r| r.recommended_value)
+        };
+        let host64 = host(65_113_764);
+        assert_eq!(host64.memory_total_gb, 62);
+        assert_eq!(
+            swappiness(&host64).as_deref(),
+            Some("10"),
+            "a 64 GiB host gets the >=64GB swappiness advice"
+        );
+        // A 61 GiB VM stays below the tier even read at the most it can show,
+        // the installed size less only the struct page array (1/64).
+        let host61 = host(61 * 1024 * 1024 * 63 / 64);
+        assert_eq!(host61.memory_total_gb, 60);
+        assert_ne!(swappiness(&host61).as_deref(), Some("10"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "ktuner_memory_tiers_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conntrack = dir.join("nf_conntrack_max");
+        std::fs::write(&conntrack, b"262144\n").unwrap();
+        let host32 = host(32_542_992);
+        assert_eq!(host32.memory_total_gb, 31);
+        let mut recs = Vec::new();
+        eval_nf_conntrack_max_at(&host32, &mut recs, conntrack.to_str().unwrap());
+        let rec = recs
+            .iter()
+            .find(|r| r.param == "net.netfilter.nf_conntrack_max")
+            .expect("a 32 GiB host is sized by the >=32GB tier");
+        assert_eq!(rec.recommended_value, "1048576");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_tier_allowance_covers_only_the_kernel_reserve() {
+        use crate::detect::memtotal_in_class;
+        // MemTotal of hosts with the tier's installed size (about 97%).
+        for (kb, class) in [
+            (16_273_899, 16),
+            (32_542_992, 32),
+            (65_113_764, 64),
+            (131_072_000, 128),
+        ] {
+            assert!(memtotal_in_class(kb, class), "{kb} kB in {class}");
+        }
+        // Common smaller sizes, in quarter GiB, at the most MemTotal they can
+        // show: the installed size less only the struct page array (1/64).
+        let best = |quarters: u64| quarters * 256 * 1024 * 63 / 64;
+        for (quarters, class) in [
+            (61 * 4, 64),
+            (60 * 4, 64),
+            (56 * 4, 64),
+            (48 * 4, 64),
+            (122 * 4, 128),
+            (120 * 4, 128),
+            (96 * 4, 128),
+            (30 * 4, 32),
+            (61, 16), // 15.25 GiB
+            (15 * 4, 16),
+        ] {
+            assert!(
+                !memtotal_in_class(best(quarters), class),
+                "{quarters}/4 GiB not in {class}"
+            );
+        }
+        // A binding cgroup limit carries no MemTotal: 62 GiB of limit on a
+        // bigger host is not a 64 GiB tier, 64 GiB is.
+        let mut limited = info_with_processes(&[]);
+        limited.memory_gb_host = 256;
+        limited.memory_total_gb = 62;
+        limited.memtotal_kb = None;
+        assert!(!limited.memory_at_least_gb(64));
+        limited.memory_total_gb = 64;
+        assert!(limited.memory_at_least_gb(64));
     }
 }

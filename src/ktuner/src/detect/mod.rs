@@ -126,6 +126,7 @@ mod java_application_argument_regressions {
             numa_nodes: 1,
             memory_total_gb: 16,
             memory_gb_host: 16,
+            memtotal_kb: None,
             disks: vec![DiskInfo {
                 name: "fixture-java-client".into(),
                 disk_type: DiskType::HDD,
@@ -182,6 +183,10 @@ pub struct SystemInfo {
     /// apply. Equal to `memory_total_gb` unless a cgroup limit binds below
     /// it; the rules scale by `memory_total_gb`.
     pub memory_gb_host: u64,
+    /// The unrounded host MemTotal in kB, `Some` only when no cgroup limit
+    /// binds below it (`memory_total_gb` is then its floor). Rule tiers read
+    /// it through [`SystemInfo::memory_at_least_gb`]; reports keep the floor.
+    pub memtotal_kb: Option<u64>,
     pub disks: Vec<DiskInfo>,
     pub network: Vec<NetInfo>,
     pub sysctl: SysctlValues,
@@ -431,7 +436,7 @@ pub fn gather_system_info() -> Result<SystemInfo> {
     // — inside a cgroup CPU limit those rules would otherwise size their
     // recommendation for processors the workload can never run on — and the
     // host count travels with it, so the report says what was clamped.
-    let (memory_gb_host, memory_total_gb) = read_memory_total_gb()?;
+    let (memory_gb_host, memory_total_gb, memtotal_kb) = read_memory_total_gb()?;
     Ok(SystemInfo {
         kernel_version: read_kernel_version()?,
         os_distro: read_os_distro(),
@@ -441,6 +446,7 @@ pub fn gather_system_info() -> Result<SystemInfo> {
         numa_nodes: read_numa_nodes(),
         memory_total_gb,
         memory_gb_host,
+        memtotal_kb,
         disks: read_disk_info()?,
         network: read_network_info()?,
         sysctl: read_sysctl_values()?,
@@ -617,14 +623,11 @@ fn read_numa_nodes() -> usize {
 /// The host's memory and the effective value rules scale by, in whole GB,
 /// from one /proc/meminfo read: the host reading is [`effective_memory_gb`]
 /// with no limit to apply, so the two agree unless a cgroup limit binds
-/// below the host.
-fn read_memory_total_gb() -> Result<(u64, u64)> {
+/// below the host; with the unrounded MemTotal of [`memory_readings`].
+fn read_memory_total_gb() -> Result<(u64, u64, Option<u64>)> {
     let meminfo = fs::read_to_string("/proc/meminfo").context("failed to read /proc/meminfo")?;
     let host_kb = parse_meminfo_total_kb(&meminfo);
-    Ok((
-        effective_memory_gb(host_kb, 0),
-        effective_memory_gb(host_kb, read_cgroup_memory_limit_kb()),
-    ))
+    Ok(memory_readings(host_kb, read_cgroup_memory_limit_kb()))
 }
 
 /// Pure /proc/meminfo parsing: the numeric field of the MemTotal line, 0 when
@@ -658,6 +661,35 @@ fn parse_meminfo_hugepagesize_kb(content: &str) -> u64 {
         .and_then(|rest| rest.split_whitespace().next())
         .and_then(|kb| kb.parse().ok())
         .unwrap_or(0)
+}
+
+/// Whether an unrounded MemTotal reading belongs to the `class_gb` GiB tier
+/// a rule names. MemTotal falls short of the installed RAM by what the kernel
+/// never hands to the page allocator: the `struct page` array (64 bytes per
+/// 4 KiB page, 1.56%), firmware-reserved ranges, the kernel image and the
+/// crashkernel reservation. A 64 GiB x86-64 server reports
+/// `MemTotal: 65113764 kB` (97.0%), floored to 62, so every "≥64GB" tier
+/// compared against the floor skipped the 64 GiB hosts it was written for
+/// (likewise at 16, 32 and 128). A reading counts from 95% of the tier: that
+/// overhead stays inside it, while the common smaller sizes cannot reach it
+/// even before any overhead is taken (61 of 64 GiB, 122 of 128, 15.25 of 16
+/// are at most 95.3%; 60, 56, 120 and 30 lower still).
+pub fn memtotal_in_class(memtotal_kb: u64, class_gb: u64) -> bool {
+    memtotal_kb.saturating_mul(20) >= class_gb.saturating_mul(19 * 1024 * 1024)
+}
+
+/// The host and the effective memory in whole GB ([`effective_memory_gb`]),
+/// and the unrounded host MemTotal when it, not a cgroup limit, is what the
+/// rules scale by. A binding limit is an exact size the operator chose, so it
+/// carries no MemTotal for [`memtotal_in_class`] to measure, even when it
+/// floors to the same GB as the host.
+fn memory_readings(host_kb: u64, cgroup_kb: u64) -> (u64, u64, Option<u64>) {
+    let limited = cgroup_kb > 0 && cgroup_kb < host_kb;
+    (
+        effective_memory_gb(host_kb, 0),
+        effective_memory_gb(host_kb, cgroup_kb),
+        (!limited && host_kb > 0).then_some(host_kb),
+    )
 }
 
 /// Effective memory in whole GB: the cgroup limit only when it is a real
@@ -2582,6 +2614,16 @@ fn token_run_contains(haystack: &[String], needle: &[String]) -> bool {
 }
 
 impl SystemInfo {
+    /// Whether the memory the rules scale by reaches the `gb` GiB tier a rule
+    /// names ("大内存机器（≥64GB）"). The floored reading decides as before; a
+    /// host MemTotal short of it is measured against the tier by
+    /// [`memtotal_in_class`]. A binding cgroup limit carries no MemTotal and
+    /// gets no allowance. This only picks the rule tier: it does not claim the
+    /// tier's size is available, and `memory_total_gb` is unchanged.
+    pub fn memory_at_least_gb(&self, gb: u64) -> bool {
+        self.memory_total_gb >= gb || self.memtotal_kb.is_some_and(|kb| memtotal_in_class(kb, gb))
+    }
+
     /// Whether the sampled process list contains `pattern` as a whole process
     /// name or as the role prefix of one.
     ///
@@ -2667,6 +2709,7 @@ mod tests {
             numa_nodes: 1,
             memory_total_gb: 1,
             memory_gb_host: 1,
+            memtotal_kb: None,
             disks: vec![],
             network: vec![],
             sysctl: SysctlValues {
@@ -3011,6 +3054,20 @@ mod tests {
         assert_eq!(version, "6.6.0-vendor\u{fffd}build");
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn memory_readings_keep_memtotal_only_without_a_binding_limit() {
+        // No limit, or one above the host: the host's MemTotal drives the rules.
+        assert_eq!(memory_readings(65_113_764, 0), (62, 62, Some(65_113_764)));
+        assert_eq!(
+            memory_readings(65_113_764, u64::MAX / 1024),
+            (62, 62, Some(65_113_764))
+        );
+        // A binding limit is exact, even one that floors to the host's GB.
+        let limit = 62 * 1024 * 1024 + 50_000;
+        assert_eq!(memory_readings(65_113_764, limit), (62, 62, None));
+        assert_eq!(memory_readings(0, 0), (0, 0, None));
     }
 
     #[test]
@@ -4451,6 +4508,7 @@ mod tests {
             numa_nodes: 1,
             memory_total_gb: 1,
             memory_gb_host: 1,
+            memtotal_kb: None,
             disks: vec![],
             network: vec![],
             sysctl: SysctlValues {
