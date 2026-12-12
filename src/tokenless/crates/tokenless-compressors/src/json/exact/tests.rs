@@ -39,7 +39,7 @@ fn retained_literals_round_trip_verbatim() {
 }
 
 #[test]
-fn scanner_acceptance_matches_serde_json() {
+fn scanner_syntax_matches_serde_json_with_unique_member_names() {
     let mut documents = [
         "",
         " ",
@@ -76,7 +76,6 @@ fn scanner_acceptance_matches_serde_json() {
         "{}",
         "[[]]",
         "{\"a\":{\"b\":[1,2,{\"c\":null}]}}",
-        "{\"a\":1,\"a\":2}",
         "NaN",
         "Infinity",
         "1e400",
@@ -161,11 +160,11 @@ fn string_escapes_match_serde_json() {
 }
 
 #[test]
-fn duplicate_keys_keep_the_last_value() {
-    let document = parse(r#"{"a":1,"a":2}"#).unwrap();
-    assert_eq!(write_to_string(&document), r#"{"a":2}"#);
-    let document = parse(r#"{"a":{"b":1,"b":2},"a":{"c":3}}"#).unwrap();
-    assert_eq!(write_to_string(&document), r#"{"a":{"c":3}}"#);
+fn rejects_repeated_member_names_within_one_object() {
+    for document in [r#"{"a":1,"a":2}"#, r#"[{"outer":{"b":1,"\u0062":2}}]"#] {
+        assert!(parse(document).is_err(), "{document}");
+    }
+    assert!(parse(r#"[{"a":1},{"a":2}]"#).is_ok());
 }
 
 #[test]

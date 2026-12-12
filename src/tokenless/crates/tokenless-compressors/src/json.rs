@@ -384,11 +384,9 @@ fn build_candidate(
 
 /// Outcome for a document the exact scanner does not accept.
 ///
-/// The scanner accepts exactly the documents `serde_json` accepts, so this is
-/// normally `serde_json`'s own diagnostic, which the pipeline routes to
-/// passthrough. Should the two ever disagree, the #7069 fail-safe applies:
-/// return the source response unchanged instead of compressing a document this
-/// crate cannot represent exactly.
+/// A syntax error uses `serde_json`'s diagnostic. Valid JSON that cannot be
+/// represented exactly, such as an object with repeated member names, keeps
+/// the source response unchanged.
 fn rejected(source: &str, input: &str) -> Result<JsonOutcome, JsonError> {
     match serde_json::from_str::<Value>(source) {
         Err(error) => Err(JsonError::InvalidJson(error)),
@@ -408,15 +406,8 @@ fn rejected(source: &str, input: &str) -> Result<JsonOutcome, JsonError> {
 /// Syntax is already validated by `serde_json`. Number tokens outside strings
 /// are inspected before any encoding can discard their original spelling.
 ///
-/// TOON's numeric domain is narrower than JSON's, so every TOON entry point
-/// must prove numeric fidelity before it may replace exact JSON, and the two
-/// entries prove it differently. The PostTool JSON domain works structurally:
-/// `ExactValue` retains each source literal through the whole pipeline, and
-/// `toon_candidate` accepts a candidate only when decoding restores that
-/// literal. The Runtime's direct `compress-toon` entry parses with plain
-/// `serde_json`, which has already dropped a literal it cannot hold before
-/// anything could be compared, so it gates on this predicate before encoding.
-/// Sharing one implementation keeps the two entries from drifting apart.
+/// The direct TOON entry point validates member names with the exact scanner
+/// and uses this check before converting retained numeric literals.
 #[must_use]
 pub fn numbers_are_exact(input: &str) -> bool {
     let bytes = input.as_bytes();
@@ -458,6 +449,24 @@ pub fn numbers_are_exact(input: &str) -> bool {
         }
     }
     true
+}
+
+/// Parses JSON for the direct TOON entry point.
+///
+/// Returns `None` when valid JSON contains repeated member names or numbers
+/// that cannot survive conversion to a `serde_json` value exactly.
+///
+/// # Errors
+///
+/// Returns the usual JSON diagnostic for invalid input.
+pub fn parse_toon_input(input: &str) -> Result<Option<Value>, serde_json::Error> {
+    if let Ok(document) = exact::parse(input)
+        && numbers_are_exact(input)
+        && let Some(value) = exact::to_serde_value(&document)
+    {
+        return Ok(Some(value));
+    }
+    serde_json::from_str::<Value>(input).map(|_| None)
 }
 
 /// Builds the TOON candidate for an already-compacted exact document.

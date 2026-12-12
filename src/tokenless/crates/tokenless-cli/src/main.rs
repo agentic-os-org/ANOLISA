@@ -1514,7 +1514,7 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                         ));
                     } else {
                         warn_soft(
-                            "tokenless: TOON cannot retain this payload's numbers exactly, skipping encoding and outputting original JSON",
+                            "tokenless: TOON cannot retain this JSON payload exactly, skipping encoding and outputting original JSON",
                         );
                     }
                 }
