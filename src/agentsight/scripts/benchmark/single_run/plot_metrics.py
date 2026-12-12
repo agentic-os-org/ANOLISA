@@ -154,12 +154,9 @@ def read_metrics(path: Path) -> tuple[list[str], list[float | None], dict[str, l
     if not rows:
         raise SystemExit(f"{path} contains no samples")
 
-    time_key = (
-        "monotonic_timestamp"
-        if any(row.get("monotonic_timestamp") for row in rows)
-        else "timestamp"
-    )
-    raw_times = [number(row, time_key) for row in rows]
+    raw_times = [number(row, "monotonic_timestamp") for row in rows]
+    if not any(value is not None for value in raw_times):
+        raw_times = [number(row, "timestamp") for row in rows]
     first = next((value for value in raw_times if value is not None), None)
     times = [
         value - first if value is not None and first is not None else None for value in raw_times
