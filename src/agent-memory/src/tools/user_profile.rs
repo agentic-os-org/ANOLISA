@@ -9,10 +9,11 @@
 //! The synthesized profile is stored as `.anolisa/user-profile.toml` and
 //! can be queried via the `mem_dream` MCP tool.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::Path;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditEntry, is_sanitized_query_path};
@@ -46,6 +47,59 @@ pub struct ProfileEntry {
     pub last_seen: String,
 }
 
+type EvidenceCounts = HashMap<String, (usize, String)>;
+
+#[derive(Default)]
+struct ProfileEvidence {
+    preferences: EvidenceCounts,
+    constraints: EvidenceCounts,
+    context: EvidenceCounts,
+}
+
+fn ts_sort_key(ts: &str) -> (u8, i64, u32, &str) {
+    match DateTime::parse_from_rfc3339(ts) {
+        Ok(dt) => (1, dt.timestamp(), dt.timestamp_subsec_nanos(), ts),
+        Err(_) => (0, i64::MIN, 0, ts),
+    }
+}
+
+fn compare_entries(a: &ProfileEntry, b: &ProfileEntry) -> Ordering {
+    b.evidence_count
+        .cmp(&a.evidence_count)
+        .then_with(|| ts_sort_key(&b.last_seen).cmp(&ts_sort_key(&a.last_seen)))
+        .then_with(|| a.description.cmp(&b.description))
+}
+
+fn record_evidence(evidence: &mut EvidenceCounts, key: String, count: usize, last_seen: &str) {
+    let (total, latest_ts) = evidence.entry(key).or_default();
+    *total = total.saturating_add(count);
+    if ts_sort_key(last_seen) > ts_sort_key(latest_ts) {
+        *latest_ts = last_seen.to_owned();
+    }
+}
+
+fn rank_dimension(mut evidence: EvidenceCounts, entries: &mut Vec<ProfileEntry>) {
+    for entry in entries.drain(..) {
+        record_evidence(
+            &mut evidence,
+            entry.description,
+            entry.evidence_count,
+            &entry.last_seen,
+        );
+    }
+    entries.extend(
+        evidence
+            .into_iter()
+            .map(|(description, (evidence_count, last_seen))| ProfileEntry {
+                description,
+                evidence_count,
+                last_seen,
+            }),
+    );
+    entries.sort_unstable_by(compare_entries);
+    entries.truncate(20);
+}
+
 /// Synthesize a user profile from session logs and consolidated facts.
 pub fn synthesize_profile(svc: &MemoryService) -> Result<UserProfile> {
     let mut profile = UserProfile {
@@ -59,33 +113,23 @@ pub fn synthesize_profile(svc: &MemoryService) -> Result<UserProfile> {
         analyze_session_logs(&session_logs_dir, &mut profile)?;
     }
 
+    let mut evidence = ProfileEvidence::default();
+
     // Phase 2: Analyze consolidated facts
     let facts_dir = svc.mount.root.join("facts");
     if facts_dir.exists() {
-        analyze_facts(&facts_dir, &mut profile)?;
+        analyze_facts(&facts_dir, &mut evidence)?;
     }
 
     // Phase 3: Analyze observed notes
     let notes_dir = svc.mount.root.join("notes").join("observed");
     if notes_dir.exists() {
-        analyze_notes(&notes_dir, &mut profile)?;
+        analyze_notes(&notes_dir, &mut evidence)?;
     }
 
-    // Sort each dimension by evidence_count descending
-    profile
-        .preferences
-        .sort_by_key(|e| std::cmp::Reverse(e.evidence_count));
-    profile
-        .constraints
-        .sort_by_key(|e| std::cmp::Reverse(e.evidence_count));
-    profile
-        .context
-        .sort_by_key(|e| std::cmp::Reverse(e.evidence_count));
-
-    // Truncate to top 20 each
-    profile.preferences.truncate(20);
-    profile.constraints.truncate(20);
-    profile.context.truncate(20);
+    rank_dimension(evidence.preferences, &mut profile.preferences);
+    rank_dimension(evidence.constraints, &mut profile.constraints);
+    rank_dimension(evidence.context, &mut profile.context);
 
     // Write profile to .anolisa/user-profile.toml
     let profile_path = svc.mount.meta_dir.join("user-profile.toml");
@@ -109,9 +153,14 @@ pub fn synthesize_profile(svc: &MemoryService) -> Result<UserProfile> {
 
 /// Analyze session log files for behavioral patterns.
 fn analyze_session_logs(dir: &Path, profile: &mut UserProfile) -> Result<()> {
-    let mut tool_frequency: HashMap<String, usize> = HashMap::new();
-    let mut search_topics: HashMap<String, usize> = HashMap::new();
-    let mut edited_files: HashMap<String, usize> = HashMap::new();
+    let mut tool_frequency = EvidenceCounts::new();
+    let mut search_topics = EvidenceCounts::new();
+    let mut edited_files = EvidenceCounts::new();
+    let fallback_ts = if profile.synthesized_at.is_empty() {
+        Utc::now().to_rfc3339()
+    } else {
+        profile.synthesized_at.clone()
+    };
 
     for entry in std::fs::read_dir(dir)? {
         let entry = match entry {
@@ -138,9 +187,13 @@ fn analyze_session_logs(dir: &Path, profile: &mut UserProfile) -> Result<()> {
 
             let tool = entry["tool"].as_str().unwrap_or("");
             let path_str = entry["path"].as_str().unwrap_or("");
+            let ts = entry["ts"]
+                .as_str()
+                .filter(|ts| DateTime::parse_from_rfc3339(ts).is_ok())
+                .unwrap_or_default();
 
             // Track tool frequency
-            *tool_frequency.entry(tool.to_string()).or_insert(0) += 1;
+            record_evidence(&mut tool_frequency, tool.to_string(), 1, ts);
 
             // Track search topics. `memory_search` logs a sanitized
             // `<mode>:len=<bytes>` marker instead of the query, and the query
@@ -152,61 +205,70 @@ fn analyze_session_logs(dir: &Path, profile: &mut UserProfile) -> Result<()> {
             if (tool == "memory_search" || tool == "mem_grep") && !is_sanitized_query_path(path_str)
             {
                 // Extract query from path field (format: "mode:query")
-                if let Some(query) = path_str.split(':').nth(1) {
+                if let Some(query) = path_str.split_once(':').map(|(_, query)| query) {
                     let query = query.trim().to_lowercase();
                     if query.len() > 3 {
-                        *search_topics.entry(query).or_insert(0) += 1;
+                        record_evidence(&mut search_topics, query, 1, ts);
                     }
                 }
             }
 
             // Track edited files
-            if tool == "mem_edit" || tool == "mem_write" {
-                if !path_str.is_empty() {
-                    *edited_files.entry(path_str.to_string()).or_insert(0) += 1;
-                }
+            if (tool == "mem_edit" || tool == "mem_write") && !path_str.is_empty() {
+                record_evidence(&mut edited_files, path_str.to_string(), 1, ts);
             }
         }
     }
 
+    // Apply the fallback after scanning every row so it cannot mask historical evidence.
+    let last_seen = |latest_ts: String| {
+        if latest_ts.is_empty() {
+            fallback_ts.clone()
+        } else {
+            latest_ts
+        }
+    };
+
     // Extract preferences from tool usage patterns
-    for (tool, count) in &tool_frequency {
-        if *count >= 5 {
+    for (tool, (count, latest_ts)) in tool_frequency {
+        if count >= 5 {
             profile.preferences.push(ProfileEntry {
                 description: format!("frequently uses {tool} ({count} times)"),
-                evidence_count: *count,
-                last_seen: Utc::now().to_rfc3339(),
+                evidence_count: count,
+                last_seen: last_seen(latest_ts),
             });
         }
     }
 
     // Extract context from recurring search topics
-    for (topic, count) in &search_topics {
-        if *count >= 2 {
+    for (topic, (count, latest_ts)) in search_topics {
+        if count >= 2 {
             profile.context.push(ProfileEntry {
                 description: format!("interested in: {topic}"),
-                evidence_count: *count,
-                last_seen: Utc::now().to_rfc3339(),
+                evidence_count: count,
+                last_seen: last_seen(latest_ts),
             });
         }
     }
 
     // Extract context from frequently edited files
-    for (file, count) in &edited_files {
-        if *count >= 3 {
+    for (file, (count, latest_ts)) in edited_files {
+        if count >= 3 {
             profile.context.push(ProfileEntry {
                 description: format!("actively working on: {file}"),
-                evidence_count: *count,
-                last_seen: Utc::now().to_rfc3339(),
+                evidence_count: count,
+                last_seen: last_seen(latest_ts),
             });
         }
     }
 
+    profile.preferences.sort_unstable_by(compare_entries);
+    profile.context.sort_unstable_by(compare_entries);
     Ok(())
 }
 
 /// Analyze consolidated facts for profile dimensions.
-fn analyze_facts(dir: &Path, profile: &mut UserProfile) -> Result<()> {
+fn analyze_facts(dir: &Path, evidence: &mut ProfileEvidence) -> Result<()> {
     for category_entry in std::fs::read_dir(dir)? {
         let category_entry = match category_entry {
             Ok(e) => e,
@@ -241,47 +303,18 @@ fn analyze_facts(dir: &Path, profile: &mut UserProfile) -> Result<()> {
 
             // Parse frontmatter for category classification
             let fm = parse_frontmatter_flat(&content);
-            let fact_category = fm.get("category").cloned().unwrap_or(category.clone());
-
-            // Route to appropriate profile dimension
-            match fact_category.as_str() {
-                "lesson" | "change" => {
-                    // Lessons and changes → preferences (behavioral patterns)
-                    let body = extract_body(&content);
-                    if !body.is_empty() {
-                        let preview: String = body.chars().take(100).collect();
-                        profile.preferences.push(ProfileEntry {
-                            description: preview,
-                            evidence_count: 1,
-                            last_seen: fm.get("created_at").cloned().unwrap_or_default(),
-                        });
-                    }
-                }
-                "interest" | "working-context" => {
-                    // Interests and working context → context dimension
-                    let body = extract_body(&content);
-                    if !body.is_empty() {
-                        let preview: String = body.chars().take(100).collect();
-                        profile.context.push(ProfileEntry {
-                            description: preview,
-                            evidence_count: 1,
-                            last_seen: fm.get("created_at").cloned().unwrap_or_default(),
-                        });
-                    }
-                }
-                "promoted" | "summary" => {
-                    // Promoted items and summaries → constraints (important decisions)
-                    let body = extract_body(&content);
-                    if !body.is_empty() {
-                        let preview: String = body.chars().take(100).collect();
-                        profile.constraints.push(ProfileEntry {
-                            description: preview,
-                            evidence_count: 1,
-                            last_seen: fm.get("created_at").cloned().unwrap_or_default(),
-                        });
-                    }
-                }
-                _ => {}
+            let fact_category = fm.get("category").map_or(category.as_str(), String::as_str);
+            let dimension = match fact_category {
+                "lesson" | "change" => &mut evidence.preferences,
+                "interest" | "working-context" => &mut evidence.context,
+                "promoted" | "summary" => &mut evidence.constraints,
+                _ => continue,
+            };
+            let body = extract_body(&content);
+            if !body.is_empty() {
+                let preview = body.chars().take(100).collect();
+                let ts = fm.get("created_at").map_or("", String::as_str);
+                record_evidence(dimension, preview, 1, ts);
             }
         }
     }
@@ -290,7 +323,7 @@ fn analyze_facts(dir: &Path, profile: &mut UserProfile) -> Result<()> {
 }
 
 /// Analyze observed notes for additional context.
-fn analyze_notes(dir: &Path, profile: &mut UserProfile) -> Result<()> {
+fn analyze_notes(dir: &Path, evidence: &mut ProfileEvidence) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = match entry {
             Ok(e) => e,
@@ -309,40 +342,16 @@ fn analyze_notes(dir: &Path, profile: &mut UserProfile) -> Result<()> {
         let hint = fm.get("hint").cloned().unwrap_or_default();
 
         // Route by hint
-        match hint.to_lowercase().as_str() {
-            "preference" | "style" | "convention" => {
-                let body = extract_body(&content);
-                let preview: String = body.chars().take(100).collect();
-                if !preview.is_empty() {
-                    profile.preferences.push(ProfileEntry {
-                        description: preview,
-                        evidence_count: 1,
-                        last_seen: fm.get("created_at").cloned().unwrap_or_default(),
-                    });
-                }
-            }
-            "decision" | "architecture" | "constraint" => {
-                let body = extract_body(&content);
-                let preview: String = body.chars().take(100).collect();
-                if !preview.is_empty() {
-                    profile.constraints.push(ProfileEntry {
-                        description: preview,
-                        evidence_count: 1,
-                        last_seen: fm.get("created_at").cloned().unwrap_or_default(),
-                    });
-                }
-            }
-            _ => {
-                let body = extract_body(&content);
-                let preview: String = body.chars().take(80).collect();
-                if !preview.is_empty() {
-                    profile.context.push(ProfileEntry {
-                        description: preview,
-                        evidence_count: 1,
-                        last_seen: fm.get("created_at").cloned().unwrap_or_default(),
-                    });
-                }
-            }
+        let (dimension, preview_len) = match hint.to_lowercase().as_str() {
+            "preference" | "style" | "convention" => (&mut evidence.preferences, 100),
+            "decision" | "architecture" | "constraint" => (&mut evidence.constraints, 100),
+            _ => (&mut evidence.context, 80),
+        };
+        let body = extract_body(&content);
+        if !body.is_empty() {
+            let preview = body.chars().take(preview_len).collect();
+            let ts = fm.get("created_at").map_or("", String::as_str);
+            record_evidence(dimension, preview, 1, ts);
         }
     }
 
@@ -380,6 +389,38 @@ fn extract_body(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn write_log(dir: &Path, name: &str, rows: &[serde_json::Value]) {
+        std::fs::create_dir_all(dir).unwrap();
+        let log = rows
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.join(name), log + "\n").unwrap();
+    }
+
+    fn profile_service() -> (tempfile::TempDir, MemoryService) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::AppConfig::default();
+        config.memory.paths.base_dir = dir.path().join("store").to_string_lossy().into();
+        config.memory.session.base_dir = dir.path().join("sessions").to_string_lossy().into();
+        config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
+        config.memory.index.enabled = false;
+        config.memory.git.enabled = false;
+        let svc = MemoryService::new(config).unwrap();
+        (dir, svc)
+    }
+
+    fn write_profile_source(dir: &Path, name: &str, metadata: &str, body: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(name), format!("---\n{metadata}\n---\n{body}\n")).unwrap();
+    }
+
+    fn descriptions(entries: &[ProfileEntry]) -> Vec<&str> {
+        entries.iter().map(|e| e.description.as_str()).collect()
+    }
 
     #[test]
     fn parse_frontmatter_basic() {
@@ -466,9 +507,8 @@ mod tests {
     #[test]
     fn session_log_reader_keeps_legacy_queries_with_inner_colons() {
         // Regression: `bm25:packet:len=14` recorded the query `packet:len=14`
-        // before sanitization landed. Treating it as a marker dropped the
-        // `interested in: packet` topic these rows used to synthesize, while a
-        // genuine marker must still contribute nothing.
+        // before sanitization landed. It should produce the full topic
+        // `interested in: packet:len=14` alongside genuine markers.
         let dir = tempfile::tempdir().unwrap();
         let row = |path: &str| {
             serde_json::json!({
@@ -499,7 +539,7 @@ mod tests {
             .collect();
         assert_eq!(
             topics,
-            ["interested in: packet"],
+            ["interested in: packet:len=14"],
             "legacy rows keep their recorded query; markers stay skipped"
         );
         assert_eq!(
@@ -507,5 +547,237 @@ mod tests {
             "only the three recorded rows count as evidence"
         );
         assert_eq!(profile.tool_calls_analyzed, 5);
+    }
+
+    #[test]
+    fn session_log_reader_keeps_urls_and_namespaced_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rows = Vec::new();
+        for path in [
+            "notes:https://example.com",
+            "bm25:foo:bar",
+            "bm25:std::io::Error",
+        ] {
+            rows.push(json!({"tool": "memory_search", "path": path}));
+            rows.push(json!({"tool": "mem_grep", "path": path}));
+        }
+        write_log(dir.path(), "session.jsonl", &rows);
+        let mut profile = UserProfile::default();
+        analyze_session_logs(dir.path(), &mut profile).unwrap();
+        assert_eq!(
+            descriptions(&profile.context),
+            [
+                "interested in: foo:bar",
+                "interested in: https://example.com",
+                "interested in: std::io::error",
+            ]
+        );
+    }
+
+    #[test]
+    fn session_log_reader_keeps_newest_valid_timestamps_per_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let earlier = "2025-12-31T23:00:00+08:00";
+        let newest = "2025-12-31T16:30:00Z";
+        let fallback = "2026-01-01T00:00:00Z";
+        let search = |ts| json!({"tool": "memory_search", "path": "bm25:packet", "ts": ts});
+        let write = |ts| json!({"tool": "mem_write", "path": "state.md", "ts": ts});
+        write_log(
+            dir.path(),
+            "first.jsonl",
+            &[search(newest), write(newest), search("invalid")],
+        );
+        write_log(
+            dir.path(),
+            "second.jsonl",
+            &[
+                search(earlier),
+                write(earlier),
+                write("invalid"),
+                json!({"tool": "memory_search", "path": "bm25:packet"}),
+                json!({"tool": "memory_search", "path": "bm25:packet"}),
+                json!({"tool": "memory_search", "path": "bm25:undated", "ts": "invalid"}),
+                json!({"tool": "memory_search", "path": "bm25:undated"}),
+            ],
+        );
+
+        let mut profile = UserProfile {
+            synthesized_at: fallback.into(),
+            ..Default::default()
+        };
+        analyze_session_logs(dir.path(), &mut profile).unwrap();
+        assert_eq!(profile.sessions_analyzed, 2);
+        assert_eq!(profile.tool_calls_analyzed, 10);
+        assert_eq!(profile.preferences[0].evidence_count, 7);
+        assert_eq!(profile.preferences[0].last_seen, newest);
+        assert_eq!(
+            profile
+                .context
+                .iter()
+                .map(|entry| (
+                    entry.description.as_str(),
+                    entry.evidence_count,
+                    entry.last_seen.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("interested in: packet", 5, newest),
+                ("actively working on: state.md", 3, newest),
+                ("interested in: undated", 2, fallback),
+            ]
+        );
+    }
+
+    #[test]
+    fn session_log_reader_uses_one_fallback_for_items_without_valid_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rows = vec![json!({"tool": "mem_grep", "path": "notes:packet", "ts": "invalid"})];
+        rows.extend(std::iter::repeat_n(
+            json!({"tool": "mem_grep", "path": "notes:packet"}),
+            4,
+        ));
+        rows.extend(std::iter::repeat_n(
+            json!({"tool": "mem_edit", "path": "state.md", "ts": "invalid"}),
+            3,
+        ));
+        write_log(dir.path(), "session.jsonl", &rows);
+
+        let mut profile = UserProfile {
+            synthesized_at: "2026-01-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        analyze_session_logs(dir.path(), &mut profile).unwrap();
+        assert_eq!(profile.context.len(), 2);
+        for entry in profile.preferences.iter().chain(&profile.context) {
+            assert_eq!(entry.last_seen, profile.synthesized_at);
+        }
+
+        let mut profile = UserProfile::default();
+        analyze_session_logs(dir.path(), &mut profile).unwrap();
+        let fallback = &profile.preferences[0].last_seen;
+        assert!(chrono::DateTime::parse_from_rfc3339(fallback).is_ok());
+        assert!(
+            profile
+                .context
+                .iter()
+                .all(|entry| &entry.last_seen == fallback)
+        );
+    }
+
+    #[test]
+    fn synthesize_profile_merges_duplicate_facts_and_notes_by_dimension() {
+        let (_dir, svc) = profile_service();
+        let facts = svc.mount.root.join("facts");
+        let notes = svc.mount.root.join("notes/observed");
+        let shared = "interested in: packet";
+        let newest = "2026-01-01T01:30:00Z";
+        for (category, hint) in [
+            ("lesson", "preference"),
+            ("promoted", "constraint"),
+            ("interest", "context"),
+        ] {
+            let fact_dir = facts.join(category);
+            let note_metadata = format!("hint: {hint}");
+            write_profile_source(
+                &fact_dir,
+                "earlier.md",
+                "created_at: 2026-01-01T09:00:00+08:00",
+                shared,
+            );
+            write_profile_source(&fact_dir, "malformed.md", "created_at: unknown", shared);
+            write_profile_source(
+                &notes,
+                &format!("{hint}-newest.md"),
+                &format!("{note_metadata}\ncreated_at: {newest}"),
+                shared,
+            );
+            write_profile_source(
+                &notes,
+                &format!("{hint}-undated.md"),
+                &note_metadata,
+                shared,
+            );
+            for i in 0..19 {
+                write_profile_source(
+                    &fact_dir,
+                    &format!("unique-{i}.md"),
+                    "created_at: ",
+                    &format!("unique {i:02}"),
+                );
+            }
+        }
+        write_log(
+            &svc.mount.meta_dir.join("session-logs"),
+            "session.jsonl",
+            &[
+                json!({"tool": "memory_search", "path": "bm25:packet", "ts": "2026-01-01T00:01:00Z"}),
+                json!({"tool": "memory_search", "path": "bm25:packet", "ts": "2026-01-01T00:02:00Z"}),
+            ],
+        );
+
+        let profile = synthesize_profile(&svc).unwrap();
+        for (entries, count) in [
+            (&profile.preferences, 4),
+            (&profile.constraints, 4),
+            (&profile.context, 6),
+        ] {
+            assert_eq!(entries.len(), 20);
+            assert_eq!(entries[0].description, shared);
+            assert_eq!(entries[0].evidence_count, count);
+            assert_eq!(entries[0].last_seen, newest);
+            for (i, entry) in entries[1..].iter().enumerate() {
+                assert_eq!(entry.description, format!("unique {i:02}"));
+                assert_eq!(entry.evidence_count, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn synthesize_profile_ranks_the_same_top_twenty_on_repeated_runs() {
+        let (_dir, svc) = profile_service();
+        let logs = svc.mount.meta_dir.join("session-logs");
+        let notes = svc.mount.root.join("notes/observed");
+        let mut rows = Vec::new();
+        for i in (0..24).rev() {
+            let ts = match i {
+                21 => "invalid",
+                22 => "2026-01-01T09:00:00+08:00",
+                23 => "2026-01-01T01:00:00.001Z",
+                _ => "2026-01-01T00:00:00Z",
+            };
+            let log_ts = if i == 21 { "2025-01-01T00:00:00Z" } else { ts };
+            let row =
+                json!({"tool": "mem_grep", "path": format!("notes:topic {i:02}"), "ts": log_ts});
+            rows.extend([row.clone(), row]);
+            for hint in ["style", "decision"] {
+                write_profile_source(
+                    &notes,
+                    &format!("{hint}-{i}.md"),
+                    &format!("hint: {hint}\ncreated_at: {ts}"),
+                    &format!("topic {i:02}"),
+                );
+            }
+        }
+        write_log(&logs, "session.jsonl", &rows);
+
+        let order = [23, 22].into_iter().chain(0..21).chain([21]);
+        let topics = order.map(|i| format!("topic {i:02}")).collect::<Vec<_>>();
+        let expected = topics
+            .iter()
+            .map(|topic| format!("interested in: {topic}"))
+            .collect::<Vec<_>>();
+        let preferences = std::iter::once("frequently uses mem_grep (48 times)")
+            .chain(topics.iter().take(19).map(String::as_str))
+            .collect::<Vec<_>>();
+        for _ in 0..5 {
+            let mut logs_only = UserProfile::default();
+            analyze_session_logs(&logs, &mut logs_only).unwrap();
+            assert_eq!(descriptions(&logs_only.context), expected);
+
+            let profile = synthesize_profile(&svc).unwrap();
+            assert_eq!(descriptions(&profile.context), expected[..20]);
+            assert_eq!(descriptions(&profile.preferences), preferences);
+            assert_eq!(descriptions(&profile.constraints), topics[..20]);
+        }
     }
 }
