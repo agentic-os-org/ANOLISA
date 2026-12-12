@@ -325,6 +325,76 @@ def test_capacity_rejected_metrics_invalid_or_missing_falls_back(
     assert validate_results.load_capacity_rejected_events(metrics, baseline) is None
 
 
+@pytest.mark.parametrize("snapshot", ["baseline", "final"])
+@pytest.mark.parametrize("damage", ["duplicate", "invalid-utf8"])
+def test_main_keeps_missing_requests_visible_with_an_invalid_capacity_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    snapshot: str,
+    damage: str,
+) -> None:
+    baseline = tmp_path / "before.prom"
+    metrics = tmp_path / "after.prom"
+    counter = "agentsight_http_conn_removed_total"
+    labels = 'reason="capacity_rejected",state="admission"'
+    reversed_labels = 'state="admission",reason="capacity_rejected"'
+    baseline.write_text(f"{counter}{{{labels}}} 0\n", encoding="utf-8")
+    metrics.write_text(f"{counter}{{{labels}}} 2\n", encoding="utf-8")
+    damaged = baseline if snapshot == "baseline" else metrics
+    if damage == "duplicate":
+        count = 0 if snapshot == "baseline" else 1
+        damaged.write_text(
+            f"{counter}{{{labels}}} {count}\n{counter}{{{reversed_labels}}} {count}\n",
+            encoding="utf-8",
+        )
+    else:
+        damaged.write_bytes(damaged.read_bytes() + b"# damaged snapshot: \xff\n")
+
+    requests = tmp_path / "requests.jsonl"
+    requests.write_text(
+        "".join(
+            json.dumps({"request_id": request_id, "http_status": 200}) + "\n"
+            for request_id in ("one", "missing-a", "missing-b")
+        ),
+        encoding="utf-8",
+    )
+    callbacks = tmp_path / "callbacks.tsv"
+    callbacks.write_bytes(b"T\tone\t200\t10\t1\n")
+    output = tmp_path / "report.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "validate_results.py",
+            "--load-results",
+            str(requests),
+            "--request-log",
+            str(requests),
+            "--ffi-events",
+            str(callbacks),
+            "--expected-total-tokens",
+            "10",
+            "--metrics-baseline",
+            str(baseline),
+            "--metrics-file",
+            str(metrics),
+            "--output",
+            str(output),
+        ],
+    )
+    with caplog.at_level(logging.WARNING):
+        assert validate_results.main() == 1
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["complete"] == report["token_correct"] == 1
+    assert report["capacity_rejected_events"] is None
+    assert report["rejected"] == 0
+    assert report["unexplained_loss"] == 2
+    assert report["admitted_completeness"] == pytest.approx(1 / 3)
+    assert "run attribution is unavailable" in caplog.text.lower()
+
+
 @pytest.mark.parametrize(
     ("count", "rejected_ids", "expected_rejected", "expected_loss", "expected_completeness"),
     [
