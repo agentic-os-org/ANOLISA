@@ -245,8 +245,7 @@ fn dispatch(
                         params,
                         &trace_context::from_event(event),
                         backend_budget()?,
-                    )?;
-                    Ok(())
+                    )
                 },
             )?;
             // Session publication has its own deadline check at rename.

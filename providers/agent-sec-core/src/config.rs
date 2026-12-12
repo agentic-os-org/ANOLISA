@@ -29,6 +29,8 @@ pub(super) struct Session {
     pub(super) registry_path: std::path::PathBuf,
     #[serde(default)]
     pub(super) notify_daemon: bool,
+    #[serde(default)]
+    pub(super) require_policy_receipt: bool,
 }
 
 #[derive(Deserialize)]
@@ -112,6 +114,7 @@ impl Config {
             || config.session.as_ref().is_some_and(|s| {
                 !s.registry_path.is_absolute()
                     || s.registry_path.file_name().is_none()
+                    || (s.require_policy_receipt && !s.notify_daemon)
                     || s.registry_path.as_os_str().as_encoded_bytes().contains(&0)
             })
             || config.tools.len() > 128

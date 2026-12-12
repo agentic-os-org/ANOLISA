@@ -66,6 +66,9 @@ fn offline_discovery_and_config() {
     assert_eq!(run(check.clone())["status"], "ok");
     for invalid in [
         json!({"registry_path":"relative"}),
+        json!({"registry_path":"/ok","require_policy_receipt":true}),
+        json!({"registry_path":"/ok","notify_daemon":true,"require_policy_receipt":null}),
+        json!({"registry_path":"/ok","notify_daemon":true,"require_policy_receipt":" "}),
         json!({"registry_path":"/ok","unexpected":1}),
     ] {
         check["config"]["session"] = invalid;
@@ -410,6 +413,17 @@ fn aw_cli_session_round_trip() {
 #[cfg(feature = "testing")]
 #[test]
 fn notifications_publish_only_after_acknowledgement() {
+    exercise_notification(false);
+}
+
+#[cfg(feature = "testing")]
+#[test]
+fn policy_receipts_gate_publication_and_confirm_removal() {
+    exercise_notification(true);
+}
+
+#[cfg(feature = "testing")]
+fn exercise_notification(require_receipt: bool) {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::net::UnixListener;
@@ -422,6 +436,9 @@ fn notifications_publish_only_after_acknowledgement() {
     for (event, active) in [("session.start", true), ("session.end", false)] {
         let mut req = request(&registry, event, "one");
         req["config"]["session"]["notify_daemon"] = json!(true);
+        if require_receipt {
+            req["config"]["session"]["require_policy_receipt"] = json!(true);
+        }
         let bound = Protocol::new()
             .unwrap()
             .bind_runtime_invocation(
@@ -477,7 +494,20 @@ fn notifications_publish_only_after_acknowledgement() {
             contents(&registry)["sessions"]["app-1\0one"]["active"],
             false
         );
-        writeln!(peer, r#"{{"requestId":"ack","result":{{}}}}"#).unwrap();
+        let binding = &wire["params"]["binding"];
+        let result = if require_receipt {
+            assert_eq!(wire["params"]["require_policy_receipt"], true);
+            assert!(binding.get("receipt_session_id").is_none());
+            json!({
+                "status": if active { "installed" } else { "removed" },
+                "session_id": backend_session,
+                "slot": binding["slot"],
+            })
+        } else {
+            assert!(wire["params"].get("require_policy_receipt").is_none());
+            json!({})
+        };
+        writeln!(peer, "{}", json!({"requestId":"ack","result":result})).unwrap();
         drop(peer);
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());

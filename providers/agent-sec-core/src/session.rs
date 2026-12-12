@@ -36,10 +36,52 @@ struct Binding {
     instance_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_epoch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt_session_id: Option<String>,
     active: bool,
     // An unacknowledged start reserves its slot across process death and retry.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pending: bool,
+}
+
+impl Binding {
+    fn notify(
+        &self,
+        session_id: &str,
+        active: bool,
+        send: impl FnOnce(Value) -> Result<Value, &'static str>,
+    ) -> Result<(), &'static str> {
+        // Keep registry bookkeeping private when projecting the daemon request.
+        let mut binding = json!({
+            "slot": self.slot,
+            "cwd": self.cwd,
+            "adapter": self.adapter,
+            "binding_id": self.binding_id,
+            "instance_id": self.instance_id,
+            "active": active,
+        });
+        if let Some(epoch) = &self.session_epoch {
+            binding["session_epoch"] = json!(epoch);
+        }
+        let mut params = json!({
+            "version": VERSION,
+            "session_id": session_id,
+            "binding": binding,
+        });
+        if self.receipt_session_id.is_none() {
+            return send(params).map(|_| ());
+        }
+        params["require_policy_receipt"] = json!(true);
+        let result = send(params)?;
+        let status = if active { "installed" } else { "removed" };
+        if result["status"] != status
+            || result["session_id"] != session_id
+            || result["slot"].as_u64() != Some(u64::from(self.slot))
+        {
+            return Err("session_policy_receipt_mismatch");
+        }
+        Ok(())
+    }
 }
 
 fn private_file(path: &Path, lock: bool) -> io::Result<File> {
@@ -145,6 +187,7 @@ impl Registry {
         id: &str,
         root_instance: &str,
         notify: bool,
+        receipt_session_id: Option<&str>,
     ) -> Result<bool, &'static str> {
         let agent = &event["agent"];
         let cwd = event["cwd"]
@@ -173,6 +216,7 @@ impl Registry {
                 .map(identifier)
                 .transpose()?
                 .map(str::to_owned),
+            receipt_session_id: receipt_session_id.map(str::to_owned),
             active: !notify,
             pending: notify,
         };
@@ -182,6 +226,7 @@ impl Registry {
                 || row.binding_id != binding.binding_id
                 || row.instance_id != binding.instance_id
                 || row.session_epoch != binding.session_epoch
+                || row.receipt_session_id != binding.receipt_session_id
             {
                 return Err("session_binding_conflict");
             }
@@ -215,7 +260,7 @@ pub(super) fn bind(
     event: &Value,
     identity: &Value,
     remaining: impl Fn() -> Result<Duration, &'static str>,
-    notify: impl FnOnce(Value) -> Result<(), &'static str>,
+    notify: impl FnOnce(Value) -> Result<Value, &'static str>,
 ) -> Result<&'static str, &'static str> {
     let session_id = identifier(&event["session_id"])?;
     let instance_id = identifier(&identity["instance"]["instance_id"])?;
@@ -246,22 +291,35 @@ pub(super) fn bind(
     let mut registry = Registry::load(path)?;
     let key = registry.key(instance_id, session_id);
     let id = key.as_str();
-    let changed = registry.update(event, id, instance_id, config.notify_daemon)?;
+    // Pin the backend generation before reserving a receipt-backed slot.
+    // An identical delivery can then reuse a committed installation.
+    let backend_session = identifier(&identity["session"]["binding_generation"]);
+    let receipt_session_id = if config.require_policy_receipt {
+        Some(backend_session?)
+    } else {
+        None
+    };
+    let changed = registry.update(
+        event,
+        id,
+        instance_id,
+        config.notify_daemon,
+        receipt_session_id,
+    )?;
     remaining()?;
     let start = event["name"] == "session.start";
     if changed {
         registry.save(path, &directory, &remaining)?;
     }
-    // Serialize notifications with lifecycle changes; retry using the same slot.
-    if registry.sessions[id].pending && !config.notify_daemon {
+    let row = &registry.sessions[id];
+    if row.pending && !config.notify_daemon {
         return Err("session_notification_pending");
     }
+    if start && row.active && config.require_policy_receipt {
+        return Ok("session_bound");
+    }
     if config.notify_daemon {
-        let mut binding = serde_json::to_value(&registry.sessions[id]).map_err(|_| INVALID)?;
-        binding.as_object_mut().ok_or(INVALID)?.remove("pending");
-        binding["active"] = json!(start);
-        let backend_session = identifier(&identity["session"]["binding_generation"])?;
-        notify(json!({"version":VERSION,"session_id":backend_session,"binding":binding}))?;
+        row.notify(backend_session?, start, notify)?;
         remaining()?;
         if registry.sessions[id].pending {
             let binding = registry.sessions.get_mut(id).ok_or(INVALID)?;

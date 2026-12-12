@@ -25,6 +25,7 @@ fn expiration_before_publication_leaves_no_active_slot() {
         let config = Session {
             registry_path: path.clone(),
             notify_daemon,
+            require_policy_receipt: false,
         };
         let acknowledged = Cell::new(false);
         let remaining = || {
@@ -40,7 +41,7 @@ fn expiration_before_publication_leaves_no_active_slot() {
         assert_eq!(
             bind(&config, &start(), &identity(), remaining, |_| {
                 acknowledged.set(true);
-                Ok(())
+                Ok(Value::Null)
             }),
             Err("deadline_exceeded")
         );
@@ -60,7 +61,7 @@ fn expiration_before_publication_leaves_no_active_slot() {
                     &start(),
                     &identity(),
                     || Ok(Duration::from_secs(1)),
-                    |_| Ok(())
+                    |_| Ok(Value::Null)
                 ),
                 Ok("session_bound")
             );
@@ -70,4 +71,80 @@ fn expiration_before_publication_leaves_no_active_slot() {
         assert!(row.active && !row.pending);
         assert_eq!((row.slot, registry.next_slot), (1, 2));
     }
+}
+
+#[test]
+fn receipt_retries_preserve_the_slot_and_replay_committed_starts_locally() {
+    let dir = SessionDir::new();
+    let path = dir.path().join("sessions");
+    let mut config = Session {
+        registry_path: path.clone(),
+        notify_daemon: true,
+        require_policy_receipt: true,
+    };
+    let remaining = || Ok(Duration::from_secs(1));
+    let installed = json!({"status":"installed","session_id":"binding","slot":1});
+    for receipt in [
+        json!({}),
+        json!({"status":"pending","session_id":"binding","slot":1}),
+        json!({"status":"installed","session_id":"other","slot":1}),
+        json!({"status":"installed","session_id":"binding","slot":2}),
+    ] {
+        assert_eq!(
+            bind(&config, &start(), &identity(), remaining, |_| Ok(receipt)),
+            Err("session_policy_receipt_mismatch")
+        );
+        let registry = Registry::load(&path).unwrap();
+        let row = &registry.sessions["first\0one"];
+        assert!(row.pending && !row.active);
+        assert_eq!((row.slot, registry.next_slot), (1, 2));
+    }
+    assert_eq!(
+        bind(&config, &start(), &identity(), remaining, |_| Ok(
+            installed.clone()
+        )),
+        Ok("session_bound")
+    );
+
+    // The caller lost the reply after publication. A retry must neither
+    // withdraw the active slot nor depend on another daemon exchange.
+    let before = fs::metadata(&path).unwrap().ino();
+    let unexpected = |_| Err("unexpected_notification");
+    assert_eq!(
+        bind(&config, &start(), &identity(), remaining, unexpected),
+        Ok("session_bound")
+    );
+    assert_eq!(fs::metadata(&path).unwrap().ino(), before);
+    assert!(Registry::load(&path).unwrap().sessions["first\0one"].active);
+    let mut other = identity();
+    other["session"]["binding_generation"] = json!("other");
+    assert_eq!(
+        bind(&config, &start(), &other, remaining, unexpected),
+        Err("session_binding_conflict")
+    );
+    config.require_policy_receipt = false;
+    assert_eq!(
+        bind(&config, &start(), &identity(), remaining, unexpected),
+        Err("session_binding_conflict")
+    );
+    config.require_policy_receipt = true;
+
+    let mut end = start();
+    end["name"] = json!("session.end");
+    assert_eq!(
+        bind(&config, &end, &identity(), remaining, |_| Ok(installed)),
+        Err("session_policy_receipt_mismatch")
+    );
+    let registry = Registry::load(&path).unwrap();
+    let row = &registry.sessions["first\0one"];
+    assert!(!row.active && !row.pending);
+    let removed = json!({"status":"removed","session_id":"binding","slot":1});
+    assert_eq!(
+        bind(&config, &end, &identity(), remaining, |_| Ok(removed)),
+        Ok("session_ended")
+    );
+    assert_eq!(
+        bind(&config, &start(), &identity(), remaining, unexpected),
+        Err("session_binding_conflict")
+    );
 }
