@@ -15,7 +15,7 @@ export function apply(ctx: Context) {
   ctx.tools.register({
     name: 'agentsight_status',
     description:
-      'Report AgentSight observability plugin status. Call this to confirm the plugin is active and get version info.',
+      'Report the AgentSight plugin load status and version. Collector health is unchecked.',
     parameters: {
       type: 'object',
       properties: {},
@@ -35,9 +35,10 @@ export function apply(ctx: Context) {
       render: (_args, value) => {
         // The host validates this value against output.schema before rendering.
         const result = value as { version: string; active: boolean }
+        const pluginStatus = result.active ? 'plugin loaded' : 'plugin inactive'
         return [{
           type: 'text',
-          text: `AgentSight v${result.version} — ${result.active ? 'active' : 'inactive'}`,
+          text: `AgentSight v${result.version} — ${pluginStatus} (collector health unchecked)`,
         }]
       },
     },
