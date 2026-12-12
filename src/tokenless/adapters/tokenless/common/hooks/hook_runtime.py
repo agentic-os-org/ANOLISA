@@ -70,6 +70,8 @@ def pre_tool(
         skip()
 
     tool_name, recovery_input = adapter.pre_tool_input(input_data)
+    if not isinstance(tool_name, str):
+        tool_name = ""
     if recovery_input is not None:
         print(json.dumps(adapter.pre_tool_output(recovery_input)))
         return
@@ -137,7 +139,8 @@ def post_tool(adapter: ModuleType, agent_id: str) -> None:
     if not raw or raw == "{}":
         skip()
     result = adapter.response(data)
-    tool_name = data.get("tool_name", "unknown")
+    raw_tool_name = data.get("tool_name")
+    tool_name = raw_tool_name if isinstance(raw_tool_name, str) and raw_tool_name else "unknown"
     is_retrieve_cmd = adapter.is_retrieve_result(tool_name, data.get("tool_input"))
     retrieve = result.status == "success" and is_retrieve_cmd
     content, exit_code, replace_output = post_tool_payload_fields(result, data)

@@ -55,6 +55,8 @@ def select_text_field(
 
 
 def content_origin(tool_name: str) -> str:
+    if not isinstance(tool_name, str):
+        return "api_response"
     if tool_name in SKIP_TOOLS:
         return "file_content"
     if tool_name in SHELL_TOOLS:
