@@ -296,14 +296,16 @@ pub(crate) fn resolve_raw(
                 entry.version
             ),
         })?
-    } else if entry.url.contains("://") {
-        entry.url.clone()
     } else {
-        format!(
-            "{}/{}",
-            raw_relative_root(&base_url),
-            entry.url.trim_start_matches('/')
-        )
+        resolve_entry_artifact_url(&base_url, &entry.url).map_err(|reason| {
+            CliError::InvalidArgument {
+                command: COMMAND.to_string(),
+                reason: format!(
+                    "invalid artifact URL for '{package}' {} in {index_label}: {reason}",
+                    entry.version
+                ),
+            }
+        })?
     };
 
     Ok(RawResolution {
@@ -314,6 +316,74 @@ pub(crate) fn resolve_raw(
         base_url,
         warnings,
     })
+}
+
+fn url_scheme(url: &str) -> Option<&str> {
+    let (scheme, _) = url.split_once("://")?;
+    if !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        Some(scheme)
+    } else {
+        None
+    }
+}
+
+fn resolve_entry_artifact_url(base_url: &str, entry_url: &str) -> Result<String, String> {
+    if entry_url.chars().any(char::is_control) {
+        return Err("artifact URL must not contain control characters".to_string());
+    }
+
+    let base_scheme = url_scheme(base_url).map(str::to_ascii_lowercase);
+
+    if let Some(entry_scheme_raw) = url_scheme(entry_url) {
+        let entry_scheme = entry_scheme_raw.to_ascii_lowercase();
+        if !matches!(entry_scheme.as_str(), "http" | "https" | "file") {
+            return Err(format!(
+                "unsupported artifact URL scheme '{entry_scheme_raw}' (expected http, https, or file)"
+            ));
+        }
+        if base_scheme.as_deref() != Some("file") && entry_scheme == "file" {
+            return Err(
+                "remote repository index entry cannot reference a local file:// artifact URL"
+                    .to_string(),
+            );
+        }
+        if base_scheme.as_deref() == Some("https") && entry_scheme == "http" {
+            return Err(
+                "HTTPS repository index entry cannot downgrade artifact download to http://"
+                    .to_string(),
+            );
+        }
+        return Ok(entry_url.to_string());
+    }
+
+    let path_part = entry_url.split(['?', '#']).next().unwrap_or(entry_url);
+    if path_part.contains('\\') {
+        return Err("relative artifact URL must not contain backslashes".to_string());
+    }
+    let first_segment = path_part.split('/').next().unwrap_or("");
+    if first_segment.contains(':') {
+        return Err(format!("unsupported artifact URL scheme in '{entry_url}'"));
+    }
+    if path_part.split('/').any(|seg| {
+        seg == ".."
+            || seg.eq_ignore_ascii_case("%2e%2e")
+            || seg.eq_ignore_ascii_case(".%2e")
+            || seg.eq_ignore_ascii_case("%2e.")
+    }) {
+        return Err(
+            "relative artifact URL must not contain parent-directory traversal ('..')".to_string(),
+        );
+    }
+
+    Ok(format!(
+        "{}/{}",
+        raw_relative_root(base_url),
+        entry_url.trim_start_matches('/')
+    ))
 }
 
 /// Rebuild [`ResolveInputs`] for an already-installed component from its
@@ -2063,5 +2133,39 @@ mod tests {
             .expect("the release shipping the capability must pass");
         validate_min_anolisa_version_against(&manifest, "sec-core", source, "0.3.0")
             .expect("later releases must keep passing");
+    }
+
+    #[test]
+    fn resolve_entry_artifact_url_blocks_scheme_downgrade_file_escape_and_traversal() {
+        let https_base = "https://repo.example/anolisa/v1";
+        let http_base = "http://repo.example/anolisa/v1";
+        let file_base = "file:///srv/anolisa/v1";
+
+        assert_eq!(
+            resolve_entry_artifact_url(https_base, "https://cdn.example/pkg.tar.gz").unwrap(),
+            "https://cdn.example/pkg.tar.gz"
+        );
+        assert_eq!(
+            resolve_entry_artifact_url(https_base, "artifacts/pkg.tar.gz").unwrap(),
+            "https://repo.example/anolisa/v1/artifacts/pkg.tar.gz"
+        );
+        assert_eq!(
+            resolve_entry_artifact_url(file_base, "file:///srv/anolisa/pkg.tar.gz").unwrap(),
+            "file:///srv/anolisa/pkg.tar.gz"
+        );
+        assert_eq!(
+            resolve_entry_artifact_url(file_base, "https://example.test/remote-bin").unwrap(),
+            "https://example.test/remote-bin"
+        );
+
+        assert!(resolve_entry_artifact_url(https_base, "file:///etc/passwd").is_err());
+        assert!(resolve_entry_artifact_url(http_base, "file:///etc/passwd").is_err());
+        assert!(resolve_entry_artifact_url(https_base, "http://evil.example/pkg.tar.gz").is_err());
+        assert!(resolve_entry_artifact_url(https_base, "ftp://evil.example/pkg.tar.gz").is_err());
+        assert!(resolve_entry_artifact_url(https_base, "file:/etc/passwd").is_err());
+        assert!(resolve_entry_artifact_url(https_base, "../../etc/passwd").is_err());
+        assert!(resolve_entry_artifact_url(https_base, "artifacts/%2e%2e/secret").is_err());
+        assert!(resolve_entry_artifact_url(https_base, "artifacts\\pkg.tar.gz").is_err());
+        assert!(resolve_entry_artifact_url(https_base, "artifacts/pkg\n.tar.gz").is_err());
     }
 }
