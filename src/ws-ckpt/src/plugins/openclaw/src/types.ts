@@ -19,6 +19,9 @@ export interface SnapshotInfo {
   metadata?: Record<string, unknown>;
   /** ISO 8601 creation timestamp. */
   createdAt: string;
+  /** Older list responses may omit either state flag. */
+  missing?: boolean;
+  pinned?: boolean;
   /** Detail level returned by ws-ckpt. Summary entries omit large optional fields. */
   detail?: "full" | "summary";
   /** Fields omitted when detail is "summary". */
