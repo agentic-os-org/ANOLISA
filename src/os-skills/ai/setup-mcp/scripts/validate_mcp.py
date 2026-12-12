@@ -82,7 +82,7 @@ def merge(json_str, config_path):
     existing = {}
     if os.path.exists(config_path):
         try:
-            with open(config_path, "r", encoding="utf-8") as f:
+            with open(config_path, "r", encoding="utf-8-sig") as f:
                 existing = json.load(f)
         except UnicodeDecodeError as e:
             # This merge rewrites the file, so an undecodable one is fatal:
@@ -200,7 +200,7 @@ def check(config_path):
         sys.exit(1)
 
     try:
-        with open(config_path, "r", encoding="utf-8") as f:
+        with open(config_path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
