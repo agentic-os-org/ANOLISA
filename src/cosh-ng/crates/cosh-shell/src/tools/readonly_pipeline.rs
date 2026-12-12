@@ -118,8 +118,17 @@ fn run_plan(
         // The trusted-dirs path the validator bound the verdict to —
         // never a `PATH` lookup, so a user-writable directory
         // prepended to `PATH` cannot shadow an allowlisted stage
-        // program with a different binary.
+        // program with a different binary. Clear the inherited
+        // environment (keeping only benign locale/home keys) so
+        // provider credentials never leak to pipeline stages.
+        const PASSTHROUGH_ENV_KEYS: &[&str] = &["HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ"];
         let mut command = Command::new(&stage.program);
+        command.env_clear();
+        for key in PASSTHROUGH_ENV_KEYS {
+            if let Ok(value) = std::env::var(key) {
+                command.env(key, value);
+            }
+        }
         command
             .args(&stage.argv[1..])
             .stdin(stdin)
@@ -235,7 +244,6 @@ fn validate_stage(argv: &[String], index: usize) -> Result<PathBuf, ReadonlyPipe
         // pipeline output via /proc/<pid>/environ.
         "ps" if is_readonly_ps(argv) => Ok(()),
         "ps" => Err(error("unsafe-ps-args", argv.join(" "))),
-        "git" if argv.get(1).is_some_and(|subcommand| subcommand == "status") => Ok(()),
         "git" => Err(error("unsupported-git-subcommand", argv.join(" "))),
         "grep" | "rg" => validate_search_stage(argv, index),
         "head" | "sort" | "uniq" | "cut" | "wc" => validate_stdin_filter_stage(argv, index),
