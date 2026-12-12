@@ -163,12 +163,23 @@ def extract_markdown(html, url):
 
 
 def _convert_guide(html: str) -> str:
-    """Choose fences while each pre element still has a known boundary."""
+    """Escape table cells and choose code fences before rendering Markdown."""
     options = dict(heading_style="ATX", bullets="-", strip=["script", "style"], table_infer_header=True)
-    if "<pre" not in html:
+    if ("<pre" not in html and "<table" not in html) or not hasattr(markdownify, "MarkdownConverter"):
         return markdownify.markdownify(html, **options)
 
+    # GFM splits even inline code at bare pipes. Escape cell contents
+    # before markdownify adds the structural separators.
+    def escape_cell(text: str) -> str:
+        return re.sub(r"(?<!\\)\|", r"\\|", text)
+
     class GuideConverter(markdownify.MarkdownConverter):
+        def convert_td(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            return super().convert_td(el, escape_cell(text), *args, **kwargs)
+
+        def convert_th(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            return super().convert_th(el, escape_cell(text), *args, **kwargs)
+
         def convert_pre(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
             if "```" not in text:
                 return super().convert_pre(el, text, *args, **kwargs)
