@@ -367,11 +367,14 @@ test('serialization failures cannot bypass before on_error=block', async t => {
 });
 
 test('parallel native dispatch does not become a serial bridge queue', { timeout: 10000 }, async t => {
-  const f = setup(t, [], ['slow', 'first']);
+  const steps = ['parallel-a', 'parallel-b'];
+  const f = setup(t, [], steps);
   await Promise.all(f.callbacks.slice(0, 2).map(row => row.callback(event, context)));
   const rows = f.rows();
-  assert.ok(rows.findIndex(row => row.step === 'first' && row.phase === 'start')
-    < rows.findIndex(row => row.step === 'slow' && row.phase === 'end'));
+  assert.deepEqual(rows.map(row => row.phase), ['start', 'start', 'end', 'end']);
+  for (const phase of ['start', 'end']) {
+    assert.deepEqual(rows.filter(row => row.phase === phase).map(row => row.step).sort(), steps);
+  }
 });
 
 test('a timed-out callback is reaped before reporting a fail-closed result', { timeout: 6000 }, async t => {
