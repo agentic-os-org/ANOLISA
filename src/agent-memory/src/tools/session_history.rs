@@ -43,7 +43,7 @@ pub struct TimelineEntry {
 /// List historical session summaries from `facts/summary/` directory.
 pub fn memory_sessions(svc: &MemoryService, limit: usize) -> Result<String> {
     let summary_dir = svc.mount.root.join("facts").join("summary");
-    let mut sessions: Vec<SessionSummary> = Vec::new();
+    let mut sessions = Vec::new();
 
     if !summary_dir.exists() {
         return Ok("(no historical sessions found)".to_string());
@@ -79,18 +79,26 @@ pub fn memory_sessions(svc: &MemoryService, limit: usize) -> Result<String> {
         let tools_used = parse_list_from_body(&body, "tools:");
         let files_modified = parse_list_from_body(&body, "files:");
 
-        sessions.push(SessionSummary {
-            session_id,
-            created_at,
-            tool_calls,
-            tools_used,
-            files_modified,
-            description: body.chars().take(200).collect(),
-        });
+        sessions.push((
+            SessionSummary {
+                session_id,
+                created_at,
+                tool_calls,
+                tools_used,
+                files_modified,
+                description: body.chars().take(200).collect(),
+            },
+            entry.file_name(),
+        ));
     }
 
-    // Sort by created_at descending
-    sessions.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    // Resolve ties before limiting results because directory order is unspecified.
+    sessions.sort_unstable_by(|(a, a_file), (b, b_file)| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+            .then_with(|| a_file.cmp(b_file))
+    });
     sessions.truncate(limit);
 
     if sessions.is_empty() {
@@ -103,6 +111,7 @@ pub fn memory_sessions(svc: &MemoryService, limit: usize) -> Result<String> {
             .bytes(0),
     );
 
+    let sessions: Vec<_> = sessions.into_iter().map(|(summary, _)| summary).collect();
     serde_json::to_string_pretty(&sessions)
         .map_err(|e| MemoryError::Other(format!("serialize: {e}")))
 }
@@ -749,6 +758,53 @@ mod tests {
     use super::*;
     use crate::config::ConsolidationConfig;
     use crate::consolidation::{FactCategory, OwnedAuditEntry, run_consolidation_owned};
+
+    #[test]
+    fn memory_sessions_breaks_timestamp_ties_before_limiting_results() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut config = crate::config::AppConfig::default();
+        config.memory.paths.base_dir = temporary.path().to_string_lossy().into_owned();
+        let sessions_dir = temporary.path().join("sessions");
+        config.memory.session.base_dir = sessions_dir.to_string_lossy().into_owned();
+        config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
+        config.memory.index.enabled = false;
+        config.memory.git.enabled = false;
+        config.memory.cgroup.enabled = false;
+        config.memory.consolidation.enabled = false;
+        let svc = MemoryService::new(config).unwrap();
+
+        let directory = svc.mount.root.join("facts/summary");
+        std::fs::create_dir_all(&directory).unwrap();
+        for name in ["one.md", "two.md"] {
+            std::fs::File::create(directory.join(name)).unwrap();
+        }
+        let newest = directory.join("newest.md");
+        std::fs::write(
+            &newest,
+            "---\nsession_id: session-newest\ncreated_at: 2026-12-02T12:00:00Z\n---\n\nSummary\n",
+        )
+        .unwrap();
+        // Assign the IDs in reverse order of directory enumeration.
+        let tied = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| *path != newest);
+        for (path, id) in tied.zip(["session-z", "session-a"]) {
+            std::fs::write(
+                path,
+                format!(
+                    "---\nsession_id: {id}\ncreated_at: 2026-12-01T12:00:00Z\n---\n\nSummary\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let sessions: Vec<serde_json::Value> =
+            serde_json::from_str(&memory_sessions(&svc, 2).unwrap()).unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0]["session_id"], "session-newest");
+        assert_eq!(sessions[1]["session_id"], "session-a");
+    }
 
     fn generated_summary(last_timestamp: &str) -> String {
         let entries: Vec<_> = ["mem_write", "mem_read", "mem_edit"]

@@ -331,7 +331,7 @@ procfs 和容纳完整新内容的空闲空间。临时文件位于 `.anolisa/` 
 | `memory_observe` | `content` | `hint`、`type` | `observed at notes/observed/<ulid>.md` |
 | `memory_capture` | `content` | `hint`, `type` | 记录路径，或 `automatic capture skipped by consent` |
 | `memory_get_context` | — | `max_tokens`（默认 2048） | 最近修改文件的 markdown 预览，每条含 `suspicious` |
-| `memory_sessions` | — | `limit`（默认 10） | 历史会话列表 |
+| `memory_sessions` | — | `limit`（默认 10） | 历史会话按记录的创建时间降序，同时间按会话 ID、摘要文件名升序 |
 | `memory_timeline` | `session_id` | `limit`（默认 50） | 指定会话的工具调用时间线 |
 | `mem_index_refresh` | — | — | 刷新 MEMORY.md 目录索引 |
 
