@@ -75,6 +75,9 @@ LOGGER = logging.getLogger("agent-sec-core.daemon")
 DEFAULT_MAX_CONNECTIONS = 64
 DEFAULT_DRAIN_TIMEOUT_SECONDS = 2.0
 DEFAULT_REQUEST_READ_TIMEOUT_MS = 5000
+# A response write gets the same budget as a request read, so a peer that
+# stops reading cannot hold a connection slot indefinitely.
+DEFAULT_RESPONSE_WRITE_TIMEOUT_SECONDS = DEFAULT_REQUEST_READ_TIMEOUT_MS / 1000
 SocketIdentity = tuple[int, int]
 _AUTH_WIRE_FRAME_LIMIT = AUTH_FRAME_LIMIT + 1
 
@@ -207,6 +210,7 @@ class DaemonServer:
         self._active_connections = 0
         self._client_tasks: set[asyncio.Task[None]] = set()
         self._drain_timeout_seconds = DEFAULT_DRAIN_TIMEOUT_SECONDS
+        self._response_write_timeout_seconds = DEFAULT_RESPONSE_WRITE_TIMEOUT_SECONDS
         self._previous_umask: int | None = None
         self._socket_identity: SocketIdentity | None = None
         self._notify_auth_secret: SharedSecret | None = None
@@ -598,7 +602,24 @@ class DaemonServer:
                 writer.write(raw_response)
                 bytes_out = len(raw_response)
                 with contextlib.suppress(ConnectionError, BrokenPipeError):
-                    await writer.drain()
+                    try:
+                        await asyncio.wait_for(
+                            writer.drain(),
+                            timeout=self._response_write_timeout_seconds,
+                        )
+                    except asyncio.TimeoutError:
+                        # close() alone would keep flushing the buffer to a
+                        # peer that does not read, so wait_closed() would
+                        # still hang; abort() drops the buffer.
+                        LOGGER.warning(
+                            "daemon response write timed out; aborting connection",
+                            extra={
+                                "diagnostic_event": "daemon_response_write_timeout",
+                                "diagnostic_request_id": response.request_id,
+                                "data": {"request_id": response.request_id},
+                            },
+                        )
+                        writer.transport.abort()
             return bytes_out, response
         finally:
             await self._close_writer(writer)
