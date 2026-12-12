@@ -1030,11 +1030,11 @@
           "expected": {
             "latestStatus": "deny",
             "latestVersionId": "v000002",
-            "activeVersionId": "v000001",
-            "target": ".skill-meta/versions/v000001.snapshot",
+            "activeVersionId": null,
+            "target": ".skill-meta/versions/__pending_decision__.snapshot",
             "userDecision": null,
-            "reasonCode": "latest_risk_fallback_to_previous",
-            "message": "Latest version v000002 is deny and is not exposed; current active version is v000001. Latest findings: [deny] review: review required. Review hidden latest with export --version latest, then decide: block, rollback --version v000001, or allow after review.",
+            "reasonCode": "latest_risk_pending_decision",
+            "message": "Latest version v000002 is deny and is not exposed; no active safe version is exposed yet. Latest findings: [deny] review: review required. Review hidden latest with export --version latest, then decide: block or allow after review.",
             "activationPolicy": "pass_warn_only",
             "latest": {
               "versionId": "v000002",
@@ -1042,17 +1042,9 @@
               "scanStatus": "deny",
               "userDecision": null
             },
-            "active": {
-              "versionId": "v000001",
-              "status": "pass",
-              "scanStatus": "pass",
-              "userDecision": {
-                "action": "block",
-                "reason": "fixture review"
-              }
-            },
-            "rootMatchesActive": false,
-            "consistencyReason": "Latest skill status is deny for version v000002; active version is v000001.",
+            "active": null,
+            "rootMatchesActive": null,
+            "consistencyReason": "Latest skill status is deny for version v000002; active skill is a safe review stub pending user decision. Review with 'agent-sec-cli skill-ledger show' or 'agent-sec-cli skill-ledger export', then choose with 'agent-sec-cli skill-ledger decide'.",
             "findings": [
               {
                 "rule": "review",
@@ -1061,7 +1053,7 @@
               }
             ],
             "warnings": [
-              "Latest version v000002 is deny and is not exposed; current active version is v000001. Latest findings: [deny] review: review required. Review hidden latest with export --version latest, then decide: block, rollback --version v000001, or allow after review."
+              "Latest version v000002 is deny and is not exposed; no active safe version is exposed yet. Latest findings: [deny] review: review required. Review hidden latest with export --version latest, then decide: block or allow after review."
             ]
           }
         },

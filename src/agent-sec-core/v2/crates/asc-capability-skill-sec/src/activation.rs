@@ -102,10 +102,17 @@ fn choose(
     }
     // Re-read only when policy fallback is needed, rather than retaining every findings body.
     for id in ids.iter().rev() {
-        if let Some(manifest) = read(id)?
-            && matches!(manifest.scan_status, ScanStatus::Pass | ScanStatus::Warn)
-        {
-            return Ok(Choice::Policy(Some(manifest)));
+        if let Some(manifest) = read(id)? {
+            if manifest
+                .user_decision
+                .as_ref()
+                .is_some_and(|decision| decision.action == DecisionAction::Block)
+            {
+                break;
+            }
+            if matches!(manifest.scan_status, ScanStatus::Pass | ScanStatus::Warn) {
+                return Ok(Choice::Policy(Some(manifest)));
+            }
         }
     }
     check_deadline(deadline)?;
@@ -410,5 +417,52 @@ mod tests {
         let retried = service.activate(&root, deadline()).unwrap();
         assert_eq!(retried["activationPending"], false);
         assert_eq!(retried["activationXattr"]["written"], true);
+    }
+
+    #[test]
+    fn policy_fallback_does_not_reactivate_blocked_version_or_older_history() {
+        let (_temporary, service, root) = fixture();
+        // v000001: Pass, then explicitly blocked by the user.
+        service
+            .certify(&root, "fixture", None, &json!([]), deadline())
+            .unwrap();
+        service
+            .decide(
+                &root,
+                DecisionAction::Block,
+                None,
+                Some("manual block"),
+                deadline(),
+            )
+            .unwrap();
+
+        // v000002: Deny (critical finding) with no user decision.
+        std::fs::write(root.io_dir.join("SKILL.md"), "# changed\n").unwrap();
+        service
+            .certify(
+                &root,
+                "fixture",
+                None,
+                &json!([{"rule":"review","level":"deny","message":"malicious"}]),
+                deadline(),
+            )
+            .unwrap();
+
+        let key = crate::KeyStore::open(&service.config().unwrap().state_dir)
+            .unwrap()
+            .load()
+            .unwrap();
+        let directory = Directory::open(&root.io_dir).unwrap();
+        let ledger = Ledger::open(&directory, false).unwrap().unwrap();
+        match choose(&ledger, &key, &root, deadline()).unwrap() {
+            Choice::Policy(None) => {}
+            Choice::Policy(Some(selected)) => {
+                panic!(
+                    "policy fallback must not reactivate blocked version {}",
+                    selected.version_id
+                );
+            }
+            _ => panic!("expected Choice::Policy(None) after blocked version"),
+        }
     }
 }
