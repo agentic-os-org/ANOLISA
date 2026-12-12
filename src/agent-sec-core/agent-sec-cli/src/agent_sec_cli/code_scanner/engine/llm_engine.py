@@ -105,12 +105,50 @@ SYSTEM_PROMPT = (
 # Verdict extraction
 # ---------------------------------------------------------------------------
 
-_DECODER = json.JSONDecoder()
+
+def _reject_json_constant(value: str) -> None:
+    """Reject non-standard JSON constants (NaN/Infinity) per RFC 8259."""
+    raise ValueError(f"unsupported JSON constant: {value}")
+
+
+_DECODER = json.JSONDecoder(parse_constant=_reject_json_constant)
 # Verdict tokens must be standalone words: a substring match would let
 # "password", "bypass", or "passed" fabricate a PASS verdict from a DENY
 # narrative. re.ASCII keeps CJK text adjacent to the token boundary-neutral.
 _DENY_TOKEN_RE = re.compile(r"\bDENY\b", re.ASCII)
 _PASS_TOKEN_RE = re.compile(r"\bPASS\b", re.ASCII)
+
+
+def _next_json_start(text: str, cursor: int) -> int:
+    """Return the earliest index >= *cursor* of '{' or '[', or -1 if none."""
+    brace = text.find("{", cursor)
+    bracket = text.find("[", cursor)
+    if brace == -1:
+        return bracket
+    if bracket == -1:
+        return brace
+    return min(brace, bracket)
+
+
+def _starts_with_json_member(text: str, start: int) -> bool:
+    """Return True if *text[start:]* begins with ``{ <json-string> :``."""
+    length = len(text)
+    if start >= length or text[start] != "{":
+        return False
+    i = start + 1
+    while i < length and text[i] in " \t\r\n":
+        i += 1
+    if i >= length or text[i] != '"':
+        return False
+    try:
+        key, end = _DECODER.raw_decode(text, i)
+    except ValueError:
+        return False
+    if not isinstance(key, str):
+        return False
+    while end < length and text[end] in " \t\r\n":
+        end += 1
+    return end < length and text[end] == ":"
 
 
 def _extract_verdict(content: str) -> tuple[Optional[str], str]:
@@ -121,29 +159,78 @@ def _extract_verdict(content: str) -> tuple[Optional[str], str]:
     if not content:
         return None, ""
     text = content.strip()
-    # Decode from each '{' so the outermost balanced object is a candidate.
-    # A flat regex cannot match nested objects, and fenced output keeps the
-    # model's reason instead of falling back to the raw blob.
-    for index, char in enumerate(text):
-        if char != "{":
-            continue
+    # Decode top-level JSON values left-to-right from each '{' or '[' and
+    # advance past each parsed value so nested fragments, arrays, malformed
+    # objects, or invalid verdicts cannot fabricate PASS. Keep DENY precedence:
+    # because adapters treat verdict=error as allow (fail-open), any
+    # well-formed top-level DENY parsed before the first malformed/ambiguous
+    # boundary wins over earlier or later PASS, invalid, or trailing malformed
+    # objects, while non-DENY replies with invalid or malformed objects return
+    # a parse error rather than PASS. Note that CPython's json recursion limit
+    # (~1000) differs from Rust V2 serde_json's (~128).
+    first_pass: Optional[tuple[str, str]] = None
+    saw_invalid_verdict = False
+    saw_malformed_object = False
+    json_spans: list[tuple[int, int]] = []
+    cursor = 0
+    while (index := _next_json_start(text, cursor)) != -1:
         try:
-            obj, _ = _DECODER.raw_decode(text, index)
-        except ValueError:
+            obj, end = _DECODER.raw_decode(text, index)
+        except (ValueError, RecursionError):
+            if _starts_with_json_member(text, index):
+                # A malformed, truncated, or over-nested JSON object must halt
+                # object scanning so inner/quoted `{"verdict": "PASS"}` objects
+                # cannot be promoted to top-level verdicts.
+                saw_malformed_object = True
+                json_spans.append((index, len(text)))
+                break
+            cursor = index + 1
             continue
-        if not isinstance(obj, dict):
+        end = max(end, index + 1)
+        json_spans.append((index, end))
+        cursor = end
+        if not isinstance(obj, dict) or "verdict" not in obj:
             continue
-        verdict = str(obj.get("verdict", "")).upper().strip()
-        reason = str(obj.get("reason", "")).strip()
-        if verdict in {"PASS", "DENY"}:
-            return verdict, reason
-    # Fallback: word-boundary token search on the raw text.
-    upper = text.upper()
+        raw_verdict = obj["verdict"]
+        if not isinstance(raw_verdict, str):
+            saw_invalid_verdict = True
+            continue
+        verdict = raw_verdict.strip().upper()
+        if verdict == "DENY":
+            return "DENY", str(obj.get("reason", "")).strip()
+        if verdict == "PASS":
+            if first_pass is None:
+                first_pass = ("PASS", str(obj.get("reason", "")).strip())
+            continue
+        saw_invalid_verdict = True
+    if saw_invalid_verdict:
+        return None, text[:120]
+    if first_pass is not None:
+        if saw_malformed_object:
+            return None, text[:120]
+        return first_pass
+    # Fallback: word-boundary token search on text outside structured JSON spans.
+    # Replace each JSON span with ' ' so adjacent non-JSON fragments cannot
+    # concatenate into a synthetic PASS/DENY token.
+    if json_spans:
+        parts: list[str] = []
+        pos = 0
+        for span_start, span_end in json_spans:
+            if span_start > pos:
+                parts.append(text[pos:span_start])
+            parts.append(" ")
+            pos = max(pos, span_end)
+        if pos < len(text):
+            parts.append(text[pos:])
+        fallback_text = "".join(parts)
+    else:
+        fallback_text = text
+    upper = fallback_text.upper()
     has_deny = _DENY_TOKEN_RE.search(upper) is not None
     has_pass = _PASS_TOKEN_RE.search(upper) is not None
     if has_deny and not has_pass:
         return "DENY", text[:60]
-    if has_pass and not has_deny:
+    if has_pass and not has_deny and not saw_malformed_object:
         return "PASS", text[:60]
     return None, text[:120]
 
