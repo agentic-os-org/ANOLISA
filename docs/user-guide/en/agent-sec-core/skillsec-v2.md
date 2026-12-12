@@ -32,8 +32,10 @@ sudo yum install ./scripts/rpmbuild/RPMS/x86_64/agent-sec-cli-*.rpm
 Use the matching architecture directory on aarch64. Install the core CLI package for this phase;
 the metapackage also pulls Agent integrations. Use plugin packages from the same revision
 as this Hook migration; updating the CLI alone does not update already loaded plugins. V1 and V2 CLI
-packages use the same package name and executable paths, so installing V2 replaces V1. Stop V1
-writers and retain a matching backup first, as described under deployment rollback below.
+packages use the same package name and executable paths, so installing V2 replaces V1. Retain a
+matching backup for rollback; an RPM upgrade stops and migrates the V1 user service as part of the
+package transaction (see upgrading from V1 below), while a source replacement installation requires
+stopping V1 writers first, as described under deployment rollback below.
 
 For a core-only source installation, use Linux and Rust 1.93 or later. From the repository root:
 
@@ -78,6 +80,23 @@ directories and shared mounts accessible for scanning, metadata publication and 
 not grant `CAP_SYS_ADMIN` to the daemon. Custom SkillFS mounts must be visible to the service. In-place SkillFS backing setup requires kernel support for `open_tree` and `move_mount`,
 and access to `/proc/self/fd`. Unsupported or denied mount operations fail closed. The daemon
 does not need an additional mount capability.
+
+### Upgrading from V1
+
+The RPM upgrade path is verified on Alibaba Cloud Linux 4 (x86_64) with a running systemd manager,
+starting from the V1 0.13.2 user service. After the package transaction, the V1 user unit and each
+user's enablement links under `default.target.wants` are removed and the V1 user daemons stop.
+`agent-sec-core.service` is enabled and started as root, the daemon listens on
+`/run/agent-sec-core/daemon.sock`, and ordinary users reach the CLI through that socket. You do not
+need to stop or disable the V1 unit per user before an RPM upgrade; still back up Skill metadata and
+signing keys for rollback as described under deployment rollback.
+
+User-scope drop-ins and user-owned copies of the unit are preserved as files but do not apply to the
+V2 system unit. If you need that configuration, add an equivalent system-unit drop-in under
+`/etc/systemd/system/agent-sec-core.service.d/` and run `sudo systemctl daemon-reload`. When the V1
+user unit is present but no systemd manager is available, such as when building an offline image, the
+package refuses to infer the service state and aborts the transaction; install the system unit through
+your explicit deployment process instead.
 
 Use an isolated deployment for evaluation: V1 and V2 must never write the same Skill metadata
 concurrently. Implementation and actual Linux delivery acceptance are tracked separately in the

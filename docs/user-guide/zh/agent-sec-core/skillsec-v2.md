@@ -28,8 +28,8 @@ sudo yum install ./scripts/rpmbuild/RPMS/x86_64/agent-sec-cli-*.rpm
 
 aarch64 使用对应架构目录。本阶段安装核心 CLI 包；元包还会拉入 Agent 集成。插件包应与本次 Hook 迁移使用相同修订，
 仅升级 CLI 不会更新进程中已加载的插件。
-V1 和 V2 CLI 使用相同包名和可执行文件路径，安装 V2 会替换 V1。先停止 V1 写入者并保留匹配备份，
-具体见下文部署回退。
+V1 和 V2 CLI 使用相同包名和可执行文件路径，安装 V2 会替换 V1。保留匹配备份以便回退；RPM 升级由包事务
+停止并迁移 V1 用户服务（见下文从 V1 升级），源码替换安装则先停止 V1 写入者，具体见下文部署回退。
 
 仅从源码安装核心时，使用 Linux 和 Rust 1.93 或更新版本，在仓库根目录执行：
 
@@ -66,6 +66,19 @@ sudo systemctl enable --now agent-sec-core.service
 保留 `NoNewPrivileges`、`SystemCallFilter=@system-service`、native syscall 架构、
 `MemoryDenyWriteExecute` 和内核保护，同时保留 HOME、`/tmp`、系统 Skill 目录及共享挂载的访问能力，
 以完成扫描、元数据发布和回滚。daemon 不具有 `CAP_SYS_ADMIN`。自定义 SkillFS 挂载须对服务可见。
+
+### 从 V1 升级
+
+已在 Alibaba Cloud Linux 4（x86_64）、systemd manager 运行的主机上，用 V1 0.13.2 的用户服务验证
+RPM 升级到 V2 的路径。包事务完成后，V1 用户单元以及各用户在 `default.target.wants` 下的启用链接被移除，
+V1 用户 daemon 停止；`agent-sec-core.service` 系统单元被启用并以 root 启动，daemon 监听
+`/run/agent-sec-core/daemon.sock`，普通用户通过该 socket 使用 CLI。升级 RPM 时无需逐用户预先停止或禁用
+V1 单元，但仍应按下文部署回退备份 Skill 元数据和签名密钥。
+
+用户作用域的 drop-in 和用户自有的单元副本会保留为文件，但不会应用到 V2 系统单元。需要这些配置时，
+在 `/etc/systemd/system/agent-sec-core.service.d/` 下添加等效的系统单元 drop-in，并执行
+`sudo systemctl daemon-reload`。检测到 V1 用户单元但 systemd manager 不可用时（例如构建离线镜像），
+包会拒绝推断服务状态并中止事务；这类环境应通过显式部署流程安装系统单元。
 
 评估时使用隔离部署；V1 和 V2 不得同时写同一份 Skill 元数据。
 实现状态与实际 Linux 交付验收分别记录在[迁移文档](../../../../src/agent-sec-core/docs/design/SKILL_SEC_PHASE_ONE_zh.md)。
