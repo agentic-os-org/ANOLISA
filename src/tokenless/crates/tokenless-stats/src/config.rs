@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::path::PathBuf;
 
+mod atomic_file;
+
 /// Built-in default automatic retention window in days for `stats.db` rows.
 pub const DEFAULT_STATS_RETENTION_DAYS: u32 = RetentionPolicy::DEFAULT_ROW_RETENTION_DAYS;
 /// Built-in default automatic retention window in days for stored text payloads in `stats.db`.
@@ -777,22 +779,17 @@ impl TokenlessConfig {
         })
     }
 
-    /// Save config to disk.
+    /// Save config with a private atomic replacement.
+    ///
+    /// Existing contents survive failures before replacement. Saving requires
+    /// write access to the target directory; Unix hard-linked files are rejected.
     pub fn save(&self) -> std::io::Result<()> {
+        let json = serde_json::to_vec_pretty(self)?;
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, json)?;
-        // Restrict to owner-only — the config may contain per-user
-        // settings that should not be readable by other local users.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).ok();
-        }
-        Ok(())
+        atomic_file::write(&path, &json)
     }
 
     /// Returns true if stats recording is enabled (env override or file config).
