@@ -541,10 +541,9 @@ The scan resumes on the line after the closing delimiter. An unmatched
 opener or a `<plaintext>` tag protects the rest of the excerpt.
 
 Regions are recognized only inside the same 64 KiB / 200-line detection
-window the other domains use; a region opening past it is preserved verbatim. Regions
-run only when the output is neither from Grep nor a recognized shell `grep`/`rg`
-command and the host can replace output with text. Search output stays excluded even
-when search path sharing is disabled.
+window the other domains use. Later regions stay unchanged.
+The host must support text replacement. The generic
+JSON and table recognizer always excludes Grep and recognized shell searches.
 
 Mixed compression skips output classified as `source_code`. A Python list
 can look like a JSON region, but converting it to TOON would break the script.
@@ -562,6 +561,14 @@ Stash write, and no Stash error passes through; an unchanged candidate carrying
 tentative writes reports `no_savings` and rolls them back. Any region's Stash write
 failure rolls back all tentative writes from the request, including successful writes
 from other regions, before the runtime reports the storage error.
+
+With search path sharing enabled, successful Bash output also supports a limited
+two-command form. Start with a quiet `grep` or `rg` (`-q`, `--quiet`, `-qn` or `-nq`)
+or a numbered single-file `grep` (`-n`, `-Hn`, `-nH`). Follow it with
+`cargo build`, `cargo check` or `cargo test`
+with optional trailing `2>&1`. Use one plain pattern and file, separated from Cargo
+by `&&` or `;`. Quoting, globs, extra options and pipes are outside this form.
+Only a proven log region can use recoverable reduction. Search hits remain lossless.
 
 Local region compression and reconstruction have been verified on finite samples.
 
