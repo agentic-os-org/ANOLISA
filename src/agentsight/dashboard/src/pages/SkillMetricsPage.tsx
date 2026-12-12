@@ -32,9 +32,20 @@ export const SkillMetricsPage: React.FC = () => {
   const [agentName, setAgentName] = useState<string>('');
   const [agents, setAgents] = useState<string[]>([]);
   const [granularity, setGranularity] = useState<'day' | 'week'>('day');
-  const [report, setReport] = useState<SkillMetricsReport | null>(null);
+  const [result, setResult] = useState<{
+    queryKey: string;
+    report: SkillMetricsReport | null;
+    error: string | null;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const queryKey = JSON.stringify([startMs, endMs, agentName, granularity]);
+  // A filter change renders before its new effect starts. Only show a result
+  // for the visible filters, even during that render and the next request.
+  const activeResult = result?.queryKey === queryKey ? result : null;
+  const report = activeResult?.report;
+  const rankings = report?.hotness?.rankings;
+  const error = loading ? null : activeResult?.error;
+  const querying = loading || !activeResult;
   // The effect below re-issues `loadData` whenever any filter changes, so two
   // loads can be in flight at once; only the newest may write state, or a slow
   // older response lands last and the report shows the previous agent or
@@ -45,27 +56,26 @@ export const SkillMetricsPage: React.FC = () => {
   const loadData = useCallback(async () => {
     const requestId = ++loadRequestIdRef.current;
     setLoading(true);
-    setError(null);
     try {
       const startNs = startMs * 1_000_000;
       const endNs = endMs * 1_000_000;
       const data = await fetchSkillMetrics(startNs, endNs, agentName || undefined, granularity);
       if (requestId !== loadRequestIdRef.current) return;
-      setReport(data);
+      setResult({ queryKey, report: data, error: null });
     } catch (e: any) {
       if (requestId === loadRequestIdRef.current) {
-        // Drop the previous report: the banner explains the failure, but its
-        // numbers would otherwise sit under the new filter controls and read
-        // as current. Same clear-on-failure as the security overview cards.
-        setReport(null);
-        setError((e && e.message) || t('skill.error.loadFailed'));
+        setResult({
+          queryKey,
+          report: null,
+          error: (e && e.message) || t('skill.error.loadFailed'),
+        });
       }
     } finally {
       if (requestId === loadRequestIdRef.current) {
         setLoading(false);
       }
     }
-  }, [startMs, endMs, agentName, granularity, t]);
+  }, [startMs, endMs, agentName, granularity, queryKey, t]);
 
   useEffect(() => {
     loadData();
@@ -143,10 +153,10 @@ export const SkillMetricsPage: React.FC = () => {
         {/* Query button */}
         <button
           onClick={loadData}
-          disabled={loading}
+          disabled={querying}
           className="ml-auto px-5 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 disabled:opacity-50 transition-colors"
         >
-          {loading ? t('common.querying') : t('common.query')}
+          {querying ? t('common.querying') : t('common.query')}
         </button>
       </div>
 
@@ -230,60 +240,63 @@ export const SkillMetricsPage: React.FC = () => {
               </div>
             </Section>
           )}
-
-          {/* Hotness Ranking Table */}
-          {report.hotness && report.hotness.rankings.length > 0 && (
-            <Section titleKey="skill.section.hotnessRanking">
-              <div className="flex items-center gap-2 mb-3">
-                <span className="text-xs text-gray-500">{t('skill.hotness.granularityLabel')}</span>
-                <button
-                  onClick={() => { setGranularity('day'); }}
-                  className={`px-2 py-0.5 text-xs rounded ${granularity === 'day' ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}
-                >
-                  {t('skill.hotness.day')}
-                </button>
-                <button
-                  onClick={() => { setGranularity('week'); }}
-                  className={`px-2 py-0.5 text-xs rounded ${granularity === 'week' ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}
-                >
-                  {t('skill.hotness.week')}
-                </button>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b text-left text-gray-500">
-                      <th className="py-2 pr-4">{t('skill.hotness.rank')}</th>
-                      <th className="py-2 pr-4">{t('skill.hotness.skillName')}</th>
-                      <th className="py-2 pr-4">{t('skill.hotness.totalLoads')}</th>
-                      <th className="py-2 pr-4">{t('skill.hotness.trend')}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {report.hotness.rankings.slice(0, 20).map((entry) => (
-                      <tr key={entry.skill_name} className="border-b border-gray-100">
-                        <td className="py-1.5 pr-4 font-mono text-gray-600">#{entry.total_rank}</td>
-                        <td className="py-1.5 pr-4 font-medium">{entry.skill_name}</td>
-                        <td className="py-1.5 pr-4 font-mono">{entry.total_loads}</td>
-                        <td className="py-1.5 pr-4">
-                          {entry.rank_delta != null && (
-                            <span className={entry.rank_delta > 0 ? 'text-green-600' : entry.rank_delta < 0 ? 'text-red-600' : 'text-gray-400'}>
-                              {entry.rank_delta > 0 ? `+${entry.rank_delta}` : entry.rank_delta === 0 ? '-' : entry.rank_delta}
-                            </span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </Section>
-          )}
-
         </>
       )}
 
-      {!loading && !report && !error && (
+      {/* Keep the granularity controls available while their report reloads. */}
+      {Boolean(result?.report?.hotness?.rankings.length) && (
+        <Section titleKey="skill.section.hotnessRanking">
+          <div className="flex items-center gap-2 mb-3">
+            <span className="text-xs text-gray-500">{t('skill.hotness.granularityLabel')}</span>
+            <button
+              onClick={() => { setGranularity('day'); }}
+              aria-pressed={granularity === 'day'}
+              className={`px-2 py-0.5 text-xs rounded ${granularity === 'day' ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}
+            >
+              {t('skill.hotness.day')}
+            </button>
+            <button
+              onClick={() => { setGranularity('week'); }}
+              aria-pressed={granularity === 'week'}
+              className={`px-2 py-0.5 text-xs rounded ${granularity === 'week' ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}
+            >
+              {t('skill.hotness.week')}
+            </button>
+          </div>
+          {rankings && rankings.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b text-left text-gray-500">
+                    <th className="py-2 pr-4">{t('skill.hotness.rank')}</th>
+                    <th className="py-2 pr-4">{t('skill.hotness.skillName')}</th>
+                    <th className="py-2 pr-4">{t('skill.hotness.totalLoads')}</th>
+                    <th className="py-2 pr-4">{t('skill.hotness.trend')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rankings.slice(0, 20).map((entry) => (
+                    <tr key={entry.skill_name} className="border-b border-gray-100">
+                      <td className="py-1.5 pr-4 font-mono text-gray-600">#{entry.total_rank}</td>
+                      <td className="py-1.5 pr-4 font-medium">{entry.skill_name}</td>
+                      <td className="py-1.5 pr-4 font-mono">{entry.total_loads}</td>
+                      <td className="py-1.5 pr-4">
+                        {entry.rank_delta != null && (
+                          <span className={entry.rank_delta > 0 ? 'text-green-600' : entry.rank_delta < 0 ? 'text-red-600' : 'text-gray-400'}>
+                            {entry.rank_delta > 0 ? `+${entry.rank_delta}` : entry.rank_delta === 0 ? '-' : entry.rank_delta}
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Section>
+      )}
+
+      {!querying && !report && !error && (
         <div className="text-center text-gray-400 py-12">{t('common.noData')}</div>
       )}
     </div>

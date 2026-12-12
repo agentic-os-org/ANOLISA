@@ -38,7 +38,7 @@ test('skill-metrics: the filter-driven loader drops stale responses', () => {
     [
       'const data = await fetchSkillMetrics',
       'if (requestId !== loadRequestIdRef.current) return;',
-      'setReport(data);',
+      'setResult({ queryKey, report: data, error: null });',
     ],
     'SkillMetricsPage.loadData',
   );
