@@ -362,6 +362,63 @@ class MiddlewareTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.middleware._post_tool_failures, 0)
         self.assertEqual(response.content[0].text, "original result")
 
+    async def test_recovery_after_invalid_arguments(self) -> None:
+        requests = []
+        pre_calls = []
+
+        async def pre(request):
+            pre_calls.append(request)
+            return core.PreToolResponse(
+                arguments=request.arguments,
+                action=core.PreToolAction.PASSTHROUGH,
+                output_optimization=core.OutputOptimization.NONE,
+            )
+
+        async def post(request):
+            requests.append(request)
+            return _post_response("small")
+
+        shell = api.TokenlessMiddleware(
+            _config=api.TokenlessConfig(rtk_enabled=False),
+            tool_contracts={
+                "shell": api.ToolContract(core.ContentOrigin.COMMAND_OUTPUT, "command")
+            },
+        )
+        # Enable the middleware branch after SDK setup to avoid requiring a binary.
+        shell.config = replace(shell.config, rtk_enabled=True)
+        for name, middleware in (("api", self.middleware), ("shell", shell)):
+            requests.clear()
+            pre_calls.clear()
+            middleware.sdk.pre_tool = pre
+            middleware.sdk.post_tool = post
+            for index, (payload, state) in enumerate([
+                ("{'command':'echo hi'}", _ResultState.SUCCESS),
+                ("[]", _ResultState.SUCCESS),
+                ("[]", _ResultState.ERROR),
+                ('{"command":"echo hi"}', _ResultState.SUCCESS),
+            ]):
+                call = _Call(str(index), name, payload)
+
+                forwarded = []
+
+                async def forward(_state=state, _seen=forwarded, **kwargs):
+                    _seen.append(kwargs["tool_call"].input)
+                    yield _ToolResponse([_TextBlock("big")], _state)
+
+                await _collect(middleware.on_acting(self.agent, {"tool_call": call}, forward))
+                if index < 3:
+                    self.assertEqual(forwarded, [payload])
+                    self.assertFalse(pre_calls)
+                    self.assertIsNone(requests[-1].command)
+
+            self.assertEqual(
+                [r.capabilities.recovery.kind for r in requests],
+                ["none", "none", "none", "tool"],
+            )
+            self.assertEqual(len(pre_calls), int(name == "shell"))
+            if name == "shell":
+                self.assertEqual(requests[-1].command, "echo hi")
+
     async def test_malformed_tool_input_fails_open_instead_of_killing_the_reply(self) -> None:
         """A repairable-but-invalid tool input must not crash on_acting.
 
