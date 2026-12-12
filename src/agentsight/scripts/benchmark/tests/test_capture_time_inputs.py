@@ -17,7 +17,9 @@ def load_validator() -> ModuleType:
     spec = importlib.util.spec_from_file_location("capture_time_validator", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(path.parent))
+        spec.loader.exec_module(module)
     return module
 
 
@@ -36,7 +38,7 @@ def complete_receipt_args(directory: Path) -> list[str]:
         encoding="utf-8",
     )
     receipts = directory / "receipts.tsv"
-    receipts.write_text("T\tfixture-one\t200\t20\t1\n", encoding="utf-8")
+    receipts.write_bytes(b"T\tfixture-one\t200\t20\t1\n")
     return [
         "validate_results.py",
         "--load-results",

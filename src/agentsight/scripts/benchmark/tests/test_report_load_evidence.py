@@ -38,6 +38,7 @@ def run_report(
     log: Path | None = None,
     protocol: str = "json",
     duration: str = "6",
+    expected_warnings: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any], str]:
     """Exercise the actual report CLI with synthetic CSV and optional artifacts."""
     directory.mkdir()
@@ -71,6 +72,8 @@ def run_report(
         command.extend(["--load-log", str(log)])
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
+    for warning in expected_warnings:
+        assert warning in result.stderr
     return json.loads(summary.read_text(encoding="utf-8")), report.read_text(encoding="utf-8")
 
 
@@ -199,3 +202,46 @@ def test_h2load_without_a_request_or_throughput_measurement_is_unknown(
         log.write_text("" if shape == "empty" else "unrecognized summary\n", encoding="utf-8")
     summary, _ = run_report(tmp_path / "output", log=log, protocol="h2")
     assert summary["effective_qps"] is None
+
+
+def test_k6_metric_declaration_is_not_a_sample(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.syspath_prepend(str(BENCHMARK / "single_run"))
+    from render_report import summarize_load
+
+    declaration = {
+        "type": "Metric",
+        "metric": "benchmark_requests",
+        "data": {
+            "type": "counter",
+            "contains": "default",
+            "tainted": None,
+            "thresholds": [],
+            "submetrics": None,
+        },
+    }
+    path = tmp_path / "load.jsonl"
+    sample = point("benchmark_requests", 2)
+    expected = summarize_load(write_points(path, [sample], False))
+    assert expected["requests"] == 2
+    assert summarize_load(write_points(path, [declaration, sample], False)) == expected
+    assert not caplog.messages
+
+
+def test_invalid_outcomes_do_not_offset_valid_counts(tmp_path: Path) -> None:
+    points = [point("benchmark_requests", 2), point("benchmark_requests", "abc")]
+    for metric in ("benchmark_http_success", "benchmark_timeouts"):
+        points.extend(point(metric, v) for v in ("0", True, 1.5, -2, 1))
+    load = write_points(tmp_path / "load.jsonl", points, False)
+    summary, _ = run_report(
+        tmp_path / "output",
+        load=load,
+        expected_warnings=(
+            "Skipping invalid k6 count for benchmark_requests",
+            "Skipping invalid k6 count for benchmark_http_success",
+            "Skipping invalid k6 count for benchmark_timeouts",
+        ),
+    )
+    assert summary["successful_http_requests"] == 1
+    assert summary["timeout_rate"] == 0.5
