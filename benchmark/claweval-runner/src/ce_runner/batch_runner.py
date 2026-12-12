@@ -791,7 +791,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         tr["avg_score"] = round(avg_score, 4)
         tr["pass_at_1"] = pass_at_k(n, c, 1)
         tr["pass_hat_k"] = (c / n) ** n if n > 0 else 0.0
-        tr["avg_passed"] = avg_score >= 0.75
+        tr["avg_passed"] = tr["avg_score"] >= 0.75
         tr["error"] = errors[0].get("error", "all trials errored") if (errors and not valid) else None
         tr["n"] = n
         tr["c"] = c
@@ -824,7 +824,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
     for tid in sorted(task_results.keys()):
         tr = task_results[tid]
         avg = tr["avg_score"]
-        status = "PASS" if avg >= 0.75 else "FAIL"
+        status = "PASS" if tr["avg_passed"] else "FAIL"
         has_error = any(t.get("error") for t in tr["trials"])
         if has_error and not any(not t.get("error") for t in tr["trials"]):
             status = "ERROR"
