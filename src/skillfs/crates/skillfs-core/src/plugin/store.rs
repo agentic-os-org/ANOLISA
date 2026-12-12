@@ -78,7 +78,11 @@ pub fn is_package_root_entry_visible(pkg: &LoadedPackage, name: &str, is_dir: bo
         _ if !is_dir => return true,
         _ => {}
     }
-    !pkg.manifest
+    visible_directory(&pkg.manifest, name)
+}
+
+pub(super) fn visible_directory(manifest: &super::PluginManifest, name: &str) -> bool {
+    !manifest
         .extensions
         .as_ref()
         .is_some_and(|fields| fields.contains_key(name))

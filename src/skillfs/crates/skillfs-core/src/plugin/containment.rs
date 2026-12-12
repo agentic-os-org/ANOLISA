@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use libc::__errno_location as errno_location;
@@ -44,11 +44,19 @@ pub(super) fn canonicalize(path: &Path) -> Result<PathBuf, PluginError> {
 }
 
 pub(super) fn inside_plugin_root(path: &Path, root: &Path) -> Result<PathBuf, PluginError> {
-    resolve_inside(path, root, false, &mut 0)
+    resolve_inside(path, root, false, &mut 0, None)
 }
 
 pub(super) fn inside_plugin_root_dir(path: &Path, root: &Path) -> Result<PathBuf, PluginError> {
-    resolve_inside(path, root, true, &mut 0)
+    resolve_inside(path, root, true, &mut 0, None)
+}
+
+pub(super) fn visible_mcp_path(
+    path: &Path,
+    package: &super::LoadedPackage,
+    directory: bool,
+) -> bool {
+    resolve_inside(path, &package.root, directory, &mut 0, Some(package)).is_ok()
 }
 
 fn resolve_inside(
@@ -56,6 +64,7 @@ fn resolve_inside(
     root: &Path,
     require_dir: bool,
     links: &mut usize,
+    package: Option<&super::LoadedPackage>,
 ) -> Result<PathBuf, PluginError> {
     let mut resolved = PathBuf::new();
     let mut todo = VecDeque::new();
@@ -81,7 +90,30 @@ fn resolve_inside(
                 resolved.pop();
             }
             Some(Component::Normal(_)) => {
-                let candidate = resolved.join(part);
+                let candidate = resolved.join(&part);
+                // Inspect every root-level step, including links and their
+                // targets. A final canonical path loses intermediate names.
+                if let Some(package) = package {
+                    let name = part.to_str().ok_or_else(outside)?;
+                    // Validated directories are mounted by their logical names.
+                    // Only ordinary resource links traverse their targets.
+                    if (resolved == root && name == "skills" && package.has_skills_dir)
+                        || (resolved.parent() == Some(root)
+                            && resolved.ends_with("skills")
+                            && package.skills.iter().any(|skill| skill.name == name))
+                    {
+                        resolved = candidate;
+                        continue;
+                    }
+                    if resolved == root
+                        && (name.starts_with('.')
+                            || (name != "skills"
+                                && !super::store::visible_directory(&package.manifest, name)
+                                && (!todo.is_empty() || candidate.is_dir())))
+                    {
+                        return Err(outside());
+                    }
+                }
                 match fs::symlink_metadata(&candidate) {
                     Ok(meta) if meta.is_symlink() => {
                         count_link(path, links)?;
@@ -92,6 +124,7 @@ fn resolve_inside(
                         }
                         prepend(&target, requires_directory(&target), &mut todo);
                     }
+                    Ok(_) if package.is_some() => resolved = candidate,
                     Ok(_) => resolved = canonicalize(&candidate)?,
                     Err(err) if err.kind() == io::ErrorKind::NotFound => resolved = candidate,
                     Err(source) => return Err(resolution_error(&candidate, source)),
@@ -223,11 +256,12 @@ impl Kind {
 #[derive(Debug)]
 pub(super) struct Opened {
     pub(super) path: PathBuf,
-    file: File,
-    parent: Option<Rc<Self>>,
+    pub(super) file: File,
+    parent: Option<Arc<Self>>,
 }
 
-pub(super) struct PackageRoot(Rc<Opened>);
+#[derive(Debug)]
+pub(super) struct PackageRoot(Arc<Opened>);
 
 impl PackageRoot {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
@@ -245,25 +279,44 @@ impl PackageRoot {
             parent: None,
         };
         root.check_path(&root.path)?;
-        Ok(Self(Rc::new(root)))
+        Ok(Self(Arc::new(root)))
     }
 
     pub(super) fn path(&self) -> &Path {
         &self.0.path
     }
 
-    pub(super) fn open_entry(&self, name: &Path, kind: Kind) -> Result<Rc<Opened>, OpenError> {
+    pub(super) fn open_entry(&self, name: &Path, kind: Kind) -> Result<Arc<Opened>, OpenError> {
         self.open_below(&self.0, name, kind)
     }
 
     pub(super) fn open_below(
         &self,
-        start: &Rc<Opened>,
+        start: &Arc<Opened>,
         name: &Path,
         kind: Kind,
-    ) -> Result<Rc<Opened>, OpenError> {
+    ) -> Result<Arc<Opened>, OpenError> {
+        self.walk(start, name, kind, true)
+    }
+
+    // Resource symlinks must pass through the mounted namespace so their
+    // targets observe pinned JSON, Skill transforms and visibility rules.
+    pub(super) fn direct(&self, name: &Path, kind: Kind) -> io::Result<Arc<Opened>> {
+        self.walk(&self.0, name, kind, false).map_err(|e| match e {
+            OpenError::Unreadable(e) => e,
+            _ => io::Error::from_raw_os_error(libc::ENOENT),
+        })
+    }
+
+    fn walk(
+        &self,
+        start: &Arc<Opened>,
+        name: &Path,
+        kind: Kind,
+        follow: bool,
+    ) -> Result<Arc<Opened>, OpenError> {
         let root = self.path();
-        let mut current = Rc::clone(start);
+        let mut current = Arc::clone(start);
         let mut todo = VecDeque::new();
         let mut links = 0;
         prepend(name, requires_directory(name), &mut todo);
@@ -282,7 +335,7 @@ impl PackageRoot {
                         .as_ref()
                         .ok_or_else(|| outside_root(name, root))?;
                     fstat_at(current.file.as_raw_fd(), c".").map_err(OpenError::Unreadable)?;
-                    current = Rc::clone(parent);
+                    current = Arc::clone(parent);
                     continue;
                 }
                 _ => return Err(outside_root(name, root).into()),
@@ -300,6 +353,7 @@ impl PackageRoot {
             };
             let parent_fd = current.file.as_raw_fd();
             match open_step(parent_fd, &part, &path, links, candidate_kind)? {
+                StepOutcome::Symlink(_) if !follow => return Err(OpenError::WrongKind),
                 StepOutcome::Symlink(target) => {
                     count_link(&path, &mut links)?;
                     let require_dir = requires_directory(&target);
@@ -310,13 +364,13 @@ impl PackageRoot {
                             Err(_) => {
                                 // Canonical root aliases (such as /tmp on macOS)
                                 // still restart from the verified descriptor.
-                                resolved = resolve_inside(&target, root, false, &mut links)?;
+                                resolved = resolve_inside(&target, root, false, &mut links, None)?;
                                 resolved
                                     .strip_prefix(root)
                                     .map_err(|_| outside_root(&target, root))?
                             }
                         };
-                        current = Rc::clone(&self.0);
+                        current = Arc::clone(&self.0);
                         prepend(relative, require_dir, &mut todo);
                     } else {
                         prepend(&target, require_dir, &mut todo);
@@ -331,7 +385,7 @@ impl PackageRoot {
                     opened
                         .check_path(root)
                         .map_err(|err| resolution_error(&opened.path, err))?;
-                    current = Rc::new(opened);
+                    current = Arc::new(opened);
                 }
             }
         }
@@ -349,13 +403,21 @@ impl PackageRoot {
 }
 
 impl Opened {
-    fn check_path(&self, root: &Path) -> io::Result<()> {
+    pub(super) fn check_path(&self, root: &Path) -> io::Result<()> {
         let actual = fd_path(&self.file)?;
         if actual == self.path && actual.starts_with(root) {
             Ok(())
         } else {
             Err(io::Error::other("opened entry moved from its package path"))
         }
+    }
+
+    pub(super) fn stat_child(&self, name: &Path) -> io::Result<libc::stat> {
+        fstat_at(self.file.as_raw_fd(), &os_path(name)?)
+    }
+
+    pub(super) fn read_link(&self, name: &Path) -> io::Result<PathBuf> {
+        read_link_at(self.file.as_raw_fd(), &os_path(name)?)
     }
 
     pub(super) fn names(&self, root: &PackageRoot) -> io::Result<Vec<OsString>> {

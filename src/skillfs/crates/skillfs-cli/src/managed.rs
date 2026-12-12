@@ -111,6 +111,9 @@ pub enum DesiredState {
 pub struct ManagedMountConfig {
     /// Canonical roots, deduplicated in precedence order.
     pub sources: Vec<PathBuf>,
+    /// Canonical paths and IDs are frozen for worker restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) packages: Vec<super::mount_file::PackageConfig>,
     /// Effective permission for users other than the mounter.
     pub allow_other: bool,
     /// Effective read-only setting, including the multi-source requirement.
@@ -266,6 +269,7 @@ fn save_mount_config(
 ) -> Result<(), Box<dyn Error>> {
     let file = super::mount_file::MountFile {
         mountpoint: mountpoint.to_path_buf(),
+        packages: config.packages.clone(),
         sources: config.sources.clone(),
     };
     write_staged(path, &toml::to_string(&file)?, &STATE_STAGING_SEQUENCE)
@@ -1663,6 +1667,7 @@ mod tests {
     #[test]
     fn config_worker_args_freeze_both_config_forms_and_effective_options() {
         let config = ManagedMountConfig {
+            packages: vec![],
             sources: vec![PathBuf::from("/a"), PathBuf::from("/b")],
             allow_other: true,
             read_only: true,
@@ -1704,6 +1709,7 @@ mod tests {
         let resolved = dir.path().join("resolved.toml");
         let input = super::super::mount_file::MountFile {
             mountpoint: dir.path().join("mount"),
+            packages: vec![],
             sources: vec![source.clone(), source],
         };
         std::fs::write(&original, toml::to_string(&input).expect("input TOML"))
@@ -1715,6 +1721,7 @@ mod tests {
             .expect("validated config");
         assert_eq!(file.sources.len(), 1, "canonical duplicates collapse");
         let config = ManagedMountConfig {
+            packages: vec![],
             sources: file.sources.clone(),
             allow_other: false,
             read_only: false,
@@ -1848,6 +1855,7 @@ mod tests {
             None,
         ));
         let config = ManagedMountConfig {
+            packages: vec![],
             sources: vec![PathBuf::from("/srv/skills")],
             allow_other: false,
             read_only: false,
@@ -1864,6 +1872,7 @@ mod tests {
     fn config_identity_includes_order_mode_and_effective_options() {
         let mut state = sample_state("config");
         let config = ManagedMountConfig {
+            packages: vec![],
             sources: vec![PathBuf::from("/srv/skills"), PathBuf::from("/srv/extra")],
             allow_other: false,
             read_only: true,
@@ -1911,6 +1920,7 @@ mod tests {
         let mut state = sample_state("instance");
         state.mountpoint = normalized.to_string_lossy().to_string();
         state.mount_config = Some(ManagedMountConfig {
+            packages: vec![],
             sources: vec![PathBuf::from("/srv/skills")],
             allow_other: false,
             read_only: false,
@@ -1968,6 +1978,7 @@ mod tests {
         };
         let mut state = sample_state("instance");
         state.mount_config = Some(ManagedMountConfig {
+            packages: vec![],
             sources: vec![PathBuf::from("/srv/skills")],
             allow_other: false,
             read_only: false,

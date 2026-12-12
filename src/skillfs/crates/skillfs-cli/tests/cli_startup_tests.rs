@@ -5185,6 +5185,205 @@ fn mount_file_aggregates_whole_skills_read_only() {
     assert!(!is_mounted(&mount));
 }
 
+#[test]
+fn package_mount_refuses_overlaps_and_hard_links() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let config = root.join("mount.toml");
+    let package = root.join("reports");
+    let mount = root.join("mount");
+    let legacy = root.join("legacy");
+    fs::create_dir_all(package.join("nested")).unwrap();
+    fs::create_dir(&legacy).unwrap();
+    fs::write(package.join("plugin.json"), PLUGIN).unwrap();
+    std::os::unix::fs::symlink(&package, root.join("alias")).unwrap();
+    let rejected = |text: String, expected: &str| {
+        fs::write(&config, text).unwrap();
+        let out = Command::new(bin_path())
+            .args(["explain", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        let message = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success() && message.contains(expected),
+            "{message}"
+        );
+    };
+    let spec = format!("mountpoint = {mount:?}\n[[packages]]\nroot = {package:?}\n");
+    for alias in [root.join("alias"), package.join("nested")] {
+        rejected(format!("{spec}[[packages]]\nroot = {alias:?}"), "overlap");
+        rejected(format!("sources = [{alias:?}]\n{spec}"), "overlap");
+    }
+    rejected(
+        format!(
+            "mountpoint = {:?}\n[[packages]]\nroot = {package:?}",
+            root.join("alias/view")
+        ),
+        "overlap",
+    );
+    fs::hard_link(package.join("plugin.json"), legacy.join("alias")).unwrap();
+    rejected(spec, "hard-linked");
+    assert!(!mount.exists());
+}
+
+const PLUGIN: &str =
+    r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"reports"}"#;
+
+#[test]
+fn packages_keep_fixed_documents_and_isolate_writable_sources() {
+    use std::fs;
+    use std::io::Read;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    if !fuse_available() {
+        eprintln!("SKIP: FUSE unavailable");
+        return;
+    }
+    for mixed in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let config = root.join("mount.toml");
+        let mount = root.join("mount");
+        let package = root.join("reports");
+        let legacy = root.join("legacy");
+        let payload = package.join(".payload");
+        let skill = payload.join("skills/demo");
+        fs::create_dir_all(skill.join(".skill-meta")).unwrap();
+        fs::write(skill.join(".skill-meta/state"), "private").unwrap();
+        fs::create_dir_all(package.join("skill-discover")).unwrap();
+        fs::write(package.join("skill-discover/extra.md"), "private").unwrap();
+        fs::create_dir_all(package.join("bin")).unwrap();
+        fs::create_dir_all(package.join("runtime.v1")).unwrap();
+        fs::create_dir_all(package.join(".payload/skills/invalid")).unwrap();
+        fs::write(package.join(".payload/skills/invalid/SKILL.md"), "invalid").unwrap();
+        fs::write(payload.join("manifest"), PLUGIN).unwrap();
+        symlink(".payload/manifest", package.join("plugin.json")).unwrap();
+        symlink(".payload/skills", package.join("skills")).unwrap();
+        let text = "---\nname: demo\ndescription: Package\n---\noriginal\n";
+        fs::write(payload.join("document"), text).unwrap();
+        symlink("../../document", skill.join("SKILL.md")).unwrap();
+        symlink("../../bin/server", skill.join("server")).unwrap();
+        symlink("../../.payload/document", skill.join("hidden")).unwrap();
+        fs::write(package.join("bin/server"), "#!/bin/sh\necho mounted\n").unwrap();
+        fs::set_permissions(
+            package.join("bin/server"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let mcp = r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/mcp.schema.json","mcpServers":{"ok":{"type":"stdio","command":"./bin/server"},"bad":{"type":"stdio","command":"./runtime.v1/hidden"}}}"#;
+        fs::write(package.join("mcp.json"), mcp).unwrap();
+        let mut spec = format!("mountpoint = {mount:?}\n");
+        if mixed {
+            fs::create_dir_all(legacy.join("demo")).unwrap();
+            fs::write(
+                legacy.join("demo/SKILL.md"),
+                text.replace("original", "legacy"),
+            )
+            .unwrap();
+            spec.push_str(&format!("sources = [{legacy:?}]\n"));
+        }
+        spec.push_str(&format!(
+            "[[packages]]\nroot = {package:?}\nid = 'custom'\n"
+        ));
+        fs::write(&config, spec).unwrap();
+        let mut child = RunningMount(
+            Command::new(bin_path())
+                .args(["mount", "--foreground", "--config"])
+                .arg(&config)
+                .spawn()
+                .unwrap(),
+            mount.clone(),
+        );
+        assert!(child.wait_until_mounted());
+        let view = mount.join("plugins/custom");
+        let doc = view.join("skills/demo/SKILL.md");
+        assert!(!view.join(".payload").exists());
+        assert!(!view.join("runtime.v1").exists());
+        assert!(!view.join("skills/invalid").exists());
+        assert!(!view.join("skills/demo/hidden").exists());
+        let meta = view.join("skills/demo/.skill-meta");
+        assert!(!meta.join("state").exists());
+        assert!(
+            fs::read_dir(view.join("skills/demo"))
+                .unwrap()
+                .all(|entry| entry.unwrap().file_name() != ".skill-meta")
+        );
+        if mixed {
+            assert_eq!(
+                fs::create_dir(&meta).unwrap_err().raw_os_error(),
+                Some(libc::EACCES)
+            );
+        } else {
+            assert!(!mount.join("skills/skill-discover/extra.md").exists());
+        }
+        assert!(fs::read_dir(&view).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with('.')
+        }));
+        assert_eq!(
+            Command::new(view.join("skills/demo/server"))
+                .output()
+                .unwrap()
+                .stdout,
+            b"mounted\n"
+        );
+        let mut open = fs::File::open(&doc).unwrap();
+        fs::write(payload.join("document"), "changed").unwrap();
+        assert_eq!(fs::read_to_string(&doc).unwrap(), "changed");
+        let mut pinned = String::new();
+        open.read_to_string(&mut pinned).unwrap();
+        assert_eq!(pinned, text);
+        drop(open);
+        fs::remove_file(package.join("plugin.json")).unwrap();
+        fs::write(package.join("mcp.json"), "{}").unwrap();
+        assert_eq!(
+            fs::read_to_string(view.join("plugin.json")).unwrap(),
+            PLUGIN
+        );
+        assert_eq!(fs::read_to_string(view.join("mcp.json")).unwrap(), mcp);
+        assert_eq!(
+            fs::metadata(view.join("mcp.json")).unwrap().len(),
+            mcp.len() as u64
+        );
+        for result in [
+            fs::write(&doc, "denied"),
+            fs::create_dir(view.join("new")),
+            fs::remove_file(view.join("bin/server")),
+        ] {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EROFS));
+        }
+        assert_eq!(mount.join(".skillfs-inbox").exists(), mixed);
+        if mixed {
+            assert!(
+                fs::read_to_string(mount.join("skills/demo/SKILL.md"))
+                    .unwrap()
+                    .contains("legacy")
+            );
+            fs::write(mount.join("skills/demo/new"), "legacy").unwrap();
+            assert_eq!(
+                fs::read_to_string(legacy.join("demo/new")).unwrap(),
+                "legacy"
+            );
+            assert!(!skill.join("new").exists());
+        }
+        fs::hard_link(package.join("bin/server"), root.join("extra")).unwrap();
+        assert!(fs::read(view.join("bin/server")).is_err());
+        fs::remove_file(skill.join("SKILL.md")).unwrap();
+        symlink(root.join("mount.toml"), skill.join("SKILL.md")).unwrap();
+        assert!(fs::read(&doc).is_err());
+        drop(child);
+        assert!(!is_mounted(&mount));
+    }
+}
+
 struct RunningMount(Child, std::path::PathBuf);
 impl RunningMount {
     fn wait_until_mounted(&mut self) -> bool {

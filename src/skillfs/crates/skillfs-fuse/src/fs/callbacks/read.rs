@@ -5,6 +5,7 @@ use std::path::Path;
 
 use fuser::consts::FOPEN_DIRECT_IO;
 use fuser::{FUSE_ROOT_ID, ReplyData, ReplyEmpty, ReplyOpen, Request};
+use skillfs_core::plugin::PackageNode;
 use tracing::{debug, warn};
 
 use super::super::SkillFs;
@@ -46,17 +47,10 @@ impl SkillFs {
         }
 
         let path = match self.inodes.get_path(ino) {
-            Some(p) => p,
-            None => {
-                // Open-after-unlink fast path. The inode → path mapping was
-                // torn down by `unlink`, but POSIX guarantees the open fd
-                // remains usable until last close. If the handle still owns
-                // a real file, serve the read directly from it. Reads of
-                // virtual SKILL.md content reach this branch only if the
-                // inode was forcibly evicted (it cannot be `unlink`ed
-                // through FUSE because `unlink` removes the path mapping
-                // synchronously) so the handle's `file = None` correctly
-                // returns ENOENT here.
+            Some(p) if self.package_path(&p).is_none() => p,
+            _ => {
+                // A package resource is pinned on open. An unlinked legacy
+                // file also remains readable after its inode mapping is gone.
                 let handle_read = self.handles.with_handle(fh, |entry| {
                     entry.file.as_ref().map(|file| {
                         let mut buf = vec![0u8; size as usize];
@@ -290,6 +284,24 @@ impl SkillFs {
             }
         };
 
+        if let Some(key) = self.package_path(&path) {
+            if flags & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY {
+                return reply.error(libc::EROFS);
+            }
+            return match self.package_node(key) {
+                Ok(PackageNode::Resource(file)) => {
+                    reply.opened(self.handles.allocate(ino, flags, Some(file), None), 0)
+                }
+                Ok(PackageNode::Text(text)) => {
+                    match self.handles.allocate_captured(ino, flags, None, text) {
+                        Ok(fh) => reply.opened(fh, FOPEN_DIRECT_IO),
+                        Err(e) => reply.error(e),
+                    }
+                }
+                Ok(_) => reply.error(libc::EISDIR),
+                Err(e) => reply.error(e),
+            };
+        }
         let path_type = self.parse_fuse_path(Path::new(&path));
         let access_mode = flags & libc::O_ACCMODE;
         let is_write = access_mode == libc::O_WRONLY || access_mode == libc::O_RDWR;

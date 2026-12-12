@@ -5,11 +5,11 @@ mod manifest;
 mod mcp;
 mod skill;
 mod store;
+mod view;
 
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -23,6 +23,7 @@ pub use manifest::PluginManifest;
 pub use mcp::{McpServer, McpTransport};
 pub use skill::PackageSkill;
 pub use store::{PackageStore, is_package_root_entry_visible};
+pub use view::PackageNode;
 
 /// Scope of a package validation failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -169,6 +170,7 @@ pub struct LoadedPackage {
     pub skills: Vec<PackageSkill>,
     /// Valid server configurations, ordered by server name.
     pub servers: Vec<McpServer>,
+    descriptor: PackageRoot,
     manifest_bytes: Arc<[u8]>,
     mcp_bytes: Option<Arc<[u8]>>,
     has_skills_dir: bool,
@@ -245,17 +247,21 @@ fn load(
 
     let (manifest, manifest_bytes) = manifest::load(&root, diagnostics)?;
     let skills = skill::discover(&root, diagnostics);
-    let mcp = mcp::discover(&root, plugin_data, diagnostics);
     let has_skills_dir = skills.is_some();
-    Some(LoadedPackage {
+    let mut package = LoadedPackage {
         root: root.path().to_path_buf(),
+        descriptor: root,
         manifest,
         skills: skills.unwrap_or_default(),
-        servers: mcp.servers,
+        servers: Vec::new(),
         manifest_bytes,
-        mcp_bytes: mcp.bytes,
+        mcp_bytes: None,
         has_skills_dir,
-    })
+    };
+    let mcp = mcp::discover(&package, plugin_data, diagnostics);
+    package.servers = mcp.servers;
+    package.mcp_bytes = mcp.bytes;
+    Some(package)
 }
 
 fn fixed_location(
@@ -264,7 +270,7 @@ fn fixed_location(
     component: PluginComponent,
     kind: Kind,
     diagnostics: &mut Vec<PluginDiagnostic>,
-) -> Option<Rc<Opened>> {
+) -> Option<Arc<Opened>> {
     let (spec_ref, message) = match root.open_entry(Path::new(name), kind) {
         Ok(entry) => return Some(entry),
         Err(OpenError::Absent) => return None,
