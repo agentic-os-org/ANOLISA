@@ -6,6 +6,9 @@
 
 use structopt::StructOpt;
 
+#[cfg(target_os = "linux")]
+mod pid_file;
+
 /// Trace subcommand
 #[derive(Debug, StructOpt, Clone)]
 pub struct TraceCommand {
@@ -17,10 +20,10 @@ pub struct TraceCommand {
     #[cfg(target_os = "linux")]
     #[structopt(long)]
     pub daemon: bool,
-    /// PID file path for daemon mode (Linux only)
+    /// PID file in a trusted runtime directory (Linux only)
     #[cfg(target_os = "linux")]
-    #[structopt(long, default_value = "/tmp/agentsight.pid")]
-    pub pid_file: String,
+    #[structopt(long, parse(from_os_str))]
+    pub pid_file: Option<std::path::PathBuf>,
 
     /// Enable file watch probe (monitors .jsonl file opens from traced processes)
     #[cfg(target_os = "linux")]
@@ -29,8 +32,13 @@ pub struct TraceCommand {
 
     /// Path to JSON configuration file (Linux only)
     #[cfg(target_os = "linux")]
-    #[structopt(short, long, default_value = "/etc/agentsight/config.json")]
-    pub config: String,
+    #[structopt(
+        short,
+        long,
+        parse(from_os_str),
+        default_value = "/etc/agentsight/config.json"
+    )]
+    pub config: std::path::PathBuf,
 
     /// Optional path to a JSON configuration file.
     #[cfg(not(target_os = "linux"))]
@@ -98,38 +106,24 @@ impl TraceCommand {
         }
     }
 
-    /// Resolve relative CLI paths against `cwd` before `daemonize` switches working directory to `/tmp`.
-    fn with_resolved_daemon_paths(&self, cwd: Option<&std::path::Path>) -> Self {
-        let absolutize = |raw: &str| {
-            let path = std::path::Path::new(raw);
-            if path.is_absolute() {
-                raw.to_string()
-            } else if let Some(dir) = cwd {
-                dir.join(path).to_string_lossy().into_owned()
-            } else {
-                raw.to_string()
-            }
-        };
-        let mut resolved = self.clone();
-        resolved.config = absolutize(&self.config);
-        resolved.pid_file = absolutize(&self.pid_file);
-        resolved
-    }
-
-    /// Run as daemon process
+    /// Resolve CLI paths while the caller's working directory is still active.
     fn run_as_daemon(&self) {
         use daemonize::Daemonize;
 
-        let cwd = std::env::current_dir().ok();
-        let resolved = self.with_resolved_daemon_paths(cwd.as_deref());
+        let mut resolved = self.clone();
+        resolved.config = std::path::absolute(&self.config).unwrap_or_else(|error| {
+            eprintln!("Failed to resolve config path: {error}");
+            std::process::exit(1);
+        });
+        let pid = pid_file::prepare(self.pid_file.as_deref()).unwrap_or_else(|error| {
+            eprintln!("Invalid daemon PID file: {error:#}");
+            std::process::exit(1);
+        });
 
         println!("Starting agentsight in daemon mode...");
-        println!("PID file: {}", resolved.pid_file);
+        println!("PID file: {}", pid.display());
 
-        let daemonize = Daemonize::new()
-            .pid_file(&resolved.pid_file)
-            .chown_pid_file(true)
-            .working_directory("/tmp");
+        let daemonize = Daemonize::new().pid_file(pid).working_directory("/");
 
         match daemonize.start() {
             Ok(_) => {
@@ -156,7 +150,7 @@ impl TraceCommand {
         let config = AgentsightConfig::new()
             .set_verbose(self.verbose)
             .set_enable_filewatch(self.enable_filewatch)
-            .set_config_path(std::path::PathBuf::from(&self.config));
+            .set_config_path(self.config.clone());
 
         // Create AgentSight (auto-attaches probes and starts polling)
         let mut sight = match AgentSight::new(config) {
@@ -210,7 +204,7 @@ impl TraceCommand {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
-        let config_path = std::path::PathBuf::from(&self.config);
+        let config_path = self.config.clone();
         let mut config = AgentsightConfig::new()
             .set_verbose(self.verbose)
             .set_config_path(config_path.clone());

@@ -154,6 +154,8 @@ sudo systemctl enable --now agentsight.service
 
 ## 容器与 Sidecar
 
+如果在容器内以 root 身份运行 `agentsight trace --daemon`，默认 PID 路径要求 `/run` 是实际目录，并且能在 `/run/agentsight` 缺失时创建它。如果 `/run` 不存在、只读或是符号链接，可用 `--pid-file` 指定 root 拥有的可写目录下的实际路径。
+
 eBPF 探针需要默认容器配置不会授予的能力：
 
 ```bash
