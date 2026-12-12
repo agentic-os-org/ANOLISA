@@ -138,37 +138,6 @@ fn short_policy_runs_through_init_validate_show_and_descriptor() {
         json!(["native:qoder:Bash"])
     );
 
-    let source = root.path().join("source.json");
-    fs::write(
-        &source,
-        serde_json::to_vec(&json!({
-            "version":"aw-source-capability/v1alpha1",
-            "source_id":"qoder-native",
-            "kind":"native",
-            "adapter":"qoder",
-            "contract":"1.1.64",
-            "entrypoint":"print",
-            "hooks":{
-                "tool.before":{"mode":"control","effects":["observe","block"],"failure_actions":["report","block"]},
-                "tool.after":{"mode":"control","effects":["observe","replace_result"],"failure_actions":["report"]}
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let output = run(&[
-        text("plan"),
-        text("--config"),
-        config.to_string_lossy().into_owned(),
-        text("--agent"),
-        text("qoder"),
-        text("--source"),
-        source.to_string_lossy().into_owned(),
-    ]);
-    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(plan["hook_plan"]["adapter"], "qoder");
-    assert_eq!(plan["hook_plan"]["coverage"]["gaps"], json!([]));
-
     let mut binding_value: Value = serde_json::from_slice(&fs::read(&binding).unwrap()).unwrap();
     binding_value["configuration"]["spec"]["agents"]["qoder-sdk"] =
         json!({"adapter":"qoder-sdk","argv":["/bin/true"]});
@@ -382,4 +351,105 @@ fn compression_alone_has_only_optional_after_routes() {
     let out = run(&args.map(text));
     let descriptor: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(descriptor["availability"], "native_fallback");
+}
+
+#[test]
+fn plan_can_require_complete_coverage_without_changing_the_report() {
+    let root = tempfile::tempdir().unwrap();
+    let config = initialize(root.path(), true);
+    let source = root.path().join("source.json");
+    let policy = fs::read_to_string(&config).unwrap();
+    let observer = r#"hooks:
+  tool.after:
+    - {id: audit, command: [/bin/false], effect: observe, tools: ["*"], mode: best_effort}
+"#;
+    fs::write(&config, format!("{policy}\n{observer}")).unwrap();
+    let declaration = json!({
+        "version":"aw-source-capability/v1alpha1",
+        "source_id":"qoder-native",
+        "kind":"native",
+        "adapter":"qoder",
+        "contract":"1.1.64",
+        "entrypoint":"print",
+        "hooks":{
+            "tool.before":{"mode":"control","effects":["observe","block"],"failure_actions":["report","block"]},
+            "tool.after":{"mode":"control","effects":["observe","replace_result"],"failure_actions":["report"]}
+        }
+    });
+    let args = [
+        text("plan"),
+        text("--config"),
+        config.to_string_lossy().into_owned(),
+        text("--agent"),
+        text("qoder"),
+        text("--source"),
+        source.to_string_lossy().into_owned(),
+    ];
+
+    let compare = |candidate: &Value, exit_code| {
+        fs::write(&source, serde_json::to_vec(candidate).unwrap()).unwrap();
+        let output = run(&args);
+        let strict = Command::new(env!("CARGO_BIN_EXE_aw"))
+            .args(&args)
+            .arg("--require-complete")
+            .output()
+            .unwrap();
+        assert_eq!(strict.status.code(), Some(exit_code));
+        assert_eq!(strict.stdout, output.stdout);
+        assert!(strict.stderr.is_empty());
+        let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(plan["source_readiness"], "unknown");
+        plan
+    };
+    let plan = compare(&declaration, 0);
+    assert_eq!(plan["hook_plan"]["adapter"], "qoder");
+    assert_eq!(plan["hook_plan"]["coverage"]["gaps"], json!([]));
+
+    let mut partial = declaration;
+    partial["hooks"]["tool.after"] = json!({
+        "mode":"observe","effects":["observe"],"failure_actions":["report"]
+    });
+    let plan = compare(&partial, 1);
+    let coverage = &plan["hook_plan"]["coverage"];
+    assert_eq!(coverage["gaps"], json!([]));
+    assert!(coverage["satisfied"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|hook| hook["event"] == "tool.after"
+            && hook["unavailable_optional_steps"]
+                .as_array()
+                .is_some_and(|steps| steps.len() == 1)));
+
+    partial["hooks"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tool.after");
+    let plan = compare(&partial, 1);
+    assert_eq!(
+        plan["hook_plan"]["coverage"]["gaps"][0]["event"],
+        "tool.after"
+    );
+
+    let missing = [
+        "plan",
+        "--config",
+        config.to_str().unwrap(),
+        "--agent",
+        "qoder",
+    ];
+    let check = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_aw"))
+            .args(missing)
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let default = check(&[]);
+    let strict = check(&["--require-complete"]);
+    assert!(!strict.status.success());
+    assert!(strict.stdout.is_empty());
+    assert_eq!(strict.status, default.status);
+    assert_eq!(strict.stderr, default.stderr);
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("tool.before"));
 }

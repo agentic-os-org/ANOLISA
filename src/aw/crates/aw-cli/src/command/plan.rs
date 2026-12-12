@@ -20,6 +20,9 @@ pub(super) struct Options {
     /// SourceCapability JSON document (repeat for each candidate)
     #[arg(long, value_name = "FILE")]
     source: Vec<PathBuf>,
+    /// Exit with status 1 for coverage gaps or skipped optional steps
+    #[arg(long)]
+    require_complete: bool,
 }
 
 pub(super) fn run(options: Options) -> crate::cli::Result<crate::cli::Exit> {
@@ -36,6 +39,7 @@ pub(super) fn run(options: Options) -> crate::cli::Result<crate::cli::Exit> {
         })
         .collect::<crate::cli::Result<Vec<_>>>()?;
     let plan = resolve_configuration(&configuration, &options.agent, &sources)?;
+    let incomplete = options.require_complete && !plan.coverage().is_complete();
     let evidence = &configuration.as_value()["spec"]["agents"][&options.agent]["evidence"];
     let mut stdout = std::io::stdout().lock();
     serde_json::to_writer_pretty(
@@ -52,5 +56,5 @@ pub(super) fn run(options: Options) -> crate::cli::Result<crate::cli::Exit> {
         }),
     )?;
     writeln!(stdout)?;
-    Ok(crate::cli::Exit::Code(0))
+    Ok(crate::cli::Exit::Code(i32::from(incomplete)))
 }

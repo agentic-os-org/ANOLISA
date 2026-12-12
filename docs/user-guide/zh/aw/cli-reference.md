@@ -223,6 +223,22 @@ AW CLI、Service 和 SDK，并重新生成既有 Descriptor。旧 Descriptor 可
 省略时使用策略同目录的 `.deployment.json`。`aw config descriptor` 接受相同选项。
 既有 v1alpha1 输入和配置编辑命令保持不变。
 
+### `aw plan`
+
+在启动 Agent 前检查 Hook 静态覆盖情况。每个候选来源用一个 `--source FILE`
+传入 `SourceCapability` JSON 文件。使用短策略时，可以通过 `--binding FILE`
+指定部署绑定。
+
+```bash
+aw plan --config ./aw.yaml --agent qoder --source ./native-source.json --require-complete > plan.json
+```
+
+默认生成计划后退出码为 0。加上 `--require-complete` 后，若
+`hook_plan.coverage.gaps` 非空，或任一已覆盖的 Hook 存在跳过的可选步骤
+`unavailable_optional_steps`，AW 仍输出原有 JSON，退出码为 1。
+两种模式下，缺少必需 Hook 均报错。规划过程不会启动 Agent 或 Provider，
+`source_readiness` 保持为 `unknown`。
+
 ### 配置编辑命令
 
 下列命令均要求 `--config ABS_FILE`。定义文件包含一个完整的 YAML/JSON 对象。编辑会校验并发布完整配置，可能改写注释与格式，请先备份。表内的修改命令均支持[共用输出选项](#输出选项)。
