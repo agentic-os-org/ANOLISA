@@ -1369,6 +1369,48 @@ fn turn_indices_survive_a_null_call_id_row() {
     cleanup_db(&path);
 }
 
+#[test]
+fn get_tool_call_turn_indices_skips_empty_ids() {
+    let (store, path) = create_populated_store("tc_empty_id");
+    {
+        let conn = store.conn.lock().unwrap();
+        // Leading row with empty call_id and only empty tool_call_ids must neither enter
+        // the map nor shift subsequent turn indices.
+        conn.execute(
+            "INSERT INTO genai_events (\
+             call_id, event_type, start_timestamp_ns, end_timestamp_ns, duration_ns,\
+             provider, model, input_tokens, output_tokens, total_tokens,\
+             session_id, trace_id, conversation_id, agent_name, pid,\
+             status, tool_call_ids, event_json, process_name, user_query\
+             ) VALUES ('','llm_call',?1,?2,?3,'openai','gpt-4',1,1,2,\
+             'sess-1','trace-1','conv-1','agent-a',100,'completed','[\"\"]','{}','proc-a',NULL)",
+            params![BASE_NS - STEP_NS, BASE_NS, STEP_NS],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO genai_events (\
+             call_id, event_type, start_timestamp_ns, end_timestamp_ns, duration_ns,\
+             provider, model, input_tokens, output_tokens, total_tokens,\
+             session_id, trace_id, conversation_id, agent_name, pid,\
+             status, tool_call_ids, event_json, process_name, user_query\
+             ) VALUES ('','llm_call',?1,?2,?3,'openai','gpt-4',1,1,2,\
+             'sess-1','trace-1','conv-1','agent-a',100,'completed','[\"\",\"tc-after-empty\"]','{}','proc-a',NULL)",
+            params![BASE_NS + 6 * STEP_NS, BASE_NS + 7 * STEP_NS, STEP_NS],
+        )
+        .unwrap();
+    }
+
+    let m = store.get_tool_call_turn_indices(&["sess-1"]).unwrap();
+
+    assert!(
+        !m.contains_key(""),
+        "empty call_id / tool_call_id entries must not enter turn map"
+    );
+    assert!(m.contains_key("tc-after-empty"));
+    assert_eq!(m["tc-1"].turn_index, 1);
+    cleanup_db(&path);
+}
+
 /// The plain call-turn reader must survive the same NULL `call_id` row its
 /// sibling `get_tool_call_turn_indices` already skips (#5265): a NULL (only
 /// producible by a foreign writer) must not error the whole map, and the
