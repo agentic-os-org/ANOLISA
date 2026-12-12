@@ -18,6 +18,7 @@ pub mod service;
 pub use asc_action_types::{DecisionAction, SkillIdentity};
 pub use config::{ManagedSkillDir, SkillSecConfig};
 pub use integrity::{FileHashes, HashDiff, KeyStore, SigningIdentity, hash_tree};
+pub use ledger::central::CentralPublisher;
 pub use models::{Finding, Manifest, ScanEntry, ScanStatus, UserDecision};
 pub use service::{InitOptions, ScanOptions, SkillRoot, SkillSecService};
 

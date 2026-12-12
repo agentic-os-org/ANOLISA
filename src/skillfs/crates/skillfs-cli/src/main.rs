@@ -31,18 +31,19 @@ use skillfs_core::store::SkillStore;
 use skillfs_core::views::ViewsConfig;
 use skillfs_core::{ParseConfig, SharedSkillStore};
 use skillfs_fuse::security::{
-    ActivationMode, ActivationReloadController, ActivationWatcher, ActiveSkillResolver,
-    AuditRuntimeConfig, CliLedgerAdapter, ControlSocketConfig, ControlSocketContext,
-    ControlSocketServer, DEFAULT_NOTIFY_DEBOUNCE_MS, DEFAULT_NOTIFY_TIMEOUT_MS,
-    DEFAULT_RELOAD_INTERVAL_MS, DEFAULT_RELOAD_TIMEOUT_MS, DecisionCommand,
-    InstallerStagingController, JsonlProtocolEventWriter, JsonlSecurityEventWriter, LedgerAdapter,
-    LedgerBackingRoot, NoopProtocolEventWriter, NoopSecurityEventWriter, NotifyClient,
-    NotifyController, ProtocolEventWriter, RefreshController, ReloadMode, RuntimeDecisionOutcome,
-    RuntimeMetricsSink, RuntimeMetricsWriter, SecurityConfig, SecurityEventWriter,
-    SecurityModeConfig, SessionStatsWriter, SkillfsSessionStats, SourceDriftObserver,
-    StagingMatcher, SummaryWriteOutcome, TrustedPeerConfig, TrustedWriterConfig,
-    UnixSocketNotifyClient, bootstrap_activation, resolve_events_path,
-    resolve_events_path_outside_source, resolve_protocol_events_path, spawn_drift_watcher,
+    ActivationMode, ActivationReloadController, ActivationSource, ActivationWatcher,
+    ActiveSkillResolver, AuditRuntimeConfig, CentralStore, CliLedgerAdapter, ControlSocketConfig,
+    ControlSocketContext, ControlSocketServer, DEFAULT_NOTIFY_DEBOUNCE_MS,
+    DEFAULT_NOTIFY_TIMEOUT_MS, DEFAULT_RELOAD_INTERVAL_MS, DEFAULT_RELOAD_TIMEOUT_MS,
+    DecisionCommand, InstallerStagingController, JsonlProtocolEventWriter,
+    JsonlSecurityEventWriter, LedgerAdapter, LedgerBackingRoot, NoopProtocolEventWriter,
+    NoopSecurityEventWriter, NotifyClient, NotifyController, ProtocolEventWriter,
+    RefreshController, ReloadMode, RuntimeDecisionOutcome, RuntimeMetricsSink,
+    RuntimeMetricsWriter, SecurityConfig, SecurityEventWriter, SecurityModeConfig,
+    SessionStatsWriter, SkillfsSessionStats, SourceDriftObserver, StagingMatcher,
+    SummaryWriteOutcome, TrustedPeerConfig, TrustedWriterConfig, UnixSocketNotifyClient,
+    bootstrap_activation_with_source, resolve_events_path, resolve_events_path_outside_source,
+    resolve_protocol_events_path, spawn_drift_watcher,
 };
 use skillfs_fuse::{FuseError as FuseErr, MountConfig, MountOptions, mount_configured_observed};
 use tokio::signal;
@@ -837,9 +838,25 @@ async fn cmd_mount(
 
     // Parse activation mode: CLI flag (if present) overrides config file.
     let activation_mode = match activation_mode_raw.as_deref() {
-        Some(raw) => ActivationMode::parse(raw)
-            .ok_or_else(|| format!("invalid --activation-mode '{raw}'; allowed: off, file"))?,
+        Some(raw) => ActivationMode::parse(raw).ok_or_else(|| {
+            format!("invalid --activation-mode '{raw}'; allowed: off, file, central")
+        })?,
         None => ActivationMode::default(),
+    };
+
+    // Resolve the activation contract source once. Central mode needs the
+    // trusted store root before the mount begins so a missing HOME/XDG_DATA_HOME
+    // fails at startup instead of silently hiding every skill.
+    let activation_source = match activation_mode {
+        ActivationMode::Central => {
+            let store = CentralStore::from_env().ok_or_else(|| {
+                "--activation-mode central requires XDG_DATA_HOME or HOME to locate \
+                 the central ledger store"
+                    .to_string()
+            })?;
+            ActivationSource::Central(std::sync::Arc::new(store))
+        }
+        ActivationMode::File | ActivationMode::Off => ActivationSource::File,
     };
 
     // Parse skill layout: CLI flag overrides config file; the default is
@@ -900,20 +917,21 @@ async fn cmd_mount(
     }
 
     // Activation source validation:
-    //   --security + --decision-command           => scan -> resolve path
-    //   --security + --activation-mode file        => activation.json consumer
-    //   --security + both                          => startup error (dual source)
-    //   --activation-mode file without --security  => startup error
-    //   --security without either source           => startup error
-    if activation_mode == ActivationMode::File && !security {
-        return Err("--activation-mode file requires --security".into());
+    //   --security + --decision-command             => scan -> resolve path
+    //   --security + --activation-mode file         => activation.json consumer
+    //   --security + --activation-mode central      => central store consumer
+    //   --security + both                           => startup error (dual source)
+    //   --activation-mode file|central without --security => startup error
+    //   --security without either source            => startup error
+    if activation_mode.uses_activation_contract() && !security {
+        return Err(format!("--activation-mode {activation_mode} requires --security").into());
     }
-    if activation_mode == ActivationMode::File && parsed_decision_command.is_some() {
-        return Err(
-            "--activation-mode file and --decision-command are mutually exclusive \
-             (activation.json and scan->resolve cannot both populate the resolver)"
-                .into(),
-        );
+    if activation_mode.uses_activation_contract() && parsed_decision_command.is_some() {
+        return Err(format!(
+            "--activation-mode {activation_mode} and --decision-command are mutually exclusive \
+             (the activation contract and scan->resolve cannot both populate the resolver)"
+        )
+        .into());
     }
 
     // Control socket gates — mutual requirement first, then semantic
@@ -965,9 +983,9 @@ async fn cmd_mount(
     }
 
     if security && activation_mode == ActivationMode::Off && parsed_decision_command.is_none() {
-        return Err(
-            "--security requires --decision-command <COMMAND> or --activation-mode file".into(),
-        );
+        return Err("--security requires --decision-command <COMMAND> or \
+             --activation-mode file|central"
+            .into());
     }
 
     // Reload mode validation.
@@ -975,8 +993,10 @@ async fn cmd_mount(
         if !security {
             return Err("--activation-reload-mode poll requires --security".into());
         }
-        if activation_mode != ActivationMode::File {
-            return Err("--activation-reload-mode poll requires --activation-mode file".into());
+        if !activation_mode.uses_activation_contract() {
+            return Err(
+                "--activation-reload-mode poll requires --activation-mode file or central".into(),
+            );
         }
     }
 
@@ -993,9 +1013,9 @@ async fn cmd_mount(
         if !security {
             return Err(format!("--notify-socket {} requires --security", p.display()).into());
         }
-        if activation_mode != ActivationMode::File {
+        if !activation_mode.uses_activation_contract() {
             return Err(format!(
-                "--notify-socket {} requires --activation-mode file",
+                "--notify-socket {} requires --activation-mode file or central",
                 p.display()
             )
             .into());
@@ -1032,9 +1052,9 @@ async fn cmd_mount(
             )
             .into());
         }
-        if activation_mode != ActivationMode::File {
+        if !activation_mode.uses_activation_contract() {
             return Err(format!(
-                "--activation-events-log {} requires --activation-mode file",
+                "--activation-events-log {} requires --activation-mode file or central",
                 p.display()
             )
             .into());
@@ -1099,9 +1119,9 @@ async fn cmd_mount(
                 format!("--ledger-backing-root {} requires --security", p.display()).into(),
             );
         }
-        if activation_mode != ActivationMode::File {
+        if !activation_mode.uses_activation_contract() {
             return Err(format!(
-                "--ledger-backing-root {} requires --activation-mode file",
+                "--ledger-backing-root {} requires --activation-mode file or central",
                 p.display()
             )
             .into());
@@ -1140,9 +1160,9 @@ async fn cmd_mount(
         if !security {
             return Err(format!("--events-log {} requires --security", p.display()).into());
         }
-        if activation_mode == ActivationMode::File {
+        if activation_mode.uses_activation_contract() {
             return Err(format!(
-                "--events-log {} is not supported with --activation-mode file \
+                "--events-log {} is not supported with --activation-mode {activation_mode} \
                      (events log requires --decision-command refresh; \
                      activation event logging is a later package)",
                 p.display()
@@ -1284,7 +1304,7 @@ async fn cmd_mount(
     //     is therefore not checked here).
     // A plain agent-visible mountpoint under /tmp is NOT guarded.
     let daemon_facing_ops = security
-        && activation_mode == ActivationMode::File
+        && activation_mode.uses_activation_contract()
         && (notify_socket.is_some() || activation_events_log.is_some() || control_plane_enabled);
     if daemon_facing_ops {
         // Daemon-facing root: the backing root when set, otherwise the
@@ -1435,7 +1455,7 @@ async fn cmd_mount(
         || control_plane_enabled;
     if in_place
         && security
-        && activation_mode == ActivationMode::File
+        && activation_mode.uses_activation_contract()
         && has_daemon_ops
         && backing_root.is_none()
     {
@@ -1522,14 +1542,16 @@ async fn cmd_mount(
     // the gate inside SkillFS itself, so we deliberately do not
     // run scan/resolve on it.
     let active_resolver: Option<Arc<ActiveSkillResolver>> = if security
-        && activation_mode == ActivationMode::File
+        && activation_mode.uses_activation_contract()
     {
-        // A1: Activation File Consumer bootstrap.
+        // A1: Activation consumer bootstrap.
         //
         // When `--activation-mode file` is set, SkillFS reads
         // `<skill_dir>/.skill-meta/activation.json` for every loaded
-        // skill at startup and populates the resolver. Invalid or
-        // missing activation files map to hidden (fail-safe).
+        // skill at startup and populates the resolver. When it is
+        // `central`, it reads the schema-v2 activation contract from the
+        // central ledger store instead. Invalid or missing activation
+        // data maps to hidden (fail-safe).
         let resolver = ActiveSkillResolver::new(runtime_roots.physical_source_root())
             .with_target_root(daemon_root.clone());
         let (resolver, skill_names) = if skill_layout == Some(skillfs_fuse::SkillLayout::Hermes) {
@@ -1550,24 +1572,30 @@ async fn cmd_mount(
         info!(
             count = skill_names.len(),
             activation_mode = %activation_mode,
+            activation_source = activation_source.as_str(),
             layout = ?skill_layout,
-            "activation: loading activation files for skill mapping"
+            "activation: loading activation contract for skill mapping"
         );
-        let results = bootstrap_activation(daemon_root.as_path(), &skill_names, &resolver);
+        let results = bootstrap_activation_with_source(
+            daemon_root.as_path(),
+            &skill_names,
+            &resolver,
+            &activation_source,
+        );
         for (name, outcome) in &results {
             match outcome {
                 Ok(target) => {
                     info!(
                         skill = %name,
                         target = %target.as_label(),
-                        "activation file loaded"
+                        "activation loaded"
                     );
                 }
                 Err(e) => {
                     warn!(
                         skill = %name,
                         error = %e,
-                        "activation file invalid or missing; skill hidden (fail-safe)"
+                        "activation invalid or missing; skill hidden (fail-safe)"
                     );
                 }
             }
@@ -1727,18 +1755,19 @@ async fn cmd_mount(
     // A3: Activation reload controller bootstrap.
     //
     // Built before the notify controller so it can be injected.
-    // Only constructed when --security --activation-mode file
+    // Only constructed when --security --activation-mode file|central
     // --activation-reload-mode poll and an active resolver exists.
     let reload_controller: Option<Arc<ActivationReloadController>> =
         if reload_mode == ReloadMode::Poll && active_resolver.is_some() {
             let resolver_for_reload = active_resolver
                 .clone()
                 .expect("active_resolver presence checked above");
-            let ctrl = Arc::new(ActivationReloadController::new(
+            let ctrl = Arc::new(ActivationReloadController::new_with_source(
                 daemon_root.clone(),
                 resolver_for_reload,
                 std::time::Duration::from_millis(reload_interval_ms),
                 std::time::Duration::from_millis(reload_timeout_ms),
+                activation_source.clone(),
             ));
             info!(
                 reload_mode = %reload_mode,
@@ -2132,10 +2161,10 @@ async fn cmd_mount(
 
     // A4: capture reconcile inputs before notify_controller is moved into
     // MountConfig. Reconcile fires once after mount startup when
-    // --security --activation-mode file and a notify controller exists.
+    // --security --activation-mode file|central and a notify controller exists.
     let reconcile_notify = notify_controller.clone();
     let reconcile_skill_names: Option<Vec<String>> =
-        if activation_mode == ActivationMode::File && notify_controller.is_some() {
+        if activation_mode.uses_activation_contract() && notify_controller.is_some() {
             let names: Vec<String> = if skill_layout == Some(skillfs_fuse::SkillLayout::Hermes) {
                 skillfs_fuse::security::enumerate_hermes_skill_ids(&daemon_root)
             } else {

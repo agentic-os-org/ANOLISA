@@ -155,6 +155,27 @@ the following defaults; a malformed or unsafe file fails startup.
 }
 ```
 
+Central publication is off by default; the embedded `.skill-meta` Ledger stays authoritative.
+An administrator enables a central store explicitly:
+
+```json
+{
+  "ledger": {
+    "mode": "central",
+    "storeDir": "/var/lib/agent-sec/skill-ledger/store"
+  }
+}
+```
+
+`storeDir` must be absolute and must not nest with `stateDir`; `mode` `central` without a
+`storeDir`, or a `storeDir` with `mode` `embedded`, fails startup. After each trust change the
+daemon publishes the verified effective version to `skills/<skillId>/identity.json`, including
+the generation contract, activation and snapshots consumed by SkillFS central activation mode. Identity is
+written last, so an interrupted or concurrent publication keeps the previous committed generation
+effective. The embedded data is unchanged, and a publication failure appears as an `error` in that
+result's `activation.central` without affecting the embedded outcome. Disabling the central
+configuration stops publication and leaves existing central data in place for rollback review.
+
 Default directories are enabled even when an existing configuration omits
 `enableDefaultSkillDirs`. The daemon authorizes these locations at startup:
 

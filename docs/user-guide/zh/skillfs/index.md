@@ -810,6 +810,28 @@ skillfs mount /path/to/skills /path/to/skills \
 当 daemon 使用 `PrivateTmp=true` 运行时，避免把集成路径放在 `/tmp` 或
 `/var/tmp`；这些路径对 daemon 不可见，并会被启动校验拒绝。
 
+### Activation Central Mode
+
+当 agent-sec-core V2 daemon 配置 `[ledger] mode = "central"` 并发布到默认 central
+store 位置时，改用 central activation mode：
+
+```bash
+skillfs mount /path/to/skills /mnt/skillfs \
+  --foreground \
+  --security \
+  --activation-mode central \
+  --activation-events-log /var/log/skillfs/activation-events.jsonl \
+  --activation-reload-mode poll
+```
+
+SkillFS 从 central store（`$XDG_DATA_HOME/agent-sec/skill-ledger/store/`，未设置时回退
+`~/.local/share/...`）读取 schema-v2 activation contract：bootstrap、poll reload 和
+convergence watcher 都只访问 `skills/<id>/generations/<g>/activation.json`，并在可信
+store 根下按 no-follow 语义解析 `snapshots/<versionId>`。以下情况一律 fail-safe
+hidden：contract 为 schema-v1、skillId/generation 身份不匹配、路径越界或出现符号链接。
+central mode 缺少 `XDG_DATA_HOME`/`HOME` 时在启动阶段报错，而不是静默隐藏全部 Skill。
+control socket 仍只支持 `--activation-mode file`，因为它写入逐 Skill 文件。
+
 ### Control Socket
 
 可信 control socket 是生产环境推荐的 activation 写入路径，也承载只读的
@@ -1022,7 +1044,7 @@ mount-session summary 仍共享同一个文件。
 | `--security-mode` | 要求 source 和 mountpoint 是同一路径 |
 | `--skill-layout <MODE>` | `auto`（默认，按 source-root marker 探测 Hermes）、`flat` 或 `hermes`；`hermes` 与 `--decision-command` 互斥 |
 | `--security` | 启用安全集成 |
-| `--activation-mode file` | 消费 activation JSON/xattr 状态 |
+| `--activation-mode file\|central` | 消费 activation 状态：`file` 读取 JSON/xattr，`central` 读取 central store 的 v2 contract |
 | `--activation-reload-mode poll` | notify trigger 后 poll activation |
 | `--notify-socket <PATH>` | 向外部 daemon 发送 mutation event |
 | `--notify-auth-key-file <PATH>` | 使用 owner-only 共享 key file 双向认证 notify 连接 |

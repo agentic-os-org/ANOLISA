@@ -4,6 +4,7 @@ pub use commands::InitOptions;
 pub(crate) use commands::{batch, require_batch_roots, with_key};
 
 use crate::ledger::Ledger;
+use crate::ledger::central::CentralPublisher;
 use crate::ledger::content::Content;
 use crate::ledger::storage::{Directory, EntryIdentity, MAX_RECORD_BYTES, missing, set_owner};
 use crate::scanner::{ScanTree, ScannerRegistry, requested_names, scan_entry};
@@ -212,6 +213,7 @@ pub struct ScanOptions {
 pub struct SkillSecService {
     pub(crate) config: Mutex<SkillSecConfig>,
     config_path: Option<PathBuf>,
+    central: Option<CentralPublisher>,
     pub(crate) registry: ScannerRegistry,
     key_initialization: Mutex<()>,
     pub(crate) active_requests: std::sync::atomic::AtomicUsize,
@@ -233,6 +235,7 @@ impl SkillSecService {
         Ok(Self {
             config: Mutex::new(config),
             config_path: None,
+            central: None,
             registry,
             key_initialization: Mutex::new(()),
             active_requests: std::sync::atomic::AtomicUsize::new(0),
@@ -272,6 +275,18 @@ impl SkillSecService {
         SkillIdentity::new(&path)?;
         self.config_path = Some(path);
         Ok(self)
+    }
+
+    /// Enables administrator-configured central publication; the embedded Ledger
+    /// stays authoritative and failures surface in each activation result.
+    #[must_use]
+    pub fn with_central_store(mut self, publisher: CentralPublisher) -> Self {
+        self.central = Some(publisher);
+        self
+    }
+
+    pub(crate) fn central_store(&self) -> Option<&CentralPublisher> {
+        self.central.as_ref()
     }
 
     pub(crate) fn config(&self) -> Result<SkillSecConfig, SkillSecError> {
@@ -329,7 +344,14 @@ impl SkillSecService {
             if to_run.is_empty() {
                 content.unchanged(directory, &original, deadline)?;
                 let mut result = self.noop(root, &manifest, requested, deadline);
-                result["activation"] = refresh_locked(&ledger, directory, key, root, deadline);
+                result["activation"] = refresh_locked(
+                    self.central_store(),
+                    &ledger,
+                    directory,
+                    key,
+                    root,
+                    deadline,
+                );
                 return Ok(result);
             }
             let (staging_dir, tree) =
@@ -343,7 +365,14 @@ impl SkillSecService {
                 }
                 content.unchanged(directory, &original, deadline)?;
                 let mut result = self.noop(root, &manifest, &to_run, deadline);
-                result["activation"] = refresh_locked(&ledger, directory, key, root, deadline);
+                result["activation"] = refresh_locked(
+                    self.central_store(),
+                    &ledger,
+                    directory,
+                    key,
+                    root,
+                    deadline,
+                );
                 return Ok(result);
             }
             canonicalize_entries(&mut entries, staging_dir.path(), root)?;
@@ -362,7 +391,14 @@ impl SkillSecService {
             self.remember(root, &mut result, deadline);
             result["skippedScanners"] = json!(skipped);
             recovery_event(&mut result, state, "scan", &manifest, &scanners_run);
-            result["activation"] = refresh_locked(&ledger, directory, key, root, deadline);
+            result["activation"] = refresh_locked(
+                self.central_store(),
+                &ledger,
+                directory,
+                key,
+                root,
+                deadline,
+            );
             Ok(result)
         })
     }
@@ -407,7 +443,14 @@ impl SkillSecService {
             }
             self.remember(root, &mut result, deadline);
             recovery_event(&mut result, state, "certify", &manifest, &scanners_run);
-            result["activation"] = refresh_locked(&ledger, directory, key, root, deadline);
+            result["activation"] = refresh_locked(
+                self.central_store(),
+                &ledger,
+                directory,
+                key,
+                root,
+                deadline,
+            );
             Ok(result)
         })?;
         Ok(with_key(result, &key_status))

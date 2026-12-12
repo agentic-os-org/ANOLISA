@@ -921,6 +921,31 @@ Avoid `/tmp` and `/var/tmp` for daemon integration paths when the daemon runs
 with `PrivateTmp=true`; those paths are invisible to the daemon and rejected by
 startup validation.
 
+### Activation Central Mode
+
+When the agent-sec-core V2 daemon is configured with `[ledger] mode = "central"`
+and publishes to the default central store location, mount with central
+activation mode:
+
+```bash
+skillfs mount /path/to/skills /mnt/skillfs \
+  --foreground \
+  --security \
+  --activation-mode central \
+  --activation-events-log /var/log/skillfs/activation-events.jsonl \
+  --activation-reload-mode poll
+```
+
+SkillFS reads the schema-v2 activation contract from the central store
+(`$XDG_DATA_HOME/agent-sec/skill-ledger/store/`, falling back to
+`~/.local/share/...`). Bootstrap, poll reload, and the convergence watcher all
+read `skills/<id>/generations/<g>/activation.json` and resolve
+`snapshots/<versionId>` beneath the trusted store root with no-follow semantics.
+A schema-v1 contract, mismatch between skillId/generation identity, path escape,
+or symlink fails safe to hidden. Missing `XDG_DATA_HOME`/`HOME` is a startup
+error rather than silently hiding every Skill. The control socket remains
+`--activation-mode file` only because it writes per-Skill files.
+
 ### Control Socket
 
 The trusted control socket is the preferred production path for activation
@@ -1169,7 +1194,7 @@ shares the same file for compatibility.
 | `--security-mode` | Require source and mountpoint to be the same path |
 | `--skill-layout <MODE>` | `auto` (default, detect Hermes from source-root markers), `flat`, or `hermes`; `hermes` is incompatible with `--decision-command` |
 | `--security` | Enable security integration |
-| `--activation-mode file` | Consume activation JSON/xattr state |
+| `--activation-mode file\|central` | Consume activation state: `file` reads JSON/xattr, `central` reads the central store v2 contract |
 | `--activation-reload-mode poll` | Poll activation after notify triggers |
 | `--notify-socket <PATH>` | Send mutation events to an external daemon |
 | `--notify-auth-key-file <PATH>` | Mutually authenticate notify connections with an owner-only shared key file |

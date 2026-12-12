@@ -93,11 +93,13 @@
 
 pub mod activation;
 pub mod activation_reload;
+pub mod activation_source;
 pub mod activation_watcher;
 pub mod active;
 pub mod audit;
 pub(crate) mod auth;
 pub mod backing_root;
+pub mod central;
 pub mod config;
 pub mod control_socket;
 pub mod drift;
@@ -133,6 +135,7 @@ pub use activation_reload::{
     ActivationFreshness, ActivationReloadController, DEFAULT_RELOAD_INTERVAL_MS,
     DEFAULT_RELOAD_TIMEOUT_MS, ReloadMode, ReloadOutcome,
 };
+pub use activation_source::{ActivationSource, bootstrap_activation_with_source};
 pub use activation_watcher::{ActivationWatcher, DEFAULT_WATCHER_INTERVAL_MS, WatcherRegistrar};
 pub use active::{ActiveMappingError, ActiveResolverError, ActiveSkillResolver, ActiveTarget};
 pub use audit::{
@@ -140,6 +143,10 @@ pub use audit::{
     JsonlFileAuditSink, event_action_str, event_kind_str, event_to_json, serialize_event_jsonl,
 };
 pub use backing_root::{BackingRootError, LedgerBackingRoot};
+pub use central::{
+    CENTRAL_ACTIVATION_SCHEMA_VERSION, CentralStore, canonical_skill_path, central_store_root,
+    derive_skill_id,
+};
 pub use config::{ConfigError, SecurityConfig};
 pub use control_socket::{
     CONTROL_SCHEMA_VERSION, ControlError, ControlRequest, ControlResponse, ControlSocketConfig,

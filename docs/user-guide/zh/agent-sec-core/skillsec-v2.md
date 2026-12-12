@@ -140,6 +140,24 @@ daemon 读取 root 所有的 `/etc/agent-sec/skillsec.json`；`--skillsec-config
 }
 ```
 
+中央发布默认关闭，embedded `.skill-meta` 账本始终是权威来源。管理员可显式启用中央存储：
+
+```json
+{
+  "ledger": {
+    "mode": "central",
+    "storeDir": "/var/lib/agent-sec/skill-ledger/store"
+  }
+}
+```
+
+`storeDir` 必须为绝对路径，且不得与 `stateDir` 相互嵌套；`mode` 为 `central` 却缺少
+`storeDir`，或设置了 `storeDir` 而 `mode` 为 `embedded`，都会导致启动失败。每次信任变化后，
+daemon 会把已验证的生效版本发布到 `skills/<skillId>/identity.json`，包括生成代际契约、
+生效记录和快照，供 SkillFS 的 central activation mode 使用。身份文件最后写入，因此发布中断或并发时保持
+上一次已提交的代际生效。embedded 数据保持不变；发布失败记录在该结果 `activation.central`
+的 `error` 中，不影响 embedded 结果。关闭中央配置即停止发布，已有中央数据保留以便核对回滚。
+
 默认目录自动启用，旧配置未填写 `enableDefaultSkillDirs` 时也默认开启。daemon 启动时授权：
 
 | 位置 | 发现范围 |

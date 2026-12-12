@@ -250,7 +250,7 @@ impl WatcherInner {
 
         for name in &skills {
             let skill_dir = self.reload_controller.skill_dir(name);
-            let current = ActivationFreshness::snapshot(&skill_dir);
+            let current = self.reload_controller.freshness(&skill_dir);
             let needs_reload = {
                 let baselines = self.baselines.lock();
                 match baselines.get(name) {

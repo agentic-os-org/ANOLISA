@@ -272,7 +272,7 @@ impl SecurityConfig {
                 return Err(ConfigError::InvalidValue {
                     field: "activation.mode",
                     value: value.to_string(),
-                    allowed: "off, file",
+                    allowed: "off, file, central",
                 });
             }
         }
