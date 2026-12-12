@@ -10,7 +10,17 @@ from .model import ReportError, Row, count, digest, number, read_json
 
 def latency(value, scale=1):
     value = number(value)
-    return [value * scale] if value is not None and value >= 0 else []
+    if value is None or value < 0:
+        return []
+    milliseconds = number(value * scale)
+    return [milliseconds] if milliseconds is not None else []
+
+
+def source_rate(value, notes):
+    rate = number(value)
+    if rate is None and type(value) in (int, float):
+        notes.append("源节省率超出可表示范围，按未测处理")
+    return rate
 
 
 def facts(value):
@@ -58,7 +68,7 @@ def aggregate_row(layer, side, category, values, mode="unknown", tokenizer="unkn
         evidence_kind="aggregate",
     )
     row.source_aggregate = {
-        "rate": number(values.get("compression_mean")),
+        "rate": source_rate(values.get("compression_mean"), row.notes),
         "n": count(values.get("n")),
         "facts": facts([values.get("retention_passed"), values.get("retention_total")]),
     }
@@ -76,7 +86,7 @@ def legacy_l1(doc):
         if not isinstance(values, dict):
             raise ReportError("L1 legacy canonical 必须是对象")
         row = aggregate_row("l1", "tokenless", category, {}, "legacy-estimate", "bytes/4")
-        value = number(values.get("savings_pct"))
+        value = source_rate(values.get("savings_pct"), row.notes)
         if value is not None and value > 100:
             raise ReportError("L1 源汇总节省率不能大于 100%")
         row.source_aggregate["rate"] = value / 100 if value is not None else None
@@ -336,7 +346,8 @@ def l3(path):
             ),
         ]
         for side, variant, rate_key, time_key, fact_key in candidates:
-            rate = number(raw.get(rate_key))
+            notes = []
+            rate = source_rate(raw.get(rate_key), notes)
             if rate is not None and rate > 1:
                 raise ReportError(f"L3 行 {index} 的 {rate_key} 大于 100%，会生成负 Token 数")
             after = round(before * (1 - rate)) if before is not None and rate is not None else None
@@ -362,6 +373,7 @@ def l3(path):
                 else " + ".join(raw.get("headroom_strategies") or []),
                 latency_ms=latency(raw.get(time_key)),
                 facts=facts(raw.get(fact_key)),
+                notes=notes,
             )
             row.source_run = source_run
             row.notes.append("处理后 Token 由原报告比例还原；不是新增实测")
