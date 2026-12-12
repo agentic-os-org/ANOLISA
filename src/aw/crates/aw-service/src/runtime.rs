@@ -297,7 +297,7 @@ impl Runtime {
         let provider_identity = self.provider_identity(&instance_id, &instances)?;
         let lifecycle = value["name"]
             .as_str()
-            .is_some_and(aw_adapter::callback::lifecycle);
+            .is_some_and(aw_adapter::callback::uses_receipt);
         let mut invocation_protocol = if native_input.is_none() {
             if lifecycle {
                 return Err(rejected("native_lifecycle_callback_required"));

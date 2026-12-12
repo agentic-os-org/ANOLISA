@@ -195,6 +195,12 @@ impl Runtime {
     ) -> Result<Value> {
         let name = &value["name"];
         let mut metadata = json!({"name":name, "session_id":value["session_id"]});
+        if *name == "model.before_request" {
+            metadata["model_request"] = value["model_request"].clone();
+            if let Some(turn) = value.get("turn_id") {
+                metadata["turn_id"] = turn.clone();
+            }
+        }
         if *name == "turn.stop" {
             metadata["turn_id"] = value["turn_id"].clone();
             if let Some(attempt) = value["native"].get("attempt_id") {
@@ -204,7 +210,7 @@ impl Runtime {
         if let Some(epoch) = value["native"].get("session_epoch") {
             metadata["session_epoch"] = epoch.clone();
         }
-        if *name != "session.start" {
+        if matches!(name.as_str(), Some("session.end" | "turn.stop")) {
             metadata["reason"] = value["native"]["reason"].clone();
         }
         let owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;

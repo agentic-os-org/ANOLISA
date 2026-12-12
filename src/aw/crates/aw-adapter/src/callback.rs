@@ -41,6 +41,11 @@ pub fn lifecycle(event: &str) -> bool {
     matches!(event, "session.start" | "turn.stop" | "session.end")
 }
 
+/// These callbacks use durable receipts independent of the tool invocation ledger.
+pub fn uses_receipt(event: &str) -> bool {
+    lifecycle(event) || event == "model.before_request"
+}
+
 /// Normalize the callback and its optional completion frame without service state.
 pub fn normalize(
     adapter: &dyn Adapter,
@@ -331,10 +336,10 @@ pub fn response(
         {
             return Ok(withheld_result());
         }
-        if lifecycle(event) && provider_fault && output["failure_action"] == on_error {
+        if uses_receipt(event) && provider_fault && output["failure_action"] == on_error {
             writeln!(
                 diagnostics,
-                "AW lifecycle check failed; see the instance audit"
+                "AW {event} check failed; see the instance audit"
             )?;
             return Ok(adapter.reply(on_error == "block"));
         }
@@ -526,6 +531,7 @@ pub fn response(
                 | "input.submit"
                 | "tool.before"
                 | "security.violation"
+                | "model.before_request"
                 | "turn.stop"
         ) {
             return Err("block requires an admitted blocking event".into());

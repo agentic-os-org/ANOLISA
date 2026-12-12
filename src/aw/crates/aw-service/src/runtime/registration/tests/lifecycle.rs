@@ -162,6 +162,7 @@ fn lifecycle_scope(provider: Value, events: Value) -> (Fixture, RegistrationHand
         "adapter":"sdk","version":"aw-hook-source/v1","entrypoint":"application",
         "events":{"session.start":["observe"],"turn.stop":["observe","block"],"session.end":["observe"]}
     });
+    registration["capabilities"]["events"]["model.before_request"] = json!(["observe", "block"]);
     let ready = f
         .call(serde_json::from_value(registration).unwrap())
         .unwrap();
@@ -178,6 +179,52 @@ fn lifecycle_scope(provider: Value, events: Value) -> (Fixture, RegistrationHand
     f.runtime.acknowledge_scope(&id, deadline()).unwrap();
     f.runtime.enable_invocations(&id).unwrap();
     (f, h, id)
+}
+
+#[test]
+fn model_attempts_share_steps_but_never_replay_a_decision() {
+    let (f, h, id) = lifecycle_scope(
+        json!({
+            "transport":{"type":"stdio","location":"agent","argv":["/usr/bin/python3","-c",
+                "import json, sys\ne = json.load(sys.stdin)\nassert e['native'] == {}\nprint(json.dumps(e['model_request']['model'] == 'denied'))"]},
+            "timeout_ms":3000,"max_output_bytes":32
+        }),
+        json!({"model.before_request":{"enabled":true,"steps":[
+            {"id":"check","provider":"gate","effects":["block"],"on_error":"block"},
+            {"id":"record","provider":"gate","effects":["observe"],"on_error":"report"}
+        ]}}),
+    );
+    let invoke = |step: &str, native: &Value| {
+        f.runtime.sdk_callback(
+            &id,
+            "model.before_request",
+            step,
+            native.clone(),
+            false,
+            Instant::now() + Duration::from_secs(5),
+            None,
+        )
+    };
+    let mut native = json!({"api_version":"aw-hook-source/v1","event":"model.before_request",
+        "session_id":"one","model_request":{"request_id":"request","attempt":1,"api":"responses",
+        "model":"allowed","body_sha256":"a".repeat(64)}});
+    let mut invalid = native.clone();
+    invalid["model_request"]["messages"] = json!([]);
+    assert!(invoke("check", &invalid).is_err());
+    assert_eq!(invoke("check", &native).unwrap()["code"], 0);
+    let mut changed = native.clone();
+    changed["model_request"]["body_sha256"] = json!("b".repeat(64));
+    assert!(invoke("record", &changed).is_err());
+    assert_eq!(invoke("record", &native).unwrap()["code"], 0);
+    assert!(invoke("check", &native).is_err());
+    native["model_request"]["attempt"] = json!(2);
+    native["model_request"]["model"] = json!("denied");
+    assert_eq!(invoke("check", &native).unwrap()["code"], 2);
+    assert!(invoke("record", &native).is_err());
+    native["session_id"] = json!("two");
+    native["turn_id"] = json!("turn");
+    assert_eq!(invoke("check", &native).unwrap()["code"], 2);
+    f.call(RegistrationCommand::Release { handle: h }).unwrap();
 }
 
 #[test]

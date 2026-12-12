@@ -16,6 +16,7 @@ pub const SDK_EVENTS: &[(&str, &[&str])] = &[
     ("session.start", &["observe"]),
     ("turn.stop", &["observe", "block"]),
     ("session.end", &["observe"]),
+    ("model.before_request", &["observe", "block"]),
     ("input.submit", &["observe", "block"]),
     ("tool.before", &["observe", "block", "replace_input"]),
     ("tool.after", &["observe", "replace_result"]),
