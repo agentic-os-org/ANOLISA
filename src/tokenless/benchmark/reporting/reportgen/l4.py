@@ -32,7 +32,7 @@ def selected_ids(arm):
 
 def read_predictions(path):
     if not path.is_file():
-        return {}, None
+        return set(), None
     try:
         raw = path.read_bytes()
         doc = json.loads(raw)
@@ -40,20 +40,28 @@ def read_predictions(path):
         raise ReportError("L4 predictions 无法读取或解析") from error
     if not isinstance(doc, (dict, list)):
         raise ReportError("L4 predictions 必须是对象或数组")
-    return doc, hashlib.sha256(raw).hexdigest()
+    # 这里只核对提交身份，空补丁的判定交给官方评分。
+    submitted = set()
+    for key, record in doc.items() if isinstance(doc, dict) else enumerate(doc):
+        if not isinstance(record, dict):
+            raise ReportError("L4 predictions 记录必须是对象")
+        iid = key if isinstance(doc, dict) else record.get("instance_id")
+        if not isinstance(iid, str) or not iid.strip() or iid in submitted:
+            raise ReportError("L4 predictions 任务 ID 缺失、重复或格式错误")
+        submitted.add(iid)
+    return submitted, hashlib.sha256(raw).hexdigest()
 
 
-def verified_score(root, repeat, arm, selected, predictions_hash=None):
+def verified_score(root, repeat, arm, selected, submitted, predictions_hash):
     evaluation = root / "eval" / f"repeat-{repeat}-arm-{arm.name.split('-', 1)[1]}"
     marker = evaluation / ".eval-complete"
-    predictions = arm / "run" / "preds.json"
-    if not marker.is_file() or not predictions.is_file():
+    if not marker.is_file() or predictions_hash is None:
         return None
     completed = marker.read_text(encoding="utf-8").split()
     if (
         len(completed) != 2
         or not re.fullmatch(r"[A-Za-z0-9_-]+", completed[1])
-        or completed[0] != (predictions_hash or read_predictions(predictions)[1])
+        or completed[0] != predictions_hash
     ):
         return None
     matches = list((evaluation / "evaluate").glob(f"*.{completed[1]}.json"))
@@ -69,6 +77,8 @@ def verified_score(root, repeat, arm, selected, predictions_hash=None):
         or not set(resolved) <= selected
     ):
         raise ReportError("L4 评分任务与选定任务集不一致")
+    if not set(resolved) <= submitted:
+        raise ReportError("L4 评分将未提交预测的任务标记为已解决")
     return sorted(resolved)
 
 
@@ -159,10 +169,12 @@ def load(path, input_index=1):
                 side = "baseline" if letter == "a" else "tokenless" if letter == "b" else "headroom"
                 selected, finished = selected_ids(arm)
                 preds = arm / "run" / "preds.json"
-                prediction_doc, predictions_hash = read_predictions(preds)
-                resolved_ids = verified_score(root, repeat, arm, selected, predictions_hash)
+                submitted_ids, predictions_hash = read_predictions(preds)
+                resolved_ids = verified_score(
+                    root, repeat, arm, selected, submitted_ids, predictions_hash
+                )
                 resolved = len(resolved_ids) if resolved_ids is not None else None
-                submitted = len(prediction_doc) if preds.is_file() or finished else None
+                submitted = len(submitted_ids) if predictions_hash is not None or finished else None
                 no_predictions = finished and submitted == 0
                 if resolved is None and no_predictions and selected is not None:
                     resolved = 0

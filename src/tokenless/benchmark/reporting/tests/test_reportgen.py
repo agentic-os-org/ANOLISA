@@ -1008,6 +1008,46 @@ def test_l4_reports_distinguish_unpaired_tool_results(tmp_path, capture, display
         assert f"| 模型测题未运行 | {display} |" in text
 
 
+@pytest.mark.parametrize("as_list", [False, True])
+@pytest.mark.parametrize("resolved", [["timeout"], ["fixture", "timeout"]])
+def test_l4_rejects_resolution_without_a_prediction(tmp_path, as_list, resolved):
+    from reportgen.l4 import load
+
+    root = data(tmp_path)["l4"]
+    arm = root / "out" / "repeat-1" / "arm-b"
+    patch = {"instance_id": "fixture", "model_patch": "fixture patch"}
+    doc = [patch] if as_list else {"fixture": patch}
+    save(arm / "run" / "preds.json", doc)
+    score_l4_snapshot(root, resolved)
+
+    with pytest.raises(ReportError, match="未提交"):
+        load(root)
+
+    score_l4_snapshot(root, ["fixture"])
+    assert load(root)[0].task["resolved"] == 1
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        {"predictions": [{"instance_id": "fixture"}]},
+        [{"model_patch": "patch"}],
+        [{"instance_id": "fixture"}, None],
+        [{"instance_id": " "}],
+        [{"instance_id": "fixture"}, {"instance_id": "fixture"}],
+    ],
+)
+def test_l4_rejects_invalid_prediction_identities_even_without_resolutions(tmp_path, doc):
+    from reportgen.l4 import load
+
+    root = data(tmp_path)["l4"]
+    save(root / "out/repeat-1/arm-b/run/preds.json", doc)
+    score_l4_snapshot(root, [])
+
+    with pytest.raises(ReportError, match="L4 predictions"):
+        load(root)
+
+
 def test_l4_scoring_binds_to_current_predictions_and_keeps_timeout(tmp_path):
     inputs = data(tmp_path)
     root = inputs["l4"]
