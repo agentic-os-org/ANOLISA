@@ -151,6 +151,34 @@ check('missing native binary preserves the previous launcher', (fixture) => {
   assert.equal(readlinkSync(fixture.launcher), fixture.oldTarget);
 });
 
+for (const kind of ['directory', 'symlink to a directory']) {
+  check(`reject a native ${kind} without replacing the launcher`, (fixture) => {
+    const directory = kind === 'directory'
+      ? fixture.native
+      : join(fixture.root, 'not-a-binary');
+    mkdirSync(directory, { mode: 0o700 });
+    if (directory !== fixture.native) {
+      symlinkSync(directory, fixture.native);
+    }
+    const mode = lstatSync(directory).mode;
+    mkdirSync(dirname(fixture.launcher));
+    symlinkSync(fixture.oldTarget, fixture.launcher);
+
+    const result = install(fixture);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /not a regular file/);
+    assert.equal(readlinkSync(fixture.launcher), fixture.oldTarget);
+    assert.equal(lstatSync(directory).mode, mode);
+  });
+}
+
+check('install a native symlink to a regular file', (fixture) => {
+  const file = join(dirname(fixture.native), 'real-anolisa');
+  writeFileSync(file, nativeContent);
+  symlinkSync(file, fixture.native);
+  assertInstalled(fixture, install(fixture));
+});
+
 check('launcher survives moving the installation tree', (fixture) => {
   writeFileSync(fixture.native, nativeContent);
   assertInstalled(fixture, install(fixture));
