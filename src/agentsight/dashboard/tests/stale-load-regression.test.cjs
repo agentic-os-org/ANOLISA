@@ -134,7 +134,7 @@ test('security-observability: overview, events, and sessions loaders drop stale 
     source,
     'eventDetailRequestIdRef',
     [
-      'const response = await fetchSecurityEvent(eventId);',
+      'const response = await fetchSecurityEvent(eventId',
       'if (requestId !== eventDetailRequestIdRef.current) return;',
       'setEventDetail(response);',
     ],

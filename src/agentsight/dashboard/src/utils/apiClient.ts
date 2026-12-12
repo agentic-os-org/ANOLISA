@@ -1776,19 +1776,23 @@ function buildQuery(params?: object): string {
   return qs ? `?${qs}` : '';
 }
 
-export async function securityFetch<T>(url: string): Promise<SecurityApiResponse<T>> {
-  return fetchSecurityApi<T>(url, false);
+export async function securityFetch<T>(url: string, signal?: AbortSignal): Promise<SecurityApiResponse<T>> {
+  return fetchSecurityApi<T>(url, false, signal);
 }
 
-async function auditFetch<T>(url: string): Promise<SecurityApiResponse<T>> {
-  return fetchSecurityApi<T>(url, true);
+async function auditFetch<T>(url: string, signal?: AbortSignal): Promise<SecurityApiResponse<T>> {
+  return fetchSecurityApi<T>(url, true, signal);
 }
 
 async function fetchSecurityApi<T>(
   url: string,
   rejectHttpErrorBeforeState: boolean,
+  signal?: AbortSignal,
 ): Promise<SecurityApiResponse<T>> {
-  const res = await fetch(url, { credentials: 'same-origin' });
+  const init: RequestInit = signal === undefined
+    ? { credentials: 'same-origin' }
+    : { credentials: 'same-origin', signal };
+  const res = await fetch(url, init);
   if (res.status === 401) {
     window.location.hash = '#/login';
     throw new Error('Authentication required');
@@ -1848,62 +1852,77 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-export async function fetchSecurityStatus(): Promise<SecurityApiResponse<SecurityStatusData>> {
-  return securityFetch<SecurityStatusData>(`${API_BASE}/api/security/status`);
+export async function fetchSecurityStatus(
+  signal?: AbortSignal,
+): Promise<SecurityApiResponse<SecurityStatusData>> {
+  return securityFetch<SecurityStatusData>(`${API_BASE}/api/security/status`, signal);
 }
 
 export async function fetchSecuritySummary(
   params?: SecurityTimeRangeParams & { latest_limit?: number },
+  signal?: AbortSignal,
 ): Promise<SecurityApiResponse<SecuritySummary>> {
   return securityFetch<SecuritySummary>(
-    `${API_BASE}/api/security/summary${buildQuery(params)}`
+    `${API_BASE}/api/security/summary${buildQuery(params)}`,
+    signal,
   );
 }
 
 export async function fetchSecurityEvents(
   params?: SecurityEventListParams,
+  signal?: AbortSignal,
 ): Promise<SecurityApiResponse<SecurityPaginated<SecurityEventRecord>>> {
   return securityFetch<SecurityPaginated<SecurityEventRecord>>(
-    `${API_BASE}/api/security/events${buildQuery(params)}`
+    `${API_BASE}/api/security/events${buildQuery(params)}`,
+    signal,
   );
 }
 
 export async function fetchSecurityEvent(
   eventId: string,
+  signal?: AbortSignal,
 ): Promise<SecurityApiResponse<SecurityEventDetailResponse>> {
   return securityFetch<SecurityEventDetailResponse>(
-    `${API_BASE}/api/security/events/${encodeURIComponent(eventId)}`
+    `${API_BASE}/api/security/events/${encodeURIComponent(eventId)}`,
+    signal,
   );
 }
 
 export async function fetchSecurityCountBy(
   groupBy: string,
   params?: SecurityCountByParams,
+  signal?: AbortSignal,
 ): Promise<SecurityApiResponse<SecurityCountByResponse>> {
   return securityFetch<SecurityCountByResponse>(
-    `${API_BASE}/api/security/events/count-by${buildQuery({ ...params, group_by: groupBy })}`
+    `${API_BASE}/api/security/events/count-by${buildQuery({ ...params, group_by: groupBy })}`,
+    signal,
   );
 }
 
 export async function fetchSecuritySessions(
   params?: SecuritySessionListParams,
+  signal?: AbortSignal,
 ): Promise<SecurityApiResponse<SecurityPaginated<SecuritySessionSummary>>> {
   return securityFetch<SecurityPaginated<SecuritySessionSummary>>(
-    `${API_BASE}/api/security/observability/sessions${buildQuery(params)}`
+    `${API_BASE}/api/security/observability/sessions${buildQuery(params)}`,
+    signal,
   );
 }
 
 export async function fetchSecurityRuns(
   sessionId: string,
   params?: SecurityRunListParams,
+  signal?: AbortSignal,
 ): Promise<SecurityApiResponse<SecurityPaginated<SecurityRunSummary>>> {
   return securityFetch<SecurityPaginated<SecurityRunSummary>>(
-    `${API_BASE}/api/security/observability/sessions/${encodeURIComponent(sessionId)}/runs${buildQuery(params)}`
+    `${API_BASE}/api/security/observability/sessions/${encodeURIComponent(sessionId)}/runs${buildQuery(params)}`,
+    signal,
   );
 }
 
 export async function fetchSecurityTimeline(
   params: SecurityTimelineParams,
+  signal?: AbortSignal,
 ): Promise<SecurityApiResponse<SecurityTimelineResponse>> {
   const { session_id, run_id, ...queryParams } = params;
   return securityFetch<SecurityTimelineResponse>(
@@ -1911,7 +1930,8 @@ export async function fetchSecurityTimeline(
       ...queryParams,
       session_id,
       run_id,
-    })}`
+    })}`,
+    signal,
   );
 }
 
