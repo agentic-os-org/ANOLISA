@@ -323,12 +323,15 @@ failed item 导致 `success=false, exit_code=1`，但 `error_type` 为空，因�
   ],
   "language": "bash",
   "engine_version": "...",
-  "elapsed_ms": 1
+  "elapsed_ms": 1,
+  "extraction_incomplete": false
 }
 ```
 
 verdict 值域严格为 `pass/warn/deny/error`；finding severity 只为 `warn/deny`。built-in
 regex rules 当前可能只产生 pass/warn，但 deny 是 custom/LLM rule 的合法值，不能删除。
+`extraction_incomplete` 仅在 Bash 输入的内联载荷提取遇到无法完整解析的尾部时为
+`true`；此时此前已完成的载荷仍参与扫描并产出 findings，错误结果固定为 `false`。
 
 regex 模式扫描 Python 时，除 Python 规则外，还从 `os.system`、`os.popen` 以及受支持的
 `subprocess` 执行 API 中提取在第一个参数位置通过位置参数或对应关键字参数传入的直接
@@ -339,8 +342,17 @@ regex 模式扫描 Python 时，除 Python 规则外，还从 `os.system`、`os.
 列表、别名调用和其它动态表达式不执行 Shell 规则复用。
 
 V2 regex 模式处理含可识别内联解释器调用的 Bash 输入时，同时扫描完整 Bash 原文与
-第一个匹配到的内层载荷；内层 Python 继续复用上述 Shell 命令扫描，顶层 `language`
-保留内层语言。合并结果按 `rule_id` 聚合，保留首次出现的规则顺序，并对同规则的相同
+每个按源码顺序识别到的内层载荷；内层 Python 继续复用上述 Shell 命令扫描，顶层
+`language` 保留首个内层载荷的语言。`bash/sh/zsh/python/python3` 的裸写法和绝对或
+相对路径写法都可识别；路径写法只在可执行位置计数（命令分隔符、`then/do/elif/else`
+等控制流命令体、或已知选项元数的包装命令之后），操作数和赋值值不算调用。包装命令
+按实际参数语义处理：命令位于其后时，`sudo -k`/`-K`/`--reset-timestamp` 等时间戳
+选项仍执行命令，`sudo`/`env` 在 `--` 前后接受的赋值也不构成查询；查询类选项（如
+`sudo -l`、`sudo -v`、`command -v`）不执行其操作数，其中的内层文本不进入规则包。
+位于词边界的未加引号 `#` 开始 Shell 注释，注释文本不参与提取，其前已完成的调用保持
+有效。无法完整解析的尾部不会丢弃此前已完成的载荷，该降级通过扫描结果新增的
+`extraction_incomplete: bool` 字段报告，已完成载荷仍照常产出 findings。
+合并结果按 `rule_id` 聚合，保留首次出现的规则顺序，并对同规则的相同
 `evidence` 文本去重；不同位置的相同文本也会折叠，不用于统计执行次数。`rules` 过滤
 同时适用于各扫描路径，verdict 仍取所有 findings 的最高 severity。该行为修正 V1
 整行替换导致的外层漏扫，不改变 `llm` 模式。

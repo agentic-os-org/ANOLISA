@@ -129,6 +129,7 @@ pub(crate) fn scan(code: &str, language: Language, client: &dyn ModelClient) -> 
             language,
             engine_version: ENGINE_VERSION,
             elapsed_ms: elapsed_ms(start),
+            extraction_incomplete: false,
         };
     }
 
@@ -140,6 +141,7 @@ pub(crate) fn scan(code: &str, language: Language, client: &dyn ModelClient) -> 
         language,
         engine_version: ENGINE_VERSION,
         elapsed_ms: elapsed_ms(start),
+        extraction_incomplete: false,
     }
 }
 
