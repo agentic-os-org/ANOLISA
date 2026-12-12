@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use super::config::{flatten_hook_groups, ExtensionHooks};
 use super::manifest::parse_manifest;
 use super::source::{
-    content_digest, ManagedInstallationMetadata, ManagedSourceKind, MANAGED_DIR, PAYLOAD_DIR,
+    content_digest, ManagedInstallationMetadata, ManagedSourceKind, SourceError, StoreLock,
+    StorePaths, MANAGED_DIR, PAYLOAD_DIR,
 };
 use super::state::{self, SourceSelection, SourceSelectionRecord, StateOrigin};
 use super::variables::{hydrate_config, VariableContext};
@@ -24,6 +25,7 @@ pub struct ExtensionManager {
     user_dir_override: Option<PathBuf>,
     system_dirs_override: Option<Vec<PathBuf>>,
     state_dir_override: Option<PathBuf>,
+    store_root_override: Option<PathBuf>,
 }
 
 impl ExtensionManager {
@@ -36,6 +38,7 @@ impl ExtensionManager {
             user_dir_override: None,
             system_dirs_override: None,
             state_dir_override: None,
+            store_root_override: None,
         }
     }
 
@@ -54,6 +57,11 @@ impl ExtensionManager {
         Self {
             extensions: Vec::new(),
             catalog_diagnostics: Vec::new(),
+            store_root_override: Some(
+                user_dir
+                    .clone()
+                    .unwrap_or_else(|| workspace_dir.join(".test-extension-store")),
+            ),
             workspace_dir,
             user_dir_override: user_dir,
             system_dirs_override: system_dir.map(|directory| vec![directory]),
@@ -72,6 +80,11 @@ impl ExtensionManager {
         Self {
             extensions: Vec::new(),
             catalog_diagnostics: Vec::new(),
+            store_root_override: Some(
+                user_dir
+                    .clone()
+                    .unwrap_or_else(|| workspace_dir.join(".test-extension-store")),
+            ),
             workspace_dir,
             user_dir_override: user_dir,
             system_dirs_override: system_dir.map(|directory| vec![directory]),
@@ -90,6 +103,11 @@ impl ExtensionManager {
         Self {
             extensions: Vec::new(),
             catalog_diagnostics: Vec::new(),
+            store_root_override: Some(
+                user_dir
+                    .clone()
+                    .unwrap_or_else(|| workspace_dir.join(".test-extension-store")),
+            ),
             workspace_dir,
             user_dir_override: user_dir,
             system_dirs_override: Some(system_dirs),
@@ -99,6 +117,36 @@ impl ExtensionManager {
 
     /// Rebuilds the selected catalog and runtime contribution snapshot.
     pub fn refresh(&mut self) {
+        self.refresh_inner(None);
+    }
+
+    pub(crate) fn refresh_locked(&mut self, lock: &StoreLock) {
+        self.refresh_inner(Some(lock));
+    }
+
+    pub(crate) fn lock_store(&self) -> Result<StoreLock, SourceError> {
+        let store = match &self.store_root_override {
+            Some(root) => StorePaths::new(root.clone()),
+            None => StorePaths::for_current_user()?,
+        };
+        store.lock(super::installer::STORE_LOCK_TIMEOUT)
+    }
+
+    fn load_state_for_refresh(
+        &self,
+        lock: Option<&StoreLock>,
+    ) -> Result<(state::LoadedExtensionState, Option<StoreLock>), state::ExtensionStateError> {
+        let loaded = state::load(self.state_dir_override.as_deref())?;
+        if loaded.origin == StateOrigin::Versioned || lock.is_some() {
+            return Ok((loaded, None));
+        }
+        let owned_lock = self.lock_store()?;
+        let loaded = state::load(self.state_dir_override.as_deref())?;
+        Ok((loaded, Some(owned_lock)))
+    }
+
+    fn refresh_inner(&mut self, lock: Option<&StoreLock>) {
+        let loaded_state = self.load_state_for_refresh(lock);
         self.catalog_diagnostics.clear();
         let mut candidates: BTreeMap<String, Vec<Extension>> = BTreeMap::new();
         let system_dirs = self
@@ -118,7 +166,7 @@ impl ExtensionManager {
             self.scan_directory(&user_dir, ExtensionSourceKind::Legacy, &mut candidates);
         }
 
-        let loaded_state = match state::load(self.state_dir_override.as_deref()) {
+        let (loaded_state, owned_lock) = match loaded_state {
             Ok(loaded) => loaded,
             Err(error) => {
                 self.catalog_diagnostics
@@ -144,6 +192,10 @@ impl ExtensionManager {
         let mut persisted_state = loaded_state.state;
         let compatibility_selection = loaded_state.origin != StateOrigin::Versioned;
         if compatibility_selection {
+            // Non-versioned loads always borrow or acquire the store guard.
+            let Some(lock) = lock.or(owned_lock.as_ref()) else {
+                unreachable!("legacy state migration requires the store lock");
+            };
             for (name, group) in &candidates {
                 if has_source(group, ExtensionSourceKind::Legacy)
                     && has_source(group, ExtensionSourceKind::System)
@@ -168,7 +220,9 @@ impl ExtensionManager {
                     ));
                 }
             }
-            if let Err(error) = state::save(&persisted_state, self.state_dir_override.as_deref()) {
+            if let Err(error) =
+                state::save(&persisted_state, self.state_dir_override.as_deref(), lock)
+            {
                 self.catalog_diagnostics
                     .push(ExtensionDiagnostic::new(error.code(), error.to_string()));
                 self.extensions = fail_closed_candidates(candidates, error.code());
@@ -386,6 +440,16 @@ impl ExtensionManager {
 
     /// Persists desired enabled state and rebuilds the catalog projection.
     pub fn set_enabled(&mut self, name: &str, enabled: bool) -> Result<Extension, String> {
+        let lock = self.lock_store().map_err(|error| error.to_string())?;
+        self.set_enabled_locked(name, enabled, &lock)
+    }
+
+    pub(crate) fn set_enabled_locked(
+        &mut self,
+        name: &str,
+        enabled: bool,
+        lock: &StoreLock,
+    ) -> Result<Extension, String> {
         if !self
             .extensions
             .iter()
@@ -393,9 +457,9 @@ impl ExtensionManager {
         {
             return Err(format!("extension not found: {name}"));
         }
-        state::set_enabled(name, enabled, self.state_dir_override.as_deref())
+        state::set_enabled(name, enabled, self.state_dir_override.as_deref(), lock)
             .map_err(|error| error.to_string())?;
-        self.refresh();
+        self.refresh_locked(lock);
         self.extensions
             .iter()
             .find(|extension| extension.name == name)
@@ -408,6 +472,16 @@ impl ExtensionManager {
         &mut self,
         name: &str,
         selection: SourceSelection,
+    ) -> Result<Extension, String> {
+        let lock = self.lock_store().map_err(|error| error.to_string())?;
+        self.select_source_locked(name, selection, &lock)
+    }
+
+    pub(crate) fn select_source_locked(
+        &mut self,
+        name: &str,
+        selection: SourceSelection,
+        lock: &StoreLock,
     ) -> Result<Extension, String> {
         if !self
             .extensions
@@ -432,9 +506,10 @@ impl ExtensionManager {
             selection,
             &source_identity,
             self.state_dir_override.as_deref(),
+            lock,
         )
         .map_err(|error| error.to_string())?;
-        self.refresh();
+        self.refresh_locked(lock);
         self.extensions
             .iter()
             .find(|extension| extension.name == name)
@@ -444,9 +519,24 @@ impl ExtensionManager {
 
     /// Releases a matching adapter-owned user selection, including after removal.
     pub fn clear_user_source(&mut self, name: &str, source_identity: &str) -> Result<(), String> {
-        state::clear_user_source(name, source_identity, self.state_dir_override.as_deref())
-            .map_err(|error| error.to_string())?;
-        self.refresh();
+        let lock = self.lock_store().map_err(|error| error.to_string())?;
+        self.clear_user_source_locked(name, source_identity, &lock)
+    }
+
+    pub(crate) fn clear_user_source_locked(
+        &mut self,
+        name: &str,
+        source_identity: &str,
+        lock: &StoreLock,
+    ) -> Result<(), String> {
+        state::clear_user_source(
+            name,
+            source_identity,
+            self.state_dir_override.as_deref(),
+            lock,
+        )
+        .map_err(|error| error.to_string())?;
+        self.refresh_locked(lock);
         Ok(())
     }
 
@@ -852,6 +942,13 @@ mod tests {
     use crate::extension::installer::ExtensionInstaller;
     use std::fs;
 
+    fn save_state_fixture(states: &Path, state: &state::ExtensionState) {
+        let lock = StorePaths::new(states.join("fixture-store"))
+            .lock(super::super::installer::STORE_LOCK_TIMEOUT)
+            .unwrap();
+        state::save(state, Some(states), &lock).unwrap();
+    }
+
     fn create_extension(directory: &Path, entry: &str, manifest: &str) -> PathBuf {
         let root = directory.join(entry);
         fs::create_dir_all(&root).unwrap();
@@ -867,6 +964,44 @@ mod tests {
         fs::create_dir_all(&user).unwrap();
         fs::create_dir_all(&system).unwrap();
         (temporary, user, system, states)
+    }
+
+    #[test]
+    fn legacy_migration_preserves_state_while_the_store_is_locked() {
+        let (_temporary, user, system, states) = roots();
+        create_extension(
+            &user,
+            "example.ops",
+            r#"{"schemaVersion":1,"name":"example.ops","version":"1.0.0","compatibility":{"cosh":">=0.12.0"}}"#,
+        );
+        fs::create_dir(&states).unwrap();
+        let path = states.join(crate::state::EXTENSIONS_STATE);
+        let original = br#"{"disabled":["example.ops"]}"#;
+        fs::write(&path, original).unwrap();
+        let mut manager = ExtensionManager::new_isolated_with_state(
+            PathBuf::from("/workspace"),
+            Some(user.clone()),
+            Some(system),
+            states.clone(),
+        );
+        let lock = StorePaths::new(user)
+            .lock(super::super::installer::STORE_LOCK_TIMEOUT)
+            .unwrap();
+
+        manager.refresh();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(manager.list()[0].health, ExtensionHealth::Broken);
+        assert!(manager
+            .catalog_diagnostics()
+            .iter()
+            .any(|diagnostic| { diagnostic.code == "extension_store_lock_timeout" }));
+
+        drop(lock);
+        manager.refresh();
+        assert_eq!(manager.list()[0].desired_state, DesiredState::Disabled);
+        let loaded = state::load(Some(&states)).unwrap();
+        assert_eq!(loaded.origin, StateOrigin::Versioned);
+        assert!(loaded.state.disabled.contains("example.ops"));
     }
 
     #[test]
@@ -900,7 +1035,7 @@ mod tests {
         fs::create_dir_all(&first_system).unwrap();
         fs::create_dir_all(&second_system).unwrap();
         fs::create_dir_all(&user).unwrap();
-        state::save(&state::ExtensionState::default(), Some(&states)).unwrap();
+        save_state_fixture(&states, &state::ExtensionState::default());
         create_extension(
             &first_system,
             "zeta",
@@ -963,7 +1098,7 @@ mod tests {
         fs::create_dir_all(&system).unwrap();
         fs::create_dir_all(&user).unwrap();
         std::os::unix::fs::symlink(&system, &system_alias).unwrap();
-        state::save(&state::ExtensionState::default(), Some(&states)).unwrap();
+        save_state_fixture(&states, &state::ExtensionState::default());
         create_extension(
             &system,
             "shared",
@@ -996,7 +1131,7 @@ mod tests {
         fs::create_dir_all(&second_system).unwrap();
         fs::create_dir_all(&payloads).unwrap();
         fs::create_dir_all(&user).unwrap();
-        state::save(&state::ExtensionState::default(), Some(&states)).unwrap();
+        save_state_fixture(&states, &state::ExtensionState::default());
         let shared = create_extension(
             &payloads,
             "shared",
@@ -1028,7 +1163,7 @@ mod tests {
         fs::create_dir_all(&first_system).unwrap();
         fs::create_dir_all(&second_system).unwrap();
         fs::create_dir_all(&user).unwrap();
-        state::save(&state::ExtensionState::default(), Some(&states)).unwrap();
+        save_state_fixture(&states, &state::ExtensionState::default());
         let first_installation = create_extension(
             &first_system,
             "shared",
@@ -1112,7 +1247,7 @@ mod tests {
                 source_identity: selected_identity,
             },
         );
-        state::save(&extension_state, Some(&states)).unwrap();
+        save_state_fixture(&states, &extension_state);
 
         let mut manager = ExtensionManager::new_isolated_with_system_dirs(
             PathBuf::from("/workspace"),
@@ -1173,7 +1308,7 @@ mod tests {
                 source_identity: selected_identity,
             },
         );
-        state::save(&extension_state, Some(&states)).unwrap();
+        save_state_fixture(&states, &extension_state);
 
         let mut manager = ExtensionManager::new_isolated_with_system_dirs(
             PathBuf::from("/workspace"),
@@ -1241,7 +1376,7 @@ mod tests {
     #[test]
     fn new_conflict_fails_closed_without_selection() {
         let (_temporary, user, system, states) = roots();
-        state::save(&state::ExtensionState::default(), Some(&states)).unwrap();
+        save_state_fixture(&states, &state::ExtensionState::default());
         create_extension(
             &user,
             "shared",
