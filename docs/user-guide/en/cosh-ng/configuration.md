@@ -24,6 +24,13 @@ or its symlink target must be owned by the account running Cosh as a regular
 user. Group write permission alone is insufficient. Cosh needs access to the
 configuration locks and permission to replace the file in its target directory.
 
+Interactive provider changes retain unrelated configuration sections and their
+comments. Cosh supports ordinary, quoted and whitespace-separated `[ai]` table
+headers. If the AI settings are written as top-level dotted keys or an inline
+`ai` table, a provider change may be refused to avoid rewriting the file. Move
+those settings into regular `[ai]` and `[ai.providers.<name>]` tables, then
+retry. An invalid or unsupported document is left unchanged.
+
 If the user configuration points to a shared or administrator-owned file,
 ask the administrator for the settings intended for your account. Save them in
 a private copy with mode `0600` that your account owns. Place that copy at

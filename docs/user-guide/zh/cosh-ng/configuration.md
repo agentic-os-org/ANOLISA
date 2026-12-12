@@ -23,6 +23,11 @@ Cosh 还需要能够打开配置锁，并在目标目录中替换配置文件。
 `~/.copilot-shell/` 目录中，文件名为 `config.toml`。如果原路径是符号链接，
 用副本替换链接本身，并保留共享文件。然后重新运行 `/config language` 保存偏好。
 
+交互式模型配置更改会保留其他配置段及其注释。Cosh 支持普通、带引号或带空格的
+`[ai]` 表头。如果 AI 设置写成顶层点分键或内联 `ai` 表，模型配置更改可能被拒绝，
+以避免改坏文件。请将这些设置移到普通 `[ai]` 和 `[ai.providers.<name>]` 表中后重试。
+配置无效或格式不受支持时，原文件保持不变。
+
 ECS 免配接入（`aliyun` 且 `auth_source = "ecs_identity"`）始终使用固定模型
 `auto`，`active_model` 和 Provider 的 `model` 均不能修改；选择该接入方式不会把
 项目模型保存为用户配置。需要自选模型时，可用 `/auth` 配置其它 Provider；
