@@ -124,6 +124,18 @@ class HookParity(unittest.TestCase):
                 "\tmodified:   crates/tokenless-runtime/src/tests.rs\n\n"
                 'no changes added to commit (use "git add" and/or "git commit -a")\n'
             ),
+            "vcs_log_reduction": "\n".join(
+                f"commit {i:040x}\n"
+                "Author: Alice Developer <alice@example.com>\n"
+                f"Date:   Tue Dec {1 + i} 14:51:40 2026 +0800\n\n"
+                f"    feat(tokenless): commit summary number {i}\n"
+                "    \n"
+                "    Detailed commit message rationale describing invariants and verification.\n"
+                "    Signed-off-by: Alice Developer <alice@example.com>\n\n"
+                " crates/tokenless-compressors/src/vcs/log.rs | 40 +++++++++---\n"
+                " 1 file changed, 30 insertions(+), 10 deletions(-)\n"
+                for i in range(6)
+            ),
         }
         agents = {**corpus.RESPONSE_AGENTS, "qwenwork": {"TOKENLESS_AGENT_ID": "qwenwork"},
                   "codex": {"TOKENLESS_AGENT_ID": "codex"}}
@@ -131,6 +143,7 @@ class HookParity(unittest.TestCase):
             env = {**os.environ, "TOKENLESS_DATA_DIR": data, "TOKENLESS_COMPRESSION_ENABLED": "1",
                    "TOKENLESS_STATS_ENABLED": "0", "TOKENLESS_SLS_ENABLED": "0",
                    "TOKENLESS_DIFF_COMPRESSION_ENABLED": "", "TOKENLESS_VCS_STATUS_ENABLED": "",
+                   "TOKENLESS_VCS_LOG_ENABLED": "",
                    "TOKENLESS_HTML_EXTRACTION_ENABLED": "1",
                    "TOKENLESS_SEARCH_PATH_SHARING_ENABLED": "1"}
             env.pop("TOKENLESS_STASH_DB", None)

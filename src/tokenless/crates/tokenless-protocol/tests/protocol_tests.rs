@@ -174,6 +174,7 @@ fn content_operations_have_stable_wire_names() {
         (AppliedOperation::SearchPathSharing, "search_path_sharing"),
         (AppliedOperation::DiffReduction, "diff_reduction"),
         (AppliedOperation::VcsStatusReduction, "vcs_status_reduction"),
+        (AppliedOperation::VcsLogReduction, "vcs_log_reduction"),
         (AppliedOperation::HtmlExtraction, "html_extraction"),
         (
             AppliedOperation::BrowserSnapshotReduction,
@@ -213,6 +214,17 @@ fn vcs_status_content_type_has_a_stable_wire_name() {
     assert_eq!(
         serde_json::from_str::<ContentType>(&serialized).unwrap(),
         ContentType::VcsStatus
+    );
+}
+
+#[test]
+fn vcs_log_content_type_has_a_stable_wire_name() {
+    let serialized = serde_json::to_string(&ContentType::VcsLog).unwrap();
+    assert_eq!(serialized, "\"vcs_log\"");
+    assert_eq!(ContentType::VcsLog.wire_str(), "vcs_log");
+    assert_eq!(
+        serde_json::from_str::<ContentType>(&serialized).unwrap(),
+        ContentType::VcsLog
     );
 }
 

@@ -39,6 +39,8 @@ pub struct EntryOptions {
     pub diff_compression_enabled: bool,
     /// Whether command-output English `git status` listings are compacted losslessly. Enabled by default.
     pub vcs_status_enabled: bool,
+    /// Whether command-output `git log` listings are compacted. Enabled by default.
+    pub vcs_log_enabled: bool,
     /// Whether complete HTML documents, and HTML inside JSON string values, are rendered as
     /// Markdown with original recovery. Enabled by default.
     pub html_extraction_enabled: bool,
@@ -1556,6 +1558,7 @@ pub(crate) fn post_tool_with_store(
                 search_path_sharing_enabled: options.search_path_sharing_enabled,
                 diff_compression_enabled: options.diff_compression_enabled,
                 vcs_status_enabled: options.vcs_status_enabled,
+                vcs_log_enabled: options.vcs_log_enabled,
                 html_extraction_enabled: options.html_extraction_enabled,
                 browser_snapshot_enabled: options.browser_snapshot_enabled,
                 mixed_content_enabled: options.mixed_content_enabled,

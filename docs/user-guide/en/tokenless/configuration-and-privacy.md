@@ -420,6 +420,49 @@ submodule, conflict, and special-character paths stay ungrouped). With the switc
 disabled, status output is labeled `plain_text` and passes through, so responses carry
 no new protocol values.
 
+## VCS log compression
+
+Two-stage `git log` / `git show --stat` compression is enabled by default. Set
+`TOKENLESS_VCS_LOG_ENABLED=0` in the environment inherited by Tokenless or its host
+agent to disable it. When unset or empty it stays enabled; `1`, `true`, and `yes` also
+enable it (case-insensitively), and any other value disables it. This option is
+independent of the general compression switch and is not a `config.json` field.
+
+The lifecycle `TokenlessConfig` inherits this environment default; an explicit
+`TokenlessConfig(vcs_log_enabled=False)` argument overrides it. The direct
+`TokenlessRuntime` API keeps its explicit constructor configuration: Rust callers set
+`RuntimeConfig.vcs_log_enabled` to `false`, and Python callers pass the native keyword
+of the same name.
+
+The compressor handles standard `git log` (`medium`, `full`, `fuller`, `short`, with
+optional `--stat` / `--summary`, `--shortstat`, `--numstat`, or `--name-status`)
+received as successful command output when the host can replace output with text. File
+reads, API responses, error outputs, search-protected outputs, `--graph`, `--name-only`,
+`--raw`, `gpg:` signatures, `Notes:`, annotated `tag` outputs, `git log -p` patches
+(handled by Diff), and compound command tails pass through unchanged.
+
+Small and medium logs (`<= 10` commits, or `< 1,500` estimated tokens after lossless
+cleanup), as well as any log on hosts without Stash or recovery (`lossless_only`), stay
+in strictly lossless Stage 1 with zero Stash writes: full 40/64-character SHAs,
+decorations, `Merge:` parents, full author/email and date strings, complete commit
+messages and trailers, and full `--stat` bars are preserved verbatim while ANSI SGR
+framing, redundant header labels, 4-space body indentation, and `--stat` padding are
+stripped. Larger logs (`> 10` commits and `>= 1,500` Stage 1 estimated tokens) with
+Stash and recovery available enter Stage 2 only when previewing saves at least 500
+extra estimated tokens over Stage 1: prose bodies, boilerplate trailers
+(`Signed-off-by` / `Assisted-by` / `Co-Authored-By`), timestamp seconds, and (for
+`medium` / `short` logs) author emails are folded behind a single-key Stash of the
+byte-exact original log, while all commits, full 40/64-character SHAs, decorations,
+`Merge:` parents, full author/committer identities (`Name <email>`) and `CommitDate`
+for `full` / `fuller` logs, timestamps with minute precision and preserved UTC offsets
+(`YYYY-MM-DD HH:MM±HHMM` / `Z`, or `YYYY-MM-DD` for date-only inputs), complete
+subjects, unfolded key trailers (`Fixes` / `Closes` / `Resolves` / `Refs` /
+`Supplements` / `Revert` / `cherry picked from` / review trailers / `BREAKING CHANGE`),
+and all filenames in `--stat` / `--numstat` / `--name-status` sections are preserved.
+The top preservation banner explicitly lists the folded and preserved fields. With the
+switch disabled, log output is labeled `plain_text` and passes through, so responses
+carry no new protocol values.
+
 ## Optional mixed-content region compression
 
 Mixed-content region compression is disabled by default. Set
@@ -476,6 +519,7 @@ Local region compression and reconstruction have been verified on finite samples
 | `TOKENLESS_SLS_PATH` | Override the SLS JSONL path | Must be under `/var/log/` or `/tmp/` |
 | `TOKENLESS_DIFF_COMPRESSION_ENABLED` | Enable Git Diff compression (Stage 1 lossless ANSI cleanup and Stage 2 context cropping / per-file folding) | On by default; `0` disables; explicit SDK options take precedence |
 | `TOKENLESS_VCS_STATUS_ENABLED` | Switch lossless English `git status` compression | On by default; `1`, `true`, or `yes` enables, any other non-empty value disables; does not override SDK options |
+| `TOKENLESS_VCS_LOG_ENABLED` | Switch two-stage `git log` / `git show --stat` compression | On by default; `1`, `true`, or `yes` enables, any other non-empty value disables; does not override SDK options |
 | `TOKENLESS_HTML_EXTRACTION_ENABLED` | Switch HTML page rendering, including HTML inside JSON values | On by default; `1`, `true`, or `yes` enables, any other non-empty value disables; does not override SDK options |
 | `TOKENLESS_BROWSER_SNAPSHOT_ENABLED` | Switch browser-snapshot re-encoding (Playwright MCP snapshots; chrome-devtools-mcp snapshots are recognized and passed through) | On by default; `1`, `true`, or `yes` enables, any other non-empty value disables; does not override SDK options |
 | `TOKENLESS_MIXED_CONTENT_ENABLED` | Enable mixed-content region compression | Off by default; `1`, `true`, or `yes` enables; does not override SDK options |
