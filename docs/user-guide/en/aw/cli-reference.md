@@ -8,7 +8,7 @@ For a guided first run, start with [Quickstart](index.md); for installation step
 ## Syntax and help
 
 - Placeholders in ALL CAPS (`FILE`, `DIR`, `TARGET`) must be replaced with real values. `ABS_FILE`, `ABS_DIR`, and `ABS_PATH` require absolute paths.
-- Put options after their subcommand; AW has no global `--config` or `--json` flags. Supply each option once (except repeatable `--template-var` and positional args).
+- Put options after their subcommand. AW has no global `--config` or `--json` flags. You can repeat `--template-var`, `--source` in `aw plan`, and positional arguments. Supply each other option only once.
 - `-h` / `--help` works on public commands; `-V` / `--version` prints the AW CLI version at the root. Pass help or version flags once as the final argument. Help, `commands`, and `completion` never load configuration or start services.
 - `--agent TARGET` selects a key under `spec.agents` (such as `qoder`); it never installs the Agent. Expand shell variables in your shell before passing arguments—AW does not expand variables inside YAML files.
 
@@ -185,6 +185,22 @@ The command validates config, wiring support, and offline socket resolution (`aw
 
 With no selector, `aw config show` prints the complete configuration as JSON (expanded `aw/v1alpha1` for short policies). Review output before sharing because it includes private Provider values.
 All runtime/inspection commands (`run`, `plan`, `connect`, `instance setup`, `instance prepare`, `update`, `service`, `inspect`, `config descriptor`) accept `--binding FILE` for short policies (defaulting to sibling `.deployment.json`).
+
+### `aw plan`
+
+Check static Hook coverage before launching an agent. Pass one `--source FILE`
+per candidate `SourceCapability` JSON document. Use `--binding FILE` to select
+a deployment for a short policy.
+
+```bash
+aw plan --config ./aw.yaml --agent qoder --source ./native-source.json --require-complete > plan.json
+```
+
+By default, a resolved plan exits with status 0. With `--require-complete`, AW
+writes the same JSON and exits with status 1 if `hook_plan.coverage.gaps`
+has entries or any satisfied Hook lists `unavailable_optional_steps`.
+Missing required Hooks remain errors in both modes. Planning starts no agent
+or Provider and leaves `source_readiness` set to `unknown`.
 
 ### Configuration edit commands
 
