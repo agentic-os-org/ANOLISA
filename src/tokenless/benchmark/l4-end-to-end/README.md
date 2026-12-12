@@ -121,6 +121,13 @@ use the slot (for example, `host1`) to identify a shard. If both `host1-east`
 and `host1-west` contributed data, point `--runs` and, for the solve-rate
 report, `--evals` at the intended collection before generating the report.
 
+A numbered host directory can use a symbolic link or Windows directory
+junction to an external archive. On Windows, `Host1-east` and `host1-west`
+identify the same slot. If a numbered host link under a collection root
+is broken, the report commands stop before replacing the output. Restore
+the archive or point the command at a complete collection. A dangling link
+such as `host2backup` does not identify a numbered slot and is ignored.
+
 `remote_setup.sh` is safe to re-run: output checks resume completed steps, but
 Tokenless is rebuilt incrementally and a changed Headroom revision or constraints
 fingerprint recreates its venv. The resolved dependency freeze is recorded.

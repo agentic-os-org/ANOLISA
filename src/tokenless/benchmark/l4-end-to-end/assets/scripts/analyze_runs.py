@@ -55,12 +55,15 @@ def hosts(runs: str) -> dict[str, str]:
     out = {}
     ignored = []
     for d in sorted(glob_under(runs, "host*")):
-        if not os.path.isdir(d):
-            continue
         name = os.path.basename(d)
-        slot = name.split("-", 1)[0]
+        slot = os.path.normcase(name.split("-", 1)[0])
         # Match the numbered slots used by the solve-rate report.
-        if not re.fullmatch(r"host[0-9]+", slot):
+        numbered = re.fullmatch(r"host[0-9]+", slot)
+        if not os.path.isdir(d):
+            if numbered and not os.path.exists(d) and os.path.lexists(d):
+                raise SystemExit(f"broken host run tree symlink or junction {d!r}: restore its target")
+            continue
+        if not numbered:
             arms = glob.iglob(f"{glob.escape(d)}/out/repeat-*/arm-*")
             if any(os.path.isdir(arm) for arm in arms):
                 raise SystemExit(f"run data in {name}: expected host<N>[-suffix] under {runs}")
