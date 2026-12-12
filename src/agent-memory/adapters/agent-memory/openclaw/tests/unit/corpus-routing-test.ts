@@ -231,6 +231,18 @@ describe("memory_get routing through the pinned host", () => {
       }
     });
 
+    it("keeps a literal store prefix when the lookup is not a generated handle", async () => {
+      const route = await hostMemoryGet({
+        workspaceDir: bareWorkspace,
+        relPath: "agent-memory/notes.md",
+        store: new Map([...STORE, ["notes.md", "different note"]]),
+      });
+      assert.deepEqual(route, {
+        via: "supplement",
+        text: STORE.get("agent-memory/notes.md"),
+      });
+    });
+
     it("still reaches the supplement for a path outside the namespace", async () => {
       // Why only shadowed paths are namespaced: this one already worked, and
       // re-labelling it would spend tokens on a route that needs no repair.
