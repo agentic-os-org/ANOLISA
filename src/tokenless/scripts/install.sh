@@ -28,6 +28,11 @@
 #                          Until then the previous install is staged aside and
 #                          put back if this run fails, so a missing tag or a
 #                          build error cannot leave the machine without a CLI.
+#   HOME                   Must be set to an absolute path. TOKENLESS_INSTALL_DIR,
+#                          TOKENLESS_RECEIPT, and XDG_DATA_HOME must also be
+#                          absolute paths and must not contain '.' or '..'
+#                          segments; the installer exits with an error naming
+#                          the variable otherwise.
 #
 # Ownership: identical content is not proof of ownership. A later anolisa or npm
 # install of the same version reproduces byte-identical binaries and manifests,
@@ -57,8 +62,8 @@ set -euo pipefail
 REPO="alibaba/anolisa"
 NPM_PACKAGE="anolisa-tokenless"
 NPM_REGISTRY="https://registry.npmjs.org"
-DEFAULT_INSTALL_DIR="${HOME}/.local/bin"
-DEFAULT_DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}"
+DEFAULT_INSTALL_DIR="${HOME:-}/.local/bin"
+DEFAULT_DATA_DIR="${XDG_DATA_HOME:-${HOME:-}/.local/share}"
 RECEIPT_FILE="${TOKENLESS_RECEIPT:-${DEFAULT_DATA_DIR}/tokenless/install-receipt}"
 RECEIPT_SCHEMA=3
 PATH_RC_MARKER="# Added by tokenless installer"
@@ -132,6 +137,24 @@ info() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mWARN:\033[0m %s\n' "$*" >&2; }
 err()  { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; }
 die()  { err "$@"; exit 1; }
+
+# Paths that end up in the receipt and in shell rc files must be absolute: a
+# relative one is resolved against whatever directory the next command runs in,
+# so an uninstall from another directory skips the file, deletes the receipt,
+# and still reports success.
+require_absolute_path() {
+  local name="$1" value="$2"
+  if [ -z "$value" ]; then
+    return 0
+  fi
+  case "$value" in
+    /*) ;;
+    *) die "${name} must be an absolute path (got: ${value})" ;;
+  esac
+  case "/${value}/" in
+    */../*|*/./*) die "${name} must not contain '.' or '..' segments (got: ${value})" ;;
+  esac
+}
 
 # SRC_TMPDIR is a global, not a `local` inside try_source_build(), so the EXIT
 # trap still sees a bound value after that function has returned. Under
@@ -1708,6 +1731,16 @@ ensure_path() {
 main() {
   info "Tokenless Installer"
   detect_platform
+  # HOME feeds the default install dir and receipt path: an empty value would
+  # resolve them against the filesystem root, and a relative one would put
+  # relative values in the receipt and rc file. Reject both before any write.
+  if [ -z "${HOME:-}" ]; then
+    die "HOME is not set; set HOME to an absolute path before running the installer"
+  fi
+  require_absolute_path "HOME" "${HOME:-}"
+  require_absolute_path "TOKENLESS_INSTALL_DIR" "${TOKENLESS_INSTALL_DIR:-}"
+  require_absolute_path "TOKENLESS_RECEIPT" "${TOKENLESS_RECEIPT:-}"
+  require_absolute_path "XDG_DATA_HOME" "${XDG_DATA_HOME:-}"
   resolve_version
 
   local install_dir="${TOKENLESS_INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"

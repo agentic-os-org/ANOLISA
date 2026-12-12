@@ -135,6 +135,8 @@ curl -fsSL https://raw.githubusercontent.com/agentic-os-org/ANOLISA/main/src/tok
 curl -fsSL https://raw.githubusercontent.com/agentic-os-org/ANOLISA/main/src/tokenless/scripts/install.sh | TOKENLESS_INSTALL_DIR=/usr/local/bin bash
 ```
 
+`HOME`、`TOKENLESS_INSTALL_DIR`、`TOKENLESS_RECEIPT` 和 `XDG_DATA_HOME` 必须是绝对路径，且不能包含 `.` 或 `..` 路径段；否则安装脚本会报错并指出对应变量。
+
 指定版本是强约束：源码构建只下载对应的 `tokenless/v<VERSION>` tag。该 tag 不存在时安装直接失败，不会静默改用 `main` 分支构建。
 
 安装脚本会把本次创建的文件记录到 `~/.local/share/tokenless/install-receipt`。之后可以只删除这些记录的路径：
