@@ -482,7 +482,14 @@ export async function handleConfig(
         return { text: `Cleared: maxSnapshotsDuration unset — workspace ${result.usedWorkspace} now inherits global auto-cleanup.`, isError: false };
       }
 
-      // --- set path ---
+      // The CLI interprets a unitless integer as a snapshot count.
+      if (/^\+?[0-9]+$/.test(value.trim())) {
+        return {
+          text: "maxSnapshotsDuration requires a duration unit (s/m/h/d/w), e.g. 7d. Use maxSnapshotsNum for a snapshot count.",
+          isError: true,
+        };
+      }
+
       const cmd = new CommandExecutor();
       const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: value });
       if (result.exitCode !== 0) {
