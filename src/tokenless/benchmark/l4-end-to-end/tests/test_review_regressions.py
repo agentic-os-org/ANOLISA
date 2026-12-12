@@ -204,6 +204,21 @@ def test_setup_replaces_an_rtk_checkout_only_when_the_recipe_asks(
         assert calls == ["setup-rtk"]
 
 
+def test_duplicate_ids_stop_sweep_before_evaluation(tmp_path: Path) -> None:
+    source = (SCRIPTS / "remote_run.sh").read_text()
+    guard = source[source.index("INSTANCE_IDS=$("):source.index("# A missing prompt")]
+    ids = tmp_path / "ids"
+    ids.write_bytes(b"one\r\ntwo\none\n")
+    result = subprocess.run(
+        ["bash", "-c", 'die() { echo "$*" >&2; exit 1; }\n' + guard],
+        env=dict(os.environ, L4_INSTANCE_LIST=str(ids)),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    assert result.stderr.strip() == "duplicate instance IDs: one"
+
+
 def test_evaluation_completion_tracks_predictions(tmp_path: Path) -> None:
     work = tmp_path / "work"
     preds = work / "out" / "repeat-1" / "arm-a" / "run" / "preds.json"
