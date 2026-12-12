@@ -171,16 +171,7 @@ impl Native {
         )
     }
 }
-fn wait_for(condition: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !condition() {
-        assert!(
-            Instant::now() < deadline,
-            "native execution barrier timed out"
-        );
-        thread::sleep(Duration::from_millis(2));
-    }
-}
+
 #[test]
 fn direct_native_events_require_process_bridge_and_active_request() {
     let f = Native::new();

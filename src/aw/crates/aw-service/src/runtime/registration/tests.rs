@@ -10,6 +10,17 @@ mod lifecycle;
 mod native;
 mod sdk;
 
+fn wait_for(condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(
+            Instant::now() < deadline,
+            "native execution barrier timed out"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
 struct Fixture {
     runtime: Arc<Runtime>,
     directory: tempfile::TempDir,
