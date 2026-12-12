@@ -47,16 +47,37 @@ def attach(rows, directories):
             if key in originals:
                 raise ReportError("模型测题计划的样本标识重复")
             originals[key] = unit.get("original"), unit.get("compressed")
-        for row in stats.get("rows", []):
+        for row_index, row in enumerate(stats.get("rows", []), 1):
             key = row.get("row_id"), row.get("side"), row.get("variant")
             original, compressed = originals.get(key, (None, None))
             if not isinstance(original, str) or len(original) != 64:
                 raise ReportError("模型测题统计不能绑定实际输入")
-            # Stats may omit the hashes, but must not contradict the plan.
+            # Stats may omit hashes; provided non-null values must be valid
+            # 64-char lowercase hex SHA-256 digests and match plan-declared hashes.
             for field, expected in (("original", original), ("compressed", compressed)):
-                if field in row and row[field] != expected:
+                if field not in row:
+                    continue
+                actual = row[field]
+                if actual is None:
+                    if expected is not None:
+                        raise ReportError(
+                            f"模型测题目录 {directory_index} 第 {row_index} 行的"
+                            f" plan/stats.{field} 指纹不一致"
+                        )
+                    continue
+                if (
+                    not isinstance(actual, str)
+                    or len(actual) != 64
+                    or any(char not in "0123456789abcdef" for char in actual)
+                ):
                     raise ReportError(
-                        f"模型测题目录 {directory_index} 的 plan/stats.{field} 指纹不一致"
+                        f"模型测题目录 {directory_index} 第 {row_index} 行的"
+                        f" stats.{field} 指纹格式无效"
+                    )
+                if expected is not None and actual != expected:
+                    raise ReportError(
+                        f"模型测题目录 {directory_index} 第 {row_index} 行的"
+                        f" plan/stats.{field} 指纹不一致"
                     )
             base_key = layer, *key, original, compressed
             seen.setdefault(base_key, set()).add(provenance)
