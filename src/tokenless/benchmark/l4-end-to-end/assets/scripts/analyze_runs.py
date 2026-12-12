@@ -47,7 +47,7 @@ REPEAT = 1
 
 def glob_under(directory: str, pattern: str) -> list[str]:
     """Match a pattern below a literal directory path."""
-    return glob.glob(os.path.join(glob.escape(directory), pattern))
+    return sorted(glob.glob(os.path.join(glob.escape(directory), pattern)))
 
 
 def hosts(runs: str) -> dict[str, str]:
@@ -96,6 +96,9 @@ def load_arm(runs, hosts_map, host, arm):
     res = {}
     for f in glob_under(d, "run/results/*.json"):
         o = json.load(open(f))
+        for field in ("success", "patch_produced"):
+            if field in o and not isinstance(o[field], bool):
+                raise SystemExit(f"{f}: {field} must be a JSON boolean, got {o[field]!r}")
         res[o["instance_id"]] = o
     return rep, res
 
@@ -190,7 +193,7 @@ def guard_clean(runs, hosts_map, repeat):
 def ok_instance(o):
     """An instance is comparable only if it succeeded and actually emitted a patch."""
     rc = str(o.get("openclaw_returncode"))
-    return bool(o.get("success")) and o.get("patch_produced") and rc in ("0", "None")
+    return bool(o.get("success")) and bool(o.get("patch_produced")) and rc in ("0", "None")
 
 
 def boot_ci(vals, reps=BOOTSTRAP_REPS):
