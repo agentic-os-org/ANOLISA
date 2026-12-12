@@ -148,15 +148,17 @@ def main():
     ap.add_argument(
         "--repeats",
         default="1,2,3,4,5",
-        help="comma-separated repeat indices to compare",
+        help="comma-separated repeat indices of 1 to 9 ASCII decimal digits",
     )
     ap.add_argument("-o", "--out", default=f"{L4}/reports/reproducibility.json")
     args = ap.parse_args()
 
-    try:
-        repeats = [int(index) for index in args.repeats.split(",")]
-    except ValueError:
-        ap.error("--repeats must be a comma-separated list of integer repeat indices")
+    indices = [index.strip() for index in args.repeats.split(",")]
+    for index in indices:
+        if not re.fullmatch(r"[0-9]{1,9}", index):
+            ap.error(f"--repeats item {index!r} must contain 1 to 9 ASCII decimal digits")
+    # Echo duplicates in repeats_requested. Each observed cell is keyed once.
+    repeats = [int(index) for index in indices]
     hosts_map = hosts(args.runs)
     # Arms actually on disk across the requested repeats, not a hardcoded a-d, so
     # a wider sweep is compared rather than silently trimmed.
