@@ -37,11 +37,12 @@ It depends on the tokenless crates by path.
 
 ```
 l1-compressor/
-├── fixtures/                     # canonical inputs (generated, committed)
+├── fixtures/                     # committed inputs (generated JSON and captured logs)
 │   ├── records.json              #   1000 uniform records
 │   ├── record_reduction.json     #   middle critical-record fixture
 │   ├── tool_response.json        #   canonical response payload
-│   └── schema_search.json        #   canonical function schema
+│   ├── schema_search.json        #   canonical function schema
+│   └── ninja_compile_failure.txt #   captured Ninja compile failure
 ├── src/lib.rs                    # payload generators; loads fixtures for canonical inputs
 ├── src/metrics.rs                # in-process compression-rate measurement + cost analysis
 ├── src/bin/compression_rate.rs   # prints/emits the rate report (--json)
@@ -51,7 +52,7 @@ l1-compressor/
 │   ├── l1_toon_latency.rs        #  15 measurements (encode/decode/roundtrip + canonical)
 │   ├── l1_pipeline_latency.rs    #   7 measurements (stacked in-process)
 │   └── l1_rtk_latency.rs         #   7 measurements (subprocess, ms-scale)
-├── tests/                        # L1 quality (5) + adversarial (3) + rate guards
+├── tests/                        # L1 quality, adversarial cases, diagnosis, and rate guards
 │   ├── l1_schema_retention.rs    #   8 tests
 │   ├── l1_response_retention.rs  #  11 tests
 │   ├── l1_toon_roundtrip.rs      #   8 tests
@@ -61,9 +62,11 @@ l1-compressor/
 │   ├── l1_adversarial_response.rs#  16 tests
 │   ├── l1_adversarial_toon.rs    #  10 tests
 │   ├── l1_worst_case.rs          #   9 tests
-│   └── l1_compression_rate.rs    #   5 rate-regression guards
-├── python/                       # fixture generation
-│   └── gen_fixtures.py           #   single source of truth for input data
+│   ├── l1_compression_rate.rs    #   5 rate-regression guards
+│   └── l1_ninja_failure_diagnosis.rs # captured failure evidence and byte savings
+├── python/                       # fixture generation and capture
+│   ├── gen_fixtures.py           #   canonical JSON benchmark data
+│   └── capture_ninja_failure.py  #   reproduce the Ninja failure capture
 ├── reports/                      # L1 result reports (gitignored, never committed)
 └── run-benchmarks.sh             # orchestrator script
 ```
@@ -83,9 +86,10 @@ attach them to the PR as CI artifacts.
   tests skip if missing). They run `tokenless rtk` from the Tokenless release
   build (`just setup-rtk && cargo build --release` in the tokenless tree),
   from `TOKENLESS_BIN`, or from `tokenless` on `PATH`.
-- Python 3.11+ for fixture regeneration only — `gen_fixtures.py` uses the
-  standard library exclusively, no third-party packages
-  (fixtures are committed; Python is NOT required for benchmarks or tests).
+- Python 3.11+ for generating the JSON fixtures or reproducing the Ninja
+  capture. Both scripts use only the standard library.
+- `ninja` and `gcc` on `PATH` for reproducing the Ninja capture only. Building
+  and running the benchmark suite uses the committed fixtures.
 
 ## Running
 
@@ -97,7 +101,7 @@ attach them to the PR as CI artifacts.
 ./run-benchmarks.sh --quick
 
 # Individually:
-cargo test --release --locked                  # quality + adversarial + rate guards
+cargo test --release --locked                  # quality, adversarial, diagnosis, and rate guards
 cargo bench --locked                          # component performance
 cargo run --release --locked --bin compression_rate  # component-domain measurements
 cargo run --release --locked --bin compression_rate -- --json  # machine-readable JSON output
@@ -139,6 +143,43 @@ JSON, search, paths, tabular, build-log and HTML have an isolated candidate on
 both sides. Every other Runtime type (including browser snapshots, stack traces,
 diff, source code, prose and unknown content) uses a non-component sentinel with
 `pairable: false`; the original label stays in `l2_final.content_type` for diagnosis.
+
+## Ninja compile failure diagnosis
+
+Run the offline regression from this directory:
+
+```bash
+cargo test --locked --test l1_ninja_failure_diagnosis -- --nocapture
+```
+
+The fixture contains a real `ninja -j1` run with 24 successful compiles
+followed by a GCC failure. The diagnosis rubric is the failed object
+`CMakeFiles/diagnostic_demo.dir/src/diagnostic_main.c.o`, the source location
+`src/diagnostic_main.c:2:12`, the undeclared `missing_value` error, and the
+exact compile command. The test checks that the complete failure block is
+preserved byte for byte in the compacted output.
+
+To reproduce and verify the capture on Linux x86_64:
+
+```bash
+capture=$(mktemp)
+python3 python/capture_ninja_failure.py > "$capture" && \
+  cmp fixtures/ninja_compile_failure.txt "$capture"
+```
+
+The script uses disposable source files, a fixed progress format, and the
+`C` locale. Ninja exits 1. The committed fixture is a frozen reference capture
+recorded with Python 3.11, Ninja 1.11.1 (Python distribution 1.11.1.4), and
+Debian GCC 12.2.0. Other compiler versions can word diagnostics differently.
+Review any proposed fixture change against the exact diagnostic assertions.
+
+The test exercises `DiagnosticFailure`, the mode selected for a failed build.
+With Stash disabled, both modes produce the same output for this fixture
+through lossless Ninja templating. On ANOLISA base `d05b5c2aa165`, the output
+went from **2,670 to 1,070 bytes** and from **668 to 268** estimated tokens
+(bytes divided by four, rounded up). The test requires at least **55% byte
+savings** and zero omitted blocks or lines. Live hook disposition,
+model-visible input, and model token usage require end-to-end measurements.
 
 ## Methodology
 

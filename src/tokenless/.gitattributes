@@ -1,3 +1,4 @@
 # Golden fixtures include intentional CRLF, mixed endings, and byte-exact hashes.
 crates/tokenless-compressors/tests/fixtures/** -text
 crates/tokenless-schema/tests/fixtures/** -text
+benchmark/l1-compressor/fixtures/ninja_compile_failure.txt -text

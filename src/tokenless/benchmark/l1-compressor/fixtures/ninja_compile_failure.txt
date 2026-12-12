@@ -1,0 +1,33 @@
+[1/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_01.c.o
+[2/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_02.c.o
+[3/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_03.c.o
+[4/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_04.c.o
+[5/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_05.c.o
+[6/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_06.c.o
+[7/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_07.c.o
+[8/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_08.c.o
+[9/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_09.c.o
+[10/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_10.c.o
+[11/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_11.c.o
+[12/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_12.c.o
+[13/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_13.c.o
+[14/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_14.c.o
+[15/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_15.c.o
+[16/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_16.c.o
+[17/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_17.c.o
+[18/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_18.c.o
+[19/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_19.c.o
+[20/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_20.c.o
+[21/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_21.c.o
+[22/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_22.c.o
+[23/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_23.c.o
+[24/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_helper_24.c.o
+[25/25] Building C object CMakeFiles/diagnostic_demo.dir/src/diagnostic_main.c.o
+FAILED: CMakeFiles/diagnostic_demo.dir/src/diagnostic_main.c.o 
+gcc -fdiagnostics-color=never -c src/diagnostic_main.c -o CMakeFiles/diagnostic_demo.dir/src/diagnostic_main.c.o
+src/diagnostic_main.c: In function 'main':
+src/diagnostic_main.c:2:12: error: 'missing_value' undeclared (first use in this function)
+    2 |     return missing_value;
+      |            ^~~~~~~~~~~~~
+src/diagnostic_main.c:2:12: note: each undeclared identifier is reported only once for each function it appears in
+ninja: build stopped: subcommand failed.
