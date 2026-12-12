@@ -422,6 +422,11 @@ report.)
 
 ## Design constraints that shape the run plan
 
+Check `instances_without_byte_measurement` before quoting prompt sizes.
+Legacy logs record characters only. With no byte measurements, `prompt_bytes`
+is null. Mixed logs give the minimum, median and maximum for measured instances
+and a null total. Each instance contributes once across hosts and arms.
+
 Five properties of the harness constrain how runs may be scheduled and what a
 repeat actually buys. They are recorded here because each one silently produces
 wrong numbers rather than an error.

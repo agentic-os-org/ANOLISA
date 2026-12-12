@@ -42,6 +42,17 @@ def resolve_custom_prompt_path(instance_id: str, prompts_dir: Path | None = None
     return root / instance_id
 
 
+def _log_loaded(instance_id: str, prompt_file: Path, content: str) -> None:
+    # Keep size in characters for existing log consumers.
+    logger.info(
+        "CUSTOM_PROMPT_LOADED instance=%s file=%s size=%d bytes=%d",
+        instance_id,
+        prompt_file,
+        len(content),
+        len(content.encode("utf-8")),
+    )
+
+
 def load_custom_prompt(instance_id: str, *, prompts_dir: Path | None = None) -> str | None:
     """Load a custom prompt file for the given instance_id, if it exists."""
     prompt_file = resolve_custom_prompt_path(instance_id, prompts_dir)
@@ -52,7 +63,7 @@ def load_custom_prompt(instance_id: str, *, prompts_dir: Path | None = None) -> 
     try:
         content = prompt_file.read_text(encoding="utf-8").strip()
         if content:
-            logger.info("CUSTOM_PROMPT_LOADED instance=%s file=%s size=%d", instance_id, prompt_file, len(content))
+            _log_loaded(instance_id, prompt_file, content)
             return content
         logger.info("CUSTOM_PROMPT_EMPTY instance=%s file=%s", instance_id, prompt_file)
         return None
@@ -75,7 +86,7 @@ def load_required_custom_prompt(instance_id: str, *, prompts_dir: Path | None = 
     if not content:
         raise RuntimeError(f"Per-case prompt file is empty for {instance_id}: {prompt_file}")
 
-    logger.info("CUSTOM_PROMPT_LOADED instance=%s file=%s size=%d", instance_id, prompt_file, len(content))
+    _log_loaded(instance_id, prompt_file, content)
     return content
 
 
