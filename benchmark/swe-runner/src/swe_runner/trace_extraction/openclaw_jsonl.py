@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from collections import Counter
 from collections.abc import Generator, Iterable
@@ -237,9 +238,9 @@ def _entry_usage(entry: dict[str, Any]) -> dict[str, Any]:
 def _usage_int(usage: dict[str, Any], *keys: str) -> int:
     for key in keys:
         value = usage.get(key)
-        if isinstance(value, int):
+        if isinstance(value, int) and not isinstance(value, bool):
             return value
-        if isinstance(value, float):
+        if isinstance(value, float) and math.isfinite(value):
             return int(value)
     return 0
 
@@ -247,8 +248,14 @@ def _usage_int(usage: dict[str, Any], *keys: str) -> int:
 def _usage_float(usage: dict[str, Any], *keys: str) -> float | None:
     for key in keys:
         value = usage.get(key)
-        if isinstance(value, int | float):
-            return float(value)
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            continue
+        try:
+            number = float(value)
+        except OverflowError:
+            continue
+        if math.isfinite(number):
+            return number
     return None
 
 
