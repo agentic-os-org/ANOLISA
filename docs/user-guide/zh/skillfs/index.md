@@ -208,7 +208,7 @@ skillfs mount --config /path/to/skillfs-mount.toml
 视图位于 `/mnt/skillfs/skills`，discovery 输出挂载后的路径。
 继续使用目录名作为 skill 标识，不实现 OpenClaw 的 frontmatter 名称优先级规则。
 
-文件只接受 `mountpoint` 和 `sources`。至少指定一个源，所有路径必须为绝对路径，
+配置 `mountpoint` 并至少指定一个源或插件包。所有路径必须为绝对路径，
 不展开 `~` 或环境变量。源必须存在且可读；规范化后相同的源去重，保留原顺序。
 源与挂载点不能相互包含。无法解析的 skill 或合并后超过现有数量上限会导致启动失败。
 
@@ -222,7 +222,7 @@ view 的 skill 保持原有分组。
 
 挂载配置不能与位置参数或 security、activation、installation、layout 参数混用。
 允许的可选参数为 `--foreground`、`--managed`、`--allow-other`、`--read-only`、
-`--verbose` 和 `--log-file`。不含 `sources` 或 `mountpoint` 的文件继续支持原有
+`--verbose` 和 `--log-file`。不含 `sources`、`packages` 或 `mountpoint` 的文件继续支持原有
 位置参数用法 `mount SOURCE MOUNTPOINT --config security.toml`。
 
 要让此挂载跨 launcher 重启继续运行，可在同一 TOML 文件上使用 `--managed`：
@@ -255,6 +255,38 @@ skillfs stop /mnt/skillfs &&
 仅添加 extra directory 不会替代更高优先级的原生来源；直接访问源目录仍不受此挂载覆盖。
 回退时，managed mount 使用 `skillfs stop /mnt/skillfs` 停止，foreground mount
 使用 `fusermount3 -u /mnt/skillfs` 卸载，再使用原有单源命令。
+
+### 挂载 Agent Plugins 包（Experimental）
+
+使用支持 `[[packages]]` 的构建，可以为客户端保留完整的 Agent Plugins 1.0.0
+目录结构。已发布版本截至 v0.6.1 尚无此挂载选项。将以下配置保存为
+`mount.toml`，将路径替换成实际挂载点和包含 `plugin.json` 的包目录。
+
+```toml
+mountpoint = "/mnt/skillfs"
+
+[[packages]]
+root = "/srv/plugins/reports"
+id = "reports"
+```
+
+```bash
+skillfs validate --package /srv/plugins/reports
+skillfs mount --config mount.toml --managed
+ls /mnt/skillfs/plugins/reports
+skillfs stop /mnt/skillfs
+```
+
+只读目录保留原始清单、有效 Skill 和资源。`SKILL.md` 沿用现有读时转换。
+包根下的点前缀条目和扩展目录默认隐藏。顶层校验通过的 `mcp.json` 按原文呈现，
+其中可能包含已跳过的服务。请先查看诊断，再通过客户端启用服务。
+SkillFS 不启动服务。重启挂载可刷新发现结果和 JSON。重新打开已索引的 Skill
+会读取最新源内容，已打开的句柄保留打开时的转换结果。
+
+重复添加 `[[packages]]` 可挂载多个包。`id` 默认取清单名称，须为唯一的单个路径段。
+各包根、来源和挂载点之间不得重叠。避免硬链接和绑定挂载别名。
+混合挂载时在首个包之前添加 `sources`。仅传统来源提供视图配置和安装收件箱。
+纯包挂载为只读。该模式不支持原地挂载和 Skill 激活。
 
 ## CLI 工具
 

@@ -11,11 +11,11 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 
 use super::containment::{
-    Kind, Opened, PackageRoot, ReadError, inside_plugin_root, inside_plugin_root_dir,
+    Kind, Opened, ReadError, inside_plugin_root, inside_plugin_root_dir, visible_mcp_path,
 };
 use super::{
-    DiagnosticSeverity, JsonObject, PluginComponent, PluginDiagnostic, fixed_location, json_as,
-    json_object, json_string_map, read_json,
+    DiagnosticSeverity, JsonObject, LoadedPackage, PluginComponent, PluginDiagnostic,
+    fixed_location, json_as, json_object, json_string_map, read_json,
 };
 
 const SCHEMA: &str = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json";
@@ -63,12 +63,12 @@ pub(super) struct Discovery {
 }
 
 pub(super) fn discover(
-    root: &PackageRoot,
+    package: &LoadedPackage,
     plugin_data: Option<&Path>,
     diagnostics: &mut Vec<PluginDiagnostic>,
 ) -> Discovery {
     let Some(entry) = fixed_location(
-        root,
+        &package.descriptor,
         "mcp.json",
         PluginComponent::Mcp,
         Kind::RegularFile,
@@ -77,7 +77,7 @@ pub(super) fn discover(
         return Discovery::default();
     };
 
-    match load(&entry, root, plugin_data, diagnostics) {
+    match load(&entry, package, plugin_data, diagnostics) {
         Ok(discovery) => discovery,
         Err(error) => {
             diagnostics.push(PluginDiagnostic::new(
@@ -95,15 +95,19 @@ pub(super) fn discover(
 
 fn load(
     entry: &Opened,
-    root: &PackageRoot,
+    package: &LoadedPackage,
     plugin_data: Option<&Path>,
     diagnostics: &mut Vec<PluginDiagnostic>,
 ) -> Result<Discovery, Issue> {
     let invalid_json = || Issue::new(&[], "§7.2.2", "cannot read valid MCP JSON");
-    let (bytes, _) = entry.read_regular(root).map_err(|error| match error {
-        ReadError::TooLarge => Issue::new(&[], "§7.2.2", "MCP configuration exceeds 1 MiB limit"),
-        ReadError::Io(_) => invalid_json(),
-    })?;
+    let (bytes, _) = entry
+        .read_regular(&package.descriptor)
+        .map_err(|error| match error {
+            ReadError::TooLarge => {
+                Issue::new(&[], "§7.2.2", "MCP configuration exceeds 1 MiB limit")
+            }
+            ReadError::Io(_) => invalid_json(),
+        })?;
     let value = read_json(&bytes).ok_or_else(invalid_json)?;
     let object = json_object(value)
         .ok_or_else(|| Issue::config(&[], "MCP configuration must be an object"))?;
@@ -140,7 +144,7 @@ fn load(
     };
     let mut servers = Vec::new();
     for (name, entry) in entries {
-        match validate_server(entry, root.path(), &data) {
+        match validate_server(entry, package, &data) {
             Ok(transport) => servers.push(McpServer { name, transport }),
             Err(error) => {
                 let mut keys = vec!["mcpServers", name.as_str()];
@@ -182,7 +186,11 @@ impl Issue {
     }
 }
 
-fn validate_server(value: &RawValue, root: &Path, data: &DataRoot) -> Result<McpTransport, Issue> {
+fn validate_server(
+    value: &RawValue,
+    package: &LoadedPackage,
+    data: &DataRoot,
+) -> Result<McpTransport, Issue> {
     let entry =
         json_object(value).ok_or_else(|| Issue::config(&[], "server entry must be an object"))?;
     let transport = match entry
@@ -206,23 +214,27 @@ fn validate_server(value: &RawValue, root: &Path, data: &DataRoot) -> Result<Mcp
         ));
     }
     match transport {
-        McpTransport::Stdio => validate_stdio(&entry, root, data)?,
+        McpTransport::Stdio => validate_stdio(&entry, package, data)?,
         McpTransport::StreamableHttp | McpTransport::Sse => validate_remote(&entry)?,
     }
     Ok(transport)
 }
 
-fn validate_stdio(entry: &JsonObject<'_>, root: &Path, data: &DataRoot) -> Result<(), Issue> {
+fn validate_stdio(
+    entry: &JsonObject<'_>,
+    package: &LoadedPackage,
+    data: &DataRoot,
+) -> Result<(), Issue> {
     let command = entry
         .get("command")
         .and_then(|value| json_as::<String>(value))
         .filter(|value| valid_command(value))
         .ok_or_else(|| Issue::config(&["command"], "expected one bare or ./ executable token"))?;
-    if command.starts_with("./") && inside_plugin_root(&root.join(command), root).is_err() {
+    if command.starts_with("./") && !visible_mcp_path(&package.root.join(command), package, false) {
         return Err(Issue::new(
             &["command"],
             "§4.1",
-            "command fails package containment",
+            "command fails package containment or visibility",
         ));
     }
     if entry
@@ -245,9 +257,12 @@ fn validate_stdio(entry: &JsonObject<'_>, root: &Path, data: &DataRoot) -> Resul
         }
     }
     if entry.get("cwd").is_some_and(|cwd| {
-        !json_as::<String>(cwd).is_some_and(|value| valid_cwd(&value, root, data))
+        !json_as::<String>(cwd).is_some_and(|value| valid_cwd(&value, package, data))
     }) {
-        return Err(Issue::config(&["cwd"], "invalid cwd form or containment"));
+        return Err(Issue::config(
+            &["cwd"],
+            "invalid cwd form, containment or visibility",
+        ));
     }
     Ok(())
 }
@@ -271,7 +286,8 @@ enum DataRoot {
     Physical(Option<PathBuf>),
 }
 
-fn valid_cwd(value: &str, root: &Path, data: &DataRoot) -> bool {
+fn valid_cwd(value: &str, package: &LoadedPackage, data: &DataRoot) -> bool {
+    let root = &package.root;
     if value.contains('\0') {
         return false;
     }
@@ -280,10 +296,10 @@ fn valid_cwd(value: &str, root: &Path, data: &DataRoot) -> bool {
         return false;
     };
     if value.starts_with("./") {
-        return inside_plugin_root_dir(&root.join(expanded), root).is_ok();
+        return visible_mcp_path(&root.join(expanded), package, true);
     }
     if has_variable_prefix(value, ROOT) {
-        return inside_plugin_root_dir(expanded, root).is_ok();
+        return visible_mcp_path(expanded, package, true);
     }
     if has_variable_prefix(value, DATA) {
         return match data {

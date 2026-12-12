@@ -132,6 +132,10 @@ impl Diagnosis {
                 return;
             }
         };
+        if let Err(error) = mount_file::load_packages(&mount.packages) {
+            self.fail("package_loading", error);
+            return;
+        }
         let store = match mount_file::load_sources_observed(
             &mount.sources,
             &ParseConfig::default(),
@@ -144,10 +148,12 @@ impl Diagnosis {
             }
         };
         self.scan_complete = true;
-        // Validation rejects empty source lists; the first normalized source
-        // alone owns views, just as it does for a configuration mount.
-        let source = &mount.sources[0];
-        match load_views(source) {
+        // Only a legacy source can supply the views configuration.
+        match mount
+            .sources
+            .first()
+            .map_or(Ok(None), |root| load_views(root))
+        {
             Ok(Some(views)) => {
                 self.report.views.status = "loaded";
                 self.apply_views(&views, &store);

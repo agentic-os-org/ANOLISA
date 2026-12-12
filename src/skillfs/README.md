@@ -160,6 +160,8 @@ Use `skillfs mount --config /path/to/skillfs-mount.toml` with `mountpoint` and
 an ordered `sources` array to aggregate directories. Earlier sources win whole
 skill-name conflicts; multiple distinct sources are read-only. A single source
 is writable unless `--read-only` is supplied. Paths must be absolute.
+Experimental `[[packages]]` entries expose read-only Agent Plugins under
+`/plugins/<id>/` alongside or independently of `sources`.
 Add `--managed` for supervised recovery:
 
 ```bash
