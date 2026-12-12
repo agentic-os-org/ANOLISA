@@ -235,12 +235,14 @@ def parse_timestamp(ts) -> str:
     return "unknown"
 
 
-def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
+def analyze_session_file(
+    session_file: Path, configured_workspace: str | None = None
+) -> tuple[str, dict, dict]:
     by_skill = defaultdict(int)
     by_date = defaultdict(lambda: defaultdict(int))
     session_date = "unknown"
 
-    workspace = get_workspace_from_session(session_file)
+    workspace = get_workspace_from_session(session_file) or configured_workspace
     # ``None`` means "discovery could not answer"; an empty dict means it
     # answered and there are no skill directories.  The difference decides
     # whether a bare ``skills/<name>`` may be taken on shape alone.
@@ -316,11 +318,12 @@ def analyze_all_sessions(logs_dir: Path) -> dict:
     agents_dir = logs_dir / "agents"
     config_file = logs_dir / "openclaw.json"
 
+    configured = load_config_workspaces(config_file)
     results = {
         "by_agent": defaultdict(lambda: defaultdict(int)),
         "by_date": defaultdict(lambda: defaultdict(int)),
         "by_session": [],
-        "workspaces": load_config_workspaces(config_file),
+        "workspaces": configured.copy(),
     }
 
     if not agents_dir.exists():
@@ -341,7 +344,9 @@ def analyze_all_sessions(logs_dir: Path) -> dict:
         print(f"Analyzing agent '{agent_id}': {len(session_files)} session files")
 
         for session_file in session_files:
-            workspace, by_skill, by_date = analyze_session_file(session_file)
+            workspace, by_skill, by_date = analyze_session_file(
+                session_file, configured.get(agent_id)
+            )
 
             if workspace != "unknown" and agent_id not in results["workspaces"]:
                 results["workspaces"][agent_id] = workspace
