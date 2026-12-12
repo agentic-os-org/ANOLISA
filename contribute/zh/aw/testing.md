@@ -71,6 +71,33 @@ python3 crates/aw-cli/tests/fixtures/sec_core/tool_pii.py \
 
 Qoder SDK 改用 `--agent qoder-sdk --npm /absolute/path/to/private-sdk-install`，运行时通过 `QODER_PERSONAL_ACCESS_TOKEN` 提供 PAT。另加 `--fault backend-error`、`--fault timeout-block` 或 `--fault cancel` 可独立验证输出故障。每次使用新输出目录。保留 `results.json`、`cleanup.json`、后端/进程记录与原生消息/模型请求；运行目录与自建 daemon 容器在结束后移除。多文本块、媒体、托管 MCP 和后台 PII 结果交付需另做原生验收。
 
+## 验证原生回调中的子任务身份
+
+接入子任务前，先验证宿主能否将两个同类型的并发子任务分别关联到对应的父工具调用。
+[独立验证脚本](../../../src/aw/tests/subagent_probe.py)使用已安装的 CLI、
+临时主目录和回环地址上的本地模型，生成两个合成的 `Agent` 调用。
+只有两个子任务的模型请求同时在途，才会通过同步屏障。
+
+在 Linux 上使用 Python 3.11 或更高版本，将待验证的 CLI 放入 `PATH`，
+从仓库根目录执行对应命令。验证无需模型账号，也无需启动 AW Service。
+
+```bash
+python3 -B src/aw/tests/subagent_probe.py claude
+python3 -B src/aw/tests/subagent_probe.py kimi
+```
+
+验证通过时，JSON 摘要包含 `parent_calls: 2` 和 `child_results: 2`。
+不同 CLI 提供的身份依据如下。
+
+| 已验证的 CLI | `child_identity` | 同一原生会话内的身份依据 |
+| --- | --- | --- |
+| Claude Code 2.1.228 | `linked` | 父调用使用 `tool_use_id`，`PostToolUse.tool_response.agentId` 与子任务两次回调中的 `agent_id` 一致。 |
+| Kimi Code CLI 2.10.0 | `unknown` | 父调用有 `tool_call_id`，两个同名子任务的 `SubagentStart` 与 `SubagentStop` 均缺少结构化 ID。 |
+
+两者均报告 `terminal_status: unknown`。启动确认和返回消息不足以证明任务成功。
+避免根据回调到达顺序、名称或输出文本推断归属。升级后若验证失败，请重新核对
+原生字段后再使用映射。此脚本仅验证宿主回调，不注册 AW 路由。
+
 ## 原生单目标
 
 在干净、已提交的 checkout 中准备清单要求的 Python、Node 24.16.0、uv 0.11.13 和 SDK 依赖。

@@ -94,6 +94,37 @@ records and native messages/model requests are retained; runtime directories and
 the owned daemon container are removed. Multi-block/media, managed MCP and
 background PII result delivery require separate native acceptance.
 
+## Check subagent identity across native callbacks
+
+Before adding a subagent mapping, check whether the host can associate two
+simultaneous children of the same type with their respective parent tool calls.
+The [standalone probe](../../../src/aw/tests/subagent_probe.py) uses the
+installed CLI, a temporary home and a loopback model that serves two synthetic
+`Agent` calls. A barrier requires both child model requests to overlap.
+
+On Linux, use Python 3.11 or newer and put the CLI you want to check on
+`PATH`. Run its command from the repository root. The probe needs no model
+account or running AW Service.
+
+```bash
+python3 -B src/aw/tests/subagent_probe.py claude
+python3 -B src/aw/tests/subagent_probe.py kimi
+```
+
+A passing run prints a JSON summary with `parent_calls: 2` and
+`child_results: 2`. The observed identity contract depends on the CLI.
+
+| CLI tested | `child_identity` | Evidence within one native session |
+| --- | --- | --- |
+| Claude Code 2.1.228 | `linked` | The parent `tool_use_id` identifies the launch. `PostToolUse.tool_response.agentId` matches `agent_id` on both child callbacks. |
+| Kimi Code CLI 2.10.0 | `unknown` | The parent has `tool_call_id`. The two same-name children lack structured IDs on `SubagentStart` and `SubagentStop`. |
+
+Both runs report `terminal_status: unknown`. A launch acknowledgement and
+a returned message do not establish a successful outcome. Never infer a link
+from callback order, names or output text. If the check fails after an upgrade,
+recheck the native fields before using the mapping. This probe checks the host
+callbacks only and registers no AW routes.
+
 ## One native target
 
 Use a clean, committed checkout with manifest-required Python, Node 24.16.0, uv 0.11.13 and SDK dependencies.
