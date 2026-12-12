@@ -1664,6 +1664,24 @@ pub fn apply_import_reporting_boot_unit(
 const NONSYSCTL_SCRIPT_PATH: &str = "/etc/ktuner/apply-nonsysctl.sh";
 const NONSYSCTL_SERVICE_PATH: &str = "/etc/systemd/system/ktuner-nonsysctl.service";
 
+/// Quote `s` as a single POSIX shell word using single quotes, escaping every
+/// embedded single quote as `'\''`. Inside single quotes, shell metacharacters
+/// (`$`, `` ` ``, `\`, `;`, `|`, `&`, `>`, `<`, newlines) stay strictly
+/// literal and cannot break out into command execution.
+fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
 /// Render the persisted file bodies from the rollback ledger, which is the
 /// single source of truth for everything ktuner has applied. Returns
 /// `(sysctl_conf, nonsysctl_script)`; `None` when a file would be empty.
@@ -1688,6 +1706,12 @@ fn render_persistence(
 
     for (param, entry) in entries {
         if param.starts_with("block/") || param.starts_with("transparent_hugepage/") {
+            // POSIX shells cannot represent NUL bytes in arguments; refuse to
+            // emit a line containing NUL rather than letting bash strip or
+            // truncate it.
+            if entry.path.contains('\0') || entry.applied.contains('\0') {
+                continue;
+            }
             // The guard is a deliberate skip, not a failure: a device renamed
             // between the apply and the boot (sda -> sdb), a disk that is gone,
             // or a node that only shows up later leaves the path absent. With
@@ -1697,9 +1721,10 @@ fn render_persistence(
             // boot for a skip this renderer chose. An if-statement carries no
             // status for the skip, so only a write that really fails sets the
             // accumulator, and `exit $rc` is the unit's verdict.
+            let quoted_path = shell_quote(&entry.path);
+            let quoted_value = shell_quote(&entry.applied);
             nonsysctl_script.push_str(&format!(
-                "if [ -f '{}' ]; then echo '{}' > '{}' || rc=1; fi\n",
-                entry.path, entry.applied, entry.path
+                "if [ -f {quoted_path} ]; then printf '%s\\n' {quoted_value} > {quoted_path} || rc=1; fi\n"
             ));
             has_nonsysctl = true;
         } else if param.contains('.') || param.contains('/') {
@@ -1764,6 +1789,8 @@ fn persistable_entries(
             is_safe_param(param)
                 && !is_forbidden_param(param)
                 && !is_forbidden_resolved_path(&entry.path)
+                && !entry.path.contains('\0')
+                && !entry.applied.contains('\0')
         })
         .map(|(param, entry)| (param.clone(), entry.clone()))
         .collect()
@@ -4414,6 +4441,174 @@ mod tests {
         assert!(
             !status.success(),
             "a write that fails is the unit's failure, not the last line's skip: {script}"
+        );
+    }
+
+    #[test]
+    fn nonsysctl_script_escapes_shell_injection_in_applied_value() {
+        let dir = AtomicTestDir::new("nonsysctl-shell-inject-val");
+        let node = dir.0.join("read_ahead_kb");
+        fs::write(&node, "128\n").unwrap();
+        let marker_sq = dir.0.join("pwned_sq");
+        let marker_cmd = dir.0.join("pwned_cmd");
+        let marker_bt = dir.0.join("pwned_bt");
+        let payload = format!(
+            "1'; touch {}; $(touch {}); `touch {}` #",
+            marker_sq.display(),
+            marker_cmd.display(),
+            marker_bt.display()
+        );
+        let entries = BTreeMap::from([(
+            "block/sda/read_ahead_kb".to_string(),
+            RollbackEntry {
+                previous: "128".to_string(),
+                applied: payload.clone(),
+                path: node.to_str().unwrap().to_string(),
+                category: None,
+            },
+        )]);
+        let script = render_persistence(&entries)
+            .1
+            .expect("a block entry renders the boot script");
+        let path = dir.0.join("apply-nonsysctl.sh");
+        fs::write(&path, &script).unwrap();
+
+        let status = std::process::Command::new("sh")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "quoted script must execute cleanly: {script}"
+        );
+        assert!(
+            !marker_sq.exists() && !marker_cmd.exists() && !marker_bt.exists(),
+            "shell metacharacters in applied value must never execute: {script}"
+        );
+        assert_eq!(
+            fs::read_to_string(&node).unwrap(),
+            format!("{payload}\n"),
+            "quoted value must be written verbatim"
+        );
+    }
+
+    #[test]
+    fn nonsysctl_script_escapes_shell_injection_in_recorded_path() {
+        let dir = AtomicTestDir::new("nonsysctl-shell-inject-path");
+        let marker = dir.0.join("pwned_path");
+        let hostile_path = dir
+            .0
+            .join(format!("x'; touch {}; 'y", marker.display()))
+            .to_str()
+            .unwrap()
+            .to_string();
+        let quoted_node = dir.0.join("dev'0_read_ahead_kb");
+        fs::write(&quoted_node, "128\n").unwrap();
+
+        let entries = BTreeMap::from([
+            (
+                "block/sda/read_ahead_kb".to_string(),
+                RollbackEntry {
+                    previous: "128".to_string(),
+                    applied: "2048".to_string(),
+                    path: hostile_path,
+                    category: None,
+                },
+            ),
+            (
+                "block/sdb/read_ahead_kb".to_string(),
+                RollbackEntry {
+                    previous: "128".to_string(),
+                    applied: "4096".to_string(),
+                    path: quoted_node.to_str().unwrap().to_string(),
+                    category: None,
+                },
+            ),
+        ]);
+        let script = render_persistence(&entries)
+            .1
+            .expect("block entries render the boot script");
+        let path = dir.0.join("apply-nonsysctl.sh");
+        fs::write(&path, &script).unwrap();
+
+        let status = std::process::Command::new("sh")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "quoted paths must execute cleanly: {script}"
+        );
+        assert!(
+            !marker.exists(),
+            "shell metacharacters in recorded path must never execute: {script}"
+        );
+        assert_eq!(fs::read_to_string(&quoted_node).unwrap().trim(), "4096");
+    }
+
+    #[test]
+    fn nonsysctl_script_writes_flag_like_values_literally() {
+        let dir = AtomicTestDir::new("nonsysctl-printf-flags");
+        let node = dir.0.join("scheduler");
+        fs::write(&node, "none\n").unwrap();
+        let entries = BTreeMap::from([(
+            "block/sda/scheduler".to_string(),
+            RollbackEntry {
+                previous: "none".to_string(),
+                applied: "-n".to_string(),
+                path: node.to_str().unwrap().to_string(),
+                category: None,
+            },
+        )]);
+        let script = render_persistence(&entries)
+            .1
+            .expect("a block entry renders the boot script");
+        let path = dir.0.join("apply-nonsysctl.sh");
+        fs::write(&path, &script).unwrap();
+
+        let status = std::process::Command::new("sh")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "flag-like value must apply: {script}");
+        assert_eq!(fs::read_to_string(&node).unwrap(), "-n\n");
+    }
+
+    #[test]
+    fn persist_drops_nul_bearing_nonsysctl_entries_and_retires_stale_script() {
+        let dir = AtomicTestDir::new("nonsysctl-nul-drop");
+        let ledger = dir.0.join("rollback.json");
+        let sysctl = dir.0.join("99-ktuner.conf");
+        let script = dir.0.join("apply-nonsysctl.sh");
+        let service = dir.0.join("ktuner-nonsysctl.service");
+
+        let ledger_json = serde_json::json!({
+            "version": 1,
+            "entries": {
+                "block/sda/read_ahead_kb": {
+                    "previous": "128",
+                    "applied": "2048\u{0000}extra",
+                    "path": "/sys/block/sda/queue/read_ahead_kb",
+                }
+            }
+        });
+        fs::write(&ledger, serde_json::to_string(&ledger_json).unwrap()).unwrap();
+        fs::write(&script, "#!/bin/bash\nexit 0\n").unwrap();
+        fs::write(&service, "[Unit]\nDescription=stale\n").unwrap();
+
+        let guard = lock_ledger_at(ledger.to_str().unwrap()).unwrap();
+        persist_from_rollback_at(
+            &guard,
+            sysctl.to_str().unwrap(),
+            script.to_str().unwrap(),
+            service.to_str().unwrap(),
+            "true",
+        )
+        .unwrap();
+
+        assert!(
+            !script.exists() && !service.exists(),
+            "NUL-bearing entry must be dropped and stale boot artifacts retired"
         );
     }
 
