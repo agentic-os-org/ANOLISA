@@ -220,9 +220,15 @@ def convert_session_to_trace(
             line = line.strip()
             if line:
                 try:
-                    session_events.append(json.loads(line))
+                    event = json.loads(line)
                 except json.JSONDecodeError:
-                    pass
+                    continue
+                # Normalize once for message conversion and final_text extraction.
+                message = event.get("message")
+                if isinstance(message, dict) and isinstance(message.get("content"), str):
+                    text = message["content"]
+                    message["content"] = [{"type": "text", "text": text}] if text else []
+                session_events.append(event)
 
     # 1. trace_start — use first session event's timestamp as the real start time
     first_ts = now_iso()
