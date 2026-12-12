@@ -21,7 +21,7 @@ check_docs.py - ANOLISA 文档时效性检查和选择脚本
 import os
 import sys
 import subprocess
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -41,7 +41,7 @@ STATIC_DIR = SCRIPT_DIR.parent / "reference"
 
 
 def get_crawl_time(filepath: Path) -> datetime | None:
-    """从文件中提取爬取时间"""
+    """从文件中提取爬取时间，并转换成 UTC。"""
     try:
         content = filepath.read_text(encoding='utf-8')
         for line in content.split('\n')[:10]:
@@ -54,12 +54,14 @@ def get_crawl_time(filepath: Path) -> datetime | None:
                 if len(parts) >= 2:
                     time_str = parts[1].strip().split('|')[0].strip()
                     try:
-                        return datetime.strptime(time_str, "%Y-%m-%d %H:%M:%S")
+                        crawl_time = datetime.strptime(time_str, "%Y-%m-%d %H:%M:%S")
                     except ValueError:
                         try:
-                            return datetime.fromisoformat(time_str)
-                        except:
-                            pass
+                            crawl_time = datetime.fromisoformat(time_str)
+                        except ValueError:
+                            continue
+                    # Naive legacy timestamps are local; ISO offsets identify exact instants.
+                    return crawl_time.astimezone(timezone.utc)
         return None
     except Exception:
         return None
@@ -74,7 +76,7 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
     if len(md_files) < 13:
         return None, f"文档不完整（{len(md_files)}/13）"
     
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
     threshold = now - timedelta(days=MAX_DAYS)
     
     newest_time = None
@@ -84,7 +86,7 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
             continue
         # A future date cannot establish when a page was actually refreshed.
         if crawl_time > now:
-            return False, f"文档时间戳晚于当前时间（{crawl_time.strftime('%Y-%m-%d %H:%M:%S')}）"
+            return False, f"文档时间戳晚于当前时间（{crawl_time.astimezone().strftime('%Y-%m-%d %H:%M:%S')}）"
         if newest_time is None or crawl_time > newest_time:
             newest_time = crawl_time
     
@@ -93,9 +95,9 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
     
     if newest_time < threshold:
         days_old = (now - newest_time).days
-        return False, f"文档过期（{newest_time.strftime('%Y-%m-%d')}，已 {days_old} 天）"
+        return False, f"文档过期（{newest_time.astimezone().strftime('%Y-%m-%d')}，已 {days_old} 天）"
     
-    return True, f"文档时效性良好（{newest_time.strftime('%Y-%m-%d')}）"
+    return True, f"文档时效性良好（{newest_time.astimezone().strftime('%Y-%m-%d')}）"
 
 
 def get_venv_python() -> Path:
