@@ -4,10 +4,9 @@
 
 import re
 from collections import defaultdict
-from statistics import median
 
 from .privacy import anonymous, safe_choice
-from .statistics import describe, independent, percentile, summary
+from .statistics import describe, finite_median, independent, percentile, summary
 from .terms import (
     CATEGORIES,
     DISPOSITIONS,
@@ -159,7 +158,7 @@ def data_rows(rows):
                     pct(semantic.get("task_original")) if row.applicable else "不适用",
                     pct(semantic.get("task_processed")) if row.applicable else "不适用",
                     pct(semantic.get("task_retained")) if row.applicable else "不适用",
-                    fixed(median(row.latency_ms) if row.latency_ms else None, " ms"),
+                    fixed(finite_median(row.latency_ms) if row.latency_ms else None, " ms"),
                     fixed(
                         percentile(row.latency_ms, 0.95) if len(row.latency_ms) > 1 else None, " ms"
                     ),
