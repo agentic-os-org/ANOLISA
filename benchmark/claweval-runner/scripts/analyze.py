@@ -400,6 +400,9 @@ def build_structured_data(data: list, reports: dict, trace_name: str) -> dict:
                 "passed": trial.get("passed"),
             }
 
+            if trial.get("error"):
+                trial_entry["error"] = trial["error"]
+
             if report and (error := classification_error(report)):
                 trial_entry["classification_error"] = error
             elif report and report.get("status") != "succ":
