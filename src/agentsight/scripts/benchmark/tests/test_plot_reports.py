@@ -345,3 +345,32 @@ def test_rolling_rss_slope_keeps_both_window_boundaries(
 
     assert rolling_times == expected_times
     assert slopes == pytest.approx([10800.0, 10800.0, 10800.0])
+
+
+@pytest.mark.parametrize(
+    ("trace", "runner", "expected"),
+    [
+        ("scan", "", 0),
+        ("scan", "kill", 1),
+        ("kill", "scan", 1),
+        ("scan kill", "", 1),
+        ("kill scan", "", 1),
+    ],
+)
+def test_startup_scan_does_not_mask_oom(
+    tmp_path: Path, trace: str, runner: str, expected: int
+) -> None:
+    from plot_ab_comparison import stability_counts
+    from plot_metrics import scan_stability
+
+    lines = {
+        "scan": "OOM recovery: no OOM kill events found in dmesg",
+        "kill": "Out of memory: Killed process 42 (collector)",
+    }
+    for name, events in (("trace.log", trace), ("runner.log", runner)):
+        (tmp_path / name).write_text(
+            "\n".join(lines[event] for event in events.split()), encoding="utf-8"
+        )
+
+    assert stability_counts({"dir": tmp_path, "worker": {}}) == (0, expected)
+    assert scan_stability(tmp_path, {})["oom"] == expected
