@@ -116,7 +116,7 @@ def extract_markdown(html, url):
             target = tag.get(attribute)
             if isinstance(target, str) and target:
                 try:
-                    tag[attribute] = urljoin(BASE_URL + url, target)
+                    tag[attribute] = urljoin(BASE_URL + url, target).replace(" ", "%20")
                 except ValueError:
                     # Keep malformed source targets rather than aborting the page.
                     continue

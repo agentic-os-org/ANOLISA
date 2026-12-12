@@ -68,6 +68,9 @@ class _SimpleTag:
     def get(self, key: str, default=None):
         return self.attrs.get(key, default)
 
+    def __setitem__(self, key: str, value: str) -> None:
+        self.attrs[key] = value
+
     def _matches(self, name=None, attrs=None, class_=None) -> bool:
         if name is not None:
             names = name if isinstance(name, (list, tuple, set)) else (name,)
@@ -193,6 +196,26 @@ CACHED_VALID_MD = (
     "> **原文链接**: https://help.aliyun.com/zh/alinux/faq\n"
     "> **文档更新**: 2026-05-28T14:44:30+08:00\n\n---\n\nExisting valid cached documentation.\n"
 )
+
+
+class CrawlDocsDestinationTests(unittest.TestCase):
+    def test_spaces_in_link_and_image_targets(self) -> None:
+        crawler = _load_crawl_docs()
+        html = (
+            '<div class="markdown-body">'
+            '<a href="a b%20c.html?q=one two#part">Read more</a>'
+            '<img src="/图 1.png" alt="First diagram"></div>'
+        )
+        with mock.patch.object(crawler.markdownify, "markdownify", return_value="ok") as md:
+            crawler.extract_markdown(html, "/docs/index.html")
+        body = _simple_soup(md.call_args.args[0])
+        self.assertEqual(
+            body.find("a").get("href"),
+            crawler.BASE_URL + "/docs/a%20b%20c.html?q=one%20two#part",
+        )
+        self.assertEqual(body.find("a").get_text(), "Read more")
+        self.assertEqual(body.find("img").get("src"), crawler.BASE_URL + "/图%201.png")
+        self.assertEqual(body.find("img").get("alt"), "First diagram")
 
 
 class CrawlDocsHttpErrorTests(unittest.TestCase):
