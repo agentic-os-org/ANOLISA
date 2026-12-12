@@ -56,8 +56,8 @@ must replace arguments; `find`, `grep`, unsupported commands and empty input
 must pass through on current versions. v0.9.1 must rewrite the grep case; do not
 attribute its transition to passthrough to rewrite performance. The find and
 grep inputs match the original report's direct-Core and full-Hook inputs,
-respectively. Unexpected exits, stderr, malformed responses, lost arguments
-or changed rewrites invalidate the run. Rewrites are compared after normalizing
+respectively. Unexpected exits, stderr, malformed responses, lost arguments,
+incorrect RTK launchers or changed rewrites invalidate the run. Rewrites are compared after normalizing
 only runtime paths, receipt IDs, the entrypoint's correlation ID and the
 standalone `rtk` versus `tokenless rtk` launcher.
 
