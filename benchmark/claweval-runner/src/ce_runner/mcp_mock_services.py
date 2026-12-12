@@ -37,9 +37,12 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, List
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
-import re
-
 import httpx
+
+if __package__:
+    from .service_urls import offset_loopback_url as _shift_url
+else:
+    from service_urls import offset_loopback_url as _shift_url
 
 try:
     import yaml
@@ -104,17 +107,6 @@ def build_tool_handler(
 
     handler.__signature__ = inspect.Signature(parameters)
     return handler
-
-
-def _shift_url(url: str, offset: int) -> str:
-    """Replace localhost:<port> with localhost:<port+offset>."""
-    if offset == 0:
-        return url
-    return re.sub(
-        r"localhost:(\d+)",
-        lambda m: f"localhost:{int(m.group(1)) + offset}",
-        url,
-    )
 
 
 class MockServiceManager:
