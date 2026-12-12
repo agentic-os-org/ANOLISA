@@ -572,11 +572,16 @@ Examples:
     with open(json_path, "w") as f:
         json.dump(structured, f, indent=2, ensure_ascii=False)
 
-    # Save batch_summary.json copy
-    batch_summary_src = os.path.join(trace_dir, "batch_summary.json")
-    if os.path.exists(batch_summary_src):
+    # The output base can be the parent of the trace directory.
+    batch_summary_src = Path(trace_dir) / "batch_summary.json"
+    batch_summary_dst = Path(output_dir) / "batch_summary.json"
+    if batch_summary_src.exists() and (
+        not batch_summary_dst.exists()
+        or not batch_summary_src.samefile(batch_summary_dst)
+    ):
         import shutil
-        shutil.copy2(batch_summary_src, os.path.join(output_dir, "batch_summary.json"))
+
+        shutil.copy2(batch_summary_src, batch_summary_dst)
 
     print(f"\nResults saved to: {output_dir}/")
     print(f"  Summary:  {txt_path}")

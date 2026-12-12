@@ -236,6 +236,29 @@ class TestReportCsvNewlines(unittest.TestCase):
         self.run_cached_analyze()
         self.assert_csv_records(self.run_output / "summary.csv")
 
+    def test_analyze_keeps_the_batch_summary_when_reporting_in_place(self) -> None:
+        self.output_base = self.trace_dir.parent
+        self.run_output = self.trace_dir
+        summary = self.trace_dir / "batch_summary.json"
+        original = b'{"total_tasks": 1}\n'
+        summary.write_bytes(original)
+
+        self.run_cached_analyze()
+
+        self.assertEqual(summary.read_bytes(), original)
+        self.assert_csv_records(self.trace_dir / "summary.csv")
+
+    def test_analyze_refreshes_a_separate_batch_summary(self) -> None:
+        original = b'{"total_tasks": 1}\n'
+        (self.trace_dir / "batch_summary.json").write_bytes(original)
+        self.run_output.mkdir(parents=True)
+        destination = self.run_output / "batch_summary.json"
+        destination.write_bytes(b'{"total_tasks": 0}\n')
+
+        self.run_cached_analyze()
+
+        self.assertEqual(destination.read_bytes(), original)
+
     def test_summarize_table_output_control(self) -> None:
         output = self.root / "summary.txt"
         self.run_cli(
