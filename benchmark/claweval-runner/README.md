@@ -90,6 +90,10 @@ The runner currently uses the MCP SDK 1.x FastMCP interfaces. Its dependency
 range excludes SDK 2.x until those server interfaces are migrated; fresh installs
 and lock updates therefore stay on the supported 1.x line.
 
+Task service `command` strings support POSIX shell-style quotes and escaped
+spaces. They are parsed into arguments and launched directly; shell expansion
+and pipelines are not applied. Unclosed quotes fail before starting a process.
+
 > **`--config` is required unless the model/judge env vars are exported.** `run`/`batch` do **not** auto-load `claw-eval/config.yaml`; pass `--config claw-eval/config.yaml` (written by `scripts/configure_model.py`), or export `MODEL_API_KEY`/`MODEL_BASE_URL`/`MODEL_ID` and `JUDGE_API_KEY`/`JUDGE_BASE_URL`/`JUDGE_MODEL_ID`.
 
 ```bash
