@@ -231,8 +231,10 @@ if [ ! -f "$PLUGIN_SRC/plugin.json" ] || [ ! -f "$PLUGIN_SRC/plugin.py" ] || [ !
     exit 1
 fi
 
-if [ -z "$QWENPAW_BIN" ]; then
-    QWENPAW_BIN="$(command -v qwenpaw 2>/dev/null || true)"
+# Bare names must resolve to external files on PATH, even for defaults.
+# type -P ignores shell functions and builtins; explicit paths stay literal.
+if [[ "$QWENPAW_BIN" != */* ]]; then
+    QWENPAW_BIN="$(type -P -- "${QWENPAW_BIN:-qwenpaw}" 2>/dev/null || true)"
 fi
 if [ -z "$QWENPAW_BIN" ] || [ ! -x "$QWENPAW_BIN" ]; then
     echo "[${COMPONENT}] qwenpaw CLI not found — skipping plugin installation."

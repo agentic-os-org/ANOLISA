@@ -20,8 +20,10 @@ if [ ! -d "$PLUGIN_SRC" ]; then
     exit 1
 fi
 
-if [ -z "$HERMES_BIN" ]; then
-    HERMES_BIN="$(command -v hermes 2>/dev/null || true)"
+# Bare names must resolve to external files on PATH, even for defaults.
+# type -P ignores shell functions and builtins; explicit paths stay literal.
+if [[ "$HERMES_BIN" != */* ]]; then
+    HERMES_BIN="$(type -P -- "${HERMES_BIN:-hermes}" 2>/dev/null || true)"
 fi
 
 if [ ! -f "$PLUGIN_SRC/plugin.yaml" ] || [ ! -f "$PLUGIN_SRC/__init__.py" ]; then
