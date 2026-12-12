@@ -15,9 +15,11 @@ use std::time::{Duration, Instant};
 
 use anolisa_platform::fs_layout::FsLayout;
 
+use super::pattern::OutputMatcher;
 use super::spec::{CheckOutcome, CheckSpec, CheckStatus};
 use crate::manifest::{ServiceScope, ServiceSpec, declared_unit_scope};
 use crate::path_safety::{PathBoundaryError, validate_owned_path};
+use crate::process::{drain_pipe, set_nonblocking, spawn_retry_etxtbsy};
 use crate::service::{ServiceManager, ServiceState};
 
 /// Default per-process probe timeout. Generous for `--version`/`--help`
@@ -202,15 +204,14 @@ fn check_binary(
     if let Some(reason) = reject_unowned_executable(env.layout, exe) {
         return CheckOutcome::leaf(label, CheckStatus::Unsupported, Some(reason));
     }
-    let capture = expect_pattern.is_some();
     let timeout = timeout_secs
         .map(Duration::from_secs)
         .unwrap_or(DEFAULT_PROBE_TIMEOUT);
-    match spawn_and_wait(exe, args, capture, timeout) {
+    match spawn_and_wait(exe, args, expect_pattern, timeout) {
         SpawnResult::Exited {
             success,
             code,
-            stdout,
+            stdout_matches,
         } => {
             if !success {
                 return CheckOutcome::leaf(
@@ -223,7 +224,7 @@ fn check_binary(
                 );
             }
             if let Some(pattern) = expect_pattern
-                && !stdout.contains(pattern)
+                && !stdout_matches
             {
                 return CheckOutcome::leaf(
                     label,
@@ -397,7 +398,7 @@ fn check_command(
         return CheckOutcome::leaf(label, CheckStatus::Unsupported, Some(reason));
     }
     let args: Vec<&str> = expanded[1..].iter().map(String::as_str).collect();
-    match spawn_and_wait(exe, &args, false, DEFAULT_PROBE_TIMEOUT) {
+    match spawn_and_wait(exe, &args, None, DEFAULT_PROBE_TIMEOUT) {
         SpawnResult::Exited { code, .. } => {
             let want = expect_exit_code.unwrap_or(0);
             if code == want {
@@ -432,7 +433,7 @@ enum SpawnResult {
     Exited {
         success: bool,
         code: i32,
-        stdout: String,
+        stdout_matches: bool,
     },
     /// Child exceeded the timeout and was killed.
     Timeout,
@@ -440,10 +441,15 @@ enum SpawnResult {
     SpawnError(std::io::Error),
 }
 
-/// Spawn `exe args`, poll until exit or timeout, and (when `capture`) return
-/// stdout. stdin/stderr are always null; stdout is null unless captured.
-fn spawn_and_wait(exe: &Path, args: &[&str], capture: bool, timeout: Duration) -> SpawnResult {
-    let stdout_cfg = if capture {
+/// Check captured output in place instead of waiting for a version probe to
+/// exit while its stdout pipe may be full.
+fn spawn_and_wait(
+    exe: &Path,
+    args: &[&str],
+    expect_pattern: Option<&str>,
+    timeout: Duration,
+) -> SpawnResult {
+    let stdout_cfg = if expect_pattern.is_some() {
         Stdio::piped()
     } else {
         Stdio::null()
@@ -451,7 +457,7 @@ fn spawn_and_wait(exe: &Path, args: &[&str], capture: bool, timeout: Duration) -
     // spawn_retry_etxtbsy: health probes exec binaries ANOLISA installed;
     // a concurrent fork elsewhere can hold the write descriptor for a
     // moment and fail exec with ETXTBSY.
-    let mut child = match crate::process::spawn_retry_etxtbsy(
+    let mut child = match spawn_retry_etxtbsy(
         Command::new(exe)
             .args(args)
             .stdin(Stdio::null())
@@ -462,23 +468,30 @@ fn spawn_and_wait(exe: &Path, args: &[&str], capture: bool, timeout: Duration) -
         Err(err) => return SpawnResult::SpawnError(err),
     };
     let started = Instant::now();
+    let mut stdout = child.stdout.take();
+    if let Some(pipe) = &stdout
+        && let Err(err) = set_nonblocking(pipe)
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return SpawnResult::SpawnError(err);
+    }
+    let mut matcher = expect_pattern.map(OutputMatcher::new);
+    let mut consume = |chunk: &[u8]| {
+        if let Some(matcher) = &mut matcher {
+            matcher.push(chunk);
+        }
+    };
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let stdout = if capture {
-                    use std::io::Read;
-                    let mut buf = String::new();
-                    if let Some(mut out) = child.stdout.take() {
-                        let _ = out.read_to_string(&mut buf);
-                    }
-                    buf
-                } else {
-                    String::new()
-                };
+                // Consume buffered data and drop the pipe on return. A
+                // descendant with an inherited writer cannot delay the probe.
+                drain_pipe(&mut stdout, &mut consume);
                 return SpawnResult::Exited {
                     success: status.success(),
                     code: status.code().unwrap_or(-1),
-                    stdout,
+                    stdout_matches: matcher.is_none_or(|matcher| matcher.is_match()),
                 };
             }
             Ok(None) => {
@@ -487,7 +500,9 @@ fn spawn_and_wait(exe: &Path, args: &[&str], capture: bool, timeout: Duration) -
                     let _ = child.wait();
                     return SpawnResult::Timeout;
                 }
-                std::thread::sleep(PROBE_POLL);
+                if !drain_pipe(&mut stdout, &mut consume) {
+                    std::thread::sleep(PROBE_POLL.min(timeout.saturating_sub(started.elapsed())));
+                }
             }
             Err(err) => return SpawnResult::SpawnError(err),
         }
@@ -664,6 +679,56 @@ mod tests {
             },
         );
         assert_eq!(out.status, CheckStatus::Failed);
+    }
+
+    #[test]
+    fn binary_version_matches_after_large_stdout() {
+        let home = tempdir().expect("tempdir");
+        let layout = layout_for(home.path());
+        let exe = write_exec(
+            &layout.bin_dir,
+            "verbose-tool",
+            "#!/bin/sh\ndd if=/dev/zero bs=65536 count=4 2>/dev/null\nprintf 'tool 1.2.3\\n'\n",
+        );
+        let out = run_check(
+            &CheckSpec::BinaryVersion {
+                binary: exe.display().to_string(),
+                expect_pattern: Some("tool 1.2.3".into()),
+                timeout_secs: Some(2),
+            },
+            &CheckEnv {
+                layout: &layout,
+                dry_run: false,
+                service_probes: None,
+            },
+        );
+        assert_eq!(out.status, CheckStatus::Ok, "detail={:?}", out.detail);
+    }
+
+    #[test]
+    fn binary_version_does_not_wait_for_inherited_stdout() {
+        let home = tempdir().expect("tempdir");
+        let layout = layout_for(home.path());
+        let exe = write_exec(
+            &layout.bin_dir,
+            "tool-with-child",
+            "#!/bin/sh\nprintf 'tool 1.2.3\\n'\nsleep 3 &\nexit 0\n",
+        );
+        let start = Instant::now();
+        let out = run_check(
+            &CheckSpec::BinaryVersion {
+                binary: exe.display().to_string(),
+                expect_pattern: Some("tool 1.2.3".into()),
+                timeout_secs: Some(1),
+            },
+            &CheckEnv {
+                layout: &layout,
+                dry_run: false,
+                service_probes: None,
+            },
+        );
+        assert_eq!(out.status, CheckStatus::Ok, "detail={:?}", out.detail);
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

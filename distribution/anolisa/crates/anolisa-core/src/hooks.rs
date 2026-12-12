@@ -32,7 +32,6 @@
 //! want the hook outcome reflected in state (e.g. record `last_run_at`
 //! per phase) take care of it themselves under the install lock.
 
-use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -43,6 +42,7 @@ use crate::adapter::{AdapterError, expand_layout_placeholders};
 use crate::central_log::{CentralLog, LogKind, LogRecord, Severity};
 use crate::manifest::ManifestHookSpec;
 use crate::path_safety::{PathBoundaryError, validate_owned_path};
+use crate::process::{drain_pipe, set_nonblocking};
 use anolisa_platform::fs_layout::FsLayout;
 
 /// Phases the runner understands. Authored as a small finite set on
@@ -435,45 +435,6 @@ fn reason_for(err: &PathBoundaryError) -> String {
 /// Bytes of stderr retained for the outcome's diagnostic tail. Hooks may
 /// emit far more; only this final window is ever reported.
 const STDERR_TAIL_LIMIT: usize = 4096;
-
-/// Upper bound on bytes one pipe may deliver per poll iteration, so a
-/// hook that writes without end cannot starve the exit/timeout checks.
-const DRAIN_BUDGET_PER_POLL: usize = 1 << 20;
-
-/// Switch a pipe read end to non-blocking mode so the poll loop can drain
-/// it in place instead of parking a helper thread on it.
-fn set_nonblocking(pipe: &impl std::os::fd::AsRawFd) -> std::io::Result<()> {
-    nix::fcntl::fcntl(
-        pipe.as_raw_fd(),
-        nix::fcntl::FcntlArg::F_SETFL(nix::fcntl::OFlag::O_NONBLOCK),
-    )
-    .map(|_| ())
-    .map_err(std::io::Error::from)
-}
-
-/// Feed one currently-readable burst of `pipe` to `consume`, returning at
-/// EOF, on `WouldBlock`, or once the per-iteration budget is exhausted.
-/// The pipe must already be non-blocking; callers own that setup so this
-/// helper can never park the caller's poll loop on a stalled writer.
-fn drain_pipe(pipe: &mut Option<impl Read>, mut consume: impl FnMut(&[u8])) {
-    let Some(pipe) = pipe.as_mut() else {
-        return;
-    };
-    let mut budget = DRAIN_BUDGET_PER_POLL;
-    let mut chunk = [0u8; 8192];
-    while budget > 0 {
-        match pipe.read(&mut chunk) {
-            Ok(0) => return,
-            Ok(read) => {
-                consume(&chunk[..read]);
-                budget = budget.saturating_sub(read);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return,
-        }
-    }
-}
 
 /// Append a chunk to the rolling stderr tail, keeping only the most
 /// recent [`STDERR_TAIL_LIMIT`] bytes so hook output cannot accumulate.
