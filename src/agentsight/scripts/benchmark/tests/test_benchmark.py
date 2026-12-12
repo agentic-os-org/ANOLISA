@@ -209,16 +209,23 @@ def test_token_accuracy_requires_a_complete_record_with_the_expected_tokens(
     assert report["token_correct"] == 0
 
 
-def test_report_token_total_uses_the_same_correct_complete_observation() -> None:
+def test_report_excludes_conflicting_totals_and_keeps_consistent_requests() -> None:
+    requests = {"bench-1", "bench-2"}
     report = validate_results.make_report(
-        {"bench-1"},
-        {"bench-1"},
-        {"bench-1": [("complete", 19), ("pending", 21), ("complete", 20)]},
+        requests,
+        requests,
+        {
+            "bench-1": [("complete", 19), ("pending", 21), ("complete", 20)],
+            "bench-2": [("pending", 21), ("complete", 20)],
+        },
         20,
     )
-    assert report["token_accuracy"] == 1
     assert report["completeness_ratio"] == 1
+    assert report["conflicts"] == 1
+    assert report["token_correct"] == 1
+    assert report["token_accuracy"] == 0.5
     assert report["captured_total_tokens"] == 20
+    assert not validate_results._validation_passed(report, 0.5)
 
 
 def test_validate_results_matches_token_and_event_records(tmp_path: Path) -> None:
