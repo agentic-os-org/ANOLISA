@@ -1576,32 +1576,85 @@ def test_report_shared_config_matches_the_snapshot_and_rejects_drift(
         analysis.shared_configuration(str(tmp_path))
 
 
+def test_run_integrity_arm_order_follows_started_at_not_ended_at(
+    tmp_path: Path,
+) -> None:
+    analysis = load_analysis()
+    base = datetime.fromisoformat("2026-11-15T09:00:00+00:00")
+    # a starts first but ends last: 09:00->11:00. b runs 10:00->10:30.
+    spans = {
+        "a": (base, base + timedelta(hours=2)),
+        "b": (base + timedelta(hours=1), base + timedelta(minutes=90)),
+    }
+    for arm, (started, ended) in spans.items():
+        run_dir = tmp_path / "host1" / "out" / "repeat-1" / f"arm-{arm}" / "run"
+        run_dir.mkdir(parents=True)
+        (run_dir / "run_metadata.json").write_text(
+            json.dumps(
+                {"started_at": started.isoformat(), "ended_at": ended.isoformat()}
+            ),
+            encoding="utf-8",
+        )
+
+    result = analysis.run_integrity(str(tmp_path), {"host1": "host1"})
+    host = result["by_host"]["host1"]
+    assert host["arm_order"] == ["a", "b"]
+    assert host["inter_arm_gap_seconds"] == [-3600]
+    assert host["has_overlap"] is True
+    assert host["arms"]["a"]["duration_minutes"] == 120.0
+    assert host["arms"]["b"]["duration_minutes"] == 30.0
+    assert result["arm_duration_minutes_range"] == [30.0, 120.0]
+
+
+# Keep gap literals exact at six decimal places for the min_gap_seconds
+# assertion, and above -3600 seconds (one duration) so that the offsets stay
+# strictly increasing, which is what the expected_order literals assume.
 @pytest.mark.parametrize(
-    ("gap_seconds", "displayed_gaps", "contiguous"),
+    ("gaps", "displayed_gaps", "has_overlap", "contiguous"),
     [
-        pytest.param(-2700, [-2700], False, id="overlap"),
-        pytest.param(-0.1, [0], False, id="subsecond-overlap"),
-        pytest.param(0, [0], True, id="touching"),
-        pytest.param(1800, [1800], True, id="thirty-minute-gap"),
-        pytest.param(1800.25, [1800], True, id="rounded-thirty-minute-gap"),
-        pytest.param(1801, [1801], False, id="long-gap"),
-        pytest.param(None, [], None, id="single-arm"),
+        pytest.param([-2700], [-2700], True, False, id="overlap"),
+        pytest.param([-0.1], [0], True, False, id="subsecond-overlap"),
+        pytest.param([-1e-06], [0], True, False, id="micro-overlap"),
+        pytest.param([-0.25], [0], True, False, id="quarter-second-overlap"),
+        pytest.param([-0.25, 5400], [0, 5400], True, False, id="mixed-gaps"),
+        pytest.param([5400, -0.25], [5400, 0], True, False, id="late-overlap"),
+        pytest.param([-0.25, 5400, 100], [0, 5400, 100], True, False, id="four-arms"),
+        pytest.param([0], [0], False, True, id="touching"),
+        pytest.param([1800], [1800], False, True, id="thirty-minute-gap"),
+        pytest.param([1800.25], [1800], False, True, id="rounded-limit"),
+        pytest.param([1801], [1801], False, False, id="long-gap"),
+        pytest.param([], [], None, None, id="single-arm"),
     ],
 )
 def test_run_integrity_contiguity(
     tmp_path: Path,
-    gap_seconds: float | None,
+    gaps: list[float],
     displayed_gaps: list[int],
+    has_overlap: bool | None,
     contiguous: bool | None,
 ) -> None:
     analysis = load_analysis()
-    first_start = datetime.fromisoformat("2026-11-15T09:00:00+00:00")
+    start = datetime.fromisoformat("2026-11-15T09:00:00+00:00")
     duration = timedelta(hours=1)
-    starts = {"a": first_start}
-    if gap_seconds is not None:
-        starts["b"] = first_start + duration + timedelta(seconds=gap_seconds)
+    offsets = [timedelta()]
+    for gap in gaps:
+        offsets.append(offsets[-1] + duration + timedelta(seconds=gap))
 
-    for arm, started_at in starts.items():
+    if len(offsets) == 4:
+        # Write in letter order, but start c before b.
+        starts = [
+            ("a", offsets[0]),
+            ("b", offsets[2]),
+            ("c", offsets[1]),
+            ("d", offsets[3]),
+        ]
+        expected_order = ["a", "c", "b", "d"]
+    else:
+        starts = [(chr(ord("a") + i), offset) for i, offset in enumerate(offsets)]
+        expected_order = ["a", "b", "c"][: len(offsets)]
+
+    for arm, offset in starts:
+        started_at = start + offset
         run_dir = tmp_path / "host1" / "out" / "repeat-1" / f"arm-{arm}" / "run"
         run_dir.mkdir(parents=True)
         (run_dir / "run_metadata.json").write_text(
@@ -1615,7 +1668,11 @@ def test_run_integrity_contiguity(
         )
 
     host = analysis.run_integrity(str(tmp_path), {"host1": "host1"})["by_host"]["host1"]
+    assert host["arm_order"] == expected_order
     assert host["inter_arm_gap_seconds"] == displayed_gaps
+    assert host["max_gap_seconds"] == max(displayed_gaps, default=None)
+    assert host["has_overlap"] is has_overlap
+    assert host["min_gap_seconds"] == min(gaps, default=None)
     assert host["contiguous"] is contiguous
 
 
