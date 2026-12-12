@@ -84,6 +84,11 @@ export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=g
 Runner 当前使用 MCP SDK 1.x 的 FastMCP 接口。迁移服务端接口前，依赖范围
 排除 SDK 2.x，因此全新安装及 lock 更新会保持在支持的 1.x 版本线。
 
+运行 `ce-runner batch --dry-run --prefix T --range 1-10 --trials 3` 可在评测前
+预览批量任务选择。它沿用正常 batch 的选择规则，输出任务目录名和请求的
+运行次数。该模式不需要模型/judge 凭据或运行中的 gateway，也不创建 trace
+输出。选择错误仍会报错；运行环境及 fixture 检查在实际评测时执行。
+
 > **除非已 export model/judge 环境变量，否则必须传 `--config`。** `run`/`batch` **不会**自动加载 `claw-eval/config.yaml`；请传 `--config claw-eval/config.yaml`（由 `scripts/configure_model.py` 写入），或 export `MODEL_API_KEY`/`MODEL_BASE_URL`/`MODEL_ID` 与 `JUDGE_API_KEY`/`JUDGE_BASE_URL`/`JUDGE_MODEL_ID`。
 
 ```bash
@@ -128,6 +133,7 @@ ID 的会话时也遵循这一规则。后续轮次的会话记录缺失时，�
 | `--chunk-size` | 4 | 每 chunk 的任务数(控制峰值内存;会自动提升到 --parallel) |
 | `--trace-prefix` | `openclaw` | trace 目录名前缀 |
 | `--skip-preflight` | false | 跳过 openclaw 插件 + docker 预检 |
+| `--dry-run` | false | 预览批量任务选择及请求的试验次数 |
 
 ## 输出
 
