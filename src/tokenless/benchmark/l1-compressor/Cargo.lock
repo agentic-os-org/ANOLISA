@@ -1040,6 +1040,7 @@ dependencies = [
  "html5ever",
  "indexmap",
  "regex",
+ "serde",
  "serde_json",
  "thiserror",
  "tokenless-ccr",

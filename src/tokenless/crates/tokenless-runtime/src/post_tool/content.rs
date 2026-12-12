@@ -72,6 +72,10 @@ pub fn detect(content: &str) -> ContentType {
     if stack_trace::is_stack_trace(scan) {
         return ContentType::StackTrace;
     }
+    // Cargo writes one JSON object per line, including non-artifact records.
+    if build_log::is_cargo_jsonl(scan) {
+        return ContentType::BuildLog;
+    }
     // Bracket sniff on the content's head and bounded tail: the JSON
     // compressor is the authority — it parses, and non-record JSON passes
     // through there.
