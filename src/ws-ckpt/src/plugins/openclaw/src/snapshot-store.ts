@@ -59,11 +59,19 @@ export class SnapshotStore {
    */
   public remove(snapshotId: string): boolean {
     const idx = this.snapshots.findIndex((s) => s.snapshot === snapshotId);
+    // An in-flight list can contain an ID that was never cached.
+    ++this.deletions;
     if (idx >= 0) {
       this.snapshots.splice(idx, 1);
       return true;
     }
     return false;
+  }
+
+  private deletions = 0;
+
+  public get deletionCount(): number {
+    return this.deletions;
   }
 
   /**
