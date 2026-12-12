@@ -602,8 +602,14 @@ PY
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 files = sorted(root.glob("*.json")) if root.is_dir() else []
-bad = [json.loads(p.read_text()) for p in files]
-failed = [d for d in bad if not d.get("success")]
+failed = []
+for path in files:
+    d = json.loads(path.read_text())
+    for field in ("success", "patch_produced"):
+        if field in d and not isinstance(d[field], bool):
+            print(f"  WARNING {path}: {field} must be a JSON boolean, got {d[field]!r}")
+    if d.get("success") is not True:
+        failed.append(d)
 print(f"  instances_completed={len(files) - len(failed)} harness_failures={len(failed)}")
 for d in failed[:5]:
     print(f"    failed {d.get('instance_id')}: {d.get('error')}")
