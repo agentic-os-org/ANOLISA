@@ -7,7 +7,7 @@
  */
 
 import { CommandExecutor, extractTiming } from "./commands.js";
-import { SnapshotStore } from "./snapshot-store.js";
+import { newestFirst, SnapshotStore } from "./snapshot-store.js";
 import type {
   CheckpointResult,
   CleanupResult,
@@ -285,7 +285,7 @@ export class BtrfsManager {
         this.replaceSnapshotCache(parsed);
         return this.store.getAll();
       }
-      return parsed;
+      return parsed.sort(newestFirst);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(`[ws-ckpt] List error: ${message}`);
@@ -532,15 +532,14 @@ export class BtrfsManager {
       // Fields live under item.meta in the current CLI format;
       // fall back to top-level for backward compatibility.
       const meta = (item.meta ?? {}) as Record<string, unknown>;
+      const created = meta.created_at ?? meta.createdAt ?? item.created_at ?? item.createdAt;
       return {
         snapshot: String(item.snapshot ?? item.id ?? ""),
         message: (meta.message ?? item.message) ? String(meta.message ?? item.message) : undefined,
         metadata: (meta.metadata ?? item.metadata) as Record<string, unknown> | undefined,
-        createdAt: String(
-          meta.created_at ?? meta.createdAt
-          ?? item.created_at ?? item.createdAt
-          ?? new Date().toISOString(),
-        ),
+        createdAt: typeof created === "string" && Number.isFinite(Date.parse(created))
+          ? created
+          : "unknown",
         detail: item.detail === "summary" ? "summary" : "full",
         omittedFields: Array.isArray(item.omitted_fields)
           ? item.omitted_fields.map(String)
