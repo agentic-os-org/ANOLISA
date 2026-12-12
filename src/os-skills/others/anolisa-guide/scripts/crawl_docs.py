@@ -124,9 +124,23 @@ def extract_markdown(html, url):
     # 使用 markdownify 转换
     # heading_style='ATX' 使用 # 标题格式
     # bullets='- 使用 - 作为无序列表
-    content = markdownify.markdownify(
-        str(markdown_body), heading_style="ATX", bullets="-", strip=["script", "style"]
-    )
+    options = dict(heading_style="ATX", bullets="-", strip=["script", "style"])
+    if markdown_body.find("table"):
+        # GFM splits even inline code at bare pipes. Escape cell contents
+        # before markdownify adds the structural separators.
+        def escape_cell(text):
+            return re.sub(r"(?<!\\)\|", r"\\|", text)
+
+        class TableConverter(markdownify.MarkdownConverter):
+            def convert_td(self, el, text, *args, **kwargs):
+                return super().convert_td(el, escape_cell(text), *args, **kwargs)
+
+            def convert_th(self, el, text, *args, **kwargs):
+                return super().convert_th(el, escape_cell(text), *args, **kwargs)
+
+        content = TableConverter(**options).convert(str(markdown_body))
+    else:
+        content = markdownify.markdownify(str(markdown_body), **options)
 
     # 后处理：优化格式
     content = post_process_markdown(content)
