@@ -10,7 +10,8 @@ import stat
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+from contextlib import ExitStack, contextmanager
+from pathlib import Path, PureWindowsPath
 from typing import Literal, NotRequired, TypedDict
 
 try:
@@ -172,41 +173,76 @@ def compute_file_hash(file_path: str) -> str:
     return sha256.hexdigest()
 
 
-def _is_hidden_manifest_path(rel_path: str) -> bool:
-    """Return True if a manifest-relative path contains a hidden component."""
-    return any(part.startswith(".") for part in Path(rel_path).parts)
+def _validate_path(path: str, skill_name: str) -> None:
+    if (
+        not isinstance(path, str)
+        or "\\" in path
+        or "\0" in path
+        or PureWindowsPath(path).drive
+        or any(part in ("", ".", "..") for part in path.split("/"))
+    ):
+        raise ErrUnexpectedFile(skill_name, repr(path))
+
+
+@contextmanager
+def _package_file(root: str, path: str, skill_name: str):
+    """Open components relative to pinned directories without following links."""
+    _validate_path(path, skill_name)
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        try:
+            directory = os.open(Path(root), directory_flags)
+            stack.callback(os.close, directory)
+            *parents, name = path.split("/")
+            for parent in parents:
+                directory = os.open(parent, directory_flags, dir_fd=directory)
+                stack.callback(os.close, directory)
+            fd = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+            )
+            stack.callback(os.close, fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ErrUnexpectedFile(skill_name, path)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise ErrUnexpectedFile(skill_name, path) from exc
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            yield stream
 
 
 def collect_signed_file_paths(skill_dir: str) -> set[str]:
-    """Collect files that should be covered by a skill manifest.
-
-    This mirrors ``sign-skill.sh``: regular files are included recursively, while
-    hidden files and files in hidden directories such as ``.skill-meta`` are
-    ignored.
-    """
-    signed_paths: set[str] = set()
+    """Enumerate visible payload entries using the signer's hidden-file convention."""
     root = Path(skill_dir)
+    paths = set()
 
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+    def fail(error: OSError) -> None:
+        raise error
 
-        for filename in filenames:
-            if filename.startswith("."):
-                continue
-
-            file_path = Path(dirpath) / filename
-            try:
-                if not stat.S_ISREG(os.lstat(file_path).st_mode):
+    try:
+        if root.is_symlink():
+            raise ErrUnexpectedFile(root.name, str(root))
+        for directory, dirs, files, fd in os.fwalk(root, onerror=fail):
+            dirs[:] = [name for name in dirs if not name.startswith(".")]
+            for name in dirs:
+                if not stat.S_ISDIR(
+                    os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+                ):
+                    raise ErrUnexpectedFile(
+                        root.name, str(Path(directory, name).relative_to(root))
+                    )
+            for name in files:
+                if name.startswith("."):
                     continue
-            except OSError:
-                continue
-
-            rel_path = file_path.relative_to(root).as_posix()
-            if _is_hidden_manifest_path(rel_path):
-                continue
-            signed_paths.add(rel_path)
-
-    return signed_paths
+                relative = Path(directory, name).relative_to(root).as_posix()
+                if not stat.S_ISREG(
+                    os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+                ):
+                    raise ErrUnexpectedFile(root.name, relative)
+                paths.add(relative)
+    except OSError as exc:
+        raise ErrUnexpectedFile(root.name, str(exc.filename)) from exc
+    return paths
 
 
 def verify_signature_gpg(
@@ -299,13 +335,18 @@ def verify_manifest_hashes(skill_dir: str, manifest: dict, skill_name: str) -> N
     for file_entry in manifest.get("files", []):
         rel_path = file_entry["path"]
         expected_hash = file_entry["hash"]
+        _validate_path(rel_path, skill_name)
+        if rel_path in manifest_paths:
+            raise ErrUnexpectedFile(skill_name, rel_path)
         manifest_paths.add(rel_path)
+        try:
+            with _package_file(skill_dir, rel_path, skill_name) as stream:
+                actual_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+        except FileNotFoundError as exc:
+            raise ErrHashMismatch(
+                skill_name, rel_path, expected_hash, "<FILE_MISSING>"
+            ) from exc
 
-        full_path = os.path.join(skill_dir, rel_path)
-        if not os.path.exists(full_path):
-            raise ErrHashMismatch(skill_name, rel_path, expected_hash, "<FILE_MISSING>")
-
-        actual_hash = compute_file_hash(full_path)
         if actual_hash != expected_hash:
             raise ErrHashMismatch(skill_name, rel_path, expected_hash, actual_hash)
 
@@ -316,20 +357,27 @@ def verify_manifest_hashes(skill_dir: str, manifest: dict, skill_name: str) -> N
 def verify_skill(skill_dir: str, trusted_keys: list) -> tuple[bool, str]:
     """Verify a single skill directory"""
     skill_name = os.path.basename(skill_dir)
-    signing_dir = os.path.join(skill_dir, SIGNING_DIR)
-    manifest_path = os.path.join(signing_dir, "Manifest.json")
-    sig_path = os.path.join(signing_dir, ".skill.sig")
-
-    if not os.path.exists(manifest_path):
-        raise ErrManifestMissing(skill_name)
-
-    if not os.path.exists(sig_path):
-        raise ErrSigMissing(skill_name)
-
-    verify_signature(manifest_path, sig_path, trusted_keys, skill_name)
-
-    with open(manifest_path, "r") as f:
-        manifest = json.load(f)
+    # Verify a private snapshot so the parsed manifest is exactly the signed bytes.
+    with tempfile.TemporaryDirectory() as temporary:
+        snapshot = Path(temporary)
+        for name, missing in (
+            ("Manifest.json", ErrManifestMissing),
+            (".skill.sig", ErrSigMissing),
+        ):
+            try:
+                with _package_file(
+                    skill_dir, f"{SIGNING_DIR}/{name}", skill_name
+                ) as source:
+                    with (snapshot / name).open("wb") as target:
+                        shutil.copyfileobj(source, target)
+            except FileNotFoundError as exc:
+                raise missing(skill_name) from exc
+        manifest_path = snapshot / "Manifest.json"
+        verify_signature(
+            str(manifest_path), str(snapshot / ".skill.sig"), trusted_keys, skill_name
+        )
+        with manifest_path.open("rb") as stream:
+            manifest = json.load(stream)
 
     verify_manifest_hashes(skill_dir, manifest, skill_name)
 
