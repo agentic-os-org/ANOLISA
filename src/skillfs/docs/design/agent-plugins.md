@@ -424,6 +424,63 @@ activation. Codex serves as an install-copy compatibility check.
 [OpenClaw link option](https://github.com/openclaw/openclaw/blob/v2026.11.10/src/cli/plugins-cli.ts#L150) ·
 [Codex cache copy](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core-plugins/src/store.rs#L736)
 
+### Optional shell consumer
+
+A shell agent can read a package Skill and run the same plugin's tools
+without implementing MCP. The proposed `skillfs tools` command selects
+one trusted local stdio server from a mounted package. Hermes remains the
+native acceptance client. Choose one consumer for each workload to avoid
+starting a second copy of a stateful server.
+
+For example, a user with an existing `reports` package view could start
+its `docs` server in the foreground. The tool mount sits outside SkillFS
+so the operator can stop or restart it independently.
+
+```sh
+mkdir -p "$HOME/mcp/reports/docs"
+skillfs tools /mnt/agent-skills/plugins/reports docs "$HOME/mcp/reports/docs" \
+  --data-dir "$HOME/.local/share/reports"
+```
+
+In another terminal, the agent inspects the schema and supplies a JSON
+object on standard input. Only the last command invokes the tool.
+
+```sh
+cd "$HOME/mcp/reports/docs/tools"
+ls
+./lookup --help
+printf '%s\n' '{"query":"quarterly report"}' | ./lookup
+```
+
+The consumer revalidates the mounted package, checks the selected server
+against the accepted declarations and resolves its runtime paths as above.
+A valid MCP envelope can still contain skipped entries. Package discovery,
+Skill activation and reads never grant permission to start a process.
+Starting the consumer authorizes the selected server and makes its catalog
+available to the mount user. Use a dedicated data directory per installation
+and a trusted package, server and runtime environment.
+
+The proposed backend is the external Linux
+[mcpfs FUSE command](https://github.com/openai/mcpfs/tree/48b359f59fb58b7d679594d42dadaa205fd2e62c).
+It initializes the server and discovers its catalog at startup. Its scripts
+write results to stdout and return a nonzero status for invalid input or
+tool errors. Treat a timeout as an unknown outcome for operations with
+side effects. The backend may also expose server resources and Skills in
+its own mount. Those files remain outside SkillFS discovery and activation.
+There is no per-tool authorization or shared Hermes session in this design.
+
+Use one foreground mount per server because a failed initialization
+[stops siblings in a shared backend](https://github.com/openai/mcpfs/blob/48b359f59fb58b7d679594d42dadaa205fd2e62c/vfs/src/session.rs#L191-L249).
+Keep the package mounted while its consumers run. Leave the tool directory,
+run `fusermount3 -u -- "$HOME/mcp/reports/docs"` and wait for the foreground
+process to exit. Restart to refresh the catalog.
+
+For acceptance, run Hermes and the shell consumer in turn against one
+mounted fixture. Compare the Skill read, tool name, arguments and response
+with the local server's records. Check that help makes zero calls, a failing
+server leaves the healthy tool and Skill available, and teardown releases
+the mounts and processes.
+
 ## 4. Skill activation and provenance
 
 Apply the existing Skill-level policy to each Skill and its companion
