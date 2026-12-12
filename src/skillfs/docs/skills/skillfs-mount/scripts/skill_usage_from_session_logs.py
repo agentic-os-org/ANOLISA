@@ -260,7 +260,9 @@ def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
                     continue
                 try:
                     data = json.loads(line.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                except (ValueError, RecursionError):
+                    # ValueError covers invalid UTF-8, JSON syntax and oversized
+                    # integers. Excessive nesting can raise RecursionError.
                     continue
 
                 # A non-object line (array/scalar) has no event fields; skip it
