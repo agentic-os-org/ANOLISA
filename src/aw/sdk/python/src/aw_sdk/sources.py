@@ -17,6 +17,7 @@ from aw_sdk._source_helpers import (
     Instrumentation,
     default_extract_text,
     isolate_call_args,
+    model_request_fields,
     normalize_json,
     patch_method,
     snapshot_tool_input,
@@ -175,7 +176,7 @@ class SourceSession:
         return self.session_id if session_id is None else validate_identity(session_id)
 
     async def _lifecycle(
-        self, event: str, *, session_id: str | None = None, session_epoch: str | None = None, **fields: str
+        self, event: str, *, session_id: str | None = None, session_epoch: str | None = None, **fields: Any
     ) -> dict[str, str]:
         resolved_session = self._session_identity(session_id)
         if session_epoch is not None:
@@ -196,7 +197,7 @@ class SourceSession:
         return await self._run_admitted_call(emit)
 
     async def _emit_admitted_lifecycle(
-        self, event: str, session_id: str, **fields: str
+        self, event: str, session_id: str, **fields: Any
     ) -> dict[str, str]:
         assert self.task is not None
         return await self.task.emit(event, {"session_id": session_id, **fields})
@@ -206,6 +207,14 @@ class SourceSession:
     ) -> dict[str, str]:
         """Observe native session admission before processing its first turn."""
         return await self._lifecycle("session.start", session_id=session_id, session_epoch=session_epoch)
+
+    async def before_model_request(
+        self, *, request_id: str, attempt: int, model: str, api: str, body: bytes,
+        turn_id: str | None = None, session_id: str | None = None,
+    ) -> dict[str, str]:
+        """Check one attempt. The caller sends the same bytes only on approval."""
+        fields = model_request_fields(request_id, attempt, model, api, body, turn_id)
+        return await self._lifecycle("model.before_request", session_id=session_id, **fields)
 
     async def turn_stop(
         self, turn_id: str, reason: str, *, attempt_id: str | None = None,
@@ -236,20 +245,12 @@ class SourceSession:
             raise AwError("source_input_text_required")
         resolved_session = self._session_identity(session_id)
         resolved_turn = validate_identity(str(uuid4()) if turn_id is None else turn_id)
-        await self.prepare()
-
-        async def emit() -> dict[str, str]:
-            assert self.task is not None
-            decision = await self.task.emit(
-                "input.submit",
-                {"session_id": resolved_session, "turn_id": resolved_turn, "text": text},
-            )
-            if decision["decision"] == "block":
-                raise SourceDenied("input.submit", session_id=resolved_session, turn_id=resolved_turn)
-            self._require_open()
-            return decision
-
-        return await self._run_admitted_call(emit)
+        decision = await self._lifecycle(
+            "input.submit", session_id=resolved_session, turn_id=resolved_turn, text=text
+        )
+        if decision["decision"] == "block":
+            raise SourceDenied("input.submit", session_id=resolved_session, turn_id=resolved_turn)
+        return decision
 
     async def before_tool(
         self,

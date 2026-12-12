@@ -81,7 +81,8 @@ class ProfileSource:
         }
         self._digests = dict(_binding["profiles"]) if _binding and self._custom_modules else None
         self._hooks = compile_hooks(targets)
-        if any(event not in SUPPORTED_EVENTS for event in self._hooks):
+        # Function arguments do not establish the final bytes or retry boundary.
+        if "model.before_request" in self._hooks or not self._hooks.keys() <= SUPPORTED_EVENTS.keys():
             raise AwError("semantic_event_unavailable")
         for document in documents:
             package = document["package"]

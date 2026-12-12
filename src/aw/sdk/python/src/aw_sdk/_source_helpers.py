@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from contextvars import copy_context
 from copy import deepcopy
 from decimal import Decimal
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -34,6 +35,28 @@ def matches_tool(selectors: list[str], name: str, native_name: str | None = None
         )
         for selector in selectors
     )
+
+
+def model_request_fields(
+    request_id: str, attempt: int, model: str, api: str, body: bytes, turn_id: str | None,
+) -> dict[str, Any]:
+    """Keep the immutable HTTP body local to the sender."""
+    if (
+        type(attempt) is not int or not 1 <= attempt <= 2**53 - 1
+        or api not in ("responses", "chat-completions", "anthropic-messages")
+        or not isinstance(body, bytes)
+    ):
+        raise AwError("invalid_model_request")
+    fields: dict[str, Any] = {"model_request": {
+        "request_id": validate_identity(request_id),
+        "attempt": attempt,
+        "model": validate_identity(model),
+        "api": api,
+        "body_sha256": hashlib.sha256(body).hexdigest(),
+    }}
+    if turn_id is not None:
+        fields["turn_id"] = validate_identity(turn_id)
+    return fields
 
 
 def reply_directive(result: dict) -> Any:
