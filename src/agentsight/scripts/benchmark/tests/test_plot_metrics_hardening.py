@@ -240,3 +240,23 @@ def test_invalid_fault_count_does_not_claim_a_total(tmp_path, case, bad):
     report = fault_section(tmp_path)
     assert f"<code>{case}</code></td><td>—</td>" in report
     assert "<code>valid</code></td><td>3</td>" in report
+
+
+@pytest.mark.parametrize("invalid", ["NaN", "unavailable", "inf"])
+def test_wall_clock_used_when_monotonic_column_is_unusable(tmp_path, invalid):
+    from plot_metrics import read_metrics
+
+    path = tmp_path / "metrics.csv"
+    path.write_text(
+        f"timestamp,monotonic_timestamp,rss_mb\n100,{invalid},10\n103,,15\n",
+        encoding="utf-8",
+    )
+    assert read_metrics(path)[1] == [0.0, 3.0]
+
+
+def test_partial_monotonic_clock_never_mixes_wall_time(tmp_path):
+    from plot_metrics import read_metrics
+
+    path = tmp_path / "metrics.csv"
+    path.write_text("timestamp,monotonic_timestamp\n100,4\n103,\n107,9\n", encoding="utf-8")
+    assert read_metrics(path)[1] == [0.0, None, 5.0]
