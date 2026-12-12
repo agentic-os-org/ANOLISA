@@ -35,6 +35,7 @@ from anolisa_tokenless import (
 )
 
 from tokenless_agentscope._contracts import (
+    AdapterContext,
     RetrieveToolDeclaration,
     ToolContract,
     build_tool_contracts,
@@ -180,6 +181,7 @@ class TokenlessMiddleware(MiddlewareBase):
         self.retrieve_tool_name = config.retrieve_tool_name
         self._tool_contracts = build_tool_contracts(tool_contracts)
         self.sdk = TokenlessSdk(config)
+        self._adapter_context = AdapterContext()
         self._post_tool_failures = 0
         self._session_markers: dict[str, frozenset[str]] = {}
         self._session_agents: dict[str, str] = {}
@@ -232,7 +234,7 @@ class TokenlessMiddleware(MiddlewareBase):
             if name is not None:
                 self.contract_for(name)
             tools.append(tool)
-        agent_id = str(agent.name)
+        agent_id = self._adapter_context.agent_id(agent)
         transformed = await self.sdk.before_model(
             BeforeModelRequest(
                 tools=tuple(tools),
@@ -248,7 +250,7 @@ class TokenlessMiddleware(MiddlewareBase):
         )
         _set_marker_state(
             agent.state,
-            transformed.visible_markers,
+            self._adapter_context.visible_markers(transformed.visible_markers),
             agent_id,
             self._session_markers,
             self._session_agents,
@@ -271,7 +273,9 @@ class TokenlessMiddleware(MiddlewareBase):
             return
 
         contract = self.contract_for(source.name)
-        attribution = Attribution(str(agent.name), agent.state.session_id, source.id)
+        attribution = Attribution(
+            self._adapter_context.agent_id(agent), agent.state.session_id, source.id
+        )
         try:
             arguments = json.loads(source.input)
             if not isinstance(arguments, dict):
@@ -400,8 +404,8 @@ class TokenlessMiddleware(MiddlewareBase):
 
     def contract_for(self, tool_name: Any) -> ToolContract:
         """Returns the explicit lifecycle contract for a model-visible tool."""
-        if not isinstance(tool_name, str) or not tool_name:
-            raise ValueError("model-visible tool must have a non-empty name")
+        if not isinstance(tool_name, str) or not tool_name or tool_name != tool_name.strip():
+            raise ValueError("model-visible tool must have a non-empty name without padding")
         try:
             return self._tool_contracts[tool_name]
         except KeyError as error:

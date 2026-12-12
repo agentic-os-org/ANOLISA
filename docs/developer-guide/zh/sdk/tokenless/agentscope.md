@@ -133,6 +133,10 @@ Middleware 发布 Tool 和持久化 Middleware 状态的能力。
 契约才设置 `command_field`。未知自定义工具在 AgentScope 1.x 注册时或 AgentScope 2.x
 Model 边界快速失败，绝不通过输出文本猜测 Origin。
 
+工具契约名称、命令字段和 1.x 会话 ID 的首尾不能有空白字符。两个版本的适配器都将
+名称缺失或空白的 Agent 归到 `unknown`，并在保存可见 Marker 前丢弃空白或非字符串
+Marker。每种情况在每个集成实例中只告警一次。
+
 `TokenlessConfig` 包含 `data_dir`、`retrieve_tool_name`、`rtk_enabled` 和
 [共享压缩开关](index.md#配置)。AgentScope 同样继承环境默认值，显式配置优先。
 压缩阈值、内容检测、TOON 选择、错误诊断、Marker 授权和 Stash 策略都由 Rust Core 持有。
@@ -164,7 +168,11 @@ Block、Metadata 和最终结果状态均保持不变；后续 Block 失败时�
 
 ### 非映射或畸形工具调用入参
 
-当流入适配器的工具调用缺少 `input`、其值在 1.x 中不是 `Mapping` 或在 2.x 中无法解码为 JSON
+在 AgentScope 1.x 中，若工具调用的 `id` 缺失、为空、仅含空白字符或不是字符串，
+Tokenless 会跳过 PreTool 和 PostTool，原样返回响应。每个集成实例首次跳过最终响应时
+记录一条警告，后续仅记录 DEBUG 日志。这类跳过不计入压缩失败次数。
+
+除此之外，当工具调用缺少 `input`、其值在 1.x 中不是 `Mapping` 或在 2.x 中无法解码为 JSON
 对象时，Tokenless 采用 fail-open 策略：跳过 PreTool 参数改写，将复制后的调用原样转发给宿主
 `Toolkit`，不保留逐调用状态，并对后续到达的 `ToolResponse` 仅执行无损 PostTool 处理
 （`OutputOptimization.NONE`、`command=None`）。非映射入参的校验、修复或抛错语义均由宿主框架自身契约决定。
