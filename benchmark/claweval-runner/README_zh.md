@@ -272,6 +272,10 @@ uv run python scripts/prompt_task.py T001zh_email_triage --prompt "查看邮件�
 如果只想查看任务定义，不希望启动服务或调用模型，请直接阅读
 `claw-eval/tasks/T001zh_email_triage/task.yaml`。
 
+转换会话时，助手消息的 `usage.input` 和 `usage.output` 以整数写入轨迹。
+例如，`"8"` 和 `8.0` 都会写为 `8`。缺失的计数仍默认为零。
+遇到 `true`、`-1` 或 `1.5` 等无效计数时，转换会在写入轨迹前停止。
+
 离线 Token 对比会将包含无效计数的 trial 标为 `insufficient_evidence`，其余
 trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整数字符串和显式零值。
 省略的 session 总数与缓存计数默认为零；trace-end 记录及其聚合计数仍为可选项。

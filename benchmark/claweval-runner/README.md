@@ -291,6 +291,11 @@ uv run python scripts/prompt_task.py T001zh_email_triage --prompt "List the avai
 To inspect the task definition without starting services or calling a model,
 read `claw-eval/tasks/T001zh_email_triage/task.yaml` instead.
 
+Session conversion writes assistant `usage.input` and `usage.output` as
+integer token counts. For example, `"8"` and `8.0` both produce `8`. Missing
+counts still default to zero. An invalid count such as `true`, `-1` or `1.5`
+stops conversion before it writes a trace.
+
 The offline token comparison marks a trial `insufficient_evidence` when any
 supplied token count is not a non-negative integer. Other trials still appear
 in the summary and CSV. Integer strings and explicit zeros are accepted.
