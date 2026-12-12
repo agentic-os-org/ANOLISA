@@ -1003,7 +1003,8 @@ RUST_LOG=agent_memory=debug agent-memory
 | macOS / Windows `cargo build` fails on `libsystemd`/`nix` | non-Linux host | `make remote-build` / `remote-test` |
 | `tools/call memory_search` returns `METHOD_NOT_FOUND` | `MEMORY_PROFILE=expert` hides Tier B | switch to `advanced`, or use Tier A directly |
 | config typos silently ignored | — | now hard-fail; check startup stderr |
-| `mem_log` returns `[]` despite writes | git versioning not enabled | `MEMORY_GIT_ENABLED=true MEMORY_GIT_AUTO_COMMIT=true` |
+| `mem_log` reports that Git versioning is disabled | Git versioning is disabled | Set `MEMORY_GIT_ENABLED=true` |
+| `mem_log` returns `[]` after a write | No commits match the query | Check the path filter and whether the write was committed |
 | search misses just-written content | inside the 200 ms debounce window | retry, or use `mem_grep` (regex on the filesystem, no index) |
 | startup warns `index unavailable` with `duplicate column name`; search stays disabled | older builds can repeat a schema migration when clients start against the same index concurrently | update agent-memory and restart the affected MCP client after the other clients finish starting; preserve the memory files. If the warning persists, inspect the index schema: an index already made inconsistent by the old race may need repair |
 | `mem_promote` reports `session not found` | `MEMORY_SESSION_ID`/`MEMORY_SESSION_DIR` unset or scratch missing | see Promote workflow |
