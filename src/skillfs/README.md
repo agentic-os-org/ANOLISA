@@ -485,6 +485,7 @@ scripts/          build.sh, test.sh, and optional POSIX harness
   - Verifies that `skill-discover` paths open secondary skills.
   - Verifies passthrough reads for physical files inside a skill directory.
   - Verifies clean unmount through `SIGTERM`.
+- [Optional Hermes test for a mounted plugin](docs/testing/plugin-consumers.md)
 - [scripts/posix/run_pjdfstest.sh](scripts/posix/run_pjdfstest.sh)
   - Optional external POSIX harness; normal `cargo test` does not depend on it.
 
