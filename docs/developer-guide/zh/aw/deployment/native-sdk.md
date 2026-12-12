@@ -647,6 +647,48 @@ if (result.coverage === "checked" && result.decision === "continue") {
 SDK 在本地计算 SHA-256，AW 只收到[模型元数据](../providers/protocol.md#模型发送与上下文压缩)。
 通用函数 Profile 仅凭请求对象无法确认实际发送位置。各内置 Agent 入口另行验收。
 
+### OpenCode V2 服务端插件示例
+
+[服务端插件](../../../../../src/aw/sdk/examples/opencode.mjs) 复用上面的 SDK 目标，
+已在 Linux arm64 glibc 环境验证 OpenCode 2.5.1。插件通过原生工具编辑器包裹
+`read`、`write` 和 `shell`，每次调用都保留原生会话与调用标识。
+`tool.before` 拒绝时工具不执行。执行成功后，`tool.after` 观察返回值中的
+`content` 字段。OpenCode 保留原生权限检查和原始结果。
+
+首次调用这些工具时开启 AW 任务。同一轮中的调用共享策略，直到 OpenCode 的
+`session.wait` 结束。启用工具回调时，共享任务最多处理 128 个不同的调用标识，
+以保留前后两次观察的容量。重复标识或超出容量的调用单独开启任务，
+原任务继续锁定本轮策略。等待失败时立即停止共享，已开始的调用结束后再释放任务。
+宿主没有该接口时，每次调用单独开启任务。未使用这些工具的提示词不会开启 AW 任务。
+[更新策略](policy-updates.md)前暂停分派，等待所有轮次结束。下一轮会采用新策略。
+
+未配置 Provider 步骤时，默认工具观察仍会发送前后两个事件。仅当配置
+`spec.execution.explicit_hooks: true` 且无匹配步骤时，才跳过这两个回调。
+此时任务仍需通过准入。需要默认工具观察时请保留原配置。
+
+请用插件所在的同一份源码[构建核心 SDK 压缩包](../../../../../contribute/zh/aw/testing.md#应用持有的-sdk-包)。
+OpenCode 使用 Bun，SDK 需要通过 `bun:ffi` 和 glibc 读取 Linux 单调时钟。
+早期的 0.2.4 压缩包缺少时钟转换，可能在工具执行前返回 `deadline_range`。
+两个构建的版本号可能相同。
+
+使用名为 `app` 的目标，仅启用工具检查。执行前可配置 `observe` 和 `block`，
+执行后仅配置 `observe`。将 `AW_SOCKET` 设为运行中 Service 的 `io.sock`
+绝对路径，`ANOLISA` 设为仓库绝对路径，`AW_SDK_TGZ` 设为刚构建的核心 SDK
+压缩包绝对路径。在包含 README 且已有 OpenCode 模型配置的可信项目中运行。
+确保没有其他插件同时包裹这些工具。
+
+```bash
+mkdir -p .opencode/plugins
+npm install --prefix .opencode --offline --ignore-scripts --no-audit --no-fund "$AW_SDK_TGZ"
+cp "$ANOLISA/src/aw/sdk/examples/opencode.mjs" .opencode/plugins/aw.js
+opencode run --standalone "Read README.md and summarize the first paragraph."
+```
+
+在 Provider 日志中核对实际读操作。每次成功调用应有一对前后事件，两者标识一致。
+写入被拒绝时，目标文件应保持原样。插件加载成功后，准入时 Service 不可用会阻止工具执行。
+OpenCode 可能跳过加载失败的插件，使用前需核实事件。示例未覆盖其余工具、
+Code Mode、后台服务和结果改写。停止独立进程并移除 `.opencode/plugins/aw.js` 即可停用。
+
 ## 安装与连接
 
 在应用目录安装核心候选 tarball，并按需仅安装实际使用的可选框架适配包：

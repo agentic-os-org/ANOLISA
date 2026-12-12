@@ -12,6 +12,7 @@ import tempfile
 from semantic_contract import run as semantic
 from event_contract import run as events
 from source_contract import run as language_source
+from opencode_contract import test_plugin
 
 
 def run(command: list[str], cwd: Path, environment: dict[str, str]) -> str:
@@ -139,6 +140,7 @@ def main(binary: str, packages: tuple[Path, Path, Path, Path, Path] | None = Non
             environment,
         )
         check_session_tool_example(core_root, environment, binary)
+        test_plugin(binary, core_root, environment)
         # Observe transitive imports from the public root in a fresh Node process.
         loader = core_root / "check-root.mjs"
         loader.write_text("""export async function resolve(specifier, context, next) {

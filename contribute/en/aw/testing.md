@@ -152,6 +152,18 @@ npm pack ./src/aw/sdk/typescript --pack-destination src/aw/target/sdk-package
 npm pack ./src/aw/sdk/typescript-adapters/qoder --pack-destination src/aw/target/sdk-package
 ```
 
+For the OpenCode V2 example, set `AW_TEST_BINARY`, `OPENCODE_BINARY` and
+`AW_SDK_TGZ` to the absolute paths of the AW executable, OpenCode 2.5.1
+executable and matching core SDK tarball. Run from the repository root.
+The test uses a private project and a loopback model. It enables automatic
+approval only in the fixture, checks allowed and denied file writes, reads
+and shell output, and requires seven events and zero remaining bindings.
+
+```bash
+timeout 100s python3 -B src/aw/sdk/tests/native_opencode.py \
+  --aw "$AW_TEST_BINARY" --opencode "$OPENCODE_BINARY" --sdk "$AW_SDK_TGZ"
+```
+
 For real Qoder acceptance, install both tarballs and the selected native Qoder SDK
 in a separate application directory. Copy `src/aw/sdk/tests/native-qoder.mjs` and
 `src/aw/sdk/tests/fixtures/sdk-deny.py` there. Set `AW_TEST_BINARY` to the absolute
