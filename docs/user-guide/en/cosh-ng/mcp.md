@@ -31,6 +31,12 @@ SERVICE_TOKEN = "${FILESYSTEM_MCP_TOKEN}"
 `allowed_tools` may list discovered tool names; omit it to expose all tools or
 set `[]` to expose none.
 
+`timeout_ms` bounds each tool request. A timed-out stdio request still reports
+an error, but any partial response is retained so a later response can be
+matched to the correct request. Cosh does not replay the timed-out operation;
+check the server-side outcome before retrying a state-changing tool. Each stdio
+message remains limited to 1 MiB, including its newline, across timeouts.
+
 ## Configure a remote server
 
 Use `url` instead of `command` for a Streamable HTTP endpoint:
