@@ -548,6 +548,8 @@ tokenless stats summary --compare <baseline-session> <active-session>
 
 Session ID 不存在时以非零退出码失败，而不是输出 0% 对比，行为与 `stats diff --session` 一致。`stats summary --limit` 必须为正整数；`--limit 0` 会在解析阶段被拒绝，行为与 `stats diff --limit` 一致。
 
+如果任一会话在比较范围内有记录无法读取，命令会报告查询错误并退出，不输出对比结果。`--limit` 先为每个会话选出最近的记录，再读取内容。范围以外的旧记录不影响本次对比。
+
 `stats summary --json` 的百分比字段（`chars_saved_percent`、`tokens_saved_percent`）与 `--compare --json` 的 `saved_percent` 都按节省量除以原始未压缩量计算；summary 与 compare 字段会把节省量钳制为 0，而 `stats diff --json` 保留负值。详见[效果度量 → 节省率字段定义](measuring-savings.md#节省率字段定义)。
 
 查看单条记录，或一次工具调用中可确认衔接的阶段：
