@@ -134,7 +134,7 @@ export function parseSchedulesUpdate(value: string, current: string[]): ParseRes
     subVal = subVal.slice(1, -1);
   }
 
-  const result = [...current];
+  const result = [...new Set(current)];
   if (subAction === "add") {
     if (!subVal) return { error: "add requires a cron expression" };
     if (!validateCronExpr(subVal)) {
@@ -155,7 +155,7 @@ export function parseSchedulesUpdate(value: string, current: string[]): ParseRes
           return { error: `Invalid cron expression in array: "${e}"` };
         }
       }
-      return { schedules: parsed.map(String) };
+      return { schedules: [...new Set(parsed.map(String))] };
     } catch {
       return { error: "set requires a JSON array, e.g. '[\"0 * * * *\"]'" };
     }

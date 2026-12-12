@@ -75,6 +75,15 @@ describe("validateCronExpr", () => {
 });
 
 describe("parseSchedulesUpdate", () => {
+  it("keeps the first occurrence and removes legacy duplicates in one edit", () => {
+    const a = "0 * * * *", b = "5 4 * * *";
+    const old = [a, b, a];
+    expect(parseSchedulesUpdate("set " + JSON.stringify(old), [])).toEqual({ schedules: [a, b] });
+    expect(parseSchedulesUpdate("remove " + a, old)).toEqual({ schedules: [b] });
+    expect(parseSchedulesUpdate("add " + b, old)).toEqual({ schedules: [a, b] });
+    expect(old).toEqual([a, b, a]);
+  });
+
   it("add valid expression", () => {
     const r = parseSchedulesUpdate('add "0 * * * *"', []);
     expect("schedules" in r && r.schedules).toEqual(["0 * * * *"]);
