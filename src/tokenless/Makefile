@@ -872,3 +872,4 @@ uninstall:
 test-packaging:
 	@bash "$(DELIVERY_COMPONENT_ROOT)/tests/test-system-install.sh"
 	@python3 "$(DELIVERY_COMPONENT_ROOT)/tests/test_rpm_split.py"
+	@python3 "$(DELIVERY_COMPONENT_ROOT)/tests/test_python_wheel_packaging.py"
