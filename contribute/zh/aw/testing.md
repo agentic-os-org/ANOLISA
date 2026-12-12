@@ -128,6 +128,16 @@ npm pack ./src/aw/sdk/typescript --pack-destination src/aw/target/sdk-package
 npm pack ./src/aw/sdk/typescript-adapters/qoder --pack-destination src/aw/target/sdk-package
 ```
 
+验证 OpenCode V2 示例时，将 `AW_TEST_BINARY`、`OPENCODE_BINARY` 与 `AW_SDK_TGZ`
+设为 AW 可执行文件、OpenCode 2.5.1 可执行文件和同版核心 SDK 压缩包的绝对路径。
+在仓库根目录执行下列命令。测试使用隔离项目与回环模型，只在该环境中自动批准工具权限，
+核对允许和拒绝写入、读取及 shell 输出，预期获得七个事件且无残留绑定。
+
+```bash
+timeout 100s python3 -B src/aw/sdk/tests/native_opencode.py \
+  --aw "$AW_TEST_BINARY" --opencode "$OPENCODE_BINARY" --sdk "$AW_SDK_TGZ"
+```
+
 真实 Qoder 验收在独立应用目录安装这两个 tarball 与所选原生 Qoder SDK，并复制
 `src/aw/sdk/tests/native-qoder.mjs` 和 `src/aw/sdk/tests/fixtures/sdk-deny.py`。
 将 `AW_TEST_BINARY` 设置为候选二进制绝对路径，原生 `QODER_PERSONAL_ACCESS_TOKEN`

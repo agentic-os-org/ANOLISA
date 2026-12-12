@@ -816,6 +816,59 @@ The SDK computes SHA-256 locally. Only [model metadata](../providers/protocol.md
 goes to AW. A generic function Profile cannot infer this boundary from a
 request object. Built-in Agent adapters require separate verification.
 
+### OpenCode V2 server plugin example
+
+The [server plugin](../../../../../src/aw/sdk/examples/opencode.mjs) uses the
+SDK target above with OpenCode 2.5.1 on Linux arm64 with glibc. It wraps
+`read`, `write` and `shell` through OpenCode's tool editor. Each call keeps
+its native session and call IDs. A `tool.before` block
+stops execution. On success, `tool.after` observes the returned `content`
+field. OpenCode retains its permissions and receives the original result.
+
+The first wrapped tool opens an AW task. Calls in the same run share its
+policy until OpenCode's `session.wait` settles. With tool callbacks enabled,
+the shared task handles up to 128 distinct call IDs to stay within the
+observation budget. A repeated ID or an additional call gets a separate
+task while the original task keeps the policy pinned. A failed wait stops
+sharing immediately. Pending calls finish before release. Hosts without that API
+use a task per call. Prompts without these tools open no AW task.
+To [update the policy](policy-updates.md), pause dispatch and wait for all
+runs to finish. The next run receives the new policy.
+
+With no Provider steps, the default tool observers still send both events.
+Only `spec.execution.explicit_hooks: true` with no matching steps skips these
+callbacks. The task still requires admission. Choose this setting only when
+you do not need default tool observations.
+
+[Build the core SDK tarball](../../../../../contribute/en/aw/testing.md#application-owned-sdk-package)
+from the same checkout as the plugin. OpenCode's Bun runtime needs the SDK
+to read the Linux monotonic clock through `bun:ffi` and glibc. The earlier
+0.2.4 tarball lacks this conversion and can fail with `deadline_range`
+before a tool runs. Both builds can carry the same version number.
+
+Use an `app` target with only tool checks enabled. Configure `observe`
+and optionally `block` before execution and only `observe` after it. Set
+`AW_SOCKET` to the running Service's absolute `io.sock` path. Set `ANOLISA`
+to the absolute checkout path and `AW_SDK_TGZ` to the absolute path of the
+core tarball you built. Run in a trusted project containing a README, with an
+existing OpenCode model setup and no other plugin wrapping those tools.
+
+```bash
+mkdir -p .opencode/plugins
+npm install --prefix .opencode --offline --ignore-scripts --no-audit --no-fund "$AW_SDK_TGZ"
+cp "$ANOLISA/src/aw/sdk/examples/opencode.mjs" .opencode/plugins/aw.js
+opencode run --standalone "Read README.md and summarize the first paragraph."
+```
+
+Verify a successful read in your Provider log. Expect one before and one
+after event for each completed call, with matching IDs. A denied write
+must leave the destination unchanged. An unavailable Service at admission
+prevents the loaded wrapper from calling the tool. OpenCode may skip a plugin that
+fails to load, so verify the events before relying on it. Other tools,
+Code Mode, background servers and result rewriting are outside this
+example. Stop the standalone process and remove `.opencode/plugins/aw.js`
+to disable the integration.
+
 ## Install and connect
 
 Install the core candidate tarball (and only the optional framework adapter
