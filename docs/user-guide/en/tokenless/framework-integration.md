@@ -521,6 +521,8 @@ Extensions are discovered at startup. Restart Cosh-NG, run a shell-tool task, an
 
 ### OpenClaw
 
+For detection, set `OPENCLAW_BIN` to an executable name on `PATH` or an executable file path.
+
 The install script uses OpenClaw's unsafe-install override on legacy hosts, as described above. Restart the gateway after accepting and installing the plugin. OpenClaw 2026.6.6 or later is required. Explicitly enable the Tokenless plugin so its declared tool-result middleware can replace text before the same-turn model request. Response compression and RTK rewriting default to enabled; PreTool declares `post_tool_replacement` (`full_retrievable`, `lossless_only`, or `none`) so Core can coordinate native command handling and RTK exemption, while PostTool forwards integer `exit_code` for error-log compression. Core selects eligible lossless TOON candidates. The plugin's Tool Ready option currently has no effect because the underlying check is hard-disabled.
 
 The plugin declares `tokenless_retrieve` in its manifest; the host tool policy must
@@ -620,6 +622,8 @@ so Core can compress large diagnostic output while preserving facts cleanly.
 Qoder IDE and qodercli may cache plugin configuration. Fully restart the IDE after enabling or upgrading. If an old hook path is reported, see [Qoder plugin cache issue](troubleshooting.md#qoder-plugin-cache-issue).
 
 ### Claude Code
+
+For detection, set `CLAUDE_BIN` to an executable name on `PATH` or an executable file path.
 
 The marketplace plugin takes effect after restarting Claude Code. The install script may also offer a plugin refresh command.
 
