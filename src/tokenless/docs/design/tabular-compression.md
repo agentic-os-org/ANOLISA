@@ -49,7 +49,9 @@ file-origin, RTK and Retrieve bypasses continue to apply; JSON-only replacement
 slots do not accept table views.
 
 Applied full-table compaction reports content type `tabular` and operation
-`tabular_compaction`. The Rust operation variant, protocol wire value
+`tabular_compaction`. Mixed output can also report this operation for a
+Markdown pipe table while retaining the enclosing content type.
+The Rust operation variant, protocol wire value
 `tabular_row_reduction` and Python SDK enum remain available for compatibility
 with historical records, but current table compression never emits them.
 Previously stored originals remain retrievable under the existing authorization

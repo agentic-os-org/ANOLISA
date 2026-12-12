@@ -434,6 +434,32 @@ Python `TokenlessConfig` reads this environment variable by default; an explicit
 callers set `RuntimeConfig.mixed_content_enabled` to `true` or pass the native
 `TokenlessRuntime(mixed_content_enabled=True)` keyword.
 
+Only results detected as plain text are eligible for Markdown table
+compaction. A table inside a recognized source file stays literal. Leave a
+blank line between a table and surrounding text or code fences. Start every row
+at the left margin and use outer pipes, at least two columns, a header, an
+alignment row with at least three hyphens per cell, and one or more data
+rows. Start the table within the first 200 lines. Its end must be clear
+within the first 64 KiB. Use LF or CRLF for table rows. A bare carriage
+return in progress output counts as another line. If it shares a line
+with a possible fence marker or `<`, Tokenless skips tables from that
+line onward. Earlier complete tables remain eligible.
+
+Tokenless removes outer ASCII spaces in cells and shortens alignment
+markers while preserving their colons. It keeps inline markup, escaped
+pipes, duplicate rows and line endings. It leaves ragged rows, tab padding
+and ambiguous backslashes untouched. A blank line or the space after a
+closing fence marker can contain only spaces and tabs. A nonbreaking space
+after the marker keeps the fence open.
+
+Tokenless preserves a leading UTF-8 byte order mark and recognizes the
+first block after it. It skips later tables if a raw HTML block could
+still be open, or if a fence opens in a multiline bracketed log or
+directly after a list marker. A closed single-line comment or a log
+prefix such as `<6>` does not trigger this guard. Other regions
+such as a fenced JSON result can still compress independently. Standalone
+table handling is unchanged.
+
 The route handles tool outputs that are neither a whole structured document nor
 handled by another domain. It recognizes explicitly bounded typed regions — fenced
 code blocks labeled `json`, `csv`, or `tsv` (indented at most three spaces, closed by

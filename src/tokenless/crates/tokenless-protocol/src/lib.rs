@@ -556,7 +556,7 @@ pub enum AppliedOperation {
     TerminalCleanup,
     /// Reduced build-log layout or progress; [`PostToolResponse::recoverability`] states recovery guarantees.
     BuildLogReduction,
-    /// CSV/TSV quoting and record terminators changed with all cells retained.
+    /// CSV/TSV or a Markdown table in mixed output was compacted without dropping cells.
     TabularCompaction,
     /// CSV/TSV rows were omitted behind a reference to the original text.
     TabularRowReduction,
