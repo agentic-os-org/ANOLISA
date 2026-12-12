@@ -40,6 +40,27 @@ export function sameIdentity(a, b) {
     a.config_revision === b.config_revision
   );
 }
+// Bun's hrtime starts at process launch. The Service compares the wire deadline
+// with Linux CLOCK_MONOTONIC. Keep local timers on the process clock and load
+// the glibc binding only in a 64-bit Bun host that actually sends a request.
+let libc;
+function bunDeadline(expires) {
+  if (process.platform !== "linux" || !["x64", "arm64"].includes(process.arch))
+    throw new AwError("monotonic_clock_unavailable");
+  if (!libc) {
+    const { dlopen, FFIType } = process.getBuiltinModule("bun:ffi");
+    libc = dlopen("libc.so.6", {
+      clock_gettime: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
+    });
+  }
+  const ts = new BigInt64Array(2);
+  if (libc.symbols.clock_gettime(1, ts) !== 0)
+    throw new AwError("monotonic_clock_unavailable");
+  const left = expires - process.hrtime.bigint();
+  if (left <= 0n) throw new AwError("ETIMEDOUT", { transport: true });
+  return ts[0] * 1000000000n + ts[1] + left;
+}
+
 export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000)
     throw new AwError("invalid_timeout");
@@ -64,8 +85,9 @@ export async function rpc(endpoint, identity, operation, timeoutMs, signal) {
   }
   signal?.throwIfAborted();
   // Encode the monotonic integer exactly, including after 104 days of host uptime.
+  const deadline = process.versions.bun ? bunDeadline(expires) : expires;
   const payload = Buffer.from(
-    `{"api_version":${JSON.stringify(SERVICE)},"identity":${JSON.stringify(identity ?? null)},"deadline_ns":${expires},"operation":${JSON.stringify(operation)}}`,
+    `{"api_version":${JSON.stringify(SERVICE)},"identity":${JSON.stringify(identity ?? null)},"deadline_ns":${deadline},"operation":${JSON.stringify(operation)}}`,
   );
   if (payload.length > MAX_FRAME) throw new AwError("frame_limit");
   const prefix = Buffer.alloc(4);

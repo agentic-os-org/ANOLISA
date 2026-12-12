@@ -288,3 +288,45 @@ test("presenter retries poll failures and retains the active request", { timeout
     await peer.close();
   }
 });
+
+test("Bun RPC deadlines use the service clock and preserve the remaining budget", async (t) => {
+  // A different module instance keeps this test's native binding isolated.
+  const { rpc: request } = await import("../src/transport.mjs?bun-clock");
+  const deadlines = [];
+  const peer = await server((_operation, reply, _socket, frame) => {
+    deadlines.push(frame.deadline_ns);
+    reply({ available: true });
+  });
+  t.after(() => peer.close());
+  const originalVersions = process.versions;
+  Object.defineProperty(process, "versions", {
+    configurable: true,
+    value: { ...originalVersions, bun: "fixture" },
+  });
+  t.after(() => Object.defineProperty(process, "versions", { value: originalVersions }));
+  let errno = 0;
+  const builtin = process.getBuiltinModule;
+  const load = t.mock.method(process, "getBuiltinModule", (name) => {
+    if (name !== "bun:ffi") return builtin(name);
+    return {
+      FFIType: { ptr: "ptr", i32: "i32" },
+      dlopen: () => ({
+        symbols: {
+          clock_gettime(id, ts) {
+            assert.equal(id, 1);
+            ts.set([123n, 456n]);
+            return errno;
+          },
+        },
+      }),
+    };
+  });
+  await request(peer.endpoint, identity, { method: "status" }, 2000);
+  assert.equal(deadlines.length, 1);
+  assert.ok(deadlines[0] > 123000000456 && deadlines[0] <= 125000000456);
+  errno = -1;
+  await assert.rejects(request(peer.endpoint, identity, { method: "status" }, 2000),
+    { code: "monotonic_clock_unavailable" });
+  assert.equal(deadlines.length, 1);
+  assert.equal(load.mock.calls.filter((call) => call.arguments[0] === "bun:ffi").length, 1);
+});
