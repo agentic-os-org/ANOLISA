@@ -48,10 +48,14 @@ def summarize_h2load(path: Path | None) -> dict[str, Any]:
     finished = re.search(r"finished in\s+\S+,\s+([0-9]+(?:\.[0-9]+)?) req/s", text)
     timing = re.search(r"(?m)^[ \t]*(time for request|request)[ \t]*:[ \t]*([^\r\n]*)", text)
     if requests:
-        result["available"] = True
-        result["requests"] = int(requests.group(1))
-        result["http_success"] = int(requests.group(2))
-        result["timeouts"] = int(requests.group(3))
+        try:
+            total, succeeded, timeouts = map(int, requests.groups())
+        except ValueError:
+            # A damaged counter must not discard independent rate and latency rows.
+            pass
+        else:
+            if succeeded + timeouts <= total:
+                result.update(available=True, requests=total, http_success=succeeded, timeouts=timeouts)
     if finished:
         throughput = float(finished.group(1))
         if math.isfinite(throughput):
