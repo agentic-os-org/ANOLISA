@@ -162,6 +162,25 @@ test('reasoning, tool names, JSON arguments and observations find their containi
     assert.deepEqual(keys(page), [1], query);
   }
 });
+test('filter finds displayed and compact JSON in tool arguments', () => {
+  const page = loaded();
+  for (const query of ['"path": "/tmp/文件.py"', '"path":"/tmp/文件.py"']) {
+    page.filter(query);
+    assert.deepEqual(keys(page), [1], query);
+  }
+  page.filter('"path":  "/tmp/文件.py"');
+  assert.deepEqual(keys(page), [], 'literal search preserves additional spaces');
+});
+test('filter finds a copied field in a nested result without reformatting raw text', () => {
+  const doc = trajectory();
+  doc.steps[2].observation.results[0].content = [{ status: 'Ready' }];
+  doc.steps[4].observation = { results: [{ content: '{"status":"Ready"}' }] };
+  const page = loaded(doc);
+  page.filter('"status": "ready"');
+  assert.deepEqual(keys(page), [1]);
+  page.filter('"status":"ready"');
+  assert.deepEqual(keys(page), [1, 2]);
+});
 test('no matches preserve selected detail and clearing preserves original round keys', () => {
   const page = loaded();
   page.rounds()[2].props.onSelect();
