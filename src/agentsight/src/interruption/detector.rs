@@ -592,8 +592,12 @@ impl InterruptionDetector {
             .map(|s| s == "true")
             .unwrap_or(false);
         let response_body = call.response.raw_body.as_deref().unwrap_or("");
-        let stream_error = if status_code < 400 && is_sse {
-            structured_stream_error_text(response_body)
+        let stream_error = if status_code < 400 {
+            if is_sse {
+                structured_stream_error_text(response_body)
+            } else {
+                structured_error_json_text(response_body.trim())
+            }
         } else {
             None
         };
@@ -2236,6 +2240,41 @@ mod tests {
 
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].interruption_type, InterruptionType::LlmError);
+    }
+
+    #[test]
+    fn test_detects_structured_json_error_in_non_sse_200_response() {
+        let detector = InterruptionDetector::default();
+
+        let mut rate_limit = make_base_call();
+        rate_limit.duration_ns = 100_000_000;
+        rate_limit.response.raw_body = Some(
+            r#"{"error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}"#.to_string(),
+        );
+        let events = detector.detect(&rate_limit);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].interruption_type, InterruptionType::RateLimit);
+
+        let mut generic = make_base_call();
+        generic.duration_ns = 100_000_000;
+        generic.response.raw_body =
+            Some(r#"{"error":{"message":"upstream failed before completion"}}"#.to_string());
+        let events = detector.detect(&generic);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].interruption_type, InterruptionType::LlmError);
+
+        // Normal non-SSE 200 completion with explicit `"error": null` must stay clean.
+        let mut ok_null_error = make_base_call();
+        ok_null_error.duration_ns = 100_000_000;
+        ok_null_error.response.raw_body =
+            Some(r#"{"id":"resp_1","error":null,"output":[]}"#.to_string());
+        ok_null_error.response.messages = vec![OutputMessage {
+            role: "assistant".to_string(),
+            parts: vec![],
+            name: None,
+            finish_reason: Some("stop".to_string()),
+        }];
+        assert!(detector.detect(&ok_null_error).is_empty());
     }
 
     /// The SSE grammar joins an event's `data:` lines with a newline, so a
