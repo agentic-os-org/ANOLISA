@@ -688,6 +688,80 @@ Admission 选项中传入实际目录和复制后的环境。
 Ready 记录应用对路由安装的确认；后续每个 Query 是否实际安装 Hooks、是否采用返回效果，
 仍由应用接线和原生验收证明。
 
+## 观察 Gemini CLI 会话
+
+在 Linux 上使用 Node.js 22 或更高版本，安装从当前提交构建的核心包。
+[Gemini CLI 示例](../../../../../src/aw/sdk/typescript/examples/gemini-session.mjs)
+使用已有的 SDK 目标 `app`，设置 `adapter: sdk`。启动本地 AW Service，
+为 `session.start` 和 `session.end` 配置仅使用 `effects: [observe]`、
+`on_error: report` 的步骤。
+
+在 Gemini CLI 0.73.0 中，将以下两组命令合并到 `~/.gemini/settings.json`
+的 `hooks` 对象中。保留已有条目，将示例路径替换为已安装脚本和 Service
+套接字的绝对路径。
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{
+      "hooks": [{
+        "type": "command",
+        "command": "node /absolute/project/node_modules/@anolisa/aw-sdk/examples/gemini-session.mjs /absolute/state/aw.sock"
+      }]
+    }],
+    "SessionEnd": [{
+      "hooks": [{
+        "type": "command",
+        "command": "node /absolute/project/node_modules/@anolisa/aw-sdk/examples/gemini-session.mjs /absolute/state/aw.sock"
+      }]
+    }]
+  }
+}
+```
+
+运行一次非交互式提示并等待 Gemini CLI 正常退出。检查观察结果中两个事件
+的原生 `session_id` 一致，结束事件的 `native.reason` 为 `exit`。每次回调
+都会启动 Node 并创建独立的 SDK 任务。示例仅转发会话 ID 和结束时的原因，
+不会读取会话记录，也不会根据进程退出推断结束事件。
+
+命令最多接收 1 MiB 标准输入。原生 ID 缺失、输入无效或连接出错时，
+命令输出简短诊断并以退出码 1 结束。缺失的回调会在观察记录中留下空缺。
+如需停用，移除这两条命令并重启 Gemini CLI。
+
+## 观察 Antigravity CLI 工具请求
+
+在 Linux 上使用 Node.js 22 或更高版本，安装从当前提交构建的核心包。
+[Antigravity CLI 示例](../../../../../src/aw/sdk/typescript/examples/antigravity-pre-tool.mjs)
+要求本地 AW Service 的目标 `app` 使用 `adapter: sdk`，并为 `tool.before`
+配置 `effects: [observe]`、`on_error: report`。观察器会收到包含路径在内的
+工具参数，请选择可信的观察器。
+
+在 Antigravity CLI 1.5.25 中，将以下条目合并到 `~/.gemini/config/hooks.json`。
+保留限定工具范围的匹配条件，将脚本和 Service 套接字的示例路径替换为实际绝对路径。
+
+```json
+{
+  "aw-read": {
+    "PreToolUse": [{
+      "matcher": "read_file",
+      "hooks": [{
+        "type": "command",
+        "command": "node /absolute/project/node_modules/@anolisa/aw-sdk/examples/antigravity-pre-tool.mjs /absolute/state/aw.sock"
+      }]
+    }]
+  }
+}
+```
+
+请 CLI 读取一个示例文件。每次请求匹配时，检查观察器收到的 `tool.before`
+是否保留原始工具名和参数。`session_id` 来自 `conversationId`，
+`tool.call_id` 来自 `toolCall.id`。示例省略提示词与会话记录路径。
+事件记录拟执行的工具请求，权限判断、执行和结果处理均由 Antigravity CLI 负责。
+
+每次匹配都会启动 Node 并创建一个 SDK 任务。命令最多接收 1 MiB 标准输入。
+回调无效、套接字不可用或路由要求控制能力时，命令输出简短诊断并以退出码 1 结束。
+此示例仅用于观察。如需停用，移除 `aw-read` 条目并重启 CLI。
+
 ## 可用性与任务归属
 
 | 模式 | 服务缺席或连接丢失 | 明确错误或拒绝 |
