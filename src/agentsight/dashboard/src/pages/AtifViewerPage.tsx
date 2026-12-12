@@ -841,6 +841,8 @@ export const AtifViewerPage: React.FC = () => {
   const pendingRestore = restoreAttention?.selection ?? null;
   const nextSnapshotKey = useRef(0);
   const activeSnapshots = activeDoc === doc ? snapshotBatch : null;
+  // Only the root was queried. Tool call IDs can repeat across sessions.
+  const showRootSavings = activeDoc === doc;
   const hasSnapshots = activeSnapshots?.scope && Object.values(activeSnapshots.step_snapshots).some(rows => rows.length > 0);
   const openSnapshot = (snapshot: WorkspaceSnapshot) => {
     const scope = activeSnapshots?.scope;
@@ -1265,7 +1267,7 @@ export const AtifViewerPage: React.FC = () => {
             </div>
 
             {/* Token Savings Comparison Card */}
-            {savingsDetail && savingsDetail.total_compounded_saved > 0 && (
+            {showRootSavings && savingsDetail && savingsDetail.total_compounded_saved > 0 && (
               <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
                 <h3 className="text-sm font-semibold text-gray-900 mb-3">{t('atif.tokenSavingsComparison')}</h3>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
@@ -1406,7 +1408,7 @@ export const AtifViewerPage: React.FC = () => {
                         round={activeRound}
                         expandedSections={expandedSections}
                         onToggleSection={toggleSection}
-                        savingsMap={savingsMap}
+                        savingsMap={showRootSavings ? savingsMap : undefined}
                         onNavigateSubagent={navigateToSubagent}
                         snapshotBatch={activeSnapshots}
                         onOpenSnapshot={openSnapshot}

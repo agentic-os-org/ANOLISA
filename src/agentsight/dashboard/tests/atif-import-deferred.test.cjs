@@ -178,13 +178,7 @@ function renderViewerPage() {
     '../components/WorkspaceSnapshotDialog': componentStub('WorkspaceSnapshotDialog'),
     '../components/SubagentGraph': componentStub('SubagentGraph'),
     '../components/CausalAttributionPanel': componentStub('CausalAttributionPanel'),
-    '../utils/trajectoryTree': {
-      buildTrajectoryTree: () => null,
-      findNodeByPath: () => ({ doc: null }),
-      findNodeByRef: () => null,
-      encodeNodePath: (p) => p.join('/'),
-      decodeNodePath: (s) => (s ? s.split('/') : []),
-    },
+    '../utils/trajectoryTree': loadPageModule('src/utils/trajectoryTree.ts', {}, driver),
   };
   global.FileReader = FakeFileReader;
   const pageModule = loadPageModule('src/pages/AtifViewerPage.tsx', moduleStubs, driver);
@@ -579,6 +573,45 @@ const savingsDetail = (sessionId) => ({
   savings_rate: 0.6,
   items: [],
 });
+
+for (const childId of ['shared', 'different']) {
+  test(`ATIF savings stay on the root when a child uses ${childId} call IDs`, async () => {
+    const ctx = renderViewerPage();
+    const doc = (session, id) => ({
+      ...atifDoc(session),
+      steps: [{ step_id: 1, source: 'agent', message: session, tool_calls: [{ tool_call_id: id, function_name: 'read' }] }],
+    });
+    const pending = ctx.handleLoad('session', 'parent');
+    ctx.calls.fetchAtifBySession[0].resolve({
+      ...doc('parent', 'shared'),
+      subagent_trajectories: [doc('child', childId)],
+    });
+    await pending;
+    const graph = collectNodes(ctx.render().element, n => n.props?.onSelect && n.props.root)[0].props;
+    const resolveSavings = async () => {
+      ctx.calls.fetchSessionSavings[0].resolve({
+        ...savingsDetail('parent'), items: [{ id: 'shared', compounded_saved: 600 }],
+      });
+      await settle();
+    };
+    if (childId === 'different') await resolveSavings();
+    graph.onSelect(graph.root.children[0]);
+    if (childId === 'shared') await resolveSavings();
+
+    const check = (onRoot) => {
+      const page = ctx.render().element;
+      const round = collectNodes(page, n => n.props?.round && 'savingsMap' in n.props)[0].props;
+      assert.equal(round.round.steps[0].message, onRoot ? 'parent' : 'child');
+      assert.equal(round.savingsMap?.get('shared')?.compounded_saved, onRoot ? 600 : undefined);
+      assert.equal(collectNodes(page, n => n.children?.includes('atif.tokenSavingsComparison')).length,
+        onRoot ? 1 : 0);
+    };
+    check(false);
+    graph.onSelect(graph.root);
+    check(true);
+    assert.equal(ctx.calls.fetchSessionSavings.length, 1);
+  });
+}
 
 test("atif viewer: loading another trajectory clears the previous trajectory's savings", async () => {
   const ctx = renderViewerPage();
