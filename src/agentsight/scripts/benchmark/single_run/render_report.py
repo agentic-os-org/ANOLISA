@@ -116,7 +116,7 @@ def summarize_load(path: Path | None) -> dict[str, Any]:
             result["http_success"] += int(value)
         elif metric == "benchmark_timeouts" and value is not None:
             result["timeouts"] += int(value)
-        elif metric in LOAD_METRICS and value is not None:
+        elif metric in LOAD_METRICS and value is not None and value >= 0:
             latency[metric].append(value)
             if metric == "benchmark_latency":
                 latency["http_req_duration"].clear()

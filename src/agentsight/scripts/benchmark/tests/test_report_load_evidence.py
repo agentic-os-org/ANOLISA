@@ -131,6 +131,31 @@ def test_omitted_load_path_is_unknown(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize(
+    "custom,label,average,p99",
+    [(-1, "HTTP request duration (ms)", 20, 30), (0, "custom latency (ms)", 0, 0)],
+)
+def test_latency_preference_uses_only_nonnegative_samples(
+    tmp_path: Path, compressed: bool, custom: int, label: str, average: int, p99: int
+) -> None:
+    load = write_points(
+        tmp_path / "load.jsonl",
+        [
+            point("http_req_duration", 10),
+            point("benchmark_latency", custom),
+            point("benchmark_latency", -2),
+            point("http_req_duration", -3),
+            point("http_req_duration", 30),
+        ],
+        compressed,
+    )
+    summary, markdown = run_report(tmp_path / "output", load=load)
+    assert summary["latency_ms"]["avg"] == average
+    assert summary["latency_ms"]["p99"] == p99
+    assert f"| {label} | {average:.2f} ms |" in markdown
+
+
+@pytest.mark.parametrize("compressed", [False, True])
 @pytest.mark.parametrize("requests, expected", [(0, 0.0), (12, 2.0)])
 def test_observed_zero_and_nonzero_request_counts_remain_measurements(
     tmp_path: Path, compressed: bool, requests: int, expected: float
