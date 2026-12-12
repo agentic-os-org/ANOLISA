@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from command_hook_contract import check_gemini
 from semantic_contract import run as semantic
 from event_contract import run as events
 from source_contract import run as language_source
@@ -64,6 +65,7 @@ def assert_core_tarball_boundary(artifact: Path) -> None:
     expected = {"package/" + path for path in """
         README.md package.json examples/application.mjs examples/custom-profile.mjs examples/language-source.mjs
         examples/session-tool/prepare.mjs
+        examples/observe-command.mjs examples/gemini-session.mjs
         dist/LICENSE dist/native/shared/scope.mjs dist/native/shared/transport.mjs dist/native/shared/tool-hooks.mjs
         dist/vendor/es-module-lexer/LICENSE dist/vendor/es-module-lexer/lexer.mjs
     """.split()}
@@ -203,6 +205,8 @@ await assert.rejects(
             ]
             for future in contract_futures:
                 future.result()
+
+        check_gemini(core_root, binary)
 
         # Install optional framework adapter tarballs alongside core and verify compatibility.
         run(

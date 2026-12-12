@@ -688,6 +688,46 @@ Admission 选项中传入实际目录和复制后的环境。
 Ready 记录应用对路由安装的确认；后续每个 Query 是否实际安装 Hooks、是否采用返回效果，
 仍由应用接线和原生验收证明。
 
+## 观察 Gemini CLI 会话
+
+在 Linux 上使用 Node.js 22 或更高版本，安装从当前提交构建的核心包。
+[Gemini CLI 示例](../../../../../src/aw/sdk/typescript/examples/gemini-session.mjs)
+使用已有的 SDK 目标 `app`，设置 `adapter: sdk`。启动本地 AW Service，
+为 `session.start` 和 `session.end` 配置仅使用 `effects: [observe]`、
+`on_error: report` 的步骤。
+
+在 Gemini CLI 0.73.0 中，将以下两组命令合并到 `~/.gemini/settings.json`
+的 `hooks` 对象中。保留已有条目，将示例路径替换为已安装脚本和 Service
+套接字的绝对路径。
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{
+      "hooks": [{
+        "type": "command",
+        "command": "node /absolute/project/node_modules/@anolisa/aw-sdk/examples/gemini-session.mjs /absolute/state/aw.sock"
+      }]
+    }],
+    "SessionEnd": [{
+      "hooks": [{
+        "type": "command",
+        "command": "node /absolute/project/node_modules/@anolisa/aw-sdk/examples/gemini-session.mjs /absolute/state/aw.sock"
+      }]
+    }]
+  }
+}
+```
+
+运行一次非交互式提示并等待 Gemini CLI 正常退出。检查观察结果中两个事件
+的原生 `session_id` 一致，结束事件的 `native.reason` 为 `exit`。每次回调
+都会启动 Node 并创建独立的 SDK 任务。示例仅转发会话 ID 和结束时的原因，
+不会读取会话记录，也不会根据进程退出推断结束事件。
+
+命令最多接收 1 MiB 标准输入。原生 ID 缺失、输入无效或连接出错时，
+命令输出简短诊断并以退出码 1 结束。缺失的回调会在观察记录中留下空缺。
+如需停用，移除这两条命令并重启 Gemini CLI。
+
 ## 可用性与任务归属
 
 | 模式 | 服务缺席或连接丢失 | 明确错误或拒绝 |

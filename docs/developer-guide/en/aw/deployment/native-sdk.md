@@ -868,6 +868,48 @@ Call `instance.start()` to enable a single background reconnect loop; inspect
 `close()` also releases this application's Scopes and registration. These calls
 do not stop the shared Service or the native daemon.
 
+## Observe Gemini CLI sessions
+
+With Node.js 22 or newer on Linux, install the core tarball built from this
+revision. The [Gemini CLI example](../../../../../src/aw/sdk/typescript/examples/gemini-session.mjs)
+uses the existing SDK target `app` with `adapter: sdk`. Start a local AW Service
+configured with `session.start` and `session.end` steps that use only
+`effects: [observe]` and `on_error: report`.
+
+For Gemini CLI 0.73.0, merge these entries into the `hooks` object in
+`~/.gemini/settings.json`. Keep existing entries and replace the example paths
+with the installed script and the Service socket. Use absolute paths.
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{
+      "hooks": [{
+        "type": "command",
+        "command": "node /absolute/project/node_modules/@anolisa/aw-sdk/examples/gemini-session.mjs /absolute/state/aw.sock"
+      }]
+    }],
+    "SessionEnd": [{
+      "hooks": [{
+        "type": "command",
+        "command": "node /absolute/project/node_modules/@anolisa/aw-sdk/examples/gemini-session.mjs /absolute/state/aw.sock"
+      }]
+    }]
+  }
+}
+```
+
+Run one non-interactive prompt and let Gemini CLI exit normally. In the
+observer, check that both events share the native `session_id` and the end
+event has `native.reason` set to `exit`. Each callback starts Node and opens a
+separate SDK task. The example forwards the session ID and optional end reason
+only. It never reads the transcript or derives an end event from process exit.
+
+The command accepts at most 1 MiB on stdin. Missing native IDs, invalid input
+and connection errors produce a generic diagnostic and exit code 1. A missing
+callback leaves a gap in observations. To stop forwarding, remove these two
+command entries and restart Gemini CLI.
+
 ## Availability and task ownership
 
 | Mode | Service absent or connection lost | Explicit error or denial |
