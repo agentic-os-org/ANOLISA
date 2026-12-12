@@ -339,9 +339,14 @@ fn read_v1_file(path: &Path, segment_id: String, result: &mut AuditReadResult) {
 }
 
 fn read_legacy(result: &mut AuditReadResult) -> Result<(), CoshError> {
-    let active = super::log::audit_log_path();
+    let Ok(active) = super::log::audit_log_path() else {
+        return Ok(());
+    };
     let mut files = Vec::new();
-    if active.is_file() {
+    if std::fs::symlink_metadata(&active)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+    {
         files.push(active.clone());
     }
     if let (Some(directory), Some(stem)) = (active.parent(), active.file_name()) {
@@ -349,8 +354,13 @@ fn read_legacy(result: &mut AuditReadResult) -> Result<(), CoshError> {
             let prefix = format!("{}.", stem.to_string_lossy());
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with(&prefix) && entry.path().is_file() {
-                    files.push(entry.path());
+                let path = entry.path();
+                if name.starts_with(&prefix)
+                    && std::fs::symlink_metadata(&path)
+                        .map(|m| m.file_type().is_file())
+                        .unwrap_or(false)
+                {
+                    files.push(path);
                 }
             }
         }
@@ -360,16 +370,6 @@ fn read_legacy(result: &mut AuditReadResult) -> Result<(), CoshError> {
     files.truncate(MAX_AUDIT_FILES.saturating_sub(result.active_segments + result.closed_segments));
     result.legacy_files = files.len();
     for path in files {
-        let metadata = std::fs::symlink_metadata(&path)
-            .map_err(|error| reader_io_error("inspect legacy", &path, error))?;
-        if !metadata.file_type().is_file()
-            || metadata.file_type().is_symlink()
-            || metadata.len() > MAX_AUDIT_READ_BYTES.saturating_sub(result.inspected_bytes)
-        {
-            mark_limit(result, &safe_basename(&path));
-            break;
-        }
-        result.inspected_bytes = result.inspected_bytes.saturating_add(metadata.len());
         read_legacy_file(&path, result)?;
     }
     Ok(())
@@ -377,7 +377,15 @@ fn read_legacy(result: &mut AuditReadResult) -> Result<(), CoshError> {
 
 fn read_legacy_file(path: &Path, result: &mut AuditReadResult) -> Result<(), CoshError> {
     let name = safe_basename(path);
-    let file = File::open(path).map_err(|error| reader_io_error("read legacy", path, error))?;
+    let file = open_private_read(path)?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| reader_io_error("inspect legacy", path, error))?;
+    if metadata.len() > MAX_AUDIT_READ_BYTES.saturating_sub(result.inspected_bytes) {
+        mark_limit(result, &name);
+        return Ok(());
+    }
+    result.inspected_bytes = result.inspected_bytes.saturating_add(metadata.len());
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut offset = 0_u64;
