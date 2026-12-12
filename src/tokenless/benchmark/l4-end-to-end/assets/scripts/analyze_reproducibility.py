@@ -34,6 +34,8 @@ def hosts(runs):
     out = {}
     for d in sorted(glob.glob(f"{glob.escape(runs)}/host*")):
         if not os.path.isdir(d):
+            if os.path.islink(d) and not os.path.exists(d):
+                raise SystemExit(f"broken host run tree symlink {d!r}: restore its target")
             continue
         name = os.path.basename(d)
         slot = name.split("-", 1)[0]
