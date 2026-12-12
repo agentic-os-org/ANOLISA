@@ -1,0 +1,53 @@
+diff --git a/first.txt b/first.txt
+index 8881b46..b938d30 100644
+--- a/first.txt
++++ b/first.txt
+@@ -1,13 +1,13 @@
+ unchanged sample row 01 for checking context boundaries
+ unchanged sample row 02 for checking context boundaries
+ unchanged sample row 03 for checking context boundaries
+ unchanged sample row 04 for checking context boundaries
+ unchanged sample row 05 for checking context boundaries
+ unchanged sample row 06 for checking context boundaries
+-old alpha
++new alpha
+ unchanged sample row 08 for checking context boundaries
+ unchanged sample row 09 for checking context boundaries
+ unchanged sample row 10 for checking context boundaries
+ unchanged sample row 11 for checking context boundaries
+ unchanged sample row 12 for checking context boundaries
+ unchanged sample row 13 for checking context boundaries
+@@ -20,13 +20,13 @@ unchanged sample row 19 for checking context boundaries
+ unchanged sample row 20 for checking context boundaries
+ unchanged sample row 21 for checking context boundaries
+ unchanged sample row 22 for checking context boundaries
+ unchanged sample row 23 for checking context boundaries
+ unchanged sample row 24 for checking context boundaries
+ unchanged sample row 25 for checking context boundaries
+-old beta
++new beta
+ unchanged sample row 27 for checking context boundaries
+ unchanged sample row 28 for checking context boundaries
+ unchanged sample row 29 for checking context boundaries
+ unchanged sample row 30 for checking context boundaries
+ unchanged sample row 31 for checking context boundaries
+ unchanged sample row 32 for checking context boundaries
+diff --git a/two words.txt b/two words.txt
+index dea82b4..6ee6d09 100644
+--- a/two words.txt
++++ b/two words.txt
+@@ -1,13 +1,13 @@
+ unchanged sample row 01 for checking context boundaries
+ unchanged sample row 02 for checking context boundaries
+ unchanged sample row 03 for checking context boundaries
+ unchanged sample row 04 for checking context boundaries
+ unchanged sample row 05 for checking context boundaries
+ unchanged sample row 06 for checking context boundaries
+-old gamma
++new gamma
+ unchanged sample row 08 for checking context boundaries
+ unchanged sample row 09 for checking context boundaries
+ unchanged sample row 10 for checking context boundaries
+ unchanged sample row 11 for checking context boundaries
+ unchanged sample row 12 for checking context boundaries
+ unchanged sample row 13 for checking context boundaries
