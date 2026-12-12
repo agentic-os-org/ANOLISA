@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
+import urllib.parse
 
 
 def main() -> int:
@@ -14,15 +16,16 @@ def main() -> int:
     project_root = os.fsencode(sys.argv[1])
     if not os.path.isabs(project_root):
         raise SystemExit("PROJECT_ROOT must be absolute")
+    url_root = urllib.parse.quote_from_bytes(project_root, safe="/").encode()
 
     replacements = (
-        (b"path+file:///project", b"path+file://" + project_root),
-        (b'"/project', b'"' + project_root),
-        (b'"/target', b'"' + project_root + b"/target"),
+        (re.compile(rb'path\+file:///project(?=[/"#])'), b"path+file://" + url_root),
+        (re.compile(rb'"/project(?=/|")'), b'"' + project_root),
+        (re.compile(rb'"/target(?=/|")'), b'"' + project_root + b"/target"),
     )
     for line in sys.stdin.buffer:
         for source, destination in replacements:
-            line = line.replace(source, destination)
+            line = source.sub(lambda _: destination, line)
         sys.stdout.buffer.write(line)
     return 0
 
