@@ -1307,3 +1307,65 @@ fn public_signal_cancellation_cleans_command_group_and_returns_json() {
         }
     }
 }
+
+#[test]
+fn public_policy_records_approval_decisions_as_pending_approval() {
+    // A policy decision that requires approval is not a denial: interactive
+    // clients can still approve and run the tool. The event must carry the
+    // same `started` / `require_approval` shape the PDP writer and the legacy
+    // projection use, or `audit log --outcome requireapproval` cannot find it
+    // and `--outcome deny` reports it as a denial.
+    let home = tempfile::tempdir().expect("home");
+    configure_mock(home.path());
+    let workspace = tempfile::tempdir().expect("workspace");
+    let policy = home.path().join("approval-policy.toml");
+    let audit = home.path().canonicalize().unwrap().join("audit");
+    std::fs::write(
+        &policy,
+        "version='approval-fixture'\ndefault='RequireApproval'\n",
+    )
+    .expect("approval policy");
+    let tool_reply = serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"approval-policy-call","type":"function","function":{"name":"run_command","arguments":"{\"program\":\"touch\",\"args\":[\"approval-target\"]}"}}]},"finish_reason":"tool_calls"}]});
+    let (_requests, worker) = provider_fixture(home.path(), vec![tool_reply]);
+    let output = run_with_env(
+        home.path(),
+        &[
+            "--output=json",
+            "--exec=host",
+            "--workspace",
+            workspace.path().to_str().expect("workspace"),
+            "run",
+        ],
+        None,
+        &[
+            ("COSH_AUDIT_POLICY", policy.to_str().expect("policy")),
+            ("COSH_AUDIT_DIR", audit.to_str().expect("audit root")),
+        ],
+    );
+    worker.join().expect("worker");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("result");
+    assert_eq!(result["error_code"], "approval_required", "{output:?}");
+    assert!(!workspace.path().join("approval-target").exists());
+    let mut decisions = Vec::new();
+    for date in std::fs::read_dir(audit.join("v1/segments")).expect("audit dates") {
+        for file in std::fs::read_dir(date.expect("date").path()).expect("segments") {
+            for line in std::fs::read_to_string(file.expect("segment").path())
+                .expect("audit bytes")
+                .lines()
+            {
+                let event: serde_json::Value = serde_json::from_str(line).expect("audit event");
+                if event["event_type"] == "policy.decision" {
+                    decisions.push(event);
+                }
+            }
+        }
+    }
+    assert!(
+        !decisions.is_empty(),
+        "no policy.decision event was written"
+    );
+    for event in &decisions {
+        assert_eq!(event["outcome"]["status"], "started", "{event}");
+        assert_eq!(event["data"]["decision"], "require_approval", "{event}");
+    }
+}

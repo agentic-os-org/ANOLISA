@@ -70,8 +70,12 @@ impl CoreAuditRecorder {
         let (status, outcome) = match decision.outcome {
             cosh_types::audit::Outcome::Allow => (AuditOutcomeStatus::Allowed, "allow"),
             cosh_types::audit::Outcome::Deny => (AuditOutcomeStatus::Denied, "deny"),
+            // Pending, not denied: an interactive client may still approve and
+            // run the tool. Match the PDP writer and the legacy projection so
+            // `audit log --outcome requireapproval` finds these decisions and
+            // `--outcome deny` does not report them as denials.
             cosh_types::audit::Outcome::RequireApproval => {
-                (AuditOutcomeStatus::Denied, "approval_required")
+                (AuditOutcomeStatus::Started, "require_approval")
             }
         };
         self.ordinary(
