@@ -40,6 +40,7 @@ class OpenClawJsonlTraceSourcePlan:
     instance_ids: set[str] | None = None
     session_ids: set[str] | None = None
     name: str = "openclaw_jsonl"
+    session_instances: dict[str, str] | None = None
 
     def collect(self, trace_root: Path) -> list[Path]:
         """Record OpenClaw JSONL traces into runner trace JSON files."""
@@ -51,6 +52,7 @@ class OpenClawJsonlTraceSourcePlan:
             trace_root=trace_root,
             instance_ids=self.instance_ids,
             session_ids=self.session_ids,
+            session_instances=self.session_instances,
         )
 
 
@@ -58,9 +60,9 @@ def resolve_openclaw_jsonl_trace_source(context: TraceSourceResolveContext) -> T
     """Resolve an OpenClaw JSONL trace source plan from CLI/run metadata inputs."""
     metadata = context.metadata
     instance_ids = _resolve_instance_ids(metadata)
-    session_ids = _resolve_session_ids(metadata)
+    session_instances = _resolve_session_instances(metadata)
 
-    if context.run_metadata_path is not None and not session_ids:
+    if context.run_metadata_path is not None and not session_instances:
         raise ExtractionError("OpenClaw JSONL trace collection from run metadata requires session_ids")
 
     profiles_root = _resolve_profiles_root(context)
@@ -72,7 +74,8 @@ def resolve_openclaw_jsonl_trace_source(context: TraceSourceResolveContext) -> T
         profiles_root=profiles_root,
         profile_dirs=profile_dirs,
         instance_ids=instance_ids,
-        session_ids=session_ids,
+        session_ids=set(session_instances) if session_instances else None,
+        session_instances=session_instances,
     )
 
 
@@ -94,14 +97,20 @@ def _resolve_instance_ids(metadata: dict[str, object] | None) -> set[str] | None
     return ids or None
 
 
-def _resolve_session_ids(metadata: dict[str, object] | None) -> set[str] | None:
+def _resolve_session_instances(metadata: dict[str, object] | None) -> dict[str, str] | None:
     if metadata is None:
         return None
     raw = metadata.get("session_ids")
     if not isinstance(raw, dict):
         return None
-    ids = {value for value in raw.values() if isinstance(value, str) and value}
-    return ids or None
+    instances: dict[str, str] = {}
+    for instance, session in raw.items():
+        if not isinstance(instance, str) or not instance or not isinstance(session, str) or not session:
+            continue
+        if session in instances:
+            raise ExtractionError(f"OpenClaw session {session!r} belongs to multiple instances in run metadata")
+        instances[session] = instance
+    return instances or None
 
 
 def _resolve_profile_dirs(metadata: dict[str, object] | None, profiles_root: Path | None) -> list[Path] | None:
