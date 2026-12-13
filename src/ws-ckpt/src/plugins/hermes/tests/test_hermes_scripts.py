@@ -160,7 +160,13 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
         self.home.mkdir()
         self.config = self.home / "config.yaml"
 
-    def run_uninstall(self, *, config_path: Path | None = None, extra_env: dict | None = None):
+    def run_uninstall(
+        self,
+        *,
+        config_path: Path | None = None,
+        extra_env: dict | None = None,
+        expect_rc: int | None = 0,
+    ):
         env = {
             **os.environ,
             "HOME": str(self.root),
@@ -181,7 +187,8 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
             text=True,
             timeout=20,
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        if expect_rc is not None:
+            self.assertEqual(result.returncode, expect_rc, result.stderr)
         return result
 
     def test_sole_enabled_plugin_keeps_enabled_as_empty_list(self):
@@ -393,6 +400,348 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
         self.run_uninstall()
         self.assertEqual(self.config.stat().st_ino, before_ino)
         self.assertEqual(self.config.read_text(encoding="utf-8"), original)
+
+    def test_multiline_flow_mapping_with_same_indent_closing_brace(self):
+        cases = [
+            (
+                "same_indent_closing_brace",
+                "model: qwen3\n"
+                "plugins:\n"
+                "  enabled:\n"
+                "    - ws-ckpt\n"
+                "    - keep-plugin\n"
+                "  ws-ckpt: {\n"
+                "    enabled: true,\n"
+                "    workspace: /work\n"
+                "  }\n"
+                "  keep-plugin:\n"
+                "    option: keep-value\n",
+                {
+                    "model": "qwen3",
+                    "plugins": {
+                        "enabled": ["keep-plugin"],
+                        "keep-plugin": {"option": "keep-value"},
+                    },
+                },
+            ),
+            (
+                "col_zero_closing_brace_and_nested_flow_quotes_comments",
+                "plugins:\n"
+                "  ws-ckpt: {\n"
+                '    # comment with } and "\n'
+                '    msg: "hello } # not comment", # trailing {\n'
+                "    single: 'it''s } here',\n"
+                "    plain: don't break,\n"
+                "    nested: {a: [1, 2]}\n"
+                "} # close at col 0\n"
+                "  keep-plugin:\n"
+                "    option: keep-value\n",
+                {"plugins": {"keep-plugin": {"option": "keep-value"}}},
+            ),
+            (
+                "sole_multiline_flow_ws_ckpt_keeps_empty_plugins_mapping",
+                "model: qwen3\n"
+                "plugins:\n"
+                "  ws-ckpt: {\n"
+                "    enabled: true\n"
+                "  }\n"
+                "other: 1\n",
+                {"model": "qwen3", "plugins": {}, "other": 1},
+            ),
+            (
+                "multiline_flow_starting_on_next_line",
+                "plugins:\n"
+                "  ws-ckpt:\n"
+                "    {\n"
+                "      enabled: true\n"
+                "  }\n"
+                "  keep-plugin:\n"
+                "    option: 1\n",
+                {"plugins": {"keep-plugin": {"option": 1}}},
+            ),
+            (
+                "unindented_sequence_under_ws_ckpt",
+                "plugins:\n"
+                "  ws-ckpt:\n"
+                "  - item1\n"
+                "  - item2\n"
+                "  keep-plugin:\n"
+                "    option: 1\n",
+                {"plugins": {"keep-plugin": {"option": 1}}},
+            ),
+        ]
+        for name, content, expected in cases:
+            with self.subTest(case=name):
+                self.assertEqual(yaml.safe_load(content)["plugins"].get("ws-ckpt") is not None, True)
+                self.config.write_text(content, encoding="utf-8")
+                self.run_uninstall()
+                cleaned = self.config.read_text(encoding="utf-8")
+                self.assertEqual(yaml.safe_load(cleaned), expected)
+
+    def test_unterminated_or_ambiguous_multiline_flow_preserves_original_and_fails(self):
+        skill = self.home / "skills/ws-ckpt"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").touch()
+        plugin_dir = self.home / "plugins/ws-ckpt"
+        plugin_dir.mkdir(parents=True)
+
+        bad_cases = [
+            (
+                "unterminated_flow",
+                "plugins:\n"
+                "  ws-ckpt: {\n"
+                "    enabled: true\n"
+                "  keep-plugin:\n"
+                "    option: 1\n",
+            ),
+            (
+                "trailing_tokens_after_closing_brace",
+                "plugins:\n"
+                "  ws-ckpt: {\n"
+                "    enabled: true\n"
+                "  }, extra: 1\n"
+                "  keep-plugin:\n"
+                "    option: 1\n",
+            ),
+        ]
+        for name, original in bad_cases:
+            with self.subTest(case=name):
+                self.config.write_text(original, encoding="utf-8")
+                result = self.run_uninstall(expect_rc=None)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Error:", result.stderr)
+                self.assertEqual(self.config.read_text(encoding="utf-8"), original)
+                self.assertTrue((skill / "SKILL.md").is_file())
+                self.assertTrue(plugin_dir.is_dir())
+
+    def test_nested_flow_quoted_block_scalar_and_flow_enabled_comment(self):
+        content = (
+            "plugins:\n"
+            "  enabled: [ws-ckpt, keep-plugin] # see [docs]\n"
+            "  ws-ckpt:\n"
+            "    nested: {\n"
+            "      a: 1\n"
+            "  }\n"
+            '    quoted: "line1\n'
+            '  line2"\n'
+            "    script: |\n"
+            "      # literal hash\n"
+            "      &not_an_anchor\n"
+            "    after: true\n"
+            "  keep-plugin:\n"
+            "    note: '*not_an_anchor'\n"
+        )
+        self.config.write_text(content, encoding="utf-8")
+        self.run_uninstall()
+        cleaned = self.config.read_text(encoding="utf-8")
+        self.assertIn("# see [docs]", cleaned)
+        self.assertEqual(
+            yaml.safe_load(cleaned),
+            {
+                "plugins": {
+                    "enabled": ["keep-plugin"],
+                    "keep-plugin": {"note": "*not_an_anchor"},
+                }
+            },
+        )
+
+    def test_ws_ckpt_anchor_referenced_by_sibling_preserves_original_and_fails(self):
+        skill = self.home / "skills/ws-ckpt"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").touch()
+        plugin_dir = self.home / "plugins/ws-ckpt"
+        plugin_dir.mkdir(parents=True)
+
+        original = (
+            "plugins:\n"
+            "  enabled:\n"
+            "    - ws-ckpt\n"
+            "    - other-plugin\n"
+            "  ws-ckpt: &shared\n"
+            "    foo: 1\n"
+            "  other-plugin: *shared\n"
+        )
+        before_parsed = yaml.safe_load(original)
+        self.assertEqual(before_parsed["plugins"]["other-plugin"], {"foo": 1})
+
+        self.config.write_text(original, encoding="utf-8")
+        result = self.run_uninstall(expect_rc=None)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("shared", result.stderr)
+        self.assertIn("Recovery:", result.stderr)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), original)
+        self.assertEqual(yaml.safe_load(self.config.read_text(encoding="utf-8")), before_parsed)
+        self.assertTrue((skill / "SKILL.md").is_file())
+        self.assertTrue(plugin_dir.is_dir())
+
+    def test_nested_anchor_and_aliased_enabled_preserve_original_and_fail(self):
+        cases = [
+            (
+                "nested_anchor_merge_outside_plugins",
+                "plugins:\n"
+                "  ws-ckpt:\n"
+                "    defaults: &shared\n"
+                "      foo: 1\n"
+                "  keep-plugin:\n"
+                "    option: keep\n"
+                "extra:\n"
+                "  <<: *shared\n",
+            ),
+            (
+                "anchored_enabled_list_aliased_by_sibling",
+                "plugins:\n"
+                "  enabled: &en\n"
+                "    - ws-ckpt\n"
+                "    - keep-plugin\n"
+                "  mirror: *en\n",
+            ),
+            (
+                "anchored_enabled_item_aliased_by_sibling",
+                "plugins:\n"
+                "  enabled:\n"
+                "    - &primary ws-ckpt\n"
+                "    - keep-plugin\n"
+                "  primary_ref: *primary\n",
+            ),
+        ]
+        for name, original in cases:
+            with self.subTest(case=name):
+                before_parsed = yaml.safe_load(original)
+                self.config.write_text(original, encoding="utf-8")
+                result = self.run_uninstall(expect_rc=None)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Error:", result.stderr)
+                self.assertEqual(self.config.read_text(encoding="utf-8"), original)
+                self.assertEqual(
+                    yaml.safe_load(self.config.read_text(encoding="utf-8")),
+                    before_parsed,
+                )
+
+    def test_unreferenced_and_internal_anchors_clean_safely(self):
+        content = (
+            "defaults: &base\n"
+            "  timeout: 30\n"
+            "plugins:\n"
+            "  ws-ckpt: &unused\n"
+            "    <<: *base\n"
+            "    inner: &inner\n"
+            "      a: 1\n"
+            "    copy: *inner\n"
+            "  other-plugin:\n"
+            "    <<: *base\n"
+        )
+        self.config.write_text(content, encoding="utf-8")
+        self.run_uninstall()
+        self.assertEqual(
+            yaml.safe_load(self.config.read_text(encoding="utf-8")),
+            {
+                "defaults": {"timeout": 30},
+                "plugins": {"other-plugin": {"timeout": 30}},
+            },
+        )
+
+    def test_readonly_parent_dir_reports_error_propagates_failure_and_keeps_skill(self):
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses POSIX read-only directory permissions")
+
+        cfg_dir = self.root / "readonly-cfg-dir"
+        cfg_dir.mkdir()
+        self.addCleanup(cfg_dir.chmod, 0o755)
+        cfg_file = cfg_dir / "config.yaml"
+        original = (
+            "plugins:\n"
+            "  enabled:\n"
+            "    - ws-ckpt\n"
+            "    - keep-plugin\n"
+            "  ws-ckpt:\n"
+            "    workspace: /work\n"
+        )
+        cfg_file.write_text(original, encoding="utf-8")
+        cfg_file.chmod(0o644)
+
+        skill = self.home / "skills/ws-ckpt"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").touch()
+        plugin_dir = self.home / "plugins/ws-ckpt"
+        plugin_dir.mkdir(parents=True)
+
+        cfg_dir.chmod(0o555)
+        # Verify the OS actually enforces the read-only directory for this user.
+        self.assertTrue(os.access(cfg_file, os.W_OK))
+
+        result = self.run_uninstall(config_path=cfg_file, expect_rc=None)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not writable", result.stderr)
+        self.assertIn(str(cfg_dir), result.stderr)
+        self.assertIn("Recovery:", result.stderr)
+        self.assertEqual(cfg_file.read_text(encoding="utf-8"), original)
+        self.assertTrue((skill / "SKILL.md").is_file())
+        self.assertTrue(plugin_dir.is_dir())
+
+        # Following the recovery instructions (restoring write permission and re-running)
+        # completes cleanup cleanly.
+        cfg_dir.chmod(0o755)
+        self.run_uninstall(config_path=cfg_file, expect_rc=0)
+        self.assertEqual(
+            yaml.safe_load(cfg_file.read_text(encoding="utf-8")),
+            {"plugins": {"enabled": ["keep-plugin"]}},
+        )
+        self.assertFalse(skill.exists())
+        self.assertFalse(plugin_dir.exists())
+
+    def test_stdlib_only_python_without_pyyaml_handles_flow_and_anchor_safely(self):
+        no_yaml_dir = self.root / "no-pyyaml"
+        no_yaml_dir.mkdir()
+        (no_yaml_dir / "yaml.py").write_text(
+            'raise ImportError("PyYAML disabled for stdlib-only test")\n',
+            encoding="utf-8",
+        )
+        extra_env = {"PYTHONPATH": str(no_yaml_dir)}
+
+        # 1. Multi-line flow mapping with same-indent '}' cleans validly without PyYAML.
+        flow_cfg = (
+            "plugins:\n"
+            "  enabled:\n"
+            "    - ws-ckpt\n"
+            "  ws-ckpt: {\n"
+            "    enabled: true\n"
+            "  }\n"
+            "  keep-plugin:\n"
+            "    option: 1\n"
+        )
+        self.config.write_text(flow_cfg, encoding="utf-8")
+        self.run_uninstall(extra_env=extra_env, expect_rc=0)
+        self.assertEqual(
+            yaml.safe_load(self.config.read_text(encoding="utf-8")),
+            {"plugins": {"enabled": [], "keep-plugin": {"option": 1}}},
+        )
+
+        # 2. Anchor referenced by sibling fails safely without PyYAML.
+        anchor_cfg = (
+            "plugins:\n"
+            "  ws-ckpt: &shared\n"
+            "    foo: 1\n"
+            "  other-plugin: *shared\n"
+        )
+        self.config.write_text(anchor_cfg, encoding="utf-8")
+        res = self.run_uninstall(extra_env=extra_env, expect_rc=None)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("shared", res.stderr)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), anchor_cfg)
+
+        # 3. Unterminated flow fails safely without PyYAML.
+        bad_flow = (
+            "plugins:\n"
+            "  ws-ckpt: {\n"
+            "    enabled: true\n"
+            "  keep-plugin:\n"
+            "    option: 1\n"
+        )
+        self.config.write_text(bad_flow, encoding="utf-8")
+        res = self.run_uninstall(extra_env=extra_env, expect_rc=None)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), bad_flow)
 
 
 if __name__ == "__main__":
