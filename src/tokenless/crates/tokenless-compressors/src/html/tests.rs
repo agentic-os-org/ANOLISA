@@ -617,6 +617,23 @@ fn short_or_empty_bodies_are_extraction_failures() {
 }
 
 #[test]
+fn content_after_the_document_end_keeps_leading_whitespace() {
+    let html = page(&format!("<main><p>{PARAGRAPH}</p></main>"));
+    for (separator, trailer) in [
+        ("\n", "    return value\n    next()"),
+        ("\r\n", "\tstep\nnext"),
+        ("\n", "\n\n    indented"),
+        ("", "    same line"),
+    ] {
+        let view = HtmlExtractor
+            .render(&format!("{html}{separator}{trailer}"))
+            .unwrap();
+        let (_, actual) = view.output.split_once("\n[End page]\n").unwrap();
+        assert_eq!(actual, trailer);
+    }
+}
+
+#[test]
 fn content_after_the_document_end_is_kept() {
     let log = "$ cargo build\n   Compiling widget v0.1.0\nwarning: unused variable: `seam`\n";
     let view = HtmlExtractor

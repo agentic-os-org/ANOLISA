@@ -254,8 +254,11 @@ impl HtmlExtractor {
         }
         output.push_str(&body_markdown);
         output.push_str("\n[End page]");
-        let trailer = trailer.trim_start();
-        if !trailer.is_empty() {
+        if !trailer.trim().is_empty() {
+            let trailer = trailer
+                .strip_prefix("\r\n")
+                .or_else(|| trailer.strip_prefix('\n'))
+                .unwrap_or(trailer);
             output.push('\n');
             output.push_str(&escape_wrapper_lines(trailer));
         }
