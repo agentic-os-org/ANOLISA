@@ -2,34 +2,40 @@
 
 [English](../../../en/aw/agents/pi.md)
 
-从 `src/aw` 运行源码示例；先按[接入教程](../integration.md)构建 AW。
+本指南说明如何将 Pi Coding Agent / Agent Core SDK（Node.js `>=22.19.0`，已验证 `0.84.2` 至 `1.5.2`
+共 24 组同版配对）通过受管启动（`aw run`）、原生启动（`aw instance prepare`）或由应用启动和管理的 SDK Worker
+（`runPiWorker`）接入 AW。先按[接入教程](../integration.md)构建 AW，再从 `src/aw` 运行源码示例。
+本 Adapter 不启动原生 Pi CLI。
 
-受管与 SDK Worker 可在当前扩展运行器分发 `session_before_compact` 时观察 `compact.before`。手动压缩、达到阈值和上下文溢出各次回调均分配独立操作标识，原生扩展保留取消和自定义摘要的决定权。更换扩展运行器时应通过工厂新建受管会话。直接编辑历史和轮次扩展写入的压缩条目会跳过该回调。 常驻 Worker 手动压缩后可继续提交输入。启用输入检查时，AW 按 Pi 原生规则校验摘要渲染，拒绝用户内容被改写。压缩期间主动调用 `session.abort()` 仍会取消任务。
+按场景选择接入方式：
 
-AW 在事件预算内等待观察步骤结束，再调用原生扩展。默认只发送元数据。在获授权的 Provider 绑定上设置 `include_compaction_context: true` 后，`compaction_context.messages` 依次包含 Pi 的 `messagesToSummarize` 与 `turnPrefixMessages`，不包含保留的分支记录和单独存放的前次摘要。选段为空、无法序列化、超过 4096 条消息或编码后上下文超过 256 KiB 时仅传递元数据。后续取消压缩时，原始历史可能保持不变。
+| 方式 | 入口 | 核心能力 |
+| --- | --- | --- |
+| 受管前台 worker | `aw run --agent pi` | `input.submit`（配合 `runWorker`）、`check_skill`、`tool.before`、`tool.after`（`replace_result`、`withhold_result`）、`compact.before` |
+| 原生启动 + 空闲更新 | `aw instance prepare` + `aw update --agent pi` | 保留 `node native-host.mjs`；所有会话关闭后更新策略 |
+| 由应用启动和管理的 SDK Worker | `@anolisa/aw-sdk-pi`（`runPiWorker`）+ `aw connect --sdk-pid` | 协作式挂接（`pi-worker-hooks`），可选内建 Bash 单次审批（`pi-worker-approvals`，限 `0.84.2`/`1.3.0`/`1.5.2`） |
+
+### 上下文压缩（`compact.before`）
+
+受管与 SDK Worker 在扩展运行器分发 `session_before_compact` 时观察 `compact.before`（手动、阈值与溢出回调各自获得独立操作 ID；
+AW 在事件预算内等待观察完成后再调用原生扩展）。
+
+- 原生扩展保留取消与自定义摘要决定权；压缩期间调用 `session.abort()` 仍可取消任务。直接编辑历史和轮次扩展写入的压缩条目会跳过此回调。
+- 在获授权的 Provider 绑定设置 `include_compaction_context: true`，即可在 `compaction_context.messages` 依次接收
+  `messagesToSummarize` 与 `turnPrefixMessages`（不含保留分支记录与前次摘要；选段为空、无法序列化、超 4,096 条或超 256 KiB 仅报元数据）。
+- 启用 `input.submit` 时，AW 校验 Pi 原生摘要渲染并拒绝用户内容被改写。更换扩展运行器时请新建受管会话。
 
 ## 启动 Pi SDK worker
 
-高代码 Pi 应用使用 `adapter: pi`、公开 Coding Agent/Core SDK 与 Node.js >=22.19.0。
-0.84.2 至 1.5.2 的 24 个已发布同版配对，在满足下述安装条件后通过公开工厂、输入提交和
-严格输出验收。AW 检查包身份、模块布局和原生 Agent/AgentSession 接口，记录已安装的
-Coding Agent 版本，管理前台 SDK worker 并接通工具前后两个 Hook 点。应用应使用已提交的
-依赖锁文件安装，保留现有模型与认证配置。原生 Pi CLI 是独立入口，这个 Adapter 不启动该 CLI。
-
-已发布的 0.85.0 Coding Agent 导入 `@earendil-works/pi-server`，但未声明依赖；需额外安装
-`@earendil-works/pi-server@0.85.0`。1.0.1–1.1.0 还需将
-`@earendil-works/chord`、`pi-agent-core`、`pi-ai`、`pi-codemode`、`pi-mcp` 和 `pi-tui`
-锁到相同 Pi 版本。npm 不锁定传递依赖时，可能解析到接口不兼容的 `pi-codemode`，使 SDK
-导入失败。保存锁文件后使用 `npm ci` 安装。
-
-0.85.0 安装命令：
+1. 用已提交的锁文件安装版本一致的 Coding Agent / Agent Core 配对并执行 `npm ci`：
+   - **`0.85.0`** 需额外安装未声明的 `@earendil-works/pi-server@0.85.0`：
 
 ```bash
 npm install --save-exact @earendil-works/pi-coding-agent@0.85.0 \
   @earendil-works/pi-agent-core@0.85.0 @earendil-works/pi-server@0.85.0
 ```
 
-1.0.1–1.1.0 选择业务使用的版本并锁定同版 Pi 包；以下以 1.1.0 为例：
+   - **`1.0.1`–`1.1.0`** 需锁定整套 Pi 包版本，避免 npm 解析到不兼容的传递依赖 `pi-codemode`：
 
 ```bash
 PI_VERSION=1.1.0
@@ -43,7 +49,8 @@ npm install --save-exact \
   "@earendil-works/chord@$PI_VERSION"
 ```
 
-在绝对路径的 `.mjs` 应用模块中暴露已有公共工厂与前台任务：
+2. 在绝对路径的 `.mjs` 模块中导出 `createSession` 与 `run`（new/resume/fork/import 替换会话须使用传给 `run` 的
+   `createSession` 以保留 AW Hook 组合）：
 
 ```javascript
 export async function createSession({ sdk }) {
@@ -58,9 +65,8 @@ export async function run(session, { args }) {
 }
 ```
 
-复制 [Pi 示例](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.pi.yaml)，
-将 `argv` 改为 `[node, /absolute/application.mjs]` 并设置工具前后策略。
-附带命令为中性示例。随后执行：
+3. 复制 [Pi 示例](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.pi.yaml)，
+   将 `argv` 设为 `[node, /absolute/application.mjs]`，校验并启动（`--native-*` 不适用于 Pi SDK）：
 
 ```bash
 target/debug/aw config validate --config /absolute/aw.pi.yaml
@@ -69,56 +75,45 @@ target/debug/aw service status --config /absolute/aw.pi.yaml
 target/debug/aw service stop --config /absolute/aw.pi.yaml
 ```
 
-`--agent` 选择配置中的目标名，`adapter` 保持为 `pi`。`--native-settings`、
-`--native-profile` 与 `--native-state-dir` 不是 Pi SDK 选项。AW 绑定前核验实际
-安装的 SDK 版本，等待工厂与 callbacks 安装，随后报告 `AW pi native hooks ready`。
-应用任务必须留在同一个前台 worker。new/resume/fork/import 替换会话使用传给
-`run` 的 `createSession`，保证每次工厂返回后安装同样的 Hook 组合。已有 before
-拒绝/参数修改、after 结果替换继续生效，AW after 观察最终结果。Pi 被拒绝、参数
-非法、提前取消的工具没有 after callback。
+4. 确认输出 `AW pi native hooks ready` 后再提交任务。
 
-Tokenless 使用[共享优化示例](https://github.com/agentic-os-org/ANOLISA/blob/main/providers/tokenless/examples/aw.yaml)中的 Pi SDK 目标。
-安全检查位于 `pre_tool` 之前，观察器/自定义 Hook 位于最后 `post_tool` 替换之前。
-重试理由进入模型，建议命令只能通过新工具调用执行。PostTool 替换成功结果的唯一
-文本块并保留 SDK metadata。即使配置 `report`，替换失败也会返回工具错误，模型可继续当前轮。原生 Hook 不能提供替换。
-AW 每次生成 invocation UUID 配对，原工具 ID 保留于 `native`，提前拒绝时关闭事件。
-精确 callback、身份、取消、容量与可
-复现的 SDK 验收见 [Adapter 合同](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/docs/design/zh/adapters/pi-adapter.md)。
-修改策略前退出 Agent 并停止原服务；审计状态按同样的本地服务清理流程保留或删除。
+### 工具输出、Tokenless 与严格扣留
 
-严格输出检查使用 sec-core `scan_tool_output`，并设置
-`on_error: withhold_result`。两个 Pi 包须为同一正式版，处于 0.84.2–1.5.2 的闭区间。
-后续新版本需重新完成 AW 严格输出验收才能准入。
-在提供 `Agent.processEvents` 的版本中，对命中严格检查或替换步骤的工具，AW 抑制中间更新，订阅者和模型只收到最终结果。
-其他工具保留原生流式更新。严格检查交付 Provider 实际检查的独立 JSON 快照，
-其中包含原生 after 回调的生效值及元数据。例如，带条目的原生 `Map` 序列化为 `{}`，
-订阅者收到空对象。工具需要保留具名元数据时，应返回普通 JSON 对象。原生 after 回调若只覆盖 content，Pi 会移除旧的
-结构化输出。扫描故障后，同一会话可以继续处理下一条输入。
+- **Hook 组合**：AW 保留已有 Hook 的拒绝、改写和替换结果；AW after 观察最终结果。被拒、参数非法或提前取消的工具不触发
+  after 回调。修改策略前先退出 Agent 并停止 Service。详见
+  [Adapter 合同](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/docs/design/zh/adapters/pi-adapter.md)。
+- **Tokenless**：使用[共享优化示例](https://github.com/agentic-os-org/ANOLISA/blob/main/providers/tokenless/examples/aw.yaml)
+  中的 Pi 目标。将安全检查放在 `pre_tool` 之前，观察器与自定义 Hook 放在最后 `post_tool` 替换之前。即使在 `report` 下，
+  替换失败也会返回工具错误，会话可继续。
+- **严格输出检查与局部 PII 脱敏**：将 `sec-core` 的 `scan_tool_output` 设为 `on_error: withhold_result`
+  （要求 Coding Agent/Core 同为 `0.84.2`–`1.5.2` 正式版）。具备 `Agent.processEvents` 的版本会为命中工具抑制中间流式输出，
+  并交付 Provider 实际核验的独立 JSON 快照（例如 `Map` 会序列化为 `{}`，需保留具名元数据时应返回普通 JSON 对象）。
+  当成功工具返回一个文本块且与 `structuredContent.output` 相同时，AW 同步替换两处（如 `sec-core` `output_mode: mask`）
+  并保留快照中其余字段。两处不同时仅投影文本块；安全替换失败时丢弃整份结果（含 details 与结构化输出）并仅向该调用返回错误。
+  纯观察步骤失败保持原生交付。
 
-工具成功返回一个文本块，且 `structuredContent.output` 与 `content[0].text`
-相同时，AW 同时替换这两处文本，并保留受检 JSON 快照中的其他字段。使用 `report`
-时，替换成功后也交付这份快照，工具随后修改元数据不会改变订阅者收到的结果。例如，sec-core 的
-`output_mode: mask` 可以只遮盖命令输出中的敏感片段。只有一个文本块的工具
-沿用单字段替换。两处文本不同时，AW 只将文本块标为可替换。如果 sec-core
-无法安全替换结果，Pi 丢弃包含 details 和结构化输出在内的整份结果，仅向当前调用返回错误。
-纯观察步骤的 `report` 故障保留原生交付。
+## 由应用启动和管理的 Worker 挂接与恢复
 
-## 应用自持 Worker 的挂接与恢复
+`runPiWorker` 为每个会话绑定一个 AW Task：
 
-`runPiWorker` 为工厂创建的每个会话绑定一个 AW Task。首次等待挂接超时后，
-Worker 仍可处理文本。缺少当前策略时，Bridge 在本地拒绝工具调用。若配置了输入检查，
-相应提交也会被拒绝。控制器继续在后台发现服务。
-
-已准入会话失联后，未命中的工具仍可执行。需要前置检查或保护输出的工具会收到本地错误。
-工具已开始执行时，Bridge 暂扣未经检查的结果，不会重试工具。保护输出还要求 Pi 提供
-原生事件分发接点，以便抑制中间输出。连接恢复后，在原 Worker 中新建会话即可使用新策略。
-已有会话跨轮次沿用原来的策略边界。
+- **挂接超时**：纯文本仍可继续，工具在本地拒绝，启用 `input.submit` 时相应提交也被拒绝；控制器在后台继续发现服务。
+- **准入后失联**：未命中工具照常运行；需要前置检查或输出保护的工具返回本地错误，已开始执行的受保护工具暂扣未检输出且不重试
+  （依赖原生事件分发接点抑制中间输出）。重连后在原 Worker 中新建会话即可采用新策略，已有会话沿用原边界。
 
 ## 内建 Bash 单次审批
 
-应用自持 Worker 在 Coding Agent 与 Core 同为 **0.84.2、1.3.0 或 1.5.2**
-时支持内建 `bash` 单次审批。安装同版 AW 核心 SDK 与 Pi 适配包，配置提供审批和
-沙箱启动器操作的结构化 Provider。在 `spec.events` 下选择 Bash，将启动器放在末步。
+由应用启动和管理的 Worker 在 Coding Agent/Core 同为 **`0.84.2`、`1.3.0` 或 `1.5.2`** 且使用 `openai-responses` 模型 API
+时支持内建 `bash` 单次审批。
+
+前提条件：
+
+- 安装版本匹配的 `@anolisa/aw-sdk` 与 `@anolisa/aw-sdk-pi`。
+- 在导入 Pi Responses 模块**之前**启动 Worker，使 AW 能核验解析器。
+- 将 `tool.before` 及每个审批步骤限定为仅匹配 `native:pi:bash`。如同时改写输入（如沙箱启动器），将 `replace_input`
+  放在 `ask` 之后的最后一步。无人值守 Worker 拒绝含 `ask` 的策略。本 Profile 不暴露 `permission.request`
+  （原生弹窗由 `tool_call` 扩展自行管理）。
+
+1. 在 `aw.yaml` 中配置 `tool.before`（不改写原命令时省略 `wrap`）：
 
 ```yaml
 tool.before:
@@ -131,15 +126,15 @@ tool.before:
     - { id: wrap, provider: policy, operation: wrap, effects: [replace_input], on_error: block }
 ```
 
-`confirm` 操作可返回 `ask`。只需审批原命令时，省略 `wrap` 步骤。
-部署时可预编译 Descriptor。
+2. 编译 `pi-worker-approvals` 描述符：
 
 ```bash
 aw config descriptor --config /opt/app/aw.yaml --agent pi \
   --profile pi-worker-approvals > /opt/app/pi-approvals.json
 ```
 
-启动 Worker 时传入应用的审批界面回调。
+3. 在 `runPiWorker` 中传入 `onApprovalRequested`。审批界面展示会话、原生调用 ID、绝对工作目录与
+   `request.toolCall.rawInputJson` 原文，返回 `allow_once`、`reject_once` 或 `cancelled`，`signal` 中止时关闭弹窗：
 
 ```javascript
 import { runPiWorker } from "@anolisa/aw-sdk-pi";
@@ -153,27 +148,13 @@ await runPiWorker({
 });
 ```
 
-界面展示会话、原生工具调用 ID、绝对工作目录和 `request.toolCall.rawInputJson`
-原文，返回 `allow_once`、`reject_once` 或 `cancelled`。`signal` 中止时关闭弹窗。
-Pi 的原生权限回调先检查原命令，可直接否决；允许本次后，末步启动器可为同一次执行
-提供替换参数。
-
-使用 `openai-responses` API 的模型，在导入 Pi 的 Responses 模块前启动 Worker。
-AW 验证安装的解析器，将最终参数字符串与完整的流式原文和 Bash 校验后的参数核对。
-其他传输方式、最终参数原文缺失或不一致时均阻断审批。
-描述符编译和 Worker 注册要求每个审批步骤仅选择 Bash。
-策略需要改写输入时，将 `replace_input` 放在 `ask` 之后，作为最后一步。
-任一层对象的成员名在解码后重复，Worker 都会在展示审批前终止调用。
-原文缺失、数值精度丢失、调用变化、同名工具覆盖、取消和超时均终止执行。
-无人值守 Worker 在准入时拒绝含 `ask` 的策略。这三个版本的原生权限弹窗由
-`tool_call` 扩展自行管理，审批 Profile 仅声明策略触发的 `tool.before`。
+原生权限回调可在展示前否决原命令。其他模型传输、任意层级重复 JSON 键（含 Unicode 转义解码同名）、原文缺失、数值精度丢失、
+同名工具覆盖、取消与超时均在执行前阻断调用。
 
 ## 原生启动与空闲策略更新
 
-原生 Node 宿主可以在启动时准备 AW，再在自身进程中运行已有
-`createSession` 与 `runWorker` 或 `run` 工厂。工作目录中的 `aw.yaml` 以 `pi` 指定工厂应用及其
-已安装 SDK。将下面的准备代码加入宿主，重启一次，随后使用
-`node native-host.mjs` 启动。
+1. 将 `aw.yaml` 置于宿主工作目录（`pi` 目标指向业务工厂与 SDK 包），在 `native-host.mjs` 加入一次性准备代码并以
+   `node native-host.mjs` 启动：
 
 ```javascript
 import { execFileSync } from "node:child_process";
@@ -191,24 +172,14 @@ try {
 }
 ```
 
-宿主报告 Ready 后，在配置目录执行 `aw update --agent pi`。
-每个会话在 prompt、工具回调与销毁期间保留同一份策略。会话未关闭、工厂正在准备
-或清理尚未确认时，更新会被拒绝；关闭全部会话后再更新。新建会话采用新策略，
-包括输入和 Skill 检查。严格结果控制仍要求两个 Pi 包版本相同且处于上述发布线。
-准备失败时不会开放任务派发，全部会话关闭后才能释放实例。应用导出
-`run(session, context)` 时，原生启动入口创建首个受管会话，并在 `context` 中提供
-`createSession` 和 `closeSession`。更新实例前需要关闭所有活动会话；`run` 返回时
-清理尚未关闭的会话。`input.submit` 继续要求 `runWorker`，策略更新后也遵守该限制。
+2. 宿主就绪后，关闭全部活动会话并在配置目录执行 `aw update --agent pi`。已打开会话保留旧策略，新建会话采用新策略
+   （含输入与 Skill 检查；`input.submit` 仍要求 `runWorker`）。所有会话关闭后再释放 binding。
 
 ## 检查用户输入
 
-[Pi 输入检查示例](../../../../../src/aw/crates/aw-service/examples/aw.pi-submission.yaml)
-使用导出 `runWorker` 的常驻工厂。替换可执行文件及 sec-core socket 路径，保留应用的
-模型与认证配置，再运行 `aw run --config /absolute/aw.pi-submission.yaml --agent pi -- 'Your task'`。
-这份 Pi 配置同时检查输入文本、Skill 和 PII，在执行前扫描 `bash` 参数与命令，
-并扫描最终工具输出；扫描故障按 `withhold_result` 隐去结果。接入其他原生工具时，
-先补充工具映射与匹配规则。需单独启动 sec-core，并授权 worker 使用的 Skill 目录。
-应用保留现有工厂，并导出以下 worker 入口：
+1. 复制 [Pi 输入检查示例](../../../../../src/aw/crates/aw-service/examples/aw.pi-submission.yaml)，替换可执行文件与
+   `sec-core` socket 路径，单独启动 `sec-core` 并授权 Skill 目录。
+2. 导出 `createSession` 与 `runWorker`：
 
 ```javascript
 export async function createSession({ sdk, cwd }) {
@@ -222,68 +193,35 @@ export async function runWorker({ args, withSession }) {
 }
 ```
 
-`session.prompt(text, options)` 等待已配置的 `scan_prompt` 和 `scan_user_input`
-步骤完成后，才进入原生 prompt 执行。中文、空白和空字符串均原样交给 Pi。
-策略拒绝或 `on_error: block` 故障会使 Promise 拒绝；应用捕获后，可在同一会话提交
-下一条输入。`on_error: report` 记录失败检查后继续。提供 `preflightResult` 时，
-被检查拒绝的输入会收到 `false`。
+3. 运行 `aw run --config /absolute/aw.pi-submission.yaml --agent pi -- 'Your task'`。
 
-启用检查后支持 interactive 来源的文本。图像/附件、`input`、`context` 和
-`before_provider_request` 扩展处理器、除下文受检 `/skill:name` 路径之外的斜杠命令展开、
-`steer`、`followUp`、`sendUserMessage`、`sendCustomMessage`、直接 Agent 提交及
-并发 prompt 均被拒绝。使用 `expandPromptTemplates: false` 可提交字面量斜杠文本。
-其余合法 prompt options 保留；模型续跑和工具重试属于既有执行，不生成新的用户提交。
-最终 Agent prompt 中的用户文本必须与检查内容一致。context 和 provider-request
-变换会在该检查之后改写文本，因此启用输入检查时拒绝这两类扩展。
-使用上述未支持入口的应用需移除
-输入事件配置，或使用支持的纯文本工厂。直接设置的 `Agent.transformContext` 和
-`Agent.convertToLlm` 回调必须保留用户消息内容及顺序，包括既有历史；
-`Agent.onPayload` 必须保留序列化请求。AW 隔离回调输入和输出，并在交付前拒绝改写。
-受管会话的这些回调槽位固定。会新增用户消息的转换（包括 custom/summary 消息）
-需要使用未开启输入检查的工厂。未配置 `input.submit` 时保留 Pi 原生输入模式和回调。
+输入检查规则：
 
-等待 `session.abort()`、`session.dispose()` 或工厂返回的 `close()`，即可取消并释放
-受管任务。取消后的会话不可继续使用，后续请求需创建新工厂会话。清理最多等待 12 秒，
-覆盖原生 abort、在途 prompt/检查和 dispose，随后释放 AW scope。清理失败需要重启
-worker。扫描结果迟到不会触发模型请求。
+- `session.prompt(text, options)` 在原生执行前完成 `scan_prompt` 与 `scan_user_input`，原文（含中文、空白与空串）
+  原样送入 Pi。策略拒绝或 `on_error: block` 使 Promise 拒绝（捕获后可在同会话继续提交；若提供则调用 `preflightResult(false)`）。
+- **支持边界**：仅限 interactive 文本。图像／附件、`input`/`context`/`before_provider_request` 扩展处理器、
+  非受检 `/skill:name` 的斜杠展开、`steer`、`followUp`、`sendUserMessage`、`sendCustomMessage`、直接 Agent 提交与
+  并发 prompt 均被拒绝（字面量斜杠文本请用 `expandPromptTemplates: false`）。直接回调 `Agent.transformContext` /
+  `Agent.convertToLlm` 须保留用户消息顺序与内容，`Agent.onPayload` 不得改写序列化请求。
+- **取消与销毁**：等待 `session.abort()`、`session.dispose()` 或 `close()`（该会话终结，最多等待 12 秒排空后释放 Scope；
+  清理失败须重启 worker）。
 
 ## 校验 Skill 输入
 
-为 `input.submit/check_skill` 使用 Pi 专属配置，例如 `aw.pi-submission.yaml`。
-Provider 声明该事件仅支持 Pi；从同一配置选择 Qoder SDK、QwenPaw 或其他 Adapter，
-会在原生 Hook 就绪前准入失败，`on_error: block` 和 `report` 均如此。
-输入事件不支持 Agent 选择器。其他 Agent 应使用独立配置，移除该输入 Skill 步骤，
-保留自身的 Prompt/PII 步骤及适用的工具加载前 Skill 检查。
-使用自动 daemon 路径时，为两份配置设置不同的 `metadata.name`；使用显式路径时，
-分别设置不同的 `state_dir` 和 endpoint。
+1. 为 `input.submit/check_skill` 使用 Pi 专属配置（如 `aw.pi-submission.yaml`）——Provider 声明该事件仅支持 Pi，
+   用于其他 Adapter 会在准入阶段失败（不同配置请设不同的 `metadata.name` 或独立的 `state_dir`/endpoint）。
+2. 开启 `config.skill: true`，在 `input.submit` 中将 `check_skill` 排在 `scan_prompt` 和 `scan_user_input` 之前
+   （必需信任检查设 `on_error: block`），并通过 [Skill Ledger](../../../../user-guide/zh/agent-sec-core/skill-ledger.md)
+   授权并签署规范 Skill 目录。
+3. 通过受管 `session.prompt` 提交 `/skill:name 可选参数`。
 
-设置 `config.skill: true`，在 `input.submit` 中将 `check_skill` 放在
-`scan_prompt` 和 `scan_user_input` 前，配置见上面的输入检查示例。
-按 [Skill Ledger](../../../../user-guide/zh/agent-sec-core/skill-ledger.md) 授权并签署实际
-Skill 目录，再通过受管 `session.prompt` 提交 `/skill:name 可选参数`。
-签名通过后指令进入模型；信任拒绝、来源变化或必需检查失败会在模型请求前拒绝 prompt。
-
-已验证的 Coding Agent/Core 0.84.2–1.5.2 同版配对，从当前会话的 `resourceLoader.getSkills()`
-选择原生首个同名对象，
-固定其目录中 `SKILL.md` 的文本，复用 SDK frontmatter 解析与原生命令格式。
-包含参数的最终展开文本经过全部输入检查，再以 `expandPromptTemplates: false` 提交，
-原生会话不会二次选择或展开对象。文件上限 1 MiB，策略返回后再次核对来源。
-Provider 用现有 V2 Ledger 返回的 `manifestHash` 认证本地清单，再将清单的
-`fileHashes["SKILL.md"]` 与读取快照时的原始文件摘要比较，防止目录交换或伪造
-清单摘要标签放行不同正文，沿用现有后端接口。清单访问与大小限制见
-[Provider 合同](../providers/sec-core.md#加载前校验-skill)。必需 Skill 信任检查应配置 `on_error: block`。
-来源变化或无法解析时拒绝采用，即使步骤配置 `on_error: report`。
-
-普通文本和明确关闭展开的斜杠文本携带无 Skill 标记；`check_skill` 返回
-`skill_not_requested`，不调用 Ledger。未知 Skill、独立 Markdown 文件以及同名扩展命令
-无法提供受检来源。自动注入上下文、直接读文件及 Skill 内部命令需在各自执行点配置策略。
-仅使用 pi-agent-core 的应用需要先提供业务 Skill 加载器，才能采用此 Coding Agent 来源合同。
-
+在已验证 `0.84.2`–`1.5.2` 配对上，AW 从 `resourceLoader.getSkills()` 选中首个匹配对象，固定其 `SKILL.md`
+（上限 1 MiB，通过 V2 Ledger `manifestHash` 与 `fileHashes["SKILL.md"]` 认证），对展开文本执行全部输入检查后以
+`expandPromptTemplates: false` 提交，防止原生二次展开。来源变更或无法解析即使在 `on_error: report` 下也拒绝采用。
+普通文本与字面量斜杠文本返回 `skill_not_requested`，不访问 Ledger。详见
+[Provider 合同](../providers/sec-core.md#加载前校验-skill)。
 
 ## 任务观测
 
-启用 `evidence` 后，每个已确认的托管 Session 独立持有有界观测任务。已配置的原生 Hook
-调用产生回调元数据；Session 关闭时等待在途读取结束并释放来源会话声明。证据查询失败不会
-阻断已准入的工具调用。Pi 和 Claude SDK 沿用现有来源身份范围：回调关联保持 `unverified`，
-覆盖保持 `unknown`，AW 不宣称 AgentSight 历史属于该 SDK Session。这两个 Adapter 的空工具
-策略不会额外安装合成观测回调。
+启用 `evidence` 后，每个已确认托管会话持有有界观测任务并在关闭时排空。证据查询失败不阻断已准入工具调用。
+回调关联保持 `unverified`、覆盖保持 `unknown`，不宣称 AgentSight 历史属于该 SDK 会话。空工具策略不增加合成回调。

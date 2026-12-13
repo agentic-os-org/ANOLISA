@@ -2,62 +2,61 @@
 
 [中文版](README_zh.md)
 
-This is the shared contribution space for concrete AW Providers. Each directory
-owns one integration and its tests, examples, and release instructions. Framework
-and protocol libraries remain in `../src/aw/crates/`.
+This directory holds concrete AW Providers. Each subdirectory owns one Provider implementation, its contract tests, configuration examples, and build instructions.
+AW framework and protocol crates stay in `../src/aw/crates/`.
 
 | Provider | Capability | Source |
 | --- | --- | --- |
 | [Ask](ask/README.md) | Per-call shell approval | Application approval callback |
 | [model-policy](model-policy/README.md) | Exact API and model allowlist | Standalone Python 3 example |
-| [sec-core](agent-sec-core/README.md) | Command security checks | First-party sec-core CLI/backend |
+| [sec-core](agent-sec-core/README.md) | Code, PII, Skill, and Bash sandbox checks | First-party sec-core CLI/daemon |
 | [Tokenless](tokenless/README.md) | Tool output compression and command suggestions | Separately installed Tokenless CLI |
-| [compress2file](compress2file/README.md) | Pre-compaction snapshots and metadata | Standalone Python example |
+| [compress2file](compress2file/README.md) | Pre-compaction snapshots and metadata | Standalone Python 3 example |
 
-## Contribute or distribute
+## Choose a hosting and delivery path
 
-Use `providers/<provider>/` when contributing an implementation here. Providers
-may also live in independent repositories and be installed separately. They
-connect through `aw-provider/v1alpha2` over stdio; AW configuration selects an
-executable with `transport.argv`. Runtime loading does not depend on a Cargo
-package name or a source-tree location.
+| Path | When to use | Runtime wiring |
+| --- | --- | --- |
+| In-tree (`providers/<name>/`) | Contribute a shared or first-party Provider to ANOLISA | Set `providers.<id>.transport.argv` to the installed executable |
+| External repository | Maintain and release a Provider independently | Implement `aw-provider/v1alpha2` over stdio and set `transport.argv` |
+| Bundled archive / RPM | Distribute `sec-core` or `tokenless` with AW packages | Build with `distribution/packaging/aw/` scripts or RPM spec |
 
-For a contributed Provider, include:
+Runtime loading uses only the `aw-provider/v1alpha2` stdio protocol and the executable path in `transport.argv`. AW never requires a specific Cargo package name or source path at runtime.
 
-- A maintainer/contact, source and license, supported backend versions, and paired READMEs.
-- Implementation, offline contract tests, and a runnable configuration example.
-- Build/install instructions, backend requirements, data locations, and cleanup steps.
+## Contribute a Provider
 
-Each Rust implementation owns an independent Cargo workspace and lockfile.
-`providers/` has no shared workspace; framework crates never depend on concrete
-Providers. Other languages use their own toolchain and the same process protocol.
-Wire contract tests into the AW gate. Keep native framework adaptation in `aw-adapter` and backend
-behavior in the Provider.
+When you add a Provider under `providers/<name>/`, include these artifacts:
 
-Component owners maintain implementations, dependencies and releases. The OS
-distributor selects versions, validates their composition and delivers installation
-and upgrades. First-party Providers should build, test and release outside the
-repository using pinned public AW libraries.
+1. Maintainer contact, upstream source, license, supported backend versions, and paired `README.md` / `README_zh.md`.
+2. Implementation, offline contract tests wired into the AW gate, and a runnable configuration example.
+3. Build, install, backend dependency, data path, and cleanup instructions.
 
-The bundled Rust Providers currently use repository-local AW libraries; Tokenless
-composition tests also use the sec-core bridge, so builds outside the repository
-are not yet supported. Standalone SDK publication and artifact-based composition
-are future work. Integration builds select and test compatible framework, Provider
-and backend versions together; extension packages have independent IDs and versions.
+Follow these workspace rules:
 
-The distribution target `make -C distribution aw-packages VERSION=0.2.4 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"` builds
-independent core, sec-core Provider and Tokenless Provider archives through scripts in
-`distribution/packaging/aw/`. A new folder
-is not automatically bundled or installed; independent Providers supply their
-own installer. Bundling a new Provider also requires package manifest, build,
-installation, and lifecycle test support.
+- Give each Rust Provider its own `Cargo.toml` and `Cargo.lock`. `providers/` has no shared Cargo workspace.
+- Keep framework crates independent of concrete Providers.
+- Keep native framework adaptation in `aw-adapter` and backend logic in the Provider.
+- Use any language toolchain that speaks `aw-provider/v1alpha2` over stdio.
 
-AW's local raw extension installer accepts new `package.json` bundles only when
-they declare `aw-provider/v1alpha2`; `manifest.json`, core and ordinary backend
-bundles are rejected. Provider runtime use does not require that installer or its
-database: configure the installed executable through `transport.argv`. When
-delivering a Provider as RPM, declare its backend core dependency and retain
-native ownership. Backend owners deliver their binaries and services.
+## Packaging and distribution
 
-See [Provider development and distribution](../docs/developer-guide/en/aw/providers/index.md)
-for the protocol, sample implementation, and validation entrypoints.
+Component owners maintain each Provider implementation, its dependencies, and its releases.
+OS distributors select compatible framework, Provider, and backend versions, validate the combination, and deliver installation or upgrade packages.
+
+Current build boundary: the bundled Rust Providers (`agent-sec-core` and `tokenless`) currently reference local AW crates in this repository, and Tokenless composition tests also use the `sec-core` bridge. Standalone out-of-tree Rust builds require future SDK publication.
+
+To assemble independent `core`, `sec-core`, and `tokenless` archives from a clean checkout, run:
+
+```bash
+make -C distribution aw-packages VERSION=0.2.4 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
+```
+
+Adding a new subdirectory under `providers/` does not bundle it automatically. To include a new Provider in distribution archives, also add its package manifest, build script hooks, installation logic, and lifecycle tests in `distribution/packaging/aw/`.
+
+### Local extension installer and RPM boundaries
+
+- AW's local raw extension installer accepts only `package.json` bundles that declare `aw-provider/v1alpha2`. It rejects legacy `manifest.json` bundles, core bundles, and backend binaries.
+- You do not need the local extension installer to run a Provider. Point `providers.<id>.transport.argv` to any installed executable.
+- If you package a Provider as an RPM, declare its backend dependency and let backend owners deliver their binaries and services.
+
+See [Provider development and distribution](../docs/developer-guide/en/aw/providers/index.md) for the protocol specification, minimal skeleton, and validation commands.

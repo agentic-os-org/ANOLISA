@@ -2,109 +2,102 @@
 
 [中文版](../../zh/aw/operations.md)
 
+Use this guide to inspect running AW services, check local Provider installations, upgrade or uninstall extensions, and troubleshoot common runtime errors.
+
 ## Inspect and stop
 
-```bash
-aw service status --config "$HOME/aw/aw.yaml"
-aw inspect --config "$HOME/aw/aw.yaml" --json
-aw service stop --config "$HOME/aw/aw.yaml"
-```
+> [!IMPORTANT]
+> Exit every Agent sharing `$HOME/aw/aw.yaml` before stopping the AW service. External `agent-sec-core` and AgentSight services keep their own lifecycles.
 
-`status` lists instances; `inspect` shows Provider summaries. Exit all Agents sharing this configuration before stopping AW, then use `status` to confirm shutdown. sec-core and AgentSight services have their own owners.
+1. Check running instances, query Provider summaries, and stop the local service when finished.
 
-Resident Pi/Claude SDK, Qoder SDK and QwenPaw tasks expose
-`instances[].scope_validity` in status. `native_alive` reports worker liveness;
-`covered_bridge` reports the monitored AW path. A `failed` bridge blocks covered
-calls while independent healthy tasks continue. Drain and close the failed task,
-then create a new managed task. Unconfirmed native cleanup requires restarting
-its owner. Calls are never replayed automatically; capabilities outside AW
-coverage retain native behavior.
+   ```bash
+   aw service status --config "$HOME/aw/aw.yaml"
+   aw inspect --config "$HOME/aw/aw.yaml" --json
+   aw service stop --config "$HOME/aw/aw.yaml"
+   ```
 
-`inspect --json` includes `service.resident_scopes` counts for `native_alive`,
-`ready`, `failed`, `pending` and `unmonitored`. Startup readiness alone does not
-prove continuing validity. Idle checks run two seconds after the prior check
-finishes; the service blocks scopes without a successful check for fifteen
-seconds. `null` means the connected service did not supply these counts.
+2. Run `aw service status --config "$HOME/aw/aw.yaml"` again to confirm the service has stopped.
+
+### Resident scope health (`scope_validity` and `resident_scopes`)
+
+Resident Pi, Claude SDK, Qoder SDK, and QwenPaw tasks report `instances[].scope_validity` in `aw service status`, and `aw inspect --json` summarizes `service.resident_scopes` counts (`native_alive`, `ready`, `failed`, `pending`, `unmonitored`; `null` if an older service does not report them).
+
+- `native_alive` indicates worker liveness; `covered_bridge` indicates the monitored AW path.
+- Idle health checks run 2 seconds after the previous check finishes; the service blocks a scope after 15 seconds without a successful check.
+- If `covered_bridge` enters `failed`, AW blocks covered calls on that task while healthy sibling tasks keep running. Drain and close the failed task, then start a new managed task. If native cleanup cannot be confirmed, restart the task owner. AW never replays failed calls automatically.
 
 ## Check installation
 
-For local Provider extensions, reuse `AW_EXTENSION_PREFIX` from installation.
+For local Provider extensions, check inventory and file integrity against your `AW_EXTENSION_PREFIX`:
 
 ```bash
 aw list --installed --prefix "$AW_EXTENSION_PREFIX"
 aw doctor --prefix "$AW_EXTENSION_PREFIX"
 ```
 
-`list` reads Provider extension records; `doctor` checks missing, modified or incorrectly permissioned files. A successful check exits 0; file issues exit 1 and list the affected paths. AW CLI and backend installations remain managed by their original installer or native package manager.
+- `aw list` reads recorded Provider packages.
+- `aw doctor` verifies missing, modified, or mis-permissioned files (exit `0` when clean; exit `1` with affected paths on errors).
+
+AW CLI and backend installations remain managed by their original installers or OS package managers.
 
 ## Upgrade and uninstall
 
-1. Exit the Agent and stop the service with the old AW binary and configuration.
-2. Back up configuration and state. Upgrade the AW CLI and backends through their original installer; [install](installation.md) new Provider bundles into a new extension directory.
-3. Generate configuration with the new paths, use a new state directory and verify an actual tool call.
-4. Retain the old installation and backups. Before switching back to the old CLI, use the new CLI to uninstall the new-prefix Provider extensions. The old CLI validates the entire shared user database and cannot query or uninstall even an old prefix while any v1alpha2 records remain. After removing those records, stop the new service and restore the old paths and configuration. To retain the new installation, keep using the new CLI or isolate its package database.
+### Upgrade AW and local Provider extensions
 
-An old prefix containing `.aw-packages` can remain registered in the same user
-database while you install into a new directory. AW preserves its records and
-files. Check the new installation with `--prefix "$AW_EXTENSION_PREFIX"`;
-operations explicitly targeting the old prefix reject its metadata. Use the
-old CLI to manage that installation. A global `doctor` still reports its
-unsupported metadata.
+1. Exit all Agents and stop the AW service with the old `aw` binary and old configuration.
+2. Back up your configuration and state directory.
+3. Upgrade the AW CLI and backends via their original installers, and [install](installation.md) new Provider bundles into a new extension prefix.
+4. Generate new configuration using the new paths and a new state directory, then verify an actual tool call.
+5. Keep the old installation and backups until verification passes.
 
-Remove locally managed Provider extensions with:
+> [!WARNING]
+> **Rollback requirement**: Before switching back to an older `aw` CLI, uninstall new-prefix `v1alpha2` Provider extensions using the **new** CLI first. Older CLIs validate the entire shared user package database and reject all queries/uninstalls while any `v1alpha2` records exist. After removing them, stop the new service and restore the old paths and configuration.
 
-```bash
-aw uninstall --prefix "$AW_EXTENSION_PREFIX" --yes
-```
+An older prefix containing `.aw-packages` can stay in the shared user database while you install into a new prefix. Query the new prefix with `--prefix "$AW_EXTENSION_PREFIX"` (global `doctor` still flags unsupported legacy metadata; manage the old prefix with the old CLI).
 
-Root-managed extensions require `sudo` and explicit `--scope system`. External configuration, audit and Agent data remain; the command does not remove the AW CLI, backends or their services. Stop any AW process holding package files before retrying.
-If `doctor` or uninstall reports modified or missing files, inspect the affected paths and preview removal with `--keep-changed`:
+### Uninstall local Provider extensions
 
-```bash
-aw uninstall --prefix "$AW_EXTENSION_PREFIX" --keep-changed --dry-run
-aw uninstall --prefix "$AW_EXTENSION_PREFIX" --keep-changed --yes
-```
+Stop any AW process holding package files before uninstalling. For root-managed extensions, pass `sudo` and explicit `--scope system`.
 
-This removes the selected package records and unchanged files. Changed content, modes, file types and symlinks stay untouched; missing paths are left missing. The preview lists `KEEP PATH` entries and successful removal lists `KEPT PATH` entries. Add package IDs after `uninstall` to select packages; without IDs, all packages at the prefix are selected. Remaining dependencies, access errors and unsafe installation directories still block removal.
+1. Remove all recorded extensions in `$AW_EXTENSION_PREFIX` (add exact package IDs after `uninstall` to remove only specific packages):
 
-The empty registration and lock remain. If the entire prefix is missing, AW recreates these metadata files while clearing the package records. Preserved files become user-owned: move or remove any conflicting paths before reinstalling, or choose a new prefix.
+   ```bash
+   aw uninstall --prefix "$AW_EXTENSION_PREFIX" --yes
+   ```
 
-For `needs_recovery`, stop package writers and follow [package recovery](../../../developer-guide/en/aw/reference/packages.md).
+   External configuration, audit journals, Agent data, AW CLI, and backends are kept untouched.
+
+2. If `aw doctor` or `aw uninstall` reports modified or missing files, preview and remove unchanged files while keeping modified paths with `--keep-changed`:
+
+   ```bash
+   aw uninstall --prefix "$AW_EXTENSION_PREFIX" --keep-changed --dry-run
+   aw uninstall --prefix "$AW_EXTENSION_PREFIX" --keep-changed --yes
+   ```
+
+   Preview prints `KEEP PATH` lines and removal prints `KEPT PATH` lines. Changed files, modes, types, and symlinks become user-owned; move or delete conflicting paths before reinstalling into the same prefix, or pick a new prefix. Remaining dependencies, permission errors, and unsafe directories still block removal.
+
+3. If `aw doctor` or an installer reports `needs_recovery`, stop package writers and follow [package recovery](../../../developer-guide/en/aw/reference/packages.md).
 
 ## Data and troubleshooting
 
-`state_dir/journal` stores AW call metadata. See Tokenless [data and privacy](tokenless.md#data-and-privacy) for text retention.
+`state_dir/journal` stores AW call metadata. See [Tokenless data and privacy](tokenless.md#data-and-privacy) for tool-text retention settings.
 
-| Symptom | Action |
-| --- | --- |
-| Validation passes but launch fails | Check the reported Agent version, executable path and Provider configuration |
-| Claude Python SDK startup reports `command execution deadline exceeded` during preflight | Check Python startup and APM initialization in the configured interpreter's environment |
-| Edits do not take effect | Exit the Agent, stop the old service with its original configuration, then restart |
-| Unsafe configuration or directory | Use a private directory owned by the current user; avoid symlinks when editing |
-| Service protocol mismatch | Stop the service with the old binary, then use the new AW consistently |
-| Socket remains after forced exit | Restart in the same private state directory. Direct and on-demand starts recover owned, refused endpoints and retain the journal |
-| `native_event_limit` | Restart the AW-managed Agent instance; a new native session does not reset its count |
-| Empty compression statistics | Confirm supported tool calls occurred and check recording settings |
+| Symptom / Condition | Cause | Action |
+| --- | --- | --- |
+| Validation passes, but `aw run` fails | Wrong Agent version, missing binary path, or Provider error | Check the reported Agent version, executable path, and Provider configuration. |
+| Claude Python SDK preflight reports `command execution deadline exceeded` | Slow Python startup or APM auto-instrumentation | Check interpreter startup time and APM settings in the configured Python environment. |
+| Configuration edits do not take effect | Old AW service is still running | Exit Agents, run `aw service stop` with the original config, and relaunch. |
+| Unsafe configuration or directory error | Wrong owner, group/other write permissions, or symlink | Use a private directory owned by your user without symlinks. |
+| Service protocol mismatch | Running service uses a different AW build | Stop the service with the old `aw` binary, then use the new `aw` binary consistently. |
+| Stale socket left after forced exit | Previous service crashed or was killed | Relaunch in the same private state directory; AW recovers owned refused sockets and preserves the journal. |
+| `native_event_limit` error | Managed Agent hit its per-instance event cap | Restart the AW-managed Agent instance (a new native session alone does not reset the counter). |
+| Empty Tokenless statistics | No eligible tool calls ran, or recording is off | Trigger a supported text tool call and check `TOKENLESS_STATS_ENABLED`. |
 
-AW's internal Python helpers return version metadata and JSON through a private pipe.
-Startup messages on stdout are captured separately. AW stops the probe if its result
-exceeds the byte limit. For runtime discovery, AW sets `OTEL_SDK_DISABLED=true` and
-removes `PYTHONPATH` entries ending in `opentelemetry/instrumentation/auto_instrumentation`.
-Hermes reads dotenv settings, plugin selections and the hook callback timeout in the
-application's environment. The launched application keeps its original instrumentation
-settings and import paths.
+### Runtime probe timeouts and environment isolation
 
-QwenPaw uses the console interpreter to inspect a generated entry and read its literal
-version in one probe. A forwarding wrapper can print startup messages or report its own
-version. For a custom launcher or a generated console whose version cannot be read
-statically, AW runs the original
-command with `--version` in the application's environment. Its stdout must contain
-only `QwenPaw, version <version>`. Console inspection and any fallback share one five-second deadline.
+- **Python discovery**: AW probes return version JSON over a private pipe (capturing stdout separately and aborting if output exceeds the byte limit). During discovery only, AW sets `OTEL_SDK_DISABLED=true` and strips `PYTHONPATH` entries ending in `opentelemetry/instrumentation/auto_instrumentation`; the launched app keeps its own environment. Hermes reads dotenv, plugin selection, and hook timeout from the app environment.
+- **QwenPaw version probe**: Inspects generated console scripts statically, falling back to `--version` (must print only `QwenPaw, version <version>` on stdout) within a shared 5-second deadline.
+- **Claude Python SDK and AgentScope probes**: `aw run` and `aw instance prepare` allow 15 seconds for version probing; bundled Claude CLI `--version` has a 4-second cap; enabling `security.violation` adds a 15-second fingerprint probe.
 
-For the Claude Python SDK and AgentScope, `aw run` and `aw instance prepare` allow 15 seconds
-for the version probe, including interpreter startup. The bundled Claude CLI's `--version`
-command has its own 4-second limit. Enabling `security.violation` adds a separate
-15-second Claude fingerprint probe.
-
-Use `aw --help` and `aw commands` to discover commands. `aw completion bash` (or `zsh`, `fish`) prints a completion script.
-See the [CLI reference](../../../developer-guide/en/aw/reference/cli.md) for automation reports and [deployment guide](../../../developer-guide/en/aw/deployment/lifecycle.md) for persistence and capacity.
+Use `aw --help`, `aw commands`, and `aw completion bash` (or `zsh`, `fish`) for CLI discovery. See [CLI automation](../../../developer-guide/en/aw/reference/cli.md) for JSON reports and [lifecycle deployment](../../../developer-guide/en/aw/deployment/lifecycle.md) for persistence and capacity.
