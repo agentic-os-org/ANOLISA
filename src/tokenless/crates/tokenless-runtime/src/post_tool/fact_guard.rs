@@ -598,7 +598,12 @@ mod tests {
             assert_eq!(verify(input, original), Ok(()));
             assert_eq!(verify(input, &marked), Ok(()));
         }
-        assert!(parse_json_container(&format!("\u{feff}{marked}")).is_none());
+    }
+
+    #[test]
+    fn parse_json_container_skips_one_leading_bom() {
+        assert!(parse_json_container("\u{feff}{}").is_some());
+        assert!(parse_json_container("\u{feff}\u{feff}{}").is_none());
         assert!(parse_json_container("\u{feff}{broken").is_none());
     }
 
