@@ -1,6 +1,7 @@
 //! Shared subprocess lifecycle for vendor stream-json adapters.
 
 use std::cell::RefCell;
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -98,6 +99,53 @@ fn reduce_terminal_event(terminal_events: &mut Vec<AgentEvent>, event: AgentEven
 
 fn send_agent_event(sender: &mpsc::Sender<Result<AgentEvent, AdapterError>>, event: AgentEvent) {
     let _ = sender.send(Ok(event));
+}
+
+fn write_control_message(writer: &mut impl Write, message: &str) -> io::Result<()> {
+    writeln!(writer, "{message}")?;
+    writer.flush()
+}
+
+fn report_control_write_failure(
+    provider_label: &'static str,
+    cancelled: &AtomicBool,
+    sender: &mpsc::Sender<Result<AgentEvent, AdapterError>>,
+    phase: &str,
+    error: io::Error,
+) {
+    cancelled.store(true, Ordering::SeqCst);
+    tracing::warn!(
+        target: "cosh_provider",
+        provider = provider_label,
+        phase,
+        error = ?error,
+        "provider control protocol write failed"
+    );
+    let _ = sender.send(Err(AdapterError {
+        message: format!("failed to write provider {phase}: {error}"),
+    }));
+}
+
+fn finish_provider_parser(
+    provider_label: &'static str,
+    parser: &mut impl ProviderStreamParser,
+    sender: &mpsc::Sender<Result<AgentEvent, AdapterError>>,
+    mut sink: impl FnMut(AgentEvent) -> Result<(), AdapterError>,
+) -> bool {
+    match parser.finish(&mut sink) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                target: "cosh_provider",
+                provider = provider_label,
+                phase = "parser finalization",
+                error = ?error,
+                "provider parser finalization failed"
+            );
+            let _ = sender.send(Err(error));
+            false
+        }
+    }
 }
 
 /// Starts a cancellable plain stream-json provider run.
@@ -214,7 +262,7 @@ pub(crate) fn start_cancellable_provider_process<S: ProviderDriverSpec>(
             }
         }
 
-        let _ = parser.finish(&mut |event| {
+        if !finish_provider_parser(S::PROVIDER_LABEL, &mut parser, &sender, |event| {
             update_completion_flags(&event, &mut completed, &mut failed);
             if is_terminal_agent_event(&event) {
                 reduce_terminal_event(&mut terminal_events, event);
@@ -222,7 +270,9 @@ pub(crate) fn start_cancellable_provider_process<S: ProviderDriverSpec>(
                 send_agent_event(&sender, event);
             }
             Ok(())
-        });
+        }) {
+            return;
+        }
         commit_provider_session_if_completed(
             &outcome,
             completed,
@@ -325,18 +375,34 @@ pub(crate) fn start_control_protocol_provider_process<S: ProviderDriverSpec>(
         // stdin writer thread
         let writer_done_for_thread = Arc::clone(&writer_done);
         let writer_cancelled = Arc::clone(&cancelled);
+        let writer_event_tx = event_tx.clone();
         thread::spawn(move || {
-            use std::io::Write;
             let mut writer = std::io::BufWriter::new(stdin);
 
             let init_msg = control_protocol::serialize_initialize("init-1");
-            let _ = writeln!(writer, "{init_msg}");
-            let _ = writer.flush();
+            if let Err(error) = write_control_message(&mut writer, &init_msg) {
+                report_control_write_failure(
+                    S::PROVIDER_LABEL,
+                    &writer_cancelled,
+                    &writer_event_tx,
+                    "initialize request",
+                    error,
+                );
+                return;
+            }
 
             if !prompt_for_writer.is_empty() {
                 let user_msg = control_protocol::serialize_user_message(&prompt_for_writer, None);
-                let _ = writeln!(writer, "{user_msg}");
-                let _ = writer.flush();
+                if let Err(error) = write_control_message(&mut writer, &user_msg) {
+                    report_control_write_failure(
+                        S::PROVIDER_LABEL,
+                        &writer_cancelled,
+                        &writer_event_tx,
+                        "user message",
+                        error,
+                    );
+                    return;
+                }
             }
 
             while !writer_done_for_thread.load(Ordering::SeqCst)
@@ -376,10 +442,14 @@ pub(crate) fn start_control_protocol_provider_process<S: ProviderDriverSpec>(
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
-                if writeln!(writer, "{msg}").is_err() {
-                    break;
-                }
-                if writer.flush().is_err() {
+                if let Err(error) = write_control_message(&mut writer, &msg) {
+                    report_control_write_failure(
+                        S::PROVIDER_LABEL,
+                        &writer_cancelled,
+                        &writer_event_tx,
+                        "control response",
+                        error,
+                    );
                     break;
                 }
             }
@@ -572,7 +642,7 @@ pub(crate) fn start_control_protocol_provider_process<S: ProviderDriverSpec>(
             }
         }
 
-        let _ = parser.finish(&mut |event| {
+        if !finish_provider_parser(S::PROVIDER_LABEL, &mut parser, &event_tx, |event| {
             for event in pending_control_tool_call.borrow_mut().stage_or_emit(event) {
                 update_completion_flags(&event, &mut completed, &mut failed);
                 if is_terminal_agent_event(&event) {
@@ -583,7 +653,10 @@ pub(crate) fn start_control_protocol_provider_process<S: ProviderDriverSpec>(
                 }
             }
             Ok(())
-        });
+        }) {
+            writer_done.store(true, Ordering::SeqCst);
+            return;
+        }
         commit_provider_session_if_completed(
             &outcome,
             completed,
@@ -607,3 +680,6 @@ pub(crate) fn start_control_protocol_provider_process<S: ProviderDriverSpec>(
         cancellation_artifacts,
     }
 }
+
+#[cfg(test)]
+mod tests;
