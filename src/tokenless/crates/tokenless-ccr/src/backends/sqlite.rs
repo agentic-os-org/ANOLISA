@@ -298,9 +298,6 @@ impl SqliteStore {
         #[cfg(test)] after_live_read: Option<&dyn Fn()>,
         #[cfg(not(test))] _after_live_read: Option<&dyn Fn()>,
     ) -> Result<StashWrite, StashError> {
-        if self.capacity == 0 {
-            return Err(StashError::Backend("stash capacity is zero".into()));
-        }
         let key = compute_key(payload.as_bytes());
         let now = now_unix();
         let expires_at = now
@@ -369,6 +366,10 @@ impl SqliteStore {
                 |row| row.get(0),
             )?;
             if !retained {
+                warn_soft(&format!(
+                    "[tokenless-ccr] WARNING: stash write evicted: key={key} generation={generation} capacity={}",
+                    self.capacity
+                ));
                 return Err(StashError::Backend("stash write evicted".into()));
             }
         }
