@@ -248,13 +248,19 @@ function main() {
     const linkPath = join(binDir, binary);
     const problem = nativePayloadProblem(nativeBinary);
     if (problem) {
-      // A launcher left by an earlier install would still point at this
-      // payload; remove it so a failed install leaves no broken entry behind.
-      removeLauncher(linkPath);
-      if (platform() === 'win32') removeLauncher(join(binDir, `${binary}.exe`));
       // "not found" is kept for a missing payload: install logs are grepped for it.
       console.error(`anolisa-tokenless: Binary ${binary} ${problem} in ${pkgName}: ${nativeBinary}`);
       missing.push(binary);
+      // Cleanup must not hide the payload error or skip the final summary.
+      const stalePaths = [linkPath];
+      if (platform() === 'win32') stalePaths.push(join(binDir, `${binary}.exe`));
+      for (const stalePath of stalePaths) {
+        try {
+          removeLauncher(stalePath);
+        } catch (err) {
+          console.warn(`anolisa-tokenless: Could not remove stale launcher ${stalePath}: ${err.message}`);
+        }
+      }
       continue;
     }
 
