@@ -171,6 +171,30 @@ def _read_json(path: Path) -> dict:
     return value
 
 
+def _validate_hooks(path: Path) -> None:
+    hooks = _read_json(path).get("hooks")
+    if not isinstance(hooks, dict):
+        raise LifecycleError(f"{path}: hooks must be an object")
+    if not hooks.get("PostToolUse"):
+        raise LifecycleError(f"{path}: hooks.PostToolUse must contain a hook group")
+    for event, groups in hooks.items():
+        field = f"hooks.{event}"
+        if not isinstance(groups, list):
+            raise LifecycleError(f"{path}: {field} must be an array")
+        for index, group in enumerate(groups):
+            commands = group.get("hooks") if isinstance(group, dict) else None
+            group_field = f"{field}[{index}].hooks"
+            if not isinstance(commands, list) or not commands:
+                raise LifecycleError(f"{path}: {group_field} must contain a command hook")
+            for position, hook in enumerate(commands):
+                hook_field = f"{group_field}[{position}]"
+                if not isinstance(hook, dict) or hook.get("type") != "command":
+                    raise LifecycleError(f"{path}: {hook_field} must be a command hook")
+                command = hook.get("command")
+                if not isinstance(command, str) or not command.strip():
+                    raise LifecycleError(f"{path}: {hook_field}.command must be nonempty")
+
+
 def _validate_runtime(root: Path) -> None:
     for relative in RUNTIME_FILES:
         path = root / relative
@@ -188,8 +212,8 @@ def _validate_runtime(root: Path) -> None:
         or "@" in manifest["version"]
     ):
         raise LifecycleError(f"Invalid or unstamped plugin manifest: {manifest_path}")
-    for relative in ("hooks/hooks.json", "hooks/shared/tool_categories.json"):
-        _read_json(root / relative)
+    _validate_hooks(root / "hooks/hooks.json")
+    _read_json(root / "hooks/shared/tool_categories.json")
 
 
 def _dependencies(root: Path) -> None:

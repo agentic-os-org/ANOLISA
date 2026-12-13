@@ -334,6 +334,39 @@ class QwenWorkInstallTests(unittest.TestCase):
         self.assertIn(str(hooks), error)
         self.assertFalse(self.target.exists())
 
+    def test_runtime_requires_post_tool_commands(self) -> None:
+        hooks = self.source / "hooks/hooks.json"
+        for manifest, field in (
+            ({}, "hooks"),
+            ({"hooks": []}, "hooks"),
+            ({"hooks": {}}, "hooks.PostToolUse"),
+            ({"hooks": {"PostToolUse": []}}, "hooks.PostToolUse"),
+            ({"hooks": {"PostToolUse": [None]}}, "hooks.PostToolUse[0]"),
+            ({"hooks": {"PostToolUse": [{"hooks": []}]}}, "hooks.PostToolUse[0].hooks"),
+            (
+                {"hooks": {"PostToolUse": [{"hooks": [{"type": "command", "command": " "}]}]}},
+                "hooks.PostToolUse[0].hooks[0].command",
+            ),
+        ):
+            hooks.write_text(json.dumps(manifest), encoding="utf-8")
+            before = snapshot(self.root)
+            for action in (("detect",), ("install", "--dry-run"), ("install",)):
+                with self.subTest(field=field, action=action):
+                    _, error = self.run_action(*action, success=False)
+                    self.assertIn(str(hooks), error)
+                    self.assertIn(field, error)
+                    self.assertEqual(snapshot(self.root), before)
+                    self.assertFalse(self.target.exists())
+
+    def test_runtime_accepts_post_tool_only(self) -> None:
+        hooks = self.source / "hooks/hooks.json"
+        manifest = json.loads(hooks.read_text(encoding="utf-8"))
+        manifest["hooks"].pop("PreToolUse")
+        hooks.write_text(json.dumps(manifest), encoding="utf-8")
+        self.run_action("detect")
+        self.run_action("install")
+        self.assertTrue(self.target.is_dir())
+
     def test_staged_runtime_validation_precedes_replacement(self) -> None:
         self.run_action("install")
         self.upgrade_source()
