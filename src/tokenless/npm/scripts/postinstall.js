@@ -49,6 +49,7 @@ const __dirname = dirname(__filename);
 const require = createRequire(import.meta.url);
 const packageRoot = join(__dirname, '..');
 const binDir = join(packageRoot, 'bin');
+const { homepage, optionalDependencies, version } = require('../package.json');
 
 const BINARIES = ['tokenless'];
 
@@ -64,15 +65,6 @@ const CURL_OWNER_PREFIX = 'curl-installer:';
 // Env escape hatch for a user who really does want this package to take the
 // shared directory over.
 const FORCE_ADAPTERS_ENV = 'ANOLISA_TOKENLESS_FORCE_ADAPTERS';
-
-// Map Node.js platform/arch to package names
-const PLATFORM_MAP = {
-  'win32-x64': '@anolisa/tokenless-win32-x64',
-  'linux-x64': '@anolisa/tokenless-linux-x64',
-  'linux-arm64': '@anolisa/tokenless-linux-arm64',
-  'darwin-x64': '@anolisa/tokenless-darwin-x64',
-  'darwin-arm64': '@anolisa/tokenless-darwin-arm64',
-};
 
 function resolvePackageDir(pkgName) {
   // Resolve platform package using createRequire (compatible with Node 16+)
@@ -93,14 +85,14 @@ function resolvePackageDir(pkgName) {
   return null;
 }
 
-function isMusl() {
+function isMusl(os) {
   // The platform packages declare libc=glibc, but npm CLI versions prior to
   // ~8.3 (e.g. 8.19.4) do not check the libc field in checkPlatform. On a
   // musl-based distribution such as Alpine, the linux-x64 package will still
   // be installed and its glibc-linked ELF will not run. Detect this at
   // postinstall time and fail with a clear message instead of leaving broken
   // bin stubs.
-  if (platform() !== 'linux') return false;
+  if (os !== 'linux') return false;
   try {
     const out = execSync('ldd --version 2>&1 || true', {
       encoding: 'utf-8',
@@ -193,24 +185,26 @@ function removeLauncher(linkPath) {
 function main() {
   const os = platform();
   const key = `${os}-${arch()}`;
-  const pkgName = PLATFORM_MAP[key];
+  const pkgName = `@anolisa/tokenless-${key}`;
 
-  if (!pkgName) {
+  // The packager derives optionalDependencies from TARGETS, preserving each
+  // supported OS/CPU pair in the manifest shipped with this script.
+  if (!optionalDependencies?.[pkgName]) {
     console.error(`anolisa-tokenless: No prebuilt binary available for ${key}.`);
     if (os === 'win32') {
       console.error('Use a supported x64 Node.js runtime or install Tokenless inside WSL2.');
     } else {
-      console.error('Build from source: https://github.com/agentic-os-org/ANOLISA/tree/main/src/tokenless');
+      console.error(`Build from source: ${homepage}`);
     }
     process.exit(1);
   }
 
-  if (isMusl()) {
+  if (isMusl(os)) {
     console.error(
       'anolisa-tokenless: musl-based Linux distributions (e.g. Alpine) are not supported by the prebuilt binaries.',
     );
     console.error(
-      'Build from source for your libc: https://github.com/alibaba/anolisa/tree/main/src/tokenless',
+      `Build from source for your libc: ${homepage}`,
     );
     process.exit(1);
   }
@@ -228,7 +222,7 @@ function main() {
       'Try: npm install --include=optional  or  check npm install logs for details.',
     );
     console.error(
-      'You can also build from source: https://github.com/alibaba/anolisa/tree/main/src/tokenless',
+      `You can also build from source: ${homepage}`,
     );
     // The platform is supported, so the platform package is effectively a
     // required dependency — fail the install instead of leaving bin stubs.
@@ -239,14 +233,14 @@ function main() {
   if (!existsSync(binDir)) {
     mkdirSync(binDir, { recursive: true });
   }
-  if (platform() === 'win32') {
+  if (os === 'win32') {
     // Node 16.7 cannot load extensionless ESM entries; preserve the existing npm bin paths.
     writeFileSync(join(binDir, 'package.json'), '{"type":"commonjs"}\n');
   }
 
   const missing = [];
   for (const binary of BINARIES) {
-    const nativeBinary = join(pkgDir, 'bin', binary + (platform() === 'win32' ? '.exe' : ''));
+    const nativeBinary = join(pkgDir, 'bin', binary + (os === 'win32' ? '.exe' : ''));
     const linkPath = join(binDir, binary);
     const problem = nativePayloadProblem(nativeBinary);
     if (problem) {
@@ -255,7 +249,7 @@ function main() {
       missing.push(binary);
       // Cleanup must not hide the payload error or skip the final summary.
       const stalePaths = [linkPath];
-      if (platform() === 'win32') stalePaths.push(join(binDir, `${binary}.exe`));
+      if (os === 'win32') stalePaths.push(join(binDir, `${binary}.exe`));
       for (const stalePath of stalePaths) {
         try {
           removeLauncher(stalePath);
@@ -268,7 +262,7 @@ function main() {
 
     removeLauncher(linkPath);
 
-    if (platform() === 'win32') {
+    if (os === 'win32') {
       copyFileSync(nativeBinary, join(binDir, `${binary}.exe`));
       writeFileSync(linkPath, `#!/usr/bin/env node
 const { spawnSync } = require('node:child_process');
@@ -290,9 +284,9 @@ process.exit(result.status ?? 1);
     process.exit(1);
   }
 
-  console.log(`anolisa-tokenless: Linked ${BINARIES.join(', ')} for ${platform()}-${arch()}`);
+  console.log(`anolisa-tokenless: Linked ${BINARIES.join(', ')} for ${key}`);
 
-  installAdapters();
+  installAdapters(os);
 }
 
 /**
@@ -356,7 +350,7 @@ function enableClaudeAdapter(adapterDir) {
  * but never fails the npm install, and the files remain available inside
  * the package under adapters/.
  */
-function installAdapters() {
+function installAdapters(os) {
   const adaptersSrc = join(packageRoot, 'adapters', 'tokenless');
   if (!existsSync(adaptersSrc)) return;
 
@@ -396,7 +390,7 @@ function installAdapters() {
     mkdirSync(destParent, { recursive: true });
     rmSync(staged, { recursive: true, force: true });
     cpSync(adaptersSrc, staged, { recursive: true });
-    writeOwnerMarker(staged, readPackageVersion());
+    writeOwnerMarker(staged, version || 'unknown');
     if (existsSync(dest)) {
       rmSync(previous, { recursive: true, force: true });
       renameSync(dest, previous);
@@ -414,7 +408,7 @@ function installAdapters() {
     }
     if (movedAside) rmSync(previous, { recursive: true, force: true });
     console.log(`anolisa-tokenless: Installed Agent adapters to ${dest}`);
-    if (platform() !== 'win32') enableClaudeAdapter(dest);
+    if (os !== 'win32') enableClaudeAdapter(dest);
     else console.log('anolisa-tokenless: Windows supports the QwenWork adapter; Claude auto-enable is skipped.');
   } catch (err) {
     try {
@@ -430,14 +424,6 @@ function installAdapters() {
       console.warn(`anolisa-tokenless: move them back with: mv ${previous} ${dest}`);
     }
     console.warn(`anolisa-tokenless: Adapter files remain available at ${adaptersSrc}`);
-  }
-}
-
-function readPackageVersion() {
-  try {
-    return JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8')).version || 'unknown';
-  } catch {
-    return 'unknown';
   }
 }
 
