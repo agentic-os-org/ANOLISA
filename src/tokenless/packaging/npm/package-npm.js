@@ -58,6 +58,10 @@ const npmDir = join(tokenlessRoot, 'npm');
 const distDir = join(npmDir, 'dist');
 const prebuiltRoot = join(tokenlessRoot, 'target', 'npm-prebuilt');
 
+const ELF64_EHDR_SIZE = 64;
+const MACHO64_HEADER_SIZE = 32;
+const PE_DOS_HEADER_SIZE = 64;
+
 // Read version from workspace Cargo.toml
 const cargoToml = readFileSync(join(tokenlessRoot, 'Cargo.toml'), 'utf-8');
 const versionMatch = cargoToml.match(/\[workspace\.package\][\s\S]*?version\s*=\s*"([^"]+)"/);
@@ -238,7 +242,7 @@ function parseArgs() {
 function readHeader(path) {
   const descriptor = openSync(path, 'r');
   try {
-    const header = Buffer.alloc(64);
+    const header = Buffer.alloc(Math.max(ELF64_EHDR_SIZE, MACHO64_HEADER_SIZE, PE_DOS_HEADER_SIZE));
     const length = readSync(descriptor, header, 0, header.length, 0);
     return header.subarray(0, length);
   } finally {
@@ -249,7 +253,7 @@ function readHeader(path) {
 function verifyBinaryFormat(target, name, path) {
   const header = readHeader(path);
   if (target.binary_os === 'windows') {
-    if (header.length < 64 || header.readUInt16LE(0) !== 0x5a4d) {
+    if (header.length < PE_DOS_HEADER_SIZE || header.readUInt16LE(0) !== 0x5a4d) {
       throw new Error(`${name} is not a PE binary: ${path}`);
     }
     const descriptor = openSync(path, 'r');
@@ -268,7 +272,9 @@ function verifyBinaryFormat(target, name, path) {
     if (!header.subarray(0, 4).equals(elfMagic)) {
       throw new Error(`${name} is not an ELF binary: ${path}`);
     }
-    if (header.length < 64) throw new Error(`${name} ELF header is truncated: ${path}`);
+    if (header.length < ELF64_EHDR_SIZE) {
+      throw new Error(`${name} ELF header is truncated: ${path}`);
+    }
     if (header[4] !== 2 || header[5] !== 1) {
       throw new Error(`${name} is not a 64-bit little-endian ELF binary: ${path}`);
     }
@@ -280,11 +286,13 @@ function verifyBinaryFormat(target, name, path) {
     return;
   }
 
-  if (header.length < 32) throw new Error(`${name} Mach-O header is truncated: ${path}`);
   const littleEndian = header.subarray(0, 4).equals(Buffer.from([0xcf, 0xfa, 0xed, 0xfe]));
   const bigEndian = header.subarray(0, 4).equals(Buffer.from([0xfe, 0xed, 0xfa, 0xcf]));
   if (!littleEndian && !bigEndian) {
     throw new Error(`${name} is not a thin 64-bit Mach-O binary: ${path}`);
+  }
+  if (header.length < MACHO64_HEADER_SIZE) {
+    throw new Error(`${name} Mach-O header is truncated: ${path}`);
   }
   const actual = littleEndian ? header.readUInt32LE(4) : header.readUInt32BE(4);
   const expected = target.binary_arch === 'x86_64' ? 0x01000007 : 0x0100000c;

@@ -8,6 +8,9 @@ import struct
 from pathlib import Path
 
 
+ELF64_EHDR_SIZE = 64
+MACHO64_HEADER_SIZE = 32
+
 ELF_MACHINES = {
     "x86_64": 62,
     "aarch64": 183,
@@ -21,10 +24,10 @@ MACHO_CPUS = {
 def verify_elf(path: Path, arch: str) -> None:
     """Verify one 64-bit little-endian ELF binary's architecture."""
     with path.open("rb") as stream:
-        header = stream.read(64)
+        header = stream.read(ELF64_EHDR_SIZE)
     if header[:4] != b"\x7fELF":
         raise ValueError("not an ELF binary")
-    if len(header) < 64:
+    if len(header) < ELF64_EHDR_SIZE:
         raise ValueError("ELF header is truncated")
     if header[4] != 2:
         raise ValueError("not a 64-bit ELF binary")
@@ -38,15 +41,15 @@ def verify_elf(path: Path, arch: str) -> None:
 def verify_macho(path: Path, arch: str) -> None:
     """Verify one thin 64-bit Mach-O binary's architecture."""
     with path.open("rb") as stream:
-        header = stream.read(32)
-    if len(header) < 32:
-        raise ValueError("Mach-O header is truncated")
+        header = stream.read(MACHO64_HEADER_SIZE)
     if header[:4] == b"\xcf\xfa\xed\xfe":
         byte_order = "<"
     elif header[:4] == b"\xfe\xed\xfa\xcf":
         byte_order = ">"
     else:
         raise ValueError("not a thin 64-bit Mach-O binary")
+    if len(header) < MACHO64_HEADER_SIZE:
+        raise ValueError("Mach-O header is truncated")
     cpu = struct.unpack_from(f"{byte_order}I", header, 4)[0]
     if cpu != MACHO_CPUS[arch]:
         raise ValueError(f"Mach-O CPU {cpu:#x} does not match {arch}")
