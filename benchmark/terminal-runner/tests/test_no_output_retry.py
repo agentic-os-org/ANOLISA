@@ -18,9 +18,7 @@ No model service or Docker is involved.
 """
 
 import asyncio
-import importlib.util
 import json
-import logging
 import os
 import sys
 import types
@@ -28,43 +26,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
-
-@pytest.fixture
-def runner(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
-    class BaseAgent:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            self.model_name = None
-            self.logger = logging.getLogger("fixture-agent")
-
-    names = (
-        "harbor",
-        "harbor.agents",
-        "harbor.agents.base",
-        "harbor.environments",
-        "harbor.environments.base",
-        "harbor.models",
-        "harbor.models.agent",
-        "harbor.models.agent.context",
-    )
-    for name in names:
-        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    sys.modules["harbor.agents.base"].BaseAgent = BaseAgent
-    sys.modules["harbor.environments.base"].BaseEnvironment = object
-    sys.modules["harbor.models.agent.context"].AgentContext = object
-    path = Path(__file__).parents[1] / "external_agent" / "openclaw_external_agent.py"
-    spec = importlib.util.spec_from_file_location("fixture_openclaw", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    monkeypatch.setenv("OPENCLAW_NO_OUTPUT_TIMEOUT", "1")
-    monkeypatch.setenv("OPENCLAW_TIMEOUT", "6")
-    monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", "3")
-    monkeypatch.setenv("OPENCLAW_AGENT_ID", "main")
-    monkeypatch.setenv("OPENCLAW_MAX_STDOUT_BYTES", "102400")
-    return module
 
 
 @pytest.mark.parametrize("stderr", ["", "booting"])
