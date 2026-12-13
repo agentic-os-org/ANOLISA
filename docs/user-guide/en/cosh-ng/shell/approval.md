@@ -98,6 +98,16 @@ queries such as `cargo --version` stay read-only). To run them without a card,
 use trust mode or explicit `shell.readonly` overrides; both are deliberate
 operator choices.
 
+### Kubernetes commands in auto mode
+
+No `kubectl` command is auto-approved by the built-in read-only allowlist.
+Cluster-facing commands such as `get`, `describe`, and `top` can load a
+kubeconfig whose `exec` credential plugin launches a local program. The
+allowlist also leaves `version --client` on the approval path so the rule does
+not depend on distinguishing client-only and cluster-connected forms. An
+operator can add a deliberate `shell.readonly` override for a trusted
+kubeconfig; that override also trusts its credential plugin.
+
 Enable trust mode with a second confirmation:
 
 ```text
