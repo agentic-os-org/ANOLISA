@@ -122,7 +122,7 @@ fn convert_content_with_source(content: &str, claude_path: bool) -> anyhow::Resu
         .and_then(|event| event.get("entrypoint").and_then(Value::as_str))
         .map(|entrypoint| entrypoint == "claude-code")
         .unwrap_or(claude_path);
-    let mut usage_owners: HashMap<String, usize> = HashMap::new();
+    let mut usage_owners: HashMap<(String, Option<String>), usize> = HashMap::new();
 
     for event in first_event.into_iter().chain(events) {
         let event_type = event.get("type").and_then(|t| t.as_str()).unwrap_or("");
@@ -343,17 +343,23 @@ fn convert_content_with_source(content: &str, claude_path: bool) -> anyhow::Resu
                     prompt_token_ids: None,
                     extra: None,
                 });
-                // Split assistant blocks repeat cumulative usage for one API
-                // message. Only a valid later snapshot supersedes its owner.
+                // Only a valid snapshot from the same Claude request can
+                // supersede usage for a split assistant message.
                 if claude_snapshots
                     && metrics.is_some()
                     && let Some(id) = event
                         .pointer("/message/id")
                         .and_then(Value::as_str)
                         .filter(|id| !id.is_empty())
-                    && let Some(previous) = usage_owners.insert(id.to_string(), steps.len())
                 {
-                    steps[previous].metrics = None;
+                    let request = event["requestId"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(String::from);
+                    let key = (id.to_string(), request);
+                    if let Some(previous) = usage_owners.insert(key, steps.len()) {
+                        steps[previous].metrics = None;
+                    }
                 }
 
                 step_id += 1;

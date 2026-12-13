@@ -67,6 +67,28 @@ fn split_message_counts_only_latest_valid_snapshot() {
 }
 
 #[test]
+fn claude_usage_snapshots_are_scoped_to_each_request() {
+    for (first, second, expected) in [
+        (Some("req-A"), "req-B", 140),
+        (Some("req-A"), "req-A", 40),
+        (None, "", 40),
+    ] {
+        let mut a = record(Some("msg-1"), json!({"input_tokens":100}));
+        if let Some(request) = first {
+            a["requestId"] = json!(request);
+        }
+        let mut b = record(Some("msg-1"), json!({"input_tokens":40}));
+        b["requestId"] = json!(second);
+        let result = convert(&[a, b]);
+        assert_eq!(result.steps[0].metrics.is_some(), expected == 140);
+        assert_eq!(
+            result.final_metrics.unwrap().total_prompt_tokens,
+            Some(expected)
+        );
+    }
+}
+
+#[test]
 fn anonymous_and_distinct_messages_keep_independent_usage() {
     let result = convert(&[
         record(None, json!({"input_tokens":100})),
