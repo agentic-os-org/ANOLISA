@@ -12,6 +12,7 @@ use super::types::{
 /// Classify conversation blocks into typed messages.
 ///
 /// - Skips system blocks
+/// - explicit tool role -> ToolResponse
 /// - assistant with `<tool_call>` -> ToolCall
 /// - assistant without `<tool_call>` -> AssistantText
 /// - user with `<tool_response>` -> ToolResponse
@@ -25,7 +26,9 @@ pub fn classify_conversation(blocks: &[ChatMLBlock]) -> Vec<ConversationTurn> {
             continue;
         }
 
-        let turn_type = if block.role == "assistant" {
+        let turn_type = if block.role == "tool" {
+            ConversationTurnType::ToolResponse
+        } else if block.role == "assistant" {
             if block.raw_content.contains("<tool_call>") {
                 ConversationTurnType::ToolCall
             } else {
@@ -138,6 +141,34 @@ mod tests {
         ];
         let turns = classify_conversation(&blocks);
         assert_eq!(turns[0].turn_type, ConversationTurnType::ToolResponse);
+    }
+
+    #[test]
+    fn explicit_tool_role_keeps_the_real_user_query_current() {
+        let document = crate::token_breakdown::parse_chatml(concat!(
+            "<|im_start|>user\nfirst question<|im_end|>\n",
+            "<|im_start|>assistant\nfirst answer<|im_end|>\n",
+            "<|im_start|>user\ncurrent question<|im_end|>\n",
+            "<|im_start|>user\n<tool_response>legacy data</tool_response><|im_end|>\n",
+            "<|im_start|>tool\nexplicit data<|im_end|>",
+        ))
+        .unwrap();
+        let turns = classify_conversation(&document.blocks);
+        let kinds: Vec<_> = turns
+            .iter()
+            .map(|turn| (&turn.turn_type, turn.is_history))
+            .collect();
+        use ConversationTurnType::{AssistantText, ToolResponse, UserMessage};
+        assert_eq!(
+            kinds,
+            [
+                (&UserMessage, true),
+                (&AssistantText, true),
+                (&UserMessage, false),
+                (&ToolResponse, true),
+                (&ToolResponse, true),
+            ]
+        );
     }
 
     #[test]
