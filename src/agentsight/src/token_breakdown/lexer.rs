@@ -29,9 +29,14 @@ pub fn parse_chatml(input: &str) -> Result<ChatMLDocument> {
     while let Some(start_offset) = input[pos..].find(IM_START) {
         let block_start = pos + start_offset;
         let after_marker = block_start + IM_START.len();
+        let end_offset = input[after_marker..].find(IM_END).ok_or_else(|| {
+            anyhow!("No matching <|im_end|> for <|im_start|> at byte offset {block_start}")
+        })?;
+        let content_end = after_marker + end_offset;
+        let body = &input[after_marker..content_end];
 
         // Find the role: text from after <|im_start|> to the first newline
-        let role_end = input[after_marker..]
+        let role_end = body
             .find('\n')
             .ok_or_else(|| anyhow!("No newline after <|im_start|> at byte offset {block_start}"))?;
         let role = input[after_marker..after_marker + role_end]
@@ -40,12 +45,6 @@ pub fn parse_chatml(input: &str) -> Result<ChatMLDocument> {
 
         // Content starts after the role line's newline
         let content_start = after_marker + role_end + 1;
-
-        // Find the matching <|im_end|>
-        let end_offset = input[content_start..].find(IM_END).ok_or_else(|| {
-            anyhow!("No matching <|im_end|> for <|im_start|>{role} at byte offset {block_start}")
-        })?;
-        let content_end = content_start + end_offset;
 
         let raw_content = input[content_start..content_end].to_string();
 
@@ -68,6 +67,33 @@ pub fn parse_chatml(input: &str) -> Result<ChatMLDocument> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_im_start_inside_content_is_preserved() {
+        let input = "\
+<|im_start|>user
+What does <|im_start|> mean?
+<|im_end|>
+<|im_start|>assistant
+It marks the start of a block.
+<|im_end|>
+";
+        let doc = parse_chatml(input).unwrap();
+        assert_eq!(doc.blocks.len(), 2);
+        assert_eq!(doc.blocks[0].role, "user");
+        assert_eq!(doc.blocks[0].raw_content, "What does <|im_start|> mean?\n");
+        assert_eq!(doc.blocks[1].role, "assistant");
+        assert_eq!(
+            doc.blocks[1].raw_content,
+            "It marks the start of a block.\n"
+        );
+    }
+
+    #[test]
+    fn role_newline_must_belong_to_the_same_block() {
+        let malformed = "<|im_start|>system<|im_end|>\n<|im_start|>user\nquestion<|im_end|>";
+        assert!(parse_chatml(malformed).is_err());
+    }
 
     #[test]
     fn test_simple_chatml() {
