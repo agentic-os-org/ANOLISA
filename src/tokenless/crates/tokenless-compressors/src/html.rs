@@ -149,11 +149,11 @@ pub struct HtmlView {
 pub struct HtmlExtractor;
 
 impl HtmlExtractor {
-    /// Renders the page as Markdown. Text after the `</html>` end tag is not
-    /// part of the page and follows the end marker as written, except that
-    /// lines imitating the view's wrapper are escaped like page text. Returns
+    /// Renders the page as Markdown. Nonblank text after `</html>` follows the
+    /// end marker on a new line. The marker's LF replaces one leading LF or
+    /// CRLF, and lines imitating the view's wrapper are escaped. Returns
     /// `None` when the rendered body is too short to be a page or the markup
-    /// nests deeper than the parse limit; callers keep the original then.
+    /// nests deeper than the parse limit. Callers keep the original then.
     #[must_use]
     pub fn render(&self, input: &str) -> Option<HtmlView> {
         let (document, trailer) = split_trailer(input);
@@ -255,6 +255,9 @@ impl HtmlExtractor {
         output.push_str(&body_markdown);
         output.push_str("\n[End page]");
         if !trailer.trim().is_empty() {
+            // The wrapper adds one LF, so consume at most one separator to
+            // retain any additional blank lines or indentation. Match CRLF
+            // first to consume the pair as a unit. Preserve a bare CR.
             let trailer = trailer
                 .strip_prefix("\r\n")
                 .or_else(|| trailer.strip_prefix('\n'))
