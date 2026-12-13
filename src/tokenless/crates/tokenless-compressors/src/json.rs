@@ -617,9 +617,21 @@ fn select_numeric_outliers(values: &[ExactValue<'_>], selected: &mut BTreeSet<us
     }
 
     for values in samples
-        .values()
+        .values_mut()
         .filter(|values| values.len() >= NUMERIC_MIN_SAMPLES)
     {
+        // Scaling preserves the sigma comparison without squaring values
+        // large enough to overflow or small enough to underflow.
+        let scale = values
+            .iter()
+            .map(|(_, value)| value.abs())
+            .fold(0.0, f64::max);
+        if scale == 0.0 {
+            continue;
+        }
+        for (_, value) in values.iter_mut() {
+            *value /= scale;
+        }
         let mean = values.iter().map(|(_, value)| value).sum::<f64>() / values.len() as f64;
         let variance = values
             .iter()
