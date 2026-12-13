@@ -525,4 +525,34 @@ run_postinstall non-file-payload-restored
 assert_eq "restoring the payload relinks the launcher" "$STATUS" "0"
 assert_eq "the relinked launcher executes" "$("$PKG/bin/tokenless")" "tokenless"
 
+# A committed swap remains usable even if the backup cannot be removed.
+run_postinstall backup-busy
+assert_eq "backup fixture installs" "$STATUS" "0"
+BACKUP_DEST="$(adapters_of backup-busy)"
+printf '{"old":true}\n' > "$BACKUP_DEST/manifest.json"
+printf 'touch "$HOME/claude-enabled"\n' >> "$PKG/adapters/tokenless/claude-code/scripts/install.sh"
+BACKUP_PRELOAD="$TEST_DIR/backup-busy.cjs"
+cat > "$BACKUP_PRELOAD" <<'JS'
+const fs = require('node:fs');
+const { syncBuiltinESMExports } = require('node:module');
+const remove = fs.rmSync;
+fs.rmSync = (path, ...args) => {
+  if (String(path).includes('.tokenless-old-') && fs.existsSync(path)) {
+    throw Object.assign(new Error('fixture backup busy'), { code: 'EBUSY' });
+  }
+  return remove(path, ...args);
+};
+syncBuiltinESMExports();
+JS
+run_postinstall backup-busy "NODE_OPTIONS=--require=\"$BACKUP_PRELOAD\""
+assert_eq "backup cleanup failure is nonfatal" "$STATUS" "0"
+assert_eq "the new manifest is active" "$(cat "$BACKUP_DEST/manifest.json")" \
+  "{\"component\":\"tokenless\",\"version\":\"$FAKE_VERSION\"}"
+assert_contains "reports the backup error" "$OUT" "fixture backup busy"
+assert_contains "names the retained backup" "$OUT" "$BACKUP_DEST.tokenless-old-"
+case "$OUT" in
+  *"were left in place"*) fail "reports an unchanged tree after a successful swap" ;;
+esac
+assert_file "Claude setup still runs" "$TEST_DIR/backup-busy/home/claude-enabled"
+
 echo "npm-postinstall test passed"
