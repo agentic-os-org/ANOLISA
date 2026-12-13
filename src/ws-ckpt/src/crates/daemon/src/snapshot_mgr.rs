@@ -3147,17 +3147,20 @@ mod tests {
             .register_workspace(ws_id.to_string(), ws_path.clone(), initial_index)
             .unwrap();
 
-        // Obstruct atomic_write's temp path so index_store::save fails after
-        // backend.create_snapshot succeeds.
-        std::fs::create_dir_all(snap_dir.join("index.json.tmp")).unwrap();
+        // Inject a rename failure after the new index is synced, preserving the
+        // existing on-disk index while backend.create_snapshot succeeds.
+        let index_path = snap_dir.join(ws_ckpt_common::INDEX_FILE);
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(&index_path);
 
         let err = checkpoint(&state, ws_id, "snap-2", Some("blocked".into()), None, false)
             .await
             .expect_err("checkpoint must return Err when index_store::save fails");
         assert!(
-            format!("{err:#}").contains("index.json.tmp"),
+            format!("{err:#}").contains("index.json"),
             "unexpected save error: {err:#}"
         );
+        let snapshot_path = state.backend.snapshots_root().join(ws_id).join("snap-2");
+        assert!(!snapshot_path.exists());
 
         let arc = state.get_by_wsid(ws_id).expect("workspace registered");
         {
@@ -3193,10 +3196,7 @@ mod tests {
             vec![ws_ckpt_common::LIVE_CHILD.to_string()]
         );
 
-        let snapshot_path = state.backend.snapshots_root().join(ws_id).join("snap-2");
-
         // The failed save must leave the same ID available for a retry.
-        std::fs::remove_dir(snap_dir.join("index.json.tmp")).unwrap();
         let resp = checkpoint(&state, ws_id, "snap-2", Some("ok".into()), None, false)
             .await
             .unwrap();
@@ -3229,12 +3229,16 @@ mod tests {
         assert_eq!(on_disk.snapshots.len(), 2);
 
         // A failed cleanup must keep the old index and report both failures.
-        std::fs::create_dir(snap_dir.join("index.json.tmp")).unwrap();
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(index_path);
         let err = checkpoint(&state, ws_id, "snap-3", None, None, false)
             .await
             .expect_err("a failed save and cleanup must return Err");
         let message = format!("{err:#}");
-        assert!(message.contains("index.json.tmp"), "{message}");
+        assert!(message.contains("index.json"), "{message}");
+        assert!(
+            message.contains("injected atomic rename failure"),
+            "{message}"
+        );
         assert!(message.contains("simulated backend failure"), "{message}");
         assert!(message.contains("reconcile the workspace"), "{message}");
         assert!(state

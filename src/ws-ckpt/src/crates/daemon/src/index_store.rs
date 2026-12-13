@@ -58,17 +58,20 @@ pub(crate) async fn reconcile_from_fs(
     ws_dir: &Path,
     index: &mut SnapshotIndex,
 ) -> anyhow::Result<bool> {
+    // Validate every persisted key before joining any caller-controlled path.
+    for id in index.snapshots.keys() {
+        ws_ckpt_common::validate_snapshot_id(id).map_err(anyhow::Error::msg)?;
+    }
     let recovered = match tokio::fs::try_exists(ws_dir).await? {
         true => rebuild_from_fs(ws_dir, index.workspace_path.clone()).await?,
         false => SnapshotIndex::new(index.workspace_path.clone()),
     };
     let mut changed = false;
     let mut absent = std::collections::HashSet::new();
+    // The directory scan excludes files and symlinks. Existence alone would
+    // revive a receipt when a file or dangling link replaced its snapshot.
     for (id, meta) in &mut index.snapshots {
-        // Unlike Path::exists, IO failures must not be treated as data loss.
-        let missing = !tokio::fs::try_exists(ws_dir.join(id))
-            .await
-            .with_context(|| format!("inspect snapshot {id:?} in {ws_dir:?}"))?;
+        let missing = !recovered.snapshots.contains_key(id);
         changed |= meta.missing != missing;
         meta.missing = missing;
         if missing && !meta.pinned && !index.governed_evidence.contains_key(id) {
@@ -180,11 +183,14 @@ pub async fn rebuild_from_fs(
         .await
         .with_context(|| format!("Failed to read directory {:?}", ws_dir))?;
     while let Some(entry) = entries.next_entry().await? {
-        let name = entry.file_name().to_string_lossy().to_string();
-        // Metadata files are not directories; their names are also valid IDs.
+        // Metadata files and symlinks are not snapshot directories.
         if !entry.file_type().await?.is_dir() {
             continue;
         }
+        let name = entry.file_name().into_string().map_err(|name| {
+            anyhow::anyhow!("snapshot directory name is not valid UTF-8 in {ws_dir:?}: {name:?}")
+        })?;
+        ws_ckpt_common::validate_snapshot_id(&name).map_err(anyhow::Error::msg)?;
         // Rebuild with minimal metadata (message lost)
         let meta = SnapshotMeta {
             message: None,
@@ -208,6 +214,48 @@ mod tests {
     use tempfile::tempdir;
     use ws_ckpt_common::{SnapshotIndex, SnapshotMeta};
 
+    #[tokio::test]
+    async fn reconcile_does_not_revive_files_or_symlinks() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), "not a snapshot").unwrap();
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link")).unwrap();
+        let mut index = SnapshotIndex::new(PathBuf::from("/ws"));
+        for id in ["file", "link", "real"] {
+            index.snapshots.insert(id.into(), make_meta(true));
+        }
+        assert!(reconcile_from_fs(dir.path(), &mut index).await.unwrap());
+        assert!(index.snapshots["file"].missing);
+        assert!(index.snapshots["link"].missing);
+        assert!(!index.snapshots["real"].missing);
+    }
+
+    #[tokio::test]
+    async fn reconcile_rejects_unsafe_index_keys_without_mutation() {
+        let dir = tempdir().unwrap();
+        let mut index = SnapshotIndex::new(PathBuf::from("/ws"));
+        index
+            .snapshots
+            .insert("../outside".into(), make_meta(false));
+        let before = serde_json::to_value(&index).unwrap();
+        assert!(reconcile_from_fs(dir.path(), &mut index).await.is_err());
+        assert_eq!(serde_json::to_value(&index).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn rebuild_rejects_unrepresentable_and_reserved_directory_names() {
+        use std::os::unix::ffi::OsStringExt;
+        for name in [
+            std::ffi::OsString::from_vec(vec![0xff]),
+            ws_ckpt_common::LIVE_CHILD.into(),
+        ] {
+            let dir = tempdir().unwrap();
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            assert!(rebuild_from_fs(dir.path(), PathBuf::from("/ws"))
+                .await
+                .is_err());
+        }
+    }
     #[tokio::test]
     async fn reconcile_rejects_scan_errors_and_prunes_an_absent_head() {
         let dir = tempdir().unwrap();
