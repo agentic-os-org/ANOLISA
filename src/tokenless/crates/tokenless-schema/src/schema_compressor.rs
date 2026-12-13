@@ -480,6 +480,11 @@ impl SchemaCompressor {
         text = WHITESPACE_RE.replace_all(&text, " ").to_string();
         text = text.trim().to_string();
 
+        // Reserving recovery text only makes sense once truncation is needed.
+        if text.chars().count() <= max_len {
+            return text;
+        }
+
         // When stash is attached, reserve room for the retrievable suffix so
         // the final string still fits `max_len`. Fit is checked before any
         // stash call so a too-small `max_len` cannot orphan a stash entry
@@ -494,13 +499,6 @@ impl SchemaCompressor {
         } else {
             max_len
         };
-
-        // If already within limit, return as-is (use char count, not byte length).
-        // No truncation → nothing stashed (markdown stripping's loss is
-        // pre-existing behavior, out of scope for the reversible-truncation path).
-        if text.chars().count() <= effective_max {
-            return text;
-        }
 
         // Truncation will happen. Stash the ORIGINAL desc (verbatim, with
         // markdown) so retrieval yields the unredacted original verbatim.
@@ -528,7 +526,7 @@ impl SchemaCompressor {
         // correct byte offsets even for multi-byte text (CJK, emoji, etc.).
         let min_target = (effective_max as f64 * 0.5) as usize;
         let min_pos = char_index(&text, min_target);
-        let max_pos = char_index(&text, effective_max.min(text.chars().count()));
+        let max_pos = char_index(&text, effective_max);
         let search_range = &text[min_pos..max_pos];
 
         // Look for sentence endings: . 。 ！ ？
