@@ -1915,7 +1915,7 @@ impl StatsRecorder {
             match outcome.as_str() {
                 "hit" => {
                     totals.hits = count as u64;
-                    totals.retrieved_tokens = tokens as u64;
+                    totals.retrieved_tokens = u64::try_from(tokens).unwrap_or(0);
                 }
                 "miss" => totals.misses = count as u64,
                 "error" => totals.errors = count as u64,
@@ -2070,14 +2070,21 @@ impl StatsSummary {
         let mut summary = Self::default();
 
         for record in records {
-            summary.total_records += 1;
-            summary.total_before_chars += record.before_chars;
-            summary.total_after_chars += record.after_chars;
-            summary.total_before_tokens += record.before_tokens;
-            summary.total_after_tokens += record.after_tokens;
+            summary.add_record(record);
         }
 
         summary
+    }
+
+    /// Apply the same saturation rules to overall and per-operation totals.
+    pub(crate) fn add_record(&mut self, record: &StatsRecord) {
+        self.total_records = self.total_records.saturating_add(1);
+        self.total_before_chars = self.total_before_chars.saturating_add(record.before_chars);
+        self.total_after_chars = self.total_after_chars.saturating_add(record.after_chars);
+        self.total_before_tokens = self
+            .total_before_tokens
+            .saturating_add(record.before_tokens);
+        self.total_after_tokens = self.total_after_tokens.saturating_add(record.after_tokens);
     }
 }
 

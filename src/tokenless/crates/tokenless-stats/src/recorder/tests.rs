@@ -1157,6 +1157,18 @@ fn retrieve_events_aggregate_into_totals() {
 }
 
 #[test]
+fn negative_retrieve_token_sum_does_not_wrap() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = StatsRecorder::new(dir.path().join("stats.db")).unwrap();
+    let hash = "c".repeat(24);
+    rec.record_retrieve_event(&hash, "hit", "cli", Some(-1), None, None, None, None)
+        .unwrap();
+    let totals = rec.retrieve_totals().unwrap();
+    assert_eq!(totals.hits, 1);
+    assert_eq!(totals.retrieved_tokens, 0);
+}
+
+#[test]
 fn clear_empties_the_attribution_tables() {
     let dir = tempfile::tempdir().unwrap();
     let rec = StatsRecorder::new(dir.path().join("stats.db")).unwrap();
