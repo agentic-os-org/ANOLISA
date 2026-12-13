@@ -1415,6 +1415,11 @@ fn detects_playwright_browser_find_results_and_guards_false_positives() {
     let upstream_find = "### Result\nFound 2 matches for \"example\":\n\n- link \"Story 1\" [ref=e10]\n----\n- link \"Story 2\" [ref=e11]";
     assert_eq!(detect(upstream_find), ContentType::BrowserSnapshot);
 
+    let crlf_header_blanks = upstream_find
+        .replacen("### Result\n", "### Result\n\r\n", 1)
+        .replacen(":\n\n", ":\n\r\n", 1);
+    assert_eq!(detect(&crlf_header_blanks), ContentType::BrowserSnapshot);
+
     let gap_find = "### Result\nFound 2 matches for \"example\":\n\n- toolbar:\n  ...\n  - link \"Story 1\" [ref=e10]\n----\n- toolbar:\n  ...\n  - link \"Story 2\" [ref=e11]";
     assert_eq!(detect(gap_find), ContentType::BrowserSnapshot);
 

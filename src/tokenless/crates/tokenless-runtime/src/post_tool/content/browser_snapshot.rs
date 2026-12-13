@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 
 use super::MAX_SCAN_LINES;
 use tokenless_compressors::{
-    fold_advance, is_cdt_listing, is_pw_element_line, name_continues, pw_element_ref,
+    fold_advance, is_cdt_listing, is_find_header_blank_line, is_find_summary_line,
+    is_pw_element_line, name_continues, pw_element_ref,
 };
 
 /// Non-empty lines inspected by the ratio fallbacks.
@@ -120,13 +121,13 @@ fn has_wrapped_playwright_snapshot(scan: &str, truncated: bool) -> bool {
 /// Playwright `browser_find` returns unfenced PW-shaped subtrees under a
 /// column-0 `### Result` heading with match blocks separated by `----`.
 fn is_browser_find(scan: &str) -> bool {
-    // Compare raw LF lines without `.lines()` so CRLF `\r` is never silently
-    // accepted here and later rejected by `find::parse`. Require the document to
-    // open with a column-0 `### ` section heading (mirroring `is_playwright`)
-    // so HTML pages or test logs that quote `### Result` stay in their domain.
+    // Compare raw LF lines so only blank header separators can use CRLF
+    // inside the result section. Require the document to open with a column-0
+    // `### ` heading so HTML pages and logs quoting `### Result` stay in their domain.
     let mut checked_head = false;
     let mut in_section = false;
-    let mut skipping_summary = false;
+    let mut in_header = false;
+    let mut saw_summary = false;
     let mut body: Vec<String> = Vec::new();
     let mut total_lines = 0;
     let mut folded = String::new();
@@ -145,18 +146,19 @@ fn is_browser_find(scan: &str) -> bool {
             }
             if line == "### Result" {
                 in_section = true;
-                skipping_summary = true;
+                in_header = true;
             }
             continue;
         }
-        if skipping_summary {
-            if line.trim().is_empty() {
+        if in_header {
+            if is_find_header_blank_line(line) {
                 continue;
             }
-            if line.starts_with("Found ") && line.contains(" match") && line.ends_with(':') {
+            if !saw_summary && is_find_summary_line(line) {
+                saw_summary = true;
                 continue;
             }
-            skipping_summary = false;
+            in_header = false;
         }
         if fold_advance(&mut folded, line) {
             if let Some(prev) = body.last_mut() {

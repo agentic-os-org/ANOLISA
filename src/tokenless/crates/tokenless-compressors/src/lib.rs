@@ -13,8 +13,8 @@ mod terminal_cleanup;
 pub mod vcs;
 
 pub use browser_snapshot::{
-    BrowserSnapshotCompressor, fold_advance, is_cdt_listing, is_pw_element_line, name_continues,
-    pw_element_ref,
+    BrowserSnapshotCompressor, fold_advance, is_cdt_listing, is_find_header_blank_line,
+    is_find_summary_line, is_pw_element_line, name_continues, pw_element_ref,
 };
 pub use build_log::{
     BuildLogCompressor, BuildLogMetrics, BuildLogMode, BuildLogOperation, BuildLogOutcome,

@@ -25,6 +25,22 @@ pub use pw::{fold_advance, is_pw_element_line, name_continues, pw_element_ref};
 
 use tokenless_protocol::estimate_tokens;
 
+/// Recognizes a complete Playwright `browser_find` summary on one LF-stripped line.
+pub fn is_find_summary_line(line: &str) -> bool {
+    line.starts_with("Found ")
+        && line.contains(" match")
+        && line.ends_with(':')
+        && !line.contains(['\r', '\n'])
+}
+
+/// Recognizes a blank separator in a `browser_find` header with its LF removed.
+///
+/// A CRLF blank separator is safe because the prefix preserves it verbatim.
+pub fn is_find_header_blank_line(line: &str) -> bool {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    !line.contains(['\r', '\n']) && line.trim().is_empty()
+}
+
 /// Flattened accessibility-tree node. `reference` holds the Playwright `ref`
 /// and `text` carries Playwright node content.
 #[derive(Clone, PartialEq)]
