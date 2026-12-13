@@ -318,18 +318,15 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn rejects_fifo_context_file() {
+        use nix::sys::stat::Mode;
+        use nix::unistd::mkfifo;
         use std::os::unix::fs::FileTypeExt;
-        use std::process::Command;
 
         let project = tempfile::tempdir().unwrap();
         let ctx_dir = project.path().join(".copilot-shell");
         std::fs::create_dir(&ctx_dir).unwrap();
         let fifo = ctx_dir.join("CONTEXT.md");
-        let status = Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .expect("run mkfifo");
-        assert!(status.success(), "mkfifo failed");
+        mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).expect("mkfifo");
 
         let _keep_open = std::fs::OpenOptions::new()
             .read(true)
@@ -348,8 +345,8 @@ mod tests {
             .await
             .expect_err("FIFO CONTEXT.md must be rejected");
         assert!(
-            err.contains("regular file") || err.contains("CONTEXT.md"),
-            "unexpected error: {err}"
+            err.contains("non-regular file"),
+            "expected non-regular file guard error, got: {err}"
         );
         assert!(std::fs::symlink_metadata(&fifo)
             .unwrap()
