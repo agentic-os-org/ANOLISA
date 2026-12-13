@@ -53,14 +53,14 @@ struct FactAnchors {
 /// Verify that every extracted failure anchor in `original` still exists in `candidate`.
 ///
 /// SGR escape codes are stripped from both inputs first so ANSI cleanup never counts
-/// as dropping diagnostic text. When `original` parses as a JSON object or array,
-/// anchors are extracted from decoded string leaves in both `original` and `candidate`
-/// (parsing `candidate` as JSON or TOON), falling back to raw lines if unparsed.
+/// as dropping diagnostic text. When the original opens as a JSON object or array,
+/// directly or inside one JSON string, anchors come from decoded string leaves
+/// in both inputs (parsing the candidate as JSON or TOON).
 pub(crate) fn verify(original: &str, candidate: &str) -> Result<(), FactViolation> {
     let clean_orig = clean_terminal(original);
     let clean_cand = clean_terminal(candidate);
 
-    let orig_json = parse_json_container(&clean_orig);
+    let orig_json = parse_json_document(&clean_orig);
     let orig = if let Some(value) = orig_json.as_ref() {
         let mut anchors = FactAnchors::default();
         extract_json_strings(value, 0, &mut anchors);
@@ -70,7 +70,7 @@ pub(crate) fn verify(original: &str, candidate: &str) -> Result<(), FactViolatio
     };
 
     let cand = if orig_json.is_some() {
-        let cand_value = parse_json_container(&clean_cand)
+        let cand_value = parse_json_document(&clean_cand)
             .or_else(|| toon_format::decode_default(&clean_cand).ok());
         if let Some(value) = cand_value {
             let mut anchors = FactAnchors::default();
@@ -104,6 +104,14 @@ pub(crate) fn verify(original: &str, candidate: &str) -> Result<(), FactViolatio
         return Err(FactViolation::DiagnosticSignal);
     }
     Ok(())
+}
+
+fn parse_json_document(text: &str) -> Option<Value> {
+    if text.trim_start().starts_with('"') {
+        let inner = serde_json::from_str::<String>(text).ok()?;
+        return parse_json_container(&inner);
+    }
+    parse_json_container(text)
 }
 
 fn parse_json_container(text: &str) -> Option<Value> {
