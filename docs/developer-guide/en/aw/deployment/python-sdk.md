@@ -2,40 +2,39 @@
 
 [中文版](../../../zh/aw/deployment/python-sdk.md)
 
-`anolisa-aw-sdk` provides the framework-free asynchronous Linux client for
-Python 3.11+, including `Instance`, `Task`, `Admission`, `TaskScope`,
-Deployment Descriptor loading, cooperative control, and the language-level
-Source Runtime (`aw_sdk.sources`). Framework-specific integrations ship as
-separate optional wheels (`anolisa-aw-sdk-qwenpaw` and `anolisa-aw-sdk-claude`)
-rather than being bundled into the core wheel. The application retains native
-startup, configuration, permissions and scheduling. Install AW and Providers
-separately and run the Service under the application user. These source-built
-wheels are release candidates; registry publication follows the AW release
-process.
+Use `anolisa-aw-sdk` on Linux with Python 3.11+ when a Python application owns
+startup, configuration, permissions, and scheduling while sharing AW policy and
+lifecycle control. The core wheel includes `Instance`, `Task`, `Admission`,
+`TaskScope`, Deployment Descriptor loading, cooperative control, and the
+framework-free Source Runtime (`aw_sdk.sources`). Framework integrations ship as
+separate optional wheels (`anolisa-aw-sdk-qwenpaw` and `anolisa-aw-sdk-claude`).
+Install AW and Providers separately and run the Service under the application
+user.
 
-Build AW from the same candidate revision as the language packages. Existing
-releases without `aw-sdk/v1` reject connection; cooperative control additionally
-requires `aw-sdk-control/v1`. These source-built packages do not upgrade AW.
+> [!IMPORTANT]
+> Build AW from the same candidate revision as the Python wheels. Earlier AW
+> releases without `aw-sdk/v1` reject connections, and cooperative control also
+> requires `aw-sdk-control/v1`. These wheels do not upgrade AW.
 
-For framework-free declarative instrumentation (`aw_sdk.sources`) — including
-opt-in `replace_input`, `replace_result`, `withhold_result`, strict output
-isolation, bounded stream buffering, and direct semantic callbacks (`task.emit`)
-— see the full 6-package matrix and rules in
+For the full 8-package matrix, `aw_sdk.sources` opt-in rewrites (`replace_input`,
+`replace_result`, `withhold_result`), strict output isolation, bounded stream
+buffering, `snapshot_arg`, and direct `task.emit` callbacks, see
 [Runtime SDK integration](native-sdk.md#framework-free-integration).
-For wrapped tools that take class instances, that guide describes how to
-provide `snapshot_arg` to preserve the checked input through stream iteration.
 
 | Package | Role | Primary import | Descriptor profile |
 | --- | --- | --- | --- |
 | `anolisa-aw-sdk` (core) | Transport, `Instance`/`Task`/`Admission`/`TaskScope`, Descriptor loader, cooperative control, `LanguageSource` | `aw_sdk`, `aw_sdk.sources` | — (`adapter: sdk`) |
 | `anolisa-aw-sdk-claude` (optional) | Resident Claude Agent SDK worker | `aw_sdk_claude` (`ResidentClaude`) | `claude-resident-hooks` |
-| `anolisa-aw-sdk-qwenpaw` (optional) | QwenPaw native plugin & deferred after-only plugin | `aw_sdk_qwenpaw` (`QwenPawPlugin`, `AfterOnlyPlugin`) | `qwenpaw-installed-native-hooks` |
+| `anolisa-aw-sdk-qwenpaw` (optional) | QwenPaw native plugin and deferred after-only plugin | `aw_sdk_qwenpaw` (`QwenPawPlugin`, `AfterOnlyPlugin`) | `qwenpaw-installed-native-hooks` |
 
 ## Zero-adapter Python Agent (`aw_sdk.sources`)
 
-Install only `anolisa-aw-sdk`, configure an `adapter: sdk` target named `app`
-in `aw.yaml`, start `aw service serve --config /absolute/aw.yaml`, and export
-its socket as `AW_SOCKET`:
+1. Install only `anolisa-aw-sdk`.
+2. Add an `adapter: sdk` target named `app` to `aw.yaml`.
+3. Start `aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state`
+   (matching the private state directory in `aw.yaml`) and export its printed
+   semantic socket (`io.sock`) as `AW_SOCKET`.
+4. Instrument your Agent's input and tool methods:
 
 ```python
 import asyncio
@@ -73,14 +72,14 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-For resident Claude Agent SDK workers using `anolisa-aw-sdk-claude`
-(`ResidentClaude.from_config` with `--profile claude-resident-hooks` and
+For resident Claude Agent SDK workers (`anolisa-aw-sdk-claude`,
+`ResidentClaude.from_config`, `--profile claude-resident-hooks`, and
 `aw connect --sdk-pid`), see the [Claude SDK guide](../agents/claude-sdk.md).
 
 ## Install and integrate
 
-Install the core wheel (and only the optional framework adapter wheel your
-application uses) in the application's environment:
+1. Install the core wheel and only the optional framework adapter wheel your
+   application uses:
 
 ```bash
 python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.2.4-py3-none-any.whl
@@ -89,23 +88,27 @@ python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.2.4-py3-none
 python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.2.4-py3-none-any.whl
 ```
 
-The top-level `aw_sdk` import loads no Agent framework and the core wheel ships
-no framework-private adapter sources. `Instance` accepts an
-absolute `endpoint`, configured `target`, native `capabilities`, explicit
-`availability` and an `install(routes)` callback. It also accepts `cwd`,
-`environment`, `config`, `timeout_ms` and `reconnect_ms`. Context defaults to the
-application's directory and environment; use the same directory as the native
-Agent. No binary or policy engine is included in the wheel.
+Importing `aw_sdk` loads no Agent framework, and the core wheel contains no
+binary, policy engine, or framework-private adapter source. For direct
+integration, construct `Instance` with an absolute `endpoint`, configured
+`target`, native `capabilities`, explicit `availability`, and an
+`install(routes)` callback (optional: `cwd`, `environment`, `config`,
+`timeout_ms`, `reconnect_ms`). Match `cwd` to the native Agent's directory.
 
-For QwenPaw, install `anolisa-aw-sdk-qwenpaw` alongside `anolisa-aw-sdk`, copy
-the installed example under
-`share/anolisa-aw-sdk-qwenpaw/examples/qwenpaw/` into a new native plugin
-directory, enable `plugins.aw-sdk`, and set `AW_CONFIG` to the absolute
-deployment configuration path. Legacy `aw_sdk.qwenpaw` imports delegate to
-`aw_sdk_qwenpaw` when installed and report an install hint when absent. Keep
-`qwenpaw app`, the original model, permissions and other
-plugins. The example reads the configuration through AW's authoritative offline
-parser; initialization starts neither AW nor sec-core.
+### QwenPaw plugin setup
+
+1. Install `anolisa-aw-sdk` and `anolisa-aw-sdk-qwenpaw` (legacy `aw_sdk.qwenpaw`
+   forwards to `aw_sdk_qwenpaw` when installed).
+2. Copy `share/anolisa-aw-sdk-qwenpaw/examples/qwenpaw/` into a new native
+   plugin directory, enable `plugins.aw-sdk`, and set `AW_CONFIG` to the
+   absolute path of `aw.yaml`. Keep `qwenpaw app`, your model, permissions, and
+   other plugins unchanged; use only one AW integration per App.
+3. Configure an explicit private `daemon.endpoint` or `daemon.state_dir` in
+   `aw.yaml`. Pass `target` if `aw.yaml` has more than one `qwenpaw` target.
+4. Load the plugin using either offline CLI parsing or a deployment-compiled
+   [Descriptor](native-sdk.md#deployment-descriptor)
+   (`--profile qwenpaw-installed-native-hooks`). Neither path starts AW or
+   `sec-core`:
 
 ```python
 from aw_sdk_qwenpaw import QwenPawPlugin
@@ -113,25 +116,20 @@ from aw_sdk_qwenpaw import QwenPawPlugin
 plugin = QwenPawPlugin.from_config("/absolute/aw.yaml")
 ```
 
-To move configuration parsing into deployment, generate a
-[Descriptor](native-sdk.md#deployment-descriptor) with the
-`qwenpaw-installed-native-hooks` profile and pass its absolute path:
-
 ```python
 plugin = QwenPawPlugin.from_config(
     "/absolute/aw.yaml", descriptor_file="/absolute/aw-qwenpaw.json"
 )
 ```
 
-This path validates the exact configuration bytes without invoking `aw`.
-Descriptor errors fail initialization before native middleware registration.
+   The Descriptor path verifies exact configuration bytes without invoking `aw`;
+   any Descriptor error fails initialization before middleware registration.
 
-The QwenPaw-specific entry also attempts the Adapter's optional plugin-isolation
-path acceleration for verified QwenPaw `2.1.1b3`. It starts no services, preserves
-native isolation and cleanup, and skips acceleration for other versions or an
-unavailable seam. Importing the plugin installs it for subsequent loading;
-plugins loaded earlier keep their original startup cost. An application with an
-early Python startup entry can cover all plugin loading by calling:
+5. Optional startup acceleration for verified QwenPaw `2.1.1b3`: importing the
+   plugin automatically accelerates subsequent plugin isolation paths without
+   starting services. To cover all plugins from process start, call
+   `prepare_runtime()` before QwenPaw loads plugins (safe to call repeatedly;
+   active until process exit; returns `True` if installed):
 
 ```python
 from aw_sdk_qwenpaw import prepare_runtime
@@ -139,79 +137,74 @@ from aw_sdk_qwenpaw import prepare_runtime
 accelerated = prepare_runtime()  # Before QwenPaw starts loading plugins.
 ```
 
-The boolean reports whether acceleration is installed. Repeated calls are safe;
-the patch lasts until process exit. This optional Adapter optimization changes
-neither SDK capability admission nor the later cooperative PID attachment.
-`aw run` uses the same implementation. Disable the AW plugin and remove an
-explicit preparation call, then restart the App to restore the original resolver.
+   To restore the native resolver, disable the AW plugin, remove any explicit
+   `prepare_runtime()` call, and restart the App.
 
-A single `qwenpaw` target is selected automatically; pass `target` for multiple
-targets. Set an explicit private `daemon.endpoint` or `daemon.state_dir`.
-With a `session.start` observer, the first native `on_reply` for each `agent.state.session_id` opens a Scope and reports the start before model dispatch, including for a tool-free reply. With `input.submit`
-enabled, each reply waits for Ready and its Scope before model dispatch. With only
-`tool.before` and/or `tool.after`, model calls can overlap deployment preparation;
-the first tool waits for Ready and fixes the Scope before native execution.
-The internal admission gate does not execute an unconfigured before policy.
-A tool-only reply without tools creates no remote Scope.
+6. After HTTP readiness, prepare `sec-core` through deployment and attach by
+   PID:
 
-After HTTP readiness, prepare sec-core through deployment and run
-`aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID`.
-This cooperative selector needs the installed plugin; it does not inject into an
-arbitrary PID. The configured resident path uses required availability, a default
-5000 ms attachment wait, native before blocking and after result replacement or
-withholding. Native generators, background work and final result publication
-retain the existing resident guard. Keep one AW integration per App.
-Adding `input.submit` to a deployment initially wired without it requires drain
-and restart before reattachment; an in-flight model request cannot be checked
-retroactively. Ordinary policy updates still use the existing idle update gate.
+```bash
+aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID
+```
 
-For explicit public-middleware control, `QwenPawPlugin(instance)` retains the
-existing `Instance` API, optional availability and per-reply Task ownership. Its
-`ready` callback confirms installed routes for the registration and each Scope.
-Use `QwenPawPlugin.from_config` for protected output. Direct public middleware
-cannot guard all native delivery channels and rejects replacement routes.
-An explicitly detached `native_fallback` integration without output protection
-can deliver native content.
+7. Verify that `aw connect` prints `completed`.
 
-With the configured plugin the first attachment wait is bounded. After a missed
-deadline or a disconnect, a request without a policy can still produce text
-when no input gate applies. Its tools return a local refusal. A request that
-already has a policy keeps unrelated tools available and withholds unchecked
-protected results. New requests recover through the background controller.
+### QwenPaw plugin runtime behavior
+
+- **Event boundaries**:
+  - With `session.start` enabled, the first native `on_reply` per
+    `agent.state.session_id` opens a Scope and reports start before model
+    dispatch, including tool-free replies.
+  - With `input.submit` enabled, every reply waits for Ready and its Scope
+    before model dispatch. Adding `input.submit` to a deployment started without
+    it requires draining and restarting the App before reattaching.
+  - With only `tool.before` and/or `tool.after`, model calls can overlap
+    attachment preparation; the first tool waits for Ready and fixes the Scope.
+    Tool-only replies without tools create no remote Scope.
+- **Configured vs. direct middleware**: `QwenPawPlugin.from_config` runs with
+  `required` availability, 5000 ms default attach timeout, native before
+  blocking, and after result replacement or withholding. After a missed deadline
+  or disconnect, a request without a policy can still produce text if no input
+  gate applies, while its tools fail locally; a request that already holds a
+  policy keeps unrelated tools working and withholds unchecked protected
+  results; new requests recover automatically via the background controller.
+  Direct `QwenPawPlugin(instance)` supports optional `native_fallback` and
+  per-reply Tasks, but rejects result replacement routes because public
+  middleware cannot guard all native delivery channels.
 
 ### Attribute native tool threads
 
-Enable the [sec-core session registry](../providers/sec-core.md#bind-linux-tool-sessions)
-and provision a trusted Linux process in the host PID namespace. The shipped
-QwenPaw examples read these variables at plugin construction:
+Enable the
+[sec-core session registry](../providers/sec-core.md#bind-linux-tool-sessions)
+and run the trusted Linux process in the host PID namespace.
+
+> [!IMPORTANT]
+> - `AW_TID_CARRIER_MAP` must point to a writable, initially zeroed
+>   `BPF_F_MMAPABLE` array (1024 entries, 4-byte keys, 16-byte values), or for
+>   userspace inspection `file:/run/aw-agent/threads.bin` (a new zero-filled
+>   16384-byte mode-`0600` file owned by the application). Kernel enforcement
+>   requires a BPF consumer with session policies and fork inheritance.
+> - `TidCarrier` requires lock-free 64-bit atomics from Linux `libatomic.so.1`.
+> - Drain all requests, child Tasks, worker pool jobs, and async tool streams
+>   (via `aclose()`) before closing the carrier or shutting down the plugin.
+>   After a producer crash, drain inherited tasks and replace the shared table
+>   before starting a new producer.
+
+1. Export the map and registry paths before constructing the shipped QwenPaw
+   plugin (this enables `EPERM` translation to
+   `AwError("tid_carrier_policy_denied")`):
 
 ```bash
 export AW_TID_CARRIER_MAP=/sys/fs/bpf/aw/tid_sessions
 export AW_TID_SESSION_REGISTRY=/run/aw-agent/sessions.json
 ```
 
-The pin must refer to a writable, initially zeroed `BPF_F_MMAPABLE` array with
-1024 entries, 4-byte keys and 16-byte values. For userspace inspection, set
-`AW_TID_CARRIER_MAP=file:/run/aw-agent/threads.bin` and provision a new
-zero-filled 16384-byte, mode-`0600` file owned by the application. File
-backing lets two userspace mappings observe the same ABI. Kernel enforcement
-requires a BPF consumer with session policies and fork inheritance.
+   Alternatively, pass `tid_carrier=carrier` directly to `QwenPawPlugin(instance)`,
+   `QwenPawPlugin.from_config(...)`, or `AfterOnlyPlugin(...)`. After-only
+   deployments require an external lifecycle owner to publish the session before
+   tool dispatch.
 
-Alternatively pass `tid_carrier=carrier` to `QwenPawPlugin(instance)`,
-`QwenPawPlugin.from_config(...)` or `AfterOnlyPlugin(...)`. After-only
-deployments need an external lifecycle owner to publish the session before
-tool dispatch. With the lifecycle-owning plugin, concurrent replies for a session
-wait for one start on the current SDK registration. Each dispatch checks the active
-row against the lifecycle Scope's instance ID, binding epoch, target and workspace.
-The plugin records each acknowledged step. After an uncertain callback it checks
-whether that step created a pending or active reservation for this exact Scope and
-binding epoch. A later reply can retry that binding on the same registration.
-With no such receipt the session stays fenced with `tid_carrier_session_step_uncertain`.
-After verification, concurrent replies join the same Scope release. Cancelling one
-waiter preserves the receipt and release operation. A new registration cannot adopt
-the earlier binding.
-
-Direct SDK callers can borrow a writable descriptor:
+2. For direct Python SDK callers borrowing a writable descriptor:
 
 ```python
 from aw_sdk.tid_carrier import SessionSlotResolver, TidCarrier
@@ -226,171 +219,178 @@ finally:
     carrier.close()  # After all tool streams and submitted work have drained.
 ```
 
-The carrier requires lock-free 64-bit atomics from Linux `libatomic.so.1`.
-QwenPaw resolves the active slot before each tool dispatch and wraps the
-effective registered tool body or verified MCP Driver execution leaf, including instance overrides and later decorators, keeping native governance and Driver approval work at Harness identity. A tool can also return
-an awaitable that resolves to a generator. Each synchronous call, coroutine resume, generator pull
-and finalizer restores its previous thread state on return. Native framework
-work between pulls sees zero. Each async stream resumes and finalizes on one
-asyncio Task, so a timeout opened inside the stream can span a yield.
-Closing the public Toolkit iterator or leaving a
-tool or reply closes any remaining inner streams under their captured slots.
-Asynchronous stream cleanup has a 60-second event-loop deadline. If a finalizer
-is still pending, the caller receives `tid_carrier_cleanup_timeout`, subsequent
-dispatch fails with `tid_carrier_cleanup_fenced`, and the mapping and its thread
-rows stay owned until cleanup finishes. Drain the retained work before closing
-the carrier and restarting the worker. The deadline requires a responsive event
-loop. Live TID collisions also prevent tool entry. `translate_eperm=True` converts a tool's `EPERM` into
-`AwError("tid_carrier_policy_denied")`. The environment-configured plugin
-enables this translation.
+#### Thread-attribution guarantees and failure codes
 
-When a running tool step creates a child asyncio Task, `install_executor()`
-captures its session slot. Each step of the child Task runs under that slot without retaining AW ContextVars across suspension points on a shared `contextvars.Context`.
-Jobs the tool or its children submit through `asyncio.to_thread` or
-`run_in_executor` inherit the same slot in the default or an explicit thread pool. Tasks created by
-the Harness keep Harness identity. Independently scheduled callbacks, including
-C-extension callbacks, need their own execution boundary. If the application
-replaces either loop hook, the next installation raises
-`tid_carrier_executor_in_use`. Forked children use kernel task inheritance.
-The Python mapping uses `MADV_DONTFORK` and rejects child-side access.
-The shared table assumes trusted in-process producers. Drain requests, child Tasks and
-worker jobs before plugin shutdown. Explicitly close unfinished async tool streams with
-`aclose()` before event-loop async-generator shutdown. After a producer crash, drain inherited tasks
-and replace its table before starting a new producer.
+- **Session binding receipts**: In the lifecycle-owning plugin, concurrent
+  replies for a session wait for one start on the current SDK registration. Each
+  dispatch verifies the active row against the Scope's instance ID, binding
+  epoch, target, and workspace. After an uncertain callback, the plugin checks
+  whether that step created a pending or active reservation for the exact Scope
+  and binding epoch so a later reply on the same registration can retry; without
+  a receipt, the session stays fenced with `tid_carrier_session_step_uncertain`.
+  Concurrent replies share Scope release; cancelling one waiter keeps the
+  receipt and release intact; a new registration cannot adopt an old binding.
+- **Execution wrapping and streams**: QwenPaw wraps the effective registered
+  tool body or verified MCP Driver execution leaf (including instance overrides
+  and later decorators), keeping native governance and Driver approvals at
+  Harness identity. Every synchronous call, coroutine resume, generator pull,
+  and finalizer restores the previous thread state on return so framework code
+  between pulls sees zero. Each async stream resumes and finalizes on one
+  asyncio Task. Leaving a tool or reply, or closing the public Toolkit iterator,
+  closes remaining inner streams under their captured slots with a 60-second
+  event-loop deadline; on timeout, the caller gets `tid_carrier_cleanup_timeout`,
+  later dispatches fail with `tid_carrier_cleanup_fenced`, and the mapping stays
+  owned until cleanup finishes. Live TID collisions also block tool entry.
+- **Child tasks, executors, and fork**: `install_executor()` propagates the slot
+  to child asyncio Tasks (without leaking AW ContextVars across suspension
+  points on a shared `contextvars.Context`) and to `asyncio.to_thread` /
+  `run_in_executor` jobs, while Harness-created Tasks keep Harness identity.
+  Independently scheduled callbacks (including C-extension callbacks) need their
+  own boundary. If the application replaces either loop hook, installation
+  raises `tid_carrier_executor_in_use`. Forked children inherit attribution in
+  the kernel; Python maps the table with `MADV_DONTFORK` and rejects child-side
+  access.
 
 ## Async lifecycle and availability
 
-Call `await instance.connect()` for one connection attempt, or `instance.start()`
-for one background reconnect loop. `state` and `last_error` expose readiness and
-known failures. `await instance.stop()` stops reconnection;
-`await instance.close()` releases its tasks and registration. Neither call owns
-the native App or shared Service. For direct integrations, obtain a task with
-`await instance.task()`, invoke a native route with
-`await task.invoke_native(hook, payload)`, and close it in `finally` or with
-`async with`. The result is `(code, stdout_bytes, stderr_bytes)`.
+| Call | Purpose |
+| --- | --- |
+| `await instance.connect()` | Runs one connection attempt. |
+| `instance.start()` | Starts one background reconnect loop (`state` and `last_error` report status). |
+| `await instance.stop()` | Stops background reconnection. |
+| `await instance.close()` | Releases owned tasks and registration without stopping the native App or Service. |
+| `await instance.task()` / `await task.invoke_native(hook, payload)` | Opens a Task and invokes a native route, returning `(code, stdout_bytes, stderr_bytes)`. Always close in `finally` or `async with`. |
 
-The explicit modes and policy constraints match the
-[TypeScript SDK](native-sdk.md#availability-and-task-ownership).
-`native_fallback` requires `required: false` on every enabled event applicable to the registered target. Missing or
-lost transport fixes current tasks in fallback after the first bounded check;
-subsequent callbacks return neutral immediately. Recovery applies to new tasks.
-Lifecycle RPCs default to 1000 ms. Callback RPCs allow at least the event budget
-plus 1000 ms transport time; the Service retains the original event deadline. There is no replay of uncertain callbacks or native tools.
-
-`asyncio.CancelledError` remains cancellation. Configuration/protocol errors,
-Provider failures and explicit denials never become transport fallback. Native
-before denial prevents tool entry. Post-processing errors propagate through the
-native task; this public middleware does not implement the resident Coordinator's
-strict streaming-result withholding or managed MCP/credential seams.
-Other middleware that changes inputs after AW is outside the final-input guarantee.
-
-`required` transport loss retires the connection and fails its existing tasks;
-background reconnection continues, and only new tasks use the recovered registration.
-While the Service remains reachable, cancelled or failed callbacks await event
-drain while preserving the original exception. To stop between native steps, call
-`await task.close_event(hook, original_payload)` before continuing with another
-event in the same Task. Finish the Task after native generators have drained.
-
-Native Sources using required availability and the invocation ledger may call
-`await task.watch_scope(probe=..., on_failure=...)` after activation. The SDK
-renews the Service's validity lease during model and tool waits, latches bridge
-failure for the owner, and stops/joins the monitor when the Task closes after
-native drain. The configured QwenPaw plugin uses this common Task capability.
+- **Availability and timeouts**: Modes and policy rules match the
+  [TypeScript SDK](native-sdk.md#availability-and-task-ownership).
+  `native_fallback` requires `required: false` on every enabled event for the
+  target; missing or lost transport fixes active tasks in fallback after one
+  bounded check, and recovery applies to new tasks. `required` transport loss
+  retires the connection and fails existing tasks while background reconnection
+  prepares new tasks. Lifecycle RPCs default to 1000 ms; callback RPCs allow at
+  least the event budget plus 1000 ms transport time. AW never replays uncertain
+  callbacks or tools.
+- **Errors, cancellation, and cleanup**: `asyncio.CancelledError` stays
+  cancellation. Configuration, protocol, and Provider errors plus explicit
+  denials never become transport fallback. Before-denial prevents tool entry;
+  post-processing errors propagate through the native task (public middleware
+  does not include resident Coordinator streaming withholding or managed
+  MCP/credential seams, and middleware that alters inputs after AW is outside
+  the final-input guarantee). While the Service is reachable, failed or
+  cancelled callbacks drain their event before propagating the exception. If
+  native code stops between steps, call
+  `await task.close_event(hook, original_payload)` before another event on the
+  same Task. Close Tasks only after native generators drain.
+- **Scope lease monitor**: Native Sources using `required` availability and the
+  invocation ledger can call `await task.watch_scope(probe=..., on_failure=...)`
+  after activation to renew the Service lease during waits, latch bridge
+  failures, and stop cleanly when the Task closes. The configured QwenPaw plugin
+  uses this capability.
 
 ## Cooperative control
 
-Call `instance.listen(automatic=False)` after installing native callbacks to
-publish an initially detached application, or pass `automatic=True` for automatic
-attachment and CLI control. The QwenPaw plugin defaults to explicit attachment. Start `qwenpaw app` normally,
-select its discovery ID and attach using the linked commands. Set
-`QwenPawPlugin(instance, automatic=True)` to connect and reconnect in the background.
-`application_id` exposes the discovery ID. The commands, request deadlines,
-idle detach and restart rules match [cooperative control](native-sdk.md#cooperative-attach-and-detach).
-Use `await instance.stop()` to withdraw the listener, and `await instance.close()`
-to release application-owned resources.
+1. Install native callbacks first, then call `instance.listen(automatic=False)`
+   to publish an initially detached listener (or `automatic=True` for automatic
+   attachment plus CLI control).
+2. For QwenPaw, `QwenPawPlugin` defaults to explicit attachment; pass
+   `QwenPawPlugin(instance, automatic=True)` to connect and reconnect in the
+   background. Read `application_id` for the discovery ID.
+3. Use `aw instance list`, `aw connect`, and `aw disconnect` following the
+   commands, deadlines, and restart rules in
+   [cooperative control](native-sdk.md#cooperative-attach-and-detach).
+4. Call `await instance.stop()` to withdraw the listener and
+   `await instance.close()` to release resources.
 
 ## Deferred tool-after attachment
 
-The experimental `AfterOnlyPlugin` keeps native `qwenpaw app` startup independent
-of AW and sec-core. Copy `share/anolisa-aw-sdk-qwenpaw/examples/qwenpaw-after/` from the
-installed `anolisa-aw-sdk-qwenpaw` wheel into a new native plugin directory and enable `plugins.aw-after`.
-Set `AW_SOCKET` to the private socket selected by your AW configuration. Use this
-plugin alone for the AW integration; it replaces the optional `aw-sdk` plugin.
-The application retains its native model, permissions and other Hooks.
+Use the experimental `AfterOnlyPlugin` when `qwenpaw app` must start
+independently of AW and `sec-core` and enforce `tool.after` policy only.
 
-Run the native command with the installed plugin. After HTTP readiness, start or
-prewarm sec-core through its existing deployment entrypoint and attach from a
-second terminal, using the actual application PID:
+> [!IMPORTANT]
+> Use `plugins.aw-after` alone (it replaces `plugins.aw-sdk`). This plugin
+> accepts `tool.after` policy only and rejects `input.submit` and configured
+> `tool.before` checks.
+
+1. Copy `share/anolisa-aw-sdk-qwenpaw/examples/qwenpaw-after/` from the
+   installed `anolisa-aw-sdk-qwenpaw` wheel into a new native plugin directory
+   and enable `plugins.aw-after`.
+2. Export `AW_SOCKET` to the private socket selected by your AW configuration,
+   and start `qwenpaw app` normally.
+3. After HTTP readiness, start or prewarm `sec-core` via its deployment
+   entrypoint, then attach from a second terminal using the application PID:
 
 ```bash
 aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID \
   --timeout-ms 10000
 ```
 
-With `--sdk-pid` and a configuration using `daemon.startup: on_demand`, the CLI starts or reuses AW on demand, waits
-for the application to publish its SDK support, and selects one exact PID/start
-identity. Multiple SDK instances in that process require `--sdk-instance` instead.
-The command confirms Ready; it never injects into an arbitrary process or launches
-the Agent. A supplied `--socket` selects an existing service and does not start it.
-The CLI does not start sec-core; its external lifecycle remains deployment-owned.
+   With `daemon.startup: on_demand`, `--sdk-pid` starts or reuses AW, waits for
+   the listener, and confirms Ready for that exact PID/start identity (if the
+   process hosts multiple SDK instances, use `--sdk-instance`). Supplying
+   `--socket` connects only to an existing Service. The CLI never launches the
+   Agent or `sec-core`.
 
-A prompt can enter the model before attachment. The installed result boundary
-waits at the first tool, then opens a Scope, confirms an after-only snapshot and
-reuses the resident invocation ledger, Coordinator withholding and reviewed
-model/event publication. Only `tool.after` policy is accepted; the internal
-`tool.before` observation route supplies correlation without a before policy
-scan. `input.submit` and configured before checks are rejected. No-tool replies
-can finish without AW. The Scope keeps one revision until native work drains.
+4. Verify that `aw connect` prints `completed`.
 
-The plugin uses `required` availability. `attach_timeout_ms` is 5000 by default
-(100–60000); an early tool waits only for the remaining attachment preparation,
-and a timeout refuses dispatch. Scanner errors withhold unchecked output while
-the HTTP process stays alive. Unknown cleanup retains the resident failure fence.
-There is no task fallback or tool replay. `reconnect_ms` defaults to 100 for this
-plugin and controls SDK discovery polling. `cwd` optionally selects the instance
-working directory; each reply passes its native workspace and clean Hook
-environment to the task. `instance.task(cwd=..., environment=...)` also exposes
-these copied per-task contexts for direct Python consumers.
+### Deferred attachment behavior and teardown
 
-To stop, let active work drain, detach the selected SDK instance, and stop AW and
-sec-core through their own deployment lifecycle. Disable only `plugins.aw-after`
-and restart the native App to remove its installed boundary. Disabling the plugin
-removes this additional protection. Existing `aw run` behavior is unchanged.
-Acceptance uses QwenPaw 2.2.2.post1 and AgentScope 2.0.10 with a local model and
-replacement Provider fixture. Run the pinned `after-only-sdk` native suite for
-late attachment, ordinary/replaced results, failed scanning, detached text and
-bounded refusal without attachment. This does not establish a startup cost or
-business latency guarantee; measure the native/installed-plugin difference,
-backend preparation and first-tool residual wait separately.
+- **Lazy Scope admission**: Prompts can enter the model before attachment, and
+  tool-free replies can finish without AW. At the first tool, the boundary waits
+  up to `attach_timeout_ms` (default 5000 ms, range 100–60000) for Ready, opens
+  a Scope with an after-only snapshot, and reuses the resident invocation
+  ledger, Coordinator withholding, and reviewed publication. An internal
+  `tool.before` observation route correlates calls without running a before
+  scan.
+- **Failure semantics**: Availability is fixed to `required`. A timeout refuses
+  tool dispatch; scanner errors withhold unchecked output while keeping the HTTP
+  process alive; uncertain cleanup keeps the resident failure fence. There is no
+  task fallback or tool replay. `reconnect_ms` defaults to 100 ms for discovery
+  polling. Each reply passes its native workspace and clean Hook environment;
+  direct Python callers can also pass `cwd` and `environment` to
+  `instance.task(...)`.
+- **Stop and remove**: Let active work drain, detach the SDK instance, and stop
+  AW and `sec-core` via their own lifecycles. To remove this boundary, disable
+  `plugins.aw-after` and restart `qwenpaw app` (disabling the plugin removes the
+  extra protection; `aw run` is unchanged).
+- **Acceptance baseline**: Verified on QwenPaw `2.2.2.post1` and AgentScope
+  `2.0.10` with the pinned `after-only-sdk` suite. Measure plugin startup delta,
+  backend preparation, and first-tool wait separately in your environment.
 
 ## Verified coverage
 
-The default gate builds and installs a wheel outside the repository, checks
-framework-free imports and runs shared lifecycle, transport and cooperative-control tests. Real App
-acceptance used QwenPaw 2.2.2.post1 / AgentScope 2.0.10 with a controlled model,
-original configuration and a native observer plugin. It checks absent/online
-Service, loss, recovery, explicit AW denial, public native-event records and
-exactly-once shell side effects. Other versions negotiate their capabilities;
-this acceptance result remains specific to the versions tested.
+The default gate builds and installs wheels outside the repository, verifies
+framework-free imports, and runs shared lifecycle, transport, and cooperative
+control tests. Real-App acceptance used QwenPaw `2.2.2.post1` / AgentScope
+`2.0.10` with a controlled model and native observer plugin, verifying absent
+and online Service, loss, recovery, explicit AW denial, public native events,
+and exactly-once shell side effects. Other versions negotiate capabilities and
+need version-specific acceptance.
 
-Native Skill, result/input rewriting, background offload and managed MCP
-combinations require separate acceptance before business rollout. The existing
-required entrypoint and its wider integration are documented in the
-[QwenPaw guide](../agents/qwenpaw.md).
+Native Skill, input/result rewriting, background offload, and managed MCP
+combinations require separate acceptance before rollout. See the
+[QwenPaw guide](../agents/qwenpaw.md) for the full managed entrypoint.
 
 ## Hermes Gateway workers
 
-A dedicated in-process Hermes 0.23.1 Gateway can start its own API and attach to
-AW by PID. Install the matching `anolisa-aw-sdk` wheel in the worker venv. Set
-the `hermes` target's argv to `[/opt/hermes-agent/hermes, chat, --cli]` and
-configure an AW service accessible to the worker's operating user. For a frozen
-deployment, keep the complete official source tree at revision
-`3b421578588243f920886e6fe79a6faa87ea026e` separate from the dependency-only
-venv built with `uv sync --frozen --no-install-project`. AW verifies the source
-contents, executable bits and permissions even when the image omits Git.
+A dedicated in-process Hermes `0.23.1` Gateway can start its own API and attach
+to AW by PID.
 
-Install the plugin into the worker's profile once and compile the descriptor
-from the exact configuration that the controller will use.
+Prerequisites:
+
+- Install the matching `anolisa-aw-sdk` wheel in the worker venv.
+- Set the `hermes` target's `argv` to `[/opt/hermes-agent/hermes, chat, --cli]`
+  and run AW under the worker's Linux user.
+- For a frozen deployment, keep the complete official source tree at revision
+  `3b421578588243f920886e6fe79a6faa87ea026e` separate from the dependency-only
+  venv built with `uv sync --frozen --no-install-project`. AW verifies source
+  contents, executable bits, and permissions even without Git.
+- Before starting Python, use a read-only bytecode-free source tree with
+  `PYTHONDONTWRITEBYTECODE=1`, or set `PYTHONPYCACHEPREFIX` to a new empty
+  mode-`0700` directory owned by the worker user.
+- Disable Gateway profile multiplexing.
+
+1. Install the native plugin into the worker profile once and compile the
+   Descriptor from the exact configuration the controller will use:
 
 ```bash
 umask 077
@@ -400,16 +400,18 @@ aw config descriptor --config /srv/hermes/aw.yaml --agent hermes \
   --profile hermes-installed-native-hooks > /srv/hermes/descriptor.json
 ```
 
-At worker startup, set `HERMES_HOME=/srv/hermes/profile`, keep
-`aw-native-hooks` enabled and put the verified source on the Python import path.
-Before starting Python, use a read-only tree free of bytecode caches and set
-`PYTHONDONTWRITEBYTECODE=1`, or point `PYTHONPYCACHEPREFIX` to a new empty
-directory owned by the worker user with mode `0700`. Disable Gateway
-profile multiplexing. In the Gateway's async entrypoint, initialize the runner
-and session authority, then install the listener before publishing the API.
-Here `shutdown_requested` is the application's shutdown event. Drain active
-turns before closing control. The listener is installed once per worker process.
-To restart it after `close()`, start a new worker.
+2. In the Hermes profile, configure `plugins.hook_callback_timeout`:
+   - If `session.start` is enabled, set `plugins.hook_callback_timeout: 0` before
+     attaching so Hermes `0.23.1` executes each callback on its calling thread
+     and overlapping session starts all reach AW.
+   - For tool-only configs with `tool.before`, set
+     `plugins.hook_callback_timeout` to at least the AW event budget plus 5
+     seconds for cleanup (or `0` for unlimited).
+3. Start the worker with `HERMES_HOME=/srv/hermes/profile`, `aw-native-hooks`
+   enabled, and the verified source on `PYTHONPATH`. In the Gateway's async
+   entrypoint, install the listener before starting the API, and drain active
+   turns before calling `control.close()` (install once per worker process;
+   start a new worker to listen again after `close()`):
 
 ```python
 from aw_sdk.hermes import listen
@@ -425,21 +427,29 @@ finally:
     await control.close()
 ```
 
-From the same OS user, select the PID of the Python process that owns the Gateway loop.
+4. Under the same Linux user, attach to the Python PID running the Gateway loop:
 
 ```bash
 aw connect --config /srv/hermes/aw.yaml --sdk-pid "$WORKER_PID" --timeout-ms 30000
 ```
 
-To enable `session.start`, set `plugins.hook_callback_timeout: 0` in the Hermes profile before attaching the SDK worker. Hermes 0.23.1 then runs each callback on its calling thread, so overlapping session starts can both reach AW.
-The first protected `on_session_start` for each session ID opens the turn’s AW Task in the session workspace and invokes the observer, including on tool-free turns. The SDK worker remembers the ID for the lifetime of the attachment, so rebuilding the prompt after a model switch keeps the original start. With a tool-only policy, the first tool opens the Task, and a tool-free turn opens none. A subscribed `turn.stop` can open the Task at turn completion. A subscribed `session.end` uses the recorded workspace at finalization, even if the first turn was interrupted. A missed attach deadline blocks tool dispatch for that turn. Later turns can
-use a fresh attachment. Once the initial wait expires, unavailable turns reject
-tools without repeating the startup wait. The model can continue replying.
-Release errors stay with the drained Task. Automatic metadata collection
-preserves native argument rewrites when only result checks are configured.
-For tool-only configurations with `tool.before`, set Hermes' `plugins.hook_callback_timeout` to at least the
-AW event budget plus five seconds for cleanup, or to zero for unlimited time.
-This profile supports `observe` and `block` before a tool, and `observe` and
-`replace_result` after it. With `on_error: withhold_result`, a failed result
-check writes `AW result withheld` to the model-bound history. Existing tool
-side effects persist. Generate a new descriptor after changing the configuration.
+5. Verify that `aw connect` returns `completed`.
+
+### Hermes Gateway event behavior
+
+- **Lifecycle events**: The first protected `on_session_start` per session ID
+  opens the turn's AW Task in the session workspace (even on tool-free turns)
+  and is remembered for the attachment lifetime, so prompt rebuilds after a
+  model switch keep the original start. With a tool-only policy, the first tool
+  opens the Task and tool-free turns open none. Subscribed `turn.stop` can open
+  the Task at turn completion; subscribed `session.end` uses the recorded
+  workspace at finalization even if the first turn was interrupted.
+- **Tool hooks and failures**: This profile supports `observe` and `block`
+  before tools, plus `observe` and `replace_result` after tools. A missed attach
+  deadline blocks tool dispatch for that turn; later unavailable turns reject
+  tools immediately without repeating the startup wait while the model can still
+  reply. With `on_error: withhold_result`, a failed result check writes
+  `AW result withheld` to model-bound history (already-executed tool side
+  effects remain). Result-only automatic metadata collection preserves native
+  argument rewrites. Release errors stay on the drained Task. Regenerate the
+  Descriptor after any configuration change.

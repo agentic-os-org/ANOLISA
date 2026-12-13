@@ -2,149 +2,144 @@
 
 [中文版](../../zh/aw/configuration.md)
 
-`aw.yaml` holds Agent entrypoints, Providers and tool rules. Complete [Quickstart](index.md) first; this page reuses `AW_HOME`, `AW_PREFIX` and `AW_QODER`.
+`aw.yaml` declares Agent targets, Providers, and Hook rules.
+Complete [Quickstart](index.md) and [Installation](installation.md) first; the commands below reuse `AW_HOME`, `AW_PREFIX`, `AW_EXTENSION_PREFIX`, and `AW_QODER`.
 
-## Pin application tool functions
+## Choose a policy format and enforcement mode
 
-For an `adapter: sdk` target, declare each custom JSON instrumentation profile
-under `spec.agents.<target>.sdk.profile_files`. Supply an absolute path without
-symlinks and the lowercase SHA-256 of the complete file, including whitespace.
-Keep the regular file at mode `0400` or `0600`, owned by the user running AW,
-and at most 1 MiB. The complete generated bootstrap also has a 1 MiB limit.
-Keep the file available to the CLI and Service for later admissions.
-
-```yaml
-sdk:
-  profile_files:
-    - path: /opt/app/profiles/tools.json
-      sha256: "<output of sha256sum for tools.json>"
-```
-
-Set `origin: custom` in the profile and pin each declared function with
-`code_sha256`. A target accepts up to 16 builtin and custom profiles combined,
-all for one runtime, with distinct IDs and functions. Native framework targets
-retain their own tool hooks. See [SDK deployment](../../../developer-guide/en/aw/deployment/native-sdk.md#custom-function-fingerprints)
-for the fingerprint commands and startup checks.
+| Choice | Option | When to use |
+| --- | --- | --- |
+| Format | **`aw/v1alpha2` short policy** (`--short`) | Recommended for standard policies. Writes capability intent in `aw.yaml` and stores paths in `aw.deployment.json`. |
+| Format | `aw/v1alpha1` full configuration | Needed for custom `match.tools`, custom Provider transports, or per-event steps. |
+| Mode | `enforce` | Block the tool call or withhold output if the check finds a violation or fails. |
+| Mode | `best_effort` | Apply the capability when available; deliver the original value if the check fails. |
 
 ## Choose capabilities
 
-Install the selected Provider first. Set `AW_TEMPLATE_DIR` to its unpacked
-archive's absolute `templates/` directory, then choose a template for `aw config init`.
-
-| Goal | Options | Steps |
-| --- | --- | --- |
-| Launch an Agent | No template | [Installation](installation.md) |
-| Compress tool output | `--template "$AW_TEMPLATE_DIR/tokenless.json"` | [Tokenless](tokenless.md) |
-| Check tool commands | `--template "$AW_TEMPLATE_DIR/sec-core.json"` | [Security](security.md) |
-| Enable both | `--template "$AW_TEMPLATE_DIR/sec-core-tokenless.json"` | [Tokenless](tokenless.md) and [security](security.md) |
-
-For OpenClaw alone, use `tokenless-openclaw.json` or
-`sec-core-tokenless-openclaw.json`. With both Qoder and OpenClaw in one
-configuration, `tokenless.json` rewrites Qoder commands in the same call and
-gives OpenClaw a block-and-retry suggestion. Add sec-core with
-`sec-core-tokenless.json` to scan both Shell tools before execution.
-`sec-core-tokenless-openclaw.json` scans both tools and uses block-and-retry
-for both Agents.
-
-For Provider configuration, use its actual installation prefix in `--prefix`.
-Supply the backend paths, socket and RTK checksum using the `--template-var`
-arguments shown in those guides. `PROVIDERS_DIR` selects the installed Provider
-programs, independently of the AW CLI prefix. `--provider` accepts only `none`
-or `command`. The generator supports Qoder and OpenClaw; see [integration guides](../../../developer-guide/en/aw/native-agents.md) for SDK applications and other Agents.
-
-For a namespaced or relocated data installation, pass `--template-var "CAPABILITIES_DIR=/absolute/path/to/aw/providers"` with the directory containing the Provider manifest subdirectories.
+Install the target Provider first, then set `AW_TEMPLATE_DIR` to the absolute `templates/` directory inside its unpacked archive.
 
 ### Use the Provider capability policy
 
-After installing both Providers and preparing sec-core, add `--short` to the
-combined-template initialization. This opt-in mode writes only capability intent
-to `aw.yaml`; target and Provider locations live in the generated
-`aw.deployment.json` beside it.
+Generate an `aw/v1alpha2` short capability policy that enforces Shell command scanning and compresses supported tool outputs after installing both `sec-core` and `Tokenless` Providers into `$AW_EXTENSION_PREFIX` and preparing `agent-sec-core`.
 
-```bash
-export AW_QODER="$(command -v qodercli)"
-export AW_SEC_CORE_CLI="$(command -v agent-sec-cli)"
-export AW_TOKENLESS_CLI="$(command -v tokenless)"
-export AW_SEC_CORE_SOCKET="/run/agent-sec-core/daemon.sock"
-aw config init --prefix "$AW_PREFIX" \
-  --config "$AW_HOME/aw.yaml" --state-dir "$AW_HOME/state" \
-  --qoder "$AW_QODER" --short \
-  --template "$AW_TEMPLATE_DIR/sec-core-tokenless.json" \
-  --template-var "PROVIDERS_DIR=$AW_PREFIX/libexec/aw/providers" \
-  --template-var "SEC_CORE_CLI=$AW_SEC_CORE_CLI" \
-  --template-var "TOKENLESS_CLI=$AW_TOKENLESS_CLI" \
-  --template-var "SOCKET=$AW_SEC_CORE_SOCKET"
-```
+1. Export the Provider extension prefix and executable paths, then run `aw config init --short` into a dedicated `combined.yaml` (keeping it separate from Quickstart's empty `aw.yaml` so initialization never collides with an existing file). If `aw config init` exits nonzero (for example, `File exists`), stop and resolve the error before continuing.
 
-The resulting user policy is:
+   ```bash
+   export AW_EXTENSION_PREFIX="${AW_EXTENSION_PREFIX:-$HOME/.local/lib/aw/extensions}"
+   export AW_QODER="$(command -v qodercli)"
+   export AW_SEC_CORE_CLI="$(command -v agent-sec-cli)"
+   export AW_TOKENLESS_CLI="$(command -v tokenless)"
+   export AW_SEC_CORE_SOCKET="/run/agent-sec-core/daemon.sock"
+   aw config init --prefix "$AW_EXTENSION_PREFIX" \
+     --config "$AW_HOME/combined.yaml" --state-dir "$AW_HOME/combined-state" \
+     --qoder "$AW_QODER" --short \
+     --template "$AW_TEMPLATE_DIR/sec-core-tokenless.json" \
+     --template-var "PROVIDERS_DIR=$AW_EXTENSION_PREFIX/libexec/aw/providers" \
+     --template-var "SEC_CORE_CLI=$AW_SEC_CORE_CLI" \
+     --template-var "TOKENLESS_CLI=$AW_TOKENLESS_CLI" \
+     --template-var "SOCKET=$AW_SEC_CORE_SOCKET"
+   ```
 
-```yaml
-apiVersion: aw/v1alpha2
-providers:
-  sec-core:
-    shell_scan: enforce
-  tokenless:
-    tool_output_compression: best_effort
-```
+   `aw config init --short` writes capability intent to `$AW_HOME/combined.yaml` and target/Provider bindings to `$AW_HOME/combined.deployment.json` beside it:
 
-Validate, inspect the Qoder-effective policy and launch with the same file:
+   ```yaml
+   apiVersion: aw/v1alpha2
+   providers:
+     sec-core:
+       shell_scan: enforce
+     tokenless:
+       tool_output_compression: best_effort
+   ```
 
-```bash
-aw config validate --config "$AW_HOME/aw.yaml"
-aw config show --config "$AW_HOME/aw.yaml" --agent qoder
-cd "$AW_HOME/workspace"
-aw run --config "$AW_HOME/aw.yaml" --agent qoder
-```
+2. Validate the policy and inspect the effective Qoder Hooks before launching.
 
-This policy scans supported Shell commands with required failure blocking and
-compresses adoptable tool output on a best-effort basis. It does not enable
-Tokenless command rewriting or retry suggestions. Keep `aw.deployment.json`
-private and regenerate it when target or Provider installations change. Use
-`--binding FILE` for a nonstandard binding location. Add an optional `hooks` map to run a local command or a bound Provider operation at a selected event.
+   ```bash
+   aw config validate --config "$AW_HOME/combined.yaml"
+   aw config show --config "$AW_HOME/combined.yaml" --agent qoder
+   ```
 
-For the Qoder SDK `qoder-public-hooks` profile, use `providers.sec-core.tool_output_mask: best_effort`. AW can mask supported success output and [foreground Bash errors](../../../developer-guide/en/aw/deployment/native-sdk.md#configuration-driven-qoder-integration) starting with `Exit code N`. If the Worker clips the diagnostic or the check fails, `best_effort` can deliver the original output. With masking as the only policy, the descriptor selects `native_fallback`. `aw config descriptor` rejects `tool_output_mask: enforce` because this profile cannot withhold a failed result.
+3. Confirm that `aw config validate` prints `configuration valid`, and confirm that `aw config show` lists active `scan_code` and `post_tool` operations with nonempty `provider_versions` (not an empty `hooks: []`).
 
-For an SDK application with the separately installed [Ask Provider](../../../../providers/ask/README.md)
-and an approval callback, set `providers.ask.shell_approval: enforce` in the
-short policy to request confirmation on each mapped shell call. Remove the
-`ask` entry to disable it. [Apply the change between sessions](../../../developer-guide/en/aw/deployment/policy-updates.md).
+4. Launch Qoder with the verified policy, and stop its service with the same config when finished.
+
+   ```bash
+   cd "$AW_HOME/workspace"
+   aw run --config "$AW_HOME/combined.yaml" --agent qoder
+   aw service stop --config "$AW_HOME/combined.yaml"
+   ```
+
+This short policy enforces Shell scanning (blocking on violations or check failures) and compresses supported tool outputs on a best-effort basis; it does not enable Tokenless command rewriting or retry suggestions.
+Keep `combined.deployment.json` private and regenerate it when target or Provider paths change. Pass `--binding FILE` to use a nonstandard binding path. You can also add an optional `hooks` map in `combined.yaml` to run a local command or a bound Provider operation on a specific event.
+
+Additional short-policy capabilities:
+
+- **Qoder SDK `qoder-public-hooks` output masking**: Set `providers.sec-core.tool_output_mask: best_effort`. AW masks supported success output and [foreground Bash errors](../../../developer-guide/en/aw/deployment/native-sdk.md#configuration-driven-qoder-integration) starting with `Exit code N`. If the Worker clips diagnostics or a check fails, `best_effort` can pass the original output. When masking is the only policy, the descriptor selects `native_fallback`; `aw config descriptor` rejects `tool_output_mask: enforce` because this profile cannot withhold failed results.
+- **Per-call shell approval with Ask**: After installing the [Ask Provider](../../../../providers/ask/README.md) and registering an approval callback, set `providers.ask.shell_approval: enforce`. Remove the `ask` entry to disable it and [apply the update between sessions](../../../developer-guide/en/aw/deployment/policy-updates.md).
+
+### Use explicit `aw/v1alpha1` templates
+
+If you need explicit `aw/v1alpha1` steps instead of `--short`, omit `--short` and select a template:
+
+| Goal | `aw config init` option | Guide |
+| --- | --- | --- |
+| Launch an Agent (empty policy) | No template | [Installation](installation.md) |
+| Compress tool output | `--template "$AW_TEMPLATE_DIR/tokenless.json"` | [Tokenless](tokenless.md) |
+| Check tool commands | `--template "$AW_TEMPLATE_DIR/sec-core.json"` | [Security](security.md) |
+| Enable both | `--template "$AW_TEMPLATE_DIR/sec-core-tokenless.json"` | [Tokenless](tokenless.md) · [Security](security.md) |
+
+Template behavior for Qoder and OpenClaw:
+
+- **OpenClaw only**: Use `tokenless-openclaw.json` or `sec-core-tokenless-openclaw.json`.
+- **Qoder + OpenClaw (`tokenless.json`)**: Rewrites Qoder commands in place and gives OpenClaw a block-and-retry suggestion.
+- **Qoder + OpenClaw (`sec-core-tokenless.json`)**: Scans both Shell tools before execution while keeping the per-Agent Tokenless behavior above.
+- **Qoder + OpenClaw (`sec-core-tokenless-openclaw.json`)**: Scans both Shell tools and uses block-and-retry for both Agents.
+
+Pass `--prefix` with the Provider installation prefix and supply backend paths, sockets, and checksums via `--template-var`.
+`PROVIDERS_DIR` selects installed Provider binaries independently of the AW CLI prefix. For namespaced or relocated data installs, also pass `--template-var "CAPABILITIES_DIR=/absolute/path/to/aw/providers"`.
+`--provider` accepts only `none` or `command`. The generator supports Qoder and OpenClaw; see [integration guides](../../../developer-guide/en/aw/native-agents.md) for SDK applications and other Agents.
 
 ## Edit configuration
 
-Exit Agents using this configuration, then stop the service and make a backup.
+> [!WARNING]
+> Exit every Agent using `$AW_HOME/aw.yaml` and stop the local service before editing. AW does not expand shell variables such as `$HOME` in YAML; write real absolute paths. Keep `aw.yaml` and its parent directory owned by your user and non-writable by others.
 
-```bash
-aw service stop --config "$AW_HOME/aw.yaml"
-cp "$AW_HOME/aw.yaml" "$AW_HOME/aw.yaml.bak"
-aw config show --config "$AW_HOME/aw.yaml"
-```
+1. Stop the service, back up the current file, and inspect the active configuration.
 
-Edit the YAML directly. Use actual absolute paths; AW does not expand variables such as `$HOME`. Keep the file and parent directory owned by the current user and protected from other writers. `show` includes private configuration values; check before sharing.
+   ```bash
+   aw service stop --config "$AW_HOME/aw.yaml"
+   cp "$AW_HOME/aw.yaml" "$AW_HOME/aw.yaml.bak"
+   aw config show --config "$AW_HOME/aw.yaml"
+   ```
 
-Validate and restart after editing.
+   `aw config show` prints private configuration values; review output before sharing it.
 
-```bash
-aw config validate --config "$AW_HOME/aw.yaml"
-cd "$AW_HOME/workspace"
-aw run --config "$AW_HOME/aw.yaml" --agent qoder
-```
+2. Edit `$AW_HOME/aw.yaml`.
+3. Validate the updated file and restart your Agent.
 
-Validation should print `configuration valid`, and launch should open Qoder. Confirm the rule with an actual tool call. To roll back, exit the Agent, stop the service, restore the `.bak` file and restart.
+   ```bash
+   aw config validate --config "$AW_HOME/aw.yaml"
+   cd "$AW_HOME/workspace"
+   aw run --config "$AW_HOME/aw.yaml" --agent qoder
+   ```
+
+4. Confirm that validation prints `configuration valid` and verify the rule with a real tool call.
+5. To roll back, exit the Agent, stop the service, restore `$AW_HOME/aw.yaml.bak` over `$AW_HOME/aw.yaml`, and relaunch.
 
 ## Select tools for a Hook step
 
-Add `match` to an existing step in `tool.before.steps` or `tool.after.steps`. For example, a configuration declaring both Qoder and OpenClaw can select their Shell tools.
+Add `match` to a step in `tool.before.steps` or `tool.after.steps` to narrow which tools run that step. For example, to target Shell tools across both Qoder and OpenClaw:
 
 ```yaml
 match:
   tools: ["native:qoder:Bash", "native:openclaw:exec"]
 ```
 
-Both event and step selectors must match. Omitting `match` selects all tools. Native names are case-sensitive; scanning another tool also requires its Provider [input mapping](../../../developer-guide/en/aw/providers/sec-core.md#configure-a-provider). See the [configuration reference](../../../developer-guide/en/aw/configuration.md) for selector syntax.
+Both event-level and step-level `match` selectors must succeed. Omitting `match` selects all tools.
+Native tool names are case-sensitive; scanning an additional tool also requires a matching [Provider input mapping](../../../developer-guide/en/aw/providers/sec-core.md#configure-a-provider). See the [configuration reference](../../../developer-guide/en/aw/configuration.md) for full selector syntax.
 
 ## Select targets for a Hook
 
-When one file declares both `qoder` and `qwenpaw` in `spec.agents`, add this event under `spec.events` to enable session-start observation only for `qoder`:
+When `spec.agents` declares multiple targets (such as `qoder` and `qwenpaw`), restrict an event with `match.agents`:
 
 ```yaml
 session.start:
@@ -153,7 +148,7 @@ session.start:
   steps: []
 ```
 
-For a shared QwenPaw, Qoder SDK, Pi, DeepSeek Harness, Codex and Hermes policy, omit the target selector. The following step under `spec.events` calls the `record` operation of a Provider named `audit` at each adapter’s [session boundary](capabilities.md). The same file can also define `tool.after`.
+To share an event across QwenPaw, Qoder SDK, Pi, DeepSeek Harness, Codex, and Hermes, omit `match.agents`. This step calls the `record` operation of a Provider named `audit` at each Adapter's [session boundary](capabilities.md):
 
 ```yaml
 session.start:
@@ -168,7 +163,7 @@ session.start:
 
 ## Choose an Agent
 
-`--agent` selects a target name in `spec.agents`. Qoder starts in the current working directory; arguments after `--` pass to the native program.
+`--agent` selects a target name declared in `spec.agents`. Arguments after `--` pass directly to the native Agent executable:
 
 ```bash
 aw run --config "$AW_HOME/aw.yaml" --agent qoder -- -p 'Read the current directory with a tool.'
@@ -176,68 +171,82 @@ aw run --config "$AW_HOME/aw.yaml" --agent qoder -- -p 'Read the current directo
 
 ### OpenClaw
 
-Use OpenClaw with an initialized profile; 2026.9.6 is the verified baseline. Other releases must provide the same native plugin interfaces. Stop the Gateway using that profile, then replace these placeholders with absolute paths to the existing installation and configuration.
+Prerequisites: initialized OpenClaw profile (verified baseline: `2026.9.6`; other versions must provide the same native plugin interface). Stop any running Gateway using that profile before starting AW.
 
-```bash
-export AW_NODE=/absolute/path/to/node
-export AW_OPENCLAW=/absolute/path/to/openclaw.mjs
-export AW_OPENCLAW_CONFIG=/absolute/path/to/openclaw.json
-export AW_OPENCLAW_STATE=/absolute/path/to/openclaw-state
-aw config init --prefix "$AW_PREFIX" \
-  --config "$AW_HOME/openclaw.yaml" --state-dir "$AW_HOME/openclaw-aw-state" \
-  --node "$AW_NODE" --openclaw "$AW_OPENCLAW"
-aw run --config "$AW_HOME/openclaw.yaml" --agent openclaw \
-  --native-settings "$AW_OPENCLAW_CONFIG" --native-state-dir "$AW_OPENCLAW_STATE"
-```
+1. Set absolute paths to your Node binary, OpenClaw entry script, config, and state directory, then initialize and launch.
 
-Wait for `AW openclaw native hooks ready`, then use a client connected to that Gateway. `agent --local` bypasses it. Select the corresponding template above to enable security or compression.
+   ```bash
+   export AW_NODE=/absolute/path/to/node
+   export AW_OPENCLAW=/absolute/path/to/openclaw.mjs
+   export AW_OPENCLAW_CONFIG=/absolute/path/to/openclaw.json
+   export AW_OPENCLAW_STATE=/absolute/path/to/openclaw-state
+   aw config init --prefix "$AW_PREFIX" \
+     --config "$AW_HOME/openclaw.yaml" --state-dir "$AW_HOME/openclaw-aw-state" \
+     --node "$AW_NODE" --openclaw "$AW_OPENCLAW"
+   aw run --config "$AW_HOME/openclaw.yaml" --agent openclaw \
+     --native-settings "$AW_OPENCLAW_CONFIG" --native-state-dir "$AW_OPENCLAW_STATE"
+   ```
+
+2. Wait for `AW openclaw native hooks ready`, then connect a client to that Gateway (`agent --local` bypasses the Gateway).
+
+Add one of the OpenClaw templates from [Choose capabilities](#choose-capabilities) to enable security or compression.
 
 ### QwenPaw
 
-Use the existing initialized `QWENPAW_WORKING_DIR` with an App/API target from
-the [QwenPaw integration guide](../../../developer-guide/en/aw/agents/qwenpaw.md).
-Each AW launch installs a separate temporary plugin and preserves existing
-plugin names and settings. QwenPaw keeps ownership of `config.json`, plugin
-configuration and dynamic MCP updates. Select covered tools explicitly; native
-permissions continue to apply to tools outside those selectors.
+Configure an App/API target using your initialized `QWENPAW_WORKING_DIR` following the [QwenPaw integration guide](../../../developer-guide/en/aw/agents/qwenpaw.md).
+Each AW launch installs an isolated temporary plugin while preserving existing plugin settings, `config.json`, and dynamic MCP updates. Native permissions still apply to unselected tools.
 
 ### DeepSeek Harness
 
-Use the [headless DSH integration guide](../../../developer-guide/en/aw/agents/deepseek-harness.md)
-for the verified version, `aw run` command and sec-core tool policy.
+Follow the [headless DSH integration guide](../../../developer-guide/en/aw/agents/deepseek-harness.md) for verified versions, `aw run` commands, and `sec-core` policies.
+
+## Pin application tool functions
+
+For an `adapter: sdk` target, list custom JSON instrumentation profiles under `spec.agents.<target>.sdk.profile_files`.
+
+Requirements for each profile file:
+- Absolute path with no symlinks, owned by the user running AW, mode `0400` or `0600`, size `<= 1 MiB` (the complete generated bootstrap is also capped at `1 MiB`).
+- Lowercase SHA-256 of the complete file (including whitespace).
+- File remains readable by both CLI and Service for later admissions.
+
+```yaml
+sdk:
+  profile_files:
+    - path: /opt/app/profiles/tools.json
+      sha256: "<output of sha256sum for tools.json>"
+```
+
+Inside the profile, set `origin: custom` and pin each function with `code_sha256`.
+One target accepts up to 16 builtin and custom profiles combined (all sharing one runtime, with unique IDs and functions). Native framework targets keep their own tool hooks. See [SDK deployment](../../../developer-guide/en/aw/deployment/native-sdk.md#custom-function-fingerprints) for fingerprint commands and startup checks.
 
 ## Custom rules and service deployment
 
-Custom rules can read tool events and return a JSON boolean; see the [Hook tutorial](../../../developer-guide/en/aw/providers/hooks.md).
-Application deployers configure resident [policy updates](../../../developer-guide/en/aw/deployment/policy-updates.md), [external process attachment](../../../developer-guide/en/aw/deployment/process-attach.md), and [shutdown and concurrency](../../../developer-guide/en/aw/deployment/lifecycle.md).
+- Custom rules can read tool events and return a JSON boolean; see the [Hook tutorial](../../../developer-guide/en/aw/providers/hooks.md).
+- For resident services, see [Policy updates](../../../developer-guide/en/aw/deployment/policy-updates.md), [External process attachment](../../../developer-guide/en/aw/deployment/process-attach.md), and [Shutdown and concurrency](../../../developer-guide/en/aw/deployment/lifecycle.md).
 
 ## Record native configuration sources
 
-For applications integrating the shared native-loader API, AW can record source
-references alongside its policy. Keep native configuration in its original
-files. The built-in `aw run` Adapters still select sources through their existing
-options; a source declaration alone does not change loading or activate coverage.
+Applications using the shared native-loader API can record native configuration references beside AW policy without moving the original files.
+Built-in `aw run` Adapters still select native sources through their existing CLI flags; declaring a reference alone does not load it or activate coverage.
 
-With the existing private `AW_HOME` and `qoder` target from installation, record
-an already selected native project source:
+1. Write a private mode `600` source definition, register it for `qoder`, and inspect recorded sources.
 
-```bash
-cat > "$AW_HOME/native-source.json" <<'JSON'
-{"id":"project","kind":"file","scope":"project","reference":"./native.yaml"}
-JSON
-chmod 600 "$AW_HOME/native-source.json"
-aw config add-native-source --config "$AW_HOME/aw.yaml" --agent qoder \
-  --definition "$AW_HOME/native-source.json"
-aw config native-sources --config "$AW_HOME/aw.yaml" --agent qoder
-```
+   ```bash
+   cat > "$AW_HOME/native-source.json" <<'JSON'
+   {"id":"project","kind":"file","scope":"project","reference":"./native.yaml"}
+   JSON
+   chmod 600 "$AW_HOME/native-source.json"
+   aw config add-native-source --config "$AW_HOME/aw.yaml" --agent qoder \
+     --definition "$AW_HOME/native-source.json"
+   aw config native-sources --config "$AW_HOME/aw.yaml" --agent qoder
+   ```
 
-Expect `declared_not_loaded` / `not_admitted` and the source's index and category.
-No native contents or credentials are printed. The Adapter owns relative-path
-resolution and actual source precedence. To remove the reference, run:
+2. Confirm that `aw config native-sources` prints `declared_not_loaded` / `not_admitted` with the source index and category (no native contents or credentials appear).
 
-```bash
-aw config remove-native-source --config "$AW_HOME/aw.yaml" --agent qoder --id project
-```
+3. Remove the reference without deleting the original native file when finished.
 
-The original native file is retained. See the [editor and loader reference](../../../developer-guide/en/aw/reference/configuration-editor.md#native-source-references)
-for source fields, atomic editing, load/admission states and current integration scope.
+   ```bash
+   aw config remove-native-source --config "$AW_HOME/aw.yaml" --agent qoder --id project
+   ```
+
+See the [editor and loader reference](../../../developer-guide/en/aw/reference/configuration-editor.md#native-source-references) for source fields, atomic editing, and admission states.

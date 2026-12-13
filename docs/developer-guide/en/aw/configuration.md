@@ -2,27 +2,22 @@
 
 [中文版](../../zh/aw/configuration.md)
 
-This reference describes the fields accepted by the current configuration
-validator. For a starter file, current availability and the intended Agent
-workflow, begin with the [user guide](../../../user-guide/en/aw/index.md).
+This reference defines the `aw/v1alpha2` short policy, `aw/v1alpha1` full configuration schema, Adapter-specific extensions, and admission rules enforced by `aw config validate` and runtime startup.
+For starter recipes, begin with the [user guide](../../../user-guide/en/aw/index.md); for verified framework baselines, see [native Agents](native-agents.md).
 
-The [bundled schema](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/configuration-v1alpha1.schema.json)
-defines the public shape. Rust validation also checks references and relationships
-between fields. The local Host performs Provider discovery and admission; the
-selected Adapter performs its native preparation checks before binding. Framework
-versions are recorded as runtime metadata. `aw config validate` checks the schema,
-references and capability combinations without requiring installed frameworks.
-`aw run` checks the installed entrypoint and its native registration contract;
-Plugin and SDK bridges require readiness receipts. SDK factories and callbacks
-check their required interfaces and protocol fields. Qoder CLI uses native command
-Hooks without a startup receipt.
-See [verified combinations](native-agents.md) for the native test baselines.
-For a working four-framework example, start with the [integration walkthrough](integration.md).
+## Choose a configuration format
+
+| Format | Files | Best for | Schema |
+| --- | --- | --- | --- |
+| **`aw/v1alpha2` short policy** | `aw.yaml` + sibling `aw.deployment.json` | Standard capability intent (`enforce` / `best_effort`) and custom `hooks` without repeating paths | `aw.yaml`: [configuration-v1alpha2.schema.json](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/configuration-v1alpha2.schema.json) · `aw.deployment.json`: [deployment-v1alpha1.schema.json](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/deployment-v1alpha1.schema.json) |
+| **`aw/v1alpha1` full configuration** | Single `aw.yaml` (`kind: AWConfiguration`) | Full control over `spec.daemon`, `spec.agents`, `spec.providers`, and `spec.events` | [configuration-v1alpha1.schema.json](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/configuration-v1alpha1.schema.json) |
+
+`aw config validate` checks schema, cross-references, and capability combinations offline without installed frameworks.
+`aw run` checks installed entrypoints and registration contracts; plugin and SDK bridges also verify readiness receipts (Qoder CLI uses native command Hooks without a startup receipt).
 
 ## Short capability policy (opt-in)
 
-Use `aw config init --short` to create an `aw/v1alpha2` user policy and its
-separate deployment binding. Select the capabilities to enable in the user-owned file.
+Generate an `aw/v1alpha2` policy and its sibling deployment binding with `aw config init --short`:
 
 ```yaml
 apiVersion: aw/v1alpha2
@@ -33,79 +28,8 @@ providers:
     tool_output_compression: best_effort
 ```
 
-
-
-Select capabilities by their installed Provider ID. An empty `providers: {}` map
-enables no capabilities. The optional `hooks` map appends local commands or
-bound Provider operations at the named event. For example:
-
-```yaml
-hooks:
-  tool.before:
-    - id: local-guard
-      command: ["/etc/aw/hooks/check"]
-      tools: ["shell"]
-      mode: enforce
-```
-
-The generated binding defaults to the policy filename with the extension
-replaced by `.deployment.json`, such as `aw.deployment.json` beside `aw.yaml`.
-Use `--binding FILE` when a deployment stores it elsewhere. The binding schema is
-[aw-deployment/v1alpha1](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/deployment-v1alpha1.schema.json),
-with these fields:
-
-| Field | Contract |
-| --- | --- |
-| `configuration` | Complete bound `aw/v1alpha1` configuration containing target argv, Provider transports and backend locations; its `spec.events` must be empty |
-| `capabilities.<provider>` | Snapshot of the installed Provider capability manifest |
-| `targets.<id>.shell_tools` | Application- or entrypoint-bound `{native_name, provider_name, input_pointer}` list; accepted only by Adapters that explicitly permit target mappings, currently AgentScope, Codex and generic `sdk` |
-
-The Adapter catalog supplies default Shell mappings and authorized result slots.
-The same declarations drive native selectors, Provider command extraction and
-native result projection. AgentScope applications bind their actual Toolkit
-Shell tool once. Codex deployments select string `/command` or cooperative `/cmd`
-through the target binding; command arrays and `apply_patch` are not silently
-classified as Shell commands.
-
-For a generic SDK target, bind the name passed to the two tool callbacks.
-For example, a tool named `run_shell` with input `{"command":"pwd"}` uses
-`{native_name: run_shell, provider_name: run_shell, input_pointer: /command}`.
-The current target-bound dialects pass that name unchanged to the Provider.
-Several targets can share an Adapter and bind different Shell tools.
-A LanguageSource using output compression must opt into result replacement
-(`replace_result=True` in Python or `replaceResult: true` in JavaScript).
-A ProfileSource must declare that effect on its tool-after seam.
-
-Provider packages install `capabilities.json` under `share/aw/providers/<provider>/`.
-Each manifest declares allowed modes, a tool class, event-operation bindings and
-private configuration. Initialization snapshots the manifest for offline compilation.
-A `tool.after` binding can declare `optional_tool_input: true` if it accepts
-tool identity and output without the full arguments. When every consumer opts in
-and there is no before or permission step, Hermes, Pi, DeepSeek Harness and Qoder SDK
-replace argument projections above 256 KiB with `{"aw_input_omitted":true}`.
-The native tool receives the original arguments. Refresh the deployment snapshot
-to adopt a changed Provider manifest.
-Shell mappings substitute `$shell_tools` and `$input_pointer` in the Provider template.
-A local Shell hook selects tools by name. Targets may use different argument
-paths for the same name unless a shared Provider template needs a single path.
-
-Each manifest binding ID is local to its capability. The compiler normally
-emits `provider.capability.binding` as the step ID. It uses a digest for ambiguous
-or long names and for steps split across target groups.
-Use `aw config show --agent TARGET` to look up the effective IDs.
-
-Shell scanning binds only `tool.before` to `scan_code`. Masking binds only
-`tool.after` to `scan_tool_output`. Compression accepts only `best_effort` and
-binds `tool.after` to `post_tool`. An event with an enforced step is required.
-A policy containing only optional steps selects native fallback. A failed optional
-replacement delivers the original result and reports the fault. An enforced
-replacement withholds unchecked results. The single result replacement always
-runs last. Among the other steps, enforced Provider steps precede enforced
-custom steps and optional steps. Conflicting replacement claims fail validation.
-
-Add local commands and operations from a bound Provider in the same policy.
-This example runs a blocking command for the target’s shell tools and records reads
-through the deployment’s `metrics` Provider.
+- Reference installed Providers by ID (`providers: {}` enables no Provider capabilities).
+- Optionally add `hooks` to run local boolean commands (absolute path) or bound Provider operations on named events (`tools: ["*"]` matches all tools):
 
 ```yaml
 hooks:
@@ -125,336 +49,154 @@ hooks:
       mode: best_effort
 ```
 
-A local command uses the AW boolean hook protocol. Its executable must be an
-absolute path. Use `tools: ["*"]` for all tools. A native user hook may rewrite
-arguments on an ungoverned tool. A selected enforced pre-tool check protects the
-arguments through dispatch. The Host records an optional Provider’s failed
-discovery and omits its routes for that task.
+### Deployment binding (`aw.deployment.json`)
 
-`aw config validate` validates the user document without a binding. When the
-default or explicit binding is present, it also validates expansion and reports
-`policy_source_sha256`, `policy_mapping_sha256`, `provider_versions` and the
-`config_revision` of the effective JSON. `aw config show --agent TARGET` reports
-the target's projected Hook requirements and effective revision. Descriptor and
-service revisions use the expanded bytes; the original policy digest remains
-separate. Legacy documents retain their original raw-byte revision.
-
-## Document fields
-
-The only accepted envelope is `apiVersion: aw/v1alpha1`,
-`kind: AWConfiguration`, `metadata: {name: ...}` and `spec: {...}`.
-The earlier flat `api_version`/`name` design draft is not accepted or migrated.
-`status`, installed bindings, revisions and capabilities are not user input.
-All fields below are inside `spec` unless stated otherwise.
+By default, AW loads the sibling `<policy-stem>.deployment.json` (override with `--binding FILE`):
 
 | Field | Contract |
 | --- | --- |
-| `metadata.name` (outside `spec`) | Configuration identity; 1 to 128 ASCII letters, digits, `.`, `_` or `-` |
-| `daemon.startup` | `on_demand` starts or reuses the matching service; `external` requires an existing service; validation starts neither |
-| `daemon.endpoint`, `daemon.state_dir` | Required nonempty strings; `auto` selects a private configuration-specific location; explicit paths must be absolute and agree on `aw.sock` |
-| `execution.guarantee` | Only `native_hook`; no OS, final or protected guarantee |
-| `execution.explicit_hooks` | The short-policy compiler sets this to `true` to subscribe only to configured Hooks. An empty policy installs no default tool observers. Omitting this field preserves the Adapter’s default observations. |
-| `execution.default_event_budget_ms` | Required positive shared event budget, not a fresh budget for each step |
-| `audit.enabled`, `audit.payload` | This revision requires `true` and `metadata_only`; the service persists execution metadata |
-| `agents.<id>.adapter` | `qwenpaw`, `qoder`, `qoder-sdk`, `openclaw`, `deepseek-harness`, `hermes`, `pi`, `claude-sdk`, `codex`, `agentscope` or `sdk`; recognition is not runtime certification |
-| `agents.<id>.shutdown_grace_ms` | External-signal shutdown grace, 1..120000 ms, default 2000; see [lifecycle](deployment/lifecycle.md) |
-| `daemon.limits` | Resident service concurrency limits; see [capacity settings](deployment/lifecycle.md#concurrent-service-budgets) |
-| `agents.<id>.argv` | Nonempty executable/argument array; first element must be nonempty; no implicit shell or interpolation |
-| `agents.<id>.qoder.sequential` | Optional boolean for `adapter: qoder`; marks generated native groups as sequential; false does not override other matching groups |
-| `providers.<id>.protocol` | Defaults to invoke-only `aw-hook/v1alpha1`; explicit `aw-provider/v1alpha2` retains structured messages, `native-hook/v1alpha1` retains native callback bytes |
-| `providers.<id>.transport` | `{type: stdio, location: agent, argv: [...]}`; runs a one-shot process in the bound Agent context |
-| `providers.<id>.timeout_ms` | Positive per-invocation ceiling; runtime must also cap it by the event's remaining budget |
-| `providers.<id>.max_output_bytes` | Positive stdout ceiling enforced by the command executor |
-| `providers.<id>.config` | Required opaque JSON object for structured Providers; native Hooks require an empty object; boolean Hooks omit it or use an empty object |
-| `events.<name>.enabled` | Required boolean for a declared event; omitted events are disabled |
-| `events.<name>.required` | Defaults to `false`; a disabled event cannot be required |
-| `events.<name>.budget_ms` | Optional positive override of the default event budget |
-| `events.<name>.approval_timeout_ms` | Human wait on `tool.before` or `permission.request`, 100–300000 ms, default 60000 ms |
-| `events.<name>.steps` | Required ordered array; an empty array invokes no Provider |
-| `events.<name>.match.agents`, `steps[].match.agents` | Optional nonempty list of distinct target names declared in `spec.agents`. Omit to select every target at that level. |
-| `events.tool.before.match.tools`, `events.tool.after.match.tools` | Optional nonempty selector array; omitted means all native tools; `['*']` cannot be mixed with exact selectors |
-| `events.tool.before.guard` | Parsed and checked as a `security.violation` reference; currently rejected by runtime admission, so omit it from configurations |
-| `steps[].id`, `steps[].enabled` | ID unique within its event; enabled defaults to `true` |
-| `steps[].provider` | Declared Provider ID whose protocol must match the step form |
-| `steps[].match.tools` | Optional tool selector array for a tool-before/after step; intersects the event selector; omitted means all tools |
-| `steps[].operation` | Defaults to `invoke` for boolean Hooks (the only supported value); structured Providers require an explicit operation checked against discovery |
-| `steps[].native` | Empty object selecting native callback execution; mutually exclusive with `operation` and `effects` |
-| `steps[].effects` | Required nonempty unique list; all requested on a boolean match, an admitted upper bound for structured Providers; omit for native steps |
-| `steps[].reason_code` | Optional match reason for boolean Hooks only; 1–128 ASCII letters, digits, `.`, `_` or `-` |
-| `steps[].on_error` | `report`, `block` or `withhold_result`, constrained by event timing |
+| `configuration` | Complete `aw/v1alpha1` config with target argv, Provider transports, and backend paths; `spec.events` must be empty |
+| `capabilities.<provider>` | Offline snapshot of `share/aw/providers/<provider>/capabilities.json` (refresh binding when Provider manifests change) |
+| `targets.<id>.shell_tools` | `{native_name, provider_name, input_pointer}` mappings; accepted only by Adapters allowing target mappings (`agentscope`, `codex`, `sdk`) |
 
-Agent/Provider IDs and step/operation names use the same syntax as
-`metadata.name`. Numeric limits are integers from 1 through 4,294,967,295.
-There are at most 128 Agents, Providers or steps per event, and 128 arguments
-per executable. Empty arguments after the executable are preserved. NUL bytes
-are rejected in executable arguments and endpoint/directory strings.
+Key short-policy compilation rules:
 
-Public objects reject unknown fields. Provider `config` alone accepts private
-fields. Missing Provider references and duplicate step IDs are errors even in
-disabled steps, so enabling a step does not uncover a hidden reference typo.
-Defaults are documented behavior, not values inserted into the parsed document.
+- **Tool mappings**: Built-in Adapters supply default Shell mappings and authorized result slots. AgentScope binds its Toolkit Shell tool once; Codex selects `/command` or `/cmd` explicitly (command arrays and `apply_patch` are never auto-classified as Shell); generic `sdk` binds exact callback tool names (e.g. `{native_name: run_shell, provider_name: run_shell, input_pointer: /command}`). `LanguageSource` using compression must enable `replace_result=True` / `replaceResult: true`; `ProfileSource` must declare that effect on its `tool.after` seam.
+- **Large input omission**: When every `tool.after` consumer declares `optional_tool_input: true` and no before/permission steps exist, Hermes, Pi, DeepSeek Harness, and Qoder SDK replace argument projections over `256 KiB` with `{"aw_input_omitted":true}` while keeping native tool arguments unchanged.
+- **Capability bindings and ordering**: `shell_scan` binds `tool.before` -> `scan_code`; `tool_output_mask` binds `tool.after` -> `scan_tool_output`; `tool_output_compression` accepts only `best_effort` on `tool.after` -> `post_tool`. Enforced steps mark their event required; optional-only policies select native fallback. Single result replacement always runs last (conflicting claims fail validation); other steps order as enforced Provider -> enforced custom -> optional.
+- **Step IDs & revisions**: Step IDs default to `<provider>.<capability>.<binding>` (or a digest when ambiguous/long/split); inspect with `aw config show --agent TARGET`. When a binding is present, `aw config validate` validates expansion and reports `policy_source_sha256`, `policy_mapping_sha256`, `provider_versions`, and `config_revision`.
+
+## Document fields
+
+The `aw/v1alpha1` envelope requires `apiVersion: aw/v1alpha1`, `kind: AWConfiguration`, `metadata: {name: ...}`, and `spec: {...}`. Flat legacy keys and runtime `status` fields are rejected. All fields below belong inside `spec` unless noted.
+
+| Field | Contract |
+| --- | --- |
+| `metadata.name` (outside `spec`) | 1–128 ASCII letters, digits, `.`, `_`, `-` |
+| `daemon.startup` | `on_demand` (start or reuse) or `external` (must already run); validation starts neither |
+| `daemon.endpoint`, `daemon.state_dir` | Nonempty; `auto` picks a private config-scoped location, or both must be absolute paths agreeing on `aw.sock` |
+| `execution.guarantee` | `native_hook` only |
+| `execution.explicit_hooks` | Set to `true` by the short-policy compiler to subscribe only to configured Hooks (omit to keep Adapter default observers) |
+| `execution.default_event_budget_ms` | Required positive shared event budget (not reset per step) |
+| `audit.enabled`, `audit.payload` | Fixed to `true` and `metadata_only` |
+| `agents.<id>.adapter` | `qwenpaw`, `qoder`, `qoder-sdk`, `openclaw`, `deepseek-harness`, `hermes`, `pi`, `claude-sdk`, `codex`, `agentscope`, or `sdk` |
+| `agents.<id>.shutdown_grace_ms` | `1..120000` ms, default `2000`; see [Lifecycle](deployment/lifecycle.md) |
+| `daemon.limits` | Resident concurrency limits; see [Concurrent service budgets](deployment/lifecycle.md#concurrent-service-budgets) |
+| `agents.<id>.argv` | Nonempty executable + args array (no shell expansion) |
+| `agents.<id>.qoder.sequential` | Optional boolean for `adapter: qoder`; marks generated native groups sequential |
+| `providers.<id>.protocol` | Default `aw-hook/v1alpha1` (boolean); `aw-provider/v1alpha2` (structured); `native-hook/v1alpha1` (raw bytes) |
+| `providers.<id>.transport` | `{type: stdio, location: agent, argv: [...]}` |
+| `providers.<id>.timeout_ms` | Positive per-call ceiling (also capped by remaining event budget) |
+| `providers.<id>.max_output_bytes` | Positive stdout ceiling |
+| `providers.<id>.config` | Required opaque JSON object for structured Providers; `{}` for native Hooks; omit or `{}` for boolean Hooks |
+| `events.<name>.enabled` | Required boolean for declared events (omitted = disabled) |
+| `events.<name>.required` | Default `false` (disabled events cannot be required) |
+| `events.<name>.budget_ms` | Optional positive override of default event budget |
+| `events.<name>.approval_timeout_ms` | Human approval wait on `tool.before` / `permission.request`: `100..300000` ms, default `60000` |
+| `events.<name>.steps` | Required ordered array (`[]` invokes no Provider) |
+| `events.<name>.match.agents`, `steps[].match.agents` | Optional nonempty list of distinct `spec.agents` keys (omit for all targets) |
+| `events.tool.before.match.tools`, `events.tool.after.match.tools` | Optional nonempty selector array (omit or `["*"]` for all; `*` cannot mix with exact selectors) |
+| `events.tool.before.guard` | Rejected at runtime admission; omit |
+| `steps[].id`, `steps[].enabled` | Unique ID within event; `enabled` defaults to `true` |
+| `steps[].provider` | Declared Provider ID matching step protocol |
+| `steps[].match.tools` | Optional tool selector array intersecting the event selector |
+| `steps[].operation` | Default `invoke` for boolean Hooks; required operation name for structured Providers |
+| `steps[].native` | `{}` for native command execution (mutually exclusive with `operation` and `effects`) |
+| `steps[].effects` | Nonempty unique list (omitted for native steps) |
+| `steps[].reason_code` | Optional boolean-Hook match reason (1–128 chars `[A-Za-z0-9._-]`) |
+| `steps[].on_error` | `report`, `block`, or `withhold_result` (constrained by event phase) |
+
+Limits: numeric fields accept `1..4294967295`; at most 128 Agents, Providers, steps per event, or argv items; NUL bytes are rejected; public objects reject unknown fields (only `providers.<id>.config` accepts private fields); references and duplicate step IDs are checked even on disabled steps.
 
 ## Claude SDK model gateway
 
-The per-target `claude_sdk.model_transport` setting defaults to `relay`. The relay checks
-tool identity and result order on the model connection. Set it to `direct` to let a trusted
-Claude CLI use its configured gateway. Both modes enforce the HTTP host grants below and
-retain AW Hook and managed MCP admission.
+`agents.<id>.claude_sdk.model_transport` defaults to `relay` (verifying tool identity and result ordering on model connections); set `direct` to let a trusted Claude CLI connect to its configured gateway directly. Both modes enforce HTTP host grants and retain AW Hook and managed MCP admission.
 
-The resident Claude Python SDK worker's `ModelRelay` requires TLS outside
-`localhost`, `127.0.0.1` and `::1` by default. A one-shot foreground worker
-on the same target uses the native client or `CheckedClient` directly, so its
-requests bypass this relay policy. To use a trusted HTTP gateway, add this section to its existing
-`adapter: claude-sdk` target under `spec.agents`.
+By default, resident Claude Python `ModelRelay` requires TLS outside `localhost`, `127.0.0.1`, and `::1` (one-shot foreground workers bypass the relay). To allow a trusted HTTP gateway on an `adapter: claude-sdk` target:
 
 ```yaml
 claude_sdk:
   allow_plaintext_http_hosts: ["llm-gateway.internal:8080"]
 ```
 
-The empty list grants no additional hosts. A name without a port matches any port
-on that host. An entry with a port matches only that port (HTTP defaults to 80).
-ASCII DNS names match case-insensitively. A trailing dot is significant:
-`gateway.internal.` and `gateway.internal` require separate grants. Use a literal IPv4
-or IPv6 address for an IP gateway and brackets for IPv6 with a port. Wildcards,
-CIDRs and URLs are rejected by `aw config validate`.
-
-Point the native `ANTHROPIC_BASE_URL` at the gateway. HTTP sends model credentials
-and request data in plaintext. The relay honors `HTTP_PROXY` and `NO_PROXY`.
-Set `NO_PROXY=llm-gateway.internal` for a direct connection to the example gateway.
-
-Restart the worker after changing the list. For `ResidentClaude.from_config` with a
-Deployment Descriptor, regenerate it from the same configuration and install it
-read-only (for example, mode `0400`) before starting the worker. Remove the grant
-and redeploy to restore the relay’s TLS requirement for that host.
+- Entries without a port match any port; entries with a port match only that port (default HTTP port `80`).
+- ASCII DNS names are case-insensitive, trailing dots are distinct (`gateway.internal.` vs `gateway.internal`), IPv6 with port requires brackets, and wildcards/CIDRs/URLs fail validation.
+- Point `ANTHROPIC_BASE_URL` at the gateway (note: HTTP transmits credentials and requests in plaintext). The relay honors `HTTP_PROXY` and `NO_PROXY` (set `NO_PROXY=llm-gateway.internal` for direct access).
+- Restart the worker after edits. If using `ResidentClaude.from_config` with a Deployment Descriptor, regenerate the descriptor and install it read-only (e.g. `0400`) before restart.
 
 ## Qoder SDK execution assets
 
-Set these fields under `agents.<id>.qoder_sdk` for a `qoder-sdk` target.
-Omit them when the application needs no execution extensions.
+Configure under `agents.<id>.qoder_sdk` when using execution extensions (omit if unused):
 
-| Field | Integration and limits |
+| Field | Contract and limits |
 | --- | --- |
-| `sites` | Nonempty unique list of `global` and/or `cn`; the first entry is the default. Omitted: `[global]`. Install the selected SDK packages in the application directory. |
-| `command_wrappers` | Up to 16 grants for native Bash consumers. Each is `{path, sha256}` with an absolute regular-file path and a 64-character lowercase hexadecimal SHA-256. |
-| `runtime_preloads` | Up to 16 grants with the same file shape, for trusted Worker imports. |
-| `runtime_launchers` | Up to 16 `{path, sha256}` grants for Pilot/runtime wrappers; available for ordinary resident Queries. |
-| `declarative_plugins` | Default `false`; admit snapshots of local role, Agent, command and skill assets on ordinary resident Queries using managed daemons. |
+| `sites` | Unique list of `global` and/or `cn` (first is default; omitted = `[global]`); install matching SDK packages |
+| `command_wrappers` | Up to 16 `{path, sha256}` grants (absolute regular file, `<= 16 MiB`, 64-char lowercase hex SHA-256) for native Bash consumers |
+| `runtime_preloads` | Up to 16 `{path, sha256}` grants for trusted Worker `--import` preloads |
+| `runtime_launchers` | Up to 16 `{path, sha256}` grants for Pilot/runtime wrappers on ordinary resident Queries |
+| `declarative_plugins` | Default `false`; admits snapshots of local role/Agent/command/skill assets on ordinary resident Queries with managed daemons |
 
-Each granted file is limited to 16 MiB. Keep wrappers and preloads immutable in
-the image. AW verifies files before SDK probing and rechecks them for each Query;
-a mismatch rejects startup. These limits count installed assets, not lifetime
-Queries or tool calls. Changing assets or sites requires a worker restart.
-
-The Bridge accepts `awSite: "global"` or `"cn"` in `startDaemon`,
-`createQuery().options` and `createSdkMcpServer`. Omitted Query sites inherit the
-managed daemon's site; an explicit different site is rejected.
+AW verifies granted files before probing and on each Query; changing assets or `sites` requires a worker restart.
+Bridge methods (`startDaemon`, `createQuery().options`, `createSdkMcpServer`) accept `awSite: "global" | "cn"` (omitted Query site inherits the managed daemon's site).
 
 ### Worker imports
 
-On `startDaemon`, `executableArgs` accepts paired `--import` arguments naming
-admitted preload paths. `pathToQoderCLIExecutable`, if provided, must identify
-the selected SDK package's official Worker or an admitted `runtime_launchers` file
-on ordinary resident Queries. AW rejects other executable and
-transport replacements. Direct Queries reject `executableArgs` because the pinned
-Worker-thread transport ignores it; use a managed daemon for imports.
+On `startDaemon`, `executableArgs` accepts paired `--import` preload paths. `pathToQoderCLIExecutable` may point only to the official Worker or an admitted `runtime_launchers` file on ordinary resident Queries. Direct Queries reject `executableArgs`; use a managed daemon.
 
 ### Declarative plugin snapshots
 
-With `declarative_plugins: true`, pass local plugin roots through native
-`options.plugins: [{type: "local", path: "/absolute/plugin"}]`. Use metadata
-manifests and declarative Markdown. Agent `tools` selections are supported.
-AW rejects executable plugin Hooks, MCP/settings redirection, shell interpolation,
-`permissionMode`, `allowed-tools`, and skill/command `context` or `agent`
-frontmatter. Unknown or ambiguous frontmatter and symlinks are rejected.
-Use managed SDK Hooks or MCP factories for executable behavior.
+With `declarative_plugins: true`, pass `options.plugins: [{type: "local", path: "/absolute/plugin"}]`.
+AW admits metadata manifests, declarative Markdown, and Agent `tools` selections, and rejects executable plugin Hooks, MCP/settings redirection, shell interpolation, `permissionMode`, `allowed-tools`, `context`/`agent` frontmatter, unknown frontmatter, and symlinks.
 
 | Snapshot resource | Per-Query limit |
 | --- | --- |
-| Files and directories across all plugin roots | 10,000 entries |
-| Total content | 128 MiB |
-| Directory depth below each root | 64 |
+| Files and directories across all plugin roots | `10,000` entries |
+| Total content size | `128 MiB` |
+| Directory depth below each root | `64` |
 
-AW forces `skills.disableShellExecution: true` and confirms native settings
-before releasing the first prompt. Direct Queries reject this profile because
-they cannot confirm the effective settings. Reloadable launches reject plugin
-snapshots and command wrappers before SDK probing. This profile was verified with
-SDK 1.0.56 / Worker 1.1.78. Other releases must retain the native settings and
-cleanup interfaces; revalidate on SDK upgrades.
-
-After confirmed native and callback drain, AW removes snapshots. Unconfirmed
-cleanup retains snapshots and scope ownership; inspect the failure and restart
-the worker. Native command consumers additionally require explicit approval and
-completion acknowledgement; see the [Qoder SDK factory](agents/qoder-sdk.md#native-bash-command-consumers).
+AW enforces `skills.disableShellExecution: true` before the first prompt (verified on SDK `1.0.56` / Worker `1.1.78`; direct Queries and `--reloadable` reject this profile). Snapshots are removed after confirmed drain; if cleanup fails, inspect and restart the worker. See [Native Bash command consumers](agents/qoder-sdk.md#native-bash-command-consumers).
 
 ## Default boolean hooks
 
-Omitting a Provider's `protocol` selects `aw-hook/v1alpha1`. Its step omits
-`operation` or declares `invoke`; the Host performs local admission and makes
-no `describe`/`validate_config` calls. The command receives only the normalized
-event and returns one JSON boolean with exit 0. AW projects the step's effects
-and optional reason code on true, and no effects on false, retaining request
-correlation internally. Nonzero exit, timeout, incomplete stdin, invalid or
-oversized output remains a failure governed by `on_error`. Stdout is capped at
-32 bytes as well as the configured output ceiling. Existing explicitly declared
-structured and native protocols keep their behavior. See the
-[boolean script example](providers/hooks.md).
+Omitting `providers.<id>.protocol` selects `aw-hook/v1alpha1` (`operation: invoke` or omitted; no `describe`/`validate_config`).
+The executable reads the normalized event JSON on stdin and prints `true` or `false` (`<= 32` bytes stdout) with exit `0`. Nonzero exit, timeout, or invalid output triggers `on_error`. See [Custom Hooks](providers/hooks.md).
 
 ## Native commands and runtime support
 
-Native steps use `native: {}` and a `native-hook/v1alpha1` Provider. They run
-without `describe` or `validate_config`, receive the exact native callback input
-and return byte output and exit status to the Adapter. They do not claim
-structured AW effects. Nonzero exits remain native results for CLI dialects; Pi treats nonzero/signal
-exits and invalid native directives as callback failures under `on_error`, alongside
-deadline or output-limit errors. A native command
-written for one framework is not automatically portable. Current Qoder callback
-callback bytes remain the original across the native AW registrations. An admitted
-structured input replacement updates the Host view used by later policy/native
-steps; arbitrary native command rewrites and approval flows retain their existing
-restrictions. Changed input is
-rejected and handled through the affected step's `on_error`.
+Steps with `native: {}` and `protocol: native-hook/v1alpha1` receive raw native callback bytes without `describe`/`validate_config` and return raw output and exit status.
+CLI dialects treat nonzero exits as native results; Pi treats nonzero/signal exits and invalid directives as callback failures under `on_error`. On Claude SDK `PreToolUse`, exit `0` with `hookSpecificOutput.permissionDecision: deny` follows the same veto path as exit `2`.
+Structured `replace_input` updates the Host view for later steps; unauthorized argument mutations fail under `on_error`. Boolean and native steps cannot request structured input/result replacement.
 
-For Claude SDK `PreToolUse`, a native command's exit-0
-`hookSpecificOutput.permissionDecision: deny` uses the same veto path as exit 2,
-including its optional reason and early-event closure. This does not enable
-native approvals or input rewrites.
+## Events, effects, and tool selection
 
-Static validation and the `aw-provider`, `aw-core` and `aw-host` libraries admit
-`session.start` and `session.end` (`observe`), `input.submit` and `turn.stop`
-(`observe`/`block`), `tool.before` (`observe`/`block`/`ask`/`replace_input`),
-`tool.after` (`observe` or a single final structured `replace_result`), and
-`security.violation` (`observe`/`block` where an Adapter provides a checked
-delivery boundary), plus native steps on `tool.before` and `tool.after`.
-Built-in Agent capability profiles and `aw run` dispatch currently cover
-`input.submit`, `tool.before`, `tool.after` and `security.violation`;
-`session.start`, `session.end` and `turn.stop` await native Source wiring.
-Boolean/native steps cannot request structured input or result replacement. Qoder CLI maps tool Hooks to
-`PreToolUse` and successful `PostToolUse`; failed tools are not yet connected.
-Other recognized events, guards and stronger execution guarantees
-are not admitted at runtime. Qoder, Qoder SDK, OpenClaw, QwenPaw, Hermes, Pi, Claude SDK, Codex CLI and explicit AgentScope factories have launch Adapters;
-their verified baselines, entrypoints and
-after-event coverage are listed in the [native Agent reference](native-agents.md).
-
-## Events, effects and tool selection
-
-All targets share the same 16 event names under `spec.events`. Adapter admission checks each selected entrypoint for the requested event, effects and failure action. The common Provider contract also defines metadata for model sends and context compaction. Native profiles must verify these boundaries before enabling their events. [Model sends and context compaction](providers/protocol.md#model-sends-and-context-compaction)
-
-Implementation status is in the [16-Hook overview](../../../user-guide/en/aw/capabilities.md#16-common-hooks).
-See the [capability matrix](../../../user-guide/en/aw/capabilities.md#hook-support-matrix)
-for Adapter effect support.
+All targets share the 16 event names under `spec.events` (see [16 common Hooks](../../../user-guide/en/aw/capabilities.md#16-common-hooks), [Hook support matrix](../../../user-guide/en/aw/capabilities.md#hook-support-matrix), and [Model sends and context compaction](providers/protocol.md#model-sends-and-context-compaction)):
 
 | Event | Meaning |
 | --- | --- |
-| `session.start` | Session creation, load or restore |
-| `input.submit` | Input reaches a native submission point |
+| `session.start` | Session creation, load, or restore |
+| `input.submit` | User input at native submission boundary |
 | `tool.before` | Tool intent before native execution |
-| `tool.after` | A native tool completion, including reported failures |
-| `permission.request` | The host requests a permission decision |
+| `tool.after` | Native tool completion (including reported failures) |
+| `permission.request` | Host permission decision request |
 | `compact.before` | Before context compaction |
 | `compact.after` | Native compaction result |
-| `subagent.start` | Native subagent startup |
-| `subagent.stop` | Native subagent stopping point |
-| `turn.stop` | Task stop check, not proof of success |
-| `session.end` | Native session end |
-| `model.before_request` | Model request at a verified sending boundary |
-| `runtime.observed` | Trusted runtime registration |
-| `runtime.exited` | Trusted root runtime exit observation |
-| `security.violation` | Final tool-result check for the verified DeepSeek Harness Agent loop |
+| `subagent.start` / `subagent.stop` | Native subagent startup / stop |
+| `turn.stop` | Turn stop check (not proof of task success) |
+| `session.end` | Native session close |
+| `model.before_request` | Model request at verified send boundary |
+| `runtime.observed` / `runtime.exited` | Trusted runtime registration / root exit |
+| `security.violation` | Final tool-result check (e.g. verified DeepSeek Harness Agent loop after `finalizeContent`) |
 | `coverage.changed` | Change in observed integration coverage |
 
-DeepSeek Harness maps an independent `security.violation` event to the
-Agent-loop result after `finalizeContent` and before Session commit. It permits
-`observe`/`block` and leaves result replacement to `tool.after`. The optional
-`events.tool.before.guard` reference remains unsupported by runtime admission.
-Other Adapters require their own verified result boundary before enabling this event.
+### Failure actions and selector rules
 
-Runtime admission supports `session.start` and `session.end` observation,
-`input.submit` and `turn.stop` observation/blocking, `tool.before`
-observation/blocking/input replacement, `tool.after` observation/result replacement,
-and DeepSeek Harness `security.violation` observation/blocking.
-A logical `replace_input` runs first. A post-permission execution handoff runs
-last on targets that support it. Both require fail-closed checks throughout the
-before chain. A presenter-equipped target can admit explicit `ask` on
-`tool.before` and `permission.request`. A native permission prompt proceeds to
-the presenter after its configured checks pass. Rejection, cancellation or
-expiry blocks further steps. An allowed `tool.before` resumes the same event and
-can hand off a terminal `replace_input` to the caller.
-
-`on_error: block` passes static validation for `input.submit`, `tool.before`, `permission.request`,
-`turn.stop`, `compact.before`, `model.before_request`, and the verified DeepSeek Harness `security.violation` result
-boundary; runtime admission requires Adapter support for blocking on that event
-(`session.start`, `session.end` and `compact.after` accept `report` only).
-`withhold_result` is valid only after a tool. `report` records a failure and
-continues. Withholding requires a verified model-consumption boundary; replacing
-a history entry is insufficient. Required redaction must not use `report`.
-The service enforces these requirements at admission and execution. Ordinary
-Qoder SDK and QwenPaw resident launches declare `withhold_result` for structured Provider
-and boolean Hook after steps. Reloadable launches and native-command steps reject it.
-
-An event applies only to its selected targets. A step must also match its own
-target and tool selectors. If all enabled steps are filtered out for a target,
-AW omits the event for that target. An enabled event with `steps: []` still
-requires Hook support on its selected targets.
-
-Both tool events and their steps accept `match.tools`. Active `input.submit`,
-`session.start`, `session.end`, `turn.stop`, `model.before_request` and compaction events and steps reject it. A step runs only when
-the tool matches both lists; entries within one list are alternatives. Omitting
-either selector, or using `["*"]`, selects all tools at that level. Lists must
-be nonempty and unique; `*` must stand alone. The rule applies to structured
-Providers, boolean Hooks and native commands.
-
-Selectors are case-sensitive `*`, `bash`, `file_read`, `file_write`, or
-`native:<adapter>:<exact-name>`. Standard names match normalized
-`event.tool.name`. Native selectors match the registered Adapter ID in
-`event.agent.adapter` and the retained `event.tool.native_name`; the Adapter ID
-is separate from the configured target name. For example, `native:qoder:Bash`
-selects Qoder's exact `Bash` name. There are no regex or glob patterns; `*` is the
-only wildcard. Provider-private tool mappings remain independently configured.
-
-Before startup, AW projects event and step selectors for the selected Adapter, excluding steps whose intersection is provably empty. Only remaining steps participate in Provider preparation and effect admission; structure and references are still checked across the complete configuration.
-`aw config validate` reports projected-out steps for each target. `aw config validate --json` uses `result.projected_out_steps` with target, event and step_id.
-OpenClaw after normalizes `bash`, `apply-patch` and `cron` to `exec`, `apply_patch` and `automations`; native_name retains the callback's original name.
-
-Selection occurs in the shared Host after callback normalization, binding checks
-and the once-only step claim. An unmatched step completes with `kind: skipped`,
-no effects and no invocation process. It still validates the normalized event,
-checks cancellation and the shared deadline, and retains step order, correlation
-and completion accounting. Enabled structured Providers still complete
-`describe` and `validate_config` during preparation, even when a later tool
-does not match.
-
-A skipped or neutral step grants no permission. Native denial and pending
-permission requests retain precedence; unsupported argument rewrites remain
-rejected. A Tokenless PreTool suggestion requires a fresh call through selected
-security steps and native permission checks. PostTool replacement remains one
-final authorized text slot, preserving the native envelope and failure status.
-
-`required: false` cannot authorize dropping an active control effect or its
-failure action. Runtime admission checks every enabled step against
-Provider declarations, implementation and native capabilities, and rejects
-unsupported required controls. Optional unavailable observation sources must be
-reported explicitly. Parsing alone does not perform that admission.
+- **`on_error`**: `block` passes validation on `input.submit`, `tool.before`, `permission.request`, `turn.stop`, `compact.before`, `model.before_request`, and verified `security.violation` (`session.start`, `session.end`, `compact.after` allow `report` only). `withhold_result` is valid only on `tool.after` and requires a verified model-consumption boundary (ordinary Qoder SDK and QwenPaw accept it; `--reloadable` and native steps reject it). Required redaction must never use `report`.
+- **Approval and input replacement**: Logical `replace_input` runs first; post-permission handoff runs last (both require fail-closed before chains). Presenter-equipped targets admit `ask` on `tool.before` and `permission.request`.
+- **Tool selectors (`match.tools`)**: Valid on tool-bearing events (`tool.before`, `tool.after`, `permission.request`, and `security.violation`). Validation rejects `match.tools` on `input.submit` and on active non-tool events (`session.start`, `turn.stop`, `session.end`, `model.before_request`, `compact.before`, and `compact.after`). Supported case-sensitive tokens: `*` (alone), `bash`, `file_read`, `file_write`, or `native:<adapter>:<exact-name>` (no regex/glob); both event and step lists must match. When QwenPaw enables both `permission.request` and `tool.before` `ask` approval paths, they must select disjoint tools. Steps provably excluded for a target are projected out before startup and listed in `aw config validate --json` under `result.projected_out_steps`. Unmatched runtime steps record `kind: skipped` (granting no permission). OpenClaw `tool.after` normalizes `bash`, `apply-patch`, and `cron` to `exec`, `apply_patch`, and `automations` while retaining `native_name`.
+- **Target selectors (`match.agents`)**: If all enabled steps are filtered out for a target, AW skips that event for that target; an enabled event with `steps: []` still requires Hook support. `required: false` never drops active control effects or failure actions.
 
 ## Parsing and compatibility
 
-The parser accepts one UTF-8 YAML or JSON document, bounded to 4 MiB before and
-after expansion and nesting depth 32. Duplicate keys, non-string mapping keys,
-custom YAML tags, merge keys, non-finite numbers and multiple documents fail.
-Ordinary aliases are expanded within those limits. JSON input follows the same
-YAML scalar resolution: an exponent spelling such as `1e3` arrives as
-float-typed `1000.0`, which the schema's integer type accepts. A JSON starter
-document mirrors the YAML starter at
-[aw.minimal.json](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/examples/aw.minimal.json).
-Decimal integer scalars outside both the signed and unsigned 128-bit ranges are
-rejected rather than rounded into floats, including scalars tagged `!!float`.
-Use exponent/decimal notation for floating-point values and quoted strings for
-exact large identifiers. This does not expand the existing integer value range.
-
-Diagnostics include field
-paths or source locations and constraints without echoing field values.
-
-This alpha configuration is separate from existing capability wire records and
-their Schema IDs/digests. Do not pass Provider configuration through the
-integer-only wire canonicalizer. No native files are installed or changed by
-this validator; rollback restores configuration compatible with the selected binary.
+- Accepts one UTF-8 YAML or JSON document (`<= 4 MiB` before and after alias expansion, max depth `32`). See [aw.minimal.json](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/examples/aw.minimal.json).
+- Rejects duplicate keys, non-string keys, custom YAML tags, merge keys, non-finite numbers, multiple documents, and decimal integers outside signed/unsigned 128-bit ranges (even with `!!float`; use decimal/exponent notation for floats and quoted strings for huge IDs).
+- Diagnostics report field paths and constraints without echoing private values. Never pass Provider config through the integer-only wire canonicalizer. Validation modifies no native files.

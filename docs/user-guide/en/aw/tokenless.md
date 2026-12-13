@@ -2,136 +2,113 @@
 
 [中文版](../../zh/aw/tokenless.md)
 
-Tokenless compresses tool text to reduce subsequent model context and can suggest
-commands that produce more concise output. Safety checks and native permissions
-remain in effect.
+The `Tokenless` Provider compresses tool text outputs to save model context and can suggest more concise commands on Linux.
+Security checks and native Agent permissions keep precedence.
 
 ## Install and enable
 
-Install the Tokenless backend CLI using the [Tokenless guide](../tokenless/index.md).
-The CLI links the patched RTK 0.49.0 that this Provider requires, so there is no
-separate RTK to install. The AW Provider bundle contains only the bridge, examples
-and template, not the Tokenless CLI.
+Prerequisites:
+- Install the Tokenless backend CLI using the [Tokenless guide](../tokenless/index.md). It embeds the required patched RTK `0.49.0`, so no separate RTK install is needed.
+- Complete [AW installation](installation.md) and export `AW_HOME`, `AW_QODER`, `AW_NODE`, and `AW_OPENCLAW` (see [OpenClaw setup](configuration.md#openclaw)).
+- Do not enable a duplicate native Tokenless plugin in the same session.
 
-Prepare the AW CLI, `AW_HOME` and `AW_QODER` using [installation](installation.md),
-then install the bridge into its own extension prefix:
+1. Unpack and install the `Tokenless` Provider bridge into your user extension prefix. (For a root-managed extension prefix, use `sudo` and explicit `--scope system`.)
 
-```bash
-export AW_VERSION=0.2.4
-export AW_TOKENLESS_BUNDLE="aw-provider-tokenless-$AW_VERSION-linux-$(uname -m)"
-tar -xzf "$AW_TOKENLESS_BUNDLE.tar.gz"
-export AW_EXTENSION_PREFIX="$HOME/.local/lib/aw/extensions"
-install -d -m 700 "$HOME/.local/lib/aw"
-aw install --prefix "$AW_EXTENSION_PREFIX" --bundle "$PWD/$AW_TOKENLESS_BUNDLE"
-export AW_TEMPLATE_DIR="$PWD/$AW_TOKENLESS_BUNDLE/templates"
-```
+   ```bash
+   export AW_VERSION=0.2.4
+   export AW_TOKENLESS_BUNDLE="aw-provider-tokenless-$AW_VERSION-linux-$(uname -m)"
+   tar -xzf "$AW_TOKENLESS_BUNDLE.tar.gz"
+   export AW_EXTENSION_PREFIX="$HOME/.local/lib/aw/extensions"
+   install -d -m 700 "$HOME/.local/lib/aw"
+   aw install --prefix "$AW_EXTENSION_PREFIX" --bundle "$PWD/$AW_TOKENLESS_BUNDLE"
+   export AW_TEMPLATE_DIR="$PWD/$AW_TOKENLESS_BUNDLE/templates"
+   ```
 
-These examples use user scope. Root-managed extension writes require explicit
-`--scope system` and root privileges.
-Avoid enabling an overlapping native Tokenless plugin in the same session.
+2. Verify the Tokenless RTK version, generate `$AW_HOME/tokenless.yaml`, validate it, and launch Qoder.
 
-Select the installed Tokenless CLI and check its RTK version:
+   ```bash
+   export AW_TOKENLESS_CLI="$(command -v tokenless)"
+   export AW_PROVIDERS_DIR="$AW_EXTENSION_PREFIX/libexec/aw/providers"
+   "$AW_TOKENLESS_CLI" rtk --version
+   aw config init --prefix "$AW_EXTENSION_PREFIX" \
+     --config "$AW_HOME/tokenless.yaml" --state-dir "$AW_HOME/tokenless-state" \
+     --template "$AW_TEMPLATE_DIR/tokenless.json" \
+     --template-var "PROVIDERS_DIR=$AW_PROVIDERS_DIR" \
+     --template-var "TOKENLESS_CLI=$AW_TOKENLESS_CLI" \
+     --qoder "$AW_QODER" --node "$AW_NODE" --openclaw "$AW_OPENCLAW"
+   aw config validate --config "$AW_HOME/tokenless.yaml"
+   cd "$AW_HOME/workspace"
+   aw run --config "$AW_HOME/tokenless.yaml" --agent qoder
+   ```
 
-The shipped policy selects tools from both Qoder and OpenClaw. Set `AW_NODE` and `AW_OPENCLAW` to the installed Node executable and OpenClaw entry script as shown in [Configuration](configuration.md#openclaw).
+3. Confirm that `"$AW_TOKENLESS_CLI" rtk --version` prints `rtk 0.49.0` and `aw config validate` prints `configuration valid`.
 
-```bash
-export AW_TOKENLESS_CLI="$(command -v tokenless)"
-export AW_PROVIDERS_DIR="$AW_EXTENSION_PREFIX/libexec/aw/providers"
-"$AW_TOKENLESS_CLI" rtk --version
-aw config init --prefix "$AW_EXTENSION_PREFIX" \
-  --config "$AW_HOME/tokenless.yaml" --state-dir "$AW_HOME/tokenless-state" \
-  --template "$AW_TEMPLATE_DIR/tokenless.json" \
-  --template-var "PROVIDERS_DIR=$AW_PROVIDERS_DIR" \
-  --template-var "TOKENLESS_CLI=$AW_TOKENLESS_CLI" \
-  --qoder "$AW_QODER" --node "$AW_NODE" --openclaw "$AW_OPENCLAW"
-aw config validate --config "$AW_HOME/tokenless.yaml"
-cd "$AW_HOME/workspace"
-aw run --config "$AW_HOME/tokenless.yaml" --agent qoder
-```
+### Template and packaging choices
 
-The version command must report `rtk 0.49.0`. Template variables are
-`PROVIDERS_DIR` and `TOKENLESS_CLI`.
-For native or Makefile installations, use the actual Provider root for `PROVIDERS_DIR`. For security too, install and start
-[sec-core](security.md) and select `sec-core-tokenless.json`, adding
-`SEC_CORE_CLI` and `SOCKET` from that backend. For OpenClaw alone, choose
-`tokenless-openclaw.json` or `sec-core-tokenless-openclaw.json` and use its
-[Agent arguments](configuration.md#openclaw); these templates retain block-and-retry
-because an earlier approval plugin can freeze the original parameters. For a
-shared Qoder/OpenClaw configuration, `tokenless.json` selects same-call rewrite
-for Qoder and block-and-retry for OpenClaw. With security, use
-`sec-core-tokenless.json` to scan both Shell tools. Other runtimes use the
-[integration reference](../../../developer-guide/en/aw/providers/tokenless.md).
-
-Providers already installed by RPM or another owner may instead be configured
-through absolute `transport.argv` in YAML.
+| Need | Action |
+| --- | --- |
+| `aw/v1alpha2` short capability policy | Add `--short` with `sec-core-tokenless.json` to enable Shell scanning and tool-output compression (see [Use the Provider capability policy](configuration.md#use-the-provider-capability-policy)). |
+| Combine with sec-core scanning | Install and start [sec-core](security.md), select `sec-core-tokenless.json`, and pass `SEC_CORE_CLI` and `SOCKET`. |
+| OpenClaw only | Select `tokenless-openclaw.json` or `sec-core-tokenless-openclaw.json` with [OpenClaw arguments](configuration.md#openclaw). These templates use block-and-retry so earlier approval plugins do not conflict with rewritten parameters. |
+| Shared Qoder + OpenClaw | `tokenless.json` rewrites Qoder in place and uses block-and-retry for OpenClaw; `sec-core-tokenless.json` adds Shell scanning for both. |
+| RPM / Makefile / other runtimes | Set `PROVIDERS_DIR` to the installed root, configure absolute `transport.argv` directly, or see [Tokenless Provider reference](../../../developer-guide/en/aw/providers/tokenless.md). |
 
 ## Compress DeepSeek Harness results
 
-Copy the [DeepSeek Harness post-tool example](../../../../src/aw/crates/aw-service/examples/aw.deepseek-tokenless-post.yaml) into your AW configuration directory and set the paths to DSH, the installed Provider, the Tokenless CLI and both state directories. The example runs the original command once and compresses eligible text before the next model request. You can use it with `aw run --config "$AW_CONFIG" --agent dsh -- "Review this repository"` or attach to a DSH ACP process that loads the AW plugin at startup. Follow the [native ACP setup](../../../developer-guide/en/aw/agents/deepseek-harness.md#connect-to-a-native-acp-process) for the descriptor, profile patch and PID connection.
+1. Copy [aw.deepseek-tokenless-post.yaml](../../../../src/aw/crates/aw-service/examples/aw.deepseek-tokenless-post.yaml) into your AW config directory and update paths for DSH, the installed Provider, Tokenless CLI, and both state directories.
+2. Launch with `aw run --config "$AW_CONFIG" --agent dsh -- "Review this repository"`, or attach to a DSH ACP process loading the AW plugin at startup (see [Connect to a native ACP process](../../../developer-guide/en/aw/agents/deepseek-harness.md#connect-to-a-native-acp-process)).
+
+This configuration runs the original command once and compresses eligible text before the next model request.
 
 ## Runtime behavior
 
-- With input replacement enabled, Tokenless rewrites supported commands within the same tool call. Later safety checks inspect the candidate before native permission checks and execution.
-- Released AW 0.1.0 uses retry suggestions. AW 0.1.1 supports input replacement
-  with `[replace_input]` on the first before step and `on_error: block` on every
-  before step; see the [integration reference](../../../developer-guide/en/aw/providers/tokenless.md#pretool-and-permission-behavior).
-- After execution, supported successful text results can be compressed. Failed results, images and unsupported content stay unchanged.
-- Compression errors, timeouts or no savings preserve the original result. Compression cannot override a safety denial.
-
-Command suggestions run the configured Tokenless CLI by absolute path; AW never
-uses a user-installed RTK. The current AW integration has no recovery entrypoint
-for compressed results.
+- **Pre-tool rewrite**: With `replace_input` enabled on the first before step and `on_error: block` on all before steps (AW `0.1.1+`; AW `0.1.0` uses retry suggestions), Tokenless rewrites supported commands in place before security checks and native permissions run. See [PreTool and permission behavior](../../../developer-guide/en/aw/providers/tokenless.md#pretool-and-permission-behavior).
+- **Post-tool compression**: Supported successful text results are compressed. Failed results, images, and unsupported outputs stay unchanged.
+- **Fail-safe fallback**: Compression errors, timeouts, or zero savings preserve the original output. Compression never overrides a security denial.
+- **Boundaries**: AW invokes only the configured absolute Tokenless CLI path (never a separate user RTK). Compressed outputs have no recovery command in AW.
 
 ## Check results
 
-Ask the Agent to run a tool that returns text, such as reading a file or checking Git status.
-In another terminal with the same `AW_PREFIX`, `PATH` and `AW_HOME`, inspect the summary.
+1. Ask the Agent to run a text-producing tool (such as reading a file or checking `git status`).
+2. In a second terminal with the same `AW_PREFIX`, `PATH`, and `AW_HOME`, query the summary:
 
-```bash
-aw inspect --config "$AW_HOME/tokenless.yaml" --json
-```
+   ```bash
+   aw inspect --config "$AW_HOME/tokenless.yaml" --json
+   ```
 
-Check the Tokenless card and recent step records. `no_data` means no statistics are available;
-`unsupported` means the configuration has no queryable metrics. On errors, check the Provider
-and data directory first. Newly generated Tokenless configuration includes query settings;
-for older files, see the [query reference](../../../developer-guide/en/aw/providers/tokenless.md#read-only-panel-queries).
+3. Inspect the Tokenless card and recent step records:
+   - `no_data`: No statistics have been recorded yet.
+   - `unsupported`: Configuration lacks query settings (newly generated configs include them; for older files, see [Read-only panel queries](../../../developer-guide/en/aw/providers/tokenless.md#read-only-panel-queries)).
+   - Error: Check the Provider path and Tokenless data directory.
 
-Tokenless statistics identify their source using the Agent name configured in AW,
-the name selected by `aw run --agent`. For example, `qoder-work` and `qoder-test`
-are identified separately even if both use Qoder. Reusing the same name across
-configurations can still aggregate their records.
-
-Statistics estimate candidate compression savings over recent records and may include other
-integrations. Confirm adoption into model context from the Agent's actual results; use the model
-provider's billed usage to determine session billing savings.
+Statistics attribute records by the AW target name passed to `aw run --agent` (for example, `qoder-work` and `qoder-test` stay separate, while reusing one name across configs aggregates them).
+Verify actual context adoption from the Agent's outputs and actual cost savings from your model provider's billing usage.
 
 ## Data and privacy
 
-AW audit stores metadata only; Tokenless uses a separate data directory. Its default statistics
-may retain complete before/after tool text. Local SLS logs contain metrics and attribution;
-an existing telemetry collector may collect those logs separately.
+AW audit stores metadata only; Tokenless maintains a separate data directory whose default stats may store full before/after tool text, and local SLS logs record metrics and target names (which may be shipped by an existing collector).
+Avoid putting sensitive information in AW Agent target names, and inspect stats/logs before sharing them.
 
-Agent names may appear in statistics and logs. Avoid sensitive information in these names,
-and check the names and content before sharing statistics or logs.
+To disable Tokenless recording while keeping compression active:
 
-If recording is unnecessary, set these variables before launching AW. If a service is already
-running, exit its Agents and stop it first.
+1. Exit running Agents and stop the existing AW service (`aw service stop --config "$AW_HOME/tokenless.yaml"`).
+2. Export both disable flags before relaunching AW:
 
-```bash
-export TOKENLESS_STATS_ENABLED=0
-export TOKENLESS_SLS_ENABLED=0
-```
+   ```bash
+   export TOKENLESS_STATS_ENABLED=0
+   export TOKENLESS_SLS_ENABLED=0
+   ```
 
-Disabling recording does not delete history or disable compression. See
-[Tokenless configuration and privacy](../tokenless/configuration-and-privacy.md) for more settings.
+Disabling recording preserves historical data. See [Tokenless configuration and privacy](../tokenless/configuration-and-privacy.md) for more controls.
 
 ## Disable
 
-Exit the Agent, then stop the service.
+1. Exit the Agent and stop the AW service:
 
-```bash
-aw service stop --config "$AW_HOME/tokenless.yaml"
-```
+   ```bash
+   aw service stop --config "$AW_HOME/tokenless.yaml"
+   ```
 
-Remove Tokenless steps and any unused Provider from the configuration, validate and relaunch.
-Keep the data directory as needed; disabling the feature does not delete statistics.
+2. Remove the Tokenless steps and unused Provider entry from your YAML, run `aw config validate`, and relaunch.
+
+Disabling Tokenless leaves existing statistics in the Tokenless data directory.

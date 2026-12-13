@@ -2,35 +2,38 @@
 
 [English](../../en/aw/installation.md)
 
-在 Linux 上安装 AW，以可选 Provider 策略启动已有 Agent。目前尚未提供
-`anolisa install aw` 或公开 AW RPM 渠道。Agent 应用、模型凭据和后端组件单独安装。
+在 Linux 上安装 AW，以按需启用的 Provider 策略启动已有 Agent。
+`anolisa install aw` 和公开 AW RPM 渠道尚未提供。Agent 应用、模型凭据和 Provider 后端（`agent-sec-core`、`tokenless`）需单独安装。
 
-使用 Qoder 时，需要已登录、支持原生命令 Hook 的 CLI；已验证基线为 1.1.64。
-其他 Agent 见[配置与 Agent 启动](configuration.md)。
+使用 Qoder CLI 时，需要已登录且支持原生命令 Hook 的版本（已验证基线：`1.1.64`）。其他 Agent 见[配置与启动](configuration.md)。
 
 ## 获取安装包
 
-在 [GitHub Releases](https://github.com/agentic-os-org/ANOLISA/releases?q=aw%2Fv) 选择带附件的 `aw/vX.Y.Z`，下载所需的核心包、Provider 包和 `SHA256SUMS`。同一版本还提供三个 Python wheel、三个 npm 包及其源码校验记录。
+按目标平台选择归档来源：
 
-使用目标源码提交中[已成功的 AW Integration run](https://github.com/agentic-os-org/ANOLISA/actions/workflows/aw-integration.yml) 的产物，并核对配套
-`SHA256SUMS`。校验和用于发现损坏，不是发布者签名。开发交付入口见
-[源码构建](../../../../contribute/zh/aw/building.md)。
+| 来源 | 目标平台 | 获取位置 |
+| --- | --- | --- |
+| GitHub Releases（`aw/vX.Y.Z`） | Linux `x86_64`，`glibc >= 2.39`（如 Ubuntu 24.04） | [GitHub Releases](https://github.com/agentic-os-org/ANOLISA/releases?q=aw%2Fv)（核心与 Provider 归档、`SHA256SUMS`、配套 Python/npm SDK 及源码收据） |
+| CI Integration 构建 | Linux `x86_64`，`glibc >= 2.39` | 目标提交的[已成功 AW Integration run](https://github.com/agentic-os-org/ANOLISA/actions/workflows/aw-integration.yml) |
+| 源码构建 | Linux `aarch64` 或其他 glibc 版本 | [源码构建指南](../../../../contribute/zh/aw/building.md) |
 
-CI 归档面向 Linux x86_64，要求 glibc 2.39 或更高版本，例如 Ubuntu 24.04。
-Linux aarch64 或其他构建环境请按源码构建指南交付。
+解压前务必使用 `SHA256SUMS` 校验归档完整性。校验和仅用于检测文件损坏，并非发布者签名。
 
-| 归档 | 内容 |
+| 归档 | 包含内容 |
 | --- | --- |
-| `aw-core` | AW 命令行工具 |
-| `aw-provider-sec-core` | 工具安全检查 Provider |
-| `aw-provider-tokenless` | 工具输出压缩与命令重写 Provider |
+| `aw-core` | AW 命令行工具（`aw`） |
+| `aw-provider-sec-core` | 安全检查 Provider 桥接程序（不含后端二进制） |
+| `aw-provider-tokenless` | 工具输出压缩与命令改写 Provider 桥接程序（不含后端二进制） |
 
-Provider 归档只包含桥接程序。Tokenless CLI 与 sec-core CLI/daemon 由后端
-owner 的发行件或原生 core 包安装。
+Tokenless CLI 与 `agent-sec-core` CLI/daemon 请从各自组件发布件或 OS 软件包单独安装。
 
 ## 安装
 
-在下载产物的目录中，以当前用户安装预构建 AW CLI：
+### 1. 安装 AW core
+
+在存放下载归档和 `SHA256SUMS` 的目录中执行以下步骤。
+
+1. 校验归档摘要、解压 `aw-core`、安装到 `$HOME/.local`，并确认安装版本：
 
 ```bash
 export AW_VERSION=0.2.4
@@ -53,12 +56,18 @@ verify_aw_archive() {
 )
 ```
 
-所选归档应报告 `OK`，随后显示已安装的 AW 版本。
+2. 确认 `sha256sum` 对归档输出 `OK`，且 `aw --version` 打印已安装版本号。
 
-可修改 `AW_PREFIX` 选择安装目录。系统安装可由管理员执行
-`sudo make -C "$AW_BUNDLE_DIR" install PREFIX=/usr/local`。
+如需安装到其他用户目录，修改 `AW_PREFIX` 即可。系统级安装可由管理员执行 `sudo make -C "$AW_BUNDLE_DIR" install PREFIX=/usr/local`。
 
-需要本地 Provider 扩展时，安装到独立的扩展 prefix：
+### 2. 安装可选本地 Provider 扩展
+
+将本地 Provider 归档安装到独立的扩展前缀（`$AW_EXTENSION_PREFIX`）。
+
+> [!IMPORTANT]
+> 下方命令默认使用 `user` scope。管理员以 root 写入系统级扩展时，必须同时使用 `sudo` 和显式 `--scope system`；仅使用 `sudo` 不会切换 scope。同一扩展前缀须保持统一的 scope。
+
+1. 校验、解压并安装 Tokenless Provider 归档（需要安全检查时，对 `aw-provider-sec-core` 执行相同步骤）：
 
 ```bash
 export AW_PROVIDER_BUNDLE="aw-provider-tokenless-$AW_VERSION-linux-$(uname -m)"
@@ -73,26 +82,15 @@ export AW_EXTENSION_PREFIX="$HOME/.local/lib/aw/extensions"
 )
 ```
 
-需要安全检查时，使用相同方式安装独立 sec-core 归档。
+2. 确认 `aw list --installed` 显示已安装的 Provider 包 ID 与版本号。
 
-这些扩展命令使用 user scope。root 管理的扩展写入需要 `sudo` 和显式
-`--scope system`。每个扩展 prefix 的 scope 应保持一致；单独使用 `sudo` 不选择
-scope。`aw install` 用于安装本地 Provider bundle。
-
-由 RPM 或其他部署管理者安装的 Provider 也可直接通过绝对 `transport.argv`
-接入。可选 raw 扩展管理见
-[Provider bundle](../../../developer-guide/zh/aw/reference/packages.md)。
+若 Provider 二进制已由 RPM 或其他部署工具安装，直接在 `providers.<id>.transport.argv` 中填写其绝对路径即可。本地 raw 扩展管理详情见 [Provider bundle](../../../developer-guide/zh/aw/reference/packages.md)。
 
 <a id="创建配置"></a>
 <a id="启动并验证"></a>
 
 ## 配置并开始使用
 
-接着按[快速入门](index.md#2-生成配置)生成首次配置、启动 Qoder、验证工具调用并停止服务。
-首次运行使用空策略，只需安装 AW core。
-
-启用 Provider 时，使用其扩展 prefix，并按 [Tokenless](tokenless.md) 或
-[安全检查](security.md)提供显式模板与后端路径。
-其他 Agent 入口见[配置与 Agent 启动](configuration.md)。
-
-完整子命令、参数、默认值及使用约束见 [CLI 命令参考](cli-reference.md)。
+1. 按[快速入门](index.md#2-生成配置)生成空策略初始配置、启动 Qoder、验证工具调用并停止服务。
+2. 需要启用 Provider 时，继续阅读 [Tokenless](tokenless.md) 或[安全检查](security.md)。
+3. 配置其他 Agent 见[配置与启动](configuration.md)，完整命令参数见 [CLI 命令参考](cli-reference.md)。

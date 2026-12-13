@@ -2,36 +2,32 @@
 
 [中文版](../../../zh/aw/agents/agentscope.md)
 
-Run source examples from `src/aw`; build AW with the [integration tutorial](../integration.md) first.
+Use this guide to integrate AgentScope (`2.0.6` standalone baseline; QwenPaw
+uses `2.0.10`) with AW via managed launch (`aw run`), application-owned startup
+(`aw instance prepare`), or single-use tool approvals. Build AW with the
+[integration tutorial](../integration.md) first, and run source examples from
+`src/aw`.
+
+Choose your integration mode:
+
+| Mode | Entrypoint | Key capabilities |
+| --- | --- | --- |
+| Managed foreground worker | `aw run --agent agentscope` | `input.submit`, `tool.before`, `tool.after` (`replace_result`, `withhold_result`), `compact.before`, `check_skill`, `aw update`, `execution_factory` |
+| Application-owned startup | `aw instance prepare` + `AwBridge().create_agent(...)` | Keep normal Python launch command; idle updates with `aw update` |
+| Single-use approvals | `aw_sdk_agentscope.approval_agent` (`agentscope-factory-approvals`) | Interactive `permission.request` and `tool.before` `ask` approval on local static tools |
 
 ## Start AgentScope SDK
 
-The managed 2.0.6 factory observes `compact.before` when AgentScope selects a
-nonempty history prefix, before summary generation. An empty first split can
-retry with a smaller reserve. Only the selected prefix triggers observation.
-The trigger is `unknown` because the split carries no caller intent. Direct
-`compress_context()` calls omit the turn ID and require selection at launch.
-Inside a reply AW uses the native `reply_id` and the current policy snapshot.
-Both paths apply the private execution lease's redactor before delivery.
-A redaction failure skips delivery. The separate approval factory does not
-expose this Hook.
+Prerequisites:
 
-Set `include_compaction_context: true` on the structured Provider binding to
-receive the selected prefix in `compaction_context.messages` with scope
-`selected`. This excludes the reserved tail and the summary instructions.
-An unencodable selection or one exceeding 4,096 messages or the 256 KiB
-snapshot budget in compact UTF-8 JSON produces metadata alone. AW checks the
-budget again after redaction. If the redacted snapshot exceeds the limit,
-all observers receive only the attempt metadata. Observation cannot veto compaction.
+- Put your AgentScope Python environment's `python3` on `PATH` (or set `argv`
+  to the absolute Python path plus your `.py` script or `-m MODULE`).
+- In any existing application, call `AwBridge().create_agent(...)` in **every**
+  public factory and pass your existing middleware list unchanged (trusted
+  argument injection must precede AW middleware).
 
-The verified standalone baseline is AgentScope 2.0.6; QwenPaw's verified runtime
-uses AgentScope 2.0.10. Other releases can use the same public factory and middleware
-contract. `argv` selects the SDK environment's Python and a `.py` application or
-`-m MODULE`. AW records the installed version, supplies `aw_agentscope` and a
-protected runtime configuration, and awaits a receipt after the real public
-factory has installed middleware.
-
-From `src/aw`, with that environment's `python3` on PATH:
+1. Run the offline example from `src/aw` (uses a deterministic model and local
+   Echo tool; needs no credentials):
 
 ```bash
 target/debug/aw run --config crates/aw-service/examples/aw.agentscope.yaml --agent agentscope
@@ -39,51 +35,60 @@ target/debug/aw service status --config crates/aw-service/examples/aw.agentscope
 target/debug/aw service stop --config crates/aw-service/examples/aw.agentscope.yaml
 ```
 
-The example uses a deterministic offline model and a local Echo tool. It needs no
-credentials. Its before Boolean Hook returns false (no block match) and after
-returns true (observe). Change the before command to `printf true` to deny the
-tool; the native final response becomes denied and after observes that denial.
-For a resident worker, apply policy changes between replies with `aw update`.
+2. Verify the default run allows Echo (`before` returns `false`, `after` returns
+   `true`). To verify blocking, stop the Service, change the `before` command to
+   `printf true`, and rerun—the tool is denied before execution and `after`
+   observes the denial.
 
-For an existing application, use `AwBridge().create_agent(...)` in **every** public
-factory, passing the existing middleware list unchanged. Existing trusted
-argument injection must precede the appended AW middleware. A readiness receipt
-covers the constructed Agent, not other factories or direct dispatch routes.
-The [factory contract](../../../../../src/aw/docs/design/en/adapters/agentscope-adapter.md) details
-ordering, budgets, invocation identity and coverage.
+### Factory behavior, Tokenless, and compaction
 
-Before waits and can block before a tool side effect. After awaits one final
-`ToolResponse`, preserving success, error or interruption without repeating
-stream chunks. Native parameter/permission rejections before `on_acting`, direct
-Toolkit calls and external execution requests need separate integration. The
-launcher owns one foreground worker per `aw run`; multiple workers use separate
-launches on the same daemon. Forking Gunicorn supervisors and automatic child
-attachment remain outside this factory contract. Tool invocation records are retired after each call; each factory reply releases its Scope at turn completion.
-
-For PreTool retry suggestions and final PostTool compression, copy the
-[SDK lifecycle example](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.agentscope-lifecycle.yaml),
-replace all paths and map your Toolkit's exact tool names/argument pointers in
-sec-core. It runs security checks before Tokenless PreTool, observes the original
-completed response, then compresses one successful text slot. Keep custom/native
-after Hooks before the final compression step; with replacement enabled AW runs
-this chain in declared order. Native and observation Hooks cannot replace the
-response; only the final admitted structured replacement step can change its
-model-visible text. Reported Hook failures retain the original input for subsequent
-steps. Observe-only chains keep native reverse unwind order.
-
-PreTool denies the original call and returns full retry arguments to the model;
-each new attempt passes native permissions and sec-core again. An attributed RTK
-retry avoids double compression even with a new call ID. See [Tokenless behavior](../../../../user-guide/en/aw/tokenless.md)
-for text-slot eligibility, failure handling and telemetry configuration. Invalid
-final-response replacement directives report failure and retain the original result.
+- **Hook execution**: `tool.before` waits and can block before side effects.
+  `tool.after` awaits one final `ToolResponse`, keeping success, error, or
+  interruption without repeating stream chunks. Native parameter or permission
+  rejections before `on_acting`, direct Toolkit calls, and external execution
+  requests need separate integration. Readiness covers only the constructed
+  Agent, not other factories. Each `aw run` owns one foreground worker (run
+  multiple workers as separate launches); tool records retire per call and
+  Scopes release at turn completion. See the
+  [factory contract](../../../../../src/aw/docs/design/en/adapters/agentscope-adapter.md).
+- **Tokenless PreTool and PostTool**: Copy the
+  [SDK lifecycle example](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.agentscope-lifecycle.yaml),
+  replace paths, and map your Toolkit's exact tool names and argument pointers
+  in `sec-core`. Security runs before Tokenless PreTool; completion observers
+  and custom Hooks run before the single final `replace_result` step (in
+  declared order when replacement is enabled; observe-only chains keep native
+  reverse unwind order). PreTool denies the original call and returns full retry
+  arguments so the retry passes native permissions and `sec-core` again;
+  attributed RTK retries avoid double compression. Invalid replacement
+  directives report failure and keep the original result. See
+  [Tokenless behavior](../../../../user-guide/en/aw/tokenless.md).
+- **Context compaction (`compact.before`)**: The managed `2.0.6` factory
+  observes `compact.before` when AgentScope selects a nonempty history prefix
+  before summary generation (empty first splits retry without triggering). The
+  trigger is `unknown`. Direct `compress_context()` omits `turn_id` and requires
+  selecting the event at launch; inside a reply, AW uses native `reply_id` and
+  the active snapshot. Both paths run the private lease redactor first (a
+  redaction failure skips delivery). Set `include_compaction_context: true` on
+  the Provider binding to include `compaction_context.messages` (`scope: selected`,
+  excluding reserved tail and summary instructions); selections that are
+  unencodable, exceed 4,096 messages, or exceed 256 KiB compact UTF-8 JSON
+  (checked before and after redaction) send metadata only. Observation never
+  vetoes compaction. The separate approval factory does not expose this Hook.
 
 ## Start from the application
 
-A Python application can prepare its own AW instance before importing `AwBridge`
-and continue to use its normal startup command. The existing service must use
-this application's `aw.yaml`, with an `agentscope` target selecting the same
-Python environment and entrypoint. Add this preparation once and restart the
-application:
+Use this workflow when your Python process keeps its own startup command. The
+running Service must use this application's `aw.yaml` with an `agentscope`
+target pointing to the same Python environment and entrypoint.
+
+> [!IMPORTANT]
+> Prepare a separate instance and construct a separate `AwBridge` in each OS
+> worker **after** fork. Inherited bridges or bindings from a parent process
+> cannot admit work.
+
+1. Add one-time AW instance preparation before importing `AwBridge`, then
+   construct every protected Agent with `AwBridge().create_agent(...)` (stop
+   protected dispatch if preparation or factory creation fails):
 
 ```python
 import json
@@ -100,12 +105,9 @@ sys.path[:0] = os.environ["PYTHONPATH"].split(os.pathsep)
 from aw_agentscope import AwBridge
 ```
 
-Construct every protected Agent with `AwBridge().create_agent(...)`, as above.
-Readiness follows actual Agent construction; preparation alone does not mark the
-worker ready. Preparation or factory failures must stop protected dispatch.
-
-From the directory containing `aw.yaml`, start the application normally. Use
-another terminal to inspect it and apply changes from the same configuration:
+2. From the directory containing `aw.yaml`, start the application normally. From
+   another terminal, inspect readiness (readiness appears after Agent
+   construction) and apply updates once active replies drain:
 
 ```bash
 python /absolute/application/worker.py
@@ -113,11 +115,10 @@ aw service status --config aw.yaml
 aw update --agent agentscope
 ```
 
-Pause new replies and fully drain active replies before updating. The next reply
-adopts the updated input and tool routes through the existing resident factory.
-For multiple workers, select one with `aw update --instance INSTANCE`.
-After all reply streams and execution leases close, release the instance in the
-application's `finally` block:
+   For multiple workers, select one with `aw update --instance INSTANCE`.
+
+3. In the application's `finally` block (after all reply streams and execution
+   leases close), release the instance:
 
 ```python
 subprocess.run(
@@ -126,43 +127,24 @@ subprocess.run(
 )
 ```
 
-Each OS worker prepares its own instance after fork and constructs its own bridge.
-A bridge or prepared binding inherited from a parent process cannot admit work.
-
 ## Check user input before a reply
 
-Enable `input.submit` in the [lifecycle configuration](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.agentscope-lifecycle.yaml)
-to run sec-core `scan_prompt` and `scan_user_input` before memory insertion or
-model dispatch. The factory uses AgentScope 2.0.6's native `on_reply` middleware
-and a public `Agent` subclass for reply lifetime. Existing application middleware
-keeps its order; AW checks the effective input passed by that middleware.
+Enable `input.submit` in the
+[lifecycle configuration](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.agentscope-lifecycle.yaml)
+to run `sec-core` `scan_prompt` and `scan_user_input` before memory insertion or
+model dispatch. AW uses AgentScope `2.0.6`'s `on_reply` middleware and checks
+the effective input passed by earlier application middleware.
 
 | Input to `reply` / `reply_stream` | Input check |
 | --- | --- |
 | Native `Msg` with role `user` | All `TextBlock.text` values, joined with newlines |
 | `list[Msg]` | All user text blocks, in message order |
 | System and assistant messages (including tool results); existing state/memory | Excluded from new user text |
-| `None`, native confirmation, interruption and external-result events | Native continuation; no new submission |
-| Strings, arbitrary objects, user media or non-text blocks | Rejected before execution with `ValueError` |
+| `None`, native confirmation, interruption, and external-result events | Native continuation; no new submission |
+| Strings, arbitrary objects, user media, or non-text blocks | Rejected before execution with `ValueError` |
 
-Keep history in the Agent state; a user message explicitly passed again counts
-as a new submission. Direct private `_reply` calls and nested sub-Agent dispatch
-are unsupported when checks are enabled. Concurrent replies on the same Agent
-raise `CallbackFailure`; distinct Agent instances may run concurrently in one
-foreground worker with isolated turn scopes. With no input route, the factory
-retains native input semantics; each reply still uses its own Scope.
-
-A policy denial raises `aw_submission.SubmissionDenied`; it makes no model
-request and inserts no input into memory. Provider errors obey `on_error: block`
-or `report`. Unsupported input shapes always fail before execution. After cleanup,
-the same Agent can accept another input. Each public reply call creates one AW
-turn ID and Scope, including pure model replies. All input steps share that turn
-and budget; tool calls use its ledger. Normal return, denial, exceptions and
-cancellation release it. An unconfirmed close blocks further scope allocation
-until the bounded cleanup retry succeeds.
-
-Consume `reply_stream` fully or explicitly close it in the consuming task when
-stopping early. Wrap it with `contextlib.aclosing`:
+1. Always consume `reply_stream` completely or close it with
+   `contextlib.aclosing`, and catch `aw_submission.SubmissionDenied`:
 
 ```python
 from contextlib import aclosing
@@ -177,18 +159,30 @@ except SubmissionDenied as error:
     show_rejection(str(error))
 ```
 
-A parked native reply and its later continuation are separate AW turns. Completed
-`tool.after` routes with `on_error: withhold_result` suppress intermediate tool
-chunks and publish the checked final content after all checks and invocation
-cleanup. Both `reply_stream` consumers and the model receive the adopted text or
-the withheld placeholder. Targets with no strict after route retain native intermediate chunks.
+Input checking rules:
+
+- **Denial and errors**: Policy denial raises `SubmissionDenied` with zero model
+  calls and zero memory writes; after cleanup, the same Agent accepts new input.
+  Provider faults follow `on_error` (`block` or `report`); unsupported shapes
+  always fail before execution.
+- **Scope and concurrency**: Each public reply (including pure model replies and
+  continuations of parked replies) creates one AW turn ID and Scope. Keep
+  history in Agent state; passing a user message again counts as a new
+  submission. Direct `_reply` calls and nested sub-Agent dispatch are
+  unsupported when checks are enabled. Concurrent replies on one Agent raise
+  `CallbackFailure`; distinct Agents can run concurrently in one worker with
+  isolated Scopes. An unconfirmed Scope close blocks new Scopes until bounded
+  cleanup succeeds.
+- **Strict after-result withholding**: When `tool.after` uses
+  `on_error: withhold_result`, AW suppresses intermediate tool chunks and
+  delivers the checked final text (or withheld placeholder) to both
+  `reply_stream` and the model after all checks and cleanup finish.
 
 ## Task-private tool credentials
 
-Pass `execution_factory` to `AwBridge.create_agent` to acquire one application
-lease per reply, including replies without `input.submit`. Use the shared
-`aw_private.PrivateExecution` contract. Each tool must explicitly pass
-`execution_environment()` when creating its subprocess or client.
+Pass `execution_factory` to `AwBridge.create_agent` to acquire one lease per
+reply (even without `input.submit`), and pass `execution_environment()` into
+every tool subprocess or client:
 
 ```python
 import asyncio
@@ -216,93 +210,111 @@ agent = bridge.create_agent(
 process = await asyncio.create_subprocess_exec(command, env=execution_environment())
 ```
 
-`credential_service`, `model`, `toolkit` and `command` are application-owned.
-The synchronous redactor must cover complete result content and metadata and be
-idempotent. AW withholds tool chunks, then redacts the completed `ToolResponse`
-before public Hooks and model delivery. Stream consumers receive one final chunk
-after all Hooks and invocation retirement complete. Native arguments and the worker's
-global environment remain unchanged. Hooks receive only `hook_environment`.
+Lease rules:
 
-AW reserves the reply before acquisition and releases it after native tool drain,
-child Scope closure and confirmed credential revocation. Acquisition and revocation
-each have a 60-second limit. A failure or timeout in revocation retains occupancy
-and rejects subsequent replies until worker restart; late completion remains owned
-and is never dispatched as a new task. See the [lease contract](../../../../../src/aw/docs/design/en/adapters/private-execution.md#agentscope-reply-factory).
+- Provide a synchronous, idempotent `redact` callback covering complete result
+  content and metadata. AW holds intermediate tool chunks, redacts the final
+  `ToolResponse` before public Hooks and model delivery, and delivers one final
+  chunk after Hook and invocation retirement. Native arguments and global worker
+  env stay unchanged; Hooks see only `hook_environment`.
+- Acquisition and revocation each have a 60-second timeout. AW reserves the
+  reply before acquisition and releases it only after tool drain, child Scope
+  close, and confirmed revocation. If revocation fails or times out, occupancy
+  stays locked and rejects further replies until worker restart. See the
+  [lease contract](../../../../../src/aw/docs/design/en/adapters/private-execution.md#agentscope-reply-factory).
 
 ## Update a resident worker
 
-Ordinary `aw run` supports policy updates after all `reply` / `reply_stream` calls
-and their cleanup complete. Keep the Agent and its state; the next reply obtains
-an immutable policy snapshot before checking input or dispatching tools. Existing
-application middleware retains its ordering. Adding or removing input routes and
-tool routes takes effect together.
+1. Pause new dispatch, let all `reply` / `reply_stream` calls finish, and
+   explicitly close any partially consumed stream.
+2. Apply the updated policy and verify status:
 
 ```bash
 aw update --config current.yaml --agent agentscope --policy next.yaml
 aw service status --config current.yaml
 ```
 
-Pause dispatch before updating. Model execution, active tool tasks and unconfirmed
-cleanup keep the instance busy. Explicitly close partially consumed reply streams.
-A lost scope-open response fences later replies until the worker is restarted; a
-confirmed child close with an unconfirmed reservation release is retried before
-the next reply. Each acknowledged reply scope owns bounded callback observation
-and drains it before close. AgentScope source identity remains unverified, so
-coverage stays unknown.
-See [policy updates](../deployment/policy-updates.md) for eligible configuration
-fields and revision selection.
+The existing Agent and its state stay intact. The next reply acquires the new
+immutable policy snapshot (applying added or removed input and tool routes
+together while keeping middleware order). Model execution, active tools, or
+unconfirmed cleanup keep the instance busy. A lost scope-open response fences
+later replies until worker restart; a confirmed child close with unconfirmed
+reservation release retries before the next reply. AgentScope source identity
+stays unverified (`coverage: unknown`). See
+[policy updates](../deployment/policy-updates.md).
 
 ## Run multiple OS workers
 
-Start each worker with its own `aw run`, using the same configuration and runtime
-user. Each worker constructs its Agent through `AwBridge.create_agent()` and has
-its own instance identity, readiness receipt and launch directory.
-
-Run this command in each worker's terminal:
+1. Launch each worker in its own terminal with `aw run` under the same
+   configuration and Linux user (each worker calls `AwBridge.create_agent()` and
+   gets its own `instance_id`):
 
 ```bash
 aw run --config current.yaml --agent agentscope
 ```
 
-List the ready instances and update one selected worker after pausing its task
-dispatch. Replace `INSTANCE` with that worker's `instance_id` from status:
+2. List ready instances, pause dispatch on the chosen worker, and update it by
+   `instance_id`:
 
 ```bash
 aw service status --config current.yaml
 aw update --config current.yaml --instance INSTANCE --policy next.yaml
 ```
 
-Stopping one launcher terminates and drains its worker; other workers retain their
-identity, policy and sessions. Stop the shared daemon after every worker exits.
-Business-owned prefork/Gunicorn workers need independent registration and factory
-adoption; inheriting one `AwBridge` across OS processes is unsupported.
+Stopping one launcher stops only its worker; stop the shared daemon after all
+workers exit. Business-owned prefork/Gunicorn workers must register and build
+independent factories after fork.
 
 ## Skill trust
 
-Enable `check_skill` for `native:agentscope:Skill` through the
+Enable `check_skill` for `native:agentscope:Skill` using the
 [shared security configuration](../../../../user-guide/en/aw/security.md#check-skills-before-loading).
-AW resolves the actual Toolkit selection, retains its native duplicate precedence,
-and pins the checked object until the invocation finishes. AgentScope 2.0.6
-skips BOM manifests. Direct file reads and automatic context injection require
-separate policy boundaries.
+AW resolves the Toolkit's actual selection (keeping native duplicate precedence)
+and pins the checked object until invocation ends. AgentScope `2.0.6` skips BOM
+manifests; direct file reads and automatic context injection need separate
+policy boundaries.
 
 ## Single-use approvals in an application-owned factory
 
-For AgentScope 2.0.6, install the optional adapter and its matching AW Python SDK in
-the application's environment. Build the deployment descriptor against the configuration
-used by the running Service. From this source checkout:
+Prerequisites (AgentScope `2.0.6`):
+
+- Use built-in `OpenAIChatModel(stream=False)` for both primary and fallback
+  models (streaming models, custom model classes, and object-based parsers such
+  as non-streaming `AnthropicChatModel` fail admission).
+- Use the stock Toolkit with a static local inventory of `ToolBase.call` tools.
+  Active groups with MCP clients or dynamic skill loaders are rejected for
+  selected calls. State injection, tool middleware, MCP, and external execution
+  are outside this profile (`post_permission: false`).
+
+1. Install the optional AgentScope adapter and matching AW Python SDK, enable
+   `permission.request` (with a tool selector for native confirmations) and/or a
+   `tool.before` Provider step declaring `ask` (with `approval_timeout_ms`) in
+   `/srv/app/aw.yaml`, and validate the configuration:
 
 ```sh
 python -m pip install ./src/aw/sdk/python ./src/aw/sdk/python-adapters/agentscope
-aw config descriptor --config /srv/app/aw.yaml --agent agentscope \
-  --profile agentscope-factory-approvals > /srv/app/agentscope.json
-chmod 600 /srv/app/agentscope.json
+aw config validate --config /srv/app/aw.yaml
 ```
 
-Enable `permission.request` with a tool selector for the native permission path.
-For policy-triggered approval, enable a `tool.before` Provider step with an
-admitted `ask` effect. The optional event field `approval_timeout_ms` limits the
-human decision time. Install the application's presenter before serving replies:
+2. After finalizing `/srv/app/aw.yaml`, compile the read-only `0400` approval
+   Descriptor against that exact configuration:
+
+```sh
+(
+  set -e
+  staged=$(mktemp)
+  trap 'rm -f "$staged"' EXIT
+  aw config descriptor --config /srv/app/aw.yaml --agent agentscope \
+    --profile agentscope-factory-approvals > "$staged"
+  install -m 0400 "$staged" /srv/app/agentscope.json
+)
+```
+
+3. Start the application with that matched pair and wire `approval_agent` with
+   your `present(request, cancel_event)` callback and `tool_cwd` resolver. Your
+   presenter must display `request["toolCall"]["rawInputJson"]` and `cwd`,
+   return `allow_once`, `reject_once`, or `cancelled`, and withdraw the UI when
+   `cancel_event` fires:
 
 ```python
 from aw_sdk_agentscope import approval_agent
@@ -322,33 +334,16 @@ async with approval_agent(
     await agent.reply(message)
 ```
 
-The application supplies `present(request, cancel_event)` and the native Agent
-arguments. Display `request["toolCall"]["rawInputJson"]` and `cwd`, and return
-`allow_once`, `reject_once`, or `cancelled`. Withdraw the UI when the SDK signals
-cancellation. Each selected call in `RequireUserConfirmEvent` gets its own decision.
-The factory resumes with individual `ConfirmResult` objects and no persistent
-permission rule. Unselected native confirmations stay on the application's ordinary
-event stream. Resume with a `UserConfirmResultEvent` for the same reply. The factory
-retains the original arguments for unfinished calls, including pending siblings.
-A native veto also applies on resumption.
+Approval guarantees:
 
-Use the built-in `OpenAIChatModel(stream=False)` for both the primary model and any
-fallback. Its Chat Completions parser passes the HTTP response's
-`function.arguments` string directly to `ToolCallBlock.input`. The factory records
-the call ID, name and argument text from the current model response and checks them
-before presenting or dispatching the call. Streaming models, custom model classes
-and object-based parsers such as non-streaming `AnthropicChatModel` fail at
-admission. The factory owns the model-call middleware for this profile.
-
-The verified dispatch path uses the stock Toolkit with a static local inventory.
-Active groups with MCP clients or skill loaders can suspend during tool lookup and
-are rejected for selected calls. Local tools must implement
-`ToolBase.call`. The adapter owns reply and acting middleware. It checks the tool
-object, raw JSON and effective directory again before dispatch. Unknown directories,
-repaired JSON, duplicate keys and decimals rounded by Python stop the call.
-Integers such as `9007199254740993`, fractions such as `1000.5`, and Unicode
-keys retain their values. The shared AW wire contract accepts integers from
-−2⁶³ to 2⁶⁴−1 inclusive. Larger magnitudes are rejected before presentation.
-State injection, tool middleware, MCP and external execution are outside this approval profile. It advertises `post_permission: false`.
-The ordinary managed factory keeps its default capabilities and rejects an approval
-policy at admission.
+- Each selected call in `RequireUserConfirmEvent` gets an independent single-use
+  `ConfirmResult` with no persistent rule; unselected confirmations stay on the
+  normal event stream. Resume with `UserConfirmResultEvent` for the same reply
+  (native vetoes still apply on resumption).
+- The factory owns model-call, reply, and acting middleware, recording call ID,
+  name, and raw `function.arguments` directly from the model response and
+  rechecking tool object, raw JSON, and directory before dispatch. Unknown
+  directories, repaired JSON, duplicate keys, Python-rounded decimals, and
+  integers outside `[-2^63, 2^64 - 1]` stop the call (`9007199254740993`,
+  `1000.5`, and Unicode keys are preserved). The ordinary managed factory
+  rejects approval policies at admission.
