@@ -314,4 +314,46 @@ mod tests {
             "original-dir-file\n"
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_fifo_context_file() {
+        use std::os::unix::fs::FileTypeExt;
+        use std::process::Command;
+
+        let project = tempfile::tempdir().unwrap();
+        let ctx_dir = project.path().join(".copilot-shell");
+        std::fs::create_dir(&ctx_dir).unwrap();
+        let fifo = ctx_dir.join("CONTEXT.md");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let _keep_open = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+
+        let err = SaveMemoryTool
+            .invoke(
+                serde_json::json!({
+                    "fact": "fifo write attempt",
+                    "scope": "project"
+                }),
+                &context(project.path()),
+            )
+            .await
+            .expect_err("FIFO CONTEXT.md must be rejected");
+        assert!(
+            err.contains("regular file") || err.contains("CONTEXT.md"),
+            "unexpected error: {err}"
+        );
+        assert!(std::fs::symlink_metadata(&fifo)
+            .unwrap()
+            .file_type()
+            .is_fifo());
+    }
 }

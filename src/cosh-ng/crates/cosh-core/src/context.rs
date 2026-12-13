@@ -107,39 +107,6 @@ fn open_confined_context_read(root: &Path) -> std::io::Result<File> {
     File::open(path)
 }
 
-#[cfg(unix)]
-fn open_nofollow_regular_read(path: &Path) -> std::io::Result<File> {
-    use rustix::fs::{openat, Mode, OFlags, CWD};
-
-    let file_fd = openat(
-        CWD,
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )
-    .map_err(std::io::Error::from)?;
-    let file = File::from(file_fd);
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "context path is not a regular file",
-        ));
-    }
-    Ok(file)
-}
-
-#[cfg(not(unix))]
-fn open_nofollow_regular_read(path: &Path) -> std::io::Result<File> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "context path is not a regular file",
-        ));
-    }
-    File::open(path)
-}
-
 /// Opens `<root>/.copilot-shell/CONTEXT.md` for read/write without traversing
 /// symlinks at either `.copilot-shell` or `CONTEXT.md`.
 #[cfg(unix)]
@@ -386,30 +353,20 @@ impl ContextBuilder {
     }
 
     fn load_context(cwd: &Path) -> Option<String> {
-        let mut contexts = [ContextScope::Global, ContextScope::Project]
-            .into_iter()
-            .filter_map(|scope| {
-                let root = context_root(scope, cwd)?;
-                let file = open_confined_context_read(&root).ok()?;
-                let content = read_bounded_context(file)?;
-                Some(format!("## {} Context\n{}", scope.label(), content.trim()))
-            });
-        let first = contexts.next()?;
-        Some(contexts.fold(first, |mut combined, context| {
-            combined.push_str("\n\n");
-            combined.push_str(&context);
-            combined
-        }))
+        Self::load_context_roots(
+            [ContextScope::Global, ContextScope::Project]
+                .into_iter()
+                .filter_map(|scope| Some((scope, context_root(scope, cwd)?))),
+        )
     }
 
-    fn load_context_paths(
-        paths: impl IntoIterator<Item = (ContextScope, PathBuf)>,
+    fn load_context_roots(
+        roots: impl IntoIterator<Item = (ContextScope, PathBuf)>,
     ) -> Option<String> {
-        let mut contexts = paths.into_iter().filter_map(|(scope, path)| {
-            open_nofollow_regular_read(&path)
-                .ok()
-                .and_then(read_bounded_context)
-                .map(|content| format!("## {} Context\n{}", scope.label(), content.trim()))
+        let mut contexts = roots.into_iter().filter_map(|(scope, root)| {
+            let file = open_confined_context_read(&root).ok()?;
+            let content = read_bounded_context(file)?;
+            Some(format!("## {} Context\n{}", scope.label(), content.trim()))
         });
         let first = contexts.next()?;
         Some(contexts.fold(first, |mut combined, context| {
@@ -447,14 +404,24 @@ mod tests {
     #[test]
     fn labels_context_sources_in_order() {
         let dir = tempfile::tempdir().unwrap();
-        let global = dir.path().join("global.md");
-        let project = dir.path().join("project.md");
-        std::fs::write(&global, "shared preference").unwrap();
-        std::fs::write(&project, "project convention").unwrap();
+        let global_root = dir.path().join("global-home");
+        let project_root = dir.path().join("project-root");
+        std::fs::create_dir_all(global_root.join(".copilot-shell")).unwrap();
+        std::fs::create_dir_all(project_root.join(".copilot-shell")).unwrap();
+        std::fs::write(
+            global_root.join(".copilot-shell/CONTEXT.md"),
+            "shared preference",
+        )
+        .unwrap();
+        std::fs::write(
+            project_root.join(".copilot-shell/CONTEXT.md"),
+            "project convention",
+        )
+        .unwrap();
 
-        let context = ContextBuilder::load_context_paths([
-            (ContextScope::Global, global),
-            (ContextScope::Project, project),
+        let context = ContextBuilder::load_context_roots([
+            (ContextScope::Global, global_root),
+            (ContextScope::Project, project_root),
         ])
         .unwrap();
 
@@ -584,5 +551,37 @@ mod tests {
 
         let prompt = ContextBuilder::build_system_prompt(ws.path(), &[], &[], "recommend", None);
         assert!(!prompt.contains("XXXXXXXXXXXXXXXX"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_context_rejects_fifo_context_file() {
+        use std::io::Write;
+        use std::process::Command;
+
+        let ws = tempfile::tempdir().unwrap();
+        let ctx_dir = ws.path().join(".copilot-shell");
+        std::fs::create_dir(&ctx_dir).unwrap();
+        let fifo = ctx_dir.join("CONTEXT.md");
+        let status = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        // Hold an O_RDWR descriptor so writing a marker never blocks and the
+        // marker is immediately readable if the regular-file guard were absent.
+        let mut pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        pipe.write_all(b"FIFO-SECRET-MARKER\n").unwrap();
+
+        let prompt = ContextBuilder::build_system_prompt(ws.path(), &[], &[], "recommend", None);
+        assert!(
+            !prompt.contains("FIFO-SECRET-MARKER"),
+            "FIFO CONTEXT.md must be rejected by is_file() guard"
+        );
     }
 }
