@@ -78,6 +78,7 @@ export class BtrfsManager {
   private workspacePath: string | null = null;
   private targetWorkspacePath: string | null = null;
   private workspaceGeneration = 0;
+  private setupAttempt = 0;
   private cacheRevision = 0;
 
   /**
@@ -449,43 +450,61 @@ export class BtrfsManager {
     if (this.targetWorkspacePath !== workspacePath) {
       // Retire the previous binding before the first await so in-flight
       // operations cannot continue using the old workspace or leak its cache.
-      this.targetWorkspacePath = workspacePath;
-      this.workspacePath = null;
-      this.replaceSnapshotCache([]);
-      ++this.workspaceGeneration;
+      this.retireWorkspaceBinding(workspacePath);
     }
     const generation = this.workspaceGeneration;
+    const attempt = ++this.setupAttempt;
 
-    if (checkStatus) {
-      const status = await this.executor.status(workspacePath);
-      if (generation !== this.workspaceGeneration) return false;
-      if (status.exitCode === 0) return this.activateWorkspace(workspacePath, generation);
-      // Only filesystem paths can be initialized via `ws-ckpt init`. Falling
-      // through with a bare workspace ID would invoke `ws-ckpt init` against a
-      // same-named local directory in cwd instead of failing the ID lookup.
-      if (!isWorkspacePathSelector(workspacePath)) {
-        const detail = status.stderr.trim() || status.stdout.trim() || `exit ${status.exitCode}`;
+    try {
+      if (checkStatus) {
+        const status = await this.executor.status(workspacePath);
+        if (generation !== this.workspaceGeneration) return false;
+        if (status.exitCode === 0) return await this.activateWorkspace(workspacePath, generation);
+        // Only filesystem paths can be initialized via `ws-ckpt init`. Falling
+        // through with a bare workspace ID would invoke `ws-ckpt init` against a
+        // same-named local directory in cwd instead of failing the ID lookup.
+        if (!isWorkspacePathSelector(workspacePath)) {
+          const detail = status.stderr.trim() || status.stdout.trim() || `exit ${status.exitCode}`;
+          console.error(
+            `[ws-ckpt] Workspace ID is not registered or status check failed (${workspacePath}): ${detail}`,
+          );
+          this.revokeWorkspaceBinding(generation, attempt);
+          return false;
+        }
+      } else if (!isWorkspacePathSelector(workspacePath)) {
         console.error(
-          `[ws-ckpt] Workspace ID is not registered or status check failed (${workspacePath}): ${detail}`,
+          `[ws-ckpt] Cannot initialize bare workspace ID without a filesystem path: ${workspacePath}`,
         );
+        this.revokeWorkspaceBinding(generation, attempt);
         return false;
       }
-    } else if (!isWorkspacePathSelector(workspacePath)) {
-      console.error(
-        `[ws-ckpt] Cannot initialize bare workspace ID without a filesystem path: ${workspacePath}`,
-      );
-      return false;
-    }
 
-    const output = await this.executor.init(workspacePath);
-    if (generation !== this.workspaceGeneration) return false;
-    if (output.exitCode === 0) {
-      console.log(`[ws-ckpt] Workspace initialized: ${workspacePath}`);
-    } else if (!output.stderr.includes("AlreadyInitialized") && !output.stderr.includes("already initialized")) {
-      console.error(`[ws-ckpt] Failed to initialize workspace: ${output.stderr}`);
-      return false;
+      const output = await this.executor.init(workspacePath);
+      if (generation !== this.workspaceGeneration) return false;
+      if (output.exitCode === 0) {
+        console.log(`[ws-ckpt] Workspace initialized: ${workspacePath}`);
+      } else if (!output.stderr.includes("AlreadyInitialized") && !output.stderr.includes("already initialized")) {
+        console.error(`[ws-ckpt] Failed to initialize workspace: ${output.stderr}`);
+        this.revokeWorkspaceBinding(generation, attempt);
+        return false;
+      }
+      return await this.activateWorkspace(workspacePath, generation);
+    } catch (error) {
+      this.revokeWorkspaceBinding(generation, attempt);
+      throw error;
     }
-    return this.activateWorkspace(workspacePath, generation);
+  }
+
+  private retireWorkspaceBinding(targetWorkspacePath: string | null): void {
+    this.targetWorkspacePath = targetWorkspacePath;
+    this.workspacePath = null;
+    this.replaceSnapshotCache([]);
+    ++this.workspaceGeneration;
+  }
+
+  private revokeWorkspaceBinding(generation: number, attempt: number): void {
+    if (generation !== this.workspaceGeneration || attempt !== this.setupAttempt) return;
+    this.retireWorkspaceBinding(null);
   }
 
   private async activateWorkspace(workspacePath: string, generation: number): Promise<boolean> {

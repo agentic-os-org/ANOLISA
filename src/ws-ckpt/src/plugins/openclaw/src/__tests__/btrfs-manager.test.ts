@@ -963,4 +963,168 @@ describe("BtrfsManager with mocked executor", () => {
       expect(mgr.getWorkspacePath()).toBe(selector);
     },
   );
+
+  it("revokes an existing bare-ID binding and cache on same-ID status failure and re-binds on retry", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.status = vi.fn()
+      .mockResolvedValueOnce(ok("registered"))
+      .mockResolvedValueOnce(fail("transient status failure"))
+      .mockResolvedValueOnce(ok("recovered"));
+    exec.init = vi.fn().mockResolvedValue(ok("should not run"));
+    exec.list = vi.fn()
+      .mockResolvedValueOnce(listWith("before-failure"))
+      .mockResolvedValueOnce(listWith("after-recovery"));
+    exec.checkpoint = vi.fn().mockResolvedValue(ok("done"));
+    exec.rollback = vi.fn().mockResolvedValue(ok("rolled back"));
+
+    expect(await mgr.ensureWorkspace("ws-default")).toBe(true);
+    expect(mgr.getWorkspacePath()).toBe("ws-default");
+    expect(mgr.getStore().getAll().map((item) => item.snapshot)).toEqual(["before-failure"]);
+
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await mgr.ensureWorkspace("ws-default")).toBe(false);
+      expect(exec.init).not.toHaveBeenCalled();
+      expect(mgr.getWorkspacePath()).toBeNull();
+      expect(mgr.getStore().count).toBe(0);
+      expect((await mgr.createCheckpoint({ id: "s1" })).success).toBe(false);
+      expect((await mgr.rollback("before-failure")).success).toBe(false);
+      expect(exec.checkpoint).not.toHaveBeenCalled();
+      expect(exec.rollback).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("transient status failure"));
+    } finally {
+      errorSpy.mockRestore();
+    }
+
+    expect(await mgr.ensureWorkspace("ws-default")).toBe(true);
+    expect(exec.init).not.toHaveBeenCalled();
+    expect(mgr.getWorkspacePath()).toBe("ws-default");
+    expect(mgr.getStore().getAll().map((item) => item.snapshot)).toEqual(["after-recovery"]);
+  });
+
+  it("prevents stale same-generation async operations from reactivating a revoked bare-ID binding", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    let finishStaleList!: (output: CommandOutput) => void;
+    const staleList = new Promise<CommandOutput>((resolve) => { finishStaleList = resolve; });
+    let finishStaleStatus!: (output: CommandOutput) => void;
+    const staleStatus = new Promise<CommandOutput>((resolve) => { finishStaleStatus = resolve; });
+    let finishCheckpoint!: (output: CommandOutput) => void;
+    const inFlightCheckpoint = new Promise<CommandOutput>((resolve) => { finishCheckpoint = resolve; });
+
+    exec.status = vi.fn()
+      .mockResolvedValueOnce(ok("initial"))
+      .mockResolvedValueOnce(ok("stale-activating"))
+      .mockReturnValueOnce(staleStatus)
+      .mockResolvedValueOnce(fail("status failed"));
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn()
+      .mockResolvedValueOnce(listWith("initial"))
+      .mockReturnValueOnce(staleList);
+    exec.checkpoint = vi.fn().mockReturnValue(inFlightCheckpoint);
+
+    expect(await mgr.ensureWorkspace("ws-default")).toBe(true);
+    expect(mgr.getStore().count).toBe(1);
+
+    // Older same-generation setup enters activateWorkspace and waits on list,
+    // another waits on status, and a checkpoint is in-flight.
+    const olderActivating = mgr.ensureWorkspace("ws-default");
+    await Promise.resolve();
+    const olderPendingStatus = mgr.ensureWorkspace("ws-default");
+    const cp = mgr.createCheckpoint({ id: "inflight" });
+
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(await mgr.ensureWorkspace("ws-default")).toBe(false);
+    } finally {
+      errorSpy.mockRestore();
+    }
+    expect(mgr.getWorkspacePath()).toBeNull();
+    expect(mgr.getStore().count).toBe(0);
+
+    // Completing the older same-generation operations must not reactivate or repopulate cache.
+    finishStaleList(listWith("stale-cache"));
+    finishStaleStatus(ok("stale-ok"));
+    finishCheckpoint(ok("done"));
+
+    expect(await olderActivating).toBe(false);
+    expect(await olderPendingStatus).toBe(false);
+    expect((await cp).success).toBe(true);
+    expect(mgr.getWorkspacePath()).toBeNull();
+    expect(mgr.getStore().count).toBe(0);
+    expect(exec.init).not.toHaveBeenCalled();
+  });
+
+  it("does not let an older failed same-ID setup revoke a newer successful setup", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    let finishOlderStatus!: (output: CommandOutput) => void;
+    const olderStatus = new Promise<CommandOutput>((resolve) => { finishOlderStatus = resolve; });
+
+    exec.status = vi.fn()
+      .mockResolvedValueOnce(ok("initial"))
+      .mockReturnValueOnce(olderStatus)
+      .mockResolvedValueOnce(ok("newer-ok"));
+    exec.list = vi.fn()
+      .mockResolvedValueOnce(listWith("initial"))
+      .mockResolvedValueOnce(listWith("fresh"));
+
+    expect(await mgr.ensureWorkspace("ws-default")).toBe(true);
+
+    const older = mgr.ensureWorkspace("ws-default");
+    expect(await mgr.ensureWorkspace("ws-default")).toBe(true);
+    expect(mgr.getWorkspacePath()).toBe("ws-default");
+    expect(mgr.getStore().getAll().map((item) => item.snapshot)).toEqual(["fresh"]);
+
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      finishOlderStatus(fail("stale failure"));
+      expect(await older).toBe(false);
+    } finally {
+      errorSpy.mockRestore();
+    }
+    expect(mgr.getWorkspacePath()).toBe("ws-default");
+    expect(mgr.getStore().getAll().map((item) => item.snapshot)).toEqual(["fresh"]);
+  });
+
+  it("revokes existing binding and cache when same-selector initialize, init fallback, or status throws", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // 1. initialize() on an already-bound bare ID revokes binding and cache
+      const mgr1 = new BtrfsManager(cfg);
+      const exec1 = (mgr1 as any).executor;
+      exec1.status = vi.fn().mockResolvedValue(ok());
+      exec1.init = vi.fn().mockResolvedValue(ok());
+      exec1.list = vi.fn().mockResolvedValue(listWith("s1"));
+      expect(await mgr1.ensureWorkspace("ws-default")).toBe(true);
+      expect(await mgr1.initialize("ws-default")).toBe(false);
+      expect(exec1.init).not.toHaveBeenCalled();
+      expect(mgr1.getWorkspacePath()).toBeNull();
+      expect(mgr1.getStore().count).toBe(0);
+
+      // 2. same-path ensureWorkspace whose status and init fail revokes binding and cache
+      const mgr2 = new BtrfsManager(cfg);
+      const exec2 = (mgr2 as any).executor;
+      exec2.status = vi.fn().mockResolvedValueOnce(ok()).mockResolvedValueOnce(fail("status failed"));
+      exec2.init = vi.fn().mockResolvedValue(fail("init failed"));
+      exec2.list = vi.fn().mockResolvedValue(listWith("s2"));
+      expect(await mgr2.ensureWorkspace("/ws")).toBe(true);
+      expect(await mgr2.ensureWorkspace("/ws")).toBe(false);
+      expect(mgr2.getWorkspacePath()).toBeNull();
+      expect(mgr2.getStore().count).toBe(0);
+
+      // 3. status rejection during same-ID re-setup revokes binding and cache
+      const mgr3 = new BtrfsManager(cfg);
+      const exec3 = (mgr3 as any).executor;
+      exec3.status = vi.fn().mockResolvedValueOnce(ok()).mockRejectedValueOnce(new Error("boom"));
+      exec3.list = vi.fn().mockResolvedValue(listWith("s3"));
+      expect(await mgr3.ensureWorkspace("ws-default")).toBe(true);
+      await expect(mgr3.ensureWorkspace("ws-default")).rejects.toThrow("boom");
+      expect(mgr3.getWorkspacePath()).toBeNull();
+      expect(mgr3.getStore().count).toBe(0);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
 });
