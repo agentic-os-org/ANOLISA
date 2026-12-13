@@ -223,6 +223,31 @@ run_pack linux x86_64 "$LINUX_X64" "$OUT_TWO"
 LINUX_ARTIFACT="tokenless-$VERSION-linux-x86_64.tar.gz"
 cmp "$OUT_ONE/$LINUX_ARTIFACT" "$OUT_TWO/$LINUX_ARTIFACT"
 
+for kind in directory symlink; do
+    output="$TMP/out-$kind"
+    destination="$output/$LINUX_ARTIFACT"
+    if [ "$kind" = directory ]; then
+        target="$destination"
+        mkdir -p "$target"
+    else
+        target="$TMP/linked-directory"
+        mkdir -p "$output" "$target"
+        ln -s "$target" "$destination"
+    fi
+    printf 'keep me\n' > "$target/sentinel"
+    if run_pack linux x64 "$LINUX_X64" "$output" 2>"$TMP/destination.err"; then
+        echo "ERROR: raw packaging unexpectedly accepted a $kind archive destination" >&2
+        exit 1
+    fi
+    grep -Fq 'archive destination is a directory' "$TMP/destination.err"
+    test "$(cat "$target/sentinel")" = 'keep me'
+    test -z "$(find "$target" -name '*.tmp.*' -print -quit)"
+    test -z "$(find "$output" -maxdepth 1 -name '*.tmp.*' -print -quit)"
+done
+printf 'previous archive\n' > "$OUT_ONE/$LINUX_ARTIFACT"
+run_pack linux x64 "$LINUX_X64" "$OUT_ONE"
+cmp "$OUT_ONE/$LINUX_ARTIFACT" "$OUT_TWO/$LINUX_ARTIFACT"
+
 run_pack linux arm64 "$LINUX_ARM64" "$TMP/out-linux-arm64"
 test -f "$TMP/out-linux-arm64/tokenless-$VERSION-linux-aarch64.tar.gz"
 run_pack darwin arm64 "$MACOS_ARM64" "$TMP/out-macos-arm64"
