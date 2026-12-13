@@ -813,7 +813,9 @@ fn stash_only_truncates_schema_descriptions_over_the_limit() {
     use std::sync::Arc;
     use tokenless_ccr::{InMemoryStore, StashStore, extract_hash};
 
-    for (function_len, param_len) in [(256, 100), (256, 160), (257, 161)] {
+    for (function_len, param_len, expected_writes) in
+        [(256, 100, 0), (256, 160, 0), (256, 161, 1), (257, 161, 2)]
+    {
         let store = Arc::new(InMemoryStore::new());
         let compressor = SchemaCompressor::new().with_stash_store(store.clone());
         let function = "F".repeat(function_len);
@@ -843,9 +845,28 @@ fn stash_only_truncates_schema_descriptions_over_the_limit() {
         }
         assert_eq!(
             compressor.stash_writes(),
-            if function_len > 256 { 2 } else { 0 }
+            expected_writes,
+            "function length {function_len}, parameter length {param_len}"
         );
     }
+}
+
+#[test]
+fn description_cleaned_to_the_limit_is_not_stashed() {
+    use std::sync::Arc;
+    use tokenless_ccr::InMemoryStore;
+
+    let compressor = SchemaCompressor::new()
+        .with_drop_markdown(true)
+        .with_stash_store(Arc::new(InMemoryStore::new()));
+    let prefix = "說".repeat(156);
+    let raw = format!("{prefix}\n\t`example`  end");
+    let cleaned = format!("{prefix} end");
+
+    assert!(raw.chars().count() > 160);
+    assert_eq!(cleaned.chars().count(), 160);
+    assert_eq!(compressor.truncate_description(&raw, 160), cleaned);
+    assert_eq!(compressor.stash_writes(), 0);
 }
 
 #[test]

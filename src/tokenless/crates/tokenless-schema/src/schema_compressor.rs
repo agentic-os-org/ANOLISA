@@ -461,13 +461,13 @@ impl SchemaCompressor {
         }
     }
 
-    /// Intelligently truncate a description string. When a stash store is
-    /// attached, the verbatim original `desc` (including markdown, before
-    /// stripping) is stashed and a recovery instruction is appended so
-    /// the LLM can retrieve the full original; the stash suffix length is
-    /// reserved from `max_len` so the result still honors the limit. On stash
-    /// failure the suffix is dropped (lossy truncation, the pre-stash
-    /// behavior).
+    /// Clean a description and return the cleaned text unchanged and without
+    /// stashing if it fits within the `max_len` character ceiling.
+    ///
+    /// When truncation is necessary and recovery is available, reserve space
+    /// for the recovery instruction within `max_len`. If a stash store is
+    /// attached and the instruction fits, stash the verbatim original `desc`
+    /// and append the instruction. If the write fails, omit the instruction.
     pub fn truncate_description(&self, desc: &str, max_len: usize) -> String {
         // Trim whitespace
         let mut text = desc.trim().to_string();
@@ -480,7 +480,9 @@ impl SchemaCompressor {
         text = WHITESPACE_RE.replace_all(&text, " ").to_string();
         text = text.trim().to_string();
 
-        // Reserving recovery text only makes sense once truncation is needed.
+        // Count characters so multibyte text such as CJK can use the full
+        // limit. Markdown stripping is lossy and outside the reversible
+        // truncation path, so cleaning alone does not write to the stash.
         if text.chars().count() <= max_len {
             return text;
         }
@@ -544,8 +546,7 @@ impl SchemaCompressor {
             text[..pos].trim().to_string()
         } else {
             // No sentence boundary found, hard truncate at effective_max.
-            let truncate_pos = char_index(&text, effective_max);
-            text[..truncate_pos].trim().to_string()
+            text[..max_pos].trim().to_string()
         };
 
         match stash_key {
