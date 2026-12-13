@@ -852,6 +852,22 @@ fn record_selection_preserves_numeric_outliers_with_enough_samples() {
 }
 
 #[test]
+fn all_zero_numeric_column_uses_the_normal_record_budget() {
+    let rows = (0..100)
+        .map(|index| format!(r#"{{"id":"row-{index}","value":0}}"#))
+        .collect::<Vec<_>>();
+    let input = format!("[{}]", rows.join(","));
+    let document = parsed(&input);
+    let values = items(&document);
+    assert!(values.len() >= NUMERIC_MIN_SAMPLES);
+
+    let mut outliers = BTreeSet::new();
+    select_numeric_outliers(values, &mut outliers);
+    assert!(outliers.is_empty());
+    assert_eq!(select_record_indices(values).len(), RECORD_MAX_ITEMS);
+}
+
+#[test]
 fn numeric_outliers_survive_large_and_small_scales() {
     let input_at_scale = |normal: &str, unusual: &str, unusual_index| {
         let rows = (0..100)
@@ -874,11 +890,13 @@ fn numeric_outliers_survive_large_and_small_scales() {
     let reference = input_at_scale("1", "100", outlier_index);
     let expected = select_record_indices(items(&parsed(&reference)));
     assert!(expected.contains(&outlier_index));
+    assert_eq!(expected.len(), RECORD_MAX_ITEMS);
 
     for (normal, unusual) in [
         ("1e200", "1e202"),
         ("1e-200", "1e-198"),
         ("-1e200", "-1e202"),
+        ("1e-300", "1e300"),
     ] {
         let input = input_at_scale(normal, unusual, outlier_index);
         assert_eq!(
