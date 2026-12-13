@@ -14,6 +14,7 @@ from importlib.machinery import ModuleSpec
 from types import ClassMethodDescriptorType, CodeType, ModuleType
 from typing import Any
 
+from aw_sdk._profile_eval import parse_path
 from aw_sdk.transport import AwError
 
 ABSENT = object()
@@ -148,12 +149,17 @@ class Seam:
             signature = inspect.signature(fn)
         except (TypeError, ValueError):
             signature = None
-        if receiver and "tool.before" in target["hooks"]:
-            path = target["fields"]["input"]["from"]
-            first = next(iter(signature.parameters), None) if signature else None
-            if path.split(".")[0] == "receiver" or (
-                first
-                and (path == f"kwarg.{first}" or path.startswith(f"kwarg.{first}."))
+        if receiver and {"tool.before", "permission.request"}.intersection(
+            target["hooks"]
+        ):
+            root, _ = parse_path(target["fields"]["input"]["from"])
+            first = (
+                next(iter(signature.parameters.values()), None) if signature else None
+            )
+            if root == "receiver" or (
+                first is not None
+                and first.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+                and root == f"kwarg.{first.name}"
             ):
                 raise AwError("source_probe_receiver_input_unsupported")
         return cls(
