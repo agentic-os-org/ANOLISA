@@ -34,6 +34,7 @@ import {
   chmodSync,
   cpSync,
   copyFileSync,
+  readdirSync,
   rmSync,
 } from 'node:fs';
 import { execSync, execFileSync } from 'node:child_process';
@@ -338,6 +339,33 @@ function enableClaudeAdapter(adapterDir) {
   }
 }
 
+// A stamped sibling may still be in use or be the only rollback copy.
+// Queue only failed deletions, outside the tree so partial removal is retryable.
+function queueAdapterCleanup(path) {
+  try {
+    writeFileSync(`${path}.retry`, '', { flag: 'wx' });
+  } catch {
+    // The original warning still gives the user the path for manual cleanup.
+  }
+}
+
+function retryAdapterCleanup(parent, currentStamp) {
+  try {
+    for (const entry of readdirSync(parent, { withFileTypes: true })) {
+      const match = /^(tokenless\.tokenless-(?:old|new)-(\d+-\d+))\.retry$/.exec(entry.name);
+      if (!entry.isFile() || !match || match[2] === currentStamp) continue;
+      try {
+        rmSync(join(parent, match[1]), { recursive: true, force: true });
+        unlinkSync(join(parent, entry.name));
+      } catch {
+        // Still busy. Keep the marker and try other entries.
+      }
+    }
+  } catch {
+    // Listing the shared directory is optional after a successful swap.
+  }
+}
+
 /**
  * Install the bundled Agent adapters (hook scripts and install helpers —
  * plain bash/python, OS independent) into the user-level data directory that
@@ -415,16 +443,20 @@ function installAdapters() {
         rmSync(previous, { recursive: true, force: true });
       } catch (cleanupError) {
         console.warn(`anolisa-tokenless: Could not remove previous adapters at ${previous}: ${cleanupError.message}`);
+        console.warn(`anolisa-tokenless: It is safe to remove ${previous} manually once nothing is holding it.`);
+        queueAdapterCleanup(previous);
       }
     }
     console.log(`anolisa-tokenless: Installed Agent adapters to ${dest}`);
     if (platform() !== 'win32') enableClaudeAdapter(dest);
     else console.log('anolisa-tokenless: Windows supports the QwenWork adapter; Claude auto-enable is skipped.');
+    retryAdapterCleanup(destParent, stamp);
   } catch (err) {
     try {
       rmSync(staged, { recursive: true, force: true });
     } catch (cleanupError) {
       console.warn(`anolisa-tokenless: Could not remove staged adapters at ${staged}: ${cleanupError.message}`);
+      queueAdapterCleanup(staged);
     }
     console.warn(`anolisa-tokenless: Could not install adapters to ${dest}: ${err.message}`);
     if (existsSync(dest)) {
