@@ -384,9 +384,12 @@ mod tests {
             "cat .bash_history",
             "cat ~/.zsh_history",
             "cat /proc/thread-self/environ",
+            "cat /proc/thread-self/status",
             "cat /proc/1/environ",
             "cat /proc/42/cmdline",
+            "cat /proc/1/mem",
             "cat /proc/1/fd/3",
+            "cat /proc/1/root/etc/shadow",
         ];
         for cmd in cases {
             assert_outcome(cmd, Outcome::RequireApproval);
