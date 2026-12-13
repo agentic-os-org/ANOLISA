@@ -1024,6 +1024,33 @@ def test_rebinding_scores_clears_previous_import_limits(tmp_path):
     assert "未绑定的模型测题证据" not in report(rows, comparison=True)
 
 
+@pytest.mark.parametrize("with_valid_run", [False, True])
+def test_empty_l4_run_root_stops_before_writing(tmp_path, with_valid_run):
+    collection = tmp_path / "runs"
+    run_index = 1
+    if with_valid_run:
+        data(collection / "a")
+        # Give the parent its own collection of child runs.
+        (collection / "a/l4/out").rename(collection / "a/out")
+        run_index = 2
+    (collection / "b/out/repeat-1").mkdir(parents=True)
+    output = tmp_path / "report"
+    args = parser().parse_args(["--l4", str(collection), "--out", str(output)])
+    with pytest.raises(ReportError) as caught:
+        generate(args)
+    assert f"输入 1/运行根 {run_index}" in str(caught.value)
+    assert not output.exists()
+
+
+def test_l4_collection_accepts_multiple_populated_run_roots(tmp_path):
+    from reportgen.l4 import load
+
+    for name in ("a", "b"):
+        run = data(tmp_path / name)["l4"]
+        (run / "out").rename(run.parent / "out")
+    assert len(load(tmp_path)) == 2
+
+
 def test_empty_l4_evidence_identifies_input_root_and_arm_without_paths(tmp_path):
     valid = data(tmp_path / "valid")["l4"]
     empty = tmp_path / "private-second-root"

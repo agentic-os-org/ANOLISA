@@ -146,6 +146,7 @@ def load(path, input_index=1):
         raise ReportError("L4 输入没有 out/repeat-N/arm-X 运行目录")
     rows = []
     for root_index, root in enumerate(roots, 1):
+        rows_before_root = len(rows)
         for repeat_index, repeat_path in enumerate(sorted((root / "out").glob("repeat-*")), 1):
             if not repeat_path.is_dir():
                 continue
@@ -245,4 +246,6 @@ def load(path, input_index=1):
                 if row.task["status"] == "unscored":
                     row.notes.append("选定任务保留在分母清单中；未完成评分不发布解决率")
                 rows.append(row)
+        if len(rows) == rows_before_root:
+            raise ReportError(f"输入 {input_index}/运行根 {root_index} 没有 out/repeat-N/arm-X 运行目录")
     return rows
