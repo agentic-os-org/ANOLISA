@@ -66,10 +66,12 @@ ENABLED_DECORATED_WS_CKPT_RE = re.compile(
 BLOCK_SCALAR_RE = re.compile(
     r"""^[|>](?:[+-]?[1-9]|[1-9]?[+-]?)(?:[ \t]+#.*|[ \t]*)$"""
 )
-ANCHOR_PROP_RE = re.compile(r"""^&([^\s,\[\]{}]+)(?=[ \t]|$)""")
+ANCHOR_PROP_RE = re.compile(r"""^&([^\s,\[\]{}:]+)(?=[ \t]|$)""")
 TAG_PROP_RE = re.compile(r"""^!(?:<[^>]+>|[^\s,\[\]{}]*)(?=[ \t]|$)""")
-ANCHOR_NAME_RE = re.compile(r"""[^\s,\[\]{}]+""")
+ANCHOR_NAME_RE = re.compile(r"""[^\s,\[\]{}:]+""")
 TAG_TOKEN_RE = re.compile(r"""!(?:<[^>]+>|[^\s,\[\]{}]*)""")
+CONSERVATIVE_ANCHOR_RE = re.compile(r"""(?:^|[\s,\[\{:?\-])&([^\s,\[\]{}:]+)""")
+CONSERVATIVE_ALIAS_RE = re.compile(r"""(?:^|[\s,\[\{:?\-])\*([^\s,\[\]{}:]+)""")
 WS_CKPT_WORD_RE = re.compile(r"""(?:^|[\s,\[\{:,'"])ws-ckpt(?:$|[\s,\[\}\]:,'"])""")
 
 
@@ -148,6 +150,7 @@ def _scan_flow_fragment(text, stack, quote, expect_token):
       - "invalid": mismatched brackets or unexpected trailing tokens
     """
     stack = list(stack)
+    after_json_key = False
     i = 0
     n = len(text)
     while i < n:
@@ -157,6 +160,7 @@ def _scan_flow_fragment(text, stack, quote, expect_token):
                 return "open", stack, quote, False
             quote = ""
             expect_token = False
+            after_json_key = True
             i = next_i
             continue
 
@@ -168,10 +172,18 @@ def _scan_flow_fragment(text, stack, quote, expect_token):
             break
 
         if expect_token:
+            after_json_key = False
             if ch == "&":
                 am = ANCHOR_NAME_RE.match(text, i + 1)
                 if am:
                     i = am.end()
+                    continue
+            if ch == "*":
+                am = ANCHOR_NAME_RE.match(text, i + 1)
+                if am:
+                    i = am.end()
+                    expect_token = False
+                    after_json_key = True
                     continue
             if ch == "!":
                 tm = TAG_TOKEN_RE.match(text, i)
@@ -201,6 +213,7 @@ def _scan_flow_fragment(text, stack, quote, expect_token):
                         return "closed", stack, "", False
                     return "invalid", stack, "", False
                 expect_token = False
+                after_json_key = True
                 i += 1
                 continue
             if ch == ",":
@@ -221,10 +234,12 @@ def _scan_flow_fragment(text, stack, quote, expect_token):
         if ch == "{":
             stack.append("}")
             expect_token = True
+            after_json_key = False
             i += 1
         elif ch == "[":
             stack.append("]")
             expect_token = True
+            after_json_key = False
             i += 1
         elif ch in ("}", "]"):
             if not stack or stack[-1] != ch:
@@ -235,16 +250,22 @@ def _scan_flow_fragment(text, stack, quote, expect_token):
                     return "closed", stack, "", False
                 return "invalid", stack, "", False
             expect_token = False
+            after_json_key = True
             i += 1
         elif ch == ",":
             expect_token = True
+            after_json_key = False
             i += 1
         elif ch == ":" and (
-            i + 1 == n or text[i + 1] in (" ", "\t", ",", "}", "]", "{", "[")
+            after_json_key
+            or i + 1 == n
+            or text[i + 1] in (" ", "\t", ",", "}", "]", "{", "[")
         ):
             expect_token = True
+            after_json_key = False
             i += 1
         else:
+            after_json_key = False
             i += 1
 
     if not stack:
@@ -427,13 +448,15 @@ def _replace_mapping_header_value(line, empty_value):
 
 
 def _extract_anchors_and_aliases(entries):
-    """Extract YAML anchors (&name) and aliases (*name) from (line, is_block_scalar) entries."""
+    """Extract YAML anchors (&name), aliases (*name), unquoted text, and scan cleanliness."""
     anchors = set()
     aliases = set()
+    unquoted_chunks = []
     block_scalar_indent = -1
     flow_stack = []
     quote = ""
     expect_token = True
+    after_json_key = False
 
     for line, pre_block_scalar in entries:
         body, _ = _split_eol(line)
@@ -455,44 +478,55 @@ def _extract_anchors_and_aliases(entries):
             if is_blank or stripped.startswith("#"):
                 continue
             expect_token = True
+            after_json_key = False
 
+        line_unquoted = []
         i = 0
         n = len(body)
         while i < n:
             if quote:
                 q_status, next_i = _scan_quoted_scalar(body, quote, i)
                 if q_status == "open":
+                    line_unquoted.append(" ")
                     i = n
                     break
                 quote = ""
                 expect_token = False
+                after_json_key = True
+                line_unquoted.append(" ")
                 i = next_i
                 continue
 
             ch = body[i]
             if ch in (" ", "\t"):
+                line_unquoted.append(ch)
                 i += 1
                 continue
             if ch == "#" and (i == 0 or body[i - 1] in (" ", "\t")):
                 break
 
             if expect_token:
+                after_json_key = False
                 if ch == "&":
                     am = ANCHOR_NAME_RE.match(body, i + 1)
                     if am:
                         anchors.add(am.group(0))
+                        line_unquoted.append(body[i:am.end()])
                         i = am.end()
                         continue
                 if ch == "*":
                     am = ANCHOR_NAME_RE.match(body, i + 1)
                     if am:
                         aliases.add(am.group(0))
+                        line_unquoted.append(body[i:am.end()])
                         i = am.end()
                         expect_token = False
+                        after_json_key = True
                         continue
                 if ch == "!":
                     tm = TAG_TOKEN_RE.match(body, i)
                     if tm:
+                        line_unquoted.append(body[i:tm.end()])
                         i = tm.end()
                         continue
                 if ch in ("'", '"'):
@@ -502,17 +536,20 @@ def _extract_anchors_and_aliases(entries):
                 if ch == "{":
                     flow_stack.append("}")
                     expect_token = True
+                    line_unquoted.append(ch)
                     i += 1
                     continue
                 if ch == "[":
                     flow_stack.append("]")
                     expect_token = True
+                    line_unquoted.append(ch)
                     i += 1
                     continue
                 if not flow_stack and ch in ("-", "?") and (
                     i + 1 == n or body[i + 1] in (" ", "\t")
                 ):
                     expect_token = True
+                    line_unquoted.append(ch)
                     i += 1
                     continue
                 if ch == ":" and (
@@ -521,52 +558,82 @@ def _extract_anchors_and_aliases(entries):
                     or (flow_stack and body[i + 1] in ",}]")
                 ):
                     expect_token = True
+                    line_unquoted.append(ch)
                     i += 1
                     continue
                 if flow_stack and ch in ("}", "]"):
                     if flow_stack[-1] == ch:
                         flow_stack.pop()
                     expect_token = False
+                    after_json_key = True
+                    line_unquoted.append(ch)
                     i += 1
                     continue
                 if flow_stack and ch == ",":
                     expect_token = True
+                    line_unquoted.append(ch)
                     i += 1
                     continue
                 if not flow_stack and BLOCK_SCALAR_RE.match(body[i:]):
                     block_scalar_indent = indent
                     break
                 expect_token = False
+                line_unquoted.append(ch)
                 i += 1
                 continue
 
             if ch == ":" and (
-                i + 1 == n
+                after_json_key
+                or i + 1 == n
                 or body[i + 1] in (" ", "\t")
                 or (flow_stack and body[i + 1] in ",}]")
             ):
                 expect_token = True
+                after_json_key = False
+                line_unquoted.append(ch)
                 i += 1
             elif flow_stack and ch == ",":
                 expect_token = True
+                after_json_key = False
+                line_unquoted.append(ch)
                 i += 1
             elif flow_stack and ch == "{":
                 flow_stack.append("}")
                 expect_token = True
+                after_json_key = False
+                line_unquoted.append(ch)
                 i += 1
             elif flow_stack and ch == "[":
                 flow_stack.append("]")
                 expect_token = True
+                after_json_key = False
+                line_unquoted.append(ch)
                 i += 1
             elif flow_stack and ch in ("}", "]"):
                 if flow_stack[-1] == ch:
                     flow_stack.pop()
                 expect_token = False
+                after_json_key = True
+                line_unquoted.append(ch)
                 i += 1
             else:
+                after_json_key = False
+                line_unquoted.append(ch)
                 i += 1
 
-    return anchors, aliases
+        if line_unquoted:
+            unquoted_chunks.append("".join(line_unquoted))
+
+    scan_clean = (not quote) and (not flow_stack)
+    return anchors, aliases, "\n".join(unquoted_chunks), scan_clean
+
+
+def _has_pyyaml():
+    try:
+        import yaml  # noqa: F401
+    except ImportError:
+        return False
+    return True
 
 
 def _yaml_equal(a, b, seen=None):
@@ -1319,11 +1386,21 @@ def _clean_config_text(original):
 
     cleaned = "".join(out)
 
+    has_pyyaml = _has_pyyaml()
+
     # Pure-Python anchor/alias safety check (works even without PyYAML).
     if removed_entries:
-        removed_anchors, _ = _extract_anchors_and_aliases(removed_entries)
+        removed_anchors, _, removed_unquoted, removed_clean = (
+            _extract_anchors_and_aliases(removed_entries)
+        )
+        if not has_pyyaml:
+            removed_anchors |= set(CONSERVATIVE_ANCHOR_RE.findall(removed_unquoted))
         if removed_anchors:
-            _, kept_aliases = _extract_anchors_and_aliases(kept_entries)
+            _, kept_aliases, kept_unquoted, kept_clean = (
+                _extract_anchors_and_aliases(kept_entries)
+            )
+            if not has_pyyaml:
+                kept_aliases |= set(CONSERVATIVE_ALIAS_RE.findall(kept_unquoted))
             conflicts = sorted(removed_anchors & kept_aliases)
             if conflicts:
                 names = ", ".join(f"&{name}" for name in conflicts)
@@ -1332,6 +1409,15 @@ def _clean_config_text(original):
                     f"{names} are referenced elsewhere in config.yaml. Original "
                     f"file was left unchanged. Resolve the alias reference(s) and "
                     f"re-run uninstall, or edit config.yaml manually."
+                )
+            if not has_pyyaml and (not removed_clean or not kept_clean):
+                names = ", ".join(f"&{name}" for name in sorted(removed_anchors))
+                raise CleanupError(
+                    f"cannot safely verify whether YAML anchor(s) {names} in "
+                    f"plugins.ws-ckpt are referenced elsewhere without PyYAML "
+                    f"because the remaining YAML could not be scanned cleanly. "
+                    f"Original file was left unchanged. Install PyYAML or edit "
+                    f"config.yaml manually."
                 )
 
     # When PyYAML is installed, verify exact syntax, anchors, and semantics.
