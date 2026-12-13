@@ -8,7 +8,7 @@ import { DEFAULT_CONFIG } from "../config.js";
 import { registerHooks } from "../hooks.js";
 import { register } from "../index.js";
 import { registerTools } from "../tool-registry.js";
-import { pluginState, workspaceRegistrationPath } from "../state.js";
+import { defaultWorkspaceError, pluginState, workspaceRegistrationPath } from "../state.js";
 import { CrontabManager } from "../cron.js";
 import { loadPersistedConfig, persistConfig } from "../persist.js";
 import { WS_CKPT_TOOL_NAMES } from "../whitelist.js";
@@ -1084,6 +1084,81 @@ describe("registered rollback and turn-end workspace scope", () => {
       expect(targets("init")).toEqual([]);
       expect(checkpoints()).toEqual([]);
       expect(pluginState.manager!.getWorkspacePath()).toBeNull();
+    } finally {
+      cwd.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("revokes an already-bound bare ID when a same-ID config update fails plain status, blocks default rollback, and recovers on retry", async () => {
+    const decoyDir = path.join(root, "ws-default");
+    fs.mkdirSync(decoyDir);
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(root);
+    const baseRun = run.getMockImplementation()!;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    let failPlainStatus = false;
+    try {
+      run.mockImplementation(async (bin: string, args: string[]) => {
+        if (args[0] === "list" && args.includes("ws-default")) {
+          calls.push(args);
+          return {
+            stdout: JSON.stringify([{ snapshot: "before-edit", created_at: "2026-10-05T12:00:00Z" }]),
+            stderr: "",
+          };
+        }
+        if (failPlainStatus && args[0] === "status" && !args.includes("json") && args.includes("ws-default")) {
+          calls.push(args);
+          throw Object.assign(new Error("status failed"), {
+            code: 1,
+            stdout: "",
+            stderr: "status failed",
+          });
+        }
+        return baseRun(bin, args);
+      });
+
+      // 1. Same bare ID binds successfully first.
+      const bound = await configure("ws-default");
+      expect(bound.content[0].text).not.toContain("WARNING");
+      expect(pluginState.manager!.getWorkspacePath()).toBe("ws-default");
+      expect(pluginState.manager!.getStore().getAll().map((item) => item.snapshot)).toEqual(["before-edit"]);
+      expect(defaultWorkspaceError()).toBeUndefined();
+      expect(targets("init")).toEqual([]);
+
+      // 2. Re-updating the same bare ID where JSON status passes but plain status fails
+      //    must revoke the existing binding & cache and block default operations.
+      failPlainStatus = true;
+      const failedUpdate = await updateWorkspace("ws-default");
+      expect(failedUpdate.content[0].text).toContain("WARNING: workspace setup failed for ws-default");
+      expect(targets("init")).toEqual([]);
+      expect(pluginState.manager!.getWorkspacePath()).toBeNull();
+      expect(pluginState.manager!.getStore().count).toBe(0);
+      expect(defaultWorkspaceError()).toContain("Default workspace ws-default is not ready");
+
+      for (const operation of [await rollback(), await rollback(undefined, true), await checkpoint()]) {
+        expect(operation.details?.status).toBe("failed");
+        expect(operation.content[0].text).toContain("Default workspace ws-default is not ready");
+      }
+      await end();
+      await start();
+      expect(targets("rollback")).toEqual([]);
+      expect(checkpoints()).toEqual([]);
+      expect(targets("init")).toEqual([]);
+      expect(pluginState.manager!.getWorkspacePath()).toBeNull();
+
+      // 3. After plain status recovers, retrying the same ID re-binds cleanly.
+      failPlainStatus = false;
+      const recovered = await configure("ws-default");
+      expect(recovered.content[0].text).not.toContain("WARNING");
+      expect(pluginState.manager!.getWorkspacePath()).toBe("ws-default");
+      expect(pluginState.manager!.getStore().getAll().map((item) => item.snapshot)).toEqual(["before-edit"]);
+      expect(defaultWorkspaceError()).toBeUndefined();
+      expect(targets("init")).toEqual([]);
+
+      expect((await checkpoint()).details?.status).not.toBe("failed");
+      expect((await rollback()).details?.status).not.toBe("failed");
+      expect(checkpoints()).toEqual(["ws-default"]);
+      expect(targets("rollback")).toEqual(["ws-default"]);
     } finally {
       cwd.mockRestore();
       errorSpy.mockRestore();
