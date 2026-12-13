@@ -237,16 +237,34 @@ mod tests {
         assert_eq!(parsed.diagnostics[0].code, "legacy_manifest");
 
         // Legacy manifests must still enforce package path confinement and hook validation.
-        for bad_manifest in [
-            r#"{"name":"legacy-ext","version":"1.0.0","skills":["/etc"]}"#,
-            r#"{"name":"legacy-ext","version":"1.0.0","skills":["../outside"]}"#,
-            r#"{"name":"legacy-ext","version":"1.0.0","hooks":{"PreToolUse":[{"hooks":[{"command":"echo a\nrm -rf /"}]}]}}"#,
-            r#"{"name":"legacy-ext","version":"1.0.0","hooks":{"PreToolUse":[{"hooks":[{"command":"${extensionPath}/../escape.sh"}]}]}}"#,
-            r#"{"name":"legacy-ext","version":"1.0.0","hooks":{"PreToolUse":[{"hooks":[{"command":"echo ok","env":{"BAD=NAME":"1"}}]}]}}"#,
+        for (bad_manifest, expected_code) in [
+            (
+                r#"{"name":"legacy-ext","version":"1.0.0","skills":["/etc"]}"#,
+                "extension_path_invalid",
+            ),
+            (
+                r#"{"name":"legacy-ext","version":"1.0.0","skills":["../outside"]}"#,
+                "extension_path_invalid",
+            ),
+            (
+                r#"{"name":"legacy-ext","version":"1.0.0","hooks":{"PreToolUse":[{"hooks":[{"command":"echo a\nrm -rf /"}]}]}}"#,
+                "extension_command_invalid",
+            ),
+            (
+                r#"{"name":"legacy-ext","version":"1.0.0","hooks":{"PreToolUse":[{"hooks":[{"command":"${extensionPath}/../escape.sh"}]}]}}"#,
+                "extension_path_invalid",
+            ),
+            (
+                r#"{"name":"legacy-ext","version":"1.0.0","hooks":{"PreToolUse":[{"hooks":[{"command":"echo ok","env":{"BAD=NAME":"1"}}]}]}}"#,
+                "extension_hook_env_name_invalid",
+            ),
         ] {
-            assert!(
-                parse_manifest(bad_manifest, root.path()).is_err(),
-                "legacy manifest should be rejected: {bad_manifest}"
+            let error = parse_manifest(bad_manifest, root.path())
+                .expect_err("legacy manifest should be rejected");
+            assert_eq!(
+                error.code(),
+                expected_code,
+                "unexpected error code for {bad_manifest}: {error}"
             );
         }
     }
