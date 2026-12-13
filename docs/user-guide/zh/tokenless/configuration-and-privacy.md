@@ -167,10 +167,11 @@ SDK 与原生绑定不读取该环境变量。要在那里关闭转写，Rust �
 `RuntimeConfig.html_extraction_enabled` 设为 `false`，Python 传入
 `TokenlessConfig(html_extraction_enabled=False)` 或原生 `TokenlessRuntime` 的同名参数。
 
-压缩器处理成功命令输出或 API 响应中收到的完整 HTML 文档（以 `<!doctype html`
-或 `<html>` 开头），例如 `curl` 抓取的页面或 MCP 工具返回的页面，需要文本替换
-能力、可用的 Stash 和支持的恢复方式。`</html>` 结束标签之后的文本（如状态码或后续
-命令的输出）保留在视图之后。页面转写为 Markdown 子集：标题、段落、列表、表格、
+压缩器处理成功命令输出或 API 响应中收到的完整 HTML 文档，例如 `curl` 抓取的页面
+或 MCP 工具返回的页面。开头的 `<!doctype html` 或 `<html` 名称后须有 ASCII 空白字符
+或 `>`，`<html/>` 中的 `/` 也可结束元素名。转写需要文本替换能力、可用的 Stash 和支持
+的恢复方式。`</html>` 结束标签之后的文本（如状态码或后续命令的输出）保留在视图之后。
+页面转写为 Markdown 子集：标题、段落、列表、表格、
 带语言的围栏代码、带目标的链接、图片 alt、引用和提示框。MathML 公式输出其 TeX 注解
 或 `alttext`，两侧加 `$`；跨行或跨列的单元格在其覆盖的位置留空单元格，各行不补齐
 到最宽行，表格的第一个表头组和表脚组按浏览器的绘制位置分别放在最前和最后；有序列表按

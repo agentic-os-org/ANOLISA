@@ -370,13 +370,16 @@ fn recognizes_complete_html_name_boundaries() {
         "<html:div>partial</html:div>",
         "<!doctype html5><div>partial</div>",
         "<html",
+        "<!doctype html",
+        "<!doctype html/>",
     ] {
-        assert_ne!(detect(fragment), ContentType::Html, "{fragment}");
+        assert_eq!(detect(fragment), ContentType::PlainText, "{fragment}");
     }
     for document in [
         "<!DOCTYPE html><html><body>hi</body></html>",
         "<!DOCTYPE HTML SYSTEM \"about:legacy-compat\"><html></html>",
         "<html lang=\"en\"><body>hi</body></html>",
+        "<html/>",
         "\u{feff}<HTML\n><body>hi</body></HTML>",
     ] {
         assert_eq!(detect(document), ContentType::Html, "{document}");

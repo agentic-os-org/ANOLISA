@@ -196,9 +196,10 @@ off there, Rust callers set `RuntimeConfig.html_extraction_enabled` to `false`, 
 Python callers pass `TokenlessConfig(html_extraction_enabled=False)` or the native
 `TokenlessRuntime` keyword of the same name.
 
-The compressor handles complete HTML documents (starting with `<!doctype html` or
-`<html>`) received as successful command output or API responses, for example a page
-fetched with `curl` or returned by an MCP tool. It requires a text replacement slot,
+The compressor handles complete HTML documents received as successful command output
+or API responses, for example a page fetched with `curl` or returned by an MCP tool.
+The opening `<!doctype html` or `<html` name must end at ASCII whitespace or `>`.
+A `/` also ends the element name in `<html/>`. Rendering requires a text replacement slot,
 an available Stash, and a supported recovery method. Text after the closing `</html>`
 tag, such as a status code or the output of a following command, is kept after the
 view. The page is rendered as a Markdown subset: headings, paragraphs, lists, tables,
