@@ -115,6 +115,18 @@ For a fleet, set `L4_HOSTS` in shard order and evaluate on each host before
 collection. Inspect every exit code, the solve report's `evaluation_complete`,
 and the economics report's validity/provenance gates before citing results.
 
+Collecting again mirrors the host's current `out/`, `eval/`, `logs/` and
+the three root files `prompts.provenance`, `shard.provenance` and
+`l4_instances.txt`. Local-only files inside the mirrored directories are
+removed, except for excluded `openclaw-profiles/` directories. Keep your own
+notes alongside the mirrored directories. A retried run appears under
+`previous-attempts/` if the runner archived it there.
+
+Collection checks file contents and stages each host's transfer locally.
+Allow time to checksum existing evidence and space for changed files. A remote
+transfer failure or a missing `out/` or `logs/` preserves the previous
+collection. Wait for the local publish to finish before running an analysis.
+
 If the machine assigned to a fleet slot changes, keep the two collections in
 separate run roots. The solve-rate, economics, and reproducibility reports
 use the slot (for example, `host1`) to identify a shard. If both `host1-east`
@@ -473,9 +485,10 @@ proxy's own counters, and a run without it is void rather than a data point.
 
 The component target `make test-benchmark-l4 L4_TEST_PYTHON=<venv-python>` runs the
 L4 offline pytest suite, the shared SQLite billing regressions, and checks every
-L4 shell script with `bash -n`. The
-Tokenless CI job invokes it in a private Python 3.12 environment with pytest,
-pydantic and tiktoken; it makes no Docker or model calls. Required billing-module
+L4 shell script with `bash -n`. The collection tests require `rsync` on
+`PATH` and use a local transport. The Tokenless CI job invokes the target
+in a private Python 3.12 environment with pytest, pydantic and tiktoken;
+it makes no Docker or model calls. Required billing-module
 imports fail the tests instead of skipping them when dependencies are missing.
 
 `remote_fleet.sh collect` retrieves `out/`, `logs/` and the complete `eval/` tree,

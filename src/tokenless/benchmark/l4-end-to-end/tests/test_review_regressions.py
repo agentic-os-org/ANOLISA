@@ -1482,36 +1482,6 @@ def test_fleet_reports_launch_failure_to_its_caller(launched: bool) -> None:
     assert (result.returncode == 0) == launched
 
 
-@pytest.mark.parametrize("log_failure", [False, True])
-def test_log_collection_failure_cannot_be_hidden(
-    tmp_path: Path, log_failure: bool
-) -> None:
-    source = (SCRIPTS / "remote_fleet.sh").read_text()
-    begin = source.index("phase_collect() {")
-    end = source.index(
-        "\n# ---------------------------------------------------------------------------",
-        begin,
-    )
-    harness = 'HOSTS=(fixture); SSH_PW=(); SSH_OPTS=(); say() { echo "$*"; }; rsh() { return 1; }; scp() { :; };\n'
-    harness += (
-        'rsync() { case "$*" in *logs/*) return "$LOG_RC";; *) return 0;; esac; };\n'
-    )
-    result = subprocess.run(
-        ["bash", "-c", harness + source[begin:end] + "\nphase_collect"],
-        env=dict(
-            os.environ,
-            WORKSPACE=str(tmp_path),
-            L4_REMOTE_WORK="fixture",
-            L4_SSH_USER="fixture",
-            LOG_RC="1" if log_failure else "0",
-        ),
-        capture_output=True,
-        text=True,
-    )
-    assert (result.returncode != 0) is log_failure
-    assert ("provenance is incomplete" in result.stdout) is log_failure
-
-
 @pytest.mark.parametrize(
     "arms,workers,expected", [("a,b,c", "4", 1), ("a,b,c", "1", 0), ("a,b", "4", 0)]
 )
@@ -1720,8 +1690,6 @@ def test_collected_evaluation_keeps_completion_and_predictions(tmp_path: Path) -
     pending, = solve.load_reports(str(tmp_path), str(tmp_path))
     assert pending["evaluation_status"] == "unscored"
     assert pending["unscored"] == ["case"] and pending["resolved"] == []
-    source = (SCRIPTS / "remote_fleet.sh").read_text()
-    assert "$L4_REMOTE_WORK/eval/" in source and '"$dest/eval/"' in source
 
 
 @pytest.mark.parametrize("changed", [True, False])
