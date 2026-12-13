@@ -156,6 +156,32 @@ class TestResolveErrors:
         with pytest.raises(ExtractionError, match="must be a JSON object"):
             TraceCollectionPlan.resolve(run_metadata_path=metadata_path)
 
+    @pytest.mark.parametrize("field", ["started_at_ns", "ended_at_ns"])
+    @pytest.mark.parametrize("value", [True, False])
+    def test_metadata_rejects_boolean_timestamps(self, tmp_path, field, value):
+        metadata_path = tmp_path / "run_metadata.json"
+        metadata = {
+            "started_at_ns": 1_700_000_000_000_000_000,
+            "ended_at_ns": 1_700_000_001_000_000_000,
+            "session_ids": {"inst-1": "sess-1"},
+        }
+        metadata[field] = value
+        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+
+        with pytest.raises(ExtractionError, match=rf"{field} must be an integer nanosecond timestamp"):
+            TraceCollectionPlan.resolve(run_metadata_path=metadata_path)
+
+    def test_explicit_bounds_override_boolean_metadata(self, tmp_path):
+        metadata_path = tmp_path / "run_metadata.json"
+        metadata_path.write_text(
+            json.dumps({"started_at_ns": True, "ended_at_ns": False, "session_ids": {"inst-1": "sess-1"}}),
+            encoding="utf-8",
+        )
+
+        plan = TraceCollectionPlan.resolve(start="1000", end="2000", run_metadata_path=metadata_path)
+
+        assert (plan.start_ns, plan.end_ns) == (1_000_000_000_000, 2_000_000_000_000)
+
 
 class TestCollect:
     """Test the collect() method delegates correctly."""
