@@ -45,6 +45,12 @@ function stripThinkingTags(text: string): string {
 export function fallbackSummary(text: string): string {
   const firstLine = text.split("\n").find((line) => line.trim().length > 0) ?? text;
   const clean = firstLine.replace(/^(user|assistant|tool):\s*/i, "").trim();
-  if (clean.length <= 80) return clean;
-  return clean.slice(0, 80) + "...";
+  let summary = "";
+  let length = 0;
+  for (const character of clean) {
+    if (length === 80) return summary + "...";
+    summary += character;
+    length++;
+  }
+  return summary;
 }
