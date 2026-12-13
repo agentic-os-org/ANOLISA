@@ -65,6 +65,11 @@ case "${1:-} ${2:-}" in
         ;;
     'extensions list')
         if [ -f "$QWEN_TEST_ROOT/installed" ]; then echo tokenless; fi
+        if [ -f "$QWEN_TEST_ROOT/long-list" ]; then
+            awk 'BEGIN { for (i=0; i<200000; i++) print "other-extension-" i }'
+        fi
+        if [ -f "$QWEN_TEST_ROOT/near-match" ]; then echo tokenless-extra; fi
+        if [ -f "$QWEN_TEST_ROOT/list-error" ]; then exit 7; fi
         ;;
     'extensions uninstall')
         [ "${3:-}" = tokenless ]
@@ -483,6 +488,36 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("qwen extensions link failed", result.stderr)
         self.assertEqual(self.settings.read_bytes(), before)
+
+    def test_long_extension_list_preserves_detection_and_relink(self) -> None:
+        self.prepare_detector()
+        self.installed.touch()
+        (self.root / "long-list").touch()
+
+        detected = self.run_adapter_script(DETECTOR, str(self.cli))
+        self.log.unlink()
+        result = self.run_install(dry_run=False)
+
+        self.assertEqual(detected.returncode, 0, detected.stdout + detected.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.log.read_text().splitlines()
+        self.assertEqual(calls[1], "extensions uninstall tokenless")
+        self.assertTrue(calls[2].startswith("extensions link "))
+        self.assertIn("installed and linked via qwen CLI", result.stdout)
+
+    def test_detection_requires_a_complete_name_and_successful_list(self) -> None:
+        self.prepare_detector()
+        for case in ("empty", "near-match", "list-error"):
+            with self.subTest(case=case):
+                if case == "near-match":
+                    (self.root / "near-match").touch()
+                if case == "list-error":
+                    self.installed.touch()
+                    (self.root / "list-error").touch()
+                detected = self.run_adapter_script(DETECTOR, str(self.cli))
+                self.assertEqual(
+                    detected.returncode, 1, detected.stdout + detected.stderr
+                )
 
     def test_real_reinstall_still_unlinks_before_linking(self) -> None:
         self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")

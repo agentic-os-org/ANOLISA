@@ -65,7 +65,7 @@ else
 fi
 
 if [ -n "$QWEN_BIN" ] && command -v "$QWEN_BIN" &>/dev/null; then
-    if "$QWEN_BIN" extensions list 2>/dev/null | grep -qE "(^|[[:space:]])${PLUGIN_ID}([[:space:]]|$)"; then
+    if "$QWEN_BIN" extensions list 2>/dev/null | grep -cE "(^|[[:space:]])${PLUGIN_ID}([[:space:]]|$)" >/dev/null; then
         field "plugin install"      "installed (${PLUGIN_ID})"
     else
         field "plugin install"      "not installed"
