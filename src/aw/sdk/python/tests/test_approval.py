@@ -14,6 +14,7 @@ from aw_sdk import (
     resolve_acp_permission_response,
     to_acp_permission_request,
 )
+from aw_sdk._source_helpers import parse_sdk_directive
 from aw_sdk.transport import AwError, rpc
 from aw_sdk.sources import source_capabilities
 from test_source_mutation import start_aw_service, stop_service, read_provider_log
@@ -53,6 +54,55 @@ class AcpTests(unittest.TestCase):
                 "r", options, native.response("allow_once")
             )["decision"],
             "allow_once",
+        )
+
+    def test_parse_sdk_directive_validates_input_json_strictly(self):
+        for raw, updated in (
+            ('{"flag":true}', {"flag": 1}),
+            ('{"flag":false}', {"flag": 0}),
+            ('{"items":[true]}', {"items": [1]}),
+            ('{"x":NaN}', {"x": 0}),
+            ('{"x":Infinity}', {"x": float("inf")}),
+            ("{invalid", {"x": 1}),
+            ("[" * 2000 + "]" * 2000, {"x": 1}),
+        ):
+            for string_binding in (False, True):
+                with self.subTest(raw=raw[:24], string_binding=string_binding):
+                    directive = {"type": "replace_input", "input": updated, "input_json": raw}
+                    with self.assertRaisesRegex(AwError, "^source_input_replace_mismatch$"):
+                        parse_sdk_directive("tool.before", directive, string_binding)
+
+        for raw, updated in (
+            ('{"cmd":"safe","cmd":"evil"}', {"cmd": "evil"}),
+            ('{"cmd":"a","\\u0063md":"b"}', {"cmd": "b"}),
+            ('{"nested":{"k":1,"k":2}}', {"nested": {"k": 2}}),
+        ):
+            for string_binding in (False, True):
+                with self.subTest(dup=raw, string_binding=string_binding):
+                    directive = {"type": "replace_input", "input": updated, "input_json": raw}
+                    with self.assertRaisesRegex(AwError, "^source_input_duplicate_key$"):
+                        parse_sdk_directive("tool.before", directive, string_binding)
+
+        lossy = {
+            "type": "replace_input",
+            "input": {"f": 1.0},
+            "input_json": '{"f":1.0000000000000001}',
+        }
+        with self.assertRaisesRegex(AwError, "^source_input_not_lossless$"):
+            parse_sdk_directive("tool.before", lossy, False)
+        self.assertEqual(
+            parse_sdk_directive("tool.before", lossy, True),
+            ("replace_input", {"f": 1.0}),
+        )
+
+        valid = {
+            "type": "replace_input",
+            "input": {"id": 9007199254740993, "ok": True, "n": 100},
+            "input_json": '{"id":9007199254740993,"ok":true,"n":1e2}',
+        }
+        self.assertEqual(
+            parse_sdk_directive("tool.before", valid, False),
+            ("replace_input", valid["input"]),
         )
 
 

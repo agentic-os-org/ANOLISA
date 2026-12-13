@@ -86,6 +86,81 @@ def reply_directive(result: dict) -> Any:
     return directive
 
 
+def _unique_object_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise AwError("source_input_duplicate_key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"unsupported JSON constant: {value}")
+
+
+def _json_equal(left: Any, right: Any) -> bool:
+    if type(left) is bool or type(right) is bool:
+        return type(left) is type(right) and left == right
+    if type(left) is dict or type(right) is dict:
+        return (
+            type(left) is dict
+            and type(right) is dict
+            and left.keys() == right.keys()
+            and all(_json_equal(left[key], right[key]) for key in left)
+        )
+    if type(left) is list or type(right) is list:
+        return (
+            type(left) is list
+            and type(right) is list
+            and len(left) == len(right)
+            and all(_json_equal(a, b) for a, b in zip(left, right))
+        )
+    if isinstance(left, (int, float, Decimal)) and isinstance(right, (int, float, Decimal)):
+        if (isinstance(left, float) and not math.isfinite(left)) or (
+            isinstance(right, float) and not math.isfinite(right)
+        ):
+            return False
+        if (isinstance(left, Decimal) and not left.is_finite()) or (
+            isinstance(right, Decimal) and not right.is_finite()
+        ):
+            return False
+        return left == right
+    return type(left) is type(right) and left == right
+
+
+def _checked_replacement_json(raw: Any, updated: dict[str, Any], string_binding: bool) -> None:
+    if not isinstance(raw, str):
+        raise AwError("source_input_replace_mismatch")
+    try:
+        decoded = json.loads(
+            raw,
+            object_pairs_hook=_unique_object_fields,
+            parse_constant=_reject_json_constant,
+        )
+    except (ValueError, RecursionError) as error:
+        raise AwError("source_input_replace_mismatch") from error
+    if not _json_equal(decoded, updated):
+        raise AwError("source_input_replace_mismatch")
+    if not string_binding:
+        try:
+            exact_raw = json.loads(
+                raw,
+                object_pairs_hook=_unique_object_fields,
+                parse_float=Decimal,
+                parse_constant=_reject_json_constant,
+            )
+            exact_updated = json.loads(
+                json.dumps(updated, allow_nan=False),
+                parse_float=Decimal,
+                parse_constant=_reject_json_constant,
+            )
+        except (TypeError, ValueError, RecursionError) as error:
+            raise AwError("source_input_replace_mismatch") from error
+        if not _json_equal(exact_raw, exact_updated):
+            raise AwError("source_input_not_lossless")
+
+
 def parse_sdk_directive(event: str, directive: Any, string_binding: bool) -> tuple[str, Any]:
     if directive is None:
         return ("none", None)
@@ -97,13 +172,7 @@ def parse_sdk_directive(event: str, directive: Any, string_binding: bool) -> tup
         if not isinstance(updated, dict):
             raise AwError("invalid_callback_response")
         if "input_json" in directive:
-            raw = directive["input_json"]
-            if not isinstance(raw, str) or json.loads(raw) != updated:
-                raise AwError("source_input_replace_mismatch")
-            if not string_binding and json.loads(raw, parse_float=Decimal) != json.loads(
-                json.dumps(updated), parse_float=Decimal
-            ):
-                raise AwError("source_input_not_lossless")
+            _checked_replacement_json(directive["input_json"], updated, string_binding)
         return ("replace_input", updated)
     if event == "tool.after":
         if kind == "withhold_result" and set(directive) == {"type"}:
