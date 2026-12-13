@@ -556,21 +556,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn load_context_rejects_fifo_context_file() {
+        use nix::sys::stat::Mode;
+        use nix::unistd::mkfifo;
         use std::io::Write;
-        use std::process::Command;
 
         let ws = tempfile::tempdir().unwrap();
         let ctx_dir = ws.path().join(".copilot-shell");
         std::fs::create_dir(&ctx_dir).unwrap();
         let fifo = ctx_dir.join("CONTEXT.md");
-        let status = Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .expect("run mkfifo");
-        assert!(status.success(), "mkfifo failed");
+        mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).expect("mkfifo");
 
-        // Hold an O_RDWR descriptor so writing a marker never blocks and the
-        // marker is immediately readable if the regular-file guard were absent.
+        // Hold an O_RDWR descriptor so writing a marker never blocks.
         let mut pipe = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -578,10 +574,18 @@ mod tests {
             .unwrap();
         pipe.write_all(b"FIFO-SECRET-MARKER\n").unwrap();
 
+        let err = open_confined_context_read(ws.path())
+            .expect_err("FIFO CONTEXT.md must be rejected by is_file() guard");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "unexpected error: {err}"
+        );
+
         let prompt = ContextBuilder::build_system_prompt(ws.path(), &[], &[], "recommend", None);
         assert!(
             !prompt.contains("FIFO-SECRET-MARKER"),
-            "FIFO CONTEXT.md must be rejected by is_file() guard"
+            "FIFO CONTEXT.md must not leak into system prompt"
         );
     }
 }
