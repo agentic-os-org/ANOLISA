@@ -130,6 +130,102 @@ assert not errors, errors
 (checker.ROOT / target).write_text(json.dumps({"version": "1.2.2"}))
 checker.check_equal(errors, source, target)
 assert len(errors) == 1 and target in errors[0], errors
+
+# Malformed metadata must fail cleanly, never crash or pass by regex luck:
+# a dependency table's version is not the component version, invalid TOML
+# is an error even when a version line survives, and a JSON array is a
+# clean ValueError rather than an AttributeError traceback.
+(checker.ROOT / source).write_text(
+    '[dependencies.foo]\nversion = "9.9.9"\n[package]\nversion = "1.2.3"\n'
+)
+assert checker.read_toml_version(source) == "1.2.3"
+(checker.ROOT / source).write_text('[component\nversion = "1.2.3"\n')
+try:
+    checker.read_toml_version(source)
+    raise AssertionError("invalid TOML was accepted")
+except ValueError as error:
+    assert "invalid TOML" in str(error), error
+(checker.ROOT / target).write_text('["1.2.3"]')
+try:
+    checker.read_json_version(target)
+    raise AssertionError("JSON array was accepted")
+except ValueError as error:
+    assert "no JSON version field" in str(error), error
+
+# The no-tomllib fallback (Python < 3.11, which plain CI python3 may be)
+# must reach the same verdicts: dependency versions are skipped and a
+# malformed table header is invalid TOML, not a regex pass.
+real_tomllib = checker.tomllib
+checker.tomllib = None
+try:
+    (checker.ROOT / source).write_text(
+        '[dependencies.foo]\nversion = "9.9.9"\n[package]\nversion = "1.2.3"\n'
+    )
+    assert checker.read_toml_version(source) == "1.2.3"
+    (checker.ROOT / source).write_text('[component\nversion = "1.2.3"\n')
+    try:
+        checker.read_toml_version(source)
+        raise AssertionError("invalid TOML was accepted by the fallback")
+    except ValueError as error:
+        assert "invalid TOML" in str(error), error
+    # Valid TOML must not be rejected by the fallback: array tables,
+    # a comment after a table header, and header-looking lines inside
+    # a multiline string (whose fake version must also be ignored).
+    (checker.ROOT / source).write_text(
+        '[[bin]]\nname = "tool"\n[package] # metadata\nversion = "1.2.3"\n'
+    )
+    assert checker.read_toml_version(source) == "1.2.3"
+    (checker.ROOT / source).write_text(
+        '[package]\ndescription = """\n[example\nversion = "9.9.9"\n"""\nversion = "1.2.3"\n'
+    )
+    assert checker.read_toml_version(source) == "1.2.3"
+    # A multiline delimiter inside a comment or a quoted string is
+    # text, not a string opener; quoted table keys may hold characters
+    # a bare key cannot (["meta#data"], ["元数据"]).
+    # Content quotes before a multiline closing delimiter belong to
+    # the string: the whole quote run is consumed, so the array's
+    # closing bracket stays structural (basic and literal, nested).
+    # Quoted keys decode with TOML escapes, both unicode forms.
+    for fixture in (
+        'note = ["""abc"""", "x"]\n[package]\nversion = "0.2.17"\n',
+        "note = ['''abc'''', 'x']\n[package]\nversion = \"0.2.17\"\n",
+        'note = [["""abc' + '"' * 5 + ']]\n[package]\nversion = "0.2.17"\n',
+        '["\\U00000070ackage"]\nversion = "0.2.17"\n',
+        '["\\u0070ackage"]\nversion = "0.2.17"\n',
+    ):
+        (checker.ROOT / source).write_text(fixture)
+        assert checker.read_toml_version(source) == "0.2.17", fixture
+    for fixture in (
+        '# note = """\n[package]\nversion = "0.2.17"\n',
+        "[package]\nnote = 'example = \"\"\"'\nversion = \"0.2.17\"\n",
+        '["meta#data"]\nkey = 1\n[package]\nversion = "0.2.17"\n',
+        '["元数据"]\nkey = 1\n[package]\nversion = "0.2.17"\n',
+    ):
+        (checker.ROOT / source).write_text(fixture)
+        assert checker.read_toml_version(source) == "0.2.17", fixture
+finally:
+    checker.tomllib = real_tomllib
+
+# A lock whose packages container (or its root entry) is present but the
+# wrong type is structural corruption: it must produce a named gate
+# error at each level, never skip the root-package check and pass.
+lock_path = "src/agent-memory/adapters/agent-memory/openclaw/package-lock.json"
+lock_file = checker.ROOT / lock_path
+lock_file.parent.mkdir(parents=True, exist_ok=True)
+for broken in (
+    {"version": "1.2.3", "packages": []},
+    {"version": "1.2.3", "packages": "1.2.3"},
+    {"version": "1.2.3", "packages": None},
+    {"version": "1.2.3", "packages": {"": "1.2.3"}},
+):
+    lock_file.write_text(json.dumps(broken))
+    errors = []
+    checker.check_agent_memory_lock(errors, "1.2.3")
+    assert len(errors) == 1 and "packages" in errors[0], (broken, errors)
+lock_file.write_text(json.dumps({"version": "1.2.3", "packages": {"": {"version": "1.2.3"}}}))
+errors = []
+checker.check_agent_memory_lock(errors, "1.2.3")
+assert not errors, errors
 PYEOF
 
 # The tree must be back in its pre-test state and synchronized.
