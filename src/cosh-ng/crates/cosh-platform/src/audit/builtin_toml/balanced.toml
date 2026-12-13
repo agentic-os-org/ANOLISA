@@ -37,13 +37,22 @@ operation = { glob = "mkfs*" }
 # ==========================================================================
 
 [[rules]]
+name = "shell-deny-git-global-c"
+outcome = "Deny"
+reason = "Git global -c option can execute arbitrary programs via config overrides"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+target = "-c"
+
+[[rules]]
 name = "shell-deny-git-dangerous-flags"
 outcome = "Deny"
 reason = "Git config/exec/ext-diff option can execute arbitrary programs"
 [rules.matches]
 subsystem = "shell"
 operation = "git"
-arg = [{ key = { one_of = ["-c", "--config-env", "--exec-path", "--ext-diff", "--git-dir", "--work-tree"] } }]
+arg = [{ key = { one_of = ["--config-env", "--exec-path", "--ext-diff", "--git-dir", "--work-tree"] } }]
 
 [[rules]]
 name = "shell-deny-git-dangerous-flags-eq"

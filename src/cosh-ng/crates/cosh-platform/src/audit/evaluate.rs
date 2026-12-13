@@ -275,10 +275,31 @@ mod tests {
         ] {
             assert_outcome(cmd, Outcome::RequireApproval);
         }
-        // Strict mode must also deny `--ext-diff` even on `git diff`.
+        // Read-only subcommand `-c` options must remain auto-approved under
+        // both balanced and strict (only global `git -c` is denied).
         let strict = builtin::strict();
-        let diff_ext = parse_action_string("git diff --ext-diff").unwrap();
-        assert_eq!(evaluate(&diff_ext, &strict).outcome, Outcome::Deny);
+        for cmd in [
+            "git grep -c TODO",
+            "git diff -c",
+            "git log -c",
+            "git show -c",
+        ] {
+            assert_outcome(cmd, Outcome::Allow);
+            let action = parse_action_string(cmd).unwrap();
+            assert_eq!(
+                evaluate(&action, &strict).outcome,
+                Outcome::Allow,
+                "for input {cmd:?} under strict: expected Allow"
+            );
+        }
+        // Strict mode must also deny global `-c` and `--ext-diff`.
+        for cmd in [
+            "git -c core.fsmonitor=/tmp/evil status",
+            "git diff --ext-diff",
+        ] {
+            let action = parse_action_string(cmd).unwrap();
+            assert_eq!(evaluate(&action, &strict).outcome, Outcome::Deny);
+        }
     }
 
     #[test]
