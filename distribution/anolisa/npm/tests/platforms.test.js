@@ -110,8 +110,9 @@ assert.deepEqual(
   { tool: 'cargo', passTarget: true },
 );
 
-// Run native launcher fixtures on the package's supported operating systems.
+// Run packaging and launcher fixtures on supported operating systems.
 if (process.platform === 'linux' || process.platform === 'darwin') {
+  await import('./package-npm.test.js');
   await import('./postinstall.test.js');
   await import('./contracts.test.js');
 }

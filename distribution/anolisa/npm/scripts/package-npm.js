@@ -44,6 +44,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { arch, platform } from 'node:os';
 import {
+  assertTargetHost,
   buildStrategyForTarget,
   PLATFORM_MAP,
   TARGETS,
@@ -129,27 +130,26 @@ function validatePackageTemplates() {
   rootPackageTemplate(join(npmDir, 'package.json'));
 }
 
-function parseArgs(hostPlatform, hostArch) {
-  const args = process.argv.slice(2);
-  if (args.includes('--all')) return targetsForHost(hostPlatform);
-  const targetIdx = args.indexOf('--target');
-  if (targetIdx !== -1 && args[targetIdx + 1]) {
-    try {
-      return [targetForSelector(args[targetIdx + 1])];
-    } catch (error) {
-      console.error(`Error: ${error.message}`);
-      process.exit(1);
-    }
+function parseArgs(args, hostPlatform, hostArch) {
+  if (args.length === 1 && args[0] === '--all') {
+    return targetsForHost(hostPlatform);
+  }
+  if (args.length === 2 && args[0] === '--target' && args[1]) {
+    const target = targetForSelector(args[1]);
+    assertTargetHost(hostPlatform, target);
+    return [target];
+  }
+  if (args.length !== 0) {
+    throw new Error(
+      'Usage: node scripts/package-npm.js [--all | --target NAME | --validate]',
+    );
   }
   const current = TARGETS.find(
     (target) =>
       target.npm_os === hostPlatform && target.npm_cpu === hostArch,
   );
   if (!current) {
-    console.error(
-      `Error: No target configuration for ${hostPlatform}-${hostArch}`,
-    );
-    process.exit(1);
+    throw new Error(`No target configuration for ${hostPlatform}-${hostArch}`);
   }
   return [current];
 }
@@ -275,18 +275,25 @@ process.exit(1);
 async function main() {
   console.log(`\n🚀 ANOLISA CLI npm packaging (v${version})\n`);
 
-  if (process.argv.includes('--validate')) {
+  const args = process.argv.slice(2);
+  if (args.length === 1 && args[0] === '--validate') {
     validatePackageTemplates();
     console.log('✅ npm package templates are valid');
     return;
   }
 
-  // Clean dist
+  const hostPlatform = platform();
+  let targets;
+  try {
+    targets = parseArgs(args, hostPlatform, arch());
+  } catch (error) {
+    console.error(`Error: ${error.message}`);
+    process.exit(1);
+  }
+
+  // Invalid invocations must leave the previous packages intact.
   if (existsSync(distDir)) rmSync(distDir, { recursive: true });
   mkdirSync(distDir, { recursive: true });
-
-  const hostPlatform = platform();
-  const targets = parseArgs(hostPlatform, arch());
   console.log(`Targets: ${targets.map((t) => t.pkg_suffix).join(', ')}`);
 
   // Build and package each platform

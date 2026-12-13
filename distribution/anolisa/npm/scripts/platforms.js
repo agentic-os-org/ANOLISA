@@ -58,16 +58,21 @@ export function targetsForHost(hostPlatform) {
   return targets;
 }
 
+export function assertTargetHost(hostPlatform, target) {
+  if (target.npm_os !== hostPlatform) {
+    throw new Error(
+      `Cannot build ${target.pkg_suffix} on ${hostPlatform}; ` +
+      `use a ${target.npm_os} runner`,
+    );
+  }
+}
+
 export function buildStrategyForTarget(
   hostPlatform,
   hostRustTarget,
   target,
 ) {
-  if (target.npm_os !== hostPlatform) {
-    throw new Error(
-      `Cannot build ${target.pkg_suffix} on ${hostPlatform}; use a ${target.npm_os} runner`,
-    );
-  }
+  assertTargetHost(hostPlatform, target);
   if (target.rust_target === hostRustTarget) {
     return { tool: 'cargo', passTarget: false };
   }
