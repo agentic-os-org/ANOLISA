@@ -143,6 +143,22 @@ describe("Assembler", () => {
     expect(result.stats.droppedTurns).toBe(2);
   });
 
+  it.each([
+    ["a".repeat(59) + "🚀z", "a".repeat(59) + "🚀"],
+    ["a".repeat(59) + "👍🏽", "a".repeat(59)],
+  ])("keeps Unicode previews intact for %s", (content, preview) => {
+    const result = assembler.assemble({
+      messages: [
+        { role: "user", content },
+        { role: "user", content: "latest question" },
+      ],
+      summaries: new Map(),
+      tokenBudget: 10000,
+      freshTailTurns: 1,
+    });
+    expect(result.messages[0].content).toContain(`Turn 1: [no summary] ${preview}...`);
+  });
+
   it("fresh tail messages preserve original order", () => {
     const msgs = makeTurns(5);
     const result = assembler.assemble({

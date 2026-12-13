@@ -9,6 +9,15 @@ describe("fallbackSummary", () => {
     expect(fallbackSummary(boundary + "z")).toBe(boundary + "...");
   });
 
+  it.each(["👍🏽", "🇨🇳", "👨‍👩‍👧", "e\u0301"])(
+    "keeps %s whole at the fallback limit",
+    (grapheme) => {
+      const fits = "a".repeat(80 - [...grapheme].length);
+      expect(fallbackSummary(fits + grapheme + "z")).toBe(fits + grapheme + "...");
+      expect(fallbackSummary(fits + "a" + grapheme)).toBe(fits + "a...");
+    },
+  );
+
   it("returns short text as-is", () => {
     expect(fallbackSummary("hello world")).toBe("hello world");
   });
