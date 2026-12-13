@@ -67,6 +67,7 @@ enum ShellEscapeMode {
 enum ShellContext {
     Unquoted,
     SingleQuoted,
+    AnsiCQuoted,
     DoubleQuoted,
     CommandSub { paren_depth: usize },
     ArithmeticSub { paren_depth: usize },
@@ -262,6 +263,7 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
                 ShellContext::ArithmeticSub { .. }
                     | ShellContext::BracketArithSub { .. }
                     | ShellContext::Backtick
+                    | ShellContext::AnsiCQuoted
             )
         });
 
@@ -327,7 +329,7 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
         }
 
         // Check multi-character shell constructs before consuming a single char.
-        if !matches!(top, ShellContext::SingleQuoted) {
+        if !matches!(top, ShellContext::SingleQuoted | ShellContext::AnsiCQuoted) {
             if let Some(after) = rest.strip_prefix("$((") {
                 out.push_str("$((");
                 stack.push(ShellContext::ArithmeticSub { paren_depth: 0 });
@@ -354,6 +356,13 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
             top,
             ShellContext::Unquoted | ShellContext::CommandSub { .. }
         ) {
+            if let Some(after) = rest.strip_prefix("$'") {
+                out.push_str("$'");
+                stack.push(ShellContext::AnsiCQuoted);
+                at_word_start = false;
+                rest = after;
+                continue;
+            }
             if let Some(after) = rest.strip_prefix("((") {
                 out.push_str("((");
                 stack.push(ShellContext::ArithmeticSub { paren_depth: 0 });
@@ -441,6 +450,21 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
                 at_word_start = false;
                 out.push(ch);
             }
+            ShellContext::AnsiCQuoted => match ch {
+                '\'' => {
+                    stack.pop();
+                    at_word_start = false;
+                    out.push(ch);
+                }
+                '\\' => {
+                    out.push(ch);
+                    if let Some(escaped) = rest.chars().next() {
+                        out.push(escaped);
+                        rest = &rest[escaped.len_utf8()..];
+                    }
+                }
+                _ => out.push(ch),
+            },
             ShellContext::DoubleQuoted => match ch {
                 '"' => {
                     stack.pop();
@@ -886,6 +910,60 @@ mod tests {
                 format!("[{payload}]")
             );
             assert!(!marker.exists(), "nested command sub injection executed");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_hydrate_shell_command_handles_ansi_c_quoting() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ansic-pwned");
+        let cmd_sub_payload = format!("/tmp/$(touch {})", marker.display());
+        let semi_payload = format!("x; touch {}; :", marker.display());
+
+        // Path variable inside $'...' fails closed.
+        assert_eq!(
+            hydrate_shell_command("echo $'${workspacePath}'", "/opt/ext", &cmd_sub_payload),
+            "false"
+        );
+
+        // Escaped single quote (\') inside $'...' must NOT close the quote prematurely,
+        // and escaped backslash (\\') MUST close it.
+        let cases = [
+            (
+                r#"printf '%s|%s' $'it\'s' "${workspacePath}""#,
+                cmd_sub_payload.as_str(),
+                format!("it's|{cmd_sub_payload}"),
+            ),
+            (
+                r#"printf '%s|%s' $'it\'s' ${workspacePath}"#,
+                semi_payload.as_str(),
+                format!("it's|{semi_payload}"),
+            ),
+            (
+                r#"printf '%s' "$(printf '%s|%s' $'a\'b' ${workspacePath})""#,
+                semi_payload.as_str(),
+                format!("a'b|{semi_payload}"),
+            ),
+            (
+                r#"printf '%s|%s' $'end\\' "${workspacePath}""#,
+                cmd_sub_payload.as_str(),
+                format!("end\\|{cmd_sub_payload}"),
+            ),
+        ];
+
+        for (template, payload, expected) in cases {
+            let hydrated = hydrate_shell_command(template, "/opt/ext", payload);
+            if let Ok(output) = Command::new("bash").arg("-c").arg(&hydrated).output() {
+                assert!(output.status.success(), "bash failed: {hydrated}");
+                assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+            }
+            assert!(
+                !marker.exists(),
+                "ANSI-C quote desync executed injection for `{template}` -> `{hydrated}`"
+            );
         }
     }
 }
