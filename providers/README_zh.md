@@ -48,7 +48,7 @@ OS 发行方选择兼容的框架、Provider 和后端版本，验证组合并�
 从干净检出构建独立的 `core`、`sec-core` 和 `tokenless` 归档：
 
 ```bash
-make -C distribution aw-packages VERSION=0.2.4 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
+make -C distribution aw-packages VERSION=0.3.0 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
 ```
 
 在 `providers/` 下新增子目录不会自动加入归档。若要纳入统一分发，还需在 `distribution/packaging/aw/` 中补充包清单、构建安装逻辑和生命周期测试。

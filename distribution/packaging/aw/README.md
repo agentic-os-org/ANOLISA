@@ -27,7 +27,7 @@ Prerequisites: clean Linux Git checkout on one unchanged commit, Rust 1.97.1, Py
 1. Run the archive assembly target with explicit `VERSION`, `COMPONENTS` (`core`, `sec-core`, `tokenless`), and `OUTPUT`.
 
    ```bash
-   make -C distribution aw-packages VERSION=0.2.4 \
+   make -C distribution aw-packages VERSION=0.3.0 \
      COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
    ```
 

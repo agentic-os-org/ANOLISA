@@ -82,10 +82,10 @@ For resident Claude Agent SDK workers (`anolisa-aw-sdk-claude`,
    application uses:
 
 ```bash
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.2.4-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.3.0-py3-none-any.whl
 # Optional framework adapters (install only when needed):
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.2.4-py3-none-any.whl
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.2.4-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.3.0-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.3.0-py3-none-any.whl
 ```
 
 Importing `aw_sdk` loads no Agent framework, and the core wheel contains no

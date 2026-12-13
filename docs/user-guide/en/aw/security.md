@@ -20,7 +20,7 @@ Note that Qoder CLI (`Bash`) and Qoder SDK (`bash`) use different mapping keys; 
 2. After [installing the AW CLI](installation.md), unpack and install the `sec-core` Provider bundle into your user extension prefix.
 
    ```bash
-   export AW_VERSION=0.2.4
+   export AW_VERSION=0.3.0
    export AW_SEC_BUNDLE="aw-provider-sec-core-$AW_VERSION-linux-$(uname -m)"
    tar -xzf "$AW_SEC_BUNDLE.tar.gz"
    export AW_EXTENSION_PREFIX="$HOME/.local/lib/aw/extensions"

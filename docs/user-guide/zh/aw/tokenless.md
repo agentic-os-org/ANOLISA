@@ -15,7 +15,7 @@
 1. 解压并将 `Tokenless` Provider 桥接程序安装到用户扩展前缀（root 管理的扩展前缀需使用 `sudo` 和显式 `--scope system`）。
 
    ```bash
-   export AW_VERSION=0.2.4
+   export AW_VERSION=0.3.0
    export AW_TOKENLESS_BUNDLE="aw-provider-tokenless-$AW_VERSION-linux-$(uname -m)"
    tar -xzf "$AW_TOKENLESS_BUNDLE.tar.gz"
    export AW_EXTENSION_PREFIX="$HOME/.local/lib/aw/extensions"

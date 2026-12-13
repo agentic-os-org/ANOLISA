@@ -791,12 +791,12 @@ object; built-in Agent adapters require separate verification.
    tarball your application uses:
 
 ```bash
-npm install /absolute/artifacts/anolisa-aw-sdk-0.2.4.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-0.3.0.tgz
 # Optional framework adapters (install only when needed):
-npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.2.4.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.2.4.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.2.4.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.2.4.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.0.tgz
 ```
 
 2. Configure an absolute private state directory and socket path owned by the

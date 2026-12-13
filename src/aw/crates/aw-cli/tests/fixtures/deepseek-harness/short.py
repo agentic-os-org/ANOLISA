@@ -99,8 +99,8 @@ raise SystemExit(result.returncode)
         provider.chmod(0o700)
         document["spec"]["providers"]["tokenless"]["transport"]["argv"] = [str(provider)]
         capabilities = {
-            "shell_scan": {"provider": "security", "version": "0.2.4"},
-            "tool_output_compression": {"provider": "tokenless", "version": "0.2.4"},
+            "shell_scan": {"provider": "security", "version": "0.3.0"},
+            "tool_output_compression": {"provider": "tokenless", "version": "0.3.0"},
         }
         config = short_policy.write(document, state, capabilities)
         assert short_policy.digest() == "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"

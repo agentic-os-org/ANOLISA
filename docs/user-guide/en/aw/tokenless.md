@@ -15,7 +15,7 @@ Prerequisites:
 1. Unpack and install the `Tokenless` Provider bridge into your user extension prefix. (For a root-managed extension prefix, use `sudo` and explicit `--scope system`.)
 
    ```bash
-   export AW_VERSION=0.2.4
+   export AW_VERSION=0.3.0
    export AW_TOKENLESS_BUNDLE="aw-provider-tokenless-$AW_VERSION-linux-$(uname -m)"
    tar -xzf "$AW_TOKENLESS_BUNDLE.tar.gz"
    export AW_EXTENSION_PREFIX="$HOME/.local/lib/aw/extensions"

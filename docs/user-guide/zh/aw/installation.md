@@ -36,7 +36,7 @@ Tokenless CLI 与 `agent-sec-core` CLI/daemon 请从各自组件发布件或 OS 
 1. 校验归档摘要、解压 `aw-core`、安装到 `$HOME/.local`，并确认安装版本：
 
 ```bash
-export AW_VERSION=0.2.4
+export AW_VERSION=0.3.0
 export AW_BUNDLE_KIND=aw-core
 export AW_BUNDLE="$AW_BUNDLE_KIND-$AW_VERSION-linux-$(uname -m)"
 export AW_BUNDLE_DIR="$PWD/$AW_BUNDLE"

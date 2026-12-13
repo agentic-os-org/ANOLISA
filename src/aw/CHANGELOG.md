@@ -2,6 +2,89 @@
 
 [中文版](CHANGELOG_zh.md)
 
+## [0.3.0] - 2026-12-14
+
+### Changed
+
+- **AW**: Updated to v0.3.0, upgrade the Provider runtime protocol to
+  `aw-provider/v1alpha2` and separate the private management socket (`aw.sock`)
+  from the hook data socket (`io.sock`) with attested caller and Provider
+  identities, so deployments isolate control operations from per-event hook
+  traffic across matching `0.3.0` binaries and regenerated Deployment
+  Descriptors
+  ([#11796](https://github.com/agentic-os-org/ANOLISA/pull/11796)).
+
+### Added
+
+- **AW**: Updated to v0.3.0, compile short `aw/v1alpha2` capability
+  policies from Provider-declared `capabilities.json` manifests with `enforce`
+  and `best_effort` assurance and support switching `ask.shell_approval`
+  between sessions, so operators can enable security checks, output
+  compression, or shell approval across frameworks without writing full
+  `v1alpha1` event graphs
+  ([#12086](https://github.com/agentic-os-org/ANOLISA/pull/12086),
+  [#12319](https://github.com/agentic-os-org/ANOLISA/pull/12319)).
+- **AW**: Updated to v0.3.0, admit SHA-256-pinned custom Python and Node.js
+  function instrumentation profiles (`sdk.profile_files`) and bind Node hook
+  sessions from application payload fields, so SDK applications can govern
+  exported tool functions and attribute multi-session calls without custom
+  adapters
+  ([#12162](https://github.com/agentic-os-org/ANOLISA/pull/12162),
+  [#12234](https://github.com/agentic-os-org/ANOLISA/pull/12234)).
+- **AW**: Updated to v0.3.0, gate explicit `model.before_request` send attempts
+  in the Python and TypeScript SDKs with a reference model-allowlist policy, so
+  applications can inspect or block outbound model requests before transport
+  dispatch
+  ([#12327](https://github.com/agentic-os-org/ANOLISA/pull/12327)).
+- **AW**: Updated to v0.3.0, expose `compact.before` pre-compaction
+  observations across Claude SDK, Qoder CLI, Qoder SDK, Pi, AgentScope,
+  OpenClaw, DeepSeek Harness, QwenPaw, Codex, and Hermes, so Providers can
+  record context-compaction triggers without blocking or altering transcripts
+  ([#11434](https://github.com/agentic-os-org/ANOLISA/pull/11434),
+  [#11435](https://github.com/agentic-os-org/ANOLISA/pull/11435),
+  [#11436](https://github.com/agentic-os-org/ANOLISA/pull/11436),
+  [#11437](https://github.com/agentic-os-org/ANOLISA/pull/11437),
+  [#11438](https://github.com/agentic-os-org/ANOLISA/pull/11438),
+  [#11439](https://github.com/agentic-os-org/ANOLISA/pull/11439),
+  [#11440](https://github.com/agentic-os-org/ANOLISA/pull/11440),
+  [#11441](https://github.com/agentic-os-org/ANOLISA/pull/11441),
+  [#11442](https://github.com/agentic-os-org/ANOLISA/pull/11442),
+  [#11443](https://github.com/agentic-os-org/ANOLISA/pull/11443),
+  [#11444](https://github.com/agentic-os-org/ANOLISA/pull/11444)).
+- **AW**: Updated to v0.3.0, redact returned foreground `Bash` nonzero-exit
+  diagnostics through `PostToolUseFailure` in Qoder SDK and WarmQuery sessions,
+  so configured `tool.after` output masking covers failed shell stderr and
+  mixed output while preserving `is_error: true` and the exit-code header
+  ([#12603](https://github.com/agentic-os-org/ANOLISA/pull/12603)).
+- **AW**: Updated to v0.3.0, package `aw` and bundled Provider RPMs with
+  release-matched `aw-sdk-candidate/v4` offline SDK receipts and recover
+  refused stale `aw.sock` and `io.sock` endpoints under the private service
+  lock, so offline package builds verify SDK parity and interrupted services
+  restart in place for surviving clients
+  ([#12042](https://github.com/agentic-os-org/ANOLISA/pull/12042),
+  [#12251](https://github.com/agentic-os-org/ANOLISA/pull/12251)).
+
+### Fixed
+
+- **AW**: Updated to v0.3.0, load the QwenPaw resident plugin once and hold
+  reviewed tool streams until background output publication, preserve optional
+  `tool.after` delivery on oversized Qoder writes, route Hermes pre-tool checks
+  only when selected by policy, and replace mirrored OpenClaw tool outputs,
+  preventing duplicate startup loads, raw stream leaks, and unintended
+  pre-tool payload limits
+  ([#12041](https://github.com/agentic-os-org/ANOLISA/pull/12041),
+  [#12238](https://github.com/agentic-os-org/ANOLISA/pull/12238),
+  [#12240](https://github.com/agentic-os-org/ANOLISA/pull/12240),
+  [#12315](https://github.com/agentic-os-org/ANOLISA/pull/12315)).
+- **AW**: Updated to v0.3.0, retry explicit `sec-core` `scan_busy` responses
+  within the active scan deadline, classify `event_size_limit` as
+  `input_limit` in SDK callback diagnostics, bound final-gate snapshot
+  publication retries, and close settled hooks before replying, preventing
+  transient burst fallbacks and callback cleanup races
+  ([#11841](https://github.com/agentic-os-org/ANOLISA/pull/11841),
+  [#12251](https://github.com/agentic-os-org/ANOLISA/pull/12251),
+  [#12598](https://github.com/agentic-os-org/ANOLISA/pull/12598)).
+
 ## [0.2.4] - 2026-12-08
 
 ### Added

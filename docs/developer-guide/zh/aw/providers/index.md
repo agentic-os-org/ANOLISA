@@ -181,7 +181,7 @@ cargo test --locked --manifest-path providers/tokenless/Cargo.toml
 构建独立 `core`、`sec-core`、`tokenless` 归档：
 
 ```bash
-make -C distribution aw-packages VERSION=0.2.4 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
+make -C distribution aw-packages VERSION=0.3.0 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
 ```
 
 说明：仓内 Rust workspace 当前引用本地 AW crate（Tokenless 组合测试另依赖 `sec-core` 桥接库），仓外独立 Rust 构建将在后续 SDK 发布后开放。
