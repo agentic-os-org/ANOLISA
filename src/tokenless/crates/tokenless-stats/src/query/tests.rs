@@ -87,6 +87,113 @@ fn summaries_without_retrieve_totals_omit_the_retrieve_lines() {
     assert!(parsed["attribution"].get("gross_savings_tokens").is_some());
 }
 
+fn oversized_records() -> [StatsRecord; 2] {
+    let mut first = test_record();
+    first.before_chars = usize::MAX;
+    first.before_tokens = usize::MAX;
+    first.unrecoverable_truncations = Some(i64::MAX);
+    let mut second = first.clone();
+    second.id = 2;
+    [first, second]
+}
+
+#[test]
+fn summary_saturates_persisted_counters_and_negative_net() {
+    let retrieve = RetrieveTotals {
+        retrieved_tokens: u64::MAX,
+        ..Default::default()
+    };
+    let mut records = oversized_records();
+    for record in &mut records {
+        record.after_tokens = usize::MAX;
+    }
+    let output = format_summary(&records, None, None, Some(&retrieve));
+    assert!(output.contains(&format!("Before: {} chars", usize::MAX)));
+    assert!(output.contains(&format!("Before: {} tokens", usize::MAX)));
+    assert!(output.contains(&format!("{} events", i64::MAX)));
+    assert!(output.contains("Retrieved:      18,446,744,073,709,551,615 tokens"));
+    assert!(output.contains("Net Savings:    -9,223,372,036,854,775,808 tokens"));
+
+    let json = format_summary_json(&records, None, Some(&retrieve));
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed["total"]["before_tokens"], usize::MAX);
+    assert_eq!(parsed["total"]["after_tokens"], usize::MAX);
+    assert_eq!(parsed["total"]["tokens_saved"], 0);
+    assert_eq!(parsed["attribution"]["gross_savings_tokens"], 0);
+    assert_eq!(parsed["attribution"]["retrieved_tokens"], u64::MAX);
+    assert_eq!(parsed["attribution"]["net_savings_tokens"], i64::MIN);
+}
+
+#[test]
+fn summary_json_clamps_net_after_subtraction() {
+    for (retrieved_tokens, expected) in [(u64::MAX, i64::MIN), (5, -5)] {
+        let retrieve = RetrieveTotals {
+            retrieved_tokens,
+            ..Default::default()
+        };
+        let json = format_summary_json(&[], None, Some(&retrieve));
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["attribution"]["retrieved_tokens"], retrieved_tokens);
+        assert_eq!(parsed["attribution"]["net_savings_tokens"], expected);
+    }
+}
+
+#[test]
+fn summary_json_saturates_totals_and_positive_net() {
+    let records = oversized_records();
+    let json = format_summary_json(&records, None, Some(&RetrieveTotals::default()));
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed["total"]["before_tokens"], usize::MAX);
+    assert_eq!(
+        parsed["by_operation"]["compress-schema"]["before_tokens"],
+        usize::MAX
+    );
+    assert_eq!(
+        parsed["attribution"]["unrecoverable_truncation_events"],
+        i64::MAX
+    );
+    let expected = i64::try_from(usize::MAX - 400).unwrap_or(i64::MAX);
+    assert_eq!(parsed["attribution"]["net_savings_tokens"], expected);
+
+    // Even when both counters exceed i64::MAX, their difference can be small.
+    let retrieve = RetrieveTotals {
+        retrieved_tokens: usize::MAX as u64,
+        ..Default::default()
+    };
+    let json = format_summary_json(&records, None, Some(&retrieve));
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed["attribution"]["net_savings_tokens"], -400);
+}
+
+#[test]
+fn compare_saturates_across_operations() {
+    let mut baseline = oversized_records();
+    baseline[1].operation = OperationType::CompressResponse;
+    let output = format_compare(&baseline, &[]);
+    assert!(output.contains(&format!("{:<22}{:>12}", "TOTAL", usize::MAX)));
+}
+
+#[test]
+fn compare_json_saturates_within_an_operation() {
+    let json = format_compare_json(&oversized_records(), &[]);
+    let compare: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(compare["baseline_tokens"], usize::MAX);
+    assert_eq!(compare["tokenless_tokens"], 0);
+    assert_eq!(compare["saved_tokens"], usize::MAX);
+    assert_eq!(
+        compare["baseline_by_operation"]["compress-schema"],
+        usize::MAX
+    );
+}
+
+#[test]
+fn signed_number_formatting_handles_zero_and_negative_grouping() {
+    assert_eq!(format_num(0), "0");
+    assert_eq!(format_signed(-123), "-123");
+    assert_eq!(format_signed(-1234), "-1,234");
+    assert_eq!(format_signed(i64::MIN), "-9,223,372,036,854,775,808");
+}
+
 #[test]
 fn test_format_list() {
     let records = vec![test_record()];

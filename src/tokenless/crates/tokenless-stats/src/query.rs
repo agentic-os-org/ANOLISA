@@ -21,10 +21,10 @@ fn active_records(records: &[StatsRecord]) -> (Vec<&StatsRecord>, usize) {
 /// one unmarked truncation, total truncation events). Legacy NULL rows
 /// count zero.
 fn truncation_totals(active: &[&StatsRecord]) -> (usize, i64) {
-    let events: i64 = active
+    let events = active
         .iter()
         .filter_map(|r| r.unrecoverable_truncations)
-        .sum();
+        .fold(0i64, i64::saturating_add);
     let compressions = active
         .iter()
         .filter(|r| r.unrecoverable_truncations.is_some_and(|n| n > 0))
@@ -32,8 +32,15 @@ fn truncation_totals(active: &[&StatsRecord]) -> (usize, i64) {
     (compressions, events)
 }
 
-/// Format a number with thousands separators for readability.
-fn format_num(n: usize) -> String {
+// Subtract before clamping so large counters can cancel. serde_json cannot represent
+// negative integers below i64::MIN, and text must report the same net value.
+fn net_savings_tokens(gross: usize, retrieved: u64) -> i64 {
+    let net = gross as i128 - i128::from(retrieved);
+    net.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+/// Format an unsigned count with thousands separators for readability.
+fn format_num(n: u64) -> String {
     let s = n.to_string();
     let mut result = String::with_capacity(s.len() + (s.len() - 1) / 3);
     for (i, ch) in s.chars().enumerate() {
@@ -43,6 +50,16 @@ fn format_num(n: usize) -> String {
         result.push(ch);
     }
     result
+}
+
+/// Format a signed count with thousands separators.
+fn format_signed(n: i64) -> String {
+    let magnitude = format_num(n.unsigned_abs());
+    if n < 0 {
+        format!("-{magnitude}")
+    } else {
+        magnitude
+    }
 }
 
 /// Format a summary report with overall stats and breakdown by operation type.
@@ -101,11 +118,7 @@ pub fn format_summary(
     for r in &active {
         let op = r.operation.as_str();
         let entry = by_op.entry(op).or_default();
-        entry.total_records += 1;
-        entry.total_before_chars += r.before_chars;
-        entry.total_after_chars += r.after_chars;
-        entry.total_before_tokens += r.before_tokens;
-        entry.total_after_tokens += r.after_tokens;
+        entry.add_record(r);
     }
 
     output.push_str("Breakdown by Operation:\n");
@@ -138,15 +151,18 @@ pub fn format_summary(
     output.push_str("Attribution:\n");
     output.push_str(&format!(
         "  Gross Savings:  {} tokens\n",
-        format_num(total.tokens_saved())
+        format_num(total.tokens_saved() as u64)
     ));
     if let Some(retrieve) = retrieve {
-        let net = total.tokens_saved() as i64 - retrieve.retrieved_tokens as i64;
+        let net = net_savings_tokens(total.tokens_saved(), retrieve.retrieved_tokens);
         output.push_str(&format!(
             "  Retrieved:      {} tokens\n",
-            format_num(retrieve.retrieved_tokens as usize)
+            format_num(retrieve.retrieved_tokens)
         ));
-        output.push_str(&format!("  Net Savings:    {net} tokens\n"));
+        output.push_str(&format!(
+            "  Net Savings:    {} tokens\n",
+            format_signed(net)
+        ));
         output.push_str(&format!(
             "  Retrieves:      {} hits / {} misses / {} errors\n",
             retrieve.hits, retrieve.misses, retrieve.errors
@@ -168,16 +184,16 @@ pub fn format_summary(
         output.push_str("Overall Savings vs Total Consumption:\n");
         output.push_str(&format!(
             "  Session Total:      {} tokens\n",
-            format_num(session_total)
+            format_num(session_total as u64)
         ));
         output.push_str(&format!(
             "  Tool Response:      {} tokens ({:.1}% of session)\n",
-            format_num(total.total_before_tokens),
+            format_num(total.total_before_tokens as u64),
             tool_share,
         ));
         output.push_str(&format!(
             "  Tokenless Saved:    {} tokens\n",
-            format_num(total.tokens_saved())
+            format_num(total.tokens_saved() as u64)
         ));
         output.push('\n');
         output.push_str(&format!(
@@ -234,11 +250,7 @@ fn summary_json_value(
     let mut by_op: BTreeMap<&str, StatsSummary> = BTreeMap::new();
     for r in &active {
         let entry = by_op.entry(r.operation.as_str()).or_default();
-        entry.total_records += 1;
-        entry.total_before_chars += r.before_chars;
-        entry.total_after_chars += r.after_chars;
-        entry.total_before_tokens += r.before_tokens;
-        entry.total_after_tokens += r.after_tokens;
+        entry.add_record(r);
     }
 
     let by_op_json: serde_json::Map<String, serde_json::Value> = by_op
@@ -311,7 +323,10 @@ fn summary_json_value(
         );
         obj.insert(
             "net_savings_tokens".to_string(),
-            serde_json::json!(total.tokens_saved() as i64 - retrieve.retrieved_tokens as i64),
+            serde_json::json!(net_savings_tokens(
+                total.tokens_saved(),
+                retrieve.retrieved_tokens
+            )),
         );
         obj.insert(
             "retrieve_hits".to_string(),
@@ -466,7 +481,8 @@ fn tokens_by_op(records: &[StatsRecord], use_before: bool) -> BTreeMap<&'static 
         } else {
             r.after_tokens
         };
-        *map.entry(r.operation.as_str()).or_default() += t;
+        let total = map.entry(r.operation.as_str()).or_default();
+        *total = total.saturating_add(t);
     }
     map
 }
@@ -481,8 +497,14 @@ pub fn format_compare(baseline: &[StatsRecord], tokenless: &[StatsRecord]) -> St
     let base_by_op = tokens_by_op(baseline, true);
     let tls_by_op = tokens_by_op(tokenless, false);
 
-    let base_total: usize = base_by_op.values().sum();
-    let tls_total: usize = tls_by_op.values().sum();
+    let base_total = base_by_op
+        .values()
+        .copied()
+        .fold(0usize, usize::saturating_add);
+    let tls_total = tls_by_op
+        .values()
+        .copied()
+        .fold(0usize, usize::saturating_add);
 
     let mut ops: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     ops.extend(base_by_op.keys().copied());
@@ -533,8 +555,14 @@ pub fn format_compare_json(baseline: &[StatsRecord], tokenless: &[StatsRecord]) 
     let base_by_op = tokens_by_op(baseline, true);
     let tls_by_op = tokens_by_op(tokenless, false);
 
-    let base_total: usize = base_by_op.values().sum();
-    let tls_total: usize = tls_by_op.values().sum();
+    let base_total = base_by_op
+        .values()
+        .copied()
+        .fold(0usize, usize::saturating_add);
+    let tls_total = tls_by_op
+        .values()
+        .copied()
+        .fold(0usize, usize::saturating_add);
     let saved_total = base_total.saturating_sub(tls_total);
     let saved_pct = if base_total > 0 {
         (saved_total as f64 / base_total as f64) * 100.0
