@@ -203,10 +203,10 @@ pub fn convert_codex_events(
         match envelope_type(e) {
             "session_meta" => {
                 if session_id.is_none() {
-                    session_id = payload
-                        .get("session_id")
-                        .or_else(|| payload.get("id"))
-                        .and_then(|v| v.as_str())
+                    session_id = ["session_id", "id"]
+                        .into_iter()
+                        .filter_map(|key| payload.get(key).and_then(|id| id.as_str()))
+                        .find(|id| !id.is_empty())
                         .map(String::from);
                 }
                 if version.is_none() {
@@ -849,6 +849,39 @@ fn payload_type_str(payload: &serde_json::Value) -> &str {
 mod tests {
     use super::*;
     use crate::qoder::load_jsonl_events;
+
+    #[test]
+    fn session_meta_prefers_the_first_nonempty_string_id() {
+        for (metadata, expected) in [
+            (
+                serde_json::json!({"session_id": null, "id": "legacy"}),
+                Some("legacy"),
+            ),
+            (
+                serde_json::json!({"session_id": "", "id": "legacy"}),
+                Some("legacy"),
+            ),
+            (
+                serde_json::json!({"session_id": 9, "id": "legacy"}),
+                Some("legacy"),
+            ),
+            (
+                serde_json::json!({"session_id": "current", "id": "legacy"}),
+                Some("current"),
+            ),
+            (serde_json::json!({"id": ""}), None),
+            (serde_json::json!({}), None),
+        ] {
+            let content = format!(
+                "{}\n{}",
+                serde_json::json!({"type": "session_meta", "payload": metadata}),
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"Hello"}}"#,
+            );
+            let trajectory = convert_codex_events(&load_jsonl_events(&content), "codex").unwrap();
+            assert_eq!(trajectory.session_id.as_deref(), expected, "{content}");
+            assert_eq!(trajectory.steps.len(), 1);
+        }
+    }
 
     /// Fixture modeled on a real `~/.codex/sessions/**/rollout-*.jsonl` file.
     fn fixture_events() -> Vec<serde_json::Value> {
