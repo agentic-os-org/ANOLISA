@@ -49,6 +49,24 @@ fn decode_table(table: &str, cols: &[Col]) -> Vec<Record> {
 // ---- Playwright parser edges ----
 
 #[test]
+fn ambiguous_element_refs_keep_the_whole_snapshot_or_find_result() {
+    let mut tree = String::from("- button \"Pay [ref=e999]\" [ref=f2e7] [cursor=pointer]");
+    for id in 1..=8 {
+        tree.push_str(&format!(
+            "\n- button \"Item {id}\" [ref=e{id}] [cursor=pointer]"
+        ));
+    }
+    for input in [pw_input(&tree), format!("### Result\n{tree}")] {
+        let output = BrowserSnapshotCompressor.compress(&input).unwrap();
+        assert!(output.contains("Pay [ref=e999]"));
+        assert!(output.contains("f2e7"));
+
+        let ambiguous = input.replace("[ref=f2e7]", "[ref=f2e7] [ref=e42]");
+        assert!(BrowserSnapshotCompressor.compress(&ambiguous).is_none());
+    }
+}
+
+#[test]
 fn pw_parses_tree_with_url_children_and_text_nodes() {
     let input = pw_input(
         "- generic [ref=e1]:\n  - link \"Home\" [ref=e2] [cursor=pointer]:\n    - /url: https://example.com/\n  - paragraph [ref=e3]: Hello\n  - text: world",
