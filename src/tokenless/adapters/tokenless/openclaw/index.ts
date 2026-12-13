@@ -108,6 +108,8 @@ const FALLBACK_SHELL_TOOLS = [
   "bash",
   "Shell",
   "shell",
+  "PowerShell",
+  "powershell",
   "exec",
   "terminal",
   "run_shell_command",
@@ -186,24 +188,34 @@ function loadToolCategories(): ToolCategories {
     "/usr/local/share/anolisa/adapters/tokenless/common/hooks/tool_categories.json",
   ];
 
+  let path: string | undefined;
   try {
-    const path = possiblePaths.find((candidate) => existsSync(candidate));
+    path = possiblePaths.find((candidate) => existsSync(candidate));
     if (!path) return fallback;
     const parsed = JSON.parse(
       readFileSync(path, "utf-8"),
     ) as Partial<ToolCategories>;
-    if (
-      !Array.isArray(parsed.layer_1_skip?.tools) ||
-      !Array.isArray(parsed.layer_2_shell?.tools) ||
-      !parsed.layer_1_skip.tools.every((tool) => typeof tool === "string") ||
-      !parsed.layer_2_shell.tools.every((tool) => typeof tool === "string")
-    ) {
-      throw new Error("tool category lists must be arrays of strings");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("expected a top-level object");
+    }
+    for (const name of ["layer_1_skip", "layer_2_shell"] as const) {
+      const layer = parsed[name];
+      if (layer === undefined) throw new Error(`missing ${name}`);
+      if (!layer || typeof layer !== "object" || Array.isArray(layer)) {
+        throw new Error(`${name} must be an object`);
+      }
+      if (!Array.isArray(layer.tools)) {
+        throw new Error(`${name}.tools must be an array`);
+      }
+      const index = layer.tools.findIndex((tool) => typeof tool !== "string");
+      if (index !== -1) {
+        throw new Error(`${name}.tools[${index}] must be a string`);
+      }
     }
     return parsed as ToolCategories;
   } catch (error) {
     console.warn(
-      `[tokenless] Failed to load tool categories: ${String(error)}`,
+      `[tokenless] Failed to load tool categories from ${path ?? "tool_categories.json"}: ${String(error)}`,
     );
     return fallback;
   }

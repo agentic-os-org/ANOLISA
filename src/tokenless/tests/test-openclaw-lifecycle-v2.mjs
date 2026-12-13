@@ -183,23 +183,49 @@ after(() => {
   rmSync(sandbox, { recursive: true, force: true });
 });
 
-for (const [label, files, shells, expectedTools] of [
-  ["invalid file entry", ["Fetch", null], ["RunIt"], ["Read", "exec"]],
-  ["invalid shell entry", ["Fetch"], ["RunIt", 42], ["Read", "exec"]],
-  ["custom names", ["Fetch"], ["RunIt"], ["fetch", "runit"]],
+const fileAndShell = ["file_content", "command_output"];
+for (const [label, files, shells, expectedTools, origins, error] of [
+  [
+    "invalid file entry",
+    ["Fetch", null],
+    ["RunIt"],
+    ["Read", "PowerShell"],
+    fileAndShell,
+    "layer_1_skip.tools[1]",
+  ],
+  [
+    "invalid shell entry",
+    ["Fetch"],
+    ["RunIt", 42],
+    ["Read", "exec"],
+    fileAndShell,
+    "layer_2_shell.tools[1]",
+  ],
+  [
+    "missing layer",
+    ["Fetch"],
+    undefined,
+    ["Read", "powershell"],
+    fileAndShell,
+    "missing layer_2_shell",
+  ],
+  ["custom names", ["Fetch"], ["RunIt"], ["fetch", "runit"], fileAndShell],
+  ["empty lists", [], [], ["Read", "exec"], ["api_response", "api_response"]],
 ]) {
-  test(`tool categories: ${label}`, async () => {
+  test(`tool categories: ${label}`, async (t) => {
     const dir = mkdtempSync(join(sandbox, "categories-"));
     const entry = join(dir, "index.mjs");
     copyFileSync(pluginPath, entry);
+    const path = join(dir, "tool_categories.json");
     writeFileSync(
-      join(dir, "tool_categories.json"),
+      path,
       JSON.stringify({
         layer_1_skip: { tools: files },
-        layer_2_shell: { tools: shells },
+        layer_2_shell: shells === undefined ? undefined : { tools: shells },
       }),
     );
     const { default: isolated } = await import(pathToFileURL(entry).href);
+    const warn = t.mock.method(console, "warn", () => {});
     let middleware;
     isolated.register({
       on() {},
@@ -207,13 +233,19 @@ for (const [label, files, shells, expectedTools] of [
         middleware = handler;
       },
     });
+    assert.equal(warn.mock.callCount(), error ? 1 : 0);
+    if (error) {
+      const [message] = warn.mock.calls[0].arguments;
+      assert.ok(message.includes(path), message);
+      assert.ok(message.includes(error), message);
+    }
     for (const toolName of expectedTools) {
       const result = { content: [{ type: "text", text: "output" }] };
       middleware({ toolName, toolCallId: toolName, result, args: {} }, {});
     }
     assert.deepEqual(
       requests().map(({ request }) => request.input.content_origin),
-      ["file_content", "command_output"],
+      origins,
     );
   });
 }
