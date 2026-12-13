@@ -432,6 +432,8 @@ swe-runner evaluate --namespace none
 从 session JSONL 补录 trace。补录前会逐个检查选中的 profile。任何 profile
 只有 SQLite transcript 而没有 session JSONL 时，补录会报错并提示使用 SQLite
 reader，避免其他 profile 的 JSONL 让不完整的导出看起来正常。
+补录时，CSV 只汇总本次命令补录的文件。要汇总 trace 根目录下的全部文件，
+请在运行时省略补录选项。
 
 多个 recorder 并发记录同一实例时，各自将完整的会话发布为独立编号的 `traceN.json`。
 分析可以与记录同时运行，读到的编号文件都已写完并关闭。文件系统不支持硬链接时，

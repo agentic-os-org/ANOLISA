@@ -446,6 +446,9 @@ per-case summaries, and detailed metric CSVs. It can also use `run_metadata.json
 and OpenClaw profiles to collect traces from session JSONL files. Collection
 checks each selected profile. A profile with only a SQLite transcript raises an
 error pointing to the SQLite reader, even when other profiles contain JSONL.
+When collecting traces, the CSVs summarize only the files collected by that
+invocation. Run without collection options to summarize all files under the
+trace root.
 
 Concurrent recorders publish each completed session under a distinct `traceN.json` name.
 Analysis can run during recording and reads only numbered traces whose contents have
