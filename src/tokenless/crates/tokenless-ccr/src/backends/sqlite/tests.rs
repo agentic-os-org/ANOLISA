@@ -680,3 +680,30 @@ fn evict_expired_and_explicit_checkpoint_wal_truncate_and_handle_contention() {
     assert_eq!(wal_path.metadata().unwrap().len(), 0);
     assert!(store.retrieve(&live.key).unwrap().is_some());
 }
+
+#[test]
+fn zero_ttl_and_capacity_are_rejected_before_database_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let ttl_path = dir.path().join("zero-ttl.db");
+    let capacity_path = dir.path().join("zero-capacity.db");
+    let ttl_error = SqliteStore::with_limits(&ttl_path, 0, 1)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(ttl_error.to_string().contains(ERR_ZERO_TTL));
+    assert!(
+        ttl_error
+            .to_string()
+            .contains(&ttl_path.display().to_string())
+    );
+    let capacity_error = SqliteStore::with_limits(&capacity_path, 1, 0)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(capacity_error.to_string().contains(ERR_ZERO_CAPACITY));
+    assert!(
+        capacity_error
+            .to_string()
+            .contains(&capacity_path.display().to_string())
+    );
+    assert!(!ttl_path.exists());
+    assert!(!capacity_path.exists());
+}
