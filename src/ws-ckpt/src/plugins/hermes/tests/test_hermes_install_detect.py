@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -34,9 +35,10 @@ class TestHermesInstallAndDetect(unittest.TestCase):
         self.ws_ckpt_bin.chmod(0o755)
 
         self.plugin_dst = self.home / "plugins/ws-ckpt"
+        self.backup_root = self.home / "plugins-backups"
         self.skill_dst = self.home / "skills/ws-ckpt"
 
-    def _base_env(self, *, include_hermes_bin: bool = True, extra=None):
+    def _base_env(self, *, include_hermes_bin: bool = True, extra=None, prepend_bin=None):
         # Keep a minimal deterministic PATH so host tools like a real `hermes`
         # binary cannot interfere with the test fixture.
         path_entries = [str(self.bin_dir), "/usr/bin", "/bin"]
@@ -47,6 +49,8 @@ class TestHermesInstallAndDetect(unittest.TestCase):
             if not link.exists():
                 link.symlink_to(self.ws_ckpt_bin)
             path_entries = [str(ws_only_bin), "/usr/bin", "/bin"]
+        if prepend_bin is not None:
+            path_entries = [str(prepend_bin)] + path_entries
         env = {
             "HOME": str(self.root / "empty-user-home"),
             "PATH": os.pathsep.join(path_entries),
@@ -61,8 +65,12 @@ class TestHermesInstallAndDetect(unittest.TestCase):
             env.update(extra)
         return env
 
-    def run_install(self, *, dry_run: bool = False, extra_env=None):
-        env = self._base_env(include_hermes_bin=False, extra=extra_env)
+    def run_install(self, *, dry_run: bool = False, extra_env=None, prepend_bin=None):
+        env = self._base_env(
+            include_hermes_bin=False,
+            extra=extra_env,
+            prepend_bin=prepend_bin,
+        )
         env["ANOLISA_DRY_RUN"] = "1" if dry_run else "0"
         return subprocess.run(
             ["bash", str(SCRIPTS / "install-hermes.sh")],
@@ -71,6 +79,12 @@ class TestHermesInstallAndDetect(unittest.TestCase):
             text=True,
             timeout=30,
         )
+
+    def _extract_prefixed_line(self, text: str, prefix: str) -> str:
+        for line in text.splitlines():
+            if line.startswith(prefix):
+                return line[len(prefix):]
+        self.fail(f"expected line starting with {prefix!r} in output:\n{text}")
 
     def run_detect(self, *, extra_env=None):
         env = self._base_env(include_hermes_bin=True, extra=extra_env)
@@ -91,12 +105,17 @@ class TestHermesInstallAndDetect(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(self.plugin_dst.is_symlink())
         self.assertEqual(self.plugin_dst.resolve(), self.plugin_src.resolve())
+        self.assertFalse(self.backup_root.exists())
 
-    def test_install_replaces_existing_real_directory_instead_of_nesting(self):
-        # Simulate a legacy copied/extracted plugin directory at PLUGIN_DST.
+    def test_install_replaces_existing_real_directory_and_preserves_restorable_backup(self):
+        # Simulate a manual or incomplete plugin directory with custom user files.
         self.plugin_dst.mkdir(parents=True)
-        stale_file = self.plugin_dst / "stale.py"
-        stale_file.write_text("# stale copy\n", encoding="utf-8")
+        (self.plugin_dst / "stale.py").write_text("# stale copy\n", encoding="utf-8")
+        (self.plugin_dst / "local-settings.json").write_text(
+            '{"retention": 14, "custom": true}\n', encoding="utf-8"
+        )
+        (self.plugin_dst / "nested").mkdir()
+        (self.plugin_dst / "nested/note.txt").write_text("keep me\n", encoding="utf-8")
 
         proc = self.run_install()
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -106,19 +125,206 @@ class TestHermesInstallAndDetect(unittest.TestCase):
         )
         self.assertEqual(self.plugin_dst.resolve(), self.plugin_src.resolve())
         self.assertFalse((self.plugin_dst / "hermes").exists())
-        self.assertFalse((self.plugin_dst / "stale.py").exists())
+        # Backup must stay outside plugins/ so Hermes does not scan it as a duplicate plugin.
+        self.assertEqual(list((self.home / "plugins").iterdir()), [self.plugin_dst])
 
-    def test_install_dry_run_reports_directory_removal_without_mutating(self):
-        self.plugin_dst.mkdir(parents=True)
-        stale_file = self.plugin_dst / "stale.py"
-        stale_file.write_text("# stale copy\n", encoding="utf-8")
+        backup_path = Path(
+            self._extract_prefixed_line(proc.stdout, "Preserved existing ws-ckpt path at: ")
+        )
+        restore_cmd = self._extract_prefixed_line(proc.stdout, "To restore it: ")
+        self.assertTrue(backup_path.is_dir())
+        self.assertFalse(backup_path.is_symlink())
+        self.assertEqual(
+            (backup_path / "local-settings.json").read_text(encoding="utf-8"),
+            '{"retention": 14, "custom": true}\n',
+        )
+        self.assertEqual(
+            (backup_path / "stale.py").read_text(encoding="utf-8"),
+            "# stale copy\n",
+        )
+        self.assertEqual(
+            (backup_path / "nested/note.txt").read_text(encoding="utf-8"),
+            "keep me\n",
+        )
 
-        proc = self.run_install(dry_run=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn(f"DRY-RUN: rm -rf {self.plugin_dst}", proc.stdout)
-        self.assertIn(f"DRY-RUN: ln -sfn {self.plugin_src} {self.plugin_dst}", proc.stdout)
+        # Executing the reported restore command recovers the exact original directory.
+        restore = subprocess.run(
+            ["sh", "-c", restore_cmd],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(restore.returncode, 0, restore.stderr)
+        self.assertTrue(self.plugin_dst.is_dir())
         self.assertFalse(self.plugin_dst.is_symlink())
-        self.assertTrue(stale_file.is_file())
+        self.assertEqual(
+            (self.plugin_dst / "local-settings.json").read_text(encoding="utf-8"),
+            '{"retention": 14, "custom": true}\n',
+        )
+        self.assertEqual(
+            (self.plugin_dst / "nested/note.txt").read_text(encoding="utf-8"),
+            "keep me\n",
+        )
+        self.assertTrue((self.plugin_src / "plugin.yaml").is_file())
+        self.assertTrue((self.plugin_src / "__init__.py").is_file())
+
+    def test_install_backup_uses_unique_slot_without_overwriting_existing_entries(self):
+        stub_bin = self.root / "date-stub-bin"
+        stub_bin.mkdir()
+        date_stub = stub_bin / "date"
+        date_stub.write_text("#!/bin/sh\necho 20261213-054500\n", encoding="utf-8")
+        date_stub.chmod(0o755)
+
+        # Pre-populate colliding directory, regular file, and dangling symlink slots.
+        slot0 = self.backup_root / "ws-ckpt.backup.20261213-054500"
+        slot0.mkdir(parents=True)
+        (slot0 / "sentinel.txt").write_text("do not overwrite\n", encoding="utf-8")
+        slot1 = self.backup_root / "ws-ckpt.backup.20261213-054500.1"
+        slot1.write_text("existing file\n", encoding="utf-8")
+        slot2 = self.backup_root / "ws-ckpt.backup.20261213-054500.2"
+        slot2.symlink_to(self.root / "missing-target")
+
+        self.plugin_dst.mkdir(parents=True)
+        (self.plugin_dst / "local-settings.json").write_text('{"v": 2}\n', encoding="utf-8")
+
+        proc = self.run_install(prepend_bin=stub_bin)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(self.plugin_dst.is_symlink())
+        self.assertEqual(self.plugin_dst.resolve(), self.plugin_src.resolve())
+
+        expected_backup = self.backup_root / "ws-ckpt.backup.20261213-054500.3" / "ws-ckpt"
+        reported_backup = Path(
+            self._extract_prefixed_line(proc.stdout, "Preserved existing ws-ckpt path at: ")
+        )
+        self.assertEqual(reported_backup, expected_backup)
+        self.assertEqual(
+            (expected_backup / "local-settings.json").read_text(encoding="utf-8"),
+            '{"v": 2}\n',
+        )
+        self.assertEqual((slot0 / "sentinel.txt").read_text(encoding="utf-8"), "do not overwrite\n")
+        self.assertEqual(slot1.read_text(encoding="utf-8"), "existing file\n")
+        self.assertTrue(slot2.is_symlink())
+
+    def test_install_restores_existing_real_directory_when_ln_fails(self):
+        self.plugin_dst.mkdir(parents=True)
+        (self.plugin_dst / "local-settings.json").write_text(
+            '{"keep": "on-failure"}\n', encoding="utf-8"
+        )
+        (self.plugin_dst / "plugin.yaml").write_text("name: custom\n", encoding="utf-8")
+
+        fail_bin = self.root / "fail-ln-bin"
+        fail_bin.mkdir()
+        ln_stub = fail_bin / "ln"
+        ln_stub.write_text("#!/bin/sh\nexit 73\n", encoding="utf-8")
+        ln_stub.chmod(0o755)
+
+        proc = self.run_install(prepend_bin=fail_bin)
+        self.assertEqual(proc.returncode, 73, proc.stdout + proc.stderr)
+        self.assertIn("restored", proc.stderr)
+        self.assertTrue(self.plugin_dst.is_dir())
+        self.assertFalse(self.plugin_dst.is_symlink())
+        self.assertEqual(
+            (self.plugin_dst / "local-settings.json").read_text(encoding="utf-8"),
+            '{"keep": "on-failure"}\n',
+        )
+        self.assertEqual(
+            (self.plugin_dst / "plugin.yaml").read_text(encoding="utf-8"),
+            "name: custom\n",
+        )
+        self.assertFalse(self.backup_root.exists())
+
+    def test_install_restores_real_directory_when_ln_leaves_partial_symlink_and_fails(self):
+        self.plugin_dst.mkdir(parents=True)
+        (self.plugin_dst / "local-settings.json").write_text('{"partial": true}\n', encoding="utf-8")
+        # Pre-existing older backup in plugins-backups must also survive rollback cleanup.
+        older_backup = self.backup_root / "ws-ckpt.backup.20260101-000000" / "ws-ckpt"
+        older_backup.mkdir(parents=True)
+        (older_backup / "older.txt").write_text("older backup\n", encoding="utf-8")
+
+        real_ln = shutil.which("ln")
+        self.assertIsNotNone(real_ln)
+        fail_bin = self.root / "partial-ln-bin"
+        fail_bin.mkdir()
+        ln_stub = fail_bin / "ln"
+        ln_stub.write_text(
+            f'#!/bin/sh\n"{real_ln}" -s /nonexistent-partial-target "$3"\nexit 73\n',
+            encoding="utf-8",
+        )
+        ln_stub.chmod(0o755)
+
+        proc = self.run_install(prepend_bin=fail_bin)
+        self.assertEqual(proc.returncode, 73, proc.stdout + proc.stderr)
+        self.assertTrue(self.plugin_dst.is_dir())
+        self.assertFalse(self.plugin_dst.is_symlink())
+        self.assertEqual(
+            (self.plugin_dst / "local-settings.json").read_text(encoding="utf-8"),
+            '{"partial": true}\n',
+        )
+        self.assertEqual(
+            [p.name for p in self.backup_root.iterdir()],
+            ["ws-ckpt.backup.20260101-000000"],
+        )
+        self.assertEqual((older_backup / "older.txt").read_text(encoding="utf-8"), "older backup\n")
+
+    def test_install_preserves_and_rolls_back_existing_regular_file_at_dst(self):
+        self.plugin_dst.parent.mkdir(parents=True, exist_ok=True)
+        self.plugin_dst.write_text("custom file content\n", encoding="utf-8")
+
+        fail_bin = self.root / "fail-ln-file-bin"
+        fail_bin.mkdir()
+        ln_stub = fail_bin / "ln"
+        ln_stub.write_text("#!/bin/sh\nexit 73\n", encoding="utf-8")
+        ln_stub.chmod(0o755)
+
+        failed = self.run_install(prepend_bin=fail_bin)
+        self.assertEqual(failed.returncode, 73, failed.stdout + failed.stderr)
+        self.assertTrue(self.plugin_dst.is_file())
+        self.assertFalse(self.plugin_dst.is_symlink())
+        self.assertEqual(self.plugin_dst.read_text(encoding="utf-8"), "custom file content\n")
+        self.assertFalse(self.backup_root.exists())
+
+        succeeded = self.run_install()
+        self.assertEqual(succeeded.returncode, 0, succeeded.stderr)
+        self.assertTrue(self.plugin_dst.is_symlink())
+        self.assertEqual(self.plugin_dst.resolve(), self.plugin_src.resolve())
+        backup_path = Path(
+            self._extract_prefixed_line(succeeded.stdout, "Preserved existing ws-ckpt path at: ")
+        )
+        self.assertTrue(backup_path.is_file())
+        self.assertEqual(backup_path.read_text(encoding="utf-8"), "custom file content\n")
+
+    def test_install_dry_run_reports_backup_plan_without_mutating(self):
+        self.plugin_dst.mkdir(parents=True)
+        settings_file = self.plugin_dst / "local-settings.json"
+        settings_file.write_text('{"dry": true}\n', encoding="utf-8")
+
+        stub_bin = self.root / "dry-run-date-bin"
+        stub_bin.mkdir()
+        date_stub = stub_bin / "date"
+        date_stub.write_text("#!/bin/sh\necho 20261213-054500\n", encoding="utf-8")
+        date_stub.chmod(0o755)
+
+        proc = self.run_install(dry_run=True, prepend_bin=stub_bin)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        expected_slot = self.backup_root / "ws-ckpt.backup.20261213-054500"
+        expected_backup = expected_slot / "ws-ckpt"
+        self.assertNotIn("rm -rf", proc.stdout)
+        self.assertIn(f"DRY-RUN: mkdir -p {expected_slot}", proc.stdout)
+        self.assertIn(f"DRY-RUN: mv {self.plugin_dst} {expected_backup}", proc.stdout)
+        self.assertIn(f"DRY-RUN: ln -sfn {self.plugin_src} {self.plugin_dst}", proc.stdout)
+        self.assertIn("restore:", proc.stdout)
+        self.assertFalse(self.plugin_dst.is_symlink())
+        self.assertTrue(settings_file.is_file())
+        self.assertEqual(settings_file.read_text(encoding="utf-8"), '{"dry": true}\n')
+        self.assertFalse(self.backup_root.exists())
+
+        # If the first timestamped slot already exists, dry-run reports the next free slot.
+        expected_slot.mkdir(parents=True)
+        proc2 = self.run_install(dry_run=True, prepend_bin=stub_bin)
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        next_slot = self.backup_root / "ws-ckpt.backup.20261213-054500.1"
+        self.assertIn(f"DRY-RUN: mv {self.plugin_dst} {next_slot / 'ws-ckpt'}", proc2.stdout)
+        self.assertFalse(next_slot.exists())
 
     def test_install_replaces_existing_dangling_symlink(self):
         self.plugin_dst.parent.mkdir(parents=True, exist_ok=True)
@@ -128,6 +334,7 @@ class TestHermesInstallAndDetect(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(self.plugin_dst.is_symlink())
         self.assertEqual(self.plugin_dst.resolve(), self.plugin_src.resolve())
+        self.assertFalse(self.backup_root.exists())
 
     def test_install_preserves_source_when_dst_is_same_physical_directory(self):
         self.plugin_dst.mkdir(parents=True)
@@ -138,11 +345,18 @@ class TestHermesInstallAndDetect(unittest.TestCase):
         alias_src.parent.mkdir(parents=True)
         alias_src.symlink_to(self.plugin_dst, target_is_directory=True)
 
+        dry = self.run_install(dry_run=True, extra_env={"ANOLISA_TARGET_DIR": str(alias_payload)})
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertNotIn("DRY-RUN: mv ", dry.stdout)
+        self.assertNotIn("DRY-RUN: ln ", dry.stdout)
+        self.assertFalse(self.backup_root.exists())
+
         proc = self.run_install(extra_env={"ANOLISA_TARGET_DIR": str(alias_payload)})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue((self.plugin_dst / "plugin.yaml").is_file())
         self.assertTrue((self.plugin_dst / "__init__.py").is_file())
         self.assertFalse((self.plugin_dst / "hermes").exists())
+        self.assertFalse(self.backup_root.exists())
 
     def test_install_refuses_when_plugin_src_is_inside_plugin_dst(self):
         nested_payload = self.plugin_dst / "nested-payload"
@@ -151,11 +365,17 @@ class TestHermesInstallAndDetect(unittest.TestCase):
         (nested_src / "plugin.yaml").write_text("name: ws-ckpt\n", encoding="utf-8")
         (nested_src / "__init__.py").write_text("# nested\n", encoding="utf-8")
 
-        proc = self.run_install(extra_env={"ANOLISA_TARGET_DIR": str(nested_payload)})
-        self.assertNotEqual(proc.returncode, 0, proc.stdout)
-        self.assertIn("inside", proc.stderr)
-        self.assertTrue((nested_src / "plugin.yaml").is_file())
-        self.assertTrue((nested_src / "__init__.py").is_file())
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                proc = self.run_install(
+                    dry_run=dry_run,
+                    extra_env={"ANOLISA_TARGET_DIR": str(nested_payload)},
+                )
+                self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                self.assertIn("inside", proc.stderr)
+                self.assertTrue((nested_src / "plugin.yaml").is_file())
+                self.assertTrue((nested_src / "__init__.py").is_file())
+                self.assertFalse(self.backup_root.exists())
 
     # ------------------------------------------------------------------
     # detect-hermes.sh
@@ -253,6 +473,10 @@ class TestHermesInstallAndDetect(unittest.TestCase):
 
         install = self.run_install()
         self.assertEqual(install.returncode, 0, install.stderr)
+        backup_path = Path(
+            self._extract_prefixed_line(install.stdout, "Preserved existing ws-ckpt path at: ")
+        )
+        self.assertEqual((backup_path / "old.txt").read_text(encoding="utf-8"), "stale\n")
 
         after = self.run_detect()
         self.assertEqual(after.returncode, 0, after.stdout + after.stderr)
