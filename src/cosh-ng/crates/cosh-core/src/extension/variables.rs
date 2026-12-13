@@ -67,7 +67,6 @@ enum ShellEscapeMode {
 enum ShellContext {
     Unquoted,
     SingleQuoted,
-    AnsiCQuoted,
     DoubleQuoted,
     CommandSub { paren_depth: usize },
     ArithmeticSub { paren_depth: usize },
@@ -213,6 +212,7 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
     const WS_VAR: &str = "${workspacePath}";
     const SEP_VAR: &str = "${/}";
 
+    let has_path_var = command.contains(EXT_VAR) || command.contains(WS_VAR);
     let mut out = String::with_capacity(command.len());
     let mut stack = vec![ShellContext::Unquoted];
     let mut pending_heredocs: std::collections::VecDeque<PendingHereDoc> =
@@ -263,7 +263,6 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
                 ShellContext::ArithmeticSub { .. }
                     | ShellContext::BracketArithSub { .. }
                     | ShellContext::Backtick
-                    | ShellContext::AnsiCQuoted
             )
         });
 
@@ -329,7 +328,7 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
         }
 
         // Check multi-character shell constructs before consuming a single char.
-        if !matches!(top, ShellContext::SingleQuoted | ShellContext::AnsiCQuoted) {
+        if !matches!(top, ShellContext::SingleQuoted) {
             if let Some(after) = rest.strip_prefix("$((") {
                 out.push_str("$((");
                 stack.push(ShellContext::ArithmeticSub { paren_depth: 0 });
@@ -356,12 +355,12 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
             top,
             ShellContext::Unquoted | ShellContext::CommandSub { .. }
         ) {
-            if let Some(after) = rest.strip_prefix("$'") {
-                out.push_str("$'");
-                stack.push(ShellContext::AnsiCQuoted);
-                at_word_start = false;
-                rest = after;
-                continue;
+            // `$'` is shell-dependent (ANSI-C quoting in bash/ksh vs literal
+            // `$` + POSIX single quote in dash). Fail closed whenever a command
+            // combines `$'` with a path template variable so the scanner can
+            // never desynchronize from either `/bin/sh` implementation.
+            if rest.starts_with("$'") && has_path_var {
+                return "false".to_string();
             }
             if let Some(after) = rest.strip_prefix("((") {
                 out.push_str("((");
@@ -450,21 +449,6 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
                 at_word_start = false;
                 out.push(ch);
             }
-            ShellContext::AnsiCQuoted => match ch {
-                '\'' => {
-                    stack.pop();
-                    at_word_start = false;
-                    out.push(ch);
-                }
-                '\\' => {
-                    out.push(ch);
-                    if let Some(escaped) = rest.chars().next() {
-                        out.push(escaped);
-                        rest = &rest[escaped.len_utf8()..];
-                    }
-                }
-                _ => out.push(ch),
-            },
             ShellContext::DoubleQuoted => match ch {
                 '"' => {
                     stack.pop();
@@ -915,54 +899,57 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_hydrate_shell_command_handles_ansi_c_quoting() {
+    fn test_hydrate_shell_command_rejects_ansi_c_quoting_with_path_vars() {
         use std::process::Command;
 
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("ansic-pwned");
         let cmd_sub_payload = format!("/tmp/$(touch {})", marker.display());
-        let semi_payload = format!("x; touch {}; :", marker.display());
+        let dash_breakout_payload = format!("x; touch {}; '", marker.display());
 
-        // Path variable inside $'...' fails closed.
+        // Commands with `$'` but no path template variable are untouched.
         assert_eq!(
-            hydrate_shell_command("echo $'${workspacePath}'", "/opt/ext", &cmd_sub_payload),
-            "false"
+            hydrate_shell_command(r#"echo $'hello\nworld'"#, "/opt/ext", "/repo"),
+            r#"echo $'hello\nworld'"#
         );
 
-        // Escaped single quote (\') inside $'...' must NOT close the quote prematurely,
-        // and escaped backslash (\\') MUST close it.
+        // Any `$'` (including `$$'`) combined with a path template variable in
+        // unquoted or `$( )` context must fail closed so neither dash nor bash
+        // can desynchronize quoting states.
         let cases = [
+            ("echo $'${workspacePath}'", cmd_sub_payload.as_str()),
             (
-                r#"printf '%s|%s' $'it\'s' "${workspacePath}""#,
+                r#"echo $'it\'s' "${workspacePath}""#,
                 cmd_sub_payload.as_str(),
-                format!("it's|{cmd_sub_payload}"),
             ),
             (
-                r#"printf '%s|%s' $'it\'s' ${workspacePath}"#,
-                semi_payload.as_str(),
-                format!("it's|{semi_payload}"),
+                r#"printf '%s' $'a\'b' ${workspacePath}"#,
+                dash_breakout_payload.as_str(),
             ),
             (
-                r#"printf '%s' "$(printf '%s|%s' $'a\'b' ${workspacePath})""#,
-                semi_payload.as_str(),
-                format!("a'b|{semi_payload}"),
+                r#"echo "$(printf '%s' $'a\'b' ${workspacePath})""#,
+                dash_breakout_payload.as_str(),
             ),
             (
-                r#"printf '%s|%s' $'end\\' "${workspacePath}""#,
-                cmd_sub_payload.as_str(),
-                format!("end\\|{cmd_sub_payload}"),
+                r#"echo $$'a\'b' ${workspacePath}"#,
+                dash_breakout_payload.as_str(),
             ),
         ];
 
-        for (template, payload, expected) in cases {
+        for (template, payload) in cases {
             let hydrated = hydrate_shell_command(template, "/opt/ext", payload);
-            if let Ok(output) = Command::new("bash").arg("-c").arg(&hydrated).output() {
-                assert!(output.status.success(), "bash failed: {hydrated}");
-                assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+            assert_eq!(
+                hydrated, "false",
+                "template `{template}` must fail closed on shell-dependent $'"
+            );
+            for shell in ["sh", "bash"] {
+                if let Ok(output) = Command::new(shell).arg("-c").arg(&hydrated).output() {
+                    assert!(!output.status.success());
+                }
             }
             assert!(
                 !marker.exists(),
-                "ANSI-C quote desync executed injection for `{template}` -> `{hydrated}`"
+                "ANSI-C quote desync executed injection for `{template}`"
             );
         }
     }
