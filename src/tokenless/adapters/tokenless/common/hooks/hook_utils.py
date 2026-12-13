@@ -315,9 +315,7 @@ _OPTIMIZATION_STATE_TTL_SECONDS = 24 * 60 * 60
 # pressure an in-flight marker can be evicted, losing PostTool deduplication.
 _OPTIMIZATION_STATE_MAX_FILES = 1024
 
-# -- Binary resolution (cached) -----------------------------------------------
-
-_resolved_cache: dict[tuple, str | None] = {}
+# -- Binary resolution --------------------------------------------------------
 
 
 def _windows_profile_directory() -> str:
@@ -413,27 +411,17 @@ def resolve_data_directory() -> str:
 def resolve_binary(name: str, *fallback_paths: str) -> str | None:
     """Locate a binary by PATH search, install layouts, then explicit paths.
 
-    Results are cached per name, explicit fallbacks, and home directory so
-    callers with distinct install contexts get independent entries.
+    Resolve again on each call because a long-lived host can see a new
+    installation or PATH while it is running.
     """
-    home = os.path.expanduser("~")
-    cache_key = (name, fallback_paths, home)
-    if cache_key in _resolved_cache:
-        return _resolved_cache[cache_key]
-
-    result: str | None = None
     path = shutil.which(name)
     if path:
-        result = path
-    else:
-        candidates = dict.fromkeys((*_known_binary_paths(name, home), *fallback_paths))
-        for fp in candidates:
-            if fp and os.path.isfile(fp) and os.access(fp, os.X_OK):
-                result = fp
-                break
-
-    _resolved_cache[cache_key] = result
-    return result
+        return path
+    candidates = dict.fromkeys((*_known_binary_paths(name), *fallback_paths))
+    for fp in candidates:
+        if fp and os.path.isfile(fp) and os.access(fp, os.X_OK):
+            return fp
+    return None
 
 
 def skip() -> None:

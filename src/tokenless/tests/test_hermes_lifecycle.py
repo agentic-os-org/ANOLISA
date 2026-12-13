@@ -100,6 +100,27 @@ class HermesLifecycleTest(unittest.TestCase):
                 ["on_session_start", "pre_tool_call", "transform_tool_result"],
             )
 
+    @unittest.skipIf(os.name == "nt", "Hermes executable lookup uses a POSIX fixture")
+    def test_cli_resolution_tracks_install_path_and_removal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "home")
+            first = os.path.join(tmp, "first")
+            second = os.path.join(tmp, "second")
+            os.makedirs(first)
+            os.makedirs(second)
+            with patch.dict(os.environ, {"HOME": home, "PATH": first}):
+                resolve = self.original_resolve
+                self.assertIsNone(resolve("tokenless-test-cli", ""))
+                for directory in (first, second):
+                    cli = os.path.join(directory, "tokenless-test-cli")
+                    with open(cli, "w", encoding="utf-8") as handle:
+                        handle.write("#!/bin/sh\n")
+                    os.chmod(cli, 0o755)
+                    os.environ["PATH"] = directory
+                    self.assertEqual(resolve("tokenless-test-cli", ""), cli)
+                os.unlink(cli)
+                self.assertIsNone(resolve("tokenless-test-cli", ""))
+
     def test_pre_tool_blocks_with_core_rewrite(self):
         rewritten = (
             "env TOKENLESS_AGENT_ID=hermes-agent TOKENLESS_SESSION_ID=session-1 "

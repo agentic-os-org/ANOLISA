@@ -187,7 +187,6 @@ def prepare_hook_input(input_data: dict) -> dict:
     )
     if has_private_bin:
         os.environ["PATH"] = private_bin + os.pathsep + os.environ.get("PATH", "")
-        hook_utils._resolved_cache.clear()
 
     _QWENWORK_RECOVERY = _prepare_qwenwork_recovery(plugin_root, input_data)
 
