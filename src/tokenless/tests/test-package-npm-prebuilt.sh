@@ -139,6 +139,21 @@ fi
 grep -Fq 'does not match linux-arm64' "$TMP/mismatch.out"
 make_binaries linux-arm64
 
+for fixture in linux-x64:20 linux-x64:63 darwin-x64:8 darwin-x64:31; do
+    target="${fixture%:*}"
+    length="${fixture#*:}"
+    binary="$PREBUILT/$target/tokenless"
+    cp "$binary" "$TMP/full-binary"
+    head -c "$length" "$TMP/full-binary" > "$binary"
+    if node "$ROOT/packaging/npm/package-npm.js" --target "$target" --skip-adapter-build \
+        >"$TMP/truncated.out" 2>&1; then
+        echo "ERROR: npm packer accepted a $length-byte $target binary header" >&2
+        exit 1
+    fi
+    grep -Fq 'header is truncated' "$TMP/truncated.out"
+    cat "$TMP/full-binary" > "$binary"
+done
+
 python3 - "$PREBUILT/linux-x64/tokenless" <<'PY'
 import pathlib
 import sys
