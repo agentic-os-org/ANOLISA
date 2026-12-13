@@ -1,6 +1,7 @@
 /** Validation and bounded field expressions for aw-instrumentation-profile/v1alpha1. */
 import { types } from "node:util";
 import {
+  checkUniqueMembers,
   clonePlainJson,
   isPlainObject,
   cloneStrictPlainJson,
@@ -513,13 +514,19 @@ export function readField(
       if (copy !== UNCLONEABLE) return copy;
       break;
     }
-    case "json_string":
+    case "json_string": {
       if (typeof raw !== "string") break;
+      let parsed;
       try {
-        return JSON.parse(raw);
+        parsed = JSON.parse(raw);
+        checkUniqueMembers(raw);
       } catch (error) {
         throw new AwError("source_invalid_payload", { cause: error });
       }
+      const copy = cloneStrictPlainJson(parsed);
+      if (copy !== UNCLONEABLE) return copy;
+      break;
+    }
   }
   throw new AwError("source_invalid_payload");
 }
