@@ -2074,10 +2074,14 @@ fn error_fact_guard_preserves_diagnostics_in_wrapped_json() {
     let mut cfg = config(Duration::from_secs(1), 100);
     cfg.force_json = false;
     cfg.json.truncate_strings_at = 65_536;
-    for (input, should_apply) in [
-        (serde_json::to_string(&tail).unwrap(), false),
-        (tail, false),
-        (serde_json::to_string(&separate).unwrap(), true),
+    for (case, input, should_apply) in [
+        ("wrapped tail", serde_json::to_string(&tail).unwrap(), false),
+        ("plain tail", tail, false),
+        (
+            "wrapped separate diagnostic",
+            serde_json::to_string(&separate).unwrap(),
+            true,
+        ),
     ] {
         let concrete = Arc::new(CountingStore::default());
         let store: Arc<dyn StashStore> = concrete.clone();
@@ -2087,20 +2091,21 @@ fn error_fact_guard_preserves_diagnostics_in_wrapped_json() {
         req.status = ToolResultStatus::Error;
         req.exit_code = Some(1);
         let run = PostToolPipeline::run(&req, &cfg, Some(&store));
-        assert!(concrete.stash_calls.load(Ordering::Relaxed) > 0);
+        assert!(concrete.stash_calls.load(Ordering::Relaxed) > 0, "{case}");
         if should_apply {
-            assert_eq!(run.response.disposition, Disposition::Applied);
-            assert!(run.response.output.contains(diagnostic));
-            assert_eq!(run.fact_guard_violation, None);
+            assert_eq!(run.response.disposition, Disposition::Applied, "{case}");
+            assert!(run.response.output.contains(diagnostic), "{case}");
+            assert_eq!(run.fact_guard_violation, None, "{case}");
         } else {
-            assert_eq!(run.response.disposition, Disposition::NoSavings);
+            assert_eq!(run.response.disposition, Disposition::NoSavings, "{case}");
             assert_eq!(
                 run.fact_guard_violation,
-                Some(super::super::FactViolation::DiagnosticSignal)
+                Some(super::super::FactViolation::DiagnosticSignal),
+                "{case}"
             );
-            assert_eq!(run.response.output, input);
-            assert!(run.response.stash_keys.is_empty());
-            assert_eq!(concrete.len(), 0);
+            assert_eq!(run.response.output, input, "{case}");
+            assert!(run.response.stash_keys.is_empty(), "{case}");
+            assert_eq!(concrete.len(), 0, "{case}");
         }
     }
 }

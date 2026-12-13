@@ -1,5 +1,6 @@
 //! Error-path invariant checks ensuring compression never drops diagnostic facts.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use serde_json::Value;
@@ -9,6 +10,8 @@ use tokenless_compressors::clean_terminal;
 const MAX_ANCHORS_PER_KIND: usize = 256;
 /// Recursion guard for structured JSON/TOON string-leaf extraction.
 const MAX_JSON_WALK_DEPTH: usize = 64;
+/// Decode at most two JSON string envelopes at the root or at a string leaf.
+const MAX_JSON_ENVELOPES: usize = 2;
 
 /// Reason an error-path compression candidate was rolled back by [`verify`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,8 +57,8 @@ struct FactAnchors {
 ///
 /// SGR escape codes are stripped from both inputs first so ANSI cleanup never counts
 /// as dropping diagnostic text. When the original opens as a JSON object or array,
-/// directly or inside one JSON string, anchors come from decoded string leaves
-/// in both inputs (parsing the candidate as JSON or TOON).
+/// directly or inside up to two JSON strings, anchors come from decoded string
+/// leaves in both inputs (parsing the candidate as JSON or TOON).
 pub(crate) fn verify(original: &str, candidate: &str) -> Result<(), FactViolation> {
     let clean_orig = clean_terminal(original);
     let clean_cand = clean_terminal(candidate);
@@ -107,11 +110,16 @@ pub(crate) fn verify(original: &str, candidate: &str) -> Result<(), FactViolatio
 }
 
 fn parse_json_document(text: &str) -> Option<Value> {
-    if text.trim_start().starts_with('"') {
-        let inner = serde_json::from_str::<String>(text).ok()?;
-        return parse_json_container(&inner);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut document = Cow::Borrowed(text);
+    for _ in 0..MAX_JSON_ENVELOPES {
+        if !document.trim_start().starts_with('"') {
+            break;
+        }
+        // A malformed quoted value cannot fall back to a JSON container.
+        document = Cow::Owned(serde_json::from_str::<String>(&document).ok()?);
     }
-    parse_json_container(text)
+    parse_json_container(&document)
 }
 
 fn parse_json_container(text: &str) -> Option<Value> {
@@ -130,7 +138,7 @@ fn extract_json_strings(value: &Value, depth: usize, anchors: &mut FactAnchors) 
         Value::String(text) => {
             let cleaned = clean_terminal(text);
             if depth + 1 < MAX_JSON_WALK_DEPTH
-                && let Some(nested) = parse_json_container(&cleaned)
+                && let Some(nested) = parse_json_document(&cleaned)
             {
                 extract_json_strings(&nested, depth + 1, anchors);
             } else {
@@ -627,6 +635,35 @@ mod tests {
 
         let toon = toon_format::encode_default(&value).unwrap();
         assert_eq!(verify(&orig, &toon), Ok(()));
+    }
+
+    #[test]
+    fn json_envelopes_and_bom_preserve_diagnostic_anchors() {
+        let original = r#"{"log":"starting\nValueError: missing input"}"#;
+        let candidate = r#"{"log":"starting"}"#;
+        let wrap = |text: &str| serde_json::to_string(text).unwrap();
+        let nested = |text: &str| serde_json::json!({"payload": wrap(text)}).to_string();
+        for (case, original, candidate) in [
+            (
+                "marked object",
+                format!("\u{feff}{original}"),
+                candidate.to_owned(),
+            ),
+            ("single envelope", wrap(original), wrap(candidate)),
+            (
+                "double envelope",
+                wrap(&wrap(original)),
+                wrap(&wrap(candidate)),
+            ),
+            ("wrapped leaf", nested(original), nested(candidate)),
+        ] {
+            assert_eq!(
+                verify(&original, &candidate),
+                Err(FactViolation::DiagnosticSignal),
+                "{case}"
+            );
+            assert_eq!(verify(&original, &original), Ok(()), "{case}");
+        }
     }
 
     #[test]
