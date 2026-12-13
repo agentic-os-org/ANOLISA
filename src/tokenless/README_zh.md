@@ -295,7 +295,7 @@ printf 'name: Alice\nage: 30\n' | tokenless decompress-toon
 # {"name":"Alice","age":30}
 ```
 
-在 Linux 上搭建完整开发环境时，请以普通用户身份运行以下命令。
+在 Linux 上搭建完整开发环境时，请先安装[前置依赖](#前置依赖)，再以普通用户身份运行以下命令。
 
 ```bash
 git clone https://github.com/agentic-os-org/ANOLISA.git anolisa
@@ -758,9 +758,13 @@ python3 tests/test-openclaw-gateway.py --image tokenless-openclaw-full:2f620b970
 
 ## 前置依赖
 
+在 Linux 上首次运行 `make setup` 时，需要联网下载指定版本的 RTK 源码、Rust 依赖和 npm 包。
+
+- **GNU Make** 和 **Bash** — 运行构建和安装脚本
 - **Rust** toolchain >= 1.91 — 工作区 MSRV，RTK 同样需要
-- **just** — 用于下载并应用 RTK Patch
-- **Git** — 用于通过 justfile 下载 RTK 源码
+- **just** — 在 Rust 构建前运行 `setup-rtk`
+- **Git**、**patch** 和 **sha256sum** — 下载 RTK、应用补丁并计算补丁集的校验和
+- **Node.js 22+ 和 npm** — 构建 OpenClaw 插件并验证 DSH 插件
 - **CPython 3.11+ 开发环境与 uv** — 仅构建 Python Wheel 或显式包含全部
   workspace member 的命令需要
 

@@ -22,6 +22,7 @@ DOC_EN_TROUBLE="$REPO_ROOT/docs/user-guide/en/tokenless/troubleshooting.md"
 DOC_ZH_TROUBLE="$REPO_ROOT/docs/user-guide/zh/tokenless/troubleshooting.md"
 DOC_README_EN="$TOKENLESS_ROOT/README.md"
 DOC_README_ZH="$TOKENLESS_ROOT/README_zh.md"
+DOC_README_NPM="$TOKENLESS_ROOT/npm/README.md"
 PACKAGE_NPM_JS="$TOKENLESS_ROOT/packaging/npm/package-npm.js"
 INSTALL_SH="$TOKENLESS_ROOT/scripts/install.sh"
 UNINSTALL_SH="$TOKENLESS_ROOT/scripts/uninstall.sh"
@@ -39,7 +40,7 @@ SKILL_NAME="install-tokenless"
 
 for f in "$DOC_EN_QUICKSTART" "$DOC_ZH_QUICKSTART" "$DOC_EN_MANUAL" "$DOC_ZH_MANUAL" \
          "$DOC_SKILL" "$DOC_EN_TROUBLE" "$DOC_ZH_TROUBLE" "$INSTALL_SH" "$UNINSTALL_SH" \
-         "$DOC_README_EN" "$DOC_README_ZH" "$PACKAGE_NPM_JS" \
+         "$DOC_README_EN" "$DOC_README_ZH" "$DOC_README_NPM" "$PACKAGE_NPM_JS" \
          "$BUNDLE_COMPONENT" "$BUNDLE_DISTRIBUTION" "$BUNDLE_RELEASE_CATALOG" \
          "$OS_SKILLS_INDEX_EN" "$OS_SKILLS_INDEX_ZH" "$DOC_SKILL"; do
   [ -f "$f" ] || { echo "FAIL missing file: $f" >&2; exit 1; }
@@ -144,6 +145,15 @@ for doc in "$DOC_EN_TROUBLE" "$DOC_ZH_TROUBLE"; do
 done
 
 # --- component README: the public install routes it advertises are real -------
+# The clone destination must match the directory used to reach the component Makefile.
+for doc in "$DOC_README_EN" "$DOC_README_ZH" "$DOC_README_NPM"; do
+  name=${doc#"$TOKENLESS_ROOT"/}
+  has_re "$doc" '^git clone https://github\.com/agentic-os-org/ANOLISA\.git anolisa$' \
+    "$name clones the canonical repository into anolisa"
+  has_re "$doc" '^cd anolisa/src/tokenless$' "$name enters the Tokenless build directory"
+  hasnt "$doc" "cd Token-Less" "$name drops the obsolete standalone checkout path"
+done
+
 # packaging/npm/package-npm.js copies this README straight into the published npm
 # package, so a README that denies the npm route contradicts the installation
 # the reader just completed.
