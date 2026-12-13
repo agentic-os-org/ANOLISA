@@ -13,7 +13,13 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from i18n import tr
-from setup import atomic_write, json_bytes, private_directory, read_json
+from setup import (
+    atomic_write,
+    json_bytes,
+    private_directory,
+    read_json,
+    xdg_directory,
+)
 
 VERSION = "1.1.84"
 URL = (
@@ -29,7 +35,7 @@ BASE_URL = "https://qoder-ide.oss-accelerate.aliyuncs.com/qodercli"
 
 def data_directory() -> Path:
     return (
-        Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+        xdg_directory("XDG_DATA_HOME", Path.home() / ".local/share")
         / "anolisa-omarchy/qoder"
     )
 
@@ -136,7 +142,7 @@ def install(channel: str) -> dict:
     root = data_directory()
     private_directory(root)
     destination = root / (resolved["version"] + "-" + resolved["sha256"][:12]) / "qodercli"
-    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "anolisa-omarchy/qoder"
+    cache = xdg_directory("XDG_CACHE_HOME", Path.home() / ".cache") / "anolisa-omarchy/qoder"
     checksum = stage_qoder(cache, destination, resolved)
     selected = {
         "schema": 1,

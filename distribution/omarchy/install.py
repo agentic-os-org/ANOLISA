@@ -327,7 +327,7 @@ def install(
     setup = runtime.setup
 
     home = Path.home()
-    data = Path(os.environ.get("XDG_DATA_HOME", home / ".local/share")) / "anolisa-omarchy"
+    data = setup.xdg_directory("XDG_DATA_HOME", home / ".local/share") / "anolisa-omarchy"
     require_owned(data)
     setup.private_directory(data)
     (data / MARKER).write_text("ANOLISA Omarchy integration\n")
