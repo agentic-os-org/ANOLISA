@@ -412,10 +412,6 @@ watch -n 1 'df -h /'
 - [云盘扩容 FAQ](https://help.aliyun.com/zh/ecs/disk-resizing-and-shrinking-faqs)
 - [NVMe 云盘在线扩容](https://help.aliyun.com/zh/ecs/user-guide/online-expand-nvme-disk)
 
-### Alinux4 文档
-- [Alinux4 产品使用手册](../../docs/Alinux4/KB704267_阿里云服务器操作系统 V4 产品使用手册-V2.pdf)
-- [Alinux4 系统管理员手册](../../docs/Alinux4/KB704270_阿里云服务器操作系统 V4 系统管理员手册-V5.pdf)
-
 ### Linux 内核文档
 - [XFS 文件系统文档](https://xfs.org/)
 - [EXT4 文件系统文档](https://ext4.wiki.kernel.org/)
