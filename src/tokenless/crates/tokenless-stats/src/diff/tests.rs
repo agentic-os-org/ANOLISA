@@ -147,6 +147,22 @@ fn record_report_normalizes_json_for_display() {
 }
 
 #[test]
+fn json_diff_ignores_key_order_but_keeps_values_and_array_order() {
+    let before = r#"{"b":2,"a":[{"y":4,"x":3},5]}"#;
+    let reordered = r#"{"a":[{"x":3,"y":4},5],"b":2}"#;
+    let diff = build_content_diff(Some(before), Some(reordered), 1);
+    assert!(diff.hunks.is_empty());
+
+    for changed in [
+        r#"{"b":2,"a":[{"y":4,"x":9},5]}"#,
+        r#"{"b":2,"a":[5,{"y":4,"x":3}]}"#,
+    ] {
+        let diff = build_content_diff(Some(before), Some(changed), 1);
+        assert!(!diff.hunks.is_empty(), "{changed}");
+    }
+}
+
+#[test]
 fn record_report_normalizes_json_scalars_for_display() {
     let record = sample_record(
         92,

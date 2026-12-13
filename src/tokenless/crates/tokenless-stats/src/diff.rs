@@ -635,11 +635,16 @@ fn build_content_diff(before: Option<&str>, after: Option<&str>, context: usize)
         serde_json::from_str::<serde_json::Value>(before),
         serde_json::from_str::<serde_json::Value>(after),
     ) {
-        (Ok(before_json), Ok(after_json)) => (
-            serde_json::to_string_pretty(&before_json).unwrap_or_else(|_| before.to_string()),
-            serde_json::to_string_pretty(&after_json).unwrap_or_else(|_| after.to_string()),
-            DiffNormalization::Json,
-        ),
+        (Ok(mut before_json), Ok(mut after_json)) => {
+            // The CLI enables serde_json's preserve_order through toon-format.
+            before_json.sort_all_objects();
+            after_json.sort_all_objects();
+            (
+                serde_json::to_string_pretty(&before_json).unwrap_or_else(|_| before.to_string()),
+                serde_json::to_string_pretty(&after_json).unwrap_or_else(|_| after.to_string()),
+                DiffNormalization::Json,
+            )
+        }
         _ => (
             before.to_string(),
             after.to_string(),
