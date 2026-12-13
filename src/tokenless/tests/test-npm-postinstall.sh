@@ -67,6 +67,8 @@ fi
 
 TEST_DIR="$(mktemp -d)"
 trap 'rm -rf "$TEST_DIR"' EXIT
+# Match Node's physical package path on macOS (/var -> /private/var).
+TEST_DIR="$(CDPATH='' cd "$TEST_DIR" && pwd -P)"
 
 FAKE_VERSION="9.9.9"
 PKG="$TEST_DIR/pkg"
@@ -507,6 +509,18 @@ assert_contains "names the rejected payload path" "$OUT" "$NATIVE"
 assert_contains "fails the install as incomplete" "$OUT" "missing or unusable: tokenless"
 assert_no_file "leaves no launcher for the rejected payload" "$PKG/bin/tokenless"
 assert_no_file "a rejected payload never installs adapters" "$(adapters_of non-file-payload)"
+# A directory makes unlink fail even when running as root.
+mkdir "$PKG/bin/tokenless"
+mv "$NATIVE" "$NATIVE.saved"
+run_postinstall blocked-cleanup
+mv "$NATIVE.saved" "$NATIVE"
+rmdir "$PKG/bin/tokenless"
+assert_eq "blocked cleanup still fails installation" "$STATUS" "1"
+assert_contains "reports the missing payload" "$OUT" "Binary tokenless not found in $PLATFORM_PKG"
+assert_contains "warns about the blocked path" "$OUT" "Could not remove stale launcher $PKG/bin/tokenless"
+assert_contains "keeps the incomplete package summary" "$OUT" "missing or unusable: tokenless"
+assert_no_file "blocked cleanup skips adapters" "$(adapters_of blocked-cleanup)"
+
 run_postinstall non-file-payload-restored
 assert_eq "restoring the payload relinks the launcher" "$STATUS" "0"
 assert_eq "the relinked launcher executes" "$("$PKG/bin/tokenless")" "tokenless"
