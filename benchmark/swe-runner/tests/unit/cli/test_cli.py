@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import pytest
 from pytest_mock import MockerFixture
+from rich.console import Console
 from typer.testing import CliRunner
 
 from swe_runner.agents import AgentEnvironmentError
@@ -445,6 +446,24 @@ def test_analyze_traces_dry_run_previews_existing_trace_mode_without_side_effect
         "source_name": None,
     }
     assert not (output / "analyze-traces").exists()
+
+
+def test_analyze_traces_dry_run_emits_plain_json_when_color_is_forced() -> None:
+    with patch("swe_runner.cli.console", Console(force_terminal=True, color_system="standard")):
+        result = runner.invoke(app, ["analyze-traces", "--dry-run"], color=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["collection_plan"]["should_collect"] is False
+
+
+def test_analyze_traces_dry_run_keeps_literal_emoji_codes_in_paths() -> None:
+    output = Path("run:rocket:1")
+    result = runner.invoke(app, ["analyze-traces", "--dry-run", "--output", str(output)])
+
+    assert result.exit_code == 0, result.output
+    preview = json.loads(result.output)
+    assert preview["trace_root"] == str(output / "analyze-traces" / "traces")
+    assert preview["planned_report_paths"]["summary_csv"] == str(output / "analyze-traces" / "trace_summary.csv")
 
 
 def test_analyze_traces_dry_run_previews_explicit_window_and_profiles_dir(tmp_path):
