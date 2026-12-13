@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use super::pw::{ParsedTreeBody, fold_advance, name_continues, parse_find_tree_body};
-use super::{Parsed, is_diff_wrapper};
+use super::{Parsed, is_diff_wrapper, is_find_header_blank_line, is_find_summary_line};
 
 /// Parses a Playwright `browser_find` response, or returns `None` to fail open.
 ///
@@ -12,6 +12,8 @@ use super::{Parsed, is_diff_wrapper};
 /// within each `----`-delimited match block, checks structural section assembly,
 /// and requires unique element references before emitting records; encoding fidelity
 /// is verified afterward by `encode::roundtrip_ok`.
+/// Blank lines can surround the optional summary, which must occupy one
+/// complete `Found … match …:` line.
 pub(crate) fn parse(input: &str) -> Option<Parsed> {
     let mut from = None;
     let mut off = 0;
@@ -25,7 +27,10 @@ pub(crate) fn parse(input: &str) -> Option<Parsed> {
     let body_start = from?;
     let skip_blanks = |text: &str| {
         text.split_inclusive('\n')
-            .take_while(|line| !line.contains('\r') && line.trim().is_empty())
+            .take_while(|line| {
+                line.strip_suffix('\n')
+                    .is_some_and(is_find_header_blank_line)
+            })
             .map(str::len)
             .sum::<usize>()
     };
@@ -34,15 +39,11 @@ pub(crate) fn parse(input: &str) -> Option<Parsed> {
         .split_inclusive('\n')
         .next()
         .unwrap_or_default();
-    let aria_start = if summary.starts_with("Found ")
-        && summary.contains(" match")
-        && summary.ends_with(":\n")
-        && !summary.contains('\r')
-    {
+    let aria_start = if summary.strip_suffix('\n').is_some_and(is_find_summary_line) {
         let summary_end = summary_start + summary.len();
         summary_end + skip_blanks(&input[summary_end..])
     } else {
-        body_start
+        summary_start
     };
     let prefix = input[..aria_start].to_owned();
     let first_non_empty = prefix
