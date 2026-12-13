@@ -298,6 +298,9 @@ impl SqliteStore {
         #[cfg(test)] after_live_read: Option<&dyn Fn()>,
         #[cfg(not(test))] _after_live_read: Option<&dyn Fn()>,
     ) -> Result<StashWrite, StashError> {
+        if self.capacity == 0 {
+            return Err(StashError::Backend("stash capacity is zero".into()));
+        }
         let key = compute_key(payload.as_bytes());
         let now = now_unix();
         let expires_at = now
@@ -357,6 +360,18 @@ impl SqliteStore {
             )));
         }
         let evicted = self.enforce_capacity(&tx, now as i64)?;
+        // Writers can use different TTLs. The newest write may expire first
+        // and be evicted by this transaction, even on a refresh.
+        if evicted > 0 {
+            let retained: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM stash WHERE hash = ? AND generation = ?)",
+                rusqlite::params![key, generation],
+                |row| row.get(0),
+            )?;
+            if !retained {
+                return Err(StashError::Backend("stash write evicted".into()));
+            }
+        }
         tx.commit()?;
         self.maybe_checkpoint_best_effort(&conn, expired + evicted);
         Ok(StashWrite {

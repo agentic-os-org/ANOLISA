@@ -294,6 +294,13 @@ mod tests {
     }
 
     #[test]
+    fn zero_capacity_rejects_stash() {
+        let store = InMemoryStore::with_limits(Duration::from_secs(60), 0);
+        assert!(store.stash("payload").is_err());
+        assert_eq!(store.len(), 0);
+    }
+
+    #[test]
     fn fifo_eviction_when_over_capacity() {
         let store = InMemoryStore::with_limits(Duration::from_secs(60), 3);
         let k0 = store.stash("0").unwrap().key;
