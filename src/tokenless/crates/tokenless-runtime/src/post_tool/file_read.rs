@@ -58,6 +58,13 @@ pub(crate) fn prints_local_files(command: &str) -> bool {
     if *program == "sed" {
         return sed_prints_local_files(rest);
     }
+    if *program == "cat"
+        && let Some(end) = rest.iter().position(|word| *word == "--")
+    {
+        // A lone dash still reads stdin, even after the option terminator.
+        return !rest.contains(&"-")
+            && (end + 1 < rest.len() || rest[..end].iter().any(|word| !word.starts_with('-')));
+    }
     let operands: Vec<&str> = rest
         .iter()
         .filter(|word| !word.starts_with('-'))
@@ -244,6 +251,11 @@ mod tests {
     fn plain_prints_of_local_files_qualify() {
         for command in [
             "cat page.html",
+            "cat ./-report.html",
+            "cat -- -report.html",
+            "cat -n -- '-my report.html'",
+            "cat -- --",
+            "cat page.html --",
             "cat a.html b.html",
             "head -n 50 page.html",
             "tail -n +5 page.html",
@@ -268,6 +280,11 @@ mod tests {
             "",
             "cat",
             "cat -",
+            "cat -n",
+            "cat --",
+            "cat -- -",
+            "cat -- -report.html -",
+            "cat -- -report.html | grep div",
             "/bin/cat page.html",
             "LC_ALL=C cat page.html",
             "cat page.html | grep div",
