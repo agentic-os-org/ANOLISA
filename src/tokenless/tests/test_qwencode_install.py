@@ -489,26 +489,47 @@ esac
         self.assertIn("qwen extensions link failed", result.stderr)
         self.assertEqual(self.settings.read_bytes(), before)
 
-    def test_long_extension_list_preserves_detection_and_relink(self) -> None:
+    def test_long_extension_list_preserves_detection(self) -> None:
         self.prepare_detector()
         self.installed.touch()
         (self.root / "long-list").touch()
 
         detected = self.run_adapter_script(DETECTOR, str(self.cli))
-        self.log.unlink()
-        result = self.run_install(dry_run=False)
 
         self.assertEqual(detected.returncode, 0, detected.stdout + detected.stderr)
+        self.assertEqual(
+            self.log.read_text().splitlines(), ["--version", "extensions list"]
+        )
+
+    def test_long_extension_list_preserves_relink_and_verification(self) -> None:
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        self.installed.touch()
+        (self.root / "long-list").touch()
+
+        result = self.run_install(dry_run=False)
+
         self.assertEqual(result.returncode, 0, result.stderr)
-        calls = self.log.read_text().splitlines()
-        self.assertEqual(calls[1], "extensions uninstall tokenless")
-        self.assertTrue(calls[2].startswith("extensions link "))
+        self.assertEqual(
+            self.log.read_text().splitlines(),
+            [
+                "extensions list",
+                "extensions uninstall tokenless",
+                f"extensions link {self.plugin}",
+                "extensions list",
+            ],
+        )
         self.assertIn("installed and linked via qwen CLI", result.stdout)
 
     def test_detection_requires_a_complete_name_and_successful_list(self) -> None:
         self.prepare_detector()
         for case in ("empty", "near-match", "list-error"):
             with self.subTest(case=case):
+                for flag in (
+                    self.installed,
+                    self.root / "near-match",
+                    self.root / "list-error",
+                ):
+                    flag.unlink(missing_ok=True)
                 if case == "near-match":
                     (self.root / "near-match").touch()
                 if case == "list-error":

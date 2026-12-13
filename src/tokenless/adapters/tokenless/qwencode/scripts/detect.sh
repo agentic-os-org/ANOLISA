@@ -65,6 +65,7 @@ else
 fi
 
 if [ -n "$QWEN_BIN" ] && command -v "$QWEN_BIN" &>/dev/null; then
+    # grep -q can give Qwen SIGPIPE on a long list, so pipefail reports a false miss.
     if "$QWEN_BIN" extensions list 2>/dev/null | grep -cE "(^|[[:space:]])${PLUGIN_ID}([[:space:]]|$)" >/dev/null; then
         field "plugin install"      "installed (${PLUGIN_ID})"
     else

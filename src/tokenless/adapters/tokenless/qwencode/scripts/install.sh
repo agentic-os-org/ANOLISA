@@ -75,6 +75,7 @@ fi
 # Idempotent: unlink first if already linked, then link again.
 # `qwen extensions list` may not reliably show link state, so we
 # always re-link to ensure the latest version is active.
+# grep -q can give Qwen SIGPIPE on a long list, so pipefail reports a false miss.
 if "$QWEN_BIN" extensions list 2>/dev/null | grep -cE "(^|[[:space:]])${EXTENSION_NAME}([[:space:]]|$)" >/dev/null; then
     echo "[${COMPONENT}] extension '${EXTENSION_NAME}' already registered, re-linking..."
     if ! "$QWEN_BIN" extensions uninstall "$EXTENSION_NAME" 2>/dev/null; then
@@ -87,6 +88,7 @@ echo "[${COMPONENT}] linking extension from ${PLUGIN_SRC}..."
     || { echo "[${COMPONENT}] ERROR: qwen extensions link failed" >&2; exit 1; }
 
 # Verify the extension was registered.
+# grep -q can give Qwen SIGPIPE on a long list, so pipefail reports a false miss.
 if "$QWEN_BIN" extensions list 2>/dev/null | grep -cE "(^|[[:space:]])${EXTENSION_NAME}([[:space:]]|$)" >/dev/null; then
     echo "[${COMPONENT}] ${AGENT} plugin installed and linked via qwen CLI."
 else
