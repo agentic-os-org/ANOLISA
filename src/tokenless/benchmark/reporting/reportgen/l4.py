@@ -247,5 +247,7 @@ def load(path, input_index=1):
                     row.notes.append("选定任务保留在分母清单中；未完成评分不发布解决率")
                 rows.append(row)
         if len(rows) == rows_before_root:
-            raise ReportError(f"输入 {input_index}/运行根 {root_index} 没有 out/repeat-N/arm-X 运行目录")
+            raise ReportError(
+                f"输入 {input_index}/运行根 {root_index} 的 out/ 下没有 repeat-N/arm-X 运行目录"
+            )
     return rows
