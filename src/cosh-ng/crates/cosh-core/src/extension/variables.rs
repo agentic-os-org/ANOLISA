@@ -69,14 +69,6 @@ enum ShellContext {
     SingleQuoted,
     DoubleQuoted,
     CommandSub { paren_depth: usize },
-    ArithmeticSub { paren_depth: usize },
-    BracketArithSub { bracket_depth: usize },
-    Backtick,
-}
-
-struct PendingHereDoc {
-    delimiter: String,
-    strip_tabs: bool,
 }
 
 fn is_shell_safe_unquoted(value: &str) -> bool {
@@ -127,149 +119,35 @@ fn push_shell_escaped(out: &mut String, value: &str, mode: ShellEscapeMode) {
     }
 }
 
-/// Parse a here-doc delimiter word immediately following `<<` (and optional `-`).
-/// Returns `(PendingHereDoc, consumed_bytes)` if a valid delimiter was found.
-fn parse_heredoc_delimiter(after_op: &str, strip_tabs: bool) -> Option<(PendingHereDoc, usize)> {
-    let mut idx = 0;
-    let bytes = after_op.as_bytes();
-    while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
-        idx += 1;
-    }
-    let word_start = idx;
-    let mut delimiter = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    while idx < bytes.len() {
-        let ch = after_op[idx..].chars().next()?;
-        if !in_single
-            && !in_double
-            && matches!(
-                ch,
-                ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '<' | '>' | ')'
-            )
-        {
-            break;
-        }
-        idx += ch.len_utf8();
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                delimiter.push(ch);
-            }
-        } else if in_double {
-            if ch == '"' {
-                in_double = false;
-            } else if ch == '\\' {
-                if let Some(next) = after_op[idx..].chars().next() {
-                    idx += next.len_utf8();
-                    delimiter.push(next);
-                }
-            } else {
-                delimiter.push(ch);
-            }
-        } else {
-            match ch {
-                '\'' => {
-                    in_single = true;
-                }
-                '"' => {
-                    in_double = true;
-                }
-                '\\' => {
-                    if let Some(next) = after_op[idx..].chars().next() {
-                        idx += next.len_utf8();
-                        delimiter.push(next);
-                    }
-                }
-                _ => delimiter.push(ch),
-            }
-        }
-    }
-    if idx == word_start || delimiter.is_empty() {
-        return None;
-    }
-    Some((
-        PendingHereDoc {
-            delimiter,
-            strip_tabs,
-        },
-        idx,
-    ))
-}
-
 /// Substitute extension template variables into a POSIX `sh -c` hook command
 /// while preserving shell quoting boundaries so workspace or extension paths
 /// containing shell metacharacters cannot inject arbitrary commands.
 ///
-/// Tracks nested `$( ... )` command substitutions (including inner double
-/// quotes), `#` comments, here-documents, backtick substitutions, and
-/// arithmetic expansions (`$(( ))`, `(( ))`, `$[ ]`). Any path template
-/// variable inside a re-parsing or line-structured context (here-doc body,
-/// backtick substitution, or arithmetic expansion) fails closed to `"false"`.
+/// Commands that do not reference `${extensionPath}` or `${workspacePath}` only
+/// substitute `${/}`. When a command references either path variable, the
+/// scanner models only portable POSIX contexts (`Unquoted`, `SingleQuoted`,
+/// `DoubleQuoted`, `$( )` command substitution, and `#` comments) and fails
+/// closed to `"false"` on any shell-dependent, re-parsing, or line-splicing
+/// construct (`\\\n` line continuations, backticks, `$((`, `$[`, `((`, `$'`,
+/// or `<<` here-docs/here-strings) outside single quotes and comments.
 fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String {
     const EXT_VAR: &str = "${extensionPath}";
     const WS_VAR: &str = "${workspacePath}";
     const SEP_VAR: &str = "${/}";
 
-    let has_path_var = command.contains(EXT_VAR) || command.contains(WS_VAR);
+    if !command.contains(EXT_VAR) && !command.contains(WS_VAR) {
+        return command.replace(SEP_VAR, "/");
+    }
+
     let mut out = String::with_capacity(command.len());
     let mut stack = vec![ShellContext::Unquoted];
-    let mut pending_heredocs: std::collections::VecDeque<PendingHereDoc> =
-        std::collections::VecDeque::new();
-    let mut active_heredoc: Option<PendingHereDoc> = None;
     let mut at_word_start = true;
     let mut rest = command;
 
     while !rest.is_empty() {
-        if let Some(hd) = active_heredoc.as_ref() {
-            let (line, after_line, has_newline) = match rest.find('\n') {
-                Some(pos) => (&rest[..pos], &rest[pos + 1..], true),
-                None => (rest, "", false),
-            };
-            let trimmed = if hd.strip_tabs {
-                line.trim_start_matches('\t')
-            } else {
-                line
-            };
-            if trimmed == hd.delimiter {
-                out.push_str(line);
-                if has_newline {
-                    out.push('\n');
-                }
-                active_heredoc = pending_heredocs.pop_front();
-                at_word_start = true;
-                rest = after_line;
-                continue;
-            }
-            // Refuse path template variables inside any here-doc body because a
-            // newline + delimiter inside the path value can terminate the body
-            // early and execute the remainder as shell commands.
-            if line.contains(EXT_VAR) || line.contains(WS_VAR) {
-                return "false".to_string();
-            }
-            out.push_str(&line.replace(SEP_VAR, "/"));
-            if has_newline {
-                out.push('\n');
-            }
-            rest = after_line;
-            continue;
-        }
-
         let top = *stack.last().unwrap_or(&ShellContext::Unquoted);
-        let in_unsafe_context = stack.iter().any(|ctx| {
-            matches!(
-                ctx,
-                ShellContext::ArithmeticSub { .. }
-                    | ShellContext::BracketArithSub { .. }
-                    | ShellContext::Backtick
-            )
-        });
 
         if let Some(after) = rest.strip_prefix(EXT_VAR) {
-            if in_unsafe_context {
-                return "false".to_string();
-            }
             let mode = match top {
                 ShellContext::SingleQuoted => ShellEscapeMode::SingleQuoted,
                 ShellContext::DoubleQuoted => ShellEscapeMode::DoubleQuoted,
@@ -281,9 +159,6 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
             continue;
         }
         if let Some(after) = rest.strip_prefix(WS_VAR) {
-            if in_unsafe_context {
-                return "false".to_string();
-            }
             let mode = match top {
                 ShellContext::SingleQuoted => ShellEscapeMode::SingleQuoted,
                 ShellContext::DoubleQuoted => ShellEscapeMode::DoubleQuoted,
@@ -301,8 +176,8 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
             continue;
         }
 
-        // Skip `#` comments in unquoted / command-sub contexts so `<<EOF` inside
-        // a comment never registers a pending here-document.
+        // Skip `#` comments in unquoted / command-sub contexts so `<<EOF` or `$'`
+        // inside a comment never triggers fail-closed rejection.
         if at_word_start
             && matches!(
                 top,
@@ -315,9 +190,6 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
                     out.push_str(&rest[..=pos]);
                     rest = &rest[pos + 1..];
                     at_word_start = true;
-                    if active_heredoc.is_none() {
-                        active_heredoc = pending_heredocs.pop_front();
-                    }
                 }
                 None => {
                     out.push_str(rest);
@@ -327,21 +199,17 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
             continue;
         }
 
-        // Check multi-character shell constructs before consuming a single char.
+        // Outside single quotes and `#` comments, immediately fail closed on any
+        // construct that re-parses text, splices tokens across lines, or differs
+        // between dash and bash `/bin/sh`.
         if !matches!(top, ShellContext::SingleQuoted) {
-            if let Some(after) = rest.strip_prefix("$((") {
-                out.push_str("$((");
-                stack.push(ShellContext::ArithmeticSub { paren_depth: 0 });
-                at_word_start = false;
-                rest = after;
-                continue;
-            }
-            if let Some(after) = rest.strip_prefix("$[") {
-                out.push_str("$[");
-                stack.push(ShellContext::BracketArithSub { bracket_depth: 0 });
-                at_word_start = false;
-                rest = after;
-                continue;
+            if rest.starts_with("\\\n")
+                || rest.starts_with("\\\r\n")
+                || rest.starts_with("$((")
+                || rest.starts_with("$[")
+                || rest.starts_with('`')
+            {
+                return "false".to_string();
             }
             if let Some(after) = rest.strip_prefix("$(") {
                 out.push_str("$(");
@@ -354,51 +222,9 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
         if matches!(
             top,
             ShellContext::Unquoted | ShellContext::CommandSub { .. }
-        ) {
-            // `$'` is shell-dependent (ANSI-C quoting in bash/ksh vs literal
-            // `$` + POSIX single quote in dash). Fail closed whenever a command
-            // combines `$'` with a path template variable so the scanner can
-            // never desynchronize from either `/bin/sh` implementation.
-            if rest.starts_with("$'") && has_path_var {
-                return "false".to_string();
-            }
-            if let Some(after) = rest.strip_prefix("((") {
-                out.push_str("((");
-                stack.push(ShellContext::ArithmeticSub { paren_depth: 0 });
-                at_word_start = false;
-                rest = after;
-                continue;
-            }
-        }
-        if matches!(top, ShellContext::ArithmeticSub { paren_depth: 0 }) {
-            if let Some(after) = rest.strip_prefix("))") {
-                out.push_str("))");
-                stack.pop();
-                at_word_start = false;
-                rest = after;
-                continue;
-            }
-        }
-        if matches!(
-            top,
-            ShellContext::Unquoted | ShellContext::CommandSub { .. }
-        ) && rest.starts_with("<<")
-            && !rest.starts_with("<<<")
+        ) && (rest.starts_with("$'") || rest.starts_with("((") || rest.starts_with("<<"))
         {
-            let (strip_tabs, op_len) = if rest.starts_with("<<-") {
-                (true, 3)
-            } else {
-                (false, 2)
-            };
-            out.push_str(&rest[..op_len]);
-            rest = &rest[op_len..];
-            if let Some((hd, consumed)) = parse_heredoc_delimiter(rest, strip_tabs) {
-                out.push_str(&rest[..consumed]);
-                rest = &rest[consumed..];
-                pending_heredocs.push_back(hd);
-            }
-            at_word_start = false;
-            continue;
+            return "false".to_string();
         }
 
         let mut chars = rest.chars();
@@ -417,11 +243,6 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
                     at_word_start = false;
                     out.push(ch);
                 }
-                '`' => {
-                    stack.push(ShellContext::Backtick);
-                    at_word_start = false;
-                    out.push(ch);
-                }
                 '\\' => {
                     at_word_start = false;
                     out.push(ch);
@@ -433,9 +254,6 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
                 '\n' => {
                     out.push(ch);
                     at_word_start = true;
-                    if active_heredoc.is_none() {
-                        active_heredoc = pending_heredocs.pop_front();
-                    }
                 }
                 _ => {
                     at_word_start = matches!(ch, ' ' | '\t' | ';' | '&' | '|' | '(');
@@ -451,26 +269,6 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
             }
             ShellContext::DoubleQuoted => match ch {
                 '"' => {
-                    stack.pop();
-                    at_word_start = false;
-                    out.push(ch);
-                }
-                '`' => {
-                    stack.push(ShellContext::Backtick);
-                    at_word_start = false;
-                    out.push(ch);
-                }
-                '\\' => {
-                    out.push(ch);
-                    if let Some(escaped) = rest.chars().next() {
-                        out.push(escaped);
-                        rest = &rest[escaped.len_utf8()..];
-                    }
-                }
-                _ => out.push(ch),
-            },
-            ShellContext::Backtick => match ch {
-                '`' => {
                     stack.pop();
                     at_word_start = false;
                     out.push(ch);
@@ -492,11 +290,6 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
                 }
                 '"' => {
                     stack.push(ShellContext::DoubleQuoted);
-                    at_word_start = false;
-                    out.push(ch);
-                }
-                '`' => {
-                    stack.push(ShellContext::Backtick);
                     at_word_start = false;
                     out.push(ch);
                 }
@@ -529,54 +322,11 @@ fn hydrate_shell_command(command: &str, ext_path: &str, ws_path: &str) -> String
                 '\n' => {
                     out.push(ch);
                     at_word_start = true;
-                    if active_heredoc.is_none() {
-                        active_heredoc = pending_heredocs.pop_front();
-                    }
                 }
                 _ => {
                     at_word_start = matches!(ch, ' ' | '\t' | ';' | '&' | '|');
                     out.push(ch);
                 }
-            },
-            ShellContext::ArithmeticSub { paren_depth } => match ch {
-                '(' => {
-                    if let Some(ShellContext::ArithmeticSub { paren_depth: d }) = stack.last_mut() {
-                        *d = paren_depth + 1;
-                    }
-                    out.push(ch);
-                }
-                ')' => {
-                    if paren_depth > 0 {
-                        if let Some(ShellContext::ArithmeticSub { paren_depth: d }) =
-                            stack.last_mut()
-                        {
-                            *d = paren_depth - 1;
-                        }
-                    }
-                    out.push(ch);
-                }
-                _ => out.push(ch),
-            },
-            ShellContext::BracketArithSub { bracket_depth } => match ch {
-                '[' => {
-                    if let Some(ShellContext::BracketArithSub { bracket_depth: d }) =
-                        stack.last_mut()
-                    {
-                        *d = bracket_depth + 1;
-                    }
-                    out.push(ch);
-                }
-                ']' => {
-                    if bracket_depth == 0 {
-                        stack.pop();
-                    } else if let Some(ShellContext::BracketArithSub { bracket_depth: d }) =
-                        stack.last_mut()
-                    {
-                        *d = bracket_depth - 1;
-                    }
-                    out.push(ch);
-                }
-                _ => out.push(ch),
             },
         }
     }
@@ -932,6 +682,26 @@ mod tests {
             ),
             (
                 r#"echo $$'a\'b' ${workspacePath}"#,
+                dash_breakout_payload.as_str(),
+            ),
+            (
+                "echo $\\\n'a\\'b' ${workspacePath}",
+                dash_breakout_payload.as_str(),
+            ),
+            (
+                r#"echo $(($'a\'b')) ${workspacePath}"#,
+                dash_breakout_payload.as_str(),
+            ),
+            (
+                r#"echo $[$'a\'b'] ${workspacePath}"#,
+                dash_breakout_payload.as_str(),
+            ),
+            (
+                r#"(( $'a\'b' )) ${workspacePath}"#,
+                dash_breakout_payload.as_str(),
+            ),
+            (
+                r#"echo `$'a\'b'` ${workspacePath}"#,
                 dash_breakout_payload.as_str(),
             ),
         ];
