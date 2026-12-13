@@ -1487,12 +1487,12 @@ def test_log_collection_failure_cannot_be_hidden(
     tmp_path: Path, log_failure: bool
 ) -> None:
     source = (SCRIPTS / "remote_fleet.sh").read_text()
-    begin = source.index("phase_collect() {")
+    begin = source.index("collect_one() (")
     end = source.index(
         "\n# ---------------------------------------------------------------------------",
         begin,
     )
-    harness = 'HOSTS=(fixture); SSH_PW=(); SSH_OPTS=(); say() { echo "$*"; }; rsh() { return 1; }; scp() { :; };\n'
+    harness = 'HOSTS=(fixture); SSH_PW=(); SSH_OPTS=(); say() { echo "$*"; }; rsh() { echo absent; }; scp() { :; };\n'
     harness += (
         'rsync() { case "$*" in *logs/*) return "$LOG_RC";; *) return 0;; esac; };\n'
     )
@@ -1721,7 +1721,7 @@ def test_collected_evaluation_keeps_completion_and_predictions(tmp_path: Path) -
     assert pending["evaluation_status"] == "unscored"
     assert pending["unscored"] == ["case"] and pending["resolved"] == []
     source = (SCRIPTS / "remote_fleet.sh").read_text()
-    assert "$L4_REMOTE_WORK/eval/" in source and '"$dest/eval/"' in source
+    assert "$L4_REMOTE_WORK/eval/" in source and '"$stage/eval/"' in source
 
 
 @pytest.mark.parametrize("changed", [True, False])

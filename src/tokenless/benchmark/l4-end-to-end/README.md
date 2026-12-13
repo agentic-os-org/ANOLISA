@@ -115,6 +115,17 @@ For a fleet, set `L4_HOSTS` in shard order and evaluate on each host before
 collection. Inspect every exit code, the solve report's `evaluation_complete`,
 and the economics report's validity/provenance gates before citing results.
 
+Each host is collected into a temporary directory outside `runs/` before its
+previous collection is replaced. A failed transfer leaves the previous host
+collection intact. Successful collection refreshes `out/`, `eval/`, `logs/`
+and provenance files, so retain any older evidence you need separately. Local
+`openclaw-profiles/` trees and other top-level operator files are preserved.
+Collection requires enough disk space for both copies. Concurrent collection of
+the same host is refused. After an uncatchable termination, inspect any
+`.l4-collect-backup.*` and `.l4-collect-lock-*` entries in this directory;
+restore a backup if necessary, and remove a stale lock only after confirming
+that no collector for that host is running.
+
 If the machine assigned to a fleet slot changes, keep the two collections in
 separate run roots. The solve-rate, economics, and reproducibility reports
 use the slot (for example, `host1`) to identify a shard. If both `host1-east`

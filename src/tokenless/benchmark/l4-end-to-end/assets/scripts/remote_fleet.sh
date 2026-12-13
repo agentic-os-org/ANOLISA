@@ -370,40 +370,100 @@ REMOTE
     done
 }
 
+collect_one() (
+    local host=$1 dest=$2 stage='' backup='' profiles_file='' entry name eval_state lock profile relative
+    lock="$WORKSPACE/.l4-collect-lock-${dest##*/}"
+    mkdir "$lock" 2>/dev/null || { say "collect FAILED on $host: lock exists at $lock"; return 1; }
+    cleanup_collect() {
+        # A terminated publication can restore the old tree. If restoration is
+        # impossible, keep the backup for manual recovery.
+        if [ -n "$backup" ] && [ -e "$backup" ] && [ ! -e "$dest" ]; then
+            mv -- "$backup" "$dest" || say "restore FAILED; previous collection: $backup"
+        fi
+        [ -z "$stage" ] || rm -rf -- "$stage"
+        [ -z "$profiles_file" ] || rm -f -- "$profiles_file"
+        rmdir "$lock" || true
+    }
+    trap cleanup_collect EXIT
+    trap 'exit 1' HUP INT TERM
+    # Stage outside runs/: analyzers must never see a partially copied tree.
+    stage=$(mktemp -d "$WORKSPACE/.l4-collect.XXXXXXXX") || return 1
+    if [ -L "$dest" ]; then
+        say "collect FAILED on $host: destination is a symlink"
+        return 1
+    fi
+    # Keep operator-added files while refreshing all collector-owned paths.
+    if [ -d "$dest" ]; then
+        for entry in "$dest"/* "$dest"/.[!.]* "$dest"/..?*; do
+            [ -e "$entry" ] || [ -L "$entry" ] || continue
+            name=${entry##*/}
+            case "$name" in out|eval|logs|prompts.provenance|shard.provenance|l4_instances.txt) continue ;; esac
+            cp -a -- "$entry" "$stage/" || return 1
+        done
+    fi
+    mkdir -p "$stage/out" "$stage/logs" || return 1
+    # rsync has always excluded these trees. Preserve any that already exist
+    # locally rather than deleting data the collector did not manage.
+    if [ -d "$dest/out" ]; then
+        profiles_file=$(mktemp "$WORKSPACE/.l4-profiles.XXXXXXXX") || return 1
+        find "$dest/out" -name openclaw-profiles -prune -print0 > "$profiles_file" || return 1
+        while IFS= read -r -d '' profile; do
+            relative=${profile#"$dest/out/"}
+            mkdir -p "$stage/out/$(dirname "$relative")" || return 1
+            cp -a -- "$profile" "$stage/out/$relative" || return 1
+        done < "$profiles_file"
+    fi
+    ${SSH_PW[@]+"${SSH_PW[@]}"} rsync -az --no-owner --no-group \
+        -e "ssh ${SSH_OPTS[*]}" --exclude 'openclaw-profiles/' \
+        "$L4_SSH_USER@$host:$L4_REMOTE_WORK/out/" "$stage/out/" \
+        || { say "collect FAILED on $host"; return 1; }
+    # Distinguish an absent evaluation from a failed SSH connection.
+    eval_state=$(rsh "$host" "if test -d $L4_REMOTE_WORK/eval; then echo present; else echo absent; fi") \
+        || { say "evaluation check FAILED on $host"; return 1; }
+    case "$eval_state" in
+        present)
+            mkdir -p "$stage/eval" || return 1
+            ${SSH_PW[@]+"${SSH_PW[@]}"} rsync -az --no-owner --no-group \
+                -e "ssh ${SSH_OPTS[*]}" \
+                "$L4_SSH_USER@$host:$L4_REMOTE_WORK/eval/" "$stage/eval/" \
+                || { say "evaluation collect FAILED on $host"; return 1; } ;;
+        absent) say "no evaluation directory observed on $host; solve rate remains unverified" ;;
+        *) say "evaluation check FAILED on $host: unexpected response"; return 1 ;;
+    esac
+    ${SSH_PW[@]+"${SSH_PW[@]}"} rsync -az --no-owner --no-group \
+        -e "ssh ${SSH_OPTS[*]}" "$L4_SSH_USER@$host:$L4_REMOTE_WORK/logs/" "$stage/logs/" \
+        || { say "log collection FAILED on $host; provenance is incomplete"; return 1; }
+    for f in prompts.provenance shard.provenance l4_instances.txt; do
+        ${SSH_PW[@]+"${SSH_PW[@]}"} scp "${SSH_OPTS[@]}" \
+            "$L4_SSH_USER@$host:$L4_REMOTE_WORK/$f" "$stage/$f" >/dev/null 2>&1 || true
+    done
+    # Keep the old tree until every required transfer has succeeded. If the
+    # publication rename fails, restore it. A sudden process death can leave a
+    # recoverable backup outside runs/ instead of exposing an incomplete tree.
+    backup=$(mktemp -d "$WORKSPACE/.l4-collect-backup.XXXXXXXX") || return 1
+    rmdir "$backup" || return 1
+    if [ -e "$dest" ]; then
+        mv -- "$dest" "$backup" || return 1
+    fi
+    if ! mv -- "$stage" "$dest"; then
+        [ ! -e "$backup" ] || mv -- "$backup" "$dest"
+        return 1
+    fi
+    [ ! -e "$backup" ] || rm -rf -- "$backup"
+)
+
 phase_collect() {
     local i host dest
     for i in "${!HOSTS[@]}"; do
         host=${HOSTS[$i]}
         dest=$WORKSPACE/runs/host$((i + 1))-$host
-        mkdir -p "$dest"
+        mkdir -p "$WORKSPACE/runs" || return 1
         say "collect $host -> $dest"
         # Excluded: the per-instance agent profiles. They are gigabytes of SQLite
         # and sandbox trees per arm, and token-report.json has already reduced the
         # part the analysis reads. The provenance files come along because the
         # report has to be able to name what produced each number.
-        ${SSH_PW[@]+"${SSH_PW[@]}"} rsync -az --no-owner --no-group \
-            -e "ssh ${SSH_OPTS[*]}" \
-            --exclude 'openclaw-profiles/' \
-            "$L4_SSH_USER@$host:$L4_REMOTE_WORK/out/" "$dest/out/" \
-            || { say "collect FAILED on $host"; return 1; }
-        # 整个 eval 目录一起回收，不能丢掉与 predictions 绑定的点文件。
-        if rsh "$host" "test -d $L4_REMOTE_WORK/eval"; then
-            mkdir -p "$dest/eval"
-            ${SSH_PW[@]+"${SSH_PW[@]}"} rsync -az --no-owner --no-group \
-                -e "ssh ${SSH_OPTS[*]}" \
-                "$L4_SSH_USER@$host:$L4_REMOTE_WORK/eval/" "$dest/eval/" \
-                || { say "evaluation collect FAILED on $host"; return 1; }
-        else
-            say "no evaluation directory observed on $host; solve rate remains unverified"
-        fi
-        ${SSH_PW[@]+"${SSH_PW[@]}"} rsync -az --no-owner --no-group \
-            -e "ssh ${SSH_OPTS[*]}" \
-            "$L4_SSH_USER@$host:$L4_REMOTE_WORK/logs/" "$dest/logs/" \
-            || { say "log collection FAILED on $host; provenance is incomplete"; return 1; }
-        for f in prompts.provenance shard.provenance l4_instances.txt; do
-            ${SSH_PW[@]+"${SSH_PW[@]}"} scp "${SSH_OPTS[@]}" \
-                "$L4_SSH_USER@$host:$L4_REMOTE_WORK/$f" "$dest/$f" >/dev/null 2>&1 || true
-        done
+        collect_one "$host" "$dest" || return 1
     done
 }
 
