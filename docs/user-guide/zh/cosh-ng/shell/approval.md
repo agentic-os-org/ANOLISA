@@ -63,6 +63,17 @@ cosh 评估被包裹的只读命令，并执行包裹后的形态，
 非 git 的只读命令保持原有免审批行为。如需让特定 git 命令免卡片执行，
 请显式使用 trust 模式或 `shell.readonly` 覆盖；两者都是操作者的明确选择。
 
+### auto 模式下的 cargo metadata 与 cargo tree
+
+默认 `auto` 模式下，`cargo metadata` 与 `cargo tree` 同样需要审批卡片，
+不再属于内置只读免审批白名单。Cargo 会读取当前仓库及其上级目录中的
+`.cargo/config.toml`，而该配置可通过 `[build]` 下的 `rustc`、
+`rustc-wrapper`、`rustc-workspace-wrapper`，以及凭据提供程序或 git
+拉取器在解析依赖时执行任意外部程序。只读分类器看不到仓库内的 Cargo
+配置，因此 `cargo metadata` 与 `cargo tree` 改为先询问，而不是自动执行
+（诸如 `cargo --version` 等纯版本查询仍保持只读）。如需免卡片执行，请显式
+使用 trust 模式或 `shell.readonly` 覆盖；两者都是操作者的明确选择。
+
 使用下面的命令二次确认trust模式：
 
 ```text
