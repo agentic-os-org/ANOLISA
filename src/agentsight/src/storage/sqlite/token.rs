@@ -275,7 +275,7 @@ const REQUIRED_TOKEN_COLUMNS: [&str; 13] = [
 /// results instead of failing to prepare their fixed column list.
 fn token_table_available(conn: &Connection, table_name: &str) -> Result<bool> {
     let exists = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE)",
         [table_name],
         |row| row.get::<_, bool>(0),
     )?;
@@ -283,13 +283,18 @@ fn token_table_available(conn: &Connection, table_name: &str) -> Result<bool> {
         return Ok(false);
     }
 
-    let mut statement = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
-    let columns: std::collections::HashSet<String> = statement
-        .query_map([table_name], |row| row.get(0))?
+    // Use the PRAGMA statement rather than the table-valued function: an
+    // unrelated table named pragma_table_info can shadow the latter.
+    let quoted_name = table_name.replace('\'', "''");
+    let mut statement = conn.prepare(&format!("PRAGMA main.table_info('{quoted_name}')"))?;
+    let columns: Vec<String> = statement
+        .query_map([], |row| row.get(1))?
         .collect::<Result<_, _>>()?;
-    Ok(REQUIRED_TOKEN_COLUMNS
-        .iter()
-        .all(|column| columns.contains(*column)))
+    Ok(REQUIRED_TOKEN_COLUMNS.iter().all(|required| {
+        columns
+            .iter()
+            .any(|column| column.eq_ignore_ascii_case(required))
+    }))
 }
 
 impl TokenStore {
@@ -897,6 +902,48 @@ mod tests {
         assert!(store.by_time_range(0, 1_000_000).is_empty());
         assert!(store.all().is_empty());
         cleanup_db(&path);
+    }
+
+    #[test]
+    fn read_only_store_accepts_sqlite_identifier_case_and_pragma_shadow() {
+        for (table, input_column, shadow) in [
+            ("token_records", "input_tokens", false),
+            ("TOKEN_RECORDS", "input_tokens", false),
+            ("token_records", "Input_Tokens", false),
+            ("token_records", "input_tokens", true),
+        ] {
+            let path = unique_db_path("identifier_case");
+            {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch(&format!(
+                    "CREATE TABLE {table} (
+                        id INTEGER PRIMARY KEY, timestamp_ns INTEGER NOT NULL,
+                        pid INTEGER NOT NULL, comm TEXT NOT NULL, agent TEXT,
+                        model TEXT, provider TEXT NOT NULL, {input_column} INTEGER NOT NULL,
+                        output_tokens INTEGER NOT NULL, cache_creation_tokens INTEGER,
+                        cache_read_tokens INTEGER, request_id TEXT, endpoint TEXT
+                    );
+                    INSERT INTO {table} VALUES (1, 100, 1, 'fixture', 'agent',
+                        'model', 'provider', 10, 5, 0, 0, NULL, NULL);"
+                ))
+                .unwrap();
+                if shadow {
+                    conn.execute("CREATE TABLE pragma_table_info (x INTEGER)", [])
+                        .unwrap();
+                }
+            }
+            let before = std::fs::read(&path).unwrap();
+            {
+                let store = TokenStore::open_read_only_existing(&path, "token_records").unwrap();
+                assert_eq!(store.count(), 1, "{table}, {input_column}, {shadow}");
+                let records = store.by_time_range(0, 200);
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].input_tokens, 10);
+                assert_eq!(records[0].output_tokens, 5);
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            cleanup_db(&path);
+        }
     }
 
     #[test]
