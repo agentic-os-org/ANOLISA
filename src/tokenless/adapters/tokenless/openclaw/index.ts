@@ -194,9 +194,11 @@ function loadToolCategories(): ToolCategories {
     ) as Partial<ToolCategories>;
     if (
       !Array.isArray(parsed.layer_1_skip?.tools) ||
-      !Array.isArray(parsed.layer_2_shell?.tools)
+      !Array.isArray(parsed.layer_2_shell?.tools) ||
+      !parsed.layer_1_skip.tools.every((tool) => typeof tool === "string") ||
+      !parsed.layer_2_shell.tools.every((tool) => typeof tool === "string")
     ) {
-      throw new Error("tool category lists are missing");
+      throw new Error("tool category lists must be arrays of strings");
     }
     return parsed as ToolCategories;
   } catch (error) {

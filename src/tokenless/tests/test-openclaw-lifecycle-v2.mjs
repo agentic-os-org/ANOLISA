@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -181,6 +182,41 @@ after(() => {
   else process.env.PATH = originalPath;
   rmSync(sandbox, { recursive: true, force: true });
 });
+
+for (const [label, files, shells, expectedTools] of [
+  ["invalid file entry", ["Fetch", null], ["RunIt"], ["Read", "exec"]],
+  ["invalid shell entry", ["Fetch"], ["RunIt", 42], ["Read", "exec"]],
+  ["custom names", ["Fetch"], ["RunIt"], ["fetch", "runit"]],
+]) {
+  test(`tool categories: ${label}`, async () => {
+    const dir = mkdtempSync(join(sandbox, "categories-"));
+    const entry = join(dir, "index.mjs");
+    copyFileSync(pluginPath, entry);
+    writeFileSync(
+      join(dir, "tool_categories.json"),
+      JSON.stringify({
+        layer_1_skip: { tools: files },
+        layer_2_shell: { tools: shells },
+      }),
+    );
+    const { default: isolated } = await import(pathToFileURL(entry).href);
+    let middleware;
+    isolated.register({
+      on() {},
+      registerAgentToolResultMiddleware(handler) {
+        middleware = handler;
+      },
+    });
+    for (const toolName of expectedTools) {
+      const result = { content: [{ type: "text", text: "output" }] };
+      middleware({ toolName, toolCallId: toolName, result, args: {} }, {});
+    }
+    assert.deepEqual(
+      requests().map(({ request }) => request.input.content_origin),
+      ["file_content", "command_output"],
+    );
+  });
+}
 
 test("plugin manifest exposes only lifecycle policy switches", () => {
   const manifest = JSON.parse(
