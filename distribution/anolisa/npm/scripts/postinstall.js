@@ -23,6 +23,7 @@
 import {
   existsSync,
   mkdirSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   chmodSync,
@@ -67,8 +68,14 @@ function resolvePackageBinary() {
   }
 
   const nativeBinary = join(pkgDir, 'bin', 'anolisa');
-  if (!existsSync(nativeBinary)) {
+  const binary = statSync(nativeBinary, { throwIfNoEntry: false });
+  if (!binary) {
     throw new Error(`Binary not found in ${pkgName} at ${nativeBinary}`);
+  }
+  if (!binary.isFile()) {
+    throw new Error(
+      `Binary in ${pkgName} is not a regular file: ${nativeBinary}`,
+    );
   }
 
   return nativeBinary;
