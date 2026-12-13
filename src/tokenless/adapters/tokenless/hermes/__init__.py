@@ -322,11 +322,11 @@ _SKIP_TOOLS: set[str] = _SKIP_TOOLS_SHARED | {
 _SHELL_TOOLS: set[str] = _SHELL_TOOLS_SHARED
 
 # ---------------------------------------------------------------------------
-# Binary resolution (thin wrapper over shared cached resolve_binary)
+# Binary resolution (thin wrapper over the shared resolver)
 # ---------------------------------------------------------------------------
 
 def _resolve_binary(name: str, fallback: str) -> str | None:
-    """Resolve binary with hermes-specific fallback paths (cached via shared)."""
+    """Resolve the binary on every call with Hermes-specific fallback paths."""
     local_bin = os.path.join(os.path.expanduser("~"), ".local", "bin", name)
     return resolve_binary(name, fallback, local_bin, _TOKENLESS_LOCAL_LIB, _TOKENLESS_LOCAL_SHARE)
 
