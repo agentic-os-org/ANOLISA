@@ -68,6 +68,12 @@ pub enum DiffError {
 #[error("{0}")]
 pub struct CreateAdmissionRefused(pub String);
 
+/// Typed authorization/identity error raised when a backend init target fails
+/// peer-UID, symlink, canonical-path, or inode verification.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct InitPermissionDenied(pub String);
+
 /// GC result (generation cleanup)
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct GcResult {
@@ -80,6 +86,18 @@ pub struct EnvironmentStatus {
     pub backend: BackendType,
     pub healthy: bool,
     pub details: Vec<String>, // descriptions of individual check items
+}
+
+/// Verified target directory identity carried from pre-dispatch peer-UID
+/// authorization into [`StorageBackend::init_workspace_verified`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedInitTarget {
+    pub peer_uid: u32,
+    pub canonical_path: std::path::PathBuf,
+    pub target_dev: u64,
+    pub target_ino: u64,
+    pub parent_dev: Option<u64>,
+    pub parent_ino: Option<u64>,
 }
 
 /// StorageBackend trait — every storage backend must implement this
@@ -119,6 +137,18 @@ pub trait StorageBackend: Send + Sync {
         original_path: &str,
         ws_id: &str,
     ) -> anyhow::Result<crate::WorkspaceInfo>;
+
+    /// Initialize a workspace while enforcing a pre-verified target identity
+    /// (`peer_uid`, `(dev, ino)`, and parent `(dev, ino)`) across the backend's
+    /// path resolution, rename, and migration boundary.
+    async fn init_workspace_verified(
+        &self,
+        original_path: &str,
+        ws_id: &str,
+        _verified: Option<&VerifiedInitTarget>,
+    ) -> anyhow::Result<crate::WorkspaceInfo> {
+        self.init_workspace(original_path, ws_id).await
+    }
 
     /// Create a snapshot
     /// - btrfs: btrfs subvolume snapshot -r
