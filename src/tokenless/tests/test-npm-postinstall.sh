@@ -525,4 +525,29 @@ run_postinstall non-file-payload-restored
 assert_eq "restoring the payload relinks the launcher" "$STATUS" "0"
 assert_eq "the relinked launcher executes" "$("$PKG/bin/tokenless")" "tokenless"
 
+# The root manifest's OS and CPU lists can admit an unpublished pair.
+WINDOWS_PRELOAD="$TEST_DIR/windows-platform.cjs"
+cat > "$WINDOWS_PRELOAD" <<'JS'
+const os = require('node:os');
+const { syncBuiltinESMExports } = require('node:module');
+os.platform = () => 'win32';
+os.arch = () => process.env.TOKENLESS_TEST_ARCH;
+syncBuiltinESMExports();
+JS
+run_postinstall windows-arm64 "NODE_OPTIONS=--require=\"$WINDOWS_PRELOAD\"" "TOKENLESS_TEST_ARCH=arm64"
+assert_eq "Windows ARM64 fails installation" "$STATUS" "1"
+assert_contains "reports the unsupported target" "$OUT" "win32-arm64"
+assert_contains "reports a supported installation option" "$OUT" "WSL2"
+assert_no_file "Windows ARM64 does not install adapters" "$(adapters_of windows-arm64)"
+assert_no_file "Windows ARM64 does not install a native launcher" "$PKG/bin/tokenless.exe"
+
+WINDOWS_PKG="$PKG/node_modules/@anolisa/tokenless-win32-x64"
+mkdir -p "$WINDOWS_PKG/bin"
+printf '{"name":"@anolisa/tokenless-win32-x64","version":"%s"}\n' "$FAKE_VERSION" > "$WINDOWS_PKG/package.json"
+printf 'fixture executable\n' > "$WINDOWS_PKG/bin/tokenless.exe"
+run_postinstall windows-x64 "NODE_OPTIONS=--require=\"$WINDOWS_PRELOAD\"" "TOKENLESS_TEST_ARCH=x64"
+assert_eq "Windows x64 still installs" "$STATUS" "0"
+cmp "$WINDOWS_PKG/bin/tokenless.exe" "$PKG/bin/tokenless.exe"
+assert_file "Windows x64 installs adapters" "$(adapters_of windows-x64)/manifest.json"
+
 echo "npm-postinstall test passed"
