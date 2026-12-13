@@ -107,6 +107,8 @@ pub(crate) fn verify(original: &str, candidate: &str) -> Result<(), FactViolatio
 }
 
 fn parse_json_container(text: &str) -> Option<Value> {
+    // Match the detector and JSON compressor without changing the raw fallback.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let trimmed = text.trim_start();
     if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
         return None;
@@ -582,6 +584,22 @@ mod tests {
             lines.push_str(&format!("src/file_{i}.rs:{i}: error: failed\n"));
         }
         assert_eq!(verify(&lines, &lines), Err(FactViolation::CapacityExceeded));
+    }
+
+    #[test]
+    fn json_bom_does_not_hide_dropped_exceptions() {
+        let original = r#"{"msg":"RuntimeError: invalid config"}"#;
+        let marked = format!("\u{feff}{original}");
+        for input in [marked.as_str(), original] {
+            assert_eq!(
+                verify(input, r#"{"msg":"short"}"#),
+                Err(FactViolation::DiagnosticSignal)
+            );
+            assert_eq!(verify(input, original), Ok(()));
+            assert_eq!(verify(input, &marked), Ok(()));
+        }
+        assert!(parse_json_container(&format!("\u{feff}{marked}")).is_none());
+        assert!(parse_json_container("\u{feff}{broken").is_none());
     }
 
     #[test]
