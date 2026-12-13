@@ -20,7 +20,7 @@ AW Hook 在原生 Hook 层执行策略，不能替代 OS 沙箱隔离。
 2. 完成 [AW CLI 安装](installation.md)后，解压并将 `sec-core` Provider 安装到用户扩展前缀。
 
    ```bash
-   export AW_VERSION=0.2.4
+   export AW_VERSION=0.3.0
    export AW_SEC_BUNDLE="aw-provider-sec-core-$AW_VERSION-linux-$(uname -m)"
    tar -xzf "$AW_SEC_BUNDLE.tar.gz"
    export AW_EXTENSION_PREFIX="$HOME/.local/lib/aw/extensions"

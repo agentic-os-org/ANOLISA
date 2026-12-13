@@ -177,8 +177,8 @@ def run_case(args: argparse.Namespace, case: str) -> dict:
                         "type": "stdio", "location": "agent", "argv": token_args},
                         "config": {"version": 1}, "timeout_ms": 4000, "max_output_bytes": 1048576},
                 }, "events": {}}}
-        capabilities = {"shell_scan": {"provider": "security", "version": "0.2.4"},
-                        "tool_output_compression": {"provider": "tokenless", "version": "0.2.4"}}
+        capabilities = {"shell_scan": {"provider": "security", "version": "0.3.0"},
+                        "tool_output_compression": {"provider": "tokenless", "version": "0.3.0"}}
         targets = None
         if case == "responses_cmd_rejected":
             targets = {"codex": {"shell_tools": [{"native_name": "Bash", "provider_name": "Bash",

@@ -599,12 +599,12 @@ SDK 在本地计算 SHA-256，AW 仅收到
 1. 在应用目录安装核心候选 tarball，并按需安装所用的可选框架适配包：
 
 ```bash
-npm install /absolute/artifacts/anolisa-aw-sdk-0.2.4.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-0.3.0.tgz
 # 可选框架适配包（按需安装）：
-npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.2.4.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.2.4.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.2.4.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.2.4.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.0.tgz
 ```
 
 2. 在应用用户持有的私有目录配置绝对状态目录与 socket 路径，并以同一用户独立启动 Service：

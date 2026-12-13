@@ -48,7 +48,7 @@ Current build boundary: the bundled Rust Providers (`agent-sec-core` and `tokenl
 To assemble independent `core`, `sec-core`, and `tokenless` archives from a clean checkout, run:
 
 ```bash
-make -C distribution aw-packages VERSION=0.2.4 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
+make -C distribution aw-packages VERSION=0.3.0 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
 ```
 
 Adding a new subdirectory under `providers/` does not bundle it automatically. To include a new Provider in distribution archives, also add its package manifest, build script hooks, installation logic, and lifecycle tests in `distribution/packaging/aw/`.

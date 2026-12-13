@@ -36,7 +36,7 @@ Run these commands from the directory containing your downloaded archives and `S
 1. Verify the archive checksum, extract `aw-core`, install into `$HOME/.local`, and check the installed version:
 
 ```bash
-export AW_VERSION=0.2.4
+export AW_VERSION=0.3.0
 export AW_BUNDLE_KIND=aw-core
 export AW_BUNDLE="$AW_BUNDLE_KIND-$AW_VERSION-linux-$(uname -m)"
 export AW_BUNDLE_DIR="$PWD/$AW_BUNDLE"

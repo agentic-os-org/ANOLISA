@@ -27,7 +27,7 @@ aw/
 1. 显式指定 `VERSION`、`COMPONENTS`（空格分隔的 `core`、`sec-core`、`tokenless`）和 `OUTPUT` 执行组包。
 
    ```bash
-   make -C distribution aw-packages VERSION=0.2.4 \
+   make -C distribution aw-packages VERSION=0.3.0 \
      COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
    ```
 

@@ -181,7 +181,7 @@ cargo test --locked --manifest-path providers/tokenless/Cargo.toml
 Assemble independent `core`, `sec-core`, and `tokenless` archives:
 
 ```bash
-make -C distribution aw-packages VERSION=0.2.4 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
+make -C distribution aw-packages VERSION=0.3.0 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
 ```
 
 Note: bundled Rust workspaces currently reference local AW crates in this repo (and Tokenless composition tests use the `sec-core` bridge), so out-of-tree Rust builds await future SDK publication.
