@@ -432,6 +432,37 @@ fn compress_browser_find_with_upstream_summary_header() {
 }
 
 #[test]
+fn compress_browser_find_with_blank_lines_before_summary() {
+    let raw = pw_find_matches(30);
+    let tree = raw.strip_prefix("### Result\n").unwrap();
+    let summary = "Found 30 matches for \"Story\":\n\n";
+    let suffix = "\n\n### Events\nCaptured";
+    let baseline = format!("### Result\n{summary}{tree}{suffix}");
+    let baseline_output = BrowserSnapshotCompressor.compress(&baseline).unwrap();
+    let table = baseline_output
+        .strip_prefix(&format!("### Result\n{summary}"))
+        .unwrap();
+    assert!(table.contains("\te10\t"));
+    assert!(table.contains("U1=https://news.example.com/"));
+    assert!(table.ends_with(suffix));
+
+    for blanks in ["\n", "\n \t\n\n"] {
+        let prefix = format!("### Result\n{blanks}{summary}");
+        let input = format!("{prefix}{tree}{suffix}");
+        let output = BrowserSnapshotCompressor.compress(&input).unwrap();
+        assert_eq!(output, format!("{prefix}{table}"));
+        assert!(estimate_tokens(&output) < estimate_tokens(&input));
+    }
+
+    let pseudo_summary = format!("### Result\n\nFound a match\nUnrelated:\n{tree}");
+    assert!(
+        BrowserSnapshotCompressor
+            .compress(&pseudo_summary)
+            .is_none()
+    );
+}
+
+#[test]
 fn compress_browser_find_preserves_context_gap_markers_without_affecting_pw_parse() {
     let mut blocks = Vec::with_capacity(30);
     for i in 0..30 {
