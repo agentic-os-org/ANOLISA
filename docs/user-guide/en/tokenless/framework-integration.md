@@ -676,10 +676,13 @@ anolisa adapter enable tokenless opencode
 
 Keep the original configuration-directory settings for both commands. If using the bundled
 `scripts/uninstall.sh`, run the copy in the original adapter bundle with a matching
-`ANOLISA_ADAPTER_DIR` if that variable is set. Uninstalling from another prefix leaves the link
-in place and exits 0 with a warning; check that the link was removed before enabling. If the
-original bundle is unavailable, inspect `plugins/tokenless.js` with `readlink` and manually
-remove only the confirmed stale symlink; preserve unrelated files and directories.
+`ANOLISA_ADAPTER_DIR` if that variable is set. Uninstalling from another prefix normally leaves
+the link in place, prints a warning and exits 0. If the script cannot verify the link because
+a relative `ANOLISA_ADAPTER_DIR` does not locate the plugin from the current directory, it
+keeps the link and exits 1 with an error. Retry from the original directory or use an absolute
+path. Check that the link was removed before enabling. If the original bundle is unavailable,
+inspect `plugins/tokenless.js` with `readlink` and manually remove only the confirmed stale symlink;
+preserve unrelated files and directories.
 
 To return to standalone management, first complete `anolisa adapter disable tokenless opencode`,
 including any pending recovery. Keep reported recovery directories until cleanup succeeds;

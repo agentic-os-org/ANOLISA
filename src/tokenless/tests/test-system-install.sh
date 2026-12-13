@@ -112,7 +112,7 @@ for host in cosh-ng copilot-shell unknown; do
 done
 printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/bin/tokenless"
 chmod 0755 "$TMP/bin/tokenless"
-for relative in manifest.json common/cosh-extension.json common/tool-ready-spec.json; do
+for relative in manifest.json common/cosh-extension.json common/tool-ready-spec.json common/lifecycle-paths.sh; do
     printf '{}\n' > "$ADAPTERS/$relative"
 done
 printf '%s\n' '{"component":"tokenless","version":"test","targets":{}}' > "$ADAPTERS/manifest.json"
