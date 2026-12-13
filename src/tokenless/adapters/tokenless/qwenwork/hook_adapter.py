@@ -63,6 +63,25 @@ _QWENWORK_RECOVERY: dict[str, str] | None = None
 _QWENWORK_SHELL_RECOVERY = False
 
 
+def pre_tool_covers_recovery(groups: list[dict]) -> bool:
+    """Check that every supported shell can run the recovery rewrite hook."""
+    required = {"Bash", *_QWENWORK_WORKSPACE_SHELLS}
+    covered = set()
+    try:
+        for group in groups:
+            if any(
+                hook.get("type") == "command"
+                and "rewrite_hook.py" in shlex.split(hook.get("command", ""))
+                for hook in group.get("hooks", [])
+            ):
+                covered.update(
+                    tool for tool in required if re.fullmatch(group.get("matcher", ".*"), tool)
+                )
+    except (AttributeError, TypeError, ValueError, re.error):
+        return False
+    return covered == required
+
+
 def _prepare_qwenwork_recovery(
     plugin_root: str, payload: dict
 ) -> dict[str, str] | None:
@@ -84,19 +103,7 @@ def _prepare_qwenwork_recovery(
         hooks = json.loads((root / "hooks/hooks.json").read_text())["hooks"][
             "PreToolUse"
         ]
-        covered = set()
-        for group in hooks:
-            if any(
-                hook.get("type") == "command"
-                and "rewrite_hook.py" in shlex.split(hook.get("command", ""))
-                for hook in group.get("hooks", [])
-            ):
-                covered.update(
-                    tool
-                    for tool in {"Bash", *_QWENWORK_WORKSPACE_SHELLS}
-                    if re.fullmatch(group.get("matcher", ".*"), tool)
-                )
-        if covered != {"Bash", *_QWENWORK_WORKSPACE_SHELLS}:
+        if not pre_tool_covers_recovery(hooks):
             return None
     except (
         OSError,
@@ -104,8 +111,6 @@ def _prepare_qwenwork_recovery(
         RuntimeError,
         KeyError,
         TypeError,
-        AttributeError,
-        re.error,
     ):
         return None
     return {

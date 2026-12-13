@@ -15,11 +15,13 @@ import json
 import os
 import platform
 import plistlib
+import shlex
 import shutil
 import stat
 import subprocess
 import tempfile
 from pathlib import Path
+from types import ModuleType
 from typing import Callable
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -171,18 +173,40 @@ def _read_json(path: Path) -> dict:
     return value
 
 
-def _validate_hooks(path: Path) -> None:
+def _runs_response_hook(command: str) -> bool:
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return False
+    entry = "compress_response_hook.py"
+    if len(args) >= 3 and args[0] == "bash":
+        # The macOS dispatcher takes the shared hook's basename as its first
+        # argument, then resolves it under hooks/shared.
+        return args[1].endswith("/hooks/run-hook.sh") and args[2] == entry
+    # Windows staging bypasses the Bash dispatcher and invokes the shared
+    # script with PowerShell's call operator and the chosen Python interpreter.
+    return bool(args) and args[0] == "&" and any(
+        arg.replace("\\", "/").endswith(f"/hooks/shared/{entry}") for arg in args[2:]
+    )
+
+
+def _validate_hooks(path: Path) -> dict:
     hooks = _read_json(path).get("hooks")
     if not isinstance(hooks, dict):
         raise LifecycleError(f"{path}: hooks must be an object")
-    if not hooks.get("PostToolUse"):
-        raise LifecycleError(f"{path}: hooks.PostToolUse must contain a hook group")
+    if "PostToolUse" not in hooks:
+        raise LifecycleError(f"{path}: hooks.PostToolUse is required")
+    has_response_hook = False
     for event, groups in hooks.items():
         field = f"hooks.{event}"
         if not isinstance(groups, list):
             raise LifecycleError(f"{path}: {field} must be an array")
+        if event == "PostToolUse" and not groups:
+            raise LifecycleError(f"{path}: {field} must contain a hook group")
         for index, group in enumerate(groups):
-            commands = group.get("hooks") if isinstance(group, dict) else None
+            if not isinstance(group, dict):
+                raise LifecycleError(f"{path}: {field}[{index}] must be an object")
+            commands = group.get("hooks")
             group_field = f"{field}[{index}].hooks"
             if not isinstance(commands, list) or not commands:
                 raise LifecycleError(f"{path}: {group_field} must contain a command hook")
@@ -193,9 +217,14 @@ def _validate_hooks(path: Path) -> None:
                 command = hook.get("command")
                 if not isinstance(command, str) or not command.strip():
                     raise LifecycleError(f"{path}: {hook_field}.command must be nonempty")
+                if event == "PostToolUse" and _runs_response_hook(command):
+                    has_response_hook = True
+    if not has_response_hook:
+        raise LifecycleError(f"{path}: hooks.PostToolUse must run compress_response_hook.py")
+    return hooks
 
 
-def _validate_runtime(root: Path) -> None:
+def _validate_runtime(root: Path) -> dict:
     for relative in RUNTIME_FILES:
         path = root / relative
         if not path.is_file() or not os.access(path, os.R_OK):
@@ -212,17 +241,26 @@ def _validate_runtime(root: Path) -> None:
         or "@" in manifest["version"]
     ):
         raise LifecycleError(f"Invalid or unstamped plugin manifest: {manifest_path}")
-    _validate_hooks(root / "hooks/hooks.json")
+    hooks = _validate_hooks(root / "hooks/hooks.json")
     _read_json(root / "hooks/shared/tool_categories.json")
+    return hooks
+
+
+def _load_runtime_module(path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(f"qwenwork_{path.stem}", path)
+    if spec is None or spec.loader is None:
+        raise LifecycleError(f"Cannot load runtime module: {path}")
+    module = importlib.util.module_from_spec(spec)
+    previous_path = sys.path[:]
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path[:] = previous_path
+    return module
 
 
 def _dependencies(root: Path) -> None:
-    path = root / "hooks/shared/hook_utils.py"
-    spec = importlib.util.spec_from_file_location("qwenwork_hook_utils", path)
-    if spec is None or spec.loader is None:
-        raise LifecycleError(f"Cannot load shared binary resolver: {path}")
-    utils = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(utils)
+    utils = _load_runtime_module(root / "hooks/shared/hook_utils.py")
     tokenless = utils.resolve_binary("tokenless")
     if not tokenless:
         raise LifecycleError("tokenless binary not found; install Tokenless separately, then retry")
@@ -422,13 +460,21 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
         _check_source(PLUGIN_ROOT)
-        _validate_runtime(PLUGIN_ROOT)
+        hooks = _validate_runtime(PLUGIN_ROOT)
         _dependencies(PLUGIN_ROOT)
         for source in (PLUGIN_ROOT.resolve(), (PLUGIN_ROOT / "hooks/shared").resolve()):
             if data == source or source in data.parents:
                 raise LifecycleError(f"Staging root must be outside plugin source: {data}")
         previous = _owned(target)
         if args.action == "detect":
+            if platform.system() == "Darwin":
+                adapter = _load_runtime_module(PLUGIN_ROOT / "hook_adapter.py")
+                if not adapter.pre_tool_covers_recovery(hooks.get("PreToolUse", [])):
+                    print(
+                        "WARNING: PreToolUse coverage is incomplete; macOS shell "
+                        "rewrite and recovery are unavailable.",
+                        file=sys.stderr,
+                    )
             status = "sideloaded" if previous is not None else "not sideloaded"
             print(f"Resources ready; plugin {status}: {target}. Enablement is not checked.")
         elif args.dry_run:
