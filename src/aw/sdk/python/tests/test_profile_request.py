@@ -185,6 +185,25 @@ class ProfileRequestTests(ProfileFixture):
                     AwError, "source_probe_receiver_input_unsupported"
                 ):
                     ProfileSource.probe(document(spec))
+        perm_spec = tool_target("Agent.run")
+        perm_spec["hooks"] = {
+            "permission.request": capability(
+                "block", "ask", actions=("report",), mode="control"
+            )
+        }
+        del perm_spec["fields"]["result"]
+        for receiver_input in ("receiver.payload", "kwarg.self.payload"):
+            with self.subTest(
+                event="permission.request", receiver_input=receiver_input
+            ):
+                perm_spec["fields"]["input"] = field(receiver_input, "json")
+                with self.assertRaisesRegex(
+                    AwError, "source_probe_receiver_input_unsupported"
+                ):
+                    ProfileSource.probe(
+                        document(perm_spec),
+                        on_approval_requested=lambda *_: "allow_once",
+                    )
         spec["fields"]["input"] = field("arg.0.payload", "json")
         profile = await self.activate([spec], AsyncMock(return_value=CONTINUE))
         agent = Agent()
