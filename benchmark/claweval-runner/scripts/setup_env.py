@@ -53,6 +53,7 @@ if sys.version_info < (3, 11):
     )
     sys.exit(1)
 
+import argparse
 import json
 import os
 import re
@@ -85,6 +86,40 @@ CLAW_EVAL_TASKS_DIR = CLAW_EVAL_DIR / "tasks"
 
 # Global verbosity flag (set via --verbose CLI arg)
 VERBOSE = "--verbose" in sys.argv or "-v" in sys.argv
+
+
+def parse_cli_args(argv: list[str]) -> argparse.Namespace:
+    """Parse the setup flags, rejecting unknown arguments.
+
+    Without this, a typo such as `--chek` silently fell through to the full
+    install path: the script rewrote the host's OpenClaw config, installed
+    global npm packages and built Docker images while the caller believed it had
+    asked for a read-only check. argparse exits 2 on an unknown flag before any
+    step runs.
+    """
+    parser = argparse.ArgumentParser(
+        prog="setup_env.py",
+        description="Prepare the claw-eval + ce-runner environment.",
+        add_help=False,
+    )
+    parser.add_argument(
+        "--check", action="store_true", help="check only; make no changes"
+    )
+    parser.add_argument(
+        "--verbose", "-v", action="store_true", help="verbose output"
+    )
+    parser.add_argument(
+        "--fixtures", action="store_true", help="only download/extract fixtures"
+    )
+    parser.add_argument(
+        "--skip-fixtures",
+        action="store_true",
+        help="skip the fixture step during full setup",
+    )
+    parser.add_argument(
+        "--help", "-h", action="store_true", help="show the script help and exit"
+    )
+    return parser.parse_args(argv)
 
 
 def _venv_python() -> Path:
@@ -1382,12 +1417,13 @@ def main():
 
 
 if __name__ == "__main__":
-    if "--help" in sys.argv or "-h" in sys.argv:
+    cli = parse_cli_args(sys.argv[1:])
+    if cli.help:
         print(__doc__)
         sys.exit(0)
-    if "--check" in sys.argv:
+    if cli.check:
         run_check_mode()
-    elif "--fixtures" in sys.argv:
+    elif cli.fixtures:
         # Standalone fixture preparation: download + extract only.
         print("=" * 60)
         print("  claw-eval task fixtures")
