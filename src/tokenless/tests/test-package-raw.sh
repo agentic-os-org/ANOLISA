@@ -230,7 +230,7 @@ for kind in directory symlink; do
         target="$destination"
         mkdir -p "$target"
     else
-        target="$TMP/linked-directory"
+        target="$TMP/linked-directory-$kind"
         mkdir -p "$output" "$target"
         ln -s "$target" "$destination"
     fi
@@ -239,10 +239,11 @@ for kind in directory symlink; do
         echo "ERROR: raw packaging unexpectedly accepted a $kind archive destination" >&2
         exit 1
     fi
-    grep -Fq 'archive destination is a directory' "$TMP/destination.err"
     test "$(cat "$target/sentinel")" = 'keep me'
     test -z "$(find "$target" -name '*.tmp.*' -print -quit)"
     test -z "$(find "$output" -maxdepth 1 -name '*.tmp.*' -print -quit)"
+    # Keep this diagnostic in sync with the directory guards in package.sh.
+    grep -Fq 'archive destination resolves to a directory' "$TMP/destination.err"
 done
 printf 'previous archive\n' > "$OUT_ONE/$LINUX_ARTIFACT"
 run_pack linux x64 "$LINUX_X64" "$OUT_ONE"
