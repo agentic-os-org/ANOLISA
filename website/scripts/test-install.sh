@@ -68,6 +68,7 @@ done
 printf '%s\n' "$url" >>"${ANOLISA_TEST_SHA_FILE}.urls"
 
 if [ -z "$output" ]; then
+  if [ "${ANOLISA_TEST_SHA_MISSING:-0}" = 1 ]; then exit 22; fi
   test -s "$ANOLISA_TEST_SHA_FILE"
   printf '%s  artifact\n' "$(cat "$ANOLISA_TEST_SHA_FILE")"
   exit 0
@@ -551,6 +552,29 @@ for failure in missing-platform checksum download; do
   fi
   unset ANOLISA_TEST_MANIFEST_ARCH ANOLISA_TEST_BAD_CHECKSUM ANOLISA_TEST_DOWNLOAD_FAIL
 done
+
+# A pinned install without a published checksum sidecar must fail instead of
+# installing an unverified archive and printing "done".
+name="pinned-missing-checksum"
+existing="${TEST_ROOT}/${name}/install/anolisa"
+make_cli "$existing" "$OLD_CLI_VERSION"
+ANOLISA_TEST_SHA_MISSING=1 ANOLISA_TEST_REQUEST_VERSION="$TEST_CLI_VERSION" \
+  run_install_case "$name" "$BASE_PATH" \
+    --cosh-ng --backend raw --install-mode user
+test "$LAST_STATUS" -ne 0 || fail "$name unexpectedly succeeded"
+assert_contains "${TEST_ROOT}/${name}/stderr" 'checksum file not available' "$name"
+test "$("$existing" --version)" = "anolisa $OLD_CLI_VERSION"
+
+# A pinned install must reject an archive whose version differs from the request.
+name="pinned-version-mismatch"
+existing="${TEST_ROOT}/${name}/install/anolisa"
+make_cli "$existing" "$OLD_CLI_VERSION"
+ANOLISA_TEST_REQUEST_VERSION=9.9.9 \
+  run_install_case "$name" "$BASE_PATH" \
+    --cosh-ng --backend raw --install-mode user
+test "$LAST_STATUS" -ne 0 || fail "$name unexpectedly succeeded"
+assert_contains "${TEST_ROOT}/${name}/stderr" 'version does not match' "$name"
+test "$("$existing" --version)" = "anolisa $OLD_CLI_VERSION"
 
 assert_shadow_reported() {
   local name="$1" active_path="$2" active_version="$3"
