@@ -743,6 +743,122 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertEqual(self.config.read_text(encoding="utf-8"), bad_flow)
 
+        # 4. JSON-like quoted value immediately after ':' cleans validly without PyYAML.
+        json_flow_cfg = (
+            "plugins:\n"
+            "  ws-ckpt: {\n"
+            '    "a":"val } # not end"\n'
+            "  }\n"
+            "  keep-plugin:\n"
+            "    option: 1\n"
+        )
+        self.config.write_text(json_flow_cfg, encoding="utf-8")
+        self.run_uninstall(extra_env=extra_env, expect_rc=0)
+        self.assertEqual(
+            yaml.safe_load(self.config.read_text(encoding="utf-8")),
+            {"plugins": {"keep-plugin": {"option": 1}}},
+        )
+
+    def test_stdlib_only_python_without_pyyaml_blocks_adjacent_colon_aliases(self):
+        no_yaml_dir = self.root / "no-pyyaml-aliases"
+        no_yaml_dir.mkdir()
+        (no_yaml_dir / "yaml.py").write_text(
+            'raise ImportError("PyYAML disabled for stdlib-only test")\n',
+            encoding="utf-8",
+        )
+        extra_env = {"PYTHONPATH": str(no_yaml_dir)}
+
+        skill = self.home / "skills/ws-ckpt"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").touch()
+        plugin_target = self.root / "plugin-payload"
+        plugin_target.mkdir()
+        plugin_link = self.home / "plugins/ws-ckpt"
+        plugin_link.parent.mkdir(parents=True)
+        plugin_link.symlink_to(plugin_target, target_is_directory=True)
+
+        cases = [
+            (
+                "double_quoted_key_adjacent_colon",
+                "plugins:\n"
+                "  enabled: [ws-ckpt, other-plugin]\n"
+                "  ws-ckpt: &shared\n"
+                "    workspace: /work\n"
+                '  other-plugin: {"copy":*shared}\n',
+            ),
+            (
+                "single_quoted_key_adjacent_colon",
+                "plugins:\n"
+                "  enabled: [ws-ckpt, other-plugin]\n"
+                "  ws-ckpt: &shared\n"
+                "    workspace: /work\n"
+                "  other-plugin: {'copy':*shared}\n",
+            ),
+            (
+                "quoted_key_space_before_colon_adjacent_alias",
+                "plugins:\n"
+                "  ws-ckpt: &shared\n"
+                "    workspace: /work\n"
+                '  other-plugin: {"copy" :*shared}\n',
+            ),
+            (
+                "flow_sequence_comma_adjacent_alias",
+                "plugins:\n"
+                "  ws-ckpt: &shared\n"
+                "    workspace: /work\n"
+                "  other-plugin: [a,*shared]\n",
+            ),
+            (
+                "flow_merge_colon_adjacent_alias",
+                "plugins:\n"
+                "  ws-ckpt: &shared\n"
+                "    workspace: /work\n"
+                "  other-plugin: {<<:*shared}\n",
+            ),
+            (
+                "alias_key_adjacent_to_colon_in_flow",
+                "plugins:\n"
+                "  ws-ckpt: &shared key\n"
+                "  other-plugin: {*shared:1}\n",
+            ),
+            (
+                "alias_key_adjacent_to_colon_in_block",
+                "plugins:\n"
+                "  ws-ckpt: &shared key\n"
+                "  other-plugin:\n"
+                "    *shared: 1\n",
+            ),
+            (
+                "anchor_adjacent_to_quoted_key_colon_in_ws_ckpt",
+                "plugins:\n"
+                '  ws-ckpt: {"copy":&shared 1}\n'
+                "  other-plugin: *shared\n",
+            ),
+            (
+                "apostrophe_plain_scalar_before_quoted_key_adjacent_alias",
+                "plugins:\n"
+                "  ws-ckpt: &shared\n"
+                "    workspace: /work\n"
+                '  other-plugin: {note: don\'t, "copy":*shared}\n',
+            ),
+        ]
+
+        for name, original in cases:
+            with self.subTest(case=name):
+                before_parsed = yaml.safe_load(original)
+                self.config.write_bytes(original.encode("utf-8"))
+                res = self.run_uninstall(extra_env=extra_env, expect_rc=None)
+                self.assertNotEqual(res.returncode, 0, f"{name}: expected non-zero exit")
+                self.assertIn("shared", res.stderr)
+                self.assertIn("Recovery:", res.stderr)
+                self.assertEqual(self.config.read_bytes(), original.encode("utf-8"))
+                self.assertEqual(
+                    yaml.safe_load(self.config.read_text(encoding="utf-8")),
+                    before_parsed,
+                )
+                self.assertTrue(plugin_link.is_symlink())
+                self.assertTrue((skill / "SKILL.md").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
