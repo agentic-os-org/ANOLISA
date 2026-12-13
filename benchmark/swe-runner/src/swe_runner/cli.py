@@ -254,7 +254,7 @@ def analyze_traces(
         raise typer.Exit(code=1) from None
 
     if isinstance(result, dict):
-        console.print(json.dumps(result, ensure_ascii=True, sort_keys=True, indent=2), markup=False, soft_wrap=True)
+        typer.echo(json.dumps(result, ensure_ascii=True, sort_keys=True, indent=2))
         return
 
     if result.recorded_trace_count is not None:
