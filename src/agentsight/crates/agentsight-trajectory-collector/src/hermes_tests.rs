@@ -1182,6 +1182,52 @@ fn nullable_session_fields_with_null_values_are_ingested_with_defaults() {
 }
 
 #[test]
+fn retention_uses_latest_active_timestamp_even_when_ids_are_out_of_order() {
+    let base = tmp_dir("out-of-order");
+    let writer = create_hermes_db(&base);
+    let path = base.join("state.db");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let recent = now - 3600.0;
+    let old = now - 2.0 * 86400.0;
+    writer
+        .execute(
+            "UPDATE messages SET timestamp = CASE
+                 WHEN active = 0 THEN ?1
+                 WHEN id = 2 THEN ?2
+                 WHEN id = 1 THEN ?3 - 86400
+                 ELSE ?3 END",
+            params![now, recent, old],
+        )
+        .unwrap();
+
+    let store = TrajectoryStore::new_with_path(&base.join("trajectories.db")).unwrap();
+    let scan = |days| {
+        hermes::collect_database(&store, &path, days)
+            .unwrap()
+            .ingested
+    };
+    let id = stored_id(&base, SESSION_ID);
+    let mtime = || store.get(&id).unwrap().unwrap().file_mtime_ns;
+    assert_eq!(scan(1), 1);
+    assert_eq!(mtime(), hermes_convert::timestamp_ns(recent));
+    assert_eq!(scan(1), 0);
+
+    writer
+        .execute("UPDATE messages SET active = 0 WHERE id = 2", [])
+        .unwrap();
+    assert_eq!(scan(1), 0);
+    assert_eq!(scan(0), 1);
+    assert_eq!(mtime(), hermes_convert::timestamp_ns(old));
+
+    drop(store);
+    drop(writer);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn null_message_timestamps_do_not_fail_or_falsely_expire_active_sessions() {
     let base = tmp_dir("null-message-timestamps");
     let db_path = base.join("state.db");
