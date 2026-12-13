@@ -69,7 +69,13 @@ printf '%s\n' "$url" >>"${ANOLISA_TEST_SHA_FILE}.urls"
 
 if [ -z "$output" ]; then
   test -s "$ANOLISA_TEST_SHA_FILE"
-  printf '%s  artifact\n' "$(cat "$ANOLISA_TEST_SHA_FILE")"
+  case "${ANOLISA_TEST_PINNED_CHECKSUM:-valid}" in
+    missing) exit 22 ;;
+    empty) exit 0 ;;
+    malformed) printf 'not-a-digest  artifact\n' ;;
+    mismatch) printf '%064d  artifact\n' 0 ;;
+    valid) printf '%s  artifact\n' "$(cat "$ANOLISA_TEST_SHA_FILE")" ;;
+  esac
   exit 0
 fi
 
@@ -294,7 +300,7 @@ run_install_case() {
     ANOLISA_TEST_PACKAGE_DATADIR="${case_root}/system/share/anolisa" \
     ANOLISA_TEST_PREFIX_DATADIR="${case_root}/share/anolisa" \
     ANOLISA_TEST_TAR="$REAL_TAR" \
-    ANOLISA_TEST_VERSION="$TEST_CLI_VERSION" \
+    ANOLISA_TEST_VERSION="${ANOLISA_TEST_ARTIFACT_VERSION:-$TEST_CLI_VERSION}" \
     ANOLISA_VERSION="${ANOLISA_TEST_REQUEST_VERSION:-$TEST_CLI_VERSION}" \
     bash -s -- "$@" <"$case_installer" >"${case_root}/stdout" \
       2>"${case_root}/stderr" || LAST_STATUS=$?
@@ -509,6 +515,33 @@ ANOLISA_TEST_ARCH=x86_64 run_case intel-pinned \
   --cosh-ng --backend raw --install-mode user
 assert_contains "${TEST_ROOT}/intel-pinned/artifact.sha256.urls" \
   "/artifacts/macos/x86_64/anolisa-cli-${TEST_CLI_VERSION}-x86_64-apple-darwin.tar.gz" intel-pinned
+assert_contains "${TEST_ROOT}/intel-pinned/stdout" 'checksum verified' intel-pinned
+
+for failure in missing empty malformed mismatch version; do
+  name="pinned-$failure"
+  existing="${TEST_ROOT}/${name}/install/anolisa"
+  make_cli "$existing" "$OLD_CLI_VERSION"
+  checksum="$failure"
+  artifact_version="$TEST_CLI_VERSION"
+  case "$failure" in
+    missing) expected='failed to download the checksum' ;;
+    empty|malformed) expected='checksum file contains an invalid SHA256 digest' ;;
+    mismatch) expected='sha256 mismatch' ;;
+    version)
+      checksum=valid
+      artifact_version=0.0.0-other
+      expected='version does not match requested release'
+      ;;
+  esac
+  ANOLISA_TEST_PINNED_CHECKSUM="$checksum" ANOLISA_TEST_ARTIFACT_VERSION="$artifact_version" \
+    run_install_case "$name" "$BASE_PATH" --cosh-ng --install-mode user
+  test "$LAST_STATUS" -ne 0 || fail "$name unexpectedly succeeded"
+  assert_contains "${TEST_ROOT}/${name}/stderr" "$expected" "$name"
+  assert_not_contains "${TEST_ROOT}/${name}/stdout" 'done' "$name"
+  test "$("$existing" --version)" = "anolisa $OLD_CLI_VERSION"
+  test ! -e "${TEST_ROOT}/${name}/commands.log"
+done
+
 ANOLISA_TEST_ARCH=x86_64 ANOLISA_TEST_REQUEST_VERSION=stable \
   run_case intel-stable "--install-mode user install cosh-ng --backend raw" \
   --cosh-ng --backend raw --install-mode user

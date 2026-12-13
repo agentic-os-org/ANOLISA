@@ -331,8 +331,7 @@ sha256_verify() {
   elif command -v shasum >/dev/null 2>&1; then
     actual="$(shasum -a 256 "$file" | awk '{print $1}')"
   else
-    warn "sha256sum/shasum not found, skipping checksum verification"
-    return 0
+    err "sha256sum or shasum is required to verify the CLI archive"
   fi
   if [ "$actual" != "$expected" ]; then
     err "sha256 mismatch (expected: $expected, got: $actual)"
@@ -650,16 +649,16 @@ main() {
   fi
 
   log "verifying checksum"
-  if [ -n "$expected_sha" ]; then
-    sha256_verify "${TMPDIR_INSTALL}/${artifact}" "$expected_sha"
-  elif expected_sha="$(
-    curl -fsSL --connect-timeout 15 --max-time 60 "$sha_url" 2>/dev/null |
-      awk '{print $1}'
-  )"; then
-    sha256_verify "${TMPDIR_INSTALL}/${artifact}" "$expected_sha"
-  else
-    warn "checksum file not available, skipping verification"
+  if [ "$VERSION" != "stable" ]; then
+    if ! expected_sha="$(
+      curl -fsSL --connect-timeout 15 --max-time 60 "$sha_url" |
+        awk 'NR == 1 && length($1) == 64 && $1 !~ /[^0-9a-fA-F]/ { print tolower($1) }'
+    )"; then
+      err "failed to download the checksum for ${artifact}"
+    fi
+    [ -n "$expected_sha" ] || err "checksum file contains an invalid SHA256 digest"
   fi
+  sha256_verify "${TMPDIR_INSTALL}/${artifact}" "$expected_sha"
   VERIFIED_ARCHIVE="${TMPDIR_INSTALL}/${artifact}"
   VERIFIED_ARCHIVE_SHA256="$expected_sha"
 
@@ -684,9 +683,11 @@ main() {
   if ! installed_version="$("$STAGED_BINARY" --version 2>&1)"; then
     err "downloaded binary failed validation: ${installed_version}"
   fi
-  if [ -n "$RESOLVED_VERSION" ] &&
-    [ "$installed_version" != "anolisa ${RESOLVED_VERSION}" ]; then
-    err "downloaded binary version does not match release manifest"
+  if [ "$installed_version" != "anolisa ${label}" ]; then
+    if [ "$VERSION" = "stable" ]; then
+      err "downloaded binary version does not match release manifest"
+    fi
+    err "downloaded binary version does not match requested release ${label}"
   fi
 
   if [ -e "${TMPDIR_INSTALL}/share/anolisa" ] ||
