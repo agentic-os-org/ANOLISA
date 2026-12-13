@@ -248,6 +248,27 @@ def test_completed_trial_attributes_tokens_to_its_session(
         assert result["session_tokens"]["total_tokens"] == expected_tokens
 
 
+@pytest.mark.parametrize("session_id", ["fixture-session", None])
+def test_session_tokens_stay_in_the_literal_trial_directory(
+    runner: Any, tmp_path: Path, session_id: str | None
+) -> None:
+    # A glob over run[1] would read the same filename from run1 instead.
+    for home, tokens in (("run1", 91), ("run[1]", 6)):
+        sessions = tmp_path / home / "profile" / "agents" / "main" / "sessions"
+        sessions.mkdir(parents=True)
+        usage = {"input": tokens - 1, "output": 1, "totalTokens": tokens}
+        event = {"type": "message", "message": {"usage": usage}}
+        (sessions / "fixture-session.jsonl").write_text(
+            json.dumps(event) + "\n", encoding="utf-8"
+        )
+
+    profile = tmp_path / "run[1]" / "profile"
+    agent = runner.OpenClawExternalAgent()
+    report = agent._collect_session_tokens(str(profile), "main", session_id)
+    assert report is not None
+    assert report["total_tokens"] == 6
+
+
 def test_failed_trial_uses_the_session_in_its_response(runner: Any) -> None:
     _, response, _ = _reply("trial failed")
     result, commands = _run_loop(
