@@ -23,19 +23,27 @@ pub(crate) fn parse(input: &str) -> Option<Parsed> {
         off += line.len();
     }
     let body_start = from?;
-    let mut aria_start = body_start;
-    let after_result = &input[body_start..];
-    let summary_match = after_result
-        .strip_prefix("Found ")
-        .and_then(|_| after_result.find(":\n"))
-        .filter(|&colon_pos| after_result[..colon_pos].contains(" match"));
-    if let Some(colon_pos) = summary_match {
-        let mut next = colon_pos + 2;
-        while after_result[next..].starts_with('\n') {
-            next += 1;
-        }
-        aria_start = body_start + next;
-    }
+    let skip_blanks = |text: &str| {
+        text.split_inclusive('\n')
+            .take_while(|line| !line.contains('\r') && line.trim().is_empty())
+            .map(str::len)
+            .sum::<usize>()
+    };
+    let summary_start = body_start + skip_blanks(&input[body_start..]);
+    let summary = input[summary_start..]
+        .split_inclusive('\n')
+        .next()
+        .unwrap_or_default();
+    let aria_start = if summary.starts_with("Found ")
+        && summary.contains(" match")
+        && summary.ends_with(":\n")
+        && !summary.contains('\r')
+    {
+        let summary_end = summary_start + summary.len();
+        summary_end + skip_blanks(&input[summary_end..])
+    } else {
+        body_start
+    };
     let prefix = input[..aria_start].to_owned();
     let first_non_empty = prefix
         .trim_start_matches('\u{feff}')
