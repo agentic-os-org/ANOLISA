@@ -319,6 +319,16 @@ target = "branch"
 arg = [{ key = "--set-upstream-to" }]
 
 [[rules]]
+name = "shell-deny-git-branch-set-upstream-eq"
+outcome = "Deny"
+reason = "Mutating git branch operation"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+target = "branch"
+arg = [{ key = { glob = "--set-upstream-to=*" } }]
+
+[[rules]]
 name = "shell-deny-git-branch-unset-upstream"
 outcome = "Deny"
 reason = "Mutating git branch operation"
@@ -327,22 +337,6 @@ subsystem = "shell"
 operation = "git"
 target = "branch"
 arg = [{ key = "--unset-upstream" }]
-
-# Explicit read-only git subcommands (branch/stash mutators are denied above).
-# Unrecognized subcommands or global flags such as `-C` fall through to
-# RequireApproval instead of being auto-allowed.
-[[rules]]
-name = "shell-allow-git-readonly"
-outcome = "Allow"
-reason = "Read-only or non-mutating git subcommand"
-[rules.matches]
-subsystem = "shell"
-operation = "git"
-target = { one_of = [
-  "status", "log", "diff", "show", "blame", "describe",
-  "rev-parse", "ls-files", "ls-tree", "shortlog", "grep",
-  "branch", "stash"
-] }
 
 # ==========================================================================
 # sed -i / --in-place — in-place edits mutate the file.
@@ -398,186 +392,14 @@ operation = "find"
 arg = [{ key = { one_of = ["-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"] } }]
 
 # ==========================================================================
-# Shell: read-only (head, subcommand) safe pairs.
-# ==========================================================================
-
-[[rules]]
-name = "shell-allow-systemctl-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "systemctl"
-target = { one_of = ["status", "is-active", "is-enabled", "list-units", "list-unit-files", "show", "cat"] }
-
-[[rules]]
-name = "shell-allow-brew-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "brew"
-target = { one_of = ["list", "info", "search", "--version"] }
-
-[[rules]]
-name = "shell-allow-apt-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "apt"
-target = { one_of = ["list", "search", "show"] }
-
-[[rules]]
-name = "shell-allow-apt-cache-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "apt-cache"
-target = { one_of = ["search", "show", "policy"] }
-
-[[rules]]
-name = "shell-allow-dpkg-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "dpkg"
-target = { one_of = ["-l", "-L", "-s", "-W", "--list"] }
-
-[[rules]]
-name = "shell-allow-dpkg-query-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "dpkg-query"
-target = { one_of = ["-W", "-l", "-s", "-L"] }
-
-[[rules]]
-name = "shell-allow-rpm-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "rpm"
-target = { one_of = ["-q", "-qa", "-qi", "-ql", "-qf"] }
-
-[[rules]]
-name = "shell-allow-dnf-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "dnf"
-target = { one_of = ["list", "search", "info", "repoquery"] }
-
-[[rules]]
-name = "shell-allow-zypper-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "zypper"
-target = { one_of = ["search", "info", "se", "if"] }
-
-[[rules]]
-name = "shell-allow-docker-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "docker"
-target = { one_of = ["ps", "images", "inspect", "logs", "version", "info"] }
-
-[[rules]]
-name = "shell-allow-kubectl-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "kubectl"
-target = { one_of = ["get", "describe", "logs", "top", "version", "config"] }
-
-[[rules]]
-name = "shell-allow-cargo-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "cargo"
-target = { one_of = ["--version", "check", "tree", "metadata", "search"] }
-
-[[rules]]
-name = "shell-allow-rustc-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "rustc"
-target = "--version"
-
-[[rules]]
-name = "shell-allow-rustup-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "rustup"
-target = { one_of = ["show", "--version"] }
-
-[[rules]]
-name = "shell-allow-node-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "node"
-target = { one_of = ["--version", "-v"] }
-
-[[rules]]
-name = "shell-allow-npm-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "npm"
-target = { one_of = ["list", "view", "outdated", "--version"] }
-
-[[rules]]
-name = "shell-allow-python-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "python"
-target = { one_of = ["--version", "-V"] }
-
-[[rules]]
-name = "shell-allow-python3-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "python3"
-target = { one_of = ["--version", "-V"] }
-
-[[rules]]
-name = "shell-allow-pip-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "pip"
-target = { one_of = ["list", "show", "--version"] }
-
-[[rules]]
-name = "shell-allow-pip3-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "pip3"
-target = { one_of = ["list", "show", "--version"] }
-
-[[rules]]
-name = "shell-allow-go-readonly"
-outcome = "Allow"
-[rules.matches]
-subsystem = "shell"
-operation = "go"
-target = { one_of = ["version", "env", "list"] }
-
-# ==========================================================================
 # Shell: sensitive-path guard.
 #
 # Intercepts any shell command that references sensitive system or
-# credential files. Must appear BEFORE shell-allow-readonly-singletons
-# so the first-match-wins semantics give RequireApproval instead of Allow.
-# Destructive commands (rm, sudo, mv, …) are already Deny'd by earlier
-# rules, so these guards only affect commands that would otherwise be
-# Allow'd by the readonly-singletons fall-through below.
+# credential files. Must appear AFTER explicit Deny rules and BEFORE all
+# shell-allow-* rules (read-only git, safe pairs, and readonly singletons)
+# so first-match-wins semantics give RequireApproval instead of Allow.
+# Destructive commands (rm, sudo, mv, sed -i, find -delete, …) are already
+# Deny'd by earlier rules.
 # ==========================================================================
 
 # Exact sensitive system files.
@@ -786,6 +608,194 @@ reason = "Command references private key material"
 [rules.matches]
 subsystem = "shell"
 arg = [{ key = { glob = "*.gnupg/*" } }]
+
+# Explicit read-only git subcommands (branch/stash mutators are denied above).
+# Unrecognized subcommands or global flags such as `-C` fall through to
+# RequireApproval instead of being auto-allowed.
+[[rules]]
+name = "shell-allow-git-readonly"
+outcome = "Allow"
+reason = "Read-only or non-mutating git subcommand"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+target = { one_of = [
+  "status", "log", "diff", "show", "blame", "describe",
+  "rev-parse", "ls-files", "ls-tree", "shortlog", "grep",
+  "branch", "stash"
+] }
+
+# ==========================================================================
+# Shell: read-only (head, subcommand) safe pairs.
+# ==========================================================================
+
+[[rules]]
+name = "shell-allow-systemctl-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "systemctl"
+target = { one_of = ["status", "is-active", "is-enabled", "list-units", "list-unit-files", "show", "cat"] }
+
+[[rules]]
+name = "shell-allow-brew-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "brew"
+target = { one_of = ["list", "info", "search", "--version"] }
+
+[[rules]]
+name = "shell-allow-apt-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "apt"
+target = { one_of = ["list", "search", "show"] }
+
+[[rules]]
+name = "shell-allow-apt-cache-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "apt-cache"
+target = { one_of = ["search", "show", "policy"] }
+
+[[rules]]
+name = "shell-allow-dpkg-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "dpkg"
+target = { one_of = ["-l", "-L", "-s", "-W", "--list"] }
+
+[[rules]]
+name = "shell-allow-dpkg-query-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "dpkg-query"
+target = { one_of = ["-W", "-l", "-s", "-L"] }
+
+[[rules]]
+name = "shell-allow-rpm-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "rpm"
+target = { one_of = ["-q", "-qa", "-qi", "-ql", "-qf"] }
+
+[[rules]]
+name = "shell-allow-dnf-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "dnf"
+target = { one_of = ["list", "search", "info", "repoquery"] }
+
+[[rules]]
+name = "shell-allow-zypper-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "zypper"
+target = { one_of = ["search", "info", "se", "if"] }
+
+[[rules]]
+name = "shell-allow-docker-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "docker"
+target = { one_of = ["ps", "images", "inspect", "logs", "version", "info"] }
+
+[[rules]]
+name = "shell-allow-kubectl-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "kubectl"
+target = { one_of = ["get", "describe", "logs", "top", "version", "config"] }
+
+[[rules]]
+name = "shell-allow-cargo-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "cargo"
+target = { one_of = ["--version", "check", "tree", "metadata", "search"] }
+
+[[rules]]
+name = "shell-allow-rustc-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "rustc"
+target = "--version"
+
+[[rules]]
+name = "shell-allow-rustup-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "rustup"
+target = { one_of = ["show", "--version"] }
+
+[[rules]]
+name = "shell-allow-node-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "node"
+target = { one_of = ["--version", "-v"] }
+
+[[rules]]
+name = "shell-allow-npm-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "npm"
+target = { one_of = ["list", "view", "outdated", "--version"] }
+
+[[rules]]
+name = "shell-allow-python-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "python"
+target = { one_of = ["--version", "-V"] }
+
+[[rules]]
+name = "shell-allow-python3-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "python3"
+target = { one_of = ["--version", "-V"] }
+
+[[rules]]
+name = "shell-allow-pip-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "pip"
+target = { one_of = ["list", "show", "--version"] }
+
+[[rules]]
+name = "shell-allow-pip3-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "pip3"
+target = { one_of = ["list", "show", "--version"] }
+
+[[rules]]
+name = "shell-allow-go-readonly"
+outcome = "Allow"
+[rules.matches]
+subsystem = "shell"
+operation = "go"
+target = { one_of = ["version", "env", "list"] }
 
 # ==========================================================================
 # Shell: read-only single-token commands. Safe unless arguments reference

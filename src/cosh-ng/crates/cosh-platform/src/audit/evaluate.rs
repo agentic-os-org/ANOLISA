@@ -1280,4 +1280,21 @@ mod tests {
         assert_eq!(d.outcome, Outcome::Deny);
         assert_eq!(d.matched_rule.as_deref(), Some("deny-pkg-force-arg"));
     }
+
+    #[test]
+    fn balanced_guards_sensitive_files_before_readonly_allows() {
+        for cmd in [
+            "git diff --no-index /dev/null /etc/shadow",
+            "git diff --no-index /dev/null ~/.ssh/id_rsa",
+            "git diff --no-index /dev/null ~/.aws/credentials",
+            "git grep --no-index root /etc/passwd",
+            "systemctl cat /etc/shadow",
+        ] {
+            assert_outcome(cmd, Outcome::RequireApproval);
+        }
+        assert_outcome("git branch --set-upstream-to=origin/main", Outcome::Deny);
+        assert_outcome("git diff", Outcome::Allow);
+        assert_outcome("git grep foo", Outcome::Allow);
+        assert_outcome("systemctl status sshd", Outcome::Allow);
+    }
 }
