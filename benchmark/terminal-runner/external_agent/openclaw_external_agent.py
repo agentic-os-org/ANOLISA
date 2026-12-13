@@ -351,6 +351,10 @@ class OpenClawExternalAgent(BaseAgent):
         # Stale entries from a previous run (e.g. ``custom/...``) would
         # cause ``Model override ... is not allowed for agent "main"``.
         if self.model_name:
+            # OpenClaw also accepts a model as a bare string. Normalize that
+            # form before applying the per-trial primary model override.
+            if isinstance(defaults.get("model"), str):
+                defaults["model"] = {}
             defaults.setdefault("model", {})["primary"] = self.model_name
             allowed = defaults.setdefault("models", {})
             allowed[self.model_name] = allowed.get(self.model_name, {})
