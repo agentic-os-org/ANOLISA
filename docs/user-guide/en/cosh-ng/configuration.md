@@ -151,10 +151,12 @@ Core approval modes apply to direct integrations:
 | Mode | ReadOnly | FileEdit | Shell, network, MCP, external |
 |---|---|---|---|
 | `trust` | Run | Run | Run |
-| `auto` | Run | Run | Ask |
+| `auto` | Run | Run (asks on sensitive writes) | Ask |
 | `recommend` | Run | Ask | Ask |
 
-Core and the shell use the same canonical names: `recommend`, `auto`, and
+In `auto` mode, sensitive `FileEdit` calls still ask for approval (`write_file`
+with sensitive content, and `save_memory` with `scope: "global"` or a
+secret-bearing fact). Core and the shell use the same canonical names: `recommend`, `auto`, and
 `trust`. Existing `balanced`, `suggest`, and `strict` values are read as
 `recommend`; invalid configuration values also fall back to `recommend`.
 `agent.max_turns` limits one Agent request (default `50`), while

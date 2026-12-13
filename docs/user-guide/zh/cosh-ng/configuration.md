@@ -124,10 +124,10 @@ Core 审批模式适用于直接集成：
 | 模式 | ReadOnly | FileEdit | Shell、network、MCP、external |
 |---|---|---|---|
 | `trust` | 执行 | 执行 | 执行 |
-| `auto` | 执行 | 执行 | 询问 |
+| `auto` | 执行 | 执行（敏感写入需询问） | 询问 |
 | `recommend` | 执行 | 询问 | 询问 |
 
-Core 和 Shell 统一使用 `recommend`、`auto` 和 `trust`。已有的 `balanced`、
+在 `auto` 模式下，敏感 `FileEdit` 仍会请求审批（含敏感内容的 `write_file`，以及 `scope: "global"` 或含密钥/敏感信息的 `save_memory`）。Core 和 Shell 统一使用 `recommend`、`auto` 和 `trust`。已有的 `balanced`、
 `suggest` 和 `strict` 会按 `recommend` 读取；非法配置值也会回退到
 `recommend`。`agent.max_turns` 限制一次 Agent 请求（默认 `50`），
 `max_tool_calls_per_turn` 默认 `10`。每次新 prompt 都会重新开始轮次预算。

@@ -23,10 +23,10 @@
 | Core mode | ReadOnly | FileEdit | Shell、network、MCP、external |
 |---|---|---|---|
 | `trust` | 执行 | 执行 | 执行 |
-| `auto` | 执行 | 执行 | 询问 |
+| `auto` | 执行 | 执行（敏感写入需询问） | 询问 |
 | `recommend` | 执行 | 询问 | 询问 |
 
-未知工具名会被拒绝。Core 和交互式 Shell 统一使用 `recommend`、`auto` 和
+在 `auto` 模式下，敏感 `FileEdit` 仍会请求审批：含敏感内容的 `write_file`，以及 `scope: "global"` 或含密钥/敏感信息的 `save_memory`。未知工具名会被拒绝。Core 和交互式 Shell 统一使用 `recommend`、`auto` 和
 `trust`；旧的 `balanced`、`suggest` 和 `strict` 输入会归一为 `recommend`。
 
 ## 限制模型可见工具
