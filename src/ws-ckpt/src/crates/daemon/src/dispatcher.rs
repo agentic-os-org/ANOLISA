@@ -803,6 +803,7 @@ async fn filter_unscoped_response(
             next_cursor,
         } => {
             let (_ids, paths) = owned_workspace_ids_and_paths(state, peer_uid).await;
+            let had_items = !snapshots.is_empty();
             let filtered: Vec<_> = snapshots
                 .into_iter()
                 .filter(|item| match item {
@@ -814,7 +815,7 @@ async fn filter_unscoped_response(
                     }
                 })
                 .collect();
-            let next_cursor = if filtered.is_empty() {
+            let next_cursor = if had_items && filtered.is_empty() {
                 None
             } else {
                 next_cursor
@@ -4190,5 +4191,70 @@ mod tests {
             .unwrap();
         let ws_none = state.get_by_wsid("ws-none").unwrap();
         assert_eq!(workspace_owner_uid(&ws_none).await, None);
+    }
+
+    #[tokio::test]
+    async fn filter_unscoped_list_page_preserves_legitimate_empty_page_cursor_and_clears_filtered_out(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(DaemonState::new(
+            ws_ckpt_common::DaemonConfig::default(),
+            Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+                dir.path().join("data"),
+                dir.path().join("test.img"),
+            )),
+            dir.path().join("state"),
+        ));
+
+        let uid_a = 1001;
+        let uid_b = 1002;
+        let ws_b = dir.path().join("ws-b");
+        std::fs::create_dir(&ws_b).unwrap();
+        let mut idx_b = ws_ckpt_common::SnapshotIndex::new(ws_b.clone());
+        idx_b.owner_uid = Some(uid_b);
+        state
+            .register_workspace("ws-b".into(), ws_b.clone(), idx_b)
+            .unwrap();
+
+        // 1. A legitimate empty intermediate page (e.g. concurrent delete) must preserve next_cursor.
+        let empty_page = Response::ListPageOk {
+            snapshots: Vec::new(),
+            next_cursor: Some("cursor-legit-empty".to_string()),
+        };
+        match filter_unscoped_response(&state, empty_page, uid_a).await {
+            Response::ListPageOk {
+                snapshots,
+                next_cursor,
+            } => {
+                assert!(snapshots.is_empty());
+                assert_eq!(next_cursor.as_deref(), Some("cursor-legit-empty"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // 2. A page whose entries were all removed by ownership filtering must clear next_cursor.
+        let foreign_entry =
+            ws_ckpt_common::SnapshotListItem::Summary(ws_ckpt_common::SnapshotSummary {
+                id: "snap-b".to_string(),
+                workspace: ws_b.to_string_lossy().to_string(),
+                created_at: chrono::Utc::now(),
+                pinned: false,
+                missing: false,
+                omitted_fields: Vec::new(),
+            });
+        let foreign_page = Response::ListPageOk {
+            snapshots: vec![foreign_entry],
+            next_cursor: Some("cursor-foreign".to_string()),
+        };
+        match filter_unscoped_response(&state, foreign_page, uid_a).await {
+            Response::ListPageOk {
+                snapshots,
+                next_cursor,
+            } => {
+                assert!(snapshots.is_empty());
+                assert_eq!(next_cursor, None);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
     }
 }
