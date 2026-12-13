@@ -58,19 +58,19 @@ pub(crate) fn prints_local_files(command: &str) -> bool {
     if *program == "sed" {
         return sed_prints_local_files(rest);
     }
-    if *program == "cat"
-        && let Some(end) = rest.iter().position(|word| *word == "--")
-    {
-        // A lone dash still reads stdin, even after the option terminator.
-        return !rest.contains(&"-")
-            && (end + 1 < rest.len() || rest[..end].iter().any(|word| !word.starts_with('-')));
+    // A lone dash reads stdin with or without an option terminator.
+    if rest.contains(&"-") {
+        return false;
     }
-    let operands: Vec<&str> = rest
-        .iter()
-        .filter(|word| !word.starts_with('-'))
-        .copied()
-        .collect();
-    PRINT_PROGRAMS.contains(program) && !operands.is_empty()
+    // Only the first `--` ends option parsing. A second `--` names a file.
+    let (before, after) = match rest.iter().position(|word| *word == "--") {
+        Some(end) => (&rest[..end], &rest[end + 1..]),
+        None => (rest, &rest[..0]),
+    };
+    // An operand can precede the terminator (`cat page.html --`) or follow
+    // it, even with a leading dash (`cat -- -report.html`).
+    let has_operand = !after.is_empty() || before.iter().any(|word| !word.starts_with('-'));
+    PRINT_PROGRAMS.contains(program) && has_operand
 }
 
 /// Parses the words after `sed` the way its option parser does and returns
@@ -271,6 +271,20 @@ mod tests {
             "\ncat page.html\n",
         ] {
             assert!(prints_local_files(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn print_programs_share_terminator_and_stdin_rules() {
+        for program in PRINT_PROGRAMS {
+            for args in ["-- -report.html", "-- --", "page.html --"] {
+                let command = format!("{program} {args}");
+                assert!(prints_local_files(&command), "{command:?}");
+            }
+            for args in ["--", "page.html -", "- -- page.html", "-- page.html -"] {
+                let command = format!("{program} {args}");
+                assert!(!prints_local_files(&command), "{command:?}");
+            }
         }
     }
 
