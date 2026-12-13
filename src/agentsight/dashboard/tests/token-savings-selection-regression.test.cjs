@@ -490,6 +490,40 @@ test('a new successful query resets the selection', async () => {
   assert.notEqual(exportAll.props.disabled, true, 'complete export still works after reset');
 });
 
+test('summary cards require a successful query, including when totals are zero', async () => {
+  const harness = makeHarness();
+  const showActualConsumption = (tree) => findAll(tree, (el) =>
+    el.type === 'div' && el.children.some((child) =>
+      child?.type === 'p' && child.children.includes('ts.actualConsumption')));
+  const first = harness.handleQuery();
+  let tree = await rejectQuery(harness, 0, 'HTTP 500');
+  await first;
+  assert.ok(textOf(tree).includes('HTTP 500'));
+  for (const title of ['ts.actualConsumption', 'ts.savedTokens', 'ts.savingsRate']) {
+    assert.ok(!findAll(tree, (el) => el.type === 'p' && el.children.includes(title)).length,
+      `${title} must wait for a response`);
+  }
+  assert.equal(findButtonByText(tree, 'ts.exportCsv').props.disabled, true);
+  assert.equal(findButtonByText(tree, 'ts.exportSelectedCsv').props.disabled, true);
+
+  const retry = harness.handleQuery();
+  tree = await resolveQuery(harness, 1, {
+    ...rangeWithSessions(),
+    summary: Object.fromEntries(Object.keys(summary).map((key) => [key, 0])),
+  });
+  await retry;
+  assert.ok(!textOf(tree).includes('HTTP 500'));
+  assert.match(textOf(showActualConsumption(tree)), /ts\.actualConsumption0/);
+  assert.equal(findButtonByText(tree, 'ts.exportCsv').props.disabled, true);
+
+  const later = harness.handleQuery();
+  tree = await rejectQuery(harness, 2, 'HTTP 503');
+  await later;
+  assert.ok(textOf(tree).includes('HTTP 503'));
+  assert.match(textOf(showActualConsumption(tree)), /ts\.actualConsumption0/);
+  assert.equal(findButtonByText(tree, 'ts.exportCsv').props.disabled, true);
+});
+
 test('both export controls are gated on querying, errors and empty results', async () => {
   const harness = makeHarness();
 
