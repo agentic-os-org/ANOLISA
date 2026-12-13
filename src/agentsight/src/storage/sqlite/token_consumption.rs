@@ -6,6 +6,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use anyhow::Context;
+
 use agentsight_sqlite_lifecycle::{
     CheckpointOutcome, ConnectionOptions, checkpoint_truncate, open_connection,
 };
@@ -49,14 +51,24 @@ impl TokenConsumptionRecord {
         self.total_input_tokens + self.total_output_tokens
     }
 
-    /// Deserialise `by_role_json` into a HashMap
-    pub fn by_role(&self) -> HashMap<String, usize> {
-        serde_json::from_str(&self.by_role_json).unwrap_or_default()
+    /// Deserialise `by_role_json`, returning an error for malformed counts.
+    pub fn by_role(&self) -> anyhow::Result<HashMap<String, usize>> {
+        serde_json::from_str(&self.by_role_json).with_context(|| {
+            format!(
+                "Invalid by_role_json in token_consumption row {:?}",
+                self.id
+            )
+        })
     }
 
-    /// Deserialise `output_by_type_json` into a HashMap
-    pub fn output_by_type(&self) -> HashMap<String, usize> {
-        serde_json::from_str(&self.output_by_type_json).unwrap_or_default()
+    /// Deserialise `output_by_type_json`, returning an error for malformed counts.
+    pub fn output_by_type(&self) -> anyhow::Result<HashMap<String, usize>> {
+        serde_json::from_str(&self.output_by_type_json).with_context(|| {
+            format!(
+                "Invalid output_by_type_json in token_consumption row {:?}",
+                self.id
+            )
+        })
     }
 }
 
@@ -175,10 +187,8 @@ impl TokenConsumptionStore {
         pid: u32,
         comm: &str,
     ) -> anyhow::Result<i64> {
-        let by_role_json =
-            serde_json::to_string(&breakdown.by_role).unwrap_or_else(|_| "{}".to_string());
-        let output_by_type_json =
-            serde_json::to_string(&breakdown.output_by_type).unwrap_or_else(|_| "{}".to_string());
+        let by_role_json = serde_json::to_string(&breakdown.by_role)?;
+        let output_by_type_json = serde_json::to_string(&breakdown.output_by_type)?;
 
         let sql = format!(
             "INSERT INTO {} (
@@ -193,19 +203,19 @@ impl TokenConsumptionStore {
         self.conn
             .prepare_cached(&sql)?
             .execute(params![
-                timestamp_ns as i64,
-                pid as i64,
+                timestamp_ns,
+                pid,
                 comm,
                 breakdown.provider,
                 breakdown.model,
-                breakdown.total_input_tokens as i64,
-                breakdown.total_output_tokens as i64,
-                breakdown.tools_tokens as i64,
-                breakdown.system_prompt_tokens as i64,
+                breakdown.total_input_tokens,
+                breakdown.total_output_tokens,
+                breakdown.tools_tokens,
+                breakdown.system_prompt_tokens,
                 by_role_json,
                 output_by_type_json,
             ])
-            .map_err(|e| anyhow::anyhow!("Failed to insert token_consumption record: {e}"))?;
+            .context("Failed to insert token_consumption record")?;
 
         Ok(self.conn.last_insert_rowid())
     }
@@ -217,6 +227,11 @@ impl TokenConsumptionStore {
         &self,
         filter: &TokenConsumptionFilter,
     ) -> anyhow::Result<Vec<TokenConsumptionRecord>> {
+        // SQLite stores signed integers. An unsigned lower bound above its
+        // range cannot match any row; upper bounds must remain monotonic.
+        if filter.start_ns.is_some_and(|start| start > i64::MAX as u64) {
+            return Ok(Vec::new());
+        }
         let mut conditions: Vec<String> = Vec::new();
         let mut bind_idx = 1usize;
 
@@ -265,7 +280,7 @@ impl TokenConsumptionStore {
             param_values.push(rusqlite::types::Value::Integer(v as i64));
         }
         if let Some(v) = filter.end_ns {
-            param_values.push(rusqlite::types::Value::Integer(v as i64));
+            param_values.push(rusqlite::types::Value::Integer(super::clamp_cutoff_ns(v)));
         }
         if let Some(ref v) = filter.provider {
             param_values.push(rusqlite::types::Value::Text(v.clone()));
@@ -283,21 +298,21 @@ impl TokenConsumptionStore {
             .query_map(params_ref.as_slice(), |row| {
                 Ok(TokenConsumptionRecord {
                     id: Some(row.get::<_, i64>(0)?),
-                    timestamp_ns: row.get::<_, i64>(1)? as u64,
-                    pid: row.get::<_, i64>(2)? as u32,
+                    timestamp_ns: row.get(1)?,
+                    pid: row.get(2)?,
                     comm: row.get(3)?,
                     provider: row.get(4)?,
                     model: row.get(5)?,
-                    total_input_tokens: row.get::<_, i64>(6)? as usize,
-                    total_output_tokens: row.get::<_, i64>(7)? as usize,
-                    tools_tokens: row.get::<_, i64>(8)? as usize,
-                    system_prompt_tokens: row.get::<_, i64>(9)? as usize,
+                    total_input_tokens: row.get(6)?,
+                    total_output_tokens: row.get(7)?,
+                    tools_tokens: row.get(8)?,
+                    system_prompt_tokens: row.get(9)?,
                     by_role_json: row.get(10)?,
                     output_by_type_json: row.get(11)?,
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("Failed to read token_consumption records")?;
 
         Ok(records)
     }
@@ -318,22 +333,37 @@ impl TokenConsumptionStore {
         let mut records = self.query(&scan_filter)?;
 
         let record_count = records.len() as u64;
-        let total_input_tokens: u64 = records.iter().map(|r| r.total_input_tokens as u64).sum();
-        let total_output_tokens: u64 = records.iter().map(|r| r.total_output_tokens as u64).sum();
-        let total_tokens = total_input_tokens + total_output_tokens;
-        let tools_tokens: u64 = records.iter().map(|r| r.tools_tokens as u64).sum();
-        let system_prompt_tokens: u64 = records.iter().map(|r| r.system_prompt_tokens as u64).sum();
+        let sum = |field: fn(&TokenConsumptionRecord) -> usize| {
+            records.iter().try_fold(0u64, |total, record| {
+                total
+                    .checked_add(field(record) as u64)
+                    .context("Token consumption aggregate exceeds u64 range")
+            })
+        };
+        let total_input_tokens = sum(|r| r.total_input_tokens)?;
+        let total_output_tokens = sum(|r| r.total_output_tokens)?;
+        let total_tokens = total_input_tokens
+            .checked_add(total_output_tokens)
+            .context("Token consumption total exceeds u64 range")?;
+        let tools_tokens = sum(|r| r.tools_tokens)?;
+        let system_prompt_tokens = sum(|r| r.system_prompt_tokens)?;
 
         // Aggregate by_role and output_by_type across all records
         let mut by_role: HashMap<String, u64> = HashMap::new();
         let mut output_by_type: HashMap<String, u64> = HashMap::new();
 
         for rec in &records {
-            for (role, cnt) in rec.by_role() {
-                *by_role.entry(role).or_insert(0) += cnt as u64;
+            for (role, cnt) in rec.by_role()? {
+                let total = by_role.entry(role).or_insert(0);
+                *total = total
+                    .checked_add(cnt as u64)
+                    .context("Token role aggregate exceeds u64 range")?;
             }
-            for (typ, cnt) in rec.output_by_type() {
-                *output_by_type.entry(typ).or_insert(0) += cnt as u64;
+            for (typ, cnt) in rec.output_by_type()? {
+                let total = output_by_type.entry(typ).or_insert(0);
+                *total = total
+                    .checked_add(cnt as u64)
+                    .context("Token output aggregate exceeds u64 range")?;
             }
         }
 
@@ -428,6 +458,125 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    #[test]
+    fn unsigned_time_windows_do_not_wrap() {
+        let path = unique_db_path("unsigned_window");
+        let store = TokenConsumptionStore::new(&path).unwrap();
+        store
+            .insert(&make_breakdown("openai", "fixture"), 10, 1, "fixture")
+            .unwrap();
+        assert_eq!(store.by_time_range(0, u64::MAX).unwrap().len(), 1);
+        assert!(
+            store
+                .by_time_range(i64::MAX as u64 + 1, u64::MAX)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.by_time_range(11, 10).unwrap().is_empty());
+        drop(store);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn unrepresentable_counters_and_timestamps_are_rejected() {
+        let path = unique_db_path("unsigned_insert");
+        let store = TokenConsumptionStore::new(&path).unwrap();
+        let mut bd = make_breakdown("openai", "fixture");
+        assert!(store.insert(&bd, u64::MAX, 1, "fixture").is_err());
+        if usize::BITS == 64 {
+            bd.total_input_tokens = usize::MAX;
+            assert!(store.insert(&bd, 10, 1, "fixture").is_err());
+        }
+        assert_eq!(store.count(), 0);
+        drop(store);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn aggregates_reject_numeric_overflow() {
+        let path = unique_db_path("aggregate_overflow");
+        let store = TokenConsumptionStore::new(&path).unwrap();
+        let mut bd = make_breakdown("openai", "fixture");
+        store.insert(&bd, 10, 1, "fixture").unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE token_consumption SET total_input_tokens=?1, total_output_tokens=?1",
+                [i64::MAX],
+            )
+            .unwrap();
+        store.insert(&bd, 11, 1, "fixture").unwrap();
+        assert!(
+            store
+                .aggregate(&TokenConsumptionFilter::default(), "fixture", false)
+                .is_err()
+        );
+        store
+            .conn
+            .execute("DELETE FROM token_consumption", [])
+            .unwrap();
+        bd.by_role.insert("user".into(), 1);
+        store.insert(&bd, 12, 1, "fixture").unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE token_consumption SET by_role_json=?1",
+                [r#"{"user":18446744073709551615}"#],
+            )
+            .unwrap();
+        store.insert(&bd, 13, 1, "fixture").unwrap();
+        assert!(
+            store
+                .aggregate(&TokenConsumptionFilter::default(), "fixture", false)
+                .is_err()
+        );
+        drop(store);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn malformed_rows_fail_queries_and_aggregates() {
+        let path = unique_db_path("malformed_rows");
+        let store = TokenConsumptionStore::new(&path).unwrap();
+        store
+            .insert(&make_breakdown("openai", "fixture"), 10, 1, "fixture")
+            .unwrap();
+        let filter = TokenConsumptionFilter::default();
+        for (column, bad_value) in [
+            ("model", "x'ff'"),
+            ("total_input_tokens", "'broken'"),
+            ("total_input_tokens", "-1"),
+            ("pid", "4294967296"),
+        ] {
+            store.conn.execute_batch("BEGIN").unwrap();
+            let sql = format!("UPDATE token_consumption SET {column}={bad_value}");
+            store.conn.execute(&sql, []).unwrap();
+            assert!(store.query(&filter).is_err(), "{column}={bad_value}");
+            assert!(store.aggregate(&filter, "fixture", false).is_err());
+            store.conn.execute_batch("ROLLBACK").unwrap();
+        }
+        for column in ["by_role_json", "output_by_type_json"] {
+            store.conn.execute_batch("BEGIN").unwrap();
+            store
+                .conn
+                .execute(
+                    &format!("UPDATE token_consumption SET {column}='broken'"),
+                    [],
+                )
+                .unwrap();
+            assert!(store.aggregate(&filter, "fixture", false).is_err());
+            let record = store.query(&filter).unwrap().pop().unwrap();
+            if column == "by_role_json" {
+                assert!(record.by_role().is_err());
+            } else {
+                assert!(record.output_by_type().is_err());
+            }
+            store.conn.execute_batch("ROLLBACK").unwrap();
+        }
+        drop(store);
+        cleanup_db(&path);
+    }
+
     fn unique_db_path(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "agentsight_token_consumption_{label}_{}_{}.db",
@@ -486,7 +635,7 @@ mod tests {
         assert_eq!(rec.model, "gpt-4o");
         assert_eq!(rec.total_input_tokens, 150);
         assert_eq!(rec.total_output_tokens, 80);
-        assert_eq!(rec.by_role().get("user"), Some(&100));
+        assert_eq!(rec.by_role().unwrap().get("user"), Some(&100));
 
         cleanup_db(&path);
     }
