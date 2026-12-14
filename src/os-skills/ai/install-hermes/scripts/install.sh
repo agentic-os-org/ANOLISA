@@ -440,6 +440,13 @@ install_node() {
         return 0
     fi
 
+    local node_dir="$HERMES_HOME/node"
+    if [ -e "$node_dir" ] || [ -L "$node_dir" ]; then
+        log_warn "Keeping existing path $node_dir. Skipping optional Node.js installation."
+        HAS_NODE=false
+        return 0
+    fi
+
     local arch=$(uname -m)
     local node_arch
     case "$arch" in
@@ -520,21 +527,32 @@ install_node() {
         return 0
     fi
 
-    # Place into ~/.hermes/node/ and symlink binaries to ~/.local/bin/
-    rm -rf "$HERMES_HOME/node"
-    mkdir -p "$HERMES_HOME"
-    mv "$extracted_dir" "$HERMES_HOME/node"
+    # Publish by basename so a directory created during the download cannot
+    # become a parent of the extracted tree. mv -n can skip a move and exit 0.
+    local staged_node="$tmp_dir/node"
+    if ! mkdir -p "$HERMES_HOME" ||
+       ! mv "$extracted_dir" "$staged_node" ||
+       ! mv -n "$staged_node" "$HERMES_HOME/" ||
+       [ -e "$staged_node" ]; then
+        log_warn "Could not install Node.js at $node_dir without replacing an existing path."
+        rm -rf "$tmp_dir"
+        HAS_NODE=false
+        return 0
+    fi
     rm -rf "$tmp_dir"
 
     mkdir -p "$HOME/.local/bin"
-    ln -sf "$HERMES_HOME/node/bin/node" "$HOME/.local/bin/node"
-    ln -sf "$HERMES_HOME/node/bin/npm"  "$HOME/.local/bin/npm"
-    ln -sf "$HERMES_HOME/node/bin/npx"  "$HOME/.local/bin/npx"
+    local tool
+    for tool in node npm npx; do
+        if ! ln -s "$node_dir/bin/$tool" "$HOME/.local/bin/" 2>/dev/null; then
+            log_warn "Could not link $HOME/.local/bin/$tool. Using the managed Node.js bin directory for setup."
+        fi
+    done
 
-    export PATH="$HERMES_HOME/node/bin:$PATH"
+    export PATH="$node_dir/bin:$PATH"
 
     local installed_ver
-    installed_ver=$("$HERMES_HOME/node/bin/node" --version 2>/dev/null)
+    installed_ver=$("$node_dir/bin/node" --version 2>/dev/null)
     log_success "Node.js $installed_ver installed to ~/.hermes/node/"
     HAS_NODE=true
 }
