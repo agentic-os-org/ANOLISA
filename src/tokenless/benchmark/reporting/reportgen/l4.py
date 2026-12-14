@@ -272,6 +272,7 @@ def load(path, input_index=1):
                 )
                 row.source_run = digest(run_id) if identified else window_hash
                 row.input_hash = window_hash
+                row.evaluation_withheld = evaluation_incomplete
                 if resolved_ids is not None:
                     row.resolved_set_hash = digest(json.dumps(resolved_ids))
                 row.task = {

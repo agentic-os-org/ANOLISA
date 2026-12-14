@@ -1581,3 +1581,57 @@ def test_l4_invalid_or_conflicting_error_ids_raise_report_error(tmp_path, report
     )
     with pytest.raises(ReportError, match="选定任务集不一致"):
         load(root)
+
+
+@pytest.mark.parametrize("unscored_first", [False, True], ids=["two-inputs", "unscored-first"])
+def test_l4_withheld_and_scored_same_window_conflict_in_both_orders(tmp_path, unscored_first):
+    import shutil
+
+    base = l4_snapshot(tmp_path / "base", run_id="shared-withheld-run")
+    arm = base / "out/repeat-1/arm-b"
+    ids = ["fixture", "task-two", "task-three"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    preds = save(arm / "run/preds.json", {key: {"model_patch": "patch"} for key in ids})
+    preds_hash = digest(preds.read_text())
+
+    withheld = tmp_path / "withheld"
+    shutil.copytree(base, withheld)
+    w_eval = withheld / "eval/repeat-1-arm-b"
+    save(
+        w_eval / "evaluate/model.run1.json",
+        {
+            "resolved_ids": ["fixture", "task-two"],
+            "unresolved_ids": [],
+            "empty_patch_ids": [],
+            "error_ids": ["task-three"],
+        },
+    )
+    (w_eval / ".eval-complete").write_text(preds_hash + " run1\n", encoding="utf-8")
+
+    clean = tmp_path / "clean"
+    shutil.copytree(base, clean)
+    c_eval = clean / "eval/repeat-1-arm-b"
+    save(
+        c_eval / "evaluate/model.run2.json",
+        {
+            "resolved_ids": ["task-two", "task-three"],
+            "unresolved_ids": ["fixture"],
+            "empty_patch_ids": [],
+            "error_ids": [],
+        },
+    )
+    (c_eval / ".eval-complete").write_text(preds_hash + " run2\n", encoding="utf-8")
+
+    prefix = []
+    if unscored_first:
+        unscored = tmp_path / "unscored"
+        shutil.copytree(base, unscored)
+        prefix = ["--l4", str(unscored)]
+
+    for left, right in ((withheld, clean), (clean, withheld)):
+        options = parser().parse_args(
+            [*prefix, "--l4", str(left), "--l4", str(right), "--out", str(tmp_path / "out")]
+        )
+        with pytest.raises(ReportError, match="评分.*不一致") as error:
+            generate(options)
+        assert all(task_id not in str(error.value) for task_id in ids)
