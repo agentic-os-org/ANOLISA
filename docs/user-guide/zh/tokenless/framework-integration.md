@@ -467,6 +467,19 @@ Extension 在启动时发现。启用后重启 Cosh-NG，并运行一个 Shell �
 
 ### OpenClaw
 
+如果 OpenClaw CLI 不可用，Tokenless 会检查状态目录下的 `plugins/tokenless`、
+`extensions/tokenless` 以及 `openclaw.json`（可用 `OPENCLAW_CONFIG_PATH` 指定）。
+如果任一路径仍然存在、配置中仍提及该插件，或配置文件无法读取，独立卸载程序会以
+非零状态退出，保留适配器和安装记录以供重试。
+
+请先检查并备份该配置目录。可以恢复 CLI 后重试卸载，也可以移走残留的插件路径，
+清除 `plugins.allow` 和 `plugins.entries` 中过期的 Tokenless 注册项，再重试。
+没有 CLI 时，卸载程序会检查整个文件。即使只在备注中写了 `see tokenless docs`，
+也可能导致卸载暂停。恢复 CLI 后即可重试，无需修改无关配置。
+
+RPM 卸载在插件清理失败时会发出警告并继续。检查受影响的配置后，可以在对应环境
+运行 `openclaw plugins uninstall tokenless`。
+
 要求 OpenClaw 2026.6.6 或更高版本，并显式启用 Tokenless 插件。插件通过声明的工具结果
 middleware，在同轮模型请求之前替换支持的文本结果；不另外压缩持久化副本。
 

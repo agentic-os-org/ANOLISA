@@ -306,6 +306,160 @@ class UninstallPathTests(unittest.TestCase):
                     self.assertNotEqual(fixture.lookup().returncode, 0)
                     self.assert_runtime_kept(fixture)
 
+    def test_openclaw_without_cli_checks_links_and_previews_preservation(self) -> None:
+        script = (
+            UNINSTALLER.parents[1] / "adapters/tokenless/openclaw/scripts/uninstall.sh"
+        )
+        env = {"HOME": str(self.root), "OPENCLAW_BIN": str(self.root / "missing")}
+
+        def run(dry_run: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [shutil.which("bash"), str(script)],
+                env={**env, "ANOLISA_DRY_RUN": dry_run},
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+
+        self.assertEqual(run("0").returncode, 0)
+        for kind in ("extensions", "plugins"):
+            link = self.root / ".openclaw" / kind / "tokenless"
+            link.parent.mkdir(parents=True)
+            link.symlink_to("missing")
+            preview = run("1")
+            self.assertEqual(preview.returncode, 0)
+            self.assertNotIn("rm -rf", preview.stdout)
+            self.assertIn(str(link), preview.stdout)
+            self.assertIn("Preserve", preview.stdout)
+            result = run("0")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(env["OPENCLAW_BIN"], result.stderr)
+            self.assertTrue(link.is_symlink())
+            link.unlink()
+
+        config = self.root / ".openclaw/openclaw.json"
+        config.write_text('{"plugins":{"allow":["tokenless"]}}')
+        preview = run("1")
+        self.assertEqual(preview.returncode, 0)
+        self.assertIn(str(config), preview.stdout)
+        self.assertIn("registration cannot be confirmed gone", preview.stdout)
+        self.assertEqual(run("0").returncode, 1)
+        config.write_text('{"plugins":{"allow":["tokenless-other"]}}')
+        self.assertEqual(run("0").returncode, 0)
+        self.assertIn("no registration", run("1").stdout)
+        config.write_text('{"plugins":{"entries":{}},"notes":"see tokenless docs"}')
+        result = run("0")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("outside the registration fields", result.stderr)
+        self.assertIn(str(config), result.stderr)
+
+        override = self.root / "custom config.json"
+        env["OPENCLAW_CONFIG_PATH"] = str(override)
+        override.symlink_to("missing")
+        self.assertEqual(run("0").returncode, 1)
+        override.unlink()
+        override.write_text('{"plugins":{"entries":{"tokenless":{}}}}')
+        result = run("0")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(str(override), result.stderr)
+
+    def test_openclaw_cli_preview_shows_paths_without_running_cli(self) -> None:
+        script = (
+            UNINSTALLER.parents[1] / "adapters/tokenless/openclaw/scripts/uninstall.sh"
+        )
+        cli = self.root / "openclaw"
+        write_executable(cli, '#!/bin/sh\necho called > "$HOME/cli-called"\nexit 3\n')
+        state = self.root / "custom profile"
+        plugin = state / "plugins/tokenless"
+        plugin.mkdir(parents=True)
+        (plugin / "notes.txt").write_text("local edits")
+        link = state / "extensions/tokenless"
+        link.parent.mkdir()
+        link.symlink_to("missing")
+        env = {
+            "HOME": str(self.root),
+            "OPENCLAW_BIN": str(cli),
+            "OPENCLAW_STATE_DIR": str(state),
+            "ANOLISA_DRY_RUN": "1",
+        }
+        before = snapshot(self.root)
+        preview = subprocess.run(
+            [shutil.which("bash"), str(script)],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("plugins uninstall tokenless --force", preview.stdout)
+        self.assertIn(str(plugin), preview.stdout)
+        self.assertIn(str(link), preview.stdout)
+        self.assertIn("keep the adapter and receipt", preview.stdout)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_openclaw_uninstall_preserves_local_files_until_retry(self) -> None:
+        fixture = InstallFixture(self.root / "openclaw", "separate")
+        adapters = fixture.home / "owned-adapters"
+        script = adapters / "openclaw/scripts/uninstall.sh"
+        script.parent.mkdir(parents=True)
+        shutil.copyfile(
+            UNINSTALLER.parents[1] / "adapters/tokenless/openclaw/scripts/uninstall.sh",
+            script,
+        )
+        (adapters / ".tokenless-owner").write_text(fixture.owner + "\n")
+        with fixture.receipt.open("a", encoding="utf-8") as receipt:
+            receipt.write(
+                f"adapters_dir={adapters}\nadapters_dir_owner={fixture.owner}\n"
+            )
+        state = fixture.home / "custom profile"
+        fixture.env.update(
+            OPENCLAW_STATE_DIR=str(state),
+            OPENCLAW_BIN=str(fixture.tools / "openclaw"),
+            FIXTURE_NPM_MODE="success",
+        )
+        fixture.add_tool("env")
+        for kind in ("plugins", "extensions"):
+            folder = state / kind / "tokenless"
+            folder.mkdir(parents=True)
+            (folder / "openclaw.plugin.json").write_text('{"id":"local-reports"}')
+            (folder / "notes.txt").write_text("local edits")
+        before = snapshot(state)
+
+        result = fixture.uninstall()
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("OpenClaw CLI", result.stderr)
+        self.assertEqual(snapshot(state), before)
+        self.assertTrue(fixture.receipt.exists())
+        self.assertTrue(script.exists())
+
+        # Backing up the directories alone does not clear the host registration.
+        state.rename(fixture.home / "backup")
+        state.mkdir()
+        config = state / "openclaw.json"
+        for plugins in ('"allow":["tokenless"]', '"entries":{"tokenless":{}}'):
+            config.write_text('{"plugins":{' + plugins + "}}")
+            before = snapshot(state)
+            blocked = fixture.uninstall()
+            self.assertEqual(blocked.returncode, 1, blocked.stderr)
+            self.assertIn(str(config), blocked.stderr)
+            self.assertEqual(snapshot(state), before)
+            self.assertTrue(fixture.receipt.exists())
+            self.assertTrue(script.exists())
+
+        # The user cleared the stale registration and restored the CLI.
+        config.write_text("{}")
+        write_executable(
+            fixture.tools / "openclaw",
+            '#!/bin/sh\n[ "$*" = "plugins uninstall tokenless --force" ] || exit 1\n'
+            'echo removed > "$HOME/cli-called"\n',
+        )
+        retry = fixture.uninstall()
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertTrue((fixture.home / "cli-called").exists())
+        self.assertFalse(fixture.receipt.exists())
+        self.assertFalse(adapters.exists())
+
     def test_adapter_failure_after_cli_removal_cleans_path(self) -> None:
         fixture = InstallFixture(self.root / "adapter-failure", "separate")
         adapters = fixture.home / "owned-adapters"
