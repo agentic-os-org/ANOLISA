@@ -245,6 +245,77 @@ describe("CommandExecutor", () => {
       const r = await exec.init("/ws");
       expect(r.exitCode).toBe(1);
     });
+
+    it("falls back to spawn diagnostic when command is missing and stderr is empty", async () => {
+      const err: any = new Error("spawn ws-ckpt ENOENT");
+      err.code = "ENOENT";
+      err.cmd = "ws-ckpt checkpoint --workspace /ws --message secret-user-prompt";
+      err.stdout = "";
+      err.stderr = "";
+      promisifiedMock.mockRejectedValue(err);
+      const exec = new CommandExecutor();
+      const r = await exec.checkpoint("/ws", "snap1", { message: "secret-user-prompt" });
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toBe("spawn ws-ckpt ENOENT");
+      expect(r.stderr).not.toContain("secret-user-prompt");
+    });
+
+    it("reports signal termination on timeout without echoing command arguments", async () => {
+      const err: any = new Error(
+        "Command failed: ws-ckpt checkpoint --workspace /ws --message secret-user-prompt\n",
+      );
+      err.code = null;
+      err.killed = true;
+      err.signal = "SIGTERM";
+      err.cmd = "ws-ckpt checkpoint --workspace /ws --message secret-user-prompt";
+      err.stdout = "";
+      err.stderr = "";
+      promisifiedMock.mockRejectedValue(err);
+      const exec = new CommandExecutor();
+      const r = await exec.checkpoint("/ws", "snap1", { message: "secret-user-prompt" });
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toContain("SIGTERM");
+      expect(r.stderr).toContain("timeout");
+      expect(r.stderr).not.toContain("secret-user-prompt");
+    });
+
+    it.each([
+      ["empty string", ""],
+      ["whitespace only", "   \n\t  "],
+    ])(
+      "replaces %s stderr with sanitized exit-code diagnostic",
+      async (_label, blankStderr) => {
+        const err: any = new Error(
+          "Command failed: ws-ckpt checkpoint --workspace /ws --metadata secret-meta\n",
+        );
+        err.code = 2;
+        err.cmd = "ws-ckpt checkpoint --workspace /ws --metadata secret-meta";
+        err.stdout = "";
+        err.stderr = blankStderr;
+        promisifiedMock.mockRejectedValue(err);
+        const exec = new CommandExecutor();
+        const r = await exec.checkpoint("/ws", "snap1", { metadata: "secret-meta" });
+        expect(r.exitCode).toBe(2);
+        expect(r.stderr).toBe('Command "ws-ckpt" exited with code 2');
+        expect(r.stderr).not.toContain("secret-meta");
+      },
+    );
+
+    it("preserves non-empty stderr verbatim", async () => {
+      mockFailure(1, "  workspace locked by another process\n");
+      const exec = new CommandExecutor();
+      const r = await exec.init("/ws");
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toBe("  workspace locked by another process\n");
+    });
+
+    it("falls back to Unknown command error when stderr and message are blank", async () => {
+      promisifiedMock.mockRejectedValue({ stderr: "   \n", message: "  " });
+      const exec = new CommandExecutor();
+      const r = await exec.init("/ws");
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toBe("Unknown command error");
+    });
   });
 
   describe("rollback — numAncestors", () => {
@@ -361,4 +432,40 @@ describe("runCrontab", () => {
       expect(rmdirSync).toHaveBeenCalledExactlyOnceWith(dir);
     },
   );
+
+  it.each([
+    ["without input", ["-l"], undefined],
+    ["with input", ["-"], { input: "0 * * * * echo secret\n" }],
+  ] as const)(
+    "reports diagnostic when crontab fails with blank stderr (%s)",
+    async (_label, args, opts) => {
+      const err: any = new Error("spawn crontab ENOENT");
+      err.code = "ENOENT";
+      err.cmd = "crontab /tmp/secret-path";
+      err.stdout = "";
+      err.stderr = "  \n";
+      promisifiedMock.mockRejectedValue(err);
+
+      const r = await runCrontab([...args], opts);
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toBe("spawn crontab ENOENT");
+      expect(r.stderr).not.toContain("secret-path");
+    },
+  );
+
+  it("reports crontab timeout without echoing temp path arguments", async () => {
+    const err: any = new Error("Command failed: crontab /tmp/ws-ckpt-cron-xyz/crontab\n");
+    err.code = null;
+    err.killed = true;
+    err.signal = "SIGTERM";
+    err.cmd = "crontab /tmp/ws-ckpt-cron-xyz/crontab";
+    err.stdout = "";
+    err.stderr = "";
+    promisifiedMock.mockRejectedValue(err);
+
+    const r = await runCrontab(["-"], { input: "0 * * * * true\n" });
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr).toContain("SIGTERM");
+    expect(r.stderr).not.toContain("ws-ckpt-cron-xyz");
+  });
 });
