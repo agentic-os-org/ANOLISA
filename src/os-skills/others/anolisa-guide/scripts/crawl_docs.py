@@ -280,6 +280,10 @@ def post_process_markdown(content):
         if fence_match:
             marker = fence_match.group(1)
             if not in_fence:
+                # A backtick fence cannot have backticks in its info string.
+                if marker[0] == "`" and "`" in stripped[len(marker):]:
+                    prose_buf.append(line)
+                    continue
                 if prose_buf:
                     segments.append((False, '\n'.join(prose_buf)))
                     prose_buf = []
