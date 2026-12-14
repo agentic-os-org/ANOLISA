@@ -690,3 +690,22 @@ def test_model_input_source_preserves_detection_and_masks_evidence() -> None:
     assert "api_key" in _types(result)
     assert secret not in str(result)
     assert "redacted_text" not in result
+
+
+def test_negative_context_word_boundary_does_not_hide_real_secrets() -> None:
+    # "test" inside "latest"/"fastest" must not be treated as a sample-data
+    # marker and drop a real secret below the confidence threshold.
+    for secret_text, word in [
+        ("app:latest passwd=Sup3rS3cretPassw0rd", "latest"),
+        ("plan:fastest passwd=Sup3rS3cretPassw0rd", "fastest"),
+        ('{"tag":"contest","phone":"13812345678"}', "contest"),
+    ]:
+        result = _scan(secret_text, raw_evidence=True, redact_output=True)
+        assert result["verdict"] != "pass", f"{word} hid the secret: {result}"
+        assert result["findings"], f"{word} hid the secret: {result}"
+
+
+def test_genuine_sample_context_still_downranks() -> None:
+    # A real sample marker as a standalone word should still be suppressed.
+    result = _scan("this is a test phone 13812345678")
+    assert not result["findings"]
