@@ -445,6 +445,15 @@ produced, the report says so explicitly and prints the manual
 
 ## Recovery Behavior
 
+The first write of legacy installed state (schema 4 or earlier) preserves its
+original bytes in an `installed.toml.v4.bak` sibling before migration. ANOLISA
+finishes and syncs this backup before publishing its name. A failed backup
+write leaves the legacy state available for retry. ANOLISA keeps an existing
+regular backup file, including one created by an earlier version. If a
+directory, symbolic link or other non-regular entry occupies the backup path,
+migration stops without changing the legacy state. Move the conflicting entry
+aside and retry.
+
 Install, uninstall, update, adopt, and repair write recovery intent in the
 selected state root before their lifecycle side effects. Native package
 operations are forward-only: if dnf may have committed but the ANOLISA record
