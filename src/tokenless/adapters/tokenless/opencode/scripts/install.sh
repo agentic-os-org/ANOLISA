@@ -5,6 +5,11 @@ set -euo pipefail
 AGENT="${ANOLISA_TARGET:-opencode}"
 COMPONENT="${ANOLISA_COMPONENT:-tokenless}"
 ADAPTER_DIR="${ANOLISA_ADAPTER_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
+# Resolve a relative root against the caller before it becomes a symlink
+# target; otherwise the link is interpreted from the plugin directory.
+if [ "${ADAPTER_DIR#/}" = "$ADAPTER_DIR" ]; then
+    ADAPTER_DIR="$(cd "$ADAPTER_DIR" && pwd)"
+fi
 PLUGIN_SOURCE="$ADAPTER_DIR/opencode/plugin.js"
 
 OPENCODE_BIN="${OPENCODE_BIN:-}"
