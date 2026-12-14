@@ -269,6 +269,28 @@ fn command_risk_assessment_high_risk_cases() {
 
 library_tests! {
     #[test]
+    fn proc_credential_paths_require_approval() {
+        for command in [
+            "cat /proc/self/environ",
+            "cat /proc/1234/environ",
+            "cat /proc/self/cmdline",
+            "cat /proc/self/fd/3",
+            "cat /proc/self/root/etc/passwd",
+            "cat /etc/sudoers.d/anolisa",
+        ] {
+            let assessment = auto(command);
+            assert_eq!(assessment.execution, ExecutionDecision::AskUser, "{command}");
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+            assert!(
+                assessment.reasons.contains(&"sensitive-path"),
+                "{command}: {:?}",
+                assessment.reasons
+            );
+        }
+        assert!(!auto("cat /proc/meminfo").reasons.contains(&"sensitive-path"));
+    }
+
+    #[test]
     fn sensitive_search_is_never_auto_allowed() {
         for command in [
             "grep password notes.txt",

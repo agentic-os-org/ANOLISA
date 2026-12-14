@@ -45,11 +45,28 @@ pub(crate) fn strip_ansi(input: &str) -> String {
     out
 }
 
+/// `/proc/<pid>` files that expose credentials or another process's state.
+/// Ordinary proc files such as `/proc/meminfo` stay auto-approvable.
+fn is_sensitive_proc_path(lower: &str) -> bool {
+    let Some(rest) = lower.strip_prefix("/proc/") else {
+        return false;
+    };
+    let tail = match rest.split_once('/') {
+        Some((_, tail)) => tail,
+        None => return false,
+    };
+    matches!(tail, "environ" | "cmdline" | "mem")
+        || tail.starts_with("fd/")
+        || tail.starts_with("root/")
+}
+
 pub(crate) fn is_sensitive_target(token: &str) -> bool {
     let token = token.trim_matches(|ch| ch == '"' || ch == '\'');
     let lower = token.to_ascii_lowercase();
     let basename = lower.rsplit('/').next().unwrap_or(lower.as_str());
-    basename == ".env"
+    is_sensitive_proc_path(&lower)
+        || lower.starts_with("/etc/sudoers.d/")
+        || basename == ".env"
         || basename.starts_with(".env.")
         || basename == "id_rsa"
         || basename == "id_ed25519"
