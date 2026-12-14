@@ -214,13 +214,7 @@ fn validate_task_id(id: &str) -> Result<()> {
 
 /// Parse a task from markdown content with YAML frontmatter.
 fn parse_task(content: &str) -> Result<Task> {
-    // Split frontmatter and body.
-    let (frontmatter, body) = content
-        .strip_prefix("---\n")
-        .and_then(|rest| {
-            rest.find("\n---\n")
-                .map(|pos| (&rest[..pos], &rest[pos + 5..]))
-        })
+    let (frontmatter, body) = super::frontmatter::split_task(content)
         .ok_or_else(|| MemoryError::Other("invalid task file: missing frontmatter".into()))?;
 
     // Parse frontmatter as YAML (using serde_yaml via serde_json roundtrip).
@@ -708,6 +702,109 @@ mod tests {
         assert!(resume.contains("Implement JWT auth"));
         assert!(resume.contains("Write tests"));
         assert!(resume.contains("jose over jsonwebtoken"));
+    }
+
+    #[test]
+    fn export_crlf_task_keeps_fields_and_context_separate() {
+        use crate::tools::memory_export::{ExportFilter, memory_export};
+
+        let (_tmp, svc) = setup();
+        let header = "---\r\nid: release\r\nstatus: blocked\r\nprogress: 65\r\n---\r\n";
+        let body = "First line\r\n---\r\nSecond line\r\n";
+        let content = format!("{header}{body}");
+        svc.write("tasks/release.md", &content, false).unwrap();
+        svc.write("notes/release.md", &content, false).unwrap();
+
+        let archive: serde_json::Value =
+            serde_json::from_str(&memory_export(&svc, &ExportFilter::default()).unwrap()).unwrap();
+        let task = &archive["tasks"][0];
+        assert_eq!(task["frontmatter"]["id"], "release");
+        assert_eq!(task["frontmatter"]["status"], "blocked");
+        assert_eq!(task["frontmatter"]["progress"], "65");
+        assert_eq!(task["content"], body);
+        let note = archive["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["path"] == "notes/release.md")
+            .unwrap();
+        assert_eq!(note["content"], content);
+    }
+
+    #[test]
+    fn crlf_task_stays_listed_and_resumable() {
+        let (_tmp, svc) = setup();
+        memory_task_save(
+            &svc,
+            "Release checklist",
+            Some("blocked"),
+            Some(65),
+            Some(vec!["Check logs".into()]),
+            None,
+            None,
+            None,
+            Some("First line\nSecond line"),
+            Some("release"),
+        )
+        .unwrap();
+        let path = svc.mount.root.join("tasks/release.md");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, saved.replace('\n', "\r\n")).unwrap();
+
+        let listed = memory_task_list(&svc, Some("blocked")).unwrap();
+        let tasks: serde_json::Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(tasks[0]["id"], "release");
+        assert_eq!(tasks[0]["progress"], 65);
+        let resumed = memory_task_resume(&svc, "release").unwrap();
+        assert!(resumed.contains("blocked — 65%"));
+        assert!(resumed.contains("Check logs"));
+        assert!(resumed.contains("First line\r\nSecond line"));
+        memory_task_close(&svc, "release", Some("Shipped")).unwrap();
+        let done = memory_task_list(&svc, Some("done")).unwrap();
+        assert!(done.contains("release"));
+        let closed = memory_task_resume(&svc, "release").unwrap();
+        assert!(closed.contains("First line\r\nSecond line"));
+        assert!(closed.contains("**Closed**: Shipped"));
+    }
+
+    #[test]
+    fn update_crlf_task_with_utf8_bom_preserves_existing_fields() {
+        let (_tmp, svc) = setup();
+        svc.write(
+            "tasks/release.md",
+            "\u{feff}---\r\nid: release\r\nstatus: blocked\r\n---\r\nFirst\r\nSecond\r\n",
+            false,
+        )
+        .unwrap();
+        memory_task_save(
+            &svc,
+            "Release",
+            None,
+            Some(80),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("release"),
+        )
+        .unwrap();
+        let updated = read_task(&svc, "release").unwrap();
+        assert_eq!(updated.progress, 80);
+        assert_eq!(updated.status, TaskStatus::Blocked);
+        assert!(updated.context.contains("First\r\nSecond\r\n"));
+    }
+
+    #[test]
+    fn task_fences_accept_mixed_endings_but_require_complete_lines() {
+        for header in ["---\ntitle: Plan\r\n---\r\n", "---\r\ntitle: Plan\n---\n"] {
+            let body = "context\r\n---\nnext section\n";
+            let task = parse_task(&format!("{header}{body}")).unwrap();
+            assert_eq!(task.title, "Plan");
+            assert_eq!(task.context, body);
+        }
+        assert!(parse_task("---\r\ntitle: Plan\r\n---extra\r\n").is_err());
+        assert!(parse_task("---\r\ntitle: Plan\r\n").is_err());
     }
 
     #[test]

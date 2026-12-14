@@ -1,6 +1,6 @@
 //! Shared frontmatter fence handling for the hand-rolled readers in `tools/`.
 //!
-//! A memory file's frontmatter block opens with a leading `---` line and
+//! A note's frontmatter block opens with a leading `---` line and
 //! closes at the next line that starts with `---` — whether or not a newline
 //! follows that closing fence. Readers that disagreed about the closing form
 //! made the same file mean different things to different tools (GH-3580):
@@ -18,8 +18,8 @@ const FENCE: &str = "---";
 /// does not open with a `---` line, or that opening fence is never closed.
 /// Callers pick their own fallback in that case.
 ///
-/// The opening fence is exactly `---\n`, as every reader in this crate has
-/// always required. The closing fence is any line starting with `---`; it may
+/// Notes open with exactly `---\n`. Task tools use `split_task` for LF and CRLF.
+/// The closing fence is any line starting with `---`; it may
 /// end the file without a trailing newline and its terminator may be `\n` or
 /// `\r\n`, and either way the body starts at the first line after it.
 pub fn split(content: &str) -> Option<(&str, &str)> {
@@ -35,6 +35,23 @@ pub fn split(content: &str) -> Option<(&str, &str)> {
         None => "",
     };
     Some((frontmatter, body))
+}
+
+/// Task tools and AMA export accept an optional UTF-8 BOM and LF or CRLF
+/// on either fence. Unlike notes, tasks require complete, terminated fence
+/// lines. Slice the original input to keep line endings in the context.
+pub(super) fn split_task(content: &str) -> Option<(&str, &str)> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let rest = content
+        .strip_prefix("---\n")
+        .or_else(|| content.strip_prefix("---\r\n"))?;
+    rest.match_indices("\n---").find_map(|(pos, fence)| {
+        let tail = &rest[pos + fence.len()..];
+        let body = tail
+            .strip_prefix("\r\n")
+            .or_else(|| tail.strip_prefix('\n'))?;
+        Some((rest[..pos].trim_end_matches('\r'), body))
+    })
 }
 
 #[cfg(test)]
@@ -63,8 +80,7 @@ mod tests {
     }
 
     #[test]
-    fn crlf_opening_fence_is_not_a_block() {
-        // Every reader in the crate opens on "---\n"; keep that unchanged.
+    fn note_opening_fence_requires_lf() {
         assert!(split("---\r\nid: abc\r\n---\r\nbody\r\n").is_none());
     }
 
