@@ -259,6 +259,17 @@ fn issue_9514_pipeline_git_family_discloses() {
             );
         }
     }
+    let pipe_auto = assess_shell_command(
+        "git status | head -n 1",
+        AssessmentPolicy::auto_with_readonly_pipeline(AssessmentSource::ProviderShellTool),
+    );
+    assert_eq!(pipe_auto.execution, ExecutionDecision::AskUser);
+    assert_eq!(pipe_auto.impact, RiskImpact::High);
+    assert!(
+        pipe_auto.reasons.contains(&DISCLOSURE),
+        "expected {DISCLOSURE} in {:?}",
+        pipe_auto.reasons
+    );
     assert!(
         crate::tools::readonly_pipeline::validate_readonly_pipeline("git status | head -n 1")
             .is_err(),
