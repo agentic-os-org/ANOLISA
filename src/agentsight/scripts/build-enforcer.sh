@@ -62,19 +62,6 @@ PATCH_0010_FILE="$PATCH_DIR/0010-support-legacy-kernel-runtime.patch"
 PATCH_0011_FILE="$PATCH_DIR/0011-gate-blocking-on-active-lsm.patch"
 PATCH_0012_FILE="$PATCH_DIR/0012-capture-kernel-control-identity.patch"
 PATCH_0013_FILE="$PATCH_DIR/0013-resolve-target-kernel-identity.patch"
-PATCH_FILES="$PATCH_0001_FILE
-$PATCH_0002_FILE
-$PATCH_0003_FILE
-$PATCH_0004_FILE
-$PATCH_0005_FILE
-$PATCH_0006_FILE
-$PATCH_0007_FILE
-$PATCH_0008_FILE
-$PATCH_0009_FILE
-$PATCH_0010_FILE
-$PATCH_0011_FILE
-$PATCH_0012_FILE
-$PATCH_0013_FILE"
 CARGO=${CARGO:-cargo}
 
 # An explicit target is opt-in; native callers retain their existing behavior.
@@ -229,7 +216,20 @@ ACTUAL_BPF_LIB_BLOB=$(git -C "$SOURCE_DIR" hash-object bpf/src/lib.rs)
 # Zero-context patches keep nested diffs whitespace-clean; exact input-blob
 # checks above prevent them from applying to any unreviewed source state.
 if [ "$ACTUAL_BPF_LIB_BLOB" = "$ACTPLANE_BASE_BPF_LIB_BLOB" ]; then
-    for patch_file in $PATCH_FILES; do
+    for patch_file in \
+        "$PATCH_0001_FILE" \
+        "$PATCH_0002_FILE" \
+        "$PATCH_0003_FILE" \
+        "$PATCH_0004_FILE" \
+        "$PATCH_0005_FILE" \
+        "$PATCH_0006_FILE" \
+        "$PATCH_0007_FILE" \
+        "$PATCH_0008_FILE" \
+        "$PATCH_0009_FILE" \
+        "$PATCH_0010_FILE" \
+        "$PATCH_0011_FILE" \
+        "$PATCH_0012_FILE" \
+        "$PATCH_0013_FILE"; do
         git -C "$SOURCE_DIR" apply --unidiff-zero --check "$patch_file"
         git -C "$SOURCE_DIR" apply --unidiff-zero "$patch_file"
     done
