@@ -6,6 +6,7 @@
 
 use serde::Serialize;
 
+use super::memory_timestamp::{compare_created_at_descending, parse_created_at};
 use crate::audit::AuditEntry;
 use crate::error::{MemoryError, Result};
 use crate::service::MemoryService;
@@ -43,7 +44,7 @@ pub struct TimelineEntry {
 /// List historical session summaries from `facts/summary/` directory.
 pub fn memory_sessions(svc: &MemoryService, limit: usize) -> Result<String> {
     let summary_dir = svc.mount.root.join("facts").join("summary");
-    let mut sessions: Vec<SessionSummary> = Vec::new();
+    let mut sessions = Vec::new();
 
     if !summary_dir.exists() {
         return Ok("(no historical sessions found)".to_string());
@@ -79,19 +80,34 @@ pub fn memory_sessions(svc: &MemoryService, limit: usize) -> Result<String> {
         let tools_used = parse_list_from_body(&body, "tools:");
         let files_modified = parse_list_from_body(&body, "files:");
 
-        sessions.push(SessionSummary {
-            session_id,
-            created_at,
-            tool_calls,
-            tools_used,
-            files_modified,
-            description: body.chars().take(200).collect(),
-        });
+        sessions.push((
+            parse_created_at(&created_at),
+            path,
+            SessionSummary {
+                session_id,
+                created_at,
+                tool_calls,
+                tools_used,
+                files_modified,
+                description: body.chars().take(200).collect(),
+            },
+        ));
     }
 
-    // Sort by created_at descending
-    sessions.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    sessions.truncate(limit);
+    sessions.sort_by(
+        |(left_time, left_path, left), (right_time, right_path, right)| {
+            compare_created_at_descending(
+                (left_time, &left.created_at, &left.session_id),
+                (right_time, &right.created_at, &right.session_id),
+            )
+            .then_with(|| left_path.cmp(right_path))
+        },
+    );
+    let sessions: Vec<_> = sessions
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, summary)| summary)
+        .collect();
 
     if sessions.is_empty() {
         return Ok("(no historical sessions found)".to_string());

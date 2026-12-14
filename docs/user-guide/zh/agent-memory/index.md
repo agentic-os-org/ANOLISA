@@ -420,10 +420,15 @@ allow/deny 修复。所有在运行时读取授权的校验（采集与整合一
 `files: ["src/a,b.rs"]` 包含一个文件引用。每个单行 JSON 字符串中的逗号、引号和反斜线
 仍属于该条目。
 
-`recent_memories` 和 `memory_auto_created` 均按 `created_at` 所表示的实际时间排序。
-不带时区偏移的日期时间按 UTC 处理，
-日期和时间之间可用 `T` 或空格。只有日期的值按当天 UTC 零点处理，无法解析时间的条目排在有日期的条目之后。
-时间相同的条目按原始时间文本降序排列，文本相同时按路径升序排列。返回结果包含原始的 `created_at` 文本。
+`recent_memories`、`memory_auto_created` 和 `memory_sessions` 均按
+`created_at` 表示的实际时间从新到旧排列。未指定时区偏移的日期时间按 UTC 处理，
+日期和时间之间可用 `T` 或空格。只有日期的值按当天 UTC 零点处理。
+没有可用时间戳的条目排在最后。
+
+时间相同时，三个工具均按原始时间文本降序排列。若文本也相同，
+`recent_memories` 和 `memory_auto_created` 按源文件路径升序排列。
+`memory_sessions` 先按会话 ID 升序排列，会话 ID 相同时再按源文件路径升序排列。
+它在排序后才应用 `limit`。三个工具均返回原始的 `created_at` 文本。
 
 导入会先将换行等 ASCII 控制字符替换为空格，再存储 frontmatter。
 摘要排名反映这些规范化后的条目；AMA 导入往返不会保留控制字符。
