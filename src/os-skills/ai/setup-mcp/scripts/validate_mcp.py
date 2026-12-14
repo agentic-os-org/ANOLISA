@@ -18,7 +18,7 @@ FORBIDDEN_FIELDS = {"type", "transport", "disabled", "alwaysAllow", "scope"}
 
 
 def _backup_privately(src_path, dst_path):
-    """Copy ``src_path`` to ``dst_path`` via a private (0600) staging file and atomic replace."""
+    """Publish a private backup without replacing an existing directory entry."""
     dst_dir = os.path.dirname(os.path.abspath(dst_path)) or "."
     os.makedirs(dst_dir, exist_ok=True)
     staging = None
@@ -35,8 +35,9 @@ def _backup_privately(src_path, dst_path):
                 shutil.copyfileobj(src, dst)
                 dst.flush()
                 os.fsync(dst.fileno())
-        os.replace(staging, dst_path)
-        staging = None
+        # A hard link publishes the fully written inode atomically and fails if
+        # any entry (including a dangling symlink) already occupies the name.
+        os.link(staging, dst_path)
     finally:
         if fd is not None:
             try:
@@ -94,12 +95,18 @@ def merge(json_str, config_path):
         except json.JSONDecodeError as e:
             # Recoverable -- the caller can repair the JSON -- but the
             # rewrite still replaces it, so preserve the raw bytes privately
-            # (`0600` from creation) and atomically via `os.replace` so a
-            # pre-existing `.bak` symlink cannot be overwritten with secrets.
+            # (`0600` from creation) without replacing an existing backup.
             print(f"WARNING: Could not parse {config_path}: {e}", file=sys.stderr)
             backup = f"{config_path}.bak"
             try:
                 _backup_privately(config_path, backup)
+            except FileExistsError:
+                print(
+                    f"ERROR: Backup {backup} already exists; preserve or move it "
+                    "before retrying. Original config is unchanged.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
             except OSError as backup_error:
                 print(f"ERROR: Cannot back up {config_path}: {backup_error}", file=sys.stderr)
                 sys.exit(1)

@@ -41,9 +41,7 @@ MALFORMED_SECRET_CONFIG = (
     b'{"mcpServers": {"secret-srv": {"command": "npx", '
     b'"env": {"API_TOKEN": "sk-mcp-backup-secret"}}}, }'
 )
-VALID_MERGE_PAYLOAD = json.dumps(
-    {"mcpServers": {"fresh": {"command": "uvx"}}}
-)
+VALID_MERGE_PAYLOAD = json.dumps({"mcpServers": {"fresh": {"command": "uvx"}}})
 
 
 def _load_module():
@@ -79,6 +77,35 @@ def _can_create_symlinks(directory: Path) -> bool:
 
 
 class TestValidateMcpPrivateAtomicBackup(unittest.TestCase):
+    def test_new_backup_preserves_malformed_config_and_merge_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "mcp.json"
+            config.write_bytes(MALFORMED_SECRET_CONFIG)
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPT),
+                    VALID_MERGE_PAYLOAD,
+                    "--merge",
+                    str(config),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                (root / "mcp.json.bak").read_bytes(), MALFORMED_SECRET_CONFIG
+            )
+            self.assertIn(
+                "fresh", json.loads(config.read_text(encoding="utf-8"))["mcpServers"]
+            )
+            self.assertEqual(
+                sorted(p.name for p in root.iterdir()), ["mcp.json", "mcp.json.bak"]
+            )
+
     def test_malformed_backup_does_not_overwrite_symlink_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -93,21 +120,29 @@ class TestValidateMcpPrivateAtomicBackup(unittest.TestCase):
             backup.symlink_to(victim)
 
             res = subprocess.run(
-                [sys.executable, "-B", str(SCRIPT), VALID_MERGE_PAYLOAD, "--merge", str(config)],
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPT),
+                    VALID_MERGE_PAYLOAD,
+                    "--merge",
+                    str(config),
+                ],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
             )
-            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotEqual(res.returncode, 0, res.stderr)
+            self.assertIn("already exists", res.stderr)
+            self.assertEqual(config.read_bytes(), MALFORMED_SECRET_CONFIG)
             self.assertEqual(
                 victim.read_text(encoding="utf-8"),
                 "do-not-overwrite",
-                "backup must replace the .bak symlink atomically without overwriting its target",
+                "backup must preserve the symlink target",
             )
-            self.assertFalse(backup.is_symlink())
-            self.assertEqual(backup.read_bytes(), MALFORMED_SECRET_CONFIG)
+            self.assertTrue(backup.is_symlink())
 
-    def test_failed_backup_replace_leaves_existing_backup_and_no_staging_files(
+    def test_failed_backup_publish_leaves_config_and_no_staging_files(
         self,
     ) -> None:
         module = _load_module()
@@ -116,11 +151,8 @@ class TestValidateMcpPrivateAtomicBackup(unittest.TestCase):
             config = root / "mcp.json"
             config.write_bytes(MALFORMED_SECRET_CONFIG)
             backup = root / "mcp.json.bak"
-            backup.write_bytes(b"prior-backup")
 
-            with mock.patch.object(
-                module.os, "replace", side_effect=OSError("disk full")
-            ):
+            with mock.patch.object(module.os, "link", side_effect=OSError("disk full")):
                 stderr = io.StringIO()
                 with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
                     with self.assertRaises(SystemExit) as raised:
@@ -128,11 +160,60 @@ class TestValidateMcpPrivateAtomicBackup(unittest.TestCase):
 
             self.assertEqual(raised.exception.code, 1)
             self.assertIn("ERROR: Cannot back up", stderr.getvalue())
-            self.assertEqual(backup.read_bytes(), b"prior-backup")
+            self.assertFalse(backup.exists())
+            self.assertEqual(config.read_bytes(), MALFORMED_SECRET_CONFIG)
+            self.assertEqual([p.name for p in root.iterdir()], ["mcp.json"])
+
+    def test_existing_backup_preserves_both_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "mcp.json"
+            config.write_bytes(MALFORMED_SECRET_CONFIG)
+            backup = root / "mcp.json.bak"
+            backup.write_bytes(b"earlier backup")
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPT),
+                    VALID_MERGE_PAYLOAD,
+                    "--merge",
+                    str(config),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("already exists", res.stderr)
+            self.assertEqual(config.read_bytes(), MALFORMED_SECRET_CONFIG)
+            self.assertEqual(backup.read_bytes(), b"earlier backup")
+            self.assertEqual(
+                sorted(p.name for p in root.iterdir()), ["mcp.json", "mcp.json.bak"]
+            )
+
+    def test_backup_created_during_publish_is_not_overwritten(self) -> None:
+        module = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "mcp.json"
+            config.write_bytes(MALFORMED_SECRET_CONFIG)
+            backup = root / "mcp.json.bak"
+            real_link = os.link
+
+            def concurrent_link(src, dst):
+                backup.write_bytes(b"concurrent backup")
+                return real_link(src, dst)
+
+            with mock.patch.object(module.os, "link", side_effect=concurrent_link):
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as raised:
+                        module.merge(VALID_MERGE_PAYLOAD, str(config))
+            self.assertEqual(raised.exception.code, 1)
+            self.assertEqual(backup.read_bytes(), b"concurrent backup")
             self.assertEqual(config.read_bytes(), MALFORMED_SECRET_CONFIG)
             self.assertEqual(
-                sorted(p.name for p in root.iterdir()),
-                ["mcp.json", "mcp.json.bak"],
+                sorted(p.name for p in root.iterdir()), ["mcp.json", "mcp.json.bak"]
             )
 
     @unittest.skipUnless(os.name == "posix", "POSIX file modes are required")
