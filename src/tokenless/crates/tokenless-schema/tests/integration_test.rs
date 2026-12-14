@@ -94,6 +94,76 @@ fn nested_titles_and_examples_are_removed() {
 }
 
 #[test]
+fn declaration_examples_follow_the_drop_policy_across_shapes() {
+    let input = json!({
+        "function": {
+            "name": "openai",
+            "examples": ["wrapper example"],
+            "parameters": {
+                "type": "object",
+                "examples": ["parameter example"]
+            }
+        }
+    });
+    let gemini = json!({
+        "functionDeclarations": [{
+            "name": "gemini",
+            "examples": ["wrapper example"],
+            "parametersJsonSchema": {
+                "type": "object",
+                "examples": ["parameter example"]
+            }
+        }]
+    });
+    let bare = json!({
+        "name": "bare",
+        "examples": ["declaration example"],
+        "parameters": {
+            "type": "object",
+            "examples": ["parameter example"]
+        }
+    });
+
+    for compressed in [
+        SchemaCompressor::new().compress(&input),
+        SchemaCompressor::new().compress(&gemini),
+        SchemaCompressor::new().compress(&bare),
+    ] {
+        assert!(compressed.get("examples").is_none());
+        let declaration = compressed
+            .get("function")
+            .or_else(|| {
+                compressed
+                    .get("functionDeclarations")
+                    .and_then(|v| v.get(0))
+            })
+            .unwrap_or(&compressed);
+        assert!(declaration.get("examples").is_none());
+        assert!(
+            declaration
+                .get("parameters")
+                .or_else(|| declaration.get("parametersJsonSchema"))
+                .and_then(|params| params.get("examples"))
+                .is_none()
+        );
+    }
+
+    let keep_examples = SchemaCompressor::new().with_drop_examples(false);
+    let retained_openai = keep_examples.compress(&input);
+    assert_eq!(
+        retained_openai["function"]["examples"],
+        input["function"]["examples"]
+    );
+    let retained_gemini = keep_examples.compress(&gemini);
+    assert_eq!(
+        retained_gemini["functionDeclarations"][0]["examples"],
+        gemini["functionDeclarations"][0]["examples"]
+    );
+    let retained_bare = keep_examples.compress(&bare);
+    assert_eq!(retained_bare["examples"], bare["examples"]);
+}
+
+#[test]
 fn long_descriptions_are_bounded() {
     let schema = json!({
         "function": {

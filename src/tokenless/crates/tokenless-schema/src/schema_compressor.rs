@@ -363,6 +363,13 @@ impl SchemaCompressor {
             obj.remove("title");
         }
 
+        // Keep function wrappers consistent with bare declarations: examples
+        // are schema metadata and follow the same drop policy at every
+        // declaration level.
+        if self.drop_examples {
+            obj.remove("examples");
+        }
+
         // Compress the parameter schema. Gemini SDK stores it under
         // `parametersJsonSchema` (copilot-shell's DeclarativeTool path); the
         // legacy `parameters` field uses the Gemini Schema object format.
