@@ -89,6 +89,21 @@ class BatchExecutionTests(unittest.TestCase):
                     subprocess.CompletedProcess([], 0, stdout=json.dumps(value), stderr="")
                 )
 
+    def test_analyzer_decoder_limits_only_fail_one_session(self) -> None:
+        for error in (ValueError("integer digit limit"), RecursionError("nesting limit")):
+            with self.subTest(error=type(error).__name__):
+                loads = json.loads
+
+                def decode(text, *args, **kwargs):
+                    if text == '{"fixture":true}':
+                        raise error
+                    return loads(text, *args, **kwargs)
+
+                with patch.object(batch_analyze.json, "loads", side_effect=decode):
+                    self.assert_first_failed(
+                        subprocess.CompletedProcess([], 0, stdout='{"fixture":true}', stderr="")
+                    )
+
     def test_invalid_json_keeps_the_existing_continue_behavior(self) -> None:
         self.assert_first_failed(subprocess.CompletedProcess([], 0, stdout="{", stderr=""))
 
