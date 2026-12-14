@@ -3,35 +3,91 @@
 
 import argparse
 import json
+import os
+import stat
+import tempfile
 from pathlib import Path
 from typing import List
 
 from release_catalog import read_catalog
 
 
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Write UTF-8 text atomically using a temp file in the target directory."""
+    mode = 0o644
+    try:
+        st = path.lstat()
+        if stat.S_ISREG(st.st_mode):
+            mode = stat.S_IMODE(st.st_mode)
+    except OSError:
+        pass
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    closed = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            closed = True
+            handle.write(text)
+        os.chmod(temp_name, mode)
+        os.replace(temp_name, str(path))
+    except BaseException:
+        if not closed:
+            os.close(fd)
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+
+
 def sync_manifests(source: Path, *, write: bool) -> List[Path]:
     """Return manifests whose Skill lists differ from the release catalog."""
     released = read_catalog(source)
     categories = {path.parent for path in released}
-    categories.update(
-        path.parent.relative_to(source) for path in source.glob("*/cosh-extension.json")
-    )
+    for entry in sorted(source.iterdir()):
+        manifest_path = entry / "cosh-extension.json"
+        if entry.is_symlink():
+            if entry.is_dir() and (
+                manifest_path.exists() or manifest_path.is_symlink()
+            ):
+                raise ValueError(
+                    f"COSH manifest category must not be a symlink: {entry.name}"
+                )
+            continue
+        if entry.is_dir() and (manifest_path.exists() or manifest_path.is_symlink()):
+            categories.add(entry.relative_to(source))
     expected = {Path("."): [path.as_posix() for path in released]}
     for category in sorted(categories):
         expected[category] = [path.name for path in released if path.parent == category]
 
     changed = []
+    updates = []
     for directory, skills in expected.items():
-        path = source / directory / "cosh-extension.json"
+        category_dir = source / directory
+        if directory != Path(".") and category_dir.is_symlink():
+            raise ValueError(
+                f"COSH manifest category must not be a symlink: {directory.as_posix()}"
+            )
+        path = category_dir / "cosh-extension.json"
+        if path.is_symlink():
+            raise ValueError(
+                f"COSH manifest must not be a symlink: {path.relative_to(source).as_posix()}"
+            )
         manifest = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError(
+                f"COSH manifest must be a JSON object: {path.relative_to(source).as_posix()}"
+            )
         if manifest.get("skills") != skills:
             changed.append(path)
             if write:
                 manifest["skills"] = skills
-                path.write_text(
-                    json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8",
+                updates.append(
+                    (path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
                 )
+    for path, content in updates:
+        _write_text_atomic(path, content)
     return changed
 
 
