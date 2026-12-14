@@ -2179,8 +2179,7 @@ else
   assert_file "and keeps the receipt" "$(receipt_of hermes-refuses)"
 fi
 
-# Claude Code with no jq: "cannot verify" is not "verified", so the script falls
-# back to a literal search for the names it wrote itself.
+# The CLI can refuse even when no literal marketplace name appears in JSON.
 run_script "$INSTALL_SH" claude-nojq "TOKENLESS_VERSION=$FAKE_VERSION"
 S34_ADAPTERS="$TEST_DIR/claude-nojq/home/.local/share/anolisa/adapters/tokenless"
 # The npm stub already creates a stub claude-code directory, and `cp -R src dst`
@@ -2191,14 +2190,14 @@ cp -R "$TOKENLESS_ROOT/adapters/tokenless/claude-code" "$S34_ADAPTERS/claude-cod
 assert_file "the real claude-code adapter is in the tree" \
   "$S34_ADAPTERS/claude-code/scripts/uninstall.sh"
 mkdir -p "$TEST_DIR/claude-nojq/home/.claude"
-printf '{"enabledPlugins":{"tokenless@anolisa-tokenless":true},"extraKnownMarketplaces":{"anolisa-tokenless":{"x":1}}}\n' \
+printf '%s\n' '{"enabledPlugins":{"tokenless@anolisa\u002dtokenless":true}}' \
   > "$TEST_DIR/claude-nojq/home/.claude/settings.json"
 RUN_WITHOUT="jq"
 run_script "$UNINSTALL_SH" claude-nojq "CLAUDE_STUB_REFUSE=1"
 RUN_WITHOUT=""
 assert_eq "uninstall exits non-zero when claude refuses and jq is missing" "$RUN_STATUS" "1"
-assert_contains "verifies without jq by matching the names it wrote" "$RUN_OUTPUT" \
-  "jq unavailable, matched literally"
+assert_contains "verifies an escaped plugin key without jq" "$RUN_OUTPUT" \
+  "tokenless@anolisa-tokenless is still in .enabledPlugins"
 assert_file "keeps the adapter resources for the retry" \
   "$S34_ADAPTERS/claude-code/scripts/uninstall.sh"
 assert_file "keeps the receipt so the retry can find them" "$(receipt_of claude-nojq)"
@@ -2985,6 +2984,38 @@ assert_eq "settings.json was left exactly as it was" \
 assert_file "keeps the claude-code adapter resources" \
   "$S52_ADAPTERS/claude-code/scripts/uninstall.sh"
 assert_file "keeps the receipt for the retry" "$(receipt_of lifecycle-post)"
+
+# An escaped marketplace key must also protect the cache without a CLI.
+printf '%s\n' '{"extraKnownMarketplaces":{"anolisa\u002dtokenless":{}}}' \
+  > "$S52_HOME/.claude/settings.json"
+RUN_WITHOUT="jq"
+run_script "$UNINSTALL_SH" lifecycle-post \
+  "HERMES_BIN=$S52_ABSENT" "CLAUDE_BIN=$S52_ABSENT"
+RUN_WITHOUT=""
+assert_eq "escaped marketplace prevents manual removal" "$RUN_STATUS" "1"
+assert_contains "reports the decoded marketplace entry" "$RUN_OUTPUT" \
+  "anolisa-tokenless is still in .extraKnownMarketplaces"
+assert_file "escaped marketplace keeps its plugin cache" \
+  "$S52_HOME/.claude/plugins/cache/anolisa-tokenless/plugin.yaml"
+assert_file "escaped marketplace keeps the receipt" "$(receipt_of lifecycle-post)"
+
+# A permissive reader must not turn malformed settings into a clean uninstall.
+# Expand byte escapes at write time so a raw NUL reaches the file intact.
+for invalid in '{"theme":NaN}' '{"note":"\xff\xfe"}' '{"note":"\000"}' \
+    '{"note":"\037"}' '{"note":"\\ud800"}'; do
+  printf '%b\n' "$invalid" > "$S52_HOME/.claude/settings.json"
+  for RUN_WITHOUT in "" jq; do
+    run_script "$UNINSTALL_SH" lifecycle-post \
+      "HERMES_BIN=$S52_ABSENT" "CLAUDE_BIN=$S52_ABSENT"
+    assert_eq "invalid settings prevent manual removal" "$RUN_STATUS" "1"
+    assert_contains "reports malformed settings" "$RUN_OUTPUT" "could not be parsed"
+    assert_file "invalid settings keep the plugin cache" \
+      "$S52_HOME/.claude/plugins/cache/anolisa-tokenless/plugin.yaml"
+    assert_file "invalid settings keep the adapter" "$S52_ADAPTERS/claude-code/scripts/uninstall.sh"
+    assert_file "invalid settings keep the receipt" "$(receipt_of lifecycle-post)"
+  done
+done
+RUN_WITHOUT=""
 
 # (c) With nothing registered anywhere the same run finishes, and only then is the
 #     cache removed — the cleanup is a consequence of success, not a precondition
