@@ -86,6 +86,16 @@ class FreshnessTimestampTests(unittest.TestCase):
                 fresh, message = self.check_stamps(stamps)
                 self.assertIs(fresh, expected, message)
 
+    def test_extreme_utc_dates_still_reject_the_cache(self) -> None:
+        for stamp, reason in (
+            ("9999-12-31T23:59:59+00:00", "时间戳晚于当前时间"),
+            ("0001-01-01T00:00:00+00:00", "文档过期"),
+        ):
+            with self.subTest(stamp=stamp):
+                fresh, message = self.check_stamps([stamp])
+                self.assertIs(fresh, False)
+                self.assertIn(reason, message)
+
 
 if __name__ == "__main__":
     unittest.main()
