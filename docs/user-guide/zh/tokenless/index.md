@@ -587,6 +587,16 @@ token 数的输出保持原样；若没有可应用的 Gradle 布局编辑，带
 与恢复通道可用时仍可使用既有的 `retrievable` 通用进度缩减。除非宿主显式传入 `exit_code`（进入 Level E1 透传或经事实守卫的 Level E2 压缩），否则 `Tool Error` 继续保持原文；
 PreTool RTK 命令改写行为不变。
 
+### Cargo JSON 构建输出
+
+原生 Cargo 通过 `--message-format=json` 输出的 `compiler-artifact` 事件可在 PostTool 中共享重复的 `profile` 对象。无损 `build_log_reduction` 操作保留包 ID、构件路径、编译诊断和其他 Cargo 事件的原有顺序，无需 Stash 或恢复通道。
+
+压缩块从 `Cargo artifact profiles (1-based profile IDs): ` 开始，后面是包含 `rows` 和 `profiles` 的 JSON 字典。还原时删除头行，将接下来 `rows` 行内 `compiler-artifact` 事件的数字 `profile` 替换为 `profiles` 中相应的 JSON 对象字面量，编号从 1 开始。按原样复制该字面量，并保留其他字段及换行。
+
+识别时至少需要两条完整事件，其中至少一条构件记录的 `package_id` 必须是非空字符串。ID 中的 JSON 转义序列会原样保留。首条事件含有字节顺序标记时，整条事件连同标记按原样保留。块之间的诊断行和终端控制序列也保留原始字节。如果下游工具要求 `profile` 是对象，请先展开字典再传入事件。
+
+每个块最多包含 256 条完整记录和 64 KiB 输入。宿主须支持文本替换，且压缩块须同时减少字符数与估算 token 数。命令失败时，宿主还须提供 `exit_code`。
+
 ### CTest 测试输出
 
 已识别的成功原生 CTest 输出会通过现有 PostTool 内容路由压紧连续的非失败测试进度段，沿用

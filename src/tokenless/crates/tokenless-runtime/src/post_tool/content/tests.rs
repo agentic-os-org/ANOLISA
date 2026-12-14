@@ -98,6 +98,21 @@ fn maven_examples_do_not_override_the_enclosing_document() {
 }
 
 #[test]
+fn cargo_jsonl_artifacts_are_distinguished_from_json_documents() {
+    let artifact = concat!(
+        r#"{"reason":"compiler-artifact","package_id":"cargo-demo","profile":{},"filenames":["target/demo"]}"#,
+        "\n"
+    );
+    let finished = "{\"reason\":\"build-finished\",\"success\":true}\n";
+    assert_eq!(detect(artifact), ContentType::Json);
+    assert_eq!(
+        detect(&format!("{artifact}{finished}")),
+        ContentType::BuildLog
+    );
+    assert_eq!(detect(&finished.repeat(3)), ContentType::Json);
+}
+
+#[test]
 fn detects_json() {
     assert_eq!(
         detect(r#"[{"id": 1, "state": "open"}, {"id": 2, "state": "closed"}]"#),
