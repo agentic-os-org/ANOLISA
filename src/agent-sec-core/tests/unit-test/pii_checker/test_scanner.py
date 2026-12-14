@@ -690,3 +690,21 @@ def test_model_input_source_preserves_detection_and_masks_evidence() -> None:
     assert "api_key" in _types(result)
     assert secret not in str(result)
     assert "redacted_text" not in result
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "accessKeySecret=short123",
+        "access_key_secret=short123",
+        "ACCESS_KEY_SECRET=short123",
+        "access-key-secret=short123",
+    ],
+)
+def test_access_key_secret_short_value_spellings_are_consistent(text: str) -> None:
+    # The length exemption and the type detection must normalize the field
+    # name the same way; otherwise the same secret is detected or dropped
+    # purely based on its spelling.
+    result = _scan(text, source="tool_output", redact_output=True)
+    assert result["verdict"] == "deny", f"{text}: {result}"
+    assert "aliyun_access_key_secret" in _types(result), f"{text}: {result}"

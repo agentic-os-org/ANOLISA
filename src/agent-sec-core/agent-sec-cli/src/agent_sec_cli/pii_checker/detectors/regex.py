@@ -457,10 +457,13 @@ class RegexPiiDetector:
             evidence_value = match.group("quoted_value")
             if value is None:
                 continue
-            if len(value) < 12 and not field_name.lower().startswith("accesskey"):
-                continue
             normalized_name = field_name.lower().replace("-", "_")
             compact_name = normalized_name.replace("_", "")
+            # Use the same normalized name as the type detection below so
+            # access_key_secret / access-key-secret get the same short-value
+            # exemption as camelCase accessKeySecret.
+            if len(value) < 12 and not compact_name.startswith("accesskey"):
+                continue
             if compact_name == "accesskeysecret":
                 pii_type = "aliyun_access_key_secret"
             elif compact_name in {"apikey", "api_key"}:
