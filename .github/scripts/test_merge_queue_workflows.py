@@ -1,7 +1,8 @@
-"""Execute merge-group change detection against real merge commits."""
+"""Exercise merge-group routing and the required component check."""
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -67,16 +68,21 @@ class MergeQueueWorkflowTests(unittest.TestCase):
         head = git(root, "rev-parse", "HEAD")
         return base, head
 
-    def make_merge_series(self, root: Path) -> tuple[str, str]:
-        base, _ = self.make_merge(root, "src/agentsight/core.txt")
-        git(root, "checkout", "-qb", "documentation")
-        target = root / "docs/unrelated.txt"
+    def make_merge_series(
+        self,
+        root: Path,
+        first: str = "src/agentsight/core.txt",
+        second: str = "docs/unrelated.txt",
+    ) -> tuple[str, str]:
+        base, _ = self.make_merge(root, first)
+        git(root, "checkout", "-qb", "second")
+        target = root / second
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("documentation only\n")
-        git(root, "add", "docs/unrelated.txt")
-        git(root, "commit", "-qm", "documentation")
+        target.write_text("second change\n")
+        git(root, "add", second)
+        git(root, "commit", "-qm", "second change")
         git(root, "checkout", "-q", "main")
-        git(root, "merge", "--no-ff", "--no-edit", "documentation")
+        git(root, "merge", "--no-ff", "--no-edit", "second")
         return base, git(root, "rev-parse", "HEAD")
 
     def run_runner(self, repo: Path, base: str, head: str, checkout: str) -> str:
@@ -131,6 +137,107 @@ class MergeQueueWorkflowTests(unittest.TestCase):
             "fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}",
             detection.split("  check-component-versions:\n", 1)[0],
         )
+
+    def test_required_check_depends_on_all_component_workflow_jobs(self) -> None:
+        workflow = COMPONENTS_WORKFLOW.read_text().split("\njobs:\n", 1)[1]
+        jobs = set(re.findall(r"^  ([\w-]+):$", workflow, re.MULTILINE))
+        gate = workflow.split("  components-required:\n", 1)[1]
+        gate = gate.split("    steps:", 1)[0]
+        self.assertIn("    name: Components / Required\n", gate)
+        self.assertIn("    if: always()\n", gate)
+        dependencies = set(re.findall(r"^      - ([\w-]+)$", gate, re.MULTILINE))
+        self.assertEqual(dependencies, jobs - {"components-required"})
+
+    def run_gate(
+        self, repo: Path, routes: dict[str, str], results: dict[str, str]
+    ) -> tuple[int, str]:
+        workflow = COMPONENTS_WORKFLOW.read_text()
+        gate = workflow.split("  components-required:\n", 1)[1]
+        run = gate.split("        run: |\n", 1)[1]
+        script = textwrap.dedent(re.split(r"\n {0,9}\S", run, maxsplit=1)[0])
+        jobs = {
+            "detect-changes": {"result": "success", "outputs": routes},
+            "check-component-versions": {"result": "success"},
+            "check-build-runtime-deps": {"result": "success"},
+        }
+        for path in COMPONENTS_WORKFLOW.parent.glob("ci-*.yaml"):
+            jobs[path.stem.removeprefix("ci-")] = {"result": "skipped"}
+        for job, result in results.items():
+            jobs[job]["result"] = result
+
+        summary = repo / "gate-summary"
+        summary.write_text("")
+        result = subprocess.run(
+            ["python3", "-c", script],
+            cwd=repo,
+            env={
+                **os.environ,
+                "NEEDS_JSON": json.dumps(jobs),
+                "GITHUB_STEP_SUMMARY": str(summary),
+            },
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.stderr, "")
+        return result.returncode, summary.read_text()
+
+    def test_required_check_allows_only_unselected_skips(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            base, head = self.make_merge(repo, "src/tokenless/example.rs")
+            outputs = self.run_components(repo, base, head, event="pull_request")
+            routes = dict(line.split("=", 1) for line in outputs.splitlines())
+            code, summary = self.run_gate(repo, routes, {"tokenless": "success"})
+            self.assertEqual(code, 0, summary)
+            self.assertIn("| anolisa | false | skipped |", summary)
+            for result in ("skipped", "cancelled", "failure"):
+                with self.subTest(result=result):
+                    code, summary = self.run_gate(repo, routes, {"tokenless": result})
+                    self.assertEqual(code, 1)
+                    self.assertIn(f"tokenless reported {result}", summary)
+
+    def test_gate_rejects_failed_shared_checks_and_invalid_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            base, head = self.make_merge(repo, "docs/unrelated.txt")
+            outputs = self.run_components(repo, base, head)
+            routes = dict(line.split("=", 1) for line in outputs.splitlines())
+            code, summary = self.run_gate(repo, routes, {})
+            self.assertEqual(code, 0, summary)
+            for job in (
+                "detect-changes",
+                "check-component-versions",
+                "check-build-runtime-deps",
+            ):
+                with self.subTest(job=job):
+                    code, summary = self.run_gate(repo, routes, {job: "failure"})
+                    self.assertEqual(code, 1)
+                    self.assertIn(f"{job} reported failure", summary)
+            del routes["agent_sec_core"]
+            code, summary = self.run_gate(repo, routes, {})
+            self.assertEqual(code, 1)
+            self.assertIn("sec-core has a missing or invalid routing output", summary)
+            routes["agent_sec_core"] = "unknown"
+            code, summary = self.run_gate(repo, routes, {"sec-core": "success"})
+            self.assertEqual(code, 1)
+            self.assertIn("sec-core has a missing or invalid routing output", summary)
+
+    def test_merge_group_rejects_anolisa_build_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            base, head = self.make_merge_series(
+                repo, "distribution/anolisa/doctor.rs", "src/tokenless/example.rs"
+            )
+            outputs = self.run_components(repo, base, head)
+            routes = dict(line.split("=", 1) for line in outputs.splitlines())
+            results = {"tokenless": "success", "anolisa": "failure"}
+            code, summary = self.run_gate(repo, routes, results)
+            self.assertEqual(code, 1)
+            self.assertIn("anolisa reported failure (selected=true)", summary)
+            results["anolisa"] = "success"
+            code, summary = self.run_gate(repo, routes, results)
+            self.assertEqual(code, 0, summary)
 
     def test_shallow_pr_checkout_preserves_component_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

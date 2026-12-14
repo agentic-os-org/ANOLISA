@@ -411,3 +411,58 @@ jobs:
     needs: detect-changes
     if: needs.detect-changes.outputs.omarchy == 'true'
     uses: ./.github/workflows/ci-omarchy.yaml
+
+  components-required:
+    name: Components / Required
+    if: always()
+    runs-on: anolisa-k8s-general-ci-x64
+    needs:
+      - detect-changes
+      - check-component-versions
+      - check-build-runtime-deps
+      - sec-core
+      - agentsight
+      - copilot-shell
+      - tokenless
+      - ws-ckpt
+      - agent-memory
+      - anolisa
+      - skillfs
+      - cosh-ng
+      - ktuner
+      - omarchy
+    steps:
+      - name: Verify selected component checks
+        shell: python3 {0}
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          import json
+          import os
+
+          jobs = json.loads(os.environ["NEEDS_JSON"])
+          routes = jobs["detect-changes"].get("outputs", {})
+          shared = {"detect-changes", "check-component-versions", "check-build-runtime-deps"}
+          errors = []
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print("## Component checks\n", file=summary)
+              print("| Job | Selected | Result |", file=summary)
+              print("| --- | --- | --- |", file=summary)
+              for job, details in jobs.items():
+                  key = "agent_sec_core" if job == "sec-core" else job.replace("-", "_")
+                  selected = "true" if job in shared else routes.get(key)
+                  result = details["result"]
+                  print(f"| {job} | {selected or 'missing'} | {result} |", file=summary)
+                  if selected == "false" and result == "skipped":
+                      continue
+                  if selected not in ("true", "false"):
+                      errors.append(f"{job} has a missing or invalid routing output ({key})")
+                  elif result != "success":
+                      errors.append(f"{job} reported {result} (selected={selected})")
+
+              for error in errors:
+                  print(f"::error::{error}")
+                  print(f"\n- {error}", file=summary)
+
+          if errors:
+              raise SystemExit(1)
