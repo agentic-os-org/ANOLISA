@@ -47,6 +47,17 @@ SYSTEM_TAG_PAIRS = (
 )
 
 
+def non_negative_int(value: str) -> int:
+    """Parse a CLI count or threshold without accepting Python slice semantics."""
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be an integer") from error
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be non-negative")
+    return parsed
+
+
 def _message_text(message: object) -> str:
     """Flatten string, null and content-part ATIF messages like `de_message`."""
     if message is None:
@@ -167,8 +178,12 @@ def classify(m, max_agent_len):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("db", help="path to trajectories.db (opened read-only)")
-    ap.add_argument("--max-agent-len", type=int, default=DEFAULT_MAX_AGENT_LEN)
-    ap.add_argument("--samples", type=int, default=25, help="excluded rows to print")
+    ap.add_argument(
+        "--max-agent-len", type=non_negative_int, default=DEFAULT_MAX_AGENT_LEN
+    )
+    ap.add_argument(
+        "--samples", type=non_negative_int, default=25, help="excluded rows to print"
+    )
     args = ap.parse_args()
 
     buckets = Counter()
