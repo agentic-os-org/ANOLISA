@@ -504,6 +504,18 @@ class TestBinaryFallbackPaths(unittest.TestCase):
 
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
+class TestSkillFrontmatter(unittest.TestCase):
+    def test_optional_utf8_bom(self) -> None:
+        detect = TestBinaryFallbackPaths._hook_utils().is_skill_file
+        for bom in ("", "\ufeff"):
+            for field in ("name", "description"):
+                with self.subTest(bom=bom, field=field):
+                    self.assertTrue(detect(f"{bom}---\r\n{field}: demo\r\n---\r\nBody"))
+            self.assertFalse(detect(f"{bom}plain text\nname: demo"))
+            self.assertFalse(detect(f"{bom}---\ntitle: demo\n---"))
+
+
+@unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
 class TestRetrieveCommandClassifier(unittest.TestCase):
     @staticmethod
     def _classify(tool_name: str, command: object) -> bool:
