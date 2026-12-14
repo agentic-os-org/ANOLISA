@@ -277,8 +277,10 @@ Local rendering and original recovery have been verified on finite samples.
 The same switch also covers HTML carried inside JSON results, such as an API record
 whose `content` or `body` field holds rich text or an UI card. Field names play no part:
 a string value is considered when it is at least 256 characters long, starts with a
-supported HTML5 or SVG tag, a comment, or `<!doctype html`, and ends with `>`. Results
-from printed local files (`file_read`) keep their HTML verbatim, as above. A text
+supported HTML5 or SVG tag, a comment, or `<!doctype html`, and ends with `>`.
+The doctype name must end at `>` or ASCII whitespace, including form feed.
+For example, `<!doctype html5>` leaves the field untouched by HTML extraction.
+Results from printed local files (`file_read`) keep their HTML verbatim, as above. A text
 replacement slot is not required, because the result stays JSON. An available Stash and
 a supported recovery method are required.
 
