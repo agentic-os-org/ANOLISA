@@ -79,7 +79,9 @@ class TestReportCsvNewlines(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def run_cli(self, script_name: str, *arguments: str) -> subprocess.CompletedProcess[bytes]:
+    def run_cli(
+        self, script_name: str, *arguments: str, expected_returncode: int = 0
+    ) -> subprocess.CompletedProcess[bytes]:
         env = os.environ.copy()
         env.update(
             {
@@ -100,7 +102,7 @@ class TestReportCsvNewlines(unittest.TestCase):
         )
         self.assertEqual(
             result.returncode,
-            0,
+            expected_returncode,
             (result.stdout + result.stderr).decode("utf-8", errors="replace"),
         )
         return result
@@ -145,15 +147,30 @@ class TestReportCsvNewlines(unittest.TestCase):
             str(self.trace_dir),
             "--output-dir",
             str(self.output_base),
-            "--judge-api-key",
-            "unused-cached-reports",
-            "--judge-base-url",
-            "http://127.0.0.1:1/v1",
-            "--judge-model",
-            "unused-cached-reports",
         )
         self.assertIn(b"existing reports, skipping generation", result.stderr)
         return result
+
+    def test_analyze_validates_judge_config_when_traces_exist(self) -> None:
+        (self.trace_dir / "T001_trial1.jsonl").write_text(
+            '{"type":"grading_result","task_score":0,"passed":false}',
+            encoding="utf-8",
+        )
+        arguments = (
+            "--trace-dir",
+            str(self.trace_dir),
+            "--output-dir",
+            str(self.output_base),
+        )
+        missing_key = self.run_cli(
+            "analyze.py", *arguments, "--judge-model", "fixture", expected_returncode=1
+        )
+        self.assertIn(b"judge api_key not configured", missing_key.stderr)
+        missing_model = self.run_cli(
+            "analyze.py", *arguments, "--judge-api-key", "unused", expected_returncode=1
+        )
+        self.assertIn(b"judge model_id not configured", missing_model.stderr)
+        self.assertFalse(self.run_output.exists())
 
     def test_regrade_and_new_trials_refresh_only_the_current_run(self) -> None:
         other = self.output_base / "unrelated" / "reports"
@@ -283,10 +300,6 @@ class TestReportCsvNewlines(unittest.TestCase):
             str(self.trace_dir),
             "--output-dir",
             str(self.output_base),
-            "--judge-model",
-            "fixture",
-            "--judge-api-key",
-            "unused",
         )
         for destination in (summary, self.run_output / "summary.csv"):
             with destination.open(encoding="utf-8", newline="") as stream:

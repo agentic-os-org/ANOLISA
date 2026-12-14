@@ -2,65 +2,62 @@
 
 [中文版](../../../zh/aw/deployment/native-sdk.md)
 
-Use `@anolisa/aw-sdk` or the asynchronous `anolisa-aw-sdk` Python package when
-an application owns startup and needs shared AW policy and lifecycle management.
-Both core packages provide connection transport, `Instance`, `Task`, `Admission`,
+Use `@anolisa/aw-sdk` (Node.js 22+) or `anolisa-aw-sdk` (Python 3.11+) on Linux
+when an application owns startup and needs AW policy and lifecycle control.
+Both core packages provide transport, `Instance`, `Task`, `Admission`,
 `TaskScope`, Deployment Descriptor loading, cooperative control, and the
-framework-free language-level Source Runtime (`@anolisa/aw-sdk/sources` and
-`aw_sdk.sources`). Framework-specific integrations ship as separate optional
-adapter packages (`@anolisa/aw-sdk-qoder`, `@anolisa/aw-sdk-pi`, `@anolisa/aw-sdk-deepseek-harness`, `@anolisa/aw-sdk-openclaw`,
-`anolisa-aw-sdk-qwenpaw`, and `anolisa-aw-sdk-claude`) rather than being bundled
-into the core packages. Linux is required; the Node packages need Node.js 22+.
-Install AW and Providers separately. These source-built candidate packages await
-publication through the AW release process.
+framework-free Source Runtime (`@anolisa/aw-sdk/sources` and `aw_sdk.sources`).
+Install AW and Providers separately; these candidate packages do not upgrade AW.
 
-Build AW from the same candidate revision as the language package. Existing
-releases without `aw-sdk/v1` reject connection; cooperative control additionally
-requires `aw-sdk-control/v1`. These source-built packages do not upgrade AW.
+> [!IMPORTANT]
+> Build AW from the same candidate revision as the language packages. Earlier AW
+> releases without `aw-sdk/v1` reject connections, and cooperative control also
+> requires `aw-sdk-control/v1`.
 
-The core npm package also ships two explicit CLI-gateway subpaths,
+The core npm package also includes two explicit CLI-gateway subpaths:
 `./codex-gateway` and `./codex-worker`. They use the Node standard library and
-a Python standard-library lifecycle shim to communicate with the installed
-Codex CLI. Importing the SDK root loads neither subpath. Both fit in the
-eight-package distribution.
+a Python standard-library lifecycle shim to drive the installed Codex CLI.
+Importing the SDK root loads neither subpath.
 
-## Package layout (7 candidate packages)
+## Package layout (8 candidate packages)
 
-The candidate build produces 2 framework-free core packages and 5 optional framework adapter packages
-(3 Python wheels and 4 npm tarballs). Obtain the core and dual-language SDK
-packages from your applicable distribution channel (such as OS packages when
-available, published release/CI archives, or a
-[source build](../../../../../contribute/en/aw/building.md)), and verify artifact
-integrity following the [installation guide](../../../../user-guide/en/aw/installation.md#get-a-package).
-Each adapter package pins the matching core package version and is installed
-only when your application uses that framework:
+<a id="package-layout-7-candidate-packages"></a>
+
+The candidate build produces 2 core packages and 6 optional framework adapter
+packages (3 Python wheels and 5 npm tarballs). Obtain them from your OS
+packages, release/CI archives, or a
+[source build](../../../../../contribute/en/aw/building.md), then verify
+artifact checksums as described in the
+[installation guide](../../../../user-guide/en/aw/installation.md#get-a-package).
+Each adapter package pins its matching core version. Install only the adapter
+that matches your framework.
 
 | Language | Package | Role | Primary import | Descriptor profile |
 | --- | --- | --- | --- | --- |
 | Python (`>=3.11`) | `anolisa-aw-sdk` (core) | Transport, `Instance`/`Task`/`Admission`/`TaskScope`, Descriptor loader, cooperative control, `LanguageSource` | `aw_sdk`, `aw_sdk.sources` | — (`adapter: sdk`) |
 | Python (`>=3.11`) | `anolisa-aw-sdk-claude` (optional) | Resident Claude Agent SDK worker | `aw_sdk_claude` (`ResidentClaude`) | `claude-resident-hooks` |
-| Python (`>=3.11`) | `anolisa-aw-sdk-qwenpaw` (optional) | QwenPaw native plugin & deferred after-only plugin | `aw_sdk_qwenpaw` (`QwenPawPlugin`, `AfterOnlyPlugin`) | `qwenpaw-installed-native-hooks` |
-| TypeScript / Node (`>=22.19`) | `@anolisa/aw-sdk-deepseek-harness` | [Cordis Bridge](../agents/deepseek-harness.md) | `createDeepSeekBridge` | `deepseek-cordis-hooks` |
+| Python (`>=3.11`) | `anolisa-aw-sdk-qwenpaw` (optional) | QwenPaw native plugin and deferred after-only plugin | `aw_sdk_qwenpaw` (`QwenPawPlugin`, `AfterOnlyPlugin`) | `qwenpaw-installed-native-hooks` |
 | TypeScript / Node (`>=22`) | `@anolisa/aw-sdk` (core) | Transport, `Instance`/`Task`/`Admission`/`TaskScope`, Descriptor loader, cooperative control, `LanguageSource` | `@anolisa/aw-sdk`, `@anolisa/aw-sdk/sources` | — (`adapter: sdk`) |
 | TypeScript / Node (`>=22`) | `@anolisa/aw-sdk-qoder` (optional) | Public-Hook Qoder Agent SDK bridge | `@anolisa/aw-sdk-qoder` (`createQoderBridge`) | `qoder-public-hooks` |
 | TypeScript / Node (`>=22.19`) | `@anolisa/aw-sdk-pi` (optional) | Resident Pi coding agent worker | `@anolisa/aw-sdk-pi` (`runPiWorker`) | `pi-worker-hooks` |
+| TypeScript / Node (`>=22.19`) | `@anolisa/aw-sdk-deepseek-harness` (optional) | [Cordis Bridge](../agents/deepseek-harness.md) | `createDeepSeekBridge` | `deepseek-cordis-hooks` |
+| TypeScript / Node (`>=24.16.0`) | `@anolisa/aw-sdk-openclaw` (optional) | [OpenClaw Gateway exec approval bridge](../agents/openclaw.md#single-use-approval-for-gateway-exec) | `installOpenClawExecApprovals`, `openClawApprovalPluginDirectory` | `openclaw-exec-approvals` |
 
-Choose your integration path:
+Choose your integration path from this table:
 
-- **Custom Python or Node.js Agent (zero Rust Adapter)**: Install only the core
-  package and instrument input/tool methods with `LanguageSource`
-  ([Framework-free integration](#framework-free-integration)).
-- **Resident framework application**: Install core + the matching optional
-  adapter package, compile startup hints with `aw config descriptor`, start the
-  application natively, and attach with `aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID`
-  ([Deployment Descriptor](#deployment-descriptor)).
+| Scenario | Packages | Workflow |
+| --- | --- | --- |
+| Custom Python or Node.js Agent (no Rust Adapter) | Core package only | Instrument input and tool methods with `LanguageSource` ([Framework-free integration](#framework-free-integration)). |
+| Existing MCP client without editing call sites | Core package only | Enable a builtin profile and launch with `aw run` or `aw instance setup` ([Builtin instrumentation profiles](#builtin-instrumentation-profiles)). |
+| Resident framework application | Core + matching adapter | Compile a Descriptor with `aw config descriptor`, start natively, and run `aw connect --sdk-pid` ([Deployment Descriptor](#deployment-descriptor)). |
 
-For an `aw/v1alpha2` policy, add `--write-config /absolute/aw-effective.json` to
-`aw config descriptor`. After admission succeeds, AW writes the exact expanded
-JSON as a new private file. Pass that file as the SDK's `configFile` /
-`config_file`; its bytes match `configuration_sha256`, including Provider private
-configuration required by registration. Keep it private and regenerate it with
-the descriptor. The Descriptor itself still omits Provider parameters.
+If your policy uses `aw/v1alpha2`, pass `--write-config /absolute/aw-effective.json`
+to `aw config descriptor`. After admission succeeds, AW writes the exact
+expanded JSON to a new private file. Pass that file as the SDK's `configFile` or
+`config_file` because its bytes match `configuration_sha256` and include
+Provider private settings needed for registration. Keep the file private and
+regenerate it whenever you regenerate the Descriptor. The Descriptor itself
+never contains Provider parameters.
 
 ```bash
 aw config descriptor --config /absolute/aw.yaml --agent pi \
@@ -70,15 +67,21 @@ aw config descriptor --config /absolute/aw.yaml --agent pi \
 
 ## Configuration-driven Qoder integration
 
-Install `@anolisa/aw-sdk` together with the optional `@anolisa/aw-sdk-qoder`
-adapter package. Use `createQoderBridge` (imported from `@anolisa/aw-sdk-qoder`
-or forwarded through `@anolisa/aw-sdk/qoder`) to retain the native Node entrypoint, daemon, authentication,
-model settings, permissions and Hook groups. The bridge reads the same owned
-`aw.yaml` used by deployment, installs public Qoder Hooks and publishes cooperative
-attachment support. A deployment-generated Descriptor lets initialization read
-validated wiring without starting a configuration-parser subprocess. Without
-`descriptorFile`, AW's offline `config show` parser reads YAML or JSON once through
-a bounded CLI invocation. Neither path starts AW or sec-core.
+Prerequisites before calling `createQoderBridge`:
+
+- Install `@anolisa/aw-sdk` and `@anolisa/aw-sdk-qoder`.
+- Set `spec.daemon.endpoint` or `spec.daemon.state_dir` in `aw.yaml` to an
+  explicit private absolute path. The bridge rejects configurations where both
+  values are `auto`.
+- If `aw.yaml` defines more than one `qoder-sdk` target, pass `target`
+  explicitly. A single target is selected automatically.
+- Choose `availability`. The bridge defaults to `native_fallback`, which
+  requires `required: false` on every enabled event for the target. If any
+  event is required, pass `availability: "required"` explicitly. Conflicting
+  settings fail initialization.
+
+1. Import `createQoderBridge` (from `@anolisa/aw-sdk-qoder` or the compatibility
+   forwarder `@anolisa/aw-sdk/qoder`) and wrap the native `query` function:
 
 ```javascript
 import { createQoderBridge } from "@anolisa/aw-sdk-qoder";
@@ -94,90 +97,111 @@ for await (const message of session) deliver(message);
 await aw.close();
 ```
 
-Set `spec.daemon.endpoint` or `spec.daemon.state_dir` to an explicit private
-absolute path; this bridge rejects configurations with both paths set to `auto`.
-A single `qoder-sdk` target is selected automatically; pass `target` when the
-configuration contains several. The bridge defaults to `availability: "native_fallback"`.
-This requires `required: false` on every applicable enabled event. Otherwise
-choose `availability: "required"` explicitly. Invalid configuration and conflicting
-availability settings fail installation.
-
-If the first callback cannot obtain a policy snapshot, AW denies that tool or
-configured input locally. Text without an input check can proceed. After admission,
-a disconnected Query keeps its own selectors. AW denies tools that need a blocking
-check or a result replacement and leaves unrelated calls alone. New Queries can
-acquire fresh routes after reconnection. With an explicit tool policy, a new
-route must fit the bridge's installed event, assurance and tool selectors.
-For example, adding post-tool compression to a before-only deployment requires
-closing the bridge and recreating it with the updated configuration and descriptor.
-Registration or Task admission reports `qoder_bridge_reinstall_required` when
-the new route exceeds those subscriptions. AW never replays the tool.
-
-The `qoder-public-hooks` profile supports configured input and tool-before
-observation and blocking, plus tool-after observation and `replace_result`.
-A replacement step uses `on_error: report` and runs last after the observation
-steps. All steps receive the original tool result. The adapter returns
-`hookSpecificOutput.updatedToolOutput` on `PostToolUse` for a supported text
-slot and preserves the rest of the tool result. If the Service confirms and
-audits a recoverable failure of the selected replacement Provider, AW returns
-a fixed error message in place of the entire result, including metadata. The
-tool has already run. The Query can use another tool without replaying it.
-A failed report-only observer leaves subsequent checks in place.
-If attachment fails after execution, the bridge also replaces an unchecked
-protected success result in full. AW cleanup errors leave native completion,
-cancellation and iterator errors intact.
-
-**Failure output limitation.** On `PostToolUseFailure`, an unavailable check
-returns `decision: "block"`. Worker 1.1.78 replaces a returned error result,
-but rethrows exceptions raised directly by the tool even after this callback.
-Sanitize exceptions in the tool itself. Avoid this public integration for tools
-that can throw sensitive text unless another verified boundary protects it.
-
-When no checks are configured for a tool phase, auxiliary observation can
-reach its size or callback count limit. AW records an audit gap and lets the
-tool continue after verifying its identity. An oversized callback outside
-all configured selectors can also continue when the Service verifies the
-correlation, checks any managed invocation and finds no existing event. Matching
-checks and transport frame limits still apply.
-
-After native application readiness, deployment prepares sec-core in the background
-and runs under the application user:
+2. To skip offline CLI YAML parsing (`aw config show`), pass a
+   deployment-compiled `descriptorFile`. Neither loading path starts AW or
+   `sec-core`.
+3. After the native application is ready and `sec-core` is prepared in the
+   background, attach under the application user:
 
 ```bash
 aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID --timeout-ms 10000
 ```
 
-With `daemon.startup: on_demand`, this command starts or reuses AW. The PID must
-belong to the Node application running the installed bridge. The bridge installs
-`SessionStart` and `UserPromptSubmit` only for their respective enabled events.
-With both events disabled, model inference can overlap attachment and the first
-`PreToolUse` fixes the Task policy. Required admission waits up to
-`attachTimeoutMs` (5000 ms by default). Optional admission can deny the tool immediately when its routes are unknown. An internal tool-before observation still correlates an
-after-only policy. Once admitted, each Query uses one Scope.
+4. Verify that `aw connect` prints `completed`. With `daemon.startup: on_demand`,
+   the command starts or reuses AW for that Node PID.
 
-Current `qoder-public-hooks` deployment descriptors include the optional
-`observe_session_start` hint when `session.start` is enabled for the target.
-The bridge reads older descriptors with the hint absent as disabled. Regenerate the descriptor when enabling
-`session.start`, and restart the bridge when changing either startup event.
+### Qoder bridge runtime rules
 
-`aw.query` accepts the original Query input and returns a proxy preserving native
-methods. Consumption completion, early iterator return and explicit `close()`
-close the native Query and its Scope. Application shutdown closes remaining
-Queries. Each Query's `cwd` and copied environment define its task context;
-`QODER_PERSONAL_ACCESS_TOKEN` stays with native authentication and is excluded from
-AW Hook environments. Other sensitive variables should be excluded through the
-bridge's `environment` option. Keep one AW integration per Query. This path uses
-public Hooks and adds no module patch or preload to the native SDK.
+- **Startup events**: The bridge installs `SessionStart` and `UserPromptSubmit`
+  only when `session.start` or `input.submit` is enabled. When both are
+  disabled, model inference can overlap attachment and the first `PreToolUse`
+  fixes the Task policy. Required admission waits up to `attachTimeoutMs`
+  (default 5000 ms). Optional admission can deny a tool immediately when its
+  routes are unknown. An after-only policy still uses an internal tool-before
+  observation for correlation.
+- **Descriptor hints**: Current `qoder-public-hooks` Descriptors include
+  `observe_session_start` when `session.start` is enabled. Older Descriptors
+  without that field behave as disabled. If you enable `session.start`,
+  regenerate the Descriptor and restart the bridge.
+- **Disconnection and policy scope**: If the first callback cannot obtain a
+  policy snapshot, AW denies that tool or configured input locally; plain text
+  without an input check can continue. After admission, a disconnected Query
+  keeps its selectors, denies tools that need blocking or replacement, and lets
+  unrelated calls continue. After reconnection, new Queries get fresh routes if
+  those routes fit the installed event, assurance, and tool selectors. If a new
+  route exceeds the installed subscriptions (for example, adding post-tool
+  compression to a before-only deployment), AW reports
+  `qoder_bridge_reinstall_required`; close the bridge, update the configuration
+  and Descriptor, and recreate the bridge. AW never replays a tool.
+- **Effects and failure handling**: `qoder-public-hooks` supports configured
+  input and tool-before `observe`/`block`, plus tool-after `observe` and
+  `replace_result`. Replacement runs last with `on_error: report`; each step
+  sees the original callback result. The adapter returns
+  `hookSpecificOutput.updatedToolOutput` on `PostToolUse` for supported text
+  slots and preserves other result fields. On a protected success result, if the
+  Service audits a recoverable Provider failure, AW replaces the entire result
+  (including metadata) with a fixed error message; the tool has already run and
+  the Query can still call other tools. A failed report-only observer does not
+  stop later checks. If attachment fails after execution, the bridge replaces an
+  unchecked protected success result in full. AW cleanup errors do not mask
+  native completion, cancellation, or iterator errors.
+- **Failed Bash results**: SDK 1.0.56 / Worker 1.1.78 delivers foreground Bash
+  failure diagnostics through `PostToolUseFailure`. AW can replace diagnostics
+  starting with `Exit code N` (1–255) up to **10,000 UTF-16 code units**
+  (including the header) by returning `decision: "block"` with the reviewed text
+  in `reason`. The Worker prefixes `Error:`, preserves `is_error: true` and the
+  exit code in text, and replaces structured exit metadata with
+  `isHardFailure: true`. Unchanged failures keep their original metadata, and
+  application callbacks still receive the original error. For longer diagnostics,
+  the Worker sends a truncated prefix; AW records `incomplete_input` and skips
+  the replacement Provider call. With `tool_output_mask: best_effort`, a failed
+  check can still deliver sensitive original text. A resident Query with
+  `on_error: withhold_result` closes before delivery; an unavailable protected
+  check on the public bridge returns `block`. Because the Worker rethrows direct
+  tool exceptions after callbacks, sanitize them at source. Interrupts, PTYs,
+  and background output (including timeout-backgrounded commands) are outside
+  this boundary.
+- **Auxiliary observation limits**: When a tool phase has no configured checks
+  and auxiliary observation hits its size or callback limit, AW verifies call
+  identity, records an audit gap, and lets the tool continue. An oversized
+  callback outside all selectors can also continue once the Service verifies
+  correlation, checks managed invocation parameters, and confirms no existing
+  event holds the call. Matching checks and transport frame limits still apply.
+- **Query lifecycle and environment**: `aw.query` returns a proxy that keeps
+  native Query methods. Completing iteration, returning early, or calling
+  `close()` closes both the native Query and its Scope; `aw.close()` closes all
+  remaining Queries. Each Query uses its own `cwd` and copied environment. AW
+  excludes `QODER_PERSONAL_ACCESS_TOKEN` from Hook environments; exclude other
+  sensitive variables through the bridge's `environment` option. Use only one AW
+  integration per Query. This bridge uses public Hooks only, with no module
+  patch or preload.
 
 ## Pi worker integration
 
-Install `@anolisa/aw-sdk` together with the optional `@anolisa/aw-sdk-pi`
-adapter package on Node.js 22.19 or later (legacy `@anolisa/aw-sdk/pi` forwards
-to `@anolisa/aw-sdk-pi` when installed).
-Existing application modules export `createSession({ sdk, cwd, args, ...options })`
-and `runWorker({ args, createSession, closeSession, withSession })`. Keep native
-model setup, settings, tools and callbacks in the application factory. Use the
-supplied `createSession` and `session.prompt()` for protected work.
+Prerequisites:
+
+- Install `@anolisa/aw-sdk` and `@anolisa/aw-sdk-pi` on Node.js 22.19 or later
+  (legacy `@anolisa/aw-sdk/pi` forwards to `@anolisa/aw-sdk-pi` when installed).
+- Configure a Pi target in `aw.yaml` with an explicit daemon endpoint or state
+  directory.
+- Export `createSession({ sdk, cwd, args, ...options })` and
+  `runWorker({ args, createSession, closeSession, withSession })` from your
+  application module. Keep native model setup, settings, tools, and callbacks in
+  the factory, and run protected work through `createSession` and
+  `session.prompt()`.
+
+1. Compile the `pi-worker-hooks` Descriptor at deployment (omit `descriptorFile`
+   only if you want offline `aw config show` parsing):
+
+```bash
+aw config descriptor --config /absolute/aw.yaml --agent pi \
+  --profile pi-worker-hooks > /absolute/aw-pi.descriptor.json
+```
+
+2. Start the worker through `runPiWorker`. The process publishes its SDK
+   listener before entering the worker. Set `automatic: true` if restarted
+   workers should reconnect automatically without external PID tracking
+   (`automatic` defaults to `false`).
 
 ```javascript
 import { runPiWorker } from "@anolisa/aw-sdk-pi";
@@ -191,73 +215,72 @@ await runPiWorker({
 });
 ```
 
-Compile the descriptor with the `pi-worker-hooks` profile at deployment so the
-worker starts without `aw config show`; omit `descriptorFile` to use the offline
-parser. Configure a Pi target with an explicit daemon endpoint or state
-directory. The process publishes the SDK listener before entering the worker.
-Pass `automatic: true` when a restarted resident worker should automatically
-register and reconnect to the configured Service without external PID tracking
-(`automatic` defaults to `false`).
-Deployment attaches under the application's Linux user. AW is always required.
+3. Attach under the application's Linux user:
 
 ```bash
-aw config descriptor --config /absolute/aw.yaml --agent pi \
-  --profile pi-worker-hooks > /absolute/aw-pi.descriptor.json
 aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID --timeout-ms 10000
 ```
 
-Release support comes from the same Pi Adapter capability declaration that
-`aw run` uses; the SDK entry adds no version check of its own. Any installed
-Coding Agent and Agent Core release is accepted. The worker declares
-`withhold_result` only for an identical stable pair inside the verified
-0.84.2–1.5.2 range that also exposes the native event dispatch seam. Other
-releases keep the tool Hooks, and a configuration that needs strict result
-protection is rejected at registration rather than silently degraded. The SDK
-input and strict-output suites run on the pinned 0.84.2, 1.3.0 and 1.5.2 releases.
-For the result shapes that support partial PII masking, see the [Pi tool output guide](../agents/pi.md).
+4. Verify that `aw connect` returns `completed`.
 
-AW is required for session creation. `attachTimeoutMs` bounds the wait for Ready
-and defaults to 5000 ms. Each session uses one acknowledged Scope. The worker
-validates and installs the native hooks before acknowledging the Scope. Close
-the session to drain work and release its policy snapshot. Session Scopes reuse
-the managed resident Scope protocol, carried by an SDK Task that owns
-registration, acknowledgement, renewal and release. The existing
-`run(session, { args, createSession, closeSession })` factory is also supported
-with tool policies. Input submission requires `runWorker`; enabling it for a
-worker that started with tool-only configuration requires a restart.
+### Pi worker runtime rules
+
+- **Required availability**: AW is always required for session creation.
+  `attachTimeoutMs` defaults to 5000 ms. Each session uses one acknowledged
+  Scope carried by an SDK Task (registration, acknowledgement, renewal, and
+  release). Close each session to drain work and release its policy snapshot.
+- **Version coverage**: Release support follows the Pi Adapter capability
+  declaration used by `aw run`. Any installed Coding Agent and Agent Core
+  release is accepted. The worker declares `withhold_result` only for an
+  identical stable pair in the verified 0.84.2–1.5.2 range that exposes the
+  native event dispatch seam. Releases outside that range keep tool Hooks, and
+  registration rejects policies that require strict result withholding. Input
+  and strict-output suites run on pinned 0.84.2, 1.3.0, and 1.5.2 releases. See
+  the [Pi tool output guide](../agents/pi.md) for partial PII masking shapes.
+- **Input submission**: The legacy `run(session, { args, createSession, closeSession })`
+  factory supports tool policies only. Input submission requires `runWorker`. If
+  you enable `input.submit` on a worker that started with tool-only policy,
+  restart the worker.
 
 ## Shared admission boundary
 
-TypeScript and Python export `Admission` alongside `Instance` and `Task`.
-A Source installs its native callbacks first, then creates one Admission for each
-native request with the installed event set and copied workspace/environment.
-Call `prepare()` before the earliest protected input or first tool. The common
-SDK owns bounded Ready waiting, one Task, cancellation and close; the Source owns
-native capture, field mapping and adoption. Service, Host and executor retain
-policy admission and Provider execution.
+Both TypeScript and Python export `Admission` alongside `Instance` and `Task`.
 
-An installed `input.submit` route waits for preparation even with optional
-availability. Optional input may fall back only after its attachment deadline;
-explicit errors and cancellation still propagate. Required tool admission waits;
-optional tool-only admission fixes native fallback immediately when detached.
-Calling `close()` cancels pending admission, so stop/drain native work before
-releasing its Task. Sources must call `prepare()` at the appropriate boundary;
-the SDK does not infer model dispatch or tool execution from a PID.
+1. Install native callbacks in your Source first.
+2. Create one `Admission` per native request with the installed event set,
+   copied workspace, and copied environment.
+3. Call `prepare()` before the earliest protected input or first tool.
+4. Drain native work before calling `close()`, because `close()` cancels pending
+   admission and releases the Task.
 
-The Qoder bridge and configured [QwenPaw plugin](python-sdk.md#install-and-integrate)
-reuse this common lifecycle. Deployment Descriptors use the existing installed
-capability profiles. Automatic Source discovery and resolution remain planned.
+The core SDK owns bounded Ready waiting, one Task per request, cancellation, and
+close. The Source owns native capture, field mapping, and effect adoption; the
+SDK does not infer model dispatch or tool execution from a PID. Service, Host,
+and executor own policy admission and Provider execution.
 
-For a generic `adapter: sdk` target without builtins, pass
-`--profile application-hooks` to `aw config descriptor`. This selects the
-public `aw-hook-source/v1` application capability ceiling.
+| Configured route | `required` availability | `native_fallback` availability |
+| --- | --- | --- |
+| `input.submit` installed | Waits for Ready up to deadline; errors propagate. | Waits for Ready up to deadline; falls back only after timeout; errors and cancellation propagate. |
+| Tool-only routes | Waits for Ready up to deadline. | Fixes native fallback immediately when detached. |
+
+The Qoder bridge and configured
+[QwenPaw plugin](python-sdk.md#install-and-integrate) reuse this lifecycle. For
+a generic `adapter: sdk` target without builtins, run `aw config descriptor`
+with `--profile application-hooks` to select the public `aw-hook-source/v1`
+capability ceiling. Automatic Source discovery and resolution remain planned.
 
 ## Builtin instrumentation profiles
 
-Use a builtin profile to apply tool policy to an existing MCP client without editing
-its call sites. Install the AW core SDK in the application's environment and use the
-interpreter's normal startup path. Select the target matching your application in
-the `spec.agents` section of your AW configuration.
+Use a builtin profile to apply tool policy to an existing MCP client without
+editing its call sites. Install the AW core SDK in the application environment
+and keep your normal interpreter launch command.
+
+| Profile | Verified client | Protected method |
+| --- | --- | --- |
+| `mcp.client.python` | `mcp` 1.26.0, 1.29.1, 1.30.0, and 2.3.0 on CPython 3.11 | `mcp.client.session.ClientSession.call_tool` |
+| `mcp.client.ts` | `@modelcontextprotocol/sdk` 1.32.2, Node.js ESM | `Client.prototype.callTool` from `@modelcontextprotocol/sdk/client/index.js` |
+
+1. Declare the SDK target in `spec.agents` in `aw.yaml`:
 
 ```yaml
 spec:
@@ -272,79 +295,81 @@ spec:
       sdk: {profiles: [mcp.client.ts]}
 ```
 
-| Profile | Verified client | Protected method |
-| --- | --- | --- |
-| `mcp.client.python` | `mcp` 1.26.0, 1.29.1, 1.30.0, and 2.3.0 on CPython 3.11 | `mcp.client.session.ClientSession.call_tool` |
-| `mcp.client.ts` | `@modelcontextprotocol/sdk` 1.32.2, Node.js ESM | `Client.prototype.callTool` from `@modelcontextprotocol/sdk/client/index.js` |
+2. Choose managed launch or application-owned startup:
 
-AW checks the package version and the client method fingerprint before admitting
-the call. The Python fingerprint depends on the interpreter bytecode. The Node.js
-profile pins the ESM export. CommonJS loads a different implementation and fails
-fingerprint verification.
-
-Both SDKs accept calls that omit `arguments`. AW checks an omitted argument
-object as `{}` and leaves it omitted unless `tool.before` supplies a replacement.
-Python accepts positional and keyword arguments. The policy can also block the
-call before it reaches the server.
-
-Use `tool.after` with a result filter to replace the first content item's `text`
-in the returned MCP result. Additional items, structured content and metadata are
-outside the filter's scope. Choose `on_error: withhold_result` to withhold delivery
-when the filter fails after execution, including when the text is missing. With
-`on_error: report`, observation and replacement steps receive a `tool.after`
-event for the missing text, and the caller receives the original result. When
-tools share a Scope, these actions follow the event and step selectors that
-match each call. With an older service that omits selectors,
-the SDK applies the strictest result requirement in that Scope. The MCP transport
-keeps stdout for protocol traffic. See [tool policy configuration](../../../../user-guide/en/aw/configuration.md).
-
-Set `config` to the absolute configuration path and `target` to the SDK target.
-Run `aw run --config "$config" --agent "$target"` to launch the configured
-application with required AW protection. AW owns the preload files and the
-application process group. It removes the files when the group exits. If the
-process exits without confirming SDK drain, `aw run` reports
-`source_cleanup_unconfirmed` and returns a failure. Python uses an SDK loop
-in a daemon thread and a process Scope for calls outside an explicit
-`async with preloaded_profile_source.request()` context. A forked Python worker that calls an
-inherited profile raises `source_inherited_across_fork`. Run profiled calls in
-the process that started the SDK.
-
-For an application that owns startup, set `directory` to an absolute private
-startup directory and run:
+   - **Managed launch (`aw run`)**: Set `config` to the absolute configuration
+     path and `target` to the SDK target, then run
+     `aw run --config "$config" --agent "$target"`. AW launches the application
+     in `required` mode, owns the preload files and process group, and deletes
+     preload files on exit. If the process exits without confirming SDK drain,
+     `aw run` reports `source_cleanup_unconfirmed` and exits nonzero.
+   - **Application-owned startup (`aw instance setup`)**: Set `directory` to an
+     absolute private directory and generate bootstrap entries:
 
 ```bash
 aw instance setup --config "$config" --agent "$target" --directory "$directory"
 ```
 
-Apply the returned `environment` entries to the application's startup
-environment. Python's shim chains the existing `sitecustomize`. Node.js
-retains the application's existing `NODE_OPTIONS`. The preload consumes its
-bootstrap environment before starting application work. Run
-`aw connect --config "$config" --sdk-pid APPLICATION_PID` to attach the live
-application and `aw disconnect --config "$config" --sdk-instance APPLICATION_ID`
-to release an idle connection. The attach result supplies `application_id`.
-Each new cooperative call or explicit request admits a Scope through the
-current connection. Required calls wait for a verified attachment within the
-SDK deadline.
+   Apply the returned `environment` entries to the application startup
+   environment (Python chains existing `sitecustomize`; Node.js keeps existing
+   `NODE_OPTIONS`; the preload consumes its bootstrap variables before
+   application work begins). After the application starts, run
+   `aw connect --config "$config" --sdk-pid APPLICATION_PID` to attach and note
+   the returned `application_id`. When idle, run
+   `aw disconnect --config "$config" --sdk-instance APPLICATION_ID` to detach.
+   After the application exits, delete the files listed by `setup`.
 
-To compile the same descriptor for inspection, run
-`aw config descriptor --config "$config" --agent "$target"` and install its
-output with mode `0400` if passing it to the SDK. Re-run setup into a fresh
-private directory after changing the configuration or the bundled profile
-version. Once the application has exited, remove the files listed by setup.
+3. If you need to inspect or pass the Descriptor directly, run
+   `aw config descriptor --config "$config" --agent "$target"` and install the
+   file with mode `0400`. Whenever you change the configuration or bundled
+   profile version, re-run `aw instance setup` into a fresh private directory.
+
+### Builtin profile behavior and limits
+
+- **Fingerprint verification**: AW checks both package version and method
+  fingerprint before admitting a call. Python fingerprints depend on interpreter
+  bytecode. Node.js pins the ESM export; CommonJS loads a different
+  implementation and fails fingerprint verification.
+- **Arguments and blocking**: Both SDKs accept calls without `arguments`, check
+  them as `{}`, and keep them omitted unless `tool.before` supplies a
+  replacement. Python accepts positional and keyword arguments. Policy can block
+  calls before they reach the MCP server.
+- **Result replacement and withholding**: A `tool.after` result filter replaces
+  the first content item's `text` in the MCP result. Additional items,
+  structured content, and metadata are outside filter scope. With
+  `on_error: withhold_result`, filter failure or missing `text` withholds
+  delivery. With `on_error: report`, observation and replacement steps still
+  receive a `tool.after` event for missing `text`, and the caller receives the
+  original result. When multiple tools share a Scope, actions follow the
+  selectors matching each call; against an older Service that omits selectors,
+  the SDK applies the strictest result rule in the Scope. Standard output stays
+  reserved for MCP protocol traffic. See
+  [tool policy configuration](../../../../user-guide/en/aw/configuration.md).
+- **Python process boundary**: Python runs its SDK loop in a daemon thread and
+  uses a process Scope outside an explicit
+  `async with preloaded_profile_source.request()` context. Do not call an
+  inherited profile from a forked child; it raises
+  `source_inherited_across_fork`.
 
 ## Custom function fingerprints
 
-Start with the [profile schema](../../../../../src/aw/crates/aw-contracts/schemas/instrumentation-profile-v1alpha1.schema.json).
-The [Python MCP profile](../../../../../src/aw/crates/aw-contracts/src/instrumentation/builtin/mcp.client.python.json)
-shows how `tool.before` and `tool.after` map arguments and results.
-Choose an application-specific ID and set `module`, `qualname`, `call` and
-`fields` to match the installed application function.
+Use a custom instrumentation profile when you want to guard an application
+function outside the builtin MCP profiles.
 
-Compute the function pin in the deployed package and interpreter environment.
-Replace the sample module and function below with the application entrypoint.
-Use the Python or Node command for each declared target, write its output to
-`code_sha256`, then hash the finished profile file for `sdk.profile_files`.
+> [!WARNING]
+> Pass only trusted profiles to `probe()` when calling the SDK directly, because
+> `verify()` executes custom module initializers.
+
+1. Start from the
+   [profile schema](../../../../../src/aw/crates/aw-contracts/schemas/instrumentation-profile-v1alpha1.schema.json)
+   and the
+   [Python MCP profile](../../../../../src/aw/crates/aw-contracts/src/instrumentation/builtin/mcp.client.python.json).
+   Set `origin` to `custom`, choose an application-specific ID, declare a
+   compatible `package.versions` range, and map `module`, `qualname`, `call`,
+   and `fields`.
+2. In the exact deployed package and interpreter environment, compute each
+   target's `code_sha256`, write it into the profile JSON, then hash the
+   finished profile file for `sdk.profile_files`:
 
 ```sh
 python -c 'from app.tools import run; from aw_sdk.profile_source import function_code_sha256; print(function_code_sha256(run))'
@@ -352,77 +377,79 @@ node --input-type=module -e 'import {run} from "app-tools"; import {functionCode
 sha256sum /opt/app/profiles/tools.json
 ```
 
-Python hashes AW's versioned encoding of the unwrapped code object. Use the
-same Python version and optimization flags as the application. Node hashes
-the UTF-8 result of `Function.prototype.toString` after trimming the ends and
-normalizing CRLF to LF. Use the same package export as the application.
+   Python hashes AW's versioned encoding of the unwrapped code object (match the
+   application's Python version and optimization flags). Node hashes the trimmed
+   UTF-8 output of `Function.prototype.toString` with CRLF normalized to LF
+   (use the same package export as the application).
 
-Set the profile's `origin` to `custom` and declare a compatible `package.versions`
-range. Use the same managed launch or cooperative setup commands above. The
-CLI reads each pinned file once per compilation and uses the same bytes for
-the descriptor digest and SDK startup payload. Each new Service admission
-checks the files again, including cooperative reattachment.
+3. Reference the file path and SHA-256 digest in
+   [`sdk.profile_files`](../../../../user-guide/en/aw/configuration.md#pin-application-tool-functions),
+   then launch with `aw run` or `aw instance setup` as shown above.
+4. Trigger a denied call through the application entrypoint and verify that the
+   wrapped tool produces no side effects.
 
-Both SDKs follow the same order. `probe()` checks declarations and already
-loaded targets. `install()` installs import hooks. `verify()` runs custom
-module initializers and checks fingerprints and wrappers. Builtin targets
-can still load on demand. `activate()` rechecks installed bindings before
-registration. When using the SDK directly, pass trusted profiles to
-`probe()` because custom code runs during `verify()`.
-For a Python script, preload temporarily includes the script directory so
-sibling modules resolve during verification. Python safe-path mode still
-excludes that implicit directory.
+For a runnable Node starter, copy
+[custom-profile.mjs](../../../../../src/aw/sdk/typescript/examples/custom-profile.mjs)
+into an application directory with the AW SDK installed, adjust the package,
+version, and argument mapping (the starter assumes `app-tools@1.0.0` exporting
+synchronous `run(input)`), and run `node custom-profile.mjs && sha256sum tools.json`
+in a directory without an existing `tools.json`.
 
-Node verifies the import entry when available. A separate require build is
-checked when loaded and must match the same pin. A cyclic import can save a
-function reference, but must defer calls until the wrapper is ready. With the
-public SDK, pass the original file bytes to `probe()` and supply
-`descriptorFile` and `configFile` to `activate()` for custom registration.
+### Verification lifecycle and edge cases
 
-A mismatch during verification stops startup. When deploying a new function,
-update both pins, regenerate setup files, and restart the application.
-
-If a deployment descriptor binds any custom profile in `required` mode,
-defer wrapped calls until activation completes. Earlier calls, including
-those from module initializers, fail immediately with `source_unavailable`.
-Code that bypasses wrappers can still produce side effects during import.
-Direct SDK probes and `native_fallback` retain their existing startup behavior.
-
-Each registration must match the Service's full profile digest set for a custom
-deployment. Unrelated policy edits can keep the same binding. On
-`source_profile_binding_mismatch`, regenerate setup files and restart the app.
-Upgrade the Service and SDK together before deploying custom profiles.
-
-Both SDKs recheck wrappers when attaching. Keep nested ESM export owners stable
-while attached. Replacing an object such as `tools` can expose an unwrapped
-`tools.run` until restart, even when the function fingerprint stays the same.
-
-For a complete Node example, copy [custom-profile.mjs](../../../../../src/aw/sdk/typescript/examples/custom-profile.mjs)
-into the application directory with the AW SDK installed. It assumes
-`app-tools@1.0.0` exports a synchronous `run(input)` with JSON input.
-Adjust the package, version and argument mapping to match your application.
-Run `node custom-profile.mjs && sha256sum tools.json` in a directory without
-an existing `tools.json`. Put its absolute path and digest in
-[`sdk.profile_files`](../../../../user-guide/en/aw/configuration.md#pin-application-tool-functions).
-
-Node checks the wrapper on each declared export before registration. ESM
-imports that resolve to that export within the same package also use the
-wrapper. For `require()`, the SDK matches the resolved file against both
-the import and require entrypoints. If the SDK cannot guard the raw export,
-the load fails. Use ESM `import` for that target.
-An import-only CommonJS export without a verified wrapper fails
-startup. Install before loading callers. Local calls inside the defining
-module and previously saved function references can bypass the export.
-Test a denied call through the application and confirm that the tool has
-no side effects. Check initialization order if modules import each other.
+- **Fixed phase order**: Both SDKs run `probe()` (check declarations and loaded
+  targets) -> `install()` (install import hooks) -> `verify()` (run custom
+  module initializers and check fingerprints/wrappers; builtin targets still
+  load on demand) -> `activate()` (recheck installed bindings before
+  registration). Any mismatch stops startup.
+- **Deployment digest binding**: The CLI reads each pinned file once per
+  compilation for both the Descriptor digest and SDK startup payload. The
+  Service rechecks those files on every admission and cooperative reattachment.
+  Upgrade the Service and SDK together before deploying custom profiles.
+  Unrelated policy edits can keep the same binding, but if you change a wrapped
+  function or see `source_profile_binding_mismatch`, update both hashes,
+  regenerate setup files, and restart the application.
+- **Required-mode startup gate**: If a Descriptor binds any custom profile in
+  `required` mode, defer wrapped calls until activation finishes. Earlier calls
+  (including from module initializers) fail immediately with
+  `source_unavailable`. Code that bypasses wrappers can still cause side effects
+  during import. Direct SDK `probe()` calls and `native_fallback` keep their
+  existing startup behavior.
+- **Python script imports**: For a Python script, preload temporarily adds the
+  script directory so sibling modules resolve during `verify()`, unless Python
+  safe-path mode is active.
+- **Node ESM, CommonJS, and export stability**: Node checks the `import`
+  entrypoint first and checks a separate `require` build when loaded (it must
+  match the same pin). Install the SDK before loading callers. Local calls
+  inside the defining module, previously saved function references, or replacing
+  a nested ESM export owner (such as reassigning `tools` for `tools.run`) can
+  bypass wrappers until restart; cyclic imports must defer calls until the
+  wrapper is ready. If `require()` cannot guard a raw export (or an import-only
+  CommonJS export lacks a verified wrapper), load/startup fails—switch that
+  target to ESM `import`. With the public SDK, pass the original file bytes to
+  `probe()` and pass `descriptorFile` and `configFile` to `activate()`.
 
 ## Deployment Descriptor
 
-For resident framework applications, the cooperative attachment workflow has
-three steps:
+For resident framework applications, compile a config-bound Descriptor at
+deployment so initialization skips YAML parsing and `aw` subprocess startup.
 
-1. **Compile a config-bound Descriptor at deployment** (skips runtime YAML
-   parsing and `aw` subprocess startup):
+> [!IMPORTANT]
+> - Keep the Descriptor, `aw.yaml`, and their immediate parent directories owned
+>   by the application user with no group/world write permission, using plain
+>   files (no symlinks, no `..`, max 4 MiB, 1 hard link, no special mode bits).
+> - Supported filesystems for Descriptor loading: `ext2/3/4`, `XFS`, `Btrfs`,
+>   `tmpfs`, and `OverlayFS`. On other filesystems, omit `descriptorFile` and
+>   use offline CLI loading. Avoid extended POSIX ACLs so Python, CLI, and Node
+>   behave identically (Node allows read-only ACLs whose effective mask passes
+>   the mode check; Python and CLI reject extended ACLs on the file or parent).
+> - If a `claude-resident-hooks` Descriptor contains a nonempty
+>   `allow_plaintext_http_hosts` list, install it with all write bits cleared
+>   (for example, mode `0400`).
+
+1. Compile the Descriptor into a staging file using the exact AW build and
+   configuration file the application and Service will use, check the exit code,
+   and install the Descriptor together with `aw.yaml`:
 
 ```bash
 umask 077
@@ -430,7 +457,7 @@ aw config descriptor --config /absolute/aw.yaml --agent sdk \
   --profile qoder-public-hooks > /absolute/aw-sdk.json
 ```
 
-2. **Start the application natively** with both absolute paths (`configFile` and
+2. Start the application natively with both absolute paths (`configFile` and
    `descriptorFile`) so it installs native Hooks and publishes its SDK listener:
 
 ```javascript
@@ -441,26 +468,18 @@ const aw = await createQoderBridge({
 });
 ```
 
-3. **Attach cooperatively by PID** under the same Linux user once the
-   application and any external Provider backends are ready:
+3. After the application and external Provider backends are ready, attach by PID
+   under the same Linux user:
 
 ```bash
 aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID --timeout-ms 10000
 ```
 
-With `daemon.startup: on_demand`, `aw connect --sdk-pid` starts or reuses AW,
-waits for the process to publish its SDK listener and confirms Ready without
-launching the Agent or injecting into arbitrary PIDs.
+4. Verify that `aw connect` prints `completed`. With `daemon.startup: on_demand`,
+   the command starts or reuses AW and confirms Ready without launching the
+   Agent or injecting into arbitrary PIDs.
 
-Generate the Descriptor using the same AW build and exact configuration file
-that the application and Service will use. Check the command's exit status
-before publishing the output; generate into a staging location and install the
-JSON together with `aw.yaml` before starting the application.
-If a `claude-resident-hooks` Descriptor contains a nonempty
-`allow_plaintext_http_hosts` list, install the Descriptor with all write bits
-cleared (for example, mode `0400`).
-
-| Target framework | `--profile` | SDK entrypoint |
+| Target framework | `--profile` (common examples) | SDK entrypoint |
 | --- | --- | --- |
 | Qoder SDK | `qoder-public-hooks` | `createQoderBridge(..., descriptorFile)` (`@anolisa/aw-sdk-qoder`) |
 | Codex 0.166.0 gateway | `codex-gateway-hooks` | [Cooperative worker](../agents/codex.md#attach-after-app-server-initialization) (`@anolisa/aw-sdk/codex-worker`) |
@@ -469,46 +488,38 @@ cleared (for example, mode `0400`).
 | QwenPaw | `qwenpaw-installed-native-hooks` | `QwenPawPlugin.from_config(..., descriptor_file=...)` (`anolisa-aw-sdk-qwenpaw`) |
 | Claude SDK | `claude-resident-hooks` | `ResidentClaude.from_config(..., descriptor_file=...)` (`anolisa-aw-sdk-claude`) |
 
-A profile version names the Hook contract and does not track the native package version.
-Compilation applies the existing capability admission rules and records the
-target, profile, explicit socket, input boundary and availability. It starts no
-Service, Provider or native application. The QwenPaw profile requires service
-availability; Qoder records whether applicable events require protection. In both
-loading paths, Qoder retains the caller's availability choice and defaults to
-`native_fallback`. Pass `availability: "required"` explicitly when the descriptor
-requires it; a conflicting choice fails before installing the listener.
+Run `aw config descriptor --help` for all 17 built-in profiles (including `application-hooks` and interactive approval profiles). `--profile` is optional only for targets that already declare `sdk.profiles` or `sdk.profile_files`; it is required for all other targets.
 
-SDK loading validates the schema version, exact profile and optional explicit
-target, then hashes the raw configuration bytes. Each input must be an application-user-owned regular
-file of at most 4 MiB, with one hard link, no special mode bits and no group/world
-write permission. Use an absolute path without symlinks or `..`; the immediate
-parent must also be application-user-owned and not group/world writable. A missing, malformed, mismatched or stale Descriptor fails
-initialization; an explicit Descriptor never falls back to `config show` or
-native execution. Even a whitespace-only configuration edit requires regeneration.
-The loading path invokes no AW executable and parses no YAML.
+### Descriptor validation and lifecycle rules
 
-The Descriptor compiler and both SDK readers support ext2/3/4, XFS, Btrfs, tmpfs and OverlayFS,
-checking both the open file and its pinned parent. Other filesystems are rejected;
-select the existing CLI-loading API explicitly when deploying there. Node accepts
-read-only POSIX ACL entries when their effective write mask passes the mode check.
-Python and the CLI additionally reject extended file ACLs and native ACLs on the
-parent. Deploy plain files without extended ACLs for the same behavior in both
-languages.
-
-The Descriptor and configuration, including their parent directories, must be
-controlled by the trusted deployment owner. The digest detects a mismatched
-configuration; it does not authenticate the publisher or prevent a writer from
-changing wiring hints. Service still owns policy admission and execution.
-Drain the application, deploy a matching pair and restart when wiring changes.
-To return to offline CLI loading, omit `descriptorFile` / `descriptor_file` and
-restart with the corresponding AW executable available.
+- **Strict validation on startup**: SDK loading checks schema version, profile,
+  optional target, and the SHA-256 digest of the raw configuration bytes. When
+  `descriptorFile` or `descriptor_file` is passed, a missing, malformed,
+  mismatched, or stale Descriptor causes initialization to fail (even after a
+  whitespace-only edit to `aw.yaml`). To use offline `config show` loading
+  instead, omit the descriptor option and restart with `aw` available.
+- **Contract boundary**: A profile version names the Hook contract, not the
+  native package version. Compilation applies capability admission and records
+  target, profile, socket, input boundary, and availability without starting
+  Service, Providers, or the Agent. QwenPaw requires service availability. Qoder
+  keeps the caller's availability choice (default `native_fallback`); if the
+  Descriptor requires protection, pass `availability: "required"` explicitly or
+  startup fails before listening.
+- **Trust and updates**: The digest detects mismatched configurations; it does
+  not authenticate the publisher. The Service remains the authority for policy
+  admission and execution. When wiring changes, drain the application, deploy
+  the new matched pair, and restart. To revert to offline CLI loading, omit
+  `descriptorFile` / `descriptor_file` and restart with the matching `aw`
+  executable on `PATH`.
 
 ## Framework-free integration
 
-For Linux file tools and child creation, see [custom SDK tool attribution](../providers/sec-core.md#attribute-custom-sdk-tools).
+For Linux file tools and child process attribution, see
+[custom SDK tool attribution](../providers/sec-core.md#attribute-custom-sdk-tools).
 
-Configure a target named `app` with `adapter: sdk` and the application's ordinary
-`argv` (the application starts itself; `aw run` does not launch `adapter: sdk`):
+1. Configure an `adapter: sdk` target in `aw.yaml` (the application starts
+   itself; `aw run` does not launch a plain `adapter: sdk` target without
+   profiles):
 
 ```yaml
 agents:
@@ -517,17 +528,17 @@ agents:
     argv: [/usr/bin/env, python3, /absolute/path/to/agent.py]
 ```
 
-Start the AW service with the complete `aw.yaml`. Set `AW_SOCKET` in the
-application environment to the printed semantic endpoint, `io.sock`. Use
-`aw.sock` for CLI management. Deployment Descriptors select `io.sock` automatically.
+2. Start AW Service with the private state directory matching `aw.yaml`, and
+   export the printed semantic endpoint (`io.sock`) as `AW_SOCKET`. Use
+   `aw.sock` for CLI management; Deployment Descriptors choose `io.sock`
+   automatically.
 
 ```bash
-aw service serve --config /absolute/aw.yaml
+aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 ```
 
-For any custom Node.js/TypeScript or Python Agent, install only the core SDK
-package and use `LanguageSource` (`@anolisa/aw-sdk/sources` or `aw_sdk.sources`)
-to instrument input and tool methods with zero Rust Adapter code:
+3. Install the core SDK package and instrument input and tool methods with
+   `LanguageSource` (`@anolisa/aw-sdk/sources` or `aw_sdk.sources`).
 
 **Node.js / TypeScript (`@anolisa/aw-sdk/sources`)**:
 
@@ -603,211 +614,228 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Behavioral contract of the language-level Source Runtime (`@anolisa/aw-sdk/sources`
-and `aw_sdk.sources`):
+### Source Runtime behavioral contract
 
-- Create a source with `LanguageSource.create(...)` in either language, building
-  canonical `aw-hook-source/v1` capabilities and route confirmation (`availability`
-  supports both `required` and `native_fallback`).
-- Open one session per request (`source.withSession(...)` / `source.session(...)`
-  in TypeScript; `async with source.session(...)` in Python) owning one
-  `Admission` and immutable `Task`. Narrowed session event lists cannot skip
-  admitted Task routes (`source_route_coverage_incomplete`).
-- Wrap callables or patch object methods with `session.wrapInput`,
-  `session.wrapTool`, `session.wrapInputStream` / `session.wrapToolStream`, and
-  `session.instrument` in TypeScript, or `session.wrap_input`,
-  `session.wrap_tool`, and `session.instrument` in Python. Blocked `input.submit`
-  and `tool.before` calls raise `SourceDenied` before native execution.
-  Input and tool wrappers deep-copy plain JSON arguments before admission and
-  use those copies for extraction and native execution, including the first
-  stream read. For class instances or other application-specific arguments,
-  supply `snapshotArg` (TypeScript) or `snapshot_arg` (Python). It must return a
-  separate argument of the expected native type and copy all mutable input the
-  callable reads, including during iteration. For example, a request containing
-  only a text field can use `snapshotArg: req => new RequestData(req.text)`.
-  An argument that needs a copy raises `source_input_snapshot_required` when
-  the callback is absent or returns the original object.
-  Set the callback in the method's `toolMethods` or `tool_methods` options
-  when using instrumentation. Python also accepts `snapshot_arg` on
-  `instrument` as a default for its methods. Custom tool input extractors
-  should read the copied arguments and include every field that policy needs to
-  check. The SDK rechecks that projection before dispatch.
-- For direct iteration in TypeScript, use `wrapInputStream`, `wrapToolStream`
-  or `{ stream: true }` with either a generator declaration or a factory. With
-  implicit detection, a native async generator returns an iterator and an
-  ordinary factory returns a Promise. Their TypeScript call signatures can be
-  identical, so `await wrapped(...args)` handles either return shape. Select an
-  explicit stream wrapper when a factory needs SDK-managed stream cleanup or
-  tool result collection.
-- A Task with an admitted `tool.after` route collects stream items up to
-  `maxStreamItems` / `max_stream_items`. When `extractResult` / `extract_result`
-  is set, it receives the collected native chunks (with plain JSON chunks copied
-  before yielding). A before-only Task or a Task in native
-  fallback passes through native results and stream items. Errors in result
-  extraction, normalization or collection carry `toolExecuted` / `tool_executed`.
-- Synchronous wrapped callables execute on the event loop thread; use `async`
-  callables or offload blocking work (such as `asyncio.to_thread` in Python) so
-  cancellation, concurrent sessions and `close` timeouts remain responsive.
-- Session close stops active streams and waits for admitted native calls,
-  in-flight `submit` / `beforeTool` / `before_tool` checks and
-  their `tool.after` observations before restoring patched methods and releasing
-  the Task. Python cancels the pending native read. In Node, pass `session.signal`
-  to blocking native reads. For caller cancellation, combine it with the caller's
-  signal using `AbortSignal.any` and pass that signal to both the read and
-  `extractSignal`. The SDK preserves direct `AbortSignal` arguments by reference.
-  If pending work exceeds the close timeout (defaulting to the session timeout,
-  or overridden per call with `{ timeoutMs }` / `timeout_ms`), close reports
-  `source_close_pending` while keeping patched methods and the Task in place as
-  work drains. Unblock the native work and await close again, including
-  `source.close()` if the source owns the Instance. After cancellation, session
-  close releases the Task and reports native cleanup failures, including those
-  from in-flight reads or stream factories. Once `source.close()` starts, all
-  existing sessions close concurrently and new sessions fail with `source_closed`.
-  Retrying a timed-out Source close also reports a native cleanup failure that
-  occurred between attempts.
-- One method on a given object instance may be instrumented by only one active
-  `SourceSession` at a time (`source_already_instrumented`); create per-request
-  object instances or wrap functions directly when serving concurrent sessions.
+- **Source and session scope**: `LanguageSource.create(...)` builds canonical
+  `aw-hook-source/v1` capabilities (`availability`: `required` or
+  `native_fallback`). Open one session per request (`source.withSession(...)` /
+  `source.session(...)` in TypeScript; `async with source.session(...)` in
+  Python), owning one `Admission` and immutable `Task`. Narrowing session events
+  cannot skip admitted Task routes (`source_route_coverage_incomplete`).
+- **Compaction observation**: Include `compact.before` in the Source events and
+  configure an `observe` step with `on_error: report`. After selecting content
+  and before the first fold or summary, call
+  `await session.compactBefore("automatic")` (TypeScript) or
+  `await session.compact_before("automatic")` (Python), using `manual` or
+  `unknown` when appropriate. Each call generates an ID by default; if delivery
+  may repeat, pass a stable `id` (TypeScript) or `operation_id` (Python). The
+  call waits within the event budget and has no veto; catch delivery errors at
+  the callback boundary so compaction continues. The
+  [Provider event](../providers/protocol.md) carries attempt metadata and an
+  empty `native` object. To share an authorized snapshot before mutating
+  history, enable `include_compaction_context: true` on the Provider binding and
+  pass `context={"scope": "history", "messages": history}` (Python) or
+  `{context: {scope: "history", messages: history}}` (TypeScript); use `selected`
+  for a subset. Later cancellation or failure can still leave history unchanged.
+- **Wrapping and input snapshots**: Wrap callables or patch methods with
+  `wrapInput`, `wrapTool`, `wrapInputStream`/`wrapToolStream`, and `instrument`
+  (TypeScript), or `wrap_input`, `wrap_tool`, and `instrument` (Python). Blocked
+  `input.submit` and `tool.before` calls raise `SourceDenied` before native
+  execution. Wrappers deep-copy plain JSON arguments before admission and pass
+  those copies to both extractors and native execution (including the first
+  stream read). For class instances or custom arguments, provide `snapshotArg`
+  (TypeScript) or `snapshot_arg` (Python) returning an independent copy of all
+  mutable inputs (for example, `snapshotArg: req => new RequestData(req.text)`);
+  omitting it or returning the original object raises
+  `source_input_snapshot_required`. Configure it per method in
+  `toolMethods`/`tool_methods` (Python also accepts a default `snapshot_arg` on
+  `instrument`). Custom extractors must read the copied arguments and include
+  every field required by policy; the SDK rechecks that projection before
+  dispatch.
+- **Streams and result collection**: In TypeScript, use `wrapInputStream`,
+  `wrapToolStream`, or `{ stream: true }` for generators or factories that need
+  SDK-managed cleanup or result collection. With implicit detection, async
+  generators return an iterator and factories return a Promise;
+  `await wrapped(...args)` handles both. When `tool.after` is admitted, the SDK
+  collects up to `maxStreamItems` / `max_stream_items` items and passes them to
+  `extractResult` / `extract_result` (copying plain JSON chunks before
+  yielding). Before-only and native-fallback Tasks pass native results and
+  chunks straight through. Extraction, normalization, or collection errors carry
+  `toolExecuted` / `tool_executed`.
+- **Event loop responsiveness**: Synchronous callables run on the event-loop
+  thread. Use `async` callables or offload blocking work (such as
+  `asyncio.to_thread`) so cancellation, concurrent sessions, and close timeouts
+  stay responsive.
+- **Drain and close**: Session close stops active streams and waits for
+  in-flight checks, admitted calls, and `tool.after` observations before
+  restoring patched methods and releasing the Task. Python cancels pending
+  native reads. In Node, pass `session.signal` to blocking reads (or combine with
+  a caller signal via `AbortSignal.any` and return it from `extractSignal`;
+  direct `AbortSignal` arguments stay uncopied by reference). If drain exceeds
+  the close timeout (default: session timeout; override with `{ timeoutMs }` /
+  `timeout_ms`), close raises `source_close_pending` while keeping patches and
+  the Task intact. Unblock the work and retry close (including `source.close()`
+  if the source owns the Instance); retries also surface native cleanup failures
+  that occurred between attempts. Once `source.close()` starts, existing
+  sessions close concurrently and new sessions fail with `source_closed`.
+- **Single-session instrumentation**: Only one active `SourceSession` can
+  instrument a given method on an object instance (`source_already_instrumented`).
+  For concurrent sessions, use per-request objects or wrap functions directly.
 
 ### Rewrites and fault withholding (`replace_input`, `replace_result`, `withhold_result`)
 
-Opt in per `LanguageSource` to keep existing observe/block callers unchanged:
+Opt in per `LanguageSource` so existing observe/block callers stay unchanged:
 
-- Pass `replaceInput: true`, `replaceResult: true`, and/or `withholdResult: true`
-  to `LanguageSource.create(...)` in TypeScript (or `replace_input=True`,
-  `replace_result=True`, `withhold_result=True` in Python). Route confirmation
-  rejects any policy step whose effect or `withhold_result` failure action was
-  not declared.
-- **`replace_input`**: When a `tool.before` Provider returns approved revised
-  arguments, `wrapTool` / `wrap_tool` rebuilds plain JSON dict/object arguments
-  safely (or calls optional `applyInput` / `apply_input` for custom argument
-  shapes) and re-verifies the projected input before native execution. Shapes
-  that cannot be rebuilt safely fail closed with `source_input_replace_unsupported`
-  rather than silently discarding the rewrite.
-- **`replace_result`, `withhold_result` and strict output isolation**: When
-  `tool.after` returns a replacement, `wrapTool` / `wrap_tool` replaces string
-  or plain structured text envelopes (or calls optional `applyResult` /
-  `apply_result`); unsupported shapes fail with `source_result_replace_unsupported`.
-  On strict-after routes (`replace_result` or `on_error: withhold_result`):
-  - Without `extractResult` / `extract_result`, the SDK only accepts strict
-    plain JSON values (in TypeScript, dense plain arrays with no extra named,
-    non-enumerable, symbol, or accessor properties, and plain objects with
-    enumerable string data properties; a top-level `undefined` return from a
-    non-streaming TypeScript tool is preserved as `undefined` on delivery while
-    projected as `null` in the audited `tool.after` payload, whereas `undefined`
-    inside objects/arrays or in stream chunks is rejected) and delivers a
-    detached copy of the **exact audited JSON value**. Opaque custom types,
-    sparse arrays, arrays with extra properties, and unbuffered lazy
-    iterators/generators fail closed (`source_result_isolation_required` or
+- **Enable opt-in flags**: Pass `replaceInput: true`, `replaceResult: true`,
+  and/or `withholdResult: true` (TypeScript) or `replace_input=True`,
+  `replace_result=True`, `withhold_result=True` (Python) to
+  `LanguageSource.create(...)`. Route confirmation rejects any policy step that
+  requires an undeclared effect or failure action.
+- **`replace_input`**: When `tool.before` returns approved revised arguments,
+  `wrapTool` / `wrap_tool` rebuilds plain JSON object/dict arguments (or calls
+  `applyInput` / `apply_input` for custom shapes) and re-verifies the projection
+  before execution. Unsupported shapes fail closed with
+  `source_input_replace_unsupported`.
+- **`replace_result`, `withhold_result`, and strict output isolation**:
+  `wrapTool` / `wrap_tool` replaces strings and plain structured text envelopes
+  (or calls `applyResult` / `apply_result`); unsupported shapes raise
+  `source_result_replace_unsupported`. On strict-after routes (`replace_result`
+  or `on_error: withhold_result`):
+  - Without `extractResult` / `extract_result`, the SDK accepts only strict
+    plain JSON values (dense arrays with no extra/non-enumerable/symbol/accessor
+    properties, and plain objects with enumerable string data properties; a
+    top-level `undefined` from a non-streaming TypeScript tool stays `undefined`
+    on delivery and projects as `null` in the audited payload, while nested or
+    stream `undefined` is rejected) and delivers a detached copy of the **exact
+    audited JSON value**. Opaque types, sparse arrays, decorated arrays, and
+    unbuffered iterators fail closed (`source_result_isolation_required` or
     `source_stream_withhold_requires_buffering`).
-  - With `extractResult` / `extract_result`, AW evaluates the extractor once
-    on an isolated copy and audits the normalized JSON projection it returns.
-    On non-streaming strict routes, opaque non-JSON objects still fail closed
-    unless the caller also provides `snapshotResult` / `snapshot_result` to
-    detach the native value; in that case AW audits the extracted projection
-    rather than opaque native fields.
-  - When a required `tool.after` check fails under `on_error: withhold_result`,
-    the SDK raises `SourceResultWithheld` (`toolExecuted` / `tool_executed = true`)
-    and never returns unchecked output. Under `on_error: report`, audited
-    recoverable Provider faults on `tool.after` are recorded and allow the
-    checked original result through, while Scope/RPC/cancellation/audit faults
-    remain fail-closed.
-- **Honest streaming boundary and unified byte budget**: Unbuffered streaming
-  tools cannot recall chunks already yielded to callers. When `tool.after`
-  admits `replace_result` or `on_error: withhold_result`, an unbuffered stream
-  (async generator or sync generator/iterator) fails before starting the native
-  generator with `source_stream_withhold_requires_buffering`. Set
-  `bufferStream: true` / `buffer_stream=True` to buffer isolated strict plain
-  JSON chunk snapshots up to both `maxStreamItems` / `max_stream_items` and
-  `maxStreamBytes` / `max_stream_bytes` (default `1048576` bytes). This byte
-  budget applies only to buffered streams (ordinary non-streaming tool results
-  do not use `maxStreamBytes` / `max_stream_bytes`) and is metered in compact
-  UTF-8 JSON (`JSON.stringify` in TypeScript; `separators=(",", ":")`,
-  `ensure_ascii=False` in Python; wire RPC framing may be larger when ASCII
-  escapes are used). Strict stream buffering rejects unmeterably opaque custom
-  types (`source_result_isolation_required`) even when `extractResult` /
-  `extract_result` or `snapshotResult` / `snapshot_result` is configured, and
-  enforces `maxStreamBytes` / `max_stream_bytes` on both the buffered chunk
-  snapshot array (including `[]` at 2 bytes for an empty stream) and the
-  single-evaluated audited `tool.after` payload (including after
-  `extractResult` / `extract_result`). Overflow or withholding closes the
-  underlying iterator and yields zero chunks.
+  - With `extractResult` / `extract_result`, AW evaluates the extractor once on
+    an isolated copy and audits the normalized JSON projection. Non-streaming
+    strict routes still reject opaque objects unless you also provide
+    `snapshotResult` / `snapshot_result` to detach the native value.
+  - Under `on_error: withhold_result`, a failed required `tool.after` check
+    raises `SourceResultWithheld` (`toolExecuted` / `tool_executed = true`) and
+    never returns unchecked output. Under `on_error: report`, audited
+    recoverable Provider faults allow the checked original result through, while
+    Scope, RPC, cancellation, and audit faults remain fail-closed.
+- **Buffered streaming and byte budget**: Unbuffered streams cannot recall
+  already-yielded chunks, so strict-after routes reject them before starting the
+  generator (`source_stream_withhold_requires_buffering`). Set
+  `bufferStream: true` / `buffer_stream=True` to buffer strict plain JSON chunk
+  snapshots up to both `maxStreamItems` / `max_stream_items` and
+  `maxStreamBytes` / `max_stream_bytes` (default `1048576` bytes, metered in
+  compact UTF-8 JSON; wire RPC frames may be larger when ASCII escapes apply).
+  This byte budget applies only to buffered streams, rejects opaque custom types
+  (`source_result_isolation_required`) even with `extractResult` /
+  `snapshotResult`, and covers both the chunk array (including `[]` at 2 bytes)
+  and the single-evaluated audited `tool.after` payload. Overflow or withholding
+  closes the iterator and yields zero chunks.
 
-See the [TypeScript Source example](../../../../../src/aw/sdk/typescript/examples/language-source.mjs)
-and [Python Source example](../../../../../src/aw/sdk/python/examples/language_source.py).
-
-For low-level direct callbacks, use the
-[TypeScript example](../../../../../src/aw/sdk/typescript/examples/application.mjs)
-or [Python example](../../../../../src/aw/sdk/python/examples/application.py), set
-`AW_SOCKET` to its semantic socket, and install the matching core language package.
-The examples perform one tool call, adopt a before-hook block, emit the resulting
-observation and release their task. The configured policy determines the decision.
-
-Declare only the installed semantic boundaries, using `version: aw-hook-source/v1`
-and `entrypoint: application`. `install(routes)` confirms every requested route
-before Ready. `task.emit` accepts input submission, tool-before and tool-after
-payloads and returns a decision plus coverage. Applications adopt `block` before
-native execution, preserve native permission checks and close tasks after work
-has drained. Exact fields and supported effects are in the
+Complete runnable examples:
+[TypeScript Source example](../../../../../src/aw/sdk/typescript/examples/language-source.mjs),
+[Python Source example](../../../../../src/aw/sdk/python/examples/language_source.py),
+and low-level `task.emit` examples
+([TypeScript](../../../../../src/aw/sdk/typescript/examples/application.mjs),
+[Python](../../../../../src/aw/sdk/python/examples/application.py)). For exact
+`aw-hook-source/v1` wire fields and effects, see the
 [semantic ingress contract](../../../../../src/aw/docs/design/en/runtime/native-sdk.md#shared-semantic-ingress).
+For Python framework adapters, see the [Python SDK guide](python-sdk.md).
 
-A native Hook or language instrumentation source can feed these same callbacks.
-Automatic Source discovery and coverage selection remain planned. Adding an
-application with these semantics needs only the core SDK and no framework-specific
-Rust Adapter. For richer native effects, install the optional framework adapter
-packages below and see the [Python/QwenPaw guide](python-sdk.md).
+### Check each model send
+
+1. Use matching SDK and Service builds, and include `model.before_request` in
+   the `events` passed to `LanguageSource.create`.
+2. For mandatory enforcement, set `availability` to `required` and bind a
+   blocking policy such as the
+   [`admission: enforce` example](../../../../../providers/model-policy/README.md).
+   In a full `aw/v1alpha1` config, include `block` in step `effects` and set
+   `on_error: block` on every mandatory check (an observe-only step or
+   `on_error: report` recoverable failure can still return `checked` and
+   `continue`).
+3. Keep one unique request ID per logical inference within a session, number
+   attempts starting from `1`, recheck the effective model on fallback, and
+   supply `turn_id` / `turnId` only when known.
+4. Check the final serialized body after all edits, keeping the same immutable
+   bytes (Python) or UTF-8 JSON string (TypeScript) through the send:
+
+```python
+result = await session.before_model_request(
+    request_id=request_id, attempt=attempt, model=model, api="responses", body=body
+)
+if result["coverage"] == "checked" and result["decision"] == "continue":
+    await send(body)
+```
+
+```typescript
+const result = await session.beforeModelRequest({
+  requestId, attempt, model, api: "responses", body, signal,
+});
+signal?.throwIfAborted();
+if (result.coverage === "checked" && result.decision === "continue") {
+  await send(body, signal);
+}
+```
+
+5. Treat any denial as terminal for that attempt. Disable transparent retries
+   and redirects below the check, or place the check inside their dispatch loop.
+
+The SDK hashes the body locally with SHA-256 and sends only
+[model metadata](../providers/protocol.md#model-sends-and-context-compaction) to
+AW. Generic function profiles cannot infer this send boundary from a request
+object; built-in Agent adapters require separate verification.
 
 ## Install and connect
 
-Install the core candidate tarball (and only the optional framework adapter
-tarball your application uses) in the application directory:
+1. Install the core candidate tarball and only the optional framework adapter
+   tarball your application uses:
 
 ```bash
-npm install /absolute/artifacts/anolisa-aw-sdk-0.2.4.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-0.3.0.tgz
 # Optional framework adapters (install only when needed):
-npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.2.4.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.2.4.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.2.4.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.2.4.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.0.tgz
 ```
 
-Use an absolute socket path in a private directory owned by the application
-user. Run AW under that same user with the complete configuration containing
-`agents.qoder.adapter: qoder-sdk`. For `native_fallback`, set `required: false`
-on every enabled event applicable to this target; explicit Provider denials still apply. Start the service
-independently with `aw service serve --config /absolute/aw.yaml` and select the
-socket reported by that service. The SDK never starts a service or an Agent.
+2. Configure an absolute private state directory and socket path owned by the
+   application user, and start the Service independently under that same user:
 
-The installed `@anolisa/aw-sdk-qoder` package includes `examples/qoder.mjs` using
-the configuration-driven bridge.
-For explicit lifecycle control, Keep the native application's authentication, daemon, model,
-permissions, setting sources and Hooks. Pass its existing options to
-`qoderOptions(task, options)`, then create the native Query and immediately
-`bind(query)` on the returned integration. Every Query needs its own task; close
-the Query before closing the task. Close the Instance when the application exits.
-Do not combine this integration with the existing AW Query factory on one Query.
+```bash
+aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
+```
 
-Construct `Instance` with an explicit endpoint, target and availability.
-`@anolisa/aw-sdk-qoder` exports `qoderProfile` for descriptor loading,
-`qoderCapabilities(inputEnabled, sessionStartEnabled)` for registration and
-`qoderInstallRoutes(routes, inputEnabled, sessionStartEnabled)` to validate the negotiated routes in
-`install(routes)`. For a WarmQuery, create an `Admission` for each entry, pass it
-and the native options to `qoderOptions` before startup, and bind the Query when
-that entry is consumed. Use the same configured startup flags when wiring callbacks
-and registering capabilities. The `install(routes)` callback runs on registration
-and again for each task's policy snapshot. Confirm only routes that the
-application wires. `cwd` and `environment` default to the application values.
-Pass the native Query directory and copied environment in the task or Admission
-options when they differ.
-Ready records the application's installation acknowledgement; it does not prove
-that each future Query has installed Hooks or adopted returned effects.
+   The SDK never starts a Service or an Agent. For `native_fallback`, set
+   `required: false` on every enabled event for the target; explicit Provider
+   denials still apply.
 
-`await instance.connect()` performs one bounded connection attempt. It returns
-`false` only for native-fallback transport absence or an unfinished registration.
-Call `instance.start()` to enable a single background reconnect loop; inspect
-`state` and `lastError` for readiness or known errors. `await instance.stop()` stops reconnection;
-`close()` also releases this application's Scopes and registration. These calls
-do not stop the shared Service or the native daemon.
+3. For explicit Qoder lifecycle control (see `examples/qoder.mjs` inside
+   `@anolisa/aw-sdk-qoder` for the bridge path):
+   - Construct `Instance` with an explicit `endpoint`, `target`, and
+     `availability`. Use `qoderProfile`, `qoderCapabilities(inputEnabled, sessionStartEnabled)`,
+     and `qoderInstallRoutes(routes, inputEnabled, sessionStartEnabled)` with
+     consistent startup flags. Confirm only routes that the application wires in
+     `install(routes)` (called on registration and on each Task policy snapshot).
+   - Pass your native options to `qoderOptions(task, options)`, create the
+     native Query, and immediately call `bind(query)`. For a `WarmQuery`, create
+     an `Admission` per entry, pass it to `qoderOptions` before startup, and
+     bind the Query on consumption. Pass `cwd` and copied `environment` in the
+     Task or `Admission` options when they differ from application defaults.
+   - Give every Query its own Task. Close the Query before closing its Task, and
+     close `Instance` on shutdown. Do not combine this integration with the
+     legacy AW Query factory on the same Query.
+
+   Note: `Ready` records route-installation acknowledgement; native acceptance
+   remains responsible for proving each future Query installs Hooks and adopts
+   returned effects.
+
+| Method | Effect |
+| --- | --- |
+| `await instance.connect()` | Runs one bounded connection attempt. Returns `false` only for `native_fallback` transport absence or unfinished registration. |
+| `instance.start()` | Starts one background reconnect loop. Inspect `state` and `lastError` for status. |
+| `await instance.stop()` | Stops background reconnection. Leaves shared Service and native daemon running. |
+| `await instance.close()` | Stops reconnection and releases this application's Scopes and registration. Leaves Service and daemon running. |
 
 ## Availability and task ownership
 
@@ -816,99 +844,96 @@ do not stop the shared Service or the native daemon.
 | `required` | Reject the operation | Preserve the failure or denial |
 | `native_fallback` | Return neutral AW callbacks after bounded detection | Preserve the failure or denial |
 
-`timeoutMs` defaults to 1000 ms for lifecycle RPCs. Callback RPCs allow at least
-the admitted event budget plus 1000 ms for transport; Service retains the shared
-event deadline across ordered steps. The first transport failure retires the
-connection. In `native_fallback`, its active tasks remain in fallback and later
-callbacks return immediately. In `required`, those tasks remain failed and new
-protected tasks are rejected until recovery. Background reconnection retries
-transport unavailability in both modes; explicit protocol/configuration errors
-stop it. Reconnection registers and confirms Ready for new tasks only. No callback, tool or uncertain Provider invocation is replayed.
-Already adopted input/result changes remain part of the native task.
-
-Pass `AbortSignal` to `instance.task({signal})` or `task.invoke`. User cancellation
-remains cancellation. Protocol mismatch, malformed input, configuration rejection,
-and remote deadline errors remain errors. Qoder before-hook failures deny the
-tool. The [public Qoder bridge](#configuration-driven-qoder-integration) handles
-Post failures per call. The low-level `integration.failure` exposes a fixed
-callback diagnostic. The bridge does not interrupt the Query or throw that
-diagnostic at the end of iteration.
-
-When the Service remains reachable, failed or cancelled callback RPCs drain
-their event before propagating the error.
-If native code stops between ordered steps, call
-`await task.closeEvent(hook, originalPayload)` for that event. Cleanup uses the
-original Scope and an independent bounded request, even when the caller's signal
-is aborted. A successful close preserves the Task and prevents late steps from
-reopening that event. Completed events retain Service automatic retirement.
-
+- **Timeouts**: `timeoutMs` defaults to 1000 ms for lifecycle RPCs. Callback
+  RPCs allow at least the admitted event budget plus 1000 ms for transport; the
+  Service keeps the shared event deadline across ordered steps.
+- **Connection loss and recovery**: The first transport failure retires the
+  connection. In `native_fallback`, active tasks stay in fallback and later
+  callbacks return immediately. In `required`, active tasks stay failed and new
+  protected tasks fail until recovery. Background reconnection retries transport
+  unavailability in both modes, but stops on explicit protocol or configuration
+  errors. Recovery registers and confirms Ready for new tasks only. AW never
+  replays callbacks, tools, or uncertain Provider invocations; already-adopted
+  input or result changes remain in the native task.
+- **Cancellation and error propagation**: Pass `AbortSignal` to
+  `instance.task({ signal })` or `task.invoke`; user cancellation remains
+  cancellation. Protocol mismatch, malformed input, configuration rejection, and
+  remote deadline errors remain errors. Qoder before-hook failures deny the
+  tool; the [public Qoder bridge](#configuration-driven-qoder-integration) handles
+  post-hook failures per call without interrupting the Query (low-level
+  `integration.failure` exposes the fixed diagnostic).
+- **Event cleanup**: While the Service is reachable, failed or cancelled
+  callback RPCs drain their event before propagating the error. If native code
+  stops between ordered steps, call `await task.closeEvent(hook, originalPayload)`
+  (it uses an independent bounded request even when the caller signal is
+  aborted). Closing an interrupted event keeps the Task usable and prevents late
+  steps from reopening that event.
 
 ## Cooperative attach and detach
 
-An application can publish its installed SDK support with `instance.listen()`.
-It may start before AW. Once the configured Service is available, discovery lists
-the application; it remains detached until requested. Use
-`instance.listen({automatic: true})` for automatic registration plus CLI control.
-Choose either `start()` or `listen()` as the background owner; await `stop()`
-before starting another listener. Both attach modes
-use the same registration and Ready path. Direct `connect()` remains available
-for explicit application startup before enabling the listener.
+An application can publish its installed SDK listener with `instance.listen()`
+even before AW starts. Choose either `start()` or `listen()` as the background
+owner; await `stop()` before switching. Pass `instance.listen({ automatic: true })`
+to enable automatic registration together with CLI control. Direct `connect()`
+remains available before starting the listener.
 
-From a terminal under the same application user, select the exact
-`application_id` returned by the first command:
+1. Under the same Linux user, list discovered SDK instances and note the exact
+   `application_id`:
 
 ```bash
 AW_MANAGEMENT_SOCKET=/absolute/private/aw.sock
 aw instance list --socket "$AW_MANAGEMENT_SOCKET"
+```
+
+2. Attach or detach the selected instance:
+
+```bash
 AW_SDK_INSTANCE=application_id_from_list
 aw connect --socket "$AW_MANAGEMENT_SOCKET" --sdk-instance "$AW_SDK_INSTANCE"
 aw disconnect --socket "$AW_MANAGEMENT_SOCKET" --sdk-instance "$AW_SDK_INSTANCE"
 ```
 
-The result reaches `completed` only after the application confirms Ready or
-releases its idle registration. Running tasks reject detach with
-`sdk_control_busy`; finish them and retry. The selected instance stays detached
-through Service recovery until another attach. Existing fallback tasks stay
-native; only new tasks use a recovered registration. Detach leaves the native
-application and Service running. `await instance.stop()` withdraws discovery and stops polling;
-`close()` additionally releases owned tasks and registration.
+3. Verify that each command prints `completed` (meaning the application
+   confirmed Ready or released its idle registration).
 
-Two instances in one PID have distinct IDs. Service restart changes discovery
-IDs; list again before selecting. An application without an active SDK listener
-cannot be attached. The private socket accepts only the Service user and the
-application must acknowledge with its authenticated PID/start time. The CLI
-cannot alter the application's availability mode or install Hooks remotely.
+### Cooperative control rules and troubleshooting
 
-`--timeout-ms` defaults to 5000 and accepts 100–30000. A timeout or interrupted
-CLI leaves confirmation unknown; inspect `instance list` before another action.
-The retained request expires at its Service deadline and late Ready cannot
-activate that request. List includes the latest request outcome and connected
-registration; general `aw service status` also reports SDK readiness and owner.
+| Condition | Behavior / Action |
+| --- | --- |
+| Active tasks exist during `disconnect` | Returns `sdk_control_busy`. Let tasks finish, then retry `aw disconnect`. |
+| CLI times out (`--timeout-ms`, default 5000, range 100–30000) or is interrupted | Confirmation state is unknown. Run `aw instance list` (or `aw service status`) before issuing another command; expired requests cannot be activated by a late Ready. |
+| Service restarts | Discovery IDs change. Run `aw instance list` again before selecting an instance. |
+| Two SDK instances share one PID | Each instance has a distinct `application_id`; use `--sdk-instance` instead of `--sdk-pid`. |
+| Instance was explicitly detached | Stays detached across Service recovery until another `aw connect`. Native application and Service keep running. |
+| Security boundary | Only processes running an active SDK listener can attach. The private socket accepts only the Service user, verifies PID and start time, and never changes availability mode or installs Hooks remotely. |
+
+Call `await instance.stop()` to withdraw discovery and stop polling; call
+`await instance.close()` to also release owned tasks and registration.
 
 ## Verified coverage
 
-The Qoder integration uses public `UserPromptSubmit`, `PreToolUse`,
-`PostToolUse` and `PostToolUseFailure` callbacks. It preserves existing Hook
-groups and appends AW callbacks. The Worker may schedule groups concurrently,
-so native observers can still see the original result. Verify the combination
-if another Hook also returns an output replacement. For a tool selected by a Before policy, the public bridge rejects an application
-`PreToolUse` Hook’s `updatedInput`. Native permission handling can still change
-arguments after the public Hook boundary.
-SDK 1.0.56 / Worker 1.1.78 acceptance covers real Bash execution, native Hook
-coexistence, AW loss during a Query, recovery for a new task and exactly-once
-side effects, plus AW and native denials with no tool side effect. The same SDK
-and Worker versions adopt a replaced Bash result in the WarmQuery tool event and
-the next model turn while an existing native Post Hook sees the original output.
-The package does not import Qoder at its root or access private binding files. Other framework versions negotiate their declared capabilities;
-native acceptance remains version-specific.
+- **Qoder public Hooks**: The integration uses `UserPromptSubmit`, `PreToolUse`,
+  `PostToolUse`, and `PostToolUseFailure`, preserving existing Hook groups and
+  appending AW callbacks. Because the Worker can run Hook groups concurrently,
+  native observers can still see the original result; verify combined behavior if
+  another Hook also replaces output. On tools matched by a Before policy, the
+  bridge rejects an application `PreToolUse` Hook's `updatedInput`; native
+  permission handling can still alter arguments after the Hook boundary.
+- **Pinned acceptance**: SDK 1.0.56 / Worker 1.1.78 acceptance verifies real
+  Bash execution, native Hook coexistence, AW loss and new-task recovery,
+  exactly-once side effects, AW and native denials with zero tool side effects,
+  and replaced Bash results delivered to WarmQuery and the next model turn while
+  native Post Hooks see original output. The package never imports Qoder at root
+  or reads private binding files. Other versions negotiate declared capabilities
+  and require version-specific acceptance.
+- **Scope boundary**: The resident `aw run` path keeps managed MCP, private
+  credentials, and pinned Worker integration. The public-Hook SDK does not
+  provide those managed seams yet; keep native MCP options in the application.
+  Skill checks require the canonical Adapter resolver and native query
+  interfaces. Validate input rewriting and Skill/MCP combinations before
+  production rollout.
 
-The resident `aw run` path retains its broader managed MCP, credential and
-pinned Worker integration. This public-Hook SDK does not yet provide those
-additional managed seams. Keep native MCP configuration in the application's
-options. Skill checks use the canonical Adapter resolver and require its native
-query interfaces. Input rewriting and Skill/MCP combinations require their own native acceptance
-before business rollout.
-
-See the [SDK protocol](../../../../../src/aw/docs/design/en/runtime/native-sdk.md)
-for ownership and wire contracts and the
-[Qoder guide](../agents/qoder-sdk.md) for the existing required entrypoint.
+See the
+[SDK protocol](../../../../../src/aw/docs/design/en/runtime/native-sdk.md) for
+wire contracts and the [Qoder guide](../agents/qoder-sdk.md) for the managed
+entrypoint.

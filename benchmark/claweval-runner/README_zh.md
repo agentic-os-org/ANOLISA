@@ -8,7 +8,7 @@
 
 ```bash
 # 1. 克隆 anolisa 单仓并进入本 runner
-git clone <anolisa-repo-url>
+git clone https://github.com/agentic-os-org/ANOLISA.git anolisa
 cd anolisa/benchmark/claweval-runner
 
 # 2. 一键环境搭建(下文说明它做了什么)。
@@ -83,6 +83,9 @@ export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=g
 
 Runner 当前使用 MCP SDK 1.x 的 FastMCP 接口。迁移服务端接口前，依赖范围
 排除 SDK 2.x，因此全新安装及 lock 更新会保持在支持的 1.x 版本线。
+
+任务定义及非空 config YAML 的根节点必须是映射。列表或标量会被拒绝，并
+报告对应文件名。空的可选配置仍可使用环境变量设置；空任务定义则无效。
 
 > **除非已 export model/judge 环境变量，否则必须传 `--config`。** `run`/`batch` **不会**自动加载 `claw-eval/config.yaml`；请传 `--config claw-eval/config.yaml`（由 `scripts/configure_model.py` 写入），或 export `MODEL_API_KEY`/`MODEL_BASE_URL`/`MODEL_ID` 与 `JUDGE_API_KEY`/`JUDGE_BASE_URL`/`JUDGE_MODEL_ID`。
 
@@ -250,7 +253,7 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 | `scripts/run_task_compare.py` | 以原生 + ce-runner 两种模式运行任务做对比 |
 | `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
 | `scripts/debug_task.py` | 单任务交互式调试,输出详细信息 |
-| `scripts/analyze.py` | 分析批量 trace 产物 |
+| `scripts/analyze.py` | 分析批量 trace 产物。归档目录没有原始 JSONL trace 时，可用 `batch_results.json` 和已保存的逐试次报告重新生成汇总，无需配置评判模型凭据。 |
 | `scripts/summarize_results.py` | 汇总批次结果。使用 `--config` 时，`defaults.trace_dir`（默认 `traces`）的相对路径以 YAML 文件所在目录为准。也可用 `--input` 直接指定结果文件。 |
 | `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件 |
 | `scripts/generate_trial_reports.py` | 生成每次试验的详细报告 |
@@ -276,6 +279,23 @@ trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整�
 固定端口的逐 trial 沙箱会在启动就绪检查失败或中断时尝试停止并强制移除容器，
 无需等待调用方取得句柄。关闭时，即使停止操作失败，也会尝试移除。
 清理警告会指出未释放的资源，原始启动错误仍保持可见。
+
+### 选择任务生成试验报告
+
+重复使用 `--task-id`，只为指定任务生成详细报告，并保留每个任务的全部试验：
+
+```bash
+python scripts/generate_trial_reports.py \
+  --config claw-eval/config_general.yaml \
+  --trace-dir /path/to/traces --output-dir /path/to/selected-reports \
+  --task-id C01zh_mortgage_prepay --task-id C01en_mortgage_prepay
+```
+
+ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后一个下划线分隔的
+后缀后得到 `TASK_ID`。匹配采用完整 ID，按文件名排序处理，重复的 ID 不会导致试验重复。
+选择值两端的空白会被忽略。空 ID 或没有对应 trace 的 ID 会产生用法错误，在创建输出或
+分类试验前停止。不传 `--task-id` 时仍处理全部 trace。只有选中的试验可能调用 judge，
+其他任务已有的报告文件会保留。
 
 ## 故障排查
 

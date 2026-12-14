@@ -2,11 +2,10 @@
 
 [中文版](../../../zh/aw/providers/index.md)
 
-Providers connect capabilities such as safety checks and compression to AW through
-a process protocol. They can be developed, distributed, and upgraded independently,
-or contributed to the [Provider directory](../../../../../providers/README.md).
+Build, wire, and distribute custom AW Providers in any language using the `aw-provider/v1alpha2` stdio JSON protocol—no Rust crates or ANOLISA checkout required.
+Each method runs as a one-shot process that reads one UTF-8 JSON request from stdin and writes one UTF-8 JSON response to stdout (exit `0` for both allow and policy `block`; exit nonzero only on execution failure).
 
-## Directories and responsibilities
+## Directories and ownership
 
 ```text
 ANOLISA/
@@ -17,40 +16,15 @@ ANOLISA/
     └── tokenless/
 ```
 
-`aw-provider` is the protocol library shared by the Host and implementations.
-Each directory under `providers/` owns a concrete integration, including its
-program, schemas, examples, and tests. Existing binaries retain the names
-`aw-provider-sec-core` and `aw-provider-tokenless`, preserving packages and commands.
+- Component owners maintain each Provider's code, tests, dependencies, and releases.
+- OS distributors select compatible versions, verify provenance, and ship packages/upgrades.
+- Existing bundled binaries keep the names `aw-provider-sec-core` and `aw-provider-tokenless`. See [Architecture boundaries](../../../../../src/aw/docs/design/en/architecture-boundaries.md).
 
-## OS distribution design
+## Build and wire a standalone Provider
 
-The component owner maintains the implementation, tests, dependencies and release.
-The OS distributor selects versions, verifies origin and composition compatibility,
-and delivers installation packages and upgrade paths. Sharing a repository does
-not require a shared release cycle.
+### 1. Create a minimal 3-method Provider
 
-First-party Providers should build, test and release outside the repository using
-pinned public AW libraries, with backend dependencies managed by their owners.
-Third parties can implement the public process protocol and connect through YAML,
-without linking Rust libraries or checking out ANOLISA. The distribution layer
-consumes component artifacts and validates bundled dependencies together.
-
-See [architecture boundaries](../../../../../src/aw/docs/design/en/architecture-boundaries.md)
-for ownership and migration scope.
-
-## Integrate independently
-
-You can build, test and deploy a Provider in any language outside ANOLISA
-without linking Rust crates. Every method runs as a one-shot process that reads
-one UTF-8 JSON request from stdin and writes one UTF-8 JSON response to stdout
-(exit `0` for both allow and policy `block`; nonzero exit signals execution
-failure).
-
-### 1. Minimal 3-method Provider skeleton
-
-Save the following executable script as `/absolute/path/to/my-provider.py`
-(`chmod 755`). It implements the three `aw-provider/v1alpha2` methods
-(`describe`, `validate_config` and `invoke`):
+Save this script as `/absolute/path/to/my-provider.py` and run `chmod 755 /absolute/path/to/my-provider.py`. It implements `describe`, `validate_config`, and `invoke`:
 
 ```python
 #!/usr/bin/env python3
@@ -112,8 +86,7 @@ if __name__ == "__main__":
 
 ### 2. Smoke-test outside AW
 
-Pipe `describe` and `validate_config` requests directly to stdin and confirm
-exit status `0` with valid JSON on stdout:
+Pipe `describe` and `validate_config` requests to stdin and confirm exit `0` with `"status": "ok"` on stdout:
 
 ```bash
 printf '%s\n' '{"api_version":"aw-provider/v1alpha2","method":"describe","request_id":"req-1"}' \
@@ -124,8 +97,7 @@ printf '%s\n' '{"api_version":"aw-provider/v1alpha2","method":"validate_config",
 
 ### 3. Wire into `aw.yaml` and verify
 
-Declare the Provider with `protocol: aw-provider/v1alpha2` and `transport.argv`,
-then attach its operation to an event step:
+1. Configure `protocol: aw-provider/v1alpha2`, `transport.argv`, and an event step in `aw.yaml`:
 
 ```yaml
 apiVersion: aw/v1alpha1
@@ -170,44 +142,34 @@ spec:
           on_error: block
 ```
 
-Validate the configuration, then test allow, block, timeout and failure
-handling against a real Agent (or locally with the [integration tutorial](../integration.md)):
+2. Validate and test allow, block, and failure paths against a real Agent (or with the [Integration tutorial](../integration.md)):
 
 ```bash
 aw config validate --config /absolute/path/to/aw.yaml
 aw run --config /absolute/path/to/aw.yaml --agent qoder
 ```
 
+   Confirm that `aw config validate` prints `configuration valid`.
+
 ### 4. Deploy independently
 
-Ship the executable and its dependencies through your own release process,
-pointing `transport.argv` to its installed absolute path (no AW package record
-is required), or optionally package it as a local bundle for `aw install --bundle`
-([local Provider package format](../reference/packages.md)). Document any
-backend credentials, sockets and data directories alongside your Provider.
+Distribute your executable through your own release channel and reference its absolute path in `transport.argv` (no AW package record required), or optionally package a local `aw install --bundle` archive ([Packages](../reference/packages.md)). Document backend credentials, sockets, and data directories with your Provider.
 
 ### Common Provider patterns
 
 | Pattern | Events & effects | Reference |
 | --- | --- | --- |
-| Safety / policy / semantic checking | `input.submit` or `tool.before` with `observe`, `block` | [sec-core](sec-core.md) · [policy.rs](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-provider/examples/policy.rs) |
+| Safety / policy checking | `input.submit` or `tool.before` with `observe`, `block` | [sec-core](sec-core.md) · [policy.rs](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-provider/examples/policy.rs) |
 | Command rewrite & output compression | `tool.before` with `replace_input`; `tool.after` with `replace_result` | [Tokenless](tokenless.md) |
-| Checkpointing / audit observation | `tool.before` and `tool.after` with `observe` (external state capture or telemetry) | [Provider protocol](protocol.md) |
+| Snapshots / audit observation | `tool.before`, `tool.after`, or `compact.before` with `observe` | [Provider protocol](protocol.md) · [Read-only views](views.md) |
 
-Providers return candidate effects; the Adapter adopts them in the native framework.
-An implementation does not need to link AW or use Rust. The native framework
-continues to manage the user's Agent and model configuration.
-See the [Provider protocol](protocol.md) for full request/response schemas,
-budgets, error codes and capability admission rules.
+See [Provider protocol](protocol.md) for complete schemas, budgets, error codes, and admission rules.
 
-## Contribute an implementation
+## Contribute an in-tree implementation
 
-Submit under `providers/<provider>/` with a maintainer, source and license,
-bilingual instructions, and offline tests. Each Rust package owns its workspace and lockfile and follows the
-[layout checks](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/scripts/check_layout.py). Wire new tests into
-the AW gate; see the [contribution contract](../../../../../providers/README.md).
+Place contributed Providers under `providers/<provider>/` with a maintainer, source, license, bilingual READMEs, offline tests wired into the AW gate, and (for Rust) an independent workspace matching [check_layout.py](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/scripts/check_layout.py). See [providers/README.md](../../../../../providers/README.md).
 
-Build and test the first-party Providers from the repository root:
+Build and test first-party Providers from the repository root:
 
 ```bash
 cargo build --locked --manifest-path providers/agent-sec-core/Cargo.toml
@@ -216,18 +178,10 @@ cargo build --locked --manifest-path providers/tokenless/Cargo.toml
 cargo test --locked --manifest-path providers/tokenless/Cargo.toml
 ```
 
-The bundled workspaces currently use repository-local AW library paths; Tokenless
-composition tests also depend on the sec-core bridge. These implementations cannot
-yet build outside the repository. Pinned SDKs, independent releases and artifact
-composition tests are deferred. Integration builds test framework, Provider and
-backend versions together; local extensions retain independent IDs and versions.
+Assemble independent `core`, `sec-core`, and `tokenless` archives:
 
-`make -C distribution aw-packages VERSION=0.2.4 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"` invokes the scripts in
-`distribution/packaging/aw/` to build independent core and Provider archives.
-Local Provider extension
-installation accepts verified independent `package.json` bundles in the
-[local Provider package format](../reference/packages.md), but does not
-download community Providers or resolve product names. `aw-package` keeps its
-Provider file transactions private; generic software and native packages retain
-their actual installation manager. An externally installed Provider connects through its declared
-`transport.argv`; protocol use does not require an AW-owned installation record.
+```bash
+make -C distribution aw-packages VERSION=0.3.0 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"
+```
+
+Note: bundled Rust workspaces currently reference local AW crates in this repo (and Tokenless composition tests use the `sec-core` bridge), so out-of-tree Rust builds await future SDK publication.

@@ -105,18 +105,23 @@ function compose(config, options) {
         return result;
       }) }))]));
   for (const [event, nativeEvents] of [
+    ["compact.before", ["PreCompact"]],
     ["session.start", ["SessionStart"]],
     ["session.end", ["SessionEnd"]],
     ["input.submit", ["UserPromptSubmit"]],
     ["tool.before", ["PreToolUse"]], ["tool.after", ["PostToolUse", "PostToolUseFailure"]],
   ]) {
-    const sessionEvent = event === "session.start" || event === "session.end";
+    const sessionEvent = event === "compact.before" || event === "session.start" || event === "session.end";
     if (final && (event === "input.submit" || sessionEvent)) continue;
     const routes = config.hooks.filter((hook) => hook.event === event);
     if (!routes.length && !(native && event === "tool.before") && !finalEnforcing &&
         !(final && event === "tool.after")) continue;
     const body = async (input, id, { signal }) => {
-      const payload = copy(input);
+      const payload = event === "compact.before" ? {
+        hook_event_name: input.hook_event_name, session_id: input.session_id, cwd: input.cwd,
+        compaction: { id: randomUUID(), trigger: input.trigger === "manual" ? "manual"
+          : input.trigger === "auto" ? "automatic" : "unknown" },
+      } : copy(input);
       if (event === "session.start" && payload.source === "compact") return {};
       if (final && !final.record(payload) && finalEnforcing) return deny("AW final gate does not cover this tool path");
       noteSkillRead(payload, config.skillState.query);

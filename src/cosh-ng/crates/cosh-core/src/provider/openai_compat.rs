@@ -980,17 +980,27 @@ fn parse_sse_chunk_with_state(
                 }
             }
 
-            if let Some(tool_calls) = delta.get("tool_calls").and_then(|t| t.as_array()) {
+            if let Some(tool_calls) = delta
+                .get("tool_calls")
+                .and_then(|t| t.as_array())
+                .filter(|calls| !calls.is_empty())
+            {
                 let final_tool_calls = choice
                     .get("message")
                     .and_then(|message| message.get("tool_calls"))
                     .and_then(|calls| calls.as_array());
-                for tc in tool_calls {
-                    let index = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;
+                for (position, tc) in tool_calls.iter().enumerate() {
+                    let index = tc
+                        .get("index")
+                        .and_then(|i| i.as_u64())
+                        .unwrap_or(position as u64) as u32;
                     let final_call = final_tool_calls.and_then(|calls| {
-                        calls.iter().find(|call| {
-                            call.get("index").and_then(|i| i.as_u64()).unwrap_or(0)
-                                == u64::from(index)
+                        calls.iter().enumerate().find_map(|(call_pos, call)| {
+                            let call_index = call
+                                .get("index")
+                                .and_then(|i| i.as_u64())
+                                .unwrap_or(call_pos as u64);
+                            (call_index == u64::from(index)).then_some(call)
                         })
                     });
 
@@ -1054,8 +1064,11 @@ fn parse_sse_chunk_with_state(
                 .and_then(|message| message.get("tool_calls"))
                 .and_then(|calls| calls.as_array())
             {
-                for tc in tool_calls {
-                    let index = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as u32;
+                for (position, tc) in tool_calls.iter().enumerate() {
+                    let index = tc
+                        .get("index")
+                        .and_then(|i| i.as_u64())
+                        .unwrap_or(position as u64) as u32;
                     let Some(function) = tc.get("function") else {
                         continue;
                     };
@@ -1417,6 +1430,134 @@ mod tests {
             GenerateEvent::ToolCallDelta { arguments_delta, .. } if arguments_delta == "{\"command\":\"pwd\"}"
         ));
         assert!(matches!(&events[2], GenerateEvent::MessageEnd));
+    }
+
+    #[test]
+    fn parse_parallel_final_message_tool_calls_without_index() {
+        let chunk = serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "shell",
+                                "arguments": "{\"command\":\"pwd\"}"
+                            }
+                        },
+                        {
+                            "id": "call_2",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": "{\"path\":\"Cargo.toml\"}"
+                            }
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+
+        let events = parse_sse_chunk(&chunk, None, false).expect("parallel tool call events");
+        assert!(matches!(
+            &events[..],
+            [
+                GenerateEvent::ToolCallStart { index: 0, id: id1, name: name1 },
+                GenerateEvent::ToolCallDelta { index: 0, arguments_delta: args1 },
+                GenerateEvent::ToolCallStart { index: 1, id: id2, name: name2 },
+                GenerateEvent::ToolCallDelta { index: 1, arguments_delta: args2 },
+                GenerateEvent::MessageEnd,
+            ] if id1 == "call_1"
+                && name1 == "shell"
+                && args1 == "{\"command\":\"pwd\"}"
+                && id2 == "call_2"
+                && name2 == "read_file"
+                && args2 == "{\"path\":\"Cargo.toml\"}"
+        ));
+    }
+
+    #[test]
+    fn parse_delta_arguments_matched_against_unindexed_parallel_message_tool_calls() {
+        let chunk = serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "function": { "arguments": "{\"command\":\"pwd\"}" }
+                        },
+                        {
+                            "index": 1,
+                            "function": { "arguments": "{\"path\":\"Cargo.toml\"}" }
+                        }
+                    ]
+                },
+                "message": {
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "function": { "name": "shell", "arguments": "{\"command\":\"pwd\"}" }
+                        },
+                        {
+                            "id": "call_2",
+                            "function": { "name": "read_file", "arguments": "{\"path\":\"Cargo.toml\"}" }
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+
+        let events = parse_sse_chunk(&chunk, None, false).expect("merged parallel tool calls");
+        assert!(matches!(
+            &events[..],
+            [
+                GenerateEvent::ToolCallStart { index: 0, id: id1, name: name1 },
+                GenerateEvent::ToolCallDelta { index: 0, arguments_delta: args1 },
+                GenerateEvent::ToolCallStart { index: 1, id: id2, name: name2 },
+                GenerateEvent::ToolCallDelta { index: 1, arguments_delta: args2 },
+                GenerateEvent::MessageEnd,
+            ] if id1 == "call_1"
+                && name1 == "shell"
+                && args1 == "{\"command\":\"pwd\"}"
+                && id2 == "call_2"
+                && name2 == "read_file"
+                && args2 == "{\"path\":\"Cargo.toml\"}"
+        ));
+    }
+
+    #[test]
+    fn empty_delta_tool_calls_falls_back_to_final_message_tool_calls() {
+        let chunk = serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "tool_calls": [] },
+                "message": {
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "function": {
+                            "name": "shell",
+                            "arguments": "{\"command\":\"pwd\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+
+        let events = parse_sse_chunk(&chunk, None, false).expect("fallback tool call events");
+        assert!(matches!(
+            &events[..],
+            [
+                GenerateEvent::ToolCallStart { index: 0, id, name },
+                GenerateEvent::ToolCallDelta { index: 0, arguments_delta },
+                GenerateEvent::MessageEnd,
+            ] if id == "call_1" && name == "shell" && arguments_delta == "{\"command\":\"pwd\"}"
+        ));
     }
 
     #[test]

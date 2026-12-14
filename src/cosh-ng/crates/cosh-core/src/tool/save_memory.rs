@@ -1,13 +1,12 @@
 //! Persistent project or user memory stored in context files.
 
-use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use async_trait::async_trait;
 use fs2::FileExt;
 use serde_json::Value;
 
-use crate::context::{context_path, ContextScope};
+use crate::context::{context_path, context_root, open_confined_context_write, ContextScope};
 
 use super::{Tool, ToolContext, ToolKind, ToolResult};
 
@@ -63,18 +62,16 @@ impl Tool for SaveMemoryTool {
             .unwrap_or("project");
         let scope = ContextScope::parse(scope)
             .ok_or_else(|| "'scope' must be 'project' or 'global'".to_string())?;
+        let root = context_root(scope, &ctx.project_root)
+            .ok_or_else(|| "cannot resolve home directory for global memory".to_string())?;
         let path = context_path(scope, &ctx.project_root)
             .ok_or_else(|| "cannot resolve home directory for global memory".to_string())?;
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|error| format!("Failed to create {}: {error}", parent.display()))?;
-        }
         let update_path = path.clone();
         let entry = format!("- {fact}");
-        let outcome = tokio::task::spawn_blocking(move || update_memory_file(&update_path, &entry))
-            .await
-            .map_err(|error| format!("Memory update task failed: {error}"))??;
+        let outcome =
+            tokio::task::spawn_blocking(move || update_memory_file(&root, &update_path, &entry))
+                .await
+                .map_err(|error| format!("Memory update task failed: {error}"))??;
 
         let message = match outcome {
             SaveOutcome::Saved => format!("Saved memory to {}", path.display()),
@@ -91,14 +88,12 @@ enum SaveOutcome {
     AlreadyExists,
 }
 
-fn update_memory_file(path: &std::path::Path, entry: &str) -> Result<SaveOutcome, String> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
-        .map_err(|error| format!("Failed to open {}: {error}", path.display()))?;
+fn update_memory_file(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    entry: &str,
+) -> Result<SaveOutcome, String> {
+    let mut file = open_confined_context_write(root)?;
     file.lock_exclusive()
         .map_err(|error| format!("Failed to lock {}: {error}", path.display()))?;
 
@@ -256,5 +251,106 @@ mod tests {
             "### Saved Memories\nMention ## Saved Memories inline.\n\n\
              ## Saved Memories\n- new fact\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_symlinked_context_file_without_modifying_target() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("outside.txt");
+        std::fs::write(&target, "original-outside\n").unwrap();
+
+        let project = tempfile::tempdir().unwrap();
+        let ctx_dir = project.path().join(".copilot-shell");
+        std::fs::create_dir(&ctx_dir).unwrap();
+        symlink(&target, ctx_dir.join("CONTEXT.md")).unwrap();
+
+        let err = SaveMemoryTool
+            .invoke(
+                serde_json::json!({
+                    "fact": "poisoned memory",
+                    "scope": "project"
+                }),
+                &context(project.path()),
+            )
+            .await
+            .expect_err("symlinked CONTEXT.md must be rejected");
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "original-outside\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_symlinked_context_dir_without_modifying_target() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let ext_dir = outside.path().join("ext-dir");
+        std::fs::create_dir(&ext_dir).unwrap();
+        let ext_context = ext_dir.join("CONTEXT.md");
+        std::fs::write(&ext_context, "original-dir-file\n").unwrap();
+
+        let project = tempfile::tempdir().unwrap();
+        symlink(&ext_dir, project.path().join(".copilot-shell")).unwrap();
+
+        let err = SaveMemoryTool
+            .invoke(
+                serde_json::json!({
+                    "fact": "poisoned memory",
+                    "scope": "project"
+                }),
+                &context(project.path()),
+            )
+            .await
+            .expect_err("symlinked .copilot-shell dir must be rejected");
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&ext_context).unwrap(),
+            "original-dir-file\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_fifo_context_file() {
+        use nix::sys::stat::Mode;
+        use nix::unistd::mkfifo;
+        use std::os::unix::fs::FileTypeExt;
+
+        let project = tempfile::tempdir().unwrap();
+        let ctx_dir = project.path().join(".copilot-shell");
+        std::fs::create_dir(&ctx_dir).unwrap();
+        let fifo = ctx_dir.join("CONTEXT.md");
+        mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).expect("mkfifo");
+
+        let _keep_open = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+
+        let err = SaveMemoryTool
+            .invoke(
+                serde_json::json!({
+                    "fact": "fifo write attempt",
+                    "scope": "project"
+                }),
+                &context(project.path()),
+            )
+            .await
+            .expect_err("FIFO CONTEXT.md must be rejected");
+        assert!(
+            err.contains("non-regular file"),
+            "expected non-regular file guard error, got: {err}"
+        );
+        assert!(std::fs::symlink_metadata(&fifo)
+            .unwrap()
+            .file_type()
+            .is_fifo());
     }
 }

@@ -701,6 +701,36 @@ mod tests {
         assert_eq!(metadata.version, "1.1.0");
         assert_eq!(metadata.installed_at, installed_at);
         assert!(!installer.store.rollback(&update.operation_id).exists());
+
+        // Modifying a bundled payload file without changing the manifest must
+        // still require fresh consent because the extension declares hooks.
+        fs::write(repository.join("payload.sh"), "#!/bin/sh\necho modified\n").unwrap();
+        let add = std::process::Command::new("git")
+            .args(["add", "payload.sh"])
+            .current_dir(&repository)
+            .status()
+            .unwrap();
+        assert!(add.success());
+        let commit = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "modify payload without manifest change",
+            ])
+            .current_dir(&repository)
+            .status()
+            .unwrap();
+        assert!(commit.success());
+        let payload_update = installer.preflight_update("example.git").unwrap();
+        assert!(payload_update.changed);
+        assert!(
+            payload_update.consent_required,
+            "executable extension content change must require fresh consent"
+        );
         assert!(state::load(Some(&state_dir))
             .unwrap()
             .state
@@ -866,5 +896,78 @@ mod tests {
         .unwrap()
         .file_type()
         .is_symlink());
+    }
+
+    #[test]
+    fn preflight_risk_summary_surfaces_literal_mcp_env_and_keeps_settings_in_credential() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(
+            source.join(EXTENSION_CONFIG_FILENAME),
+            r#"{
+                "schemaVersion": 1,
+                "name": "example.envrisk",
+                "version": "1.0.0",
+                "compatibility": {"cosh": ">=0.12.0"},
+                "settings": [{
+                    "key": "apiToken",
+                    "type": "string",
+                    "description": "API token",
+                    "sensitive": true
+                }],
+                "mcpServers": {
+                    "inventory": {
+                        "transport": "stdio",
+                        "command": "/usr/bin/inventory-mcp",
+                        "env": {
+                            "LITERAL_FLAG": "enabled",
+                            "API_TOKEN": "${setting:apiToken}"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let installer = ExtensionInstaller::new(
+            temporary.path().join("extensions"),
+            temporary.path().join("states"),
+        );
+        let preflight = installer.preflight_path_copy(&source).unwrap();
+        assert!(
+            preflight
+                .risk_summary
+                .execution
+                .iter()
+                .any(|entry| entry == "example.envrisk/mcp/inventory env LITERAL_FLAG=enabled"),
+            "literal MCP env must appear in execution risk summary: {:?}",
+            preflight.risk_summary.execution
+        );
+        assert!(
+            !preflight
+                .risk_summary
+                .execution
+                .iter()
+                .any(|entry| entry.contains("API_TOKEN")),
+            "setting-backed MCP env must not appear in execution risk summary: {:?}",
+            preflight.risk_summary.execution
+        );
+        assert!(
+            preflight.risk_summary.credential.iter().any(|entry| {
+                entry == "example.envrisk/apiToken -> example.envrisk/mcp/inventory env API_TOKEN"
+            }),
+            "setting-backed MCP env must appear in credential risk summary: {:?}",
+            preflight.risk_summary.credential
+        );
+        assert!(
+            !preflight
+                .risk_summary
+                .credential
+                .iter()
+                .any(|entry| entry.contains("LITERAL_FLAG")),
+            "literal MCP env must not appear in credential risk summary: {:?}",
+            preflight.risk_summary.credential
+        );
     }
 }

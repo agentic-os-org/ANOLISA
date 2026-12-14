@@ -133,6 +133,8 @@ pub enum HookFailureKind {
     EmptyOutput,
     /// The hook's output exceeded the per-pipe size limit.
     OutputTruncated,
+    /// The hook output pipe stayed open past the drain deadline.
+    OutputDrainTimedOut,
 }
 
 impl HookFailureKind {
@@ -146,6 +148,7 @@ impl HookFailureKind {
             Self::InvalidJson => "returned invalid JSON",
             Self::EmptyOutput => "returned empty output",
             Self::OutputTruncated => "output exceeded the size limit",
+            Self::OutputDrainTimedOut => "output drain timed out",
         }
     }
 }
@@ -1146,15 +1149,22 @@ impl HookSystem {
             }
         };
 
-        if output.stdout_truncated || output.stderr_truncated {
-            tracing::warn!(
-                target: "cosh_hook",
-                "Hook '{safe_command}' output exceeded {MAX_PIPE_OUTPUT_BYTES} bytes; \
-                 the process group was killed and the output was cut short"
-            );
+        if let Some(failure) = incomplete_hook_output_failure(&output) {
+            if failure == HookFailureKind::OutputDrainTimedOut {
+                tracing::warn!(
+                    target: "cosh_hook",
+                    "Hook '{safe_command}' output drain timed out; collected output is incomplete"
+                );
+            } else {
+                tracing::warn!(
+                    target: "cosh_hook",
+                    "Hook '{safe_command}' output exceeded {MAX_PIPE_OUTPUT_BYTES} bytes; \
+                     the process group was killed and the output was cut short"
+                );
+            }
             return HookExecution {
                 output: HookOutput::default(),
-                failure: Some(HookFailureKind::OutputTruncated),
+                failure: Some(failure),
             };
         }
 
@@ -1425,6 +1435,18 @@ impl HookSystem {
                 decision: output.decision.clone(),
             });
         }
+    }
+}
+
+fn incomplete_hook_output_failure(
+    output: &crate::process::BoundedOutput,
+) -> Option<HookFailureKind> {
+    if output.drain_timed_out {
+        Some(HookFailureKind::OutputDrainTimedOut)
+    } else if output.stdout_truncated || output.stderr_truncated {
+        Some(HookFailureKind::OutputTruncated)
+    } else {
+        None
     }
 }
 
@@ -1896,6 +1918,51 @@ mod tests {
             .contains("output exceeded the size limit"));
     }
 
+    #[test]
+    fn drain_timeout_has_a_distinct_fail_closed_hook_reason() {
+        let output = crate::process::BoundedOutput {
+            status: std::process::ExitStatus::default(),
+            stdout: br#"{"decision":"allow"}"#.to_vec(),
+            stderr: b"partial diagnostics".to_vec(),
+            stdout_truncated: true,
+            stderr_truncated: false,
+            drain_timed_out: true,
+        };
+        assert_eq!(
+            incomplete_hook_output_failure(&output),
+            Some(HookFailureKind::OutputDrainTimedOut)
+        );
+        let definition = RegisteredHook {
+            definition: HookDefinition {
+                command: "probe".to_string(),
+                name: Some("drain-probe".to_string()),
+                fail_open: false,
+                ..Default::default()
+            },
+            accepts_empty_output: false,
+        };
+        let result = HookSystem::new_disabled().aggregate_pre_tool_use(
+            vec![(
+                0,
+                HookExecution {
+                    output: HookOutput::default(),
+                    failure: Some(HookFailureKind::OutputDrainTimedOut),
+                },
+            )],
+            &[&definition],
+        );
+        assert!(matches!(result.decision, HookDecision::HookFailure(_)));
+        assert_eq!(
+            result.hook_failures[0].kind,
+            HookFailureKind::OutputDrainTimedOut
+        );
+        assert_eq!(
+            result.notifications[0].message,
+            "Hook failed: output drain timed out"
+        );
+        assert!(result.tool_input_patch.is_none());
+    }
+
     #[tokio::test]
     async fn explicit_hooks_disable_prevents_extension_auto_enable() {
         let config = HooksConfig {
@@ -2254,6 +2321,7 @@ mod tests {
             HookFailureKind::InvalidJson,
             HookFailureKind::EmptyOutput,
             HookFailureKind::OutputTruncated,
+            HookFailureKind::OutputDrainTimedOut,
         ] {
             let result = system.aggregate_pre_tool_use(
                 vec![(

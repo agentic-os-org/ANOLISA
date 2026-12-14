@@ -1,7 +1,7 @@
-"""Deterministic result scanner and observation log for public Qoder Hooks."""
+"""Input and tool checks, result scanning and observation for public Qoder Hooks."""
 
 import json
-from pathlib import Path
+import os
 import sys
 
 request = json.load(sys.stdin)
@@ -12,6 +12,11 @@ reply = {
 }
 if request["method"] == "describe":
     reply["operations"] = [
+        {
+            "name": "check",
+            "events": ["input.submit", "tool.before"],
+            "effects": ["observe", "block"],
+        },
         {"name": "record", "events": ["tool.after"], "effects": ["observe"]},
         {
             "name": "scan",
@@ -19,15 +24,26 @@ if request["method"] == "describe":
             "effects": ["observe", "replace_result"],
         },
     ]
+elif request["method"] == "invoke" and request["operation"] == "check":
+    reply["input_digest"] = request["input_digest"]
+    reply["effects"] = []
+    if os.path.exists(request["config"]["deny_file"]):
+        reply["effects"].append(
+            {
+                "type": "block",
+                "reason_code": "fixture_deny",
+                "text": "Blocked by AW fixture. Stop without retry.",
+            }
+        )
 elif request["method"] == "invoke":
     tool = request["event"]["tool"]
     projection = tool.get("result_projection")
-    with Path(request["config"]["record_file"]).open("a") as log:
+    with open(request["config"]["record_file"], "a", encoding="utf-8") as log:
         log.write(json.dumps({"operation": request["operation"], "tool": tool}) + "\n")
     effects = []
     failure = None
     if request["operation"] == "scan":
-        if Path(request["config"]["fail_file"]).is_file():
+        if os.path.isfile(request["config"]["fail_file"]):
             failure = "fixture_provider_error"
         elif projection and "SYNTHETIC_RAW_SECRET" in projection["text"]:
             effects = [{"type": "replace_result", "text": "REVIEWED_SAFE_BODY"}]

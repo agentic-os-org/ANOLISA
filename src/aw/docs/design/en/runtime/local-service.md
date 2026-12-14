@@ -62,8 +62,7 @@ native factory readiness/release use the recorded process ancestry. SDK
 registration selects an admitted configuration snapshot. On `io.sock`, any
 supplied configuration bytes must match the daemon's startup snapshot.
 `aw-service/v1alpha7` framing and SDK operation shapes are preserved.
-After an unclean shutdown, confirm the daemon has exited before removing its
-stale `aw.sock` and `io.sock` entries. Retain the journal for recovery.
+After an unclean shutdown, restart in the same private state directory to retain the journal.
 
 ## Local protocol
 
@@ -453,10 +452,20 @@ validation and public audit projection share the same process-wide compiled
 contract registry. New bindings and policy updates retain their own document
 validation and Provider admission; no readiness or policy result is cached.
 
+When creating or refreshing a connection record, the CLI waits for the
+configuration path lock within the caller's deadline. It holds the lock from
+reading the record through startup and publication of the new identity.
+A direct restart or a detached child can temporarily remove `aw.sock` while
+holding `service.lock`. Before switching to another endpoint, the CLI takes
+the previous service's existing lock, checks that the socket is still absent
+and keeps the lock until the switch completes. SDK discovery and Agent
+execution run outside both locks.
+
 Startup holds a private per-state lock and writes an immutable configuration
 snapshot. A new service runs in a separate session with null stdin/stdout and a
 private stderr log. Existing services are reused only after identity and audit
-health checks. Unknown or stale endpoints are not silently replaced, and failed
+health checks. The launcher may start a replacement after a refused connection
+and a successful probe of the existing service lock. The child owns recovery. Failed
 startup cleans up only its own child. No supervisor is installed. `status` and
 `stop` accept either `--config FILE` for the same resolver or an explicit socket.
 
@@ -472,12 +481,13 @@ and event workers. A successful `stop` reply acknowledges the request; wait for
 the foreground process to exit before treating shutdown as complete. Executor
 cleanup and filesystem synchronization are not hard real-time guarantees.
 
-Normal shutdown removes only the socket inode created by that service. It retains
-`service.lock` and `journal/`. After a forced kill, an existing socket causes a
-visible startup error. Confirm that the previous service process has exited
-before explicitly removing that owned `aw.sock`; do not remove a live service's
-socket or its lock file. Restarting with the same directory preserves audit
-history and allocates a new generation.
+Normal shutdown removes the service's socket inodes and retains `service.lock`
+and `journal/`. After a forced exit, direct and on-demand starts can recover
+`aw.sock` and `io.sock` under an exclusive flock on the pre-existing, same-user,
+singly linked mode-0600 regular lock file. Each existing endpoint must be a
+same-user mode-0600 Unix socket that refuses a connection. The new service
+publishes private endpoints and uses a new generation. Audit history survives
+and interrupted events remain incomplete.
 
 ## Source entry points
 

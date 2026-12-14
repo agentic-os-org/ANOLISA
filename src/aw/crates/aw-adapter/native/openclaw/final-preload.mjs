@@ -1,5 +1,5 @@
 /** Check converted tool results before the embedded Agent calls its model. */
-import { installVerifiedPatch, removeOwnPreload } from "../shared/js-runtime/module-patch.mjs";
+import { installVerifiedPatch } from "../shared/js-runtime/module-patch.mjs";
 
 const modelGate = Symbol.for("aw.openclaw.modelGate");
 const patched = Symbol.for("aw.openclaw.finalPatched");
@@ -84,7 +84,6 @@ for (const { core, coreDigest, resolver, resolverDigest, resolveFunction } of pr
     onPatched: () => { globalThis[patched] = true; },
   });
 }
-removeOwnPreload(import.meta.url);
 installVerifiedPatch({
   target: "/node_modules/@openclaw/ai/dist/transports.mjs",
   variants: profiles.map(({ transportDigest, transportAnchor, encoded }) => ({

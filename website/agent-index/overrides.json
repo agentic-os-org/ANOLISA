@@ -45,6 +45,20 @@
             "anolisa --json status tokenless",
             "anolisa --json doctor tokenless"
           ]
+        },
+        {
+          "method": "npm",
+          "preferred": false,
+          "command": "npm install -g anolisa-tokenless",
+          "platforms": [
+            {
+              "os": "macos",
+              "architectures": ["x86_64"]
+            }
+          ],
+          "requires": ["node", "npm"],
+          "preflight": ["node --version", "npm --version"],
+          "verify": ["tokenless --version"]
         }
       ]
     }

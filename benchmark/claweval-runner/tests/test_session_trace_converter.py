@@ -107,6 +107,28 @@ class TestMessageConversion:
         assert tool_use_blocks[0]["name"] == "test_tool"
 
 
+@pytest.mark.parametrize("role", ["user", "assistant", "toolResult"])
+def test_string_content_matches_text_block(tmp_path, role):
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    output = tmp_path / "trace.jsonl"
+    text = "你好\nsecond line"
+
+    def convert(content):
+        message = {"role": role, "content": content, "toolCallId": "call-1"}
+        session.write_text(json.dumps({"type": "message", "message": message}))
+        convert_session_to_trace(str(session), {"task_id": "T001"}, str(output))
+        events = [json.loads(line) for line in output.read_text().splitlines()]
+        body = next(e["message"] for e in events if e["type"] == "message")
+        return body, events[-1]["final_text"]
+
+    expected = convert([{"type": "text", "text": text}])
+    assert convert(text) == expected
+    if role == "assistant":
+        assert expected[1] == text
+
+
 class TestToolCallParsing:
     """Test toolCall argument parsing."""
 

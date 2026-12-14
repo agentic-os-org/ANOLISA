@@ -278,7 +278,7 @@ class ResultTests(NativeFixture):
 
         ctx = self.context(self.manager())
         ctx.register_hook = Mock()
-        wiring = {"endpoint": "/unused", "target": "hermes", "session_start_enabled": True}
+        wiring = {"endpoint": "/unused", "target": "hermes", "availability": "required", "session_start_enabled": True}
 
         async def attach():
             return SdkAttachment(ctx, Mock(), "", "", "hermes", 1000)
@@ -352,7 +352,7 @@ class ResultTests(NativeFixture):
                 SimpleNamespace(session_cwd=lambda: str(self.root)), Mock(), "", "", "hermes", 1000)
 
         with patch.object(aw_sdk_attach, "load_descriptor",
-                          return_value={"endpoint": "/unused", "target": "hermes"}):
+                          return_value={"endpoint": "/unused", "target": "hermes", "availability": "required"}):
             owner = asyncio.run(attach())
         owner.call = lambda fn, *args, timeout: asyncio.run(fn(*args))
         handle = {"key": {"request_id": "gateway"}}
@@ -528,7 +528,7 @@ class ResultTests(NativeFixture):
             return SdkAttachment(None, Mock(), "", "", "hermes", 3000)
 
         with (patch("aw_hermes_plugin.aw_sdk_attach.load_descriptor",
-                    return_value={"endpoint": "/unused", "target": "hermes"}),
+                    return_value={"endpoint": "/unused", "target": "hermes", "availability": "required"}),
               patch("hermes_cli.plugins._resolve_hook_callback_timeout", return_value=30) as timeout):
             owner = asyncio.run(attach())
             owner.turns_installed = lambda: True
@@ -568,7 +568,7 @@ class ResultTests(NativeFixture):
         from gateway import session_finite, session_runtime_workers
 
         async def run():
-            with patch.object(aw_sdk_attach, "load_descriptor", return_value={"endpoint": "/unused", "target": "hermes"}):
+            with patch.object(aw_sdk_attach, "load_descriptor", return_value={"endpoint": "/unused", "target": "hermes", "availability": "required"}):
                 owner = aw_sdk_attach.SdkAttachment(None, Mock(), "", "", "hermes", 1000)
             task = Task(owner.instance, {"identity": {}})
             task.binding = {"instance_id": "scope"}

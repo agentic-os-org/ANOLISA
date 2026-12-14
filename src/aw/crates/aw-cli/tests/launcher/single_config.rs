@@ -191,7 +191,7 @@ fn sdk_pid_connect_bounds_connection_lock_wait_by_caller_deadline() {
         if !recorded {
             fs::remove_file(&record).unwrap();
         }
-        // Leave scheduling headroom below the independent one-second lock cap.
+        // Allow scheduling headroom around the caller's 100 ms deadline.
         let output =
             Process::spawn(&fixture, connect()).finish_with_timeout(Duration::from_millis(750));
         assert!(!output.status.success());

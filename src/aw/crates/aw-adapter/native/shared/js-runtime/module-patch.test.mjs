@@ -16,9 +16,9 @@ test("a verified patch reaches its exact module and rejects changed or ambiguous
     const digest = createHash("sha256").update(source).digest("hex");
     const helper = pathToFileURL(resolve(import.meta.dirname, "module-patch.mjs")).href;
     const preload = join(root, "preload.mjs");
-    const writePreload = expected => writeFileSync(preload, `import { installVerifiedPatch, removeOwnPreload } from ${JSON.stringify(helper)};
+    const writePreload = (expected, allowVerifiedCopies = false) => writeFileSync(preload, `import { installVerifiedPatch, removeOwnPreload } from ${JSON.stringify(helper)};
       installVerifiedPatch({target:'/node_modules/fixture-agent/lib/index.mjs',
-        digest:${JSON.stringify(expected)},anchor:${JSON.stringify(source.trim())},
+        allowVerifiedCopies:${allowVerifiedCopies},digest:${JSON.stringify(expected)},anchor:${JSON.stringify(source.trim())},
         replacement:'export const result = "checked";'});
       removeOwnPreload(import.meta.url);`);
     writePreload(digest);
@@ -36,6 +36,21 @@ test("a verified patch reaches its exact module and rejects changed or ambiguous
     const duplicate = run(`--import=${pathToFileURL(preload).href}`);
     assert.notEqual(duplicate.status, 0);
     assert.match(duplicate.stderr, /preload is duplicated/);
+    const copy = join(root, "capture/node_modules/fixture-agent/lib/index.mjs");
+    mkdirSync(join(copy, ".."), { recursive: true });
+    writeFileSync(copy, source);
+    const loadBoth = () => spawnSync(process.execPath, ["--input-type=module", "--eval",
+      `await import(${JSON.stringify(url)});
+       console.log((await import(${JSON.stringify(pathToFileURL(copy).href)})).result);`], {
+      encoding: "utf8", timeout: 5000,
+      env: { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` },
+    });
+    assert.match(loadBoth().stderr, /loaded more than once/);
+    writePreload(digest, true);
+    assert.equal(loadBoth().stdout.trim(), "checked");
+    writeFileSync(copy, source + "// changed");
+    assert.match(loadBoth().stderr, /does not support .* build/);
+    writePreload(digest);
     writeFileSync(target, 'export const result = "changed";\n');
     const changed = run();
     assert.notEqual(changed.status, 0);

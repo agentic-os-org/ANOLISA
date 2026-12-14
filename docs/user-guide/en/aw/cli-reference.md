@@ -2,11 +2,15 @@
 
 [中文版](../../zh/aw/cli-reference.md)
 
-Use this page to look up an `aw` subcommand, its arguments and its effect. For a first launch, start with [Quickstart](index.md); installation steps are in [Installation and first run](installation.md).
+Use this page to look up any `aw` subcommand, its required options, defaults, and side effects.
+For a guided first run, start with [Quickstart](index.md); for installation steps, see [Installation](installation.md).
 
 ## Syntax and help
 
-`FILE`, `DIR`, `TARGET` and other capitalized names below are values to replace, not literal arguments. `ABS_FILE`, `ABS_DIR` and `ABS_PATH` require absolute paths. Options belong after their command; AW has no global `--config` or `--json` option. Except for repeatable `--template-var` and positional arguments, supply each option once.
+- Placeholders in ALL CAPS (`FILE`, `DIR`, `TARGET`) must be replaced with real values. `ABS_FILE`, `ABS_DIR`, and `ABS_PATH` require absolute paths.
+- Put options after their subcommand; AW has no global `--config` or `--json` flags. Supply each option once (except repeatable `--template-var` and positional args).
+- `-h` / `--help` works on public commands; `-V` / `--version` prints the AW CLI version at the root. Pass help or version flags once as the final argument. Help, `commands`, and `completion` never load configuration or start services.
+- `--agent TARGET` selects a key under `spec.agents` (such as `qoder`); it never installs the Agent. Expand shell variables in your shell before passing arguments—AW does not expand variables inside YAML files.
 
 ```bash
 aw --help
@@ -17,21 +21,17 @@ aw run --help
 aw config init --help
 ```
 
-`-h` / `--help` is available on public commands; `-V` / `--version` reports the AW CLI version at the root. A help or version flag must appear once and be the last argument. Help, discovery and completion do not load configuration or start services.
-
-`--agent TARGET` selects a key under `spec.agents`, such as `qoder`; it does not install that Agent. AW does not expand shell variables inside configuration files. Expand them in the shell when supplying command arguments.
-
 ## Public command index
 
 | Command | Purpose |
 | --- | --- |
 | `aw run` | Launch a configured Agent with AW |
-| `aw connect` | Register native Hooks or connect a supported native/SDK application |
-| `aw disconnect` | Disconnect a live native/SDK application while retaining its process |
-| `aw config init` | Create configuration offline |
-| `aw config descriptor` | Compile SDK deployment hints bound to the configuration |
-| `aw config show` | Print all or selected configuration as JSON |
-| `aw config validate` | Validate configuration and optionally compare update scope |
+| `aw connect` | Register persistent native Hooks or attach a supported native/SDK application |
+| `aw disconnect` | Detach a live native/SDK application while keeping its process running |
+| `aw config init` | Generate configuration offline (`aw/v1alpha1` or `--short` `aw/v1alpha2`) |
+| `aw config descriptor` | Compile config-bound SDK deployment hints (`aw-deployment/v1alpha1`) |
+| `aw config show` | Print full or filtered configuration as JSON |
+| `aw config validate` | Validate configuration and optionally check `--against` update scope |
 | `aw config add-provider` | Add one complete Provider definition |
 | `aw config remove-provider` | Remove an unreferenced Provider |
 | `aw config add-event` | Add one complete event definition |
@@ -39,44 +39,42 @@ aw config init --help
 | `aw config remove-hook` | Remove one event-scoped step |
 | `aw config native-sources` | List redacted native source declarations |
 | `aw config add-native-source` | Record a native source reference |
-| `aw config remove-native-source` | Remove a source reference |
+| `aw config remove-native-source` | Remove a native source reference |
 | `aw service serve` | Run the local AW service in the foreground |
 | `aw service status` | Query an existing service |
 | `aw service stop` | Request service shutdown |
-| `aw update` | Activate a policy on one supported idle instance |
-| `aw inspect` | Query the service and optional Provider summaries |
+| `aw update` | Activate a new policy on one supported idle instance |
+| `aw inspect` | Query service status and optional Provider summaries |
 | `aw install` | Install local Provider extensions |
 | `aw uninstall` | Remove locally managed Provider extensions |
 | `aw list` | List recorded local Provider installations |
-| `aw doctor` | Check their installed files |
+| `aw doctor` | Verify installed local Provider files |
 | `aw recover` | Recover interrupted local package operations |
-| `aw commands` | Enumerate public commands; optionally include machine-readable argument metadata |
+| `aw commands` | Enumerate public commands and optional machine-readable metadata |
 | `aw completion` | Print a shell completion script |
-| `aw instance setup` | Install startup assets in an explicitly selected private directory |
+| `aw instance setup` | Install startup assets in a selected private directory |
 | `aw instance prepare` | Prepare the calling application's native factory and registration |
 | `aw instance release` | Release the owner's registration and staged assets |
 | `aw instance list` | Discover applications with installed cooperative SDK support |
-| `aw instance` | Register, confirm, query and release application-owned instances through JSON |
-| `aw audit-export` | Read one retained public audit page without a control connection |
-| `aw request` | Send a service operation from stdin JSON; for integration and diagnostics |
-| `aw policy` | Run AW's command Provider protocol; for custom rule integration |
+| `aw instance` | Register, confirm, query, and release application-owned instances via stdin JSON |
+| `aw audit-export` | Read one retained public audit page without a live service connection |
+| `aw request` | Send one stdin JSON operation to an existing service (integration/diagnostics) |
+| `aw policy` | Serve AW's command Provider protocol over stdin/stdout (custom rules) |
 
 ## Output options
 
-The following management commands accept the shared output options: `install`, `uninstall`, `list`, `doctor`, `recover`, `config init`, `config validate`, `config add-provider`, `config remove-provider`, `config add-event`, `config add-hook`, `config remove-hook`, `config add-native-source` and `config remove-native-source`.
+Shared output options apply to: `install`, `uninstall`, `list`, `doctor`, `recover`, `config init`, `config validate`, `config add-provider`, `config remove-provider`, `config add-event`, `config add-hook`, `config remove-hook`, `config add-native-source`, and `config remove-native-source`.
 
 | Option | Default and meaning |
 | --- | --- |
-| `--json` | Emit a versioned management report instead of the human summary |
-| `--quiet` | Suppress success summaries; retain errors and cleanup warnings |
+| `--json` | Emit a versioned management JSON report instead of a human summary |
+| `--quiet` | Suppress success summaries; keep errors and cleanup warnings |
 | `--verbose` | Add operation-scope details on stderr |
-| `--color auto\|always\|never` | `auto`; color human management summaries |
+| `--color auto\|always\|never` | Default `auto`; color human management summaries |
 
-`--json` conflicts with all three human-output options. `--quiet` conflicts with `--verbose`. `--color` can accompany either human-output option. These options do not change native Agent or protocol streams.
-
-`service status`, `service stop`, `connect` for a live application, `disconnect`, `update`, `request`, `config show` and `config native-sources` already produce JSON and do not accept `--json`. `inspect` requires `--json`. `run` preserves the Agent's output, exit code and signals. For JSON report fields and scripting exit codes, see [CLI automation](../../../developer-guide/en/aw/reference/cli.md).
-
-Use the exit status of `aw connect --agent TARGET` for persistent Hook wiring. An Adapter may print setup instructions.
+- `--json` conflicts with `--quiet`, `--verbose`, and `--color`; `--quiet` conflicts with `--verbose`.
+- `service status`, `service stop`, live-app `connect`, `disconnect`, `update`, `request`, `config show`, and `config native-sources` always emit JSON and reject `--json`. `inspect` requires `--json`.
+- `run` preserves the native Agent's stdout/stderr, exit code, and signals. For `aw connect --agent TARGET` persistent Hook wiring, check the exit code. See [CLI automation](../../../developer-guide/en/aw/reference/cli.md) for JSON report schemas and exit codes.
 
 ## Launch and connect
 
@@ -84,353 +82,243 @@ Use the exit status of `aw connect --agent TARGET` for persistent Hook wiring. A
 
 | Argument | Required / default | Meaning |
 | --- | --- | --- |
-| `--config FILE` | Required | AW configuration to launch |
-| `--agent TARGET` | Required | Configured target name |
-| `--native-profile NAME` | Adapter-specific | Existing Hermes profile directory; other Adapters can reject it |
-| `--native-settings FILE` | Adapter-specific | Native settings; optional Qoder overlay, required for OpenClaw |
-| `--native-state-dir DIR` | Adapter-specific | Required existing OpenClaw state directory |
-| `--reloadable` | Off | Opt into the restricted stable policy-update bridge on supported entrypoints |
-| `-- AGENT_ARGS...` | Optional | Append literal arguments to the configured native argv |
-
-OpenClaw requires both `--native-settings` and `--native-state-dir` and rejects `--native-profile`. Hermes requires `--native-profile` and rejects the other two native path options. Consult the [Agent integration guides](../../../developer-guide/en/aw/native-agents.md) before applying these options to another Adapter.
-
-Ordinary resident Qoder SDK and QwenPaw support policy updates without `--reloadable`. The flag selects a different, restricted mode; it is not a universal way to enable updates. See [capability support](capabilities.md) and [policy updates](../../../developer-guide/en/aw/deployment/policy-updates.md).
+| `--config FILE` | Required | AW configuration file (`aw/v1alpha2` or `aw/v1alpha1`) |
+| `--binding FILE` | Optional (sibling `.deployment.json`) | Target and Provider binding for an `aw/v1alpha2` short policy |
+| `--agent TARGET` | Required | Configured target name under `spec.agents` |
+| `--native-profile NAME` | Adapter-specific | Required existing Hermes profile directory; rejected by OpenClaw |
+| `--native-settings FILE` | Adapter-specific | Optional Qoder overlay; required with `--native-state-dir` for OpenClaw; rejected by Hermes |
+| `--native-state-dir DIR` | Adapter-specific | Required existing OpenClaw state directory; rejected by Hermes |
+| `--reloadable` | Off | Opt into restricted reloadable bridge on supported entrypoints (ordinary resident Qoder SDK and QwenPaw support updates without it) |
+| `-- AGENT_ARGS...` | Optional | Literal arguments appended to the native command |
 
 ```bash
 aw run --config "$AW_HOME/aw.yaml" --agent qoder
 aw run --config "$AW_HOME/aw.yaml" --agent qoder -- -p 'Read the current directory with a tool.'
 ```
 
-AW can start its local service on demand; the service can remain reusable after the Agent exits. See [service commands](#service-and-policy-updates) for status and shutdown.
+AW starts its local service on demand and keeps it reusable after exit. See [Service and policy updates](#service-and-policy-updates), [Agent guides](../../../developer-guide/en/aw/native-agents.md), and [Policy updates](../../../developer-guide/en/aw/deployment/policy-updates.md).
 
 ### `aw connect`
 
 | Argument | Required / default | Meaning |
 | --- | --- | --- |
-| `--config FILE` | Default: `aw.yaml` in the current directory | AW configuration; conflicts with explicit `--socket` |
-| `--agent TARGET` | Required for native registration or attachment | Configured native target; conflicts with SDK selectors |
-| `--native-profile NAME` | Adapter-specific | Native profile used for persistent registration; conflicts with PID and SDK selectors |
-| `--pid PID` | Optional positive integer with `--agent` | Attach to an idle, caller-owned supported Qoder TUI or QwenPaw App process |
-| `--sdk-pid PID` or `--sdk-instance ID` | Select exactly one for SDK connection | Select an application with installed SDK support; conflicts with native selectors |
-| `--socket ABS_PATH` | Optional for SDK connection | Select an existing Service instead of resolving it from configuration |
-| `--timeout-ms N` | SDK acknowledgement: `100..30000`, default `5000` | Bound the wait for the application to confirm the connection |
+| `--config FILE` | Default: `./aw.yaml` | AW configuration; conflicts with `--socket` |
+| `--binding FILE` | Optional | Deployment binding for `aw/v1alpha2` short policy |
+| `--agent TARGET` | Native mode | Configured native target; conflicts with SDK selectors |
+| `--native-profile NAME` | Adapter-specific | Native profile for persistent registration; conflicts with `--pid` and SDK selectors |
+| `--pid PID` | Optional with `--agent` | Attach to an idle, caller-owned Qoder TUI or QwenPaw App process |
+| `--sdk-pid PID` or `--sdk-instance ID` | Select one (SDK mode) | Attach to an application with installed SDK listener; conflicts with native selectors |
+| `--socket ABS_PATH` | Optional (SDK mode) | Connect to an existing service instead of resolving from `--config` |
+| `--timeout-ms N` | `100..30000`, default `5000` | Wait limit for SDK application confirmation |
 
-With `--agent` and no `--pid`, the command performs the Adapter's supported
-persistent registration. With `--pid`, readiness, ownership and idle checks apply.
-SDK connection requires the application's installed listener; it uses the same
-registration and Ready path as direct SDK connection. See [process attachment](../../../developer-guide/en/aw/deployment/process-attach.md)
-and [SDK applications](#applications-with-an-installed-sdk) for prerequisites.
+Without `--pid`, `aw connect --agent TARGET` performs persistent Hook registration. With `--pid`, ownership, readiness, and idle checks apply. See [Process attachment](../../../developer-guide/en/aw/deployment/process-attach.md) and [Applications with an installed SDK](#applications-with-an-installed-sdk).
 
 ### `aw disconnect`
 
-Use `--agent TARGET --pid PID` for native attachment, or `--sdk-instance ID` for
-one cooperating SDK application. The two selectors are mutually exclusive.
-`--config FILE` defaults to `aw.yaml`; SDK disconnection also accepts
-`--socket ABS_PATH` instead of configuration and `--timeout-ms N` (`100..30000`, default
-`5000`). Use `aw instance list` to obtain the exact SDK application ID; SDK
-disconnection does not accept a PID selector.
+Detach an idle connection while keeping the native process, persistent startup wiring, and AW service running:
 
-Disconnection requires an idle connection and retains the native process and
-Service. It does not remove persistent startup wiring. Remove inactive Qoder
-startup wiring with the separate `aw instance setup --remove` operation.
+- **Native process**: `aw disconnect --agent TARGET --pid PID` (optional `--config FILE`, default `./aw.yaml`).
+- **SDK application**: `aw disconnect --sdk-instance ID` (get `ID` from `aw instance list`; accepts `--config FILE` or `--socket ABS_PATH`, and `--timeout-ms N` `100..30000`, default `5000`; does not accept `--pid`).
+
+To remove inactive Qoder startup wiring, run `aw instance setup --remove`.
 
 ## Configuration
 
-Configuration generation and editing are offline: they do not start a Provider, launch an Agent or activate policy changes. Stop users of the old configuration before editing, or use the supported idle-update procedure afterward.
+All `aw config` commands run offline without starting Providers, Agents, or services. Exit running Agents and stop the service before editing `aw.yaml`, or apply changes with `aw update` on supported idle instances.
 
 ### `aw config init`
 
 | Argument | Required / default | Meaning |
 | --- | --- | --- |
-| `--prefix ABS_DIR` | Required | Existing installation prefix used for package and template verification |
-| `--config ABS_FILE` | Required | New private configuration file outside the installation prefix; does not overwrite an existing file |
-| `--state-dir ABS_DIR` | Required | Private AW runtime and audit directory; must not overlap installed payloads or package metadata |
-| `--qoder ABS_FILE` | Required unless `--openclaw` is supplied | Qoder executable |
+| `--prefix ABS_DIR` | Required | Existing installation prefix for package and template verification |
+| `--config ABS_FILE` | Required | New private config path outside `--prefix`; refuses to overwrite existing files |
+| `--state-dir ABS_DIR` | Required | Private AW runtime/audit directory (must be user-owned mode `0700` if existing, outside payloads) |
+| `--qoder ABS_FILE` | Required unless `--openclaw` | Qoder executable |
 | `--node ABS_FILE` | Required with `--openclaw` | Node executable |
-| `--openclaw ABS_FILE` | Required unless `--qoder` is supplied; requires `--node` | Readable OpenClaw entrypoint |
-| `--provider none\|command` | `none` | Generate no Provider calls, or a boolean command rule |
-| `--template ABS_FILE` | Optional; conflicts with `--provider` | Explicit distributor or Provider configuration template |
-| `--short` | Off | Write an `aw/v1alpha2` capability policy and a generated sibling deployment binding; custom command rules remain v1alpha1 |
-| `--template-var NAME=VALUE` | Repeatable; requires `--template` | Literal template substitution; names must be unique; `PREFIX` and `STATE` are supplied by AW |
-| `--check ABS_PROGRAM` | Required for `--provider command` | Executable for the boolean command rule |
-| `--effect block\|observe` | Required for `--provider command` | Effect when the command returns `true` |
-| `--reason-code CODE` | Required for `--provider command` | Nonempty reason: at most 128 ASCII letters, digits, `_`, `.` or `-` |
-| `-- CHECK_ARGS...` | Optional; requires `--provider command` | Literal arguments for the check executable |
-| Shared output options | Optional | [Output options](#output-options) |
+| `--openclaw ABS_FILE` | Required unless `--qoder` | Readable OpenClaw entry script (requires `--node`) |
+| `--provider none\|command` | `none` | Empty policy or boolean command rule; conflicts with `--template` |
+| `--template ABS_FILE` | Optional | Explicit Provider/distribution template |
+| `--short` | Off | Write `aw/v1alpha2` short policy + sibling `aw.deployment.json` (command rules remain `v1alpha1`) |
+| `--template-var NAME=VALUE` | Repeatable with `--template` | Literal substitution (`NAME`: 1–128 ASCII uppercase/digits/`_`; `PREFIX` and `STATE` are reserved) |
+| `--check ABS_PROGRAM` | Required for `--provider command` | Boolean rule executable |
+| `--effect block\|observe` | Required for `--provider command` | Action when `--check` returns `true` |
+| `--reason-code CODE` | Required for `--provider command` | 1–128 chars of ASCII letters, digits, `_`, `.`, `-` |
+| `-- CHECK_ARGS...` | Optional for `--provider command` | Literal args passed to `--check` |
+| Shared output options | Optional | See [Output options](#output-options) |
 
-Select Qoder, OpenClaw or both. `--node` and `--openclaw` must be supplied together. Command-only options and trailing check arguments require `--provider command`; generation verifies executable paths but does not run the check. An existing state directory must be owned by the current user with mode `0700`.
-
-Template variable names contain 1–128 ASCII uppercase letters, digits or `_`; reserved names cannot be overridden.
-
-The generator supports Qoder and OpenClaw entrypoints. Other Agents use the configuration described in their [integration guides](../../../developer-guide/en/aw/native-agents.md). See [configuration and launch](configuration.md) for Provider templates.
+Generator targets Qoder and OpenClaw; configure other Agents using [Agent guides](../../../developer-guide/en/aw/native-agents.md). See [Configuration and launch](configuration.md) for templates.
 
 ### `aw config validate`
 
 | Argument | Required / default | Meaning |
 | --- | --- | --- |
-| `--config FILE` | Required | Candidate configuration |
-| `--against BASELINE_FILE` | Optional | Also verify that changes are allowed for a policy-only update |
-| `--binding FILE` | Optional; defaults to the sibling `.deployment.json` | Target and Provider binding used to expand an aw/v1alpha2 candidate |
-| Shared output options | Optional | [Output options](#output-options) |
+| `--config FILE` | Required | Candidate configuration (relative paths accepted) |
+| `--against BASELINE_FILE` | Optional | Verify changes stay within allowed policy-only update scope |
+| `--binding FILE` | Optional (sibling `.deployment.json`) | Target and Provider binding for `aw/v1alpha2` |
+| Shared output options | Optional | See [Output options](#output-options) |
 
-Validation checks configuration and offline update scope. It does not confirm native readiness or activate policy. Relative configuration paths are accepted here.
-
-Each configured target may select at most 64 enabled steps across all enabled events.
-Disabled events and steps, and steps excluded by the target's tool selectors, do not count.
-The check uses the service binding limit and runs without starting Agents or Providers.
-Exceeding it exits 1; JSON output reports `invalid_configuration`.
-Default human output reports `configuration valid`, or
-`policy update scope valid; runtime activation is not checked` with `--against`.
-Automation should use `--json` and the versioned management report described in
-[CLI automation](../../../developer-guide/en/aw/reference/cli.md).
+Each target may select at most **64 enabled steps** across all enabled events (disabled events/steps and steps excluded by tool selectors do not count).
+Success prints `configuration valid` (or `policy update scope valid; runtime activation is not checked` with `--against`) and exits `0`. Failure exits `1` (`invalid_configuration` in `--json`). Automation should parse `--json`; see [CLI automation](../../../developer-guide/en/aw/reference/cli.md).
 
 ### `aw config descriptor`
 
-Requires `--config FILE --agent TARGET --profile PROFILE`. Optional
-`--write-config ABS_FILE` writes the exact effective JSON as a new private file
-for SDK registration; use it as the SDK configuration input for a short policy.
-The supported profiles
-are `qoder-public-hooks`, `qwenpaw-installed-native-hooks`, `hermes-installed-native-hooks`, `claude-resident-hooks`
-and `pi-worker-hooks`. Output is an
-`aw-deployment/v1alpha1` JSON descriptor; no `--json` flag is needed. The input
-uses the same owned-file, path and ACL checks as `aw config show`; pass an absolute
-configuration path and publish the output as an application-user-owned private file.
+Compile an offline `aw-deployment/v1alpha1` JSON descriptor (always JSON; do not add `--json`):
 
-The command validates configuration and the selected wiring capabilities without
-starting an Agent, Service or Provider. Inputs require a filesystem supported by the SDK
-Descriptor readers. The service socket must resolve offline to the configured state
-directory’s `aw.sock` and fit the Linux socket path limit. The descriptor contains a configuration
-SHA256, target, profile, explicit service endpoint, input waiting flag and
-availability. Provider parameters and credentials are omitted. Unsupported
-applicable events, effects or failure actions are rejected before output.
+- Required: `--config ABS_FILE --agent TARGET`
+- Conditionally required: `--profile PROFILE` — optional when the target declares instrumentation profiles (`sdk.profiles` or `sdk.profile_files`, where only `application-hooks` is accepted if specified); required for all other targets.
+- Optional: `--binding FILE`, `--write-config ABS_FILE` (writes expanded private JSON config for SDK registration from a short policy)
+- Built-in profiles: the CLI registers **17** built-in profiles (including `application-hooks`, resident Hook profiles such as `qoder-public-hooks`, `qwenpaw-installed-native-hooks`, `hermes-installed-native-hooks`, `claude-resident-hooks`, `pi-worker-hooks`, and interactive approval profiles). Run `aw config descriptor --help` for the complete list.
 
-Keep the descriptor with its exact deployment configuration and regenerate it
-when the configuration or wiring changes. To adopt target-scoped availability, deploy matching
-AW CLI, Service and SDK packages and regenerate existing descriptors. An older descriptor may
-retain a stricter service requirement for the same configuration. Existing callers can continue
-to select required mode. It does not establish installed
-callbacks, Ready status or runtime admission. See the
-[SDK deployment guide](../../../developer-guide/en/aw/deployment/native-sdk.md).
+The command validates config, wiring support, and offline socket resolution (`aw.sock` within Linux socket path limits) without starting any process. The output contains config SHA-256, target, profile, service endpoint, input-wait flag, and availability (omitting Provider credentials). Publish the output as an application-user-owned private file and regenerate whenever config or wiring changes. See [SDK deployment](../../../developer-guide/en/aw/deployment/native-sdk.md).
 
 ### `aw config show`
 
 | Argument | Required / default | Meaning |
 | --- | --- | --- |
-| `--config ABS_FILE` | Required | Existing private configuration |
-| `--agent TARGET` | Optional | Show effective Hook requirements and revision for one bound target; excludes other selectors |
-| `--binding FILE` | Optional | Expand a short policy with this target and Provider binding |
-| `--provider NAME` | Optional | Select a Provider; conflicts with `--event` |
-| `--event EVENT` | Optional | Select one event |
-| `--id ID` | Optional; requires `--event` | Select a Hook step within the event |
-| `--sdk-target ADAPTER[/TARGET]` | Optional; exclusive with Provider/event/Hook selection | Print SDK startup settings for the unique or named target using this Adapter |
+| `--config ABS_FILE` | Required | Existing private user-owned, symlink-free configuration |
+| `--agent TARGET` | Optional | Show effective Hook requirements and revision for one bound target (exclusive) |
+| `--binding FILE` | Optional | Expand a short policy using this binding file |
+| `--provider NAME` | Optional | Show one Provider (conflicts with `--event`) |
+| `--event EVENT` | Optional | Show one event |
+| `--id ID` | Optional (requires `--event`) | Show one step within the event |
+| `--sdk-target ADAPTER[/TARGET]` | Optional (exclusive) | Print SDK startup settings (`target`, `endpoint`, input flag, `target_requires_service`; `{"target":null}` if unknown/ambiguous) |
 
-Adapter selection returns the target, semantic `endpoint` (`io.sock`), input flag, and `target_requires_service`. When both daemon paths are `auto`, `endpoint` is `null` because it depends on the runtime location. An unknown or ambiguous selection returns `{"target":null}`. The service flag covers policy requirements for that target. An Adapter can require Service even for optional policy.
-
-With no selector, print the complete configuration as JSON. For a short policy,
-this is the expanded `aw/v1alpha1` configuration. Output includes private Provider values; inspect before sharing.
-
-Runtime and inspection commands that load a short policy, including `run`,
-`plan`, `connect`, `instance setup`, `instance prepare`, `update`, `service` and
-`inspect`, accept `--binding FILE`. Without it, AW uses the policy's sibling
-`.deployment.json`. `aw config descriptor` accepts the same option. Existing
-v1alpha1 input and configuration edit commands are unchanged.
+With no selector, `aw config show` prints the complete configuration as JSON (expanded `aw/v1alpha1` for short policies). Review output before sharing because it includes private Provider values.
+All runtime/inspection commands (`run`, `plan`, `connect`, `instance setup`, `instance prepare`, `update`, `service`, `inspect`, `config descriptor`) accept `--binding FILE` for short policies (defaulting to sibling `.deployment.json`).
 
 ### Configuration edit commands
 
-All commands below require `--config ABS_FILE`. Definition files contain one complete YAML/JSON object. Edits validate and publish the complete configuration; they can rewrite comments and formatting, so back up first. All mutation commands in this table accept [shared output options](#output-options).
+All commands below require a private, user-owned, symlink-free `--config ABS_FILE`, accept [shared output options](#output-options), and atomically rewrite the full file (back up first if you keep comments/formatting). Definition files contain one YAML/JSON object.
 
 | Command | Additional required arguments | Meaning |
 | --- | --- | --- |
-| `aw config add-provider` | `--name NAME --definition FILE` | Add the complete Provider definition under `NAME` |
-| `aw config remove-provider` | `--name NAME` | Remove the Provider only after its Hook references are removed |
-| `aw config add-event` | `--event EVENT --definition FILE` | Add a complete event, including its steps |
-| `aw config add-hook` | `--event EVENT --definition FILE` | Append one complete step; its `id` comes from the definition |
-| `aw config remove-hook` | `--event EVENT --id ID` | Remove the step; retain the event even when empty |
-| `aw config add-native-source` | `--agent TARGET --definition FILE` | Append an AW source descriptor without opening the referenced native source |
-| `aw config remove-native-source` | `--agent TARGET --id ID` | Remove the descriptor while retaining the native file |
+| `aw config add-provider` | `--name NAME --definition FILE` | Add a complete Provider definition |
+| `aw config remove-provider` | `--name NAME` | Remove a Provider after removing its Hook references |
+| `aw config add-event` | `--event EVENT --definition FILE` | Add a complete event and its steps |
+| `aw config add-hook` | `--event EVENT --definition FILE` | Append one step (`id` comes from the file) |
+| `aw config remove-hook` | `--event EVENT --id ID` | Remove one step (keeps empty event) |
+| `aw config add-native-source` | `--agent TARGET --definition FILE` | Append a native source reference without reading the native file |
+| `aw config remove-native-source` | `--agent TARGET --id ID` | Remove the source reference while keeping the native file |
 
-For `config show` and these editing commands, use an absolute, symlink-free private configuration path owned by the current user. See the [configuration editor](../../../developer-guide/en/aw/reference/configuration-editor.md) for file permissions, idempotence, definition formats and source descriptor fields.
+See [Configuration editor](../../../developer-guide/en/aw/reference/configuration-editor.md) for permissions, idempotence, and source fields.
 
 ### `aw config native-sources`
 
-Requires `--config ABS_FILE --agent TARGET`. Prints redacted source declarations and their order as JSON. This is a declaration query; it does not load native files or activate coverage. It does not accept shared output options.
+Requires `--config ABS_FILE --agent TARGET`. Prints redacted native source declarations as JSON without loading native files or changing coverage. Does not accept shared output options.
 
 ## Service and policy updates
 
 ### `aw service serve`
 
-Requires `--config FILE --state-dir ABS_DIR`. Runs in the foreground until interrupted or stopped. The state directory is private; no systemd unit or system service is installed. Routine launches normally use on-demand service startup through `aw run` instead.
+Requires `--config FILE --state-dir ABS_DIR`. Runs the local AW service in the foreground until stopped (no systemd unit is installed). Routine use prefers on-demand startup via `aw run`.
 
 ### `aw service status` and `aw service stop`
 
-Both require exactly one of:
-
-| Argument | Meaning |
-| --- | --- |
-| `--config FILE` | Locate the existing service from its original launch configuration or recorded connection |
-| `--socket ABS_PATH` | Connect to the explicit local socket |
-
-Neither command starts a service. Both return JSON. Exit Agents sharing the service before `stop`; external sec-core or AgentSight services have their own owners. See [routine operations](operations.md).
+Pass exactly one of `--config FILE` or `--socket ABS_PATH`. Neither command starts a service; both return JSON. Exit all sharing Agents before calling `aw service stop`. See [Routine operations](operations.md).
 
 ### `aw update`
 
 | Argument | Required / default | Meaning |
 | --- | --- | --- |
-| `--config FILE` or `--socket ABS_PATH` | Default: `--config aw.yaml` | Select the existing service |
-| `--agent TARGET` | One or more selectors are required | Select a unique root for the configured target, or constrain `--instance` or `--pid` |
-| `--instance ID` | Conflicts with `--pid` | Select one instance by its AW ID |
-| `--pid PID` | Conflicts with `--instance` | Select the unique root associated with a live process owned by the caller in the same PID namespace |
-| `--policy FILE` | Required with `--socket`; otherwise defaults to `--config` | Complete candidate configuration |
-| `--expected-revision SHA256` | Current selected instance revision | Optimistic concurrency condition; conflicts are not retried |
+| `--config FILE` or `--socket ABS_PATH` | Default: `--config aw.yaml` | Select the running service |
+| `--binding FILE` | Optional | Deployment binding for `aw/v1alpha2` |
+| `--agent TARGET` | At least one selector required | Select unique target root, or constrain `--instance` / `--pid` |
+| `--instance ID` | Conflicts with `--pid` | Select instance by AW ID |
+| `--pid PID` | Conflicts with `--instance` | Select unique root for a caller-owned live PID in the same PID namespace |
+| `--policy FILE` | Required with `--socket` (else defaults to `--config`) | Complete candidate policy |
+| `--expected-revision SHA256` | Current instance revision | Optimistic concurrency guard (conflicts are not retried) |
 
-The target must support updates and be idle through its documented cleanup boundary. Output is JSON; do not add `--json`. Offline `config validate --against` checks only update scope. For pausing dispatch, applying candidates, rollback and recovery, see [policy updates](../../../developer-guide/en/aw/deployment/policy-updates.md).
+The target must support idle updates and complete cleanup first. Output is JSON (do not pass `--json`). See [Policy updates](../../../developer-guide/en/aw/deployment/policy-updates.md).
 
 ### `aw inspect`
 
-Requires `--config ABS_FILE --json`. Queries service status and optional Provider summaries; it can execute configured Provider view commands. It does not install missing backends. See [routine operations](operations.md) and the individual Provider guides.
+Requires `--config ABS_FILE --json`. Queries service status and executes configured Provider view commands. Never installs missing backends. See [Routine operations](operations.md).
 
 ## Local Provider extensions
 
-These commands manage local unpacked Provider extensions declaring `aw-provider/v1alpha2` in `package.json`. AW core, backend software, `manifest.json` bundles, URLs and RPM/DEB packages are not accepted. Software installed by another manager stays owned by that manager.
+These commands manage unpacked local Provider bundles declaring `aw-provider/v1alpha2` in `package.json`. They reject AW core, backend binaries, `manifest.json` bundles, URLs, and RPM/DEB files.
 
 ### `aw install`
 
 | Argument | Required / default | Meaning |
 | --- | --- | --- |
 | `--bundle ABS_DIR` | Required | Unpacked local Provider bundle |
-| `--prefix ABS_DIR` | Required | Destination installation directory |
-| `--dry-run` | Off | Show files, packages and conflicts without writes |
-| `--scope user\|system` | `user` | Package database scope; system writes require root |
-| Shared output options | Optional | [Output options](#output-options) |
-
+| `--prefix ABS_DIR` | Required | Target extension prefix |
+| `--dry-run` | Off | Preview files and conflicts without writing |
+| `--scope user\|system` | `user` | Package database scope (`system` requires root + explicit flag) |
+| Shared output options | Optional | See [Output options](#output-options) |
 
 ### `aw uninstall`
 
 | Argument | Required / default | Meaning |
 | --- | --- | --- |
-| `PACKAGE...` | Optional | Exact package IDs to remove; omit to remove all recorded packages in the prefix |
-| `--prefix ABS_DIR` | Required | Registered installation directory |
-| `--dry-run` | Off | Preview removal and blockers without writes or confirmation |
-| `--keep-changed` | Off | Retain changed or missing selected payload paths while removing package records; dependencies, access errors and unsafe directories still block removal |
-| `--scope user\|system` | `user` | Package database scope; system writes require root |
-| `-y`, `--yes` | Off | Confirm removal; does not override ownership, integrity or busy-file checks |
-| Shared output options | Optional | [Output options](#output-options) |
+| `PACKAGE...` | Optional | Exact package IDs (omit to remove all packages in `--prefix`) |
+| `--prefix ABS_DIR` | Required | Registered extension prefix |
+| `--dry-run` | Off | Preview removal and blockers without writing |
+| `--keep-changed` | Off | Keep changed/missing payload paths while clearing package records |
+| `--scope user\|system` | `user` | Package database scope (`system` requires root) |
+| `-y`, `--yes` | Off | Confirm removal (required for `--json` or non-TTY) |
+| Shared output options | Optional | See [Output options](#output-options) |
 
-Interactive removal asks for confirmation. JSON or non-terminal removal requires `--yes`. External configuration and state are retained.
-Blocked human plans write problems to stderr and leave stdout empty; JSON retains the plan. See [operations](operations.md#upgrade-and-uninstall) for changed-file recovery and retained-path reports.
+External configuration and state remain intact. Blocked human plans print problems to stderr with empty stdout. See [Upgrade and uninstall](operations.md#upgrade-and-uninstall).
 
-### `aw list`, `aw doctor` and `aw recover`
+### `aw list`, `aw doctor`, and `aw recover`
 
 | Command | Arguments | Meaning |
 | --- | --- | --- |
-| `aw list` | Required `--installed`; optional `--prefix ABS_DIR`, `--scope user\|system`, shared output options | Read recorded installations; remote search is not supported |
-| `aw doctor` | Optional `--prefix ABS_DIR`, `--scope user\|system`, shared output options | Check installed file integrity and permissions; does not repair files or start services |
-| `aw recover` | Optional `--scope user\|system`, shared output options | Recover interrupted transactions from that scope's durable records |
+| `aw list` | Required `--installed`; optional `--prefix ABS_DIR`, `--scope user\|system`, shared output options | Read local recorded installations |
+| `aw doctor` | Optional `--prefix ABS_DIR`, `--scope user\|system`, shared output options | Check installed file integrity and permissions (read-only) |
+| `aw recover` | Optional `--scope user\|system`, shared output options | Recover interrupted package transactions (`system` requires root) |
 
-Scope defaults to `user`; being root does not automatically select system scope. `list` and `doctor` can follow a prefix's registered scope when scope is omitted; an explicit conflicting scope is rejected. Without `--prefix`, they query the selected scope's inventory. `recover` writes and requires root for system scope. See [package management and recovery](../../../developer-guide/en/aw/reference/packages.md) for database locations and conflict handling.
+Being root never switches `--scope` automatically. See [Provider bundles](../../../developer-guide/en/aw/reference/packages.md) for database locations and recovery.
 
-## Discovery, completion and integration
+## Discovery, completion, and integration
 
-### `aw commands`
-
-No arguments are required. Optional `--json` emits versioned command paths and argument metadata from the same declaration used for parsing and help. It describes public syntax, not installed Providers or Agent capability support. Conditional requirements still require command-specific help or this reference.
-
-### `aw completion`
-
-Requires one positional `SHELL`: `bash`, `zsh`, `fish`, `powershell` or `elvish`. Prints a script to stdout without installing it. For example:
-
-```bash
-aw completion bash > aw.bash
-```
-
-### `aw request`
-
-For integration and diagnosis, requires `--socket ABS_PATH`. Optional `--timeout-ms N` is `1..60000`, default `5000`. Reads one service operation from stdin JSON, sends it to an existing service and returns JSON; it does not start a service. Routine users should prefer `service status`, `service stop` and `update`. The [local service contract](../../../../src/aw/docs/design/en/runtime/local-service.md) defines operations and wire data.
-
-### `aw policy`
-
-Takes no options beyond help. Serves the command Provider protocol over stdin/stdout for AW-managed custom rules; it is not a policy display or update command. See [custom Hooks](../../../developer-guide/en/aw/providers/hooks.md) for the boolean-command integration.
+- **`aw commands [--json]`**: Lists public commands and optional argument metadata from the CLI parser.
+- **`aw completion SHELL`**: Prints completion script (`bash`, `zsh`, `fish`, `powershell`, `elvish`) to stdout without installing it (e.g. `aw completion bash > aw.bash`).
+- **`aw request --socket ABS_PATH [--timeout-ms 1..60000]`**: Sends one stdin JSON request to an existing service and returns JSON (default timeout `5000` ms). See [Local service contract](../../../../src/aw/docs/design/en/runtime/local-service.md).
+- **`aw policy`**: Serves AW's command Provider protocol over stdin/stdout for custom rules (not a policy viewer). See [Custom Hooks](../../../developer-guide/en/aw/providers/hooks.md).
 
 ## Compatibility and internal entrypoints
 
-The redundant commands below have been removed. Update scripts before replacing
-AW; preserve their configuration, target and process selectors.
+Removed legacy commands (update scripts before upgrading AW):
 
 | Removed command | Current command |
 | --- | --- |
-| `aw serve` | `aw service serve`; same options |
-| `aw status` | `aw service status`; same options and JSON |
-| `aw stop` | `aw service stop`; same options and JSON |
-| `aw validate` | `aw config validate`; human summaries remain available; use `--json` for automation |
-| `aw agent connect`, native `aw install --config FILE --agent TARGET`, `aw instance attach` | `aw connect`; `--config` defaults to `aw.yaml`; keep native or SDK selectors |
-| Native `aw connect --pid PID --remove` or `aw instance attach --pid PID --remove` | `aw disconnect --agent TARGET --pid PID`; keep `--config` when supplied |
-| `aw instance detach --sdk-instance ID` | `aw disconnect --sdk-instance ID`; keep `--config` or `--socket` and timeout |
-| `aw instance update` | `aw update`; same update options and default `aw.yaml` |
+| `aw serve` | `aw service serve` |
+| `aw status` | `aw service status` |
+| `aw stop` | `aw service stop` |
+| `aw validate` | `aw config validate` (use `--json` for scripts; `format: 1`, `status`, `result`/`error`) |
+| `aw agent connect`, native `aw install --config FILE --agent TARGET`, `aw instance attach` | `aw connect` (`--config` defaults to `aw.yaml`) |
+| Native `aw connect --pid PID --remove` / `aw instance attach --pid PID --remove` | `aw disconnect --agent TARGET --pid PID` |
+| `aw instance detach --sdk-instance ID` | `aw disconnect --sdk-instance ID` |
+| `aw instance update` | `aw update` |
 
-`config validate --json` emits a management envelope with `format: 1`, `status`
-and either `result` or `error`. It exits 0 on success and 1 on failure. Scripts
-should inspect those fields instead of parsing human diagnostics. Syntax errors
-still print to stderr with empty stdout. Local Provider installation continues
-through `aw install --prefix DIR --bundle DIR`.
+Hidden internal commands (`aw hook`, `aw bridge`, `aw scope`) are invoked only by Adapters with version-matched private bindings and are omitted from `aw commands` and shell completion. Never handcraft calls or share bindings between workers; use the managed factories in [Agent guides](../../../developer-guide/en/aw/native-agents.md).
 
-The following hidden commands are generated and called by Adapters, not user setup commands. They are omitted from `aw commands` and completion. Their private binding and stdin protocols must match the installed AW version; do not handcraft calls or copy bindings between workers. They use a separate protocol parser: public command help and `aw commands --json` do not enumerate their accepted lifecycle actions or payloads.
+## `aw instance setup`, `prepare`, and `release`
 
-| Internal command | Argument surface |
-| --- | --- |
-| `aw hook` | Required `--adapter`, `--binding`, `--event`, `--step`, `--on-error`; optional `--close-event true` |
-| `aw bridge` | Required `--adapter`, `--binding`; optional `--confirm FILE` for native attachment confirmation |
-| `aw scope` | Required `--adapter`, `--binding`, `--action`; invocation routes use `--event`, `--step`, `--on-error`, `--close-event true` |
-
-Internal lifecycle actions and payloads are versioned implementation details. Application integrations use the managed factories in the [Agent guides](../../../developer-guide/en/aw/native-agents.md), which own these calls and their cleanup.
-
-## `aw instance setup`, `prepare` and `release`
-
-These commands retain the application's native startup command after the required
-one-time integration. `setup` installs startup assets for Qoder TUI/print,
-OpenClaw Gateway, Hermes local chat and QwenPaw App. SDK applications call `prepare` directly from
-their startup and enter the existing AW factory in that same process. Follow the
-[framework guide](../../../developer-guide/en/aw/native-agents.md) for the bootstrap
-code and native options; an unprepared running application requires preparation
-and restart before it can report Ready.
+Use these commands to keep an application's native startup command after one-time integration (`setup` for Qoder TUI/print, OpenClaw Gateway, Hermes local chat, and QwenPaw App; `prepare` and `release` for SDK application startup/teardown). Unprepared processes must be prepared and restarted before they can report Ready.
 
 | Option | Commands | Meaning |
 | --- | --- | --- |
-| `--config FILE` | `setup`, `prepare` | Defaults to `aw.yaml` in the current directory |
+| `--config FILE` | `setup`, `prepare` | Defaults to `./aw.yaml` |
 | `--agent TARGET` | `setup`, `prepare` | Required configured target |
-| `--directory ABS_DIR` | `setup` | Required owned directory with no group/other writes; Qoder requires mode 0700, Python requires the dedicated venv's `site-packages` |
-| `--remove` | Qoder `setup` only | Remove an inactive startup installation while preserving user Hooks; live owners must exit first |
-| `--native-settings FILE`, `--native-state-dir DIR` | OpenClaw setup/preparation | Existing native settings and state directory |
-| `--native-profile DIR` | Hermes setup/preparation | Existing connected native profile |
-| `--binding FILE` | `release` | Required exact private binding returned by `prepare` |
+| `--directory ABS_DIR` | `setup` | Required user-owned directory with no group/other write (`0700` for Qoder; dedicated venv `site-packages` for Python) |
+| `--remove` | Qoder `setup` only | Remove inactive startup wiring while keeping user Hooks (exit live owners first) |
+| `--native-settings FILE`, `--native-state-dir DIR` | OpenClaw | Existing native settings and state directory |
+| `--native-profile DIR` | Hermes | Existing connected native profile |
+| `--binding FILE` | `release` | Exact private binding returned by `prepare` |
 
-`setup` returns JSON containing `environment` and the exact created `files`.
-It refuses overwrites, preserves existing Python `sitecustomize`, and leaves shell
-profiles and running processes unchanged. Apply the returned environment only to
-the intended application startup, then restart that application. Setup alone
-creates no ready instance.
-
-`prepare` is a direct child of the application owner, with no shell intermediary
-or selectable PID. It follows the configured service startup policy and returns
-JSON containing `instance_id`, `environment`, `binding`, `command` and
-`state: pending_ready`. Apply the environment changes and invoke the documented
-factory/bootstrap in the owner process. Native confirmation establishes readiness;
-printing the preparation response does not enable Hook dispatch.
-
-After native work and cleanup finish, the owner calls
-`aw instance release --binding FILE` as a direct child. Success exits 0 and removes
-that registration's staged directory; it does not stop the application, sibling
-instances or daemon. Keep the binding private. For crash cleanup and removing
-installed startup assets, see [independent instances](../../../developer-guide/en/aw/deployment/independent-instances.md).
+- `setup` outputs JSON with `environment` and created `files`, refuses overwrites, keeps existing Python `sitecustomize`, and leaves running processes unchanged. Apply `environment` and restart the target app.
+- `prepare` must run as a direct child of the app owner (no shell wrapper); it returns JSON (`instance_id`, `environment`, `binding`, `command`, `state: pending_ready`). Apply `environment` and enter the documented factory; native confirmation establishes readiness.
+- After work and cleanup finish, call `aw instance release --binding FILE` as a direct child to remove staged files without stopping sibling instances or the daemon. See [Independent instances](../../../developer-guide/en/aw/deployment/independent-instances.md).
 
 <a id="aw-instance-attach-and-aw-update"></a>
 
 ## `aw connect` and `aw update`
 
-Run these commands from the directory containing your shared `aw.yaml`, or supply
-`--config FILE` explicitly. Attachment currently supports Qoder TUI and QwenPaw
-App under the [external-process prerequisites](../../../developer-guide/en/aw/deployment/process-attach.md).
-Pause request dispatch before attaching; wait for native confirmation before
-resuming. The command does not start or restart the Agent.
+Run from the directory containing `aw.yaml` (or pass `--config FILE`). Native attachment currently supports Qoder TUI and QwenPaw App under [external-process prerequisites](../../../developer-guide/en/aw/deployment/process-attach.md). Pause dispatch before attaching, wait for native confirmation before resuming, and disconnect only when idle:
 
 ```bash
 aw connect --agent TARGET --pid NATIVE_PID
@@ -438,59 +326,34 @@ aw update --pid NATIVE_PID --policy next.yaml
 aw disconnect --agent TARGET --pid NATIVE_PID
 ```
 
-Replace `TARGET` and `NATIVE_PID` with your configured target and selected PID.
-Attach verifies the process identity and native Hook adoption. Removal retains
-the native process and unrelated Hooks.
-Connection and disconnection accept `--config FILE`, `--agent TARGET` and
-`--pid PID`. Use `aw disconnect` after the selected instance is idle.
-
-Update reuses the [idle policy update contract](../../../developer-guide/en/aw/deployment/policy-updates.md).
-If multiple instances share a target, use `--pid` or `--instance` to select one.
-Busy or rejected updates retain the active policy. For options, see [`aw update`](#aw-update).
-
-These commands return the existing attachment/update JSON responses. Update
-also supports the prepared native modes in the linked guide; attachment remains
-limited to its documented entrypoints. The application-owned JSON protocol below
-has its own `aw instance` command.
+If multiple instances share a target, select one with `--pid` or `--instance`. Busy or rejected updates leave the active policy unchanged.
 
 ### Applications with an installed SDK
 
-A cooperating application retains its native startup command and installs the
-SDK plugin first. Select its PID to start or reuse AW with the configuration's
-`daemon.startup: on_demand` setting:
+For a cooperating app with an installed SDK plugin and `daemon.startup: on_demand`, attach by PID:
 
 ```bash
 aw connect --config aw.yaml --sdk-pid APPLICATION_PID --timeout-ms 10000
 ```
 
-A process with multiple SDK listeners requires `--sdk-instance ID` from
-`aw instance list --config aw.yaml`. A supplied `--socket PATH` selects an
-existing service. This does not install Hooks into an arbitrary process.
-Disconnect an idle SDK application with `aw disconnect --sdk-instance ID`,
-using the same configuration or socket. Discovery remains `aw instance list`.
-For QwenPaw startup before AW, use the
-[after-only plugin](../../../developer-guide/en/aw/deployment/python-sdk.md#deferred-tool-after-attachment).
+If one process hosts multiple SDK listeners, select `--sdk-instance ID` from `aw instance list --config aw.yaml`. Detach when idle with `aw disconnect --sdk-instance ID`. For QwenPaw startup before AW, see [Deferred tool-after attachment](../../../developer-guide/en/aw/deployment/python-sdk.md#deferred-tool-after-attachment).
 
 ## `aw instance`
 
-Explicit Adapters connect to an existing same-user daemon using the registration protocol behind native preparation. `--socket PATH` is required. `--connect` discovers service identity without reading stdin. Other calls read registration, Ready, query or release JSON from stdin and always return JSON. `--timeout-ms` defaults to 30000 and accepts 1–60000, covering input, connection and request.
+Low-level JSON registration protocol for explicit Adapters connecting to a same-user daemon (`--socket ABS_PATH` required; `--timeout-ms` `1..60000`, default `30000`). Use `--connect` to verify service identity without stdin; other operations read JSON from stdin and return JSON.
 
 ```bash
 AW_SOCKET=/absolute/private/state/aw.sock
 aw instance --socket "$AW_SOCKET" --connect
 ```
 
-Successful discovery returns `result.connected: true` and the service identity. The application retains its process lifecycle; releasing an instance preserves sibling instances and the daemon. See [independent instances](../../../developer-guide/en/aw/deployment/independent-instances.md) for request fields, native Ready, task scopes and recovery.
+Confirm that output contains `"connected": true`. See [Independent instances](../../../developer-guide/en/aw/deployment/independent-instances.md).
 
 ## `aw audit-export`
 
-Read retained audit metadata as the service owner. Requires `--state-dir ABS_DIR`
-(the existing service state directory containing `journal/`) and `--request ABS_FILE`
-(a regular JSON request file). Optional `--timeout-ms` accepts 1–60000, default 5000.
-Output is always JSON; a reported error exits 1. The command works after service
-shutdown and does not start or stop background processes.
+Read one retained public audit page offline as the service owner (never starts or stops services; exits `1` on error):
 
-Use the state directory configured for the service or supplied to `aw service serve`.
-Old journals without a retained source descriptor return `source_missing`; legacy
-chains return `unsupported_history`. For a bounded enumeration example and
-consumer checkpoint rules, see [CLI automation](../../../developer-guide/en/aw/reference/cli.md#public-audit-export).
+- Required: `--state-dir ABS_DIR` (directory containing `journal/`), `--request ABS_FILE` (JSON request file)
+- Optional: `--timeout-ms 1..60000` (default `5000`)
+
+Journals without a source descriptor return `source_missing`; legacy chains return `unsupported_history`. See [Public audit export](../../../developer-guide/en/aw/reference/cli.md#public-audit-export) for pagination and checkpointing.

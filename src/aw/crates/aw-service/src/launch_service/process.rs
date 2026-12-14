@@ -7,6 +7,7 @@ use std::{
     os::unix::process::CommandExt,
     path::Path,
     process::{Child, Command, Stdio},
+    sync::atomic::AtomicBool,
     thread,
     time::{Duration, Instant},
 };
@@ -32,6 +33,7 @@ pub(super) fn start(
     paths: &ServicePaths,
     snapshot: &Path,
     deadline: Instant,
+    cancelled: &AtomicBool,
 ) -> Result<(Client, u32, Child)> {
     remaining(deadline)?;
     let mut command = Command::new(executable);
@@ -51,6 +53,7 @@ pub(super) fn start(
             Ok(())
         });
     }
+    super::check_cancelled(cancelled)?;
     let mut child = Starting(Some(command.spawn()?));
     let owned = child
         .0

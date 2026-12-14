@@ -52,6 +52,7 @@ export function strictOutputRelease({ version, coreVersion }) {
  */
 export function workerBinding({ worker, inputEnabled, strictOutput, interactive }) {
   const events = {
+    "compact.before": ["observe"],
     "session.start": ["observe"],
     "turn.stop": ["observe"],
     "session.end": ["observe"],

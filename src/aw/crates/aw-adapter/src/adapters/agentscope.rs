@@ -102,6 +102,9 @@ impl PreparedLaunch for Prepared {
     fn capabilities(&self) -> Capabilities {
         let mut capabilities =
             super::super::adapter::catalog::AGENTSCOPE.capabilities(&self.version, "factory");
+        if self.version != "2.0.6" {
+            capabilities.events.remove("compact.before");
+        }
         if withholding_supported(&self.version) {
             capabilities
                 .failure_actions
@@ -207,6 +210,7 @@ pub(crate) const fn route_options(_: &str) -> aw_core::routes::RouteOptions<'sta
             "tool.after",
             "tool.before",
             "turn.stop",
+            "compact.before",
         ],
         observe_events: &[],
         event_filter: aw_core::routes::EventFilter::All,
@@ -273,7 +277,8 @@ fn identifier<'a>(value: &'a Value, label: &str) -> Result<&'a str> {
 
 fn normalize(binding: &NativeContext, event: &str, native: &Value) -> Result<Value> {
     if native["event"] == event
-        && (event == "turn.stop" || (event == "session.start" && native["seam"] == "on_reply"))
+        && (matches!(event, "turn.stop" | "compact.before")
+            || (event == "session.start" && native["seam"] == "on_reply"))
     {
         return super::lifecycle::normalize(binding, "agentscope", event, native);
     }
@@ -371,6 +376,22 @@ mod tests {
         )
         .is_err());
         assert!(normalize(&binding(), "session.end", &native).is_err());
+    }
+
+    #[test]
+    fn compact_keeps_attempt_identity_without_history() {
+        let native = json!({"event":"compact.before","session_id":"session",
+            "compaction":{"id":"attempt","trigger":"unknown"}});
+        let event = normalize(&binding(), "compact.before", &native).unwrap();
+        assert_eq!(event["compaction"], native["compaction"]);
+        assert_eq!(event["native"], json!({}));
+        assert!(event.get("turn_id").is_none());
+        assert!(normalize(&binding(), "turn.stop", &native).is_err());
+        let mut selected = native;
+        selected["compaction_context"] = json!({"scope":"selected","messages":[{"role":"user"}]});
+        let event = normalize(&binding(), "compact.before", &selected).unwrap();
+        assert_eq!(event["compaction_context"], selected["compaction_context"]);
+        assert_eq!(event["native"], json!({}));
     }
 
     #[test]

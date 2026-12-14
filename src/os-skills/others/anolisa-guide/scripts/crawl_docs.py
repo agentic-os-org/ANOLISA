@@ -125,7 +125,12 @@ def extract_markdown(html, url):
     # heading_style='ATX' 使用 # 标题格式
     # bullets='- 使用 - 作为无序列表
     content = markdownify.markdownify(
-        str(markdown_body), heading_style="ATX", bullets="-", strip=["script", "style"]
+        str(markdown_body),
+        heading_style="ATX",
+        bullets="-",
+        strip=["script", "style"],
+        # Alibaba Cloud guide tables often put column labels in ordinary td cells.
+        table_infer_header=True,
     )
 
     # 后处理：优化格式
@@ -280,6 +285,10 @@ def post_process_markdown(content):
         if fence_match:
             marker = fence_match.group(1)
             if not in_fence:
+                # A backtick fence cannot have backticks in its info string.
+                if marker[0] == "`" and "`" in stripped[len(marker):]:
+                    prose_buf.append(line)
+                    continue
                 if prose_buf:
                     segments.append((False, '\n'.join(prose_buf)))
                     prose_buf = []
@@ -412,7 +421,18 @@ def crawl_all_docs(reference_dir):
         
         # 保存文件
         output_path = reference_dir / f"{filename}.md"
-        save_markdown_file(data, output_path)
+        try:
+            save_markdown_file(data, output_path)
+        except OSError as exc:
+            reason = f"Cannot save {output_path.name}: {exc.strerror or type(exc).__name__}"
+            print(reason, file=sys.stderr)
+            results.append({
+                'filename': filename,
+                'url': url,
+                'status': 'failed',
+                'error': reason,
+            })
+            continue
         
         print(f"  ✓ 已保存: {output_path}")
         print(f"  ✓ 内容长度: {len(data['content'])} 字符")

@@ -18,6 +18,115 @@ from middleware_support import MODULE, MiddlewareFixture
 
 
 class LifecycleTests(MiddlewareFixture):
+    async def test_compaction_skips_empty_splits_and_preserves_native_failure_handling(self) -> None:
+        from agentscope.agent import InjectionConfig
+        from agentscope.formatter import OpenAIChatFormatter
+        from agentscope.message import UserMsg
+        from agentscope.model import ChatModelBase
+        from agentscope.state import AgentState
+        from agentscope.tool import Toolkit
+        import aw_submission
+
+        calls = []
+
+        class Model(ChatModelBase):
+            pressure = False
+
+            async def __call__(self, *args, **kwargs):
+                raise AssertionError("unexpected model request")
+
+            async def count_tokens(self, *args, **kwargs):
+                # First pressure check crosses the threshold. Small subsequent
+                # counts force an empty split and a retry with zero reserve.
+                if self.pressure:
+                    self.pressure = False
+                    return self.context_size
+                return 1
+
+            async def generate_structured_output(self, **kwargs):
+                calls.append("summary")
+                return SimpleNamespace(finished_reason=None, content={"summary": "done"})
+
+        model = Model(None, "fixture", Model.Parameters(), stream=False)
+        model.formatter = OpenAIChatFormatter()
+        agent = aw_submission.AwSubmissionAgent(
+            name="fixture", system_prompt="fixture", model=model, toolkit=Toolkit(),
+            state=AgentState(session_id="session"), aw_config={"hooks": []},
+            injection_config=InjectionConfig(inject_runtime_state=False),
+        )
+        agent.context_config.summary_template = "{summary}"
+        agent.state.context.append(UserMsg("user", "private"))
+        scope = SimpleNamespace(config={"hooks": [{"event": "compact.before"}]}, execution=None)
+
+        async def observe(_scope, _hooks, report):
+            self.assertNotIn("private", json.dumps(report))
+            self.assertNotIn("turn_id", report)
+            calls.append(report["compaction"]["trigger"])
+            raise TimeoutError
+
+        with (
+            patch.object(aw_submission, "open_turn_scope", AsyncMock(return_value=scope)) as opened,
+            patch.object(aw_submission, "close_turn_scope", AsyncMock()) as closed,
+            patch.object(aw_submission, "_observe", observe),
+        ):
+            await agent.compress_context()
+            opened.assert_not_awaited()
+            model.pressure = True
+            await agent.compress_context()
+            opened.assert_not_awaited()
+            self.assertEqual(calls, ["summary"])
+            calls.clear()
+            agent.state.context.append(UserMsg("user", "private"))
+            agent._aw_config = scope.config
+            model.pressure = True
+            with self.assertLogs(level="WARNING"):
+                await agent.compress_context()
+            self.assertEqual(calls, ["unknown", "summary"])
+            self.assertEqual(agent.state.summary, "done")
+            closed.assert_awaited_once_with(scope)
+
+    async def test_compaction_context_is_opt_in_and_never_truncated(self) -> None:
+        from agentscope.message import UserMsg
+        import aw_submission
+
+        agent = SimpleNamespace(state=SimpleNamespace(session_id="session", reply_id="turn"))
+        hook = {"event": "compact.before"}
+        scope = SimpleNamespace(config={"hooks": [hook]})
+        owner = {"id": "admission", "scope": scope}
+        selected = UserMsg("user", "selected")
+        notify = aw_submission.AwSubmissionAgent._observe_compaction
+        with patch.object(aw_submission, "_observe", AsyncMock()) as deliver:
+            await notify(agent, owner, [selected])
+            self.assertNotIn("compaction_context", deliver.await_args.args[2])
+            hook["include_compaction_context"] = True
+            await notify(agent, owner, [selected])
+            report = deliver.await_args.args[2]
+            self.assertEqual(report["turn_id"], "turn")
+            self.assertEqual(report["compaction_context"], {
+                "scope": "selected", "messages": [selected.model_dump()],
+            })
+            invalid = SimpleNamespace(model_dump=lambda **_: {"score": float("inf")})
+            for extra in ([UserMsg("user", "x" * 262144)], [selected] * 4096, [object()], [invalid]):
+                await notify(agent, owner, [selected, *extra])
+                self.assertNotIn("compaction_context", deliver.await_args.args[2])
+            self.assertEqual(deliver.await_count, 6)
+
+    async def test_selected_context_budget_uses_compact_utf8(self) -> None:
+        from agentscope.message import UserMsg
+        from aw_submission import _selected_context
+
+        selected = UserMsg("user", "x")
+        context = {"scope": "selected", "messages": [selected.model_dump()]}
+        size = len(json.dumps(context, ensure_ascii=False, separators=(",", ":")).encode())
+        budget = 256 * 1024 - size + 1
+        for char in ("x", "界"):
+            count, extra = divmod(budget, len(char.encode()))
+            text = char * count + "x" * extra
+            selected.content[0].text = text
+            self.assertEqual(_selected_context([selected])["messages"], [selected.model_dump()])
+            selected.content[0].text += "x"
+            self.assertIsNone(_selected_context([selected]))
+
     async def test_checked_input_reaches_the_native_tool_once(self) -> None:
         seen = []
         class Probe(MODULE.AwToolMiddleware):

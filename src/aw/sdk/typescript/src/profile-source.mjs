@@ -32,6 +32,9 @@ const cleanupUnconfirmed = (cause) =>
   new AwError("source_cleanup_unconfirmed", { cause });
 
 function wireCapabilities(hooks, targets, onApprovalRequested) {
+  // Method calls alone cannot prove a model send or compaction selection.
+  if (hooks["model.before_request"] || hooks["compact.before"])
+    throw new AwError("semantic_event_unavailable");
   const base = sourceCapabilities(Object.keys(hooks), {
     onApprovalRequested,
     replaceInput: hooks["tool.before"]?.effects.includes("replace_input"),

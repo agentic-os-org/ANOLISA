@@ -344,9 +344,20 @@ impl SlsWriter {
             // creates one, so a legit target is never a symlink here;
             // O_NOFOLLOW blocks a swap-to-symlink between the existence
             // check and the open (narrowing the TOCTOU window on /tmp/).
-            opts.custom_flags(libc::O_NOFOLLOW);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         if let Err(e) = opts.open(&self.path).and_then(|mut f| {
+            // Check the opened descriptor so a concurrent path replacement
+            // cannot redirect records to a device or pipe. O_NONBLOCK above
+            // prevents a FIFO with no reader from stalling before this check;
+            // POSIX ignores it for regular files, which is all we allow past
+            // the gate below, so leaving it set is harmless.
+            if !f.metadata()?.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "SLS output must be a regular file",
+                ));
+            }
             f.write_all(line.as_bytes())?;
             f.write_all(b"\n")
         }) {

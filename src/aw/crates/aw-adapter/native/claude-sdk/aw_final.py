@@ -1,5 +1,6 @@
 """Bind the private runtime preload to one foreground SDK client."""
 
+from contextlib import suppress
 from dataclasses import replace
 import hashlib
 import json
@@ -9,6 +10,29 @@ import re
 from urllib.parse import urlparse
 
 
+def _same_json(left, right):
+    pending = [(left, right)]
+    while pending:
+        left, right = pending.pop()
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, dict):
+            if left.keys() != right.keys():
+                return False
+            pending.extend((left[key], right[key]) for key in left)
+        elif isinstance(left, list):
+            if len(left) != len(right):
+                return False
+            pending.extend(zip(left, right))
+        elif left != right:
+            return False
+    return True
+
+
+def _clone_json(value):
+    return json.loads(json.dumps(value))
+
+
 class FinalGate:
     def __init__(self, config):
         self.config = config
@@ -16,6 +40,7 @@ class FinalGate:
         self.root = Path(config["ready_path"]).parent
         self.records = {}
         self.snapshot = None
+        self._published_records = None
         self.closed = False
         self.prefixes = ()
 
@@ -112,17 +137,39 @@ class FinalGate:
         temporary = self.root / "claude-final-records.tmp"
         destination = self.root / "claude-final-records.json"
         if self.enforcing:
-            self._revoke_snapshot()
             self.records = records
-            snapshot = temporary.open("w", encoding="utf-8")
+            snapshot = None
             try:
-                json.dump({"pid": os.getpid(), "fd": snapshot.fileno(), "records": records}, snapshot)
+                # Only additions can keep the previous generation live until rename.
+                additive = self._published_records is not None and all(
+                    key in records and _same_json(records[key], value)
+                    for key, value in self._published_records.items()
+                )
+                if self._published_records is not None and not additive:
+                    self._revoke_snapshot()
+                snapshot = temporary.open("w", encoding="utf-8")
+                snapshot.write(json.dumps({"pid": os.getpid(), "fd": snapshot.fileno(), "records": records}))
                 snapshot.flush()
                 temporary.replace(destination)
             except BaseException:
-                snapshot.close()
+                with suppress(OSError):
+                    self._revoke_snapshot()
+                if snapshot is not None:
+                    with suppress(OSError):
+                        snapshot.close()
+                with suppress(OSError):
+                    temporary.unlink()
                 raise
+            previous = self.snapshot
             self.snapshot = snapshot
+            if additive and self._published_records is not None:
+                for key, value in records.items():
+                    if key not in self._published_records:
+                        self._published_records[key] = _clone_json(value)
+            else:
+                self._published_records = {key: _clone_json(value) for key, value in records.items()}
+            if previous is not None:
+                previous.close()
             return
         try:
             temporary.write_text(json.dumps(records))
@@ -137,6 +184,7 @@ class FinalGate:
         self._revoke_snapshot()
 
     def _revoke_snapshot(self):
+        self._published_records = None
         if self.snapshot is not None:
             snapshot, self.snapshot = self.snapshot, None
             snapshot.close()

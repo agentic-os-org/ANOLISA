@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Regression tests for dropped provider model refs on OpenClaw reruns.
+
+Re-running the installer for the same provider without a previously listed
+``--extra-model`` replaces that provider's model array (lists overwrite in
+``deep_merge``) while ``agents.defaults.models`` keeps the old key. The
+installer must warn about the exact key without deleting it or its alias,
+without restoring the old provider definition, and without warning for
+untouched providers or refs that were never defined in this file.
+"""
+
+import contextlib
+import importlib.util
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPT = (
+    Path(__file__).resolve().parents[1]
+    / "ai"
+    / "install-openclaw"
+    / "scripts"
+    / "install_openclaw.py"
+)
+
+
+def load_installer():
+    spec = importlib.util.spec_from_file_location(
+        "install_openclaw_dropped_refs_under_test", SCRIPT
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+installer = load_installer()
+
+
+def make_args(*extra_argv):
+    argv = [
+        "install_openclaw.py",
+        "--api-key",
+        "test-placeholder-key",
+        "--skip-preflight",
+        *extra_argv,
+    ]
+    with patch.object(sys, "argv", argv):
+        return installer.parse_args()
+
+
+class DroppedModelRefsTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.config_path = Path(self.tmp.name) / "openclaw.json"
+
+    def apply(self, *extra_argv, dry_run=False):
+        config, _metadata = installer.build_config(make_args(*extra_argv))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            installer.apply_config(config, self.config_path, dry_run=dry_run)
+        return output.getvalue()
+
+    def read_config(self):
+        return json.loads(self.config_path.read_text(encoding="utf-8"))
+
+    def provider_model_ids(self, data, provider="bailian"):
+        return [
+            entry["id"]
+            for entry in data["models"]["providers"][provider]["models"]
+        ]
+
+    def test_rerun_omitting_extra_model_warns_and_preserves_ref_and_backup(self):
+        self.apply("--extra-model", "lab-x")
+        data = self.read_config()
+        data["agents"]["defaults"]["models"]["bailian/lab-x"] = {
+            "alias": "example-x"
+        }
+        self.config_path.write_text(
+            json.dumps(data, indent=2) + "\n", encoding="utf-8"
+        )
+        before = self.config_path.read_bytes()
+
+        output = self.apply()
+
+        self.assertIn("[WARN]", output)
+        self.assertIn("bailian/lab-x", output)
+        self.assertIn("--extra-model", output)
+        merged = self.read_config()
+        self.assertNotIn("lab-x", self.provider_model_ids(merged))
+        self.assertEqual(
+            merged["agents"]["defaults"]["models"]["bailian/lab-x"],
+            {"alias": "example-x"},
+        )
+        backup = self.config_path.with_name(self.config_path.name + ".bak")
+        self.assertEqual(backup.read_bytes(), before)
+
+    def test_helper_returns_sorted_dropped_refs(self):
+        existing = {
+            "models": {
+                "providers": {
+                    "bailian": {"models": [{"id": "lab-z"}, {"id": "lab-x"}]}
+                }
+            }
+        }
+        config = {"models": {"providers": {"bailian": {"models": []}}}}
+        merged = {
+            "models": {"providers": {"bailian": {"models": [{"id": "glm-5"}]}}},
+            "agents": {
+                "defaults": {
+                    "models": {"bailian/lab-z": {}, "bailian/lab-x": {}}
+                }
+            },
+        }
+        self.assertEqual(
+            installer.find_dropped_provider_model_refs(existing, config, merged),
+            ["bailian/lab-x", "bailian/lab-z"],
+        )
+
+    def test_rerun_with_extra_model_or_builtin_emits_no_warning(self):
+        self.apply("--extra-model", "lab-x")
+        output = self.apply("--extra-model", "lab-x")
+        self.assertNotIn("[WARN]", output)
+        self.assertIn("lab-x", self.provider_model_ids(self.read_config()))
+
+        # glm-5 is a built-in payg model: omitting it as an extra model
+        # still leaves its provider definition in the generated list.
+        self.apply("--extra-model", "glm-5")
+        output = self.apply()
+        self.assertNotIn("[WARN]", output)
+        self.assertIn("glm-5", self.provider_model_ids(self.read_config()))
+
+    def test_switching_provider_does_not_warn_about_untouched_provider(self):
+        self.apply("--extra-model", "lab-x")
+        output = self.apply("--provider-id", "other-provider")
+        self.assertNotIn("[WARN]", output)
+        merged = self.read_config()
+        self.assertIn("lab-x", self.provider_model_ids(merged))
+        self.assertIn(
+            "bailian/lab-x", merged["agents"]["defaults"]["models"]
+        )
+
+    def test_never_defined_ref_does_not_warn(self):
+        self.apply()
+        data = self.read_config()
+        data["agents"]["defaults"]["models"]["bailian/external-x"] = {
+            "alias": "external"
+        }
+        self.config_path.write_text(json.dumps(data), encoding="utf-8")
+
+        output = self.apply()
+
+        self.assertNotIn("[WARN]", output)
+        self.assertEqual(
+            self.read_config()["agents"]["defaults"]["models"][
+                "bailian/external-x"
+            ],
+            {"alias": "external"},
+        )
+
+    def test_dry_run_and_malformed_existing_values_do_not_crash_or_warn(self):
+        self.apply("--extra-model", "lab-x")
+        before = self.config_path.read_bytes()
+        output = self.apply(dry_run=True)
+        self.assertNotIn("[WARN]", output)
+        self.assertEqual(self.config_path.read_bytes(), before)
+
+        malformed_samples = [
+            {"models": "bad", "agents": []},
+            {
+                "models": {"providers": []},
+                "agents": {"defaults": {"models": []}},
+            },
+            {
+                "models": {
+                    "providers": {
+                        "bailian": {"models": {"id": "lab-x"}},
+                    }
+                },
+                "agents": {"defaults": "bad"},
+            },
+            {
+                "models": {
+                    "providers": {
+                        "bailian": {
+                            "models": [None, 42, {}, {"id": None}, {"id": "lab-x"}]
+                        }
+                    }
+                },
+                "agents": {"defaults": {"models": {"bailian/lab-x": {}}}},
+            },
+        ]
+        for sample in malformed_samples:
+            with self.subTest(sample=sample):
+                self.config_path.write_text(json.dumps(sample), encoding="utf-8")
+                output = self.apply()
+                # Only the last sample has a well-formed dropped ref; the
+                # malformed shapes must simply not crash. It may warn.
+                self.assertIn("Config written", output)
+
+
+if __name__ == "__main__":
+    unittest.main()

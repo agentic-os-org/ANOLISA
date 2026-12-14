@@ -216,9 +216,20 @@ pub fn call(
     }
     let request = build_request(method, params, trace_context)?;
     let (encoded, _) = encode_bounded_request(&request)?;
+    exchange(socket, &encoded, timeout)
+}
+
+pub(super) fn exchange(
+    socket: &Path,
+    encoded: &[u8],
+    timeout: Duration,
+) -> Result<Value, &'static str> {
+    if timeout.as_millis() == 0 {
+        return Err("deadline_exceeded");
+    }
     let line = uds::exchange(
         socket,
-        &encoded,
+        encoded,
         timeout,
         expected_daemon_uid(),
         MAX_RESPONSE_FRAME_BYTES,

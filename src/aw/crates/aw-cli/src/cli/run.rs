@@ -6,7 +6,7 @@ use super::{
 };
 use aw_adapter::LaunchFiles;
 use aw_exec::{CommandSpec, Limits, PackageLeases};
-use aw_service::{launch_service, Binding, Operation, RunOutcome};
+use aw_service::{Binding, Operation, RunOutcome};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -197,29 +197,17 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
     let steps = candidate.requirements();
     prepared.validate_steps(steps)?;
     let configuration = Path::new(args.required("--config")?);
-    let remember_connection = args.flags.contains_key("--reloadable")
-        || resident_policy_reload
-        || super::connection::recorded(configuration)?;
-    if let Some((client, _)) =
-        super::connection::selected(configuration, Instant::now() + Duration::from_secs(5), true)?
-    {
-        if client.identity().config_revision != candidate.revision() {
-            return Err("configuration path already selects another service; use aw update for its active instances or stop it before launching the edited configuration".into());
-        }
-    }
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let service = launch_service::ensure_service(&bytes, &executable, deadline)?;
+    let service = super::connection::launch(
+        configuration,
+        &bytes,
+        &executable,
+        args.flags.contains_key("--reloadable") || resident_policy_reload,
+        Instant::now() + Duration::from_secs(30),
+    );
     if let Some(exit) = interrupted() {
         return Ok(exit);
     }
-    if remember_connection {
-        super::connection::remember(
-            configuration,
-            &service.paths.socket,
-            &service.client,
-            deadline,
-        )?;
-    }
+    let service = service?;
     let mut artifacts = Artifacts::create(&service.paths.state_dir)?;
     let binding_path = artifacts.0.join("binding.json");
     let mut instance = None;

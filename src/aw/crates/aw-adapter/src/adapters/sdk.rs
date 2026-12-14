@@ -20,6 +20,13 @@ struct Envelope {
 #[derive(Deserialize)]
 #[serde(tag = "event", deny_unknown_fields)]
 enum Event {
+    #[serde(rename = "compact.before")]
+    Compact {
+        compaction: Value,
+        #[serde(rename = "compaction_context")]
+        _context: Option<serde::de::IgnoredAny>,
+        turn_id: Option<Value>,
+    },
     #[serde(rename = "session.start")]
     SessionStart { session_epoch: Option<String> },
     #[serde(rename = "turn.stop")]
@@ -33,6 +40,11 @@ enum Event {
     SessionEnd {
         reason: String,
         session_epoch: Option<String>,
+    },
+    #[serde(rename = "model.before_request")]
+    ModelRequest {
+        model_request: Value,
+        turn_id: Option<String>,
     },
     #[serde(rename = "input.submit")]
     Input { turn_id: String, text: String },
@@ -90,6 +102,13 @@ impl Adapter for Sdk {
             "agent":{"adapter":"sdk","binding_id":context.target,"instance_id":context.instance_id},
             "native":native});
         match envelope.event {
+            Event::Compact {
+                compaction,
+                turn_id,
+                ..
+            } => {
+                super::lifecycle::compaction(&mut output, &compaction, turn_id.as_ref())?;
+            }
             Event::SessionStart { session_epoch } => {
                 if let Some(epoch) = session_epoch {
                     identity(&epoch)?;
@@ -115,6 +134,27 @@ impl Adapter for Sdk {
                     identity(&epoch)?;
                 }
                 super::lifecycle::reason(&reason)?;
+            }
+            Event::ModelRequest {
+                model_request,
+                turn_id,
+            } => {
+                if let Some(turn) = turn_id {
+                    identity(&turn)?;
+                    output["turn_id"] = json!(turn);
+                }
+                identity(
+                    model_request["request_id"]
+                        .as_str()
+                        .ok_or("missing request ID")?,
+                )?;
+                identity(model_request["model"].as_str().ok_or("missing model")?)?;
+                output["model_request"] = model_request;
+                output["native"] = json!({});
+                // Reject malformed or private fields before reserving the attempt.
+                aw_provider::Protocol::new()
+                    .and_then(|protocol| protocol.validate_event(&output))
+                    .map_err(|_| "invalid model request metadata")?;
             }
             Event::Input { turn_id, text } => {
                 identity(&turn_id)?;
@@ -210,6 +250,37 @@ pub(crate) fn validate_capabilities(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compaction_accepts_only_operation_metadata() {
+        let context = NativeContext {
+            target: "app".into(),
+            instance_id: "owned".into(),
+            cwd: "/tmp".into(),
+        };
+        let native = json!({"api_version":SDK_PROTOCOL,"event":"compact.before","session_id":"s",
+            "turn_id":"t","compaction":{"id":"a","trigger":"manual","context_revision":"r"}});
+        let event = Sdk.normalize(&context, "compact.before", &native).unwrap();
+        assert_eq!(event["turn_id"], "t");
+        assert_eq!(event["compaction"], native["compaction"]);
+        assert_eq!(event["native"], json!({}));
+        for (field, value) in [
+            ("id", json!("")),
+            ("trigger", json!("auto")),
+            ("context_revision", json!(42)),
+            ("history", json!(["private"])),
+        ] {
+            let mut invalid = native.clone();
+            invalid["compaction"][field] = value;
+            assert!(
+                Sdk.normalize(&context, "compact.before", &invalid).is_err(),
+                "{field}"
+            );
+        }
+        let mut invalid = native;
+        invalid["transcript_path"] = json!("/private");
+        assert!(Sdk.normalize(&context, "compact.before", &invalid).is_err());
+    }
 
     #[test]
     fn semantic_events_bind_server_identity_and_reject_private_fields() {

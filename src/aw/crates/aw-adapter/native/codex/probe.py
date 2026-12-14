@@ -105,7 +105,7 @@ def probe():
                         code_mode |= (replies[3].get("nextCursor") is not None or
                                       any(resolved.get(key) is not False for key in ("code_mode", "code_mode_only")))
                     events = {"session.start": "sessionStart", "session.end": "sessionEnd", "turn.stop": "stop",
-                              "input.submit": "userPromptSubmit",
+                              "input.submit": "userPromptSubmit", "compact.before": "preCompact",
                               "tool.before": "preToolUse", "tool.after": "postToolUse"}
                     hooks = {event: [h for h in rows[0]["hooks"]
                                     if h.get("handlerType") == "command" and h.get("command") == command

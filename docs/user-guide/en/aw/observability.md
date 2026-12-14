@@ -2,55 +2,58 @@
 
 [中文版](../../zh/aw/observability.md)
 
-AW associates Agent runs with AgentSight records to inspect activity and observation gaps.
-Automatic observation supports Qoder, OpenClaw and Hermes. QwenPaw requires restricted `--reloadable` mode; ordinary resident mode requires `evidence.mode: off`.
-AgentSight is installed and managed independently; connecting AW does not start a collector.
+AW links Agent runs to AgentSight query records so you can inspect runtime activity and observation gaps.
+Automatic observation supports Qoder, OpenClaw, and Hermes. QwenPaw requires restricted `--reloadable` mode (ordinary resident QwenPaw must set `evidence.mode: off`).
+AgentSight runs independently; configuring AW does not install or start an AgentSight collector.
 
 ## Configure a source
 
-Prepare a query service using the [AgentSight deployment guide](../agentsight/deployment.md).
-Exit Agents and stop the old AW service, then add this block under `spec.agents.<target>`.
+Prerequisites:
+- Running AgentSight query service (see the [AgentSight deployment guide](../agentsight/deployment.md)).
+- All Agents using `$HOME/aw/aw.yaml` exited and the old AW service stopped.
 
-```yaml
-evidence:
-  mode: auto
-  source_id: local-sight
-  endpoint: http://127.0.0.1:7396
-  query_timeout_ms: 1000
-  query_bytes: 1048576
-  max_items: 32
-  max_bytes: 262144
-```
+> [!IMPORTANT]
+> Local loopback HTTP (`http://127.0.0.1:<port>`) requires no token. Remote endpoints must use HTTPS and set `token_file` to a regular file owned by your user with mode `0600`. Never pass tokens on the command line, and omit `/api` from `endpoint`.
 
-Use the actual service port. Local loopback HTTP needs no token. A remote service must use HTTPS
-with `token_file` pointing to a regular file owned by the current user with mode `0600`.
-Do not put tokens on the command line. Use the service origin as the endpoint, without `/api`.
+1. Add the `evidence` block under `spec.agents.<target>` in `$HOME/aw/aw.yaml`, replacing the port with your actual AgentSight port:
+
+   ```yaml
+   evidence:
+     mode: auto
+     source_id: local-sight
+     endpoint: http://127.0.0.1:7396
+     query_timeout_ms: 1000
+     query_bytes: 1048576
+     max_items: 32
+     max_bytes: 262144
+   ```
+
+   In `auto` mode, if AgentSight is unreachable, AW reports the reason while Agent execution and local AW audit continue. `required` mode is not supported yet.
 
 ## Run and inspect
 
-```bash
-aw config validate --config "$HOME/aw/aw.yaml"
-aw run --config "$HOME/aw/aw.yaml" --agent qoder
-```
+1. Validate the updated configuration and launch your Agent:
 
-Check the same configuration from another terminal.
+   ```bash
+   aw config validate --config "$HOME/aw/aw.yaml"
+   aw run --config "$HOME/aw/aw.yaml" --agent qoder
+   ```
 
-```bash
-aw service status --config "$HOME/aw/aw.yaml"
-```
+   Confirm that startup output prints the source query state and an audit key.
 
-Startup output includes source query state and an audit key. After the Agent makes a tool call,
-inspect native association, source results and gaps in status. Query `ready` means the interface
-is reachable; check AgentSight to establish whether it collected the target data and whether eBPF
-is available. A just-completed call may not have been collected yet.
+2. Run a tool call in the Agent, then query service status from a second terminal:
 
-In `auto` mode, an unavailable source reports a reason while Agent execution and local AW audit
-continue. `required` mode is not supported yet.
+   ```bash
+   aw service status --config "$HOME/aw/aw.yaml"
+   ```
+
+3. Inspect native association, source results, and observation gaps in the JSON status output.
+   - `ready` confirms that the query endpoint is reachable; verify on AgentSight directly whether eBPF is active and target events have been ingested (just-completed calls can lag briefly).
 
 ## Disable
 
-Exit the Agent and stop AW. Set `evidence.mode` to `off` or remove the block, then relaunch.
-This does not stop the independent AgentSight service.
+1. Exit the Agent and stop the AW service (`aw service stop --config "$HOME/aw/aw.yaml"`).
+2. Set `evidence.mode` to `off` or remove the `evidence` block, then validate and relaunch.
 
-For identity association, query limits and embedding interfaces, see the
-[developer reference](../../../developer-guide/en/aw/agentsight.md).
+Disabling observation in AW leaves the independent AgentSight service running.
+For identity correlation, query limits, and embedding interfaces, see the [AgentSight developer reference](../../../developer-guide/en/aw/agentsight.md).

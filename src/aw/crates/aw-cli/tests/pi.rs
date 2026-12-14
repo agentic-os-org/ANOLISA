@@ -59,6 +59,58 @@ fn events(fixture: &Fixture) -> Vec<Value> {
         .collect()
 }
 #[test]
+fn pre_compact_observers_preserve_native_cancellation_after_a_provider_error() {
+    let f = Fixture::new();
+    let mut document = setup(&f);
+    f.compact_policy(&mut document, true);
+    fs::write(
+        f.root.join("app.mjs"),
+        r#"
+export function createSession({ sdk }) {
+  const session = new sdk.AgentSession();
+  session.extensionRunner.hasHandlers = () => false;
+  session.extensionRunner.emit = async () => ({ cancel: true });
+  return { session };
+}
+export async function run(session) {
+  const runner = session.extensionRunner;
+  if (!runner.hasHandlers("session_before_compact")) throw Error("missing callback");
+  console.log(JSON.stringify(await runner.emit({
+    type: "session_before_compact", reason: "overflow", branchEntries: ["unselected"],
+    preparation: {
+      messagesToSummarize: [{ role: "user", content: "selected" }],
+      turnPrefixMessages: [{ role: "assistant", content: "prefix" }],
+    },
+  })));
+}
+"#,
+    )
+    .unwrap();
+    let service = Service::start(&f, &document);
+    assert_eq!(f.successful(launch(&f)), json!({"cancel":true}));
+    let mut requests = f.compact_requests();
+    assert_eq!(requests.len(), 2);
+    requests.sort_by_key(|req| req["config"]["fail_compact"].as_bool().unwrap());
+    assert_eq!(requests[0]["config"]["fail_compact"], false);
+    assert_eq!(requests[1]["config"]["fail_compact"], true);
+    let snapshot = requests[0]["event"]
+        .as_object_mut()
+        .unwrap()
+        .remove("compaction_context");
+    assert_eq!(
+        snapshot,
+        Some(json!({"scope":"selected","messages":[
+            {"role":"user","content":"selected"},{"role":"assistant","content":"prefix"}
+        ]}))
+    );
+    let metadata = &requests[1]["event"];
+    assert_eq!(requests[0]["event"], *metadata);
+    assert_eq!(metadata["compaction"]["trigger"], "automatic");
+    assert_eq!(metadata["native"], json!({}));
+    service.released(&f);
+}
+
+#[test]
 fn factory_tool_cwd_must_match_the_binding_even_when_session_storage_matches() {
     for entry in [
         "export function run() { throw Error('unexpected run'); }",

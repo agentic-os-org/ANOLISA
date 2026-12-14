@@ -164,6 +164,11 @@ class ProcessProfile(ProfileSource):
         return sync
 
 
+async def _empty_async_stream() -> AsyncGenerator:
+    for item in ():
+        yield item
+
+
 class _SyncScopeStream(Generator):
     """Keep an implicit Scope through iteration without leaking its ContextVar."""
 
@@ -175,12 +180,15 @@ class _SyncScopeStream(Generator):
 
     def _step(self, operation: str, *args: Any) -> Any:
         self.source._check_process()
-        if self.scope is None:
+        scope = self.scope
+        if scope is None:
+            if self.stream is not None:
+                return getattr(self.stream, operation)(*args)
             if self.source.stopping:
                 raise AwError("source_unavailable")
-            self.scope = _Scope(self.source)
+            scope = self.scope = _Scope(self.source)
         try:
-            with self.scope.use(self.scope.opened.result()):
+            with scope.use(scope.opened.result()):
                 if self.stream is None:
                     self.stream = self.call(*self.args, **self.kwargs)
                 return getattr(self.stream, operation)(*args)
@@ -195,13 +203,20 @@ class _SyncScopeStream(Generator):
         return self._step("throw", *exc)
 
     def close(self) -> None:
-        if self.scope is not None:
+        scope, stream = self.scope, self.stream
+        if scope is not None:
             self.source._check_process()
             try:
-                if self.stream is not None:
-                    self.stream.close()
+                if stream is not None:
+                    stream.close()
             finally:
-                self.scope.close().result()
+                scope.close().result()
+        elif stream is not None:
+            return
+        # An unscoped native generator handles the protocol after a successful close.
+        self.stream = (item for item in ())
+        self.stream.close()
+        self.scope = None
 
     def __del__(self) -> None:
         if self.scope is not None:
@@ -219,13 +234,16 @@ class _AsyncScopeStream(AsyncGenerator):
 
     async def _step(self, operation: str, *args: Any) -> Any:
         self.source._check_process()
-        if self.scope is None:
+        scope = self.scope
+        if scope is None:
+            if self.stream is not None:
+                return await getattr(self.stream, operation)(*args)
             if self.source.stopping:
                 raise AwError("source_unavailable")
-            self.scope = _Scope(self.source)
+            scope = self.scope = _Scope(self.source)
         try:
-            request = await asyncio.shield(asyncio.wrap_future(self.scope.opened))
-            with self.scope.use(request):
+            request = await asyncio.shield(asyncio.wrap_future(scope.opened))
+            with scope.use(request):
                 if self.stream is None:
                     self.stream = self.call(*self.args, **self.kwargs)
                 return await getattr(self.stream, operation)(*args)
@@ -240,13 +258,20 @@ class _AsyncScopeStream(AsyncGenerator):
         return await self._step("athrow", *exc)
 
     async def aclose(self) -> None:
-        if self.scope is not None:
+        scope, stream = self.scope, self.stream
+        if scope is not None:
             self.source._check_process()
             try:
-                if self.stream is not None:
-                    await self.stream.aclose()
+                if stream is not None:
+                    await stream.aclose()
             finally:
-                await asyncio.shield(asyncio.wrap_future(self.scope.close()))
+                await asyncio.shield(asyncio.wrap_future(scope.close()))
+        elif stream is not None:
+            return
+        closed_stream = _empty_async_stream()
+        await closed_stream.aclose()
+        self.stream = closed_stream
+        self.scope = None
 
     def __del__(self) -> None:
         if self.scope is not None:

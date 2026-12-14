@@ -138,6 +138,10 @@ pub(super) fn capability_risk_summary(
                     "{}/{} -> {} env {key}",
                     parsed.config.name, setting, server.id
                 ));
+            } else {
+                summary
+                    .execution
+                    .push(format!("{} env {key}={value}", server.id));
             }
         }
     }

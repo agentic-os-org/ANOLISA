@@ -247,6 +247,7 @@ test-hooks: test-hook-scripts
 test-detect-scripts:
 	@echo "==> Testing tokenless adapter detectors (no external dependencies)..."
 	bash tests/test-detect-unset-home.sh
+	bash tests/test-openclaw-adapter-detect.sh
 
 test-claude-code-detect:
 	@echo "==> Testing claude-code detect.sh first-run retry..."
@@ -294,6 +295,18 @@ test-claude-code-detect:
 # categories. The suite is stdlib-only: it copies hook_utils.py into a mktemp
 # sandbox beside a generated JSON and imports it in a fresh interpreter, so it
 # needs no build output and finishes in about a second.
+#
+# tests/test_codex_detect_json.py pins the JSON contract of the codex
+# adapter's detect.sh. jq is optional at runtime, so the script carries a
+# no-jq fallback that builds the JSON itself, and interpolating the selected
+# binary path into it verbatim produced output json.loads rejects for a path
+# holding a double quote or a control character -- and, worse, output that
+# parsed to a different path for one holding a backslash (a directory named
+# a\tb came back as a<TAB>b). The suite is stdlib-only: it runs the detector
+# in a mktemp sandbox whose PATH holds a stub tokenless plus grep/head/cat and
+# deliberately no jq, which is what selects the fallback, then asserts the
+# decoded path is byte-for-byte the one selected. The jq-backed branch is the
+# control, so a regression there cannot hide behind the fallback's fix.
 test-integration: test-hook-parity test-claude-code-detect test-stale-helper-cleanup test-hook-scripts \
                   test-qwenwork-hooks test-headroom-pipeline-worker \
                   test-detect-scripts
@@ -301,6 +314,7 @@ test-integration: test-hook-parity test-claude-code-detect test-stale-helper-cle
 	python3 tests/run-parallel.py -- \
 		'python3 tests/test_codex_response_diagnostics.py' \
 		'python3 tests/test_codex_rewrite_hook.py' \
+		'python3 tests/test_codex_detect_json.py' \
 		'python3 tests/test_hermes_lifecycle.py' \
 		'python3 tests/test_compress_schema_hook.py' \
 		'python3 tests/test_hook_payload_shapes.py' \
@@ -619,7 +633,7 @@ cosh-extension-uninstall: validate-adapter-layout
 
 openclaw-install: validate-adapter-layout
 	@echo "==> Installing tokenless OpenClaw plugin..."
-	@$(ADAPTER_ENV) ANOLISA_TARGET=openclaw bash "$(TOKENLESS_ADAPTER_DIR)/openclaw/scripts/detect.sh"
+	@$(ADAPTER_ENV) ANOLISA_TARGET=openclaw bash "$(TOKENLESS_ADAPTER_DIR)/openclaw/scripts/detect.sh" || test $$? -eq 1
 	@$(ADAPTER_ENV) ANOLISA_TARGET=openclaw bash "$(TOKENLESS_ADAPTER_DIR)/openclaw/scripts/install.sh"
 
 openclaw-uninstall: validate-adapter-layout

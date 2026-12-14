@@ -2,12 +2,30 @@
 
 [English](../../../en/aw/agents/qoder-sdk.md)
 
-应用原生启动并显式选择故障回退时，使用 [TypeScript SDK](../deployment/native-sdk.md)。
+本指南说明如何在 Node.js 22+ 上将 `@qoder-ai/qoder-agent-sdk`（已验证基线 `1.0.56` / Worker `1.1.78`；
+最终工具结果检查使用 `1.0.57` / Worker `1.1.81`）接入 AW。如需应用原生启动并显式选择 `native_fallback`，
+见 [TypeScript SDK](../deployment/native-sdk.md)。
+
+按场景选择接入方式：
+
+| 方式 | 入口 | 核心能力 |
+| --- | --- | --- |
+| 受管常驻 worker | `aw run --agent sdk` + `AW_QODER_SDK_BRIDGE` | `input.submit`、`tool.before`、`tool.after`（`replace_result`、`withhold_result`）、`check_skill`、`compact.before`、受管 MCP、`awExecutionFactory`、`awNativeExecutionFactory` |
+| 应用自行启动 | `aw instance prepare --agent sdk` + `aw update` | 保留 `node /absolute/application/worker.mjs`；空闲时更新策略 |
+| Bash 单次审批 | `@anolisa/aw-sdk-qoder`（`createQoderBashBridge`、`qoder-bash-approvals`） | 直接前台 Bash Query，支持 `permission.request`、`tool.before` `ask` 与 `post_permission` |
+| 最终工具结果检查 | SDK `1.0.57` / Worker `1.1.81` + `aw run` | 原生编码前的必需 `security.violation`（`on_error: block`） |
+
+### 上下文压缩（`compact.before`）
+
+受管 SDK `1.0.56` 搭配 Worker `1.1.78` 在普通 Query 路径支持 `compact.before`（短策略选 `best_effort`）。
+每次 `PreCompact` 回调在预算内等待观察步骤，上报会话、触发方式与新操作 ID（省略历史正文、路径与自定义指令）；
+观察失败不中断压缩。公共协作桥、可重载纯工具模式与最终结果配置均未注册该回调。
 
 ## 依赖与工厂
 
-已验证基线为 `@qoder-ai/qoder-agent-sdk@1.0.56` 与 bundled Worker 1.1.78 国际版。使用 Node.js 22+，SDK 安装在应用目录，认证沿用 SDK 设置。具备所需原生接口的其他 SDK/Worker 版本也可接入，AW 记录实际版本，并在启动和使用时检查包身份、声明站点、Hook 分发、调用身份和 Query 收尾。
-在完整 AW 配置的 `spec` 中设置目标。
+1. 在应用目录安装 `@qoder-ai/qoder-agent-sdk@1.0.56` 并保留 SDK 认证（具备所需原生接口的其他版本也可接入，
+   AW 会校验包身份、Hook 分发、调用身份与收尾）。
+2. 在 `aw.yaml` 的 `spec` 下声明 `qoder-sdk` 目标：
 
 ```yaml
 agents:
@@ -15,7 +33,8 @@ agents:
     adapter: qoder-sdk
     argv: [node, /absolute/application/worker.mjs]
 ```
-应用使用受管 daemon 和 Query 工厂，并在 finally 中关闭两者。
+
+3. 通过 `AW_QODER_SDK_BRIDGE` 调用 `startDaemon` 与 `createQuery`，处理 `SIGTERM`/`SIGINT` 并在 `finally` 关闭两者：
 
 ```javascript
 import { startDaemon, query, accessTokenFromEnv } from "@qoder-ai/qoder-agent-sdk";
@@ -64,7 +83,11 @@ try {
   }
 }
 ```
+
 ## 启动与验证
+
+1. 校验 `aw.yaml`、启动 worker 并查看状态（`sec-core` 组合可参考
+   [aw.sdk-security.yaml](../../../../../src/aw/crates/aw-service/examples/aw.sdk-security.yaml)，先启动 `sec-core`）：
 
 ```bash
 aw config validate --config /absolute/aw.yaml
@@ -73,29 +96,24 @@ aw service status --config /absolute/aw.yaml
 aw service stop --config /absolute/aw.yaml
 ```
 
-`startDaemon()` 确认 daemon 就绪；`createQuery()` 在 SDK 握手后确认 Query 就绪。按[原生验收](../validation.md)检查允许、阻断、后置故障和清理。
-安全组合使用[SDK 示例](../../../../../src/aw/crates/aw-service/examples/aw.sdk-security.yaml)，先替换路径并启动 sec-core。
+2. 确认 `startDaemon()` 与 `createQuery()` 就绪，再按[原生验收](../validation.md)核验放行、阻断、后置故障与清理。
 
-共用的 sec-core Provider 还提供[加载前 Skill 校验](../providers/sec-core.md#加载前校验-skill)。在 `tool.before` 为原生 `Skill` 工具配置 `check_skill`，并在 daemon 授权实际规范化来源目录。
-Skill 解析遵循 Query 的 `settingSources`：`user` 和 `project` 启用对应目录，
-`local` 不增加 Skill 目录。项目配置可启用 `.agents/skills`。多个已启用目录出现
-同名对象时，包括大小写差异及原生无法加载的对象，均产生 `skill_resolution_error`。
-可使用唯一名称或缩小 `settingSources`。模型专用 Skill 即使没有出现在刷新响应的
-可显示列表中，仍可正常参与检查。
-已启用的 user/project 来源中存在本地 Workflow 脚本时返回解析错误，覆盖任意文件名
-及目录入口 `workflow.js`、`index.js`。Worker 使用 JavaScript 元数据把 Workflow
-转换为 Skill，公共接口无法证明选中了哪个签名根目录。启用必需 Skill 检查前，
-移除这些本地 Workflow 资产或排除其来源。
-Query 尝试过原生 `Read` 后，Worker 可能保留动态发现的 Skill，刷新不会清除缓存。
-启用项目来源时，后续 Skill 检查返回 `skill_resolution_error`，包括 Read 失败、
-被拒绝或空闲更新策略的情况。必需检查应新建 Query，或从创建时使用
-`settingSources: ["user"]`。
+### Skill 校验规则（`check_skill`）
+
+在 `tool.before` 为原生 `Skill` 配置 `check_skill`（见[加载前校验 Skill](../providers/sec-core.md#加载前校验-skill)）
+并在 `sec-core` 中授权规范来源目录：
+
+- `settingSources` 决定扫描目录：`user` 与 `project` 启用对应目录（项目配置可启用 `.agents/skills`），`local` 不添加目录。
+  多个已启用目录中存在同名对象（含大小写变体或原生不可加载资产）会返回 `skill_resolution_error`，请保持命名唯一或收窄
+  `settingSources`。模型专用 Skill 仍受支持。
+- 已启用 user/project 来源中的本地 Workflow 脚本（`workflow.js`、`index.js` 或其他文件名）会触发解析错误
+  （Worker 将其转为 Skill 且无法证明签名根目录），启用必需 Skill 检查前请移除或排除来源。
+- 启用项目来源的 Query 一旦尝试过原生 `Read`（即便失败、被拒或经过空闲更新），后续 Skill 检查会因 Worker 缓存动态发现而报
+  `skill_resolution_error`；请新建 Query 或从创建起使用 `settingSources: ["user"]`。
 
 ## 由应用自行启动
 
-Node 应用可以自行准备 AW 实例，保留原来的启动命令。首次接入时，在导入桥接模块、
-创建 daemon 或 Query 前加入以下代码。AW Service 应已使用同一份 `aw.yaml` 启动，
-其中 `sdk` 目标配置本应用的 Node 可执行文件和入口。
+1. 在导入桥接模块、创建 daemon 或 Query 前执行一次准备（准备失败须中止启动；每个新建或恢复的受保护 Query 都须通过桥接创建）：
 
 ```javascript
 import { execFileSync } from "node:child_process";
@@ -106,11 +124,7 @@ const instance = JSON.parse(execFileSync("aw", [
 Object.assign(process.env, instance.environment);
 ```
 
-接着使用上文的受管工厂。准备阶段返回待就绪实例，`startDaemon()` 或完成初始化的
-`createQuery()` 确认原生接线就绪。准备失败时停止启动。所有受保护的新建、恢复 Query
-均须通过返回的桥接模块创建；尚未接入的运行中应用需要重启一次。
-
-在 `aw.yaml` 所在目录启动应用：
+2. 在 `aw.yaml` 所在目录启动应用；另一终端查看状态，关闭全部活动 Query 后更新（多 worker 用 `--instance INSTANCE`）：
 
 ```bash
 node /absolute/application/worker.mjs
@@ -118,10 +132,7 @@ aw service status --config aw.yaml
 aw update --agent sdk
 ```
 
-在另一个终端执行状态和更新命令。修改 `aw.yaml` 后，暂停新建 Query、关闭现有 Query，
-再执行更新。多个 worker 使用 `aw update --instance INSTANCE` 明确选择实例。
-两种启动方式沿用相同的常驻策略、原生配置和清理规则。所有 Query 关闭、daemon 停止后，
-在应用的 `finally` 中释放准备的实例：
+3. 所有 Query 关闭且 daemon 停止后，在 `finally` 释放实例：
 
 ```javascript
 execFileSync("aw", ["instance", "release", "--binding", instance.binding],
@@ -130,73 +141,47 @@ execFileSync("aw", ["instance", "release", "--binding", instance.binding],
 
 ## 原生配置
 
-普通常驻 Query 保留原生 user/project/local 配置源、未知字段、插件路径、MCP 配置、
-Hook 顺序、权限与会话行为。AW 不修改 SDK 或 Worker 文件。已验证版本为
-SDK 1.0.54 / Worker 1.1.74 和 SDK 1.0.56 / Worker 1.1.78，覆盖 CN/global parser
-及 Linux arm64 上的 global 认证联调；其他版本需要验证 AW 使用的接口。
-
-AW 检查公开 `PreToolUse` 回调当时可见的参数。原生 Hook 和权限处理随后仍可改写
-参数，这些后续参数没有经过最终执行前的再次检查。Post 策略记录沿用 AW 检查时的
-输入快照，应用 Hook 收到原生 payload。原生拒绝保留优先级。Hook 命令和 Skill
-插值位于模型工具边界之外；此接入不提供操作系统进程隔离。
-Query 生命周期内须保持原生 Hook 开启。初始化发现有效配置为 `disableAllHooks: true`、
-`hooksConfig.enabled: false` 或 `hooksConfig.headlessFastMode: true`，以及
-`headless-fast-hooks` CLI 覆盖时，会在提交 prompt 前报错；不支持在活跃 Query
-期间关闭 Hook。
-
-省略 `settingSources` 可沿用原生默认值，也可传入应用原有的配置源列表。
-settings、插件、Hook 和权限选项沿用原值。探测、普通 Query、预热 Query 和 daemon
-创建均经过 Bridge；配置了 AW 时，准入失败须向调用方返回。应用入口支持 `.js` 与 `.mjs`。
-
-一次性预热使用 `await bridge.startup({options})`：初始化期间不提交 prompt，
-`warm.query(prompt)` 再次校验 scope 有效性。每个预热对象只能使用一次，关闭前持有实例和任务
-scope；空闲策略更新前先关闭预热对象。按[接流前准备](../deployment/lifecycle.md#接流前准备)
-与配置的输入 scanner 并行初始化。未使用的实例通过 `await warm.close()`
-清理。AW 启停保持 SDK/Worker 文件不变；移除 AW 接入时，重启应用并恢复原生工厂调用。
-
-原生 SDK 进程内 MCP 保留 schema transform 和默认值：AW 检查解析后的 handler 输入，
-在 SDK 完成输出校验和异常转换后检查最终响应。模型回调委托到具有 Query 身份的 MCP
-接点，取消时保留 handler finalizer 与 scope，直到清理完成。外部 MCP 回调检查公开
-Hook 可见的参数，远端 server 内部执行由 server 负责。下文显式受管 MCP/私有执行
-工厂继续沿用参数不得经 schema 改变的合同。
-
-Pilot 沿用原生 Stop 设置，通过 `qoder_sdk.runtime_launchers` 授权 runtime wrapper。
-wrapper 须启动所选 SDK 的 Worker，镜像保留其 preload 资产与环境。显式设置
-`declarative_plugins: true` 以及使用 `awNativeExecutionFactory` 的 Query 继续沿用
-下文的受限模式。Query 派发及原生 MCP 接管仍使用部分 SDK 内部接口，升级时需要回归验证。
+- **保留原生设置**：普通常驻 Query 保留 user/project/local 配置源、未知字段、插件、MCP、Hook 顺序、权限与会话，
+  不改动 SDK 或 Worker 文件（已验证 SDK `1.0.54`/Worker `1.1.74` 与 SDK `1.0.56`/Worker `1.1.78`）。入口支持 `.js` 与 `.mjs`。
+- **保持 Hook 开启**：初始化拒绝 `disableAllHooks: true`、`hooksConfig.enabled: false`、`hooksConfig.headlessFastMode: true`
+  与 `headless-fast-hooks`。AW 检查 `PreToolUse` 可见输入；后续原生 Hook 或权限改写不再复检，原生拒绝保持优先级。
+- **一次性预热**：调用 `await bridge.startup({ options })`，`warm.query(prompt)` 再次校验 Scope；未使用或空闲更新前务必调用
+  `await warm.close()`。详见 [接流前准备](../deployment/lifecycle.md#接流前准备)。
+- **进程内与外部 MCP**：原生进程内 SDK MCP 保留 schema 默认值／transform（AW 检查解析后 handler 输入与最终响应）；
+  外部 MCP 仅检查公开 Hook 参数。
+- **Pilot 启动器**：通过 `qoder_sdk.runtime_launchers` 授权 runtime wrapper 并保留 preload 资产与环境。
+  `declarative_plugins: true` 与 `awNativeExecutionFactory` 维持受限模式。
 
 ## 应用约束
 
 | 项目 | 接入要求 |
 | --- | --- |
-| 退出 | 普通与 `--reloadable` worker 均处理 TERM/INT，停止接单并等待清理后退出；没有处理器时 Node 立即退出，AW 随后强制回收遗留 SDK 子进程。 |
-| 工厂覆盖 | 所有受保护 Query 经过 Bridge；直接使用原生工厂的 Query 无 AW 检查 |
-| 原生设置 | 普通常驻 Query 保留原生配置；显式声明式与命令消费者模式保留原有限制。不支持替换 transport；runtime wrapper/import 需要[执行资产授权](../configuration.md#qoder-sdk-执行资产)。 |
-| 权限与输入 | 保留原生拒绝，检查公开 Hook 可见的参数；后续原生改写未经过最终执行前再次检查 |
-| 环境与认证 | 共享 daemon 的 Query 不覆盖 env/auth；更换凭据用原生 `daemon.auth()`；不同凭据可用独立 daemon |
-| 后置检查 | 普通常驻 Query 通过 `updatedToolOutput` 采用单文本槽的 `replace_result`，包括原生 `Read` 文本结果中的 `/file/content`；文件元数据保留，PII 检查也覆盖保留字段；检查失败用 `withhold_result` 停止交付。受限 `--reloadable` 模式仍仅支持观察。 |
-| AgentSight | 每个确认就绪的 Query 独立保存有界回调观测，随 Scope 关闭。原生 session/tool-call 关联已核验；AgentSight 来源进程身份需单独核验，证据不可用时覆盖保持未知 |
-| worktree | 普通模式回调携带父 Query cwd，依赖实际执行目录的策略不支持 worktree；受限模式直接拒绝 |
+| 退出 | 普通与 `--reloadable` worker 均处理 `SIGTERM`/`SIGINT`，停止接单并排空清理后再退出（否则 AW 强制回收遗留 SDK 子进程）。 |
+| 工厂覆盖 | 所有受保护 Query 必须经由 Bridge；直接原生工厂绕过 AW。 |
+| 原生设置 | 普通常驻 Query 保留原生配置；声明式／命令消费者模式保留限制；runtime wrapper/import 须配置[执行资产授权](../configuration.md#qoder-sdk-执行资产)。 |
+| 权限与输入 | 保留原生拒绝；检查公开 Hook 输入，后续原生改写未复检。 |
+| 环境与认证 | 共享 daemon 的 Query 不可覆盖 env/auth；用 `daemon.auth()` 或独立 daemon。 |
+| 后置检查 | 普通常驻 Query 通过 `updatedToolOutput` 替换单文本槽（含原生 `Read` 的 `/file/content` 并保留元数据）；[前台 Bash 非零退出](../deployment/native-sdk.md#按配置接入-qoder)经阻断原因替换且仅在正文保留退出码；`withhold_result` 故障时停止交付。`--reloadable` 仅观察。 |
+| AgentSight | 每个已确认 Query 持有有界回调观测；原生会话／工具关联已核验，AgentSight 来源进程身份需单独核验。 |
+| worktree | 普通回调携带父 Query cwd，目录敏感策略不可用 worktree；受限模式直接拒绝。 |
 
-清理须等待原生 Query、Hook、权限、凭据及 MCP 回调排空。私有租约清理失败或超时会封锁新工作，修复后重启 worker。
+清理会等待 Query、Hook、权限、凭据与 MCP 回调排空。私有租约清理失败或超时会封锁新任务直至重启 worker。
 
 ## 受管 MCP 与私有执行
 
-使用 `await bridge.createSdkMcpServer(options)`，每个 Query 创建新 server。固定版本提供 Query 身份；要求来源模型工具 ID 的 `parentIdentity: "required"` 会被拒绝。
-参数经 schema 默认值或 transform 改变时，AW 在 handler 前拒绝。Post 故障沿用 `withhold_result`，保留原生结构化结果。
-
-私有执行通过 `options.awExecutionFactory` 显式接入，handler 消费 `executionEnvironment()`，结果在 Post 与交付前脱敏。内建 Bash 没有环境注入接点。
-API 与清理顺序见[私有执行](../../../../../src/aw/docs/design/zh/adapters/private-execution.md)，MCP 身份见[结构化 MCP](../../../../../src/aw/docs/design/zh/adapters/structured-mcp.md)。
+- 每个 Query 通过 `await bridge.createSdkMcpServer(options)` 创建独立 server（拒绝 `parentIdentity: "required"`）。
+  AW 在进入 handler 前拒绝经 schema 默认值／transform 改动的获批参数；后置故障按 `withhold_result` 处理并保留结构化结果。
+- 通过 `options.awExecutionFactory` 开启私有执行：handler 消费 `executionEnvironment()`，结果在 Post 与交付前脱敏
+  （内建 Bash 无环境注入接点）。详见[私有执行](../../../../../src/aw/docs/design/zh/adapters/private-execution.md)与
+  [结构化 MCP](../../../../../src/aw/docs/design/zh/adapters/structured-mcp.md)。
 
 ## 原生 Bash 命令消费者
 
-内置 Bash 需要通过应用的凭据消费者执行时，使用 `options.awNativeExecutionFactory`。
-先在[执行资产配置](../configuration.md#qoder-sdk-执行资产)中授权 wrapper executable。
-普通 Daemon 和直接 Query 均支持此工厂，`--reloadable` 会拒绝。
+当内建 Bash 需经应用自管凭据消费者执行时使用 `options.awNativeExecutionFactory`（`--reloadable` 拒绝）。
 
-将下面返回的 options 合入现有 Query 工厂，保留 `daemon`、`cwd` 和 `settingSources: []`。
-应用提供原生权限回调 `approveTool`，以及负责获取绑定命令的票据、管理执行进程树的
-`acquireConsumer`。
+1. 先在[执行资产配置](../configuration.md#qoder-sdk-执行资产)中授权 wrapper executable。
+2. 将 `nativeBashOptions` 合入 Query 工厂（保留 `daemon`、`cwd`、`settingSources: []`、显式 `canUseTool` 与
+   `default`/`acceptEdits` 权限模式，拒绝 `bypass`/`auto`）：
 
 ```javascript
 export function nativeBashOptions(bridge, approveTool, acquireConsumer) {
@@ -219,40 +204,21 @@ export function nativeBashOptions(bridge, approveTool, acquireConsumer) {
 }
 ```
 
-每个 wrapper Query 都需显式 `canUseTool` 回调，权限模式使用 `default` 或 `acceptEdits`。
-创建与模式切换拒绝 bypass/auto 等其他模式；每次 Bash Hook 还会在获取票据前核对
-Worker 上报的模式。PreTool 保持逻辑命令供原生规则检查，回调明确允许后才通过 SDK
-权限结果发布 wrapper。应用 Hook 不能改写获准输入。权限回调修改收到的参数或返回
-不同的 `updatedInput` 时，
-AW 拒绝本次 Bash 调用，并释放未使用的票据。
+消费者合同：
 
-在 SDK 1.0.56 / Worker 1.1.78 中，`PreToolUse` 和 `canUseTool` 收到的数字均已转为
-JavaScript 数值。例如，模型参数流中的数字 `9007199254740993` 到达这两个回调时已变为
-`9007199254740992`。仅凭公开回调无法为 AW 单次审批核实数字原文。
-
-工厂收到冻结的 `{invocationId, nativeToolUseId, sessionId, policyRevision, toolName, input}`
-与 `{signal}`。租约仅接受示例中的四个字段，`commandWrapper` 仅接受 `executable` 和 `ticket`。
-票据为 16–256 个 base64url 字符。已授权 executable 接收两个参数：票据与 base64url
-编码的原始命令。将票据绑定到该命令，隔离凭据、保留退出状态并脱敏输出。
-原生规则、权限回调、AW 策略和应用 Post 输入使用逻辑命令；后续执行元数据可能显示
-wrapper 句柄。票据应为短期 opaque 句柄，并在等待审批期间保持有效。
-
-`settle({signal})` 须确认进程树与消费者 finally 已结束，包括原生工具超时转后台的情况。
-正常完成没有固定任务时长上限；取消要求消费者在共享清理期限内停止并 join。
-应用须限制获取期限、响应 signal，并在获取失败时清理已创建的资源。
-AW 等待消费者确认完成后才结束有限输入、关闭原生传输，
-随后排空原生工作与原始回调，最后调用 `release()` 撤销票据。
-原生拒绝发生在发布前时，直接回收未使用票据，不调用 `settle`。
-settle 或清理失败会保留所有权并封锁 worker；排查原因后重启。
-顺序不变量见[执行设计](../../../../../src/aw/docs/design/zh/adapters/private-execution.md#原生-bash-消费者)。
+- 票据为 16–256 位短期 opaque base64url 字符串；已授权 executable 接收 `[ticket, base64url(originalCommand)]`，
+  须将票据绑定至该命令、隔离凭据、保留退出码并脱敏输出。
+- 应用 Hook 与 `canUseTool` 不可改写获准输入（返回不同 `updatedInput` 会拒绝调用并释放票据）。注意 SDK `1.0.56` /
+  Worker `1.1.78` 向 `PreToolUse` 和 `canUseTool` 传入解析后的 JS 数值（将 `9007199254740993` 舍入为
+  `9007199254740992`），仅凭公开回调无法为单次审批核实数字原文。
+- `settle({ signal })` 须确认进程树与消费者 finalizer 结束（含超时转后台），再由 `release()` 撤销票据。
+  settle 或清理失败会封锁 worker 直至重启。详见[执行设计](../../../../../src/aw/docs/design/zh/adapters/private-execution.md#原生-bash-消费者)。
 
 ## Bash 单次审批
 
-`createQoderBashBridge` 使用 global SDK 1.0.56 和 Worker 1.1.78 创建直接运行的前台
-Bash Query，加载前核对两个 JavaScript 产物的指纹。目标配置使用 `qoder-sdk`，
-生成离线描述文件时选择 `qoder-bash-approvals`。AW Service 必须可用，宿主必须提供
-`onApprovalRequested(request, signal)`。示例中的配置绝对路径、工作目录、提示词、
-消息消费者和原生权限回调由应用提供。
+`createQoderBashBridge` 在 global SDK `1.0.56` 与 Worker `1.1.78` 上打开直接前台 Bash Query
+（核验两份 JS 指纹；离线描述符用 `--profile qoder-bash-approvals`）。仅此入口声明 `post_permission`
+（仅限 Bash、`default` 权限模式与空 `settingSources`）。
 
 ```javascript
 import { createQoderBashBridge } from "@anolisa/aw-sdk-qoder";
@@ -271,66 +237,31 @@ try {
 }
 ```
 
-Worker 通过 `canUseTool` 发起的权限请求进入已启用的 `permission.request`。
-Provider 在 `tool.before` 返回 `ask` 时，AW 按该事件的审批期限等待。
-两个入口共用宿主回调。界面展示 `request.toolCall.rawInputJson` 原文和实际目录，
-返回 `allow_once`、`reject_once` 或 `cancelled`。回调的 signal 取消时撤回提示。
-Query 可传入自己的 `abortController`，每个 Query 各自持有一个 AW Task，只接纳首个 Bash 调用。
-后续 Shell 操作须新建 Query。命令切换目录后，Worker 可以沿用新目录，而下次
-Hook 仍报告原 Query 目录。桥接层在提交提示词前核对 Hook 可用性，在审批等待前后
-核对目录身份，并拒绝 `dir_path`、PTY 和显式后台调用。Bash 超时转入后台时，
-桥接层调用 `stopTask`，提前退出迭代时也会等待确认，再关闭 Query 并释放 Task。
-停止失败时，Query 和桥接层的关闭操作报错，宿主保留 Scope 至应用退出。
-重启应用前先确认是否仍有 Bash 任务在运行。
+审批规则：
 
-末步 Provider 可以改写命令。AW 保留改写结果，Worker 先按原命令检查权限，
-原生允许后才通过权限答复交付启动器。命中原生 deny 规则时结束调用。
-应用可传入既有的 `canUseTool` 保留原生否决权。为 Bash 启用 `permission.request`
-时，Worker 权限回调也进入该 AW 路由。仅启用 `tool.before` 策略时，启动器交接
-需要应用原生权限回调。原生询问既无适用审批路由也无权限回调时，调用被拒绝。
-原生规则可通过 `permissionRules: { allow, deny, ask }`、`allowedTools` 和
-`disallowedTools` 传入。
-
-`post_permission` 只在这个直接入口声明。Query 仅启用 Bash，使用 default 原生权限模式
-和空 settings sources。Daemon、预热 Query、应用 Hook、后台请求和自定义传输各有独立边界。
-桥接层核对模型参数原文和 Worker 控制帧，匹配后才展示完整 JSON。数值须与有限 binary64
-数值完全相等，支持 `1000.5` 等可精确表示的小数。`9007199254740993` 和
-`1234.5678901234567890123` 在 Worker 中发生舍入，这类调用在展示和执行前终止。
-命令字符串中的数字文本保持原样。
-桥接层调用 SDK 的 `checkNativeApprovalInput(raw, input, true)` 比较模型 JSON
-与原生参数，接纳精确表示的大整数，再将实际持有的数值交给 Service 精确核对。
-SDK 默认的双参数调用要求整数落在安全范围内。
+- `permission.request`（原生 `canUseTool`）与 `tool.before`（`ask`）共用 `onApprovalRequested(request, signal)`。
+  展示 `request.toolCall.rawInputJson` 原文与实际目录，返回 `allow_once`、`reject_once` 或 `cancelled`，中止时撤回提示。
+- 每个 Query 仅接纳**首个 Bash 调用**（后续命令须新建 Query，避免 `cd` 导致 Worker 目录与 Hook 目录不一致）。
+  拒绝 `dir_path`、PTY 与显式后台调用。超时转后台时桥接等待 `stopTask` 确认再关闭；停止失败会保留 Scope 至进程退出，
+  重启前须核对残留 Bash 任务。
+- 末步 Provider 改写会在原生允许后交付；原生 deny 规则与 `canUseTool` 否决保持有效（仅配 `tool.before` 时须提供原生授权回调）。
+- 数值完整性：桥接调用 `checkNativeApprovalInput(raw, input, true)` 校验精确有限 binary64 数值（保留 `1000.5`
+  与命令字符串中的数字文本；`9007199254740993` 或 `1234.5678901234567890123` 等舍入值在展示与执行前即终止）。
 
 ## 最终工具结果检查
 
-Linux arm64、x64 上的 SDK 1.0.57 / Worker 1.1.81 支持单次前台 Bash Query 的
-`security.violation` 检查。启用该事件并设置 `required: true`，结构化 Provider
-步骤使用 `on_error: block`。此模式下 `tool.after` 只支持观察，使用 `on_error: report`。
-通过 `aw run` 启动，使用受管 daemon，传入字符串 prompt，以及
-`settingSources: []`、`persistSession: false`、`tools: ["Bash"]`、`model: "auto"`。
-返回的 Query 提供迭代和 `close()`。
+Linux `arm64`/`x64` 上的 SDK `1.0.57` / Worker `1.1.81` 支持单次前台 Bash Query 的 `security.violation` 终检
+（`required: true`、`on_error: block`；`tool.after` 仅观察并设 `on_error: report`），需通过 `aw run` 与受管 daemon
+启动，传入字符串 prompt、`settingSources: []`、`persistSession: false`、`tools: ["Bash"]` 与 `model: "auto"`。
 
-AW 在启动前验证 SDK 和内置 Worker 指纹，通过进程内 Node loader 插桩，并在
-Worker 插桩与原生 Hook 均就绪后释放首个 prompt。安装包文件保持不变。
-应用 Post Hook 完成后，检查点位于序列化的 legacy 请求交给原生编码器之前。
-每份 Bash 结果绑定原生 session、call 和参数，调用已有 AW Provider 链。
-策略拒绝、超时、身份无效或 Provider 失败时，替换为
-`AW withheld the final tool result`；同一调用后续出现不同结果字节也会被阻断。
-
-该模式要求 global 包和原生 legacy 传输。自定义模型或传输、SDK 上下文修改、MCP、
-插件、后台工具请求、额外用户或通知轮次、上下文压缩、策略更新暂不支持。
-原始上下文变化或结果封装超出验证范围时停止模型请求。其他发行版保留普通 Post
-行为；必需最终检查在遇到未验证构建时于应用启动前拒绝准入。
-
-[原生矩阵](../../../../../src/aw/tests/native-matrix.json) 的五项 `final-1.0.57-*`
-测试使用授权 Qoder PAT，覆盖安全输出、AW Post 后改写、超时、Provider 报错及原生 Bash 失败。
-失败用例检查 PostFailure、最终 `is_error` 及模型文本复述受检 stderr；
-断言实际模型回复、策略记录、安装包未变和进程及事件释放。
-网络载荷使用原生编码，检查对象为编码器输入的明文，实际模型回复提供交付证据。
+- AW 核验 SDK/Worker 指纹并安装进程内 loader 插桩（不改动安装包），在原生请求编码前检查序列化 legacy 请求。
+  拒绝、超时、身份无效、Provider 报错或重放字节变化均替换为 `AW withheld the final tool result`；原上下文变更或未知封装中止请求。
+- 要求 global 包与原生 legacy 传输；不支持自定义模型／传输、上下文改写、MCP、插件、后台工具、额外轮次、压缩与热更新。
+  [原生矩阵](../../../../../src/aw/tests/native-matrix.json) 中的五项 `final-1.0.57-*` 用例覆盖线上托管验收。
 
 ## 更新与长期运行
 
-普通模式在全部 Query 完整关闭后[更新策略](../deployment/policy-updates.md)，下一 Query 取得新快照。
-受限 `--reloadable` 可在同一 Query 的请求之间更新，要求显式 daemon、`msg_lifecycle_v1` 和原生空闲确认，拒绝严格 Post、私有租约、goal、后台调度和 worktree。
-持续消费 Query 输出，停止消费时停止派发并调用 `close()` 或 `return()`。该模式没有固定输出缓冲上限，且保留 1024 条 Hook 关联及每类 64 个活动 claim 的限制。
-完整受限入口清单见[更新合同](../../../../../src/aw/docs/design/zh/runtime/policy-reload.md)。
+- **普通模式**：先关闭全部 Query，再执行 `aw update`（[策略更新](../deployment/policy-updates.md)）。
+- **受限 `--reloadable`**：支持在同一 Query 请求间隙更新（要求显式 daemon、`msg_lifecycle_v1` 与原生空闲确认；
+  拒绝严格 Post、私有租约、goal、后台调度与 worktree）。持续消费输出（停止时调用 `close()`/`return()`）；
+  保留 1,024 条 Hook 关联与每类 64 个活动 claim 上限。详见[更新合同](../../../../../src/aw/docs/design/zh/runtime/policy-reload.md)。

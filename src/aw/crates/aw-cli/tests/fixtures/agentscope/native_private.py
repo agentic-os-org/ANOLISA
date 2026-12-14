@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 NATIVE = Path(__file__).resolve().parents[5] / "crates/aw-adapter/native"
@@ -48,6 +49,14 @@ class Model(ChatModelBase):
 
     async def count_tokens(self, *args, **kwargs):
         return 1
+
+
+class PressureModel(Model):
+    async def count_tokens(self, *args, **kwargs):
+        return self.context_size
+
+    async def generate_structured_output(self, **kwargs):
+        return SimpleNamespace(finished_reason=None, content={"summary": "done"})
 
 
 class Tool(ToolBase):
@@ -157,6 +166,110 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         return bridge.create_agent(name="fixture", system_prompt="Use private_tool", model=model or Model(),
             toolkit=Toolkit(tools=[Tool(tool or self.tool)]), state=AgentState(session_id="fixture-session"),
             injection_config=InjectionConfig(inject_runtime_state=False), execution_factory=factory or self.factory)
+
+    async def test_compaction_redacts_direct_and_reply_snapshots_and_restores_lease(self):
+        self.hooks[:] = [dict(event=event, step=event, on_error="report", budget_ms=1000,
+                            replace_result=False, include_compaction_context=event == "compact.before")
+                         for event in ("compact.before", "turn.stop")]
+
+        model = PressureModel()
+        model.calls = 1
+        agent = self.agent(model=model)
+        agent.context_config.summary_template = "{summary}"
+        agent.state.context.append(UserMsg("user", "synthetic-private"))
+        outer = lease("outer")
+        token = current_execution.set(outer)
+        try:
+            await agent.compress_context()
+            self.assertIs(current_execution.get(), outer)
+            await agent.reply(UserMsg("user", "synthetic-private"))
+            self.assertIs(current_execution.get(), outer)
+        finally:
+            current_execution.reset(token)
+        direct, reply, stop = [json.loads(value["native_input"]) for _, action, value in self.commands
+                               if action == "invoke"]
+        self.assertNotIn("turn_id", direct)
+        self.assertEqual(reply["turn_id"], stop["turn_id"])
+        for event in (direct, reply):
+            self.assertIn("[redacted]", json.dumps(event["compaction_context"]))
+        self.assertEqual(self.operations.count("revoked"), 2)
+        self.assertEqual(self.operations.count("release"), 2)
+
+    async def test_expanded_redaction_keeps_metadata_for_both_observers(self):
+        self.hooks[:] = [
+            dict(event="compact.before", step=step, on_error="report", budget_ms=1000,
+                 replace_result=False, include_compaction_context=step == "archive")
+            for step in ("archive", "counter")
+        ]
+        marker = "REVIEW_SAMPLE"
+
+        @asynccontextmanager
+        async def factory():
+            async with self.factory() as item:
+                def redact(value):
+                    return json.loads(json.dumps(value).replace(marker, "[redacted content]"))
+                item.redact = redact
+                yield item
+
+        model = PressureModel()
+        model.calls = 1
+        agent = self.agent(factory=factory, model=model)
+        agent.context_config.summary_template = "{summary}"
+        # The selected message fits before redaction and exceeds 256 KiB after it.
+        text = marker * 15_000
+        agent.state.context.append(UserMsg("user", text))
+        await agent.compress_context()
+        await agent.reply(UserMsg("user", text))
+        direct, counter, reply, reply_counter = [
+            json.loads(value["native_input"]) for _, action, value in self.commands
+            if action == "invoke"
+        ]
+        self.assertEqual(direct, counter)
+        self.assertEqual(reply, reply_counter)
+        self.assertNotIn("turn_id", direct)
+        self.assertTrue(reply["turn_id"])
+        self.assertNotEqual(direct["compaction"]["id"], reply["compaction"]["id"])
+        for event in (direct, reply):
+            self.assertEqual(event["session_id"], "fixture-session")
+            self.assertNotIn("compaction_context", event)
+
+    async def test_compaction_redaction_failure_never_sends_private_data(self):
+        self.hooks[:] = [dict(event="compact.before", step="observe", on_error="report",
+                             budget_ms=1000, replace_result=False, include_compaction_context=True)]
+
+        def fail(_):
+            raise ValueError("synthetic-private")
+
+        @asynccontextmanager
+        async def factory():
+            async with self.factory() as item:
+                item.redact = fail
+                yield item
+
+        agent = self.agent(factory=factory)
+        with patch("aw_agentscope.AwToolMiddleware._diagnostic") as logs:
+            await agent._observe_compaction(None, [UserMsg("user", "synthetic-private")])
+        self.assertIn("CallbackFailure", str(logs.call_args))
+        self.assertNotIn("synthetic-private", str(logs.call_args))
+        self.assertNotIn("invoke", self.operations)
+        self.assertEqual(self.operations[-3:], ["revoke", "revoked", "release"])
+        self.assertIsNone(current_execution.get())
+
+    async def test_cancel_during_direct_compaction_retirement_joins_cleanup(self):
+        self.hooks[:] = [dict(event="compact.before", step="observe", on_error="report",
+                             budget_ms=1000, replace_result=False, include_compaction_context=True)]
+        self.mode = "revoke"
+        agent = self.agent()
+        attempt = asyncio.create_task(agent._observe_compaction(None, [UserMsg("user", "private")]))
+        await asyncio.wait_for(self.entered.wait(), 5)
+        attempt.cancel()
+        await asyncio.sleep(0)
+        self.assertFalse(attempt.done())
+        self.release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await attempt
+        self.assertEqual(self.operations[-3:], ["revoke", "revoked", "release"])
+        self.assertFalse(ledger._unclosed_scopes)
 
     async def test_private_stream_publishes_one_checked_final_chunk(self):
         command = AwTaskScope._command

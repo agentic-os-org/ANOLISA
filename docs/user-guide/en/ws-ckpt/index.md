@@ -69,6 +69,25 @@ sudo make -C src/ws-ckpt install
 
 ## Plugin Installation
 
+**Before installing on OpenClaw 2026.8.1 through 2026.9.3**, upgrade to
+2026.9.4 or later, or set `workspace` in `~/.openclaw/ws-ckpt.json`
+to a separate project directory that OpenClaw has never registered.
+If you use `OPENCLAW_STATE_DIR`, put `ws-ckpt.json` there instead.
+Automatic checkpoints cover the selected directory.
+
+These versions do not support letting ws-ckpt take over an active workspace
+that OpenClaw has already registered. On registration, the plugin can run
+`ws-ckpt init` on the default `~/.openclaw/workspace` even before you enable
+`autoCheckpoint`. Replacing the directory with a symlink changes its resolved
+path and can block every Agent turn. Setting `workspace` explicitly to the
+same directory has the same risk. Other supported versions keep the default
+workspace setup and turn-end snapshots when `autoCheckpoint` is enabled.
+
+If turns already fail with `workspace path alias points to a different current target`,
+upgrade to OpenClaw 2026.9.4 or later and run `openclaw doctor --fix`.
+Confirm the move only if the new target contains the same workspace.
+Doctor cannot repair this mismatch on 2026.8.1 through 2026.9.3.
+
 Install the ws-ckpt plugin for your Agent runtime:
 
 ```bash
@@ -510,6 +529,8 @@ removing the manifest starts a fresh selection and is not a recovery procedure.
 ```
 
 Set `workspace` to a path or a registered workspace ID.
+Before using the default `~/.openclaw/workspace`, check the
+[OpenClaw version restrictions](#plugin-installation).
 
 If a workspace update saves the new target and reports a setup warning,
 the configuration shows the new target. Until that workspace is ready,

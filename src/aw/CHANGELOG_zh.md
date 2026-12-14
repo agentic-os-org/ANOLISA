@@ -2,6 +2,67 @@
 
 [English](CHANGELOG.md)
 
+## [0.3.0] - 2026-12-14
+
+### 变更
+
+- **AW**：更新至 v0.3.0，将 Provider 运行时协议升级至 `aw-provider/v1alpha2`，并将私有管理端点
+  （`aw.sock`）与窄钩子数据端点（`io.sock`）拆分且绑定调用方与 Provider 运行时身份，使同版本升级并重新生成
+  Deployment Descriptor 的部署将控制面操作与单次事件数据流隔离
+  （[#11796](https://github.com/agentic-os-org/ANOLISA/pull/11796)）。
+
+### 新增
+
+- **AW**：更新至 v0.3.0，支持基于 Provider `capabilities.json` 清单编译 `aw/v1alpha2` 短能力策略
+  （提供 `enforce` 与 `best_effort` 保证等级）并在会话间切换 `ask.shell_approval`，使运维人员无需编写完整
+  `v1alpha1` 事件图即可跨框架启停安全检查、输出压缩与命令审批
+  （[#12086](https://github.com/agentic-os-org/ANOLISA/pull/12086)、
+  [#12319](https://github.com/agentic-os-org/ANOLISA/pull/12319)）。
+- **AW**：更新至 v0.3.0，支持准入 SHA-256 固定的自定义 Python 与 Node.js 函数插桩 Profile
+  （`sdk.profile_files`）并按应用载荷字段绑定 Node 钩子会话，使 SDK 应用无需定制框架适配器即可对导出工具函数执行策略与多会话归属
+  （[#12162](https://github.com/agentic-os-org/ANOLISA/pull/12162)、
+  [#12234](https://github.com/agentic-os-org/ANOLISA/pull/12234)）。
+- **AW**：更新至 v0.3.0，在 Python 与 TypeScript SDK 中提供显式 `model.before_request` 模型请求门控及模型白名单策略示例，使应用可在传输发送前审查或阻断外发模型请求
+  （[#12327](https://github.com/agentic-os-org/ANOLISA/pull/12327)）。
+- **AW**：更新至 v0.3.0，在 Claude SDK、Qoder CLI、Qoder SDK、Pi、AgentScope、OpenClaw、
+  DeepSeek Harness、QwenPaw、Codex 与 Hermes 开放 `compact.before` 压缩前观测点，使 Provider
+  可审计上下文压缩触发而不阻塞或改写会话内容
+  （[#11434](https://github.com/agentic-os-org/ANOLISA/pull/11434)、
+  [#11435](https://github.com/agentic-os-org/ANOLISA/pull/11435)、
+  [#11436](https://github.com/agentic-os-org/ANOLISA/pull/11436)、
+  [#11437](https://github.com/agentic-os-org/ANOLISA/pull/11437)、
+  [#11438](https://github.com/agentic-os-org/ANOLISA/pull/11438)、
+  [#11439](https://github.com/agentic-os-org/ANOLISA/pull/11439)、
+  [#11440](https://github.com/agentic-os-org/ANOLISA/pull/11440)、
+  [#11441](https://github.com/agentic-os-org/ANOLISA/pull/11441)、
+  [#11442](https://github.com/agentic-os-org/ANOLISA/pull/11442)、
+  [#11443](https://github.com/agentic-os-org/ANOLISA/pull/11443)、
+  [#11444](https://github.com/agentic-os-org/ANOLISA/pull/11444)）。
+- **AW**：更新至 v0.3.0，在 Qoder SDK 与 WarmQuery 会话中通过 `PostToolUseFailure` 脱敏前台 `Bash`
+  非零退出诊断输出，使已配置的 `tool.after` 输出掩码覆盖失败命令的 stderr 与混合输出，同时保留
+  `is_error: true` 与退出码首行
+  （[#12603](https://github.com/agentic-os-org/ANOLISA/pull/12603)）。
+- **AW**：更新至 v0.3.0，在 `aw` 与内置 Provider RPM 构建中封装并校验同源 `aw-sdk-candidate/v4`
+  离线 SDK 收据，并在持有私有服务锁时自动回收残留的 `aw.sock` 与 `io.sock` 端点，使离线出包可核验 SDK
+  一致性且异常中断的服务可在原位恢复接管
+  （[#12042](https://github.com/agentic-os-org/ANOLISA/pull/12042)、
+  [#12251](https://github.com/agentic-os-org/ANOLISA/pull/12251)）。
+
+### 修复
+
+- **AW**：更新至 v0.3.0，确保 QwenPaw 常驻插件仅加载一次并在后台落盘前缓冲或扣留待审工具流，保持 Qoder
+  超大写入在可选 `tool.after` 策略下的原样投递，按策略选择性路由 Hermes 前置检查，并替换 OpenClaw
+  镜像工具输出，消除重复加载、流式原文外泄与非预期的参数体积限制
+  （[#12041](https://github.com/agentic-os-org/ANOLISA/pull/12041)、
+  [#12238](https://github.com/agentic-os-org/ANOLISA/pull/12238)、
+  [#12240](https://github.com/agentic-os-org/ANOLISA/pull/12240)、
+  [#12315](https://github.com/agentic-os-org/ANOLISA/pull/12315)）。
+- **AW**：更新至 v0.3.0，在既有扫描时限内对显式 `sec-core` `scan_busy` 响应执行短退避重试，在 SDK
+  回调诊断中将 `event_size_limit` 归类为 `input_limit`，限制终态门控快照发布重试并在回复前关闭已收敛钩子，避免并发突发下的瞬态回退与清理竞态
+  （[#11841](https://github.com/agentic-os-org/ANOLISA/pull/11841)、
+  [#12251](https://github.com/agentic-os-org/ANOLISA/pull/12251)、
+  [#12598](https://github.com/agentic-os-org/ANOLISA/pull/12598)）。
+
 ## [0.2.4] - 2026-12-08
 
 ### 新增

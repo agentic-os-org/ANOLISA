@@ -155,23 +155,22 @@ fn attach(
     prepared.validate_steps(&steps)?;
     let executable = std::env::current_exe()?;
     let deadline = Instant::now() + Duration::from_secs(30);
-    let existing = super::connection::selected(source.1, deadline, true)?;
-    let service = if existing.is_none() {
-        Some(launch_service::ensure_service(
-            source.0,
-            &executable,
-            deadline,
-        )?)
-    } else {
-        None
-    };
-    let (client, socket) = match (&existing, &service) {
-        (Some((client, socket)), _) => (client, socket),
-        (_, Some(service)) => (&service.client, &service.paths.socket),
-        _ => unreachable!("an existing or ensured service is always selected"),
-    };
+    let service = super::connection::connect_or_start(
+        source.1,
+        source.0,
+        deadline,
+        || {
+            Ok(launch_service::ensure_service_cancellable(
+                source.0,
+                &executable,
+                deadline,
+                &run::CANCELLED,
+            )?)
+        },
+        |_| Ok(()),
+    )?;
+    let (client, socket) = service.parts();
     let state_dir = socket.parent().ok_or("service socket has no parent")?;
-    super::connection::remember(source.1, socket, client, deadline)?;
     let directory = tempfile::Builder::new()
         .prefix("attach-")
         .tempdir_in(state_dir)?;

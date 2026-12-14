@@ -157,6 +157,11 @@ fn generated_profile_marks_only_the_admitted_replacement_step() {
         .contains_key("security.violation"));
     prepared.version = "2026.9.6".into();
     prepared.bundle_verified = true;
+    assert!(prepared.capabilities().events.contains_key("input.submit"));
+    assert!(!prepared
+        .capabilities()
+        .events
+        .contains_key("compact.before"));
     prepared.settings["agents"]["defaults"]["model"]["primary"] = json!("fixture/model");
     prepared.settings["models"]["providers"]["fixture"]["api"] = json!("openai-completions");
     assert!(prepared
@@ -290,6 +295,17 @@ fn lifecycle_callbacks_keep_session_and_end_reason() {
         instance_id: "instance".into(),
         cwd: "/work".into(),
     };
+    let mut compact = json!({"hook":"session_before_compact","session_id":"session",
+        "compaction":{"id":"operation","trigger":"unknown"}});
+    let event = OpenClaw
+        .normalize(&binding, "compact.before", &compact)
+        .unwrap();
+    assert_eq!(event["compaction"], compact["compaction"]);
+    assert_eq!(event["native"], json!({}));
+    compact["hook"] = json!("after_compaction");
+    assert!(OpenClaw
+        .normalize(&binding, "compact.before", &compact)
+        .is_err());
     for (event, hook, reason) in [
         ("session.start", "session_start", Value::Null),
         (

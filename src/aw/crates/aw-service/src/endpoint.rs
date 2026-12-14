@@ -1,15 +1,17 @@
-//! A private, locked service endpoint removes only the socket inode it created.
+//! A locked service endpoint publishes private sockets and checks ownership on cleanup.
+
+pub(crate) mod recovery;
 
 use aw_exec::PackageLock;
 use std::{
     ffi::CString,
-    fs::{self, DirBuilder, Metadata, OpenOptions},
+    fs::{self, DirBuilder, Metadata},
     io,
     os::{
         fd::AsRawFd,
         unix::{
             ffi::OsStrExt,
-            fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
         },
     },
@@ -27,34 +29,8 @@ pub(crate) struct Endpoint {
 impl Endpoint {
     pub(crate) fn bind(state_dir: &Path) -> io::Result<Self> {
         private_directory(state_dir)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(state_dir.join("service.lock"))?;
-        let metadata = lock.metadata()?;
-        if !metadata.is_file()
-            || metadata.uid() != current_uid()
-            || metadata.mode() & 0o7777 != 0o600
-            || metadata.nlink() != 1
-        {
-            return Err(permission(
-                "service lock must be a private, singly linked regular file",
-            ));
-        }
-        // flock operates on the live descriptor retained by Endpoint.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Self::publish(
-            state_dir,
-            "aw.sock",
-            ".aw.tmp",
-            Some(PackageLock::from_locked(lock)),
-        )
+        let lock = recovery::acquire_and_recover(state_dir)?;
+        Self::publish(state_dir, "aw.sock", ".aw.tmp", Some(lock))
     }
 
     pub(crate) fn semantic(&self) -> io::Result<Self> {
@@ -82,9 +58,7 @@ impl Endpoint {
         // so a chmod after binding aw.sock races every readiness poll. Bind a
         // staging name inside this locked state directory, apply the permanent
         // mode, then rename: the final path appears atomically at 0600.
-        // Existing sockets, including stale ones, require explicit operator
-        // cleanup, and the no-replace rename keeps an unexpected aw.sock
-        // intact instead of silently replacing it. The reserved staging
+        // The no-replace rename preserves unexpected entries. The reserved staging
         // basename is exactly as long as aw.sock, so the public socket-path
         // limit resolve enforces on the final path (one byte below
         // sockaddr_un's sun_path capacity) also covers the staged bind: every
@@ -312,6 +286,8 @@ pub(crate) fn peer_credentials(stream: &UnixStream) -> io::Result<libc::ucred> {
 mod tests {
     use super::*;
     use crate::ipc;
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::{
         os::{
             fd::{FromRawFd, OwnedFd},
@@ -543,9 +519,51 @@ mod tests {
         assert!(Endpoint::bind(&state).is_err());
         drop(endpoint);
         let stale = UnixListener::bind(state.join("aw.sock")).unwrap();
+        fs::set_permissions(state.join("aw.sock"), fs::Permissions::from_mode(0o600)).unwrap();
         assert!(Endpoint::bind(&state).is_err());
         assert!(state.join("aw.sock").exists());
         drop(stale);
+    }
+
+    #[test]
+    fn unmarked_socket_remains_unclaimed_across_start_attempts() {
+        let fixture = Fixture::new();
+        let state = fixture.state();
+        private_directory(&state).unwrap();
+        let path = state.join("io.sock");
+        drop(UnixListener::bind(&path).unwrap());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let inode = fs::symlink_metadata(&path).unwrap().ino();
+        for _ in 0..2 {
+            assert!(Endpoint::bind(&state).is_err());
+            assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), inode);
+            assert!(!state.join("service.lock").exists());
+        }
+    }
+
+    #[test]
+    fn unsafe_endpoint_preserves_both_paths() {
+        for entry in ["file", "symlink", "permissive"] {
+            let fixture = Fixture::new();
+            let state = fixture.state();
+            drop(Endpoint::bind(&state).unwrap());
+            let control = state.join("aw.sock");
+            drop(UnixListener::bind(&control).unwrap());
+            fs::set_permissions(&control, fs::Permissions::from_mode(0o600)).unwrap();
+            let path = state.join("io.sock");
+            match entry {
+                "file" => fs::write(&path, []).unwrap(),
+                "symlink" => symlink(&control, &path).unwrap(),
+                _ => {
+                    drop(UnixListener::bind(&path).unwrap());
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+                }
+            }
+            let inode = fs::symlink_metadata(&path).unwrap().ino();
+            assert!(Endpoint::bind(&state).is_err());
+            assert!(control.exists());
+            assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), inode);
+        }
     }
 
     #[test]

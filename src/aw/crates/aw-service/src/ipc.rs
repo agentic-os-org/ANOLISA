@@ -140,11 +140,23 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
 /// connections are still shed; the absolute limit bounds the whole window to
 /// the protocol's maximum remaining call deadline. Decoding is bounded by the
 /// frame size limit, not by when the bytes happened to arrive.
+#[cfg(test)]
 pub(crate) fn read_initial<T: DeserializeOwned>(
     stream: &UnixStream,
     stall: Duration,
     limit: Instant,
 ) -> io::Result<T> {
+    decode(&read_initial_frame(stream, stall, limit)?)
+}
+
+/// Read the complete initial frame without decoding it. An error here means the
+/// peer cannot be answered (oversized prefix, short read, stall or deadline); a
+/// complete frame that later fails to decode still has a peer waiting for a reply.
+pub(crate) fn read_initial_frame(
+    stream: &UnixStream,
+    stall: Duration,
+    limit: Instant,
+) -> io::Result<Vec<u8>> {
     if stall.is_zero() || stall > Duration::from_secs(60) {
         return Err(invalid("socket stall budget must be within 1..60000 ms"));
     }
@@ -156,7 +168,7 @@ pub(crate) fn read_initial<T: DeserializeOwned>(
     }
     let mut bytes = vec![0; length];
     transfer_stalled(stream, &mut bytes, stall, limit)?;
-    decode(&bytes)
+    Ok(bytes)
 }
 
 /// Progress on a legal frame resets the stall budget: a connection that stops

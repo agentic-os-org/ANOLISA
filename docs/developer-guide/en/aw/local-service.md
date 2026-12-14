@@ -2,11 +2,11 @@
 
 [中文版](../../zh/aw/local-service.md)
 
-Run a local daemon and synthetic tool events to inspect socket communication and audit records.
+Run a local AW daemon and synthetic tool events to inspect Unix socket communication and audit records without an Agent account or model API key.
 
 ## Run the local service demo
 
-This demonstration needs no Agent account or model request. From `src/aw`:
+1. From `src/aw`, build `aw` and the sample policy Provider, then start the foreground daemon in a temporary state directory:
 
 ```bash
 cargo build --locked -p aw-cli --bin aw
@@ -17,7 +17,7 @@ target/debug/aw service serve --config crates/aw-service/examples/aw.yaml \
   --state-dir "$AW_DEMO_ROOT/state"
 ```
 
-In a second terminal in `src/aw`, use the printed absolute socket path:
+2. Open a second terminal in `src/aw`, set `AW_DEMO_SOCKET` to the printed absolute socket path, verify service status, and run the synthetic event client:
 
 ```bash
 AW_DEMO_SOCKET=/absolute/socket/path/printed/above
@@ -25,10 +25,9 @@ target/debug/aw service status --socket "$AW_DEMO_SOCKET"
 cargo run --locked -p aw-service --example local -- "$AW_DEMO_SOCKET"
 ```
 
-The example supplies synthetic capabilities and events. It checks `read_demo`,
-blocks `delete_demo`, observes an after event and prints audit keys. No native
-Agent or tool is started. Replace `AUDIT_KEY` with a reported preparation key or
-event ID to inspect its records:
+   Confirm that the client checks `read_demo`, blocks `delete_demo`, observes `tool.after`, and prints audit keys (no native Agent or shell tool executes).
+
+3. Replace `AUDIT_KEY` with a printed preparation key or event ID to query its audit record, then stop the daemon:
 
 ```bash
 printf '%s\n' '{"method":"audit","key":"AUDIT_KEY"}' | \
@@ -36,26 +35,21 @@ printf '%s\n' '{"method":"audit","key":"AUDIT_KEY"}' | \
 target/debug/aw service stop --socket "$AW_DEMO_SOCKET"
 ```
 
-`terminal: false` means no terminal record is present; the operation may be
-active or interrupted. A timed-out call must not be retried as a new step.
-The stop response acknowledges the request; wait for the foreground service to
-exit before removing this demo directory in its original terminal:
+   Note: `"terminal": false` means no terminal record was written yet (the call may still be running or was interrupted). Never retry a timed-out call as a new step.
+
+4. Wait for the foreground daemon in terminal 1 to exit, then remove the temporary directory:
 
 ```bash
 rm -r -- "$AW_DEMO_ROOT"
 ```
 
-Normal shutdown retains audit history and removes the owned socket. After a
-forced kill, AW reports a stale socket instead of deleting it automatically.
-Verify that the old service has stopped before removing its owned `aw.sock` and `io.sock`;
-keep its lock and journal when retaining the service directory. Restarting
-creates a new service identity; historical records remain queryable without
-resuming or replaying old events.
+## Socket recovery and concurrency
 
-The [configuration reference](configuration.md)
-covers every field and event name. The [local service contract](../../../../src/aw/docs/design/en/runtime/local-service.md)
-describes operation JSON, deadlines and lifecycle for Adapter developers.
+| Condition | Behavior and action |
+| --- | --- |
+| Normal shutdown | Removes `aw.sock` and `io.sock`, and retains the audit journal. |
+| Forced exit / crash | Restart in the same private state directory. Direct and `on_demand` starts reclaim refused, same-user mode `0600` sockets under the private service lock while keeping audit history (interrupted events are never replayed). In `external` mode, the service owner restarts it. |
+| Active listener, held lock, or unsafe socket entry | AW refuses socket replacement. |
+| `recorded_service_busy` when switching endpoints | The previous service still holds its lock during recovery. Wait for recovery to finish and stop the previous service before switching. |
 
-Connect sec-core scanning through `aw-provider-sec-core`; see the [Provider guide](../../../user-guide/en/aw/security.md).
-
-Model-visible PostTool compression uses the optional [Tokenless Provider](../../../user-guide/en/aw/tokenless.md).
+See [Configuration reference](configuration.md) for schema fields, [Local service contract](../../../../src/aw/docs/design/en/runtime/local-service.md) for JSON wire operations, [Use sec-core](../../../user-guide/en/aw/security.md) for security scanning, and [Use Tokenless](../../../user-guide/en/aw/tokenless.md) for PostTool compression.

@@ -459,12 +459,19 @@ fn diagnose_from_view(
             // this is the observed row `status` reports — not a missing
             // component, and `install` is not the exit.
             Some(observed) => {
-                let mut diagnosed = observed_component(&observed, view.writable.scope);
+                let mut diagnosed = observed_component(
+                    &observed,
+                    view.writable.scope,
+                    remediation_prefix_for_root(view.writable.scope, &view.writable.layout),
+                );
                 // `ActiveOnly` selection hides quarantined records, so an empty
                 // component list does not mean state is silent. A record awaiting
                 // recovery outranks the healthy RPM fact: reporting only the
                 // latter would let callers skip the repair `adopt` refuses without.
-                if let Some(quarantined) = quarantined_record(view, component) {
+                if let Some((root, quarantined)) = quarantined_record(view, component) {
+                    diagnosed.remediation_scope = root.scope;
+                    diagnosed.remediation_prefix =
+                        remediation_prefix_for_root(root.scope, &root.layout);
                     add_quarantine_finding(&mut diagnosed, quarantined);
                 }
                 diagnosed
@@ -528,18 +535,27 @@ fn installation_scope_for_root(scope: StateScope) -> InstallationScope {
     }
 }
 
+fn remediation_prefix_for_root(scope: StateScope, layout: &FsLayout) -> Option<PathBuf> {
+    (scope == StateScope::System).then(|| layout.prefix.clone())
+}
+
 /// Project an RPM installed outside ANOLISA state into a diagnosed component.
 ///
 /// Mirrors the `observed` row `status` reports for the same fact: no state
 /// record means nothing to mutate and no state path to cite, while rpmdb
 /// supplies the scope and version. An observed package is a healthy host fact,
 /// so it raises no finding — recording it is `adopt`'s job, not a repair.
-fn observed_component(observed: &ObservedRpm, scope: StateScope) -> DoctorComponent {
+fn observed_component(
+    observed: &ObservedRpm,
+    scope: StateScope,
+    remediation_prefix: Option<PathBuf>,
+) -> DoctorComponent {
     DoctorComponent {
         name: observed.component.clone(),
         status: "ok".to_string(),
         scope: scope.label().to_string(),
         remediation_scope: scope,
+        remediation_prefix,
         active: false,
         mutable_by_current_invocation: false,
         shadowed_by: None,
@@ -559,16 +575,20 @@ fn observed_component(observed: &ObservedRpm, scope: StateScope) -> DoctorCompon
     }
 }
 
-/// The quarantined record a visible root holds for `component`, if any.
+/// The quarantined record and owning visible root for `component`, if any.
 ///
 /// Quarantine is state evidence too: `ActiveOnly` selection hides it, so the
 /// state-absent branch must consult it before treating a name as unrecorded.
-fn quarantined_record<'a>(view: &'a StateView, component: &str) -> Option<&'a QuarantinedObject> {
+fn quarantined_record<'a>(
+    view: &'a StateView,
+    component: &str,
+) -> Option<(&'a ScopedStateRoot, &'a QuarantinedObject)> {
     view.visible_roots.iter().find_map(|root| {
         root.state
             .quarantined
             .iter()
             .find(|entry| entry.record.name == component)
+            .map(|entry| (root, entry))
     })
 }
 
@@ -592,6 +612,7 @@ fn add_quarantine_finding(component: &mut DoctorComponent, quarantined: &Quarant
     ));
     component.fix_plan.push(component_suggestion(
         component.remediation_scope,
+        component.remediation_prefix.as_deref(),
         "repair_component",
         "repair",
         &component.name,
@@ -599,6 +620,7 @@ fn add_quarantine_finding(component: &mut DoctorComponent, quarantined: &Quarant
     ));
     component.fix_plan.push(component_suggestion(
         component.remediation_scope,
+        component.remediation_prefix.as_deref(),
         "forget_component",
         "forget",
         &component.name,
@@ -706,7 +728,7 @@ pub(super) fn observed_projection_for_conformance(
     observed: &ObservedRpm,
     scope: StateScope,
 ) -> DoctorConformanceProjection {
-    let mut component = observed_component(observed, scope);
+    let mut component = observed_component(observed, scope, None);
     component.status = component_status(&component);
     DoctorConformanceProjection {
         name: component.name,
@@ -875,8 +897,7 @@ fn diagnose_component(
             },
         ),
         remediation_scope,
-        remediation_prefix: (remediation_scope == StateScope::System)
-            .then(|| probe_ctx.layout.prefix.clone()),
+        remediation_prefix: remediation_prefix_for_root(remediation_scope, probe_ctx.layout),
         active: visibility.is_some_and(|metadata| metadata.active),
         mutable_by_current_invocation: visibility
             .is_some_and(|metadata| metadata.mutable_by_current_invocation),
@@ -1930,7 +1951,7 @@ fn scan_journal_roots(view: &StateView) -> Vec<DoctorJournalRoot> {
         let evidence = JournalEvidence::new(&journal_dir, &root.state.operations);
         roots.push(scan_journal_root(
             root.scope,
-            (root.scope == StateScope::System).then(|| root.layout.prefix.clone()),
+            remediation_prefix_for_root(root.scope, &root.layout),
             state_path,
             evidence,
         ));
@@ -2411,12 +2432,7 @@ fn render_human(payload: &DoctorPayload, no_color: bool) {
             // Only a healthy observation can actually be adopted: a quarantined
             // record or a missing RPM makes `adopt` refuse, so the hint must not
             // contradict the findings and remediation printed below.
-            if component.findings.is_empty() {
-                let adopt = common::scoped_component_command(
-                    installation_scope_for_root(component.remediation_scope),
-                    "adopt",
-                    &component.name,
-                );
+            if let Some(adopt) = observed_adopt_command(component) {
                 println!(
                     "  {} run '{adopt}' to record the system RPM as adopted",
                     color.label("hint:"),
@@ -2685,6 +2701,31 @@ fn suggestion_for_dependency(kind: DependencyKind, remediation: &str) -> FixSugg
     suggestion(action, command, remediation)
 }
 
+fn scoped_component_command_for_root(
+    scope: StateScope,
+    prefix: Option<&Path>,
+    operation: &str,
+    component: &str,
+) -> String {
+    let mode = match scope {
+        StateScope::User => InstallMode::User,
+        StateScope::System => InstallMode::System,
+    };
+    common::scoped_component_command_for_mode(mode, operation, component, prefix)
+}
+
+fn observed_adopt_command(component: &DoctorComponent) -> Option<String> {
+    if component.state_status.as_deref() != Some("observed") || !component.findings.is_empty() {
+        return None;
+    }
+    Some(scoped_component_command_for_root(
+        component.remediation_scope,
+        component.remediation_prefix.as_deref(),
+        "adopt",
+        &component.name,
+    ))
+}
+
 fn component_suggestion(
     scope: StateScope,
     prefix: Option<&Path>,
@@ -2693,14 +2734,10 @@ fn component_suggestion(
     component: &str,
     reason: impl Into<String>,
 ) -> FixSuggestion {
-    let mode = match scope {
-        StateScope::User => InstallMode::User,
-        StateScope::System => InstallMode::System,
-    };
     suggestion(
         action,
-        Some(common::scoped_component_command_for_mode(
-            mode, operation, component, prefix,
+        Some(scoped_component_command_for_root(
+            scope, prefix, operation, component,
         )),
         reason,
     )
@@ -3344,11 +3381,30 @@ mod tests {
         assert_eq!(component.state_path, None);
         assert!(component.findings.is_empty());
         assert!(component.fix_plan.is_empty());
+        let json = serde_json::to_value(component).expect("component JSON");
+        assert!(json.get("remediation_prefix").is_none());
+        assert_eq!(
+            observed_adopt_command(component).as_deref(),
+            Some(
+                "sudo anolisa --install-mode system adopt os-skills --prefix '/tmp/anolisa-system'"
+            )
+        );
         assert!(
             component
                 .health_checks
                 .iter()
                 .any(|check| check.name == "rpmdb:os-skills" && check.status == "ok")
+        );
+
+        let default_view = system_view_with_layout(FsLayout::system(None), StateStore::empty());
+        let default_payload = diagnose_test_view_with_observed_rpm(
+            &default_view,
+            Some("os-skills"),
+            &resolve_observed_rpm,
+        );
+        assert_eq!(
+            observed_adopt_command(&default_payload.components[0]).as_deref(),
+            Some("sudo anolisa --install-mode system adopt os-skills")
         );
     }
 
@@ -3373,6 +3429,7 @@ mod tests {
         // lifecycle, the installed version and the rpmdb check.
         assert_eq!(component.state_status.as_deref(), Some("observed"));
         assert_eq!(component.version.as_deref(), Some("0.9.0-1.alnx4"));
+        assert_eq!(observed_adopt_command(component), None);
         assert!(
             component
                 .health_checks
@@ -3387,12 +3444,86 @@ mod tests {
         assert_eq!(finding.severity, FindingSeverity::Error);
         assert_eq!(finding.source, "state");
         assert!(finding.message.contains("no provenance evidence"));
-        let actions: Vec<&str> = component
+        let recovery: Vec<(&str, Option<&str>)> = component
             .fix_plan
             .iter()
-            .map(|fix| fix.action.as_str())
+            .map(|fix| (fix.action.as_str(), fix.command.as_deref()))
             .collect();
-        assert_eq!(actions, ["repair_component", "forget_component"]);
+        assert_eq!(
+            recovery,
+            [
+                (
+                    "repair_component",
+                    Some(
+                        "sudo anolisa --install-mode system repair os-skills --prefix '/tmp/anolisa-system'"
+                    ),
+                ),
+                (
+                    "forget_component",
+                    Some(
+                        "sudo anolisa --install-mode system forget os-skills --prefix '/tmp/anolisa-system'"
+                    ),
+                ),
+            ]
+        );
+
+        // A default system root omits `--prefix`, while a quarantined record in
+        // a visible system root still addresses that owning root.
+        let default_view =
+            system_view_with_layout(FsLayout::system(None), quarantined_state("os-skills"));
+        let default_payload = diagnose_test_view_with_observed_rpm(
+            &default_view,
+            Some("os-skills"),
+            &resolve_observed_rpm,
+        );
+        let default_recovery: Vec<(&str, Option<&str>)> = default_payload.components[0]
+            .fix_plan
+            .iter()
+            .map(|fix| (fix.action.as_str(), fix.command.as_deref()))
+            .collect();
+        assert_eq!(
+            default_recovery,
+            [
+                (
+                    "repair_component",
+                    Some("sudo anolisa --install-mode system repair os-skills"),
+                ),
+                (
+                    "forget_component",
+                    Some("sudo anolisa --install-mode system forget os-skills"),
+                ),
+            ]
+        );
+
+        let multi_root_view =
+            scoped_doctor_view(StateStore::empty(), quarantined_state("os-skills"));
+        let multi_root_payload = diagnose_test_view_with_observed_rpm(
+            &multi_root_view,
+            Some("os-skills"),
+            &resolve_observed_rpm,
+        );
+        let multi_root_recovery: Vec<(&str, Option<&str>)> = multi_root_payload.components[0]
+            .fix_plan
+            .iter()
+            .map(|fix| (fix.action.as_str(), fix.command.as_deref()))
+            .collect();
+        assert_eq!(
+            multi_root_recovery,
+            [
+                (
+                    "repair_component",
+                    Some(
+                        "sudo anolisa --install-mode system repair os-skills --prefix '/tmp/anolisa-system'"
+                    ),
+                ),
+                (
+                    "forget_component",
+                    Some(
+                        "sudo anolisa --install-mode system forget os-skills --prefix '/tmp/anolisa-system'"
+                    ),
+                ),
+            ]
+        );
     }
 
     /// The migration path that produces the quarantine: a v4 record carrying no
@@ -3446,12 +3577,22 @@ installed_at = "2026-07-01T00:00:00Z"
                 .iter()
                 .any(|finding| finding.code == "component_quarantined")
         );
-        assert!(
-            component
-                .fix_plan
-                .iter()
-                .any(|fix| fix.action == "repair_component")
+        let expected_repair = format!(
+            "sudo anolisa --install-mode system repair os-skills --prefix '{}'",
+            tmp.path().display()
         );
+        let expected_forget = format!(
+            "sudo anolisa --install-mode system forget os-skills --prefix '{}'",
+            tmp.path().display()
+        );
+        assert!(component.fix_plan.iter().any(|fix| {
+            fix.action == "repair_component"
+                && fix.command.as_deref() == Some(expected_repair.as_str())
+        }));
+        assert!(component.fix_plan.iter().any(|fix| {
+            fix.action == "forget_component"
+                && fix.command.as_deref() == Some(expected_forget.as_str())
+        }));
         assert!(
             !component
                 .fix_plan

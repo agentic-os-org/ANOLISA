@@ -3,7 +3,7 @@
 
 use aw_service::{
     launch_service::{ensure_service, EnsuredService},
-    Operation,
+    Client, Operation,
 };
 use serde_json::json;
 use std::{
@@ -13,25 +13,23 @@ use std::{
         net::UnixListener,
     },
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    process::{Command, Stdio},
+    sync::atomic::Ordering,
     thread,
     time::{Duration, Instant},
 };
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
 const TIMEOUT: Duration = Duration::from_secs(10);
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/launch-tests");
-        fs::create_dir_all(&parent).unwrap();
-        let path = parent.join(format!(
-            "{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-        Self(fs::canonicalize(path).unwrap())
+        // A deep checkout can exceed the Unix socket path limit.
+        let directory = tempfile::Builder::new()
+            .prefix("aw-launch-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+        Self(directory.keep())
     }
     fn config(&self, startup: &str) -> Vec<u8> {
         serde_json::to_vec(&json!({"apiVersion":"aw/v1alpha1","kind":"AWConfiguration","metadata":{"name":"launch"},"spec":{
@@ -49,6 +47,9 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
+        if self.0.join("aw/connections").exists() {
+            self.stop_sdk_services();
+        }
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
@@ -233,6 +234,261 @@ fn stale_socket_is_preserved_and_never_triggers_a_replacement_daemon() {
     .is_err());
     assert_eq!(fs::metadata(&socket).unwrap().ino(), inode);
     assert!(!state.join("service.log").exists());
+}
+
+#[test]
+fn on_demand_restarts_after_abnormal_exit() {
+    let fixture = Fixture::new();
+    let config = fixture.config("on_demand");
+    let executable = Path::new(env!("CARGO_BIN_EXE_aw"));
+    let mut old = ensure_service(&config, executable, Instant::now() + TIMEOUT).unwrap();
+    assert!(old.started);
+    // The unreaped child is owned by this test, so the PID cannot be reused.
+    assert_eq!(unsafe { libc::kill(old.pid as i32, libc::SIGKILL) }, 0);
+    old.reap_started(Instant::now() + TIMEOUT).unwrap();
+    assert!(old.paths.socket.exists());
+    assert!(old.paths.semantic_socket().exists());
+    assert!(ensure_service(
+        &fixture.config("external"),
+        executable,
+        Instant::now() + TIMEOUT
+    )
+    .is_err());
+    let new = Managed::start(&fixture, &config);
+    assert_ne!(
+        old.client.identity().generation,
+        new.0.client.identity().generation
+    );
+    assert!(old
+        .client
+        .call(Operation::Status, Instant::now() + TIMEOUT)
+        .unwrap_err()
+        .to_string()
+        .contains("stale_service"));
+}
+
+// SDK discovery starts a detached daemon even when the application is absent.
+impl Fixture {
+    fn connect_command(&self, timeout_ms: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aw"));
+        command
+            .env("XDG_RUNTIME_DIR", &self.0)
+            .args(["connect", "--config"])
+            .arg(self.0.join("aw.json"))
+            .args([
+                "--sdk-pid",
+                &std::process::id().to_string(),
+                "--timeout-ms",
+                timeout_ms,
+            ]);
+        command
+    }
+
+    fn connect(&self, timeout_ms: &str) -> String {
+        let output = self.connect_command(timeout_ms).output().unwrap();
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    }
+
+    fn record(&self) -> PathBuf {
+        fs::read_dir(self.0.join("aw/connections"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().unwrap() == "json")
+            .unwrap()
+    }
+
+    fn crash(&self) -> EnsuredService {
+        let config = self.config("on_demand");
+        fs::write(self.0.join("aw.json"), &config).unwrap();
+        let mut old = ensure_service(
+            &config,
+            Path::new(env!("CARGO_BIN_EXE_aw")),
+            Instant::now() + TIMEOUT,
+        )
+        .unwrap();
+        let result = self.connect("600");
+        assert_eq!(unsafe { libc::kill(old.pid as i32, libc::SIGKILL) }, 0);
+        old.reap_started(Instant::now() + TIMEOUT).unwrap();
+        assert!(
+            result.contains("sdk_control_application_not_found"),
+            "{result}"
+        );
+        old
+    }
+
+    fn redirect(&self) {
+        let mut edited: serde_json::Value =
+            serde_json::from_slice(&self.config("on_demand")).unwrap();
+        edited["spec"]["daemon"]["state_dir"] = json!(self.0.join("other"));
+        fs::write(self.0.join("aw.json"), serde_json::to_vec(&edited).unwrap()).unwrap();
+    }
+
+    fn stop_sdk_services(&self) {
+        for state in ["state", "other"] {
+            let socket = self.0.join(state).join("aw.sock");
+            let deadline = Instant::now() + TIMEOUT;
+            if let Ok(client) = Client::connect(&socket, deadline) {
+                let _ = client.call(Operation::Stop, deadline);
+                while socket.exists() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                if !thread::panicking() {
+                    assert!(!socket.exists());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sdk_reconnect_recovers_its_recorded_endpoint_after_exit() {
+    let sdk = Fixture::new();
+    let old = sdk.crash();
+    let config = sdk.config("on_demand");
+    let path = sdk.0.join("aw.json");
+    let mut changed = config.clone();
+    changed.push(b'\n');
+    fs::write(&path, changed).unwrap();
+    assert!(sdk.connect("600").contains("service_unavailable"));
+    sdk.redirect();
+    assert!(sdk.connect("600").contains("service_unavailable"));
+    assert!(!sdk.0.join("other").exists());
+
+    fs::write(&path, config).unwrap();
+    thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                let result = sdk.connect("1500");
+                assert!(
+                    result.contains("sdk_control_application_not_found"),
+                    "{result}"
+                );
+            });
+        }
+    });
+    let new = Client::connect(&old.paths.socket, Instant::now() + TIMEOUT).unwrap();
+    assert_ne!(new.identity().generation, old.client.identity().generation);
+}
+
+#[test]
+fn sdk_redirect_requires_the_previous_service_to_release_ownership() {
+    let sdk = Fixture::new();
+    let old = sdk.crash();
+    // Direct recovery and a child whose launcher exited hold only service.lock.
+    let owner = fs::File::open(old.paths.state_dir.join("service.lock")).unwrap();
+    owner.lock().unwrap();
+    fs::remove_file(&old.paths.socket).unwrap();
+    sdk.redirect();
+    let result = sdk.connect("600");
+    assert!(result.contains("recorded_service_busy"), "{result}");
+    assert!(!sdk.0.join("other").exists());
+
+    fs::remove_file(old.paths.semantic_socket()).unwrap();
+    drop(owner);
+    let result = sdk.connect("600");
+    assert!(
+        result.contains("sdk_control_application_not_found"),
+        "{result}"
+    );
+    assert!(sdk.0.join("other/aw.sock").exists());
+}
+
+#[test]
+fn cancelled_lock_waiter_does_not_restart_the_service_or_replace_its_record() {
+    let sdk = Fixture::new();
+    let old = sdk.crash();
+    fs::remove_file(&old.paths.socket).unwrap();
+    let record = sdk.record();
+    let previous = fs::read(&record).unwrap();
+    for lock in [
+        record.with_extension("lock"),
+        old.paths.state_dir.join("launch.lock"),
+    ] {
+        let held = fs::File::open(&lock).unwrap();
+        held.lock().unwrap();
+        let mut waiter = sdk
+            .connect_command("5000")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        // Opening the lock confirms the CLI has installed its signal handlers.
+        let fds = format!("/proc/{}/fd", waiter.id());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !fs::read_dir(&fds)
+            .unwrap()
+            .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+            .any(|path| path == lock)
+        {
+            assert!(Instant::now() < deadline, "connect did not reach the lock");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(unsafe { libc::kill(waiter.id() as i32, libc::SIGINT) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while waiter.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let exited = waiter.try_wait().unwrap().is_some();
+        drop(held);
+        let output = waiter.wait_with_output().unwrap();
+        assert!(!old.paths.socket.exists());
+        assert_eq!(fs::read(&record).unwrap(), previous);
+        assert!(
+            exited,
+            "cancelled connect waited for the lock to be released"
+        );
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cancelled"));
+    }
+}
+
+#[test]
+fn sdk_recovery_keeps_the_config_path_reserved_while_the_socket_is_absent() {
+    let sdk = Fixture::new();
+    let old = sdk.crash();
+    let root = &sdk.0;
+    let record = sdk.record();
+    let connection = fs::File::open(record.with_extension("lock")).unwrap();
+    // Hold startup in the interval between removing and republishing aw.sock.
+    let launch = fs::File::open(old.paths.state_dir.join("launch.lock")).unwrap();
+    launch.lock().unwrap();
+    fs::remove_file(&old.paths.socket).unwrap();
+    thread::scope(|scope| {
+        let first = scope.spawn(|| sdk.connect("3500"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match connection.try_lock() {
+                Err(fs::TryLockError::WouldBlock) => break,
+                Ok(()) => connection.unlock().unwrap(),
+                Err(error) => panic!("{error}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "startup did not reserve the configuration"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        sdk.redirect();
+        let start = Instant::now();
+        let second = sdk.connect("1400");
+        assert!(start.elapsed() >= Duration::from_millis(1300));
+        drop(launch);
+        assert!(
+            second.contains("AW connection is being changed"),
+            "{second}"
+        );
+        assert!(!root.join("other").exists());
+        let result = first.join().unwrap();
+        assert!(
+            result.contains("sdk_control_application_not_found"),
+            "{result}"
+        );
+    });
+    let new = Client::connect(&old.paths.socket, Instant::now() + TIMEOUT).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+    assert_eq!(saved["socket"], json!(old.paths.socket));
+    assert_eq!(saved["identity"], json!(new.identity()));
 }
 
 #[test]

@@ -124,6 +124,8 @@ def main() -> None:
         if args.final_gate_order_probe:
             manifest["contracts"] = {"agentToolResultMiddleware": ["openclaw"]}
         write(existing / "openclaw.plugin.json", manifest)
+        compact = package["version"] == "2026.9.6" and not args.model_turn
+        compact_fixture = Path(__file__).resolve().parent / "fixtures/openclaw/compaction.mjs"
         (existing / "index.mjs").write_text("""import { appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { t as getRunner } from RUNNER;
@@ -135,6 +137,7 @@ export default { id:'aw-existing-fixture', register(api) {
     try {
       await new Promise(resolve=>setTimeout(resolve,150));
       const rows=[]; const runner=getRunner();
+      const selections = COMPACT ? await (await import(COMPACT_FIXTURE)).exerciseCompaction(DIST) : 0;
       for(const command of ['ALLOW','DENY']) {
         const event={toolName:'exec',params:{command},runId:command,toolCallId:'same-call'};
         const context={sessionId:'fixture-session',runId:command,toolCallId:'same-call'};
@@ -145,11 +148,13 @@ export default { id:'aw-existing-fixture', register(api) {
         }
         rows.push({command,blocked:before?.block===true});
       }
-      writeFileSync(join(root,'proof.json'),JSON.stringify({status:'passed',rows}));
+      writeFileSync(join(root,'proof.json'),JSON.stringify({status:'passed',rows,selections}));
     } catch(error) { writeFileSync(join(root,'proof.json'),JSON.stringify({status:'failed',error:String(error)})); }
   });
 }};
-""".replace("RUNNER", json.dumps(runner_file.as_uri())).replace("ROOT", json.dumps(str(runtime))))
+""".replace("RUNNER", json.dumps(runner_file.as_uri())).replace("ROOT", json.dumps(str(runtime)))
+    .replace("COMPACT_FIXTURE",json.dumps(compact_fixture.as_uri())).replace("COMPACT",json.dumps(compact))
+    .replace("DIST",json.dumps((args.package / "dist").as_uri() + "/")))
         if args.model_turn:
             source = """import { appendFileSync } from 'node:fs';
 const root=ROOT;
@@ -311,6 +316,19 @@ print(json.dumps({{'ok': True,
             config["spec"]["events"]["security.violation"] = {"enabled": True, "steps": [
                 {"id": label, "provider": label, "on_error": "block", "operation": operation,
                  "effects": ["observe", "block"]}]}
+        if compact:
+            observer = action.parents[1] / "provider.py"
+            steps = []
+            for name in ("fault", "record"):
+                config["spec"]["providers"][name] = {
+                    "protocol": "aw-provider/v1alpha2", "config": {"fail_compact": name == "fault"},
+                    "transport": {"type": "stdio", "location": "agent",
+                                  "argv": [sys.executable, str(observer), str(runtime)]},
+                    "timeout_ms": 2000, "max_output_bytes": 4096,
+                }
+                steps.append({"id": name, "provider": name, "operation": "compact",
+                              "effects": ["observe"], "on_error": "report"})
+            config["spec"]["events"]["compact.before"] = {"enabled": True, "steps": steps}
         config_file = runtime / "aw.json"
         write(config_file,config)
         environment = {"PATH": str(args.node.parent)+":/usr/bin:/bin", "HOME": str(runtime / "home"),
@@ -485,6 +503,23 @@ print(json.dumps({{'ok': True,
             assert proof["status"] == "passed",proof
             assert proof["rows"] == [{"command":"ALLOW","blocked":False},{"command":"DENY","blocked":True}],proof
             assert (runtime / "tool-ALLOW").exists() and not (runtime / "tool-DENY").exists()
+        if compact:
+            requests = [json.loads(path.read_text())["request"] for path in runtime.glob("*.call.json")]
+            calls = [req for req in requests if req["method"] == "invoke"]
+            assert len(calls) == 6 and proof["selections"] == 4
+            for trigger, turn in (("manual", None), ("automatic", "fixture-turn"), ("automatic", None)):
+                pair = [req for req in calls if req["event"]["compaction"]["trigger"] == trigger
+                        and req["event"].get("turn_id") == turn]
+                assert sorted(req["config"]["fail_compact"] for req in pair) == [False, True]
+                event = pair[0]["event"]
+                assert event == pair[1]["event"] and event["name"] == "compact.before"
+                assert ("turn_id" in event) == (turn is not None)
+                assert event["native"] == {} and "private" not in json.dumps(event)
+            ids = {req["event"]["compaction"]["id"] for req in calls}
+            assert len(ids) == 3
+            proof.update(compact_observers=2, compact_attempts=len(ids), compact_calls=len(calls),
+                         recovery_turn_calls=sum("turn_id" in req["event"] for req in calls))
+            write(runtime / "proof.json", proof)
         assert native == json.loads(native_file.read_text())
         assert (profile / "credential-marker").read_text() == "fixture-persistent-state"
         assert (runtime / "barrier-after-one").exists() and (runtime / "barrier-after-two").exists()

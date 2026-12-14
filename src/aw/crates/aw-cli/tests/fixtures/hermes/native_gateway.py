@@ -20,6 +20,12 @@ class GatewayTests(NativeFixture):
         self.addCleanup(_reset_queued_handlers)
 
     def test_cli_registers_gateway_before_native_turn(self):
+        self.check_cli_registration([("tool.before", "observe")])
+
+    def test_cli_requires_gateway_receipt_for_summary_dispatch(self):
+        self.check_cli_registration([("compact.before", "observe")])
+
+    def check_cli_registration(self, steps):
         try:
             from hermes_cli.gateway_agent import GatewayAgent
         except ImportError:
@@ -27,7 +33,7 @@ class GatewayTests(NativeFixture):
         from hermes_cli import main as native
         from hermes_cli.plugins_manifest import parse_manifest_file
 
-        launch = self.launch([("tool.before", "observe")])
+        launch = self.launch(steps)
         config = json.loads(launch.read_text())
         config["revision"] = "a" * 40
         launch.write_text(json.dumps(config))

@@ -37,7 +37,7 @@ export function validatePolicy(config) {
     !Array.isArray(config.hooks) ||
     config.hooks.some(
       (hook) =>
-        !["session.start", "input.submit", "tool.before", "permission.request", "tool.after", "security.violation", "turn.stop"].includes(hook.event) ||
+        !["compact.before", "session.start", "input.submit", "tool.before", "permission.request", "tool.after", "security.violation", "turn.stop"].includes(hook.event) ||
         !hook.step ||
         (hook.replace_result !== undefined && hook.replace_result !==
           (hook.event === "tool.after" && hook.step === config.replacement_step)) ||
@@ -129,6 +129,15 @@ async function evaluateAfter(binding, payload, signal) {
     if (signal?.aborted || binding.signal?.aborted) return undefined;
     throw error;
   }
+}
+
+// DSH opens manual transactions while idle and automatic ones inside a turn.
+export function compactObservation(sessionId, { compactionId, turn }) {
+  return {
+    seam: "compaction/start", session_id: sessionId,
+    compaction: { id: compactionId, trigger: turn === null ? "manual" : "automatic" },
+    ...(turn == null ? {} : { turn_id: String(turn) }),
+  };
 }
 
 export function observeSessionStart(binding, sessionId, fields, signal) {

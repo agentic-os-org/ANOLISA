@@ -2,11 +2,11 @@
 
 [English](../../en/aw/local-service.md)
 
-用本地 daemon 和合成工具事件检查 socket 通信与审计记录。
+无需 Agent 账号或模型密钥，通过本地 AW daemon 和合成工具事件验证 Unix socket 通信与审计记录。
 
 ## 运行本地服务演示
 
-该演示无需 Agent 账号或模型请求。从 `src/aw` 执行：
+1. 在 `src/aw` 目录编译 `aw` 和示例策略 Provider，然后在临时状态目录中以前台方式启动服务：
 
 ```bash
 cargo build --locked -p aw-cli --bin aw
@@ -17,7 +17,7 @@ target/debug/aw service serve --config crates/aw-service/examples/aw.yaml \
   --state-dir "$AW_DEMO_ROOT/state"
 ```
 
-在另一个终端进入 `src/aw`，使用打印的绝对 socket 路径：
+2. 在 `src/aw` 打开第二个终端，将 `AW_DEMO_SOCKET` 设为上一步打印的绝对 socket 路径，检查服务状态并运行合成事件客户端：
 
 ```bash
 AW_DEMO_SOCKET=/absolute/socket/path/printed/above
@@ -25,9 +25,9 @@ target/debug/aw service status --socket "$AW_DEMO_SOCKET"
 cargo run --locked -p aw-service --example local -- "$AW_DEMO_SOCKET"
 ```
 
-示例使用合成能力和事件，检查 `read_demo`、阻断 `delete_demo`、观察工具后事件，
-并输出审计键。没有启动原生 Agent 或工具。将 `AUDIT_KEY` 替换为返回的准备记录键
-或事件 ID，可以查询记录：
+   确认客户端依次放行 `read_demo`、阻断 `delete_demo`、观察 `tool.after`，并输出审计键（不启动任何原生 Agent 或真实工具）。
+
+3. 将 `AUDIT_KEY` 替换为输出的准备记录键或事件 ID 以查询审计详情，然后停止服务：
 
 ```bash
 printf '%s\n' '{"method":"audit","key":"AUDIT_KEY"}' | \
@@ -35,23 +35,21 @@ printf '%s\n' '{"method":"audit","key":"AUDIT_KEY"}' | \
 target/debug/aw service stop --socket "$AW_DEMO_SOCKET"
 ```
 
-`terminal: false` 表示尚无终结记录，可能仍在运行，也可能已中断。调用超时后不得
-作为新步骤重新执行。停止响应仅确认收到请求；等前台服务退出后，在原终端删除
-本次演示目录：
+   注意：`"terminal": false` 表示尚无终结记录（操作可能仍在运行或已中断）；切勿将超时调用作为新步骤重放。
+
+4. 等终端 1 中的前台服务退出后，删除临时演示目录：
 
 ```bash
 rm -r -- "$AW_DEMO_ROOT"
 ```
 
-正常关闭保留审计历史，删除所属 socket。强制终止后，AW 会报告遗留 socket，
-不会自动删除。确认旧服务已停止后，再移除其所属 `aw.sock` 和 `io.sock`；保留服务目录时，
-保留其中的锁和 Journal。重启产生新的服务身份，历史记录仍可查询，但不会恢复
-或重放旧事件。
+## Socket 回收与并发
 
-[配置参考](configuration.md)列出完整字段和事件名。
-[本地服务合同](../../../../src/aw/docs/design/zh/runtime/local-service.md)面向 Adapter 开发者，
-说明操作 JSON、截止时间和生命周期。
+| 条件 | 行为与处理 |
+| --- | --- |
+| 正常关闭 | 删除 `aw.sock` 与 `io.sock`，保留审计 journal。 |
+| 强制退出 / 崩溃 | 在原私有状态目录重启。直接启动与 `on_demand` 启动在持有私有服务锁的前提下，自动回收拒绝连接、同用户且权限 `0600` 的旧 socket 并保留审计历史（中断事件不重放）。`external` 模式由服务属主重启。 |
+| 存在活跃监听、锁被占用或条目不安全 | AW 拒绝替换 socket。 |
+| 切换端点报 `recorded_service_busy` | 原服务在恢复期间仍持有服务锁；等待恢复完成并停止原服务后再切换。 |
 
-sec-core 扫描通过独立的 `aw-provider-sec-core` 接入，见[配置与使用](../../../user-guide/zh/aw/security.md)。
-
-模型可见的 PostTool 压缩使用可选的 [Tokenless Provider](../../../user-guide/zh/aw/tokenless.md)。
+完整配置字段见[配置参考](configuration.md)，底层 JSON 线协议见[本地服务合同](../../../../src/aw/docs/design/zh/runtime/local-service.md)，安全扫描与工具输出压缩见[使用 sec-core](../../../user-guide/zh/aw/security.md)与[使用 Tokenless](../../../user-guide/zh/aw/tokenless.md)。

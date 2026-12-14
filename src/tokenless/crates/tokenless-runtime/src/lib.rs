@@ -73,6 +73,8 @@ pub struct RuntimeConfig {
     pub diff_compression_enabled: bool,
     /// Whether command-output English `git status` listings are compacted losslessly. Enabled by default.
     pub vcs_status_enabled: bool,
+    /// Whether command-output `git log` listings are compacted. Enabled by default.
+    pub vcs_log_enabled: bool,
     /// Whether complete HTML documents, and HTML inside JSON string values, are rendered as
     /// Markdown with original recovery. Enabled by default.
     pub html_extraction_enabled: bool,
@@ -97,6 +99,7 @@ impl Default for RuntimeConfig {
             search_path_sharing_enabled: true,
             diff_compression_enabled: true,
             vcs_status_enabled: true,
+            vcs_log_enabled: true,
             html_extraction_enabled: true,
             browser_snapshot_enabled: true,
             mixed_content_enabled: false,
@@ -414,6 +417,7 @@ impl TokenlessRuntime {
             search_path_sharing_enabled: self.config.search_path_sharing_enabled,
             diff_compression_enabled: self.config.diff_compression_enabled,
             vcs_status_enabled: self.config.vcs_status_enabled,
+            vcs_log_enabled: self.config.vcs_log_enabled,
             html_extraction_enabled: self.config.html_extraction_enabled,
             browser_snapshot_enabled: self.config.browser_snapshot_enabled,
             mixed_content_enabled: self.config.mixed_content_enabled,
@@ -452,6 +456,7 @@ impl TokenlessRuntime {
             search_path_sharing_enabled: self.config.search_path_sharing_enabled,
             diff_compression_enabled: self.config.diff_compression_enabled,
             vcs_status_enabled: self.config.vcs_status_enabled,
+            vcs_log_enabled: self.config.vcs_log_enabled,
             html_extraction_enabled: self.config.html_extraction_enabled,
             browser_snapshot_enabled: self.config.browser_snapshot_enabled,
             mixed_content_enabled: self.config.mixed_content_enabled,
@@ -882,6 +887,7 @@ pub fn compress_response_with_store(
             search_path_sharing_enabled: false,
             diff_compression_enabled: false,
             vcs_status_enabled: false,
+            vcs_log_enabled: false,
             html_extraction_enabled: false,
             browser_snapshot_enabled: false,
             stash_enabled: options.stash_enabled,
@@ -1134,6 +1140,7 @@ fn is_stash_producing_operation(operation: AppliedOperation) -> bool {
         | AppliedOperation::BuildLogReduction
         | AppliedOperation::TabularRowReduction
         | AppliedOperation::DiffReduction
+        | AppliedOperation::VcsLogReduction
         | AppliedOperation::HtmlExtraction
         | AppliedOperation::BrowserSnapshotReduction
         | AppliedOperation::JsonRecordReduction

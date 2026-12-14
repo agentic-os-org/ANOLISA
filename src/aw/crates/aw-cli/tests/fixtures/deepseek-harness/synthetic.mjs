@@ -41,6 +41,13 @@ if (config.result_gate) ctx.tools[Symbol.for("aw.deepseek.resultGate")] = slot;
 plugin.apply(ctx);
 if (!ready) throw Error("unready runner");
 const mode = process.env.DSH_TEST_MODE ?? "allow";
+if (mode === "compact") {
+  for (const callback of listeners.get("session/event") ?? []) {
+    const data = { compactionId: "native-operation", turn: 0 };
+    callback({ id: "session" }, { type: "compaction/start", data });
+    callback({ id: "session" }, { type: "compaction/end", data });
+  }
+}
 const waterfall = async (event, args, last) => {
   const callbacks = [...(listeners.get(event) ?? [])];
   const next = () => (callbacks.shift() ?? last)(...args, next);
@@ -85,7 +92,7 @@ if (process.env.WAIT_FOR_SHADOW) {
     await new Promise(resolve => setTimeout(resolve, 10));
 }
 console.log(JSON.stringify({ executed: !reason, result: final }));
-for (const dispose of effects.reverse()) dispose();
+for (const dispose of effects.reverse()) await dispose();
 if (
   guards.size ||
   [...listeners.values()].some((callbacks) => callbacks.length)

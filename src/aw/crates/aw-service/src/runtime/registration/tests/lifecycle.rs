@@ -53,7 +53,8 @@ fn resident_session(session: &str) -> Vec<Value> {
             )
             .unwrap();
         assert_eq!(reply["status"], "ok", "{reply}");
-        runtime.close_event(&event_id, id, deadline()).unwrap();
+        // Native events retire automatically after their final callback.
+        wait_for(|| !runtime.events.lock().unwrap().contains_key(&event_id));
     };
     let session_hook = |name, session, native| {
         let key = aw_adapter::reload::session_hook_key(name, session).unwrap();
@@ -160,8 +161,9 @@ fn lifecycle_scope(provider: Value, events: Value) -> (Fixture, RegistrationHand
         serde_json::to_value(super::sdk::command(&f, "lifecycle", Availability::Required)).unwrap();
     registration["capabilities"] = json!({
         "adapter":"sdk","version":"aw-hook-source/v1","entrypoint":"application",
-        "events":{"session.start":["observe"],"turn.stop":["observe","block"],"session.end":["observe"]}
+        "events":{"compact.before":["observe"],"session.start":["observe"],"turn.stop":["observe","block"],"session.end":["observe"]}
     });
+    registration["capabilities"]["events"]["model.before_request"] = json!(["observe", "block"]);
     let ready = f
         .call(serde_json::from_value(registration).unwrap())
         .unwrap();
@@ -178,6 +180,112 @@ fn lifecycle_scope(provider: Value, events: Value) -> (Fixture, RegistrationHand
     f.runtime.acknowledge_scope(&id, deadline()).unwrap();
     f.runtime.enable_invocations(&id).unwrap();
     (f, h, id)
+}
+
+#[test]
+fn model_attempts_share_steps_but_never_replay_a_decision() {
+    let (f, h, id) = lifecycle_scope(
+        json!({
+            "transport":{"type":"stdio","location":"agent","argv":["/usr/bin/python3","-c",
+                "import json, sys\ne = json.load(sys.stdin)\nassert e['native'] == {}\nprint(json.dumps(e['model_request']['model'] == 'denied'))"]},
+            "timeout_ms":3000,"max_output_bytes":32
+        }),
+        json!({"model.before_request":{"enabled":true,"steps":[
+            {"id":"check","provider":"gate","effects":["block"],"on_error":"block"},
+            {"id":"record","provider":"gate","effects":["observe"],"on_error":"report"}
+        ]}}),
+    );
+    let invoke = |step: &str, native: &Value| {
+        f.runtime.sdk_callback(
+            &id,
+            "model.before_request",
+            step,
+            native.clone(),
+            false,
+            Instant::now() + Duration::from_secs(5),
+            None,
+        )
+    };
+    let mut native = json!({"api_version":"aw-hook-source/v1","event":"model.before_request",
+        "session_id":"one","model_request":{"request_id":"request","attempt":1,"api":"responses",
+        "model":"allowed","body_sha256":"a".repeat(64)}});
+    let mut invalid = native.clone();
+    invalid["model_request"]["messages"] = json!([]);
+    assert!(invoke("check", &invalid).is_err());
+    assert_eq!(invoke("check", &native).unwrap()["code"], 0);
+    let mut changed = native.clone();
+    changed["model_request"]["body_sha256"] = json!("b".repeat(64));
+    assert!(invoke("record", &changed).is_err());
+    assert_eq!(invoke("record", &native).unwrap()["code"], 0);
+    assert!(invoke("check", &native).is_err());
+    native["model_request"]["attempt"] = json!(2);
+    native["model_request"]["model"] = json!("denied");
+    assert_eq!(invoke("check", &native).unwrap()["code"], 2);
+    assert!(invoke("record", &native).is_err());
+    native["session_id"] = json!("two");
+    native["turn_id"] = json!("turn");
+    assert_eq!(invoke("check", &native).unwrap()["code"], 2);
+    f.call(RegistrationCommand::Release { handle: h }).unwrap();
+}
+
+#[test]
+fn session_end_rejects_reopening_before_the_event_loop_retires() {
+    let directory = tempfile::tempdir().unwrap();
+    let (f, h, id) = lifecycle_scope(
+        json!({
+            "transport":{"type":"stdio","location":"agent","argv":["/bin/sh","-c",
+                "cat >/dev/null; echo end >> \"$1/calls\"; while [ ! -f \"$1/finish\" ]; do sleep 0.01; done; echo false",
+                "observe",directory.path()]},
+            "timeout_ms":3000,"max_output_bytes":32
+        }),
+        json!({"session.end":{"enabled":true,"steps":[
+            {"id":"end","provider":"gate","effects":["observe"],"on_error":"report"}
+        ]}}),
+    );
+    let invoke = || {
+        f.runtime.sdk_callback(
+            &id,
+            "session.end",
+            "end",
+            json!({"api_version":"aw-hook-source/v1","event":"session.end",
+                "session_id":"one","session_epoch":"epoch","reason":"owner_closed"}),
+            false,
+            Instant::now() + Duration::from_secs(5),
+            None,
+        )
+    };
+    let calls = directory.path().join("calls");
+    thread::scope(|threads| {
+        let first = threads.spawn(invoke);
+        wait_for(|| calls.exists());
+        let (event_id, sender) = {
+            let events = f.runtime.events.lock().unwrap();
+            let (event_id, entry) = events.first_key_value().unwrap();
+            (event_id.clone(), entry.sender.clone())
+        };
+        // Hold the dispatch loop on an overlapping duplicate's reply while
+        // the original Provider finishes and the SDK receives its result.
+        let (reply, blocked) = std::sync::mpsc::sync_channel(0);
+        sender
+            .try_send(crate::runtime::Job::Invoke {
+                step: "end".into(),
+                native_environment: None,
+                reply,
+            })
+            .unwrap();
+        fs::write(directory.path().join("finish"), "").unwrap();
+        assert_eq!(first.join().unwrap().unwrap()["code"], 0);
+        code(invoke(), "native_event_closed");
+        assert!(
+            f.runtime.events.lock().unwrap().contains_key(&event_id),
+            "event retired before the duplicate was rejected"
+        );
+        drop(blocked);
+    });
+    wait_for(|| f.runtime.events.lock().unwrap().is_empty());
+    code(invoke(), "native_event_closed");
+    assert_eq!(fs::read_to_string(calls).unwrap(), "end\n");
+    f.call(RegistrationCommand::Release { handle: h }).unwrap();
 }
 
 #[test]
@@ -406,4 +514,54 @@ fn a_long_lived_scope_retires_more_than_one_thousand_stops_and_fences_replays() 
         })
         .count();
     assert_eq!(completed, 1027);
+}
+
+#[test]
+fn compaction_observes_each_attempt_once() {
+    let output = tempfile::NamedTempFile::new().unwrap();
+    let (f, h, id) = lifecycle_scope(
+        json!({
+            "transport":{"type":"stdio","location":"agent","argv":["/bin/sh","-c",
+                "cat >> \"$1\"; echo >> \"$1\"; printf invalid", "observe",output.path()]},
+            "timeout_ms":3000,"max_output_bytes":32
+        }),
+        json!({"compact.before":{"enabled":true,"steps":[
+            {"id":"observe","provider":"gate","effects":["observe"],"on_error":"report"}
+        ]}}),
+    );
+    let invoke = |session: &str, operation: &str| {
+        f.runtime.sdk_callback(
+            &id,
+            "compact.before",
+            "observe",
+            json!({
+                "api_version":"aw-hook-source/v1","event":"compact.before","session_id":session,
+                "compaction":{"id":operation,"trigger":"automatic"}
+            }),
+            false,
+            Instant::now() + Duration::from_secs(5),
+            None,
+        )
+    };
+    // Even malformed observer output is reported without vetoing compaction.
+    let first = invoke("a", "one").unwrap();
+    assert_eq!(first["code"], 0);
+    assert!(!first["stderr"].as_array().unwrap().is_empty());
+    assert!(invoke("a", "one").is_err());
+    assert_eq!(invoke("a", "two").unwrap()["code"], 0);
+    assert_eq!(invoke("b", "one").unwrap()["code"], 0);
+    let events: Vec<Value> = fs::read_to_string(output.path())
+        .unwrap()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(
+        events[0]["compaction"],
+        json!({"id":"one","trigger":"automatic"})
+    );
+    assert_eq!(events[0]["native"], json!({}));
+    assert_eq!(events[0]["agent"]["instance_id"], id);
+    f.call(RegistrationCommand::Release { handle: h }).unwrap();
 }

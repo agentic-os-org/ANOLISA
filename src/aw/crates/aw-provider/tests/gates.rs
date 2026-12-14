@@ -483,6 +483,37 @@ fn model_api_families_are_canonical_on_both_sides_of_the_wire() {
 }
 
 #[test]
+fn only_pre_compaction_accepts_a_bounded_context() {
+    let protocol = Protocol::new().unwrap();
+    let vectors: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/model-compaction.json")).unwrap();
+    let snapshot = json!({"scope":"selected","messages":[{"role":"user","content":"hello"}]});
+    for mut event in vectors {
+        event["compaction_context"] = snapshot.clone();
+        if event["name"] != "compact.before" {
+            assert!(protocol.validate_event(&event).is_err());
+            continue;
+        }
+        let wire = protocol
+            .bind_invocation(envelope(event.clone(), json!(["observe"])))
+            .unwrap();
+        protocol.parse_request(&bytes(wire.as_value())).unwrap();
+        for invalid in [
+            json!({"scope":"partial","messages":[{}]}),
+            json!({"scope":"history","messages":[]}),
+            json!({"scope":"history","messages":[null]}),
+            json!({"scope":"selected","messages":[{}],"path":"/tmp/x"}),
+            json!({"scope":"selected","messages":[{"content":"a".repeat(256*1024)}]}),
+        ] {
+            event["compaction_context"] = invalid;
+            assert!(protocol
+                .bind_invocation(envelope(event.clone(), json!(["observe"])))
+                .is_err());
+        }
+    }
+}
+
+#[test]
 fn model_and_compaction_metadata_bind_identity_and_limit_authority() {
     let protocol = Protocol::new().unwrap();
     let vectors: Vec<Value> =

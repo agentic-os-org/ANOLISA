@@ -24,7 +24,7 @@ mod sdk_scopes;
 #[path = "service/invocations.rs"]
 mod invocations;
 
-use aw_service::{Client, Operation, Request, Server, VERSION};
+use aw_service::{Client, Operation, Request, VERSION};
 use common::{
     audit, close, event, invoke, open, second_step, Fixture, Running, PRIVATE_MARKER, TIMEOUT,
 };
@@ -560,11 +560,8 @@ fn restart_rejects_stale_clients_and_keeps_crashed_event_incomplete() {
     fixture.assert_reaped();
     child.0.kill().unwrap();
     child.0.wait().unwrap();
-    assert!(Server::bind(serde_json::to_vec(&document).unwrap(), &state).is_err());
-    fs::remove_file(&socket).unwrap();
-    // Recovery must clear both published endpoints; retaining io.sock still blocks restart.
-    assert!(Server::bind(serde_json::to_vec(&document).unwrap(), &state).is_err());
-    fs::remove_file(aw_config::service_paths::semantic_socket(&socket)).unwrap();
+    assert!(socket.exists());
+    assert!(aw_config::service_paths::semantic_socket(&socket).exists());
     let service = Running::start(&fixture, &document);
     assert_ne!(
         service.client.identity().generation,

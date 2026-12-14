@@ -272,6 +272,36 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
         self.assertIsNotNone(data)
         self.assertIn("Fallback body.", data["content"])
 
+    def test_extract_markdown_uses_first_row_as_table_header(self) -> None:
+        converter = self.crawl_docs.markdownify
+        render = converter.markdownify
+        for header in (
+            '<tbody><tr><td>Flag</td><td>Meaning</td></tr>',
+            '<thead><tr><th>Flag</th><th>Meaning</th></tr></thead><tbody>',
+        ):
+            html_doc = (
+                f'<div class="markdown-body"><table>{header}'
+                '<tr><td>mode</td><td>Delivery</td></tr>'
+                '<tr><td>limit</td><td>Count</td></tr></tbody></table></div>'
+            )
+            with self.subTest(header=header), mock.patch.object(
+                converter, "markdownify", wraps=render
+            ) as convert:
+                data = self.crawl_docs.extract_markdown(html_doc, "/zh/alinux/faq")
+                # The dependency-free test stub only extracts plain text.
+                if render is _simple_markdownify:
+                    self.assertIs(convert.call_args.kwargs.get("table_infer_header"), True)
+                    continue
+                self.assertEqual(
+                    data["content"].strip().splitlines(),
+                    [
+                        "| Flag | Meaning |",
+                        "| --- | --- |",
+                        "| mode | Delivery |",
+                        "| limit | Count |",
+                    ],
+                )
+
     def test_crawl_all_docs_preserves_cached_md_on_http_error(self) -> None:
         for code, body, reason in ((502, ERROR_502_HTML, "Bad Gateway"), (404, ERROR_404_HTML, "Not Found")):
             with self.subTest(status_code=code), tempfile.TemporaryDirectory() as tmp:
@@ -327,6 +357,26 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             self.assertEqual(list(ref_dir.glob("*.tmp")), [])
             self.assertEqual((summary["success_count"], summary["failed_count"]), (1, 1))
             self.assertEqual({r["filename"]: r["status"] for r in summary["results"]}, {"good": "success", "bad": "failed"})
+
+    def test_page_write_failure_preserves_target_and_continues(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "busy.md").mkdir()
+            pages = [("busy", "/busy"), ("next", "/next")]
+            replies = {
+                "https://help.aliyun.com" + path: self._response(200, VALID_DOC_HTML, "OK")
+                for _, path in pages
+            }
+            code, error = self._run_main(root, pages, replies)
+            self.assertEqual(code, 1)
+            self.assertIn("busy.md", error)
+            self.assertIn("1/2", error)
+            self.assertTrue((root / "busy.md").is_dir())
+            self.assertIn("Agentic OS", (root / "next.md").read_text(encoding="utf-8"))
+            self.assertEqual(list(root.glob("*.tmp")), [])
+            report = json.loads((root / "crawl_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual((report["failed_count"], report["success_count"]), (1, 1))
+            self.assertEqual([r["status"] for r in report["results"]], ["failed", "success"])
 
     def test_save_markdown_file_rejects_empty_content(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

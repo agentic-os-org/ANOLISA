@@ -4,6 +4,7 @@ import type {
   Availability,
   Capabilities,
   Instance,
+  ModelApi,
   Routes,
   SemanticDecision,
   Task,
@@ -11,7 +12,9 @@ import type {
 import { AwError } from "./index.js";
 
 export type SourceEvent =
+  | "compact.before"
   | "session.start"
+  | "model.before_request"
   | "input.submit"
   | "permission.request"
   | "tool.before"
@@ -353,7 +356,23 @@ export class SourceSession {
   /** Aborts on session close. Pass to cancellable native stream reads. */
   readonly signal: AbortSignal;
   prepare(signal?: AbortSignal): Promise<void>;
+  /** Notify observers once the application has selected a compaction attempt. */
+  compactBefore(trigger: "manual" | "automatic" | "unknown", options?: {
+    context?: { scope: "history" | "selected"; messages: Record<string, unknown>[] };
+    id?: string; contextRevision?: string; sessionId?: string; turnId?: string; signal?: AbortSignal;
+  }): Promise<void>;
   sessionStart(options?: { sessionId?: string; sessionEpoch?: string; signal?: AbortSignal }): Promise<SemanticDecision>;
+  /** Check a send attempt using the exact serialized UTF-8 request body. */
+  beforeModelRequest(options: {
+    requestId: string;
+    attempt: number;
+    model: string;
+    api: ModelApi;
+    body: string;
+    turnId?: string;
+    sessionId?: string;
+    signal?: AbortSignal;
+  }): Promise<SemanticDecision>;
   /** Return the stop decision for adoption at the app's native boundary. */
   turnStop(
     turnId: string,
