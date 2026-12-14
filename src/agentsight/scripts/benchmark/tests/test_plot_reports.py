@@ -82,6 +82,41 @@ def test_align_series_handles_unequal_and_irregular_timelines() -> None:
     assert opt == [None, 20, 30, 50, None]
 
 
+@pytest.mark.parametrize(
+    "value",
+    [True, False, float("nan"), float("inf"), float("-inf"), 10**1000],
+)
+def test_ab_number_rejects_invalid_numeric_values(value: object) -> None:
+    from plot_ab_comparison import number
+
+    assert number(value) is None
+
+
+def test_ab_number_keeps_finite_numeric_values() -> None:
+    from plot_ab_comparison import number
+
+    assert number(12) == 12.0
+    assert number("12.5") is None
+
+
+@pytest.mark.parametrize(
+    ("key", "section"),
+    [
+        ("rss_peak", "rss_mb"),
+        ("rss_avg", "rss_mb"),
+        ("cpu_avg", "cpu_pct"),
+        ("cpu_p95", "cpu_pct"),
+        ("fd_slope", "file_descriptors"),
+        ("thread_slope", "threads"),
+    ],
+)
+def test_run_value_ignores_malformed_resource_sections(key: str, section: str) -> None:
+    from plot_ab_comparison import run_value
+
+    run = {"summary": {}, "report": {}, "resources": {section: [1, 2, 3]}}
+    assert run_value(run, key) is None
+
+
 def test_make_chart_handles_unequal_timelines() -> None:
     from plot_ab_comparison import make_chart
 
