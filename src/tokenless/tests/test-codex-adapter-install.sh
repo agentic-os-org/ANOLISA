@@ -655,7 +655,10 @@ class CodexDiscoveryHomeTests(unittest.TestCase):
                          ("/usr/bin/codex", self.system_cli)]:
             self.assertEqual(source.count(old), 2)
             source = source.replace(old, str(new))
-        self.helper = self.root / "common.sh"
+        # detect.sh sources _common.sh from its own directory, so the relocated
+        # helper has to sit beside the relocated detector under that exact name
+        # for the fixture's rewritten codex probes to be what the detector reads.
+        self.helper = self.root / "_common.sh"
         self.helper.write_text(source, encoding="utf-8")
         self.detector_source = SOURCE.parent / "detect.sh"
         self.detector_local = self.root / "system-local" / "tokenless"
@@ -668,7 +671,9 @@ class CodexDiscoveryHomeTests(unittest.TestCase):
             detector = detector.replace(probe, '        "' + str(new) + '"')
         self.detector = self.root / "detect.sh"
         self.detector.write_text(detector, encoding="utf-8")
-        for name in ["cat", "grep", "head", "jq"]:
+        # dirname is what detect.sh uses to find the sibling _common.sh that
+        # resolves the codex CLI behind the published status.
+        for name in ["cat", "grep", "head", "jq", "dirname"]:
             executable = shutil.which(name)
             if executable:
                 (self.tools / name).symlink_to(executable)
@@ -755,6 +760,16 @@ class CodexDiscoveryHomeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def assert_detector_document(self, document, **expected):
+        # "status" describes the codex adapter rather than the tokenless binary
+        # these cases assert on, and which of its two values appears depends on
+        # whether a codex CLI resolves in the fixture or, for the raw control, on
+        # the host. The field set stays exact, so a candidate discovered through
+        # a relative HOME still fails as a leaked path.
+        self.assertEqual(set(document), set(expected) | {"status"})
+        self.assertIn(document["status"], ("installable", "missing_prereqs"))
+        self.assertEqual({k: v for k, v in document.items() if k != "status"}, expected)
+
     def test_detection_ignores_each_relative_home_fallback(self):
         for home in ["relative", "../sibling", "with spaces"]:
             base = (self.cwd / home).resolve()
@@ -762,14 +777,14 @@ class CodexDiscoveryHomeTests(unittest.TestCase):
                 with self.subTest(home=home, suffix=suffix):
                     executable = self.seed_tokenless(base / suffix, "detector-home")
                     try:
-                        self.assertEqual(self.invoke_detector(home), {"installed": False})
+                        self.assert_detector_document(self.invoke_detector(home), installed=False)
                         self.assertFalse(self.marker.exists())
                     finally:
                         executable.unlink()
 
     def test_detection_missing_home_is_read_only_and_fail_open(self):
         for home in [None, ""]:
-            self.assertEqual(self.invoke_detector(home), {"installed": False})
+            self.assert_detector_document(self.invoke_detector(home), installed=False)
             self.assertFalse(self.marker.exists())
 
     def test_detection_preserves_all_priorities_and_raw_path_lookup(self):
@@ -781,13 +796,13 @@ class CodexDiscoveryHomeTests(unittest.TestCase):
         self.seed_tokenless(self.detector_system, "system-bin")
         path_cli = self.seed_tokenless(self.tools / "tokenless", "path")
         for raw in [False, True]:
-            self.assertEqual(self.invoke_detector("relative", raw=raw),
-                             {"installed": True, "version": "1.2.3", "path": str(path_cli)})
+            self.assert_detector_document(self.invoke_detector("relative", raw=raw),
+                                          installed=True, version="1.2.3", path=str(path_cli))
             self.assertEqual(self.marker.read_text(), "path\n")
         path_cli.unlink()
         for expected in [user_bin, self.detector_local, self.detector_system, user_share, user_lib]:
-            self.assertEqual(self.invoke_detector(str(home)),
-                             {"installed": True, "version": "1.2.3", "path": str(expected)})
+            self.assert_detector_document(self.invoke_detector(str(home)),
+                                          installed=True, version="1.2.3", path=str(expected))
             expected.unlink()
 
     def test_relative_home_never_executes_a_cwd_candidate(self):
