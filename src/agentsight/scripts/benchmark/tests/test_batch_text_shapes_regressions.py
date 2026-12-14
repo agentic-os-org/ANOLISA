@@ -28,6 +28,17 @@ class BatchTextShapeTests(unittest.TestCase):
                 content = [{"type": "text", "text": invalid}, {"type": "text", "text": "valid"}]
                 self.assertEqual(batch_analyze.extract_text(content), "valid")
 
+    def test_unreadable_large_integer_tool_result_is_kept_without_outcome(self) -> None:
+        # Python 3.11+ refuses to convert a 5001-digit string to int with
+        # ValueError. The optional error-flag scan must not abort the export.
+        payload = '{"value":' + "1" + "0" * 5000 + "}"
+        content = [{"type": "tool_result", "tool_use_id": "call-large", "content": payload}]
+        results = batch_analyze.extract_tool_results(content)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["source_call_id"], "call-large")
+        self.assertEqual(results[0]["content"], payload[:2000])
+        self.assertNotIn("extra", results[0])
+
     def test_invalid_thinking_fields_preserve_valid_reasoning(self) -> None:
         for invalid in (None, True, 12, [], {}):
             with self.subTest(invalid=invalid):

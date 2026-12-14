@@ -120,7 +120,9 @@ def extract_tool_results(content) -> list:
             if outcome is None and isinstance(result_content, str):
                 try:
                     outcome = declared_tool_failure(json.loads(result_content))
-                except (json.JSONDecodeError, RecursionError):
+                except (json.JSONDecodeError, RecursionError, ValueError):
+                    # Python 3.11+ raises ValueError (not JSONDecodeError)
+                    # for integer strings past sys.get_int_max_str_digits().
                     pass
             if outcome is not None:
                 result["extra"] = {"is_error": outcome}
