@@ -318,6 +318,7 @@ fn sensitive_assignment_pattern() -> &'static Regex {
                    client[_-]?secret|security[_-]?token|refresh[_-]?token|
                    access[_-]?token|github[_-]?token|id[_-]?token|
                    password|passphrase|passwd|api[_-]?key|apikey|token|secret)
+                (?:[_-][A-Z0-9]+)*
                 ["']?
                 \s*(?:=|:)\s*
             )
@@ -493,6 +494,26 @@ mod tests {
             redacted.contains("Authorization: Basic <redacted>"),
             "{redacted}"
         );
+    }
+
+    #[test]
+    fn redacts_suffixed_secret_key_assignments() {
+        let input = concat!(
+            "SECRET_KEY_BASE=django-insecure-suffix-secret ",
+            "API_KEY_V2=v2-secret-value ",
+            "TOKEN_VALUE=plain-token-value ",
+            "next=ok",
+        );
+        let (redacted, changed) = redact_sensitive_text(input);
+        assert!(changed, "{redacted}");
+        for secret in [
+            "django-insecure-suffix-secret",
+            "v2-secret-value",
+            "plain-token-value",
+        ] {
+            assert!(!redacted.contains(secret), "{redacted}");
+        }
+        assert!(redacted.contains("next=ok"), "{redacted}");
     }
 
     #[test]
