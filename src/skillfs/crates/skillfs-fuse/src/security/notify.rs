@@ -990,9 +990,11 @@ fn random_permille() -> u64 {
 pub struct NotifyMetricsSnapshot {
     /// Delivery attempts made, counting every retry separately.
     pub attempted: u64,
-    /// Attempts the daemon acknowledged.
+    /// Attempts the daemon acknowledged and finished post-delivery reload
+    /// handling.
     pub succeeded: u64,
-    /// Attempts that failed, counting every retry separately.
+    /// Attempts that failed and finished post-attempt bookkeeping, counting
+    /// every retry separately.
     pub failed: u64,
     /// Skills currently *queued* for a delivery attempt.
     ///
@@ -1420,11 +1422,21 @@ impl NotifyController {
     /// Snapshot the delivery counters and the pending gauge. See
     /// [`NotifyMetricsSnapshot`] for how the four values relate.
     pub fn metrics(&self) -> NotifyMetricsSnapshot {
+        // Load terminal counters with Acquire before `attempted` and
+        // `pending`: `dispatch_one` commits `succeeded` / `failed` with
+        // Release only after reload polling, protocol-event emission, and
+        // any retry requeue complete, so observing a terminal counter
+        // advance guarantees visibility of those side effects and prevents
+        // torn snapshots where `succeeded + failed > attempted`.
+        let succeeded = self.inner.succeeded.load(Ordering::Acquire);
+        let failed = self.inner.failed.load(Ordering::Acquire);
+        let attempted = self.inner.attempted.load(Ordering::Acquire);
+        let pending = self.inner.pending.lock().len() as u64;
         NotifyMetricsSnapshot {
-            attempted: self.inner.attempted.load(Ordering::Relaxed),
-            succeeded: self.inner.succeeded.load(Ordering::Relaxed),
-            failed: self.inner.failed.load(Ordering::Relaxed),
-            pending: self.inner.pending.lock().len() as u64,
+            attempted,
+            succeeded,
+            failed,
+            pending,
         }
     }
 
@@ -1469,9 +1481,9 @@ impl NotifyController {
                 self.inner.timeout_ms,
             );
 
-            self.inner.attempted.fetch_add(1, Ordering::Relaxed);
+            self.inner.attempted.fetch_add(1, Ordering::Release);
             if let Err(e) = self.inner.client.send(&event) {
-                self.inner.failed.fetch_add(1, Ordering::Relaxed);
+                self.inner.failed.fetch_add(1, Ordering::Release);
                 warn!(
                     skill = %skill_id,
                     error = %e,
@@ -1479,7 +1491,7 @@ impl NotifyController {
                     "reconcile: failed to send reconcile notification"
                 );
             } else {
-                self.inner.succeeded.fetch_add(1, Ordering::Relaxed);
+                self.inner.succeeded.fetch_add(1, Ordering::Release);
                 debug!(
                     skill = %skill_id,
                     "reconcile: startup reconcile notification sent"
@@ -1888,6 +1900,9 @@ impl NotifyInner {
             // outcome.
             if self.send_one(state) == SendOutcome::Delivered {
                 self.reset_endpoint_retry_after_ack();
+                self.succeeded.fetch_add(1, Ordering::Release);
+            } else {
+                self.failed.fetch_add(1, Ordering::Release);
             }
             return;
         }
@@ -1909,9 +1924,13 @@ impl NotifyInner {
 
         let attempted = attempts + 1;
         match self.send_one(state) {
-            SendOutcome::Delivered => self.reset_endpoint_retry_after_ack(),
+            SendOutcome::Delivered => {
+                self.reset_endpoint_retry_after_ack();
+                self.succeeded.fetch_add(1, Ordering::Release);
+            }
             SendOutcome::Retry => {
-                self.requeue_reconcile(&skill_id, attempted, reconcile_generation)
+                self.requeue_reconcile(&skill_id, attempted, reconcile_generation);
+                self.failed.fetch_add(1, Ordering::Release);
             }
             SendOutcome::RetryBounded => {
                 match self.record_ambiguous_failure(reconcile_generation) {
@@ -1944,6 +1963,7 @@ impl NotifyInner {
                         );
                     }
                 }
+                self.failed.fetch_add(1, Ordering::Release);
             }
             SendOutcome::Failed => {
                 // Deliberately not requeued: an identical retry would
@@ -1954,6 +1974,7 @@ impl NotifyInner {
                     "reconcile: delivery failed permanently; skill will not \
                      converge until the notify endpoint or daemon is repaired"
                 );
+                self.failed.fetch_add(1, Ordering::Release);
             }
         }
     }
@@ -1997,10 +2018,9 @@ impl NotifyInner {
             self.timeout_ms,
         );
 
-        self.attempted.fetch_add(1, Ordering::Relaxed);
+        self.attempted.fetch_add(1, Ordering::Release);
         let (outcome, business_request_not_sent) = match self.client.send(&event) {
             Err(e) => {
-                self.failed.fetch_add(1, Ordering::Relaxed);
                 let business_request_not_sent = e.business_request_not_sent();
                 let retry_class = e.retry_class();
                 warn!(
@@ -2021,7 +2041,6 @@ impl NotifyInner {
                 (outcome, business_request_not_sent)
             }
             Ok(()) => {
-                self.succeeded.fetch_add(1, Ordering::Relaxed);
                 debug!(
                     skill = %state.skill_id,
                     event_kind = state.event_kind.as_str(),
