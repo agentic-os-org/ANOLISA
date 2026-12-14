@@ -141,6 +141,52 @@ fn recent_and_auto_created_memories_use_chronological_order_after_ama_import() {
 }
 
 #[test]
+fn recent_limit_preserves_the_ordered_prefix_and_all_aggregates() {
+    let (_root, svc) = service();
+    // Newest first. Equal instants use the original timestamp, then the path.
+    let notes = [
+        ("new", "2026-04-01T23:00:00-02:00"),
+        ("a", "2026-04-02T09:00:00+09:00"),
+        ("b", "2026-04-02T09:00:00+09:00"),
+        ("utc", "2026-04-02T00:00:00Z"),
+        ("date", "2026-04-02"),
+        ("invalid", "unknown"),
+        ("undated", ""),
+    ];
+    for (name, stamp) in notes.iter().rev() {
+        let mut text = format!("---\ntitle: {name}\nsource: manual-write\n");
+        if !stamp.is_empty() {
+            text.push_str(&format!("created_at: {stamp}\n"));
+        }
+        text.push_str("concepts: [time]\nfiles: [clock.rs]\n---\nNote.\n");
+        svc.write(&format!("facts/test/{name}.md"), &text, false)
+            .unwrap();
+    }
+
+    let mut expected = memory_summary(&svc, usize::MAX).unwrap();
+    assert_eq!(expected.total_memories, notes.len());
+    assert!(expected.total_bytes > 0);
+    assert_eq!(expected.top_concepts, [("time".into(), notes.len())]);
+    assert_eq!(expected.top_files, [("clock.rs".into(), notes.len())]);
+    let titles: Vec<_> = expected
+        .recent_memories
+        .iter()
+        .map(|entry| entry.title.as_str())
+        .collect();
+    assert_eq!(titles, notes.map(|(name, _)| name));
+
+    for limit in (0..=notes.len() + 1).rev() {
+        expected.recent_memories.truncate(limit);
+        let actual = memory_summary(&svc, limit).unwrap();
+        assert_eq!(
+            serde_json::to_value(&actual).unwrap(),
+            serde_json::to_value(&expected).unwrap(),
+            "recent_limit={limit}"
+        );
+    }
+}
+
+#[test]
 fn inline_json_lists_preserve_literal_commas_quotes_and_backslashes() {
     let (_source_dir, source) = service();
     let concepts = ["parser, writer", "quoted \"concept\"", "内存"];
