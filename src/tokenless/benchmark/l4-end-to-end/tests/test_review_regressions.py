@@ -1492,7 +1492,7 @@ def test_log_collection_failure_cannot_be_hidden(
         "\n# ---------------------------------------------------------------------------",
         begin,
     )
-    harness = 'HOSTS=(fixture); SSH_PW=(); SSH_OPTS=(); say() { echo "$*"; }; rsh() { echo absent; }; scp() { :; };\n'
+    harness = 'HOSTS=(fixture); SSH_PW=(); SSH_OPTS=(); say() { echo "$*"; }; rsh() { echo L4_EVAL_ABSENT; }; scp() { :; };\n'
     harness += (
         'rsync() { case "$*" in *logs/*) return "$LOG_RC";; *) return 0;; esac; };\n'
     )

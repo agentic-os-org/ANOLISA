@@ -6,6 +6,11 @@
 # nothing report-shaped is committed wherever it lands.
 reports/
 runs/
+# Staged and recovery copies can contain the same sensitive run data as runs/.
+.l4-collect.*
+.l4-collect-backup.*
+.l4-collect-lock-*
+.l4-profiles.*
 *_REPORT.md
 *_REPORT_zh.md
 *_REPORT_DIFF.md

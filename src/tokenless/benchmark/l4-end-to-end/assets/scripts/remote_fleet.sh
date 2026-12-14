@@ -371,9 +371,17 @@ REMOTE
 }
 
 collect_one() (
-    local host=$1 dest=$2 stage='' backup='' profiles_file='' entry name eval_state lock profile relative
+    local host=$1 dest=$2 stage='' backup='' profiles_file='' entry name eval_state lock profile relative mode remote_eval
+    fail_collect() { say "collect FAILED on $host: $*"; return 1; }
     lock="$WORKSPACE/.l4-collect-lock-${dest##*/}"
-    mkdir "$lock" 2>/dev/null || { say "collect FAILED on $host: lock exists at $lock"; return 1; }
+    if ! mkdir "$lock"; then
+        if [ -e "$lock" ] || [ -L "$lock" ]; then
+            fail_collect "lock exists at $lock"
+        else
+            fail_collect "cannot create lock at $lock; see mkdir error above"
+        fi
+        return 1
+    fi
     cleanup_collect() {
         # A terminated publication can restore the old tree. If restoration is
         # impossible, keep the backup for manual recovery.
@@ -387,7 +395,7 @@ collect_one() (
     trap cleanup_collect EXIT
     trap 'exit 1' HUP INT TERM
     # Stage outside runs/: analyzers must never see a partially copied tree.
-    stage=$(mktemp -d "$WORKSPACE/.l4-collect.XXXXXXXX") || return 1
+    stage=$(mktemp -d "$WORKSPACE/.l4-collect.XXXXXXXX") || { fail_collect "cannot create staging directory"; return 1; }
     if [ -L "$dest" ]; then
         say "collect FAILED on $host: destination is a symlink"
         return 1
@@ -398,19 +406,19 @@ collect_one() (
             [ -e "$entry" ] || [ -L "$entry" ] || continue
             name=${entry##*/}
             case "$name" in out|eval|logs|prompts.provenance|shard.provenance|l4_instances.txt) continue ;; esac
-            cp -a -- "$entry" "$stage/" || return 1
+            cp -a -- "$entry" "$stage/" || { fail_collect "cannot preserve $entry"; return 1; }
         done
     fi
-    mkdir -p "$stage/out" "$stage/logs" || return 1
+    mkdir -p "$stage/out" "$stage/logs" || { fail_collect "cannot prepare staging directories"; return 1; }
     # rsync has always excluded these trees. Preserve any that already exist
     # locally rather than deleting data the collector did not manage.
     if [ -d "$dest/out" ]; then
-        profiles_file=$(mktemp "$WORKSPACE/.l4-profiles.XXXXXXXX") || return 1
-        find "$dest/out" -name openclaw-profiles -prune -print0 > "$profiles_file" || return 1
+        profiles_file=$(mktemp "$WORKSPACE/.l4-profiles.XXXXXXXX") || { fail_collect "cannot create profile list"; return 1; }
+        find "$dest/out" -name openclaw-profiles -prune -print0 > "$profiles_file" || { fail_collect "cannot list local profiles"; return 1; }
         while IFS= read -r -d '' profile; do
             relative=${profile#"$dest/out/"}
-            mkdir -p "$stage/out/$(dirname "$relative")" || return 1
-            cp -a -- "$profile" "$stage/out/$relative" || return 1
+            mkdir -p "$stage/out/$(dirname "$relative")" || { fail_collect "cannot prepare profile parent"; return 1; }
+            cp -a -- "$profile" "$stage/out/$relative" || { fail_collect "cannot preserve $profile"; return 1; }
         done < "$profiles_file"
     fi
     ${SSH_PW[@]+"${SSH_PW[@]}"} rsync -az --no-owner --no-group \
@@ -418,46 +426,62 @@ collect_one() (
         "$L4_SSH_USER@$host:$L4_REMOTE_WORK/out/" "$stage/out/" \
         || { say "collect FAILED on $host"; return 1; }
     # Distinguish an absent evaluation from a failed SSH connection.
-    eval_state=$(rsh "$host" "if test -d $L4_REMOTE_WORK/eval; then echo present; else echo absent; fi") \
+    remote_eval=${L4_REMOTE_WORK//\'/\'\\\'\'}
+    eval_state=$(rsh "$host" "if test -d '$remote_eval/eval'; then echo L4_EVAL_PRESENT; else echo L4_EVAL_ABSENT; fi") \
         || { say "evaluation check FAILED on $host"; return 1; }
+    eval_state=${eval_state##*$'\n'}
     case "$eval_state" in
-        present)
-            mkdir -p "$stage/eval" || return 1
+        L4_EVAL_PRESENT)
+            mkdir -p "$stage/eval" || { fail_collect "cannot prepare evaluation directory"; return 1; }
             ${SSH_PW[@]+"${SSH_PW[@]}"} rsync -az --no-owner --no-group \
                 -e "ssh ${SSH_OPTS[*]}" \
                 "$L4_SSH_USER@$host:$L4_REMOTE_WORK/eval/" "$stage/eval/" \
                 || { say "evaluation collect FAILED on $host"; return 1; } ;;
-        absent) say "no evaluation directory observed on $host; solve rate remains unverified" ;;
-        *) say "evaluation check FAILED on $host: unexpected response"; return 1 ;;
+        L4_EVAL_ABSENT) say "no evaluation directory observed on $host; solve rate remains unverified" ;;
+        *) say "evaluation check FAILED on $host: unexpected response: $eval_state"; return 1 ;;
     esac
     ${SSH_PW[@]+"${SSH_PW[@]}"} rsync -az --no-owner --no-group \
         -e "ssh ${SSH_OPTS[*]}" "$L4_SSH_USER@$host:$L4_REMOTE_WORK/logs/" "$stage/logs/" \
         || { say "log collection FAILED on $host; provenance is incomplete"; return 1; }
     for f in prompts.provenance shard.provenance l4_instances.txt; do
         ${SSH_PW[@]+"${SSH_PW[@]}"} scp "${SSH_OPTS[@]}" \
-            "$L4_SSH_USER@$host:$L4_REMOTE_WORK/$f" "$stage/$f" >/dev/null 2>&1 || true
+            "$L4_SSH_USER@$host:$L4_REMOTE_WORK/$f" "$stage/$f" >/dev/null 2>&1 \
+            || say "provenance $f not collected from $host"
     done
     # Keep the old tree until every required transfer has succeeded. If the
     # publication rename fails, restore it. A sudden process death can leave a
     # recoverable backup outside runs/ instead of exposing an incomplete tree.
-    backup=$(mktemp -d "$WORKSPACE/.l4-collect-backup.XXXXXXXX") || return 1
-    rmdir "$backup" || return 1
+    if [ -d "$dest" ]; then
+        mode=$(stat -c '%a' "$dest" 2>/dev/null || stat -f '%Lp' "$dest") || { fail_collect "cannot inspect destination mode"; return 1; }
+    else
+        mode=$(printf '%03o' "$((0777 & ~$(umask)))")
+    fi
+    chmod "$mode" "$stage" || { fail_collect "cannot set destination mode"; return 1; }
+    backup=$(mktemp -d "$WORKSPACE/.l4-collect-backup.XXXXXXXX") || { fail_collect "cannot create backup location"; return 1; }
+    rmdir "$backup" || { fail_collect "cannot prepare backup location $backup"; return 1; }
     if [ -e "$dest" ]; then
-        mv -- "$dest" "$backup" || return 1
+        mv -- "$dest" "$backup" || { fail_collect "cannot move previous collection to $backup"; return 1; }
     fi
     if ! mv -- "$stage" "$dest"; then
-        [ ! -e "$backup" ] || mv -- "$backup" "$dest"
+        say "collect FAILED on $host: cannot publish $dest; restoring previous collection from $backup"
+        if [ -e "$backup" ]; then
+            if mv -- "$backup" "$dest"; then
+                say "previous collection restored at $dest"
+            else
+                say "restore FAILED; previous collection remains at $backup"
+            fi
+        fi
         return 1
     fi
-    [ ! -e "$backup" ] || rm -rf -- "$backup"
+    [ ! -e "$backup" ] || rm -rf -- "$backup" || { fail_collect "cannot remove backup at $backup"; return 1; }
 )
 
 phase_collect() {
     local i host dest
+    mkdir -p "$WORKSPACE/runs" || { say "collect FAILED: cannot create $WORKSPACE/runs"; return 1; }
     for i in "${!HOSTS[@]}"; do
         host=${HOSTS[$i]}
         dest=$WORKSPACE/runs/host$((i + 1))-$host
-        mkdir -p "$WORKSPACE/runs" || return 1
         say "collect $host -> $dest"
         # Excluded: the per-instance agent profiles. They are gigabytes of SQLite
         # and sandbox trees per arm, and token-report.json has already reduced the

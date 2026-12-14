@@ -118,8 +118,10 @@ and the economics report's validity/provenance gates before citing results.
 Each host is collected into a temporary directory outside `runs/` before its
 previous collection is replaced. A failed transfer leaves the previous host
 collection intact. Successful collection refreshes `out/`, `eval/`, `logs/`
-and provenance files, so retain any older evidence you need separately. Local
-`openclaw-profiles/` trees and other top-level operator files are preserved.
+and provenance files, so retain any older evidence you need separately. Only
+operator files directly under the host directory and `openclaw-profiles/` trees
+under `out/` are preserved; other local files within `out/`, `eval/` or `logs/`
+are replaced by the remote collection.
 Collection requires enough disk space for both copies. Concurrent collection of
 the same host is refused. After an uncatchable termination, inspect any
 `.l4-collect-backup.*` and `.l4-collect-lock-*` entries in this directory;
