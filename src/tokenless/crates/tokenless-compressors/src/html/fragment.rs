@@ -134,8 +134,15 @@ impl HtmlExtractor {
             return false;
         }
         let head = &value.as_bytes()[1..];
-        if head.starts_with(b"!--") || starts_with_ignore_ascii_case(head, b"!doctype html") {
+        if head.starts_with(b"!--") {
             return true;
+        }
+        const DOCTYPE: &[u8] = b"!doctype html";
+        if starts_with_ignore_ascii_case(head, DOCTYPE) {
+            // A slash can end an element name, but extends a doctype name.
+            return head
+                .get(DOCTYPE.len())
+                .is_some_and(|&byte| byte == b'>' || byte.is_ascii_whitespace());
         }
         let name_len = head
             .iter()
@@ -143,11 +150,10 @@ impl HtmlExtractor {
             .count();
         // A tag name is ASCII, so this byte range is a whole `str` slice.
         let name = value[1..1 + name_len].to_ascii_lowercase();
-        matches!(
-            head.get(name_len),
-            Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
-        ) && (VOCABULARY.contains(&name.as_str())
-            || plan::EXTRA_SNIFF_TAGS.contains(&name.as_str()))
+        head.get(name_len)
+            .is_some_and(|&byte| byte.is_ascii_whitespace() || matches!(byte, b'>' | b'/'))
+            && (VOCABULARY.contains(&name.as_str())
+                || plan::EXTRA_SNIFF_TAGS.contains(&name.as_str()))
     }
 
     /// Renders an HTML fragment as a hybrid Markdown view without dropping
