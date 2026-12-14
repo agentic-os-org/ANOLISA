@@ -60,7 +60,13 @@ def _translate_payload(tool_name: str, params: dict) -> dict:
     payload = dict(params)
     if tool_name == "Bash":
         if "timeout" in payload:
-            payload["timeout_seconds"] = max(1, payload.pop("timeout") // 1000)
+            raw_timeout = payload.pop("timeout")
+            if (
+                isinstance(raw_timeout, (int, float))
+                and not isinstance(raw_timeout, bool)
+                and math.isfinite(raw_timeout)
+            ):
+                payload["timeout_seconds"] = max(1, int(raw_timeout) // 1000)
         payload.pop("description", None)
         payload.pop("run_in_background", None)
     elif tool_name in ("Read", "Write", "Edit", "ReadMedia", "Download"):
@@ -70,6 +76,37 @@ def _translate_payload(tool_name: str, params: dict) -> dict:
         # Pass through as-is; container API accepts same param names
         pass
     return payload
+
+
+_DEFAULT_HTTP_TIMEOUT_S = 120.0
+_HTTP_TIMEOUT_GRACE_S = 30.0
+_MAX_ERROR_BODY_CHARS = 300
+
+
+def _positive_finite_number(value: object) -> float | None:
+    """Return value as a positive finite float, rejecting booleans and NaN/inf."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = float(value)
+        if math.isfinite(number) and number > 0:
+            return number
+    return None
+
+
+def _request_timeout_seconds(tool_name: str, payload: dict) -> float:
+    """Compute an HTTP client timeout with grace above container execution timeouts."""
+    if tool_name == "Bash":
+        timeout_seconds = _positive_finite_number(payload.get("timeout_seconds"))
+        if timeout_seconds is not None:
+            return max(_DEFAULT_HTTP_TIMEOUT_S, timeout_seconds + _HTTP_TIMEOUT_GRACE_S)
+    elif tool_name == "BrowserScreenshot":
+        wait_seconds = _positive_finite_number(payload.get("wait_seconds"))
+        frame_count = _positive_finite_number(payload.get("frame_count"))
+        if wait_seconds is not None and frame_count is not None:
+            return max(
+                _DEFAULT_HTTP_TIMEOUT_S,
+                wait_seconds * frame_count + _HTTP_TIMEOUT_GRACE_S,
+            )
+    return _DEFAULT_HTTP_TIMEOUT_S
 
 
 _TRANSIENT_ERRORS = (
@@ -96,15 +133,27 @@ def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
     if not path:
         return json.dumps({"error": f"Unknown sandbox tool: {tool_name}"})
 
-    endpoint = f"{sandbox_url}{path}"
+    endpoint = f"{sandbox_url.rstrip('/')}{path}"
     payload = _translate_payload(tool_name, params)
+    http_timeout = _request_timeout_seconds(tool_name, payload)
 
     last_error: Exception | None = None
     for attempt in range(_MAX_RETRIES + 1):
         try:
-            with httpx.Client(timeout=120.0) as client:
+            with httpx.Client(timeout=http_timeout) as client:
                 resp = client.post(endpoint, json=payload)
-                body = resp.json()
+                try:
+                    body = resp.json()
+                except ValueError:
+                    snippet = (resp.text or "").strip()[:_MAX_ERROR_BODY_CHARS]
+                    return json.dumps(
+                        {
+                            "error": (
+                                f"Container returned non-JSON response "
+                                f"(HTTP {resp.status_code}): {snippet}"
+                            )
+                        }
+                    )
                 return json.dumps(body, ensure_ascii=False, indent=2)
         except _TRANSIENT_ERRORS as e:
             last_error = e
@@ -184,8 +233,8 @@ def _align_max_frames(max_frames: int, fps: float, start_time: float,
     """Raise ``max_frames`` so sampling spreads across the requested window.
 
     Only applies when ``end_time`` is given and the requested window needs more
-    frames than ``max_frames`` to be covered at ``fps``. The result is capped at
-    ``_MAX_SAFE_FRAMES`` to prevent token blow-up.
+    frames than ``max_frames`` to be covered at ``fps``. Auto-expansion is
+    capped at ``_MAX_SAFE_FRAMES`` without shrinking an explicit caller limit.
     """
     if end_time is None or fps <= 0:
         return max_frames
@@ -195,7 +244,7 @@ def _align_max_frames(max_frames: int, fps: float, start_time: float,
     needed = math.ceil(span * fps)
     if needed <= max_frames:
         return max_frames
-    return min(needed, _MAX_SAFE_FRAMES)
+    return min(needed, max(max_frames, _MAX_SAFE_FRAMES))
 
 
 def _coverage_warning(raw: str, requested_end_time: float | None,
@@ -215,18 +264,26 @@ def _coverage_warning(raw: str, requested_end_time: float | None,
         return None
     if not isinstance(data, dict):
         return None
+    if data.get("error") or data.get("status") == "error":
+        return None
 
     frames = data.get("frames")
     if not isinstance(frames, list) or not frames:
         return None
+    if max_frames > 0 and len(frames) < max_frames:
+        return None
 
     timestamps = [
         f.get("timestamp_s") for f in frames
-        if isinstance(f, dict) and isinstance(f.get("timestamp_s"), (int, float))
+        if isinstance(f, dict)
+        and isinstance(f.get("timestamp_s"), (int, float))
+        and not isinstance(f.get("timestamp_s"), bool)
+        and math.isfinite(f.get("timestamp_s"))
     ]
     if not timestamps:
         return None
 
+    first_ts = min(timestamps)
     last_ts = max(timestamps)
     tol = (1.0 / fps) if fps > 0 else 1.5
     if last_ts >= requested_end_time - tol:
@@ -234,10 +291,48 @@ def _coverage_warning(raw: str, requested_end_time: float | None,
 
     return (
         f"WARNING: max_frames ({max_frames}) limit reached. "
-        f"Actual coverage 0.0-{last_ts}s, but you requested up to "
+        f"Actual coverage {first_ts}-{last_ts}s, but you requested up to "
         f"{requested_end_time}s. Increase max_frames or narrow the time window "
         f"to cover the full range."
     )
+
+
+def _format_browser_screenshot_result(raw: str) -> list:
+    """Format a BrowserScreenshot container response as MCP content blocks."""
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return [TextContent(type="text", text=raw)]
+
+    if not isinstance(data, dict):
+        return [TextContent(type="text", text=raw)]
+    if data.get("error") or data.get("status") == "error":
+        return [TextContent(type="text", text=raw)]
+
+    result: list = []
+    text_parts = []
+    if data.get("url"):
+        text_parts.append(f"URL: {data['url']}")
+    if data.get("title"):
+        text_parts.append(f"Title: {data['title']}")
+    if data.get("body_text"):
+        text_parts.append(f"Page text:\n{data['body_text']}")
+    if text_parts:
+        result.append(TextContent(type="text", text="\n\n".join(text_parts)))
+
+    frames = data.get("frames")
+    if isinstance(frames, list):
+        for frame in frames:
+            if not isinstance(frame, dict):
+                continue
+            b64 = frame.get("image_b64")
+            if b64:
+                mime = frame.get("mime_type") or "image/png"
+                result.append(ImageContent(
+                    type="image", data=b64, mimeType=mime,
+                ))
+
+    return result if result else [TextContent(type="text", text=raw)]
 
 
 def main():
@@ -378,30 +473,7 @@ def main():
             "wait_seconds": wait_seconds,
             "frame_count": frame_count,
         })
-        try:
-            data = json.loads(raw)
-        except (json.JSONDecodeError, TypeError):
-            return [TextContent(type="text", text=raw)]
-
-        result: list = []
-        text_parts = []
-        if data.get("url"):
-            text_parts.append(f"URL: {data['url']}")
-        if data.get("title"):
-            text_parts.append(f"Title: {data['title']}")
-        if data.get("body_text"):
-            text_parts.append(f"Page text:\n{data['body_text']}")
-        if text_parts:
-            result.append(TextContent(type="text", text="\n\n".join(text_parts)))
-
-        for frame in data.get("frames", []):
-            b64 = frame.get("image_b64")
-            if b64:
-                result.append(ImageContent(
-                    type="image", data=b64, mimeType="image/png",
-                ))
-
-        return result if result else [TextContent(type="text", text=raw)]
+        return _format_browser_screenshot_result(raw)
 
     # --- ReadMedia tool ---
     @mcp.tool(
