@@ -619,17 +619,6 @@ on `PATH`. Use only packages and servers you trust. Selecting a server runs
 its code with your account and inherited environment, independently of Skill
 activation. Review its `mcp.json` entry and dependencies first.
 
-For example, given a package at `/mnt/agent/plugins/reports` with a `docs`
-stdio server, check its name and start the foreground mount.
-
-```bash
-skillfs tools --help
-skillfs validate --package /mnt/agent/plugins/reports
-mkdir -p "$HOME/mcp/reports/docs"
-skillfs tools /mnt/agent/plugins/reports docs "$HOME/mcp/reports/docs" \
-  --data-dir "$HOME/.local/share/reports"
-```
-
 Use an existing empty mountpoint for each server and a persistent data
 directory per installed package. Keep both outside the package and separate
 from each other. SkillFS creates the data directory if needed, sets
@@ -637,16 +626,70 @@ from each other. SkillFS creates the data directory if needed, sets
 `PLUGIN_ROOT` and the default working directory. A failed server leaves
 other tool mounts running.
 
-In another terminal, inspect the available tools. If the server provides
-`lookup` with a `query` field, run it and unmount when finished.
+#### Find a local plugin with Agentlas-OS
+
+Use the [Agentlas-OS](https://github.com/agentlas-ai/Agentlas-OS/tree/914bc10a24909cef8ccf5097e4860855c218dddd)
+package to read a Skill and search for installed plugins. This example
+uses a [SkillFS development build](https://github.com/agentic-os-org/ANOLISA/tree/ef1983d49fa28f1fb185efd5ed8c7283819383b7/src/skillfs).
+You need Python 3.9 or later, curl, tar, sha256sum and two Bash terminals.
+Both mounts must permit execution.
+
+In the first terminal, download the archive (about 145 MiB). Check its
+SHA-256 digest before you extract it.
 
 ```bash
-cd "$HOME/mcp/reports/docs/tools"
-ls
-./lookup --help
-printf '%s\n' '{"query":"quarterly report"}' | ./lookup
-cd "$HOME"
-fusermount3 -u -- "$HOME/mcp/reports/docs"
+work=$(mktemp -d "$HOME/agentlas.XXXXXXXX") && cd "$work"
+rev=914bc10a24909cef8ccf5097e4860855c218dddd
+digest=3a0fed0d8b743d19b34de49a1852b4acbe5af65255c8846f342cddcf177b3547
+mkdir source view mcp
+curl -fsSL "https://codeload.github.com/agentlas-ai/Agentlas-OS/tar.gz/$rev" -o plugin.tar.gz &&
+  printf '%s  plugin.tar.gz\n' "$digest" | sha256sum -c - &&
+  tar -xzf plugin.tar.gz --strip-components=1 -C source
+skillfs validate --package source
+```
+
+Check that the report lists `agentlas` and `hephaestus-network`. Mount
+the package with the `agentlas` Skill in the flat view.
+
+```bash
+cat > mount.toml <<TOML
+mountpoint = "$PWD/view"
+[[packages]]
+root = "$PWD/source"
+project = ["agentlas"]
+TOML
+skillfs mount --config mount.toml --managed
+head view/skills/agentlas/SKILL.md
+cat view/plugins/hephaestus/mcp.json
+```
+
+The Skill starts with `name: agentlas` in its header. Check that
+`hephaestus-network` runs `./bin/hephaestus mcp serve`. Start the
+server in the foreground. Keep this terminal open.
+
+```bash
+printf 'cd %q\n' "$PWD"
+skillfs tools "$PWD/view/plugins/hephaestus" hephaestus-network "$PWD/mcp" \
+  --data-dir "$PWD/data"
+```
+
+In the second terminal, run the `cd` command that the first terminal
+printed. When `mcp/tools` appears, list the tools and search for
+`hephaestus` locally.
+
+```bash
+ls mcp/tools
+mcp/tools/agentlas_resolve_plugins --help
+printf '%s\n' '{"need":"hephaestus","use_hub":false}' | mcp/tools/agentlas_resolve_plugins
+```
+
+With only this plugin installed, the JSON result shows `local.count` of
+`1` and `hub.status` of `skipped`. Unmount the tools before you stop
+the package mount.
+
+```bash
+fusermount3 -u -- "$PWD/mcp"
+skillfs stop "$PWD/view"
 ```
 
 Help reads the tool description without calling it. The tool writes the
