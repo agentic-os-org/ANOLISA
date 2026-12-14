@@ -342,12 +342,16 @@ fn read_legacy(result: &mut AuditReadResult) -> Result<(), CoshError> {
     let Ok(active) = super::log::audit_log_path() else {
         return Ok(());
     };
+    read_legacy_from(&active, result)
+}
+
+fn read_legacy_from(active: &Path, result: &mut AuditReadResult) -> Result<(), CoshError> {
     let mut files = Vec::new();
-    if std::fs::symlink_metadata(&active)
+    if std::fs::symlink_metadata(active)
         .map(|m| m.file_type().is_file())
         .unwrap_or(false)
     {
-        files.push(active.clone());
+        files.push(active.to_path_buf());
     }
     if let (Some(directory), Some(stem)) = (active.parent(), active.file_name()) {
         if let Ok(entries) = std::fs::read_dir(directory) {
@@ -377,7 +381,13 @@ fn read_legacy(result: &mut AuditReadResult) -> Result<(), CoshError> {
 
 fn read_legacy_file(path: &Path, result: &mut AuditReadResult) -> Result<(), CoshError> {
     let name = safe_basename(path);
-    let file = open_private_read(path)?;
+    let file = match open_private_read(path) {
+        Ok(file) => file,
+        Err(_) => {
+            push_diagnostic(result, AuditDiagnosticKind::ReadError, &name, None);
+            return Ok(());
+        }
+    };
     let metadata = file
         .metadata()
         .map_err(|error| reader_io_error("inspect legacy", path, error))?;
@@ -700,5 +710,50 @@ mod tests {
             result.diagnostics[0].kind,
             AuditDiagnosticKind::InvalidRecord
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_reader_skips_symlinks_and_diagnoses_world_readable_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let line = format!("{}\n", serde_json::to_string(&legacy_entry()).unwrap());
+
+        // 1. Symlink pointing to a valid 0600 file must be skipped without projecting events.
+        let target = dir.path().join("target-0600.log");
+        std::fs::write(&target, &line).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let symlink_log = dir.path().join("symlink.log");
+        symlink(&target, &symlink_log).unwrap();
+
+        let mut sym_result = AuditReadResult::default();
+        read_legacy_from(&symlink_log, &mut sym_result).unwrap();
+        assert!(sym_result.events.is_empty());
+        assert_eq!(sym_result.legacy_files, 0);
+
+        // 2. A world-readable (0644) legacy file must record a ReadError diagnostic
+        //    instead of aborting the read or projecting events.
+        let loose_log = dir.path().join("loose.log");
+        std::fs::write(&loose_log, &line).unwrap();
+        std::fs::set_permissions(&loose_log, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut loose_result = AuditReadResult::default();
+        read_legacy_from(&loose_log, &mut loose_result).unwrap();
+        assert!(loose_result.events.is_empty());
+        assert!(
+            loose_result
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == AuditDiagnosticKind::ReadError),
+            "expected ReadError diagnostic for 0644 legacy file, got: {:?}",
+            loose_result.diagnostics
+        );
+
+        // 3. A valid private (0600) legacy file still projects its event.
+        let mut valid_result = AuditReadResult::default();
+        read_legacy_from(&target, &mut valid_result).unwrap();
+        assert_eq!(valid_result.events.len(), 1);
+        assert!(valid_result.diagnostics.is_empty());
     }
 }

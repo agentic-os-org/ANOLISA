@@ -36,20 +36,26 @@ const MAX_RETAINED: usize = 7;
 /// Fails closed instead of falling back to a predictable world-writable `/tmp`
 /// path when none of these environment variables are set.
 pub fn audit_log_path() -> Result<PathBuf, CoshError> {
-    if let Ok(p) = std::env::var("COSH_AUDIT_LOG") {
-        if !p.is_empty() {
-            return Ok(PathBuf::from(p));
-        }
+    resolve_audit_log_path(
+        std::env::var_os("COSH_AUDIT_LOG").as_deref(),
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn resolve_audit_log_path(
+    explicit: Option<&std::ffi::OsStr>,
+    xdg_state_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, CoshError> {
+    if let Some(p) = explicit.filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(p));
     }
-    if let Ok(state) = std::env::var("XDG_STATE_HOME") {
-        if !state.is_empty() {
-            return Ok(PathBuf::from(state).join("cosh/audit.log"));
-        }
+    if let Some(state) = xdg_state_home.filter(|s| !s.is_empty()) {
+        return Ok(PathBuf::from(state).join("cosh/audit.log"));
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        if !home.is_empty() {
-            return Ok(PathBuf::from(home).join(".local/state/cosh/audit.log"));
-        }
+    if let Some(home) = home.filter(|h| !h.is_empty()) {
+        return Ok(PathBuf::from(home).join(".local/state/cosh/audit.log"));
     }
     Err(CoshError::new(
         ErrorCode::AuditLogError,
@@ -343,5 +349,103 @@ mod tests {
         std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(write_entry_to(&loose, &sample_entry(1)).is_err());
         assert!(read_entries(&loose).is_err());
+    }
+
+    #[test]
+    fn audit_log_path_fails_closed_when_env_unset_or_empty() {
+        use std::ffi::OsStr;
+
+        let err_unset = resolve_audit_log_path(None, None, None).unwrap_err();
+        assert_eq!(err_unset.code, ErrorCode::AuditLogError);
+
+        let err_empty = resolve_audit_log_path(
+            Some(OsStr::new("")),
+            Some(OsStr::new("")),
+            Some(OsStr::new("")),
+        )
+        .unwrap_err();
+        assert_eq!(err_empty.code, ErrorCode::AuditLogError);
+
+        assert_eq!(
+            resolve_audit_log_path(None, None, Some(OsStr::new("/home/alice"))).unwrap(),
+            PathBuf::from("/home/alice/.local/state/cosh/audit.log")
+        );
+        assert_eq!(
+            resolve_audit_log_path(
+                None,
+                Some(OsStr::new("/var/state")),
+                Some(OsStr::new("/home/alice")),
+            )
+            .unwrap(),
+            PathBuf::from("/var/state/cosh/audit.log")
+        );
+        assert_eq!(
+            resolve_audit_log_path(
+                Some(OsStr::new("/custom/audit.log")),
+                Some(OsStr::new("/var/state")),
+                Some(OsStr::new("/home/alice")),
+            )
+            .unwrap(),
+            PathBuf::from("/custom/audit.log")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_nofollow_rotate_and_cleanup_reject_symlinks_even_with_0600_target() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("private-target.log");
+        write_entry_to(&target, &sample_entry(1)).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let link = dir.path().join("symlink-audit.log");
+        symlink(&target, &link).unwrap();
+
+        // Target is owned and 0600, so `read_entries` can only reject `link`
+        // via `O_NOFOLLOW` (not via the mode check).
+        assert!(read_entries(&link).is_err());
+
+        // `rotate_if_needed` must explicitly refuse non-regular paths.
+        let rotate_err = rotate_if_needed(&link).unwrap_err();
+        assert_eq!(rotate_err.code, ErrorCode::AuditLogError);
+        assert!(
+            rotate_err.message.contains("non-regular"),
+            "unexpected rotate error: {}",
+            rotate_err.message
+        );
+
+        // `cleanup_old_rotations` must skip symlink entries even when they sort
+        // oldest, while still pruning excess regular rotated files.
+        let active = dir.path().join("audit.log");
+        std::fs::write(&active, b"").unwrap();
+        let oldest_symlink = dir.path().join("audit.log.00000000-000000");
+        symlink(&target, &oldest_symlink).unwrap();
+        for idx in 1..=(MAX_RETAINED + 2) {
+            let rotated = dir
+                .path()
+                .join(format!("audit.log.20260101-0000{:02}", idx));
+            std::fs::write(&rotated, b"rotated\n").unwrap();
+        }
+
+        cleanup_old_rotations(&active);
+
+        assert!(
+            std::fs::symlink_metadata(&oldest_symlink).is_ok(),
+            "cleanup_old_rotations must not unlink symlinked rotation entries"
+        );
+        assert!(
+            !dir.path().join("audit.log.20260101-000001").exists(),
+            "oldest regular rotation should be pruned"
+        );
+        assert!(
+            !dir.path().join("audit.log.20260101-000002").exists(),
+            "second oldest regular rotation should be pruned"
+        );
+        assert!(
+            dir.path().join("audit.log.20260101-000003").exists(),
+            "retained regular rotation should remain"
+        );
     }
 }
