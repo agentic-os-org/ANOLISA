@@ -475,12 +475,12 @@ def _extract_anchors_and_aliases(entries):
     anchors = set()
     aliases = set()
     unquoted_chunks = []
-    block_scalar_lines = []
+    complex_block_scalar_lines = []
     block_scalar_parent_indent = -1
     block_scalar_content_indent = None
+    block_scalar_is_complex = False
     pending_block_parent_indent = None
     has_tab_indent = False
-    has_complex_block_scalar = False
     flow_stack = []
     quote = ""
     expect_token = True
@@ -501,30 +501,37 @@ def _extract_anchors_and_aliases(entries):
         indent = lead_len
 
         if pre_block_scalar:
-            block_scalar_lines.append(body)
+            if pre_block_scalar == "complex":
+                complex_block_scalar_lines.append(body)
             continue
 
         if block_scalar_parent_indent >= 0:
             if DOC_MARKER_RE.match(body):
                 block_scalar_parent_indent = -1
                 block_scalar_content_indent = None
+                block_scalar_is_complex = False
                 pending_block_parent_indent = None
             elif is_blank:
-                block_scalar_lines.append(body)
+                if block_scalar_is_complex:
+                    complex_block_scalar_lines.append(body)
                 continue
             elif block_scalar_content_indent is None:
                 if indent > block_scalar_parent_indent:
                     block_scalar_content_indent = indent
-                    block_scalar_lines.append(body)
+                    if block_scalar_is_complex:
+                        complex_block_scalar_lines.append(body)
                     continue
                 block_scalar_parent_indent = -1
                 block_scalar_content_indent = None
+                block_scalar_is_complex = False
             else:
                 if indent >= block_scalar_content_indent:
-                    block_scalar_lines.append(body)
+                    if block_scalar_is_complex:
+                        complex_block_scalar_lines.append(body)
                     continue
                 block_scalar_parent_indent = -1
                 block_scalar_content_indent = None
+                block_scalar_is_complex = False
 
         if not quote and not flow_stack:
             if is_blank or stripped.startswith("#"):
@@ -673,13 +680,12 @@ def _extract_anchors_and_aliases(entries):
                             if explicit_indent is not None
                             else None
                         )
-                        if (
+                        block_scalar_is_complex = (
                             seen_seq_or_explicit
                             or is_standalone
                             or (not seen_mapping_colon)
                             or explicit_indent is not None
-                        ):
-                            has_complex_block_scalar = True
+                        )
                         entered_block_scalar = True
                         pending_block_parent_indent = None
                         break
@@ -752,8 +758,7 @@ def _extract_anchors_and_aliases(entries):
         "unquoted": "\n".join(unquoted_chunks),
         "scan_clean": (not quote) and (not flow_stack),
         "has_tab_indent": has_tab_indent,
-        "has_complex_block_scalar": has_complex_block_scalar,
-        "block_scalar_lines": block_scalar_lines,
+        "complex_block_scalar_lines": complex_block_scalar_lines,
     }
 
 
@@ -938,7 +943,7 @@ def _clean_config_text(original):
     skip_block_scalar_parent_indent = -1
     skip_block_scalar_content_indent = None
     skip_block_scalar_is_top = False
-    removed_has_complex_block_scalar = False
+    skip_block_scalar_is_complex = False
     skip_trivia = []  # list of (line_idx, line)
 
     enabled_indent = -1
@@ -989,12 +994,12 @@ def _clean_config_text(original):
 
     def emit_kept(line_idx, line_text):
         out.append(line_text)
-        kept_entries.append((line_text, False))
+        kept_entries.append((line_text, None))
         if line_idx >= 0:
             kept_line_nums.add(line_idx)
 
-    def record_removed(line_idx, line_text, is_block_scalar=False):
-        removed_entries.append((line_text, is_block_scalar))
+    def record_removed(line_idx, line_text, block_scalar_kind=None):
+        removed_entries.append((line_text, block_scalar_kind))
         if line_idx >= 0:
             removed_line_nums.add(line_idx)
 
@@ -1053,7 +1058,7 @@ def _clean_config_text(original):
     def start_ws_ckpt_value(val_text, parent_indent, is_top, is_complex_ctx=False):
         nonlocal skip_kind, skip_flow_stack, skip_quote, skip_flow_expect_token
         nonlocal skip_block_scalar_parent_indent, skip_block_scalar_content_indent
-        nonlocal skip_block_scalar_is_top, removed_has_complex_block_scalar
+        nonlocal skip_block_scalar_is_top, skip_block_scalar_is_complex
         _, rem = _strip_node_properties(val_text)
         if rem == "" or rem.startswith("#"):
             if is_top:
@@ -1069,8 +1074,7 @@ def _clean_config_text(original):
                 else None
             )
             skip_block_scalar_is_top = is_top
-            if is_complex_ctx or explicit_indent is not None:
-                removed_has_complex_block_scalar = True
+            skip_block_scalar_is_complex = is_complex_ctx or (explicit_indent is not None)
             return
         if rem[0] in ("{", "["):
             status, fstack, fquote, fexpect = _scan_flow_fragment(rem, [], "", True)
@@ -1119,7 +1123,7 @@ def _clean_config_text(original):
         nonlocal mode, skip_indent, skip_kind, skip_block_seen_content
         nonlocal skip_flow_stack, skip_quote, skip_flow_expect_token
         nonlocal skip_block_scalar_parent_indent, skip_block_scalar_content_indent
-        nonlocal skip_block_scalar_is_top, skip_trivia
+        nonlocal skip_block_scalar_is_top, skip_block_scalar_is_complex, skip_trivia
         if skip_kind in ("top_flow", "nested_flow"):
             raise CleanupError(
                 "unterminated multi-line flow collection in plugins.ws-ckpt; "
@@ -1142,6 +1146,7 @@ def _clean_config_text(original):
         skip_block_scalar_parent_indent = -1
         skip_block_scalar_content_indent = None
         skip_block_scalar_is_top = False
+        skip_block_scalar_is_complex = False
         mode = "normal"
 
     def flush_enabled():
@@ -1195,7 +1200,7 @@ def _clean_config_text(original):
         if plugins_removed_any and not plugins_has_kept_content and plugins_header_idx >= 0:
             replaced = _replace_mapping_header_value(out[plugins_header_idx], "{}")
             out[plugins_header_idx] = replaced
-            kept_entries[plugins_header_idx] = (replaced, False)
+            kept_entries[plugins_header_idx] = (replaced, None)
         in_plugins = False
         plugins_indent = -1
         plugins_header_idx = -1
@@ -1222,14 +1227,14 @@ def _clean_config_text(original):
                     "cannot safely identify multi-line flow boundary in plugins.ws-ckpt; "
                     "original file was left unchanged."
                 )
-            record_removed(line_idx, line, is_block_scalar=False)
+            record_removed(line_idx, line)
             if status == "closed":
                 skip_kind = "closed_scalar_or_flow" if skip_kind == "top_flow" else "block"
             continue
 
         if in_plugins and mode == "skip_ws_ckpt" and skip_kind in ("top_quote", "nested_quote"):
             q_status, end_i = _scan_quoted_scalar(body, skip_quote, 0)
-            record_removed(line_idx, line, is_block_scalar=False)
+            record_removed(line_idx, line)
             if q_status == "closed":
                 if not _is_valid_trailing_after_node(body[end_i:]):
                     raise CleanupError(
@@ -1241,31 +1246,35 @@ def _clean_config_text(original):
             continue
 
         if in_plugins and mode == "skip_ws_ckpt" and skip_kind == "block_scalar":
+            bs_kind = "complex" if skip_block_scalar_is_complex else "ordinary"
             if DOC_MARKER_RE.match(body):
                 skip_block_scalar_parent_indent = -1
                 skip_block_scalar_content_indent = None
                 skip_kind = "closed_scalar_or_flow" if skip_block_scalar_is_top else "block"
                 skip_block_scalar_is_top = False
+                skip_block_scalar_is_complex = False
             elif is_blank:
-                record_removed(line_idx, line, is_block_scalar=True)
+                record_removed(line_idx, line, block_scalar_kind=bs_kind)
                 continue
             elif skip_block_scalar_content_indent is None:
                 if indent > skip_block_scalar_parent_indent:
                     skip_block_scalar_content_indent = indent
-                    record_removed(line_idx, line, is_block_scalar=True)
+                    record_removed(line_idx, line, block_scalar_kind=bs_kind)
                     continue
                 skip_block_scalar_parent_indent = -1
                 skip_block_scalar_content_indent = None
                 skip_kind = "closed_scalar_or_flow" if skip_block_scalar_is_top else "block"
                 skip_block_scalar_is_top = False
+                skip_block_scalar_is_complex = False
             else:
                 if indent >= skip_block_scalar_content_indent:
-                    record_removed(line_idx, line, is_block_scalar=True)
+                    record_removed(line_idx, line, block_scalar_kind=bs_kind)
                     continue
                 skip_block_scalar_parent_indent = -1
                 skip_block_scalar_content_indent = None
                 skip_kind = "closed_scalar_or_flow" if skip_block_scalar_is_top else "block"
                 skip_block_scalar_is_top = False
+                skip_block_scalar_is_complex = False
 
         if in_plugins and mode == "in_multiline_enabled_flow":
             status, unsupported_flow_stack, unsupported_quote, unsupported_expect_token = (
@@ -1345,7 +1354,7 @@ def _clean_config_text(original):
                 if is_blank or indent <= skip_indent:
                     skip_trivia.append((line_idx, line))
                 else:
-                    record_removed(line_idx, line, is_block_scalar=False)
+                    record_removed(line_idx, line)
             elif mode == "in_enabled":
                 enabled_lines.append((line_idx, line))
             elif mode == "in_unsupported_enabled":
@@ -1379,9 +1388,9 @@ def _clean_config_text(original):
                     if tline.strip():
                         kept_trivia.append((tidx, tline))
                     else:
-                        record_removed(tidx, tline, is_block_scalar=False)
+                        record_removed(tidx, tline)
                 skip_trivia = kept_trivia
-                record_removed(line_idx, line, is_block_scalar=False)
+                record_removed(line_idx, line)
                 if skip_kind == "block":
                     val_text, is_top_val, bs_parent_indent = _extract_block_line_value(
                         body, indent
@@ -1412,7 +1421,7 @@ def _clean_config_text(original):
                 if ENABLED_ITEM_RE.match(body):
                     enabled_removed_any = True
                     plugins_removed_any = True
-                    record_removed(line_idx, line, is_block_scalar=False)
+                    record_removed(line_idx, line)
                 elif ENABLED_DECORATED_WS_CKPT_RE.match(body):
                     raise CleanupError(
                         "cannot safely remove anchored or tagged ws-ckpt entry from "
@@ -1449,9 +1458,10 @@ def _clean_config_text(original):
                 skip_block_scalar_parent_indent = -1
                 skip_block_scalar_content_indent = None
                 skip_block_scalar_is_top = False
+                skip_block_scalar_is_complex = False
                 skip_trivia = []
                 plugins_removed_any = True
-                record_removed(line_idx, line, is_block_scalar=False)
+                record_removed(line_idx, line)
                 rest_w = wm.group(2) or ""
                 start_ws_ckpt_value(rest_w, indent, is_top=True)
                 continue
@@ -1565,8 +1575,8 @@ def _clean_config_text(original):
         removed_anchors = set(removed_info["anchors"])
         if not has_pyyaml:
             removed_anchors |= set(CONSERVATIVE_ANCHOR_RE.findall(removed_info["unquoted"]))
-            if removed_has_complex_block_scalar or removed_info["has_complex_block_scalar"]:
-                removed_bs_text = "\n".join(removed_info["block_scalar_lines"])
+            if removed_info["complex_block_scalar_lines"]:
+                removed_bs_text = "\n".join(removed_info["complex_block_scalar_lines"])
                 removed_anchors |= set(CONSERVATIVE_ANCHOR_RE.findall(removed_bs_text))
         if removed_anchors:
             kept_info = _extract_anchors_and_aliases(kept_entries)
@@ -1584,8 +1594,8 @@ def _clean_config_text(original):
                 )
             if not has_pyyaml:
                 kept_bs_conflicts = set()
-                if kept_info["has_complex_block_scalar"] and kept_info["block_scalar_lines"]:
-                    kept_bs_text = "\n".join(kept_info["block_scalar_lines"])
+                if kept_info["complex_block_scalar_lines"]:
+                    kept_bs_text = "\n".join(kept_info["complex_block_scalar_lines"])
                     kept_bs_conflicts = (
                         set(CONSERVATIVE_ALIAS_RE.findall(kept_bs_text)) & removed_anchors
                     )
