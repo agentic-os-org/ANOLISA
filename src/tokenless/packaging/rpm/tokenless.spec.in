@@ -339,16 +339,14 @@ if [ $1 -eq 0 ]; then
     fi
 
     # --- Qwen Code plugin cleanup ---
+    # A remaining registration can contain user data. Respect the adapter's
+    # decision to keep it when the CLI is unavailable or cleanup fails.
     QWENCODE_SCRIPT="%{_adapterdir_tokenless}/qwencode/scripts/uninstall.sh"
     if [ -x "$QWENCODE_SCRIPT" ]; then
-        bash "$QWENCODE_SCRIPT" || true
-    fi
-    # Clean up extension cache directory (residual linked extension).
-    for cache_dir in "$HOME/.qwen/extensions/tokenless"; do
-        if [ -d "$cache_dir" ]; then
-            rm -rf "$cache_dir" || true
+        if ! bash "$QWENCODE_SCRIPT"; then
+            echo "WARN: Qwen Code cleanup incomplete. Back up local files, then run: qwen extensions uninstall tokenless" >&2
         fi
-    done
+    fi
 
     # --- OpenClaw plugin cleanup ---
     PLUGIN_DIR="$HOME/.openclaw/extensions/tokenless"
