@@ -20,6 +20,7 @@ use ws_ckpt_common::{
 
 use std::cell::RefCell;
 
+mod checkpoint;
 mod rollback;
 
 /// Backend-usage advisory threshold (percent); CLI-side since daemon returns raw bytes.
@@ -170,6 +171,22 @@ enum Commands {
         /// Additional metadata as JSON string
         #[arg(long)]
         metadata: Option<String>,
+
+        /// Use a registered workspace and an exact generation. Read the operation from stdin
+        #[arg(long, requires = "json", conflicts_with_all = ["snapshot", "legacy_id", "message", "metadata"])]
+        guarded: bool,
+
+        /// Return a single versioned JSON result for a guarded operation
+        #[arg(long, requires = "guarded")]
+        json: bool,
+
+        /// Read the live generation for an exact registered path without creating a snapshot
+        #[arg(long, requires = "guarded", conflicts_with = "result")]
+        check: bool,
+
+        /// Look up a guarded operation by workspace ID and the original stdin JSON
+        #[arg(long, requires = "guarded")]
+        result: bool,
     },
 
     /// Rollback workspace to a specific snapshot
@@ -360,6 +377,7 @@ enum PluginRuntime {
 async fn main() {
     let cli = Cli::parse();
     let is_daemon = matches!(cli.command, Commands::Daemon { .. });
+    let checkpoint_json = matches!(cli.command, Commands::Checkpoint { guarded: true, .. });
     let rollback_json = matches!(cli.command, Commands::Rollback { json: true, .. });
     let start = std::time::Instant::now();
 
@@ -373,7 +391,9 @@ async fn main() {
                         map.insert("elapsed_secs".to_string(), serde_json::json!(elapsed));
                     }
                     println!("{}", serde_json::to_string_pretty(&data).unwrap());
-                    if rollback_json && !rollback::succeeded(&data) {
+                    if (rollback_json && !rollback::succeeded(&data))
+                        || (checkpoint_json && !checkpoint::succeeded(&data))
+                    {
                         process::exit(1);
                     }
                 } else {
@@ -381,7 +401,7 @@ async fn main() {
                 }
             }
             // Post-command soft advisory: best-effort, silent on failure.
-            if !rollback_json {
+            if !rollback_json && !checkpoint_json {
                 print_health_advisory_if_needed().await;
             }
         }
@@ -496,7 +516,15 @@ async fn run(cli: Cli) -> Result<()> {
             legacy_id,
             message,
             metadata,
+            guarded,
+            check,
+            result,
+            ..
         } => {
+            if guarded {
+                emit_json(checkpoint::run_json(&workspace, check, result).await);
+                return Ok(());
+            }
             let id = match (snapshot, legacy_id) {
                 (_, Some(legacy)) => {
                     eprintln!("Warning: --id/-i is deprecated, use --snapshot/-s instead");
