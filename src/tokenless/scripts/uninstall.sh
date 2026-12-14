@@ -198,6 +198,7 @@ recorded_npm_cli_is_kept() {
 # retry.
 deregister_framework_adapters() {
   local adapters_dir="$1" script framework output status failed=0
+  local sandbox market="$DEFAULT_DATA_DIR/anolisa/codex-marketplace"
   [ -d "$adapters_dir" ] || return 0
   for script in "$adapters_dir"/*/scripts/uninstall.sh; do
     [ -f "$script" ] || continue
@@ -214,13 +215,36 @@ deregister_framework_adapters() {
     # limits it to the framework registration. stdin is closed as well, so an
     # interactive prompt can neither block the run nor vanish into the captured
     # output.
-    output=$(TOKENLESS_DEREGISTER_ONLY=1 bash "$script" </dev/null 2>&1) && status=0 || status=$?
+    # Old Codex adapters recursively remove the marketplace even in
+    # deregistration-only mode. Give that cleanup an empty data root,
+    # keeping HOME and CODEX_HOME for the real registration queries.
+    sandbox=""
+    if [ "$framework" = codex ] && ! grep -Fxq '# tokenless: scoped-codex-marketplace-cleanup-v1' "$script"; then
+      if ! sandbox=$(mktemp -d "${TMPDIR:-/tmp}/tokenless-codex.XXXXXX"); then
+        warn "Cannot isolate legacy Codex cleanup. Keeping the adapter for a retry."
+        failed=$((failed + 1))
+        continue
+      fi
+      output=$(XDG_DATA_HOME="$sandbox" TOKENLESS_DEREGISTER_ONLY=1 bash "$script" </dev/null 2>&1) && status=0 || status=$?
+      rmdir "$sandbox" 2>/dev/null || warn "Check remaining Codex data in $sandbox"
+      if [ -e "$market" ] || [ -L "$market" ]; then
+        warn "Preserved local marketplace files in $market. Check links before reinstalling."
+      fi
+    else
+      output=$(TOKENLESS_DEREGISTER_ONLY=1 bash "$script" </dev/null 2>&1) && status=0 || status=$?
+    fi
     if [ "$status" -ne 0 ]; then
       failed=$((failed + 1))
-      warn "Could not deregister the ${framework} adapter (exit ${status}); remove its registration manually:"
-      warn "  bash ${script}"
+      if [ -n "$sandbox" ]; then
+        warn "Could not deregister the legacy Codex adapter (exit $status). Check Codex registrations before retrying."
+      else
+        warn "Could not deregister the ${framework} adapter (exit ${status}); remove its registration manually:"
+        warn "  bash ${script}"
+      fi
       printf '%s\n' "$output" | sed 's/^/    /' >&2 || true
     else
+      # A successful deregistration can leave local files pointing at this adapter.
+      printf '%s\n' "$output" | grep -F -e '[tokenless] WARN: Preserved local marketplace files in ' >&2 || true
       info "Deregistered the ${framework} adapter"
     fi
   done
