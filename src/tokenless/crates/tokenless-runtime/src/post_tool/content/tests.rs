@@ -810,6 +810,51 @@ fn tab_padded_one_column_gfm_table_before_fence_exits_delimited_fallback() {
 }
 
 #[test]
+fn recognizes_a_leading_python_import_block_without_promoting_prose() {
+    for header in [
+        "from typing import Any\nfrom pathlib import Path\nimport json\n",
+        "\u{feff}import io\r\nfrom os.path import join\r\n\r\nimport sys\r\n",
+        "from os.path import join as path_join\nimport json as js\nimport sys\n",
+        "import os.path as p # paths\nfrom\ttyping import  Any\nimport sys#version\n",
+    ] {
+        assert_eq!(detect(header), ContentType::SourceCode, "{header:?}");
+    }
+    for text in [
+        "from typing import Any\nimport json\n",
+        "import users\nimport data\nimport reports\n",
+        "from warehouse import all records\nimport json\nimport sys\n",
+        "from 4bad import Any\nimport json\nimport sys\n",
+        "from a..b import name\nimport re\nimport os\n",
+        "  from os import path\nimport sys\nimport json\n",
+        "from os import path as # alias\nimport sys\nimport json\n",
+        "from os import path as x.y\nimport sys\nimport json\n",
+        "from os import path as p more\nimport sys\nimport json\n",
+        "import users as csv\nimport data\nimport reports\n",
+        "# from os import path\nimport sys\nimport json\n",
+        "Notes:\nfrom typing import Any\nfrom pathlib import Path\nimport json\n",
+    ] {
+        assert_ne!(detect(text), ContentType::SourceCode, "{text:?}");
+    }
+}
+
+#[test]
+fn source_markers_in_fenced_examples_do_not_count() {
+    let declarations = "import os\nimport sys\nimport csv\nimport re\nimport json\n";
+    for (open, close) in [("```python", "```"), ("  ~~~~python", "   ~~~~~")] {
+        let quoted = format!("# Notes\n{open}\n{declarations}{close}\n");
+        assert_eq!(detect(&quoted), ContentType::PlainText);
+        let module = format!("{quoted}{declarations}");
+        assert_eq!(detect(&module), ContentType::SourceCode);
+    }
+    // A different marker, a shorter run or an indented code line cannot
+    // close the sample. An unclosed sample protects the rest of the scan.
+    for invalid in ["~~~", "```", "    ````", "```` more"] {
+        let quoted = format!("````python\n{invalid}\n{declarations}");
+        assert_eq!(detect(&quoted), ContentType::PlainText, "{invalid}");
+    }
+}
+
+#[test]
 fn detects_source_code_on_strong_signals_only() {
     assert_eq!(
         detect("#!/usr/bin/env bash\necho hi"),
