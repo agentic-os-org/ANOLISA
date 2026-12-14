@@ -37,7 +37,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--warmup-seconds", type=float, default=300.0)
     parser.add_argument("--slope-window-seconds", type=float, default=900.0)
     parser.add_argument("--max-points", type=int, default=700)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.max_points < 1:
+        parser.error("--max-points must be positive")
+    return args
 
 
 def load_run(directory: Path) -> dict[str, Any]:
