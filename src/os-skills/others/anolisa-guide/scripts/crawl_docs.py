@@ -125,7 +125,12 @@ def extract_markdown(html, url):
     # heading_style='ATX' 使用 # 标题格式
     # bullets='- 使用 - 作为无序列表
     content = markdownify.markdownify(
-        str(markdown_body), heading_style="ATX", bullets="-", strip=["script", "style"]
+        str(markdown_body),
+        heading_style="ATX",
+        bullets="-",
+        strip=["script", "style"],
+        # Alibaba Cloud guide tables often put column labels in ordinary td cells.
+        table_infer_header=True,
     )
 
     # 后处理：优化格式
