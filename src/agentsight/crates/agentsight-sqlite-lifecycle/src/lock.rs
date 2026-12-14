@@ -91,9 +91,7 @@ impl MaintenanceLock {
         }
         match file.try_lock_exclusive() {
             Ok(()) => Ok(MaintenanceLockAcquire::Acquired(Self { file })),
-            Err(source) if source.kind() == std::io::ErrorKind::WouldBlock => {
-                Ok(MaintenanceLockAcquire::Busy)
-            }
+            Err(source) if is_lock_contention(&source) => Ok(MaintenanceLockAcquire::Busy),
             Err(source) => Err(LifecycleError::MaintenanceLock {
                 operation: "acquire",
                 path: lock_path,
@@ -101,6 +99,13 @@ impl MaintenanceLock {
             }),
         }
     }
+}
+
+fn is_lock_contention(source: &std::io::Error) -> bool {
+    source.kind() == std::io::ErrorKind::WouldBlock
+        || source
+            .raw_os_error()
+            .is_some_and(|code| Some(code) == fs2::lock_contended_error().raw_os_error())
 }
 
 impl Drop for MaintenanceLock {
@@ -132,6 +137,15 @@ mod tests {
             "agentsight-maintenance-lock-{}-{nonce}.db",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn fs2_contention_error_is_classified_as_busy() {
+        // fs2 reports ERROR_LOCK_VIOLATION on Windows, whose std::io::Error
+        // kind is Uncategorized rather than WouldBlock. Use fs2's portable
+        // contention sentinel so both platform representations are covered.
+        let error = fs2::lock_contended_error();
+        assert!(is_lock_contention(&error));
     }
 
     #[test]
