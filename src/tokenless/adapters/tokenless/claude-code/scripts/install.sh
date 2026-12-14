@@ -92,8 +92,16 @@ fi
 # manifest, settings.json write error) instead of being swallowed as
 # "already registered".
 echo "[${COMPONENT}] registering marketplace '${MARKETPLACE_NAME}' from ${PLUGIN_SRC}..."
-if "$CLAUDE_BIN" plugin marketplace list 2>/dev/null \
-       | grep -qE "(^|[[:space:]])${MARKETPLACE_NAME}([[:space:]]|$)"; then
+# Capture the listing and its status before matching. Piping a long listing
+# into grep -q can raise SIGPIPE in the writer and turn a successful match
+# into a failed pipeline under pipefail; a here-string keeps the reader local.
+marketplace_registered=0
+if market_listing="$("$CLAUDE_BIN" plugin marketplace list 2>/dev/null)"; then
+    if grep -qE "(^|[[:space:]])${MARKETPLACE_NAME}([[:space:]]|$)" <<<"$market_listing"; then
+        marketplace_registered=1
+    fi
+fi
+if [ "$marketplace_registered" -eq 1 ]; then
     echo "[${COMPONENT}] marketplace '${MARKETPLACE_NAME}' already registered"
 else
     "$CLAUDE_BIN" plugin marketplace add "$PLUGIN_SRC" \
