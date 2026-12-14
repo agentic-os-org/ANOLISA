@@ -694,21 +694,22 @@ fn sibling_rec(entry: (String, String, String), category: Category) -> Recommend
     }
 }
 
-/// Whether `param`'s ledger entry records a kernel side effect: a knob a
-/// mutually exclusive twin's write disabled, so its `applied` is 0 while the
-/// twin that disabled it is still recorded. Both consumers of the pair share
-/// this predicate — persistence never re-applies such a line after its
-/// clearer's (the clearer reproduces the zeroed twin at boot), and the
-/// restore writes it AFTER its clearer (whose write would zero it again).
+/// Whether `param`'s ledger entry records a kernel side effect in the
+/// currently applied state: a knob a mutually exclusive twin's write disabled,
+/// so its `applied` is 0 while the twin that disabled it is still recorded.
+/// Applied-state consumers share this predicate — persistence never re-applies
+/// such a line after its clearer's (the clearer reproduces the zeroed twin at
+/// boot), and `rollback --list` names that clearer in `cleared_by`. Rollback
+/// write ordering uses [`restore_after_twin`] instead, because restore writes
+/// `previous` values whose orientation can differ from `applied` after
+/// repeated tuning.
 ///
 /// Both sides of the comparison are canonical. `cleared_sibling` answers in
 /// the dotted spelling, but a KEY is the raw spelling the caller used:
 /// `merge_entries` matches an existing record by the path the parameter
 /// resolves to and keeps the FIRST key, so a twin disabled by a later run
 /// stays under the slashed key an earlier import wrote. Comparing that raw key
-/// against the canonical answer would miss the pair, persist its zero line and
-/// restore it before its clearer — whose own restore then zeroes it again,
-/// losing the pristine value the record exists to bring back.
+/// against the canonical answer would miss the pair and persist its zero line.
 fn is_cleared_twin(
     entries: &BTreeMap<String, RollbackEntry>,
     param: &str,
@@ -732,13 +733,12 @@ fn is_cleared_twin(
 /// records at 0 each one looks like the other's side effect. Left there, each
 /// half is the other's cleared twin: `render_persistence` skips both lines (a
 /// ledger holding only the pair renders no sysctl file at all, which then
-/// *removes* the one on disk while the ledger still claims the entries), the
-/// listing reports each half as cleared by the other, and the restore writes
-/// each half after its "clearer". The ratio half is taken as the writer there —
-/// its own zero is a value a caller wrote, and the ratio line alone reproduces
-/// the live pair at boot, since its write zeroes the bytes half — so a zero
-/// bytes record stops being a clearer, while a bytes record that holds a real
-/// value keeps clearing the ratio half as before.
+/// *removes* the one on disk while the ledger still claims the entries), and
+/// the listing reports each half as cleared by the other. The ratio half is
+/// taken as the writer there — its own zero is a value a caller wrote, and the
+/// ratio line alone reproduces the live pair at boot, since its write zeroes
+/// the bytes half — so a zero bytes record stops being a clearer, while a bytes
+/// record that holds a real value keeps clearing the ratio half as before.
 fn cleared_twin_of<'a>(
     entries: &'a BTreeMap<String, RollbackEntry>,
     param: &str,
@@ -763,6 +763,138 @@ fn cleared_twin_of<'a>(
 /// `vm.dirty_background_bytes`, `vm.overcommit_ratio`/`vm.overcommit_kbytes`).
 fn is_ratio_half(param: &str) -> bool {
     param.ends_with("_ratio")
+}
+
+/// Whether `param` must be written AFTER its mutually exclusive twin during
+/// rollback.
+///
+/// Rollback restores each entry's pristine `previous` value rather than its
+/// latest `applied` value. Across repeated tuning runs (for example
+/// `(50, 0) -> (0, 1048576) -> (80, 0)` on `vm.overcommit_ratio` /
+/// `vm.overcommit_kbytes`), [`merge_entries`] preserves the original `previous`
+/// orientation while updating `applied` to the newest run, so the two states
+/// can point in opposite directions. Ordering rollback writes with
+/// [`is_cleared_twin`] (which inspects `applied`) then restores the originally
+/// disabled `"0"` half LAST, and the kernel handler unconditionally zeroes the
+/// just-restored active original.
+///
+/// Ordering by `previous` writes the originally disabled (`"0"`) half FIRST
+/// (even when the kernel refuses `0` with `EINVAL` on `dirty*_bytes`) and the
+/// originally active (non-zero) half LAST, so the final write both restores the
+/// active original and leaves its twin at `0`. When both recorded originals are
+/// `"0"`, the ratio half is written last (matching [`cleared_twin_of`]) so a
+/// refused `dirty*_bytes = 0` is brought back by the ratio write — paired with
+/// [`needs_changed_write_bounce`] for `vm.dirty_ratio`, whose kernel handler
+/// clears `vm.dirty_bytes` only on a changing write. Incomplete pairs (twin
+/// absent) and synthetic pairs with two non-zero originals keep deterministic
+/// `BTreeMap` order.
+fn restore_after_twin(
+    entries: &BTreeMap<String, RollbackEntry>,
+    param: &str,
+    entry: &RollbackEntry,
+) -> bool {
+    let Some(twin_canonical) = cleared_sibling(param) else {
+        return false;
+    };
+    let Some((_, twin)) = entries
+        .iter()
+        .find(|(k, _)| k.replace('/', ".") == twin_canonical)
+    else {
+        return false;
+    };
+    match (entry.previous == "0", twin.previous == "0") {
+        (false, true) => true,
+        (true, true) => is_ratio_half(&param.replace('/', ".")),
+        _ => false,
+    }
+}
+
+/// Non-zero transient value written to a changed-only ratio knob
+/// (`vm.dirty_ratio`) before restoring `"0"` when both halves of the pair
+/// recorded `previous == "0"` and the bytes twin is still live. Linux's
+/// `dirty_ratio_handler` clears `vm_dirty_bytes` only inside its
+/// `vm_dirty_ratio != old_ratio` branch while `dirty_bytes_handler` rejects
+/// `"0"` with `EINVAL` (`dirty_bytes_min = 2 * PAGE_SIZE`), so bouncing
+/// `0 -> 20 -> 0` is the only kernel-accepted path back to `(0, 0)`. Uses the
+/// kernel's default ratio (`20`) rather than `1` so an interruption between
+/// the two writes leaves a safe writeback threshold.
+const DIRTY_RATIO_CLEAR_BOUNCE: &str = "20";
+
+/// Whether restoring `param` to `entry.previous` needs a transient non-zero
+/// write first so a changed-only kernel handler clears its refused bytes twin.
+///
+/// Only triggers for a changed-only ratio half (`vm.dirty_ratio`) restoring
+/// `"0"` whose bytes twin (`vm.dirty_bytes`) also recorded `previous == "0"`,
+/// was already refused during this pass, and still reads non-zero live while
+/// the ratio half already reads `"0"` (which would otherwise make writing `"0"`
+/// a no-op).
+fn needs_changed_write_bounce(
+    entries: &BTreeMap<String, RollbackEntry>,
+    param: &str,
+    entry: &RollbackEntry,
+    ratio_path: &str,
+    refused: &[(&String, String)],
+) -> bool {
+    if entry.previous != "0" {
+        return false;
+    }
+    let canonical = param.replace('/', ".");
+    if !is_ratio_half(&canonical) || clears_twin_on_any_write(&canonical) {
+        return false;
+    }
+    let Some(twin_canonical) = cleared_sibling(&canonical) else {
+        return false;
+    };
+    let Some((twin_key, twin_entry)) = entries
+        .iter()
+        .find(|(k, _)| k.replace('/', ".") == twin_canonical)
+    else {
+        return false;
+    };
+    if twin_entry.previous != "0" {
+        return false;
+    }
+    if !refused
+        .iter()
+        .any(|(k, _)| k.replace('/', ".") == twin_canonical)
+    {
+        return false;
+    }
+    let twin_path = resolved_entry_path(twin_key, twin_entry);
+    let twin_still_live = fs::read_to_string(&twin_path).ok().is_some_and(|live| {
+        !matches!(
+            classify_readback_for_path(&twin_path, &twin_entry.previous, live.trim()),
+            ReadbackVerdict::Verified { .. }
+        )
+    });
+    if !twin_still_live {
+        return false;
+    }
+    fs::read_to_string(ratio_path).ok().is_some_and(|live| {
+        matches!(
+            classify_readback_for_path(ratio_path, &entry.previous, live.trim()),
+            ReadbackVerdict::Verified { .. }
+        )
+    })
+}
+
+/// Order rollback entries so mutually exclusive pairs restore their originally
+/// disabled (`previous == "0"`) half before their originally active half.
+///
+/// Pure so every pair orientation, both-zero tie-break, mixed slash/dot key
+/// spelling, and incomplete-pair edge case is directly unit-testable.
+fn order_restore_entries(
+    entries: &BTreeMap<String, RollbackEntry>,
+) -> Vec<(&String, &RollbackEntry)> {
+    entries
+        .iter()
+        .filter(|(param, entry)| !restore_after_twin(entries, param, entry))
+        .chain(
+            entries
+                .iter()
+                .filter(|(param, entry)| restore_after_twin(entries, param, entry)),
+        )
+        .collect()
 }
 
 /// The result of a verified write: the value now live in the kernel.
@@ -3032,22 +3164,12 @@ fn restore_entries_with(
     let mut refused: Vec<(&String, String)> = Vec::new();
     let mut failures: Vec<ApplyFailure> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
-    // A disabled twin is restored AFTER its clearer: the clearer's write
-    // zeroes the twin whenever it lands, so a twin written first would be
-    // wiped again by the clearer's own restore. That is what key order does
-    // for the dirty pairs (`vm.dirty_bytes` before `vm.dirty_ratio`), but
-    // not for the overcommit pair, where the disabled `vm.overcommit_kbytes`
-    // sorts before the `vm.overcommit_ratio` that disables it.
-    let ordered: Vec<(&String, &RollbackEntry)> = data
-        .entries
-        .iter()
-        .filter(|(param, entry)| !is_cleared_twin(&data.entries, param, entry))
-        .chain(
-            data.entries
-                .iter()
-                .filter(|(param, entry)| is_cleared_twin(&data.entries, param, entry)),
-        )
-        .collect();
+    // Order mutually exclusive pairs by their pristine `previous` values rather
+    // than `applied`: write the originally disabled (`"0"`) half first and the
+    // originally active half last, so the final write restores the active
+    // original and leaves its twin zeroed even when repeated tuning flipped the
+    // applied side back.
+    let ordered = order_restore_entries(&data.entries);
     for (param, entry) in ordered {
         // The deny-list is enforced on BOTH fields: the parameter name (what a
         // ktuner-written ledger records) and the path the restore will write,
@@ -3090,6 +3212,18 @@ fn restore_entries_with(
             continue;
         }
         if Path::new(&path).exists() {
+            if needs_changed_write_bounce(&data.entries, param, entry, &path, &refused) {
+                if let Err(e) = write_value(&path, DIRTY_RATIO_CLEAR_BOUNCE) {
+                    if !quiet {
+                        progress!("  {} {} : {}", "✗".red(), param, e);
+                    }
+                    failures.push(ApplyFailure {
+                        param: param.clone(),
+                        error: e.to_string(),
+                    });
+                    continue;
+                }
+            }
             match write_value(&path, &entry.previous) {
                 Ok(()) => {
                     // Confirm the write with the same read-back the tune path
@@ -3152,9 +3286,9 @@ fn restore_entries_with(
     // kernel zeroes the twin of a mutually exclusive pair on the clearer's
     // write (mm/page-writeback.c dirty_ratio_handler / dirty_bytes_handler,
     // mm/util.c overcommit_ratio_handler / overcommit_kbytes_handler). The
-    // order above restores a clearer before its twin, but a ledger that
-    // recorded only one side, or a knob in a chain, can still leave a
-    // diverging value. A diverging re-read is a failure so rollback never
+    // order above restores each pair's originally disabled half before its
+    // active twin, but a ledger that recorded only one side, or a knob in a
+    // chain, can still leave a diverging value. A diverging re-read is a failure so rollback never
     // reports Full (and deletes the ledger) while a recorded original is not
     // the live value. Write-only tunables (read fails) stay verified: their
     // read-back never held anything to diverge from.
@@ -7186,6 +7320,1071 @@ mod tests {
             outcome.failed(),
             outcome.skipped()
         ));
+    }
+
+    #[test]
+    fn restore_preserves_original_ratio_after_repeated_overcommit_tuning() {
+        // Repeated tuning across a mutually exclusive pair flips the applied
+        // side back while `merge_entries` preserves the pristine `previous`:
+        //   original: (ratio=50, kbytes=0)
+        //   tune #1:  set kbytes=1048576 -> kernel clears ratio to 0
+        //   tune #2:  set ratio=80       -> kernel clears kbytes to 0
+        // Rollback must order writes by `previous` (kbytes=0 first, ratio=50
+        // last), not `applied`; otherwise writing kbytes=0 last unconditionally
+        // zeroes ratio back to 0 and leaves the host at (0, 0).
+        let dir = AtomicTestDir::new("overcommit_repeated_tuning_ratio_restore");
+        let kbytes = dir.0.join("overcommit_kbytes");
+        let ratio = dir.0.join("overcommit_ratio");
+        let kbytes_path = kbytes.to_str().unwrap().to_string();
+        let ratio_path = ratio.to_str().unwrap().to_string();
+
+        // Build the cumulative ledger through `merge_entries` exactly as two
+        // consecutive tuning runs do, then point paths at the temp fixture.
+        let data = RollbackData {
+            version: 1,
+            entries: BTreeMap::new(),
+        };
+        let data = merge_entries(
+            data,
+            [
+                (
+                    "vm.overcommit_kbytes".to_string(),
+                    "0".to_string(),
+                    "1048576".to_string(),
+                    None,
+                ),
+                (
+                    "vm.overcommit_ratio".to_string(),
+                    "50".to_string(),
+                    "0".to_string(),
+                    None,
+                ),
+            ],
+        );
+        let mut data = merge_entries(
+            data,
+            [
+                (
+                    "vm.overcommit_ratio".to_string(),
+                    "0".to_string(),
+                    "80".to_string(),
+                    None,
+                ),
+                (
+                    "vm.overcommit_kbytes".to_string(),
+                    "1048576".to_string(),
+                    "0".to_string(),
+                    None,
+                ),
+            ],
+        );
+        assert_eq!(data.entries["vm.overcommit_ratio"].previous, "50");
+        assert_eq!(data.entries["vm.overcommit_ratio"].applied, "80");
+        assert_eq!(data.entries["vm.overcommit_kbytes"].previous, "0");
+        assert_eq!(data.entries["vm.overcommit_kbytes"].applied, "0");
+        data.entries.get_mut("vm.overcommit_kbytes").unwrap().path = kbytes_path.clone();
+        data.entries.get_mut("vm.overcommit_ratio").unwrap().path = ratio_path.clone();
+
+        // Live kernel state after tune #2: ratio=80, kbytes=0.
+        fs::write(&ratio, "80").unwrap();
+        fs::write(&kbytes, "0").unwrap();
+
+        let mut kernel = |path: &str, value: &str| -> std::io::Result<()> {
+            fs::write(path, value)?;
+            if path == ratio_path {
+                fs::write(&kbytes, "0")
+            } else if path == kbytes_path {
+                fs::write(&ratio, "0")
+            } else {
+                Ok(())
+            }
+        };
+
+        let outcome = restore_entries_with(&data, true, &mut kernel);
+        assert_eq!(
+            fs::read_to_string(&ratio).unwrap(),
+            "50",
+            "original active ratio must survive rollback after repeated tuning"
+        );
+        assert_eq!(
+            fs::read_to_string(&kbytes).unwrap(),
+            "0",
+            "originally disabled kbytes must remain 0"
+        );
+        assert_eq!(
+            (outcome.restored(), outcome.failed(), outcome.skipped()),
+            (2, 0, 0)
+        );
+        assert!(rollback_should_finalize(
+            outcome.failed(),
+            outcome.skipped()
+        ));
+
+        // Applied-state classification must stay untouched for persistence and
+        // `rollback --list`: after tune #2, ratio=80 is the applied clearer and
+        // kbytes=0 is its cleared twin.
+        assert_eq!(
+            cleared_twin_of(
+                &data.entries,
+                "vm.overcommit_kbytes",
+                &data.entries["vm.overcommit_kbytes"]
+            ),
+            Some("vm.overcommit_ratio")
+        );
+        assert_eq!(
+            cleared_twin_of(
+                &data.entries,
+                "vm.overcommit_ratio",
+                &data.entries["vm.overcommit_ratio"]
+            ),
+            None
+        );
+        let (sysctl, _) = render_persistence(&data.entries);
+        let sysctl = sysctl.unwrap();
+        assert!(sysctl.contains("vm.overcommit_ratio = 80"), "{sysctl}");
+        assert!(!sysctl.contains("overcommit_kbytes"), "{sysctl}");
+    }
+
+    #[test]
+    fn restore_preserves_original_kbytes_after_repeated_overcommit_tuning_and_retry() {
+        // Reverse repeated-tuning direction:
+        //   original: (ratio=0, kbytes=8589934592)
+        //   tune #1:  set ratio=80       -> kernel clears kbytes to 0
+        //   tune #2:  set kbytes=4194304 -> kernel clears ratio to 0
+        // Applied state now blames ratio as the cleared twin, so applied-state
+        // ordering would write kbytes first and ratio=0 last, wiping kbytes.
+        // Ordering by `previous` writes ratio=0 first and kbytes=8589934592
+        // last, and retrying rollback on the restored state stays idempotent.
+        let dir = AtomicTestDir::new("overcommit_repeated_tuning_kbytes_restore");
+        let kbytes = dir.0.join("overcommit_kbytes");
+        let ratio = dir.0.join("overcommit_ratio");
+        let kbytes_path = kbytes.to_str().unwrap().to_string();
+        let ratio_path = ratio.to_str().unwrap().to_string();
+
+        let data = RollbackData {
+            version: 1,
+            entries: BTreeMap::new(),
+        };
+        let data = merge_entries(
+            data,
+            [
+                (
+                    "vm.overcommit_ratio".to_string(),
+                    "0".to_string(),
+                    "80".to_string(),
+                    None,
+                ),
+                (
+                    "vm.overcommit_kbytes".to_string(),
+                    "8589934592".to_string(),
+                    "0".to_string(),
+                    None,
+                ),
+            ],
+        );
+        let mut data = merge_entries(
+            data,
+            [
+                (
+                    "vm.overcommit_kbytes".to_string(),
+                    "0".to_string(),
+                    "4194304".to_string(),
+                    None,
+                ),
+                (
+                    "vm.overcommit_ratio".to_string(),
+                    "80".to_string(),
+                    "0".to_string(),
+                    None,
+                ),
+            ],
+        );
+        data.entries.get_mut("vm.overcommit_kbytes").unwrap().path = kbytes_path.clone();
+        data.entries.get_mut("vm.overcommit_ratio").unwrap().path = ratio_path.clone();
+
+        fs::write(&ratio, "0").unwrap();
+        fs::write(&kbytes, "4194304").unwrap();
+
+        let mut kernel = |path: &str, value: &str| -> std::io::Result<()> {
+            fs::write(path, value)?;
+            if path == ratio_path {
+                fs::write(&kbytes, "0")
+            } else if path == kbytes_path {
+                fs::write(&ratio, "0")
+            } else {
+                Ok(())
+            }
+        };
+
+        for attempt in ["initial", "retry"] {
+            let outcome = restore_entries_with(&data, true, &mut kernel);
+            assert_eq!(
+                fs::read_to_string(&kbytes).unwrap(),
+                "8589934592",
+                "{attempt}: original fixed kbytes limit must survive"
+            );
+            assert_eq!(
+                fs::read_to_string(&ratio).unwrap(),
+                "0",
+                "{attempt}: originally disabled ratio must remain 0"
+            );
+            assert_eq!(
+                (outcome.restored(), outcome.failed(), outcome.skipped()),
+                (2, 0, 0),
+                "{attempt}: both halves must restore cleanly"
+            );
+            assert!(rollback_should_finalize(
+                outcome.failed(),
+                outcome.skipped()
+            ));
+        }
+    }
+
+    #[test]
+    fn restore_preserves_dirty_background_pair_with_einval_after_repeated_tuning() {
+        // `vm.dirty_background_bytes` rejects `0` with EINVAL (`SYSCTL_ONE`),
+        // and both dirty_background handlers unconditionally clear their twin
+        // on every accepted write. Verify both repeated-tuning directions.
+        for (label, orig_ratio, orig_bytes, live_ratio, live_bytes, applied_ratio, applied_bytes) in [
+            ("ratio-origin", "10", "0", "5", "0", "5", "0"),
+            (
+                "bytes-origin",
+                "0",
+                "67108864",
+                "0",
+                "134217728",
+                "0",
+                "134217728",
+            ),
+        ] {
+            let dir = AtomicTestDir::new(&format!("dirty_bg_repeated_{label}"));
+            let bytes = dir.0.join("dirty_background_bytes");
+            let ratio = dir.0.join("dirty_background_ratio");
+            let bytes_path = bytes.to_str().unwrap().to_string();
+            let ratio_path = ratio.to_str().unwrap().to_string();
+            fs::write(&ratio, live_ratio).unwrap();
+            fs::write(&bytes, live_bytes).unwrap();
+
+            let entries = BTreeMap::from([
+                (
+                    "vm.dirty_background_bytes".to_string(),
+                    RollbackEntry {
+                        previous: orig_bytes.into(),
+                        applied: applied_bytes.into(),
+                        path: bytes_path.clone(),
+                        category: None,
+                    },
+                ),
+                (
+                    "vm.dirty_background_ratio".to_string(),
+                    RollbackEntry {
+                        previous: orig_ratio.into(),
+                        applied: applied_ratio.into(),
+                        path: ratio_path.clone(),
+                        category: None,
+                    },
+                ),
+            ]);
+
+            let mut kernel = |path: &str, value: &str| -> std::io::Result<()> {
+                if path == bytes_path && value.parse::<u64>().unwrap() < 1 {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                fs::write(path, value)?;
+                if path == ratio_path {
+                    fs::write(&bytes, "0")
+                } else if path == bytes_path {
+                    fs::write(&ratio, "0")
+                } else {
+                    Ok(())
+                }
+            };
+
+            let outcome = restore_entries_with(
+                &RollbackData {
+                    version: 1,
+                    entries,
+                },
+                true,
+                &mut kernel,
+            );
+            assert_eq!(fs::read_to_string(&ratio).unwrap(), orig_ratio, "{label}");
+            assert_eq!(fs::read_to_string(&bytes).unwrap(), orig_bytes, "{label}");
+            assert_eq!(
+                (outcome.restored(), outcome.failed(), outcome.skipped()),
+                (2, 0, 0),
+                "{label}"
+            );
+            assert!(rollback_should_finalize(
+                outcome.failed(),
+                outcome.skipped()
+            ));
+        }
+    }
+
+    #[test]
+    fn order_restore_entries_handles_both_zero_mixed_spellings_and_incomplete_pairs() {
+        let mk = |previous: &str, applied: &str, path: &str| RollbackEntry {
+            previous: previous.into(),
+            applied: applied.into(),
+            path: path.into(),
+            category: None,
+        };
+
+        // 1. Both-zero originals: bytes/kbytes first, ratio last — matching
+        //    `cleared_twin_of` so a refused `dirty_background_bytes = 0` is
+        //    satisfied by the trailing `dirty_background_ratio = 0` write.
+        let both_zero = BTreeMap::from([
+            (
+                "vm.dirty_background_bytes".to_string(),
+                mk("0", "67108864", "/proc/sys/vm/dirty_background_bytes"),
+            ),
+            (
+                "vm.dirty_background_ratio".to_string(),
+                mk("0", "0", "/proc/sys/vm/dirty_background_ratio"),
+            ),
+        ]);
+        let keys: Vec<&str> = order_restore_entries(&both_zero)
+            .into_iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["vm.dirty_background_bytes", "vm.dirty_background_ratio"]
+        );
+
+        // 2. Mixed slash/dot spellings (e.g. importer recorded `vm/overcommit_kbytes`
+        //    and a later rule updated `vm.overcommit_ratio`).
+        let mixed = BTreeMap::from([
+            (
+                "vm/overcommit_kbytes".to_string(),
+                mk("8589934592", "4194304", "/proc/sys/vm/overcommit_kbytes"),
+            ),
+            (
+                "vm.overcommit_ratio".to_string(),
+                mk("0", "0", "/proc/sys/vm/overcommit_ratio"),
+            ),
+        ]);
+        let mixed_keys: Vec<&str> = order_restore_entries(&mixed)
+            .into_iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(
+            mixed_keys,
+            vec!["vm.overcommit_ratio", "vm/overcommit_kbytes"],
+            "originally disabled ratio must precede originally active slashed kbytes"
+        );
+
+        // 3. Incomplete pair (only one half in the ledger) stays in place.
+        let incomplete = BTreeMap::from([
+            (
+                "vm.overcommit_kbytes".to_string(),
+                mk("4194304", "0", "/proc/sys/vm/overcommit_kbytes"),
+            ),
+            (
+                "vm.swappiness".to_string(),
+                mk("60", "10", "/proc/sys/vm/swappiness"),
+            ),
+        ]);
+        let incomplete_keys: Vec<&str> = order_restore_entries(&incomplete)
+            .into_iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(
+            incomplete_keys,
+            vec!["vm.overcommit_kbytes", "vm.swappiness"]
+        );
+
+        // 4. Synthetic pair with both originals non-zero keeps BTreeMap order.
+        let both_nonzero = BTreeMap::from([
+            (
+                "vm.overcommit_kbytes".to_string(),
+                mk("4194304", "0", "/proc/sys/vm/overcommit_kbytes"),
+            ),
+            (
+                "vm.overcommit_ratio".to_string(),
+                mk("50", "80", "/proc/sys/vm/overcommit_ratio"),
+            ),
+        ]);
+        let both_nonzero_keys: Vec<&str> = order_restore_entries(&both_nonzero)
+            .into_iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(
+            both_nonzero_keys,
+            vec!["vm.overcommit_kbytes", "vm.overcommit_ratio"]
+        );
+
+        // 5. End-to-end both-zero originals with kernel EINVAL refusal on bytes.
+        let dir = AtomicTestDir::new("dirty_bg_both_zero_originals");
+        let bytes = dir.0.join("dirty_background_bytes");
+        let ratio = dir.0.join("dirty_background_ratio");
+        let bytes_path = bytes.to_str().unwrap().to_string();
+        let ratio_path = ratio.to_str().unwrap().to_string();
+        fs::write(&bytes, "67108864").unwrap();
+        fs::write(&ratio, "0").unwrap();
+        let entries = BTreeMap::from([
+            (
+                "vm.dirty_background_bytes".to_string(),
+                mk("0", "67108864", &bytes_path),
+            ),
+            (
+                "vm.dirty_background_ratio".to_string(),
+                mk("0", "0", &ratio_path),
+            ),
+        ]);
+        let mut bg_writes: Vec<(String, String)> = Vec::new();
+        let mut kernel = |path: &str, value: &str| -> std::io::Result<()> {
+            bg_writes.push((path.to_string(), value.to_string()));
+            if path == bytes_path && value.parse::<u64>().unwrap() < 1 {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            fs::write(path, value)?;
+            if path == ratio_path {
+                fs::write(&bytes, "0")
+            } else if path == bytes_path {
+                fs::write(&ratio, "0")
+            } else {
+                Ok(())
+            }
+        };
+        let outcome = restore_entries_with(
+            &RollbackData {
+                version: 1,
+                entries,
+            },
+            true,
+            &mut kernel,
+        );
+        assert_eq!(fs::read_to_string(&bytes).unwrap(), "0");
+        assert_eq!(fs::read_to_string(&ratio).unwrap(), "0");
+        assert_eq!(
+            (outcome.restored(), outcome.failed(), outcome.skipped()),
+            (2, 0, 0)
+        );
+        assert_eq!(
+            bg_writes,
+            vec![(bytes_path, "0".to_string()), (ratio_path, "0".to_string())],
+            "unconditional-clear background pair must not bounce"
+        );
+    }
+
+    #[test]
+    fn restore_clears_dirty_bytes_for_both_zero_repeated_tuning_sequence() {
+        // Valid repeated-tuning sequence starting from `(ratio=0, bytes=0)`:
+        //   tune #1: set `vm.dirty_ratio = 20`       -> live `(20, 0)`
+        //   tune #2: set `vm.dirty_bytes = 1048576`  -> live `(0, 1048576)`
+        // `merge_entries` preserves `previous = "0"` on both entries. At
+        // rollback time `vm.dirty_bytes = 0` is rejected with EINVAL, and a
+        // plain `vm.dirty_ratio = 0` write is a no-op under Linux's
+        // changed-only `dirty_ratio_handler` (`vm_dirty_ratio != old_ratio`).
+        // Rollback must bounce `vm.dirty_ratio` through a non-zero value
+        // before writing `"0"` to clear `vm.dirty_bytes`, and skip the bounce
+        // on a subsequent retry once `(0, 0)` is live.
+        let dir = AtomicTestDir::new("dirty_fg_both_zero_repeated");
+        let bytes = dir.0.join("dirty_bytes");
+        let ratio = dir.0.join("dirty_ratio");
+        let bytes_path = bytes.to_str().unwrap().to_string();
+        let ratio_path = ratio.to_str().unwrap().to_string();
+
+        let data = RollbackData {
+            version: 1,
+            entries: BTreeMap::new(),
+        };
+        let data = merge_entries(
+            data,
+            [(
+                "vm.dirty_ratio".to_string(),
+                "0".to_string(),
+                "20".to_string(),
+                None,
+            )],
+        );
+        let mut data = merge_entries(
+            data,
+            [
+                (
+                    "vm.dirty_bytes".to_string(),
+                    "0".to_string(),
+                    "1048576".to_string(),
+                    None,
+                ),
+                (
+                    "vm.dirty_ratio".to_string(),
+                    "20".to_string(),
+                    "0".to_string(),
+                    None,
+                ),
+            ],
+        );
+        assert_eq!(data.entries["vm.dirty_ratio"].previous, "0");
+        assert_eq!(data.entries["vm.dirty_ratio"].applied, "0");
+        assert_eq!(data.entries["vm.dirty_bytes"].previous, "0");
+        assert_eq!(data.entries["vm.dirty_bytes"].applied, "1048576");
+        data.entries.get_mut("vm.dirty_bytes").unwrap().path = bytes_path.clone();
+        data.entries.get_mut("vm.dirty_ratio").unwrap().path = ratio_path.clone();
+
+        fs::write(&ratio, "0").unwrap();
+        fs::write(&bytes, "1048576").unwrap();
+
+        // Strict changed-only handler simulation matching Linux
+        // `mm/page-writeback.c` `dirty_ratio_handler` / `dirty_bytes_handler`.
+        let run_restore = |data: &RollbackData| -> (RollbackOutcome, Vec<(String, String)>) {
+            let mut writes: Vec<(String, String)> = Vec::new();
+            let mut kernel = |path: &str, value: &str| -> std::io::Result<()> {
+                writes.push((path.to_string(), value.to_string()));
+                let parsed = value.parse::<u64>().unwrap();
+                if path == bytes_path && parsed < 2 * 4096 {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                if path == ratio_path && parsed > 100 {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                let old = fs::read_to_string(path)?;
+                fs::write(path, value)?;
+                if old.trim() != value {
+                    if path == ratio_path {
+                        fs::write(&bytes, "0")?;
+                    } else if path == bytes_path {
+                        fs::write(&ratio, "0")?;
+                    }
+                }
+                Ok(())
+            };
+            let outcome = restore_entries_with(data, true, &mut kernel);
+            (outcome, writes)
+        };
+
+        let (outcome, writes) = run_restore(&data);
+        assert_eq!(fs::read_to_string(&ratio).unwrap(), "0");
+        assert_eq!(fs::read_to_string(&bytes).unwrap(), "0");
+        assert_eq!(
+            (outcome.restored(), outcome.failed(), outcome.skipped()),
+            (2, 0, 0)
+        );
+        assert_eq!(
+            outcome
+                .restored_params
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["vm.dirty_ratio", "vm.dirty_bytes"]
+        );
+        assert!(rollback_should_finalize(
+            outcome.failed(),
+            outcome.skipped()
+        ));
+        assert_eq!(
+            writes,
+            vec![
+                (bytes_path.clone(), "0".to_string()),
+                (ratio_path.clone(), DIRTY_RATIO_CLEAR_BOUNCE.to_string()),
+                (ratio_path.clone(), "0".to_string()),
+            ]
+        );
+
+        // Retrying on the already-restored `(0, 0)` state must succeed without
+        // issuing a spurious non-zero bounce write.
+        let (retry, retry_writes) = run_restore(&data);
+        assert_eq!(fs::read_to_string(&ratio).unwrap(), "0");
+        assert_eq!(fs::read_to_string(&bytes).unwrap(), "0");
+        assert_eq!(
+            (retry.restored(), retry.failed(), retry.skipped()),
+            (2, 0, 0)
+        );
+        assert_eq!(
+            retry_writes,
+            vec![
+                (bytes_path.clone(), "0".to_string()),
+                (ratio_path.clone(), "0".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn restore_preserves_dirty_foreground_pair_across_repeated_tuning_sequences() {
+        // Exhaustively verify `vm.dirty_ratio` / `vm.dirty_bytes` across valid
+        // repeated-tuning sequences (nonzero/zero, zero/nonzero, both-zero,
+        // 3-step flip-flop, mixed slash/dot spellings, and selective rollback)
+        // under a strict changed-only kernel handler simulator.
+        for (
+            label,
+            bytes_key,
+            ratio_key,
+            orig_ratio,
+            orig_bytes,
+            live_ratio,
+            live_bytes,
+            applied_ratio,
+            applied_bytes,
+            expect_bounce,
+        ) in [
+            (
+                "ratio-origin-flipped-back",
+                "vm.dirty_bytes",
+                "vm.dirty_ratio",
+                "20",
+                "0",
+                "40",
+                "0",
+                "40",
+                "0",
+                false,
+            ),
+            (
+                "ratio-origin-ends-on-bytes",
+                "vm.dirty_bytes",
+                "vm.dirty_ratio",
+                "20",
+                "0",
+                "0",
+                "1048576",
+                "0",
+                "1048576",
+                false,
+            ),
+            (
+                "bytes-origin-flipped-back",
+                "vm.dirty_bytes",
+                "vm.dirty_ratio",
+                "0",
+                "1048576",
+                "0",
+                "2097152",
+                "0",
+                "2097152",
+                false,
+            ),
+            (
+                "bytes-origin-ends-on-ratio",
+                "vm.dirty_bytes",
+                "vm.dirty_ratio",
+                "0",
+                "1048576",
+                "20",
+                "0",
+                "20",
+                "0",
+                false,
+            ),
+            (
+                "both-zero-ends-on-ratio",
+                "vm.dirty_bytes",
+                "vm.dirty_ratio",
+                "0",
+                "0",
+                "20",
+                "0",
+                "20",
+                "0",
+                false,
+            ),
+            (
+                "both-zero-3step-ends-on-bytes",
+                "vm.dirty_bytes",
+                "vm.dirty_ratio",
+                "0",
+                "0",
+                "0",
+                "2097152",
+                "0",
+                "2097152",
+                true,
+            ),
+            (
+                "both-zero-mixed-slashed-bytes",
+                "vm/dirty_bytes",
+                "vm.dirty_ratio",
+                "0",
+                "0",
+                "0",
+                "1048576",
+                "0",
+                "1048576",
+                true,
+            ),
+            (
+                "both-zero-mixed-slashed-ratio",
+                "vm.dirty_bytes",
+                "vm/dirty_ratio",
+                "0",
+                "0",
+                "0",
+                "1048576",
+                "0",
+                "1048576",
+                true,
+            ),
+        ] {
+            let dir = AtomicTestDir::new(&format!("dirty_fg_seq_{label}"));
+            let bytes = dir.0.join("dirty_bytes");
+            let ratio = dir.0.join("dirty_ratio");
+            let bytes_path = bytes.to_str().unwrap().to_string();
+            let ratio_path = ratio.to_str().unwrap().to_string();
+            fs::write(&ratio, live_ratio).unwrap();
+            fs::write(&bytes, live_bytes).unwrap();
+
+            let entries = BTreeMap::from([
+                (
+                    bytes_key.to_string(),
+                    RollbackEntry {
+                        previous: orig_bytes.into(),
+                        applied: applied_bytes.into(),
+                        path: bytes_path.clone(),
+                        category: None,
+                    },
+                ),
+                (
+                    ratio_key.to_string(),
+                    RollbackEntry {
+                        previous: orig_ratio.into(),
+                        applied: applied_ratio.into(),
+                        path: ratio_path.clone(),
+                        category: None,
+                    },
+                ),
+            ]);
+
+            let mut bounced = false;
+            let mut kernel = |path: &str, value: &str| -> std::io::Result<()> {
+                let parsed = value.parse::<u64>().unwrap();
+                if path == bytes_path && parsed < 2 * 4096 {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                if path == ratio_path && parsed > 100 {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                if path == ratio_path && value == DIRTY_RATIO_CLEAR_BOUNCE && orig_ratio == "0" {
+                    bounced = true;
+                }
+                let old = fs::read_to_string(path)?;
+                fs::write(path, value)?;
+                if old.trim() != value {
+                    if path == ratio_path {
+                        fs::write(&bytes, "0")?;
+                    } else if path == bytes_path {
+                        fs::write(&ratio, "0")?;
+                    }
+                }
+                Ok(())
+            };
+
+            let outcome = restore_entries_with(
+                &RollbackData {
+                    version: 1,
+                    entries,
+                },
+                true,
+                &mut kernel,
+            );
+            assert_eq!(fs::read_to_string(&ratio).unwrap(), orig_ratio, "{label}");
+            assert_eq!(fs::read_to_string(&bytes).unwrap(), orig_bytes, "{label}");
+            assert_eq!(
+                (outcome.restored(), outcome.failed(), outcome.skipped()),
+                (2, 0, 0),
+                "{label}"
+            );
+            assert_eq!(bounced, expect_bounce, "{label}");
+            assert!(rollback_should_finalize(
+                outcome.failed(),
+                outcome.skipped()
+            ));
+        }
+
+        // Selective rollback on either half of a both-zero foreground dirty
+        // pair must expand both halves into one unit and restore `(0, 0)`
+        // without touching unrelated entries.
+        for selected in ["vm.dirty_bytes", "vm.dirty_ratio"] {
+            let dir = AtomicTestDir::new(&format!(
+                "dirty_fg_selective_{}",
+                selected.replace('.', "_")
+            ));
+            let bytes = dir.0.join("dirty_bytes");
+            let ratio = dir.0.join("dirty_ratio");
+            let swappiness = dir.0.join("swappiness");
+            let bytes_path = bytes.to_str().unwrap().to_string();
+            let ratio_path = ratio.to_str().unwrap().to_string();
+            let swappiness_path = swappiness.to_str().unwrap().to_string();
+            fs::write(&ratio, "0").unwrap();
+            fs::write(&bytes, "1048576").unwrap();
+            fs::write(&swappiness, "10").unwrap();
+
+            let entries = BTreeMap::from([
+                (
+                    "vm.dirty_bytes".to_string(),
+                    RollbackEntry {
+                        previous: "0".into(),
+                        applied: "1048576".into(),
+                        path: bytes_path.clone(),
+                        category: None,
+                    },
+                ),
+                (
+                    "vm.dirty_ratio".to_string(),
+                    RollbackEntry {
+                        previous: "0".into(),
+                        applied: "0".into(),
+                        path: ratio_path.clone(),
+                        category: None,
+                    },
+                ),
+                (
+                    "vm.swappiness".to_string(),
+                    RollbackEntry {
+                        previous: "60".into(),
+                        applied: "10".into(),
+                        path: swappiness_path.clone(),
+                        category: None,
+                    },
+                ),
+            ]);
+
+            let units = rollback_units(&entries, &[selected.to_string()]);
+            assert_eq!(units.len(), 1, "{selected}");
+            assert_eq!(units[0].len(), 2, "{selected}");
+
+            let mut kernel = |path: &str, value: &str| -> std::io::Result<()> {
+                let parsed = value.parse::<u64>().unwrap();
+                if path == bytes_path && parsed < 2 * 4096 {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                let old = fs::read_to_string(path)?;
+                fs::write(path, value)?;
+                if old.trim() != value && path == ratio_path {
+                    fs::write(&bytes, "0")?;
+                }
+                Ok(())
+            };
+
+            let outcome = restore_entries_with(
+                &RollbackData {
+                    version: 1,
+                    entries: units[0].clone(),
+                },
+                true,
+                &mut kernel,
+            );
+            assert_eq!(fs::read_to_string(&ratio).unwrap(), "0", "{selected}");
+            assert_eq!(fs::read_to_string(&bytes).unwrap(), "0", "{selected}");
+            assert_eq!(fs::read_to_string(&swappiness).unwrap(), "10", "{selected}");
+            assert_eq!(
+                (outcome.restored(), outcome.failed(), outcome.skipped()),
+                (2, 0, 0),
+                "{selected}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_reports_failure_when_dirty_ratio_bounce_write_fails() {
+        // Subcase 1: the transient bounce write itself fails (e.g. EACCES).
+        // Neither half may report success, and rollback must keep the ledger.
+        let dir = AtomicTestDir::new("dirty_fg_bounce_write_fails");
+        let bytes = dir.0.join("dirty_bytes");
+        let ratio = dir.0.join("dirty_ratio");
+        let bytes_path = bytes.to_str().unwrap().to_string();
+        let ratio_path = ratio.to_str().unwrap().to_string();
+        fs::write(&ratio, "0").unwrap();
+        fs::write(&bytes, "1048576").unwrap();
+
+        let data = RollbackData {
+            version: 1,
+            entries: BTreeMap::from([
+                (
+                    "vm.dirty_bytes".to_string(),
+                    RollbackEntry {
+                        previous: "0".into(),
+                        applied: "1048576".into(),
+                        path: bytes_path.clone(),
+                        category: None,
+                    },
+                ),
+                (
+                    "vm.dirty_ratio".to_string(),
+                    RollbackEntry {
+                        previous: "0".into(),
+                        applied: "0".into(),
+                        path: ratio_path.clone(),
+                        category: None,
+                    },
+                ),
+            ]),
+        };
+
+        let mut fail_bounce = |path: &str, value: &str| -> std::io::Result<()> {
+            if path == bytes_path && value == "0" {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            if path == ratio_path && value == DIRTY_RATIO_CLEAR_BOUNCE {
+                return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+            }
+            fs::write(path, value)
+        };
+        let outcome = restore_entries_with(&data, true, &mut fail_bounce);
+        assert_eq!(fs::read_to_string(&bytes).unwrap(), "1048576");
+        assert_eq!(fs::read_to_string(&ratio).unwrap(), "0");
+        assert_eq!(
+            (outcome.restored(), outcome.failed(), outcome.skipped()),
+            (0, 2, 0)
+        );
+        assert!(!rollback_should_finalize(
+            outcome.failed(),
+            outcome.skipped()
+        ));
+
+        // Subcase 2: the bounce write clears `dirty_bytes`, then restoring
+        // `dirty_ratio = 0` fails with EIO. Rollback must stay incomplete so
+        // the ledger is kept, and a retry recovers cleanly without bouncing.
+        let mut fail_after_bounce = |path: &str, value: &str| -> std::io::Result<()> {
+            if path == bytes_path && value == "0" {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            if path == ratio_path && value == "0" {
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+            let old = fs::read_to_string(path)?;
+            fs::write(path, value)?;
+            if old.trim() != value && path == ratio_path {
+                fs::write(&bytes, "0")?;
+            }
+            Ok(())
+        };
+        let partial = restore_entries_with(&data, true, &mut fail_after_bounce);
+        assert_eq!(fs::read_to_string(&bytes).unwrap(), "0");
+        assert_eq!(
+            fs::read_to_string(&ratio).unwrap(),
+            DIRTY_RATIO_CLEAR_BOUNCE
+        );
+        assert_eq!(
+            (partial.restored(), partial.failed(), partial.skipped()),
+            (1, 1, 0)
+        );
+        assert!(!rollback_should_finalize(
+            partial.failed(),
+            partial.skipped()
+        ));
+
+        let mut healthy_writes: Vec<(String, String)> = Vec::new();
+        let mut healthy = |path: &str, value: &str| -> std::io::Result<()> {
+            healthy_writes.push((path.to_string(), value.to_string()));
+            if path == bytes_path && value == "0" {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            let old = fs::read_to_string(path)?;
+            fs::write(path, value)?;
+            if old.trim() != value && path == ratio_path {
+                fs::write(&bytes, "0")?;
+            }
+            Ok(())
+        };
+        let recovered = restore_entries_with(&data, true, &mut healthy);
+        assert_eq!(fs::read_to_string(&bytes).unwrap(), "0");
+        assert_eq!(fs::read_to_string(&ratio).unwrap(), "0");
+        assert_eq!(
+            (
+                recovered.restored(),
+                recovered.failed(),
+                recovered.skipped()
+            ),
+            (2, 0, 0)
+        );
+        assert_eq!(
+            healthy_writes,
+            vec![(bytes_path, "0".to_string()), (ratio_path, "0".to_string())]
+        );
+    }
+
+    #[test]
+    fn selective_rollback_unit_preserves_original_after_repeated_tuning() {
+        // Selective rollback expands either half of a pair into a single unit
+        // via `rollback_units` and hands that subset to `restore_entries`.
+        // Verify that selecting either half (including under a slashed key)
+        // restores the repeated-tuning overcommit pair in pristine-state order
+        // without touching unrelated entries.
+        for selected in ["vm.overcommit_ratio", "vm/overcommit_kbytes"] {
+            let dir = AtomicTestDir::new(&format!(
+                "selective_overcommit_{}",
+                selected.replace(['.', '/'], "_")
+            ));
+            let kbytes = dir.0.join("overcommit_kbytes");
+            let ratio = dir.0.join("overcommit_ratio");
+            let swappiness = dir.0.join("swappiness");
+            let kbytes_path = kbytes.to_str().unwrap().to_string();
+            let ratio_path = ratio.to_str().unwrap().to_string();
+            let swappiness_path = swappiness.to_str().unwrap().to_string();
+            fs::write(&ratio, "80").unwrap();
+            fs::write(&kbytes, "0").unwrap();
+            fs::write(&swappiness, "10").unwrap();
+
+            let entries = BTreeMap::from([
+                (
+                    "vm/overcommit_kbytes".to_string(),
+                    RollbackEntry {
+                        previous: "0".into(),
+                        applied: "0".into(),
+                        path: kbytes_path.clone(),
+                        category: None,
+                    },
+                ),
+                (
+                    "vm.overcommit_ratio".to_string(),
+                    RollbackEntry {
+                        previous: "50".into(),
+                        applied: "80".into(),
+                        path: ratio_path.clone(),
+                        category: None,
+                    },
+                ),
+                (
+                    "vm.swappiness".to_string(),
+                    RollbackEntry {
+                        previous: "60".into(),
+                        applied: "10".into(),
+                        path: swappiness_path.clone(),
+                        category: None,
+                    },
+                ),
+            ]);
+
+            let units = rollback_units(&entries, &[selected.to_string()]);
+            assert_eq!(units.len(), 1, "{selected}: pair forms a single unit");
+            assert_eq!(units[0].len(), 2, "{selected}: both halves included");
+
+            let mut kernel = |path: &str, value: &str| -> std::io::Result<()> {
+                fs::write(path, value)?;
+                if path == ratio_path {
+                    fs::write(&kbytes, "0")
+                } else if path == kbytes_path {
+                    fs::write(&ratio, "0")
+                } else {
+                    Ok(())
+                }
+            };
+            let outcome = restore_entries_with(
+                &RollbackData {
+                    version: 1,
+                    entries: units[0].clone(),
+                },
+                true,
+                &mut kernel,
+            );
+            assert_eq!(fs::read_to_string(&ratio).unwrap(), "50", "{selected}");
+            assert_eq!(fs::read_to_string(&kbytes).unwrap(), "0", "{selected}");
+            assert_eq!(
+                fs::read_to_string(&swappiness).unwrap(),
+                "10",
+                "{selected}: unrelated entry must remain untouched"
+            );
+            assert_eq!(
+                (outcome.restored(), outcome.failed(), outcome.skipped()),
+                (2, 0, 0),
+                "{selected}"
+            );
+            assert!(rollback_should_finalize(
+                outcome.failed(),
+                outcome.skipped()
+            ));
+        }
     }
 
     #[test]
