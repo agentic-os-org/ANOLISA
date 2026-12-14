@@ -272,6 +272,36 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
         self.assertIsNotNone(data)
         self.assertIn("Fallback body.", data["content"])
 
+    def test_extract_markdown_uses_first_row_as_table_header(self) -> None:
+        converter = self.crawl_docs.markdownify
+        render = converter.markdownify
+        for header in (
+            '<tbody><tr><td>Flag</td><td>Meaning</td></tr>',
+            '<thead><tr><th>Flag</th><th>Meaning</th></tr></thead><tbody>',
+        ):
+            html_doc = (
+                f'<div class="markdown-body"><table>{header}'
+                '<tr><td>mode</td><td>Delivery</td></tr>'
+                '<tr><td>limit</td><td>Count</td></tr></tbody></table></div>'
+            )
+            with self.subTest(header=header), mock.patch.object(
+                converter, "markdownify", wraps=render
+            ) as convert:
+                data = self.crawl_docs.extract_markdown(html_doc, "/zh/alinux/faq")
+                # The dependency-free test stub only extracts plain text.
+                if render is _simple_markdownify:
+                    self.assertIs(convert.call_args.kwargs.get("table_infer_header"), True)
+                    continue
+                self.assertEqual(
+                    data["content"].strip().splitlines(),
+                    [
+                        "| Flag | Meaning |",
+                        "| --- | --- |",
+                        "| mode | Delivery |",
+                        "| limit | Count |",
+                    ],
+                )
+
     def test_crawl_all_docs_preserves_cached_md_on_http_error(self) -> None:
         for code, body, reason in ((502, ERROR_502_HTML, "Bad Gateway"), (404, ERROR_404_HTML, "Not Found")):
             with self.subTest(status_code=code), tempfile.TemporaryDirectory() as tmp:
