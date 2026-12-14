@@ -269,6 +269,20 @@ fn command_risk_assessment_high_risk_cases() {
 
 library_tests! {
     #[test]
+    fn noncanonical_sensitive_paths_require_approval() {
+        for command in [
+            "cat //etc/shadow",
+            "cat /etc/./shadow",
+            "cat /etc/../etc/shadow",
+            "cat //etc/sudoers",
+        ] {
+            let assessment = auto(command);
+            assert_eq!(assessment.execution, ExecutionDecision::AskUser, "{command}");
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+        }
+    }
+
+    #[test]
     fn sensitive_search_is_never_auto_allowed() {
         for command in [
             "grep password notes.txt",
