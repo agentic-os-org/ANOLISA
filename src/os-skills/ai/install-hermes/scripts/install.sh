@@ -499,10 +499,15 @@ install_node() {
     fi
 
     log_info "Extracting to ~/.hermes/node/..."
-    if [[ "$tarball_name" == *.tar.xz ]]; then
-        tar xf "$tmp_dir/$tarball_name" -C "$tmp_dir"
-    else
-        tar xzf "$tmp_dir/$tarball_name" -C "$tmp_dir"
+    local tar_flags=xf
+    if [[ "$tarball_name" != *.tar.xz ]]; then
+        tar_flags=xzf
+    fi
+    if ! tar "$tar_flags" "$tmp_dir/$tarball_name" -C "$tmp_dir"; then
+        log_warn "Extraction failed"
+        rm -rf "$tmp_dir"
+        HAS_NODE=false
+        return 0
     fi
 
     local extracted_dir
