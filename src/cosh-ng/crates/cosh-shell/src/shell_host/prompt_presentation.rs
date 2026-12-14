@@ -34,6 +34,8 @@ pub(super) struct PromptPresentation {
     selection_surface: super::raw_relay::selection_surface::SelectionSurface,
     /// Width most recently synchronized to the child PTY; zero before that.
     terminal_columns: usize,
+    /// Rows above the cursor after the last candidate draw, including early wide wraps.
+    native_candidate_echoed_extra_rows: usize,
 }
 
 impl PromptPresentation {
@@ -44,6 +46,7 @@ impl PromptPresentation {
             pending_starts: VecDeque::new(),
             selection_surface: Default::default(),
             terminal_columns: 0,
+            native_candidate_echoed_extra_rows: 0,
         }
     }
 
@@ -55,6 +58,14 @@ impl PromptPresentation {
 
     pub(super) fn terminal_columns(&self) -> usize {
         self.terminal_columns
+    }
+
+    pub(super) fn native_candidate_echoed_extra_rows(&self) -> usize {
+        self.native_candidate_echoed_extra_rows
+    }
+
+    pub(super) fn set_native_candidate_echoed_extra_rows(&mut self, extra_rows: usize) {
+        self.native_candidate_echoed_extra_rows = extra_rows;
     }
 
     #[cfg(test)]

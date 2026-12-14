@@ -1371,6 +1371,7 @@ fn wrapped_candidate_erase_clears_the_rows_above_the_cursor() {
     let mut echoed = 46usize;
     let mut prompt_presentation = PromptPresentation::new(false);
     prompt_presentation.set_terminal_columns(40);
+    prompt_presentation.set_native_candidate_echoed_extra_rows(1);
 
     assert!(parser.last_prompt_display().is_empty());
     sender
@@ -1430,6 +1431,7 @@ fn captured_prompt_width_counts_toward_the_wrapped_echo_rows() {
     let mut echoed = 35usize;
     let mut prompt_presentation = PromptPresentation::new(false);
     prompt_presentation.set_terminal_columns(40);
+    prompt_presentation.set_native_candidate_echoed_extra_rows(1);
 
     feed_shell_ready(&mut parser);
     parser.feed(b"prompt-10>").expect("feed PS1 paint");
@@ -1468,6 +1470,7 @@ fn wrapped_candidate_redraw_erases_every_echo_row() {
     let mut echoed = 35usize;
     let mut prompt_presentation = PromptPresentation::new(false);
     prompt_presentation.set_terminal_columns(40);
+    prompt_presentation.set_native_candidate_echoed_extra_rows(1);
 
     feed_shell_ready(&mut parser);
     parser.feed(b"prompt-10>").expect("feed PS1 paint");
@@ -1504,6 +1507,7 @@ fn wrapped_candidate_commit_erases_every_echo_row() {
     let mut echoed = 35usize;
     let mut prompt_presentation = PromptPresentation::new(false);
     prompt_presentation.set_terminal_columns(40);
+    prompt_presentation.set_native_candidate_echoed_extra_rows(1);
 
     feed_shell_ready(&mut parser);
     parser.feed(b"prompt-10>").expect("feed PS1 paint");
@@ -1528,6 +1532,67 @@ fn wrapped_candidate_commit_erases_every_echo_row() {
 
     assert_eq!(output, b"\r\x1b[2K\x1b[A\r\x1b[2Kprompt-10>new\r\n");
     assert_eq!(echoed, 0);
+}
+
+#[test]
+fn wide_candidate_commit_erases_early_right_margin_wrap() {
+    let mut parser = parser_for_test("candidate-wide-right-margin-erase");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    let mut echoed = 0usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+    prompt_presentation.set_terminal_columns(40);
+    let prompt = "123456789012345678901234567890123";
+    let mut old_input = b"/mode ".to_vec();
+    old_input.extend("界".as_bytes());
+    old_input.extend(b"a".repeat(39));
+
+    feed_shell_ready(&mut parser);
+    parser.feed(prompt.as_bytes()).expect("feed PS1 paint");
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateRedraw {
+            input: old_input,
+            hint: None,
+        })
+        .expect("queue wide candidate redraw");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("draw wide candidate");
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateCommit(
+            b"new".to_vec(),
+        ))
+        .expect("queue wide candidate commit");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("commit wide candidate");
+
+    let mut actual = vt100::Parser::new(5, 40, 0);
+    actual.process(prompt.as_bytes());
+    actual.process(&output);
+    let mut expected = vt100::Parser::new(5, 40, 0);
+    expected.process(prompt.as_bytes());
+    expected.process(b"new\r\n");
+    assert_eq!(actual.screen().contents(), expected.screen().contents());
+    assert_eq!(
+        actual.screen().cursor_position(),
+        expected.screen().cursor_position()
+    );
 }
 
 #[test]
