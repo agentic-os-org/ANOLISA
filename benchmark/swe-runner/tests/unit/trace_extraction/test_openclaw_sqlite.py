@@ -101,6 +101,38 @@ def _profile_store(profiles_root: Path, instance_id: str) -> Path:
     return profiles_root / instance_id / "agents" / instance_id / "agent" / "openclaw-agent.sqlite"
 
 
+@pytest.mark.parametrize("valid_store", [True, False])
+def test_read_store_usage_closes_connection_on_success_and_failure(tmp_path, monkeypatch, valid_store):
+    store = tmp_path / "openclaw-agent.sqlite"
+    if valid_store:
+        _write_store(store, turns=[], aggregate=None)
+    else:
+        connection = sqlite3.connect(store)
+        connection.close()
+
+    connect = sqlite3.connect
+    opened = []
+
+    def capture_connection(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", capture_connection)
+    try:
+        if valid_store:
+            read_store_usage(store)
+        else:
+            with pytest.raises(SqliteUsageError):
+                read_store_usage(store)
+        assert len(opened) == 1
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            opened[0].execute("SELECT 1")
+    finally:
+        for connection in opened:
+            connection.close()
+
+
 def test_read_store_usage_sums_turns_and_defines_prompt_tokens_as_input_plus_cache_read(tmp_path: Path) -> None:
     store = _write_store(
         tmp_path / "openclaw-agent.sqlite",
