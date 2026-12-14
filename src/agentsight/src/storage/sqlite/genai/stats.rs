@@ -173,6 +173,52 @@ mod latency_tests {
     }
 
     #[test]
+    fn latency_grouping_matches_nocase_filter_for_unicode_names() {
+        let path = std::env::temp_dir().join(format!(
+            "agentsight_latency_unicode_case_{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store =
+            GenAISqliteStore::new_with_path(&path, crate::config::PeriodicStoragePolicy::default())
+                .unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            for (call_id, agent, start) in [
+                ("upper", "Ägent", 100_i64),
+                ("lower", "ägent", 200_i64),
+            ] {
+                conn.execute(
+                    "INSERT INTO genai_events
+                     (event_type, status, call_id, start_timestamp_ns, end_timestamp_ns,
+                      first_output_timestamp_ns, output_tokens, is_sse, agent_name, event_json)
+                     VALUES ('llm_call', 'complete', ?1, ?2, ?3, ?4, 10, 1, ?5, '{}')",
+                    params![call_id, start, start + 30, start + 10, agent],
+                )
+                .unwrap();
+            }
+        }
+
+        // SQLite COLLATE NOCASE folds ASCII only, so the filter keeps these
+        // two spellings apart.
+        for query_name in ["Ägent", "ägent"] {
+            let summary = store
+                .get_latency_metrics(50, 250, Some(query_name))
+                .unwrap();
+            assert_eq!(summary.len(), 1, "filter for {query_name}");
+            assert_eq!(summary[0].call_count, 1, "filter for {query_name}");
+        }
+
+        // The unfiltered overview must agree with the filter: two agents,
+        // not one merged group.
+        let all = store.get_latency_metrics(50, 250, None).unwrap();
+        assert_eq!(all.len(), 2, "unicode case variants must not be merged");
+
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn streaming_call_count_uses_is_sse_when_ttft_is_missing() {
         let path = std::env::temp_dir().join(format!(
             "agentsight_streaming_count_{}.db",
@@ -580,12 +626,18 @@ impl GenAISqliteStore {
 
         // Group case-insensitively, like the filtered query (COLLATE NOCASE)
         // and every other agent-attributed view: "Qoder" and "qoder" are one
-        // agent, not two. The first name seen labels the group.
+        // agent, not two. The first name seen labels the group. Use ASCII-only
+        // folding to match SQLite's NOCASE: Unicode lowercase would merge
+        // "Ägent" and "ägent" here even though the NOCASE filter keeps them
+        // apart, so the filtered and unfiltered views would disagree.
         type AgentGroup = (Option<String>, usize, Vec<CallLatency>);
         let mut grouped: std::collections::BTreeMap<Option<String>, AgentGroup> =
             std::collections::BTreeMap::new();
         for call in calls {
-            let key = call.agent_name.as_deref().map(|name| name.to_lowercase());
+            let key = call
+                .agent_name
+                .as_deref()
+                .map(|name| name.to_ascii_lowercase());
             let group = grouped
                 .entry(key)
                 .or_insert_with(|| (call.agent_name.clone(), 0, Vec::new()));
