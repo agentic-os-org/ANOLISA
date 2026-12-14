@@ -76,18 +76,26 @@ failed `prompt_scan` event and blocking nothing. Check stderr from
 
 ### Switching the L2 backend
 
-Set `PROMPT_SCANNER_L2_MODEL` to run L2 on the Warden-Gen model instead (or use
-`--model` for a one-off override; precedence is `--model` > env var > default):
+For general prompt scanning, keep the default Qwen3Guard model. If you mainly scan code
+or shell commands, try Warden-Gen with `--model` on a single request before setting
+`PROMPT_SCANNER_L2_MODEL` for host hooks. The command-line option takes precedence.
+
+**Known limitation.** Warden-Gen can flag an authorized file write as `Safety: Unsafe`
+with `Categories: None`. In [the tests for #9273](https://github.com/agentic-os-org/ANOLISA/issues/9273#issuecomment-7698754719),
+changing only the target path of a `printf` command changed the classification. In
+`standard` and `strict` modes, an `Unsafe` result still produces `deny` even when L1
+finds nothing and the model gives no category. Both models can produce false positives.
+Test routine requests and known prompt injections before enabling blocking.
 
 ```bash
 ollama pull modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF
 
-# Option 1: environment variable (applies to every host hook)
+# Try one scan without changing the host configuration
+agent-sec-cli scan-prompt --model modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF --text "Write a marker file in the workspace."
+
+# Optional: select Warden-Gen for hooks that inherit this environment
 export PROMPT_SCANNER_L2_MODEL=modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF
 agent-sec-cli scan-prompt warmup
-
-# Option 2: --model for a single command
-agent-sec-cli scan-prompt --model modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF --text "..."
 ```
 
 Every host hook shells out to `scan-prompt`, so the variable applies to them as well. The value
@@ -99,7 +107,9 @@ and blocks nothing — that host runs without prompt scanning until the name is 
 `agent-sec-cli scan-prompt warmup` after changing the variable so the failure surfaces before a
 host loads it. An empty or unset value keeps the Qwen3Guard default.
 
-L2 runs exactly one backend at a time — no cascading, no voting.
+L2 runs one backend per scan. To return to Qwen3Guard, make sure you have pulled it,
+remove `PROMPT_SCANNER_L2_MODEL` from the host's environment, and omit `--model`.
+Run `agent-sec-cli scan-prompt warmup` in that environment and restart the host Agent.
 
 To confirm which backend a host would use, run
 `agent-sec-cli capabilities --capability prompt-scan --output json` from that
@@ -115,7 +125,7 @@ The scanner aggregates layer results into one verdict:
 |---------|---------|
 | `pass` | No threat detected |
 | `warn` | L1 rule hit, but L2 did not confirm (`standard`/`strict`); or a policy-level warning |
-| `deny` | Threat confirmed by L1 (`fast`) or L1 + L2 (`standard`/`strict`) |
+| `deny` | L2 alone can trigger `deny` in `standard`/`strict`. An L1 hit suffices in `fast` or if L2 fails. An L4 hit suffices in `multi_turn`. |
 | `error` | Scanner internal error (e.g., model load failure) |
 
 > In `fast` mode, any L1 rule hit maps directly to `deny` because the ML layer is not run.
