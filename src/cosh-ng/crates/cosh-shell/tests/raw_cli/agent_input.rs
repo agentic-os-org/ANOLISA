@@ -1452,6 +1452,40 @@ fn routing_c3_explicit_draft_bracketed_paste_newlines_do_not_submit_early() {
 }
 
 #[test]
+fn routing_c3_explicit_draft_bracketed_paste_controls_do_not_cancel() {
+    let output = run_raw_cli_with_delayed_input(
+        "fake",
+        vec![
+            (
+                "?? \u{8bf7}\u{5e2e}\u{6211}\u{5206}\u{6790}"
+                    .as_bytes()
+                    .to_vec(),
+                Duration::ZERO,
+            ),
+            (b"\x1b[13;2u".to_vec(), Duration::from_millis(50)),
+            (
+                b"\x1b[200~A\x01\x03\x05\x08\x15\x7f\x1bZB\x1b[201~".to_vec(),
+                Duration::from_millis(100),
+            ),
+            (b"\n".to_vec(), Duration::from_millis(100)),
+            (b"exit\n".to_vec(), Duration::from_millis(300)),
+        ],
+    );
+
+    assert_eq!(
+        output.matches("Received shell prompt request:").count(),
+        1,
+        "pasted controls must not cancel or submit the draft early: {output}"
+    );
+    assert!(
+        output.contains(
+            "Received shell prompt request: \u{8bf7}\u{5e2e}\u{6211}\u{5206}\u{6790} AZB"
+        ),
+        "visible pasted text must reach the agent unchanged: {output}"
+    );
+}
+
+#[test]
 fn routing_c3_wrapped_paste_split_opener_stays_shell_owned() {
     if !bash_supports_command_not_found_handler() {
         return;

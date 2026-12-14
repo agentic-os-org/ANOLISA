@@ -5,12 +5,13 @@ use crate::question::choices::toggle_question_option;
 use events::{
     approval_event_for_action, cancel_event, capture_action_set, capture_initial_selection,
     card_answer_event, empty_question_submission, is_csi_final_byte,
-    is_removed_question_answer_slash, is_removed_question_answer_slash_fragment,
-    question_choice_count, releases_capture, selected_options_answer,
+    is_removed_question_answer_slash, question_choice_count, releases_capture,
+    selected_options_answer,
 };
 // capture_bridge shares events::releases_capture with the consume loop (#1932).
 pub(in crate::raw_input) mod events;
 mod navigation;
+mod paste;
 mod prompt_draft;
 mod text;
 mod trial;
@@ -29,9 +30,8 @@ pub(super) struct CardInputState {
     pending_input: Vec<u8>,
     /// Multi-line draft state while a PromptDraft capture is active (#1721).
     draft: PromptDraftEditor,
-    /// Bracketed paste passthrough inside the draft card: newlines paste as
-    /// draft newlines instead of submitting.
-    draft_paste: bool,
+    /// Bracketed paste in progress: payload bytes are data, not keystrokes.
+    pasting: bool,
     draft_selection: Option<prompt_draft::DraftSlashSelection>,
     guide: bool,
 }
@@ -195,7 +195,7 @@ impl CardInputState {
                 }
                 _ => PromptDraftEditor::default(),
             };
-            self.draft_paste = false;
+            self.pasting = false;
             self.draft_selection = None;
         }
     }
@@ -210,7 +210,7 @@ impl CardInputState {
         self.session_marked_for_clear.clear();
         self.pending_input.clear();
         self.draft = PromptDraftEditor::default();
-        self.draft_paste = false;
+        self.pasting = false;
         self.draft_selection = None;
     }
 
@@ -261,11 +261,11 @@ impl CardInputState {
                 let rest = &input[idx..];
                 let text = matches!(capture, RawInputCapture::TextQuestion { .. });
                 let byte = rest[0];
-                if self.draft_paste && byte != 0x1b && (!text || byte.is_ascii_control()) {
+                if self.pasting && byte != 0x1b && (!text || byte.is_ascii_control()) {
                     idx += 1;
                     continue;
                 }
-                if !self.draft_paste {
+                if !self.pasting {
                     let navigation = match byte {
                         0x04 => Some(AuthNavigation::Overview),
                         b'h' if !text => Some(AuthNavigation::Home),
@@ -284,7 +284,7 @@ impl CardInputState {
                     self.pending_input.push(0x1b);
                     break;
                 }
-                if self.draft_paste && rest.starts_with(b"\x1bO") {
+                if self.pasting && rest.starts_with(b"\x1bO") {
                     if rest.len() < 3 {
                         self.pending_input.extend_from_slice(rest);
                         break;
@@ -292,9 +292,31 @@ impl CardInputState {
                     idx += 3;
                     continue;
                 }
-                if self.draft_paste && byte == 0x1b && !rest.starts_with(b"\x1b[") {
+                if self.pasting && byte == 0x1b && !rest.starts_with(b"\x1b[") {
                     idx += 1;
                     continue;
+                }
+            }
+            if self.pasting(capture) {
+                match input[idx] {
+                    0x01 | 0x03 | 0x05 | 0x08 | 0x15 | 0x7f => {
+                        idx += 1;
+                        continue;
+                    }
+                    0x09 if !matches!(capture, RawInputCapture::PromptDraft { .. }) => {
+                        idx += 1;
+                        continue;
+                    }
+                    0x1b if input.get(idx + 1).is_none() => {
+                        self.pending_input.push(0x1b);
+                        idx += 1;
+                        break;
+                    }
+                    0x1b if !paste::is_paste_closer_prefix(&input[idx..]) => {
+                        idx += 1;
+                        continue;
+                    }
+                    _ => {}
                 }
             }
             match input[idx] {
@@ -334,7 +356,7 @@ impl CardInputState {
                     idx += 1;
                 }
                 b'\r' | b'\n' => {
-                    if matches!(capture, RawInputCapture::PromptDraft { .. }) && self.draft_paste {
+                    if matches!(capture, RawInputCapture::PromptDraft { .. }) && self.pasting {
                         idx = self.draft_pasted_newline(capture, &input, idx, &mut events);
                         continue;
                     }
@@ -643,7 +665,7 @@ impl CardInputState {
         &mut self,
         capture: &RawInputCapture,
     ) -> Option<RawInputEvent> {
-        if !self.draft_paste && self.pending_input == [0x1b] {
+        if !self.pasting && self.pending_input == [0x1b] {
             Some(cancel_event(capture))
         } else {
             None
@@ -769,44 +791,6 @@ impl CardInputState {
             RawInputCapture::TrialWaiting { .. } => None,
             RawInputCapture::Evidence { id } => Some(RawInputEvent::EvidenceSend(id.clone())),
             RawInputCapture::PromptDraft { id, .. } => self.draft_submit_event(id, capture),
-        }
-    }
-
-    fn input_event(&self, capture: &RawInputCapture) -> Option<RawInputEvent> {
-        match capture {
-            RawInputCapture::Question {
-                id,
-                allow_free_text,
-                secret,
-                ..
-            } if *allow_free_text => {
-                if is_removed_question_answer_slash_fragment(&self.free_text) {
-                    return None;
-                }
-                if *secret {
-                    Some(RawInputEvent::CardSecretInput(
-                        id.clone(),
-                        self.free_text.clone(),
-                    ))
-                } else {
-                    Some(RawInputEvent::CardInput(id.clone(), self.free_text.clone()))
-                }
-            }
-            RawInputCapture::TextQuestion { id, secret, .. } => {
-                if is_removed_question_answer_slash_fragment(&self.free_text) {
-                    return None;
-                }
-                if *secret {
-                    Some(RawInputEvent::CardSecretInput(
-                        id.clone(),
-                        self.free_text.clone(),
-                    ))
-                } else {
-                    Some(RawInputEvent::CardInput(id.clone(), self.free_text.clone()))
-                }
-            }
-            RawInputCapture::PromptDraft { id, .. } => Some(self.draft_changed_event(id)),
-            _ => None,
         }
     }
 }
