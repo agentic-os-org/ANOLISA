@@ -546,32 +546,70 @@ FUSE 3、Bash、支持 `skillfs tools` 的构建，以及单独安装在 `PATH` 
 请只使用可信的插件包和服务。选定服务后，服务代码会以你的账号运行并继承环境变量，
 与 Skill 激活相互独立。启动前先检查 `mcp.json` 中的配置和服务依赖。
 
-以 `/mnt/agent/plugins/reports` 包中的 `docs` stdio 服务为例，先确认服务名，
-再启动前台挂载。
-
-```bash
-skillfs tools --help
-skillfs validate --package /mnt/agent/plugins/reports
-mkdir -p "$HOME/mcp/reports/docs"
-skillfs tools /mnt/agent/plugins/reports docs "$HOME/mcp/reports/docs" \
-  --data-dir "$HOME/.local/share/reports"
-```
-
 每个服务使用一个独立的空目录作为挂载点。每个已安装的插件包使用一个持久数据目录。
 两个目录都放在包外，路径互不包含。SkillFS 会按需创建数据目录并将其设为
 `PLUGIN_DATA`，将解析后的包路径设为 `PLUGIN_ROOT` 和默认工作目录。
 单个服务启动失败时，其他工具挂载仍可使用。
 
-在另一个终端查看可用工具。若服务提供带有 `query` 参数的 `lookup`，
-可以运行以下命令并在用完后卸载。
+#### 使用 Agentlas-OS 查找本地插件
+
+使用 [Agentlas-OS](https://github.com/agentlas-ai/Agentlas-OS/tree/914bc10a24909cef8ccf5097e4860855c218dddd)
+包读取 Skill 并查找本地插件。本例使用 [SkillFS 开发构建](https://github.com/agentic-os-org/ANOLISA/tree/ef1983d49fa28f1fb185efd5ed8c7283819383b7/src/skillfs)。
+准备 Python 3.9 或更高版本、curl、tar、sha256sum 和两个 Bash 终端。
+两个挂载点都必须允许执行文件。
+
+在第一个终端下载约 145 MiB 的归档。校验 SHA-256 后再解压。
 
 ```bash
-cd "$HOME/mcp/reports/docs/tools"
-ls
-./lookup --help
-printf '%s\n' '{"query":"quarterly report"}' | ./lookup
-cd "$HOME"
-fusermount3 -u -- "$HOME/mcp/reports/docs"
+work=$(mktemp -d "$HOME/agentlas.XXXXXXXX") && cd "$work"
+rev=914bc10a24909cef8ccf5097e4860855c218dddd
+digest=3a0fed0d8b743d19b34de49a1852b4acbe5af65255c8846f342cddcf177b3547
+mkdir source view mcp
+curl -fsSL "https://codeload.github.com/agentlas-ai/Agentlas-OS/tar.gz/$rev" -o plugin.tar.gz &&
+  printf '%s  plugin.tar.gz\n' "$digest" | sha256sum -c - &&
+  tar -xzf plugin.tar.gz --strip-components=1 -C source
+skillfs validate --package source
+```
+
+确认报告中包含 `agentlas` 和 `hephaestus-network`。挂载插件包，将
+`agentlas` 显示在扁平视图中。
+
+```bash
+cat > mount.toml <<TOML
+mountpoint = "$PWD/view"
+[[packages]]
+root = "$PWD/source"
+project = ["agentlas"]
+TOML
+skillfs mount --config mount.toml --managed
+head view/skills/agentlas/SKILL.md
+cat view/plugins/hephaestus/mcp.json
+```
+
+Skill 文件头中应有 `name: agentlas`。确认 `hephaestus-network` 运行
+`./bin/hephaestus mcp serve`。在前台启动服务，保持此终端打开。
+
+```bash
+printf 'cd %q\n' "$PWD"
+skillfs tools "$PWD/view/plugins/hephaestus" hephaestus-network "$PWD/mcp" \
+  --data-dir "$PWD/data"
+```
+
+在第二个终端执行第一个终端打印的 `cd` 命令。等到 `mcp/tools` 目录出现后，
+列出工具并在本地搜索 `hephaestus`。
+
+```bash
+ls mcp/tools
+mcp/tools/agentlas_resolve_plugins --help
+printf '%s\n' '{"need":"hephaestus","use_hub":false}' | mcp/tools/agentlas_resolve_plugins
+```
+
+仅安装此插件时，JSON 结果中 `local.count` 为 `1`，`hub.status` 为 `skipped`。
+先卸载工具，再停止插件包挂载。
+
+```bash
+fusermount3 -u -- "$PWD/mcp"
+skillfs stop "$PWD/view"
 ```
 
 查看帮助只读取工具说明，不会触发调用。工具将结果输出到 stdout，出错时返回非零退出码。
