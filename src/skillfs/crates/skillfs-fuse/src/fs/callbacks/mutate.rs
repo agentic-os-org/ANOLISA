@@ -486,6 +486,12 @@ impl SkillFs {
                         );
                     }
                 }
+                // L1 inbox manifests (`/.skillfs-inbox/<skill>/SKILL.md`) share
+                // the physical candidate directory with flat skills and are
+                // already synced on direct create/write; unlinking the backing
+                // manifest must likewise withdraw the live store entry without
+                // disturbing a same-leaf winner owned by another path.
+                self.sync_inbox_manifest_unlink(&path_type, &physical);
                 // D1.3-demo: enqueue a refresh against the owning
                 // skill so the controller can either install a fresh
                 // decision (if any state remains) or hide the entry.
@@ -1627,6 +1633,20 @@ impl SkillFs {
                                 self.store.write().remove(skill_name);
                             }
                         }
+                        // L1 inbox manifests: atomic editor saves
+                        // (`SKILL.md.tmp` -> `SKILL.md`), rename-aways
+                        // (`SKILL.md` -> `SKILL.md.bak`), and cross-candidate
+                        // manifest renames land here as `InboxPassthrough`
+                        // rather than `SkillMd`. Sync the live store identically
+                        // to direct inbox manifest writes while keeping
+                        // ownership-gated withdrawal and sentinel-only refresh
+                        // observation intact.
+                        self.sync_inbox_manifest_rename(
+                            &old_type,
+                            &old_physical,
+                            &new_type,
+                            &new_physical,
+                        );
                     }
                 }
 
@@ -2036,6 +2056,84 @@ impl SkillFs {
             == self.canonical_source_spelling(manifest_physical)
     }
 
+    /// Whether an inbox manifest at `manifest_physical` is a regular file (not
+    /// a symlink or special file), with the `ENAMETOOLONG` dirfd fallback.
+    fn inbox_manifest_is_regular(&self, manifest_physical: &Path) -> bool {
+        let meta = match std::fs::symlink_metadata(manifest_physical) {
+            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
+                self.backing_metadata(manifest_physical)
+            }
+            result => result,
+        };
+        meta.is_ok_and(|m| m.file_type().is_file())
+    }
+
+    /// Withdraw a live store entry when `unlink` deletes its backing inbox
+    /// manifest (`/.skillfs-inbox/<skill>/SKILL.md`).
+    fn sync_inbox_manifest_unlink(&self, path_type: &PathType, physical: &Path) {
+        let Some(skill_name) = inbox_manifest_skill_name(path_type) else {
+            return;
+        };
+        if self.store_entry_backs_manifest(skill_name, physical) {
+            self.store.write().remove(skill_name);
+            info!(name = %skill_name, "sync: removed inbox skill (SKILL.md deleted)");
+        } else {
+            info!(
+                name = %skill_name,
+                "sync: deleted inbox manifest does not back the store entry — \
+                 kept the retained owner"
+            );
+        }
+    }
+
+    /// Synchronize the live store after a file-level rename involving an inbox
+    /// manifest (`/.skillfs-inbox/<skill>/SKILL.md`).
+    ///
+    /// - A rename onto a regular inbox manifest enqueues a bounded
+    ///   `SyncEvent::Reparse` for the physical inbox candidate path (matching
+    ///   direct writes/creates in `write.rs`).
+    /// - A rename of a non-regular file (e.g., symlink) over a backed inbox
+    ///   manifest withdraws the stale store entry so the live store agrees
+    ///   with a fresh discovery scan.
+    /// - A rename away from a backed inbox manifest withdraws the source store
+    ///   entry only when `store_entry_backs_manifest()` confirms ownership.
+    fn sync_inbox_manifest_rename(
+        &self,
+        old_type: &PathType,
+        old_physical: &Path,
+        new_type: &PathType,
+        new_physical: &Path,
+    ) {
+        if let Some(skill_name) = inbox_manifest_skill_name(new_type) {
+            if self.inbox_manifest_is_regular(new_physical) {
+                self.send_sync(SyncEvent::Reparse {
+                    skill_name: skill_name.to_string(),
+                    source_path: self.inbox_skill_dir(skill_name).join("SKILL.md"),
+                    max_skill_size: self.max_skill_size,
+                });
+            } else if self.store_entry_backs_manifest(skill_name, new_physical) {
+                self.store.write().remove(skill_name);
+                info!(
+                    name = %skill_name,
+                    "sync: non-regular marker replaced the inbox manifest — \
+                     withdrew the store entry"
+                );
+            }
+        }
+        if let Some(skill_name) = inbox_manifest_skill_name(old_type) {
+            if self.canonical_source_spelling(old_physical)
+                != self.canonical_source_spelling(new_physical)
+                && self.store_entry_backs_manifest(skill_name, old_physical)
+            {
+                self.store.write().remove(skill_name);
+                info!(
+                    name = %skill_name,
+                    "sync: removed inbox skill (SKILL.md renamed away)"
+                );
+            }
+        }
+    }
+
     /// `EROFS` gate for the always-read-only `skill-discover` virtual
     /// namespace on the namespace-mutation callbacks, mirroring the guard
     /// `write.rs` already applies to `write`/`create`/`setattr` and
@@ -2074,6 +2172,22 @@ impl SkillFs {
             }
             _ => None,
         }
+    }
+}
+
+/// Returns the candidate skill name when `path_type` addresses an inbox
+/// skill's root `SKILL.md` manifest (`/.skillfs-inbox/<skill>/SKILL.md`).
+///
+/// Nested files such as `/.skillfs-inbox/<skill>/sub/SKILL.md` and non-manifest
+/// files such as `/.skillfs-inbox/<skill>/SKILL.md.tmp` or `.install-complete`
+/// return `None`.
+fn inbox_manifest_skill_name(path_type: &PathType) -> Option<&str> {
+    match path_type {
+        PathType::InboxPassthrough {
+            skill_name,
+            relative_path,
+        } if relative_path == Path::new("SKILL.md") => Some(skill_name.as_str()),
+        _ => None,
     }
 }
 
@@ -2611,5 +2725,179 @@ mod tests {
         let c_id = backing_object_identity(&fs, &deep.join(&leaf_c))
             .expect("identity beyond PATH_MAX for leaf c");
         assert_ne!(a_id, c_id);
+    }
+
+    #[test]
+    fn inbox_manifest_skill_name_matches_only_root_manifest() {
+        assert_eq!(
+            inbox_manifest_skill_name(&PathType::InboxPassthrough {
+                skill_name: "demo".to_string(),
+                relative_path: PathBuf::from("SKILL.md"),
+            }),
+            Some("demo")
+        );
+        for non_manifest in [
+            PathType::InboxPassthrough {
+                skill_name: "demo".to_string(),
+                relative_path: PathBuf::from("SKILL.md.tmp"),
+            },
+            PathType::InboxPassthrough {
+                skill_name: "demo".to_string(),
+                relative_path: PathBuf::from("sub/SKILL.md"),
+            },
+            PathType::InboxPassthrough {
+                skill_name: "demo".to_string(),
+                relative_path: PathBuf::from(".install-complete"),
+            },
+            PathType::InboxSkillDir {
+                skill_name: "demo".to_string(),
+            },
+            PathType::SkillMd {
+                skill_name: "demo".to_string(),
+            },
+        ] {
+            assert_eq!(
+                inbox_manifest_skill_name(&non_manifest),
+                None,
+                "{non_manifest:?} must not match as an inbox root manifest"
+            );
+        }
+    }
+
+    #[test]
+    fn sync_inbox_manifest_helpers_handle_atomic_rename_unlink_ownership_and_in_place() {
+        for in_place in [false, true] {
+            let source = tempfile::tempdir().expect("source tempdir");
+            write_skill(&source.path().join("demo"), "demo");
+            // A categorized winner (`alpha/dup`) shadows flat `dup`.
+            write_skill(&source.path().join("alpha/dup"), "dup");
+            write_skill(&source.path().join("dup"), "dup");
+
+            let mut store = SkillStore::new();
+            store.load_from_directory(source.path(), &ParseConfig::default());
+            assert_eq!(
+                store.get("dup").expect("dup loaded").source_path,
+                source.path().join("alpha/dup/SKILL.md")
+            );
+
+            let shared = Arc::new(RwLock::new(store));
+            let mountpoint = if in_place {
+                source.path().to_path_buf()
+            } else {
+                source.path().join("mount")
+            };
+            let fs = SkillFs::new(
+                mountpoint,
+                source.path().to_path_buf(),
+                shared.clone(),
+                in_place,
+            );
+            let demo_md = fs.inbox_skill_dir("demo").join("SKILL.md");
+            let demo_tmp = fs.inbox_skill_dir("demo").join("SKILL.md.tmp");
+            let demo_bak = fs.inbox_skill_dir("demo").join("SKILL.md.bak");
+            let dup_md = fs.inbox_skill_dir("dup").join("SKILL.md");
+
+            // 1. Atomic replacement onto `demo/SKILL.md` reparses updated metadata
+            //    and preserves canonical source_path even in in-place mode.
+            std::fs::write(
+                &demo_tmp,
+                "---\nname: demo\ndescription: updated via helper\n---\nnew body\n",
+            )
+            .expect("write tmp");
+            std::fs::rename(&demo_tmp, &demo_md).expect("rename over SKILL.md");
+            fs.sync_inbox_manifest_rename(
+                &PathType::InboxPassthrough {
+                    skill_name: "demo".into(),
+                    relative_path: PathBuf::from("SKILL.md.tmp"),
+                },
+                &demo_tmp,
+                &PathType::InboxPassthrough {
+                    skill_name: "demo".into(),
+                    relative_path: PathBuf::from("SKILL.md"),
+                },
+                &demo_md,
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while shared
+                .read()
+                .get("demo")
+                .is_none_or(|e| e.metadata.description != "updated via helper")
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "in_place={in_place}: sync worker did not reparse updated inbox manifest"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert_eq!(
+                shared.read().get("demo").unwrap().source_path,
+                source.path().join("demo/SKILL.md"),
+                "in_place={in_place}: reparsed entry must keep canonical source spelling"
+            );
+
+            // 2. Non-regular marker (symlink) replacing `demo/SKILL.md` withdraws
+            //    the backed entry instead of leaving stale data.
+            std::fs::write(fs.inbox_skill_dir("demo").join("target.md"), "not regular").unwrap();
+            std::os::unix::fs::symlink("target.md", &demo_tmp).unwrap();
+            std::fs::rename(&demo_tmp, &demo_md).unwrap();
+            fs.sync_inbox_manifest_rename(
+                &PathType::InboxPassthrough {
+                    skill_name: "demo".into(),
+                    relative_path: PathBuf::from("SKILL.md.tmp"),
+                },
+                &demo_tmp,
+                &PathType::InboxPassthrough {
+                    skill_name: "demo".into(),
+                    relative_path: PathBuf::from("SKILL.md"),
+                },
+                &demo_md,
+            );
+            assert!(
+                shared.read().get("demo").is_none(),
+                "in_place={in_place}: symlink replacing inbox SKILL.md must withdraw store entry"
+            );
+
+            // 3. Re-seed `demo`, then rename away -> withdraws backed entry.
+            std::fs::remove_file(&demo_md).unwrap();
+            write_skill(&source.path().join("demo"), "demo");
+            let mut reloaded = SkillStore::new();
+            reloaded.load_from_directory(source.path(), &ParseConfig::default());
+            *shared.write() = reloaded;
+            std::fs::rename(&demo_md, &demo_bak).unwrap();
+            fs.sync_inbox_manifest_rename(
+                &PathType::InboxPassthrough {
+                    skill_name: "demo".into(),
+                    relative_path: PathBuf::from("SKILL.md"),
+                },
+                &demo_md,
+                &PathType::InboxPassthrough {
+                    skill_name: "demo".into(),
+                    relative_path: PathBuf::from("SKILL.md.bak"),
+                },
+                &demo_bak,
+            );
+            assert!(
+                shared.read().get("demo").is_none(),
+                "in_place={in_place}: renaming inbox SKILL.md away must withdraw store entry"
+            );
+
+            // 4. Unlinking the losing `dup/SKILL.md` spares categorized `alpha/dup`.
+            std::fs::remove_file(&dup_md).unwrap();
+            fs.sync_inbox_manifest_unlink(
+                &PathType::InboxPassthrough {
+                    skill_name: "dup".into(),
+                    relative_path: PathBuf::from("SKILL.md"),
+                },
+                &dup_md,
+            );
+            assert_eq!(
+                shared
+                    .read()
+                    .get("dup")
+                    .expect("categorized owner must survive")
+                    .source_path,
+                source.path().join("alpha/dup/SKILL.md")
+            );
+        }
     }
 }
