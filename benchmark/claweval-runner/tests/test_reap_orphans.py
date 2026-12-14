@@ -22,7 +22,7 @@ Covers ``reap_orphan_agent_processes`` in ce_runner.infra:
 The OS-level kill calls are mocked so the test never touches real processes.
 """
 
-import os
+import signal
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -31,10 +31,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 
-def _ps_output(lines: list[str]) -> MagicMock:
+def _ps_output(lines: list[str], *, with_pgid: bool = False) -> MagicMock:
     """Build a fake subprocess.run result with a ps-style header + rows."""
     result = MagicMock()
-    result.stdout = "  PID  PPID COMMAND\n" + "\n".join(lines) + "\n"
+    result.returncode = 0
+    header = "  PID  PPID  PGID COMMAND\n" if with_pgid else "  PID  PPID COMMAND\n"
+    result.stdout = header + "\n".join(lines) + "\n"
     return result
 
 
@@ -53,8 +55,8 @@ class TestReapOrphanAgentProcesses:
         ]
         with patch("ce_runner.infra.subprocess.run",
                    return_value=_ps_output(lines)), \
-             patch("ce_runner.infra.os.getpgid", side_effect=lambda p: p), \
-             patch("ce_runner.infra.os.killpg") as mock_killpg, \
+             patch("ce_runner.infra.os.getpgid", side_effect=lambda p: p, create=True), \
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg, \
              patch("ce_runner.infra.os.getpid", return_value=99999):
             reap_orphan_agent_processes()
 
@@ -71,8 +73,8 @@ class TestReapOrphanAgentProcesses:
         ]
         with patch("ce_runner.infra.subprocess.run",
                    return_value=_ps_output(lines)), \
-             patch("ce_runner.infra.os.getpgid", side_effect=lambda p: p), \
-             patch("ce_runner.infra.os.killpg") as mock_killpg, \
+             patch("ce_runner.infra.os.getpgid", side_effect=lambda p: p, create=True), \
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg, \
              patch("ce_runner.infra.os.getpid", return_value=99999):
             reap_orphan_agent_processes(orphans_only=True)
 
@@ -86,8 +88,8 @@ class TestReapOrphanAgentProcesses:
         lines = ["12345 1 openclaw agent --session-id claweval-T001-t1"]
         with patch("ce_runner.infra.subprocess.run",
                    return_value=_ps_output(lines)), \
-             patch("ce_runner.infra.os.getpgid", side_effect=lambda p: p), \
-             patch("ce_runner.infra.os.killpg") as mock_killpg, \
+             patch("ce_runner.infra.os.getpgid", side_effect=lambda p: p, create=True), \
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg, \
              patch("ce_runner.infra.os.getpid", return_value=12345):
             reap_orphan_agent_processes()
 
@@ -108,8 +110,8 @@ class TestReapOrphanAgentProcesses:
 
         with patch("ce_runner.infra.subprocess.run",
                    return_value=_ps_output(lines)), \
-             patch("ce_runner.infra.os.getpgid", side_effect=lambda p: p), \
-             patch("ce_runner.infra.os.killpg", side_effect=_killpg) as mock_killpg, \
+             patch("ce_runner.infra.os.getpgid", side_effect=lambda p: p, create=True), \
+             patch("ce_runner.infra.os.killpg", side_effect=_killpg, create=True) as mock_killpg, \
              patch("ce_runner.infra.os.getpid", return_value=99999):
             # Should not raise
             reap_orphan_agent_processes()
@@ -119,15 +121,13 @@ class TestReapOrphanAgentProcesses:
 
     def test_uses_sigterm_on_process_group(self):
         """Reaping sends SIGTERM to the process *group*, not SIGKILL."""
-        import signal
-
         from ce_runner.infra import reap_orphan_agent_processes
 
         lines = ["100 1 openclaw agent --session-id claweval-T001-t1"]
         with patch("ce_runner.infra.subprocess.run",
                    return_value=_ps_output(lines)), \
-             patch("ce_runner.infra.os.getpgid", side_effect=lambda p: p), \
-             patch("ce_runner.infra.os.killpg") as mock_killpg, \
+             patch("ce_runner.infra.os.getpgid", side_effect=lambda p: p, create=True), \
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg, \
              patch("ce_runner.infra.os.getpid", return_value=99999):
             reap_orphan_agent_processes()
 
@@ -135,8 +135,6 @@ class TestReapOrphanAgentProcesses:
 
     def test_falls_back_to_os_kill_when_no_pgid(self):
         """When pgid cannot be resolved, fall back to os.kill on the pid."""
-        import signal
-
         from ce_runner.infra import reap_orphan_agent_processes
 
         lines = ["100 1 openclaw agent --session-id claweval-T001-t1"]
@@ -146,8 +144,8 @@ class TestReapOrphanAgentProcesses:
 
         with patch("ce_runner.infra.subprocess.run",
                    return_value=_ps_output(lines)), \
-             patch("ce_runner.infra.os.getpgid", side_effect=lambda p: p), \
-             patch("ce_runner.infra.os.killpg", side_effect=_killpg), \
+             patch("ce_runner.infra.os.getpgid", side_effect=lambda p: p, create=True), \
+             patch("ce_runner.infra.os.killpg", side_effect=_killpg, create=True), \
              patch("ce_runner.infra.os.kill") as mock_kill, \
              patch("ce_runner.infra.os.getpid", return_value=99999):
             reap_orphan_agent_processes()
@@ -160,7 +158,7 @@ class TestReapOrphanAgentProcesses:
 
         with patch("ce_runner.infra.subprocess.run",
                    side_effect=OSError("ps not found")), \
-             patch("ce_runner.infra.os.killpg") as mock_killpg:
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg:
             # Should not raise
             reap_orphan_agent_processes()
 
@@ -178,8 +176,8 @@ class TestReapOrphanAgentProcesses:
         ]
         with patch("ce_runner.infra.subprocess.run",
                    return_value=_ps_output(lines)), \
-             patch("ce_runner.infra.os.getpgid", side_effect=lambda p: p), \
-             patch("ce_runner.infra.os.killpg") as mock_killpg, \
+             patch("ce_runner.infra.os.getpgid", side_effect=lambda p: p, create=True), \
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg, \
              patch("ce_runner.infra.os.getpid", return_value=99999):
             reap_orphan_agent_processes()
 
@@ -196,8 +194,8 @@ class TestReapOrphanAgentProcesses:
         ]
         with patch("ce_runner.infra.subprocess.run",
                    return_value=_ps_output(lines)), \
-             patch("ce_runner.infra.os.getpgid", side_effect=lambda p: p), \
-             patch("ce_runner.infra.os.killpg") as mock_killpg, \
+             patch("ce_runner.infra.os.getpgid", side_effect=lambda p: p, create=True), \
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg, \
              patch("ce_runner.infra.os.getpid", return_value=99999):
             reap_orphan_agent_processes(markers=["custom-marker-"])
 
@@ -206,7 +204,6 @@ class TestReapOrphanAgentProcesses:
 
     def test_same_pgid_signals_pid_instead_of_caller_group(self):
         """A matched child in the caller's process group must not killpg the caller."""
-        import signal
         from ce_runner.infra import reap_orphan_agent_processes
 
         lines = [
@@ -215,11 +212,55 @@ class TestReapOrphanAgentProcesses:
         with patch("ce_runner.infra.subprocess.run",
                    return_value=_ps_output(lines)), \
              patch("ce_runner.infra.os.getpid", return_value=99999), \
-             patch("ce_runner.infra.os.getpgrp", return_value=88888), \
-             patch("ce_runner.infra.os.getpgid", return_value=88888), \
-             patch("ce_runner.infra.os.killpg") as mock_killpg, \
+             patch("ce_runner.infra.os.getpgrp", return_value=88888, create=True), \
+             patch("ce_runner.infra.os.getpgid", return_value=88888, create=True), \
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg, \
              patch("ce_runner.infra.os.kill") as mock_kill:
             reap_orphan_agent_processes()
 
         mock_killpg.assert_not_called()
         mock_kill.assert_called_once_with(100, signal.SIGTERM)
+
+    def test_shared_gateway_pgid_does_not_kill_gateway(self):
+        """An agent/bridge sharing PGID with openclaw gateway must only signal itself and descendants."""
+        from ce_runner.infra import reap_orphan_agent_processes
+
+        lines = [
+            "300 1 300 openclaw gateway",
+            "501 300 300 python -m ce_runner.mcp_mock_services --task-yaml /abs/a.yaml",
+            "505 501 300 python child_tool.py",
+            "600 1 300 openclaw agent --session-id claweval-T001-t1",
+        ]
+        with patch("ce_runner.infra.subprocess.run",
+                   return_value=_ps_output(lines, with_pgid=True)), \
+             patch("ce_runner.infra.os.getpid", return_value=99999), \
+             patch("ce_runner.infra.os.getpgrp", return_value=77777, create=True), \
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg, \
+             patch("ce_runner.infra.os.kill") as mock_kill:
+            reap_orphan_agent_processes()
+
+        mock_killpg.assert_not_called()
+        killed = {c.args[0] for c in mock_kill.call_args_list}
+        assert killed == {501, 505, 600}
+
+    def test_orphans_only_shared_pgid_spares_non_orphan_sibling(self):
+        """With orphans_only=True, an orphan sharing a PGID with an active sibling spares the sibling."""
+        from ce_runner.infra import reap_orphan_agent_processes
+
+        lines = [
+            "100 1 300 openclaw agent --session-id claweval-T001-t1",
+            "101 100 300 python orphan_subproc.py",
+            "400 555 300 openclaw agent --session-id claweval-T002-t2",
+            "555 1 300 openclaw gateway",
+        ]
+        with patch("ce_runner.infra.subprocess.run",
+                   return_value=_ps_output(lines, with_pgid=True)), \
+             patch("ce_runner.infra.os.getpid", return_value=99999), \
+             patch("ce_runner.infra.os.getpgrp", return_value=77777, create=True), \
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg, \
+             patch("ce_runner.infra.os.kill") as mock_kill:
+            reap_orphan_agent_processes(orphans_only=True)
+
+        mock_killpg.assert_not_called()
+        killed = {c.args[0] for c in mock_kill.call_args_list}
+        assert killed == {100, 101}
