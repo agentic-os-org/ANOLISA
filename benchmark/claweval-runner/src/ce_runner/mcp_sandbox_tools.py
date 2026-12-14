@@ -82,6 +82,8 @@ _TRANSIENT_ERRORS = (
 
 _MAX_RETRIES = 2
 _BACKOFF_SECONDS = (1, 2)
+_HTTP_TIMEOUT = 120.0
+_BASH_GRACE = 10  # seconds
 
 
 def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
@@ -96,15 +98,30 @@ def _call_container(sandbox_url: str, tool_name: str, params: dict) -> str:
     if not path:
         return json.dumps({"error": f"Unknown sandbox tool: {tool_name}"})
 
-    endpoint = f"{sandbox_url}{path}"
+    endpoint = f"{sandbox_url.rstrip('/')}{path}"
     payload = _translate_payload(tool_name, params)
+
+    # Leave time for /exec to return its structured timeout result.
+    read_timeout = _HTTP_TIMEOUT
+    if tool_name == "Bash":
+        read_timeout = max(
+            _HTTP_TIMEOUT, payload.get("timeout_seconds", 120) + _BASH_GRACE
+        )
+    timeout = httpx.Timeout(_HTTP_TIMEOUT, read=read_timeout)
 
     last_error: Exception | None = None
     for attempt in range(_MAX_RETRIES + 1):
         try:
-            with httpx.Client(timeout=120.0) as client:
+            with httpx.Client(timeout=timeout) as client:
                 resp = client.post(endpoint, json=payload)
-                body = resp.json()
+                try:
+                    body = resp.json()
+                except ValueError:
+                    return json.dumps(
+                        {
+                            "error": f"Container returned non-JSON data (HTTP {resp.status_code})"
+                        }
+                    )
                 return json.dumps(body, ensure_ascii=False, indent=2)
         except _TRANSIENT_ERRORS as e:
             last_error = e
@@ -184,8 +201,8 @@ def _align_max_frames(max_frames: int, fps: float, start_time: float,
     """Raise ``max_frames`` so sampling spreads across the requested window.
 
     Only applies when ``end_time`` is given and the requested window needs more
-    frames than ``max_frames`` to be covered at ``fps``. The result is capped at
-    ``_MAX_SAFE_FRAMES`` to prevent token blow-up.
+    frames than ``max_frames`` to be covered at ``fps``. The safety cap limits automatic
+    increases without reducing a caller-supplied budget.
     """
     if end_time is None or fps <= 0:
         return max_frames
@@ -193,9 +210,7 @@ def _align_max_frames(max_frames: int, fps: float, start_time: float,
     if span <= 0:
         return max_frames
     needed = math.ceil(span * fps)
-    if needed <= max_frames:
-        return max_frames
-    return min(needed, _MAX_SAFE_FRAMES)
+    return max(max_frames, min(needed, _MAX_SAFE_FRAMES))
 
 
 def _coverage_warning(raw: str, requested_end_time: float | None,
@@ -213,18 +228,18 @@ def _coverage_warning(raw: str, requested_end_time: float | None,
         data = json.loads(raw)
     except (json.JSONDecodeError, TypeError):
         return None
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or data.get("error") or data.get("status") == "error":
         return None
 
     frames = data.get("frames")
-    if not isinstance(frames, list) or not frames:
+    if not isinstance(frames, list) or len(frames) < max_frames:
         return None
 
     timestamps = [
         f.get("timestamp_s") for f in frames
         if isinstance(f, dict) and isinstance(f.get("timestamp_s"), (int, float))
     ]
-    if not timestamps:
+    if not timestamps or len(timestamps) != len(frames):
         return None
 
     last_ts = max(timestamps)
@@ -234,7 +249,7 @@ def _coverage_warning(raw: str, requested_end_time: float | None,
 
     return (
         f"WARNING: max_frames ({max_frames}) limit reached. "
-        f"Actual coverage 0.0-{last_ts}s, but you requested up to "
+        f"Actual coverage {min(timestamps)}-{last_ts}s, but you requested up to "
         f"{requested_end_time}s. Increase max_frames or narrow the time window "
         f"to cover the full range."
     )
@@ -383,6 +398,9 @@ def main():
         except (json.JSONDecodeError, TypeError):
             return [TextContent(type="text", text=raw)]
 
+        if not isinstance(data, dict) or data.get("error") or data.get("status") == "error":
+            return [TextContent(type="text", text=raw)]
+
         result: list = []
         text_parts = []
         if data.get("url"):
@@ -394,9 +412,14 @@ def main():
         if text_parts:
             result.append(TextContent(type="text", text="\n\n".join(text_parts)))
 
-        for frame in data.get("frames", []):
+        frames = data.get("frames")
+        if not isinstance(frames, list):
+            frames = []
+        for frame in frames:
+            if not isinstance(frame, dict):
+                continue
             b64 = frame.get("image_b64")
-            if b64:
+            if isinstance(b64, str) and b64:
                 result.append(ImageContent(
                     type="image", data=b64, mimeType="image/png",
                 ))

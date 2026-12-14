@@ -671,6 +671,23 @@ class TestReadMediaFrameWindow:
         assert mst._coverage_warning(
             raw, requested_end_time=60.0, max_frames=30, fps=2.0) is None
 
+    def test_short_video_does_not_exhaust_budget(self):
+        import ce_runner.mcp_sandbox_tools as mst
+
+        raw = self._truncated_response(last_ts=9.0, n_frames=10)
+        assert mst._coverage_warning(raw, 30.0, 30, 1.0) is None
+
+    def test_coverage_reports_observed_interval(self):
+        import ce_runner.mcp_sandbox_tools as mst
+
+        raw = json.dumps({"frames": [{"timestamp_s": t} for t in (13.0, 11.0, 12.0)]})
+        assert "11.0-13.0s" in mst._coverage_warning(raw, 20.0, 3, 1.0)
+
+    def test_explicit_frame_budget_above_auto_cap_is_preserved(self):
+        import ce_runner.mcp_sandbox_tools as mst
+
+        assert mst._align_max_frames(150, 2.0, 0.0, 100.0) == 150
+
     def test_align_max_frames_raises_to_cover_window(self):
         """end_time=60, fps=2 needs 120 frames → max_frames bumped to 120 cap."""
         import ce_runner.mcp_sandbox_tools as mst
@@ -728,3 +745,81 @@ class TestReadMediaFrameWindow:
             type="text", text=f"{warning}\n\n{media[-1].text}")
         assert "WARNING" in media[-1].text
         assert "frame_count" in media[-1].text  # original summary preserved
+
+
+class TestSandboxBridgeResponses:
+    """Exercise the bridge without a gateway, Docker, or a live HTTP server."""
+
+    @pytest.fixture
+    def requests_seen(self, monkeypatch):
+        import httpx
+
+        requests = []
+
+        def handle(request):
+            requests.append(request)
+            if request.url.path.endswith("/read"):
+                return httpx.Response(502, text="upstream unavailable")
+            return httpx.Response(200, json={"exit_code": 124, "timed_out": True})
+
+        client = httpx.Client
+        transport = httpx.MockTransport(handle)
+        monkeypatch.setattr(
+            httpx, "Client", lambda **kw: client(transport=transport, **kw)
+        )
+        return requests
+
+    @pytest.mark.parametrize("seconds", [120, 300])
+    def test_bash_waits_for_timeout_payload(self, requests_seen, seconds):
+        import ce_runner.mcp_sandbox_tools as mst
+
+        raw = mst._call_container(
+            "http://sandbox/prefix/",
+            "Bash",
+            {
+                "command": "example",
+                "timeout": seconds * 1000,
+            },
+        )
+        assert json.loads(raw) == {"exit_code": 124, "timed_out": True}
+        (request,) = requests_seen
+        assert json.loads(request.content)["timeout_seconds"] == seconds
+        assert request.extensions["timeout"]["read"] > seconds
+        assert request.extensions["timeout"]["connect"] == 120.0
+        assert request.url.path == "/prefix/exec"
+
+    def test_non_json_error_reports_status_without_retry(self, requests_seen):
+        import ce_runner.mcp_sandbox_tools as mst
+
+        raw = mst._call_container("http://sandbox", "Read", {"file_path": "/sample"})
+        assert "502" in json.loads(raw)["error"]
+        (request,) = requests_seen
+        assert request.extensions["timeout"]["read"] == 120.0
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"url": "u", "frames": None},
+            {"url": "u", "error": "timeout", "frames": []},
+            {"url": "u", "status": "error", "frames": None},
+            {"url": "u", "frames": [None, {"image_b64": "AA=="}]},
+        ],
+    )
+    def test_screenshot_preserves_errors_and_page_content(self, monkeypatch, payload):
+        import asyncio
+        import ce_runner.mcp_sandbox_tools as mst
+        from mcp.server.fastmcp import FastMCP
+
+        servers = []
+        monkeypatch.setattr(sys, "argv", ["bridge", "--sandbox-url", "http://sandbox"])
+        monkeypatch.setattr(FastMCP, "run", lambda server: servers.append(server))
+        monkeypatch.setattr(mst, "_call_container", lambda *args: json.dumps(payload))
+        mst.main()
+        blocks = asyncio.run(servers[0].call_tool("BrowserScreenshot", {"url": "u"}))
+        if "error" in payload or payload.get("status") == "error":
+            assert json.loads(blocks[0].text) == payload
+        else:
+            assert blocks[0].text == "URL: u"
+            assert [block.data for block in blocks[1:]] == (
+                ["AA=="] if payload["frames"] else []
+            )
