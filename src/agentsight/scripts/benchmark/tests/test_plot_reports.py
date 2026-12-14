@@ -101,6 +101,14 @@ def test_make_chart_handles_unequal_timelines() -> None:
     assert "<svg" in svg
 
 
+def test_completion_rate_restarts_smoothing_after_counter_reset() -> None:
+    from plot_metrics import derive_rate
+
+    times = [0, 1, 2, 3, 4, 5, 6]
+    counts = [0, 100, 0, 1, 4, 2, 2]
+    assert derive_rate(times, counts) == [None, 100, None, 1, 2, None, 0]
+
+
 def test_chart_honors_the_point_budget_for_all_series() -> None:
     from plot_metrics import PlotSeries, build_chart
 
