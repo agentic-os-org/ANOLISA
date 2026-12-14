@@ -10,15 +10,23 @@ from typing import Any
 
 RUNTIME_ERROR_PATTERNS = {
     "panic": re.compile(r"\bpanicked at\b", re.IGNORECASE),
-    "oom": re.compile(r"\b(?:out of memory|oom[-_ ]kill(?:er|ed)?)\b", re.IGNORECASE),
+    "oom": re.compile(
+        r"^(?!.*\bOOM recovery:\s*(?:no OOM kill events found|scanning dmesg)\b)"
+        r".*\b(?:out of memory|oom[-_ ]kill(?:er|ed)?)\b",
+        re.IGNORECASE | re.MULTILINE,
+    ),
     "database_write": re.compile(
         r"\bdatabase\b.*\b(?:write|insert|commit)\b.*\b(?:error|failed)\b"
         r"|\bFailed to (?:store|insert|persist|complete) "
-        r"(?:GenAI event in batch flush|analysis result|(?:deferred )?pending call|"
-        r"(?:tool_failure )?interruption(?: event)?|Agent resource samples)\b"
+        r"(?:GenAI event in batch flush|analysis result|"
+        r"(?:(?:deferred|drained) )?pending call|completed local call|"
+        r"in-flight capture|(?:tool_failure )?interruption(?: event)?|"
+        r"Agent resource samples)\b"
+        r"|\bCompleted local call cannot be retried in SQLite\b"
+        r"|\bSQLite retry wait stopped or timed out; dropping in-flight capture\b"
         r"|\bFailed to (?:record (?:exit status|(?:OOM )?agent_crash)|"
         r"clear stale exit status|mark pending(?: calls as)? interrupted)\b"
-        r"|\[DrainCheck\] FAIL (?:persist|update session_id)\b",
+        r"|\[DrainCheck\] FAIL (?:persist|update session_id|enrich SSE)\b",
         re.IGNORECASE,
     ),
 }
