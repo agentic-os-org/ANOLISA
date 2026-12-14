@@ -806,9 +806,14 @@ def write_final(
     if manifest.get("_artifact_error"):
         issues.append("manifest could not be read; frozen inputs are unverified")
     complete = not issues
-    host = manifest.get("host", {})
-    frozen = manifest.get("frozen", {})
-    frozen_versions = frozen.get("versions", {})
+    host = manifest.get("host")
+    host = host if isinstance(host, dict) else {}
+    frozen = manifest.get("frozen")
+    frozen = frozen if isinstance(frozen, dict) else {}
+    frozen_versions = frozen.get("versions")
+    frozen_versions = frozen_versions if isinstance(frozen_versions, dict) else {}
+    tools = manifest.get("tools")
+    tools = tools if isinstance(tools, dict) else {}
     comparison_mode = frozen.get("comparison_mode", "ab_comparison")
     aa_calibration = comparison_mode == "aa_calibration"
     comparison = comparison_summary(rows, capacities, items)
@@ -837,6 +842,7 @@ def write_final(
     ]
     for version in ("baseline", "optimized"):
         frozen = frozen_versions.get(version, {})
+        frozen = frozen if isinstance(frozen, dict) else {}
         commit = frozen.get("commit") or campaign_data["versions"][version].get(
             "commit"
         )
@@ -905,8 +911,8 @@ def write_final(
         f"| 内存 | {host.get('memory_total', '—')} |",
         f"| CPU governor | {host.get('cpu_governor', '—')} |",
         f"| BTF | {host.get('btf_available', False)} |",
-        f"| k6 | {manifest.get('tools', {}).get('k6') or '—'} |",
-        f"| OpenSSL | {manifest.get('tools', {}).get('openssl') or '—'} |",
+        f"| k6 | {tools.get('k6') or '—'} |",
+        f"| OpenSSL | {tools.get('openssl') or '—'} |",
         "",
         (
             f"本报告的性能结论只适用于以上 {host.get('machine', '未知架构')} "
@@ -968,7 +974,7 @@ def write_final(
         lines.extend(f"- {issue}。" for issue in issues)
     else:
         lines.append("- 未发现阻断正式结论的缺失证据或失败门禁。")
-    if manifest.get("tools", {}).get("h2load") is None:
+    if tools.get("h2load") is None:
         lines.append("- 未安装 h2load，因此没有可选的 HTTP/2 补充结果。")
     (results / "final-report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     summary = {
