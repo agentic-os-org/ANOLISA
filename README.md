@@ -285,34 +285,55 @@ platforms, and Agent runtime infrastructure.
 
 This example enables safety checks and context optimization in one configuration.
 Before running it, follow [AW installation](https://agentic-os.sh/docs/user-guide/aw/installation/)
-to install the Linux Preview version of `aw-all-in-one` and set `AW_PREFIX` and
-`PATH`. Then start sec-core using the [security backend setup](https://agentic-os.sh/docs/user-guide/aw/security/).
-CI packages require a Linux x86_64 system with glibc 2.39 or later. You also need
-Qoder CLI 1.1.64 or later, installed and signed in.
+to install the Linux Preview version of `aw-all-in-one`, set `AW_PREFIX` and `PATH`,
+and install the `aw-provider-sec-core` and `aw-provider-tokenless` extension packages
+into `$AW_EXTENSION_PREFIX`. Install the `agent-sec-cli` and `tokenless` backend CLIs
+and make both available on `PATH`, then start sec-core with the
+[security backend setup](https://agentic-os.sh/docs/user-guide/aw/security/). CI
+packages require a Linux x86_64 system with glibc 2.39 or later. You also need Qoder
+CLI 1.1.64 or later, installed and signed in.
 
-Run the following commands as the user who normally runs Qoder to create a new
-`anolisa.yaml` and start the Agent. The socket path below connects to the local
-trial backend in the security guide. If you are connecting to another existing
-security backend, set `AW_SEC_SOCKET` to that service's actual socket path.
+Run the following commands as the user who normally runs Qoder. `AW_VERSION` is the
+version of the installed archives, and `AW_TEMPLATE_DIR` is the `templates/` directory
+inside the unpacked `aw-provider-sec-core` archive. The socket path below connects to
+the local trial backend in the security guide; if you are connecting to another
+existing security backend, set `AW_SEC_SOCKET` to that service's actual socket path.
 
 ```bash
 export AW_HOME="$HOME/aw"
+export AW_VERSION="${AW_VERSION:-0.3.0}"
+export AW_EXTENSION_PREFIX="${AW_EXTENSION_PREFIX:-$HOME/.local/lib/aw/extensions}"
+export AW_TEMPLATE_DIR="$PWD/aw-provider-sec-core-$AW_VERSION-linux-$(uname -m)/templates"
 export AW_SEC_SOCKET=/run/aw-preview-sec/daemon.sock
 install -d -m 700 "$AW_HOME" "$AW_HOME/workspace"
-aw config init --prefix "$AW_PREFIX" \
+aw config init --prefix "$AW_EXTENSION_PREFIX" \
   --config "$AW_HOME/anolisa.yaml" --state-dir "$AW_HOME/anolisa-state" \
-  --qoder "$(command -v qodercli)" \
-  --provider sec-core+tokenless --socket "$AW_SEC_SOCKET"
+  --qoder "$(command -v qodercli)" --short \
+  --template "$AW_TEMPLATE_DIR/sec-core-tokenless.json" \
+  --template-var "PROVIDERS_DIR=$AW_EXTENSION_PREFIX/libexec/aw/providers" \
+  --template-var "SEC_CORE_CLI=$(command -v agent-sec-cli)" \
+  --template-var "TOKENLESS_CLI=$(command -v tokenless)" \
+  --template-var "SOCKET=$AW_SEC_SOCKET"
 aw config validate --config "$AW_HOME/anolisa.yaml"
+aw config show --config "$AW_HOME/anolisa.yaml" --agent qoder
 cd "$AW_HOME/workspace"
 aw run --config "$AW_HOME/anolisa.yaml" --agent qoder
 ```
 
-For tool calls covered by the configuration, sec-core performs safety checks
-before the tool executes. After a tool succeeds, Tokenless attempts to compress
-supported text results. Once the Agent has called a tool, open another terminal,
-set the same `PATH` and `AW_HOME` as the terminal used to start the Agent, and run
-the following commands to inspect execution records:
+`--short` writes the capability intent to `anolisa.yaml` and a private
+`anolisa.deployment.json` beside it that records the Provider and target bindings;
+regenerate it when a target or Provider path changes. `aw config show` should list the
+active `scan_code` and `post_tool` operations for Qoder together with the Provider
+versions; see the [configuration guide](https://agentic-os.sh/docs/user-guide/aw/configuration/)
+for the expected output.
+
+For tool calls covered by the configuration, sec-core scans Shell commands before the
+tool executes and blocks the call when the scan reports a violation or the check fails.
+After a tool succeeds, Tokenless attempts to compress supported text results on a
+best-effort basis. This short policy does not enable other Tokenless capabilities, such
+as command rewriting or retry suggestions. Once the Agent has called a tool, open
+another terminal, set the same `PATH` and `AW_HOME` as the terminal used to start the
+Agent, and run the following commands to inspect execution records:
 
 ```bash
 aw service status --config "$AW_HOME/anolisa.yaml"
