@@ -328,6 +328,26 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             self.assertEqual((summary["success_count"], summary["failed_count"]), (1, 1))
             self.assertEqual({r["filename"]: r["status"] for r in summary["results"]}, {"good": "success", "bad": "failed"})
 
+    def test_page_write_failure_preserves_target_and_continues(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "busy.md").mkdir()
+            pages = [("busy", "/busy"), ("next", "/next")]
+            replies = {
+                "https://help.aliyun.com" + path: self._response(200, VALID_DOC_HTML, "OK")
+                for _, path in pages
+            }
+            code, error = self._run_main(root, pages, replies)
+            self.assertEqual(code, 1)
+            self.assertIn("busy.md", error)
+            self.assertIn("1/2", error)
+            self.assertTrue((root / "busy.md").is_dir())
+            self.assertIn("Agentic OS", (root / "next.md").read_text(encoding="utf-8"))
+            self.assertEqual(list(root.glob("*.tmp")), [])
+            report = json.loads((root / "crawl_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual((report["failed_count"], report["success_count"]), (1, 1))
+            self.assertEqual([r["status"] for r in report["results"]], ["failed", "success"])
+
     def test_save_markdown_file_rejects_empty_content(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "faq.md"
