@@ -98,9 +98,12 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# clone_repo changes directory before later steps reuse the install path.
+# Later setup steps reuse both paths after entering the checkout.
 if [[ -n "$INSTALL_DIR" && "$INSTALL_DIR" != /* ]]; then
     INSTALL_DIR="$PWD/$INSTALL_DIR"
+fi
+if [[ -n "$HERMES_HOME" && "$HERMES_HOME" != /* ]]; then
+    HERMES_HOME="$PWD/$HERMES_HOME"
 fi
 
 # ============================================================================
