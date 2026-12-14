@@ -69,6 +69,20 @@ class TransportValidationTests(unittest.TestCase):
         self.assertIn("ERROR: [bad] url must be a non-empty string", result.stderr)
         self.assertNotIn("[good]", result.stderr)
 
+    def test_reports_all_invalid_servers_in_one_check(self) -> None:
+        result = self.run_check(
+            {
+                "local": {"command": None},
+                "remote": {"httpUrl": " "},
+                "working": {"url": "https://example.com/sse"},
+            }
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ERROR: [local] command must be a non-empty string", result.stderr)
+        self.assertIn("ERROR: [remote] httpUrl must be a non-empty string", result.stderr)
+        self.assertNotIn("[working]", result.stderr)
+        self.assertNotIn("OK:", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
