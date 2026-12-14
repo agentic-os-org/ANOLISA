@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import html
 import json
 import math
@@ -147,9 +148,10 @@ def number(row: dict[str, Any], key: str | None) -> float | None:
 def read_metrics(path: Path) -> tuple[list[str], list[float | None], dict[str, list[float | None]]]:
     """Return relative timestamps and every interesting numeric column."""
     try:
-        with path.open(newline="", encoding="utf-8") as handle:
+        opener = gzip.open if path.suffix == ".gz" else Path.open
+        with opener(path, mode="rt", newline="", encoding="utf-8") as handle:
             rows = list(csv.DictReader(handle))
-    except OSError as error:
+    except (OSError, EOFError) as error:
         raise SystemExit(f"cannot read {path}: {error}") from error
     if not rows:
         raise SystemExit(f"{path} contains no samples")
