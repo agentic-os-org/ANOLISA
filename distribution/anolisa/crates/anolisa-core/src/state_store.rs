@@ -14,6 +14,7 @@
 //! legacy file keep reading (and re-migrating) the v4 bytes forever.
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anolisa_platform::fs_layout::{FsLayout, InstallMode as LayoutInstallMode};
@@ -386,15 +387,35 @@ impl StateStore {
             return Ok(());
         }
         let backup = legacy_backup_path(path);
-        if backup.exists() {
-            return Ok(()); // first backup wins — it holds the original bytes
-        }
-        fs::copy(path, &backup)
-            .map(|_| ())
-            .map_err(|source| StateError::Io {
-                path: backup,
-                source,
-            })
+        let result = (|| -> io::Result<()> {
+            match check_legacy_backup(&backup) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                result => return result,
+            }
+            let directory = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+            staged.write_all(content.as_bytes())?;
+            staged
+                .as_file()
+                .set_permissions(fs::metadata(path)?.permissions())?;
+            staged.as_file().sync_all()?;
+            // A final backup name must never identify a partial copy. Keep
+            // the original first-backup-wins rule if another save published it.
+            match staged.persist_noclobber(&backup) {
+                Ok(_) => Ok(()),
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                    check_legacy_backup(&backup)
+                }
+                Err(error) => Err(error.error),
+            }
+        })();
+        result.map_err(|source| StateError::Io {
+            path: backup,
+            source,
+        })
     }
 
     /// Active installation for `(kind, name)`, if any.
@@ -563,6 +584,18 @@ fn installation_scope_label(scope: InstallationScope) -> String {
         InstallationScope::System => "system".to_string(),
         InstallationScope::User { uid } => format!("user(uid={uid})"),
     }
+}
+
+// Check the entry itself both before staging and after a publication race.
+// A symlink at the backup name may point to unrelated data or nowhere.
+fn check_legacy_backup(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path)?.is_file() {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "expected a regular legacy backup file, move the conflicting entry aside and retry",
+    ))
 }
 
 /// Sibling path preserving the legacy file's original bytes.
