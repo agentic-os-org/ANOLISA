@@ -701,6 +701,13 @@ their actions and do not invoke the Qwen CLI.
 
 The extension loads in a new Qwen Code session. Restart and run one tool call to verify it.
 
+Without the Qwen CLI, cleanup of an existing `~/.qwen/extensions/tokenless`
+directory requires Python 3. The uninstaller can remove an empty directory
+or one containing only legacy registration files whose top-level name is
+`tokenless`. It stops for linked registrations, additional files or unverifiable
+records. Back up local changes, restore the Qwen CLI and retry. After RPM
+removal, run `qwen extensions uninstall tokenless` to finish cleanup.
+
 ### QwenPaw
 
 The adapter is a QwenPaw plugin: `anolisa adapter enable tokenless qwenpaw` and the bundled install script both run `qwenpaw plugin install <bundle> --force`, so QwenPaw copies the plugin into `<working dir>/plugins/tokenless/` and installs its `requirements.txt` into QwenPaw's own Python environment. That requirement is the `anolisa_tokenless` wheel from the matching GitHub Release, so the first install needs network access. QwenPaw only runs pip when `anolisa_tokenless` is missing from its interpreter's package metadata, so on an offline host `pip install` the wheel into QwenPaw's Python environment first; the same rule means an already installed older wheel is never upgraded by `plugin install`. The install script therefore checks, through the interpreter behind the `qwenpaw` command, that `anolisa_tokenless` imports and carries the SDK surface the plugin needs, and fails when no wheel matched the platform (`requirements.txt` lists Linux x86_64 and aarch64, plus macOS arm64 and x86_64). The plugin itself refuses to register against an older wheel and logs the required release instead of failing at the first model call. The plugin requires the recovery entry points introduced in Tokenless 0.8.0. Install the SDK wheel matching the plugin release into QwenPaw's Python environment; the 0.7.14 wheel does not provide these APIs. The working directory is resolved like QwenPaw itself: `QWENPAW_WORKING_DIR`, else `COPAW_WORKING_DIR`, else an existing `~/.copaw`, else `~/.qwenpaw`. Without a `qwenpaw` command the install script prints a hint and exits 0 so `make setup` completes on hosts without QwenPaw.

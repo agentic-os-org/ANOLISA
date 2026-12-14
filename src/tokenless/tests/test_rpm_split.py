@@ -169,6 +169,48 @@ class RpmSplitTests(unittest.TestCase):
             )
             self.assertFalse(log.exists(), "Upgrade must not deregister the existing host plugins")
 
+    def test_preun_respects_qwen_adapter_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            adapters = home / "adapters"
+            script = adapters / "qwencode/scripts/uninstall.sh"
+            script.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / "adapters/tokenless/qwencode/scripts/uninstall.sh", script)
+            script.chmod(0o755)
+            removal = expand(
+                section(self.source, "%preun plugins"),
+                {"_adapterdir_tokenless": str(adapters)},
+            )
+            extension = home / ".qwen/extensions/tokenless"
+            extension.mkdir(parents=True)
+            manifest = extension / "qwen-extension.json"
+            manifest.write_text('{"name":"tokenless"}')
+            notes = extension / "notes.txt"
+            notes.write_text("local edits")
+
+            def erase_plugins() -> str:
+                result = subprocess.run(
+                    ["bash", "-e", "-c", removal, "rpm-preun", "0"],
+                    env={
+                        "HOME": str(home),
+                        "PATH": os.environ["PATH"],
+                        "QWEN_BIN": str(home / "missing-qwen"),
+                    },
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                return result.stderr
+
+            self.assertIn("qwen extensions uninstall tokenless", erase_plugins())
+            self.assertTrue(notes.is_file())
+            self.assertEqual(notes.read_text(), "local edits")
+            self.assertEqual(manifest.read_text(), '{"name":"tokenless"}')
+            notes.unlink()
+            self.assertNotIn("Qwen Code cleanup incomplete", erase_plugins())
+            self.assertFalse(extension.exists())
+
     def test_install_recipe_owns_every_file_once(self) -> None:
         for custom in (False, True):
             with self.subTest(custom_roles=custom), tempfile.TemporaryDirectory() as temporary:

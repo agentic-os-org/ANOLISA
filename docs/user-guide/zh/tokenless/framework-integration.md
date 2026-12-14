@@ -618,6 +618,11 @@ anolisa adapter enable tokenless opencode
 
 Extension 在新的 Qwen Code 会话中加载。重启后执行一次工具调用验证。
 
+如果 Qwen CLI 不可用，清理已有的 `~/.qwen/extensions/tokenless` 目录需要 Python 3。
+卸载脚本可以移除空目录，或仅包含顶层名称均为 `tokenless` 的旧版注册文件的目录。
+遇到链接注册、额外文件或无法核实的记录时，脚本会停止。请先备份本地改动，
+恢复 Qwen CLI 后重试。如果 RPM 包已卸载，请运行 `qwen extensions uninstall tokenless` 完成清理。
+
 ### QwenPaw
 
 该 Adapter 是一个 QwenPaw Plugin：`anolisa adapter enable tokenless qwenpaw` 和自带的安装脚本都会执行

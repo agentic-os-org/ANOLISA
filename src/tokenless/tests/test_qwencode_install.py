@@ -627,6 +627,7 @@ esac
         result = self.run_uninstall(dry_run=False, cli_available=False)
 
         self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Qwen CLI required for linked extension", result.stderr)
         self.assertIn("plugin removal is incomplete", result.stderr)
         self.assertNotIn("manual cleanup complete", result.stdout)
         self.assertEqual(metadata.read_bytes(), before)
@@ -645,6 +646,15 @@ esac
         self.assertIn("plugin removal is incomplete", result.stderr)
         self.assertTrue(extension.is_symlink())
         self.assertEqual(extension.readlink(), source)
+
+    def test_manual_uninstall_cleans_empty_registration_on_retry(self) -> None:
+        extension = self.home / ".qwen/extensions/tokenless"
+        extension.mkdir(parents=True)
+
+        result = self.run_uninstall(dry_run=False, cli_available=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(extension.exists())
 
     def test_manual_uninstall_succeeds_without_registration(self) -> None:
         result = self.run_uninstall(dry_run=False, cli_available=False)
@@ -671,6 +681,81 @@ esac
         self.assertFalse(extension.exists())
         self.assertEqual(user_manifest.read_bytes(), before)
 
+    def test_manual_uninstall_leaves_other_extensions_intact(self) -> None:
+        extensions = self.home / ".qwen/extensions"
+        files = {
+            "reports/qwen-extension.json": {
+                "name": "reports",
+                "author": {"name": "tokenless"},
+            },
+            "notes/.qwen-extension-install.json": {"source": {"name": "tokenless"}},
+            "tokenless-manual/qwen-extension.json": {"name": "tokenless"},
+        }
+        for relative, payload in files.items():
+            path = extensions / relative
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            (path.parent / "notes.txt").write_text("keep me", encoding="utf-8")
+
+        result = self.run_uninstall(dry_run=False, cli_available=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for relative, payload in files.items():
+            with self.subTest(registration=relative):
+                path = extensions / relative
+                self.assertTrue(path.is_file(), result.stdout)
+                self.assertEqual(path.read_text(), json.dumps(payload))
+                self.assertEqual((path.parent / "notes.txt").read_text(), "keep me")
+
+    def test_manual_uninstall_keeps_ambiguous_registration(self) -> None:
+        extension = self.home / ".qwen/extensions/tokenless"
+        for files in (
+            {"qwen-extension.json": '{"name":"other","author":{"name":"tokenless"}}'},
+            {"qwen-extension.json": '{"name":"tokenless",'},
+            {"qwen-extension.json": '{"name":"other","name":"tokenless"}'},
+            {".qwen-extension-install.json": '{"name":"tokenless","type":"link"}'},
+            {
+                "qwen-extension.json": '{"name":"other"}',
+                ".qwen-extension-install.json": '{"name":"tokenless"}',
+            },
+            {"qwen-extension.json": '{"name":"tokenless"}', "notes.txt": "keep me"},
+        ):
+            with self.subTest(files=files):
+                extension.mkdir(parents=True)
+                for name, content in files.items():
+                    (extension / name).write_text(content, encoding="utf-8")
+                result = self.run_uninstall(dry_run=False, cli_available=False)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("plugin removal is incomplete", result.stderr)
+                for name, content in files.items():
+                    self.assertEqual((extension / name).read_text(), content)
+                shutil.rmtree(extension)
+
+    def test_manual_uninstall_preserves_linked_manifest(self) -> None:
+        extension = self.home / ".qwen/extensions/tokenless"
+        extension.mkdir(parents=True)
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        link = extension / "qwen-extension.json"
+        link.symlink_to(self.manifest)
+
+        result = self.run_uninstall(dry_run=False, cli_available=False)
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(self.manifest.read_text(), '{"name":"tokenless"}')
+
+    def test_manual_uninstall_accepts_legacy_metadata(self) -> None:
+        extension = self.home / ".qwen/extensions/tokenless"
+        extension.mkdir(parents=True)
+        (extension / ".qwen-extension-install.json").write_text(
+            '{"name" : "tokenless"}', encoding="utf-8"
+        )
+
+        result = self.run_uninstall(dry_run=False, cli_available=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(extension.exists())
+
     def test_manual_dry_run_preserves_link_registration(self) -> None:
         metadata = self.create_link_registration()
         before = metadata.read_bytes(), self.manifest.read_bytes()
@@ -684,9 +769,17 @@ esac
 
     def test_public_uninstall_keeps_link_resources_until_cli_retry(self) -> None:
         metadata = self.create_link_registration()
+        sibling = metadata.parent.parent / "reports"
+        sibling.mkdir()
+        (sibling / "qwen-extension.json").write_text(
+            '{"name":"reports","author":{"name":"tokenless"}}', encoding="utf-8"
+        )
+        notes = sibling / "notes.txt"
+        notes.write_text("user data", encoding="utf-8")
         receipt, package = self.create_public_uninstall_receipt()
         before = {
-            path: path.read_bytes() for path in (receipt, metadata, self.manifest)
+            path: path.read_bytes()
+            for path in (receipt, metadata, self.manifest, notes)
         }
 
         result = self.run_public_uninstall(receipt, cli_available=False)
@@ -703,6 +796,7 @@ esac
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(metadata.parent.exists())
+        self.assertEqual(notes.read_text(), "user data")
         self.assertFalse(self.plugin.parent.exists())
         self.assertFalse(receipt.exists())
 
