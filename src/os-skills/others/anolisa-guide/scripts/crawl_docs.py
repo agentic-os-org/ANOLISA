@@ -410,9 +410,19 @@ def crawl_all_docs(reference_dir):
             })
             continue
         
-        # 保存文件
+        # 保存文件：单篇写盘失败不应中断整轮爬取。
         output_path = reference_dir / f"{filename}.md"
-        save_markdown_file(data, output_path)
+        try:
+            save_markdown_file(data, output_path)
+        except OSError as exc:
+            results.append({
+                'filename': filename,
+                'url': url,
+                'status': 'failed',
+                'error': f'保存文件失败: {exc}',
+            })
+            print(f"  ✗ 保存失败: {output_path} ({exc})")
+            continue
         
         print(f"  ✓ 已保存: {output_path}")
         print(f"  ✓ 内容长度: {len(data['content'])} 字符")
