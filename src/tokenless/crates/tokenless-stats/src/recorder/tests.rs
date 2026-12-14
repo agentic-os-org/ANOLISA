@@ -433,7 +433,7 @@ fn newest_record_windows_separate_submillisecond_timestamps() {
 #[test]
 fn newest_record_windows_read_through_the_instant_index() {
     // A limited newest-first window must read the newest rows through
-    // idx_stats_instant instead of scanning the payload-bearing table and
+    // a matching index instead of scanning the payload-bearing table and
     // sorting it: the plan for the window's ordering must not fall back to
     // a temporary b-tree.
     let (rec, dir) = new_recorder();
@@ -445,20 +445,42 @@ fn newest_record_windows_read_through_the_instant_index() {
     ))
     .unwrap();
     let conn = rusqlite::Connection::open(&db_path).unwrap();
-    let mut stmt = conn
-        .prepare(
-            "EXPLAIN QUERY PLAN SELECT id FROM stats \
-             ORDER BY timestamp_ns DESC, id DESC LIMIT 20",
-        )
-        .unwrap();
-    let plan: Vec<String> = stmt
-        .query_map([], |row| row.get::<_, String>(3))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    let plan = plan.join(" | ");
-    assert!(plan.contains("idx_stats_instant"), "plan: {plan}");
-    assert!(!plan.contains("TEMP B-TREE"), "plan: {plan}");
+    let plan = |sql: &str, values: &[&dyn rusqlite::ToSql]| {
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(values, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join(" | ")
+    };
+    let all = plan(
+        "SELECT id FROM stats ORDER BY timestamp_ns DESC, id DESC LIMIT 20",
+        &[],
+    );
+    assert!(all.contains("idx_stats_instant"), "{all}");
+    assert!(!all.contains("TEMP B-TREE"), "{all}");
+
+    let tool = plan(
+        &StatsRecorder::tool_diff_sql(&conn, "idx-session", "call").unwrap(),
+        &[&"idx-session", &"call", &20],
+    );
+    assert!(
+        tool.contains("SEARCH stats USING INDEX idx_stats_tool_instant"),
+        "{tool}"
+    );
+    assert!(!tool.contains("TEMP B-TREE"), "{tool}");
+
+    // The outer LAG and final chronological order may both need a sort.
+    // Only the inner newest-record window must use the covering index.
+    let session = plan(
+        &StatsRecorder::session_diff_sql(&conn, "idx-session").unwrap(),
+        &[&"idx-session", &20],
+    );
+    assert!(
+        session.contains("SEARCH stats USING COVERING INDEX idx_stats_session_instant"),
+        "{session}"
+    );
 }
 
 #[test]
@@ -498,6 +520,10 @@ fn opening_a_legacy_database_backfills_the_instant_key() {
         // stored text and let the reopen backfill derive the keys.
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute("DROP INDEX idx_stats_instant", []).unwrap();
+        conn.execute("DROP INDEX idx_stats_session_instant", [])
+            .unwrap();
+        conn.execute("DROP INDEX idx_stats_tool_instant", [])
+            .unwrap();
         conn.execute("DROP INDEX idx_stats_text_instant", [])
             .unwrap();
         conn.execute("ALTER TABLE stats DROP COLUMN timestamp_ns", [])
@@ -561,21 +587,135 @@ fn opening_a_legacy_database_backfills_the_instant_key() {
     assert_eq!(window, vec![corrupt_id, second_id]);
 }
 
+fn diff_index_count(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT count(*) FROM pragma_index_list('stats')
+         WHERE name IN ('idx_stats_session_instant', 'idx_stats_tool_instant')",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_full_database_preserves_backfill_and_diff_reads_without_new_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("stats.db");
+    let rec = StatsRecorder::with_retention(&db, RetentionPolicy::default()).unwrap();
+    let record = sample(
+        OperationType::CompressResponse,
+        CompressionMode::Active,
+        "legacy",
+    )
+    .with_tool_use_id("call");
+    let id = rec.record(&record).unwrap();
+    {
+        let mut conn = rec.lock_conn();
+        conn.execute("UPDATE stats SET timestamp_ns = NULL", [])
+            .unwrap();
+        // Limit only this connection. The original row has room for the key,
+        // but SQLite needs a new page for each index root.
+        conn.execute_batch("PRAGMA max_page_count = 1").unwrap();
+        StatsRecorder::prepare_queries(&mut conn).unwrap();
+        assert_eq!(diff_index_count(&conn), 0);
+        let key: i64 = conn
+            .query_row("SELECT timestamp_ns FROM stats", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(Some(key), record.timestamp.timestamp_nanos_opt());
+    }
+    for tool in [None, Some("call")] {
+        let rows = rec.records_for_diff("legacy", tool).unwrap();
+        assert_eq!(rows.as_slice()[0].id, id);
+    }
+    drop(rec);
+    let reopened = StatsRecorder::new(&db).unwrap();
+    assert_eq!(diff_index_count(&reopened.lock_conn()), 2);
+}
+
+#[test]
+fn diff_links_a_late_unkeyed_stage_without_writing() {
+    let (rec, _dir) = new_recorder();
+    let mut record = sample(
+        OperationType::CompressResponse,
+        CompressionMode::Active,
+        "late",
+    )
+    .with_tool_use_id("call")
+    .with_text("raw".to_string(), "middle".to_string());
+    let first = rec.record(&record).unwrap();
+    record.timestamp += chrono::Duration::nanoseconds(1);
+    let second = rec
+        .record(&record.with_text("middle".to_string(), "short".to_string()))
+        .unwrap();
+    rec.lock_conn()
+        .execute(
+            "UPDATE stats SET timestamp_ns = NULL WHERE id = ?1",
+            [second],
+        )
+        .unwrap();
+    rec.lock_conn()
+        .execute_batch("PRAGMA query_only = ON")
+        .unwrap();
+
+    let session = rec.records_for_diff("late", None).unwrap();
+    let overview = crate::diff::session_report(&session, "late", 20, crate::diff::DiffSort::Time);
+    let json = serde_json::to_value(overview).unwrap();
+    assert_eq!(json["chains"].as_array().unwrap().len(), 1, "{json}");
+    assert_eq!(json["chains"][0]["status"], "linked");
+    let stages = &json["chains"][0]["stages"];
+    assert_eq!(stages[0]["record_id"], first);
+    assert_eq!(stages[1]["record_id"], second);
+}
+
 #[test]
 fn records_for_diff_caps_to_newest_records() {
-    let (rec, _dir) = new_recorder();
-    for _ in 0..(StatsRecorder::DEFAULT_LIMIT + 1) {
-        rec.record(&sample(
-            OperationType::CompressSchema,
-            CompressionMode::Active,
-            "large-session",
-        ))
-        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("stats.db");
+    let rec = StatsRecorder::with_retention(&db, RetentionPolicy::default()).unwrap();
+    let mut record = sample(
+        OperationType::CompressSchema,
+        CompressionMode::Active,
+        "large-session",
+    )
+    .with_tool_use_id("call");
+    let latest = record.timestamp;
+    // Timestamps are assigned before the recorder lock. ID 1 arrived
+    // first but is newer than IDs 2 and 3, which tie at the cutoff.
+    for id in 1..=StatsRecorder::DEFAULT_LIMIT + 1 {
+        let age_ns = match id {
+            1 => 1,
+            2 | 3 => 2,
+            _ => 0,
+        };
+        record.timestamp = latest - chrono::Duration::nanoseconds(age_ns);
+        rec.record(&record).unwrap();
     }
 
-    let records = rec.records_for_diff("large-session", None).unwrap();
-    assert_eq!(records.as_slice().len(), StatsRecorder::DEFAULT_LIMIT);
-    assert_eq!(records.as_slice()[0].id, 2);
+    let check_window = |rec: &StatsRecorder| {
+        for tool in [None, Some("call")] {
+            let records = rec.records_for_diff("large-session", tool).unwrap();
+            let rows = records.as_slice();
+            assert_eq!(rows.len(), StatsRecorder::DEFAULT_LIMIT);
+            // ID 2 loses the tie. Both views return the retained rows oldest first.
+            assert_eq!([rows[0].id, rows[1].id, rows[2].id], [3, 1, 4], "{tool:?}");
+        }
+    };
+    check_window(&rec);
+    // A legacy writer can leave the newest stage unkeyed. A deferred
+    // recorder must still apply the cap by instant, without repairing rows.
+    rec.lock_conn()
+        .execute_batch(
+            "UPDATE stats SET timestamp_ns = NULL WHERE id = (SELECT MAX(id) FROM stats);
+             PRAGMA query_only = ON;",
+        )
+        .unwrap();
+    check_window(&rec);
+    assert_eq!(diff_index_count(&rec.lock_conn()), 0);
+    drop(rec);
+
+    let indexed = StatsRecorder::new(&db).unwrap();
+    assert_eq!(diff_index_count(&indexed.lock_conn()), 2);
+    check_window(&indexed);
 }
 
 #[test]
