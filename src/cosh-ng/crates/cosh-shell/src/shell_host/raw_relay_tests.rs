@@ -1339,6 +1339,77 @@ fn captured_prompt_width_counts_toward_the_wrapped_echo_rows() {
 }
 
 #[test]
+fn wrapped_candidate_redraw_erases_every_echo_row() {
+    let mut parser = parser_for_test("candidate-wrapped-redraw-erase");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    let mut echoed = 35usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+    prompt_presentation.set_terminal_columns(40);
+
+    feed_shell_ready(&mut parser);
+    parser.feed(b"prompt-10>").expect("feed PS1 paint");
+    assert_eq!(parser.last_prompt_display(), b"prompt-10>");
+    assert!(echoed > 0);
+    assert!(b"prompt-10>".len() + echoed > 40);
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateRedraw {
+            input: b"new".to_vec(),
+            hint: None,
+        })
+        .expect("queue wrapped candidate redraw");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("redraw wrapped candidate");
+
+    assert_eq!(output, b"\r\x1b[2K\x1b[A\r\x1b[2Kprompt-10>new");
+    assert_eq!(echoed, 3);
+}
+
+#[test]
+fn wrapped_candidate_commit_erases_every_echo_row() {
+    let mut parser = parser_for_test("candidate-wrapped-commit-erase");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    let mut echoed = 35usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+    prompt_presentation.set_terminal_columns(40);
+
+    feed_shell_ready(&mut parser);
+    parser.feed(b"prompt-10>").expect("feed PS1 paint");
+    assert_eq!(parser.last_prompt_display(), b"prompt-10>");
+    assert!(echoed > 0);
+    assert!(b"prompt-10>".len() + echoed > 40);
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateCommit(
+            b"new".to_vec(),
+        ))
+        .expect("queue wrapped candidate commit");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("commit wrapped candidate");
+
+    assert_eq!(output, b"\r\x1b[2K\x1b[A\r\x1b[2Kprompt-10>new\r\n");
+    assert_eq!(echoed, 0);
+}
+
+#[test]
 fn prompt_fragment_after_restore_keeps_ghost_last_on_screen() {
     for (stale_replay, pending) in [(false, true), (true, true), (true, false)] {
         for ghost in [None, Some("objdump")] {
