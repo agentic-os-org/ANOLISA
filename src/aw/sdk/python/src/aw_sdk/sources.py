@@ -14,9 +14,12 @@ from uuid import uuid4
 
 from aw_sdk._source_helpers import (
     ActiveStream,
+    compaction_fields,
     Instrumentation,
     default_extract_text,
+    instrumentation_specs,
     isolate_call_args,
+    model_request_fields,
     normalize_json,
     patch_method,
     snapshot_tool_input,
@@ -175,7 +178,7 @@ class SourceSession:
         return self.session_id if session_id is None else validate_identity(session_id)
 
     async def _lifecycle(
-        self, event: str, *, session_id: str | None = None, session_epoch: str | None = None, **fields: str
+        self, event: str, *, session_id: str | None = None, session_epoch: str | None = None, **fields: Any
     ) -> dict[str, str]:
         resolved_session = self._session_identity(session_id)
         if session_epoch is not None:
@@ -196,16 +199,35 @@ class SourceSession:
         return await self._run_admitted_call(emit)
 
     async def _emit_admitted_lifecycle(
-        self, event: str, session_id: str, **fields: str
+        self, event: str, session_id: str, **fields: Any
     ) -> dict[str, str]:
         assert self.task is not None
         return await self.task.emit(event, {"session_id": session_id, **fields})
+
+    async def compact_before(
+        self, trigger: str, *, operation_id: str | None = None,
+        context_revision: str | None = None, session_id: str | None = None,
+        turn_id: str | None = None, context: dict[str, Any] | None = None,
+    ) -> None:
+        """Notify observers once the application has selected a compaction attempt."""
+        fields = compaction_fields(trigger, operation_id, context_revision, turn_id)
+        if context is not None:
+            fields["compaction_context"] = context
+        await self._lifecycle("compact.before", session_id=session_id, **fields)
 
     async def session_start(
         self, *, session_id: str | None = None, session_epoch: str | None = None
     ) -> dict[str, str]:
         """Observe native session admission before processing its first turn."""
         return await self._lifecycle("session.start", session_id=session_id, session_epoch=session_epoch)
+
+    async def before_model_request(
+        self, *, request_id: str, attempt: int, model: str, api: str, body: bytes,
+        turn_id: str | None = None, session_id: str | None = None,
+    ) -> dict[str, str]:
+        """Check one attempt. The caller sends the same bytes only on approval."""
+        fields = model_request_fields(request_id, attempt, model, api, body, turn_id)
+        return await self._lifecycle("model.before_request", session_id=session_id, **fields)
 
     async def turn_stop(
         self, turn_id: str, reason: str, *, attempt_id: str | None = None,
@@ -236,20 +258,12 @@ class SourceSession:
             raise AwError("source_input_text_required")
         resolved_session = self._session_identity(session_id)
         resolved_turn = validate_identity(str(uuid4()) if turn_id is None else turn_id)
-        await self.prepare()
-
-        async def emit() -> dict[str, str]:
-            assert self.task is not None
-            decision = await self.task.emit(
-                "input.submit",
-                {"session_id": resolved_session, "turn_id": resolved_turn, "text": text},
-            )
-            if decision["decision"] == "block":
-                raise SourceDenied("input.submit", session_id=resolved_session, turn_id=resolved_turn)
-            self._require_open()
-            return decision
-
-        return await self._run_admitted_call(emit)
+        decision = await self._lifecycle(
+            "input.submit", session_id=resolved_session, turn_id=resolved_turn, text=text
+        )
+        if decision["decision"] == "block":
+            raise SourceDenied("input.submit", session_id=resolved_session, turn_id=resolved_turn)
+        return decision
 
     async def before_tool(
         self,
@@ -456,21 +470,7 @@ class SourceSession:
     ) -> Instrumentation:
         """Patch methods until restored, with a default snapshot callback for their arguments."""
         self._require_open()
-        input_spec = (
-            dict(input_methods)
-            if isinstance(input_methods, Mapping)
-            else {name: {} for name in input_methods}
-        )
-        tool_spec: dict[str, dict[str, Any]] = {}
-        if isinstance(tool_methods, Mapping):
-            for attr, spec in tool_methods.items():
-                tool_spec[attr] = {"name": spec} if isinstance(spec, str) else dict(spec)
-        else:
-            for attr in tool_methods:
-                tool_spec[attr] = {}
-        if set(input_spec) & set(tool_spec):
-            raise AwError("source_method_conflict")
-
+        input_spec, tool_spec = instrumentation_specs(input_methods, tool_methods)
         patched: list[tuple[Any, str, str, Any, Any]] = []
         try:
             for attr, opts in input_spec.items():

@@ -236,6 +236,15 @@ def check(config_path):
             print(f"ERROR: [{name}] has multiple transport fields ({', '.join(has)}); "
                   f"use exactly one of command/httpUrl/url", file=sys.stderr)
             ok = False
+        for field in has:
+            value = cfg[field]
+            if not isinstance(value, str) or not value.strip():
+                print(
+                    f"ERROR: [{name}] {field} must be a non-empty string "
+                    f"(got {type(value).__name__})",
+                    file=sys.stderr,
+                )
+                ok = False
 
         # No forbidden fields
         bad = FORBIDDEN_FIELDS & cfg.keys()

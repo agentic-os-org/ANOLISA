@@ -53,7 +53,7 @@ mounted filesystem while ordinary skill files remain backed by the source tree.
 
 ## Scope
 
-- Public CLI commands are `mount`, `stop`, `explain`, `classify`, `validate`, and `list`.
+- Public CLI commands are `mount`, `stop`, `explain`, `classify`, `validate`, `list`, and `tools` (experimental, requires mcpfs-fusefs).
 - Skill visibility is controlled by `skillfs-views.toml`.
 - FUSE write passthrough is supported while mounted, but only `SKILL.md`
   changes trigger store synchronization.
@@ -160,6 +160,8 @@ Use `skillfs mount --config /path/to/skillfs-mount.toml` with `mountpoint` and
 an ordered `sources` array to aggregate directories. Earlier sources win whole
 skill-name conflicts; multiple distinct sources are read-only. A single source
 is writable unless `--read-only` is supplied. Paths must be absolute.
+Experimental `[[packages]]` entries expose read-only Agent Plugins under
+`/plugins/<id>/` alongside or independently of `sources`.
 Add `--managed` for supervised recovery:
 
 ```bash
@@ -464,7 +466,7 @@ silently disabled adapter.
 crates/
   skillfs-core/   parser, store, views, compiler, env, watcher
   skillfs-fuse/   FUSE filesystem and POSIX passthrough layer
-  skillfs-cli/    mount / stop / explain / classify / validate / list
+  skillfs-cli/    mount / stop / explain / classify / validate / list / tools
 container/        sidecar image: Dockerfile, entrypoint, preflight, mount probe
 deploy/kubernetes/  Kubernetes sidecar manifests and example skill source
 docs/specs/       implementation specifications
@@ -485,6 +487,7 @@ scripts/          build.sh, test.sh, and optional POSIX harness
   - Verifies that `skill-discover` paths open secondary skills.
   - Verifies passthrough reads for physical files inside a skill directory.
   - Verifies clean unmount through `SIGTERM`.
+- [Optional Hermes test for a mounted plugin](docs/testing/plugin-consumers.md)
 - [scripts/posix/run_pjdfstest.sh](scripts/posix/run_pjdfstest.sh)
   - Optional external POSIX harness; normal `cargo test` does not depend on it.
 

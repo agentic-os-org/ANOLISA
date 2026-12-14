@@ -68,6 +68,21 @@ sudo make -C src/ws-ckpt install
 
 ## 插件安装
 
+**使用 OpenClaw 2026.8.1 至 2026.9.3 时，请在安装插件前**升级到 2026.9.4 或更高版本，
+或在 `~/.openclaw/ws-ckpt.json` 中将 `workspace` 设为 OpenClaw 从未登记过的独立项目目录。
+如果设置了 `OPENCLAW_STATE_DIR`，请将 `ws-ckpt.json` 放在该目录下。
+自动检查点会为所选目录创建快照。
+
+这些版本不支持由 ws-ckpt 接管 OpenClaw 已登记的活动工作区。即使尚未开启
+`autoCheckpoint`，插件注册时也可能对默认目录 `~/.openclaw/workspace` 执行
+`ws-ckpt init`。原目录被替换为符号链接后，解析出的实际路径会改变，可能导致所有
+Agent 回合失败。显式将 `workspace` 设为同一目录也有此风险。其他受支持版本仍按默认方式
+初始化工作区，开启 `autoCheckpoint` 后会在回合结束时自动创建快照。
+
+如果回合已因 `workspace path alias points to a different current target` 失败，
+请升级到 OpenClaw 2026.9.4 或更高版本，再运行 `openclaw doctor --fix`。
+仅在核实新目标仍是原工作区后确认迁移。2026.8.1 至 2026.9.3 的 Doctor 无法修复此别名冲突。
+
 为你的 Agent 运行时安装 ws-ckpt 插件：
 
 ```bash
@@ -438,6 +453,7 @@ CLI 与 daemon 应使用同一构建版本一同升级；reload 回复包含扩�
 ```
 
 将 `workspace` 设为工作区路径或已注册的工作区 ID。
+使用默认目录 `~/.openclaw/workspace` 前，请查看[OpenClaw 版本限制](#插件安装)。
 
 如果更新保存了新目标并返回初始化警告，配置仍会显示新目标。新工作区就绪前，
 未指定工作区的创建检查点、回滚、回滚预览和删除快照操作会报错，插件也会跳过自动检查点。

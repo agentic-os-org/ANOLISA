@@ -1,8 +1,13 @@
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::skill::{metadata_render, METADATA_RENDER_MAX};
 
+const CONTEXT_DIR: &str = ".copilot-shell";
+const CONTEXT_BASENAME: &str = "CONTEXT.md";
 const CONTEXT_FILE: &str = ".copilot-shell/CONTEXT.md";
+pub(crate) const MAX_CONTEXT_FILE_BYTES: u64 = 64 * 1024;
 
 /// Persistence scope for context shared with future sessions.
 #[derive(Clone, Copy)]
@@ -31,15 +36,196 @@ impl ContextScope {
     }
 }
 
+/// Resolves the root directory that confines a context scope.
+pub(crate) fn context_root(scope: ContextScope, project_root: &Path) -> Option<PathBuf> {
+    match scope {
+        ContextScope::Global => dirs::home_dir(),
+        ContextScope::Project => Some(project_root.to_path_buf()),
+    }
+}
+
 /// Resolves the context file for a scope.
 ///
 /// Returns `None` when the global scope is requested but no home directory is
 /// available.
 pub(crate) fn context_path(scope: ContextScope, project_root: &Path) -> Option<PathBuf> {
-    match scope {
-        ContextScope::Global => dirs::home_dir().map(|home| home.join(CONTEXT_FILE)),
-        ContextScope::Project => Some(project_root.join(CONTEXT_FILE)),
+    context_root(scope, project_root).map(|root| root.join(CONTEXT_FILE))
+}
+
+#[cfg(unix)]
+fn open_confined_context_read(root: &Path) -> std::io::Result<File> {
+    use rustix::fs::{openat, Mode, OFlags, CWD};
+
+    let root_fd = openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    let dir_fd = openat(
+        &root_fd,
+        CONTEXT_DIR,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    let file_fd = openat(
+        &dir_fd,
+        CONTEXT_BASENAME,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    let file = File::from(file_fd);
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "context path is not a regular file",
+        ));
     }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_confined_context_read(root: &Path) -> std::io::Result<File> {
+    let dir = root.join(CONTEXT_DIR);
+    if std::fs::symlink_metadata(&dir)?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "context directory is a symlink",
+        ));
+    }
+    let path = dir.join(CONTEXT_BASENAME);
+    let meta = std::fs::symlink_metadata(&path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "context path is not a regular file",
+        ));
+    }
+    File::open(path)
+}
+
+/// Opens `<root>/.copilot-shell/CONTEXT.md` for read/write without traversing
+/// symlinks at either `.copilot-shell` or `CONTEXT.md`.
+#[cfg(unix)]
+pub(crate) fn open_confined_context_write(root: &Path) -> Result<File, String> {
+    use rustix::fs::{mkdirat, openat, Mode, OFlags, CWD};
+    use rustix::io::Errno;
+
+    let display = root.join(CONTEXT_FILE);
+    let root_fd = openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| format!("Failed to open {}: {error}", root.display()))?;
+
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir_fd = match openat(&root_fd, CONTEXT_DIR, dir_flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => {
+            match mkdirat(&root_fd, CONTEXT_DIR, Mode::from_bits_truncate(0o755)) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(error) => {
+                    return Err(format!(
+                        "Failed to create {}: {error}",
+                        root.join(CONTEXT_DIR).display()
+                    ));
+                }
+            }
+            openat(&root_fd, CONTEXT_DIR, dir_flags, Mode::empty()).map_err(|error| {
+                format!(
+                    "Refusing to follow symlink or non-directory at {}: {error}",
+                    root.join(CONTEXT_DIR).display()
+                )
+            })?
+        }
+        Err(Errno::LOOP | Errno::NOTDIR) => {
+            return Err(format!(
+                "Refusing to follow symlink or non-directory at {}",
+                root.join(CONTEXT_DIR).display()
+            ));
+        }
+        Err(error) => {
+            return Err(format!(
+                "Failed to open {}: {error}",
+                root.join(CONTEXT_DIR).display()
+            ));
+        }
+    };
+
+    let file_fd = openat(
+        &dir_fd,
+        CONTEXT_BASENAME,
+        OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::from_bits_truncate(0o644),
+    )
+    .map_err(|error| {
+        if error == Errno::LOOP {
+            format!("Refusing to follow symlink at {}", display.display())
+        } else {
+            format!("Failed to open {}: {error}", display.display())
+        }
+    })?;
+    let file = File::from(file_fd);
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("Failed to inspect {}: {error}", display.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Refusing to write non-regular file at {}",
+            display.display()
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_confined_context_write(root: &Path) -> Result<File, String> {
+    let dir = root.join(CONTEXT_DIR);
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Refusing to follow symlink or non-directory at {}",
+                dir.display()
+            ));
+        }
+    } else {
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("Failed to create {}: {error}", dir.display()))?;
+    }
+    let path = dir.join(CONTEXT_BASENAME);
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "Refusing to follow symlink or non-regular file at {}",
+                path.display()
+            ));
+        }
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| format!("Failed to open {}: {error}", path.display()))
+}
+
+fn read_bounded_context(file: File) -> Option<String> {
+    let mut bytes = Vec::new();
+    file.take(MAX_CONTEXT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_CONTEXT_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|content| !content.trim().is_empty())
 }
 
 pub struct ContextBuilder;
@@ -167,20 +353,20 @@ impl ContextBuilder {
     }
 
     fn load_context(cwd: &Path) -> Option<String> {
-        let paths = [ContextScope::Global, ContextScope::Project]
-            .into_iter()
-            .filter_map(|scope| context_path(scope, cwd).map(|path| (scope, path)));
-        Self::load_context_paths(paths)
+        Self::load_context_roots(
+            [ContextScope::Global, ContextScope::Project]
+                .into_iter()
+                .filter_map(|scope| Some((scope, context_root(scope, cwd)?))),
+        )
     }
 
-    fn load_context_paths(
-        paths: impl IntoIterator<Item = (ContextScope, PathBuf)>,
+    fn load_context_roots(
+        roots: impl IntoIterator<Item = (ContextScope, PathBuf)>,
     ) -> Option<String> {
-        let mut contexts = paths.into_iter().filter_map(|(scope, path)| {
-            std::fs::read_to_string(path)
-                .ok()
-                .filter(|content| !content.trim().is_empty())
-                .map(|content| format!("## {} Context\n{}", scope.label(), content.trim()))
+        let mut contexts = roots.into_iter().filter_map(|(scope, root)| {
+            let file = open_confined_context_read(&root).ok()?;
+            let content = read_bounded_context(file)?;
+            Some(format!("## {} Context\n{}", scope.label(), content.trim()))
         });
         let first = contexts.next()?;
         Some(contexts.fold(first, |mut combined, context| {
@@ -218,14 +404,24 @@ mod tests {
     #[test]
     fn labels_context_sources_in_order() {
         let dir = tempfile::tempdir().unwrap();
-        let global = dir.path().join("global.md");
-        let project = dir.path().join("project.md");
-        std::fs::write(&global, "shared preference").unwrap();
-        std::fs::write(&project, "project convention").unwrap();
+        let global_root = dir.path().join("global-home");
+        let project_root = dir.path().join("project-root");
+        std::fs::create_dir_all(global_root.join(".copilot-shell")).unwrap();
+        std::fs::create_dir_all(project_root.join(".copilot-shell")).unwrap();
+        std::fs::write(
+            global_root.join(".copilot-shell/CONTEXT.md"),
+            "shared preference",
+        )
+        .unwrap();
+        std::fs::write(
+            project_root.join(".copilot-shell/CONTEXT.md"),
+            "project convention",
+        )
+        .unwrap();
 
-        let context = ContextBuilder::load_context_paths([
-            (ContextScope::Global, global),
-            (ContextScope::Project, project),
+        let context = ContextBuilder::load_context_roots([
+            (ContextScope::Global, global_root),
+            (ContextScope::Project, project_root),
         ])
         .unwrap();
 
@@ -311,5 +507,85 @@ mod tests {
         let approval = prompt.find("# Approval Mode").unwrap();
         assert!(project < extension);
         assert!(extension < approval);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_context_rejects_symlinked_project_context_file_and_dir() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let secret_file = outside.path().join("secret.txt");
+        std::fs::write(&secret_file, "TOP-SECRET-CREDENTIAL").unwrap();
+
+        // Case 1: symlinked CONTEXT.md file escaping the workspace
+        let ws1 = tempfile::tempdir().unwrap();
+        std::fs::create_dir(ws1.path().join(".copilot-shell")).unwrap();
+        symlink(&secret_file, ws1.path().join(".copilot-shell/CONTEXT.md")).unwrap();
+        let prompt1 = ContextBuilder::build_system_prompt(ws1.path(), &[], &[], "recommend", None);
+        assert!(
+            !prompt1.contains("TOP-SECRET-CREDENTIAL"),
+            "symlinked CONTEXT.md must not leak external file contents"
+        );
+
+        // Case 2: symlinked .copilot-shell directory escaping the workspace
+        let ws2 = tempfile::tempdir().unwrap();
+        let ext_dir = outside.path().join("ext-copilot");
+        std::fs::create_dir(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("CONTEXT.md"), "EXTERNAL-DIR-SECRET").unwrap();
+        symlink(&ext_dir, ws2.path().join(".copilot-shell")).unwrap();
+        let prompt2 = ContextBuilder::build_system_prompt(ws2.path(), &[], &[], "recommend", None);
+        assert!(
+            !prompt2.contains("EXTERNAL-DIR-SECRET"),
+            "symlinked .copilot-shell dir must not leak external file contents"
+        );
+    }
+
+    #[test]
+    fn load_context_skips_oversized_project_context() {
+        let ws = tempfile::tempdir().unwrap();
+        let ctx_dir = ws.path().join(".copilot-shell");
+        std::fs::create_dir(&ctx_dir).unwrap();
+        let oversized = "X".repeat((MAX_CONTEXT_FILE_BYTES as usize) + 16);
+        std::fs::write(ctx_dir.join("CONTEXT.md"), oversized).unwrap();
+
+        let prompt = ContextBuilder::build_system_prompt(ws.path(), &[], &[], "recommend", None);
+        assert!(!prompt.contains("XXXXXXXXXXXXXXXX"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_context_rejects_fifo_context_file() {
+        use nix::sys::stat::Mode;
+        use nix::unistd::mkfifo;
+        use std::io::Write;
+
+        let ws = tempfile::tempdir().unwrap();
+        let ctx_dir = ws.path().join(".copilot-shell");
+        std::fs::create_dir(&ctx_dir).unwrap();
+        let fifo = ctx_dir.join("CONTEXT.md");
+        mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).expect("mkfifo");
+
+        // Hold an O_RDWR descriptor so writing a marker never blocks.
+        let mut pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        pipe.write_all(b"FIFO-SECRET-MARKER\n").unwrap();
+
+        let err = open_confined_context_read(ws.path())
+            .expect_err("FIFO CONTEXT.md must be rejected by is_file() guard");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "unexpected error: {err}"
+        );
+
+        let prompt = ContextBuilder::build_system_prompt(ws.path(), &[], &[], "recommend", None);
+        assert!(
+            !prompt.contains("FIFO-SECRET-MARKER"),
+            "FIFO CONTEXT.md must not leak into system prompt"
+        );
     }
 }

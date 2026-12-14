@@ -385,6 +385,18 @@
                 "body_sha256": { "type": "string", "minLength": 64, "maxLength": 64, "not": { "pattern": "[^a-f0-9]" } }
               }
             },
+            "compaction_context": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["scope", "messages"],
+              "properties": {
+                "scope": { "enum": ["history", "selected"] },
+                "messages": {
+                  "type": "array", "minItems": 1, "maxItems": 4096,
+                  "items": { "type": "object" }
+                }
+              }
+            },
             "compaction": {
               "type": "object",
               "additionalProperties": false,
@@ -443,6 +455,7 @@
             "input": { "properties": { "name": { "const": "input.submit" } } },
             "tool": { "properties": { "name": { "enum": ["tool.before", "permission.request", "tool.after", "security.violation"] } } },
             "model_request": { "properties": { "name": { "const": "model.before_request" } } },
+            "compaction_context": { "properties": { "name": { "const": "compact.before" } } },
             "compaction": { "properties": { "name": { "enum": ["compact.before", "compact.after"] } } }
           }
         },

@@ -1253,6 +1253,10 @@
       "target": "aw-cli/test/codex",
       "test": "native_launch_preserves_config_serializes_steps_and_cleans_instances"
     },
+    "codex-optional-pre-compact": {
+      "target": "aw-cli/test/codex",
+      "test": "compaction::optional_pre_compact_only_checks_inventory_on_supported_entrypoints"
+    },
     "codex-admission": {
       "target": "aw-cli/test/codex",
       "test": "untrusted_disabled_and_unsupported_launches_never_start_tools"
@@ -1309,13 +1313,29 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::sdk::tests::semantic_events_bind_server_identity_and_reject_private_fields"
     },
+    "sdk-model-attempts": {
+      "target": "aw-service/lib/aw_service",
+      "test": "runtime::registration::tests::lifecycle::model_attempts_share_steps_but_never_replay_a_decision"
+    },
+    "sdk-compaction": {
+      "target": "aw-service/lib/aw_service",
+      "test": "runtime::registration::tests::lifecycle::compaction_observes_each_attempt_once"
+    },
     "sdk-lifecycle-hooks": {
       "target": "aw-service/lib/aw_service",
       "test": "runtime::registration::tests::lifecycle::semantic_lifecycle_dispatch_retains_actual_reasons_and_scope_identity"
     },
+    "qoder-pre-compact": {
+      "target": "aw-cli/test/launcher",
+      "test": "qoder_version::pre_compact_dispatches_once_without_a_synthetic_turn"
+    },
     "qoder-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "qoder::tests::session_callbacks_keep_native_end_reason"
+    },
+    "qoder-sdk-pre-compact": {
+      "target": "aw-cli/test/qoder_sdk",
+      "test": "pre_compact_reaches_the_provider_without_instructions_or_tool_state"
     },
     "qoder-sdk-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
@@ -1325,6 +1345,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::claude_sdk::tests::approvals_require_the_pinned_resident_profile"
     },
+    "claude-sdk-compact": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::claude_sdk::tests::compact_projects_only_native_attempt_metadata"
+    },
     "claude-sdk-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::claude_sdk::tests::stop_uses_native_session_and_the_active_sdk_turn"
@@ -1333,9 +1357,17 @@
       "target": "aw-cli/test/qwenpaw",
       "test": "resident::first_reply_observes_session_before_any_tool"
     },
+    "qwenpaw-compact": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::qwenpaw::tests::compact_projects_only_the_reply_session_and_attempt"
+    },
     "qwenpaw-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::qwenpaw::tests::turn_stop_retains_native_reply_identity_and_reason"
+    },
+    "agentscope-compact": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::agentscope::tests::compact_keeps_attempt_identity_without_history"
     },
     "agentscope-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
@@ -1353,6 +1385,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::deepseek::tests::lifecycle_preserves_the_committed_turn_reason"
     },
+    "hermes-compact": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::hermes::tests::lifecycle::compact_requires_summary_dispatch_and_projects_only_metadata"
+    },
     "hermes-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::hermes::tests::lifecycle::lifecycle_distinguishes_hermes_turn_end_from_session_finalization"
@@ -1368,6 +1404,10 @@
     "openclaw-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::openclaw::tests::lifecycle_callbacks_keep_session_and_end_reason"
+    },
+    "codex-pre-compact": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::codex::tests::pre_compact_keeps_the_native_turn_and_drops_private_fields"
     },
     "codex-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
@@ -1436,6 +1476,11 @@
             "submit-host",
             "submit-service",
             "submit-agentscope"
+          ]
+        },
+        "compact.before": {
+          "observe": [
+            "agentscope-compact"
           ]
         },
         "turn.stop": {
@@ -1518,6 +1563,11 @@
           "block": [
             "claude-submission",
             "claude-submission-cleanup"
+          ]
+        },
+        "compact.before": {
+          "observe": [
+            "claude-sdk-compact"
           ]
         },
         "turn.stop": {
@@ -1637,6 +1687,11 @@
             "shared-session-start-policy"
           ]
         },
+        "compact.before": {
+          "observe": [
+            "hermes-compact"
+          ]
+        },
         "turn.stop": {
           "observe": [
             "hermes-lifecycle-hooks"
@@ -1703,6 +1758,11 @@
           ],
           "replace_result": [
             "final-replacement"
+          ]
+        },
+        "compact.before": {
+          "observe": [
+            "openclaw-lifecycle-hooks"
           ]
         },
         "session.start": {
@@ -1800,6 +1860,11 @@
           "block": [
             "pi-submission",
             "pi-submission-faults"
+          ]
+        },
+        "compact.before": {
+          "observe": [
+            "pi-lifecycle-hooks"
           ]
         },
         "session.start": {
@@ -1954,6 +2019,7 @@
         "service-expired-capacity",
         "service-expired-native-cleanup",
         "service-expired-handoff",
+        "qoder-pre-compact",
         "qoder-lifecycle-hooks"
       ],
       "security": [
@@ -2017,6 +2083,11 @@
             "submit-service",
             "submit-qwenpaw",
             "prompt-failure"
+          ]
+        },
+        "compact.before": {
+          "observe": [
+            "qwenpaw-compact"
           ]
         },
         "turn.stop": {
@@ -2161,6 +2232,11 @@
             "prompt-failure"
           ]
         },
+        "compact.before": {
+          "observe": [
+            "qoder-sdk-pre-compact"
+          ]
+        },
         "session.start": {
           "observe": [
             "qoder-sdk-lifecycle-hooks",
@@ -2279,6 +2355,11 @@
             "deepseek-final-check"
           ]
         },
+        "compact.before": {
+          "observe": [
+            "deepseek-harness-lifecycle-hooks"
+          ]
+        },
         "session.start": {
           "observe": [
             "deepseek-harness-lifecycle-hooks",
@@ -2359,6 +2440,7 @@
         "codex-interruption",
         "codex-capacity",
         "codex-submission",
+        "codex-pre-compact",
         "codex-lifecycle-hooks"
       ],
       "security": [
@@ -2372,12 +2454,22 @@
         "final-replacement"
       ],
       "admission": [
-        "codex-admission"
+        "codex-admission",
+        "codex-optional-pre-compact"
       ],
       "unsupported": {}
     },
     "sdk": {
       "events": {
+        "model.before_request": {
+          "observe": ["sdk-model-attempts", "python-sdk-package", "typescript-sdk-package"],
+          "block": ["sdk-model-attempts", "python-sdk-package", "typescript-sdk-package"]
+        },
+        "compact.before": {
+          "observe": [
+            "sdk-compaction"
+          ]
+        },
         "input.submit": {
           "observe": [
             "typescript-sdk-package",

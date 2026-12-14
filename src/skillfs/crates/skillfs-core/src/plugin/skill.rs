@@ -4,7 +4,7 @@ mod frontmatter;
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::{ParseStatus, SkillEntry, SkillMetadata, parser::parse_skill_md};
@@ -66,7 +66,7 @@ pub(super) fn discover(
 
 fn discover_one(
     root: &PackageRoot,
-    container: &Rc<Opened>,
+    container: &Arc<Opened>,
     name: &OsStr,
     diagnostics: &mut Vec<PluginDiagnostic>,
 ) -> Option<PackageSkill> {

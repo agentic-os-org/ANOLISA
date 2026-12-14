@@ -342,11 +342,18 @@ injected files are written; source permissions are preserved when copied.
 | `--prompts-dir` | none | Per-instance prompt resource root directory |
 | `--tokenless` | `false` | Enable tokenless/rtk injection; currently supported by `openclaw` |
 | `--redo` | `false` | Rerun instances that already have result files |
+| `--retry-failed` | `false` | Retry unsuccessful saved runs and run new instances; keep saved successes |
 | `--verbose, -v` | `false` | Write DEBUG logs |
 
 Selected batches must have unique `instance_id` values. Duplicate IDs are
 reported before agent preparation because cases share workspace and output
 paths by ID. This also applies to custom datasets and direct `run_batch` calls.
+
+By default, resume skips every instance with a readable result file.
+`--retry-failed` skips only results with `success: true`, so preparation failures,
+agent failures, and missing success values are retried. A successful run means
+the agent completed and produced a patch; it does not mean the evaluator accepted
+that patch. `--retry-failed` and `--redo` are mutually exclusive.
 
 ## Agent Adapters
 
@@ -399,6 +406,9 @@ the instance profile and then adds the required sandbox config.
 `evaluate` wraps the official SWE-bench evaluation flow. It reads `preds.json`
 and evaluates only instances with non-empty `model_patch` values.
 
+When `--subset` points to a local dataset, a relative path is resolved from
+the directory where you invoke the command, including when `--output` is elsewhere.
+
 Default evaluation:
 
 ```bash
@@ -415,8 +425,11 @@ swe-runner evaluate \
   --workers 4
 ```
 
-`evaluate --subset` accepts only the built-in aliases: `lite`, `verified`,
-`full`, and `multilingual`.
+`evaluate --subset` accepts the built-in aliases `lite`, `verified`, `full`,
+and `multilingual`, or a custom dataset name or path. Blank and null
+`model_patch` values are skipped.
+If no usable patch remains, `evaluate` reports an input error before calling
+the SWE-bench harness.
 
 To build evaluation images locally:
 
@@ -511,6 +524,8 @@ output/
 ├── evaluate/
 │   ├── swe-runner.evaluate.log
 │   ├── <model>.<run_id>.json
+│   ├── prediction-inputs/<sha256>.json
+│   ├── predictions.normalized.json
 │   └── logs/run_evaluation/<run_id>/<model>/<instance_id>/
 └── analyze-traces/
     ├── swe-runner.analyze-traces.log
@@ -541,7 +556,9 @@ directories are removed automatically.
 | `run/openclaw-profiles/` | OpenClaw local per-instance profiles and session artifacts |
 | `run/openclaw-errors/*.log` | stdout/stderr for non-zero OpenClaw local exits |
 | `run/openclaw-tokenless-evidence/*.json` | Configuration and runtime evidence for `--tokenless` runs |
-| `evaluate/*.json` | SWE-bench evaluation summary report |
+| `evaluate/<model>.<run_id>.json` | SWE-bench evaluation summary report |
+| `evaluate/prediction-inputs/<sha256>.json` | Exact normalized predictions passed to the harness. The evaluation log records the path and run ID. |
+| `evaluate/predictions.normalized.json` | Latest published normalized predictions, for compatibility |
 | `analyze-traces/trace_details/*.csv` | Per-trace basic metrics |
 | `analyze-traces/trace_summary.csv` | Per-instance summary metrics |
 | `analyze-traces/trace_metrics/trace_metrics.csv` | Detailed trace, tool-call, and token metrics |

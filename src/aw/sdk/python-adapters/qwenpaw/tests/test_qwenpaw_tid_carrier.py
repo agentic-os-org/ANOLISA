@@ -57,6 +57,7 @@ class Attribution(unittest.IsolatedAsyncioTestCase):
         notify = bool(os.environ.get("AW_TID_TEST_NOTIFY"))
         attempts = []
         if notify:
+            drop_next = False
             # The testing-feature Provider checks the fixture daemon's effective UID.
             provider = [
                 "/usr/bin/env",
@@ -65,13 +66,13 @@ class Attribution(unittest.IsolatedAsyncioTestCase):
             ]
 
             async def daemon(reader, writer):
+                nonlocal drop_next
                 try:
                     params = json.loads(await reader.readline())["params"]
-                    lost = params["session_id"] == "pending-retry" and not any(
-                        item["session_id"] == "pending-retry" for item in attempts
-                    )
                     attempts.append(params)
-                    if not lost:
+                    if drop_next:
+                        drop_next = False
+                    else:
                         writer.write(b'{"requestId":"ack","result":{}}\n')
                         await writer.drain()
                 finally:
@@ -253,9 +254,18 @@ spec:
         with self.assertRaisesRegex(AwError, "tid_carrier_unsupported_tool"):
             await reply("one", name="custom")
         self.assertIn("tid_carrier_policy_denied", await reply("one", deny=True))
-        entries = json.loads(registry.read_text())["sessions"]
+
+        def root_id():
+            return instance.connection["handle"]["binding"]["instance_id"]
+
+        def entry(session):
+            rows = json.loads(registry.read_text())["sessions"]
+            return rows[f"{root_id()}\0{session}"]
+
+        entries = {session: entry(session) for session in set(sessions)}
         self.assertEqual(set(results), {(slot << 32) | 1 for slot in (1, 2)})
         for result, session in zip(results, sessions):
+            self.assertEqual(entries[session]["instance_id"], root_id())
             self.assertEqual(result >> 32, entries[session]["slot"])
             self.assertEqual(entries[session]["cwd"], str(root))
             self.assertEqual(entries[session]["adapter"], "qwenpaw")
@@ -269,9 +279,8 @@ spec:
             result = await invoke(task, hook, payload)
             if hook["event"] != "session.start" or hook["step"] != "bind":
                 return result
-            recorded.append(
-                (task.binding["instance_id"], payload["session_binding_epoch"])
-            )
+            owner = task.connection["handle"]["binding"]["instance_id"]
+            recorded.append((owner, payload["session_binding_epoch"]))
             if len(recorded) == 1:
                 raise TimeoutError()
             return result
@@ -279,21 +288,27 @@ spec:
         with patch.object(Task, "invoke_native", lose_reply):
             with self.assertRaises(TimeoutError):
                 await reply("lost-reply")
-            row = json.loads(registry.read_text())["sessions"]["lost-reply"]
+            row = entry("lost-reply")
             self.assertTrue(row["active"])
             self.assertEqual(int(await reply("lost-reply")) >> 32, row["slot"])
         self.assertEqual(recorded, [(row["instance_id"], row["session_epoch"])] * 2)
         self.assertFalse(instance.tasks)
 
         if notify:
+            # The daemon identifies sessions by binding generation.
+            start = len(attempts)
+            drop_next = True
             with self.assertRaises(AwError):
                 await reply("pending-retry")
-            row = json.loads(registry.read_text())["sessions"]["pending-retry"]
+            row = entry("pending-retry")
             self.assertTrue(row["pending"])
             self.assertFalse(row["active"])
             self.assertEqual(int(await reply("pending-retry")) >> 32, row["slot"])
-            sent = [item for item in attempts if item["session_id"] == "pending-retry"]
+            sent = attempts[start:]
             self.assertEqual(len(sent), 2)
+            self.assertEqual(sent[0]["binding"]["slot"], row["slot"])
+            self.assertTrue(sent[0]["session_id"])
+            self.assertNotEqual(sent[0]["session_id"], "pending-retry")
             self.assertEqual(sent[0], sent[1])
             observations = [
                 json.loads(line)["session_id"]
@@ -320,20 +335,45 @@ spec:
         self.assertEqual(observed, [expected, expected])
         self.assertIs(tool._func.__wrapped__, decorated)
 
-        snapshot = registry.read_bytes()
+        original_key = f"{root_id()}\0one"
         await instance.detach_control()
         self.assertTrue(await instance.connect())
+        self.assertNotEqual(root_id(), entries["one"]["instance_id"])
+        rebound = int(await reply("one")) >> 32
+        self.assertEqual(rebound, entry("one")["slot"])
+        self.assertNotEqual(rebound, entries["one"]["slot"])
+        self.assertEqual(int(await reply("one")) >> 32, rebound)
+        rows = json.loads(registry.read_text())["sessions"]
+        self.assertEqual(rows[original_key], entries["one"])
+        with self.assertRaisesRegex(AwError, "tid_carrier_session_unbound"):
+            carrier.resolver.resolve("one")
+
+        # A conflicting epoch within this registration must still be rejected.
+        def reserve_conflict():
+            data = json.loads(registry.read_text())
+            key = f"{root_id()}\0conflict"
+            self.assertNotIn(key, data["sessions"])
+            data["sessions"][key] = dict(
+                entries["one"], instance_id=root_id(), slot=data["next_slot"]
+            )
+            data["next_slot"] += 1
+            registry.write_text(json.dumps(data))
+            return registry.read_bytes()
+
+        snapshot = reserve_conflict()
         for _ in range(2):
             with self.assertRaisesRegex(AwError, "tid_carrier_binding_mismatch"):
-                await reply("one")
+                await reply("conflict")
         self.assertEqual(registry.read_bytes(), snapshot)
         await instance.detach_control()
         for lose_reply, restart_service in ((False, None), (True, None), (True, restart)):
             with self.subTest(lost_reply=lose_reply, restart=bool(restart_service)):
                 self.assertTrue(await instance.connect())
+                snapshot = reserve_conflict()
                 await self._check_rejected_release_retry(
                     instance, reply, lose_reply, restart_service
                 )
+                self.assertEqual(registry.read_bytes(), snapshot)
         await instance.close()
         self.assertEqual(registry.read_bytes(), snapshot)
         self.assertEqual(state(), 0)
@@ -344,7 +384,7 @@ spec:
         self.assertEqual(observed[-2:], [0, 0])
         tool._func = read_slot
 
-        # The after-only profile can consume a binding published by another owner.
+        # The after-only profile can resolve a unique session without a root ID.
         with patch.dict(
             os.environ,
             {
@@ -372,7 +412,7 @@ spec:
             if h.plugin_id == after_id and h.hook_name == "aw-tid-close"
         )
         self.addAsyncCleanup(close_after)
-        agent = SimpleNamespace(state=AgentState(session_id="one"), toolkit=toolkit)
+        agent = SimpleNamespace(state=AgentState(session_id="two"), toolkit=toolkit)
         agent.state.tool_context.activated_groups.append("basic")
         call = ToolCallBlock(id=uuid4().hex, name=tool.name, input="{}")
         original_call = tool.call
@@ -394,8 +434,8 @@ spec:
             lambda tool_call: toolkit.call_tool(tool_call, agent.state),
         )
         chunks = [v async for v in stream]
-        self.assertEqual(int(chunks[-1].content[0].text) >> 32, entries["one"]["slot"])
-        self.assertEqual(override_states, [(entries["one"]["slot"] << 32) | 1])
+        self.assertEqual(int(chunks[-1].content[0].text) >> 32, entries["two"]["slot"])
+        self.assertEqual(override_states, [(entries["two"]["slot"] << 32) | 1])
         self.assertIs(tool._func, read_slot)
 
         toolkit.call_tool = lambda *args: None
@@ -444,7 +484,7 @@ spec:
 
         with patch("aw_sdk.client.rpc", timeout_once):
             with self.assertRaisesRegex(AwError, "ETIMEDOUT"):
-                await reply("one")
+                await reply("conflict")
             with self.assertRaisesRegex(AwError, "sdk_control_busy"):
                 await instance.detach_control()
             if restart:
@@ -458,14 +498,18 @@ spec:
                 with self.assertRaises(AwError) as lost:
                     await old_scope.call({"method": "status"})
                 self.assertTrue(lost.exception.unavailable)
-                self.assertIs(old_scope.connection_error, lost.exception)
+                saved = old_scope.connection_error
+                self.assertIsNot(saved, lost.exception)
+                self.assertEqual(saved.code, lost.exception.code)
+                self.assertTrue(saved.unavailable)
+                self.assertIsNone(saved.__traceback__)
                 self.assertTrue(await instance.connect())
                 self.assertNotEqual(instance.connection["identity"]["generation"], generation)
                 await old_scope.close()
                 self.assertTrue(old_scope.closed)
             else:
                 with self.assertRaisesRegex(AwError, "tid_carrier_binding_mismatch"):
-                    await reply("one")
+                    await reply("conflict")
             self.assertEqual(len(binds), 1)
             self.assertEqual(releases, [binds[0]] * (3 if restart else 2))
             self.assertFalse(instance.tasks)

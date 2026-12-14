@@ -10,6 +10,7 @@ use std::{
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
     thread,
     time::{Duration, Instant},
 };
@@ -72,9 +73,10 @@ fn open_private(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-pub(super) fn lock(state: &Path, deadline: Instant) -> Result<File> {
+pub(super) fn lock(state: &Path, deadline: Instant, cancelled: &AtomicBool) -> Result<File> {
     let file = open_private(&state.join("launch.lock"))?;
     loop {
+        super::check_cancelled(cancelled)?;
         let remaining = process::remaining(deadline)?;
         // The lock is held until discovery or owned startup has completed.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {

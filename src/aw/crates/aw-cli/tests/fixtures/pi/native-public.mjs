@@ -37,7 +37,8 @@ export async function runWorker({ createSession, args }) {
       if (index === 1) {
         assert.ok(observation.callbacks > 0, "native tool denial must retain its callback fact");
         assert.equal(observation.association.status, "unverified");
-        assert.ok(observation.gaps.includes("native_identity_unverified"));
+        assert.equal(observation.query_state, "unavailable");
+        assert.ok(observation.source.gaps.includes("source_unavailable"));
       }
       observations.push({ callbacks: observation.callbacks, coverage: observation.coverage,
         association: observation.association?.status ?? "absent" });

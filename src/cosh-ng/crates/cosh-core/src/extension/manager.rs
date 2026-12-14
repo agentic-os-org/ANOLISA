@@ -302,19 +302,57 @@ impl ExtensionManager {
         self.extensions = resolved;
     }
 
-    /// Returns active extension skill directories.
+    /// Returns active extension skill directories confined within each extension root.
     pub fn skill_dirs(&self) -> Vec<PathBuf> {
         self.extensions
             .iter()
             .filter(|extension| extension.is_active)
             .flat_map(|extension| {
-                extension.config.skills.0.iter().map(|skill_dir| {
-                    if Path::new(skill_dir).is_absolute() {
-                        PathBuf::from(skill_dir)
-                    } else {
-                        extension.path.join(skill_dir)
-                    }
-                })
+                let canonical_root = extension.path.canonicalize().ok();
+                extension
+                    .config
+                    .skills
+                    .0
+                    .iter()
+                    .filter_map(move |skill_dir| {
+                        if skill_dir.is_empty() || skill_dir.contains('\0') {
+                            return None;
+                        }
+                        let raw = Path::new(skill_dir);
+                        let candidate = if raw.is_absolute() {
+                            // `hydrate_config` expands `${extensionPath}/...` to an absolute
+                            // path; keep it only if it resolves inside the extension root.
+                            if raw.components().any(|component| {
+                                matches!(component, std::path::Component::ParentDir)
+                            }) {
+                                return None;
+                            }
+                            let root = canonical_root.as_ref()?;
+                            let resolved = raw.canonicalize().ok()?;
+                            if !resolved.starts_with(root) {
+                                return None;
+                            }
+                            resolved
+                        } else {
+                            if skill_dir.contains('\\')
+                                || raw.components().any(|component| {
+                                    !matches!(component, std::path::Component::Normal(_))
+                                })
+                            {
+                                return None;
+                            }
+                            let candidate = extension.path.join(raw);
+                            if let (Some(root), Ok(resolved)) =
+                                (&canonical_root, candidate.canonicalize())
+                            {
+                                if !resolved.starts_with(root) {
+                                    return None;
+                                }
+                            }
+                            candidate
+                        };
+                        Some(candidate)
+                    })
             })
             .collect()
     }
@@ -1419,5 +1457,47 @@ mod tests {
         assert!(extension.is_active);
         assert!(extension.diagnostics.is_empty());
         assert_eq!(extension.mcp_servers.len(), 1);
+    }
+
+    #[test]
+    fn skill_dirs_keeps_hydrated_in_root_paths_and_drops_escapes() {
+        let (temporary, user, system, states) = roots();
+        let ext_dir = user.join("example");
+        let in_root_skills = ext_dir.join("skills");
+        let outside_skills = temporary.path().join("outside-skills");
+        fs::create_dir_all(&in_root_skills).unwrap();
+        fs::create_dir_all(&outside_skills).unwrap();
+
+        create_extension(
+            &user,
+            "example",
+            r#"{"name":"example","version":"1.0.0","skills":["${extensionPath}/skills"]}"#,
+        );
+        let mut manager = ExtensionManager::new_isolated_with_state(
+            PathBuf::from("/workspace"),
+            Some(user),
+            Some(system),
+            states,
+        );
+        manager.refresh();
+
+        // Hydrated `${extensionPath}/skills` is an absolute path inside the
+        // extension root and must be returned by `skill_dirs()`.
+        let expected = in_root_skills.canonicalize().unwrap();
+        assert_eq!(manager.skill_dirs(), vec![expected.clone()]);
+
+        // Injecting an out-of-root absolute path and a parent-traversal path
+        // into the hydrated config must both be dropped.
+        manager.extensions[0]
+            .config
+            .skills
+            .0
+            .push(outside_skills.to_string_lossy().into_owned());
+        manager.extensions[0]
+            .config
+            .skills
+            .0
+            .push("../outside-skills".to_string());
+        assert_eq!(manager.skill_dirs(), vec![expected]);
     }
 }

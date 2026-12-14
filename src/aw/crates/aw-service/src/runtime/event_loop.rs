@@ -62,10 +62,18 @@ impl Runtime {
                 return;
             };
             *settled += 1;
-            if *settled == step_count && has_shadows && !holding() {
-                // A replayable Stop still owns its business slot until the terminal
-                // receipt commits. Optional work starts after that retirement.
-                reserve_shadow();
+            if *settled == step_count && !holding() {
+                if has_shadows {
+                    // A replayable Stop keeps its slot until the terminal receipt commits.
+                    reserve_shadow();
+                } else if automatic
+                    && !replays_stop
+                    && aw_adapter::callback::uses_receipt(event.gate().event())
+                {
+                    // Fence the lease before the caller can reopen a completed
+                    // event and enqueue a duplicate on the retiring worker.
+                    cancelled.store(true, Ordering::Release);
+                }
             }
             completed_steps.fetch_add(1, Ordering::Release);
             let _ = reply.send(result);

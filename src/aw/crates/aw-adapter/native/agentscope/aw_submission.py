@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import os
 import sys
 from concurrent.futures import Future
@@ -19,7 +21,10 @@ from agentscope.event import (
 from agentscope.message import Msg, TextBlock
 from agentscope.middleware import MiddlewareBase
 
-from aw_scope_ledger import CallbackFailure, close_turn_scope, open_turn_scope, turn_scope, wait_owned
+from aw_scope_ledger import (
+    COMPACTION_CONTEXT_BYTES, CallbackFailure, close_turn_scope, open_turn_scope,
+    turn_scope, wait_owned,
+)
 
 
 class SubmissionDenied(RuntimeError):
@@ -51,6 +56,33 @@ async def _observe(scope, hooks: list, payload: dict) -> None:
                 raise CallbackFailure("invalid_lifecycle_response")
         except (OSError, TimeoutError, CallbackFailure) as error:
             AwToolMiddleware(scope.config, hook)._log_failure(type(error).__name__)
+
+
+def _selected_context(messages: list[Msg]) -> dict | None:
+    """Keep the selected prefix intact or fall back to the attempt alone."""
+    from aw_agentscope import _encode_payload
+
+    if not 1 <= len(messages) <= 4096:
+        return None
+    selected = []
+    remaining = COMPACTION_CONTEXT_BYTES - len(b'{"scope":"selected","messages":[]}')
+    try:
+        for message in messages:
+            row = message.model_dump(warnings="error")
+            if not isinstance(row, dict):
+                return None
+            # Transport checks integer ranges and Unicode separately from the
+            # protocol's compact UTF-8 budget, which includes all delimiters.
+            _encode_payload(row)
+            encoded = json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            remaining -= len(encoded.encode("utf-8")) + (1 if selected else 0)
+            if remaining < 0 or json.loads(encoded) != row:
+                return None
+            selected.append(row)
+    except Exception:
+        # A custom message serializer must not interfere with native compaction.
+        return None
+    return {"scope": "selected", "messages": selected}
 
 
 def submission_text(inputs: Any) -> str | None:
@@ -216,6 +248,14 @@ async def _owned_stream(stream: AsyncGenerator, scope: Any) -> AsyncGenerator:
             raise interrupted
 
 
+async def _settle_scope(scope) -> None:
+    cleanup = asyncio.create_task(close_turn_scope(scope))
+    interrupted = await wait_owned(cleanup)
+    cleanup.result()
+    if interrupted is not None:
+        raise interrupted
+
+
 class AwSubmissionAgent(Agent):
     """Keep public reply lifetime around the SDK's nested async generators."""
 
@@ -225,6 +265,49 @@ class AwSubmissionAgent(Agent):
         self._aw_execution_factory = aw_execution_factory
         self._aw_busy = False
         self._aw_pid = os.getpid()
+
+    async def _split_context_for_compression(self, *args: Any, **kwargs: Any) -> Any:
+        split = await super()._split_context_for_compression(*args, **kwargs)
+        # AgentScope checks the threshold on every reasoning step. An empty
+        # split is retried with a smaller reserve before the summary is built.
+        owner = _turn.get()
+        if owner is not None and owner["agent"] is not self:
+            owner = None
+        config = owner["scope"].config if owner else self._aw_config
+        if any(h["event"] == "compact.before" for h in config["hooks"]) and split[0]:
+            try:
+                await self._observe_compaction(owner, split[0])
+            except Exception as error:
+                logging.getLogger(__name__).warning("AW compact.before failed: %s", type(error).__name__)
+        return split
+
+    async def _observe_compaction(self, owner: dict | None, messages: list[Msg]) -> None:
+        report = {"event": "compact.before", "session_id": self.state.session_id,
+                  "compaction": {"id": uuid4().hex, "trigger": "unknown"}}
+        from aw_private import current_execution
+
+        if owner is not None:
+            if self.state.reply_id:
+                report["turn_id"] = self.state.reply_id
+            scope = owner["scope"]
+        else:
+            # A direct compress_context() call has no reply or turn identity.
+            scope = await open_turn_scope(self._aw_config, self._aw_execution_factory)
+            token = current_execution.set(scope.execution.lease if scope.execution else None)
+        try:
+            hooks = [h for h in scope.config["hooks"] if h["event"] == "compact.before"]
+            if any(h.get("include_compaction_context") is True for h in hooks):
+                context = _selected_context(messages)
+                if context is not None:
+                    report["compaction_context"] = context
+            if hooks:
+                await _observe(scope, hooks, report)
+        finally:
+            if owner is None:
+                try:
+                    await _settle_scope(scope)
+                finally:
+                    current_execution.reset(token)
 
     @asynccontextmanager
     async def _aw_reply(self) -> AsyncGenerator[None, None]:
@@ -253,11 +336,7 @@ class AwSubmissionAgent(Agent):
         finally:
             try:
                 if scope is not None:
-                    cleanup = asyncio.create_task(close_turn_scope(scope))
-                    interrupted = await wait_owned(cleanup)
-                    cleanup.result()
-                    if interrupted is not None:
-                        raise interrupted
+                    await _settle_scope(scope)
                     if not scope.closed or scope.reservation is not None:
                         error = sys.exc_info()[1]
                         if error is None or isinstance(error, GeneratorExit):

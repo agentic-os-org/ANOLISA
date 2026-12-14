@@ -26,7 +26,10 @@ const EVENTS: &[&str] = &[
 ];
 
 fn native_events() -> impl Iterator<Item = &'static str> {
-    EVENTS.iter().copied().chain(["session.end"])
+    EVENTS
+        .iter()
+        .copied()
+        .chain(["session.end", "compact.before"])
 }
 
 pub(crate) struct Codex;
@@ -163,7 +166,12 @@ impl Adapter for Codex {
         let events: Vec<_> = native_events()
             .filter(|event| {
                 (observe && !crate::callback::lifecycle(event))
-                    || selected(event).is_some_and(|route| !route.steps.is_empty())
+                    || selected(event).is_some_and(|route| {
+                        !route.steps.is_empty()
+                            && (*event != "compact.before"
+                                || invocation.pre_compact(&version)
+                                || !route.best_effort_only())
+                    })
             })
             .collect();
         let protects_results = selected("tool.after").is_some_and(|route| {
@@ -297,6 +305,11 @@ impl PreparedLaunch for Prepared {
     fn capabilities(&self) -> Capabilities {
         let mut capabilities = adapter::catalog::CODEX
             .capabilities(&self.version, self.invocation.entrypoint.as_str());
+        if self.invocation.pre_compact(&self.version) {
+            capabilities
+                .events
+                .insert("compact.before".into(), vec!["observe".into()]);
+        }
         if self.invocation.session_end(&self.version) {
             capabilities
                 .events
@@ -393,6 +406,7 @@ pub(super) fn native_event(event: &str) -> Result<&'static str> {
     match event {
         "session.start" => Ok("SessionStart"),
         "session.end" => Ok("SessionEnd"),
+        "compact.before" => Ok("PreCompact"),
         "turn.stop" => Ok("Stop"),
         "input.submit" => Ok("UserPromptSubmit"),
         "tool.before" => Ok("PreToolUse"),

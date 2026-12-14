@@ -19,7 +19,7 @@ from agentscope.tool import ToolResponse, _toolkit
 
 from .aw_private import clear_execution, current_execution, public_execution, validate_execution
 from .aw_scope import Scope
-from .aw_submission import SubmissionDenied, check_submission
+from .aw_submission import SubmissionDenied, check_submission, observe_compaction, observe_turn_stop
 from .aw_skill import skill_context
 from .plugin import enforces_tool, final_chunk, holds_output, unavailable_tool, withheld_response
 
@@ -353,7 +353,7 @@ class ResidentMiddleware(MiddlewareBase):
                 except StopAsyncIteration:
                     break
                 self.check()
-                await self.observe_turn_stop(value)
+                await observe_turn_stop(self, value)
                 yield value
         except SubmissionDenied:
             raise
@@ -380,27 +380,8 @@ class ResidentMiddleware(MiddlewareBase):
                 finally:
                     await settle(self.close_if_drained(), stage="request_close")
 
-    async def observe_turn_stop(self, value):
-        hooks = [hook for hook in self.config["hooks"] if hook["event"] == "turn.stop"]
-        if not hooks:
-            return
-        from agentscope.event import ReplyEndEvent
-
-        if not isinstance(value, ReplyEndEvent) or value.session_id != self.session:
-            return
-        payload = {"event": "turn.stop", "session_id": value.session_id,
-                   "turn_id": value.reply_id, "reason": str(value.finished_reason)}
-        for hook in hooks:
-            try:
-                middleware = self.evaluate(self.config, hook)
-                middleware.scope = self.scope
-                code, stdout, _stderr = await middleware._invoke(payload)
-                if code != 0 or stdout.strip():
-                    raise ResidentFailure("invalid_turn_stop_response")
-            except (OSError, TimeoutError, ValueError, RuntimeError) as error:
-                logging.getLogger(__name__).error(
-                    "AW turn.stop step %s failed: %s", hook["step"], type(error).__name__
-                )
+    async def on_compress_context(self, agent, input_kwargs, next_handler):
+        return await observe_compaction(self, agent, input_kwargs, next_handler)
 
     async def acquire_lease(self):
         # Keep the original acquisition owned when a cancelled caller stops

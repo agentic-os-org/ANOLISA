@@ -30,10 +30,12 @@ from left to right: replacing `aba` with `X` in `ababa` produces `Xba`.
 | Core mode | ReadOnly | FileEdit | Shell, network, MCP, external |
 |---|---|---|---|
 | `trust` | Run | Run | Run |
-| `auto` | Run | Run | Ask |
+| `auto` | Run | Run (asks on sensitive writes) | Ask |
 | `recommend` | Run | Ask | Ask |
 
-Unknown tool names are denied. Core and the interactive shell use
+In `auto` mode, sensitive `FileEdit` calls still ask for approval: `write_file`
+with sensitive content, and `save_memory` with `scope: "global"` or a
+secret-bearing fact. Unknown tool names are denied. Core and the interactive shell use
 `recommend`, `auto`, and `trust`; legacy `balanced`, `suggest`, and `strict`
 inputs normalize to `recommend`.
 

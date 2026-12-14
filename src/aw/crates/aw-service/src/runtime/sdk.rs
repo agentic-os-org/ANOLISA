@@ -273,7 +273,11 @@ impl Runtime {
                 && (early_stop_after
                     || (matches!(
                         event,
-                        "permission.request" | "input.submit" | "tool.before" | "turn.stop"
+                        "permission.request"
+                            | "input.submit"
+                            | "model.before_request"
+                            | "tool.before"
+                            | "turn.stop"
                     ) && aw_adapter::callback::stops_before(
                         &adapter_id,
                         result.as_ref().ok(),

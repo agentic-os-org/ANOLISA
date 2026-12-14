@@ -133,6 +133,7 @@ pub(crate) const QODER_SDK: Profile = Profile {
     reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::qoder_sdk::QoderSdk,
     events: &[
+        ("compact.before", &["observe"]),
         ("session.start", &["observe"]),
         ("session.end", &["observe"]),
         ("input.submit", &["observe", "block"]),
@@ -148,6 +149,7 @@ pub(crate) const OPENCLAW: Profile = Profile {
     reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::openclaw::OpenClaw,
     events: &[
+        ("compact.before", &["observe"]),
         ("session.start", &["observe"]),
         ("input.submit", &["observe", "block"]),
         ("tool.before", &["observe", "block"]),
@@ -164,6 +166,7 @@ pub(crate) const DEEPSEEK: Profile = Profile {
     reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::deepseek::DeepSeek,
     events: &[
+        ("compact.before", &["observe"]),
         ("session.start", &["observe"]),
         ("turn.stop", &["observe"]),
         ("input.submit", &["observe", "block"]),
@@ -180,6 +183,7 @@ pub(crate) const HERMES: Profile = Profile {
     reload_selection: ReloadSelection::Step,
     adapter: &super::super::adapters::hermes::Hermes,
     events: &[
+        ("compact.before", &["observe"]),
         ("session.start", &["observe"]),
         ("turn.stop", &["observe"]),
         ("session.end", &["observe"]),
@@ -196,6 +200,7 @@ pub(crate) const QWENPAW: Profile = Profile {
     reload_selection: ReloadSelection::ToolStart,
     adapter: &super::super::adapters::qwenpaw::QwenPaw,
     events: &[
+        ("compact.before", &["observe"]),
         ("session.start", &["observe"]),
         ("turn.stop", &["observe"]),
         ("input.submit", &["observe", "block"]),
@@ -211,6 +216,7 @@ pub(crate) const PI: Profile = Profile {
     reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::pi::Pi,
     events: &[
+        ("compact.before", &["observe"]),
         ("session.start", &["observe"]),
         ("turn.stop", &["observe"]),
         ("session.end", &["observe"]),
@@ -229,6 +235,7 @@ pub(crate) const CLAUDE_SDK: Profile = Profile {
     events: &[
         ("session.start", &["observe"]),
         ("session.end", &["observe"]),
+        ("compact.before", &["observe"]),
         ("turn.stop", &["observe", "block"]),
         ("input.submit", &["observe", "block"]),
         ("tool.before", &["observe", "block", "replace_input"]),
@@ -243,6 +250,7 @@ pub(crate) const AGENTSCOPE: Profile = Profile {
     reload_selection: ReloadSelection::None,
     adapter: &super::super::adapters::agentscope::AgentScope,
     events: &[
+        ("compact.before", &["observe"]),
         ("session.start", &["observe"]),
         ("turn.stop", &["observe"]),
         ("input.submit", &["observe", "block"]),

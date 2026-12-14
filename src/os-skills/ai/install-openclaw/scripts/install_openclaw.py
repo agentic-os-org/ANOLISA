@@ -8,6 +8,7 @@ and starts the local gateway service.
 """
 
 import argparse
+import http.client
 import json
 import os
 import socket
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -183,6 +185,70 @@ def ordered_unique(items):
         if item and item not in result:
             result.append(item)
     return result
+
+
+def extra_skill_dirs(config: dict) -> list:
+    skills = config.get("skills")
+    load = skills.get("load") if isinstance(skills, dict) else None
+    directories = load.get("extraDirs") if isinstance(load, dict) else None
+    if isinstance(directories, list) and all(
+        isinstance(directory, str) for directory in directories
+    ):
+        return directories
+    return []
+
+
+def find_dropped_provider_model_refs(existing, config, merged):
+    """Return agent model refs whose provider definition this run dropped.
+
+    A ref is reported only when its provider is configured in this run, the
+    model was listed under that provider in the existing config, it is no
+    longer listed in the merged config, and the ref is still present in
+    ``agents.defaults.models``. Malformed nested values are ignored.
+    """
+
+    def providers(value):
+        if not isinstance(value, dict):
+            return {}
+        models = value.get("models")
+        if not isinstance(models, dict):
+            return {}
+        result = models.get("providers")
+        return result if isinstance(result, dict) else {}
+
+    def model_ids(provider_config):
+        if not isinstance(provider_config, dict):
+            return set()
+        models = provider_config.get("models")
+        if not isinstance(models, list):
+            return set()
+        result = set()
+        for entry in models:
+            model_id = entry.get("id") if isinstance(entry, dict) else entry
+            if isinstance(model_id, str) and model_id:
+                result.add(model_id)
+        return result
+
+    agent_models = {}
+    if isinstance(merged, dict):
+        agents = merged.get("agents")
+        defaults = agents.get("defaults") if isinstance(agents, dict) else None
+        models = defaults.get("models") if isinstance(defaults, dict) else None
+        if isinstance(models, dict):
+            agent_models = models
+
+    existing_providers = providers(existing)
+    merged_providers = providers(merged)
+    dropped = []
+    for provider in providers(config):
+        if not isinstance(provider, str) or provider not in existing_providers:
+            continue
+        merged_ids = model_ids(merged_providers.get(provider))
+        for model_id in model_ids(existing_providers[provider]) - merged_ids:
+            ref = f"{provider}/{model_id}"
+            if ref in agent_models:
+                dropped.append(ref)
+    return sorted(dropped)
 
 
 def describe_json_shape(value):
@@ -539,26 +605,33 @@ def preflight_model_call(args, metadata):
         "messages": [{"role": "user", "content": "ping"}],
     }
     body = json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "User-Agent": "install-openclaw-preflight/1.0",
-            "anthropic-version": "2023-06-01",
-            "x-api-key": metadata["api_key"],
-        },
-    )
-
     print(f"  endpoint={url}")
     print(f"  model={metadata['model_id']}")
     try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            raise ValueError(
+                f"endpoint URL must use http:// or https:// with a host: {url}"
+            )
+        request = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "User-Agent": "install-openclaw-preflight/1.0",
+                "anthropic-version": "2023-06-01",
+                "x-api-key": metadata["api_key"],
+            },
+        )
         with urllib.request.urlopen(request, timeout=args.preflight_timeout) as response:
             response.read(1024)
     except urllib.error.HTTPError as exc:
-        error_body = exc.read().decode("utf-8", errors="replace")
+        try:
+            error_body = exc.read().decode("utf-8", errors="replace")
+        except (OSError, http.client.HTTPException):
+            error_body = ""
         message = extract_error_message(error_body)
         hint = preflight_hint(exc.code, metadata)
         detail = f"\n  provider message: {message}" if message else ""
@@ -569,7 +642,12 @@ def preflight_model_call(args, metadata):
             "Fix the values or rerun with --skip-preflight only if you want "
             "to defer validation to OpenClaw Gateway startup."
         ) from exc
-    except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        # urlopen reports failures before the status line as URLError (an
+        # OSError). A connection that closes or sends a non-HTTP reply while
+        # the response is read raises HTTPException, and a --base-url without
+        # a scheme or with a non-numeric port is rejected with ValueError or
+        # InvalidURL. None of them reached this message before.
         reason = getattr(exc, "reason", exc)
         raise SystemExit(
             "Model pre-flight check failed before writing OpenClaw config.\n"
@@ -678,6 +756,15 @@ def apply_config(config, config_path, *, dry_run=False):
     merged = deep_merge(existing, config)
     merged = merge_plugin_allow(existing, merged)
 
+    previous_dirs = extra_skill_dirs(existing)
+    added_dirs = extra_skill_dirs(config)
+    if previous_dirs and added_dirs:
+        directories = list(previous_dirs)
+        for directory in added_dirs:
+            if directory not in directories:
+                directories.append(directory)
+        merged["skills"]["load"]["extraDirs"] = directories
+
     config_path.parent.mkdir(parents=True, exist_ok=True)
     if raw_existing is not None:
         backup_path = config_path.with_name(config_path.name + ".bak")
@@ -685,6 +772,16 @@ def apply_config(config, config_path, *, dry_run=False):
         write_private_bytes(backup_path, raw_existing)
 
     write_private_json(config_path, merged)
+
+    dropped_refs = find_dropped_provider_model_refs(existing, config, merged)
+    if dropped_refs:
+        print(
+            "  [WARN] Provider model definitions not listed in this run: "
+            + ", ".join(dropped_refs)
+            + ". Their agents.defaults.models entries were left unchanged; "
+            "re-run with --extra-model <model-id> to list them again if "
+            "still desired."
+        )
 
     for key in config:
         print(f"  [OK] {key}")
@@ -1638,7 +1735,12 @@ def parse_args():
         choices=["none", "token", "keep"],
         help="Use none for local single-machine setup; use keep to preserve existing gateway.auth.",
     )
-    parser.add_argument("--skills-extra-dir", action="append", default=[])
+    parser.add_argument(
+        "--skills-extra-dir",
+        action="append",
+        default=[],
+        help="Append a directory to the configured skill directories (repeatable).",
+    )
 
     parser.add_argument("--skip-install-openclaw", action="store_true")
     parser.add_argument("--force-install-openclaw", action="store_true")

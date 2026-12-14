@@ -10,7 +10,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::key::compute_key;
-use crate::store::{MAX_GENERATION, StashError, StashStore, StashWrite};
+use crate::store::{
+    ERR_ZERO_CAPACITY, ERR_ZERO_TTL, MAX_GENERATION, StashError, StashStore, StashWrite,
+};
 
 /// Default time-to-live for an entry: 5 minutes.
 const DEFAULT_TTL: Duration = Duration::from_secs(5 * 60);
@@ -48,6 +50,8 @@ impl InMemoryStore {
     }
 
     /// Create a store with a custom TTL and capacity.
+    /// A zero TTL or capacity is rejected by [`stash`](StashStore::stash), so
+    /// `retrieve` and `len` continue to report an empty store.
     pub fn with_limits(ttl: Duration, capacity: usize) -> Self {
         Self {
             inner: Mutex::new(Inner {
@@ -74,6 +78,12 @@ impl StashStore for InMemoryStore {
             .inner
             .lock()
             .map_err(|e| StashError::Backend(format!("in_memory mutex poisoned: {e}")))?;
+        if inner.ttl.is_zero() {
+            return Err(StashError::Backend(ERR_ZERO_TTL.to_string()));
+        }
+        if inner.capacity == 0 {
+            return Err(StashError::Backend(ERR_ZERO_CAPACITY.to_string()));
+        }
         let now = Instant::now();
         let previous_generation = match inner.map.get(&key) {
             Some(e) if now.duration_since(e.inserted_at) < inner.ttl => Some(e.generation),
@@ -412,6 +422,21 @@ mod tests {
         assert!(error.to_string().contains("generation exhausted"));
         assert_eq!(store.retrieve(&existing.key).unwrap(), before);
         assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn invalid_limits_fail_stash_without_emitting_unusable_keys() {
+        for (store, expected_error) in [
+            (InMemoryStore::with_limits(Duration::ZERO, 1), ERR_ZERO_TTL),
+            (
+                InMemoryStore::with_limits(Duration::from_secs(1), 0),
+                ERR_ZERO_CAPACITY,
+            ),
+        ] {
+            let error = store.stash("payload").unwrap_err();
+            assert!(error.to_string().contains(expected_error));
+            assert_eq!(store.len(), 0);
+        }
     }
 
     #[test]

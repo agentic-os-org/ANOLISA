@@ -2,126 +2,113 @@
 
 [English](../../en/aw/tokenless.md)
 
-Tokenless 压缩工具文本，减少后续模型上下文，也可以建议输出更精简的命令。
-安全检查和原生权限继续生效。
+`Tokenless` Provider 在 Linux 上压缩工具文本输出以减少模型上下文占用，并可建议输出更精简的命令。
+安全检查与 Agent 原生权限继续保持优先。
 
 ## 安装并启用
 
-按 [Tokenless 指南](../tokenless/index.md)安装后端 CLI。CLI 已内置此 Provider
-要求的带补丁 RTK 0.49.0，无需另外安装 RTK。AW Provider bundle 只包含桥接程序、
-示例与模板，不包含 Tokenless CLI。
+前提条件：
+- 按 [Tokenless 指南](../tokenless/index.md)安装后端 CLI。它已内置所需的带补丁 RTK `0.49.0`，无需单独安装 RTK。
+- 完成 [AW 安装](installation.md)并设置 `AW_HOME`、`AW_QODER`、`AW_NODE` 和 `AW_OPENCLAW`（见 [OpenClaw 配置](configuration.md#openclaw)）。
+- 不要在同一会话中同时启用功能重叠的 Tokenless 原生插件。
 
-按[安装页](installation.md)准备 AW CLI、`AW_HOME` 和 `AW_QODER`，再将桥接程序
-安装到独立的扩展 prefix：
+1. 解压并将 `Tokenless` Provider 桥接程序安装到用户扩展前缀（root 管理的扩展前缀需使用 `sudo` 和显式 `--scope system`）。
 
-```bash
-export AW_VERSION=0.2.4
-export AW_TOKENLESS_BUNDLE="aw-provider-tokenless-$AW_VERSION-linux-$(uname -m)"
-tar -xzf "$AW_TOKENLESS_BUNDLE.tar.gz"
-export AW_EXTENSION_PREFIX="$HOME/.local/lib/aw/extensions"
-install -d -m 700 "$HOME/.local/lib/aw"
-aw install --prefix "$AW_EXTENSION_PREFIX" --bundle "$PWD/$AW_TOKENLESS_BUNDLE"
-export AW_TEMPLATE_DIR="$PWD/$AW_TOKENLESS_BUNDLE/templates"
-```
+   ```bash
+   export AW_VERSION=0.3.0
+   export AW_TOKENLESS_BUNDLE="aw-provider-tokenless-$AW_VERSION-linux-$(uname -m)"
+   tar -xzf "$AW_TOKENLESS_BUNDLE.tar.gz"
+   export AW_EXTENSION_PREFIX="$HOME/.local/lib/aw/extensions"
+   install -d -m 700 "$HOME/.local/lib/aw"
+   aw install --prefix "$AW_EXTENSION_PREFIX" --bundle "$PWD/$AW_TOKENLESS_BUNDLE"
+   export AW_TEMPLATE_DIR="$PWD/$AW_TOKENLESS_BUNDLE/templates"
+   ```
 
-这些示例使用 user scope。root 管理的扩展写入需要显式 `--scope system` 与 root
-权限。不要在同一会话叠加功能相同的 Tokenless 原生插件。
+2. 核对 Tokenless 的 RTK 版本，生成并校验 `$AW_HOME/tokenless.yaml`，然后启动 Qoder。
 
-选择已安装的 Tokenless CLI，并检查其 RTK 版本：
+   ```bash
+   export AW_TOKENLESS_CLI="$(command -v tokenless)"
+   export AW_PROVIDERS_DIR="$AW_EXTENSION_PREFIX/libexec/aw/providers"
+   "$AW_TOKENLESS_CLI" rtk --version
+   aw config init --prefix "$AW_EXTENSION_PREFIX" \
+     --config "$AW_HOME/tokenless.yaml" --state-dir "$AW_HOME/tokenless-state" \
+     --template "$AW_TEMPLATE_DIR/tokenless.json" \
+     --template-var "PROVIDERS_DIR=$AW_PROVIDERS_DIR" \
+     --template-var "TOKENLESS_CLI=$AW_TOKENLESS_CLI" \
+     --qoder "$AW_QODER" --node "$AW_NODE" --openclaw "$AW_OPENCLAW"
+   aw config validate --config "$AW_HOME/tokenless.yaml"
+   cd "$AW_HOME/workspace"
+   aw run --config "$AW_HOME/tokenless.yaml" --agent qoder
+   ```
 
-此模板同时选择 Qoder 和 OpenClaw 的工具。按[配置说明](configuration.md#openclaw)将 `AW_NODE` 和 `AW_OPENCLAW` 设为已安装的 Node 可执行文件与 OpenClaw 入口脚本。
+3. 确认 `"$AW_TOKENLESS_CLI" rtk --version` 输出 `rtk 0.49.0`，且 `aw config validate` 输出 `configuration valid`。
 
-```bash
-export AW_TOKENLESS_CLI="$(command -v tokenless)"
-export AW_PROVIDERS_DIR="$AW_EXTENSION_PREFIX/libexec/aw/providers"
-"$AW_TOKENLESS_CLI" rtk --version
-aw config init --prefix "$AW_EXTENSION_PREFIX" \
-  --config "$AW_HOME/tokenless.yaml" --state-dir "$AW_HOME/tokenless-state" \
-  --template "$AW_TEMPLATE_DIR/tokenless.json" \
-  --template-var "PROVIDERS_DIR=$AW_PROVIDERS_DIR" \
-  --template-var "TOKENLESS_CLI=$AW_TOKENLESS_CLI" \
-  --qoder "$AW_QODER" --node "$AW_NODE" --openclaw "$AW_OPENCLAW"
-aw config validate --config "$AW_HOME/tokenless.yaml"
-cd "$AW_HOME/workspace"
-aw run --config "$AW_HOME/tokenless.yaml" --agent qoder
-```
+### 模板与打包选择
 
-版本命令须输出 `rtk 0.49.0`。模板变量是 `PROVIDERS_DIR` 和 `TOKENLESS_CLI`。
-原生包或 Makefile 安装时，`PROVIDERS_DIR` 取实际 Provider 根目录。同时需要安全
-检查时，安装并启动 [sec-core](security.md)，选择
-`sec-core-tokenless.json`，再提供该后端的 `SEC_CORE_CLI` 和 `SOCKET`。
-仅使用 OpenClaw 时选择 `tokenless-openclaw.json` 或
-`sec-core-tokenless-openclaw.json`，并使用[对应 Agent 参数](configuration.md#openclaw)。
-这两个模板沿用阻断与重试建议，因为先前的审批插件可能冻结原始参数。
-Qoder 和 OpenClaw 共用配置时，`tokenless.json` 让 Qoder 同次改写、OpenClaw 阻断后重试。
-需要安全检查时选择 `sec-core-tokenless.json`，扫描两者的
-Shell 工具。其他运行时见
-[集成参考](../../../developer-guide/zh/aw/providers/tokenless.md)。
-
-由 RPM 或其他管理者安装的 Provider 也可直接在 YAML 中通过绝对 `transport.argv`
-配置。
+| 需求 | 操作 |
+| --- | --- |
+| `aw/v1alpha2` 短能力策略 | 使用 `sec-core-tokenless.json` 并加 `--short` 启用 Shell 扫描与工具输出压缩（见[使用 Provider 能力策略](configuration.md#使用-provider-能力策略)）。 |
+| 同时启用 sec-core 扫描 | 安装并启动 [sec-core](security.md)，改用 `sec-core-tokenless.json` 并补充 `SEC_CORE_CLI` 和 `SOCKET`。 |
+| 仅使用 OpenClaw | 选用 `tokenless-openclaw.json` 或 `sec-core-tokenless-openclaw.json` 及 [OpenClaw 启动参数](configuration.md#openclaw)。这两个模板采用阻断后重试，避免与先前的审批插件参数冻结冲突。 |
+| Qoder 与 OpenClaw 共用 | `tokenless.json` 对 Qoder 执行同次改写、对 OpenClaw 返回重试建议；`sec-core-tokenless.json` 同时为两者加入 Shell 安全扫描。 |
+| RPM / Makefile / 其他运行时 | 将 `PROVIDERS_DIR` 设为实际安装根目录、在 YAML 中直接写绝对 `transport.argv`，或参阅 [Tokenless Provider 参考](../../../developer-guide/zh/aw/providers/tokenless.md)。 |
 
 ## 压缩 DeepSeek Harness 的工具结果
 
-将 [DeepSeek Harness 工具后配置](../../../../src/aw/crates/aw-service/examples/aw.deepseek-tokenless-post.yaml)复制到 AW 配置目录，填入 DSH、已安装的 Provider、Tokenless CLI 和两个状态目录的路径。使用这份配置时，原命令执行一次，下一次模型请求收到符合条件的压缩文本。可用 `aw run --config "$AW_CONFIG" --agent dsh -- "检查这个仓库"` 启动，也可以连接到启动时已加载 AW 插件的 DSH ACP 进程。描述文件、Cordis patch 和 PID 连接步骤见[原生 ACP 接入](../../../developer-guide/zh/aw/agents/deepseek-harness.md#连接原生-acp-进程)。
+1. 复制 [aw.deepseek-tokenless-post.yaml](../../../../src/aw/crates/aw-service/examples/aw.deepseek-tokenless-post.yaml) 到 AW 配置目录，并填写 DSH、已安装 Provider、Tokenless CLI 与两个状态目录的路径。
+2. 执行 `aw run --config "$AW_CONFIG" --agent dsh -- "检查这个仓库"` 启动，或挂接到启动时已加载 AW 插件的 DSH ACP 进程（见[连接原生 ACP 进程](../../../developer-guide/zh/aw/agents/deepseek-harness.md#连接原生-acp-进程)）。
+
+该配置执行一次原始命令，并在下次模型请求前压缩符合条件的文本输出。
 
 ## 运行时会发生什么
 
-- 启用输入替换后，Tokenless 在同次工具调用内改写受支持的命令，后续安全步骤检查候选参数，再交给原生权限流程与执行器。
-- 已发布的 AW 0.1.0 使用重试建议。AW 0.1.1 支持输入替换，首个 before 步骤需声明
-  `[replace_input]`，所有 before 步骤使用 `on_error: block`；见[集成参考](../../../developer-guide/zh/aw/providers/tokenless.md#pretool-与权限行为)。
-- 执行后会处理受支持的成功文本结果。失败结果、图片和不支持的内容保持原样。
-- 压缩失败、超时或没有收益时保留原结果。安全检查的拒绝不会被压缩步骤覆盖。
-
-命令建议以绝对路径调用所配置的 Tokenless CLI，不会改用用户自行安装的 RTK。
-当前 AW 接入不提供压缩结果的恢复入口。
+- **前置改写**：首个 before 步骤启用 `replace_input` 且所有 before 步骤使用 `on_error: block` 时（AW `0.1.1+`；AW `0.1.0` 使用重试建议），Tokenless 在安全检查和原生权限前于同次调用内改写受支持的命令。见 [PreTool 与权限行为](../../../developer-guide/zh/aw/providers/tokenless.md#pretool-与权限行为)。
+- **后置压缩**：压缩受支持的成功文本结果；失败结果、图片和不支持的内容保持原样。
+- **失败兜底**：压缩报错、超时或无收益时保留原文；压缩永远不会覆盖安全拒绝。
+- **边界说明**：AW 只调用配置中的 Tokenless CLI 绝对路径，不会调用用户单独安装的 RTK；AW 当前不提供压缩结果恢复入口。
 
 ## 查看效果
 
-让 Agent 在工作区执行一条确实会返回文本的工具调用，例如读取文件或查看 Git 状态。
-在另一个设置了相同 `AW_PREFIX`、`PATH` 和 `AW_HOME` 的终端查看摘要。
+1. 请 Agent 执行一次返回文本的工具调用（例如读取文件或查看 `git status`）。
+2. 在设置了相同 `AW_PREFIX`、`PATH` 和 `AW_HOME` 的另一个终端查询摘要：
 
-```bash
-aw inspect --config "$AW_HOME/tokenless.yaml" --json
-```
+   ```bash
+   aw inspect --config "$AW_HOME/tokenless.yaml" --json
+   ```
 
-检查 Tokenless 卡片和最近的步骤记录。`no_data` 表示尚无统计记录，`unsupported`
-表示当前配置没有可查询的指标；出现错误时先检查 Provider 和数据目录。
-新生成的 Tokenless 配置已包含查询设置，旧配置的补充方法见
-[查询接口参考](../../../developer-guide/zh/aw/providers/tokenless.md#panel-只读查询)。
+3. 核对 Tokenless 卡片与近期步骤记录：
+   - `no_data`：尚无统计记录。
+   - `unsupported`：配置缺少查询段（新生成配置已自带；旧配置补充方法见 [Panel 只读查询](../../../developer-guide/zh/aw/providers/tokenless.md#panel-只读查询)）。
+   - 报错：先检查 Provider 路径与 Tokenless 数据目录。
 
-Tokenless 统计使用 AW 配置中的 Agent 名称标记来源，也就是 `aw run --agent` 后指定的名称。
-例如，`qoder-work` 和 `qoder-test` 即使都使用 Qoder，也会分别标记来源。
-不同配置使用相同名称时，统计仍可能汇总到一起。
-
-统计反映最近记录中的候选压缩收益，可能包含其他接入产生的数据。结合 Agent 的实际结果确认压缩内容是否进入模型上下文；当前会话的计费节省需按模型服务商的计费用量核算。
+统计按 `aw run --agent` 指定的 AW 目标名区分来源（如 `qoder-work` 与 `qoder-test` 分别记录，不同配置复用同一目标名则会汇总）。
+请结合 Agent 实际输出确认上下文采纳，并以模型服务商账单核对计费节省。
 
 ## 数据与隐私
 
-AW 审计只保存元数据，Tokenless 使用独立的数据目录。
-Tokenless 默认统计可能保存完整的压缩前后工具文本；本地 SLS 日志保存指标与归属信息。
-已有遥测采集器可能继续收集这些日志。
+AW 审计只保存元数据；Tokenless 使用独立数据目录，默认统计可能保留完整的压缩前后工具文本，本地 SLS 日志则记录指标与目标名（可能被已有遥测采集器收集）。
+避免在 Agent 目标名中包含敏感信息，对外分享统计或日志前请先检查内容。
 
-Agent 名称可能出现在统计记录和日志中。命名时避免包含敏感信息，
-分享统计或日志前请检查其中的名称和内容。
+如需关闭录制同时保留压缩功能：
 
-不需要录制时，在启动 AW 之前设置以下变量。若服务已经运行，先退出 Agent 并停止旧服务。
+1. 退出运行中的 Agent 并停止现有 AW 服务（`aw service stop --config "$AW_HOME/tokenless.yaml"`）。
+2. 重新启动 AW 前设置两个环境变量：
 
-```bash
-export TOKENLESS_STATS_ENABLED=0
-export TOKENLESS_SLS_ENABLED=0
-```
+   ```bash
+   export TOKENLESS_STATS_ENABLED=0
+   export TOKENLESS_SLS_ENABLED=0
+   ```
 
-关闭录制不会删除历史数据，也不影响压缩功能。更多设置见
-[Tokenless 配置与隐私](../tokenless/configuration-and-privacy.md)。
+关闭录制不会删除历史数据。更多隐私设置见 [Tokenless 配置与隐私](../tokenless/configuration-and-privacy.md)。
 
 ## 停用
 
-退出 Agent 后停止服务。
+1. 退出 Agent 并停止 AW 服务：
 
-```bash
-aw service stop --config "$AW_HOME/tokenless.yaml"
-```
+   ```bash
+   aw service stop --config "$AW_HOME/tokenless.yaml"
+   ```
 
-删除配置中的 Tokenless 步骤及不再使用的 Provider，校验后重新启动。
-数据目录按需要保留；只停用功能不会删除统计记录。
+2. 从 YAML 移除 Tokenless 步骤及不再使用的 Provider 条目，执行 `aw config validate` 后重新启动。
+
+停用不会删除 Tokenless 数据目录中的既有统计记录。

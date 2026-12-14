@@ -225,8 +225,8 @@ The view is exposed at `/mnt/skillfs/skills`, and discovery advertises mounted
 paths. The existing directory-name identity is retained; this does not implement
 OpenClaw's frontmatter-name precedence rules.
 
-The file accepts only `mountpoint` and `sources`. Supply at least one source and
-absolute paths (no `~` or environment expansion). Sources must exist and be
+Supply `mountpoint` and at least one source or package. Use absolute paths
+(no `~` or environment expansion). Sources must exist and be
 readable; canonical duplicate roots are removed, preserving order. Sources and
 the mountpoint must not contain one another. Invalid skills or a combined skill
 count above the existing limit fail startup.
@@ -246,7 +246,7 @@ Mount configuration cannot be mixed with positional paths or security,
 activation, installation, or layout options. The supported optional flags are
 `--foreground`, `--managed`, `--allow-other`, `--read-only`, `--verbose`, and
 `--log-file`. Existing positional `mount SOURCE MOUNTPOINT --config security.toml`
-usage is unchanged for files without `sources` or `mountpoint`.
+usage is unchanged for files without `sources`, `packages` or `mountpoint`.
 
 To keep this mount running across launcher restarts, use the same TOML file
 with `--managed`:
@@ -286,6 +286,63 @@ this mount's coverage. To roll back, stop a managed mount with
 `skillfs stop /mnt/skillfs`, or unmount a foreground mount with
 `fusermount3 -u /mnt/skillfs`, then return to the existing single-source command.
 
+### Mount Agent Plugins packages (Experimental)
+
+Use a build with `[[packages]]` support to give a client a complete
+Agent Plugins 1.0.0 directory. Released builds through v0.6.1 lack this
+mount option. Save the following as `mount.toml`, replacing the paths with
+your mountpoint and the directory containing `plugin.json`.
+
+```toml
+mountpoint = "/mnt/skillfs"
+
+[[packages]]
+root = "/srv/plugins/reports"
+id = "reports"
+```
+
+```bash
+skillfs validate --package /srv/plugins/reports
+skillfs mount --config mount.toml --managed
+ls /mnt/skillfs/plugins/reports
+skillfs stop /mnt/skillfs
+```
+
+The read-only directory contains the original manifest, valid Skills and
+their resources. SkillFS applies the usual read transforms to `SKILL.md`.
+Top-level dot entries and extension directories are hidden. The mount
+keeps the original bytes of a valid `mcp.json`, including any skipped
+server entries. Review diagnostics before enabling a server in your client.
+SkillFS starts no servers. Restart the mount to refresh discovery and JSON.
+Reopening an indexed Skill reads its current source. Open handles keep the
+transformed text they received at open.
+
+Repeat `[[packages]]` for more plugins. Each `id` defaults to the manifest
+name and must be a unique path segment. Package roots must be separate
+from each other, sources and the mountpoint. Avoid hard links and bind aliases.
+To mix legacy Skills with packages, add `sources` before the first package.
+Only legacy sources supply views and an installation inbox. Package-only mounts
+are read-only. This mode does not support in-place mounts or Skill activation.
+
+For an agent that reads only the flat Skill tree, add this line under
+`[[packages]]` in the example above if the package contains `skills/summarize`.
+
+```toml
+project = ["summarize"]
+```
+
+Run `skillfs explain --config mount.toml --skill summarize` to check the
+package ID, version (when declared) and root. After mounting, read
+`/mnt/skillfs/skills/summarize/SKILL.md` for the same transformed document as
+in the package. Use the package view for links outside the Skill directory.
+Omit `project` to keep all Skills in the package view only.
+
+Use exact Skill directory names. Unknown or repeated names, conflicts with
+legacy Skills or other projections, and the reserved name `skill-discover`
+stop startup. Remove the conflicting selection and remount. Projections
+follow the existing view configuration, stay read-only and reserve their
+names until remount, including in the installation inbox.
+
 ## CLI Utilities
 
 ### explain
@@ -315,7 +372,8 @@ An explicitly requested log file still follows the existing create/append rules.
 No stop or rollback operation is needed after diagnosis.
 
 Processing order is fixed: parse configuration, validate and normalize **all**
-sources, load skills in source order, then read the first normalized source's
+sources, load skills in source order, apply package projections, then read
+the first normalized source's
 `skillfs-views.toml`. A blocker stops later phases. For example, an invalid later
 source leaves no skill-loading evidence from earlier sources. Filtering is
 applied after diagnosis and cannot hide an unrelated blocker. Earlier sources
@@ -337,13 +395,18 @@ argument parsing still emit the report, provided stdout can be written.
 | --- | --- |
 | `schema_version`, `target`, `status` | `1`, `"configuration"`, and `"complete"` or `"incomplete"` |
 | `config_path`, `mountpoint`, `sources` | Input config path, normalized mountpoint (or `null`), and confirmed canonical source order |
-| `phase`, `blocker` | Present on incomplete reports: `config`, `source_validation`, `source_loading` or `views_loading`, with a contextual error |
+| `phase`, `blocker` | Present on incomplete reports: `config`, `source_validation`, `source_loading`, `package_loading` or `views_loading`, with a contextual error |
 | `requested_skill`, `selection_status` | Requested exact name (or `null`); `all`, `discovered`, `not_discovered` or `unknown` |
 | `views` | First source's views `path`, `status`, and effective default view name (or `null`) |
 | `skills` | Confirmed winners, filtered only after all diagnostic work |
 | `skills[].selected`, `skills[].shadowed` | Copies with canonical `source`, `SKILL.md` `path`, `parse_status`, `parse_message` and `enabled` metadata |
 | `skills[].effective_default`, `default_reason` | Boolean membership or `"unknown"`, plus the reason below |
 | `skills[].configured_views`, `secondary_views` | All configured/secondary view names in configuration order, or `null` while unknown |
+
+For a projection, `selected.source` is the canonical package root. Both
+configuration and supported runtime reports include `selected.package_id`
+and the declared `selected.version` when present. Skills available only in
+the package view have no flat selection.
 
 Selected copies have `ok` or `degraded` parse status. Shadowed copies can also be
 `error` or `unloadable`; an unloadable copy has `enabled: null`. Parse messages
@@ -532,6 +595,10 @@ MCP server configurations, and reports diagnostics. It runs offline and leaves
 the package files untouched. MCP validation checks configuration without
 starting servers or connecting to endpoints.
 
+For stdio servers, each `env` key must be nonempty and must exclude `=` and NUL.
+SkillFS reserves `PLUGIN_ROOT` and `PLUGIN_DATA`. If a key violates these rules,
+SkillFS skips that server and reports the key in `diagnostics`.
+
 The validator caps each `plugin.json`, `mcp.json`, and `SKILL.md` file at 1 MiB.
 It checks `${PLUGIN_DATA}` paths against a virtual data root, and the MCP
 consumer must enforce containment in the actual data directory at runtime.
@@ -542,6 +609,51 @@ Exit code 0 means the package root and manifest were accepted. The report may
 still contain warnings, disabled components, or skipped skills and servers.
 Exit code 1 means the package was rejected. With `--format json`, both cases
 produce a report with `accepted` and `diagnostics`.
+
+### Run plugin tools from a shell (experimental)
+
+A shell agent can run tools from a trusted local stdio server as commands.
+This Linux workflow requires FUSE 3, Bash, a build with `skillfs tools` and
+a separately installed [mcpfs-fusefs](https://github.com/openai/mcpfs/tree/48b359f59fb58b7d679594d42dadaa205fd2e62c)
+on `PATH`. Use only packages and servers you trust. Selecting a server runs
+its code with your account and inherited environment, independently of Skill
+activation. Review its `mcp.json` entry and dependencies first.
+
+For example, given a package at `/mnt/agent/plugins/reports` with a `docs`
+stdio server, check its name and start the foreground mount.
+
+```bash
+skillfs tools --help
+skillfs validate --package /mnt/agent/plugins/reports
+mkdir -p "$HOME/mcp/reports/docs"
+skillfs tools /mnt/agent/plugins/reports docs "$HOME/mcp/reports/docs" \
+  --data-dir "$HOME/.local/share/reports"
+```
+
+Use an existing empty mountpoint for each server and a persistent data
+directory per installed package. Keep both outside the package and separate
+from each other. SkillFS creates the data directory if needed, sets
+`PLUGIN_DATA` to that directory and uses the resolved package path for
+`PLUGIN_ROOT` and the default working directory. A failed server leaves
+other tool mounts running.
+
+In another terminal, inspect the available tools. If the server provides
+`lookup` with a `query` field, run it and unmount when finished.
+
+```bash
+cd "$HOME/mcp/reports/docs/tools"
+ls
+./lookup --help
+printf '%s\n' '{"query":"quarterly report"}' | ./lookup
+cd "$HOME"
+fusermount3 -u -- "$HOME/mcp/reports/docs"
+```
+
+Help reads the tool description without calling it. The tool writes the
+result to stdout and returns a nonzero status on error. The backend may
+also expose its own `resources/` and `skills/` beside `tools/`. Those files
+remain outside SkillFS discovery and activation. Unmounting ends the
+foreground session. Restart it to refresh the catalog.
 
 ### list and classify
 

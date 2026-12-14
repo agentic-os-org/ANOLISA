@@ -2,24 +2,24 @@
 
 [English](../../../en/aw/deployment/process-attach.md)
 
-容器或进程控制器可先启动原生进程，再于首个请求前安装 AW。控制器继续负责 PID、终端、任务派发和进程退出。
+在容器或进程控制器拉起原生进程之后、首个请求到达之前挂接 AW，同时由控制器继续掌握 PID、终端、任务派发与进程退出。
 
 ## 支持入口
 
-| 入口 | 支持范围 |
+| 入口 | 挂接支持 |
 | --- | --- |
-| Qoder 1.1.73 TUI | 输入前通过 ConfigChange 确认；请求结束等待原生 idle-prompt |
-| QwenPaw 2.2.2.post1 / AgentScope 2.0.10 App | 已初始化 profile，loopback HTTP；可直接通过 API 使用 |
-| Qoder print、headless、SDK；QwenPaw ACP/TUI/desktop | 不支持 PID attach，SDK 使用[受管工厂](../agents/qoder-sdk.md) |
-
-普通 Qoder CLI 的最低版本范围不适用于此接入方式。
+| Qoder `1.1.73` TUI | 输入前通过 `ConfigChange` 确认，请求间隙等待原生 idle-prompt（不适用普通 Qoder CLI 最低版本范围） |
+| QwenPaw `2.2.2.post1` / AgentScope `2.0.10` App | 已初始化的独占 profile、监听 loopback HTTP（`127.0.0.1`），支持直调 API |
+| Qoder print/headless/SDK；QwenPaw ACP/TUI/desktop | 不支持 PID 挂接；请改用[受管工厂](../agents/qoder-sdk.md) |
 
 ## 准备并接入
 
-1. 为每个进程使用独占 profile。AW 和 Agent 使用相同用户、PID 和 mount namespace；QwenPaw 还需相同 network namespace。
-2. profile 使用规范绝对路径，归运行用户所有，权限 `0700`。
-3. 启动原生进程并记录 `NATIVE_PID`，暂停首请求派发。
-4. 按[Agent 指南](../native-agents.md)准备 `current.yaml`，运行 connect。成功返回实例、策略版本和进程身份后再派发。
+1. 为每个进程分配独占、规范绝对路径、当前用户所有且权限 `0700` 的 profile 目录。AW 与 Agent 共享用户、PID 与 mount 命名空间（QwenPaw 另需共享 network 命名空间）。
+2. 启动原生进程前满足以下要求：
+   - **Qoder**：使用默认 `$HOME/.qoder/settings.json`（同用户所有、组/其他不可写的普通文件）；启动时不传 `--settings`、自定义配置根目录或禁用 Hook 参数。
+   - **QwenPaw**：在初始进程环境中显式设置绝对 `QWENPAW_WORKING_DIR` 并监听 `127.0.0.1`（同环境其他 App 同样须设显式 profile）。
+3. 启动原生进程、记录 `NATIVE_PID`，并暂停首请求派发。
+4. 按 [Agent 指南](../native-agents.md)准备 `current.yaml`，再按阶段执行挂接、空闲热更新与断开：
 
 ```bash
 aw connect --config current.yaml --agent TARGET --pid "$NATIVE_PID"
@@ -27,20 +27,14 @@ aw update --config current.yaml --pid "$NATIVE_PID"
 aw disconnect --config current.yaml --agent TARGET --pid "$NATIVE_PID"
 ```
 
-上面三条分别是接入、[空闲更新](policy-updates.md)和移除；按所需阶段执行。
-移除前同样暂停派发并等待请求完成。`busy` 保留挂载，稍后显式重试。成功移除保留原生进程、其他 Hook 和用户配置。
-
-## 原生准备
-
-- Qoder 使用 `$HOME/.qoder/settings.json`，启动时不传 `--settings`、自定义配置根目录或禁用 Hook 的参数。已有 settings 须为同用户所有且不可被组或其他用户写入的普通文件。
-- QwenPaw 在初始进程环境显式设置绝对 `QWENPAW_WORKING_DIR`，App 监听 `127.0.0.1`。同环境的其他 App 也应显式设置 profile；无法确认 peer 的启动目录时，按报告停止或重新配置该 peer。
-
-控制器应持续保证 profile 独占。先移除 AW，再停止外部进程。
+5. 待 `aw connect` 返回实例 ID、策略版本与进程身份后再放行请求。
+6. 执行 `aw update` 或 `aw disconnect` 前先暂停派发并等待在途请求完成（`busy` 保留挂接以供重试；成功断开保留原生进程、其他 Hook 与用户配置）。停止外部进程前务必先执行 `aw disconnect`。
 
 ## 清理失败
 
-无法确认原生卸载时，AW 保留所有权及桥接文件。恢复原生回调或插件 API 后，用同一条 `aw disconnect` 命令重试。
-插件目录被删除但仍加载时，先恢复原目录。Qoder 的 AW 配置组被移动时，先恢复原组。
+| 故障 | 恢复动作 |
+| --- | --- |
+| `aw disconnect` 无法确认原生移除 | AW 保留所有权与桥接文件。恢复原生回调、插件 API、已加载但被删除的插件目录或被移动的 Qoder AW 配置组后，重跑同一条 `aw disconnect` 命令。 |
+| 安装中途进程被强杀 | 通过 supervisor 停止受影响服务，再手工检查并清理残留暂存文件或未记录绑定（当前无自动崩溃回收器）。 |
 
-强制终止安装可能留下暂存文件或未记录绑定。按所属 supervisor 停止受影响服务，核对并清理其私有状态；当前没有自动崩溃回收器。
-完整所有权和移除合同见[策略更新设计](../../../../../src/aw/docs/design/zh/runtime/policy-reload.md)。
+完整所有权与移除合同见[策略更新设计](../../../../../src/aw/docs/design/zh/runtime/policy-reload.md)。

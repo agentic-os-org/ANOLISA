@@ -1,0 +1,4 @@
+apiVersion: aw/v1alpha2
+providers:
+  model-policy:
+    admission: enforce

@@ -146,6 +146,33 @@ fn native_tool_boundaries_skip_mcp_profiles_in_plans_and_admission() {
 }
 
 #[test]
+fn method_profiles_cannot_observe_compaction() {
+    use aw_contracts::instrumentation::InstrumentationProfile;
+
+    for runtime in ["python", "js"] {
+        let profile = InstrumentationProfile::from_value(json!({
+            "version": "aw-instrumentation-profile/v1alpha1",
+            "id": "test.compact", "origin": "builtin", "runtime": runtime,
+            "package": {"name": "demo", "versions": ">=1"},
+            "targets": [{
+                "id": "run", "module": "demo", "qualname": "run", "call": "sync",
+                "hooks": {"compact.before": {
+                    "mode": "observe", "effects": ["observe"], "failure_actions": ["report"]
+                }},
+                "fields": {}
+            }]
+        }))
+        .unwrap();
+        assert!(matches!(
+            aw_core::instrumentation::source(&[&profile], "sdk"),
+            Err(aw_contracts::Error::Invariant(
+                "profile event is outside the SDK instrumentation surface"
+            ))
+        ));
+    }
+}
+
+#[test]
 fn sdk_application_admits_the_selected_mcp_tool_policy() {
     use aw_core::instrumentation;
     for id in ["mcp.client.python", "mcp.client.ts"] {

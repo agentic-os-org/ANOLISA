@@ -324,6 +324,68 @@ fn test_parse_env_bool_false_string() {
 }
 
 #[test]
+fn test_env_bool_whitespace_around_true_values() {
+    let config = TokenlessConfig::load_with_envs_and_file_reader(
+        Some("  yes "),
+        Some("\t1 "),
+        Some("TrUe\n"),
+        None,
+        |_| {
+            Ok(
+                r#"{"stats_enabled":false,"sls_enabled":false,"compression_enabled":false}"#
+                    .to_string(),
+            )
+        },
+    );
+    assert!(config.is_stats_enabled());
+    assert!(config.is_sls_enabled());
+    assert!(config.is_compression_enabled());
+}
+
+#[test]
+fn test_env_bool_whitespace_around_false_values() {
+    let config = TokenlessConfig::load_with_envs_and_file_reader(
+        Some("  FaLsE "),
+        Some("\t0 "),
+        Some("  unknown\n"),
+        None,
+        |_| {
+            Ok(
+                r#"{"stats_enabled":true,"sls_enabled":true,"compression_enabled":true}"#
+                    .to_string(),
+            )
+        },
+    );
+    assert!(!config.is_stats_enabled());
+    assert!(!config.is_sls_enabled());
+    assert!(!config.is_compression_enabled());
+}
+
+#[test]
+fn test_env_bool_whitespace_only_keeps_file_values() {
+    let config = TokenlessConfig::load_with_all_envs_and_file_reader(
+        ConfigEnvOverrides {
+            stats_enabled: Some(" \t "),
+            sls_enabled: Some("\n"),
+            compression_enabled: Some("  "),
+            stats_retention_days: Some("30"),
+            stats_text_retention_days: Some("14"),
+            ..ConfigEnvOverrides::default()
+        },
+        None,
+        |_| {
+            Ok(
+                r#"{"stats_enabled":true,"sls_enabled":false,"compression_enabled":true}"#
+                    .to_string(),
+            )
+        },
+    );
+    assert!(config.is_stats_enabled());
+    assert!(!config.is_sls_enabled());
+    assert!(config.is_compression_enabled());
+}
+
+#[test]
 fn test_save_and_reload_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(".tokenless/config.json");

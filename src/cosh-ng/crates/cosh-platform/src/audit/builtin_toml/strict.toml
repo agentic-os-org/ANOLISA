@@ -35,6 +35,54 @@ subsystem = "shell"
 arg = [{ key = { glob = "/proc/self/*" } }]
 
 [[rules]]
+name = "shell-sensitive-proc-thread-self"
+outcome = "Deny"
+reason = "Command references process self-info"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/thread-self/*" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-environ"
+outcome = "Deny"
+reason = "Command references process environment"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/environ" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-cmdline"
+outcome = "Deny"
+reason = "Command references process command line"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/cmdline" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-mem"
+outcome = "Deny"
+reason = "Command references process memory"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/mem" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-fd"
+outcome = "Deny"
+reason = "Command references process file descriptors"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/fd/*" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-root"
+outcome = "Deny"
+reason = "Command references process root filesystem"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/root/*" } }]
+
+[[rules]]
 name = "shell-sensitive-ssh-home"
 outcome = "Deny"
 reason = "Command references SSH key or configuration"
@@ -58,7 +106,15 @@ reason = "Command references SSH key or configuration"
 subsystem = "shell"
 arg = [{ key = { glob = "~/.ssh/*" } }]
 
-# Shell history files: ~/.bash_history, /home/*/.bash_history, /root/.bash_history
+[[rules]]
+name = "shell-sensitive-ssh-any"
+outcome = "Deny"
+reason = "Command references SSH key or configuration"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "*.ssh/*" } }]
+
+# Shell history files: bash/zsh history (absolute, tilde, or relative)
 [[rules]]
 name = "shell-sensitive-shell-history-home"
 outcome = "Deny"
@@ -82,6 +138,22 @@ reason = "Command references shell command history"
 [rules.matches]
 subsystem = "shell"
 arg = [{ key = { glob = "~/.bash_history" } }]
+
+[[rules]]
+name = "shell-sensitive-bash-history-any"
+outcome = "Deny"
+reason = "Command references shell command history"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "*.bash_history" } }]
+
+[[rules]]
+name = "shell-sensitive-zsh-history-any"
+outcome = "Deny"
+reason = "Command references shell command history"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "*.zsh_history" } }]
 
 # Standard per-user credential stores (AWS CLI, netrc, git
 # credential-store, docker, kubernetes, gnupg) — the same tier the
@@ -135,6 +207,52 @@ reason = "Command references a credential file"
 subsystem = "shell"
 arg = [{ key = { glob = "*.gnupg/*" } }]
 
+# sed in-place edits and find actions with side effects are explicitly denied.
+[[rules]]
+name = "shell-deny-sed-inplace-short"
+outcome = "Deny"
+reason = "sed in-place edit (-i)"
+[rules.matches]
+subsystem = "shell"
+operation = "sed"
+arg = [{ key = "-i" }]
+
+[[rules]]
+name = "shell-deny-sed-inplace-long"
+outcome = "Deny"
+reason = "sed in-place edit (--in-place)"
+[rules.matches]
+subsystem = "shell"
+operation = "sed"
+arg = [{ key = "--in-place" }]
+
+[[rules]]
+name = "shell-deny-sed-inplace-glob-short"
+outcome = "Deny"
+reason = "sed in-place edit (-i with suffix)"
+[rules.matches]
+subsystem = "shell"
+operation = "sed"
+arg = [{ key = { glob = "-i?*" } }]
+
+[[rules]]
+name = "shell-deny-sed-inplace-glob-long"
+outcome = "Deny"
+reason = "sed in-place edit (--in-place=...)"
+[rules.matches]
+subsystem = "shell"
+operation = "sed"
+arg = [{ key = { glob = "--in-place=*" } }]
+
+[[rules]]
+name = "shell-deny-find-destructive"
+outcome = "Deny"
+reason = "find action with side effects"
+[rules.matches]
+subsystem = "shell"
+operation = "find"
+arg = [{ key = { one_of = ["-exec", "-execdir", "-delete", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"] } }]
+
 # Read-only single-token shell commands.
 [[rules]]
 name = "shell-allow-readonly-singletons"
@@ -145,13 +263,32 @@ operation = { one_of = [
   "uptime", "uname", "hostname", "whoami", "id", "pwd",
   "ls", "cat", "head", "tail", "wc",
   "ps", "df", "du", "free",
-  "date", "env", "printenv", "which", "whereis",
+  "date", "printenv", "which", "whereis",
   "echo", "file", "stat", "readlink",
-  "find", "grep", "rg", "awk", "sed",
+  "grep", "rg",
   "sort", "uniq", "cut", "tr",
   "netstat", "ss", "ip", "lsof", "dig",
   "journalctl"
 ] }
+
+# Deny git flags that can execute arbitrary programs even on read-only subcommands.
+[[rules]]
+name = "shell-deny-git-global-c"
+outcome = "Deny"
+reason = "Git global -c option can execute arbitrary programs via config overrides"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+target = "-c"
+
+[[rules]]
+name = "shell-deny-git-dangerous-flags"
+outcome = "Deny"
+reason = "Git config/exec/ext-diff option can execute arbitrary programs"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+arg = [{ key = { one_of = ["--config-env", "--exec-path", "--ext-diff", "--git-dir", "--work-tree"] } }]
 
 # Read-only git subcommands.
 [[rules]]

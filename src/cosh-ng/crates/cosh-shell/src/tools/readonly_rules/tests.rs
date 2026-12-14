@@ -582,9 +582,10 @@ fn new_git_subcommands() {
 #[test]
 fn new_cargo_subcommands() {
     assert!(allowed("cargo --version"));
-    assert!(allowed("cargo tree"));
-    assert!(allowed("cargo tree --depth 3"));
-    assert!(allowed("cargo metadata --no-deps"));
+    assert!(!allowed("cargo tree"));
+    assert!(!allowed("cargo tree --depth 3"));
+    assert!(!allowed("cargo metadata"));
+    assert!(!allowed("cargo metadata --no-deps"));
     assert!(!allowed("cargo build"));
 }
 

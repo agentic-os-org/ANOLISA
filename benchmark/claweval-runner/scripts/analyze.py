@@ -494,13 +494,20 @@ Examples:
         print(f"Error: trace directory not found: {trace_dir}", file=sys.stderr)
         sys.exit(1)
 
-    # Validate judge config
-    if not settings["judge_api_key"]:
-        print("Error: judge api_key not configured. Use --config or --judge-api-key.", file=sys.stderr)
-        sys.exit(1)
-    if not settings["judge_model_id"]:
-        print("Error: judge model_id not configured. Use --config or --judge-model.", file=sys.stderr)
-        sys.exit(1)
+    has_traces = any(Path(trace_dir).glob("*.jsonl"))
+    if has_traces:
+        if not settings["judge_api_key"]:
+            print(
+                "Error: judge api_key not configured. Use --config or --judge-api-key.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if not settings["judge_model_id"]:
+            print(
+                "Error: judge model_id not configured. Use --config or --judge-model.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
     # Setup output directory: use trace directory name under output_base
     output_base = args.output_dir or "results"
@@ -509,7 +516,7 @@ Examples:
 
     report_dir = Path(output_dir) / "reports"
     report_dir.mkdir(parents=True, exist_ok=True)
-    if any(Path(trace_dir).glob("*.jsonl")):
+    if has_traces:
         generate_reports(
             trace_dir,
             settings["tasks_dir"],

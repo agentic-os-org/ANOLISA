@@ -2,12 +2,18 @@
 
 [中文版](../../zh/aw/integration.md)
 
-Use a boolean script to verify allow, block and failure behavior locally, then connect a real Agent.
-Requires Linux, rustup, a C compiler and Python 3. The repository pins Rust; native acceptance additionally requires the selected Agent and model credentials.
+Use a local boolean script to verify allow, block, and fail-closed behavior with `aw-host`, then connect a real Agent.
+
+## Prerequisites
+
+- Linux host with `rustup` (repository-pinned Rust toolchain), a C compiler, and Python 3.
+- For step 3 (native acceptance), install your target Agent and model credentials.
 
 ## 1. Build and prepare configuration
 
-Run from the repository root and retain these variables in the same terminal.
+Run these commands from the repository root and keep the exported variables in the same shell:
+
+1. Build `aw` and the `aw-host` example binary, then copy the sample config and script into a private temporary directory.
 
 ```bash
 cd src/aw
@@ -24,19 +30,20 @@ chmod 600 "$AW_CONFIG" "$AW_DEMO/check-tool.py"
 printf 'AW_BIN=%s\nAW_CONFIG=%s\nAW_DEMO=%s\n' "$AW_BIN" "$AW_CONFIG" "$AW_DEMO"
 ```
 
-Edit `$AW_CONFIG`, replacing placeholders with expanded absolute paths. AW does not perform shell interpolation in YAML.
+2. Edit `$AW_CONFIG` and replace placeholders with real absolute paths (AW never expands shell variables in YAML):
 
 | Field | Value |
 | --- | --- |
-| `spec.daemon.state_dir` | Printed AW_DEMO plus `/state` |
-| `spec.providers.check-tool.transport.argv[0]` | Absolute Python 3 path |
-| `spec.providers.check-tool.transport.argv[1]` | Printed AW_DEMO plus `/check-tool.py` |
-| `spec.agents.<id>.argv` | Selected framework entrypoint before native acceptance; local Host checks can retain placeholders |
+| `spec.daemon.state_dir` | Printed `$AW_DEMO/state` |
+| `spec.providers.check-tool.transport.argv[0]` | Absolute Python 3 path (e.g. `$(command -v python3)`) |
+| `spec.providers.check-tool.transport.argv[1]` | Printed `$AW_DEMO/check-tool.py` |
+| `spec.agents.<id>.argv` | Target framework entrypoint before native acceptance (local Host checks can keep placeholders) |
 
-The example requests before denial for input containing `AW_DENY_TEST` and after observation. It is a wiring test rule.
-Applications with installed core can instead use `aw config init` for Qoder/OpenClaw, then follow the [editing tutorial](reference/configuration-editor.md).
+This wiring-test rule blocks `tool.before` calls whose input contains `AW_DENY_TEST` and observes `tool.after`. If AW core is already installed, you can alternatively initialize Qoder/OpenClaw with `aw config init` and edit it with the [configuration editor](reference/configuration-editor.md).
 
 ## 2. Verify the rule
+
+1. Validate `$AW_CONFIG` and run three synthetic events through `$AW_HOST`.
 
 ```bash
 "$AW_BIN" config validate --config "$AW_CONFIG"
@@ -46,30 +53,34 @@ timeout 15s "$AW_HOST" "$AW_CONFIG" tool.before demo_shell '{"command":"printf A
 timeout 15s "$AW_HOST" "$AW_CONFIG" tool.after demo_shell '{"command":"printf AW_OK"}'
 ```
 
-Expect `candidate_effects: []`, `block/demo_marker_denied` and `observe/demo_tool_observed`, each with null `failure`.
-Host sends synthetic events, reports `adoption: not_tested` and does not execute Shell commands from event data.
+2. Confirm the three responses (each with `"failure": null`):
+   - Call 1: `candidate_effects: []`
+   - Call 2: `block/demo_marker_denied`
+   - Call 3: `observe/demo_tool_observed`
 
-Copy the configuration to `$AW_DEMO/aw.failure.yaml`, change only the script path to a missing file, then repeat the first Host command with that copy.
-Expect a nonzero exit, non-null failure and `failure_action: block`. Delete the copy after checking.
+   `aw-host` sends synthetic events, prints `adoption: not_tested`, and never runs shell commands from event payloads.
+
+3. Verify fail-closed handling: copy `$AW_CONFIG` to `$AW_DEMO/aw.failure.yaml`, point `argv[1]` to a nonexistent script, and rerun the first `$AW_HOST` command against that copy. Confirm a nonzero exit, non-null `failure`, and `failure_action: block`, then delete `$AW_DEMO/aw.failure.yaml`.
 
 ## 3. Connect a native Agent
 
-Prepare the framework and profile through the [Agent index](native-agents.md). Reuse `AW_BIN`, `AW_CONFIG` and `AW_DEMO` in [native behavior validation](validation.md).
-Check AW denial, tool markers and audit together; if the model refuses independently, choose a case that reaches the tool callback.
+1. Prepare your target framework using the [Agent index](native-agents.md).
+2. Reuse `AW_BIN`, `AW_CONFIG`, and `AW_DEMO` in [native behavior validation](validation.md) to verify AW denials, tool markers, and audit logs together (if the model refuses before calling the tool, pick a prompt that reaches the tool callback).
 
-Choose a protocol when extending the rule.
+Choose a rule form when extending beyond this demo:
 
-| Form | Program implementation | Reference |
+| Form | Implementation | Reference |
 | --- | --- | --- |
-| Boolean Hook | Read event, print JSON true/false, exit 0 | [Hook tutorial](providers/hooks.md) |
-| Native Hook | Framework-specific input, output and exit status | [Hook tutorial](providers/hooks.md) |
-| Structured Provider | `describe`, `validate_config`, `invoke` | [Protocol](providers/protocol.md) |
+| Boolean Hook | Read event JSON, print `true` or `false`, exit `0` | [Hook tutorial](providers/hooks.md) |
+| Native Hook | Framework-specific input, output, and exit code | [Hook tutorial](providers/hooks.md) |
+| Structured Provider | `describe`, `validate_config`, and `invoke` over stdio JSON | [Protocol](providers/protocol.md) |
 
-Security Providers also map actual tool names and input pointers; see [sec-core](providers/sec-core.md).
+Security Providers also map real tool names and input pointers; see [sec-core](providers/sec-core.md).
 
 ## 4. Clean up
 
-Exit the Agent, stop its shared AW service and confirm owned processes have exited. Retain required evidence, then remove this run's directory.
+1. Exit your Agent, stop its AW service, and confirm all owned processes have exited.
+2. Retain any needed evidence, then delete the temporary demo directory.
 
 ```bash
 cd "$AW_SOURCE"
@@ -78,5 +89,4 @@ test ! -e "$AW_DEMO"
 unset AW_CONFIG AW_DEMO AW_HOST AW_BIN AW_SOURCE
 ```
 
-Keep framework profiles separately; follow [Hermes rollback](agents/hermes.md#upgrade-and-cleanup) for its plugin. Build artifacts remain under `src/aw/target/`.
-See [contributing](../../../../src/aw/CONTRIBUTING.md) for checks after AW implementation changes.
+Keep framework profiles separately; for Hermes plugins, follow [Hermes cleanup](agents/hermes.md#upgrade-and-cleanup). Build outputs stay under `src/aw/target/`. See [Contributing](../../../../src/aw/CONTRIBUTING.md) for checks after AW source changes.

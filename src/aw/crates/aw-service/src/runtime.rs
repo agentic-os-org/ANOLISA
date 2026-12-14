@@ -297,7 +297,7 @@ impl Runtime {
         let provider_identity = self.provider_identity(&instance_id, &instances)?;
         let lifecycle = value["name"]
             .as_str()
-            .is_some_and(aw_adapter::callback::lifecycle);
+            .is_some_and(aw_adapter::callback::uses_receipt);
         let mut invocation_protocol = if native_input.is_none() {
             if lifecycle {
                 return Err(rejected("native_lifecycle_callback_required"));
@@ -419,7 +419,9 @@ impl Runtime {
             });
             match event {
                 Ok(event) => {
-                    let event = event.with_obligation_audit(&obligation_audit);
+                    let event = event
+                        .with_incomplete_result(aw_adapter::projection::incomplete_result(&candidate))
+                        .with_obligation_audit(&obligation_audit);
                     let seed = runtime.contexts.seed(json!({
                         "generation":runtime.identity.generation,"config_revision":host.revision(),
                         "binding_id":host.target(),"instance_id":instance_id,"event_id":thread_key,

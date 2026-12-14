@@ -50,7 +50,7 @@ SkillFS 是面向 agent skill 的本地 FUSE 文件系统。它解析 `SKILL.md`
 
 ## 范围
 
-- 公开 CLI 命令是 `mount`、`stop`、`explain`、`classify`、`validate` 和 `list`。
+- 公开 CLI 命令是 `mount`、`stop`、`explain`、`classify`、`validate`、`list` 和 `tools`（实验功能，需安装 mcpfs-fusefs）。
 - skill 可见性由 `skillfs-views.toml` 控制。
 - FUSE 支持挂载期间写透传，但只有 `SKILL.md` 变化会触发 store 同步。
 - 权威 skill key 是目录名，不是 rename 后可能滞后的 frontmatter `name:`。
@@ -148,6 +148,8 @@ cargo run -p skillfs -- stop /path/to/mountpoint
 使用 `skillfs mount --config /path/to/skillfs-mount.toml`，通过 `mountpoint` 和
 有序 `sources` 数组聚合目录。同名 skill 整体选用较早的来源，多个不同来源的挂载
 强制只读；单源默认可写，除非指定 `--read-only`。路径必须为绝对路径。
+实验选项 `[[packages]]` 可在 `/plugins/<id>/` 提供只读 Agent Plugins 目录，
+可单独使用，也可与 `sources` 同时配置。
 添加 `--managed` 可启用 supervisor 恢复：
 
 ```bash
@@ -414,7 +416,7 @@ YAML 格式错误、非法的 `direction`/`auto_apply`/`match` 值、重复或�
 crates/
   skillfs-core/   parser, store, views, compiler, env, watcher
   skillfs-fuse/   FUSE 文件系统与 POSIX passthrough 层
-  skillfs-cli/    mount / stop / explain / classify / validate / list
+  skillfs-cli/    mount / stop / explain / classify / validate / list / tools
 container/        Sidecar 镜像：Dockerfile、entrypoint、preflight、mount probe
 deploy/kubernetes/  Kubernetes Sidecar manifest 与示例 Skill source
 docs/specs/       实现规格
@@ -435,6 +437,7 @@ scripts/          build.sh、test.sh 与可选 POSIX harness
   - 验证 `skill-discover` 提供的路径可读取 secondary skills。
   - 验证 skill 目录中物理文件的 passthrough read。
   - 验证通过 `SIGTERM` 干净卸载。
+- [用 Hermes 验证挂载的插件（可选）](docs/testing/plugin-consumers_zh.md)
 - [scripts/posix/run_pjdfstest.sh](scripts/posix/run_pjdfstest.sh)
   - 可选 external POSIX harness；普通 `cargo test` 不依赖它。
 

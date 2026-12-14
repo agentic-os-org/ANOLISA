@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 import time
 import uuid
@@ -193,6 +194,53 @@ def derive_response_status(response_body: Any, is_error: bool) -> int:
     return 500 if is_error else 200
 
 
+def _parse_mcporter_call(command: str, task_tools: set[str]) -> tuple[str, dict[str, str]] | None:
+    """Recognize supported mcporter calls and retain shell argument boundaries."""
+    if not isinstance(command, str):
+        return None
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return None
+
+    separators = {";", "&&", "||", "|", "&", "(", ")", ">", ">>", "<"}
+    command_boundaries = {";", "&&", "||", "|", "&", "("}
+    arguments: list[str] = []
+    for index, token in enumerate(tokens[:-1]):
+        if (
+            token.rsplit("/", 1)[-1] == "mcporter"
+            and tokens[index + 1] == "call"
+            and (index == 0 or tokens[index - 1] in command_boundaries)
+        ):
+            for argument in tokens[index + 2:]:
+                if argument in separators:
+                    break
+                arguments.append(argument)
+            break
+    if arguments[:1] == ["--config"]:
+        arguments = arguments[2:]
+    if not arguments:
+        return None
+
+    first_arg, *parameters = arguments
+    if first_arg in task_tools:
+        tool_name = first_arg
+    elif first_arg.startswith("claw-eval-") and "." in first_arg:
+        tool_name = first_arg.split(".", 1)[1]
+    elif first_arg.startswith("claw-eval-") and parameters:
+        tool_name, *parameters = parameters
+    else:
+        return None
+    if tool_name not in task_tools:
+        return None
+
+    input_params = dict(part.split(":", 1) for part in parameters if ":" in part)
+    return tool_name, input_params
+
+
 def convert_session_to_trace(
     session_path: str,
     task: dict,
@@ -220,9 +268,15 @@ def convert_session_to_trace(
             line = line.strip()
             if line:
                 try:
-                    session_events.append(json.loads(line))
+                    event = json.loads(line)
                 except json.JSONDecodeError:
-                    pass
+                    continue
+                # Normalize once for message conversion and final_text extraction.
+                message = event.get("message")
+                if isinstance(message, dict) and isinstance(message.get("content"), str):
+                    text = message["content"]
+                    message["content"] = [{"type": "text", "text": text}] if text else []
+                session_events.append(event)
 
     # 1. trace_start — use first session event's timestamp as the real start time
     first_ts = now_iso()
@@ -244,7 +298,7 @@ def convert_session_to_trace(
 
     body_events = []      # messages + tool_dispatches — will be sorted by timestamp
 
-    task_tools = {tool.get("name") for tool in task.get("tools", [])}
+    task_tools = {name for tool in task.get("tools", []) if isinstance(name := tool.get("name"), str)}
     endpoint_urls = {}
     for endpoint in task.get("tool_endpoints", []):
         endpoint_urls.setdefault(endpoint.get("tool_name"), endpoint.get("url", ""))
@@ -255,54 +309,13 @@ def convert_session_to_trace(
     ) -> dict | None:
         """If an exec call uses mcporter, return a virtual tool_dispatch for the actual tool."""
         cmd = tc_info.get("input", {}).get("command", "")
-        # Match: mcporter call --config <config> <server_or_tool> [args...]
-        import re
-        m = re.search(r"mcporter\s+call\s+(?:--config\s+\S+\s+)?(\S+)", cmd)
-        if not m:
+        parsed = _parse_mcporter_call(cmd, task_tools)
+        if parsed is None:
             return None
-        first_arg = m.group(1)
-        # Check if first arg looks like an MCP server name (contains '-' or 'mock')
-        # In mcporter, the pattern is: mcporter call --config <cfg> <server> <tool> <args>
-        # or: mcporter call --config <cfg> <tool> <args> (when server name is omitted)
-        if first_arg in task_tools:
-            tool_name = first_arg
-        elif "." in first_arg and first_arg.startswith("claw-eval-"):
-            # Dot syntax: mcporter call --config <cfg> server.tool args...
-            parts = first_arg.split(".", 1)
-            if parts[1] in task_tools:
-                tool_name = parts[1]
-            else:
-                return None
-        elif first_arg.startswith("claw-eval-"):
-            # Server name — extract tool from remaining args
-            rest = cmd[m.end():].strip().split()
-            if rest and rest[0] in task_tools:
-                tool_name = rest[0]
-            else:
-                return None
-        else:
-            return None
+        tool_name, input_params = parsed
 
         # Build virtual tool_dispatch
         endpoint_url = endpoint_urls.get(tool_name, "")
-
-        # Extract input params from remaining command args
-        input_params = {}
-        rest_args = cmd[m.end():].strip()
-        if first_arg in task_tools:
-            rest_args = rest_args  # already after tool name
-        elif "." in first_arg and first_arg.startswith("claw-eval-"):
-            # Dot syntax: rest is already all tool args
-            pass
-        elif first_arg.startswith("claw-eval-"):
-            # Space syntax: skip the server name, take tool args
-            rest_args = cmd[m.end():].strip().split(None, 1)
-            rest_args = rest_args[1] if len(rest_args) > 1 else ""
-
-        for part in rest_args.split():
-            if ":" in part:
-                k, v = part.split(":", 1)
-                input_params[k] = v
 
         result_body = tc_info.get("result", "")
         is_error = tc_info.get("is_error", False)
@@ -354,6 +367,16 @@ def convert_session_to_trace(
             "latency_ms": 0.0,
             "timestamp": tc_info.get("timestamp", now_iso()),
         }
+
+    def _append_tool_dispatch(tool_id: str, tc_info: dict[str, Any]) -> None:
+        nonlocal tool_dispatches
+        body_events.append(_make_tool_dispatch(tool_id, tc_info))
+        tool_dispatches += 1
+        if tc_info.get("name") == "exec":
+            virtual = _try_extract_mcporter_dispatch(tool_id, tc_info, trace_id)
+            if virtual:
+                body_events.append(virtual)
+                tool_dispatches += 1
 
     for event in session_events:
         etype = event.get("type", "")
@@ -510,20 +533,11 @@ def convert_session_to_trace(
             # not tool_result timestamp. Will be sorted into correct position.
             if tool_call_id in tool_call_map:
                 tc_info = dict(tool_call_map[tool_call_id])
-                body_events.append(_make_tool_dispatch(tool_call_id, tc_info))
-                tool_dispatches += 1
-
-                # If this was an exec call with mcporter, also emit a virtual
-                # tool_dispatch for the actual tool name so graders can detect it
-                if tc_info.get("name") == "exec":
-                    virtual = _try_extract_mcporter_dispatch(
-                        tool_call_id, tc_info, trace_id,
-                    )
-                    if virtual:
-                        body_events.append(virtual)
-                        tool_dispatches += 1
-
+                _append_tool_dispatch(tool_call_id, tc_info)
                 del tool_call_map[tool_call_id]
+
+    for tool_call_id, tc_info in tool_call_map.items():
+        _append_tool_dispatch(tool_call_id, tc_info)
 
     # Sort body events by timestamp (stable sort preserves original order for ties)
     body_events.sort(key=lambda e: e["timestamp"])

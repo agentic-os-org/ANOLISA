@@ -88,6 +88,17 @@ class TestCrawlDocsCodeBlocksAndBrackets(unittest.TestCase):
         )
         self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
 
+    def test_leading_code_span_does_not_open_a_fence(self) -> None:
+        span = "```a `` b```"
+        block = "```\n# **literal**\n```"
+        raw = f"{span}\n\n## **Setup**\n\n{block}\n\n## **Next**"
+        expected = f"{span}\n\n## Setup\n\n{block}\n\n## Next"
+        self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
+    def test_tilde_fence_allows_backticks_in_info(self) -> None:
+        block = "~~~example `tag`\n# **literal**\n~~~"
+        self.assertEqual(self.crawl_docs.post_process_markdown(block), block)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,36 @@
 use super::*;
 
 #[test]
+fn compact_requires_summary_dispatch_and_projects_only_metadata() {
+    let context = NativeContext {
+        target: "hermes".into(),
+        instance_id: "instance".into(),
+        cwd: "/work".into(),
+    };
+    let mut native = json!({"hook_event_name":"summary_dispatch","session_id":"session","cwd":"/work",
+        "compaction":{"id":"attempt","trigger":"manual"}});
+    let event = Hermes
+        .normalize(&context, "compact.before", &native)
+        .unwrap();
+    assert_eq!(event["compaction"], native["compaction"]);
+    assert_eq!(event["native"], json!({}));
+    assert!(event.get("turn_id").is_none());
+    native["turn_id"] = json!("active-turn");
+    native["compaction"]["trigger"] = json!("automatic");
+    let event = Hermes
+        .normalize(&context, "compact.before", &native)
+        .unwrap();
+    assert_eq!(event["turn_id"], "active-turn");
+    native["hook_event_name"] = json!("post_compaction");
+    assert!(Hermes
+        .normalize(&context, "compact.before", &native)
+        .is_err());
+    assert!(!crate::deployment::hermes_gateway_sdk(false)
+        .events
+        .contains_key("compact.before"));
+}
+
+#[test]
 fn lifecycle_distinguishes_hermes_turn_end_from_session_finalization() {
     let context = NativeContext {
         target: "hermes".into(),

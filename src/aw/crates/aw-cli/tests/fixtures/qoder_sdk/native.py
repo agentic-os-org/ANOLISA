@@ -111,6 +111,20 @@ with tempfile.TemporaryDirectory(prefix="aw-qsdk-") as temporary:
             },
         },
     )
+    if not args.reloadable and not args.resident_reload:
+        policy = json.loads(config.read_text())
+        policy["spec"]["events"]["compact.before"] = {
+            "enabled": True,
+            "steps": [{
+                "id": "observe",
+                "provider": "policy",
+                "operation": "compact",
+                "effects": ["observe"],
+                "assurance": "best_effort",
+                "on_error": "report",
+            }],
+        }
+        save(config, policy)
     if args.reloadable:
         environment["QODER_RELOAD_ACCEPTANCE"] = "1"
         policy = json.loads(config.read_text())

@@ -9,7 +9,8 @@ request = json.load(sys.stdin)
 reply = {"api_version": "aw-provider/v1alpha2", "request_id": request["request_id"], "status": "ok"}
 if request["method"] == "describe":
     reply["operations"] = [
-        {"name": "check", "events": ["tool.before", "tool.after"], "effects": ["observe", "block"]}
+        {"name": "check", "events": ["tool.before", "tool.after"], "effects": ["observe", "block"]},
+        {"name": "compact", "events": ["compact.before"], "effects": ["observe"]},
     ]
 elif request["method"] == "invoke":
     event = request["event"]

@@ -14,6 +14,7 @@
 //! ```
 
 mod selection;
+use selection::eval_skill_check;
 pub use selection::shadow_tools;
 pub use selection::{callback_steps, is_shadow, matches_skill_tool, optional_tool_input};
 
@@ -215,6 +216,7 @@ impl EventRoute {
 /// Immutable per-step registration descriptor emitted in `hooks`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookRoute {
+    include_compaction_context: bool,
     optional_tool_input: bool,
     assurance: Option<String>,
     event: String,
@@ -259,6 +261,9 @@ impl HookRoute {
             "on_error": self.on_error,
             "budget_ms": self.budget_ms,
         });
+        if self.include_compaction_context {
+            hook["include_compaction_context"] = json!(true);
+        }
         if self.optional_tool_input {
             hook["optional_tool_input"] = json!(true);
         }
@@ -356,6 +361,7 @@ impl PreparedRoutes {
             if event == "permission.request" {
                 route.steps.insert(PERMISSION_STEP.into(), "block".into());
                 self.hooks.push(HookRoute {
+                    include_compaction_context: false,
                     optional_tool_input: false,
                     assurance: None,
                     event: event.into(),
@@ -536,6 +542,7 @@ pub fn compile(
         if selected.is_empty() {
             if retained {
                 hooks.push(HookRoute {
+                    include_compaction_context: false,
                     optional_tool_input: false,
                     assurance: None,
                     event: event.into(),
@@ -581,6 +588,8 @@ pub fn compile(
             }
             let replace_input = options.include_replace_input && step.execution.replaces_input();
             hooks.push(HookRoute {
+                include_compaction_context: event == "compact.before"
+                    && aw_config::requirements::includes_compaction_context(document, &step.provider),
                 optional_tool_input,
                 assurance: step.assurance.clone(),
                 event: event.into(),
@@ -678,21 +687,4 @@ pub fn schedule_event(
         replacement,
         skill_check: resolved_skill,
     })
-}
-
-fn eval_skill_check(step: &AdmittedStep, rule: SkillCheck<'_>) -> Result<bool, RouteError> {
-    let checks_skill_op = matches!(
-        &step.execution,
-        StepExecution::Provider { operation, .. } if operation == "check_skill"
-    );
-    match rule {
-        SkillCheck::None => Ok(false),
-        SkillCheck::Tool {
-            source_id,
-            tool_name,
-        } => Ok(matches_skill_tool(step, source_id, tool_name)),
-        SkillCheck::InputSubmit => Ok(step.event == "input.submit" && checks_skill_op),
-        SkillCheck::Unsupported if checks_skill_op => Err(RouteError::UnsupportedSkillCheck),
-        SkillCheck::Unsupported => Ok(false),
-    }
 }

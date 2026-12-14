@@ -28,6 +28,7 @@ from swe_runner.run.workspace.docker import (
     DockerManager,
     _safe_docker_name,
     prepare_workspace_from_image,
+    pull_docker_image,
 )
 
 
@@ -53,6 +54,54 @@ _LAST_CALLS: list = []
 def _run_command_calls() -> list:
     """Calls captured by the capture_run_command patch helper."""
     return _LAST_CALLS
+
+
+def test_pull_failure_uses_local_image_without_replacing_tag(caplog):
+    pull = CommandResult(("docker",), 1, "", "registry unavailable")
+    with patch("swe_runner.run.workspace.docker.run_command",
+               side_effect=[pull, _mock_run_success("sha256:cached")]) as run:
+        pull_docker_image("org/image:v1", pull_registry="mirror.test")
+    assert [call.args[0] for call in run.call_args_list] == [
+        ["docker", "pull", "mirror.test/org/image:v1"],
+        ["docker", "image", "inspect", "--format", "{{.Id}}", "org/image:v1"],
+    ]
+    assert "registry unavailable" in caplog.text and "sha256:cached" in caplog.text
+
+
+def test_pull_failure_can_use_cached_mirror_image(caplog):
+    failed = CommandResult(("docker",), 1, "", "not available")
+    with patch("swe_runner.run.workspace.docker.run_command",
+               side_effect=[failed, failed, _mock_run_success("sha256:mirror"), _mock_run_success()]) as run:
+        pull_docker_image("org/image:v1", pull_registry="mirror.test")
+    assert run.call_args_list[-1].args[0] == ["docker", "tag", "sha256:mirror", "org/image:v1"]
+    assert "sha256:mirror" in caplog.text
+
+
+@pytest.mark.parametrize("mirror", [None, "mirror.test"])
+def test_missing_image_stops_before_workspace_cleanup(tmp_path, mirror):
+    work_dir = tmp_path / "repo"
+    work_dir.mkdir()
+    marker = work_dir / "prior-result"
+    marker.write_text("previous run", encoding="utf-8")
+    failed = CommandResult(("docker",), 1, "", "registry unavailable")
+    with (
+        patch("swe_runner.run.workspace.docker.run_command", return_value=failed) as run,
+        pytest.raises(RuntimeError, match="registry unavailable"),
+    ):
+        prepare_workspace_from_image("org/image:v1", instance_id="sample", work_dir=work_dir, pull_registry=mirror)
+    assert marker.read_text(encoding="utf-8") == "previous run"
+    assert all(call.args[0][1] in {"pull", "image"} for call in run.call_args_list)
+
+
+def test_successful_mirror_pull_with_failed_tag_stops_before_start(manager):
+    manager.pull_registry = "mirror.test"
+    failed = CommandResult(("docker",), 1, "", "retag failed")
+    with (
+        patch("swe_runner.run.workspace.docker.run_command", side_effect=[_mock_run_success(), failed]) as run,
+        pytest.raises(RuntimeError, match="retag failed"),
+    ):
+        manager.start()
+    assert [call.args[0][1] for call in run.call_args_list] == ["pull", "tag"]
 
 
 class TestStart:

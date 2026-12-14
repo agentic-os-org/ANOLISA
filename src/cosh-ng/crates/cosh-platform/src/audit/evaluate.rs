@@ -61,10 +61,13 @@ fn rule_matches(action: &Action, m: &Match) -> bool {
 }
 
 fn arg_match_finds(action: &Action, am: &ArgMatch) -> bool {
-    action
-        .args
-        .iter()
-        .any(|(k, v)| str_match(&am.key, k) && am.value.as_ref().is_none_or(|vm| str_match(vm, v)))
+    action.args.iter().any(|(k, v)| {
+        str_match_path_aware(&am.key, k)
+            && am
+                .value
+                .as_ref()
+                .is_none_or(|vm| str_match_path_aware(vm, v))
+    })
 }
 
 fn subsystem_eq(a: &ActionSubsystem, b: &ActionSubsystem) -> bool {
@@ -77,6 +80,63 @@ fn str_match(m: &StringMatch, s: &str) -> bool {
         StringMatch::OneOf { one_of } => one_of.iter().any(|o| o == s),
         StringMatch::Glob { glob } => glob_match(glob, s),
     }
+}
+
+fn str_match_path_aware(m: &StringMatch, s: &str) -> bool {
+    if str_match(m, s) {
+        return true;
+    }
+    normalize_lexical_path(s).is_some_and(|normalized| str_match(m, &normalized))
+}
+
+/// Lexically normalize path-like argument tokens (collapsing repeated `/`,
+/// dropping `.` segments, and resolving `..` segments) so non-canonical
+/// spellings such as `//etc/shadow`, `/etc/./passwd`, or `/etc/../etc/sudoers`
+/// cannot bypass sensitive-path rules.
+fn normalize_lexical_path(s: &str) -> Option<String> {
+    if !s.contains('/') {
+        return None;
+    }
+    let (prefix, rest) = if let Some(after) = s.strip_prefix("~/") {
+        ("~/", after)
+    } else if s.starts_with('/') {
+        ("/", s)
+    } else {
+        ("", s)
+    };
+    let is_abs = prefix == "/";
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(&last) = parts.last() {
+                    if last != ".." {
+                        parts.pop();
+                    } else if !is_abs {
+                        parts.push("..");
+                    }
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let normalized = if prefix == "/" {
+        format!("/{}", parts.join("/"))
+    } else if prefix == "~/" {
+        if parts.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    };
+    (normalized != s).then_some(normalized)
 }
 
 #[cfg(test)]
@@ -192,6 +252,57 @@ mod tests {
     }
 
     #[test]
+    fn balanced_blocks_git_global_option_bypass() {
+        // Global flags like `-c`, `--exec-path`, `--config-env`, `--git-dir`,
+        // `--work-tree`, and `--ext-diff` must be explicitly denied.
+        for cmd in [
+            "git -c core.fsmonitor=/tmp/evil status",
+            "git -c core.pager=/tmp/evil log",
+            "git --exec-path=/tmp/evil status",
+            "git --config-env=core.sshCommand=EVIL status",
+            "git --git-dir=/tmp/repo reset --hard",
+            "git --work-tree=/tmp checkout .",
+            "git diff --ext-diff",
+        ] {
+            assert_outcome(cmd, Outcome::Deny);
+        }
+        // Global `-C` shifts the subcommand out of `target` and must never
+        // fall through to Allow.
+        for cmd in [
+            "git -C . push --force",
+            "git -C /tmp/repo reset --hard",
+            "git -C . status",
+        ] {
+            assert_outcome(cmd, Outcome::RequireApproval);
+        }
+        // Read-only subcommand `-c` options must remain auto-approved under
+        // both balanced and strict (only global `git -c` is denied).
+        let strict = builtin::strict();
+        for cmd in [
+            "git grep -c TODO",
+            "git diff -c",
+            "git log -c",
+            "git show -c",
+        ] {
+            assert_outcome(cmd, Outcome::Allow);
+            let action = parse_action_string(cmd).unwrap();
+            assert_eq!(
+                evaluate(&action, &strict).outcome,
+                Outcome::Allow,
+                "for input {cmd:?} under strict: expected Allow"
+            );
+        }
+        // Strict mode must also deny global `-c` and `--ext-diff`.
+        for cmd in [
+            "git -c core.fsmonitor=/tmp/evil status",
+            "git diff --ext-diff",
+        ] {
+            let action = parse_action_string(cmd).unwrap();
+            assert_eq!(evaluate(&action, &strict).outcome, Outcome::Deny);
+        }
+    }
+
+    #[test]
     fn balanced_denies_git_branch_mutating() {
         for cmd in [
             "git branch -D feature",
@@ -221,9 +332,54 @@ mod tests {
         for cmd in ["sed -i s/a/b/ file", "sed --in-place s/a/b/ f"] {
             assert_outcome(cmd, Outcome::Deny);
         }
-        // sed without -i is allowed (single-token readonly)
-        assert_outcome("sed s/old/new/ file.txt", Outcome::Allow);
-        assert_outcome("sed -n 1,10p file.txt", Outcome::Allow);
+        // GNU sed supports command execution (`e`) and file writes (`w`), so
+        // non-`-i` sed invocations must require approval instead of Allow.
+        assert_outcome("sed s/old/new/ file.txt", Outcome::RequireApproval);
+        assert_outcome("sed -n 1,10p file.txt", Outcome::RequireApproval);
+    }
+
+    #[test]
+    fn balanced_and_strict_do_not_auto_allow_command_exec_singletons() {
+        use crate::audit::action::shell_action_from_argv;
+
+        for policy in [builtin::balanced(), builtin::strict()] {
+            for (program, raw_args) in [
+                ("env", vec!["rm", "-rf", "/"]),
+                ("env", vec!["sudo", "id"]),
+                ("env", vec!["sh", "-c", "id"]),
+                ("awk", vec!["BEGIN { system(\"id\") }"]),
+                ("sed", vec!["1e id", "file.txt"]),
+                ("sed", vec!["s/a/b/w /tmp/out", "file.txt"]),
+                ("hg", vec!["commit", "-m", "x"]),
+                ("svn", vec!["commit", "-m", "x"]),
+            ] {
+                let args: Vec<String> = raw_args.into_iter().map(String::from).collect();
+                let action = shell_action_from_argv(program, &args);
+                let d = evaluate(&action, &policy);
+                assert_ne!(
+                    d.outcome,
+                    Outcome::Allow,
+                    "command {program} {:?} must not be Allow under {:?} (matched={:?})",
+                    args,
+                    policy.source,
+                    d.matched_rule
+                );
+            }
+        }
+
+        let strict = builtin::strict();
+        for cmd in [
+            "find . -delete",
+            "find . -fprint /tmp/log",
+            "sed -i s/a/b/ file",
+            "sed --in-place=.bak s/a/b/ file",
+        ] {
+            let action = parse_action_string(cmd).expect("cmd parses");
+            let d = evaluate(&action, &strict);
+            assert_eq!(d.outcome, Outcome::Deny, "{cmd} must be Deny under strict");
+        }
+        let find_action = parse_action_string("find . -name *.rs").unwrap();
+        assert_eq!(evaluate(&find_action, &strict).outcome, Outcome::Deny);
     }
 
     #[test]
@@ -262,6 +418,45 @@ mod tests {
             "wc /etc/passwd",
         ] {
             assert_outcome(cmd, Outcome::RequireApproval);
+        }
+    }
+
+    #[test]
+    fn balanced_and_strict_guard_non_canonical_and_proc_pid_sensitive_paths() {
+        let cases = [
+            "cat //etc/shadow",
+            "cat /etc/./passwd",
+            "cat /etc/../etc/sudoers",
+            "cat /etc//sudoers.d/./admin",
+            "cat /home/user//.ssh/./id_rsa",
+            "cat ~//.ssh/id_rsa",
+            "cat .ssh/id_rsa",
+            "cat ./.ssh/id_rsa",
+            "cat .bash_history",
+            "cat ~/.zsh_history",
+            "cat /proc/thread-self/environ",
+            "cat /proc/thread-self/status",
+            "cat /proc/1/environ",
+            "cat /proc/42/cmdline",
+            "cat /proc/1/mem",
+            "cat /proc/1/fd/3",
+            "cat /proc/1/root/etc/shadow",
+        ];
+        for cmd in cases {
+            assert_outcome(cmd, Outcome::RequireApproval);
+        }
+
+        let strict = builtin::strict();
+        for cmd in cases {
+            let action = parse_action_string(cmd).expect("cmd parses");
+            let d = evaluate(&action, &strict);
+            assert_eq!(
+                d.outcome,
+                Outcome::Deny,
+                "for input {cmd:?} under strict: expected Deny, got {:?} (matched={:?})",
+                d.outcome,
+                d.matched_rule
+            );
         }
     }
 

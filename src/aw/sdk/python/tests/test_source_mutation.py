@@ -76,7 +76,7 @@ print(json.dumps(out))
 
 
 def start_aw_service(
-    root: Path, *, approvals: bool = False, logical_rewrite: bool = False
+    root: Path, *, approvals: bool = False, logical_rewrite: bool = False, observe_only: bool = False
 ) -> tuple[subprocess.Popen[bytes], Path, Path]:
     binary = os.environ["AW_TEST_BINARY"]
     state = root / "s"
@@ -93,7 +93,7 @@ def start_aw_service(
             "execution": {"guarantee": "native_hook", "default_event_budget_ms": 4000},
             "audit": {"enabled": True, "payload": "metadata_only"},
             "agents": {"app": {"adapter": "sdk", "argv": ["/bin/true"]}},
-            "providers": {
+            "providers": {} if observe_only else {
                 "p": {
                     "protocol": "aw-provider/v1alpha2",
                     "transport": {
@@ -128,7 +128,10 @@ def start_aw_service(
             },
         },
     }
-    if approvals:
+    if observe_only:
+        for event in config["spec"]["events"].values():
+            event["steps"] = []
+    elif approvals:
         configure_approval_policy(config)
         if logical_rewrite:
             config["spec"]["events"]["tool.before"]["steps"].reverse()
@@ -145,6 +148,7 @@ def start_aw_service(
     while not endpoint.exists():
         if proc.poll() is not None or time.monotonic() > deadline:
             log.close()
+            stop_service(proc)
             raise RuntimeError((root / "service.log").read_text("utf-8"))
         time.sleep(0.01)
     log.close()

@@ -499,10 +499,15 @@ install_node() {
     fi
 
     log_info "Extracting to ~/.hermes/node/..."
-    if [[ "$tarball_name" == *.tar.xz ]]; then
-        tar xf "$tmp_dir/$tarball_name" -C "$tmp_dir"
-    else
-        tar xzf "$tmp_dir/$tarball_name" -C "$tmp_dir"
+    local tar_flags=xf
+    if [[ "$tarball_name" != *.tar.xz ]]; then
+        tar_flags=xzf
+    fi
+    if ! tar "$tar_flags" "$tmp_dir/$tarball_name" -C "$tmp_dir"; then
+        log_warn "Extraction failed"
+        rm -rf "$tmp_dir"
+        HAS_NODE=false
+        return 0
     fi
 
     local extracted_dir
@@ -769,7 +774,7 @@ check_venv_deps_satisfied() {
 clone_repo() {
     log_info "Installing to $INSTALL_DIR..."
 
-    if [ -d "$INSTALL_DIR" ]; then
+    if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
         if [ -d "$INSTALL_DIR/.git" ]; then
             log_info "Existing installation found, updating..."
             cd "$INSTALL_DIR"
@@ -833,8 +838,8 @@ clone_repo() {
                 fi
             fi
         else
-            log_error "Directory exists but is not a git repository: $INSTALL_DIR"
-            log_info "Remove it or choose a different directory with --dir"
+            log_error "Path exists but is not a git repository: $INSTALL_DIR"
+            log_info "Choose a different directory with --dir"
             exit 1
         fi
     else
@@ -846,7 +851,13 @@ clone_repo() {
            git clone --branch "$BRANCH" "$REPO_URL_SSH" "$INSTALL_DIR" 2>/dev/null; then
             log_success "Cloned via SSH"
         else
-            rm -rf "$INSTALL_DIR" 2>/dev/null  # Clean up partial SSH clone
+            # Git cleans up failed clones. A path left here may belong to
+            # another installer, so never remove it to make room for a retry.
+            if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
+                log_error "SSH clone failed and the destination exists: $INSTALL_DIR"
+                log_info "Check the path or choose a different directory with --dir"
+                exit 1
+            fi
             log_info "SSH failed, trying HTTPS..."
             if git clone --branch "$BRANCH" "$REPO_URL_HTTPS" "$INSTALL_DIR"; then
                 log_success "Cloned via HTTPS"
