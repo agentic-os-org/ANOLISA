@@ -1327,3 +1327,440 @@ fn inbox_plain_dir_rename_spares_same_leaf_real_skill() {
         .args(["-u", &mountpoint.path().to_string_lossy()])
         .output();
 }
+
+/// Wait up to `timeout` until `predicate` holds, sleeping briefly between polls.
+fn wait_until<F: Fn() -> bool>(timeout: Duration, predicate: F) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if predicate() {
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Scenario A: atomic editor-style replacement via
+/// `/.skillfs-inbox/<skill>/SKILL.md.tmp` -> `/.skillfs-inbox/<skill>/SKILL.md`
+/// must re-parse the physical manifest into the live store so `skill-discover`
+/// reflects the updated metadata without a remount or rescan.
+#[test]
+fn inbox_manifest_atomic_rename_updates_live_store_and_discover() {
+    if !fuse_available() {
+        eprintln!("SKIP: FUSE not available");
+        return;
+    }
+
+    let source = tempfile::tempdir().expect("source");
+    let demo_dir = source.path().join("demo");
+    std::fs::create_dir_all(&demo_dir).expect("demo dir");
+    std::fs::write(
+        demo_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Original description\n---\nOriginal body\n",
+    )
+    .expect("initial SKILL.md");
+
+    let mountpoint = tempfile::tempdir().expect("mount");
+    let mut store = SkillStore::new();
+    store.load_from_directory(source.path(), &ParseConfig::default());
+    let shared: SharedSkillStore = Arc::new(RwLock::new(store));
+    let handle = mount_background_configured(
+        mountpoint.path(),
+        source.path(),
+        shared.clone(),
+        MountOptions::default(),
+        false,
+        MountConfig::default(),
+    )
+    .expect("mount");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let discover_path = mountpoint.path().join("skills/skill-discover/SKILL.md");
+    let before = std::fs::read_to_string(&discover_path).expect("read initial discover");
+    assert!(
+        before.contains("Original description"),
+        "initial discover must contain original description:\n{before}"
+    );
+
+    let inbox_demo = mountpoint.path().join(".skillfs-inbox/demo");
+    std::fs::write(
+        inbox_demo.join("SKILL.md.tmp"),
+        "---\nname: demo\ndescription: Updated description\n---\nUpdated body\n",
+    )
+    .expect("write tmp manifest");
+    std::fs::rename(inbox_demo.join("SKILL.md.tmp"), inbox_demo.join("SKILL.md"))
+        .expect("atomic rename over inbox SKILL.md");
+
+    let updated = wait_until(Duration::from_secs(2), || {
+        shared
+            .read()
+            .get("demo")
+            .is_some_and(|e| e.metadata.description == "Updated description")
+    });
+    let after = std::fs::read_to_string(&discover_path).expect("read updated discover");
+    assert!(
+        updated,
+        "store did not re-parse inbox manifest after atomic rename; discover:\n{after}"
+    );
+    assert!(
+        after.contains("Updated description"),
+        "discover must show updated description:\n{after}"
+    );
+    assert!(
+        !after.contains("Original description"),
+        "discover must not keep stale description:\n{after}"
+    );
+
+    drop(handle);
+    std::thread::sleep(Duration::from_millis(150));
+    let _ = std::process::Command::new("fusermount3")
+        .args(["-u", &mountpoint.path().to_string_lossy()])
+        .output();
+}
+
+/// Scenario B: unlinking `/.skillfs-inbox/<skill>/SKILL.md` must withdraw the
+/// backed entry from the live store so `skill-discover` and `/skills` stop
+/// advertising the deleted skill.
+#[test]
+fn inbox_manifest_unlink_removes_live_store_entry_and_discover() {
+    if !fuse_available() {
+        eprintln!("SKIP: FUSE not available");
+        return;
+    }
+
+    let source = tempfile::tempdir().expect("source");
+    let demo_dir = source.path().join("demo");
+    std::fs::create_dir_all(&demo_dir).expect("demo dir");
+    std::fs::write(
+        demo_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Original description\n---\nOriginal body\n",
+    )
+    .expect("initial SKILL.md");
+
+    let mountpoint = tempfile::tempdir().expect("mount");
+    let mut store = SkillStore::new();
+    store.load_from_directory(source.path(), &ParseConfig::default());
+    let shared: SharedSkillStore = Arc::new(RwLock::new(store));
+    let handle = mount_background_configured(
+        mountpoint.path(),
+        source.path(),
+        shared.clone(),
+        MountOptions::default(),
+        false,
+        MountConfig::default(),
+    )
+    .expect("mount");
+    std::thread::sleep(Duration::from_millis(300));
+
+    std::fs::remove_file(mountpoint.path().join(".skillfs-inbox/demo/SKILL.md"))
+        .expect("unlink inbox SKILL.md");
+
+    assert!(
+        shared.read().get("demo").is_none(),
+        "stale store entry must be withdrawn when inbox SKILL.md is unlinked"
+    );
+    let discover =
+        std::fs::read_to_string(mountpoint.path().join("skills/skill-discover/SKILL.md"))
+            .expect("read discover after unlink");
+    assert!(
+        !discover.contains("Original description"),
+        "discover must not advertise unlinked inbox skill:\n{discover}"
+    );
+    let listing = sorted_dir(&mountpoint.path().join("skills"));
+    assert!(
+        !listing.contains(&"demo".to_string()),
+        "/skills must not list unlinked inbox skill, got {listing:?}"
+    );
+
+    drop(handle);
+    std::thread::sleep(Duration::from_millis(150));
+    let _ = std::process::Command::new("fusermount3")
+        .args(["-u", &mountpoint.path().to_string_lossy()])
+        .output();
+}
+
+/// Renaming an inbox manifest away withdraws the source store entry, unrelated
+/// inbox file renames leave the store untouched, and cross-candidate manifest
+/// renames withdraw the source and re-parse the destination.
+#[test]
+fn inbox_manifest_rename_away_and_cross_candidate_sync_live_store() {
+    if !fuse_available() {
+        eprintln!("SKIP: FUSE not available");
+        return;
+    }
+
+    let source = tempfile::tempdir().expect("source");
+    let demo_dir = source.path().join("demo");
+    let other_dir = source.path().join("other");
+    std::fs::create_dir_all(&demo_dir).expect("demo dir");
+    std::fs::create_dir_all(&other_dir).expect("other dir");
+    std::fs::write(
+        demo_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo desc\n---\nDemo body\n",
+    )
+    .expect("demo SKILL.md");
+
+    let mountpoint = tempfile::tempdir().expect("mount");
+    let mut store = SkillStore::new();
+    store.load_from_directory(source.path(), &ParseConfig::default());
+    let shared: SharedSkillStore = Arc::new(RwLock::new(store));
+    let handle = mount_background_configured(
+        mountpoint.path(),
+        source.path(),
+        shared.clone(),
+        MountOptions::default(),
+        false,
+        MountConfig::default(),
+    )
+    .expect("mount");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let inbox_demo = mountpoint.path().join(".skillfs-inbox/demo");
+    let inbox_other = mountpoint.path().join(".skillfs-inbox/other");
+
+    // 1. Unrelated file rename in inbox leaves `demo` intact.
+    std::fs::write(inbox_demo.join("notes.tmp"), "helper").expect("write notes.tmp");
+    std::fs::rename(inbox_demo.join("notes.tmp"), inbox_demo.join("notes.txt"))
+        .expect("rename unrelated inbox file");
+    assert_eq!(
+        shared
+            .read()
+            .get("demo")
+            .expect("demo must stay loaded")
+            .metadata
+            .description,
+        "Demo desc"
+    );
+
+    // 2. Rename away (`demo/SKILL.md` -> `demo/SKILL.md.bak`) withdraws `demo`.
+    std::fs::rename(inbox_demo.join("SKILL.md"), inbox_demo.join("SKILL.md.bak"))
+        .expect("rename inbox SKILL.md away");
+    assert!(
+        shared.read().get("demo").is_none(),
+        "demo must be withdrawn after renaming SKILL.md away"
+    );
+
+    // 3. Rename `demo/SKILL.md.bak` -> `other/SKILL.md` parses `other`.
+    std::fs::rename(
+        inbox_demo.join("SKILL.md.bak"),
+        inbox_other.join("SKILL.md"),
+    )
+    .expect("rename backup into other/SKILL.md");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            shared
+                .read()
+                .get("other")
+                .is_some_and(|e| e.metadata.description == "Demo desc")
+        }),
+        "other must be parsed into the live store after rename onto other/SKILL.md"
+    );
+
+    // 4. Cross-candidate manifest rename (`other/SKILL.md` -> `demo/SKILL.md`)
+    //    withdraws `other` and re-parses `demo`.
+    std::fs::rename(inbox_other.join("SKILL.md"), inbox_demo.join("SKILL.md"))
+        .expect("cross-candidate inbox SKILL.md rename");
+    assert!(
+        shared.read().get("other").is_none(),
+        "other must be withdrawn after cross-candidate rename"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            shared
+                .read()
+                .get("demo")
+                .is_some_and(|e| e.source_path == source.path().join("demo/SKILL.md"))
+        }),
+        "demo must be re-parsed after cross-candidate rename"
+    );
+
+    drop(handle);
+    std::thread::sleep(Duration::from_millis(150));
+    let _ = std::process::Command::new("fusermount3")
+        .args(["-u", &mountpoint.path().to_string_lossy()])
+        .output();
+}
+
+/// When a categorized skill (`alpha/demo/SKILL.md`) owns the leaf key `demo`,
+/// inbox manifest mutations against the losing flat slot (`source/demo/SKILL.md`)
+/// must preserve the categorized winner across atomic replace, rename-away, and
+/// unlink.
+#[test]
+fn inbox_manifest_mutations_spare_categorized_duplicate_owner() {
+    if !fuse_available() {
+        eprintln!("SKIP: FUSE not available");
+        return;
+    }
+
+    let source = tempfile::tempdir().expect("source");
+    let cat_demo = source.path().join("alpha/demo");
+    let flat_demo = source.path().join("demo");
+    std::fs::create_dir_all(&cat_demo).expect("cat demo dir");
+    std::fs::create_dir_all(&flat_demo).expect("flat demo dir");
+    std::fs::write(
+        cat_demo.join("SKILL.md"),
+        "---\nname: demo\ndescription: Categorized winner\n---\nWinner body\n",
+    )
+    .expect("categorized SKILL.md");
+    std::fs::write(
+        flat_demo.join("SKILL.md"),
+        "---\nname: demo\ndescription: Losing flat candidate\n---\nLoser body\n",
+    )
+    .expect("flat SKILL.md");
+
+    let mountpoint = tempfile::tempdir().expect("mount");
+    let mut store = SkillStore::new();
+    store.load_from_directory(source.path(), &ParseConfig::default());
+    assert_eq!(
+        store.get("demo").expect("winner").source_path,
+        source.path().join("alpha/demo/SKILL.md")
+    );
+    let shared: SharedSkillStore = Arc::new(RwLock::new(store));
+    let handle = mount_background_configured(
+        mountpoint.path(),
+        source.path(),
+        shared.clone(),
+        MountOptions::default(),
+        false,
+        MountConfig::default(),
+    )
+    .expect("mount");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let inbox_demo = mountpoint.path().join(".skillfs-inbox/demo");
+
+    // 1. Atomic replacement of losing inbox manifest must not hijack `alpha/demo`.
+    std::fs::write(
+        inbox_demo.join("SKILL.md.tmp"),
+        "---\nname: demo\ndescription: Hijack attempt\n---\nHijack\n",
+    )
+    .expect("write tmp");
+    std::fs::rename(inbox_demo.join("SKILL.md.tmp"), inbox_demo.join("SKILL.md"))
+        .expect("atomic rename losing manifest");
+    std::thread::sleep(Duration::from_millis(200));
+    {
+        let guard = shared.read();
+        let entry = guard.get("demo").expect("winner must remain");
+        assert_eq!(entry.source_path, source.path().join("alpha/demo/SKILL.md"));
+        assert_eq!(entry.metadata.description, "Categorized winner");
+    }
+
+    // 2. Rename-away of losing inbox manifest must not withdraw `alpha/demo`.
+    std::fs::rename(inbox_demo.join("SKILL.md"), inbox_demo.join("SKILL.md.bak"))
+        .expect("rename away losing manifest");
+    assert_eq!(
+        shared
+            .read()
+            .get("demo")
+            .expect("winner must survive rename-away")
+            .source_path,
+        source.path().join("alpha/demo/SKILL.md")
+    );
+
+    // 3. Put it back and unlink -> must still spare `alpha/demo`.
+    std::fs::rename(inbox_demo.join("SKILL.md.bak"), inbox_demo.join("SKILL.md"))
+        .expect("restore losing manifest");
+    std::fs::remove_file(inbox_demo.join("SKILL.md")).expect("unlink losing manifest");
+    assert_eq!(
+        shared
+            .read()
+            .get("demo")
+            .expect("winner must survive unlink")
+            .source_path,
+        source.path().join("alpha/demo/SKILL.md")
+    );
+
+    drop(handle);
+    std::thread::sleep(Duration::from_millis(150));
+    let _ = std::process::Command::new("fusermount3")
+        .args(["-u", &mountpoint.path().to_string_lossy()])
+        .output();
+}
+
+/// In-place FUSE mounts address the underlying source through `/proc/self/fd/{n}`.
+/// Atomic inbox manifest replacement and unlink must canonicalize paths so both
+/// reparse and ownership-gated withdrawal keep the live store and `skill-discover`
+/// synchronized.
+#[test]
+fn inbox_manifest_mutations_sync_in_place_mount() {
+    if !fuse_available() {
+        eprintln!("SKIP: FUSE not available");
+        return;
+    }
+
+    let source = tempfile::tempdir().expect("source");
+    let demo_dir = source.path().join("demo");
+    std::fs::create_dir_all(&demo_dir).expect("demo dir");
+    std::fs::write(
+        demo_dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: In-place original\n---\nOriginal body\n",
+    )
+    .expect("initial SKILL.md");
+
+    let mut store = SkillStore::new();
+    store.load_from_directory(source.path(), &ParseConfig::default());
+    let shared: SharedSkillStore = Arc::new(RwLock::new(store));
+    let handle = mount_background_configured(
+        source.path(),
+        source.path(),
+        shared.clone(),
+        MountOptions::default(),
+        true,
+        MountConfig::default(),
+    )
+    .expect("in-place mount");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let inbox_demo = source.path().join(".skillfs-inbox/demo");
+    let discover_path = source.path().join("skill-discover/SKILL.md");
+
+    // 1. Atomic replacement updates the store and preserves canonical source_path.
+    std::fs::write(
+        inbox_demo.join("SKILL.md.tmp"),
+        "---\nname: demo\ndescription: In-place updated\n---\nUpdated body\n",
+    )
+    .expect("write tmp");
+    std::fs::rename(inbox_demo.join("SKILL.md.tmp"), inbox_demo.join("SKILL.md"))
+        .expect("atomic rename in-place");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            shared
+                .read()
+                .get("demo")
+                .is_some_and(|e| e.metadata.description == "In-place updated")
+        }),
+        "in-place store must re-parse updated inbox manifest"
+    );
+    assert_eq!(
+        shared.read().get("demo").unwrap().source_path,
+        source.path().join("demo/SKILL.md"),
+        "in-place reparse must retain canonical source path"
+    );
+    let discover_after_rename =
+        std::fs::read_to_string(&discover_path).expect("read in-place discover");
+    assert!(
+        discover_after_rename.contains("In-place updated"),
+        "in-place discover must show updated description:\n{discover_after_rename}"
+    );
+
+    // 2. Unlink withdraws the backed entry across the `/proc/self/fd` alias.
+    std::fs::remove_file(inbox_demo.join("SKILL.md")).expect("unlink in-place inbox SKILL.md");
+    assert!(
+        shared.read().get("demo").is_none(),
+        "in-place unlink must withdraw the store entry"
+    );
+    let discover_after_unlink =
+        std::fs::read_to_string(&discover_path).expect("read in-place discover after unlink");
+    assert!(
+        !discover_after_unlink.contains("In-place updated"),
+        "in-place discover must not advertise unlinked skill:\n{discover_after_unlink}"
+    );
+
+    drop(handle);
+    std::thread::sleep(Duration::from_millis(150));
+    let _ = std::process::Command::new("fusermount3")
+        .args(["-u", &source.path().to_string_lossy()])
+        .output();
+}
