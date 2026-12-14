@@ -364,7 +364,21 @@ backup = sys.argv[2] if len(sys.argv) > 2 else ""
 api_key = os.environ["CLAUDE_SETTINGS_API_KEY"]
 
 
-def write_staged(target, mode, writer, final_mode=0o600):
+def publish_backup(staging, target):
+    # A second run can share the timestamp. Publish complete bytes without
+    # replacing another run's backup, even when both writers start together.
+    candidate = target
+    suffix = 0
+    while True:
+        try:
+            os.link(staging, candidate)
+            return candidate
+        except FileExistsError:
+            suffix += 1
+            candidate = f"{target}.{suffix}"
+
+
+def write_staged(target, mode, writer, final_mode=0o600, *, is_backup=False):
     target_dir = os.path.dirname(target) or "."
     fd = None
     staging = None
@@ -390,8 +404,11 @@ def write_staged(target, mode, writer, final_mode=0o600):
                 os.chmod(staging, final_mode)
             except OSError:
                 pass
+        if is_backup and not os.path.islink(target):
+            return publish_backup(staging, target)
         os.replace(staging, target)
         staging = None
+        return target
     finally:
         if fd is not None:
             try:
@@ -450,10 +467,10 @@ def merge():
         # This backup is our artifact holding the rotated key in cleartext:
         # stage privately (0600 from creation) and swap atomically so it never
         # exposes a pre-chmod window or follows a pre-existing symlink.
-        write_staged(
-            backup, "wb", lambda handle: handle.write(raw_existing), final_mode=0o600
+        backup_path = write_staged(
+            backup, "wb", lambda handle: handle.write(raw_existing), is_backup=True
         )
-        print(f"Existing settings backed up to {backup}")
+        print(f"Existing settings backed up to {backup_path}")
 
     def dump_settings(handle):
         json.dump(document, handle, indent=2, ensure_ascii=False)
