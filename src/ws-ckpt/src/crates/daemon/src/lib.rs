@@ -8,6 +8,7 @@ pub mod index_store;
 pub mod listener;
 mod lockfile;
 pub mod ops_log;
+mod pending_writes;
 mod recover_preview;
 pub mod scheduler;
 #[cfg(target_os = "linux")]
@@ -82,13 +83,10 @@ pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
         );
     }
 
-    // 9. Start background scheduler
-    scheduler::start_scheduler(state.clone());
-
-    // 10. Create cancellation token
+    // 9. Create cancellation token
     let cancel = CancellationToken::new();
 
-    // 11. Register signal handlers
+    // 10. Register signal handlers
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
 
@@ -110,6 +108,9 @@ pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
         }
     }
 
+    // 11. Start background scheduler after the fallible signal setup
+    let scheduler_stop = scheduler::start_scheduler(state.clone());
+
     // 12. Spawn listener
     let listener_cancel = cancel.clone();
     let listener_state = Arc::clone(&state);
@@ -125,6 +126,11 @@ pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
         }
     })
     .await;
+
+    // The listener no longer accepts work. A cancelled handler may still
+    // have an index, manifest, or policy write in the blocking pool.
+    scheduler_stop.cancel();
+    state.pending_writes.wait().await;
 
     // 15. Flush all workspace index.json files
     info!("Flushing workspace indexes...");

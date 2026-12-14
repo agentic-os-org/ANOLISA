@@ -8,7 +8,7 @@ pub async fn save(ws_dir: &Path, index: &SnapshotIndex) -> anyhow::Result<()> {
     let content =
         serde_json::to_string_pretty(index).context("Failed to serialize SnapshotIndex")?;
     let ws_dir = ws_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    crate::pending_writes::spawn_blocking(move || {
         // Every later index rewrite must preserve the file durability of any
         // guarded evidence already acknowledged to a caller.
         ws_ckpt_common::persist::atomic_write(&ws_dir, INDEX_FILE, content.as_bytes(), None)
@@ -23,7 +23,7 @@ pub async fn save_durable(ws_dir: &Path, index: &SnapshotIndex) -> anyhow::Resul
     let content =
         serde_json::to_string_pretty(index).context("Failed to serialize SnapshotIndex")?;
     let ws_dir = ws_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    crate::pending_writes::spawn_blocking(move || {
         ws_ckpt_common::persist::atomic_write_strict(&ws_dir, INDEX_FILE, content.as_bytes(), None)
     })
     .await
@@ -37,7 +37,7 @@ pub async fn sync_parent(index_dir: &Path) -> anyhow::Result<()> {
         .parent()
         .context("index directory has no parent")?
         .to_path_buf();
-    tokio::task::spawn_blocking(move || ws_ckpt_common::persist::fsync_dir(&parent))
+    crate::pending_writes::spawn_blocking(move || ws_ckpt_common::persist::fsync_dir(&parent))
         .await
         .context("index directory sync task failed")?
 }

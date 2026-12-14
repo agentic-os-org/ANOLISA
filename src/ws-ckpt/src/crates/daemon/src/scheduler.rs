@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use tokio::time::Duration;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::snapshot_mgr::{delete_snapshots_locked, ensure_index_dir, persist_index_after_cleanup};
@@ -22,20 +23,25 @@ const HEALTH_ADVISORY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// (`auto_cleanup = false` or `auto_cleanup_interval_secs == 0`) blocks on
 /// the notify at zero CPU cost until a reload re-enables it. Health advisory
 /// sampling continues when periodic health diagnostics are disabled.
-pub fn start_scheduler(state: Arc<DaemonState>) {
-    // Periodic auto-cleanup: reacts to `ReloadConfig` via `config_notify`.
-    let state_clone = state.clone();
-    tokio::spawn(async move {
-        auto_cleanup_loop(state_clone).await;
-    });
+/// Cancel the returned token before draining the daemon's pending writes.
+pub fn start_scheduler(state: Arc<DaemonState>) -> CancellationToken {
+    let stop = CancellationToken::new();
+    tokio::spawn(
+        state
+            .pending_writes
+            .track(auto_cleanup_loop(state.clone(), stop.clone())),
+    );
 
-    // Periodic health check: same notify-driven pattern.
-    let state_clone2 = state.clone();
-    tokio::spawn(async move {
-        health_check_loop(state_clone2).await;
-    });
-
+    let health_state = state.clone();
+    let health_stop = stop.clone();
+    tokio::spawn(state.pending_writes.track(async move {
+        tokio::select! {
+            _ = health_stop.cancelled() => {}
+            _ = health_check_loop(health_state) => {}
+        }
+    }));
     info!("Background scheduler started");
+    stop
 }
 
 /// Auto-cleanup loop: each iteration re-reads `auto_cleanup`,
@@ -48,8 +54,8 @@ pub fn start_scheduler(state: Arc<DaemonState>) {
 /// config read and registration, we build the `Notified` future and
 /// `enable()` it (registers immediately) **before** reading config. Any
 /// `notify_waiters()` issued afterwards is then captured by this waiter.
-async fn auto_cleanup_loop(state: Arc<DaemonState>) {
-    loop {
+async fn auto_cleanup_loop(state: Arc<DaemonState>, stop: CancellationToken) {
+    while !stop.is_cancelled() {
         let notified = state.config_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -60,11 +66,16 @@ async fn auto_cleanup_loop(state: Arc<DaemonState>) {
         // skip all workspaces.
         let park = interval == 0 || !state.any_ws_has_effective_cleanup().await;
         if park {
-            notified.await;
-            continue;
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = notified => continue,
+            }
         }
         tokio::select! {
+            biased;
+            _ = stop.cancelled() => return,
             _ = sleep_interval(Duration::from_secs(interval)) => {
+                // Let an active cleanup finish publishing its index before exiting.
                 auto_cleanup(&state).await;
             }
             _ = notified.as_mut() => {
@@ -735,6 +746,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn shutdown_releases_parked_scheduler_writers() {
+        let (_temp, _backend, state) = health_scheduler_fixture((1000, 100));
+        state.config.write().unwrap().auto_cleanup_interval_secs = 0;
+        let stop = super::start_scheduler(state.clone());
+        tokio::task::yield_now().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), state.pending_writes.wait())
+                .await
+                .is_err()
+        );
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(1), state.pending_writes.wait())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn health_scheduler_refreshes_after_same_interval_notification() {
         use std::sync::atomic::Ordering;
 
@@ -1005,7 +1033,10 @@ mod tests {
             }
         }
 
-        let cleanup_task = tokio::spawn(super::auto_cleanup_loop(state.clone()));
+        let cleanup_task = tokio::spawn(super::auto_cleanup_loop(
+            state.clone(),
+            super::CancellationToken::new(),
+        ));
         // Yield once so the task registers `config_notify` and enters the sleep arm,
         // then advance past Tokio's 30-year `Instant::far_future()` clamp.
         tokio::time::sleep(Duration::from_secs(1)).await;
