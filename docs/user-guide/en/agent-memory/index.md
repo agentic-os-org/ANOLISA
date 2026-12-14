@@ -474,13 +474,18 @@ For example, `concepts: ["parser, writer", "rust"]` contains two concepts, and
 `files: ["src/a,b.rs"]` contains one file reference. Commas, quotes and backslashes
 inside each single-line JSON string remain part of that entry.
 
-`recent_memories` and `memory_auto_created` order `created_at` timestamps by
-their actual time.
-Date-times without an offset are interpreted as UTC and can use `T` or a space
-between the date and time. A date without a time means midnight UTC. Entries
-without a usable date follow dated entries. Equal times are ordered by the
-original timestamp text in descending order, then by path in ascending order.
-The response includes the original `created_at` text.
+`recent_memories`, `memory_auto_created` and `memory_sessions` sort entries
+by the time represented by `created_at`, newest first. Date-times without an
+offset are interpreted as UTC and can use `T` or a space between the date
+and time. A date without a time means midnight UTC. Entries without a usable
+timestamp come last.
+
+For tied entries, all three tools sort the original timestamp text in
+descending order. If the text also matches, `recent_memories` and
+`memory_auto_created` sort by source path in ascending order.
+`memory_sessions` sorts by session ID in ascending order, then by source
+path in ascending order. It applies `limit` after sorting. All three tools
+return the original `created_at` text.
 
 Import replaces ASCII control characters, including newlines, with spaces
 before storing frontmatter. Summary rankings reflect those normalized entries;
