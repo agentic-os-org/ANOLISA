@@ -101,9 +101,26 @@ fn is_npx_wrapper(word: &str) -> bool {
     exe.eq_ignore_ascii_case("npx") || exe.eq_ignore_ascii_case("pnpx")
 }
 
+/// Shell control keywords that can prefix a command inside a compound
+/// statement (`if true; then grep ...; fi`, `for f in ...; do rg ...; done`,
+/// `{ grep ...; }`, `! grep ...`). The segment splitter removes the `;` but
+/// leaves these words, so strip them before looking for the executable.
+const SEARCH_COMMAND_PREFIX_KEYWORDS: &[&str] = &[
+    "!", "{", "}", "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done",
+    "case", "esac", "select",
+];
+
 /// Identifies native search executables through the same transparent wrappers.
 pub(super) fn is_search(words: &[String]) -> bool {
-    unwrap_transparent_prefix(words).is_some_and(|cmd| matches!(cmd.executable(), "grep" | "rg"))
+    let mut start = 0;
+    while words
+        .get(start)
+        .is_some_and(|word| SEARCH_COMMAND_PREFIX_KEYWORDS.contains(&word.as_str()))
+    {
+        start += 1;
+    }
+    unwrap_transparent_prefix(&words[start..])
+        .is_some_and(|cmd| matches!(cmd.executable(), "grep" | "rg"))
 }
 
 /// Invokes `predicate` at each command position reached while stripping

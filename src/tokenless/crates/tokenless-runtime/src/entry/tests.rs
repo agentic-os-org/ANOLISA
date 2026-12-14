@@ -482,6 +482,19 @@ fn search_modes_share_native_ownership_and_post_tool_recognition() {
 }
 
 #[test]
+fn compound_shell_keywords_do_not_hide_search_commands() {
+    for command in [
+        "if true; then grep -n match src; fi",
+        "for f in src; do rg -n match \"$f\"; done",
+        "while true; do grep -n match src; break; done",
+        "{ grep -n match src; }",
+        "! grep -n match src",
+    ] {
+        assert!(is_search_command(command), "{command}");
+    }
+}
+
+#[test]
 fn pre_tool_preserves_native_source_previews() {
     for command in [
         "head -40 source.py",
