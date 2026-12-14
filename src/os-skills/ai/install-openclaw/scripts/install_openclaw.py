@@ -185,6 +185,59 @@ def ordered_unique(items):
     return result
 
 
+def find_dropped_provider_model_refs(existing, config, merged):
+    """Return agent model refs whose provider definition this run dropped.
+
+    A ref is reported only when its provider is configured in this run, the
+    model was listed under that provider in the existing config, it is no
+    longer listed in the merged config, and the ref is still present in
+    ``agents.defaults.models``. Malformed nested values are ignored.
+    """
+
+    def providers(value):
+        if not isinstance(value, dict):
+            return {}
+        models = value.get("models")
+        if not isinstance(models, dict):
+            return {}
+        result = models.get("providers")
+        return result if isinstance(result, dict) else {}
+
+    def model_ids(provider_config):
+        if not isinstance(provider_config, dict):
+            return set()
+        models = provider_config.get("models")
+        if not isinstance(models, list):
+            return set()
+        result = set()
+        for entry in models:
+            model_id = entry.get("id") if isinstance(entry, dict) else entry
+            if isinstance(model_id, str) and model_id:
+                result.add(model_id)
+        return result
+
+    agent_models = {}
+    if isinstance(merged, dict):
+        agents = merged.get("agents")
+        defaults = agents.get("defaults") if isinstance(agents, dict) else None
+        models = defaults.get("models") if isinstance(defaults, dict) else None
+        if isinstance(models, dict):
+            agent_models = models
+
+    existing_providers = providers(existing)
+    merged_providers = providers(merged)
+    dropped = []
+    for provider in providers(config):
+        if not isinstance(provider, str) or provider not in existing_providers:
+            continue
+        merged_ids = model_ids(merged_providers.get(provider))
+        for model_id in model_ids(existing_providers[provider]) - merged_ids:
+            ref = f"{provider}/{model_id}"
+            if ref in agent_models:
+                dropped.append(ref)
+    return sorted(dropped)
+
+
 def describe_json_shape(value):
     if value is None:
         return "null"
@@ -685,6 +738,16 @@ def apply_config(config, config_path, *, dry_run=False):
         write_private_bytes(backup_path, raw_existing)
 
     write_private_json(config_path, merged)
+
+    dropped_refs = find_dropped_provider_model_refs(existing, config, merged)
+    if dropped_refs:
+        print(
+            "  [WARN] Provider model definitions not listed in this run: "
+            + ", ".join(dropped_refs)
+            + ". Their agents.defaults.models entries were left unchanged; "
+            "re-run with --extra-model <model-id> to list them again if "
+            "still desired."
+        )
 
     for key in config:
         print(f"  [OK] {key}")
