@@ -193,6 +193,34 @@ class BatchExportTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--binary is only supported with --dim", result.stderr)
 
+    def test_unencodable_session_does_not_stop_directory_export(self) -> None:
+        event = {"type": "user", "message": {"content": "x" * 1200 + "\ud800"}}
+        self.source.write_text(json.dumps(event), encoding="utf-8")
+        later = self.root / "later.jsonl"
+        self.write(later, "later " * 300)
+        os.utime(later, (100, 100))
+        result = self.cli(
+            "--dir", str(self.root), "--min-steps", "1", "--export-atif", str(self.output)
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["_session_id"], "later")
+        self.assertIn("Done: 1 exported, 0 skipped, 1 failed", result.stderr)
+        self.assertFalse(list(self.output.glob(".atif-*")))
+
+    def test_unencodable_session_cleans_up_before_analysis(self) -> None:
+        event = {"type": "user", "message": {"content": "x\ud800"}}
+        self.source.write_text(json.dumps(event), encoding="utf-8")
+        with patch.object(batch_analyze.subprocess, "run") as run:
+            with patch.object(tempfile, "tempdir", str(self.root)):
+                status, output, diagnostics = batch_analyze.analyze_file(
+                    self.source, 1, ["fixture"], "perf"
+                )
+        run.assert_not_called()
+        self.assertEqual(status, "failed")
+        self.assertIsNone(output)
+        self.assertIn("prepare temporary input", diagnostics)
+        self.assertFalse(list(self.root.glob("atif-*.json")))
+
     def test_bad_destination_is_reported_without_overwriting_it(self) -> None:
         self.output.write_text("keep", encoding="utf-8")
         result = self.export()
