@@ -5,6 +5,12 @@ set -euo pipefail
 AGENT="${ANOLISA_TARGET:-hermes}"
 COMPONENT="${ANOLISA_COMPONENT:-tokenless}"
 ADAPTER_DIR="${ANOLISA_ADAPTER_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
+# A relative adapter root is interpreted by the caller, not by the plugin
+# directory. Resolve it up front so the symlinks we create later point at the
+# real source even when the path contains spaces.
+if [ "${ADAPTER_DIR#/}" = "$ADAPTER_DIR" ]; then
+    ADAPTER_DIR="$(cd "$ADAPTER_DIR" && pwd)"
+fi
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 HERMES_BIN="${HERMES_BIN:-}"
 DRY_RUN="${ANOLISA_DRY_RUN:-0}"
