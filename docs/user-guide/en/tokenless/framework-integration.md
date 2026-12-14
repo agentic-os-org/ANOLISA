@@ -628,6 +628,26 @@ The marketplace plugin takes effect after restarting Claude Code. The install sc
 
 ### Codex
 
+The bundled Codex `install.sh` and `uninstall.sh` scripts use
+`anolisa/codex-marketplace` under `XDG_DATA_HOME` (default `~/.local/share`).
+Back up and move conflicting files aside before retrying installation.
+When the installer creates `marketplace.json`, it records ownership with a
+hard link named `.tokenless-manifest` beside it. After deregistration the
+uninstaller removes the matching plugin link. It removes the manifest only
+if it is unchanged and still shares the same file with the ownership record.
+Older, copied or unmarked manifests are kept, including on file systems
+without hard links.
+
+When the standalone scripts uninstall an older adapter or switch from npm
+to a source build, they preserve the old marketplace directory. Check any
+remaining `tokenless` link before reinstalling. Back up local files before
+moving an obsolete directory aside.
+
+The managed `anolisa adapter enable tokenless codex` command uses
+`anolisa/codex-marketplaces/<marketplace>/`. Disabling the adapter removes
+the entire directory recorded in its receipt, which can be the old
+`anolisa/codex-marketplace` path. Keep personal files outside both locations.
+
 Codex lifecycle and detection scripts use `HOME` for user-local Codex and Tokenless CLI discovery only when it is an absolute path. An unset, empty or relative `HOME` adds no user-local candidate. Absolute paths containing spaces remain supported. Explicit `CODEX_BIN`, `PATH`, and system CLI discovery retain their existing priority. This rule applies only to CLI discovery.
 
 The plugin loads in a new Codex session. Close the old session and start a new one before verifying behavior. Codex PostToolUse cannot replace or suppress the original output, so the plugin does not append compressed content or record response-compression candidates. It adds context only for classified environment failures. Actual first-pass savings come from RTK rewriting supported shell commands before execution.

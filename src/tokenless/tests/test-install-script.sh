@@ -3311,10 +3311,11 @@ assert_file "and the adapter tree itself is kept" \
 S57_HOME="$TEST_DIR/codex-residual/home"
 S57_STATE="$S57_HOME/.codex-stub"
 S57_MARKET="$S57_HOME/.local/share/anolisa/codex-marketplace"
-mkdir -p "$S57_HOME/.local/bin" "$S57_STATE" "$S57_MARKET/tokenless"
+mkdir -p "$S57_HOME/.local/bin" "$S57_STATE" "$S57_MARKET"
+# Model the symlink created by install.sh, not a private plugin directory.
+ln -s "$TOKENLESS_ROOT/adapters/tokenless/codex" "$S57_MARKET/tokenless"
 printf '#!/bin/sh\necho kept\n' > "$S57_HOME/.local/bin/tokenless"
 chmod +x "$S57_HOME/.local/bin/tokenless"
-printf '{"name":"tokenless"}\n' > "$S57_MARKET/tokenless/plugin.json"
 : > "$S57_STATE/plugin"
 : > "$S57_STATE/marketplace"
 RUN_OUTPUT="$(
@@ -3343,7 +3344,8 @@ for target_state in present absent; do
   S58_HOME="$TEST_DIR/codex-other-${listing_style}-${target_state}/home"
   S58_STATE="$S58_HOME/.codex-stub"
   S58_MARKET="$S58_HOME/.local/share/anolisa/codex-marketplace"
-  mkdir -p "$S58_HOME/.local/bin" "$S58_STATE" "$S58_MARKET/tokenless"
+  mkdir -p "$S58_HOME/.local/bin" "$S58_STATE" "$S58_MARKET"
+  ln -s "$TOKENLESS_ROOT/adapters/tokenless/codex" "$S58_MARKET/tokenless"
   printf '#!/bin/sh\necho kept\n' > "$S58_HOME/.local/bin/tokenless"
   chmod +x "$S58_HOME/.local/bin/tokenless"
   : > "$S58_STATE/marketplace"
@@ -3385,7 +3387,11 @@ for target_state in present absent; do
   cp -R "$TOKENLESS_ROOT/adapters/tokenless/codex" "$S59_ADAPTERS/codex"
   S59_STATE="$S59_HOME/.codex-stub"
   S59_MARKET="$S59_HOME/.local/share/anolisa/codex-marketplace"
-  mkdir -p "$S59_STATE" "$S59_MARKET/tokenless"
+  mkdir -p "$S59_STATE" "$S59_MARKET"
+  ln -s "$S59_ADAPTERS/codex" "$S59_MARKET/tokenless"
+  if [ "$target_state" = absent ]; then
+    printf 'keep' > "$S59_MARKET/.notes"
+  fi
   : > "$S59_STATE/marketplace"
   : > "$S59_STATE/other_plugin"
   if [ "$target_state" = "present" ]; then
@@ -3395,7 +3401,14 @@ for target_state in present absent; do
   assert_eq "receipt uninstall ignores the other marketplace (${target_state})" "$RUN_STATUS" "0"
   assert_no_file "receipt is removed (${target_state})" "$(receipt_of "$scenario")"
   assert_no_file "adapter resources are removed (${target_state})" "$S59_ADAPTERS"
-  assert_no_file "marketplace directory is removed (${target_state})" "$S59_MARKET"
+  if [ "$target_state" = absent ]; then
+    assert_contains "successful deregistration surfaces the preservation warning" "$RUN_OUTPUT" \
+      "Preserved local marketplace files in $S59_MARKET"
+    assert_file "local marketplace file remains" "$S59_MARKET/.notes"
+    [ ! -L "$S59_MARKET/tokenless" ] || fail "managed link left behind"
+  else
+    assert_no_file "marketplace directory is removed (${target_state})" "$S59_MARKET"
+  fi
   assert_file "external plugin registration survives (${target_state})" "$S59_STATE/other_plugin"
   if [ "$target_state" = "present" ]; then
     assert_eq "receipt removes only the exact plugin id" "$(cat "$S59_STATE/plugin_remove_calls")" \
@@ -3403,6 +3416,52 @@ for target_state in present absent; do
   else
     assert_no_file "receipt skips removal for the external plugin" "$S59_STATE/plugin_remove_calls"
   fi
+done
+
+# Older npm installs retain their own uninstaller. Model the cleanup from
+# db725b27 here so the test also works in source archives without Git history.
+for action in uninstall switch; do
+  scenario="codex-legacy-$action"
+  run_script "$INSTALL_SH" "$scenario" "TOKENLESS_VERSION=$FAKE_VERSION"
+  assert_eq "legacy fixture uses a schema 3 receipt" "$(receipt_value "$scenario" schema)" "3"
+  S59_HOME="$TEST_DIR/$scenario/home"
+  S59_ADAPTERS="$(receipt_value "$scenario" adapters_dir)"
+  assert_eq "legacy fixture uses the installed adapter tree" "$S59_ADAPTERS" \
+    "$S59_HOME/.local/share/anolisa/adapters/tokenless"
+  S59_MARKET="$S59_HOME/.local/share/anolisa/codex-marketplace"
+  mkdir -p "$S59_ADAPTERS/codex/scripts" "$S59_MARKET"
+  cat > "$S59_ADAPTERS/codex/scripts/uninstall.sh" <<'LEGACY'
+#!/usr/bin/env bash
+set -eu
+[ "$TOKENLESS_DEREGISTER_ONLY" = 1 ]
+codex plugin list >/dev/null
+codex plugin marketplace list >/dev/null
+market="${XDG_DATA_HOME:-$HOME/.local/share}/anolisa/codex-marketplace"
+if [ -d "$market" ]; then rm -rf "$market"; fi
+LEGACY
+  ln -s "$S59_ADAPTERS/codex" "$S59_MARKET/tokenless"
+  printf 'keep' > "$S59_MARKET/.notes"
+  if [ "$action" = uninstall ]; then
+    run_script "$UNINSTALL_SH" "$scenario" "MKTEMP_STUB_FAIL_PATTERN=tokenless-codex."
+    assert_eq "refuse to run unisolated legacy cleanup" "$RUN_STATUS" "1"
+    assert_file "failed isolation keeps the receipt" "$(receipt_of "$scenario")"
+    assert_file "failed isolation keeps local notes" "$S59_MARKET/.notes"
+    run_script "$UNINSTALL_SH" "$scenario" "CODEX_STUB_LIST_FAILS=1"
+    assert_eq "legacy registration failure reaches the caller" "$RUN_STATUS" "1"
+    assert_file "failed legacy query keeps the adapter" "$S59_ADAPTERS/codex/scripts/uninstall.sh"
+    assert_file "failed legacy query keeps the receipt" "$(receipt_of "$scenario")"
+    run_script "$UNINSTALL_SH" "$scenario" -- --receipt "$(receipt_of "$scenario")"
+    assert_no_file "legacy receipt is removed" "$(receipt_of "$scenario")"
+  else
+    run_script "$INSTALL_SH" "$scenario" "TOKENLESS_FORCE_BUILD=1" "TOKENLESS_VERSION=$FAKE_VERSION"
+    assert_eq "source install replaces npm" "$(receipt_value "$scenario" method)" "source"
+  fi
+  assert_eq "legacy adapter retirement succeeds ($action)" "$RUN_STATUS" "0"
+  assert_no_file "old adapter tree is retired ($action)" "$S59_ADAPTERS"
+  assert_file "old cleanup preserves local notes ($action)" "$S59_MARKET/.notes"
+  assert_eq "local notes are unchanged ($action)" "$(cat "$S59_MARKET/.notes")" "keep"
+  assert_contains "legacy cleanup surfaces preservation ($action)" "$RUN_OUTPUT" \
+    "Preserved local marketplace files in $S59_MARKET"
 done
 
 # =============================================================================

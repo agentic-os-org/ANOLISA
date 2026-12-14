@@ -555,6 +555,22 @@ Marketplace Plugin 在 Claude Code 重启后生效，也可以按照安装脚本
 
 ### Codex
 
+随包提供的 Codex `install.sh` 和 `uninstall.sh` 脚本使用 `XDG_DATA_HOME`
+（默认为 `~/.local/share`）下的 `anolisa/codex-marketplace`。遇到安装冲突时，
+请先备份并移走冲突文件。安装脚本创建 `marketplace.json` 时，会在同一目录
+创建名为 `.tokenless-manifest` 的硬链接来记录文件归属。注销后，卸载脚本会
+清理指向当前插件的链接。只有清单未经修改且与归属记录仍指向同一个文件时，
+脚本才会删除清单。旧版清单、用户复制的清单和没有归属记录的清单都会保留，
+包括文件系统不支持硬链接的情况。
+
+通过独立脚本卸载旧版适配器或从 npm 切换到源码安装时，脚本会保留旧的
+marketplace 目录。重新安装前，请检查保留下来的 `tokenless` 链接是否仍然
+有效。如需移走旧目录，请先备份本地文件。
+
+托管命令 `anolisa adapter enable tokenless codex` 使用
+`anolisa/codex-marketplaces/<marketplace>/`。禁用适配器时会删除安装记录中指定的
+整个目录，旧记录可能指向 `anolisa/codex-marketplace`。请勿在这两处存放个人文件。
+
 Codex 生命周期和检测脚本仅在 `HOME` 为绝对路径时，才从中查找用户级 Codex 和 Tokenless CLI。未设置、空值或相对路径的 `HOME` 不会增加用户级候选。包含空格的绝对路径仍受支持。显式 `CODEX_BIN`、`PATH` 和系统 CLI 查找保留原有优先级。这条规则仅适用于 CLI 查找。
 
 Plugin 在新的 Codex 会话中加载。关闭旧会话并重新启动后验证行为。Codex 的 PostToolUse Hook 不能替换或抑制原始输出，因此 Plugin 不追加压缩内容，也不记录响应压缩候选，只对识别出的环境失败追加上下文。真正的首轮节省来自 RTK 在执行前重写受支持的 Shell 命令。
