@@ -23,7 +23,8 @@ const RESCAN_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// stay suppressed so stale removals cannot erase partially rebuilt rows.
 #[derive(Default)]
 struct PendingEvents {
-    modify: HashSet<PathBuf>,
+    // True if any event in this batch may have changed the contents.
+    modify: HashMap<PathBuf, bool>,
     remove: HashSet<PathBuf>,
     rescan_retry: Option<Instant>,
     // Consecutive failed scans; reset only after successful recovery.
@@ -340,7 +341,7 @@ fn flush_pending(
 fn classify(
     mount: &MountPointLite,
     ev: notify::Event,
-    pending_modify: &mut HashSet<PathBuf>,
+    pending_modify: &mut HashMap<PathBuf, bool>,
     pending_remove: &mut HashSet<PathBuf>,
 ) {
     let kind = ev.kind;
@@ -351,7 +352,12 @@ fn classify(
         }
         match kind {
             EventKind::Create(_) | EventKind::Modify(_) => {
-                pending_modify.insert(path);
+                // A later chmod must not hide a write in the same batch.
+                let verify_body = !matches!(
+                    kind,
+                    EventKind::Modify(notify::event::ModifyKind::Metadata(_))
+                );
+                *pending_modify.entry(path).or_default() |= verify_body;
             }
             EventKind::Remove(_) => {
                 pending_remove.insert(path);
@@ -378,7 +384,7 @@ fn flush(
     store: &Arc<Mutex<BM25Store>>,
     embedding: Option<&dyn EmbeddingProvider>,
     rt_handle: Option<&tokio::runtime::Handle>,
-    pending_modify: &mut HashSet<PathBuf>,
+    pending_modify: &mut HashMap<PathBuf, bool>,
     pending_remove: &mut HashSet<PathBuf>,
 ) -> Result<()> {
     // Phase 1 (lock-free): turn directory events into a recursive walk
@@ -389,13 +395,13 @@ fn flush(
     // nesting (e.g. notes/observed/<ulid>.md under notes/). Walking
     // the full subtree is still O(new files) because only directories
     // that received events are expanded, not the entire mount tree.
-    let mut expanded: HashSet<PathBuf> = HashSet::new();
+    let mut expanded: HashMap<PathBuf, bool> = HashMap::new();
     // Directories whose complete current file set was walked. A directory
     // moved away and replaced within one debounce window (snapshot restore,
     // `mv dir aside && mv new dir`) coalesces into a single event for a path
     // that exists again, so no Remove ever names the old children.
     let mut walked_dirs: HashSet<String> = HashSet::new();
-    for path in pending_modify.iter() {
+    for (path, &verify_body) in pending_modify.iter() {
         if path.is_dir() {
             let mut complete = true;
             for entry in walkdir::WalkDir::new(path)
@@ -405,7 +411,8 @@ fn flush(
             {
                 match entry {
                     Ok(entry) if entry.file_type().is_file() => {
-                        expanded.insert(entry.path().to_path_buf());
+                        // A directory rename can replace files without per-file events.
+                        *expanded.entry(entry.into_path()).or_default() |= verify_body;
                     }
                     Ok(_) => {}
                     // An unreadable subtree must not read as deleted.
@@ -422,8 +429,10 @@ fn flush(
     // Include non-indexable files too: a conservative superset prevents
     // pruning a row merely because extraction policy skipped its file.
     let walked_files: HashSet<String> =
-        expanded.iter().filter_map(|p| relative(mount, p)).collect();
-    pending_modify.extend(expanded);
+        expanded.keys().filter_map(|p| relative(mount, p)).collect();
+    for (path, verify_body) in expanded {
+        *pending_modify.entry(path).or_default() |= verify_body;
+    }
 
     // Phase 2 (lock-free): I/O — stat only. Walking the FS and re-reading
     // file bodies used to happen inside the store lock, which blocked every
@@ -452,8 +461,8 @@ fn flush(
 
     // Phase 2a (lock-free): stat every pending path and keep the indexable
     // files together with the `(mtime, size)` the index would record.
-    let mut statted: Vec<(String, i64, u64)> = Vec::new();
-    for path in pending_modify.drain() {
+    let mut statted = Vec::new();
+    for (path, verify_body) in pending_modify.drain() {
         let rel = match relative(mount, &path) {
             Some(r) => r,
             None => continue,
@@ -474,7 +483,8 @@ fn flush(
             to_remove_files.push(rel);
             continue;
         }
-        statted.push((rel, super::store::mtime_ms_of(&meta), meta.len()));
+        let mtime = super::store::mtime_ms_of(&meta);
+        statted.push((rel, mtime, meta.len(), verify_body));
     }
 
     // Phase 2b (one short locked window): read back what the index already
@@ -484,18 +494,18 @@ fn flush(
     // content did not move by a single byte. Without this snapshot each of
     // those files was re-read *and* re-sent to the embedding provider, so a
     // `chmod -R` over a large tree burned embedding quota linearly in the
-    // subtree size. `full_scan` uses the same `(mtime, size)` fingerprint.
+    // subtree size. Keep that shortcut for metadata-only events.
     // The mutex is held only for the lookups — never across the body reads
     // or the embedding calls below.
     let known: HashMap<String, IndexStat> = {
         let store = store.lock().unwrap_or_else(|e| e.into_inner());
         statted
             .iter()
-            .filter_map(|(rel, _, _)| store.index_stat_for(rel).map(|st| (rel.clone(), st)))
+            .filter_map(|(rel, ..)| store.index_stat_for(rel).map(|st| (rel.clone(), st)))
             .collect()
     };
 
-    // Phase 2c (lock-free): read bodies and embed only what still needs it.
+    // Phase 2c: never hold the store lock across file reads or embedding.
     // If we have an embedding provider, use the tokio handle captured at
     // spawn time (the worker runs on a dedicated std::thread that has no
     // current runtime of its own). `handle.block_on` from a non-runtime
@@ -503,24 +513,21 @@ fn flush(
     // When no handle is available (e.g. tests without a runtime), embedding
     // is skipped — vector search then degrades to BM25, matching the
     // no-provider fallback.
-    for (rel, mtime, size) in statted {
+    for (rel, mtime, size, verify_body) in statted {
         let known = known.get(&rel);
-        // The BM25 row is current when both mtime and size match. Size is
-        // part of the comparison so a rewrite landing inside the mtime
-        // granularity (coarse on some filesystems) is still picked up.
-        // A removal queued for the same path in this window overrides that:
+        // A removal queued for the same path overrides a metadata match:
         // phase 3 is about to delete the very row the snapshot describes, so
         // the snapshot cannot vouch for anything. The file is re-read and
         // re-indexed, restoring the remove-then-reinsert this flush did before
         // the dedup landed.
-        let row_current = !removal_queued(&queued_remove, &rel)
+        let metadata_matches = !removal_queued(&queued_remove, &rel)
             && known.is_some_and(|k| k.mtime_ms == mtime && k.size == size);
         // A current row with no vector means an earlier embed failed, or the
         // provider was configured after the file was indexed. Heal that here
         // instead of deferring it to the next `full_scan` backfill — i.e. a
         // restart. With no provider configured there is nothing to heal.
         let vec_missing = embedding.is_some() && !known.is_some_and(|k| k.has_vector);
-        if row_current && !vec_missing {
+        if metadata_matches && !verify_body && !vec_missing {
             continue;
         }
         let body = match crate::safe_fs::read_to_string(mount.root_fd.as_fd(), Path::new(&rel)) {
@@ -536,6 +543,13 @@ fn flush(
                 continue;
             }
         };
+        // Atomic replacements and quick edits can preserve both size and
+        // mtime_ms. Compare the body before reusing either index entry.
+        let row_current = metadata_matches
+            && store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .matches_scan_entry(&rel, mtime, size, &body)?;
         if !row_current {
             to_upsert.push((rel.clone(), mtime, size, body.clone()));
         }
@@ -968,7 +982,7 @@ mod tests {
     }
 
     fn flush_path(mount: &MountPointLite, store: &Arc<Mutex<BM25Store>>, path: &str) {
-        let mut modified = HashSet::from([mount.root.join(path)]);
+        let mut modified = HashMap::from([(mount.root.join(path), true)]);
         flush(mount, store, None, None, &mut modified, &mut HashSet::new()).unwrap();
     }
 
@@ -1044,17 +1058,15 @@ mod tests {
         fs::write(&path, body).expect("write");
     }
 
-    /// One flush pass over `rels`, mirroring what the watcher thread does
-    /// after a debounce window. Paths are relative to the mount root; pass a
-    /// directory to reproduce the phase-1 subtree expansion.
+    /// Flush metadata events for mount-relative paths. Pass a directory to
+    /// reproduce the phase-1 subtree expansion.
     fn flush_rels(
         mount: &MountPointLite,
         store: &Arc<Mutex<BM25Store>>,
         embedding: Option<&dyn EmbeddingProvider>,
         rels: &[&str],
     ) {
-        let mut pending_modify: HashSet<PathBuf> =
-            rels.iter().map(|r| mount.root.join(r)).collect();
+        let mut pending_modify = rels.iter().map(|r| (mount.root.join(r), false)).collect();
         let mut pending_remove: HashSet<PathBuf> = HashSet::new();
         flush(
             mount,
@@ -1097,7 +1109,10 @@ mod tests {
             &store,
             Some(&embedding),
             None,
-            &mut HashSet::from([mount.root.join("failed.md"), mount.root.join("healthy.md")]),
+            &mut HashMap::from([
+                (mount.root.join("failed.md"), true),
+                (mount.root.join("healthy.md"), true),
+            ]),
             &mut HashSet::new(),
         );
         assert!(
@@ -1355,7 +1370,7 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         let read_result =
             crate::safe_fs::read_to_string(mount.root_fd.as_fd(), Path::new("changed.md"));
-        let mut modified = HashSet::from([path.clone()]);
+        let mut modified = HashMap::from([(path.clone(), true)]);
         let flush_result = flush(
             &mount,
             &store,
@@ -1545,7 +1560,7 @@ mod tests {
         fs::rename(&staged, root.join("notes/a.md")).expect("restore");
 
         // Replay what the watcher collected for those two events.
-        let mut pending_modify = HashSet::from([root.join("notes/a.md")]);
+        let mut pending_modify = HashMap::from([(root.join("notes/a.md"), true)]);
         let mut pending_remove = HashSet::from([root.join("notes/a.md")]);
         flush(
             &mount,
@@ -1733,6 +1748,78 @@ mod tests {
     }
 
     #[test]
+    fn watcher_refreshes_same_size_replacement_with_preserved_mtime() {
+        let (tmp, mount, store) = setup();
+        let root = &mount.root;
+        write(root, "notes/a.md", "cobaltzebra");
+        let worker = IndexWorker::spawn(mount.clone(), Arc::clone(&store), None).unwrap();
+        let indexed = stat(&store, "notes/a.md");
+        store
+            .lock()
+            .unwrap()
+            .upsert_vec("notes/a.md", &[1.0, 0.0])
+            .unwrap();
+
+        // Atomic replacement delivers a move to the destination without
+        // a separate remove event for its previous contents.
+        let staged = tmp.path().join("replacement.md");
+        stage_restore_copy(&staged, "heliotropes", &indexed);
+        fs::rename(staged, root.join("notes/a.md")).unwrap();
+        write(root, "notes/barrier.md", "flush marker");
+        assert!(wait_for_flush_barrier(&store, "notes/barrier.md"));
+        worker.shutdown_blocking();
+
+        let store = store.lock().unwrap();
+        let old = store.search("cobaltzebra", 10, false).unwrap();
+        let new = store.search("heliotropes", 10, false).unwrap();
+        let vectors = store.search_vec(&[1.0, 0.0], 10).unwrap();
+        assert!(old.is_empty());
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].path, "notes/a.md");
+        assert!(vectors.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn directory_move_checks_descendants_once_despite_later_metadata_events() {
+        use notify::event::{MetadataKind, RenameMode};
+
+        let (tmp, mount, store) = setup();
+        let emb = CountingEmbedding::new();
+        write(&mount.root, "notes/a.md", "cobaltzebra");
+        write(&mount.root, "notes/b.md", "unchanged");
+        flush_rels(&mount, &store, Some(&emb), &["notes"]);
+        let staged = tmp.path().join("restore.md");
+        stage_restore_copy(&staged, "heliotropes", &stat(&store, "notes/a.md"));
+        fs::rename(staged, mount.root.join("notes/a.md")).unwrap();
+
+        // The only content event is on the parent. Neither a later chmod
+        // nor an overlapping file event may cancel the body comparison.
+        let mut pending = PendingEvents::default();
+        let metadata = ModifyKind::Metadata(MetadataKind::Permissions);
+        for (path, kind) in [
+            ("notes", ModifyKind::Name(RenameMode::To)),
+            ("notes", metadata),
+            ("notes/a.md", metadata),
+        ] {
+            let event = notify::Event::new(EventKind::Modify(kind)).add_path(mount.root.join(path));
+            handle_event(&mount, &store, Some(&emb), None, Ok(event), &mut pending);
+        }
+        flush_pending(
+            &mount,
+            &store,
+            Some(&emb),
+            None,
+            &mut pending,
+            Instant::now(),
+        )
+        .unwrap();
+
+        assert_eq!(emb.calls(), 3, "only the changed note needs a new vector");
+        let store = store.lock().unwrap();
+        assert_eq!(store.search("heliotropes", 5, false).unwrap().len(), 1);
+    }
+
+    #[test]
     fn pathless_rescan_recovers_missed_changes_and_discards_pending_events() {
         let (_tmp, mount, store) = setup();
         {
@@ -1750,7 +1837,7 @@ mod tests {
         // A delete/recreate may straddle overflow; replaying the stale remove
         // after rebuilding would erase the current file from the fresh index.
         let mut pending = PendingEvents {
-            modify: HashSet::from([mount.root.join("deleted.md")]),
+            modify: HashMap::from([(mount.root.join("deleted.md"), true)]),
             remove: HashSet::from([mount.root.join("created.md")]),
             ..Default::default()
         };
@@ -1890,7 +1977,7 @@ mod tests {
             let recreated = mount.root.join("recreated.md");
             std::fs::write(&recreated, "heliotrope recreated").unwrap();
             let mut pending = PendingEvents {
-                modify: HashSet::from([mount.root.join("deleted.md")]),
+                modify: HashMap::from([(mount.root.join("deleted.md"), true)]),
                 remove: HashSet::from([recreated.clone()]),
                 ..Default::default()
             };
@@ -1909,7 +1996,7 @@ mod tests {
             assert!(store.lock().unwrap().mtime_for("recreated.md").is_some());
             assert_eq!(
                 pending.modify,
-                HashSet::from([mount.root.join("deleted.md")])
+                HashMap::from([(mount.root.join("deleted.md"), true)])
             );
             assert_eq!(pending.remove, HashSet::from([recreated.clone()]));
 
@@ -1925,7 +2012,7 @@ mod tests {
                     .add_path(during_retry.clone())),
                 &mut pending,
             );
-            assert!(pending.modify.contains(&during_retry));
+            assert!(pending.modify.contains_key(&during_retry));
             assert!(store.lock().unwrap().mtime_for("during-retry.md").is_none());
 
             // Another overflow must not bypass the delay while SQLite is broken.
@@ -2026,7 +2113,7 @@ mod tests {
                 )
                 .unwrap();
                 write(&mount.root, "note.md", "heliotrope replacement");
-                pending.modify.insert(mount.root.join("note.md"));
+                pending.modify.insert(mount.root.join("note.md"), true);
             }
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let embedding: Option<&dyn EmbeddingProvider> = Some(&TestEmbedding);
@@ -2145,7 +2232,7 @@ mod tests {
 
         handle_event(&mount, &store, None, None, Ok(event), &mut pending);
 
-        assert_eq!(pending.modify, HashSet::from([changed]));
+        assert_eq!(pending.modify, HashMap::from([(changed, true)]));
         assert!(pending.remove.is_empty());
         assert!(pending.rescan_retry.is_none());
         assert_eq!(store.lock().unwrap().count().unwrap(), 0);
@@ -2212,7 +2299,7 @@ mod walked_directory_tests {
         connection
             .execute("ALTER TABLE files RENAME TO unavailable_files", [])
             .unwrap();
-        let mut modified = HashSet::from([mount.root.join("notes")]);
+        let mut modified = HashMap::from([(mount.root.join("notes"), true)]);
         flush(
             &mount,
             &store,
@@ -2225,7 +2312,7 @@ mod walked_directory_tests {
         connection
             .execute("ALTER TABLE unavailable_files RENAME TO files", [])
             .unwrap();
-        modified.insert(mount.root.join("notes"));
+        modified.insert(mount.root.join("notes"), true);
         flush(
             &mount,
             &store,
