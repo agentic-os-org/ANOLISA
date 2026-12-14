@@ -14,11 +14,15 @@ RUNTIME_ERROR_PATTERNS = {
     "database_write": re.compile(
         r"\bdatabase\b.*\b(?:write|insert|commit)\b.*\b(?:error|failed)\b"
         r"|\bFailed to (?:store|insert|persist|complete) "
-        r"(?:GenAI event in batch flush|analysis result|(?:deferred )?pending call|"
+        r"(?:GenAI event in batch flush|analysis result|"
+        r"(?:deferred |drained )?pending call|"
+        r"completed local call|in-flight capture|"
         r"(?:tool_failure )?interruption(?: event)?|Agent resource samples)\b"
         r"|\bFailed to (?:record (?:exit status|(?:OOM )?agent_crash)|"
         r"clear stale exit status|mark pending(?: calls as)? interrupted)\b"
-        r"|\[DrainCheck\] FAIL (?:persist|update session_id)\b",
+        r"|\bCompleted local call cannot be retried in SQLite\b"
+        r"|\bSQLite retry wait stopped or timed out; dropping in-flight capture\b"
+        r"|\[DrainCheck\] FAIL (?:persist|update session_id|enrich SSE)\b",
         re.IGNORECASE,
     ),
 }
@@ -106,8 +110,19 @@ def capture_runtime_log(
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_bytes(payload)
     text = payload.decode("utf-8", errors="replace")
+    # This normal startup message contains the words "OOM kill" but is not an
+    # event. Remove only that exact notice when scanning for OOMs so other
+    # diagnostics on the same line or elsewhere still count.
+    oom_text = re.sub(
+        r"\bOOM recovery: no OOM kill events found in dmesg\b",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
     errors = [
-        name for name, pattern in RUNTIME_ERROR_PATTERNS.items() if pattern.search(text)
+        name
+        for name, pattern in RUNTIME_ERROR_PATTERNS.items()
+        if pattern.search(oom_text if name == "oom" else text)
     ]
     return (False if errors else True if complete else None), errors
 

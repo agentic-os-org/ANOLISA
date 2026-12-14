@@ -279,6 +279,13 @@ def test_runtime_log_capture_detects_fatal_patterns_and_rotation(
         "[CrashDetect] Failed to mark pending interrupted for pid=123: database is locked",
         "Failed to mark pending calls as interrupted for pid=123: database is locked",
         "database insert failed: database is locked",
+        "Failed to store completed local call: database or disk is full",
+        "Completed local call cannot be retried in SQLite (response_id=1): disk full",
+        "SQLite retry wait stopped or timed out; dropping in-flight capture with 3 events",
+        "Failed to persist in-flight capture: disk I/O error",
+        "Failed to insert drained pending call 123: disk I/O error",
+        "Failed to complete drained pending call: disk I/O error",
+        "[DrainCheck] FAIL enrich SSE: database is locked",
     ],
 )
 def test_runtime_log_storage_failures_reject_campaign(
@@ -321,6 +328,25 @@ def test_runtime_log_ignores_unrelated_storage_messages(
         True,
         [],
     )
+
+
+def test_oom_recovery_notice_does_not_hide_actual_oom(tmp_path: Path) -> None:
+    source = tmp_path / "agentsight.log"
+    dest = tmp_path / "captured.log"
+    benign = "INFO OOM recovery: no OOM kill events found in dmesg\n"
+    source.write_text(benign, encoding="utf-8")
+    assert campaign.capture_runtime_log(source, 0, dest) == (True, [])
+    cursor = campaign.log_position(source)
+    replacement = tmp_path / "replacement.log"
+    replacement.write_text(benign, encoding="utf-8")
+    replacement.replace(source)
+    assert campaign.capture_runtime_log(source, cursor, dest) == (None, [])
+    source.write_text(benign + "kernel: OOM killed process 123\n", encoding="utf-8")
+    assert campaign.capture_runtime_log(source, 0, dest) == (False, ["oom"])
+    source.write_text(
+        benign.rstrip() + "; kernel: OOM killed process 123\n", encoding="utf-8"
+    )
+    assert campaign.capture_runtime_log(source, 0, dest) == (False, ["oom"])
 
 
 def test_campaign_validation_rejects_unsafe_formal_inputs(tmp_path: Path) -> None:
