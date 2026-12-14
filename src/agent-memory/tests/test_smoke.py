@@ -77,6 +77,10 @@ for line in sys.stdin:
     if mode == "rpc_error":
         response = {"jsonrpc": "2.0", "id": request["id"],
                     "error": {"code": -32603, "message": "injected failure"}}
+    if mode == "boolean_id" and method == "initialize":
+        response["id"] = True
+    if mode == "non_boolean_error" and method == "tools/call":
+        response["result"]["isError"] = int(result["isError"])
     if mode == "wrong_id":
         response["id"] += 100
     print(json.dumps(response), flush=True)
@@ -161,6 +165,8 @@ class SmokeTest(unittest.TestCase):
             "tool_error",
             "wrong_read",
             "wrong_id",
+            "boolean_id",
+            "non_boolean_error",
             "exit_after_response",
             "traversal",
         ):
