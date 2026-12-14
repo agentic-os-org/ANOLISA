@@ -328,7 +328,8 @@ def derive_rate(
     times: Sequence[float | None], values: Sequence[float | None], window: int = 5
 ) -> list[float | None]:
     """Return a smoothed per-second derivative of a cumulative counter."""
-    raw: list[float | None] = [None] * len(values)
+    smoothed: list[float | None] = [None] * len(values)
+    recent: list[float] = []
     previous: tuple[float, float] | None = None
     for index, value in enumerate(values):
         time = times[index]
@@ -337,17 +338,14 @@ def derive_rate(
         if previous is not None:
             delta_time = time - previous[0]
             delta_value = value - previous[1]
-            if delta_time > 0 and delta_value >= 0:
-                raw[index] = delta_value / delta_time
+            if delta_value < 0:
+                # A counter reset starts a new averaging window.
+                recent.clear()
+            elif delta_time > 0:
+                recent.append(delta_value / delta_time)
+                recent = recent[-window:]
+                smoothed[index] = sum(recent) / len(recent)
         previous = (time, value)
-    smoothed: list[float | None] = [None] * len(raw)
-    recent: list[float] = []
-    for index, value in enumerate(raw):
-        if value is None:
-            continue
-        recent.append(value)
-        recent = recent[-window:]
-        smoothed[index] = sum(recent) / len(recent)
     return smoothed
 
 
