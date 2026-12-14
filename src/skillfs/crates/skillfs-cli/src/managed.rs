@@ -286,10 +286,26 @@ pub struct ManagedPaths {
     pub mount_config: PathBuf,
 }
 
+struct ManagedClaim(std::fs::File);
+
+impl Drop for ManagedClaim {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+
+        // A child may still hold a reference to this open file description.
+        // Release the lock now instead of waiting for its last reference.
+        // SAFETY: This guard still owns the descriptor and flock retains no pointer.
+        if unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) } != 0 {
+            let error = std::io::Error::last_os_error();
+            warn!(%error, "could not unlock managed instance claim");
+        }
+    }
+}
+
 impl ManagedPaths {
     // Every client opens the same inode. Leave the empty lock file in place
     // so concurrent callers cannot acquire locks on two generations of it.
-    fn claim(&self) -> Result<std::fs::File, Box<dyn Error>> {
+    fn claim(&self) -> Result<ManagedClaim, Box<dyn Error>> {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
         let path = self.state.with_extension("lock");
         let file = std::fs::OpenOptions::new()
@@ -308,7 +324,7 @@ impl ManagedPaths {
             )
             .into());
         }
-        Ok(file)
+        Ok(ManagedClaim(file))
     }
 
     fn listing(&self) -> PathBuf {
@@ -1808,6 +1824,27 @@ mod tests {
         let claim = paths.claim().unwrap();
         assert!(paths.claim().is_err());
         drop(claim);
+        assert!(paths.claim().is_ok());
+    }
+
+    #[test]
+    fn managed_claim_releases_lock_with_an_inherited_descriptor() {
+        let runtime = tempfile::tempdir().unwrap();
+        let paths = ManagedPaths::in_directory(runtime.path(), "mount");
+        let claim = paths.claim().unwrap();
+        // A duplicate shares the open file description just like a forked child.
+        let inherited = claim.0.try_clone().unwrap();
+        assert!(paths.claim().is_err());
+        drop(claim);
+        let next = paths
+            .claim()
+            .expect("claim released while descriptor is open");
+        drop(inherited);
+        assert!(
+            paths.claim().is_err(),
+            "closing the old descriptor unlocked a new claim"
+        );
+        drop(next);
         assert!(paths.claim().is_ok());
     }
 
