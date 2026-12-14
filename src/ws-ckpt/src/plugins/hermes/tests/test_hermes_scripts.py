@@ -191,6 +191,15 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
             self.assertEqual(result.returncode, expect_rc, result.stderr)
         return result
 
+    def _make_no_pyyaml_env(self, name: str) -> dict:
+        no_yaml_dir = self.root / name
+        no_yaml_dir.mkdir(exist_ok=True)
+        (no_yaml_dir / "yaml.py").write_text(
+            'raise ImportError("PyYAML disabled for stdlib-only test")\n',
+            encoding="utf-8",
+        )
+        return {"PYTHONPATH": str(no_yaml_dir)}
+
     def test_sole_enabled_plugin_keeps_enabled_as_empty_list(self):
         self.config.write_text(
             "model: qwen3\n"
@@ -293,12 +302,14 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
     def test_flow_enabled_list_quoted_items_and_inline_ws_ckpt_mapping(self):
         self.config.write_text(
             "plugins: # plugin settings\n"
-            '  enabled: ["ws-ckpt", keep-plugin] # inline\n'
-            "  ws-ckpt: {workspace: /work}\n",
+            '  enabled: ["ws-ckpt", keep-plugin] # see [docs]\n'
+            "  ws-ckpt: {workspace: /work} # inline\n",
             encoding="utf-8",
         )
         self.run_uninstall()
-        parsed = yaml.safe_load(self.config.read_text(encoding="utf-8"))
+        text = self.config.read_text(encoding="utf-8")
+        self.assertIn("# see [docs]", text)
+        parsed = yaml.safe_load(text)
         self.assertEqual(parsed, {"plugins": {"enabled": ["keep-plugin"]}})
 
     def test_flow_enabled_single_item_becomes_empty_list(self):
@@ -401,192 +412,155 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
         self.assertEqual(self.config.stat().st_ino, before_ino)
         self.assertEqual(self.config.read_text(encoding="utf-8"), original)
 
-    def test_multiline_flow_mapping_with_same_indent_closing_brace(self):
+    def test_supported_simple_forms_clean_identically_with_and_without_pyyaml(self):
+        no_yaml_env = self._make_no_pyyaml_env("no-pyyaml-ok")
         cases = [
             (
-                "same_indent_closing_brace",
-                "model: qwen3\n"
+                "leading_doc_marker_and_other_plugin_block_scalars",
+                "---\n"
                 "plugins:\n"
-                "  enabled:\n"
-                "    - ws-ckpt\n"
-                "    - keep-plugin\n"
-                "  ws-ckpt: {\n"
-                "    enabled: true,\n"
-                "    workspace: /work\n"
-                "  }\n"
-                "  keep-plugin:\n"
-                "    option: keep-value\n",
+                "  enabled: [ws-ckpt, other-plugin]\n"
+                "  ws-ckpt: {workspace: /work}\n"
+                "  other-plugin:\n"
+                "    note: |\n"
+                "      *shared\n"
+                "    values:\n"
+                "      - |\n"
+                "        ordinary\n"
+                "...\n",
                 {
-                    "model": "qwen3",
                     "plugins": {
-                        "enabled": ["keep-plugin"],
-                        "keep-plugin": {"option": "keep-value"},
-                    },
+                        "enabled": ["other-plugin"],
+                        "other-plugin": {
+                            "note": "*shared\n",
+                            "values": ["ordinary\n"],
+                        },
+                    }
                 },
             ),
             (
-                "col_zero_closing_brace_and_nested_flow_quotes_comments",
+                "plain_url_and_apostrophe_inside_ws_ckpt",
                 "plugins:\n"
-                "  ws-ckpt: {\n"
-                '    # comment with } and "\n'
-                '    msg: "hello } # not comment", # trailing {\n'
-                "    single: 'it''s } here',\n"
-                "    plain: don't break,\n"
-                "    nested: {a: [1, 2]}\n"
-                "} # close at col 0\n"
-                "  keep-plugin:\n"
-                "    option: keep-value\n",
-                {"plugins": {"keep-plugin": {"option": "keep-value"}}},
-            ),
-            (
-                "sole_multiline_flow_ws_ckpt_keeps_empty_plugins_mapping",
-                "model: qwen3\n"
-                "plugins:\n"
-                "  ws-ckpt: {\n"
-                "    enabled: true\n"
-                "  }\n"
-                "other: 1\n",
-                {"model": "qwen3", "plugins": {}, "other": 1},
-            ),
-            (
-                "multiline_flow_starting_on_next_line",
-                "plugins:\n"
+                "  enabled:\n"
+                '    - "ws-ckpt"\n'
                 "  ws-ckpt:\n"
-                "    {\n"
-                "      enabled: true\n"
-                "  }\n"
+                "    url: https://example.com/?a=1&b=2\n"
+                "    note: don't touch\n"
                 "  keep-plugin:\n"
                 "    option: 1\n",
-                {"plugins": {"keep-plugin": {"option": 1}}},
-            ),
-            (
-                "unindented_sequence_under_ws_ckpt",
-                "plugins:\n"
-                "  ws-ckpt:\n"
-                "  - item1\n"
-                "  - item2\n"
-                "  keep-plugin:\n"
-                "    option: 1\n",
-                {"plugins": {"keep-plugin": {"option": 1}}},
+                {"plugins": {"enabled": [], "keep-plugin": {"option": 1}}},
             ),
         ]
-        for name, content, expected in cases:
-            with self.subTest(case=name):
-                self.assertEqual(yaml.safe_load(content)["plugins"].get("ws-ckpt") is not None, True)
-                self.config.write_text(content, encoding="utf-8")
-                self.run_uninstall()
-                cleaned = self.config.read_text(encoding="utf-8")
-                self.assertEqual(yaml.safe_load(cleaned), expected)
+        for label, extra_env in [("with_pyyaml", None), ("without_pyyaml", no_yaml_env)]:
+            for name, content, expected in cases:
+                with self.subTest(env=label, case=name):
+                    self.config.write_text(content, encoding="utf-8")
+                    self.run_uninstall(extra_env=extra_env, expect_rc=0)
+                    self.assertEqual(
+                        yaml.safe_load(self.config.read_text(encoding="utf-8")),
+                        expected,
+                    )
 
-    def test_unterminated_or_ambiguous_multiline_flow_preserves_original_and_fails(self):
+    def test_fail_closed_on_unsupported_yaml_structures_with_and_without_pyyaml(self):
+        no_yaml_env = self._make_no_pyyaml_env("no-pyyaml-fail")
         skill = self.home / "skills/ws-ckpt"
         skill.mkdir(parents=True)
         (skill / "SKILL.md").touch()
-        plugin_dir = self.home / "plugins/ws-ckpt"
-        plugin_dir.mkdir(parents=True)
+        plugin_target = self.root / "plugin-payload"
+        plugin_target.mkdir()
+        plugin_link = self.home / "plugins/ws-ckpt"
+        plugin_link.parent.mkdir(parents=True)
+        plugin_link.symlink_to(plugin_target, target_is_directory=True)
 
-        bad_cases = [
-            (
-                "unterminated_flow",
-                "plugins:\n"
-                "  ws-ckpt: {\n"
-                "    enabled: true\n"
-                "  keep-plugin:\n"
-                "    option: 1\n",
-            ),
-            (
-                "trailing_tokens_after_closing_brace",
-                "plugins:\n"
-                "  ws-ckpt: {\n"
-                "    enabled: true\n"
-                "  }, extra: 1\n"
-                "  keep-plugin:\n"
-                "    option: 1\n",
-            ),
-        ]
-        for name, original in bad_cases:
-            with self.subTest(case=name):
-                self.config.write_text(original, encoding="utf-8")
-                result = self.run_uninstall(expect_rc=None)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("Error:", result.stderr)
-                self.assertEqual(self.config.read_text(encoding="utf-8"), original)
-                self.assertTrue((skill / "SKILL.md").is_file())
-                self.assertTrue(plugin_dir.is_dir())
-
-    def test_nested_flow_quoted_block_scalar_and_flow_enabled_comment(self):
-        content = (
-            "plugins:\n"
-            "  enabled: [ws-ckpt, keep-plugin] # see [docs]\n"
-            "  ws-ckpt:\n"
-            "    nested: {\n"
-            "      a: 1\n"
-            "  }\n"
-            '    quoted: "line1\n'
-            '  line2"\n'
-            "    script: |\n"
-            "      # literal hash\n"
-            "      &not_an_anchor\n"
-            "    after: true\n"
-            "  keep-plugin:\n"
-            "    note: '*not_an_anchor'\n"
-        )
-        self.config.write_text(content, encoding="utf-8")
-        self.run_uninstall()
-        cleaned = self.config.read_text(encoding="utf-8")
-        self.assertIn("# see [docs]", cleaned)
-        self.assertEqual(
-            yaml.safe_load(cleaned),
-            {
-                "plugins": {
-                    "enabled": ["keep-plugin"],
-                    "keep-plugin": {"note": "*not_an_anchor"},
-                }
-            },
-        )
-
-    def test_ws_ckpt_anchor_referenced_by_sibling_preserves_original_and_fails(self):
-        skill = self.home / "skills/ws-ckpt"
-        skill.mkdir(parents=True)
-        (skill / "SKILL.md").touch()
-        plugin_dir = self.home / "plugins/ws-ckpt"
-        plugin_dir.mkdir(parents=True)
-
-        original = (
-            "plugins:\n"
-            "  enabled:\n"
-            "    - ws-ckpt\n"
-            "    - other-plugin\n"
-            "  ws-ckpt: &shared\n"
-            "    foo: 1\n"
-            "  other-plugin: *shared\n"
-        )
-        before_parsed = yaml.safe_load(original)
-        self.assertEqual(before_parsed["plugins"]["other-plugin"], {"foo": 1})
-
-        self.config.write_text(original, encoding="utf-8")
-        result = self.run_uninstall(expect_rc=None)
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("shared", result.stderr)
-        self.assertIn("Recovery:", result.stderr)
-        self.assertEqual(self.config.read_text(encoding="utf-8"), original)
-        self.assertEqual(yaml.safe_load(self.config.read_text(encoding="utf-8")), before_parsed)
-        self.assertTrue((skill / "SKILL.md").is_file())
-        self.assertTrue(plugin_dir.is_dir())
-
-    def test_nested_anchor_and_aliased_enabled_preserve_original_and_fail(self):
         cases = [
             (
-                "nested_anchor_merge_outside_plugins",
+                "multiline_flow_ws_ckpt_same_indent_brace",
+                "plugins:\n"
+                "  enabled:\n"
+                "    - ws-ckpt\n"
+                "  ws-ckpt: {\n"
+                "    enabled: true\n"
+                "  }\n"
+                "  keep-plugin:\n"
+                "    option: 1\n",
+                True,
+            ),
+            (
+                "unterminated_flow_ws_ckpt",
+                "plugins:\n"
+                "  ws-ckpt: {\n"
+                "    enabled: true\n"
+                "  keep-plugin:\n"
+                "    option: 1\n",
+                False,
+            ),
+            (
+                "ws_ckpt_anchor_referenced_by_sibling",
+                "plugins:\n"
+                "  enabled:\n"
+                "    - ws-ckpt\n"
+                "    - other-plugin\n"
+                "  ws-ckpt: &shared\n"
+                "    foo: 1\n"
+                "  other-plugin: *shared\n",
+                True,
+            ),
+            (
+                "ws_ckpt_anchor_referenced_by_adjacent_colon_alias",
+                "plugins:\n"
+                "  enabled: [ws-ckpt, other-plugin]\n"
+                "  ws-ckpt: &shared\n"
+                "    workspace: /work\n"
+                '  other-plugin: {"copy":*shared}\n',
+                True,
+            ),
+            (
+                "ws_ckpt_anchor_referenced_after_seq_mapping_block_scalar",
+                "plugins:\n"
+                "  enabled: [ws-ckpt, other-plugin]\n"
+                "  ws-ckpt: &shared\n"
+                "    workspace: /work\n"
+                "  other-plugin:\n"
+                "    - note: |\n"
+                "        ordinary text\n"
+                "      copy: *shared\n",
+                True,
+            ),
+            (
+                "nested_anchor_inside_ws_ckpt",
                 "plugins:\n"
                 "  ws-ckpt:\n"
                 "    defaults: &shared\n"
                 "      foo: 1\n"
                 "  keep-plugin:\n"
-                "    option: keep\n"
+                "    option: 1\n"
                 "extra:\n"
                 "  <<: *shared\n",
+                True,
+            ),
+            (
+                "block_scalar_inside_ws_ckpt",
+                "plugins:\n"
+                "  ws-ckpt:\n"
+                "    note: |\n"
+                "      hello\n"
+                "  keep-plugin:\n"
+                "    option: 1\n",
+                True,
+            ),
+            (
+                "inline_flow_plugins_mapping",
+                "plugins: {enabled: [ws-ckpt, keep], ws-ckpt: {a: 1}, keep: {b: 2}}\n",
+                True,
+            ),
+            (
+                "multiline_flow_enabled_list",
+                "plugins:\n"
+                "  enabled: [\n"
+                "    ws-ckpt,\n"
+                "    keep-plugin\n"
+                "  ]\n",
+                True,
             ),
             (
                 "anchored_enabled_list_aliased_by_sibling",
@@ -595,51 +569,61 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
                 "    - ws-ckpt\n"
                 "    - keep-plugin\n"
                 "  mirror: *en\n",
+                True,
             ),
             (
-                "anchored_enabled_item_aliased_by_sibling",
+                "anchored_enabled_item",
                 "plugins:\n"
                 "  enabled:\n"
                 "    - &primary ws-ckpt\n"
                 "    - keep-plugin\n"
                 "  primary_ref: *primary\n",
+                True,
+            ),
+            (
+                "explicit_complex_key_under_plugins",
+                "plugins:\n"
+                "  ? ws-ckpt\n"
+                "  : {workspace: /work}\n",
+                True,
+            ),
+            (
+                "duplicate_plugins_key",
+                "plugins:\n"
+                "  ws-ckpt: {}\n"
+                "plugins:\n"
+                "  keep-plugin: {}\n",
+                True,
+            ),
+            (
+                "multi_document_yaml",
+                "plugins:\n"
+                "  ws-ckpt: {}\n"
+                "---\n"
+                "plugins:\n"
+                "  enabled: [ws-ckpt]\n",
+                True,
             ),
         ]
-        for name, original in cases:
-            with self.subTest(case=name):
-                before_parsed = yaml.safe_load(original)
-                self.config.write_text(original, encoding="utf-8")
-                result = self.run_uninstall(expect_rc=None)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("Error:", result.stderr)
-                self.assertEqual(self.config.read_text(encoding="utf-8"), original)
-                self.assertEqual(
-                    yaml.safe_load(self.config.read_text(encoding="utf-8")),
-                    before_parsed,
-                )
 
-    def test_unreferenced_and_internal_anchors_clean_safely(self):
-        content = (
-            "defaults: &base\n"
-            "  timeout: 30\n"
-            "plugins:\n"
-            "  ws-ckpt: &unused\n"
-            "    <<: *base\n"
-            "    inner: &inner\n"
-            "      a: 1\n"
-            "    copy: *inner\n"
-            "  other-plugin:\n"
-            "    <<: *base\n"
-        )
-        self.config.write_text(content, encoding="utf-8")
-        self.run_uninstall()
-        self.assertEqual(
-            yaml.safe_load(self.config.read_text(encoding="utf-8")),
-            {
-                "defaults": {"timeout": 30},
-                "plugins": {"other-plugin": {"timeout": 30}},
-            },
-        )
+        for label, extra_env in [("with_pyyaml", None), ("without_pyyaml", no_yaml_env)]:
+            for name, original, valid_yaml in cases:
+                with self.subTest(env=label, case=name):
+                    before_docs = list(yaml.safe_load_all(original)) if valid_yaml else None
+                    self.config.write_bytes(original.encode("utf-8"))
+                    res = self.run_uninstall(extra_env=extra_env, expect_rc=None)
+                    self.assertNotEqual(res.returncode, 0, f"{label}/{name}: expected non-zero")
+                    self.assertIn("Error:", res.stderr)
+                    self.assertIn("manually", res.stderr)
+                    self.assertIn("Recovery:", res.stderr)
+                    self.assertEqual(self.config.read_bytes(), original.encode("utf-8"))
+                    if valid_yaml:
+                        self.assertEqual(
+                            list(yaml.safe_load_all(self.config.read_text(encoding="utf-8"))),
+                            before_docs,
+                        )
+                    self.assertTrue(plugin_link.is_symlink())
+                    self.assertTrue((skill / "SKILL.md").is_file())
 
     def test_readonly_parent_dir_reports_error_propagates_failure_and_keeps_skill(self):
         if os.geteuid() == 0:
@@ -667,7 +651,6 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
         plugin_dir.mkdir(parents=True)
 
         cfg_dir.chmod(0o555)
-        # Verify the OS actually enforces the read-only directory for this user.
         self.assertTrue(os.access(cfg_file, os.W_OK))
 
         result = self.run_uninstall(config_path=cfg_file, expect_rc=None)
@@ -679,8 +662,6 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
         self.assertTrue((skill / "SKILL.md").is_file())
         self.assertTrue(plugin_dir.is_dir())
 
-        # Following the recovery instructions (restoring write permission and re-running)
-        # completes cleanup cleanly.
         cfg_dir.chmod(0o755)
         self.run_uninstall(config_path=cfg_file, expect_rc=0)
         self.assertEqual(
@@ -689,540 +670,6 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
         )
         self.assertFalse(skill.exists())
         self.assertFalse(plugin_dir.exists())
-
-    def test_stdlib_only_python_without_pyyaml_handles_flow_and_anchor_safely(self):
-        no_yaml_dir = self.root / "no-pyyaml"
-        no_yaml_dir.mkdir()
-        (no_yaml_dir / "yaml.py").write_text(
-            'raise ImportError("PyYAML disabled for stdlib-only test")\n',
-            encoding="utf-8",
-        )
-        extra_env = {"PYTHONPATH": str(no_yaml_dir)}
-
-        # 1. Multi-line flow mapping with same-indent '}' cleans validly without PyYAML.
-        flow_cfg = (
-            "plugins:\n"
-            "  enabled:\n"
-            "    - ws-ckpt\n"
-            "  ws-ckpt: {\n"
-            "    enabled: true\n"
-            "  }\n"
-            "  keep-plugin:\n"
-            "    option: 1\n"
-        )
-        self.config.write_text(flow_cfg, encoding="utf-8")
-        self.run_uninstall(extra_env=extra_env, expect_rc=0)
-        self.assertEqual(
-            yaml.safe_load(self.config.read_text(encoding="utf-8")),
-            {"plugins": {"enabled": [], "keep-plugin": {"option": 1}}},
-        )
-
-        # 2. Anchor referenced by sibling fails safely without PyYAML.
-        anchor_cfg = (
-            "plugins:\n"
-            "  ws-ckpt: &shared\n"
-            "    foo: 1\n"
-            "  other-plugin: *shared\n"
-        )
-        self.config.write_text(anchor_cfg, encoding="utf-8")
-        res = self.run_uninstall(extra_env=extra_env, expect_rc=None)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("shared", res.stderr)
-        self.assertEqual(self.config.read_text(encoding="utf-8"), anchor_cfg)
-
-        # 3. Unterminated flow fails safely without PyYAML.
-        bad_flow = (
-            "plugins:\n"
-            "  ws-ckpt: {\n"
-            "    enabled: true\n"
-            "  keep-plugin:\n"
-            "    option: 1\n"
-        )
-        self.config.write_text(bad_flow, encoding="utf-8")
-        res = self.run_uninstall(extra_env=extra_env, expect_rc=None)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertEqual(self.config.read_text(encoding="utf-8"), bad_flow)
-
-        # 4. JSON-like quoted value immediately after ':' cleans validly without PyYAML.
-        json_flow_cfg = (
-            "plugins:\n"
-            "  ws-ckpt: {\n"
-            '    "a":"val } # not end"\n'
-            "  }\n"
-            "  keep-plugin:\n"
-            "    option: 1\n"
-        )
-        self.config.write_text(json_flow_cfg, encoding="utf-8")
-        self.run_uninstall(extra_env=extra_env, expect_rc=0)
-        self.assertEqual(
-            yaml.safe_load(self.config.read_text(encoding="utf-8")),
-            {"plugins": {"keep-plugin": {"option": 1}}},
-        )
-
-    def test_stdlib_only_python_without_pyyaml_blocks_adjacent_colon_aliases(self):
-        no_yaml_dir = self.root / "no-pyyaml-aliases"
-        no_yaml_dir.mkdir()
-        (no_yaml_dir / "yaml.py").write_text(
-            'raise ImportError("PyYAML disabled for stdlib-only test")\n',
-            encoding="utf-8",
-        )
-        extra_env = {"PYTHONPATH": str(no_yaml_dir)}
-
-        skill = self.home / "skills/ws-ckpt"
-        skill.mkdir(parents=True)
-        (skill / "SKILL.md").touch()
-        plugin_target = self.root / "plugin-payload"
-        plugin_target.mkdir()
-        plugin_link = self.home / "plugins/ws-ckpt"
-        plugin_link.parent.mkdir(parents=True)
-        plugin_link.symlink_to(plugin_target, target_is_directory=True)
-
-        cases = [
-            (
-                "double_quoted_key_adjacent_colon",
-                "plugins:\n"
-                "  enabled: [ws-ckpt, other-plugin]\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                '  other-plugin: {"copy":*shared}\n',
-            ),
-            (
-                "single_quoted_key_adjacent_colon",
-                "plugins:\n"
-                "  enabled: [ws-ckpt, other-plugin]\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                "  other-plugin: {'copy':*shared}\n",
-            ),
-            (
-                "quoted_key_space_before_colon_adjacent_alias",
-                "plugins:\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                '  other-plugin: {"copy" :*shared}\n',
-            ),
-            (
-                "flow_sequence_comma_adjacent_alias",
-                "plugins:\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                "  other-plugin: [a,*shared]\n",
-            ),
-            (
-                "flow_merge_colon_adjacent_alias",
-                "plugins:\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                "  other-plugin: {<<:*shared}\n",
-            ),
-            (
-                "alias_key_adjacent_to_colon_in_flow",
-                "plugins:\n"
-                "  ws-ckpt: &shared key\n"
-                "  other-plugin: {*shared:1}\n",
-            ),
-            (
-                "alias_key_adjacent_to_colon_in_block",
-                "plugins:\n"
-                "  ws-ckpt: &shared key\n"
-                "  other-plugin:\n"
-                "    *shared: 1\n",
-            ),
-            (
-                "anchor_adjacent_to_quoted_key_colon_in_ws_ckpt",
-                "plugins:\n"
-                '  ws-ckpt: {"copy":&shared 1}\n'
-                "  other-plugin: *shared\n",
-            ),
-            (
-                "apostrophe_plain_scalar_before_quoted_key_adjacent_alias",
-                "plugins:\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                '  other-plugin: {note: don\'t, "copy":*shared}\n',
-            ),
-        ]
-
-        for name, original in cases:
-            with self.subTest(case=name):
-                before_parsed = yaml.safe_load(original)
-                self.config.write_bytes(original.encode("utf-8"))
-                res = self.run_uninstall(extra_env=extra_env, expect_rc=None)
-                self.assertNotEqual(res.returncode, 0, f"{name}: expected non-zero exit")
-                self.assertIn("shared", res.stderr)
-                self.assertIn("Recovery:", res.stderr)
-                self.assertEqual(self.config.read_bytes(), original.encode("utf-8"))
-                self.assertEqual(
-                    yaml.safe_load(self.config.read_text(encoding="utf-8")),
-                    before_parsed,
-                )
-                self.assertTrue(plugin_link.is_symlink())
-                self.assertTrue((skill / "SKILL.md").is_file())
-
-    def test_stdlib_only_python_without_pyyaml_blocks_seq_mapping_block_scalar_aliases(self):
-        no_yaml_dir = self.root / "no-pyyaml-seq-bs"
-        no_yaml_dir.mkdir()
-        (no_yaml_dir / "yaml.py").write_text(
-            'raise ImportError("PyYAML disabled for stdlib-only test")\n',
-            encoding="utf-8",
-        )
-        extra_env = {"PYTHONPATH": str(no_yaml_dir)}
-
-        skill = self.home / "skills/ws-ckpt"
-        skill.mkdir(parents=True)
-        (skill / "SKILL.md").touch()
-        plugin_target = self.root / "plugin-payload-bs"
-        plugin_target.mkdir()
-        plugin_link = self.home / "plugins/ws-ckpt"
-        plugin_link.parent.mkdir(parents=True)
-        plugin_link.symlink_to(plugin_target, target_is_directory=True)
-
-        cases = [
-            (
-                "seq_mapping_literal_pipe",
-                "plugins:\n"
-                "  enabled: [ws-ckpt, other-plugin]\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                "  other-plugin:\n"
-                "    - note: |\n"
-                "        ordinary text\n"
-                "      copy: *shared\n",
-            ),
-            (
-                "seq_mapping_folded_strip",
-                "plugins:\n"
-                "  enabled: [ws-ckpt, other-plugin]\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                "  other-plugin:\n"
-                "    - note: >-\n"
-                "        ordinary text\n"
-                "      copy: *shared\n",
-            ),
-            (
-                "seq_mapping_explicit_indent_2",
-                "plugins:\n"
-                "  enabled: [ws-ckpt, other-plugin]\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                "  other-plugin:\n"
-                "    - note: |2\n"
-                "        ordinary text\n"
-                "      copy: *shared\n",
-            ),
-            (
-                "seq_mapping_explicit_indent_2_indented_first_line",
-                "plugins:\n"
-                "  enabled: [ws-ckpt, other-plugin]\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                "  other-plugin:\n"
-                "    - note: |2\n"
-                "          line 1\n"
-                "        line 2\n"
-                "      copy: *shared\n",
-            ),
-            (
-                "seq_mapping_explicit_indent_1",
-                "plugins:\n"
-                "  enabled: [ws-ckpt, other-plugin]\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                "  other-plugin:\n"
-                "    - note: |1\n"
-                "       ordinary text\n"
-                "      copy: *shared\n",
-            ),
-            (
-                "nested_seq_mapping_literal_pipe",
-                "plugins:\n"
-                "  enabled: [ws-ckpt, other-plugin]\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                "  other-plugin:\n"
-                "    - - note: |\n"
-                "          ordinary text\n"
-                "        copy: *shared\n",
-            ),
-            (
-                "seq_mapping_quoted_key_with_colon",
-                "plugins:\n"
-                "  enabled: [ws-ckpt, other-plugin]\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                "  other-plugin:\n"
-                '    - "note:x": |\n'
-                "        ordinary text\n"
-                "      copy: *shared\n",
-            ),
-            (
-                "seq_mapping_multiline_explicit_quoted_key",
-                "plugins:\n"
-                "  enabled: [ws-ckpt, other-plugin]\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                "  other-plugin:\n"
-                '    - ? "multi\n'
-                '        line"\n'
-                "      : |\n"
-                "          ordinary text\n"
-                "      copy: *shared\n",
-            ),
-            (
-                "complex_block_scalar_fail_closed_when_content_mentions_alias",
-                "plugins:\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                "  other-plugin:\n"
-                "    - note: |2\n"
-                "        *shared\n",
-            ),
-            (
-                "seq_explicit_question_key_pipe",
-                "plugins:\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                "  other-plugin:\n"
-                "    - ? |\n"
-                "        mykey\n"
-                "      : *shared\n",
-            ),
-            (
-                "seq_explicit_question_key_colon_pipe",
-                "plugins:\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                "  other-plugin:\n"
-                "    - ? note\n"
-                "      : |\n"
-                "          ordinary text\n"
-                "      copy: *shared\n",
-            ),
-            (
-                "seq_mapping_next_line_standalone_pipe",
-                "plugins:\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                "  other-plugin:\n"
-                "    - note:\n"
-                "        |\n"
-                "          ordinary text\n"
-                "      copy: *shared\n",
-            ),
-            (
-                "seq_direct_pipe_then_alias_item",
-                "plugins:\n"
-                "  ws-ckpt: &shared\n"
-                "    workspace: /work\n"
-                "  other-plugin:\n"
-                "    - |\n"
-                "        ordinary text\n"
-                "    - *shared\n",
-            ),
-            (
-                "anchor_defined_inside_ws_ckpt_after_seq_mapping_pipe",
-                "plugins:\n"
-                "  ws-ckpt:\n"
-                "    items:\n"
-                "      - note: |\n"
-                "          ordinary text\n"
-                "        exported: &shared\n"
-                "          foo: 1\n"
-                "  other-plugin: *shared\n",
-            ),
-        ]
-
-        for name, original in cases:
-            with self.subTest(case=name):
-                before_parsed = yaml.safe_load(original)
-                self.config.write_bytes(original.encode("utf-8"))
-                res = self.run_uninstall(extra_env=extra_env, expect_rc=None)
-                self.assertNotEqual(res.returncode, 0, f"{name}: expected non-zero exit")
-                self.assertIn("shared", res.stderr)
-                self.assertIn("Recovery:", res.stderr)
-                self.assertEqual(self.config.read_bytes(), original.encode("utf-8"))
-                self.assertEqual(
-                    yaml.safe_load(self.config.read_text(encoding="utf-8")),
-                    before_parsed,
-                )
-                self.assertTrue(plugin_link.is_symlink())
-                self.assertTrue((skill / "SKILL.md").is_file())
-
-    def test_ordinary_block_scalar_fake_alias_and_ws_ckpt_seq_block_scalar_clean_safely(self):
-        no_yaml_dir = self.root / "no-pyyaml-ordinary-bs"
-        no_yaml_dir.mkdir()
-        (no_yaml_dir / "yaml.py").write_text(
-            'raise ImportError("PyYAML disabled for stdlib-only test")\n',
-            encoding="utf-8",
-        )
-
-        ordinary_fake_alias = (
-            "plugins:\n"
-            "  ws-ckpt: &shared\n"
-            "    workspace: /work\n"
-            "  other-plugin:\n"
-            "    note: |\n"
-            "      *shared\n"
-        )
-        ws_ckpt_seq_bs_then_flow = (
-            "plugins:\n"
-            "  ws-ckpt:\n"
-            "    - note: |\n"
-            "        ordinary text\n"
-            "      nested: {\n"
-            "        a: 1\n"
-            "  }\n"
-            "  keep-plugin: 1\n"
-        )
-
-        for label, extra_env in [("with_pyyaml", None), ("without_pyyaml", {"PYTHONPATH": str(no_yaml_dir)})]:
-            with self.subTest(env=label, case="ordinary_block_scalar_fake_alias"):
-                self.config.write_text(ordinary_fake_alias, encoding="utf-8")
-                self.run_uninstall(extra_env=extra_env, expect_rc=0)
-                self.assertEqual(
-                    yaml.safe_load(self.config.read_text(encoding="utf-8")),
-                    {"plugins": {"other-plugin": {"note": "*shared\n"}}},
-                )
-
-            with self.subTest(env=label, case="ws_ckpt_seq_block_scalar_then_multiline_flow"):
-                self.config.write_text(ws_ckpt_seq_bs_then_flow, encoding="utf-8")
-                self.run_uninstall(extra_env=extra_env, expect_rc=0)
-                self.assertEqual(
-                    yaml.safe_load(self.config.read_text(encoding="utf-8")),
-                    {"plugins": {"keep-plugin": 1}},
-                )
-
-    def test_mixed_ordinary_and_complex_block_scalars_scope_fallback_locally(self):
-        no_yaml_dir = self.root / "no-pyyaml-mixed-bs"
-        no_yaml_dir.mkdir()
-        (no_yaml_dir / "yaml.py").write_text(
-            'raise ImportError("PyYAML disabled for stdlib-only test")\n',
-            encoding="utf-8",
-        )
-        no_yaml_env = {"PYTHONPATH": str(no_yaml_dir)}
-
-        # Safe mixed-scalar configs: literal '*shared' / '&foo' lives ONLY in an
-        # ordinary block scalar while an unrelated complex block scalar appears
-        # elsewhere in the file. Must clean cleanly both with and without PyYAML.
-        safe_cases = [
-            (
-                "ordinary_note_before_seq_values",
-                "plugins:\n"
-                "  ws-ckpt: &shared {}\n"
-                "  other-plugin:\n"
-                "    note: |\n"
-                "      *shared\n"
-                "    values:\n"
-                "      - |\n"
-                "        ordinary\n",
-                {
-                    "plugins": {
-                        "other-plugin": {
-                            "note": "*shared\n",
-                            "values": ["ordinary\n"],
-                        }
-                    }
-                },
-            ),
-            (
-                "seq_values_before_ordinary_note",
-                "plugins:\n"
-                "  ws-ckpt: &shared {}\n"
-                "  other-plugin:\n"
-                "    values:\n"
-                "      - |\n"
-                "        ordinary\n"
-                "    note: |\n"
-                "      *shared\n",
-                {
-                    "plugins": {
-                        "other-plugin": {
-                            "values": ["ordinary\n"],
-                            "note": "*shared\n",
-                        }
-                    }
-                },
-            ),
-            (
-                "ws_ckpt_ordinary_fake_anchor_mixed_with_seq_scalar",
-                "base: &foo\n"
-                "  x: 1\n"
-                "plugins:\n"
-                "  ws-ckpt:\n"
-                "    script: |\n"
-                "      &foo\n"
-                "    values:\n"
-                "      - |\n"
-                "        ordinary\n"
-                "  other-plugin: *foo\n",
-                {"base": {"x": 1}, "plugins": {"other-plugin": {"x": 1}}},
-            ),
-        ]
-
-        for label, extra_env in [("with_pyyaml", None), ("without_pyyaml", no_yaml_env)]:
-            for name, content, expected in safe_cases:
-                with self.subTest(env=label, case=name):
-                    self.config.write_text(content, encoding="utf-8")
-                    self.run_uninstall(extra_env=extra_env, expect_rc=0)
-                    self.assertEqual(
-                        yaml.safe_load(self.config.read_text(encoding="utf-8")),
-                        expected,
-                    )
-
-        # Unsafe mixed-scalar configs (without PyYAML): the ambiguous/complex
-        # scalar itself either contains '*shared' or is followed by a real
-        # sibling '*shared' alias. Must refuse and preserve config, plugin, skill.
-        skill = self.home / "skills/ws-ckpt"
-        skill.mkdir(parents=True)
-        (skill / "SKILL.md").touch()
-        plugin_target = self.root / "plugin-payload-mixed"
-        plugin_target.mkdir()
-        plugin_link = self.home / "plugins/ws-ckpt"
-        plugin_link.parent.mkdir(parents=True)
-        plugin_link.symlink_to(plugin_target, target_is_directory=True)
-
-        unsafe_cases = [
-            (
-                "ambiguous_scalar_itself_mentions_alias",
-                "plugins:\n"
-                "  ws-ckpt: &shared {}\n"
-                "  other-plugin:\n"
-                "    note: |\n"
-                "      ordinary\n"
-                "    values:\n"
-                "      - |2\n"
-                "        *shared\n",
-            ),
-            (
-                "ordinary_fake_alias_plus_real_sibling_alias_after_seq_scalar",
-                "plugins:\n"
-                "  ws-ckpt: &shared {}\n"
-                "  other-plugin:\n"
-                "    note: |\n"
-                "      *shared\n"
-                "    values:\n"
-                "      - note: |\n"
-                "          ordinary\n"
-                "        copy: *shared\n",
-            ),
-        ]
-
-        for name, original in unsafe_cases:
-            with self.subTest(env="without_pyyaml", case=name):
-                before_parsed = yaml.safe_load(original)
-                self.config.write_bytes(original.encode("utf-8"))
-                res = self.run_uninstall(extra_env=no_yaml_env, expect_rc=None)
-                self.assertNotEqual(res.returncode, 0, f"{name}: expected non-zero exit")
-                self.assertIn("shared", res.stderr)
-                self.assertIn("Recovery:", res.stderr)
-                self.assertEqual(self.config.read_bytes(), original.encode("utf-8"))
-                self.assertEqual(
-                    yaml.safe_load(self.config.read_text(encoding="utf-8")),
-                    before_parsed,
-                )
-                self.assertTrue(plugin_link.is_symlink())
-                self.assertTrue((skill / "SKILL.md").is_file())
 
 
 if __name__ == "__main__":
