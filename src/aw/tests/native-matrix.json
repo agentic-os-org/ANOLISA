@@ -4882,7 +4882,7 @@
           "report": "json",
           "results": [
             {
-              "file": "approvals/results.json",
+              "file": "fixtures/approvals/results.json",
               "cases": {
                 "at": "",
                 "key": "scenario",
