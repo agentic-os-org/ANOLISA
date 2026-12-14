@@ -384,6 +384,10 @@ procfs 和容纳完整新内容的空闲空间。临时文件位于 `.anolisa/` 
 | `memory_session_context` | — | `limit` | 会话启动上下文注入 |
 | `mem_dream` | — | — | 用户画像合成 JSON |
 
+在外部编辑器中修改 `tasks/<id>.md` 时，请让文件头两端的 `---` 各占一行。
+任务工具和 `mem_export` 都能识别使用 LF 或 CRLF 换行的任务文件头，
+文件开头可以带 UTF-8 BOM。读取任务时，正文保留原有换行符。
+
 使用 `memory_consent` 的 `{"action":"deny","scope":"capture"}`（或 scope `all`）
 可停止 OpenClaw 自动记录。钩子调用 `memory_capture`，每次都读取持久化授权设置，
 因此另一个 MCP 客户端的修改也会生效。没有设置时保持默认允许；设置无法读取或格式错误时，

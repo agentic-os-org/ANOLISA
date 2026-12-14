@@ -425,6 +425,11 @@ you need the restored tree to remain unchanged.
 | `memory_session_context` | — | `limit` | session-start context injection |
 | `mem_dream` | — | — | user profile synthesis JSON |
 
+If you edit `tasks/<id>.md` outside Agent Memory, keep each `---` frontmatter
+fence on its own line. The task tools and `mem_export` recognize task headers
+with LF or CRLF line endings, with or without a UTF-8 BOM. Both preserve line
+endings in the task body when reading it.
+
 `memory_consent` with `{"action":"deny","scope":"capture"}` (or scope `all`)
 stops automatic OpenClaw observations. The hook uses `memory_capture`, which reads
 the persisted consent on each call, including changes made by another MCP client.

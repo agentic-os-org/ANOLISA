@@ -82,15 +82,17 @@ impl Default for ExportFilter {
 /// Read fields for filtering, and return a separate body only if the flat AMA
 /// map can represent the header. Otherwise export the original Markdown whole.
 pub(crate) fn parse_frontmatter(content: &str) -> (HashMap<String, String>, Option<&str>) {
-    let mut fm = HashMap::new();
-
     // Shared fence rule: a closing fence that ends the file (no trailing
     // newline) still closes the block, so such a file no longer exports with
     // an empty frontmatter map (GH-3580).
     let Some((fm_str, body)) = super::frontmatter::split(content) else {
-        return (fm, None);
+        return (HashMap::new(), None);
     };
+    parse_fields(fm_str, body)
+}
 
+fn parse_fields<'a>(fm_str: &str, body: &'a str) -> (HashMap<String, String>, Option<&'a str>) {
+    let mut fm = HashMap::new();
     const ITEM: &str = "  - ";
     let mut lines = fm_str.lines().peekable();
     let mut items = Vec::new();
@@ -190,7 +192,17 @@ pub fn memory_export(svc: &MemoryService, filter: &ExportFilter) -> Result<Strin
         let mut content = std::fs::read_to_string(path)
             .map_err(|e| export_io_error(svc, &rel_path, "cannot read", e))?;
 
-        let (frontmatter, body) = parse_frontmatter(&content);
+        let is_task = rel_path.starts_with("tasks/");
+        let (frontmatter, body) = if is_task {
+            // Preserve the existing export behavior for other Markdown under
+            // tasks/, including files whose closing fence ends at EOF.
+            match super::frontmatter::split_task(&content) {
+                Some((header, body)) => parse_fields(header, body),
+                None => parse_frontmatter(&content),
+            }
+        } else {
+            parse_frontmatter(&content)
+        };
 
         // Apply category filter
         if let Some(ref cat) = filter.category {
@@ -210,7 +222,7 @@ pub fn memory_export(svc: &MemoryService, filter: &ExportFilter) -> Result<Strin
             }
         }
 
-        let entries = if rel_path.starts_with("tasks/") {
+        let entries = if is_task {
             &mut tasks
         } else {
             if let Some(cat) = frontmatter.get("category") {

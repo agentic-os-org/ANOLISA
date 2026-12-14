@@ -1513,10 +1513,8 @@ fn blob_to_f32(blob: &[u8]) -> Vec<f32> {
 /// and a `---` separator inside the body must never be mistaken for a fence —
 /// splicing the marker there would corrupt the note.
 ///
-/// Fences are LF-only by design: `---\r\n` does not open frontmatter here,
-/// matching all four frontmatter readers, which share the same LF-only
-/// assumption (CRLF notes are a documented out-of-scope gap, consistent
-/// with the pre-fix behaviour).
+/// Superseding a note still requires an LF opening fence. The CRLF
+/// support in the task reader and task export does not apply to notes.
 fn add_superseded_frontmatter(path: &std::path::Path, new_id: &str) -> std::io::Result<()> {
     let content = std::fs::read_to_string(path)?;
     // Files without a leading frontmatter fence are left untouched: the
