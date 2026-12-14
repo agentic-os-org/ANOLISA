@@ -596,10 +596,8 @@ Cover these cases with local fixtures in ordinary PR checks.
 Run the existing SkillFS regression suite and Linux FUSE checks for mount
 changes.
 
-Keep the 22-package corpus pinned by revision, archive digest, and tree
-identity for scheduled or manual replay. It contains 20 public package
-snapshots and two upstream conformance packages, covering 382 valid
-Skills and 14 valid MCP declarations. Retain the paired
-`github/awesome-copilot` source and materialized snapshots to verify
-the published package layout. Local checks use controlled consumers
-and run independently of live community services.
+The [package corpus](../testing/plugin-corpus.md) pins each public snapshot
+by revision, archive digest, and exported tree ID. It includes both source
+and published snapshots of `github/awesome-copilot`. Use the corpus for
+scheduled or manual replay. Ordinary PR checks use local fixtures and
+require no live community services.
