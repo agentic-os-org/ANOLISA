@@ -583,7 +583,8 @@ def make_report(
         for request_id in matched
         if any(status == "complete" for status, _ in captured[request_id])
         and any(
-            status.startswith(("rejected:", "incomplete:")) or status == "interrupted"
+            status.startswith(("rejected:", "incomplete:"))
+            or status in {"interrupted", "capacity_rejected"}
             for status, _ in captured[request_id]
         )
     }
