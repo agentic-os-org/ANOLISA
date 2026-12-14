@@ -21,6 +21,25 @@ def test_report_scripts_compile_on_runtime_interpreter() -> None:
         compile(path.read_text(encoding="utf-8"), str(path), "exec")
 
 
+def test_html_reports_read_compressed_metrics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import gzip
+    import plot_ab_comparison
+    import plot_metrics
+
+    packed = tmp_path / "metrics.csv.gz"
+    packed.write_bytes(gzip.compress(b"timestamp,rss_mb\n1,12\n2,14\n"))
+    output = tmp_path / "metrics-report.html"
+    monkeypatch.setattr(sys, "argv", ["plot_metrics.py", str(packed), "--output", str(output)])
+    plot_metrics.render(plot_metrics.parse_args())
+    assert "<svg" in output.read_text(encoding="utf-8")
+    metrics = plot_ab_comparison.load_run(tmp_path)["metrics"]
+    assert metrics["columns"]["rss_mb"] == [12, 14]
+    assert metrics["times"] == [0, 1]
+
+    (tmp_path / "metrics.csv").write_bytes(b"timestamp,rss_mb\n1,99\n")
+    assert plot_ab_comparison.load_run(tmp_path)["metrics"]["columns"]["rss_mb"] == [99]
+
+
 def test_warmup_slope_excludes_future_samples() -> None:
     from plot_metrics import warmup_slope
 
