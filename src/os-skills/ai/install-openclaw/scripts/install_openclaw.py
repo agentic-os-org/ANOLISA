@@ -8,6 +8,7 @@ and starts the local gateway service.
 """
 
 import argparse
+import http.client
 import json
 import os
 import socket
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -539,26 +541,33 @@ def preflight_model_call(args, metadata):
         "messages": [{"role": "user", "content": "ping"}],
     }
     body = json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "User-Agent": "install-openclaw-preflight/1.0",
-            "anthropic-version": "2023-06-01",
-            "x-api-key": metadata["api_key"],
-        },
-    )
-
     print(f"  endpoint={url}")
     print(f"  model={metadata['model_id']}")
     try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            raise ValueError(
+                f"endpoint URL must use http:// or https:// with a host: {url}"
+            )
+        request = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "User-Agent": "install-openclaw-preflight/1.0",
+                "anthropic-version": "2023-06-01",
+                "x-api-key": metadata["api_key"],
+            },
+        )
         with urllib.request.urlopen(request, timeout=args.preflight_timeout) as response:
             response.read(1024)
     except urllib.error.HTTPError as exc:
-        error_body = exc.read().decode("utf-8", errors="replace")
+        try:
+            error_body = exc.read().decode("utf-8", errors="replace")
+        except (OSError, http.client.HTTPException):
+            error_body = ""
         message = extract_error_message(error_body)
         hint = preflight_hint(exc.code, metadata)
         detail = f"\n  provider message: {message}" if message else ""
@@ -569,7 +578,12 @@ def preflight_model_call(args, metadata):
             "Fix the values or rerun with --skip-preflight only if you want "
             "to defer validation to OpenClaw Gateway startup."
         ) from exc
-    except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        # urlopen reports failures before the status line as URLError (an
+        # OSError). A connection that closes or sends a non-HTTP reply while
+        # the response is read raises HTTPException, and a --base-url without
+        # a scheme or with a non-numeric port is rejected with ValueError or
+        # InvalidURL. None of them reached this message before.
         reason = getattr(exc, "reason", exc)
         raise SystemExit(
             "Model pre-flight check failed before writing OpenClaw config.\n"
