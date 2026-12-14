@@ -174,7 +174,7 @@ OpenClaw 直接子进程退出后，runner 会继续收集输出，直到 stdout
 
 ### 每次试验隔离
 
-每次试验获得独立的 `~/.openclaw-<profile>` 目录（profile 名称源自 harbor session id），并发试验互不冲突。
+每次试验都使用新建的 `~/.openclaw-<profile>` 目录。如果根据 Harbor 会话 ID 生成的路径已被占用，运行器会保留原路径，为本次试验分配独立的配置目录。运行结束后，可在试验元数据的 `openclaw_profile_dir` 字段中查看实际路径。
 
 ### 自动 skill 提示
 
