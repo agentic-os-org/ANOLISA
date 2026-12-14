@@ -267,6 +267,25 @@ fn command_risk_assessment_high_risk_cases() {
     assert_interpreter_inline_code_is_high_risk();
 }
 
+#[test]
+fn command_risk_sensitive_credential_stores_require_approval() {
+    for command in [
+        "cat ~/.git-credentials",
+        "cat ~/.docker/config.json",
+        "cat ~/.gnupg/secring.gpg",
+        "cat ~/.config/gh/hosts.yml",
+    ] {
+        let assessment = auto(command);
+        assert_eq!(assessment.execution, ExecutionDecision::AskUser, "{command}");
+        assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+        assert!(
+            assessment.reasons.contains(&"sensitive-path"),
+            "{command}: {:?}",
+            assessment.reasons
+        );
+    }
+}
+
 library_tests! {
     #[test]
     fn sensitive_search_is_never_auto_allowed() {

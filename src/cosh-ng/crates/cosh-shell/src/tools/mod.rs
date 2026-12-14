@@ -51,6 +51,10 @@ pub(crate) fn is_sensitive_target(token: &str) -> bool {
     let basename = lower.rsplit('/').next().unwrap_or(lower.as_str());
     basename == ".env"
         || basename.starts_with(".env.")
+        || basename == ".git-credentials"
+        || lower.contains(".docker/config.json")
+        || lower.contains(".config/gh/")
+        || lower.contains(".gnupg/")
         || basename == "id_rsa"
         || basename == "id_ed25519"
         || basename.ends_with(".pem")
