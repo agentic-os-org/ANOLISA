@@ -137,12 +137,21 @@ export class PluginConfigManager {
         console.warn(`[ws-ckpt] Ignoring invalid cron expression(s): ${JSON.stringify(skipped)}`);
       }
       this.config.cronSchedules = valid;
+    } else if (this.config.cronSchedules !== undefined) {
+      const actualType = this.config.cronSchedules === null ? "null" : typeof this.config.cronSchedules;
+      console.warn(`[ws-ckpt] Ignoring non-array cronSchedules (got ${actualType})`);
+      this.config.cronSchedules = [];
     }
   }
 
   /** Return the resolved configuration. */
   public getConfig(): PluginConfig {
-    return { ...this.config, cronSchedules: this.config.cronSchedules?.slice() };
+    return {
+      ...this.config,
+      cronSchedules: Array.isArray(this.config.cronSchedules)
+        ? this.config.cronSchedules.slice()
+        : undefined,
+    };
   }
 
   /**
