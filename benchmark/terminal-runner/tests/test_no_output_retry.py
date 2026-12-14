@@ -58,6 +58,7 @@ def runner(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("OPENCLAW_NO_OUTPUT_TIMEOUT", "1")
     monkeypatch.setenv("OPENCLAW_TIMEOUT", "6")
     monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", "3")
@@ -103,7 +104,10 @@ def _run_loop(
 
     def run(cmd: list[str], extra_env: Any = None) -> tuple[int, str, str]:
         if not commands and session_files:
-            sessions = Path.home() / ".openclaw-fixture" / "agents" / "main" / "sessions"
+            profile = cmd[cmd.index("--profile") + 1]
+            sessions = (
+                Path.home() / f".openclaw-{profile}" / "agents" / "main" / "sessions"
+            )
             sessions.mkdir(parents=True)
             for mtime, (name, tokens) in enumerate(session_files.items(), start=1):
                 path = sessions / name
@@ -163,7 +167,36 @@ def test_initial_success_preserves_the_session(runner: Any) -> None:
     )
     assert result["returncode"] == 0
     assert len(commands) == 2
+    assert result["openclaw_profile_dir"] == str(Path.home() / ".openclaw-fixture")
     assert commands[1][commands[1].index("--session-id") + 1] == "fixture-session"
+
+
+@pytest.mark.parametrize("kind", ["directory", "file"])
+def test_occupied_profile_survives_a_new_trial(
+    runner: Any, tmp_path: Path, kind: str
+) -> None:
+    occupied = tmp_path / ".openclaw-fixture"
+    if kind == "directory":
+        occupied.mkdir()
+    original = occupied / "openclaw.json" if kind == "directory" else occupied
+    original.write_bytes(b'{"keep":true}\n')
+
+    failure = (-9, "", "no stdout for 1s (likely API hang)")
+    result, commands = _run_loop(
+        runner,
+        [failure, _reply("```bash\nprintf done\n```"), _reply("TASK_COMPLETE")],
+        session_files={"fixture-session.jsonl": 6},
+    )
+
+    assert original.read_bytes() == b'{"keep":true}\n'
+    assert result["returncode"] == 0
+    assert len(commands) == 3
+    profile = Path(result["openclaw_profile_dir"])
+    assert profile != occupied and profile.parent == tmp_path
+    assert (profile / "openclaw.json").is_file()
+    for cmd in commands:
+        assert profile.name == ".openclaw-" + cmd[cmd.index("--profile") + 1]
+    assert result["session_tokens"]["total_tokens"] == 6
 
 
 def test_repeated_hangs_stop_after_exactly_one_retry(runner: Any) -> None:

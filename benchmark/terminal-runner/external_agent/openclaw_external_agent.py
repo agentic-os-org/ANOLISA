@@ -89,8 +89,8 @@ import logging
 import os
 import re
 import select
-import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from functools import partial
@@ -321,7 +321,6 @@ class OpenClawExternalAgent(BaseAgent):
         agent_id = os.environ.get("OPENCLAW_AGENT_ID", "main")
 
         profile_config_dir = os.path.expanduser(f"~/.openclaw-{profile_name}")
-        profile_config_path = os.path.join(profile_config_dir, "openclaw.json")
 
         main_config_path = os.path.expanduser("~/.openclaw/openclaw.json")
         main_config: dict[str, Any] = {}
@@ -332,11 +331,18 @@ class OpenClawExternalAgent(BaseAgent):
         all_executions: list[dict[str, Any]] = []
         final_result: dict[str, Any] | None = None
 
-        # Clean up old profile for a fresh start (stale models.json can
-        # contain unreachable providers like codex -> chatgpt.com).
-        if os.path.exists(profile_config_dir):
-            shutil.rmtree(profile_config_dir)
-        os.makedirs(profile_config_dir)
+        # Two Harbor session IDs can normalize to the same profile name.
+        # Reserve a fresh directory without deleting another trial's state.
+        try:
+            os.makedirs(profile_config_dir, mode=0o700)
+        except FileExistsError:
+            profile_config_dir = tempfile.mkdtemp(
+                prefix=".openclaw-trial-", dir=os.path.dirname(profile_config_dir)
+            )
+            profile_name = os.path.basename(profile_config_dir).removeprefix(
+                ".openclaw-"
+            )
+        profile_config_path = os.path.join(profile_config_dir, "openclaw.json")
         profile_agents_dir = os.path.join(
             profile_config_dir, "agents", agent_id, "agent"
         )
@@ -462,7 +468,7 @@ class OpenClawExternalAgent(BaseAgent):
             iteration += 1
 
             cmd = [
-                "openclaw", "--profile", self._profile_name,
+                "openclaw", "--profile", profile_name,
                 "agent", "--local", "--json",
                 "--agent", agent_id,
                 "--timeout", timeout,
