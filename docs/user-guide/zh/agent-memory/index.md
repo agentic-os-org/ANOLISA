@@ -558,7 +558,7 @@ BM25 + 稠密向量混合检索，通过 RRF（Reciprocal Rank Fusion, k=60）�
 
 | Provider | 配置方式 | 说明 |
 |----------|---------|------|
-| OpenAI | `MEMORY_EMBEDDING_BACKEND=openai` + `OPENAI_API_KEY` | 调用 OpenAI Embeddings API |
+| OpenAI | `MEMORY_EMBEDDING_BACKEND=openai` + `MEMORY_OPENAI_API_KEY` | 调用 OpenAI Embeddings API |
 | Ollama | `MEMORY_EMBEDDING_BACKEND=ollama` + `MEMORY_OLLAMA_BASE_URL` | 本地 Ollama 实例 |
 
 `memory_search` 支持 `mode` 参数：`bm25`（默认）/ `vector`（余弦相似度）/ `hybrid`（RRF 融合）。未配置 embedding 时 `vector`/`hybrid` 自动降级为 BM25，不报错。
