@@ -523,6 +523,16 @@ class TestFrontmatterNameParsing:
         md.write_text("---\nname: 'single-quoted'\n---\n# Content")
         assert skill_ledger_hook._parse_skill_name(md) == "single-quoted"
 
+    def test_name_with_trailing_comment(self, tmp_path):
+        md = tmp_path / "SKILL.md"
+        md.write_text("---\nname: my-helper # a comment\n---\n# Content")
+        assert skill_ledger_hook._parse_skill_name(md) == "my-helper"
+
+    def test_quoted_name_with_trailing_comment(self, tmp_path):
+        md = tmp_path / "SKILL.md"
+        md.write_text('---\nname: "quoted-name" # a comment\n---\n# Content')
+        assert skill_ledger_hook._parse_skill_name(md) == "quoted-name"
+
     def test_no_frontmatter(self, tmp_path):
         md = tmp_path / "SKILL.md"
         md.write_text("# Just content\nno frontmatter here")

@@ -229,8 +229,18 @@ def _parse_skill_name(skill_md_path: Path) -> str | None:
     # Simple YAML parse for 'name: xxx' (avoid importing yaml)
     for line in frontmatter_lines:
         if line.startswith("name:"):
-            value = line[5:].strip().strip('"').strip("'")
-            return value if value else None
+            value = line[5:].strip()
+            # Drop a trailing YAML comment, but keep '#' inside a quoted
+            # name. Without this, `name: "skill" # note` parses as
+            # `skill" # note` and the skill is not found in the ledger.
+            if value[:1] in ('"', "'"):
+                quote = value[0]
+                closing = value.find(quote, 1)
+                if closing != -1:
+                    value = value[1:closing]
+            elif " #" in value:
+                value = value.split(" #", 1)[0].rstrip()
+            return value or None
     return None
 
 
