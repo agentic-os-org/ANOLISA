@@ -175,7 +175,8 @@ def load_ffi_captured(
             if not line.endswith(b"\n"):
                 break
             offset = handle.tell()
-            kind, payload = line.decode("utf-8").rstrip("\n").split("\t", 1)
+            record = line.decode("utf-8").removesuffix("\n").removesuffix("\r")
+            kind, payload = record.split("\t", 1)
             if kind == "T":
                 request_id, status, total, usage = payload.split("\t")
                 identifiers = {request_id}
