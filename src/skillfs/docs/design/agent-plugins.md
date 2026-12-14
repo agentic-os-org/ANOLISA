@@ -536,47 +536,12 @@ tree with host permissions or deployment isolation.
 
 ### P3 external activation and trusted snapshots (C4)
 
-The baseline `activation-mode file` reads a per-Skill xattr or
-`.skill-meta/activation.json` and resolves snapshots underneath the live
-Skill. Existing control writes also target the live directory. S1's
-`canonicalRoot`/`liveRoot` mapping separates identity from live I/O
-while the current sec-core ledger still stores per-Skill activation and
-versions in the live tree. `--decision-command` shares the snapshot
-coupling. Its `fallback` result requires `targetKind` equal to
-`relative_to_skill_dir` and a target under
-`.skill-meta/versions/<version>.snapshot`. An immutable package therefore
-requires external state for both activation paths.
-[File activation](../../crates/skillfs-fuse/src/security/activation.rs) ·
-[Control write contract](control-socket-resolver.md#relationship-to-activation-writes) ·
-[External decision fallback](../security/external-decision-protocol.md#fallback) ·
-[sec-core ledger](../../../agent-sec-core/v2/crates/asc-capability-skill-sec/src/ledger.rs)
-
-SkillFS and sec-core must agree on these interfaces before enabling P3:
-
-- Identify the trusted writer of activation records and approved snapshots
-  outside the package, the authenticated control operations that update
-  them, and how reload observes a complete state update.
-- Specify how startup and reload map `canonicalSkillDir` to the trusted
-  record and snapshot for file mode and decision-command fallback.
-  Define the state root, its ownership and validation, the reload
-  trigger, and the external fallback target contract. Account for S1's
-  layout constraints and the mapping for contained symlinked Skills.
-- Define fail-closed handling. Missing, unreadable, invalid, or untrusted
-  external state keeps the affected Skill `Hidden` and reports the reason.
-  On reload failure, new lookups and opens cannot fall back to live
-  content. Existing transformed handles follow the open-time contract.
-
-P3 runtime acceptance uses a genuinely read-only package filesystem such
-as SquashFS and the authenticated control socket in its required
-owner-only directory. Exercise trusted activation publication and reload.
-Check that control writes update only the external state and that
-package contents and xattrs remain unchanged. Cover missing and invalid
-state at startup and reload. Verify that cross-Skill symbolic links cannot
-surface hidden content in either view, with a same-Skill symbolic link as
-a positive control. D1 rejects hard-linked backing files. Include package
-resources, discovery metadata, and inbox paths in the visibility checks.
-For both views, verify that `Hidden` (`ENOENT`) and reserved `.skill-meta`
-(`EACCES` with audit) take precedence over read-only refusal (`EROFS`).
+Read-only packages need a separate location for activation records and
+approved snapshots. The [P3 proposal](package-activation.md)
+([中文版](package-activation_zh.md)) defines how sec-core publishes state
+and how SkillFS selects one target for both views. It includes the
+decision-command fallback, the control socket changes and the checks
+required before enabling this combination.
 
 ## 5. Regression coverage
 
