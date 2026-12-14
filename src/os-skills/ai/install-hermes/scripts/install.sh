@@ -1356,8 +1356,8 @@ install_node_deps() {
     fi
 
     if [ -f "$INSTALL_DIR/package.json" ]; then
-        log_info "Configuring npm registry to $NPM_REGISTRY ..."
-        npm config set registry "$NPM_REGISTRY" 2>/dev/null || true
+        # Let npx inherit the mirror without changing the user's npmrc.
+        local -x npm_config_registry="$NPM_REGISTRY"
 
         log_info "Installing Node.js dependencies (browser tools)..."
         cd "$INSTALL_DIR"
