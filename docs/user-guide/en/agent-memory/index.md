@@ -615,7 +615,7 @@ BM25 + dense vector hybrid retrieval, fused via RRF (Reciprocal Rank Fusion, k=6
 
 | Provider | Configuration | Notes |
 |----------|---------|------|
-| OpenAI | `MEMORY_EMBEDDING_BACKEND=openai` + `OPENAI_API_KEY` | calls OpenAI Embeddings API |
+| OpenAI | `MEMORY_EMBEDDING_BACKEND=openai` + `MEMORY_OPENAI_API_KEY` | calls OpenAI Embeddings API |
 | Ollama | `MEMORY_EMBEDDING_BACKEND=ollama` + `MEMORY_OLLAMA_BASE_URL` | local Ollama instance |
 
 `memory_search` supports `mode`: `bm25` (default) / `vector` (cosine similarity) / `hybrid` (RRF fusion). Without embedding config, `vector`/`hybrid` auto-degrade to BM25 — no error.

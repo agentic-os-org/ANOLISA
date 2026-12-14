@@ -60,6 +60,39 @@ describe("buildChildEnv", () => {
     assert.equal(env.AWS_SECRET_KEY, undefined);
   });
 
+  it("keeps the generic OpenAI key isolated while forwarding the prefixed key", () => {
+    const env = buildChildEnv(
+      {
+        MEMORY_EMBEDDING_BACKEND: "openai",
+        MEMORY_OPENAI_API_KEY: "synthetic-embedding-key",
+        OPENAI_API_KEY: "unrelated-secret",
+        OPENAI_API_KEY_BACKUP: "unrelated-secret",
+        OPENAI_API_KEY_2: "unrelated-secret",
+        MY_OPENAI_API_KEY: "unrelated-secret",
+        ANTHROPIC_API_KEY: "unrelated-secret",
+        AWS_SECRET_ACCESS_KEY: "unrelated-secret",
+      },
+      {},
+    );
+    assert.equal(env.MEMORY_EMBEDDING_BACKEND, "openai");
+    assert.equal(env.MEMORY_OPENAI_API_KEY, "synthetic-embedding-key");
+    assert.equal(env.OPENAI_API_KEY, undefined);
+    assert.equal(env.OPENAI_API_KEY_BACKUP, undefined);
+    assert.equal(env.OPENAI_API_KEY_2, undefined);
+    assert.equal(env.MY_OPENAI_API_KEY, undefined);
+    assert.equal(env.ANTHROPIC_API_KEY, undefined);
+    assert.equal(env.AWS_SECRET_ACCESS_KEY, undefined);
+  });
+
+  it("allows an explicit prefixed OpenAI key to override the parent", () => {
+    const env = buildChildEnv(
+      { OPENAI_API_KEY: "unrelated-secret", MEMORY_OPENAI_API_KEY: "parent-key" },
+      { MEMORY_OPENAI_API_KEY: "explicit-key" },
+    );
+    assert.equal(env.MEMORY_OPENAI_API_KEY, "explicit-key");
+    assert.equal(env.OPENAI_API_KEY, undefined);
+  });
+
   it("does NOT leak USER_ID-prefixed look-alikes (regression for R6-2)", () => {
     // Earlier USER_ID was in the prefix list, so a startsWith match
     // would have let USER_IDX / USER_ID_FOO through. Now USER_ID is
