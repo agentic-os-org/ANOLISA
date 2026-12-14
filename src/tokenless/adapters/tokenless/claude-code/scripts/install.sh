@@ -92,8 +92,9 @@ fi
 # manifest, settings.json write error) instead of being swallowed as
 # "already registered".
 echo "[${COMPONENT}] registering marketplace '${MARKETPLACE_NAME}' from ${PLUGIN_SRC}..."
-if "$CLAUDE_BIN" plugin marketplace list 2>/dev/null \
-       | grep -qE "(^|[[:space:]])${MARKETPLACE_NAME}([[:space:]]|$)"; then
+# Let the CLI finish before grep can stop at an early match under pipefail.
+if market_listing="$("$CLAUDE_BIN" plugin marketplace list 2>/dev/null)" &&
+        grep -qE "(^|[[:space:]])${MARKETPLACE_NAME}([[:space:]]|$)" <<< "$market_listing"; then
     echo "[${COMPONENT}] marketplace '${MARKETPLACE_NAME}' already registered"
 else
     "$CLAUDE_BIN" plugin marketplace add "$PLUGIN_SRC" \
