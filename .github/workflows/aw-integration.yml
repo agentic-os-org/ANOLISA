@@ -333,6 +333,8 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             src/aw
+            providers/agent-sec-core
+            providers/tokenless
             docs/developer-guide/en/aw
       - uses: actions/setup-node@v4
         with:
