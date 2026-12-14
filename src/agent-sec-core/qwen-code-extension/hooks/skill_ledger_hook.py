@@ -28,6 +28,9 @@ _HOOK_ENABLED = env_flag_enabled("SKILL_LEDGER_HOOK_ENABLED", True)
 _LEDGER_STATUSES = frozenset({"pass", "none", "drifted", "warn", "deny", "tampered"})
 _MAX_FRONTMATTER_LINES = 128
 _ENV_VAR_PATTERN = re.compile(r"\$(?:(\w+)|{([^}]+)})", flags=re.ASCII)
+_YAML_COMMENT_SUFFIX_RE = re.compile(r"[ \t]+#.*")
+_YAML_INLINE_COMMENT_RE = re.compile(r"[ \t]+#")
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-]?\d*|\d*[+-]?)(?:[ \t]+#.*)?$")
 
 
 @dataclass(frozen=True)
@@ -112,23 +115,69 @@ def _valid_skill_name(skill_name: str) -> bool:
     )
 
 
+def _parse_quoted_scalar(raw: str) -> tuple[bool, str | None]:
+    """Decode a YAML single- or double-quoted scalar with optional inline comment."""
+    if raw.startswith('"'):
+        escaped = False
+        closing = -1
+        for index in range(1, len(raw)):
+            char = raw[index]
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                closing = index
+                break
+        if closing < 0:
+            return True, None
+        suffix = raw[closing + 1 :]
+        if suffix.strip() and not _YAML_COMMENT_SUFFIX_RE.fullmatch(suffix):
+            return True, None
+        try:
+            decoded = json.loads(raw[: closing + 1])
+        except json.JSONDecodeError:
+            return True, None
+        return True, decoded if isinstance(decoded, str) else None
+
+    if raw.startswith("'"):
+        index = 1
+        closing = -1
+        while index < len(raw):
+            if raw[index] == "'":
+                if index + 1 < len(raw) and raw[index + 1] == "'":
+                    index += 2
+                    continue
+                closing = index
+                break
+            index += 1
+        if closing < 0:
+            return True, None
+        suffix = raw[closing + 1 :]
+        if suffix.strip() and not _YAML_COMMENT_SUFFIX_RE.fullmatch(suffix):
+            return True, None
+        return True, raw[1:closing].replace("''", "'")
+
+    return False, None
+
+
+def _strip_unquoted_comment(raw: str) -> str:
+    """Remove a YAML inline comment from an unquoted scalar."""
+    if raw.startswith("#"):
+        return ""
+    return _YAML_INLINE_COMMENT_RE.split(raw, maxsplit=1)[0].rstrip(" \t")
+
+
 def _frontmatter_scalar(value: str) -> str | None:
     """Parse the plain or quoted scalar forms accepted for a Skill name."""
-    value = value.strip()
-    if not value:
+    raw = value.strip()
+    if not raw:
         return None
-    if value.startswith('"') and value.endswith('"'):
-        try:
-            decoded = json.loads(value)
-        except json.JSONDecodeError:
-            return None
-        return decoded.strip() if isinstance(decoded, str) and decoded.strip() else None
-    if value.startswith("'") and value.endswith("'"):
-        decoded = value[1:-1].replace("''", "'").strip()
-        return decoded or None
-    if " #" in value:
-        value = value.split(" #", 1)[0].rstrip()
-    return value or None
+    is_quoted, decoded = _parse_quoted_scalar(raw)
+    if is_quoted:
+        return decoded.strip() if decoded is not None and decoded.strip() else None
+    unquoted = _strip_unquoted_comment(raw)
+    return unquoted or None
 
 
 def _frontmatter_disables_model(value: str) -> bool | None:
@@ -136,48 +185,62 @@ def _frontmatter_disables_model(value: str) -> bool | None:
     raw = value.strip()
     if not raw:
         return False
-    if raw.startswith('"'):
-        if not raw.endswith('"'):
-            return None
-        try:
-            decoded = json.loads(raw)
-        except json.JSONDecodeError:
+    is_quoted, decoded = _parse_quoted_scalar(raw)
+    if is_quoted:
+        if decoded is None:
             return None
         return decoded == "true"
-    if raw.startswith("'"):
-        if not raw.endswith("'"):
-            return None
-        return raw[1:-1].replace("''", "'") == "true"
-    if " #" in raw:
-        raw = raw.split(" #", 1)[0].rstrip()
-    return raw.lower() == "true"
+    unquoted = _strip_unquoted_comment(raw)
+    return unquoted.lower() == "true"
 
 
 def _skill_frontmatter_metadata(skill_file: Path) -> tuple[str, bool] | None:
     """Read bounded metadata needed to identify one model-visible Skill."""
     try:
         with skill_file.open(encoding="utf-8-sig") as stream:
-            if stream.readline().strip() != "---":
+            opening = stream.readline().rstrip("\r\n")
+            if opening.rstrip(" \t") != "---":
                 return None
             name: str | None = None
             description_present = False
             disable_model_invocation = False
+            in_description_continuation = False
             for _ in range(_MAX_FRONTMATTER_LINES):
                 line = stream.readline()
                 if not line:
                     return None
-                stripped = line.strip()
-                if stripped == "---":
+                raw_line = line.rstrip("\r\n")
+                if raw_line[:1] in {" ", "\t"}:
+                    if in_description_continuation and raw_line.strip():
+                        description_present = True
+                    continue
+                if not raw_line.strip():
+                    continue
+                in_description_continuation = False
+                if raw_line.startswith("#"):
+                    continue
+                if raw_line.rstrip(" \t") == "---":
                     if name is None or not description_present:
                         return None
                     return name, disable_model_invocation
-                key, separator, value = line.partition(":")
-                key = key.strip()
-                if separator and key == "name":
+                key, separator, value = raw_line.partition(":")
+                if not separator:
+                    continue
+                key = key.rstrip(" \t")
+                if key == "name":
                     name = _frontmatter_scalar(value)
-                elif separator and key == "description":
-                    description_present = _frontmatter_scalar(value) is not None
-                elif separator and key == "disable-model-invocation":
+                elif key == "description":
+                    raw_description = value.strip()
+                    description_present = False
+                    if (
+                        not raw_description
+                        or raw_description.startswith("#")
+                        or _YAML_BLOCK_SCALAR_RE.fullmatch(raw_description)
+                    ):
+                        in_description_continuation = True
+                    else:
+                        description_present = _frontmatter_scalar(value) is not None
+                elif key == "disable-model-invocation":
                     parsed = _frontmatter_disables_model(value)
                     if parsed is None:
                         return None

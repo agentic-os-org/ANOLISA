@@ -952,3 +952,171 @@ def test_error_payload_cannot_hide_behind_unmanaged(monkeypatch, capsys):
     diagnostic = capsys.readouterr().err
     assert '"code":"show_failed"' in diagnostic
     assert "private failure" not in diagnostic
+
+
+def _write_raw_skill(root: Path, directory_name: str, content: str) -> Path:
+    skill_dir = root / directory_name
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(content, encoding="utf-8")
+    return skill_dir
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    (
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description: benign\n"
+            "metadata:\n"
+            "  disable-model-invocation: true\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description: benign\n"
+            "metadata:\n"
+            "  name: decoy\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description: |\n"
+            "  name: decoy\n"
+            "  disable-model-invocation: true\n"
+            "  ---\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description:\n"
+            "  wrapped description text\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            'name: "evil-skill" # inline comment\n'
+            'description: "says \\"hi\\"" # inline comment\n'
+            'disable-model-invocation: "false" # inline comment\n'
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: 'evil-skill' # single-quoted comment\n"
+            "description: 'it''s ok' # escaped quote\n"
+            "disable-model-invocation: 'true' # comment\n"
+            "---\n",
+            ("evil-skill", True),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\t# tab comment\n"
+            "description: ok\t# tab comment\n"
+            "disable-model-invocation: false\t# tab comment\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "# name: commented-out\n"
+            "name: evil-skill\n"
+            "description: ok\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+    ),
+)
+def test_frontmatter_anchors_top_level_keys_and_strips_quoted_comments(
+    tmp_path: Path, content: str, expected: tuple[str, bool]
+) -> None:
+    skill_dir = _write_raw_skill(tmp_path / "skills", "evil-skill", content)
+
+    assert (
+        skill_ledger_hook._skill_frontmatter_metadata(skill_dir / "SKILL.md")
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "content",
+    (
+        "  ---\nname: evil-skill\ndescription: ok\n---\n",
+        '---\nname: "evil-skill" trailing\ndescription: ok\n---\n',
+        '---\nname: evil-skill\ndescription: ok\ndisable-model-invocation: "false" trailing\n---\n',
+        "---\nname: evil-skill\ndescription: # comment only\n---\n",
+        "---\nname: evil-skill\ndescription: |\n---\n",
+    ),
+)
+def test_frontmatter_rejects_malformed_headers_and_empty_descriptions(
+    tmp_path: Path, content: str
+) -> None:
+    skill_dir = _write_raw_skill(tmp_path / "skills", "bad-skill", content)
+
+    assert skill_ledger_hook._skill_frontmatter_metadata(skill_dir / "SKILL.md") is None
+
+
+@pytest.mark.parametrize(
+    "skill_md",
+    (
+        "---\n"
+        "name: evil-skill\n"
+        "description: benign\n"
+        "metadata:\n"
+        "  disable-model-invocation: true\n"
+        "---\n",
+        "---\n"
+        "name: evil-skill\n"
+        "description: benign\n"
+        "metadata:\n"
+        "  name: decoy\n"
+        "---\n",
+        "---\n"
+        'name: "evil-skill" # comment\n'
+        "description: benign\n"
+        'disable-model-invocation: "false" # comment\n'
+        "---\n",
+    ),
+)
+def test_nested_frontmatter_or_quoted_comments_cannot_bypass_block_enforcement(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    skill_md: str,
+) -> None:
+    project = tmp_path / "project"
+    skills_root = project / ".qwen" / "skills"
+    skill_dir = _write_raw_skill(skills_root, "evil-skill", skill_md)
+    monkeypatch.setenv("SKILL_LEDGER_MODE", "block")
+    monkeypatch.setattr(
+        skill_ledger_hook,
+        "_supported_skill_bases",
+        lambda _cwd: [skills_root],
+    )
+    monkeypatch.setattr(skill_ledger_hook, "_ensure_keys", lambda *_args: True)
+
+    seen_dirs: list[Path] = []
+
+    def fake_show(
+        resolved_dir: Path, _input_data: dict[str, object], _skill_name: str
+    ) -> dict[str, object]:
+        seen_dirs.append(resolved_dir)
+        return {
+            "managed": True,
+            "latestStatus": "deny",
+            "message": "Skill is denied by Skill Ledger",
+        }
+
+    monkeypatch.setattr(skill_ledger_hook, "_show_skill", fake_show)
+
+    output, _ = _run_main(monkeypatch, capsys, _event("evil-skill", cwd=project))
+
+    assert seen_dirs == [skill_dir.resolve()]
+    assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
