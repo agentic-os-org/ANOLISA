@@ -11,6 +11,7 @@
 |------|------|
 | `ws-ckpt init -w <workspace>` | 初始化工作区 |
 | `ws-ckpt checkpoint -w <workspace> [-s <snapshot-id>] [-m <message>] [--metadata <json>]` | 创建新检查点。省略 `-s` 时自动生成快照 ID。 |
+| `ws-ckpt checkpoint --guarded --json -w <path-or-id> [--check\|--result]` | 查询登记身份，按指定代次创建快照，或回查执行凭据。 |
 | `ws-ckpt rollback -w <workspace> -s <snapshot> [--preview] [--json]` | 回滚到指定检查点，可选 JSON 输出 |
 | `ws-ckpt rollback -w <workspace> -n <num-ancestors> [--json]` | 回滚 N 个祖先版本 |
 | `ws-ckpt list [-w <workspace>] [--orphans] [--reverse] [--format table\|json] [--limit N] [--cursor TOKEN]` | 列出检查点；默认自动翻页 |
@@ -77,6 +78,18 @@ ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cl
 ```
 
 如果 daemon 返回了非预期的响应，文本格式的回滚预览会以非零状态退出，并在 stderr 报错。
+
+### 按工作区代次创建快照
+
+自动化调用先用准确的登记路径执行 `ws-ckpt checkpoint --guarded --json --check -w <registered_path>`。
+创建和 `--result` 回查时，向 `-w` 传入返回的工作区 ID，两次都从标准输入读取
+[同一份 JSON 请求](../../../../src/ws-ckpt/docs/design/guarded-checkpoint-v2_zh.md#guarded-checkpoint-cli-json-契约)。
+创建时子卷代次已变化，daemon 会拒绝请求。创建响应丢失时，先用 `--result` 回查凭据。
+
+每个工作区最多保留 1000 条 Guarded 快照凭据。全部名额被有效快照占用时，创建会返回
+`EvidenceCapacityReached`。清理前请先核对需要保留的快照。例如，
+`ws-ckpt cleanup -w <workspace> --keep 100` 会清理整个工作区较旧且符合条件的快照，
+其中也可能包括手动快照。定期清理默认关闭，默认间隔为 24 小时，打点频繁时可能在两次清理之间达到上限。
 
 ### 查询大量快照
 

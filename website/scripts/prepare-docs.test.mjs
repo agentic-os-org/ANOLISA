@@ -428,6 +428,15 @@ test('ws-ckpt guides preserve bilingual chapters, legacy fragments, and a short 
       'hermes-快照列表分页', 'cli-配置', '重要注意事项', '工作区根目录不能是挂载点',
       '回滚-openclaw-工作区可能触发安全阻断', '自然语言用法agent-驱动', '常见问题'],
   };
+  // Keep repository-relative links and their real heading anchors in the fixture.
+  for (const source of [
+    'src/ws-ckpt/docs/design/guarded-checkpoint-v2.md',
+    'src/ws-ckpt/docs/design/guarded-checkpoint-v2_zh.md',
+  ]) {
+    const target = path.join(root, source);
+    await mkdir(path.dirname(target), {recursive: true});
+    await copyFile(path.join(repoRoot, source), target);
+  }
   const parser = unified().use(remarkParse).use(remarkGfm);
   const codeExamples = {};
   const sources = {};

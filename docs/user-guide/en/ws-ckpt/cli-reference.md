@@ -12,6 +12,7 @@ For recovery procedures, see [Recovery and troubleshooting](troubleshooting.md).
 |---------|-------------|
 | `ws-ckpt init -w <workspace>` | Initialize a workspace for checkpointing |
 | `ws-ckpt checkpoint -w <workspace> [-s <snapshot-id>] [-m <message>] [--metadata <json>]` | Create a new checkpoint. Omit `-s` to generate the snapshot ID automatically. |
+| `ws-ckpt checkpoint --guarded --json -w <path-or-id> [--check\|--result]` | Check a registration, create a snapshot for that generation, or query its receipt. |
 | `ws-ckpt rollback -w <workspace> -s <snapshot> [--preview] [--json]` | Restore a workspace to a checkpoint, optionally using JSON output |
 | `ws-ckpt rollback -w <workspace> -n <num-ancestors> [--json]` | Rollback N ancestors |
 | `ws-ckpt list [-w <workspace>] [--orphans] [--reverse] [--format table\|json] [--limit N] [--cursor TOKEN]` | List checkpoints; auto-page by default |
@@ -87,6 +88,21 @@ ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cl
 If the daemon returns an unexpected reply, the text rollback preview exits
 nonzero and reports the error on stderr.
 
+
+### Guarded checkpoints
+
+For automated checkpoints, run `ws-ckpt checkpoint --guarded --json --check -w <registered_path>`
+using the exact registered path. Supply the returned workspace ID to `-w` for creation
+and for `--result`. Both read the [same JSON operation](../../../../src/ws-ckpt/docs/design/guarded-checkpoint-v2.md#guarded-checkpoint-cli-json-contract)
+from stdin. A changed generation rejects the request. After a lost reply, query
+the receipt with `--result` before taking further action.
+
+A workspace can retain 1000 guarded checkpoint receipts. If all slots are occupied
+by live snapshots, creation stops with `EvidenceCapacityReached`. Review snapshots
+before deleting any. For example, `ws-ckpt cleanup -w <workspace> --keep 100`
+deletes older eligible snapshots across the workspace, including manual ones.
+Scheduled cleanup is off by default. Its default interval is 24 hours, so a busy
+workspace can fill up between runs.
 
 ### Listing large snapshot histories
 

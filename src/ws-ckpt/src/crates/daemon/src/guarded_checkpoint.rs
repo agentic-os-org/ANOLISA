@@ -10,7 +10,7 @@ use ws_ckpt_common::{
     GuardedCheckpointEvidenceV2, GuardedCheckpointOutcomeV2, GuardedCheckpointRejectionCodeV2,
     GuardedRollbackEvidenceV2, GuardedRollbackOutcomeV2, GuardedRollbackRejectionCodeV2, Response,
     SnapshotMeta, WorkspaceGenerationTokenV2, GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2,
-    GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2, LIVE_CHILD,
+    GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2, GUARDED_ROLLBACK_EVIDENCE_LIMIT_V2, LIVE_CHILD,
 };
 
 use crate::state::DaemonState;
@@ -1054,7 +1054,7 @@ fn index_with_rollback_slot(
     live_generation: &WorkspaceGenerationTokenV2,
 ) -> Option<ws_ckpt_common::SnapshotIndex> {
     let mut next = index.clone();
-    while next.guarded_rollbacks.len() >= GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2 {
+    while next.guarded_rollbacks.len() >= GUARDED_ROLLBACK_EVIDENCE_LIMIT_V2 {
         let evict = next
             .guarded_rollbacks
             .iter()

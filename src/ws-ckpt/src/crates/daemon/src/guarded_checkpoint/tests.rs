@@ -14,7 +14,7 @@ use ws_ckpt_common::{
     decode_payload, encode_frame, ChangeType, DaemonConfig, DiffEntry, GuardedCheckpointOutcomeV2,
     GuardedCheckpointRejectionCodeV2, GuardedRollbackOutcomeV2, GuardedRollbackRejectionCodeV2,
     Request, Response, SnapshotIndex, SnapshotMeta, WorkspaceGenerationTokenV2, WorkspaceInfo,
-    GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2,
+    GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2, GUARDED_ROLLBACK_EVIDENCE_LIMIT_V2,
 };
 
 use super::{
@@ -811,7 +811,10 @@ fn rollback_limit_evicts_only_superseded_succeeded_receipts() {
     let live = WorkspaceGenerationTokenV2::from_bytes([7; 32]);
     let superseded = WorkspaceGenerationTokenV2::from_bytes([8; 32]);
     let mut index = SnapshotIndex::new(PathBuf::from("/workspace"));
-    for slot in 0..GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2 {
+    for slot in 0..256 {
+        if slot == 255 {
+            assert!(index_with_rollback_slot(&index, &live).is_some());
+        }
         let outcome = match slot % 3 {
             0 => GuardedRollbackOutcomeV2::Started,
             1 => GuardedRollbackOutcomeV2::Unknown {
@@ -839,7 +842,7 @@ fn rollback_limit_evicts_only_superseded_succeeded_receipts() {
     let with_slot = index_with_rollback_slot(&index, &live).expect("superseded receipt");
     assert_eq!(
         with_slot.guarded_rollbacks.len(),
-        GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2 - 1
+        GUARDED_ROLLBACK_EVIDENCE_LIMIT_V2 - 1
     );
     assert!(!with_slot.guarded_rollbacks.contains_key(&id));
 }
@@ -847,7 +850,7 @@ fn rollback_limit_evicts_only_superseded_succeeded_receipts() {
 async fn fill_rollback_receipts(fixture: &Fixture, outcome: GuardedRollbackOutcomeV2) {
     let workspace = fixture.state.get_by_wsid(WS_ID).expect("registered");
     let mut workspace = workspace.write().await;
-    for slot in 0..GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2 {
+    for slot in 0..GUARDED_ROLLBACK_EVIDENCE_LIMIT_V2 {
         let (id, evidence) = rollback_receipt(slot, outcome.clone());
         workspace.index.guarded_rollbacks.insert(id, evidence);
     }
@@ -875,7 +878,7 @@ async fn guarded_rollback_reuses_slots_of_superseded_receipts() {
     let index = &workspace.read().await.index;
     assert_eq!(
         index.guarded_rollbacks.len(),
-        GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2
+        GUARDED_ROLLBACK_EVIDENCE_LIMIT_V2
     );
     assert!(index.guarded_rollbacks.contains_key(OPERATION_ID));
 }
@@ -983,7 +986,7 @@ async fn aborted_guarded_rollback_restores_evicted_receipt() {
     assert_eq!(fixture.backend.rollback_calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         index_rollback_ids(&fixture).await,
-        (GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2, true, false),
+        (GUARDED_ROLLBACK_EVIDENCE_LIMIT_V2, true, false),
         "failed attempts must not consume rollback receipts"
     );
     assert!(matches!(
@@ -995,7 +998,7 @@ async fn aborted_guarded_rollback_restores_evicted_receipt() {
         .expect("durable index");
     assert_eq!(
         durable.guarded_rollbacks.len(),
-        GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2
+        GUARDED_ROLLBACK_EVIDENCE_LIMIT_V2
     );
     assert!(durable.guarded_rollbacks.contains_key("old-switch-000"));
     assert!(!durable.guarded_rollbacks.contains_key(OPERATION_ID));
@@ -1011,7 +1014,7 @@ async fn aborted_guarded_rollback_restores_evicted_receipt() {
     ));
     assert_eq!(
         index_rollback_ids(&fixture).await,
-        (GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2, false, true)
+        (GUARDED_ROLLBACK_EVIDENCE_LIMIT_V2, false, true)
     );
 }
 
@@ -1040,7 +1043,7 @@ async fn diff_mismatch_after_reservation_restores_evicted_receipt() {
     assert_eq!(fixture.backend.rollback_calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         index_rollback_ids(&fixture).await,
-        (GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2, true, false)
+        (GUARDED_ROLLBACK_EVIDENCE_LIMIT_V2, true, false)
     );
 }
 

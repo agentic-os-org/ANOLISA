@@ -56,8 +56,11 @@ pub const GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2: u16 = 2;
 /// Maximum UTF-8 byte length accepted for a guarded checkpoint identifier.
 pub const GUARDED_CHECKPOINT_ID_MAX_BYTES_V2: usize = 128;
 
-/// Maximum guarded-operation evidence records retained for one workspace.
-pub const GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2: usize = 256;
+/// Maximum guarded checkpoint receipts retained per workspace.
+pub const GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2: usize = 1000;
+
+/// Maximum guarded rollback receipts retained per workspace, independent of checkpoints.
+pub const GUARDED_ROLLBACK_EVIDENCE_LIMIT_V2: usize = 256;
 
 /// Snapshot advisory threshold; strict-greater filter shared by daemon and CLI.
 pub const ADVISORY_SNAPSHOT_LIMIT: u32 = 1000;
