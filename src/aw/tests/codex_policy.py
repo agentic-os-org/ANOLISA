@@ -53,7 +53,8 @@ elif request["method"] == "invoke":
         reply["effects"] = [{"type": "replace_result", "text": text}]
     if op == "record" and mode == "observe-gateway" and "AW_SCAN_UNAVAILABLE" in str(request["event"]["tool"]["result"]):
         sys.exit(1)
-    if op == "record" and mode == "replace-gateway":
+    # Observe media without a text projection so the gateway can apply its image policy.
+    if op == "record" and mode == "replace-gateway" and "result_projection" in request["event"]["tool"]:
         text = request["event"]["tool"]["result_projection"]["text"]
         if "AW_SCAN_UNAVAILABLE" in text:
             sys.exit(1)
