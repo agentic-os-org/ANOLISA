@@ -591,6 +591,19 @@ class NativeTests(GateFixture):
                 if mode == "stale":
                     self.assertIn("FAIL / candidate SHA mismatch", summary)
 
+    def test_runner_reaps_adopted_zombies_before_the_suite_exits(self) -> None:
+        code = (
+            "import os, subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "spawn = 'import os; pid = os.fork(); print(pid) if pid else os._exit(0)'\n"
+            "pid = int(subprocess.check_output([sys.executable, '-c', spawn]))\n"
+            "print(pid, flush=True)\n"
+            "while Path(f'/proc/{pid}').exists(): time.sleep(0.01)\n"
+        )
+        log = Commands(self.root, dict(os.environ)).run([sys.executable, "-c", code], self.root, 5)
+        cleanup = json.loads((self.root / "cleanup-01.json").read_text())
+        self.assertEqual(cleanup["descendants"], [int(log)])
+
     def test_timeout_allows_fixture_to_reap_its_separate_process_group(self) -> None:
         child_pid = self.root / "child.pid"
         code = (
