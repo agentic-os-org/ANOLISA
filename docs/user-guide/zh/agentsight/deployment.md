@@ -2,10 +2,12 @@
 
 [English](../../en/agentsight/deployment.md)
 
-AgentSight 由两个工作进程组成：`agentsight trace`（eBPF 采集，需要 root）和 `agentsight serve`
-（API + Dashboard）。下面每种部署形态，本质上都是「用不同方式把这两个进程拉起来」。
+在 Linux 上，AgentSight 由两个工作进程组成，分别是 `agentsight trace`（eBPF 采集，需要 root）和
+`agentsight serve`（API + Dashboard）。在 [macOS](#macos) 上，`trace` 采集本地轨迹，无需 eBPF。
 
 ## 前置条件
+
+下表列出 Linux 部署的前置条件。
 
 | 条件 | 要求 |
 |---|---|
@@ -249,7 +251,19 @@ cd src/agentsight && make build-mac
 ./target/release/agentsight serve     # 终端 2
 ```
 
-`--db` 与 `--config` 仅 Linux 可用，Token/审计/中断类命令在 macOS 上不存在。
+省略 `--config` 时，两个命令都不加载配置文件。用同一用户运行两个命令时，它们共用
+`~/Library/Application Support/agentsight/trajectories.db`。
+
+如需更换轨迹存储目录，把 `src/agentsight/agentsight.json` 复制到 `~/agentsight-mac.json`，
+将副本中的 `storage.base_path` 设为可写目录的绝对路径。在两个终端中分别进入 `src/agentsight`，
+给两个命令传入同一份配置文件，这样 `serve` 就能读取 `trace` 写入的数据库。
+
+```bash
+./target/release/agentsight trace --config "$HOME/agentsight-mac.json"
+./target/release/agentsight serve --config "$HOME/agentsight-mac.json"
+```
+
+`serve --db` 仅 Linux 可用。macOS 不支持 Token、审计和中断类命令。
 
 ## 升级
 

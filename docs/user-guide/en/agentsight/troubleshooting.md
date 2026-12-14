@@ -174,8 +174,10 @@ rate limit precisely so a repeated kill cannot leave the host permanently unobse
 ## macOS limitations
 
 Only `trace` (trajectory collector over local JSONL sessions) and `serve` exist. There is no eBPF,
-so Token, audit, interruption, and discover commands are unavailable, and `--db` / `--config` are
-Linux-only.
+so Token, audit, interruption, and discover commands are unavailable. `serve --db` is Linux-only.
+
+If the viewer shows no trajectories after you change the storage directory, check that
+`trace` and `serve` use the same [configuration file](deployment.md#macos) via `--config`.
 
 ## Output language looks inconsistent
 

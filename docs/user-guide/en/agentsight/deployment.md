@@ -2,11 +2,12 @@
 
 [中文版](../../zh/agentsight/deployment.md)
 
-AgentSight runs as two workers: `agentsight trace` (eBPF capture, needs root) and
-`agentsight serve` (API + Dashboard). Every deployment form below is a different way to start those
-two.
+On Linux, AgentSight runs as two workers, `agentsight trace` (eBPF capture, needs root) and
+`agentsight serve` (API + Dashboard). On [macOS](#macos), `trace` collects local trajectories without eBPF.
 
 ## Requirements
+
+The following requirements apply to Linux deployments.
 
 | Requirement | Value |
 |---|---|
@@ -270,7 +271,20 @@ cd src/agentsight && make build-mac
 ./target/release/agentsight serve     # terminal 2
 ```
 
-`--db` and `--config` are Linux-only, and Token/audit/interruption commands are unavailable.
+Without `--config`, neither command loads a configuration file. Run both as the same user
+to share `~/Library/Application Support/agentsight/trajectories.db`.
+
+To store trajectories elsewhere, copy `src/agentsight/agentsight.json` to
+`~/agentsight-mac.json`. In the copy, set `storage.base_path` to the absolute path of a
+writable directory. Pass the same file to both commands from `src/agentsight` in separate
+terminals so that `serve` reads the database that `trace` writes.
+
+```bash
+./target/release/agentsight trace --config "$HOME/agentsight-mac.json"
+./target/release/agentsight serve --config "$HOME/agentsight-mac.json"
+```
+
+`serve --db` is Linux-only. Token, audit and interruption commands are unavailable on macOS.
 
 ## Upgrade
 
