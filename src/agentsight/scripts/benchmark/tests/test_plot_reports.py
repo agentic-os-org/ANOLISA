@@ -63,6 +63,21 @@ def test_rss_trend_uses_full_post_warmup_samples(
     assert len(trends[0]) == int(has_trend)
 
 
+@pytest.mark.parametrize("budget", [2, 4])
+def test_rss_trend_passes_through_post_warmup_centroid(budget: int) -> None:
+    from plot_metrics import PlotSeries, build_chart
+
+    def trend(values: list[float]) -> str:
+        plot = PlotSeries("RSS", "MiB", "blue", "--series-1", values)
+        svg, _ = build_chart(
+            "rss", "RSS", [0, 1, 2, 3], [plot], (50, "limit"), True, budget, trend_from=1
+        )
+        return re.findall(r'<line class="trend"[^>]*>', svg)[0]
+
+    # Both post-warmup fits pass through (2, 20) with slope 10 MiB/s.
+    assert trend([50, 0, 40, 20]) == trend([50, 10, 20, 30])
+
+
 def test_align_series_handles_unequal_and_irregular_timelines() -> None:
     from plot_ab_comparison import align_series
 
