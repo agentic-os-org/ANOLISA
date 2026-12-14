@@ -67,6 +67,15 @@ def get_crawl_time(filepath: Path) -> datetime | None:
         return None
 
 
+def _format_crawl_time(stamp: datetime, fmt: str) -> str:
+    """Keep cache diagnostics usable outside the local clock's range."""
+    try:
+        return stamp.astimezone().strftime(fmt)
+    except (OSError, OverflowError, ValueError):
+        # get_crawl_time normalizes every parsed timestamp to UTC.
+        return stamp.strftime(fmt) + " UTC"
+
+
 def check_freshness(directory: Path) -> tuple[bool | None, str]:
     """检查目录中文档的时效性"""
     if not directory.exists():
@@ -86,7 +95,7 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
             continue
         # A future date cannot establish when a page was actually refreshed.
         if crawl_time > now:
-            return False, f"文档时间戳晚于当前时间（{crawl_time.astimezone().strftime('%Y-%m-%d %H:%M:%S')}）"
+            return False, f"文档时间戳晚于当前时间（{_format_crawl_time(crawl_time, '%Y-%m-%d %H:%M:%S')}）"
         if newest_time is None or crawl_time > newest_time:
             newest_time = crawl_time
     
@@ -95,9 +104,9 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
     
     if newest_time < threshold:
         days_old = (now - newest_time).days
-        return False, f"文档过期（{newest_time.astimezone().strftime('%Y-%m-%d')}，已 {days_old} 天）"
+        return False, f"文档过期（{_format_crawl_time(newest_time, '%Y-%m-%d')}，已 {days_old} 天）"
     
-    return True, f"文档时效性良好（{newest_time.astimezone().strftime('%Y-%m-%d')}）"
+    return True, f"文档时效性良好（{_format_crawl_time(newest_time, '%Y-%m-%d')}）"
 
 
 def get_venv_python() -> Path:
