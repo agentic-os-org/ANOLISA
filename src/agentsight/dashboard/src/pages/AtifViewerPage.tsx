@@ -927,13 +927,13 @@ export const AtifViewerPage: React.FC = () => {
       }).finally(() => {
         if (snapshotRequestRef.current === snapshots) snapshotRequestRef.current = null;
       });
-      const sections = highlightedSections(data, nextParams.highlight_call_id ?? null);
-      setExpandedSections(sections);
-      // Round selection follows the node the URL restored, not always the root.
+      // Step IDs are local to each trajectory, so resolve highlights within the restored node.
       const restoredTree = buildTrajectoryTree(data);
       const restoredDoc = restoredTree
         ? (findNodeByPath(restoredTree, initialPath).doc ?? data)
         : data;
+      const sections = highlightedSections(restoredDoc, nextParams.highlight_call_id ?? null);
+      setExpandedSections(sections);
       setSelectedRound(initialRound(groupIntoRounds(stepsOf(restoredDoc), t), sections));
       // Fetch savings data for the session
       if (data.session_id) {
