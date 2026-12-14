@@ -55,6 +55,9 @@ pub(crate) fn prints_local_files(command: &str) -> bool {
     let Some((program, rest)) = last.split_first() else {
         return false;
     };
+    if matches!(*program, "head" | "tail") {
+        return head_tail_prints_local_files(program, rest);
+    }
     if *program == "sed" {
         return sed_prints_local_files(rest);
     }
@@ -236,6 +239,115 @@ fn split_words(command: &str) -> Option<Vec<String>> {
     Some(words)
 }
 
+/// GNU accepts a unique long-option prefix. Include version in the search
+/// because its prefix collides with verbose, even though it prints no files.
+fn head_tail_long_option(name: &str, tail: bool) -> Option<&'static str> {
+    const COMMON: &[&str] = &[
+        "bytes",
+        "lines",
+        "quiet",
+        "silent",
+        "verbose",
+        "version",
+        "zero-terminated",
+    ];
+    const TAIL: &[&str] = &[
+        "follow",
+        "max-unchanged-stats",
+        "pid",
+        "retry",
+        "sleep-interval",
+    ];
+    let mut options = COMMON
+        .iter()
+        .chain(if tail { TAIL } else { &[] })
+        .copied()
+        .filter(|option| option.starts_with(name));
+    let option = options.next()?;
+    options.next().is_none().then_some(option)
+}
+
+/// Consume counts (including signed counts) and polling arguments before
+/// looking for paths. Only the first `--` ends option parsing. Unknown or
+/// ambiguous options and any stdin operand, even alongside a real file,
+/// keep the output classified as command output.
+fn head_tail_prints_local_files(program: &str, args: &[&str]) -> bool {
+    let tail = program == "tail";
+    let mut has_file = false;
+    let mut operands_only = false;
+    let mut words = args.iter().copied().enumerate();
+    while let Some((index, word)) = words.next() {
+        if word.is_empty() || word == "-" {
+            return false;
+        }
+        if operands_only || !word.starts_with('-') {
+            has_file = true;
+            continue;
+        }
+        if word == "--" {
+            operands_only = true;
+            continue;
+        }
+        let takes_next = if let Some(long) = word.strip_prefix("--") {
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(n, v)| (n, Some(v)));
+            if value == Some("") {
+                return false;
+            }
+            match head_tail_long_option(name, tail) {
+                Some("lines" | "bytes" | "pid" | "sleep-interval" | "max-unchanged-stats") => {
+                    value.is_none()
+                }
+                Some("follow") => false, // optional value only after '='
+                Some("quiet" | "silent" | "verbose" | "zero-terminated" | "retry")
+                    if value.is_none() =>
+                {
+                    false
+                }
+                _ => return false,
+            }
+        } else {
+            let cluster = &word[1..];
+            let suffix = cluster.trim_start_matches(|c: char| c.is_ascii_digit());
+            if suffix.len() != cluster.len() {
+                // A leading legacy count can carry flags, e.g. head -3q or tail -3cf.
+                let valid = if tail {
+                    matches!(suffix, "" | "b" | "c" | "l" | "f" | "bf" | "cf" | "lf")
+                } else {
+                    suffix.chars().all(|c| "bcklmqvz".contains(c))
+                };
+                if index != 0 || !valid {
+                    return false;
+                }
+                continue;
+            }
+            // In a cluster such as -qn5 the count consumes the rest of the word.
+            let mut flags = cluster.chars();
+            let mut separate = false;
+            while let Some(flag) = flags.next() {
+                if matches!(flag, 'n' | 'c') || (tail && flag == 's') {
+                    if flags.as_str().starts_with('=') {
+                        return false;
+                    }
+                    separate = flags.as_str().is_empty();
+                    break;
+                }
+                match flag {
+                    'q' | 'v' | 'z' => {}
+                    'f' | 'F' if tail => {}
+                    _ => return false,
+                }
+            }
+            separate
+        };
+        if takes_next && matches!(words.next(), None | Some((_, "" | "-" | "--"))) {
+            return false;
+        }
+    }
+    has_file
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +399,104 @@ mod tests {
             "cat 'page.html",
             "cat page.html\\",
             "cat \"page.html",
+        ] {
+            assert!(!prints_local_files(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn head_and_tail_option_values_are_not_paths() {
+        for command in [
+            "head -n 50",
+            "tail -n +5",
+            "head -c 1K",
+            "tail -c 10",
+            "head --lines 50",
+            "tail --bytes 1K",
+            "tail --sleep-interval 2",
+            "tail --max-unchanged-stats 3",
+            "tail --pid 42",
+            "tail -fs 1",
+            "head -qn 5",
+            "tail -n5",
+            "head --lines=2",
+            "head -42",
+            "tail -n -2 --",
+            "head -n 50 page.html -",
+            "tail -- - page.html",
+            "tail -q page.html -",
+            "head page.html -n",
+            "tail page.html --pid",
+            "head --unknown value",
+        ] {
+            assert!(!prints_local_files(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn head_and_tail_keep_real_file_operands() {
+        for command in [
+            "head -n 50 page.html",
+            "tail -n +5 -- -report.log",
+            "head -c 1K page.html",
+            "tail -qn+5 page.html",
+            "head -n -2 'my page.html'",
+            "head -10 page.html",
+            "tail --bytes=1K page.html",
+            "tail --follow page.html",
+            "head -- --",
+            "cd docs && tail -s 1 --pid 42 -- -page.html",
+            "head page.html -n 1",
+        ] {
+            assert!(prints_local_files(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn head_and_tail_resolve_only_unambiguous_long_options() {
+        for command in [
+            "head --lin 3 page.html",
+            "head --b=20 page.html",
+            "head --s page.html", // silent, but ambiguous with sleep-interval on tail
+            "tail --sle 1 page.html",
+            "tail --fol page.html", // follow does not consume a separate value
+            "tail --fol=name --p 42 page.html",
+            "tail --verb page.html",
+        ] {
+            assert!(prints_local_files(command), "{command:?}");
+        }
+        for command in [
+            "head --lin 3",
+            "tail --s page.html",
+            "tail --sle 1",
+            "head --ver page.html", // verbose or version
+            "tail --version page.html",
+            "head --lines= page.html",
+            "tail --bytes= page.html",
+            "head -n=3 page.html",
+            "tail --q=1 page.html",
+            "tail --si page.html -",
+        ] {
+            assert!(!prints_local_files(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn head_and_tail_accept_their_own_leading_count_suffixes() {
+        for command in [
+            "head -3q page.html",
+            "head -3k page.html",
+            "tail -3cf page.html",
+            "tail -3l page.html",
+        ] {
+            assert!(prints_local_files(command), "{command:?}");
+        }
+        for command in [
+            "head -3q",
+            "tail -3c -",
+            "head -3f page.html",
+            "tail -3q page.html",
+            "head -q -3c page.html",
         ] {
             assert!(!prints_local_files(command), "{command:?}");
         }
