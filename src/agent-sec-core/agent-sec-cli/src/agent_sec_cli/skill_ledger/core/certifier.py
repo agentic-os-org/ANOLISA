@@ -8,6 +8,7 @@ logic.
 
 import json
 import logging
+import shutil
 from pathlib import Path
 from typing import Any, Literal
 
@@ -338,6 +339,7 @@ def _new_manifest(
     previous_manifest: SignedManifest | None,
     *,
     skill_name: str,
+    inherit_always_allow: bool = False,
 ) -> SignedManifest:
     """Create an unsealed manifest for the current skill contents."""
     inherited_decision = None
@@ -349,7 +351,8 @@ def _new_manifest(
         previous_version_id = previous_manifest.versionId
         previous_signature = previous_manifest.signature.value
     if (
-        previous_manifest is not None
+        inherit_always_allow
+        and previous_manifest is not None
         and previous_manifest.userDecision is not None
         and previous_manifest.userDecision.action == "always_allow"
     ):
@@ -391,16 +394,24 @@ def _prepare_manifest_for_update(
         corrupted=corrupted,
     )
     if state in {"missing", "drifted", "tampered"}:
+        artifact_ids = list_version_artifact_ids(skill_dir)
         previous_manifest = _last_verified_version_manifest(
             skill_dir,
             backend,
             skill_name=effective_skill_name,
+        )
+        inherit_always_allow = (
+            state == "drifted"
+            and previous_manifest is not None
+            and bool(artifact_ids)
+            and artifact_ids[-1] == previous_manifest.versionId
         )
         manifest = _new_manifest(
             skill_dir,
             current_hashes,
             previous_manifest,
             skill_name=effective_skill_name,
+            inherit_always_allow=inherit_always_allow,
         )
         return manifest, state, True
     if loaded is None:
@@ -466,11 +477,17 @@ def _persist_manifest_update(
             f"scanner findings for {root.canonical_dir} contain an internal I/O path"
         )
     skill_dir = str(root.io_dir)
-    if new_version_created:
-        create_snapshot(skill_dir, manifest.versionId)
     manifest.updatedAt = utc_now_iso()
     _sign_manifest(manifest, backend)
-    save_manifest(skill_dir, manifest, write_version=True)
+    created_snapshot: Path | None = None
+    if new_version_created:
+        created_snapshot = create_snapshot(skill_dir, manifest.versionId)
+    try:
+        save_manifest(skill_dir, manifest, write_version=True)
+    except Exception:
+        if created_snapshot is not None:
+            shutil.rmtree(created_snapshot, ignore_errors=True)
+        raise
 
 
 def _result_payload(
@@ -685,7 +702,6 @@ def certify(
     validate_resolved_skill_root(root)
     io_skill_dir = str(root.io_dir)
     registry = ScannerRegistry.from_config()
-    _remember_skill_dir_best_effort(str(root.canonical_dir))
 
     current_hashes = compute_file_hashes(io_skill_dir)
     manifest, state, new_version_created = _prepare_manifest_for_update(
@@ -726,13 +742,15 @@ def certify(
             )
         ]
 
-    return _result_payload(
+    result = _result_payload(
         manifest,
         root=root,
         new_version_created=new_version_created,
         scanners_run=scanners_run,
         extra=delete_result,
     )
+    _remember_skill_dir_best_effort(str(root.canonical_dir))
+    return result
 
 
 def certify_batch(
