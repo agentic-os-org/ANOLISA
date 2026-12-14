@@ -31,6 +31,26 @@ _ENV_VAR_PATTERN = re.compile(r"\$(?:(\w+)|{([^}]+)})", flags=re.ASCII)
 _YAML_COMMENT_SUFFIX_RE = re.compile(r"[ \t]+#.*")
 _YAML_INLINE_COMMENT_RE = re.compile(r"[ \t]+#")
 _YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-]?\d*|\d*[+-]?)(?:[ \t]+#.*)?$")
+_YAML_DOUBLE_QUOTED_ESCAPES: dict[str, str] = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "0": "\0",
+    "a": "\a",
+    "b": "\b",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\v",
+    "f": "\f",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    "N": "\x85",
+    "_": "\xa0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
 
 
 @dataclass(frozen=True)
@@ -115,49 +135,115 @@ def _valid_skill_name(skill_name: str) -> bool:
     )
 
 
+def _decode_double_quoted_line(
+    segment: str,
+) -> tuple[bool, bool, str | None, str]:
+    """Decode one physical line inside a YAML double-quoted scalar."""
+    chars: list[str] = []
+    last_unescaped_ws_start: int | None = None
+    pos = 0
+    length = len(segment)
+    while pos < length:
+        ch = segment[pos]
+        if ch == '"':
+            return True, False, "".join(chars), segment[pos + 1 :]
+        if ch == "\\":
+            last_unescaped_ws_start = None
+            if pos + 1 >= length:
+                return False, True, "".join(chars), ""
+            esc = segment[pos + 1]
+            if esc in _YAML_DOUBLE_QUOTED_ESCAPES:
+                chars.append(_YAML_DOUBLE_QUOTED_ESCAPES[esc])
+                pos += 2
+                continue
+            if esc in {"x", "u", "U"}:
+                width = {"x": 2, "u": 4, "U": 8}[esc]
+                hex_part = segment[pos + 2 : pos + 2 + width]
+                if len(hex_part) != width:
+                    return True, False, None, ""
+                try:
+                    codepoint = int(hex_part, 16)
+                except ValueError:
+                    return True, False, None, ""
+                if 0xD800 <= codepoint <= 0xDFFF or codepoint > 0x10FFFF:
+                    return True, False, None, ""
+                chars.append(chr(codepoint))
+                pos += 2 + width
+                continue
+            return True, False, None, ""
+        if ch in {" ", "\t"}:
+            if last_unescaped_ws_start is None:
+                last_unescaped_ws_start = len(chars)
+        else:
+            last_unescaped_ws_start = None
+        chars.append(ch)
+        pos += 1
+    if last_unescaped_ws_start is not None:
+        del chars[last_unescaped_ws_start:]
+    return False, False, "".join(chars), ""
+
+
+def _decode_single_quoted_line(segment: str) -> tuple[bool, str, str]:
+    """Decode one physical line inside a YAML single-quoted scalar."""
+    chars: list[str] = []
+    pos = 0
+    length = len(segment)
+    while pos < length:
+        if segment[pos] == "'":
+            if pos + 1 < length and segment[pos + 1] == "'":
+                chars.append("'")
+                pos += 2
+                continue
+            return True, "".join(chars), segment[pos + 1 :]
+        chars.append(segment[pos])
+        pos += 1
+    return False, "".join(chars).rstrip(" \t"), ""
+
+
+def _consume_quoted_scalar(
+    first_raw: str,
+    lines: list[str],
+    next_index: int,
+) -> tuple[str | None, int]:
+    """Decode a single- or multiline YAML quoted scalar starting at *first_raw*."""
+    quote = first_raw[0]
+    segment = first_raw[1:]
+    idx = next_index
+    chunks: list[str] = []
+    while True:
+        if quote == '"':
+            closed, escaped_eol, text, suffix = _decode_double_quoted_line(segment)
+            if text is None:
+                return None, idx
+        else:
+            closed, text, suffix = _decode_single_quoted_line(segment)
+            escaped_eol = False
+        chunks.append(text)
+        if closed:
+            if suffix.strip() and not _YAML_COMMENT_SUFFIX_RE.fullmatch(suffix):
+                return None, idx
+            return "".join(chunks), idx
+        if idx >= len(lines):
+            return None, idx
+        blank_lines = 0
+        while idx < len(lines) and not lines[idx].strip():
+            blank_lines += 1
+            idx += 1
+        if idx >= len(lines):
+            return None, idx
+        if not escaped_eol:
+            chunks.append("\n" * blank_lines if blank_lines else " ")
+        elif blank_lines:
+            chunks.append("\n" * blank_lines)
+        segment = lines[idx].lstrip(" \t")
+        idx += 1
+
+
 def _parse_quoted_scalar(raw: str) -> tuple[bool, str | None]:
-    """Decode a YAML single- or double-quoted scalar with optional inline comment."""
-    if raw.startswith('"'):
-        escaped = False
-        closing = -1
-        for index in range(1, len(raw)):
-            char = raw[index]
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                closing = index
-                break
-        if closing < 0:
-            return True, None
-        suffix = raw[closing + 1 :]
-        if suffix.strip() and not _YAML_COMMENT_SUFFIX_RE.fullmatch(suffix):
-            return True, None
-        try:
-            decoded = json.loads(raw[: closing + 1])
-        except json.JSONDecodeError:
-            return True, None
-        return True, decoded if isinstance(decoded, str) else None
-
-    if raw.startswith("'"):
-        index = 1
-        closing = -1
-        while index < len(raw):
-            if raw[index] == "'":
-                if index + 1 < len(raw) and raw[index + 1] == "'":
-                    index += 2
-                    continue
-                closing = index
-                break
-            index += 1
-        if closing < 0:
-            return True, None
-        suffix = raw[closing + 1 :]
-        if suffix.strip() and not _YAML_COMMENT_SUFFIX_RE.fullmatch(suffix):
-            return True, None
-        return True, raw[1:closing].replace("''", "'")
-
+    """Decode a single-line YAML single- or double-quoted scalar."""
+    if raw.startswith(('"', "'")):
+        decoded, _ = _consume_quoted_scalar(raw, [], 0)
+        return True, decoded
     return False, None
 
 
@@ -194,60 +280,173 @@ def _frontmatter_disables_model(value: str) -> bool | None:
     return unquoted.lower() == "true"
 
 
-def _skill_frontmatter_metadata(skill_file: Path) -> tuple[str, bool] | None:
-    """Read bounded metadata needed to identify one model-visible Skill."""
+def _read_frontmatter_lines(skill_file: Path) -> list[str] | None:
+    """Read bounded raw lines between column-zero ``---`` delimiters."""
     try:
         with skill_file.open(encoding="utf-8-sig") as stream:
             opening = stream.readline().rstrip("\r\n")
             if opening.rstrip(" \t") != "---":
                 return None
-            name: str | None = None
-            description_present = False
-            disable_model_invocation = False
-            in_description_continuation = False
+            lines: list[str] = []
             for _ in range(_MAX_FRONTMATTER_LINES):
                 line = stream.readline()
                 if not line:
                     return None
                 raw_line = line.rstrip("\r\n")
-                if raw_line[:1] in {" ", "\t"}:
-                    if in_description_continuation and raw_line.strip():
-                        description_present = True
-                    continue
-                if not raw_line.strip():
-                    continue
-                in_description_continuation = False
-                if raw_line.startswith("#"):
-                    continue
-                if raw_line.rstrip(" \t") == "---":
-                    if name is None or not description_present:
-                        return None
-                    return name, disable_model_invocation
-                key, separator, value = raw_line.partition(":")
-                if not separator:
-                    continue
-                key = key.rstrip(" \t")
-                if key == "name":
-                    name = _frontmatter_scalar(value)
-                elif key == "description":
-                    raw_description = value.strip()
-                    description_present = False
-                    if (
-                        not raw_description
-                        or raw_description.startswith("#")
-                        or _YAML_BLOCK_SCALAR_RE.fullmatch(raw_description)
-                    ):
-                        in_description_continuation = True
-                    else:
-                        description_present = _frontmatter_scalar(value) is not None
-                elif key == "disable-model-invocation":
-                    parsed = _frontmatter_disables_model(value)
-                    if parsed is None:
-                        return None
-                    disable_model_invocation = parsed
+                if raw_line[:1] not in {" ", "\t"} and raw_line.rstrip(" \t") == "---":
+                    return lines
+                lines.append(raw_line)
     except (OSError, UnicodeError):
         return None
     return None
+
+
+def _consume_block_scalar(
+    lines: list[str],
+    next_index: int,
+    root_indent: int,
+) -> tuple[bool, int]:
+    """Consume an explicit YAML block scalar (``|``/``>``) and report content."""
+    has_content = False
+    idx = next_index
+    total = len(lines)
+    while idx < total:
+        raw_line = lines[idx]
+        if not raw_line.strip():
+            idx += 1
+            continue
+        leading_spaces = len(raw_line) - len(raw_line.lstrip(" "))
+        if leading_spaces <= root_indent:
+            break
+        has_content = True
+        idx += 1
+    return has_content, idx
+
+
+def _consume_plain_description_continuation(
+    lines: list[str],
+    next_index: int,
+    root_indent: int,
+) -> tuple[bool | None, int]:
+    """Consume indented continuation lines after an empty ``description:``."""
+    has_content = False
+    idx = next_index
+    total = len(lines)
+    while idx < total:
+        raw_line = lines[idx]
+        if not raw_line.strip():
+            idx += 1
+            continue
+        leading_ws = len(raw_line) - len(raw_line.lstrip(" \t"))
+        stripped = raw_line[leading_ws:]
+        if stripped.startswith("#"):
+            idx += 1
+            continue
+        leading_spaces = len(raw_line) - len(raw_line.lstrip(" "))
+        if leading_spaces <= root_indent:
+            break
+        if not has_content and stripped.startswith(('"', "'")):
+            decoded, next_idx = _consume_quoted_scalar(stripped, lines, idx + 1)
+            if decoded is None:
+                return None, next_idx
+            return bool(decoded.strip()), next_idx
+        unquoted = _strip_unquoted_comment(stripped)
+        if unquoted and unquoted.lower() not in {"null", "~"}:
+            has_content = True
+        idx += 1
+    return has_content, idx
+
+
+def _skill_frontmatter_metadata(skill_file: Path) -> tuple[str, bool] | None:
+    """Read bounded metadata needed to identify one model-visible Skill."""
+    lines = _read_frontmatter_lines(skill_file)
+    if lines is None:
+        return None
+
+    root_indent: int | None = None
+    name: str | None = None
+    description_present = False
+    disable_model_invocation = False
+    idx = 0
+    total = len(lines)
+
+    while idx < total:
+        raw_line = lines[idx]
+        if not raw_line.strip():
+            idx += 1
+            continue
+        leading_ws = len(raw_line) - len(raw_line.lstrip(" \t"))
+        stripped = raw_line[leading_ws:]
+        if stripped.startswith("#"):
+            idx += 1
+            continue
+        if "\t" in raw_line[:leading_ws]:
+            if root_indent is None or leading_ws <= root_indent:
+                return None
+            idx += 1
+            continue
+        indent = leading_ws
+        if root_indent is None:
+            root_indent = indent
+        elif indent < root_indent:
+            return None
+        elif indent > root_indent:
+            idx += 1
+            continue
+
+        idx += 1
+        key, separator, value = stripped.partition(":")
+        if not separator:
+            continue
+        key = key.rstrip(" \t")
+        raw_value = value.lstrip(" \t")
+
+        if raw_value.startswith(('"', "'")):
+            decoded, idx = _consume_quoted_scalar(raw_value, lines, idx)
+            if decoded is None:
+                return None
+            if key == "name":
+                name = decoded.strip() or None
+            elif key == "description":
+                description_present = bool(decoded.strip())
+            elif key == "disable-model-invocation":
+                disable_model_invocation = decoded == "true"
+            continue
+
+        if _YAML_BLOCK_SCALAR_RE.fullmatch(raw_value.rstrip(" \t")):
+            has_content, idx = _consume_block_scalar(lines, idx, root_indent)
+            if key == "description":
+                description_present = has_content
+            continue
+
+        if not raw_value or raw_value.startswith("#"):
+            if key == "name":
+                name = None
+            elif key == "description":
+                continued, idx = _consume_plain_description_continuation(
+                    lines, idx, root_indent
+                )
+                if continued is None:
+                    return None
+                description_present = continued
+            elif key == "disable-model-invocation":
+                disable_model_invocation = False
+            continue
+
+        unquoted = _strip_unquoted_comment(raw_value)
+        if key == "name":
+            name = unquoted or None
+        elif key == "description":
+            description_present = bool(unquoted) and unquoted.lower() not in {
+                "null",
+                "~",
+            }
+        elif key == "disable-model-invocation":
+            disable_model_invocation = unquoted.lower() == "true"
+
+    if name is None or not description_present:
+        return None
+    return name, disable_model_invocation
 
 
 def _qwen_home(cwd: str) -> Path:

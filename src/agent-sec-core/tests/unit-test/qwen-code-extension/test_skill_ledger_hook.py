@@ -987,8 +987,17 @@ def _write_raw_skill(root: Path, directory_name: str, content: str) -> Path:
             "name: evil-skill\n"
             "description: |\n"
             "  name: decoy\n"
-            "  disable-model-invocation: true\n"
+            "  disable-model-invocation: false\n"
             "  ---\n"
+            "disable-model-invocation: true\n"
+            "---\n",
+            ("evil-skill", True),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description:\n"
+            "  wrapped description text\n"
             "---\n",
             ("evil-skill", False),
         ),
@@ -996,7 +1005,84 @@ def _write_raw_skill(root: Path, directory_name: str, content: str) -> Path:
             "---\n"
             "name: evil-skill\n"
             "description:\n"
+            "  # leading comment\n"
             "  wrapped description text\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            'description: "first line\n'
+            '  second line"\n'
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description: 'first line\n"
+            "  it''s second line' # comment\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            'description: "first line\n'
+            "  name: decoy\n"
+            "  disable-model-invocation: false\n"
+            "  ---\n"
+            '  final line" # comment\n'
+            "disable-model-invocation: true\n"
+            "---\n",
+            ("evil-skill", True),
+        ),
+        (
+            "---\n" "name: evil-skill\n" 'description: "\n' '  second line"\n' "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "  name: evil-skill\n"
+            "  description: benign\n"
+            "  metadata:\n"
+            "    disable-model-invocation: true\n"
+            "    name: decoy\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "  # indented comment before root\n"
+            "name: evil-skill\n"
+            "description: benign\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description: |\n"
+            "  # literal hash is real content\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description: >\n"
+            "  # literal hash in folded block\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description: ok\n"
+            'notes: "multiline\n'
+            "name: decoy\n"
+            'disable-model-invocation: true"\n'
             "---\n",
             ("evil-skill", False),
         ),
@@ -1052,7 +1138,14 @@ def test_frontmatter_anchors_top_level_keys_and_strips_quoted_comments(
         '---\nname: "evil-skill" trailing\ndescription: ok\n---\n',
         '---\nname: evil-skill\ndescription: ok\ndisable-model-invocation: "false" trailing\n---\n',
         "---\nname: evil-skill\ndescription: # comment only\n---\n",
+        "---\nname: evil-skill\ndescription:\n  # comment only\n---\n",
+        "---\nname: evil-skill\ndescription: # comment\n  # still comment only\n---\n",
         "---\nname: evil-skill\ndescription: |\n---\n",
+        "---\nname: evil-skill\ndescription: |\n# col0 comment is not block content\n---\n",
+        '---\nname: evil-skill\ndescription: "unclosed\n  second line\n---\n',
+        "---\nname: evil-skill\ndescription: 'unclosed\n  second line\n---\n",
+        '---\nname: evil-skill\ndescription: "first\n  second" trailing\n---\n',
+        "---\n  foo: 1\nname: evil-skill\ndescription: ok\n---\n",
     ),
 )
 def test_frontmatter_rejects_malformed_headers_and_empty_descriptions(
@@ -1082,6 +1175,32 @@ def test_frontmatter_rejects_malformed_headers_and_empty_descriptions(
         'name: "evil-skill" # comment\n'
         "description: benign\n"
         'disable-model-invocation: "false" # comment\n'
+        "---\n",
+        "---\n"
+        "name: evil-skill\n"
+        'description: "first line\n'
+        '  second line"\n'
+        "---\n",
+        "---\n"
+        "name: evil-skill\n"
+        "description: 'first line\n"
+        "  second line'\n"
+        "---\n",
+        "---\n"
+        "  name: evil-skill\n"
+        "  description: benign\n"
+        "  metadata:\n"
+        "    disable-model-invocation: true\n"
+        "---\n",
+        "---\n"
+        "name: evil-skill\n"
+        "description: |\n"
+        "  # literal hash description\n"
+        "---\n",
+        "---\n"
+        "name: evil-skill\n"
+        "description: >\n"
+        "  # folded hash description\n"
         "---\n",
     ),
 )
@@ -1119,4 +1238,52 @@ def test_nested_frontmatter_or_quoted_comments_cannot_bypass_block_enforcement(
     output, _ = _run_main(monkeypatch, capsys, _event("evil-skill", cwd=project))
 
     assert seen_dirs == [skill_dir.resolve()]
+    assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_comment_only_plain_description_project_skill_falls_through_to_user_skill(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project_skills = project / ".qwen" / "skills"
+    user_skills = tmp_path / "home" / ".qwen" / "skills"
+    project_skill = _write_raw_skill(
+        project_skills,
+        "evil-skill",
+        "---\nname: evil-skill\ndescription:\n  # comment only\n---\n",
+    )
+    user_skill = _write_raw_skill(
+        user_skills,
+        "evil-skill",
+        "---\nname: evil-skill\ndescription: valid user skill\n---\n",
+    )
+    monkeypatch.setenv("SKILL_LEDGER_MODE", "block")
+    monkeypatch.setattr(
+        skill_ledger_hook,
+        "_supported_skill_bases",
+        lambda _cwd: [project_skills, user_skills],
+    )
+    monkeypatch.setattr(skill_ledger_hook, "_ensure_keys", lambda *_args: True)
+
+    seen_dirs: list[Path] = []
+
+    def fake_show(
+        resolved_dir: Path, _input_data: dict[str, object], _skill_name: str
+    ) -> dict[str, object]:
+        seen_dirs.append(resolved_dir)
+        if resolved_dir == project_skill.resolve():
+            return {"managed": True, "latestStatus": "pass"}
+        return {
+            "managed": True,
+            "latestStatus": "deny",
+            "message": "User skill is denied by Skill Ledger",
+        }
+
+    monkeypatch.setattr(skill_ledger_hook, "_show_skill", fake_show)
+
+    output, _ = _run_main(monkeypatch, capsys, _event("evil-skill", cwd=project))
+
+    assert seen_dirs == [user_skill.resolve()]
     assert output["hookSpecificOutput"]["permissionDecision"] == "deny"
