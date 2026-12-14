@@ -34,7 +34,9 @@ class BatchLimitTests(unittest.TestCase):
             ["--dim", "perf", "--binary", str(self.root / "absent-analyzer"), "--jobs", "3"],
         )
 
-    def cli(self, limit: str, mode: list[str]) -> subprocess.CompletedProcess[str]:
+    def cli(
+        self, limit: str, mode: list[str], min_steps: str = "1"
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [
                 sys.executable,
@@ -42,7 +44,7 @@ class BatchLimitTests(unittest.TestCase):
                 "--dir",
                 str(self.sessions),
                 "--min-steps",
-                "1",
+                min_steps,
                 "--limit",
                 limit,
                 *mode,
@@ -64,6 +66,16 @@ class BatchLimitTests(unittest.TestCase):
                     self.assertNotIn("Scanning directories", result.stderr)
                     self.assertEqual(result.stdout, "")
                     self.assertFalse(self.output.exists())
+
+    def test_negative_min_steps_fail_before_discovery_or_dispatch(self) -> None:
+        for mode in self.modes:
+            with self.subTest(mode=mode):
+                result = self.cli("1", mode, "-1")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("--min-steps must be non-negative", result.stderr)
+                self.assertNotIn("Scanning directories", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertFalse(self.output.exists())
 
     def test_zero_limit_preserves_no_work_behavior(self) -> None:
         for mode in self.modes:

@@ -670,6 +670,8 @@ def main():
     args = parser.parse_args()
     if args.limit < 0:
         parser.error("--limit must be non-negative")
+    if args.min_steps < 0:
+        parser.error("--min-steps must be non-negative")
     if args.stats_only and args.dim == "accuracy":
         parser.error("--stats-only supports perf and cost; accuracy requires LLM analysis")
 

@@ -799,6 +799,8 @@ and subagent exclusion; use `--file` to export a small file explicitly.
 
 `--limit` must be non-negative: `0` selects no files, and negative values fail with
 exit code 2 before discovery, analysis, or export.
+`--min-steps` must also be non-negative; negative values fail with exit code 2 before
+discovery, analysis, or export, while zero permits empty trajectories.
 
 Each name is the full SHA-256 of the canonical absolute source path followed by
 `.atif.json`. Same-name inputs in different directories remain distinct; exporting the
