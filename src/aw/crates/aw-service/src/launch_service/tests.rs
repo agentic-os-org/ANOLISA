@@ -209,13 +209,19 @@ fn failed_snapshot_write_leaves_directory_clean_for_retry() {
     }
 
     let fixture = Fixture::new();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
         .arg("--exact")
         .arg(std::thread::current().name().unwrap())
         .env(CHILD_STATE, &fixture.0)
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success());
+    assert!(
+        output.status.success(),
+        "child process failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
     let (paths, document) = snapshot_config(&fixture.0);
     let path = files::snapshot(&paths, &document).unwrap();
     assert_eq!(fs::read(&path).unwrap(), document);
