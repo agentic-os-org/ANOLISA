@@ -50,6 +50,7 @@ fn the_default_view_covers_every_agent_capability_pair_in_stable_order() {
         })
         .collect();
     expected.push(("cosh".to_owned(), "sandbox".to_owned()));
+    expected.push(("cosh".to_owned(), "intent-drift".to_owned()));
     expected.sort_unstable();
     assert_eq!(pairs, expected);
 }
@@ -222,4 +223,40 @@ fn a_non_utf8_environment_never_aborts_the_view_or_echoes_its_value() {
         "{rendered}"
     );
     assert!(!rendered.contains("secret-prefix"), "{rendered}");
+}
+
+#[test]
+fn cosh_intent_switches_match_literal_hook_values() {
+    for (mode, audit, content, enabled, reported) in [
+        ("", "", "1", "disabled", "-"),
+        ("observe", "0", "0", "enabled", "observe"),
+        ("block", "1", "1", "enabled", "block"),
+        ("", "1", "1", "enabled", "-"),
+        (" BLOCK ", "true", " 1", "disabled", "-"),
+        ("deny", "1", "true", "enabled", "-"),
+    ] {
+        let env = environment(&[
+            ("ASC_INTENT_DRIFT_MODE", mode),
+            ("ASC_INTENT_DRIFT_AUDIT", audit),
+            ("ASC_INTENT_DRIFT_INCLUDE_CONTENT", content),
+        ]);
+        let records = query(&env, None, Some("intent-drift")).unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(&render_json(&records).unwrap()).unwrap();
+        assert_eq!(records.len(), 1);
+        let row = &payload[0];
+        assert_eq!(row["agent"], "cosh");
+        assert_eq!(row["enabled"], enabled);
+        assert_eq!(row["mode"], reported);
+        assert_eq!(row["timeout"], "5");
+        assert_eq!(row["env"]["ASC_INTENT_DRIFT_MODE"]["effective"], reported);
+        assert_eq!(
+            row["env"]["ASC_INTENT_DRIFT_AUDIT"]["effective"],
+            audit == "1"
+        );
+        assert_eq!(
+            row["env"]["ASC_INTENT_DRIFT_INCLUDE_CONTENT"]["effective"],
+            content == "1"
+        );
+    }
 }

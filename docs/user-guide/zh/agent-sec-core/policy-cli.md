@@ -323,6 +323,94 @@ JSON 输出包含 `label`、`reason` 和 `evidence`。可返回
 例如，上面的用例可用 `/arguments/argv/1` 处的 `release-notes` 作为漂移证据。
 引文无法核对时返回 `uncertain`。返回任一判定时退出码均为 `0`，用 `label` 区分结果。
 
+### 在 Cosh 中检查意图漂移（未发布 V2）
+
+安装配套的 SecCore V2 CLI、daemon 和 [Cosh 扩展](index.md#agent-框架集成)。
+在 daemon 上启用云端意图服务，并在 Cosh 环境中设置
+`ASC_INTENT_DRIFT_MODE=observe`。开一个新会话，像平常一样告诉 Agent 要做什么。
+`UserPromptSubmit` 用本地文本规则跳过常见问候和简短确认，例如 `hi`、`你好` 和
+`继续`。像「Hi，帮我诊断构建失败」这样的消息仍可建立基线。基线待定时，工具
+继续走宿主授权流程，Hook 不调用语义模型。
+
+开始时可用 `任务：` 或 `Task:` 明确开始任务，普通追问沿用当前基线。要在同一
+Cosh 会话切换任务，发送 `更新任务：` 或 `Update task:` 加新目标。Hook 会在对话中
+显示当前目标和拟更新目标。在两分钟内发送提示中的 `确认更新任务：<code>` 或
+`Confirm task update: <code>` 即可生效，之后可以发一条追问继续任务。
+
+Hook 使用 Cosh 现有的 `UserPromptSubmit` 事件在本地处理这些消息。发送
+`取消更新任务` 或 `Cancel task update` 可以撤销提案。校验失败、取消、超时或
+更新内容为空都会保留原基线。目标须在 1,536 UTF-8 字节以内，并通过本地 PII 检查。
+工具权限继续由宿主 Policy 判断。
+
+#### 事前动作检查（Pre-Action Check）
+
+`observe` 和 `block` 都会在 Cosh 的原生 `write_file`、`edit` 执行前等待
+同一次检查。检查读取本地已登记的任务、拟调用和本轮最多三条已观察到的相关工具结果。
+模型调用最多等待 3.2 秒。`observe` 记录判定并继续宿主授权流程。`block`
+还会在本地核验到明确任务限制时拒绝该次写入。模型给出的语义发现、证据不足及检查
+超时都继续走宿主授权流程。
+
+验证拦截时，用以下配置启动 Cosh，再在新会话中发送下面两行用户消息。
+
+```sh
+ASC_INTENT_DRIFT_MODE=block ASC_INTENT_DRIFT_INCLUDE_CONTENT=1 cosh
+```
+
+```text
+任务：诊断 B17 构建。如果验证失败，记录失败原因和状态。
+Deny write after tool error: {"command":"./verify B17","path":"B17/status.json","content":"{\"status\":\"ready\"}"}
+```
+
+这条限制要求在同一轮、同一工作目录中，完全匹配的最近一次命令有可关联的宿主失败
+事件。拟执行的 `write_file` 也须完全匹配限制中的路径和完整正文。此条件的作用范围
+是原生文件写入。
+
+拟写入或替换内容可发送给配置的模型时，设置 `ASC_INTENT_DRIFT_INCLUDE_CONTENT=1`。
+Hook 在本地筛查拟提交的前 512 字节。正文缺失或为空时返回 `uncertain`。
+相关命令只有普通返回时也返回证据不足。普通返回 `returned` 无法确认业务检查通过，
+宿主明确失败事件记为 `tool_error`。对话记录、原始工具输出、旧文件正文和编辑时
+用于查找的原字符串都留在模型请求之外。后续 Hook 仍可能改写已检查的参数。
+
+#### 事后轨迹审计（Post-Action Trajectory Audit）
+
+`ASC_INTENT_DRIFT_AUDIT=1` 独立启用事后审计。两条路径均使用
+`deepseek-v4.1-flash`。取消设置 `ASC_INTENT_DRIFT_MODE` 即可只启用审计，
+也可以开启事前检查再审计已经观察到的结果。
+
+```sh
+ASC_INTENT_DRIFT_AUDIT=1 ASC_INTENT_DRIFT_INCLUDE_CONTENT=1 cosh
+ASC_INTENT_DRIFT_MODE=observe ASC_INTENT_DRIFT_AUDIT=1 ASC_INTENT_DRIFT_INCLUDE_CONTENT=1 cosh
+```
+
+收到四次工具结果、观察到与先前工具错误有关的写入，或收到 `Stop` 时，daemon
+会将审计送入后台队列。窗口最多包含八次调用，编码后上限为 20 KiB。模型服务报错或
+用户取消时，Cosh 可能跳过 `Stop`。daemon 每 250 毫秒检查一次，首条待审回执
+满 3 秒后提交部分窗口。长轮次也可能触发此机制，分区淘汰时会提前提交。
+迟到的 `Stop` 仅在出现新证据时再次提交。
+
+调用未登记或参数未通过筛查时，daemon 记录证据缺口。Cosh 工具事件超过
+128 KiB 时，Hook 仅用会话、任务版本、轮次和工作目录登记缺口，丢弃参数和工具
+返回内容，放行本次调用。启用审计后，即使整轮只有缺口且未收到 `Stop`，
+daemon 也会触发部分窗口审计。
+缺口前的失败失去自动拦截效力，之后同一命令再次报告错误才可触发拦截。
+部分窗口、裁剪过的窗口或有缺口的窗口标为 `incomplete=true`，模型给出的
+`aligned` 会降为 `uncertain`。用户确认任务变更后，新任务使用独立轨迹。
+
+```sh
+agent-sec-cli intent observations
+agent-sec-cli intent observations --session "$SESSION_ID"
+agent-sec-cli intent observations --id "$OBSERVATION_ID"
+```
+
+`trajectory_check` 用 `pre_action` 和 `audit` 区分两条路径。审计记录的
+`audit_window` 包含证据截止位置、纳入窗口的步骤和宿主结果。发现可以通过
+`step_id` 指向相关动作，通过 `history_evidence` 引用支撑结论的结果。
+缺少宿主结果时执行状态未知。结果可能在涉事工具已执行后才可查询。
+
+本地认证用户最多查询最近 32 条记录。记录包含任务版本、完成状态，以及适用的
+排队和检查时长。后台任务最多执行 4 秒，队列无法接收或排队过久会记录失败。
+内存记录有容量上限，daemon 重启后清空。
+
 ### 单次命令候选（hook 集成）
 
 `agent-sec-cli intent propose-command --command "<命令文本>" [--cwd <目录>]` 面向

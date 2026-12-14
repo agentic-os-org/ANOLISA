@@ -8,7 +8,7 @@ use asc_model_client::provider::ProviderError;
 use super::{IntentService, IntentServiceError};
 use crate::PeerCredentials;
 
-const MODEL: &str = "deepseek-v4.1-flash";
+pub(super) const MODEL: &str = "deepseek-v4.1-flash";
 
 impl IntentService {
     /// Checks intent drift within the peer's execution limit and request deadline.
@@ -40,7 +40,7 @@ impl IntentService {
     }
 }
 
-fn drift_error(error: &DriftError) -> IntentServiceError {
+pub(super) fn drift_error(error: &DriftError) -> IntentServiceError {
     match error {
         DriftError::InvalidState => IntentServiceError::InvalidArgument,
         DriftError::StateTooLarge => IntentServiceError::ResourceExhausted,

@@ -10,6 +10,9 @@ from cli.conftest import run_cli
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 _CAPABILITY_ENV_NAMES = (
+    "ASC_INTENT_DRIFT_MODE",
+    "ASC_INTENT_DRIFT_AUDIT",
+    "ASC_INTENT_DRIFT_INCLUDE_CONTENT",
     "AGENT_SEC_COSH_SANDBOX_ALL_SHELL",
     "CODE_SCANNER_HOOK_ENABLED",
     "CODE_SCANNER_MODE",
@@ -212,12 +215,15 @@ def test_capabilities_json_lists_complete_default_matrix_in_stable_order() -> No
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
     payload = json.loads(result.stdout)
-    assert len(payload) == len(_AGENTS) * len(_CAPABILITIES) + 1
+    assert len(payload) == len(_AGENTS) * len(_CAPABILITIES) + 2
     assert [(item["agent"], item["capability"]) for item in payload] == sorted(
         [(agent, capability) for agent in _AGENTS for capability in _CAPABILITIES]
-        + [("cosh", "sandbox")]
+        + [("cosh", "sandbox"), ("cosh", "intent-drift")]
     )
-    assert all(item["enabled"] == "enabled" for item in payload)
+    assert all(
+        (item["enabled"] == "enabled") == (item["capability"] != "intent-drift")
+        for item in payload
+    )
     assert all(
         set(item)
         == {
@@ -639,6 +645,7 @@ _STATIC_DEFAULT_TIMEOUTS = {
     ("hermes", "skill-ledger"): "5",
 }
 _DEFAULT_TIMEOUTS = {
+    ("cosh", "intent-drift"): "5",
     ("cosh", "sandbox"): "55",
     **{(agent, "observability"): "5" for agent in _AGENTS},
     **{(agent, "code-scan"): "10" for agent in ("qoder", "qwen", "codex")},
@@ -703,7 +710,7 @@ def test_capabilities_table_keeps_the_documented_column_order() -> None:
         "DIAGNOSTICS",
     ]
     assert set(lines[2]) == {"-", " "}
-    assert len(lines) == 3 + len(_CAPABILITIES) + 1
+    assert len(lines) == 3 + len(_CAPABILITIES) + 2
 
 
 @pytest.mark.parametrize("socket", [None, "relative.sock", "/nonexistent/daemon.sock"])
@@ -715,3 +722,25 @@ def test_capabilities_never_depends_on_a_daemon_endpoint(socket: str | None) -> 
 
     assert result.returncode == 0, result.stderr
     assert len(json.loads(result.stdout)) == len(_CAPABILITIES)
+
+
+def test_cosh_audit_only_exposes_content_opt_in() -> None:
+    with _EnvPatch(ASC_INTENT_DRIFT_AUDIT="1", ASC_INTENT_DRIFT_INCLUDE_CONTENT="1"):
+        result = run_cli(
+            "capabilities",
+            "--agent",
+            "cosh",
+            "--capability",
+            "intent-drift",
+            "--output",
+            "json",
+        )
+    assert result.returncode == 0, result.stderr
+    (row,) = json.loads(result.stdout)
+    assert row["enabled"] == "enabled"
+    assert row["mode"] == "-"
+    assert row["env"]["ASC_INTENT_DRIFT_AUDIT"] == {"effective": True, "default": False}
+    assert row["env"]["ASC_INTENT_DRIFT_INCLUDE_CONTENT"] == {
+        "effective": True,
+        "default": False,
+    }
