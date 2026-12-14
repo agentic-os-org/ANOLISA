@@ -153,9 +153,7 @@ raise SystemExit(result.returncode)
                 while (state / "state/aw.sock").exists() and time.monotonic() < deadline:
                     time.sleep(0.02)
                 assert not (state / "state/aw.sock").exists()
-            for path in state.iterdir():
-                if path.is_file():
-                    shutil.copyfile(path, evidence / path.name)
+            native.archive_evidence(state, evidence)
 
 
 def main() -> None:

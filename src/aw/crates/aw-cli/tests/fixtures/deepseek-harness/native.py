@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 CASES = [
@@ -50,6 +51,47 @@ SECRET = "sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP"
 
 def rows(path: Path) -> list:
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def provider_audit(state: Path) -> Iterator[dict]:
+    """Keep only Provider timing and outcome metadata from the service journal."""
+    for path in sorted((state / "state/journal").glob("*.jsonl")):
+        with path.open("rb") as stream:
+            for number, line in enumerate(stream, 1):
+                # FileJournal terminates each record with LF. A partial write can split UTF-8.
+                if not line.endswith(b"\n"):
+                    print(
+                        f"WARNING: {path.name}:{number}: incomplete journal record",
+                        file=sys.stderr,
+                    )
+                    break
+                record = json.loads(line)["record"]
+                if (
+                    record.get("kind") != "provider"
+                    or record.get("phase") != "completed"
+                ):
+                    continue
+                call = record["call"]
+                yield {
+                    "step_id": call["step_id"],
+                    "provider": call["provider"],
+                    "method": call["method"],
+                    "elapsed_ms": call["elapsed_ms"],
+                    "status": record["status"],
+                    "failure": record["failure"],
+                    "failure_detail": record["failure_detail"],
+                    "failure_action": record["failure_action"],
+                    "policy_block": record["policy_block"],
+                }
+
+
+def archive_evidence(state: Path, evidence: Path) -> None:
+    for path in state.iterdir():
+        if path.is_file():
+            shutil.copyfile(path, evidence / path.name)
+    with (evidence / "provider-audit.jsonl").open("w") as output:
+        for call in provider_audit(state):
+            print(json.dumps(call), file=output)
 
 
 def call(argv: list[str], cwd: Path, env: dict, *, cancel: bool = False) -> tuple[int, str, str]:
@@ -409,14 +451,34 @@ def verify(state: Path, case: str, stdout: str) -> None:
         assert (state / "bash-executed").is_file(), results
         result = results[0]["result"]
         models = rows(state / "model.jsonl")
+        withheld = "AW withheld the tool result"
+        withheld_content = [{"type": "text", "text": withheld}]
         if case == "pii-bash-mask":
             expected = "platform: left [MASKED] right"
-            assert result["content"][0]["text"] == result["value"]["stdout"]["text"] == expected
+            if "value" not in result:
+                reason = (
+                    withheld
+                    if result.get("content") == withheld_content
+                    else "missing value"
+                )
+                audit = [
+                    row
+                    for row in provider_audit(state)
+                    if row["step_id"] == "pii-output"
+                ]
+                raise AssertionError(
+                    f"{case}: {reason}, pii-output audit: {json.dumps(audit)}"
+                )
+            assert (
+                result["content"][0]["text"]
+                == result["value"]["stdout"]["text"]
+                == expected
+            )
             assert expected in json.dumps(models)
         else:
             assert result["isError"] and "value" not in result and "meta" not in result
-            assert result["content"] == [{"type": "text", "text": "AW withheld the tool result"}]
-            assert "AW withheld the tool result" in json.dumps(models)
+            assert result["content"] == withheld_content
+            assert withheld in json.dumps(models)
         assert SECRET not in json.dumps(results) + json.dumps(models) + stdout
         assert (state / "disposed").exists()
         return
@@ -591,9 +653,7 @@ def main() -> None:
                         assert not (state / "state/aw.sock").exists()
                     evidence = args.output / case
                     evidence.mkdir()
-                    for file in state.iterdir():
-                        if file.is_file():
-                            shutil.copyfile(file, evidence / file.name)
+                    archive_evidence(state, evidence)
             print(f"{case}: passed", flush=True)
     finally:
         model.unlink(missing_ok=True)
