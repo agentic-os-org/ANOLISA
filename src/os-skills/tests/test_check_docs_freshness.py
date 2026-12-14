@@ -75,6 +75,17 @@ class FreshnessTimestampTests(unittest.TestCase):
         self.assertIs(self.check_stamps([recent.strftime("%Y-%m-%d %H:%M:%S")])[0], True)
         self.assertIs(self.check_stamps([old.strftime("%Y-%m-%d %H:%M:%S")])[0], False)
 
+    def test_offset_timestamps_at_expiry_boundary(self) -> None:
+        cutoff = NOW - timedelta(days=check_docs.MAX_DAYS)
+        # The same instant falls on different calendar dates in these zones.
+        zones = (timezone(timedelta(hours=-8)), timezone(timedelta(hours=14)))
+        for seconds, expected in ((-1, False), (0, True), (1, True)):
+            with self.subTest(seconds=seconds):
+                instant = cutoff + timedelta(seconds=seconds)
+                stamps = [instant.astimezone(zone).isoformat() for zone in zones]
+                fresh, message = self.check_stamps(stamps)
+                self.assertIs(fresh, expected, message)
+
 
 if __name__ == "__main__":
     unittest.main()
