@@ -20,7 +20,7 @@ import { useI18n, useLocaleTag } from '../i18n';
 import type { MessageKey } from '../i18n';
 import type { Round } from '../utils/roundModel';
 import { groupIntoRounds, initialRound, roundStats } from '../utils/roundModel';
-import { formatStepMessage } from '../utils/roundModel';
+import { formatStepMessage, type Translate } from '../utils/roundModel';
 import { compoundedSavingsRate } from '../utils/savings';
 import { OPTIMIZATION_STRATEGIES } from '../utils/optimizationStrategies';
 import { downloadBlob } from '../utils/download';
@@ -91,6 +91,13 @@ function highlightedSections(doc: AtifDocument, callId: string | null): Set<stri
     }
   }
   return sections;
+}
+
+// Step IDs belong to the selected trajectory, both on load and on history navigation.
+function linkedRound(doc: AtifDocument, callId: string | null, t: Translate) {
+  const sections = highlightedSections(doc, callId);
+  const round = initialRound(groupIntoRounds(stepsOf(doc), t), sections);
+  return { sections, round };
 }
 
 // ─── Round grouping ───────────────────────────────────────────────────────────
@@ -732,10 +739,6 @@ export const AtifViewerPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const searchParamsRef = useRef(searchParams);
 
-  useEffect(() => {
-    searchParamsRef.current = searchParams;
-  }, [searchParams]);
-
   // Input state
   const [queryType, setQueryType] = useState<'session' | 'conversation'>(
     (searchParams.get('type') as 'session' | 'conversation') || 'session'
@@ -927,14 +930,18 @@ export const AtifViewerPage: React.FC = () => {
       }).finally(() => {
         if (snapshotRequestRef.current === snapshots) snapshotRequestRef.current = null;
       });
-      // Step IDs are local to each trajectory, so resolve highlights within the restored node.
       const restoredTree = buildTrajectoryTree(data);
       const restoredDoc = restoredTree
         ? (findNodeByPath(restoredTree, initialPath).doc ?? data)
         : data;
-      const sections = highlightedSections(restoredDoc, nextParams.highlight_call_id ?? null);
+      // History can change the highlight while this same target is loading.
+      const latest = searchParamsRef.current;
+      const callId = latest.get('type') === qt && latest.get('id') === i.trim()
+        ? latest.get('highlight_call_id')
+        : nextParams.highlight_call_id ?? null;
+      const { sections, round } = linkedRound(restoredDoc, callId, t);
       setExpandedSections(sections);
-      setSelectedRound(initialRound(groupIntoRounds(stepsOf(restoredDoc), t), sections));
+      setSelectedRound(round);
       // Fetch savings data for the session
       if (data.session_id) {
         fetchSessionSavings(data.session_id)
@@ -956,16 +963,22 @@ export const AtifViewerPage: React.FC = () => {
     }
   }, [queryType, queryId, setSearchParams, t]);
 
-  // Back/forward navigation changes the URL without going through selectNode,
-  // so mirror the `node` param back into state when they diverge.
+  // Back/forward can change just the highlighted call. Leave manual expansion
+  // alone when neither the selected node nor the URL highlight has changed.
   useEffect(() => {
-    if (!tree) return;
+    const previousCall = searchParamsRef.current.get('highlight_call_id');
+    searchParamsRef.current = searchParams;
+    if (!doc) return;
+    const callId = searchParams.get('highlight_call_id');
     const urlPath = decodeNodePath(searchParams.get('node'));
-    if (encodeNodePath(urlPath) === encodeNodePath(nodePath)) return;
-    setNodePath(urlPath);
-    setExpandedSections(new Set());
-    setSelectedRound(initialRound(groupIntoRounds(stepsOf(findNodeByPath(tree, urlPath).doc), t), new Set()));
-  }, [searchParams, tree, nodePath, t]);
+    const nodeChanged = tree && encodeNodePath(urlPath) !== encodeNodePath(nodePath);
+    if (!nodeChanged && previousCall === callId) return;
+    if (nodeChanged) setNodePath(urlPath);
+    const target = tree ? findNodeByPath(tree, urlPath).doc ?? doc : doc;
+    const { sections, round } = linkedRound(target, callId, t);
+    setExpandedSections(sections);
+    setSelectedRound(round);
+  }, [searchParams, tree, nodePath, doc, t]);
 
   // URL changes can reuse this mounted route. A button-driven load has already
   // claimed its target before updating the URL, so do not request it twice.

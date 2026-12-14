@@ -341,6 +341,68 @@ test('a successful import without the former child still selects its root', () =
   assert.equal(page.params().get('node'), null);
 });
 
+test('history restores the highlighted round and sections within the URL node', async () => {
+  const root = trajectory();
+  const child = trajectory('child');
+  child.steps[2].tool_calls[0].tool_call_id = 'child-call';
+  child.steps[2].observation.results[0].source_call_id = 'child-call';
+  root.subagent_trajectories = [child];
+  const page = viewer();
+  page.load('root');
+  page.requests[0].resolve(root);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const visit = (params) => {
+    page.visitParams(params);
+    page.nodes(() => false); // Flush the URL synchronization effect.
+    return page.detail().props;
+  };
+  const link = 'type=session&id=root&node=child&highlight_call_id=child-call';
+  const first = visit(link);
+  assert.equal(first.round.key, 1);
+  assert.deepEqual([...first.expandedSections], ['3-toolcalls', '3-observation']);
+
+  const back = visit('type=session&id=root');
+  assert.equal(back.round.key, 0);
+  assert.equal(back.expandedSections.size, 0);
+  const forward = visit(link);
+  assert.equal(forward.round.key, 1);
+  assert.deepEqual([...forward.expandedSections], ['3-toolcalls', '3-observation']);
+  assert.equal(page.requests.length, 1, 'history within a loaded tree needs no refetch');
+});
+
+test('a highlight-only history change restores the call but rerenders respect manual collapse', async () => {
+  const page = viewer();
+  page.load('root');
+  page.requests[0].resolve(trajectory());
+  await new Promise((resolve) => setImmediate(resolve));
+  page.visitParams('type=session&id=root&highlight_call_id=one');
+  page.nodes(() => false);
+  const detail = page.detail().props;
+  assert.equal(detail.round.key, 1);
+  assert.deepEqual([...detail.expandedSections], ['3-toolcalls']);
+  detail.onToggleSection('3-toolcalls');
+  assert.equal(page.detail().props.expandedSections.size, 0);
+
+  page.visitParams('type=session&id=root');
+  page.nodes(() => false);
+  assert.equal(page.detail().props.round.key, 0);
+  assert.equal(page.requests.length, 1);
+});
+
+test('an in-flight load honors a newer highlight in the same session', async () => {
+  const page = viewer();
+  page.load('root');
+  page.visitParams('type=session&id=root&highlight_call_id=one');
+  page.nodes(() => false);
+  page.requests[0].resolve(trajectory());
+  await new Promise((resolve) => setImmediate(resolve));
+  page.nodes(() => false);
+  assert.equal(page.detail().props.round.key, 1);
+  assert.deepEqual([...page.detail().props.expandedSections], ['3-toolcalls']);
+  assert.equal(page.requests.length, 1);
+});
+
 test('URL navigation still selects an embedded child after a successful import', () => {
   const doc = trajectory('imported');
   doc.subagent_trajectories = [trajectory('child')];
