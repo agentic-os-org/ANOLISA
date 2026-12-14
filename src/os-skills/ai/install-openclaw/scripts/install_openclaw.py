@@ -187,6 +187,17 @@ def ordered_unique(items):
     return result
 
 
+def extra_skill_dirs(config: dict) -> list:
+    skills = config.get("skills")
+    load = skills.get("load") if isinstance(skills, dict) else None
+    directories = load.get("extraDirs") if isinstance(load, dict) else None
+    if isinstance(directories, list) and all(
+        isinstance(directory, str) for directory in directories
+    ):
+        return directories
+    return []
+
+
 def find_dropped_provider_model_refs(existing, config, merged):
     """Return agent model refs whose provider definition this run dropped.
 
@@ -744,6 +755,15 @@ def apply_config(config, config_path, *, dry_run=False):
 
     merged = deep_merge(existing, config)
     merged = merge_plugin_allow(existing, merged)
+
+    previous_dirs = extra_skill_dirs(existing)
+    added_dirs = extra_skill_dirs(config)
+    if previous_dirs and added_dirs:
+        directories = list(previous_dirs)
+        for directory in added_dirs:
+            if directory not in directories:
+                directories.append(directory)
+        merged["skills"]["load"]["extraDirs"] = directories
 
     config_path.parent.mkdir(parents=True, exist_ok=True)
     if raw_existing is not None:
@@ -1715,7 +1735,12 @@ def parse_args():
         choices=["none", "token", "keep"],
         help="Use none for local single-machine setup; use keep to preserve existing gateway.auth.",
     )
-    parser.add_argument("--skills-extra-dir", action="append", default=[])
+    parser.add_argument(
+        "--skills-extra-dir",
+        action="append",
+        default=[],
+        help="Append a directory to the configured skill directories (repeatable).",
+    )
 
     parser.add_argument("--skip-install-openclaw", action="store_true")
     parser.add_argument("--force-install-openclaw", action="store_true")
