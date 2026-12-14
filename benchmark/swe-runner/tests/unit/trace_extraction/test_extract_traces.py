@@ -935,3 +935,24 @@ class TestTraceAnalysis:
         assert detail_dir.exists()
         assert not stale_file.exists()
         assert (detail_dir / "astropy__astropy-1.csv").exists()
+
+
+def test_detail_csvs_keep_colliding_instance_names(tmp_path):
+    root = tmp_path / "traces"
+    cases = ["case a", "case+a", "case_a", "case_a-2", "CASE@A"]
+    for case in cases:
+        directory = root / case
+        directory.mkdir(parents=True)
+        (directory / "trace1.json").write_text(json.dumps({"session_id": case}))
+
+    for _ in range(2):
+        details, _summary = write_trace_analysis_csvs(root, tmp_path / "reports")
+        exported = {}
+        for path in details.glob("*.csv"):
+            with path.open(encoding="utf-8", newline="") as stream:
+                [row] = csv.DictReader(stream)
+            exported[path.name] = row["用例ID"]
+        assert sorted(exported.values()) == sorted(cases)
+        assert len({name.casefold() for name in exported}) == len(cases)
+        assert exported["case_a.csv"] == "case_a"
+        assert exported["case_a-2.csv"] == "case_a-2"
