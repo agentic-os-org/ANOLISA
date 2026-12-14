@@ -602,11 +602,13 @@ def build_chart(
             source_times, source_values = zip(*points)
             fit = slope_per_hour(source_times, source_values)
             if fit is not None:
-                first_time, start_value = points[0]
-                last_time = points[-1][0]
+                # The least-squares line passes through the sample centroid.
+                first_time, last_time = source_times[0], source_times[-1]
+                mean_time = sum(source_times) / len(points)
+                mean_value = sum(source_values) / len(points)
                 start_x, end_x = x_of(first_time), x_of(last_time)
-                start_y = y_of(start_value)
-                end_y = y_of(start_value + fit * (last_time - first_time) / 3600.0)
+                start_y = y_of(mean_value + fit * (first_time - mean_time) / 3600.0)
+                end_y = y_of(mean_value + fit * (last_time - mean_time) / 3600.0)
                 parts.append(
                     f'<line class="trend" x1="{start_x:.1f}" y1="{start_y:.1f}" '
                     f'x2="{end_x:.1f}" y2="{end_y:.1f}"/>'
