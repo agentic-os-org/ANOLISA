@@ -112,6 +112,7 @@ def test_evaluate_help():
     assert result.exit_code == 0
     assert "predictions" in result.output
     assert "multilingual" in result.output
+    assert "Hugging Face dataset ID" in result.output
     assert "--namespace" in result.output
 
 
