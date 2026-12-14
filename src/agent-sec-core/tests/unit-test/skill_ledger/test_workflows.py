@@ -41,6 +41,7 @@ from agent_sec_cli.skill_ledger.core.file_hasher import (
     diff_file_hashes,
 )
 from agent_sec_cli.skill_ledger.errors import (
+    FindingsFileError,
     KeyNotFoundError,
     SignatureInvalidError,
     SkillLedgerError,
@@ -1124,6 +1125,105 @@ class TestCertifyWorkflow(SkillDirTestCase):
 
         self.assertEqual(self._read_manifest(), tampered)
         self.assertFalse(os.path.exists(self._manifest_path("v000002")))
+
+    def test_tampered_recovery_does_not_resurrect_revoked_always_allow(self):
+        """Tampered recovery must not resurrect an older always_allow decision."""
+        findings_path = self._write_findings(
+            [{"rule": "r1", "level": "deny", "message": "risk"}]
+        )
+        certify(self.skill_dir, self.backend, findings_path=findings_path)
+        decide_skill(self.skill_dir, self.backend, action="always_allow")
+
+        self._write_file("run.sh", "#!/bin/bash\necho v2\n")
+        v2 = certify(self.skill_dir, self.backend, findings_path=findings_path)
+        self.assertEqual(v2["versionId"], "v000002")
+        self.assertEqual(
+            self._read_manifest()["userDecision"]["action"], "always_allow"
+        )
+
+        decide_skill(self.skill_dir, self.backend, action="block")
+        tampered = self._read_manifest("v000002")
+        tampered["scanStatus"] = "pass"
+        self._write_manifest(tampered, "v000002")
+        self._write_manifest(tampered)
+
+        recovered = certify(self.skill_dir, self.backend, findings_path=findings_path)
+        latest = self._read_manifest()
+
+        self.assertEqual(recovered["versionId"], "v000003")
+        self.assertEqual(recovered["auditEvents"][0]["fromStatus"], "tampered")
+        self.assertEqual(latest["previousVersionId"], "v000001")
+        self.assertIsNone(latest["userDecision"])
+
+    def test_deleted_version_replay_does_not_resurrect_revoked_always_allow(self):
+        """Deleting a revoking version and replaying v1 cannot restore always_allow."""
+        findings_path = self._write_findings(
+            [{"rule": "r1", "level": "deny", "message": "risk"}]
+        )
+        certify(self.skill_dir, self.backend, findings_path=findings_path)
+        decide_skill(self.skill_dir, self.backend, action="always_allow")
+        v1_data = self._read_manifest("v000001")
+
+        self._write_file("run.sh", "#!/bin/bash\necho v2\n")
+        certify(self.skill_dir, self.backend, findings_path=findings_path)
+        clear_decision(self.skill_dir, self.backend)
+
+        os.remove(self._manifest_path("v000002"))
+        self._write_manifest(v1_data)
+
+        recovered = certify(self.skill_dir, self.backend, findings_path=findings_path)
+        latest = self._read_manifest()
+
+        self.assertEqual(recovered["versionId"], "v000003")
+        self.assertEqual(latest["previousVersionId"], "v000001")
+        self.assertIsNone(latest["userDecision"])
+
+    def test_signing_or_save_failure_leaves_no_orphan_snapshot(self):
+        """Failed signing or persistence must not strand orphan snapshots."""
+        findings_path = self._write_findings(
+            [{"rule": "r1", "level": "pass", "message": "clean"}]
+        )
+        with patch.object(
+            self.backend,
+            "sign",
+            side_effect=RuntimeError("signing key unavailable"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "signing key unavailable"):
+                certify(self.skill_dir, self.backend, findings_path=findings_path)
+
+        v1_snapshot = Path(
+            self.skill_dir, ".skill-meta", "versions", "v000001.snapshot"
+        )
+        self.assertFalse(v1_snapshot.exists())
+        self.assertEqual(check(self.skill_dir, self.backend)["status"], "none")
+
+        certify(self.skill_dir, self.backend, findings_path=findings_path)
+        self._write_file("run.sh", "#!/bin/bash\necho v2\n")
+        with patch(
+            "agent_sec_cli.skill_ledger.core.certifier.save_manifest",
+            side_effect=OSError("disk full"),
+        ):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                certify(self.skill_dir, self.backend, findings_path=findings_path)
+
+        v2_snapshot = Path(
+            self.skill_dir, ".skill-meta", "versions", "v000002.snapshot"
+        )
+        self.assertFalse(v2_snapshot.exists())
+        self.assertTrue(
+            audit(self.skill_dir, self.backend, verify_snapshots=True)["valid"]
+        )
+
+    def test_failed_certify_does_not_remember_skill_dir(self):
+        """A failed certify call must not persist the skill dir into config."""
+        missing_findings = os.path.join(self.tmpdir, "does-not-exist.json")
+        with patch(
+            "agent_sec_cli.skill_ledger.core.certifier._remember_skill_dir_best_effort"
+        ) as remember_mock:
+            with self.assertRaises(FindingsFileError):
+                certify(self.skill_dir, self.backend, findings_path=missing_findings)
+
+        remember_mock.assert_not_called()
 
     def test_decide_rejects_invalid_latest_snapshot(self):
         """A decision cannot re-sign a manifest with an invalid snapshot."""
