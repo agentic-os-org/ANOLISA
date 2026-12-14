@@ -846,14 +846,14 @@ pub async fn unregister_missing_workspace(
     state: &Arc<DaemonState>,
     workspace: &str,
 ) -> anyhow::Result<Response> {
-    let _init_guard = state.init_lock.lock().await;
+    let init_guard = state.init_lock.clone().lock_owned().await;
     let Some(ws_lock) = state.resolve_workspace(workspace).await else {
         return Ok(error_resp(
             ErrorCode::WorkspaceNotFound,
             format!("workspace not found: {}", workspace),
         ));
     };
-    let Some((ws_id, _mutation_guard)) = state.lock_workspace_mutation_if_current(&ws_lock).await
+    let Some((ws_id, mutation_guard)) = state.lock_workspace_mutation_if_current(&ws_lock).await
     else {
         return Ok(error_resp(
             ErrorCode::WorkspaceNotFound,
@@ -875,6 +875,26 @@ pub async fn unregister_missing_workspace(
             ))
         }
     }
+    // Once we start moving the index, cancellation must not separate it from
+    // the manifest commit or rollback. Otherwise the final flush can recreate
+    // an active index without the archived policy. Keep both locks with the
+    // operation, even if the connection awaiting it is aborted.
+    let daemon = Arc::clone(state);
+    let commit = state.pending_writes.track(async move {
+        let _locks = (init_guard, mutation_guard);
+        finish_unregister(&daemon, ws_id, original, subvol).await
+    });
+    tokio::spawn(commit)
+        .await
+        .context("unregister task failed")?
+}
+
+async fn finish_unregister(
+    state: &DaemonState,
+    ws_id: String,
+    original: std::path::PathBuf,
+    subvol: std::path::PathBuf,
+) -> anyhow::Result<Response> {
     let index_dir = state.index_dir(&ws_id);
     // Preserve snapshot metadata outside the active index namespace.
     let retained_index = index_dir.with_file_name(format!("{}.unregistered", ws_id));

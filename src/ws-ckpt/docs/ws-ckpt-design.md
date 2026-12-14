@@ -634,10 +634,16 @@ pub struct DaemonState {
 6. `save_manifest`：持久化初始状态（bootstrap 可能改了 backend 选择）
 7. `util::ensure_symlinks`：重启后修复工作区 symlink
 8. `seccomp::apply_seccomp_filter`
-9. `scheduler::start_scheduler` 启动后台任务
-10. 注册 SIGTERM / SIGINT 处理器；SIGHUP 改成 no-op（reload 走 IPC）
+9. 注册 SIGTERM / SIGINT 处理器，SIGHUP 保持 no-op（reload 走 IPC）
+10. `scheduler::start_scheduler` 启动后台任务并返回停止令牌
 11. spawn `listener::run_listener` 进入 accept 循环
-12. 等待 shutdown 信号 → cancel token → drain listener → flush 所有 index.json → save final state.json → 删 lockfile
+12. 收到退出信号后取消并等待 listener。listener 意外退出也会执行以下收尾步骤。
+13. 通知调度器停止，等待连接处理任务和调度任务结束。已开始的自动清理会完成本轮操作。
+14. 等待这些任务提交到阻塞线程池的索引、清单和策略写入完成。即使连接处理任务已经被取消，
+    仍需等待它提交的写入，以免旧索引覆盖最终状态。策略更新和重置会持有工作区变更锁和策略锁，
+    直到内存同步完成，避免排队的自动清理沿用旧策略。已进入索引归档阶段的注销操作会持有
+    初始化锁和工作区变更锁，直到清单提交或索引回滚完成，避免最终写盘把索引和策略分开。
+15. 写入各工作区的 `index.json`，保存最终的 `state.json`，再释放并删除 lockfile。
 
 ---
 

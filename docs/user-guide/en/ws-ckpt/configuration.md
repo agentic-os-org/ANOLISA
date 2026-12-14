@@ -116,6 +116,10 @@ removing the manifest starts a fresh selection and is not a recovery procedure.
 
 Configuration has two layers: **global** (`/etc/ws-ckpt/config.toml`, daemon-wide defaults) and **local** (per-workspace `policy.toml` overrides). Running `ws-ckpt config` without a scope prints a read-only overview; `-g` views/edits the global config; `-w` can only override `auto_cleanup` and `auto_cleanup_keep` — the remaining fields (interval / image / health check) are daemon-wide and can only be set via `-g`; `-w <workspace> --reset` removes the workspace override and falls back to the global config.
 
+During an orderly shutdown, the daemon finishes any workspace policy update
+or reset that has started writing to disk. If the client loses the reply,
+check the workspace policy after restart before retrying.
+
 Setting `ws-ckpt config -g --health-check-interval 0` disables periodic health
 diagnostics. The daemon still refreshes the advisory cache at the default
 300-second interval and after workspace or global configuration changes. CLI
