@@ -416,7 +416,18 @@ def crawl_all_docs(reference_dir):
         
         # 保存文件
         output_path = reference_dir / f"{filename}.md"
-        save_markdown_file(data, output_path)
+        try:
+            save_markdown_file(data, output_path)
+        except OSError as exc:
+            reason = f"Cannot save {output_path.name}: {exc.strerror or type(exc).__name__}"
+            print(reason, file=sys.stderr)
+            results.append({
+                'filename': filename,
+                'url': url,
+                'status': 'failed',
+                'error': reason,
+            })
+            continue
         
         print(f"  ✓ 已保存: {output_path}")
         print(f"  ✓ 内容长度: {len(data['content'])} 字符")
