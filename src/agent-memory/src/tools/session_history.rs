@@ -141,7 +141,7 @@ pub fn memory_timeline(svc: &MemoryService, session_id: &str, limit: usize) -> R
     let mut reader = BufReader::new(File::open(&log_path)?);
     let mut line = String::new();
     let mut entries = VecDeque::new();
-    let mut total = 0;
+    let mut total: u64 = 0;
 
     // Count every valid line, but retain only the tail in file order.
     while reader.read_line(&mut line)? != 0 {
