@@ -350,6 +350,17 @@ def test_apply_capacity_rejected_metrics_clamps_aggregate(
     assert report["admitted_completeness"] == expected_completeness
 
 
+@pytest.mark.parametrize("status", ["capacity_rejected", "rejected:capacity_rejected"])
+def test_capacity_rejection_conflicts_with_completion(status: str) -> None:
+    ids = {"bench-1"}
+    observations = [("complete", 20), (status, None)]
+    report = validate_results.make_report(ids, ids, {"bench-1": observations}, 20)
+    assert report["conflicts"] == 1
+    assert report["rejected"] == 0
+    assert report["admitted_sent"] == 1
+    assert not validate_results._validation_passed(report, 1.0)
+
+
 def test_validation_rejects_conflicting_capture_evidence() -> None:
     report = validate_results.make_report(
         {"bench-1"},
