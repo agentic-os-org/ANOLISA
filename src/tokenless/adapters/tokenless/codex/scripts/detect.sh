@@ -8,6 +8,29 @@
 
 set -euo pipefail
 
+# Escape the bytes that jq quotes while leaving UTF-8 path text intact.
+# Shell arguments cannot contain NUL.
+escape_json_string() {
+    local LC_ALL=C
+    local value="$1" escaped="" byte encoded i
+    for ((i = 0; i < ${#value}; i++)); do
+        byte="${value:i:1}"
+        case "$byte" in
+            '"') encoded='\"' ;;
+            \\) encoded='\\' ;;
+            $'\b') encoded='\b' ;;
+            $'\f') encoded='\f' ;;
+            $'\n') encoded='\n' ;;
+            $'\r') encoded='\r' ;;
+            $'\t') encoded='\t' ;;
+            [[:cntrl:]]) printf -v encoded '\\u%04x' "'$byte" ;;
+            *) encoded="$byte" ;;
+        esac
+        escaped+="$encoded"
+    done
+    printf '%s' "$escaped"
+}
+
 TOKENLESS_BIN=""
 
 # Search PATH first
@@ -64,11 +87,6 @@ if command -v jq &>/dev/null; then
   jq -n --arg ver "$VERSION_CLEAN" --arg p "$TOKENLESS_BIN" \
     '{installed: true, version: $ver, path: $p}'
 else
-  cat <<EOF
-{
-  "installed": true,
-  "version": "$VERSION_CLEAN",
-  "path": "$TOKENLESS_BIN"
-}
-EOF
+  printf '{\n  "installed": true,\n  "version": "%s",\n  "path": "%s"\n}\n' \
+    "$(escape_json_string "$VERSION_CLEAN")" "$(escape_json_string "$TOKENLESS_BIN")"
 fi
