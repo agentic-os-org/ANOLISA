@@ -222,7 +222,7 @@ Do NOT include any other text or explanation. Only output the JSON."""
 
 
 def resolve_task_id(trace_filename: str) -> str:
-    base = trace_filename.replace(".jsonl", "")
+    base = trace_filename.removesuffix(".jsonl")
     parts = base.rsplit("_", 1)
     return parts[0] if len(parts) == 2 else base
 
@@ -274,7 +274,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         scores = grading.get("scores", {}) if grading else {}
         passed = grading.get("passed", False) if grading else False
         task_score = grading.get("task_score", 0) if grading else 0
-        trial_id = trace_filename.replace(".jsonl", "").rsplit("_", 1)[-1]
+        trial_id = trace_filename.removesuffix(".jsonl").rsplit("_", 1)[-1]
 
         report = {
             "trace_file": trace_filename,

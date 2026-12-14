@@ -150,7 +150,7 @@ def resolve_task_id(trace_filename: str) -> str:
 
     E.g. 'C01zh_mortgage_prepay_49bda690.jsonl' -> 'C01zh_mortgage_prepay'
     """
-    base = trace_filename.replace(".jsonl", "")
+    base = trace_filename.removesuffix(".jsonl")
     parts = base.rsplit("_", 1)
     return parts[0] if len(parts) == 2 else base
 
@@ -320,7 +320,7 @@ def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | N
     scores = grading.get("scores", {}) if grading else {}
     passed = grading.get("passed", False) if grading else False
     task_score = grading.get("task_score", 0) if grading else 0
-    trial_id = trace_filename.replace(".jsonl", "").rsplit("_", 1)[-1]
+    trial_id = trace_filename.removesuffix(".jsonl").rsplit("_", 1)[-1]
 
     report = {
         "trace_file": trace_filename,
@@ -429,7 +429,7 @@ def main():
         else:
             error_count += 1
 
-        out_name = trace_filename.replace(".jsonl", ".json")
+        out_name = Path(trace_filename).with_suffix(".json").name
         out_path = os.path.join(output_dir, out_name)
         with open(out_path, "w") as f:
             json.dump(report, f, indent=2, ensure_ascii=False)
