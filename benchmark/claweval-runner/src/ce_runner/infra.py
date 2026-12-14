@@ -430,17 +430,19 @@ def cleanup_session(session_file: str, session_id: str = ""):
         except Exception:
             pass
 
-    # 2. Remove /tmp files keyed by session_id
-    if session_id:
-        for pattern in [
-            f"openclaw_agent_result_{session_id}*.json",
-            f"openclaw_agent_{session_id}*.err",
-        ]:
-            try:
-                for f in Path("/tmp").glob(pattern):
-                    f.unlink(missing_ok=True)
-            except Exception:
-                pass
+    # A run's PID can prefix another PID. Only remove the exact initial
+    # and continuation filenames written by agent.py.
+    if session_id and Path(session_id).name == session_id:
+        temp_dir = Path("/tmp")
+        for suffix in ("", "_cont"):
+            for filename in (
+                f"openclaw_agent_result_{session_id}{suffix}.json",
+                f"openclaw_agent_{session_id}{suffix}.err",
+            ):
+                try:
+                    (temp_dir / filename).unlink(missing_ok=True)
+                except OSError as exc:
+                    log(f"[cleanup] failed to remove {filename}: {exc}")
 
 
 def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = False,

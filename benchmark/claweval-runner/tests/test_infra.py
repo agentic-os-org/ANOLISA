@@ -69,6 +69,57 @@ class TestMockServices:
 class TestSessionCleanup:
     """Test session cleanup logic."""
 
+    @pytest.fixture
+    def agent_tmp(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        from ce_runner import infra
+
+        def local_path(name: str) -> Path:
+            return tmp_path if name == "/tmp" else Path(name)
+
+        monkeypatch.setattr(infra, "Path", local_path)
+        return tmp_path
+
+    def test_cleanup_keeps_results_for_another_pid(self, agent_tmp: Path) -> None:
+        from ce_runner.infra import cleanup_session
+
+        session_id = "claweval-T001-1700000000-123"
+
+        def artifacts(sid: str) -> list[Path]:
+            return [
+                agent_tmp / f"openclaw_agent_result_{sid}.json",
+                agent_tmp / f"openclaw_agent_{sid}.err",
+                agent_tmp / f"openclaw_agent_result_{sid}_cont.json",
+                agent_tmp / f"openclaw_agent_{sid}_cont.err",
+            ]
+
+        own = artifacts(session_id)
+        other = artifacts(session_id + "4")
+        for path in own + other:
+            path.write_text(path.name, encoding="utf-8")
+
+        cleanup_session("", session_id)
+
+        assert all(not path.exists() for path in own)
+        for path in other:
+            assert path.read_text(encoding="utf-8") == path.name
+
+    def test_cleanup_continues_after_one_file_fails(
+        self, agent_tmp: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from ce_runner.infra import cleanup_session
+
+        blocked = agent_tmp / "openclaw_agent_result_trial.json"
+        blocked.mkdir()
+        remaining = agent_tmp / "openclaw_agent_result_trial_cont.json"
+        remaining.touch()
+
+        cleanup_session("", "trial")
+        cleanup_session("", "trial")
+
+        assert blocked.is_dir()
+        assert not remaining.exists()
+        assert blocked.name in capsys.readouterr().out
+
     def test_cleanup_session_file(self, tmp_path):
         """Cleanup removes session file."""
         from ce_runner.infra import cleanup_session
