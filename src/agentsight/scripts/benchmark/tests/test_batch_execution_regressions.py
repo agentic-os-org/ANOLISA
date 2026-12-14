@@ -167,6 +167,7 @@ class BatchExecutionTests(unittest.TestCase):
             ],
             env={
                 **os.environ,
+                "PYTHONIOENCODING": "utf-8",
                 "TMPDIR": str(self.root),
                 "TEMP": str(self.root),
                 "TMP": str(self.root),
