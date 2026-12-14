@@ -7696,6 +7696,8 @@
           "argv": [
             "{python}",
             "tests/test_codex_short_config.py",
+            "--bin",
+            "{bin}",
             "--aw",
             "{bin}/aw",
             "--codex",
