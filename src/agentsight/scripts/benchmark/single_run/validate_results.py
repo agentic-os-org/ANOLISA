@@ -249,7 +249,7 @@ def _coerce_optional_status(status: Any) -> int | None:
         return None
 
 
-def load_expected(path: Path) -> tuple[set[str], set[str]]:
+def load_expected(path: Path, prefix: str = "") -> tuple[set[str], set[str]]:
     """Return request IDs from legacy k6 output containing per-request tags."""
     expected: set[str] = set()
     successful: set[str] = set()
@@ -267,6 +267,8 @@ def load_expected(path: Path) -> tuple[set[str], set[str]]:
         if not request_id:
             continue
         request_id = str(request_id)
+        if prefix and not request_id.startswith(prefix):
+            continue
         expected.add(request_id)
         metric = item.get("metric")
         value = data.get("value")
@@ -775,7 +777,7 @@ def wait_for_streaming_report(
             expected, successful = (
                 load_request_log(request_log, prefix)
                 if request_log is not None
-                else load_expected(load_results)
+                else load_expected(load_results, prefix)
             )
             report = make_report(expected, successful, captured, expected_total_tokens)
             report["validation_mode"] = "streaming_incremental"
@@ -866,7 +868,7 @@ def main() -> int:
         expected, successful = (
             load_request_log(args.request_log, args.prefix)
             if args.request_log is not None
-            else load_expected(args.load_results)
+            else load_expected(args.load_results, args.prefix)
         )
         report = wait_for_report(
             args.db,
