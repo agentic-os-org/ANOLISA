@@ -731,7 +731,7 @@ fn retry_rejects_planned_or_uncertain_execution() {
 
     let mut cancelled_uncertain = before_uncertain_retry.clone();
     let uncertain_run_id = cancelled_uncertain.active_run_id().unwrap().clone();
-    assert!(!cancelled_uncertain.active_run_can_be_cancelled(&uncertain_run_id));
+    assert!(cancelled_uncertain.active_run_can_be_cancelled(&uncertain_run_id));
     cancelled_uncertain
         .apply(&envelope(
             &task_id,
@@ -743,9 +743,8 @@ fn retry_rejects_planned_or_uncertain_execution() {
             },
         ))
         .unwrap();
-    let before_uncertain_cancel = cancelled_uncertain.clone();
-    assert!(matches!(
-        cancelled_uncertain.apply(&envelope(
+    cancelled_uncertain
+        .apply(&envelope(
             &task_id,
             &actor_id,
             7,
@@ -753,10 +752,79 @@ fn retry_rejects_planned_or_uncertain_execution() {
                 run_id: uncertain_run_id,
                 stage: CancellationStage::Execution,
             },
-        )),
-        Err(AggregateError::InvalidTransition { .. })
-    ));
-    assert_eq!(cancelled_uncertain, before_uncertain_cancel);
+        ))
+        .unwrap();
+    assert_eq!(cancelled_uncertain.state(), TaskState::Suspended);
+    cancelled_uncertain
+        .apply(&envelope(&task_id, &actor_id, 8, TaskEvent::TaskCancelled))
+        .unwrap();
+    assert_eq!(cancelled_uncertain.state(), TaskState::Cancelled);
+}
+
+#[test]
+fn cancelled_then_retryable_failed_run_is_re_cancellable() {
+    let task_id = TaskId::new();
+    let actor_id = ActorId::new();
+    let run_id = RunId::new();
+    let mut aggregate = running(&task_id, &actor_id, &run_id);
+    aggregate
+        .apply(&envelope(
+            &task_id,
+            &actor_id,
+            4,
+            TaskEvent::CancellationRequested {
+                run_id: run_id.clone(),
+                cause: CancelReason::UserRequested,
+            },
+        ))
+        .unwrap();
+    aggregate
+        .apply(&envelope(
+            &task_id,
+            &actor_id,
+            5,
+            TaskEvent::RunFailed {
+                run_id: run_id.clone(),
+                error: ContractError::new(
+                    "retryable_runtime_failure",
+                    ErrorCategory::RuntimeUnavailable,
+                    true,
+                    "Runtime is temporarily unavailable",
+                )
+                .unwrap(),
+            },
+        ))
+        .unwrap();
+    assert_eq!(aggregate.state(), TaskState::Suspended);
+    assert!(aggregate.cancellation_requested());
+    assert!(aggregate.active_run_can_be_cancelled(&run_id));
+
+    aggregate
+        .apply(&envelope(
+            &task_id,
+            &actor_id,
+            6,
+            TaskEvent::CancellationRequested {
+                run_id: run_id.clone(),
+                cause: CancelReason::UserRequested,
+            },
+        ))
+        .unwrap();
+    aggregate
+        .apply(&envelope(
+            &task_id,
+            &actor_id,
+            7,
+            TaskEvent::RunCancelled {
+                run_id: run_id.clone(),
+                stage: CancellationStage::Runtime,
+            },
+        ))
+        .unwrap();
+    aggregate
+        .apply(&envelope(&task_id, &actor_id, 8, TaskEvent::TaskCancelled))
+        .unwrap();
+    assert_eq!(aggregate.state(), TaskState::Cancelled);
 }
 
 #[test]
