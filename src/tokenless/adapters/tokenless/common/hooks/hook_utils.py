@@ -477,6 +477,9 @@ def unwrap_string_json(raw: str) -> str | None:
 
 def is_skill_file(text: str) -> bool:
     """Detect YAML frontmatter markdown (skill files) that must not be compressed."""
+    # A UTF-8 BOM is transparent to readers but sits before the opening
+    # delimiter in the raw string, hiding the frontmatter from this gate.
+    text = text.lstrip("\ufeff")
     if not text.startswith("---"):
         return False
     lines = text.split("\n", 20)
