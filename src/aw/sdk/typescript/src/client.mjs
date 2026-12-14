@@ -110,6 +110,7 @@ export class Instance {
             key,
             target: o.target,
             capabilities: o.capabilities,
+            ...(o.toolSources && { tool_sources: o.toolSources }),
             ...(o.profileDigests && { profile_digests: o.profileDigests }),
             cwd: this.cwd,
             environment: this.environment,
@@ -333,6 +334,14 @@ export class Instance {
   }
 }
 
+function rejectedBeforeOpen(error) {
+  return error instanceof AwError && [
+    "sdk_input_invalid",
+    "sdk_tool_source_mismatch",
+    "sdk_tool_unassigned",
+  ].includes(error.code);
+}
+
 export class Task {
   constructor(instance, connection, signal, cwd, environment) {
     this.instance = instance;
@@ -402,6 +411,14 @@ export class Task {
       instance_id: binding.instance_id,
     });
     if (!routes && !this.fallback) throw new AwError("scope_policy_unavailable");
+    if (this.instance.options.toolSources) {
+      const owners = routes?.tool_owners;
+      if (!owners || !routes.hooks.every(({ event }) =>
+        !["tool.before", "tool.after"].includes(event) ||
+        ["native", "js"].includes(owners[event])))
+        throw new AwError("sdk_tool_source_incomplete");
+      Object.freeze(owners);
+    }
     if (routes) this.routes = routes;
     // Updates can change routes between tasks. Confirm the current snapshot.
     if (!this.fallback) {
@@ -433,7 +450,7 @@ export class Task {
     try {
       return await this.invokeStep(hook, payload, signal);
     } catch (error) {
-      await this.abortEvent(hook, payload);
+      if (!rejectedBeforeOpen(error)) await this.abortEvent(hook, payload);
       throw error;
     }
   }
@@ -441,10 +458,8 @@ export class Task {
     try {
       await this.closeEvent(hook, payload);
     } catch (error) {
-      // Normalization rejected this payload before the Service could open an event.
-      if (error instanceof AwError && error.code === "sdk_input_invalid") return;
       // Uncertain cleanup affects only the Task that owns the event.
-      this.connectionError = error;
+      if (!rejectedBeforeOpen(error)) this.connectionError = error;
     }
   }
   /** Drain an interrupted event independently of the caller's aborted signal. */
@@ -468,7 +483,7 @@ export class Task {
       );
     } catch (error) {
       if (error.code === "stale_service") this.instance.lost(this.connection, error);
-      else if (error.code !== "sdk_input_invalid") this.connectionError = error;
+      else if (!rejectedBeforeOpen(error)) this.connectionError = error;
       throw error;
     }
   }
@@ -538,7 +553,7 @@ export class Task {
     try {
       return await this.invokeStepRaw(hook, payload, signal, checkSnapshot);
     } catch (error) {
-      await this.abortEvent(hook, payload);
+      if (!rejectedBeforeOpen(error)) await this.abortEvent(hook, payload);
       throw error;
     }
   }
@@ -550,6 +565,9 @@ export class Task {
       throw new AwError("semantic_profile_required");
     if (!Object.hasOwn(this.instance.options.capabilities.events, event))
       throw new AwError("semantic_event_unavailable");
+    const owners = this.routes.tool_owners;
+    if (owners && Object.hasOwn(owners, event) && payload.aw_tool_source !== owners[event])
+      throw new AwError("sdk_tool_source_mismatch");
     const native = {
       ...structuredClone(payload),
       api_version: "aw-hook-source/v1",

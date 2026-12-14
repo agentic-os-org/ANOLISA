@@ -22,7 +22,7 @@ import {
 } from "./source-mutation.mjs";
 import { AwError } from "./transport.mjs";
 
-import { SOURCE_PROTOCOL, DEFAULT_SOURCE_EVENTS, sourceCapabilities, confirmSourceRoutes } from "./source-profile.mjs";
+import { toolSources, SOURCE_PROTOCOL, DEFAULT_SOURCE_EVENTS, sourceCapabilities, confirmSourceRoutes } from "./source-profile.mjs";
 export { SOURCE_PROTOCOL, DEFAULT_SOURCE_EVENTS, sourceCapabilities, confirmSourceRoutes } from "./source-profile.mjs";
 export { DEFAULT_MAX_STREAM_BYTES, SourceResultWithheld };
 
@@ -83,6 +83,10 @@ export class SourceSession {
 
   get signal() {
     return this._shutdown.signal;
+  }
+
+  get toolOwners() {
+    return this.task?.routes.tool_owners;
   }
 
   _observeAfter() {
@@ -237,7 +241,7 @@ export class SourceSession {
     return this._toolGate("permission.request", name, input, options);
   }
 
-  async _toolGate(event, name, input, { callId, sessionId = this.sessionId, signal, rawInputJson, verifyNative, stringBinding = false } = {}) {
+  async _toolGate(event, name, input, { callId, sessionId = this.sessionId, signal, toolSource, rawInputJson, verifyNative, stringBinding = false } = {}) {
     validateIdentity(sessionId);
     this._requireOpen();
     signal?.throwIfAborted();
@@ -255,6 +259,7 @@ export class SourceSession {
             call_id: resolvedCall,
             name: toolName,
             input: snapshot,
+            ...(toolSource !== undefined && { aw_tool_source: toolSource }),
             ...(rawInputJson === undefined ? {} : { raw_input_json: rawInputJson }),
           },
           combined,
@@ -288,7 +293,7 @@ export class SourceSession {
     };
   }
 
-  async afterTool(name, input, result, { callId, sessionId = this.sessionId, signal } = {}) {
+  async afterTool(name, input, result, { callId, sessionId = this.sessionId, signal, toolSource } = {}) {
     try {
       this._requireOpen();
       validateIdentity(sessionId);
@@ -296,7 +301,7 @@ export class SourceSession {
         return { decision: "continue", coverage: "not_configured" };
       await this.prepare(signal);
       return await this._runAdmittedCall(() =>
-        this._afterAdmittedTool(name, input, result, { callId, sessionId, signal }),
+        this._afterAdmittedTool(name, input, result, { callId, sessionId, signal, toolSource }),
       );
     } catch (error) {
       throw toolExecuted(error);
@@ -307,7 +312,7 @@ export class SourceSession {
     name,
     input,
     result,
-    { callId, sessionId = this.sessionId, signal, normalized = false },
+    { callId, sessionId = this.sessionId, signal, normalized = false, toolSource },
   ) {
     try {
       if (this._taskClosed) throw new AwError("source_session_closed");
@@ -326,6 +331,7 @@ export class SourceSession {
           call_id: resolvedCall,
           name: toolName,
           input: snapshot,
+          ...(toolSource !== undefined && { aw_tool_source: toolSource }),
           result: normalized ? result : normalizeJson(result),
         },
         signal,
@@ -403,6 +409,10 @@ export class SourceSession {
   }
 
   wrapTool(fn, options = {}) {
+    // The automatic wrapper cannot carry a native call across both phases.
+    // Reject it before an after-only policy could let the tool run untracked.
+    if (this._source.instance.options.toolSources)
+      throw new AwError("sdk_tool_sources_unsupported");
     return buildToolWrapper(
       this,
       fn,
@@ -566,6 +576,7 @@ export class LanguageSource {
     availability = "required",
     onApprovalRequested,
     reloadable = false,
+    nativeToolHooks,
     events = onApprovalRequested ? [...DEFAULT_SOURCE_EVENTS, "permission.request"] : DEFAULT_SOURCE_EVENTS,
     replaceInput = false,
     replaceResult = false,
@@ -576,6 +587,8 @@ export class LanguageSource {
     timeoutMs,
     reconnectMs,
   }) {
+    if (nativeToolHooks !== undefined && (reloadable || availability !== "required"))
+      throw new AwError("sdk_tool_sources_unsupported");
     const capabilities = sourceCapabilities(events, {
       onApprovalRequested,
       replaceInput,
@@ -583,6 +596,7 @@ export class LanguageSource {
       withholdResult,
     });
     const instance = new Instance({
+      ...(nativeToolHooks !== undefined && { toolSources: toolSources(capabilities, nativeToolHooks) }),
       reloadable,
       onApprovalRequested,
       endpoint,
@@ -622,7 +636,8 @@ export class LanguageSource {
   async withSession(options, callback) {
     const session = this.session(options);
     try {
-      if (this.instance.options.reloadable) await session.prepare();
+      if (this.instance.options.reloadable || this.instance.options.toolSources)
+        await session.prepare();
       return await callback(session);
     } finally {
       await session.close();
