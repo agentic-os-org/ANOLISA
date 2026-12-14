@@ -23,7 +23,7 @@ use parking_lot::Mutex;
 use skillfs_fuse::security::{
     ActivationReloadController, ActiveSkillResolver, ActiveTarget, CapturedNotify,
     InMemoryProtocolEventWriter, NotifyChangeEvent, NotifyClient, NotifyController, NotifyError,
-    NotifyEventKind, UnixSocketNotifyClient,
+    NotifyEventKind, NotifyMetricsSnapshot, UnixSocketNotifyClient, WatcherRegistrar,
 };
 
 const ACK: &[u8] = br#"{"ok":true,"data":{"schemaVersion":2,"accepted":true}}"#;
@@ -555,6 +555,245 @@ fn a_new_skill_becomes_visible_without_any_extra_filesystem_event() {
         other => panic!("skill must become visible after the retried reconcile, got {other:?}"),
     }
     ctrl.shutdown();
+}
+
+/// Client that acknowledges immediately without writing activation yet, so
+/// the worker thread enters `poll_reload_skill` and waits for the test to
+/// materialize `activation.json`.
+struct AckBeforeActivationClient {
+    attempts: AtomicU64,
+}
+
+impl AckBeforeActivationClient {
+    fn new() -> Self {
+        Self {
+            attempts: AtomicU64::new(0),
+        }
+    }
+
+    fn attempts(&self) -> u64 {
+        self.attempts.load(Ordering::Acquire)
+    }
+}
+
+impl NotifyClient for AckBeforeActivationClient {
+    fn send(&self, _event: &NotifyChangeEvent) -> Result<(), NotifyError> {
+        self.attempts.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+}
+
+/// Client that returns a permanent post-delivery rejection so the worker
+/// still runs the activation reload poll and registers with the watcher.
+struct RejectingNotifyClient {
+    attempts: AtomicU64,
+}
+
+impl RejectingNotifyClient {
+    fn new() -> Self {
+        Self {
+            attempts: AtomicU64::new(0),
+        }
+    }
+
+    fn attempts(&self) -> u64 {
+        self.attempts.load(Ordering::Acquire)
+    }
+}
+
+impl NotifyClient for RejectingNotifyClient {
+    fn send(&self, _event: &NotifyChangeEvent) -> Result<(), NotifyError> {
+        self.attempts.fetch_add(1, Ordering::Release);
+        Err(NotifyError::Rejected {
+            body: r#"{"ok":false,"error":{"code":"denied"}}"#.to_string(),
+        })
+    }
+}
+
+struct RecordingWatcherRegistrar {
+    registered: Mutex<Vec<String>>,
+}
+
+impl RecordingWatcherRegistrar {
+    fn new() -> Self {
+        Self {
+            registered: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn skills(&self) -> Vec<String> {
+        self.registered.lock().clone()
+    }
+}
+
+impl WatcherRegistrar for RecordingWatcherRegistrar {
+    fn register(&self, skill_name: &str) {
+        self.registered.lock().push(skill_name.to_string());
+    }
+}
+
+/// `metrics().succeeded` must not advance while `poll_reload_skill` is still
+/// running. Once `succeeded == 1` is observed, the resolver mapping and the
+/// `reload` protocol event must already be visible with no extra waiting.
+#[test]
+fn succeeded_waits_for_activation_reload_and_protocol_event() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_skill(dir.path(), "alpha");
+
+    let resolver = Arc::new(ActiveSkillResolver::new(dir.path()));
+    let reload = Arc::new(ActivationReloadController::new(
+        dir.path(),
+        resolver.clone(),
+        Duration::from_millis(10),
+        Duration::from_secs(2),
+    ));
+    let writer = Arc::new(InMemoryProtocolEventWriter::new());
+    let client = Arc::new(AckBeforeActivationClient::new());
+    let ctrl = NotifyController::new_with_reload(
+        client.clone(),
+        dir.path().to_path_buf(),
+        dir.path().to_path_buf(),
+        Duration::from_millis(20),
+        500,
+        writer.clone(),
+        reload,
+    );
+
+    ctrl.enqueue_startup_reconcile(&["alpha".to_string()]);
+
+    // Wait until the mock daemon has ACKed, then pause briefly inside the
+    // reload poll window while activation.json is still absent.
+    assert!(
+        wait_for(Duration::from_secs(5), || client.attempts() == 1),
+        "worker must deliver the reconcile to the client"
+    );
+    std::thread::sleep(Duration::from_millis(40));
+
+    let mid_poll = ctrl.metrics();
+    assert_eq!(mid_poll.attempted, 1);
+    assert_eq!(
+        mid_poll.succeeded, 0,
+        "succeeded must stay 0 while poll_reload_skill is still in flight"
+    );
+    assert_eq!(mid_poll.failed, 0);
+
+    // Materialize activation.json; once succeeded advances to 1, both the
+    // published resolver target and the reload protocol event must already
+    // be visible without any additional polling.
+    write_activation_fresh(dir.path(), "alpha");
+    assert!(
+        wait_for(Duration::from_secs(5), || ctrl.metrics().succeeded == 1),
+        "succeeded must advance once activation reload completes"
+    );
+
+    match resolver.get("alpha") {
+        Some(ActiveTarget::Snapshot { version, .. }) => {
+            assert_eq!(version, "v000001.snapshot");
+        }
+        other => panic!("resolver must already expose snapshot once succeeded == 1, got {other:?}"),
+    }
+    assert!(
+        writer
+            .events()
+            .iter()
+            .any(|event| event.event_kind == "reload"
+                && event.reload_outcome.as_deref() == Some("activation_updated")),
+        "reload protocol event must already be emitted once succeeded == 1, got {:?}",
+        writer.events()
+    );
+    assert_eq!(
+        ctrl.metrics(),
+        NotifyMetricsSnapshot {
+            attempted: 1,
+            succeeded: 1,
+            failed: 0,
+            pending: 0,
+        }
+    );
+    ctrl.shutdown();
+}
+
+/// `metrics().failed` must stay 0 until post-delivery reload polling and any
+/// retryable reconcile requeue have completed.
+#[test]
+fn failed_waits_for_post_delivery_reload_poll_and_reconcile_requeue() {
+    // Subcase A: post-delivery permanent rejection still polls for reload.
+    let dir = tempfile::tempdir().unwrap();
+    seed_skill(dir.path(), "alpha");
+
+    let resolver = Arc::new(ActiveSkillResolver::new(dir.path()));
+    let reload = Arc::new(ActivationReloadController::new(
+        dir.path(),
+        resolver,
+        Duration::from_millis(10),
+        Duration::from_millis(120),
+    ));
+    let writer = Arc::new(InMemoryProtocolEventWriter::new());
+    let watcher = Arc::new(RecordingWatcherRegistrar::new());
+    let client = Arc::new(RejectingNotifyClient::new());
+    let ctrl = NotifyController::new_with_reload(
+        client.clone(),
+        dir.path().to_path_buf(),
+        dir.path().to_path_buf(),
+        Duration::from_millis(20),
+        500,
+        writer.clone(),
+        reload,
+    );
+    ctrl.set_watcher_registrar(watcher.clone());
+
+    ctrl.enqueue_startup_reconcile(&["alpha".to_string()]);
+    assert!(
+        wait_for(Duration::from_secs(5), || client.attempts() == 1),
+        "worker must attempt the reconcile"
+    );
+    std::thread::sleep(Duration::from_millis(25));
+
+    let mid_poll = ctrl.metrics();
+    assert_eq!(mid_poll.attempted, 1);
+    assert_eq!(
+        mid_poll.failed, 0,
+        "failed must stay 0 while post-delivery poll_reload_skill is still in flight"
+    );
+
+    assert!(
+        wait_for(Duration::from_secs(5), || ctrl.metrics().failed == 1),
+        "failed must advance once post-delivery reload poll completes"
+    );
+    assert!(
+        writer
+            .events()
+            .iter()
+            .any(|event| event.event_kind == "reload"
+                && event.reload_outcome.as_deref() == Some("activation_timeout")),
+        "reload protocol event must already be emitted once failed == 1, got {:?}",
+        writer.events()
+    );
+    assert!(
+        watcher.skills().iter().any(|skill| skill == "alpha"),
+        "watcher registration must already be visible once failed == 1"
+    );
+    ctrl.shutdown();
+
+    // Subcase B: transient reconcile failure must already be requeued in
+    // `pending` the moment `failed == 1` becomes visible.
+    let retry_dir = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let absent_sock = retry_dir.path().join("absent.sock");
+    let retry_ctrl = reconcile_controller(&absent_sock, root.path());
+    retry_ctrl.enqueue_startup_reconcile(&["alpha".to_string()]);
+
+    assert!(
+        wait_for(Duration::from_secs(5), || retry_ctrl.metrics().failed == 1),
+        "first transient attempt must record a failure"
+    );
+    let snap = retry_ctrl.metrics();
+    assert_eq!(snap.failed, 1);
+    assert_eq!(
+        snap.pending, 1,
+        "transiently failed reconcile must already be requeued in pending when failed == 1, got {snap:?}"
+    );
+    retry_ctrl.shutdown();
 }
 
 /// A skill that already has valid activation keeps serving that activation
