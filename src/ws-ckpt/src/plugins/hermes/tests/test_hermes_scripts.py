@@ -1093,6 +1093,137 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
                     {"plugins": {"keep-plugin": 1}},
                 )
 
+    def test_mixed_ordinary_and_complex_block_scalars_scope_fallback_locally(self):
+        no_yaml_dir = self.root / "no-pyyaml-mixed-bs"
+        no_yaml_dir.mkdir()
+        (no_yaml_dir / "yaml.py").write_text(
+            'raise ImportError("PyYAML disabled for stdlib-only test")\n',
+            encoding="utf-8",
+        )
+        no_yaml_env = {"PYTHONPATH": str(no_yaml_dir)}
+
+        # Safe mixed-scalar configs: literal '*shared' / '&foo' lives ONLY in an
+        # ordinary block scalar while an unrelated complex block scalar appears
+        # elsewhere in the file. Must clean cleanly both with and without PyYAML.
+        safe_cases = [
+            (
+                "ordinary_note_before_seq_values",
+                "plugins:\n"
+                "  ws-ckpt: &shared {}\n"
+                "  other-plugin:\n"
+                "    note: |\n"
+                "      *shared\n"
+                "    values:\n"
+                "      - |\n"
+                "        ordinary\n",
+                {
+                    "plugins": {
+                        "other-plugin": {
+                            "note": "*shared\n",
+                            "values": ["ordinary\n"],
+                        }
+                    }
+                },
+            ),
+            (
+                "seq_values_before_ordinary_note",
+                "plugins:\n"
+                "  ws-ckpt: &shared {}\n"
+                "  other-plugin:\n"
+                "    values:\n"
+                "      - |\n"
+                "        ordinary\n"
+                "    note: |\n"
+                "      *shared\n",
+                {
+                    "plugins": {
+                        "other-plugin": {
+                            "values": ["ordinary\n"],
+                            "note": "*shared\n",
+                        }
+                    }
+                },
+            ),
+            (
+                "ws_ckpt_ordinary_fake_anchor_mixed_with_seq_scalar",
+                "base: &foo\n"
+                "  x: 1\n"
+                "plugins:\n"
+                "  ws-ckpt:\n"
+                "    script: |\n"
+                "      &foo\n"
+                "    values:\n"
+                "      - |\n"
+                "        ordinary\n"
+                "  other-plugin: *foo\n",
+                {"base": {"x": 1}, "plugins": {"other-plugin": {"x": 1}}},
+            ),
+        ]
+
+        for label, extra_env in [("with_pyyaml", None), ("without_pyyaml", no_yaml_env)]:
+            for name, content, expected in safe_cases:
+                with self.subTest(env=label, case=name):
+                    self.config.write_text(content, encoding="utf-8")
+                    self.run_uninstall(extra_env=extra_env, expect_rc=0)
+                    self.assertEqual(
+                        yaml.safe_load(self.config.read_text(encoding="utf-8")),
+                        expected,
+                    )
+
+        # Unsafe mixed-scalar configs (without PyYAML): the ambiguous/complex
+        # scalar itself either contains '*shared' or is followed by a real
+        # sibling '*shared' alias. Must refuse and preserve config, plugin, skill.
+        skill = self.home / "skills/ws-ckpt"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").touch()
+        plugin_target = self.root / "plugin-payload-mixed"
+        plugin_target.mkdir()
+        plugin_link = self.home / "plugins/ws-ckpt"
+        plugin_link.parent.mkdir(parents=True)
+        plugin_link.symlink_to(plugin_target, target_is_directory=True)
+
+        unsafe_cases = [
+            (
+                "ambiguous_scalar_itself_mentions_alias",
+                "plugins:\n"
+                "  ws-ckpt: &shared {}\n"
+                "  other-plugin:\n"
+                "    note: |\n"
+                "      ordinary\n"
+                "    values:\n"
+                "      - |2\n"
+                "        *shared\n",
+            ),
+            (
+                "ordinary_fake_alias_plus_real_sibling_alias_after_seq_scalar",
+                "plugins:\n"
+                "  ws-ckpt: &shared {}\n"
+                "  other-plugin:\n"
+                "    note: |\n"
+                "      *shared\n"
+                "    values:\n"
+                "      - note: |\n"
+                "          ordinary\n"
+                "        copy: *shared\n",
+            ),
+        ]
+
+        for name, original in unsafe_cases:
+            with self.subTest(env="without_pyyaml", case=name):
+                before_parsed = yaml.safe_load(original)
+                self.config.write_bytes(original.encode("utf-8"))
+                res = self.run_uninstall(extra_env=no_yaml_env, expect_rc=None)
+                self.assertNotEqual(res.returncode, 0, f"{name}: expected non-zero exit")
+                self.assertIn("shared", res.stderr)
+                self.assertIn("Recovery:", res.stderr)
+                self.assertEqual(self.config.read_bytes(), original.encode("utf-8"))
+                self.assertEqual(
+                    yaml.safe_load(self.config.read_text(encoding="utf-8")),
+                    before_parsed,
+                )
+                self.assertTrue(plugin_link.is_symlink())
+                self.assertTrue((skill / "SKILL.md").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
