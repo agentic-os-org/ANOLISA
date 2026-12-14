@@ -17,17 +17,86 @@ SCRIPT = (
 
 
 class TransportValidationTests(unittest.TestCase):
+    @staticmethod
+    def run_cli(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env={**os.environ, "PYTHONUTF8": "1"},
+            check=False,
+        )
+
     def run_check(self, servers):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
             path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
-            return subprocess.run(
-                [sys.executable, str(SCRIPT), "--check", str(path)],
-                capture_output=True,
-                text=True,
+            return self.run_cli("--check", str(path))
+
+    def test_merge_rejects_the_whole_batch_with_check_diagnostics(self) -> None:
+        servers = {
+            "extra": {"command": "local"},
+            "demo": {"command": " "},
+            "remote": {"httpUrl": 42},
+            "empty": {"url": None},
+            "missing": {"args": []},
+            "multiple": {"command": "local", "url": "https://example.com/sse"},
+            "invalid": [],
+        }
+        expected = self.run_check(servers)
+        self.assertEqual(expected.returncode, 1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            original = b'{"theme":"day","mcpServers":{"demo":{"command":"working"}}}\n'
+            path.write_bytes(original)
+            result = self.run_cli(
+                json.dumps({"mcpServers": servers}), "--merge", str(path)
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr, expected.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_invalid_merge_precedes_directory_creation_and_backup(self) -> None:
+        payload = '{"mcpServers":{"demo":{"url":""}}}'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "nested" / "settings.json"
+            result = self.run_cli(payload, "--merge", str(path))
+            self.assertEqual(result.returncode, 1)
+            self.assertFalse(path.parent.exists())
+
+            path.parent.mkdir()
+            path.write_bytes(b"{")
+            backup = path.with_suffix(".json.bak")
+            backup.write_bytes(b"previous")
+            result = self.run_cli(payload, "--merge", str(path))
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("ERROR: [demo] url", result.stderr)
+            self.assertNotIn("WARNING:", result.stderr)
+            self.assertEqual(path.read_bytes(), b"{")
+            self.assertEqual(backup.read_bytes(), b"previous")
+
+    def test_merge_only_checks_incoming_servers(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_text(
+                '{"theme":"day","mcpServers":{"legacy":{},"demo":{"command":null}}}',
                 encoding="utf-8",
-                env={**os.environ, "PYTHONUTF8": "1"},
-                check=False,
+            )
+            servers = {
+                "demo": {"command": "local"},
+                "remote": {"httpUrl": "https://example.com/mcp"},
+                "events": {"url": "https://example.com/sse"},
+            }
+            result = self.run_cli(
+                json.dumps({"mcpServers": servers}), "--merge", str(path)
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                json.loads(path.read_text(encoding="utf-8")),
+                {"theme": "day", "mcpServers": {"legacy": {}, **servers}},
             )
 
     def test_invalid_transport_values_fail(self):

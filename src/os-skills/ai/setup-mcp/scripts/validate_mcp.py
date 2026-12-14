@@ -77,6 +77,9 @@ def merge(json_str, config_path):
     if not servers:
         print("ERROR: No mcpServers found in input", file=sys.stderr)
         sys.exit(1)
+    # Reject the entire update before touching the settings or their backup.
+    if not _check_servers(servers, warn_unsupported=False):
+        sys.exit(1)
 
     # Read existing config
     existing = {}
@@ -220,6 +223,13 @@ def check(config_path):
         print(f"No mcpServers in {config_path}")
         return
 
+    ok = _check_servers(servers, warn_unsupported=True)
+    if ok:
+        print(f"OK: {len(servers)} server(s) in {config_path}")
+    sys.exit(0 if ok else 1)
+
+
+def _check_servers(servers: dict, *, warn_unsupported: bool) -> bool:
     ok = True
     for name, cfg in servers.items():
         if not isinstance(cfg, dict):
@@ -246,14 +256,14 @@ def check(config_path):
                 )
                 ok = False
 
-        # No forbidden fields
-        bad = FORBIDDEN_FIELDS & cfg.keys()
-        if bad:
-            print(f"WARNING: [{name}] has unsupported fields: {bad}", file=sys.stderr)
+        if warn_unsupported:
+            bad = FORBIDDEN_FIELDS & cfg.keys()
+            if bad:
+                print(
+                    f"WARNING: [{name}] has unsupported fields: {bad}", file=sys.stderr
+                )
 
-    if ok:
-        print(f"OK: {len(servers)} server(s) in {config_path}")
-    sys.exit(0 if ok else 1)
+    return ok
 
 
 def main():
