@@ -3,8 +3,11 @@
 mod command;
 mod credential;
 mod drift;
-pub(crate) use command::propose_shell_policy;
+mod hook;
 mod render;
+mod session;
+
+pub(crate) use command::propose_shell_policy;
 
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -50,6 +53,10 @@ pub(crate) enum IntentCommand {
     ProposeCommand(command::ProposeCommand),
     /// Checks whether a proposed tool action serves a user-confirmed task.
     Drift(drift::Drift),
+    /// Shows recent background drift results for the authenticated user.
+    Observations(drift::Observations),
+    #[command(hide = true)]
+    DriftHook(hook::DriftHook),
     /// Generates validated Cedar locally from explicit rules; no daemon, model or network.
     Init(Init),
 }
@@ -164,6 +171,9 @@ pub enum IntentFailure {
     /// An intent drift request failed local input decoding.
     #[error("invalid intent drift input: {0}")]
     DriftInput(&'static str),
+    /// The local session task could not be read or atomically updated.
+    #[error("intent session state: {0}")]
+    Session(&'static str),
     /// Local daemon transport failed; no local fallback is enabled.
     #[error("intent daemon transport failed; no candidate or local fallback")]
     Transport,
@@ -213,6 +223,8 @@ impl IntentCommand {
             Self::Propose(options) => options.run(socket, timeout, &interrupted),
             Self::ProposeCommand(options) => options.run(socket, timeout, &interrupted),
             Self::Drift(options) => options.run(socket, timeout, &interrupted),
+            Self::Observations(options) => options.run(socket, timeout, &interrupted),
+            Self::DriftHook(options) => options.run(socket, timeout, &interrupted),
             // Init is a pure local computation, so it needs neither the socket nor an
             // interruptible wait.
             Self::Init(options) => options.run(),

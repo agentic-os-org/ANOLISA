@@ -18,6 +18,7 @@ CANONICAL_CAPABILITIES = (
     "skill-ledger",
     "observability",
     "sandbox",
+    "intent-drift",
 )
 
 AGENTS = ("qoder", "qwen", "codex", "cosh", "openclaw", "hermes")
@@ -360,6 +361,20 @@ AGENT_SPECS: dict[str, dict[str, CapabilitySpec]] = {
         include_prompt_mode=False,
     ),
 }
+AGENT_SPECS["cosh"]["intent-drift"] = CapabilitySpec(
+    ("UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop"),
+    (
+        EnvSpec(
+            "ASC_INTENT_DRIFT_MODE",
+            "-",
+            frozenset({"observe", "block"}),
+            value_kind="exact",
+        ),
+        EnvSpec("ASC_INTENT_DRIFT_AUDIT", False, bool_style="exact_one"),
+        EnvSpec("ASC_INTENT_DRIFT_INCLUDE_CONTENT", False, bool_style="exact_one"),
+    ),
+    default_mode="-",
+)
 AGENT_SPECS["cosh"]["sandbox"] = CapabilitySpec(
     ("PreToolUse:run_shell_command|shell", "PostToolUse:run_shell_command|shell"),
     (
@@ -448,6 +463,7 @@ AGENT_SPECS["cosh"]["prompt-scan"] = CapabilitySpec(
 )
 
 STATIC_DEFAULT_TIMEOUTS = {
+    ("cosh", "intent-drift"): "5",
     ("cosh", "sandbox"): "55",
     ("qwen", "skill-ledger"): "5",
     ("cosh", "code-scan"): "10",
@@ -610,10 +626,10 @@ def _resolve_env(
             effective = _resolve_identifier(spec, raw, default, known, diagnostics)
         elif spec.value_kind == "literal":
             effective = raw if raw is not None else spec.default
-        elif raw is None:
+        elif raw is None or (spec.value_kind == "exact" and not raw):
             effective = spec.default
         else:
-            effective = raw.strip().lower()
+            effective = raw if spec.value_kind == "exact" else raw.strip().lower()
             effective = spec.aliases.get(effective, effective)
             if spec.valid_values is not None and effective not in spec.valid_values:
                 diagnostics.append(_fallback_diagnostic(spec))
@@ -629,6 +645,10 @@ def _resolve_env(
 def _resolve_bool(spec: EnvSpec, raw: str | None, diagnostics: list[str]) -> bool | str:
     if raw is None:
         return bool(spec.default)
+    if spec.bool_style == "exact_one":
+        if raw not in ("", "0", "1"):
+            diagnostics.append(_fallback_diagnostic(spec))
+        return raw == "1"
     normalized = raw.strip().lower()
     if spec.bool_style == "fail_closed":
         if normalized in ("1", "true"):
@@ -721,6 +741,10 @@ def _format_number(value: float) -> str:
 
 
 def _enabled_from_values(env_values: dict[str, Any]) -> bool:
+    if "ASC_INTENT_DRIFT_MODE" in env_values:
+        return env_values["ASC_INTENT_DRIFT_MODE"]["effective"] != "-" or bool(
+            env_values["ASC_INTENT_DRIFT_AUDIT"]["effective"]
+        )
     hook_enabled = env_values.get("PII_CHECKER_HOOK_ENABLED")
     legacy_enabled = env_values.get("PII_CHECKER_ENABLED")
     if hook_enabled is not None and legacy_enabled is not None:
@@ -740,6 +764,7 @@ def _mode_from_env(env_values: dict[str, Any], default: str = "observe") -> str:
     if all_shell is True:
         return "all-shell"
     for name in (
+        "ASC_INTENT_DRIFT_MODE",
         "CODE_SCANNER_MODE",
         "PROMPT_SCANNER_MODE",
         "PII_CHECKER_MODE",
