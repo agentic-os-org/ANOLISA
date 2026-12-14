@@ -119,9 +119,12 @@ def extract_tool_results(content) -> list:
             outcome = declared_tool_failure(block)
             if outcome is None and isinstance(result_content, str):
                 try:
-                    outcome = declared_tool_failure(json.loads(result_content))
-                except (json.JSONDecodeError, RecursionError):
+                    envelope = json.loads(result_content)
+                except (ValueError, RecursionError):
+                    # Decoder limits affect only the optional outcome, not the observation.
                     pass
+                else:
+                    outcome = declared_tool_failure(envelope)
             if outcome is not None:
                 result["extra"] = {"is_error": outcome}
             results.append(result)

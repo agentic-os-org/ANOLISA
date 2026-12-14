@@ -86,7 +86,7 @@ class BatchDecoderLimitCliTests(unittest.TestCase):
     def write(self, lines: list[str]) -> None:
         self.source.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    def run_export(self) -> subprocess.CompletedProcess[str]:
+    def run_export(self, *selection: str) -> subprocess.CompletedProcess[str]:
         environment = {
             key: value for key, value in os.environ.items() if key != "OPENAI_API_KEY"
         }
@@ -94,23 +94,57 @@ class BatchDecoderLimitCliTests(unittest.TestCase):
             [
                 sys.executable,
                 batch_analyze.__file__,
-                "--file",
-                str(self.source),
+                *selection,
                 "--min-steps",
                 "1",
                 "--export-atif",
                 str(self.output),
             ],
-            env={**environment, "PYTHONIOENCODING": "utf-8"},
+            env={
+                **environment,
+                "PYTHONIOENCODING": "utf-8",
+                "PYTHONINTMAXSTRDIGITS": "4300",
+            },
             capture_output=True,
             text=True,
             encoding="utf-8",
             timeout=20,
         )
 
+    def test_tool_reply_over_digit_limit_preserves_both_exports(self) -> None:
+        payload = '{"value":' + INT_LIMIT_RECORD + "}"
+        call = {"type": "tool_use", "id": "measure", "name": "count", "input": {}}
+        reply = {"type": "tool_result", "tool_use_id": "measure", "content": payload}
+        self.write(
+            [
+                json.dumps({"type": "assistant", "message": {"content": [call]}}),
+                json.dumps({"type": "user", "message": {"content": [reply]}}),
+                VALID_SECOND,
+            ]
+        )
+        # Directory scans require at least 1 KiB and visit newest files first.
+        other = self.root / "other.jsonl"
+        other.write_text(VALID_FIRST + " " * 1024 + "\n", encoding="utf-8")
+        os.utime(other, (100, 100))
+
+        result = self.run_export("--dir", str(self.root))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        records = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([row["_session_id"] for row in records], ["session", "other"])
+        first, second = [
+            json.loads(Path(row["_atif_file"]).read_text(encoding="utf-8"))
+            for row in records
+        ]
+        self.assertEqual(
+            first["steps"][0]["observation"]["results"],
+            [{"source_call_id": "measure", "content": payload[:2000]}],
+        )
+        self.assertEqual(first["steps"][1]["message"], "world")
+        self.assertEqual(second["steps"][0]["message"], "hello")
+
     def test_cli_preserves_neighboring_records_for_decoder_limits(self) -> None:
         self.write([VALID_FIRST, RECURSION_RECORD, VALID_SECOND, INT_LIMIT_RECORD])
-        result = self.run_export()
+        result = self.run_export("--file", str(self.source))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Done: 1 exported, 0 skipped, 0 failed", result.stderr)
         artifact = Path(json.loads(result.stdout)["_atif_file"])
