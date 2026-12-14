@@ -202,6 +202,8 @@ impl PostToolPipeline {
         // switched off: path-sharing off means do-not-touch, not free rein.
         let mixed_candidate = config.mixed_content_enabled
             && !is_error
+            // JSON-shaped literals and fences can be part of the program itself.
+            && detected != ContentType::SourceCode
             && !protect_search_output
             && !command_document
             && !vcs_status_candidate

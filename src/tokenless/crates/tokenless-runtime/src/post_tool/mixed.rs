@@ -310,6 +310,27 @@ fn scan_lines_prefixed(content: &str) -> impl Iterator<Item = (usize, &str)> + '
         })
 }
 
+/// Lines outside fenced samples in the bounded detection window, with
+/// leading spaces stripped. An unclosed sample owns the remaining lines.
+pub(super) fn unfenced_lines(content: &str) -> impl Iterator<Item = &str> {
+    let mut fence = None;
+    scan_lines_prefixed(content).filter_map(move |(indent, line)| {
+        if let Some((marker, length)) = fence {
+            if indent <= 3 && is_closing_fence(line, marker, length) {
+                fence = None;
+            }
+            return None;
+        }
+        if indent <= 3
+            && let Some((marker, length, _)) = opening_fence(line)
+        {
+            fence = Some((marker, length));
+            return None;
+        }
+        Some(line)
+    })
+}
+
 /// A line that opens a fence under CommonMark: at least three of one marker,
 /// indented at most three spaces (checked by the caller), with an info string
 /// free of backticks when the marker is a backtick. Returns the marker byte,

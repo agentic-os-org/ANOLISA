@@ -529,7 +529,19 @@ remainder. Regions are recognized only inside the same 64 KiB / 200-line detecti
 window the other domains use; a region opening past it is preserved verbatim. Regions
 run only when the output is neither from Grep nor a recognized shell `grep`/`rg`
 command and the host can replace output with text. Search output stays excluded even
-when search path sharing is disabled. The whole candidate still passes the pipeline's
+when search path sharing is disabled.
+
+Mixed compression skips output classified as `source_code`. A Python list
+can look like a JSON region, but converting it to TOON would break the script.
+Within the first 64 KiB and 200 lines, the source detector looks for a leading
+`#!`, five declaration markers outside fenced examples, or three simple Python
+imports on the first three nonblank lines with at least one `from … import …`.
+Each import must start at column one and name a single module or member.
+An `as` alias and a trailing `#` comment are allowed.
+A Markdown report can quote code in a fence and still compress a separate data
+region. Scripts without these signals can still be classified as plain text.
+
+The whole candidate still passes the pipeline's
 character and token arbitration. A candidate with no changed region, no tentative
 Stash write, and no Stash error passes through; an unchanged candidate carrying
 tentative writes reports `no_savings` and rolls them back. Any region's Stash write

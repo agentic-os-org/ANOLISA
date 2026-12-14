@@ -133,6 +133,71 @@ fn bare_json_document_inside_prose_is_a_region() {
 }
 
 #[test]
+fn mixed_regions_inside_source_code_stay_verbatim() {
+    let body = mixed_json_region(22);
+    let report = format!("Records follow.\n{body}\nEnd of report.\n");
+    let sources = [
+        format!("#!/usr/bin/env python3\nrecords = (\n{body}\n)\n"),
+        format!(
+            "import os\nimport sys\nimport json\nimport csv\nimport re\n\
+             text = '''\n```json\n{body}\n```\n'''\n"
+        ),
+        format!("from typing import Any\nfrom pathlib import Path\nimport json\n{body}\n"),
+        format!("import json as js\nfrom os import path\nimport sys\nrecords = (\n{body}\n)\n"),
+        format!(
+            "from pathlib import Path as P\nimport re\nimport json  # data\n\
+             records = \"\"\"\n{body}\n\"\"\"\n"
+        ),
+    ];
+    for toon in [false, true] {
+        let mut config = mixed_config();
+        config.allow_toon = toon;
+        config.min_toon_chars = 0;
+        for origin in [ContentOrigin::CommandOutput, ContentOrigin::FileRead] {
+            let run = |text: &str| {
+                let mut req = request(text);
+                req.content_origin = origin;
+                // Match a host that cannot retrieve an earlier result.
+                req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+                PostToolPipeline::run(&req, &config, None)
+            };
+            let expected = if toon {
+                AppliedOperation::Toon
+            } else {
+                AppliedOperation::JsonCleanup
+            };
+            let control = run(&report).response;
+            assert_eq!(control.disposition, Disposition::Applied);
+            assert_eq!(control.applied_operations, [expected]);
+
+            for source in &sources {
+                assert_eq!(detect(source), ContentType::SourceCode);
+                assert!(mixed::has_recognizable_regions(source));
+                let result = run(source);
+                assert_eq!(result.response.disposition, Disposition::Passthrough);
+                assert_eq!(result.response.content_type, Some(ContentType::SourceCode));
+                assert_eq!(&result.response.output, source);
+                assert!(result.response.applied_operations.is_empty());
+                assert!(result.candidate.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_report_preserves_a_fenced_program_and_compresses_separate_data() {
+    let example =
+        "# Notes\n\n```python\nimport os\nimport sys\nimport csv\nimport json\nimport re\n```\n\n";
+    let data = mixed_json_region(22);
+    let report = format!("{example}Inventory:\n```json\n{data}\n```\n");
+    let result = PostToolPipeline::run(&request(&report), &mixed_config(), None).response;
+    assert_eq!(result.content_type, Some(ContentType::PlainText));
+    assert_eq!(result.disposition, Disposition::Applied);
+    assert_eq!(result.applied_operations, [AppliedOperation::JsonCleanup]);
+    assert!(result.output.starts_with(example));
+}
+
+#[test]
 fn json_and_tabular_regions_coexist_in_one_result() {
     let body = mixed_json_region(30);
     let table = mixed_tabular_region(40);
