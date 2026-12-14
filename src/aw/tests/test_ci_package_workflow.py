@@ -13,6 +13,18 @@ from test_ci_checks import AW, GateFixture
 
 
 class PackageSelectionTests(GateFixture):
+    def test_native_checkout_includes_provider_manifests_and_sdk_header(self) -> None:
+        workflow = (AW.parents[1] / ".github/workflows/aw-integration.yml").read_text()
+        native = workflow.split("\n  native:\n", 1)[1].split("\n  resident-image:\n", 1)[0]
+        checkout = native.split("sparse-checkout: |\n", 1)[1].split("\n      - ", 1)[0]
+        paths = {Path(line.strip()) for line in checkout.splitlines() if line.strip()}
+        for name in (
+            "providers/agent-sec-core/capabilities.json",
+            "providers/agent-sec-core/include/tid_session_abi.h",
+            "providers/tokenless/capabilities.json",
+        ):
+            self.assertTrue(paths.intersection(Path(name).parents), name)
+
     def test_delivery_uses_maintainer_make_targets(self) -> None:
         workflow = (AW.parents[1] / ".github/workflows/aw-integration.yml").read_text()
         step = workflow.split(
