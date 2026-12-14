@@ -1303,6 +1303,163 @@ fn foreground_passthrough_cancels_waiting_prompt_restore() {
 }
 
 #[test]
+fn unwrapped_candidate_erase_keeps_the_backspace_path() {
+    let mut parser = parser_for_test("candidate-unwrapped-erase");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    let mut echoed = 5usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+    prompt_presentation.set_terminal_columns(40);
+
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateClearLine)
+        .expect("queue candidate clear");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("clear unwrapped candidate");
+
+    assert_eq!(
+        output,
+        b"\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x1b[K"
+    );
+    assert_eq!(echoed, 0);
+}
+
+#[test]
+fn unknown_terminal_width_never_clears_rows_above_the_cursor() {
+    let mut parser = parser_for_test("candidate-unknown-width-erase");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    let mut echoed = 46usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateClearLine)
+        .expect("queue candidate clear");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("clear candidate with unknown width");
+
+    assert!(!output.windows(3).any(|window| window == b"\x1b[A"));
+    assert_eq!(echoed, 0);
+}
+
+#[test]
+fn wrapped_candidate_erase_clears_the_rows_above_the_cursor() {
+    let mut parser = parser_for_test("candidate-wrapped-erase");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    // With no captured prompt, only an echo wider than the terminal proves
+    // that it wrapped. The whole-row clear cannot restore that unknown prompt.
+    let mut echoed = 46usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+    prompt_presentation.set_terminal_columns(40);
+
+    assert!(parser.last_prompt_display().is_empty());
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateClearLine)
+        .expect("queue candidate clear");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("clear wrapped candidate");
+
+    assert_eq!(output, b"\r\x1b[2K\x1b[A\r\x1b[2K");
+    assert_eq!(echoed, 0);
+}
+
+#[test]
+fn uncaptured_prompt_width_never_guesses_extra_rows() {
+    let mut parser = parser_for_test("candidate-uncaptured-prompt-erase");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    // A 35-column echo may or may not wrap depending on the unknown prompt.
+    let mut echoed = 35usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+    prompt_presentation.set_terminal_columns(40);
+
+    assert!(parser.last_prompt_display().is_empty());
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateClearLine)
+        .expect("queue candidate clear");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("clear candidate with uncaptured prompt");
+
+    assert!(!output.windows(3).any(|window| window == b"\x1b[A"));
+    assert_eq!(echoed, 0);
+}
+
+#[test]
+fn captured_prompt_width_counts_toward_the_wrapped_echo_rows() {
+    let mut parser = parser_for_test("candidate-captured-prompt-erase");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    let mut echoed = 35usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+    prompt_presentation.set_terminal_columns(40);
+
+    feed_shell_ready(&mut parser);
+    parser.feed(b"prompt-10>").expect("feed PS1 paint");
+    assert_eq!(parser.last_prompt_display(), b"prompt-10>");
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateClearLine)
+        .expect("queue candidate clear");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("clear candidate with captured prompt");
+
+    assert_eq!(
+        output
+            .windows(3)
+            .filter(|window| *window == b"\x1b[A")
+            .count(),
+        1
+    );
+    assert!(output.windows(10).any(|window| window == b"prompt-10>"));
+    assert_eq!(echoed, 0);
+}
+
+#[test]
 fn prompt_fragment_after_restore_keeps_ghost_last_on_screen() {
     for (stale_replay, pending) in [(false, true), (true, true), (true, false)] {
         for ghost in [None, Some("objdump")] {
