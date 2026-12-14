@@ -7,7 +7,6 @@ set -euo pipefail
 
 AGENT="${ANOLISA_TARGET:-openclaw}"
 COMPONENT="${ANOLISA_COMPONENT:-tokenless}"
-OPENCLAW_BIN="${OPENCLAW_BIN:-}"
 OPENCLAW_HOME="${OPENCLAW_HOME:-$HOME/.openclaw}"
 OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR:-$OPENCLAW_HOME}"
 OPENCLAW_STATE_DIR="${OPENCLAW_STATE_DIR%/}"
@@ -15,49 +14,83 @@ OPENCLAW_HOME="${OPENCLAW_HOME%/}"
 DRY_RUN="${ANOLISA_DRY_RUN:-0}"
 export PATH="$HOME/.local/bin:${OPENCLAW_STATE_DIR%/}/bin:/usr/local/bin:$PATH"
 
-if [ -z "$OPENCLAW_BIN" ]; then
-    OPENCLAW_BIN="$(command -v openclaw 2>/dev/null || true)"
-fi
+OPENCLAW_BIN_SPEC="${OPENCLAW_BIN:-openclaw}"
+OPENCLAW_BIN="$(command -v "$OPENCLAW_BIN_SPEC" 2>/dev/null || true)"
+OPENCLAW_CFG="${OPENCLAW_CONFIG_PATH:-$OPENCLAW_STATE_DIR/openclaw.json}"
 
 echo "[${COMPONENT}] Removing ${AGENT} plugin..."
 
-if [ "$DRY_RUN" = "1" ]; then
-    if [ -n "$OPENCLAW_BIN" ]; then
+if [ -n "$OPENCLAW_BIN" ]; then
+    if [ "$DRY_RUN" = "1" ]; then
         echo "DRY-RUN: env -u OPENCLAW_HOME OPENCLAW_STATE_DIR=$OPENCLAW_STATE_DIR $OPENCLAW_BIN plugins uninstall tokenless --force"
     else
-        echo "DRY-RUN: openclaw CLI not found; remove plugin files manually"
+        # A refusal and an already absent plugin can both return nonzero.
+        env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$OPENCLAW_STATE_DIR" "$OPENCLAW_BIN" plugins uninstall tokenless --force || true
     fi
-    echo "DRY-RUN: rm -rf ${OPENCLAW_STATE_DIR%/}/plugins/tokenless"
-    echo "DRY-RUN: rm -rf ${OPENCLAW_STATE_DIR%/}/extensions/tokenless"
+fi
+
+# Preview the same evidence as a real no-CLI run without failing the preview.
+incomplete=0
+preserve() {
+    incomplete=1
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "DRY-RUN: Preserve $1"
+    else
+        echo "[${COMPONENT}] ERROR: $1" >&2
+    fi
+}
+
+# A directory name alone cannot establish ownership of a local plugin.
+for leftover in "$OPENCLAW_STATE_DIR/plugins/tokenless" "$OPENCLAW_STATE_DIR/extensions/tokenless"; do
+    if [ -e "$leftover" ] || [ -L "$leftover" ]; then
+        if [ -z "$OPENCLAW_BIN" ]; then
+            preserve "$leftover (OpenClaw CLI unavailable, OPENCLAW_BIN=$OPENCLAW_BIN_SPEC)."
+        elif [ "$DRY_RUN" = "1" ]; then
+            echo "DRY-RUN: If $leftover remains after 'plugins uninstall', stop and keep the adapter and receipt."
+        else
+            preserve "$leftover is still there after 'plugins uninstall'."
+        fi
+    fi
+done
+
+if [ -n "$OPENCLAW_BIN" ] && [ "$DRY_RUN" = "1" ]; then
     exit 0
 fi
 
 if [ -z "$OPENCLAW_BIN" ]; then
-    echo "[${COMPONENT}] openclaw CLI not found — removing plugin files manually."
-    rm -rf "${OPENCLAW_STATE_DIR%/}/plugins/tokenless" 2>/dev/null || true
-    rm -rf "${OPENCLAW_STATE_DIR%/}/extensions/tokenless" 2>/dev/null || true
-    echo "[${COMPONENT}] Plugin files removed. Manually clean up openclaw.json if needed."
-    exit 0
+    # Users can remove plugin files without clearing the registration. Only
+    # grep status 1 means no match. A failed read must keep the retry receipt.
+    if [ -e "$OPENCLAW_CFG" ] || [ -L "$OPENCLAW_CFG" ]; then
+        status=2
+        if [ -f "$OPENCLAW_CFG" ]; then
+            status=0
+            LC_ALL=C grep -Eq '(^|[^[:alnum:]_-])tokenless([^[:alnum:]_-]|$)' -- "$OPENCLAW_CFG" || status=$?
+        fi
+        if [ "$status" != 1 ]; then
+            reason=""
+            if [ "$status" = 0 ]; then
+                reason=" A standalone 'tokenless' anywhere in the file, even outside the registration fields, blocks cleanup without the CLI."
+            fi
+            preserve "$OPENCLAW_CFG: registration cannot be confirmed gone (OpenClaw CLI unavailable, OPENCLAW_BIN=$OPENCLAW_BIN_SPEC).$reason"
+        fi
+    fi
+    if [ "$incomplete" = 0 ]; then
+        if [ "$DRY_RUN" = 1 ]; then
+            echo "DRY-RUN: No plugin paths and no registration found in $OPENCLAW_CFG."
+        else
+            echo "[${COMPONENT}] OpenClaw CLI unavailable (OPENCLAW_BIN=$OPENCLAW_BIN_SPEC). No plugin paths and no registration found in $OPENCLAW_CFG."
+        fi
+        exit 0
+    fi
 fi
 
-# Use openclaw CLI for proper removal (handles file cleanup + config update)
-env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$OPENCLAW_STATE_DIR" "$OPENCLAW_BIN" plugins uninstall tokenless --force || true
-
-# Verify rather than trust: the status above is swallowed because "was not
-# installed" and "refused" are indistinguishable by exit code alone, and the caller
-# deletes the adapter resources as soon as this script returns 0. The manual path
-# above removes these two directories itself, so the CLI path is held to the same
-# post-condition.
-CLI_FAILED=0
-for leftover in "${OPENCLAW_STATE_DIR%/}/plugins/tokenless" "${OPENCLAW_STATE_DIR%/}/extensions/tokenless"; do
-    if [ -e "$leftover" ] || [ -L "$leftover" ]; then
-        echo "[${COMPONENT}] ERROR: ${leftover} is still there after 'plugins uninstall'." >&2
-        CLI_FAILED=1
+if [ "$incomplete" = 1 ]; then
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "DRY-RUN: Uninstall would stop and keep the adapter and receipt."
+        exit 0
     fi
-done
-if [ "$CLI_FAILED" = "1" ]; then
-    echo "[${COMPONENT}] ${AGENT} plugin removal is incomplete; remove the paths above and run this script again." >&2
+    echo "[${COMPONENT}] Inspect and back up the profile. Restore the CLI or move aside the plugin paths and clear stale Tokenless registrations in $OPENCLAW_CFG, then retry uninstall." >&2
     exit 1
 fi
 
-echo "[${COMPONENT}] ${AGENT} plugin removed via openclaw CLI."
+echo "[${COMPONENT}] No ${AGENT} plugin files remain."

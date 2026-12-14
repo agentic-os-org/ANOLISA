@@ -141,6 +141,112 @@ class RpmSplitTests(unittest.TestCase):
         self.assertNotIn("Obsoletes:", self.source)
         self.assertRegex(self.source, r"(?m)^%define anolis_release 1$")
 
+    def test_preun_preserves_openclaw_profile_without_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            tools = home / "tools"
+            tools.mkdir()
+            (tools / "rm").symlink_to(shutil.which("rm"))
+            profile = home / ".openclaw"
+            plugin = profile / "extensions/tokenless"
+            plugin.mkdir(parents=True)
+            notes = plugin / "notes.txt"
+            notes.write_text("local edits")
+            config = profile / "openclaw.json"
+            config.write_text('{"plugins":{"entries":{"tokenless":{}}}}')
+            jq = tools / "jq"
+            jq.write_text("#!/bin/sh\necho called >&2\nexit 1\n")
+            jq.chmod(0o755)
+            removal = expand(
+                section(self.source, "%preun plugins"),
+                {"_adapterdir_tokenless": str(home / "adapters")},
+            )
+            result = subprocess.run(
+                [shutil.which("bash"), "-c", removal, "rpm-preun", "0"],
+                env={"HOME": str(home), "PATH": str(tools)},
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertTrue(notes.is_file())
+            self.assertEqual(notes.read_text(), "local edits")
+            self.assertFalse((profile / "openclaw.json.tmp").exists())
+            self.assertIn("openclaw plugins uninstall tokenless", result.stderr)
+
+    def test_preun_openclaw_config_after_cli_cleanup(self) -> None:
+        for failure in ("", "jq", "mv", "cli", "leftover"):
+            with self.subTest(
+                failure=failure
+            ), tempfile.TemporaryDirectory() as temporary:
+                home = Path(temporary)
+                profile = home / ".openclaw"
+                for kind in ("extensions", "plugins"):
+                    (profile / kind / "tokenless").mkdir(parents=True)
+                config = profile / "openclaw.json"
+                original = '{"plugins":{"allow":["tokenless","other"],"entries":{"tokenless":{}}}}'
+                config.write_text(original)
+                tools = home / "tools"
+                tools.mkdir()
+                for tool in ("env", "rm", "mktemp", "rmdir"):
+                    (tools / tool).symlink_to(shutil.which(tool))
+                if failure == "mv":
+                    (tools / "mv").symlink_to(shutil.which("false"))
+                else:
+                    (tools / "mv").symlink_to(shutil.which("mv"))
+                cli = tools / "openclaw"
+                cli.write_text(
+                    "#!/bin/sh\n"
+                    '[ "$*" = "plugins uninstall tokenless --force" ] || exit 1\n'
+                    '[ -z "${OPENCLAW_HOME+x}" ] && [ -z "${OPENCLAW_CONFIG_PATH+x}" ] || exit 2\n'
+                    '[ "$OPENCLAW_STATE_DIR" = "$HOME/.openclaw" ] || exit 3\n'
+                    '[ "$FAILURE" = leftover ] && exit 0\n'
+                    'rmdir "$OPENCLAW_STATE_DIR/plugins/tokenless" "$OPENCLAW_STATE_DIR/extensions/tokenless" || exit 4\n'
+                    '[ "$FAILURE" != cli ]\n'
+                )
+                cli.chmod(0o755)
+                jq = tools / "jq"
+                jq.write_text(
+                    "#!/bin/sh\n"
+                    'echo "$*" > "$HOME/jq-args"\n'
+                    'echo \'{"plugins":{"allow":["other"],"entries":{}}}\'\n'
+                    '[ "$FAILURE" != jq ]\n'
+                )
+                jq.chmod(0o755)
+                removal = expand(
+                    section(self.source, "%preun plugins"),
+                    {"_adapterdir_tokenless": str(home / "adapters")},
+                )
+                result = subprocess.run(
+                    [shutil.which("sh"), "-c", removal, "rpm-preun", "0"],
+                    env={
+                        "HOME": str(home),
+                        "PATH": str(tools),
+                        "OPENCLAW_HOME": str(home / "other"),
+                        "OPENCLAW_CONFIG_PATH": str(home / "other.json"),
+                        "FAILURE": failure,
+                    },
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                log = home / "jq-args"
+                if failure in ("cli", "leftover"):
+                    self.assertFalse(log.exists())
+                else:
+                    self.assertIn(".plugins.allow", log.read_text())
+                    self.assertIn(".plugins.entries", log.read_text())
+                if failure:
+                    self.assertIn("WARN", result.stderr)
+                    self.assertEqual(config.read_text(), original)
+                else:
+                    self.assertEqual(
+                        config.read_text().strip(),
+                        '{"plugins":{"allow":["other"],"entries":{}}}',
+                    )
+                self.assertFalse(list(profile.glob("openclaw.json.tmp*")))
+
     def test_scriptlets_follow_the_runtime_owner_and_skip_upgrade_cleanup(self) -> None:
         core = section(self.source, "%post core")
         plugins = section(self.source, "%post plugins")

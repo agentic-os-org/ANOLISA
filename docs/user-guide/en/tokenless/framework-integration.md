@@ -553,6 +553,21 @@ Extensions are discovered at startup. Restart Cosh-NG, run a shell-tool task, an
 
 ### OpenClaw
 
+If the OpenClaw CLI is unavailable, Tokenless checks `plugins/tokenless` and
+`extensions/tokenless` under the state directory and looks for Tokenless in
+`openclaw.json` (or `OPENCLAW_CONFIG_PATH`). If either path exists, the config
+still mentions the plugin or the file cannot be read, the standalone uninstaller
+stops with a nonzero status and keeps the adapter and install receipt for retry.
+
+Inspect and back up the profile first. Restore the CLI and retry uninstall, or
+move the remaining plugin paths aside and clear stale Tokenless registrations
+from `plugins.allow` and `plugins.entries` before retrying. Without the CLI,
+the check scans the entire file. Even a note such as `see tokenless docs`
+can stop cleanup. Restore the CLI to retry without changing unrelated settings.
+
+RPM erase warns and continues if plugin removal fails. After checking the
+affected profile, you can run `openclaw plugins uninstall tokenless` there.
+
 The install script uses OpenClaw's unsafe-install override on legacy hosts, as described above. Restart the gateway after accepting and installing the plugin. OpenClaw 2026.6.6 or later is required. Explicitly enable the Tokenless plugin so its declared tool-result middleware can replace text before the same-turn model request. Response compression and RTK rewriting default to enabled; PreTool declares `post_tool_replacement` (`full_retrievable`, `lossless_only`, or `none`) so Core can coordinate native command handling and RTK exemption, while PostTool forwards integer `exit_code` for error-log compression. Core selects eligible lossless TOON candidates. The plugin's Tool Ready option currently has no effect because the underlying check is hard-disabled.
 
 The plugin declares `tokenless_retrieve` in its manifest; the host tool policy must

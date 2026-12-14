@@ -349,21 +349,35 @@ if [ $1 -eq 0 ]; then
     fi
 
     # --- OpenClaw plugin cleanup ---
-    PLUGIN_DIR="$HOME/.openclaw/extensions/tokenless"
-    if [ -d "$PLUGIN_DIR" ]; then
-        if command -v openclaw &>/dev/null; then
-            openclaw plugins uninstall tokenless --force || true
-        else
-            rm -rf "$PLUGIN_DIR" || true
-        fi
-    fi
-    # Remove stale config entries from openclaw.json even if openclaw CLI is unavailable
-    OPENCLAW_CFG="$HOME/.openclaw/openclaw.json"
-    if [ -f "$OPENCLAW_CFG" ] && command -v jq &>/dev/null; then
-        jq '(.plugins.allow // [] | map(select(. != "tokenless"))) as $allow |
+    OPENCLAW_ROOT="$HOME/.openclaw"
+    OPENCLAW_CFG="$OPENCLAW_ROOT/openclaw.json"
+    openclaw_plugin_present() {
+        for plugin in "$OPENCLAW_ROOT/extensions/tokenless" "$OPENCLAW_ROOT/plugins/tokenless"; do
+            if [ -e "$plugin" ] || [ -L "$plugin" ]; then
+                return 0
+            fi
+        done
+        return 1
+    }
+    # Keep the registration alongside any surviving files for a later retry.
+    # Use the RPM profile only, even when the invoking shell selects another.
+    if openclaw_plugin_present && {
+        ! command -v openclaw >/dev/null 2>&1 ||
+        ! env -u OPENCLAW_HOME -u OPENCLAW_CONFIG_PATH OPENCLAW_STATE_DIR="$OPENCLAW_ROOT" \
+            openclaw plugins uninstall tokenless --force ||
+        openclaw_plugin_present
+    }; then
+        echo "WARN: Inspect and back up $OPENCLAW_ROOT before retrying: openclaw plugins uninstall tokenless" >&2
+    elif [ -f "$OPENCLAW_CFG" ] && command -v jq >/dev/null 2>&1; then
+        if ! openclaw_tmp=$(mktemp "${OPENCLAW_CFG}.tmp.XXXXXX"); then
+            echo "WARN: Cannot create a temporary file for $OPENCLAW_CFG" >&2
+        elif ! jq -e '(.plugins.allow // [] | map(select(. != "tokenless"))) as $allow |
             (.plugins.entries // {} | del(.["tokenless"])) as $entries |
             .plugins.allow = $allow | .plugins.entries = $entries' \
-            "$OPENCLAW_CFG" > "${OPENCLAW_CFG}.tmp" && mv "${OPENCLAW_CFG}.tmp" "$OPENCLAW_CFG"
+            "$OPENCLAW_CFG" > "$openclaw_tmp" || ! mv "$openclaw_tmp" "$OPENCLAW_CFG"; then
+            rm -f "$openclaw_tmp" || true
+            echo "WARN: Could not update $OPENCLAW_CFG. Check its Tokenless entries." >&2
+        fi
     fi
     # The Hermes adapter checks ownership before removing installed links.
     HERMES_SCRIPT="%{_adapterdir_tokenless}/hermes/scripts/uninstall.sh"
