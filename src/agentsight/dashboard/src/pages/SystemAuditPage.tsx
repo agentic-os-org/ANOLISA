@@ -278,27 +278,41 @@ const Pagination: React.FC<{
   total: number;
   loading: boolean;
   onChange: (offset: number) => void;
-}> = ({ offset, pageSize, total, loading, onChange }) => {
-  const page = Math.floor(offset / pageSize) + 1;
+  loadedCount?: number;
+}> = ({ offset, pageSize, total, loading, onChange, loadedCount }) => {
+  const visibleCount = loadedCount ?? Math.min(pageSize, Math.max(0, total - offset));
+  const rangeEnd = visibleCount > 0 ? Math.min(offset + visibleCount, total) : offset;
+  // `onChange` triggers a fresh single-page fetch (`limit = pageSize`), so
+  // Prev steps to the adjacent `pageSize` slice before `offset` while Next
+  // steps to the first unseen row right after the currently loaded rows.
+  const prevOffset = Math.max(0, offset - pageSize);
+  const nextOffset = offset + (visibleCount > 0 ? visibleCount : pageSize);
+  const startPage = Math.floor(offset / pageSize) + 1;
+  const endPage = rangeEnd > offset
+    ? Math.floor((rangeEnd - 1) / pageSize) + 1
+    : startPage;
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
+  const pageLabel = startPage === endPage
+    ? `${startPage}/${pageCount}`
+    : `${startPage}–${endPage}/${pageCount}`;
   const { t } = useI18n();
   return (
     <div className="flex items-center justify-between border-t border-gray-200 px-5 py-3 text-xs text-gray-500">
-      <span>{offset + 1}–{Math.min(offset + pageSize, total)} / {total}</span>
+      <span>{visibleCount > 0 ? `${offset + 1}–${rangeEnd} / ${total}` : `0 / ${total}`}</span>
       <div className="flex items-center gap-2">
         <button
           type="button"
           disabled={offset === 0 || loading}
-          onClick={() => onChange(Math.max(0, offset - pageSize))}
+          onClick={() => onChange(prevOffset)}
           className="rounded border px-2 py-1 disabled:text-gray-300"
         >
           {t('common.prev')}
         </button>
-        <span>{page}/{pageCount}</span>
+        <span>{pageLabel}</span>
         <button
           type="button"
-          disabled={offset + pageSize >= total || loading}
-          onClick={() => onChange(offset + pageSize)}
+          disabled={visibleCount === 0 || nextOffset >= total || loading}
+          onClick={() => onChange(nextOffset)}
           className="rounded border px-2 py-1 disabled:text-gray-300"
         >
           {t('common.next')}
@@ -334,31 +348,62 @@ export const SystemAuditPage: React.FC = () => {
   const [caseStatusFilter, setCaseStatusFilter] = useState<'all' | SecurityReviewStatus>('all');
   const [caseBlockedOnly, setCaseBlockedOnly] = useState(false);
   const [caseSort, setCaseSort] = useState<'time' | 'risk'>('time');
-  const [caseAgentFilter, setCaseAgentFilter] = useState<string | null>(() => searchParams.get('agent_id'));
+  const agentIdParam = searchParams.get('agent_id');
+  const caseIdParam = searchParams.get('case_id');
+  const [caseAgentFilter, setCaseAgentFilter] = useState<string | null>(() => agentIdParam);
   const [eventNextOffset, setEventNextOffset] = useState<number | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const caseRequestVersion = useRef(0);
   const reviewRequestVersion = useRef(0);
   const loadRequestVersion = useRef(0);
+  const loadMoreRequestVersion = useRef(0);
+  const loadInFlightRef = useRef(false);
+  const loadMoreInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const lastAgentIdParamRef = useRef<string | null>(agentIdParam);
+  const lastCaseIdParamRef = useRef<string | null>(null);
+  const tRef = useRef(t);
+  tRef.current = t;
+  const queryRef = useRef({
+    caseOffset,
+    sessionOffset,
+    eventOffset,
+    caseAgentFilter,
+    caseStatusFilter,
+    caseBlockedOnly,
+  });
+  queryRef.current = {
+    caseOffset,
+    sessionOffset,
+    eventOffset,
+    caseAgentFilter,
+    caseStatusFilter,
+    caseBlockedOnly,
+  };
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (): Promise<'ok' | 'error' | 'stale'> => {
     loadRequestVersion.current += 1;
     const version = loadRequestVersion.current;
+    loadMoreRequestVersion.current += 1;
+    loadInFlightRef.current = true;
+    loadMoreInFlightRef.current = false;
+    setLoadingMore(false);
     setLoading(true);
+    const query = queryRef.current;
     const results = await Promise.allSettled([
       fetchAuditSummary({ limit: 10 }),
       fetchSecurityCases({
         limit: CASE_PAGE_SIZE,
-        offset: caseOffset,
-        agent_id: caseAgentFilter ?? undefined,
-        status: caseStatusFilter !== 'all' ? caseStatusFilter : undefined,
-        blocked: caseBlockedOnly || undefined,
+        offset: query.caseOffset,
+        agent_id: query.caseAgentFilter ?? undefined,
+        status: query.caseStatusFilter !== 'all' ? query.caseStatusFilter : undefined,
+        blocked: query.caseBlockedOnly || undefined,
       }),
-      fetchAuditSessions({ limit: SESSION_PAGE_SIZE, offset: sessionOffset }),
-      fetchAuditEvents({ limit: EVENT_PAGE_SIZE, offset: eventOffset, include_details: true }),
+      fetchAuditSessions({ limit: SESSION_PAGE_SIZE, offset: query.sessionOffset }),
+      fetchAuditEvents({ limit: EVENT_PAGE_SIZE, offset: query.eventOffset, include_details: true }),
       fetchEnforcementBindings(),
     ]);
-    if (loadRequestVersion.current !== version) return;
+    if (!mountedRef.current || loadRequestVersion.current !== version) return 'stale';
     const failures = results.filter((result) => result.status === 'rejected');
     if (results[0].status === 'fulfilled') setSummary(results[0].value.data);
     if (results[1].status === 'fulfilled') {
@@ -369,13 +414,13 @@ export const SystemAuditPage: React.FC = () => {
       setCases([]);
     }
     if (results[2].status === 'fulfilled') {
-      setSessions(results[2].value.data.items);
+      setSessions(results[2].value.data.items.slice(0, SESSION_PAGE_SIZE));
       setSessionTotal(results[2].value.data.total);
     } else {
       setSessions([]);
     }
     if (results[3].status === 'fulfilled') {
-      setEvents(results[3].value.data.items);
+      setEvents(results[3].value.data.items.slice(0, EVENT_PAGE_SIZE));
       setEventTotal(results[3].value.data.total);
       setEventNextOffset(results[3].value.data.next_offset ?? null);
     } else {
@@ -385,46 +430,61 @@ export const SystemAuditPage: React.FC = () => {
     if (results[4].status === 'fulfilled') {
       setBindings(results[4].value.bindings);
     }
-    setError(failures.length ? errorText((failures[0] as PromiseRejectedResult).reason, t) : '');
+    setError(failures.length ? errorText((failures[0] as PromiseRejectedResult).reason, tRef.current) : '');
+    loadInFlightRef.current = false;
     setLoading(false);
-  }, [caseOffset, eventOffset, sessionOffset, caseAgentFilter, caseStatusFilter, caseBlockedOnly, t]);
+    return failures.length ? 'error' : 'ok';
+  }, []);
 
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, caseOffset, eventOffset, sessionOffset, caseAgentFilter, caseStatusFilter, caseBlockedOnly]);
 
-  const openCase = async (caseId: string) => {
+  const openCase = useCallback(async (
+    caseId: string,
+    options?: { preserveError?: boolean },
+  ) => {
     caseRequestVersion.current += 1;
     reviewRequestVersion.current += 1;
     const version = caseRequestVersion.current;
     setContainmentDialogOpen(false);
     setSelectedCase(null);
     setDetailLoading(true);
-    setError('');
+    if (!options?.preserveError) setError('');
     setReviewing(false);
     try {
       const response = await fetchSecurityCase(caseId);
-      if (caseRequestVersion.current !== version) return;
+      if (!mountedRef.current || caseRequestVersion.current !== version) return;
       setSelectedCase(response.data);
     } catch (nextError) {
-      if (caseRequestVersion.current === version) setError(errorText(nextError, t));
+      if (mountedRef.current && caseRequestVersion.current === version) {
+        setError(errorText(nextError, tRef.current));
+      }
     } finally {
-      if (caseRequestVersion.current === version) setDetailLoading(false);
+      if (mountedRef.current && caseRequestVersion.current === version) {
+        setDetailLoading(false);
+      }
     }
-  };
+  }, []);
 
   const refresh = async () => {
     const selectedCaseId = selectedCase?.case_id;
     const version = caseRequestVersion.current;
-    await load();
-    if (selectedCaseId && caseRequestVersion.current === version) await openCase(selectedCaseId);
+    const loadStatus = await load();
+    if (!mountedRef.current) return;
+    if (selectedCaseId && caseRequestVersion.current === version) {
+      await openCase(selectedCaseId, { preserveError: loadStatus === 'error' });
+    }
   };
 
   const handleContained = async (caseId: string) => {
     const version = caseRequestVersion.current;
     setContainmentDialogOpen(false);
-    await load();
-    if (caseRequestVersion.current === version) await openCase(caseId);
+    const loadStatus = await load();
+    if (!mountedRef.current) return;
+    if (caseRequestVersion.current === version) {
+      await openCase(caseId, { preserveError: loadStatus === 'error' });
+    }
   };
 
   const review = async (
@@ -436,25 +496,26 @@ export const SystemAuditPage: React.FC = () => {
     const reviewVersion = reviewRequestVersion.current;
     const caseVersion = caseRequestVersion.current;
     const caseId = selectedCase.case_id;
+    const stillSelected = () => (
+      mountedRef.current
+      && reviewRequestVersion.current === reviewVersion
+      && caseRequestVersion.current === caseVersion
+    );
     setReviewing(true);
     try {
       await reviewSecurityCase(caseId, status);
-      if (
-        reviewRequestVersion.current !== reviewVersion
-        || caseRequestVersion.current !== caseVersion
-      ) return;
-      await load();
-      if (caseRequestVersion.current === caseVersion) await openCase(caseId);
+      if (!mountedRef.current) return;
+      // The review already committed on the server: always refresh the list
+      // (which also bumps loadRequestVersion to retire any pre-commit read),
+      // and only re-open this case if it is still selected.
+      const loadStatus = await load();
+      if (stillSelected()) {
+        await openCase(caseId, { preserveError: loadStatus === 'error' });
+      }
     } catch (nextError) {
-      if (
-        reviewRequestVersion.current === reviewVersion
-        && caseRequestVersion.current === caseVersion
-      ) setError(errorText(nextError, t));
+      if (stillSelected()) setError(errorText(nextError, tRef.current));
     } finally {
-      if (
-        reviewRequestVersion.current === reviewVersion
-        && caseRequestVersion.current === caseVersion
-      ) setReviewing(false);
+      if (stillSelected()) setReviewing(false);
     }
   };
 
@@ -505,14 +566,38 @@ export const SystemAuditPage: React.FC = () => {
     return out;
   }, [processTree]);
 
+  // Sync URL agent_id filter changes while mounted and reset to the first page.
+  useEffect(() => {
+    if (lastAgentIdParamRef.current === agentIdParam) return;
+    lastAgentIdParamRef.current = agentIdParam;
+    setCaseAgentFilter(agentIdParam);
+    setCaseOffset(0);
+  }, [agentIdParam]);
+
   // URL 参数: case_id 直接打开详情(不依赖当前页列表)
   useEffect(() => {
-    const caseIdParam = searchParams.get('case_id');
-    if (caseIdParam) {
-      setActiveTab('cases');
-      void openCase(caseIdParam);
+    if (!caseIdParam) {
+      lastCaseIdParamRef.current = null;
+      return;
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (lastCaseIdParamRef.current === caseIdParam) return;
+    lastCaseIdParamRef.current = caseIdParam;
+    setActiveTab('cases');
+    void openCase(caseIdParam);
+  }, [caseIdParam, openCase]);
+
+  // Invalidate all in-flight async work on unmount while staying StrictMode-safe.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadRequestVersion.current += 1;
+      caseRequestVersion.current += 1;
+      reviewRequestVersion.current += 1;
+      loadMoreRequestVersion.current += 1;
+      loadInFlightRef.current = false;
+      loadMoreInFlightRef.current = false;
+    };
   }, []);
 
   // Keep the disabled control showing the order that is actually applied.
@@ -538,22 +623,41 @@ export const SystemAuditPage: React.FC = () => {
   }, [eventTotal]);
 
   const loadMoreEvents = async () => {
-    if (eventNextOffset === null || loadingMore) return;
+    if (
+      eventNextOffset === null
+      || loading
+      || loadingMore
+      || loadInFlightRef.current
+      || loadMoreInFlightRef.current
+    ) return;
     const version = loadRequestVersion.current;
+    loadMoreRequestVersion.current += 1;
+    const loadMoreVersion = loadMoreRequestVersion.current;
+    loadMoreInFlightRef.current = true;
     setLoadingMore(true);
     try {
       const result = await fetchAuditEvents({ limit: EVENT_PAGE_SIZE, offset: eventNextOffset, include_details: true });
       // The list may have been reloaded while this page was in flight (another
       // page selected, a filter changed). Appending then would splice an old
       // page into the new list and duplicate rows.
+      if (!mountedRef.current || loadMoreRequestVersion.current !== loadMoreVersion) return;
       if (loadRequestVersion.current !== version) return;
       setEvents((prev) => [...prev, ...result.data.items]);
       setEventTotal(result.data.total);
       setEventNextOffset(result.data.next_offset ?? null);
     } catch (e) {
-      if (loadRequestVersion.current === version) setError(errorText(e, t));
+      if (
+        mountedRef.current
+        && loadMoreRequestVersion.current === loadMoreVersion
+        && loadRequestVersion.current === version
+      ) {
+        setError(errorText(e, tRef.current));
+      }
     } finally {
-      setLoadingMore(false);
+      if (mountedRef.current && loadMoreRequestVersion.current === loadMoreVersion) {
+        loadMoreInFlightRef.current = false;
+        setLoadingMore(false);
+      }
     }
   };
 
@@ -579,6 +683,7 @@ export const SystemAuditPage: React.FC = () => {
   };
 
   const clearAgentFilter = () => {
+    lastAgentIdParamRef.current = null;
     setCaseAgentFilter(null);
     setCaseOffset(0);
     const next = new URLSearchParams(searchParams);
@@ -916,6 +1021,7 @@ export const SystemAuditPage: React.FC = () => {
               offset={sessionOffset}
               pageSize={SESSION_PAGE_SIZE}
               total={sessionTotal}
+              loadedCount={sessions.length}
               loading={loading}
               onChange={setSessionOffset}
             />
@@ -954,7 +1060,8 @@ export const SystemAuditPage: React.FC = () => {
               offset={eventOffset}
               pageSize={EVENT_PAGE_SIZE}
               total={eventTotal}
-              loading={loading}
+              loadedCount={events.length}
+              loading={loading || loadingMore}
               onChange={setEventOffset}
             />
           )}
@@ -962,7 +1069,7 @@ export const SystemAuditPage: React.FC = () => {
             <div className="border-t border-gray-200 px-5 py-3 text-center">
               <button
                 type="button"
-                disabled={loadingMore}
+                disabled={loading || loadingMore}
                 onClick={() => void loadMoreEvents()}
                 className="rounded-lg border border-gray-300 px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 disabled:opacity-50"
               >
