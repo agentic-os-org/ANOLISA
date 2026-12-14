@@ -24,9 +24,28 @@ import hashlib
 import json
 import os
 import re
+from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 L4 = os.path.normpath(os.path.join(HERE, "..", ".."))
+
+
+def valid_end_time(value: object) -> bool:
+    # Keep in sync with reportgen/l4.py. Check offsets before
+    # fromisoformat can silently carry an invalid minute into the next hour.
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}"
+        r"(?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?",
+        value,
+    ):
+        return False
+    try:
+        # Only the calendar and clock need parsing. This also works before
+        # Python 3.11, which rejects Z and some fractional precisions.
+        datetime.fromisoformat(value[:19])
+    except ValueError:
+        return False
+    return True
 
 
 def selected_tasks(run_dir):
@@ -44,7 +63,7 @@ def selected_tasks(run_dir):
                 finished = (
                     evidence.get("attempt_complete") is True
                     if os.path.basename(path) == "selection.json"
-                    else bool(evidence.get("ended_at"))
+                    else valid_end_time(evidence.get("ended_at"))
                 )
             ids = evidence.get("instance_ids")
             if (

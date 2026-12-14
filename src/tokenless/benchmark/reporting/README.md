@@ -92,6 +92,11 @@ must not be assumed additive. Evidence-free arm directories are rejected;
 missing predictions without completion evidence leave submitted patches unknown.
 Evidence-free errors identify the input and collected-root ordinals, repeat and
 arm without exposing the original directory path.
+For L4 runs without `selection.json`, `ended_at` in `run_metadata.json` follows
+the [collector's extended timestamp format](../l4-end-to-end/README.md),
+for example `2026-12-01T00:00:00Z`. A date alone or an invalid UTC offset
+cannot establish completion. When both time fields are populated, an invalid
+end time stops report generation because the duration cannot be calculated.
 
 Official repair tests retain their FAIL_TO_PASS/PASS_TO_PASS meaning. A passed
 patch does not prove compression was active, and the reader does not invent L4

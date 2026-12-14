@@ -514,7 +514,11 @@ denominator they can be inspected but cannot yield a solve rate. The denominator
 comes from `selection.json` or run metadata, not just submitted patches, so
 preparation failures, timeouts and patch-extraction failures remain unresolved.
 Shards with only `run/run_metadata.json` stay in the pool before an evaluation
-arrives. Its `ended_at` records completion when there is no selection manifest.
+arrives. Without a selection manifest, `ended_at` must include a date and time
+in the runner's extended form, such as `2026-12-01T00:00:00.123456789Z`.
+Use `YYYY-MM-DD` and `HH:MM:SS` separated by `T`, `t` or a space. Fractional
+seconds and a zone (`Z`, `z` or `±HH:MM`) are optional. A missing timestamp,
+a compact date or an invalid offset such as `+00:60` leaves the shard pending.
 When both files exist, the selection manifest describes the current attempt.
 A completed attempt with no predictions contributes zero resolved tasks; an
 unfinished attempt or patches lacking a current evaluation remain `unscored`
