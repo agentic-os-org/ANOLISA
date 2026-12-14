@@ -58,12 +58,57 @@ pub(crate) fn prints_local_files(command: &str) -> bool {
     if *program == "sed" {
         return sed_prints_local_files(rest);
     }
+    if matches!(*program, "head" | "tail") {
+        return head_tail_prints_local_files(rest);
+    }
     let operands: Vec<&str> = rest
         .iter()
         .filter(|word| !word.starts_with('-'))
         .copied()
         .collect();
     PRINT_PROGRAMS.contains(program) && !operands.is_empty()
+}
+
+/// Whether `head`/`tail` arguments describe a print of at least one local file.
+///
+/// `-n`, `-c`, `--lines` and `--bytes` take a separate value; counting that
+/// value as an operand made `head -n 50` look like a local file read even
+/// though it reads stdin. Inline forms (`-n50`, `--lines=50`) take no next
+/// word, `--` ends option parsing, and `-` is always stdin.
+fn head_tail_prints_local_files(rest: &[&str]) -> bool {
+    let mut operands = 0usize;
+    let mut index = 0;
+    let mut options_done = false;
+    while index < rest.len() {
+        let word = rest[index];
+        index += 1;
+        if word == "-" {
+            return false;
+        }
+        if options_done {
+            operands += 1;
+            continue;
+        }
+        if word == "--" {
+            options_done = true;
+        } else if matches!(word, "-n" | "-c" | "--lines" | "--bytes") {
+            if index >= rest.len() {
+                return false;
+            }
+            index += 1;
+        } else if word.starts_with("--lines=")
+            || word.starts_with("--bytes=")
+            || (word.starts_with("-n") && word.len() > 2)
+            || (word.starts_with("-c") && word.len() > 2)
+            || word.starts_with('-')
+        {
+            // Inline count/byte values and harmless short flags (e.g. -q)
+            // consume no following word.
+        } else {
+            operands += 1;
+        }
+    }
+    operands > 0
 }
 
 /// Parses the words after `sed` the way its option parser does and returns
@@ -287,6 +332,29 @@ mod tests {
             "cat 'page.html",
             "cat page.html\\",
             "cat \"page.html",
+        ] {
+            assert!(!prints_local_files(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn head_and_tail_option_values_are_not_file_operands() {
+        for command in [
+            "head -n 50 page.html",
+            "tail -n +5 -- -report.log",
+            "head -c 1K page.html",
+            "head -n50 page.html",
+            "tail --lines=5 page.html",
+        ] {
+            assert!(prints_local_files(command), "{command:?}");
+        }
+        for command in [
+            "head -n 50",
+            "tail -n +5",
+            "head -c 1K",
+            "head --lines 50",
+            "head --lines=50",
+            "tail -n 50 -",
         ] {
             assert!(!prints_local_files(command), "{command:?}");
         }
