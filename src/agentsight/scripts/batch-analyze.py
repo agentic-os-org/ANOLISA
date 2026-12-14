@@ -557,24 +557,27 @@ def analyze_file(
         if result.returncode != 0:
             print(f"  FAIL: {result.stderr.strip()[:200]}", file=diagnostics)
         else:
-            decoded = json.loads(result.stdout)
-            if not isinstance(decoded, dict):
-                print("  FAIL: expected a JSON object from analyzer", file=diagnostics)
+            try:
+                decoded = json.loads(result.stdout)
+            except (ValueError, RecursionError):
+                # Decoder limits can also reject syntactically valid JSON.
+                print("  FAIL: invalid JSON output", file=diagnostics)
             else:
-                output = decoded
-                output.update(
-                    _source_file=str(filepath),
-                    _session_id=atif["session_id"],
-                    _steps=n_steps,
-                )
-                print(f"  OK ({dim})", file=diagnostics)
-                status = "analyzed"
+                if not isinstance(decoded, dict):
+                    print("  FAIL: expected a JSON object from analyzer", file=diagnostics)
+                else:
+                    output = decoded
+                    output.update(
+                        _source_file=str(filepath),
+                        _session_id=atif["session_id"],
+                        _steps=n_steps,
+                    )
+                    print(f"  OK ({dim})", file=diagnostics)
+                    status = "analyzed"
     except OSError as error:
         print(f"  FAIL: cannot {operation}: {error}", file=diagnostics)
     except subprocess.TimeoutExpired:
         print("  TIMEOUT (300s)", file=diagnostics)
-    except json.JSONDecodeError:
-        print("  FAIL: invalid JSON output", file=diagnostics)
     finally:
         if temporary is not None:
             try:
