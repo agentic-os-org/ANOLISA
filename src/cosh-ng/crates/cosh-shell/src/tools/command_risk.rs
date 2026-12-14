@@ -258,8 +258,13 @@ pub(super) fn assess_simple_command(
     // search. Mirror the stderr-suppressed gate above so a bare
     // command never gets a weaker verdict than its `2>/dev/null` or
     // RTK-wrapped form.
-    let stage_allows_auto =
-        stage.impact != RiskImpact::High && stage.interaction == InteractionRequirement::None;
+    // A glob/tilde token makes the shell expand argv before execution, so the
+    // paths the broker sees are not the paths that get read. `cat .*` can read
+    // ~/.git-credentials even though `.*` itself is not a sensitive target.
+    // Never auto-approve an expanding command through the readonly broker.
+    let stage_allows_auto = stage.impact != RiskImpact::High
+        && stage.interaction == InteractionRequirement::None
+        && !parsed.requires_shell_expansion;
     if let Some(readonly) = direct_readonly_evidence(command).filter(|_| stage_allows_auto) {
         stage.impact = RiskImpact::Low;
         stage.confidence = AssessmentConfidence::High;

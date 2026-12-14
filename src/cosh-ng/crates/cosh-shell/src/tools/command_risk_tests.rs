@@ -269,6 +269,24 @@ fn command_risk_assessment_high_risk_cases() {
 
 library_tests! {
     #[test]
+    fn glob_tokens_are_not_auto_allowed() {
+        for command in [
+            "cat .*",
+            "cat *secret*",
+            "cat *.pem",
+            "cat ~/.ssh/*",
+            "head -n5 *.log",
+        ] {
+            let assessment = auto(command);
+            assert_ne!(
+                assessment.execution,
+                ExecutionDecision::AutoAllow,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
     fn sensitive_search_is_never_auto_allowed() {
         for command in [
             "grep password notes.txt",
