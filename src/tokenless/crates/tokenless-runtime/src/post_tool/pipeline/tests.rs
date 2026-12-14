@@ -2066,6 +2066,31 @@ fn error_fact_guard_rolls_back_stash_when_truncation_drops_diagnostic_code() {
 }
 
 #[test]
+fn error_fact_guard_keeps_a_bom_prefixed_summary_in_a_json_record() {
+    let mut records = (0..182)
+        .map(|i| serde_json::json!({"id": i, "msg": format!("routine step {i:03} completed cleanly")}))
+        .collect::<Vec<_>>();
+    records[90]["msg"] = serde_json::json!("\u{feff}test result: FAILED. 0 passed; 1 failed");
+    let input = serde_json::to_string(&records).unwrap();
+    let mut req = request(&input);
+    req.status = ToolResultStatus::Error;
+    req.exit_code = Some(1);
+    req.capabilities.replace_with_text = false;
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(
+        run.fact_guard_violation,
+        Some(super::super::FactViolation::SummaryLine)
+    );
+    assert_eq!(run.response.output, input);
+    assert!(run.response.stash_keys.is_empty());
+    assert!(concrete.stash_calls.load(Ordering::Relaxed) > 0);
+    assert_eq!(concrete.len(), 0);
+}
+
+#[test]
 fn error_fact_guard_blocks_json_record_reduction_when_failing_test_or_assertion_drops() {
     let mut records = (0..182)
         .map(|i| {

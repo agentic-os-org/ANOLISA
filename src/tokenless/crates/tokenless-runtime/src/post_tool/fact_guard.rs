@@ -161,6 +161,8 @@ fn extract(text: &str) -> FactAnchors {
 }
 
 fn extract_into(text: &str, anchors: &mut FactAnchors) {
+    // A log or a decoded field may start with a BOM. Preserve all later marks.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut active_search_file: Option<&str> = None;
 
     for raw_line in text.lines() {
@@ -529,6 +531,54 @@ mod tests {
             ),
             Err(FactViolation::DiagnosticLocation)
         );
+    }
+
+    #[test]
+    fn leading_bom_does_not_hide_dropped_diagnostics() {
+        for (line, violation) in [
+            (
+                "test result: FAILED. 0 passed; 1 failed",
+                FactViolation::SummaryLine,
+            ),
+            (
+                "FAILED tests/test_app.py::test_load",
+                FactViolation::FailingTest,
+            ),
+            (
+                "RuntimeError: invalid config",
+                FactViolation::DiagnosticSignal,
+            ),
+            (
+                "File=\"src/lib.rs\"\n12:error: bad input",
+                FactViolation::DiagnosticLocation,
+            ),
+        ] {
+            let marked = format!("\u{feff}{line}");
+            for original in [line, &marked] {
+                assert_eq!(
+                    verify(original, "test result: ok"),
+                    Err(violation),
+                    "{original:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_one_initial_bom_is_ignored_on_either_side() {
+        let panic = "thread 'main' panicked at src/main.rs:3:\n";
+        let marked = format!("\u{feff}{panic}");
+        assert_eq!(verify(&marked, panic), Ok(()));
+        assert_eq!(verify(panic, &marked), Ok(()));
+
+        for prefix in ["\u{feff}", "build log\n"] {
+            let original = format!("{prefix}{marked}");
+            let changed = format!("{prefix}{panic}");
+            assert_eq!(
+                verify(&original, &changed),
+                Err(FactViolation::DiagnosticSignal)
+            );
+        }
     }
 
     #[test]
