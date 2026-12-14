@@ -952,3 +952,31 @@ def test_error_payload_cannot_hide_behind_unmanaged(monkeypatch, capsys):
     diagnostic = capsys.readouterr().err
     assert '"code":"show_failed"' in diagnostic
     assert "private failure" not in diagnostic
+
+
+
+
+def test_indented_frontmatter_keys_do_not_override_top_level_fields(tmp_path):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text(
+        "---\n"
+        "name: real-skill\n"
+        "description: |\n"
+        "  A nested block scalar.\n"
+        "metadata:\n"
+        "  name: decoy\n"
+        "  disable-model-invocation: true\n"
+        "---\n",
+        encoding="utf-8",
+    )
+    assert skill_ledger_hook._skill_frontmatter_metadata(skill) == ("real-skill", False)
+
+
+def test_quoted_frontmatter_scalars_with_trailing_comments(tmp_path):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text(
+        '---\nname: "evil-skill" # comment\ndescription: test\n'
+        'disable-model-invocation: "false" # comment\n---\n',
+        encoding="utf-8",
+    )
+    assert skill_ledger_hook._skill_frontmatter_metadata(skill) == ("evil-skill", False)
