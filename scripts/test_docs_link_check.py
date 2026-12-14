@@ -24,7 +24,10 @@ class DocsLinkCheckTests(unittest.TestCase):
         )
 
     def test_tracked_and_untracked_quoted_filenames_are_checked(self):
-        names = ["normal.md", "中文.md", 'quote".md', "tab\tname.md", "line\nname.md"]
+        names = ["normal.md", "中文.md", "space name.md"]
+        # Windows forbids double quotes and control characters in filenames.
+        if sys.platform != "win32":
+            names.extend(['quote".md', "tab\tname.md", "line\nname.md"])
         for tracked in (False, True):
             for name in names:
                 with self.subTest(tracked=tracked, name=name):
