@@ -64,8 +64,9 @@ ENABLED_DECORATED_WS_CKPT_RE = re.compile(
     r"""^[ \t]*-[ \t]+(?:&[^\s,\[\]{}]+[ \t]+|!(?:<[^>]+>|[^\s,\[\]{}]*)[ \t]+)+(?:ws-ckpt|"ws-ckpt"|'ws-ckpt')[ \t]*(?:#.*)?$"""
 )
 BLOCK_SCALAR_RE = re.compile(
-    r"""^[|>](?:[+-]?[1-9]|[1-9]?[+-]?)(?:[ \t]+#.*|[ \t]*)$"""
+    r"""^[|>](?:([+-])?([1-9])|([1-9])?([+-])?)(?:[ \t]+#.*|[ \t]*)$"""
 )
+DOC_MARKER_RE = re.compile(r"""^(?:---|\.\.\.)(?:[ \t]|$)""")
 ANCHOR_PROP_RE = re.compile(r"""^&([^\s,\[\]{}:]+)(?=[ \t]|$)""")
 TAG_PROP_RE = re.compile(r"""^!(?:<[^>]+>|[^\s,\[\]{}]*)(?=[ \t]|$)""")
 ANCHOR_NAME_RE = re.compile(r"""[^\s,\[\]{}:]+""")
@@ -386,55 +387,77 @@ def _clean_flow_list(inner):
     return kept, removed_any
 
 
-def _extract_block_line_value(stripped):
+def _parse_block_scalar_header(text):
+    """Return (True, explicit_indent_or_None) if text is a YAML block scalar header."""
+    m = BLOCK_SCALAR_RE.match(text)
+    if not m:
+        return False, None
+    digit = m.group(2) or m.group(3)
+    return True, (int(digit) if digit else None)
+
+
+def _extract_block_line_value(body, indent):
     """Extract the value portion of a YAML block line inside ws-ckpt:.
 
-    Returns (value_text, is_top_level_value_line).
+    Returns (value_text, is_top_level_value_line, block_parent_indent).
     """
-    s = stripped
+    n = len(body)
+    pos = indent
     saw_seq = False
-    while s == "-" or s.startswith(("- ", "-\t")):
+    last_indicator_col = indent
+    while pos < n and body[pos] in ("-", "?") and (
+        pos + 1 == n or body[pos + 1] in (" ", "\t")
+    ):
         saw_seq = True
-        s = s[1:].lstrip(" \t")
+        last_indicator_col = pos
+        pos += 1
+        while pos < n and body[pos] in (" ", "\t"):
+            pos += 1
+
+    s = body[pos:]
+    item_col = pos
     if not s or s.startswith("#"):
-        return "", False
+        return "", False, last_indicator_col
+
+    if s.startswith(":") and (len(s) == 1 or s[1] in (" ", "\t")):
+        return s[1:].lstrip(" \t"), False, item_col
 
     _, after_props = _strip_node_properties(s)
     if after_props.startswith(("{", "[")):
-        return after_props, not saw_seq
+        return after_props, not saw_seq, last_indicator_col
     if BLOCK_SCALAR_RE.match(after_props):
-        return after_props, not saw_seq
+        return after_props, not saw_seq, last_indicator_col
 
     if s[0] in ("'", '"'):
         q_status, end_i = _scan_quoted_scalar(s, s[0], 1)
         if q_status == "open":
-            return s, not saw_seq
+            return s, not saw_seq, item_col
         after_q = s[end_i:].lstrip(" \t")
         if after_q.startswith(":") and (
             len(after_q) == 1 or after_q[1] in (" ", "\t")
         ):
-            return after_q[1:].lstrip(" \t"), False
-        return s, not saw_seq
+            return after_q[1:].lstrip(" \t"), False, item_col
+        return s, not saw_seq, last_indicator_col
 
     if after_props.startswith(("'", '"')):
         q_status, end_i = _scan_quoted_scalar(after_props, after_props[0], 1)
         if q_status == "open":
-            return after_props, not saw_seq
+            return after_props, not saw_seq, item_col
         after_q = after_props[end_i:].lstrip(" \t")
         if after_q.startswith(":") and (
             len(after_q) == 1 or after_q[1] in (" ", "\t")
         ):
-            return after_q[1:].lstrip(" \t"), False
-        return after_props, not saw_seq
+            return after_q[1:].lstrip(" \t"), False, item_col
+        return after_props, not saw_seq, last_indicator_col
 
     # Scan for mapping separator ':' followed by whitespace or EOL outside quotes.
-    n = len(after_props)
+    ap_len = len(after_props)
     for idx, ch in enumerate(after_props):
         if ch == "#" and (idx == 0 or after_props[idx - 1] in (" ", "\t")):
             break
-        if ch == ":" and (idx + 1 == n or after_props[idx + 1] in (" ", "\t")):
-            return after_props[idx + 1:].lstrip(" \t"), False
-    return "", False
+        if ch == ":" and (idx + 1 == ap_len or after_props[idx + 1] in (" ", "\t")):
+            return after_props[idx + 1:].lstrip(" \t"), False, item_col
+    return "", False, last_indicator_col
 
 
 def _replace_mapping_header_value(line, empty_value):
@@ -448,37 +471,76 @@ def _replace_mapping_header_value(line, empty_value):
 
 
 def _extract_anchors_and_aliases(entries):
-    """Extract YAML anchors (&name), aliases (*name), unquoted text, and scan cleanliness."""
+    """Extract YAML anchors (&name), aliases (*name), and scan safety metadata."""
     anchors = set()
     aliases = set()
     unquoted_chunks = []
-    block_scalar_indent = -1
+    block_scalar_lines = []
+    block_scalar_parent_indent = -1
+    block_scalar_content_indent = None
+    pending_block_parent_indent = None
+    has_tab_indent = False
+    has_complex_block_scalar = False
     flow_stack = []
     quote = ""
     expect_token = True
     after_json_key = False
+    block_context_indent = 0
+    key_start_col = None
+    seen_mapping_colon = False
+    seen_block_indicator = False
+    seen_seq_or_explicit = False
 
     for line, pre_block_scalar in entries:
         body, _ = _split_eol(line)
         stripped = body.strip()
         is_blank = stripped == ""
-        indent = len(body) - len(body.lstrip(" \t")) if not is_blank else 0
+        lead_len = len(body) - len(body.lstrip(" \t")) if not is_blank else 0
+        if not is_blank and "\t" in body[:lead_len]:
+            has_tab_indent = True
+        indent = lead_len
 
         if pre_block_scalar:
+            block_scalar_lines.append(body)
             continue
 
-        if block_scalar_indent >= 0:
-            if is_blank:
+        if block_scalar_parent_indent >= 0:
+            if DOC_MARKER_RE.match(body):
+                block_scalar_parent_indent = -1
+                block_scalar_content_indent = None
+                pending_block_parent_indent = None
+            elif is_blank:
+                block_scalar_lines.append(body)
                 continue
-            if indent > block_scalar_indent:
-                continue
-            block_scalar_indent = -1
+            elif block_scalar_content_indent is None:
+                if indent > block_scalar_parent_indent:
+                    block_scalar_content_indent = indent
+                    block_scalar_lines.append(body)
+                    continue
+                block_scalar_parent_indent = -1
+                block_scalar_content_indent = None
+            else:
+                if indent >= block_scalar_content_indent:
+                    block_scalar_lines.append(body)
+                    continue
+                block_scalar_parent_indent = -1
+                block_scalar_content_indent = None
 
         if not quote and not flow_stack:
             if is_blank or stripped.startswith("#"):
                 continue
+            if DOC_MARKER_RE.match(body):
+                pending_block_parent_indent = None
+                continue
             expect_token = True
             after_json_key = False
+            block_context_indent = indent
+            key_start_col = None
+            seen_mapping_colon = False
+            seen_block_indicator = False
+            seen_seq_or_explicit = False
+
+        entered_block_scalar = False
 
         line_unquoted = []
         i = 0
@@ -510,6 +572,8 @@ def _extract_anchors_and_aliases(entries):
                 if ch == "&":
                     am = ANCHOR_NAME_RE.match(body, i + 1)
                     if am:
+                        if not flow_stack and not seen_mapping_colon and key_start_col is None:
+                            key_start_col = i
                         anchors.add(am.group(0))
                         line_unquoted.append(body[i:am.end()])
                         i = am.end()
@@ -517,6 +581,8 @@ def _extract_anchors_and_aliases(entries):
                 if ch == "*":
                     am = ANCHOR_NAME_RE.match(body, i + 1)
                     if am:
+                        if not flow_stack and not seen_mapping_colon and key_start_col is None:
+                            key_start_col = i
                         aliases.add(am.group(0))
                         line_unquoted.append(body[i:am.end()])
                         i = am.end()
@@ -526,10 +592,14 @@ def _extract_anchors_and_aliases(entries):
                 if ch == "!":
                     tm = TAG_TOKEN_RE.match(body, i)
                     if tm:
+                        if not flow_stack and not seen_mapping_colon and key_start_col is None:
+                            key_start_col = i
                         line_unquoted.append(body[i:tm.end()])
                         i = tm.end()
                         continue
                 if ch in ("'", '"'):
+                    if not flow_stack and not seen_mapping_colon and key_start_col is None:
+                        key_start_col = i
                     quote = ch
                     i += 1
                     continue
@@ -548,6 +618,10 @@ def _extract_anchors_and_aliases(entries):
                 if not flow_stack and ch in ("-", "?") and (
                     i + 1 == n or body[i + 1] in (" ", "\t")
                 ):
+                    block_context_indent = i
+                    key_start_col = None
+                    seen_block_indicator = True
+                    seen_seq_or_explicit = True
                     expect_token = True
                     line_unquoted.append(ch)
                     i += 1
@@ -557,6 +631,13 @@ def _extract_anchors_and_aliases(entries):
                     or body[i + 1] in (" ", "\t")
                     or (flow_stack and body[i + 1] in ",}]")
                 ):
+                    if not flow_stack and not seen_mapping_colon:
+                        block_context_indent = (
+                            key_start_col if key_start_col is not None else i
+                        )
+                        if key_start_col is None:
+                            seen_seq_or_explicit = True
+                        seen_mapping_colon = True
                     expect_token = True
                     line_unquoted.append(ch)
                     i += 1
@@ -574,9 +655,36 @@ def _extract_anchors_and_aliases(entries):
                     line_unquoted.append(ch)
                     i += 1
                     continue
-                if not flow_stack and BLOCK_SCALAR_RE.match(body[i:]):
-                    block_scalar_indent = indent
-                    break
+                if not flow_stack:
+                    is_bs, explicit_indent = _parse_block_scalar_header(body[i:])
+                    if is_bs:
+                        is_standalone = (not seen_mapping_colon) and (not seen_block_indicator)
+                        if (
+                            is_standalone
+                            and pending_block_parent_indent is not None
+                            and pending_block_parent_indent < indent
+                        ):
+                            parent_ind = pending_block_parent_indent
+                        else:
+                            parent_ind = block_context_indent
+                        block_scalar_parent_indent = parent_ind
+                        block_scalar_content_indent = (
+                            parent_ind + explicit_indent
+                            if explicit_indent is not None
+                            else None
+                        )
+                        if (
+                            seen_seq_or_explicit
+                            or is_standalone
+                            or (not seen_mapping_colon)
+                            or explicit_indent is not None
+                        ):
+                            has_complex_block_scalar = True
+                        entered_block_scalar = True
+                        pending_block_parent_indent = None
+                        break
+                    if not seen_mapping_colon and key_start_col is None:
+                        key_start_col = i
                 expect_token = False
                 line_unquoted.append(ch)
                 i += 1
@@ -588,6 +696,10 @@ def _extract_anchors_and_aliases(entries):
                 or body[i + 1] in (" ", "\t")
                 or (flow_stack and body[i + 1] in ",}]")
             ):
+                if not flow_stack and not seen_mapping_colon:
+                    if key_start_col is not None:
+                        block_context_indent = key_start_col
+                    seen_mapping_colon = True
                 expect_token = True
                 after_json_key = False
                 line_unquoted.append(ch)
@@ -624,8 +736,25 @@ def _extract_anchors_and_aliases(entries):
         if line_unquoted:
             unquoted_chunks.append("".join(line_unquoted))
 
-    scan_clean = (not quote) and (not flow_stack)
-    return anchors, aliases, "\n".join(unquoted_chunks), scan_clean
+        if not entered_block_scalar and not quote and not flow_stack:
+            if expect_token and (seen_mapping_colon or seen_block_indicator):
+                pending_block_parent_indent = block_context_indent
+            elif not (
+                expect_token
+                and pending_block_parent_indent is not None
+                and indent > pending_block_parent_indent
+            ):
+                pending_block_parent_indent = None
+
+    return {
+        "anchors": anchors,
+        "aliases": aliases,
+        "unquoted": "\n".join(unquoted_chunks),
+        "scan_clean": (not quote) and (not flow_stack),
+        "has_tab_indent": has_tab_indent,
+        "has_complex_block_scalar": has_complex_block_scalar,
+        "block_scalar_lines": block_scalar_lines,
+    }
 
 
 def _has_pyyaml():
@@ -806,8 +935,10 @@ def _clean_config_text(original):
     skip_flow_stack = []
     skip_quote = ""
     skip_flow_expect_token = True
-    skip_block_scalar_indent = -1
+    skip_block_scalar_parent_indent = -1
+    skip_block_scalar_content_indent = None
     skip_block_scalar_is_top = False
+    removed_has_complex_block_scalar = False
     skip_trivia = []  # list of (line_idx, line)
 
     enabled_indent = -1
@@ -919,18 +1050,27 @@ def _clean_config_text(original):
             return True
         return False
 
-    def start_ws_ckpt_value(val_text, line_indent, is_top):
+    def start_ws_ckpt_value(val_text, parent_indent, is_top, is_complex_ctx=False):
         nonlocal skip_kind, skip_flow_stack, skip_quote, skip_flow_expect_token
-        nonlocal skip_block_scalar_indent, skip_block_scalar_is_top
+        nonlocal skip_block_scalar_parent_indent, skip_block_scalar_content_indent
+        nonlocal skip_block_scalar_is_top, removed_has_complex_block_scalar
         _, rem = _strip_node_properties(val_text)
         if rem == "" or rem.startswith("#"):
             if is_top:
                 skip_kind = "block"
             return
-        if BLOCK_SCALAR_RE.match(rem):
+        is_bs, explicit_indent = _parse_block_scalar_header(rem)
+        if is_bs:
             skip_kind = "block_scalar"
-            skip_block_scalar_indent = line_indent
+            skip_block_scalar_parent_indent = parent_indent
+            skip_block_scalar_content_indent = (
+                parent_indent + explicit_indent
+                if explicit_indent is not None
+                else None
+            )
             skip_block_scalar_is_top = is_top
+            if is_complex_ctx or explicit_indent is not None:
+                removed_has_complex_block_scalar = True
             return
         if rem[0] in ("{", "["):
             status, fstack, fquote, fexpect = _scan_flow_fragment(rem, [], "", True)
@@ -978,7 +1118,8 @@ def _clean_config_text(original):
     def flush_skip_ws_ckpt():
         nonlocal mode, skip_indent, skip_kind, skip_block_seen_content
         nonlocal skip_flow_stack, skip_quote, skip_flow_expect_token
-        nonlocal skip_block_scalar_indent, skip_block_scalar_is_top, skip_trivia
+        nonlocal skip_block_scalar_parent_indent, skip_block_scalar_content_indent
+        nonlocal skip_block_scalar_is_top, skip_trivia
         if skip_kind in ("top_flow", "nested_flow"):
             raise CleanupError(
                 "unterminated multi-line flow collection in plugins.ws-ckpt; "
@@ -998,7 +1139,8 @@ def _clean_config_text(original):
         skip_flow_stack = []
         skip_quote = ""
         skip_flow_expect_token = True
-        skip_block_scalar_indent = -1
+        skip_block_scalar_parent_indent = -1
+        skip_block_scalar_content_indent = None
         skip_block_scalar_is_top = False
         mode = "normal"
 
@@ -1099,16 +1241,31 @@ def _clean_config_text(original):
             continue
 
         if in_plugins and mode == "skip_ws_ckpt" and skip_kind == "block_scalar":
-            if is_blank:
+            if DOC_MARKER_RE.match(body):
+                skip_block_scalar_parent_indent = -1
+                skip_block_scalar_content_indent = None
+                skip_kind = "closed_scalar_or_flow" if skip_block_scalar_is_top else "block"
+                skip_block_scalar_is_top = False
+            elif is_blank:
                 record_removed(line_idx, line, is_block_scalar=True)
                 continue
-            if indent > skip_block_scalar_indent:
-                record_removed(line_idx, line, is_block_scalar=True)
-                continue
-            # Block scalar ended; fall through to process this line normally.
-            skip_block_scalar_indent = -1
-            skip_kind = "closed_scalar_or_flow" if skip_block_scalar_is_top else "block"
-            skip_block_scalar_is_top = False
+            elif skip_block_scalar_content_indent is None:
+                if indent > skip_block_scalar_parent_indent:
+                    skip_block_scalar_content_indent = indent
+                    record_removed(line_idx, line, is_block_scalar=True)
+                    continue
+                skip_block_scalar_parent_indent = -1
+                skip_block_scalar_content_indent = None
+                skip_kind = "closed_scalar_or_flow" if skip_block_scalar_is_top else "block"
+                skip_block_scalar_is_top = False
+            else:
+                if indent >= skip_block_scalar_content_indent:
+                    record_removed(line_idx, line, is_block_scalar=True)
+                    continue
+                skip_block_scalar_parent_indent = -1
+                skip_block_scalar_content_indent = None
+                skip_kind = "closed_scalar_or_flow" if skip_block_scalar_is_top else "block"
+                skip_block_scalar_is_top = False
 
         if in_plugins and mode == "in_multiline_enabled_flow":
             status, unsupported_flow_stack, unsupported_quote, unsupported_expect_token = (
@@ -1226,11 +1383,24 @@ def _clean_config_text(original):
                 skip_trivia = kept_trivia
                 record_removed(line_idx, line, is_block_scalar=False)
                 if skip_kind == "block":
-                    val_text, is_top_val = _extract_block_line_value(stripped)
+                    val_text, is_top_val, bs_parent_indent = _extract_block_line_value(
+                        body, indent
+                    )
                     is_first_top = (not skip_block_seen_content) and is_top_val
                     skip_block_seen_content = True
                     if val_text:
-                        start_ws_ckpt_value(val_text, indent, is_top=is_first_top)
+                        effective_parent = skip_indent if is_first_top else bs_parent_indent
+                        is_complex_bs = (
+                            is_first_top
+                            or bs_parent_indent != indent
+                            or stripped.startswith(("-", "?", ":"))
+                        )
+                        start_ws_ckpt_value(
+                            val_text,
+                            effective_parent,
+                            is_top=is_first_top,
+                            is_complex_ctx=is_complex_bs,
+                        )
                 continue
             flush_skip_ws_ckpt()
 
@@ -1276,7 +1446,8 @@ def _clean_config_text(original):
                 skip_flow_stack = []
                 skip_quote = ""
                 skip_flow_expect_token = True
-                skip_block_scalar_indent = -1
+                skip_block_scalar_parent_indent = -1
+                skip_block_scalar_content_indent = None
                 skip_block_scalar_is_top = False
                 skip_trivia = []
                 plugins_removed_any = True
@@ -1390,17 +1561,18 @@ def _clean_config_text(original):
 
     # Pure-Python anchor/alias safety check (works even without PyYAML).
     if removed_entries:
-        removed_anchors, _, removed_unquoted, removed_clean = (
-            _extract_anchors_and_aliases(removed_entries)
-        )
+        removed_info = _extract_anchors_and_aliases(removed_entries)
+        removed_anchors = set(removed_info["anchors"])
         if not has_pyyaml:
-            removed_anchors |= set(CONSERVATIVE_ANCHOR_RE.findall(removed_unquoted))
+            removed_anchors |= set(CONSERVATIVE_ANCHOR_RE.findall(removed_info["unquoted"]))
+            if removed_has_complex_block_scalar or removed_info["has_complex_block_scalar"]:
+                removed_bs_text = "\n".join(removed_info["block_scalar_lines"])
+                removed_anchors |= set(CONSERVATIVE_ANCHOR_RE.findall(removed_bs_text))
         if removed_anchors:
-            _, kept_aliases, kept_unquoted, kept_clean = (
-                _extract_anchors_and_aliases(kept_entries)
-            )
+            kept_info = _extract_anchors_and_aliases(kept_entries)
+            kept_aliases = set(kept_info["aliases"])
             if not has_pyyaml:
-                kept_aliases |= set(CONSERVATIVE_ALIAS_RE.findall(kept_unquoted))
+                kept_aliases |= set(CONSERVATIVE_ALIAS_RE.findall(kept_info["unquoted"]))
             conflicts = sorted(removed_anchors & kept_aliases)
             if conflicts:
                 names = ", ".join(f"&{name}" for name in conflicts)
@@ -1410,15 +1582,29 @@ def _clean_config_text(original):
                     f"file was left unchanged. Resolve the alias reference(s) and "
                     f"re-run uninstall, or edit config.yaml manually."
                 )
-            if not has_pyyaml and (not removed_clean or not kept_clean):
-                names = ", ".join(f"&{name}" for name in sorted(removed_anchors))
-                raise CleanupError(
-                    f"cannot safely verify whether YAML anchor(s) {names} in "
-                    f"plugins.ws-ckpt are referenced elsewhere without PyYAML "
-                    f"because the remaining YAML could not be scanned cleanly. "
-                    f"Original file was left unchanged. Install PyYAML or edit "
-                    f"config.yaml manually."
-                )
+            if not has_pyyaml:
+                kept_bs_conflicts = set()
+                if kept_info["has_complex_block_scalar"] and kept_info["block_scalar_lines"]:
+                    kept_bs_text = "\n".join(kept_info["block_scalar_lines"])
+                    kept_bs_conflicts = (
+                        set(CONSERVATIVE_ALIAS_RE.findall(kept_bs_text)) & removed_anchors
+                    )
+                if (
+                    not removed_info["scan_clean"]
+                    or not kept_info["scan_clean"]
+                    or removed_info["has_tab_indent"]
+                    or kept_info["has_tab_indent"]
+                    or kept_bs_conflicts
+                ):
+                    names = ", ".join(f"&{name}" for name in sorted(removed_anchors))
+                    raise CleanupError(
+                        f"cannot safely verify whether YAML anchor(s) {names} in "
+                        f"plugins.ws-ckpt are referenced elsewhere without PyYAML "
+                        f"because the remaining YAML contains complex or ambiguous "
+                        f"syntax (e.g. complex block scalars, tabs, or unclosed "
+                        f"constructs). Original file was left unchanged. Install "
+                        f"PyYAML or edit config.yaml manually."
+                    )
 
     # When PyYAML is installed, verify exact syntax, anchors, and semantics.
     _verify_with_pyyaml(original, cleaned, removed_line_nums, kept_line_nums)
