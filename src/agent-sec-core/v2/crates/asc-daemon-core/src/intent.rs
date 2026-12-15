@@ -222,6 +222,20 @@ impl IntentService {
         result.map_err(|error| proposal_error(&error))
     }
 
+    /// Independent review uses the same provider and worker limits as proposals.
+    pub(crate) fn review(
+        &self,
+        uid: u32,
+        system: &str,
+        input: &str,
+        deadline: Instant,
+    ) -> Option<String> {
+        let _permit = self.acquire(uid).ok()?;
+        self.provider
+            .complete(&self.model, system, input, deadline)
+            .ok()
+    }
+
     fn acquire(&self, uid: u32) -> Result<ExecutionPermit<'_>, IntentServiceError> {
         let mut executing = self
             .executing

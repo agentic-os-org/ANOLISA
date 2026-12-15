@@ -108,6 +108,7 @@ impl AuthorizationService {
     /// # Errors
     /// Returns a process observation or storage error after servicing the other handoffs.
     pub fn reap_shell_receipts(&self, now: u64) -> Result<(), AuthorizationError> {
+        self.tasks.expire();
         let mut pending = self
             .pending
             .lock()

@@ -184,6 +184,7 @@ impl PreparedInvocation {
             asc_daemon_protocol::authorization::OsAuthorizationContext {
                 execution_id: uuid::Uuid::new_v4().to_string(),
                 shell_handoff: false,
+                additional_permissions: Vec::new(),
                 agent: principal.clone(),
                 launch: CommandRequest::from(&launch),
                 requested_permissions: permissions.clone(),

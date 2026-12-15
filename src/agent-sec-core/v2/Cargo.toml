@@ -28,6 +28,7 @@ members = [
     "crates/asc-persistence-sqlite",
     "crates/asc-sqlite-kernel",
     "crates/asc-foundation-types",
+    "crates/asc-guardian",
     "crates/asc-intent",
     "crates/asc-landlock",
     "crates/asc-model-client",
@@ -98,6 +99,7 @@ asc-daemon-service = { path = "crates/asc-daemon-service" }
 asc-event-log = { path = "crates/asc-event-log" }
 asc-event-sink = { path = "crates/asc-event-sink" }
 asc-foundation-types = { path = "crates/asc-foundation-types" }
+asc-guardian = { path = "crates/asc-guardian" }
 asc-intent = { path = "crates/asc-intent" }
 asc-landlock = { path = "crates/asc-landlock" }
 asc-model-client = { path = "crates/asc-model-client" }

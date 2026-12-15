@@ -115,6 +115,10 @@ pub struct OsAuthorizationContext {
     /// Require the shell launcher to claim this invocation before the decision expires.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shell_handoff: bool,
+    /// Extra resources requested for this invocation. Each requires confirmation
+    /// and must survive the normal PAP projection in full.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_permissions: Vec<ApprovalTarget>,
     /// Caller-declared classification, never an authenticated identity.
     pub agent: AgentPrincipal,
     /// Fully prepared launch.
@@ -311,6 +315,10 @@ pub struct ReceiptAck {
 pub enum ClaimPhase {
     /// Accept before expiry, then wait for host approval without consuming the deadline.
     Accept,
+    /// Reserve an automatic review before exposing the execution handoff.
+    AcceptAuto,
+    /// Cancel a lost auto-review RPC and confirm that native approval is required.
+    ManualFallback,
     /// Reserve a shell invocation until expiry. Its native launcher supplies the environment.
     AcceptShell,
     /// Transfer a host-approved invocation with its pinned environment exactly once.
@@ -392,6 +400,12 @@ impl Validate for OsAuthorizationRequest {
             return Err(ValidationError::new(
                 "cwd_entry",
                 format!("not the launch cwd: {path}"),
+            ));
+        }
+        if self.context.additional_permissions.len() > 32 {
+            return Err(ValidationError::new(
+                "additional_permissions",
+                "too many additional permissions",
             ));
         }
         self.context.requested_permissions.validate()

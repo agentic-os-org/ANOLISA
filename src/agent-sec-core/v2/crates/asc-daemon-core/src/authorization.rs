@@ -12,6 +12,7 @@ use asc_security_events::{EventResult, SecurityEvent};
 
 use crate::PeerCredentials;
 
+mod guardian;
 mod shell;
 use shell::ShellExecutor;
 
@@ -56,6 +57,8 @@ struct PendingDecision {
     run_id: Option<String>,
     reporting: bool,
     failed_receipt: Option<SecurityEvent>,
+    review: Option<guardian::ReviewState>,
+    running_task: Option<Arc<()>>,
 }
 
 impl PendingDecision {
@@ -79,6 +82,14 @@ impl PendingDecision {
         self.decision
             .validate_execution(&execution.spec)
             .map_err(|_| AuthorizationError::Conflict)?;
+        if claim.phase == ClaimPhase::AcceptAuto {
+            if self.decision.verdict != DecisionVerdict::StepUp
+                || self.decision.principal.agent_type.as_deref() != Some("cosh")
+            {
+                return Err(AuthorizationError::Conflict);
+            }
+            self.review = Some(guardian::ReviewState::AwaitingAuto);
+        }
         self.execution = Some(execution.clone());
         self.accepted_backend = Some(execution.backend);
         self.run_id.clone_from(&claim.run_id);
@@ -124,6 +135,7 @@ pub struct AuthorizationService {
     evaluator: Arc<dyn AuthorizationEvaluator>,
     sink: Arc<dyn AuthorizationReceiptSink>,
     pending: Mutex<BTreeMap<String, PendingDecision>>,
+    tasks: guardian::Tasks,
 }
 
 impl AuthorizationService {
@@ -136,6 +148,7 @@ impl AuthorizationService {
             evaluator,
             sink,
             pending: Mutex::new(BTreeMap::new()),
+            tasks: guardian::Tasks::default(),
         }
     }
 
@@ -203,6 +216,8 @@ impl AuthorizationService {
                 run_id: None,
                 reporting: false,
                 failed_receipt: None,
+                review: None,
+                running_task: None,
                 execution: None,
                 accepted_backend: None,
             },
@@ -234,14 +249,16 @@ impl AuthorizationService {
         now: u64,
         pidfd: Option<Arc<std::os::fd::OwnedFd>>,
     ) -> Result<ClaimResponse, AuthorizationError> {
-        let accepting = matches!(claim.phase, ClaimPhase::Accept | ClaimPhase::AcceptShell);
+        let accepting_command = matches!(claim.phase, ClaimPhase::Accept | ClaimPhase::AcceptAuto);
+        let accepting = accepting_command || claim.phase == ClaimPhase::AcceptShell;
         if claim
             .run_id
             .as_ref()
             .is_some_and(|id| id.is_empty() || id.len() > 128)
             || claim.decision_id.len() > 256
             || (!accepting && claim.execution.is_some())
-            || (!matches!(claim.phase, ClaimPhase::Accept | ClaimPhase::FinishRun)
+            || (!accepting_command
+                && claim.phase != ClaimPhase::FinishRun
                 && claim.run_id.is_some())
             || (claim.phase == ClaimPhase::FinishRun) != claim.decision_id.is_empty()
         {
@@ -302,17 +319,25 @@ impl AuthorizationService {
         }
         if accepting {
             item.accept(claim, now)?;
+            self.tasks.touch(item);
+            return Ok(response);
+        }
+        if claim.phase == ClaimPhase::ManualFallback {
+            item.cancel_auto_review()?;
             return Ok(response);
         }
         if finish {
             if item.accepted_at.is_none() {
                 return Err(AuthorizationError::Conflict);
             }
-            let event = if let Some(event) = item.failed_receipt.take() {
+            let mut event = if let Some(event) = item.failed_receipt.take() {
                 event
             } else {
                 host_finished_event(peer, &item.decision, now, item.claimed)?
             };
+            if let Some(review) = &item.review {
+                review.annotate(&mut event)?;
+            }
             item.execution = None;
             item.reporting = true;
             drop(pending);
@@ -320,7 +345,7 @@ impl AuthorizationService {
             return Ok(response);
         }
         let mut response = response;
-        response.authorization = Some(item.execute(peer, claim.phase, pidfd)?);
+        response.authorization = Some(self.tasks.execute(item, peer, claim.phase, pidfd)?);
         Ok(response)
     }
 
@@ -347,7 +372,10 @@ impl AuthorizationService {
             return Err(AuthorizationError::Conflict);
         }
         validate_receipt(&item.decision, item.accepted_backend, receipt)?;
-        let event = receipt_event(peer, receipt, &item.decision, item.denial.as_ref())?;
+        let mut event = receipt_event(peer, receipt, &item.decision, item.denial.as_ref())?;
+        if let Some(review) = &item.review {
+            review.annotate(&mut event)?;
+        }
         if item
             .failed_receipt
             .as_ref()
@@ -356,6 +384,10 @@ impl AuthorizationService {
             return Err(AuthorizationError::Conflict);
         }
         let event = item.failed_receipt.take().unwrap_or(event);
+        if item.running_task.is_some() {
+            self.tasks.touch(item);
+            item.running_task = None;
+        }
         item.reporting = true;
         drop(pending);
         self.record_terminal(&receipt.decision_id, event)?;
@@ -547,6 +579,8 @@ pub enum AuthorizationError {
 
 #[cfg(test)]
 mod tests {
+    mod guardian;
+
     use super::*;
     use asc_daemon_protocol::authorization::ExecutionResult;
     use asc_daemon_protocol::authorization::{BackendEvidence, LandlockMode};
