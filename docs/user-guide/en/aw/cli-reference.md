@@ -158,7 +158,13 @@ Generator targets Qoder and OpenClaw; configure other Agents using [Agent guides
 | Shared output options | Optional | See [Output options](#output-options) |
 
 Each target may select at most **64 enabled steps** across all enabled events (disabled events/steps and steps excluded by tool selectors do not count).
-Success prints `configuration valid` (or `policy update scope valid; runtime activation is not checked` with `--against`) and exits `0`. Failure exits `1` (`invalid_configuration` in `--json`). Automation should parse `--json`; see [CLI automation](../../../developer-guide/en/aw/reference/cli.md).
+A successful check exits `0`. The summary shows which checks passed.
+
+- `configuration valid` indicates full offline validation.
+- `schema-only check passed` means the short policy has no default deployment binding. AW skipped cross-references and capability checks. Before launch, specify `--binding FILE` to require the binding.
+- `policy update scope valid; runtime activation is not checked` indicates that the comparison with `--against` passed.
+
+A failed check exits `1`. For configuration errors, `--json` reports `invalid_configuration`. See [CLI automation](../../../developer-guide/en/aw/reference/cli.md).
 
 ### `aw config descriptor`
 

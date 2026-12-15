@@ -41,6 +41,7 @@ aw doctor --prefix "$AW_PREFIX" --json
 | `warnings` | 检查资源路径并完成剩余清理（已提交卸载可能带警告退出 `0`） |
 | `changed: false` | 编辑未改动配置字节 |
 | `policy_update_scope: true` | 离线范围校验通过；仍须执行 `aw update` 激活 |
+| `result.schema_only: true` | 缺少部署绑定，短策略仅通过 Schema 校验。启动前请指定 `--binding FILE` 重新校验交叉引用和能力。完整校验会省略此字段。 |
 | `result.config_revision` | `v1alpha1` 为原始字节小写 SHA-256；已绑定 `v1alpha2` 为展开 JSON 的修订号（未绑定仅报原文摘要） |
 | `result.policy_source_sha256`、`result.policy_mapping_sha256` | 短策略原文摘要与实际应用的 Adapter/目标映射摘要（未绑定时省略映射摘要） |
 | `result.provider_versions` | 按 Provider ID 列出已启用能力的清单版本（空则省略） |
