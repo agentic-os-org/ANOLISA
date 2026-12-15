@@ -54,6 +54,16 @@ RESPONSE_AGENTS = {
 }
 
 
+# Nesting depth derived from the recursion limit (matching
+# test_hook_utils_categories.py) so deep-nesting contract cases trip
+# json.load across CPython versions.
+DEEP_NESTING_DEPTH = sys.getrecursionlimit() * 50
+
+
+def _deep_json_object(field: str, depth: int = DEEP_NESTING_DEPTH) -> str:
+    return '{"' + field + '":' + ("[" * depth) + "0" + ("]" * depth) + "}"
+
+
 def load_fixture(kind: str, name: str) -> str:
     with open(corpus.fixture_path(kind, name)) as f:
         return f.read()
@@ -124,6 +134,28 @@ class PreToolHookContract(unittest.TestCase):
                 result = self.run_case(agent, None)
                 self.assertEqual(result.envelope, {})
                 self.assertEqual(result.spawns, [])
+
+    def test_malformed_and_deep_json_stdin_pass_through(self):
+        cases = [
+            ("malformed-stdin", "this is not JSON {{"),
+            ("deep-json-stdin", _deep_json_object("tool_input")),
+        ]
+        for agent in PRE_TOOL_AGENTS:
+            for case_name, stdin_text in cases:
+                with self.subTest(agent=agent, case=case_name):
+                    result = contract_runner.run_case(
+                        corpus.PRE_TOOL_HOOK,
+                        stdin_text,
+                        PRE_TOOL_AGENTS[agent],
+                        "applied",
+                    )
+                    self.assertEqual(result.proc.returncode, 0, result.proc.stderr)
+                    self.assertEqual(result.envelope, {})
+                    self.assertEqual(result.spawns, [])
+                    self.assertIn(
+                        "failed to read PreToolUse payload. Passing through unchanged.",
+                        result.proc.stderr,
+                    )
 
 
 class ResponseHookContract(unittest.TestCase):
@@ -262,16 +294,26 @@ class ResponseHookContract(unittest.TestCase):
                 self.assertEqual(result.spawns, [])
 
     def test_malformed_hook_stdin_passes_through(self):
+        cases = [
+            ("malformed-stdin", "this is not JSON {{"),
+            ("deep-json-stdin", _deep_json_object("tool_response")),
+        ]
         for agent in self.REPLACEMENT_AGENTS + ["qwencode"]:
-            with self.subTest(agent=agent):
-                result = contract_runner.run_case(
-                    corpus.RESPONSE_HOOK,
-                    "this is not JSON {{",
-                    RESPONSE_AGENTS[agent],
-                    "applied",
-                )
-                self.assertEqual(result.envelope, {})
-                self.assertEqual(result.spawns, [])
+            for case_name, stdin_text in cases:
+                with self.subTest(agent=agent, case=case_name):
+                    result = contract_runner.run_case(
+                        corpus.RESPONSE_HOOK,
+                        stdin_text,
+                        RESPONSE_AGENTS[agent],
+                        "applied",
+                    )
+                    self.assertEqual(result.proc.returncode, 0, result.proc.stderr)
+                    self.assertEqual(result.envelope, {})
+                    self.assertEqual(result.spawns, [])
+                    self.assertIn(
+                        "failed to read PostToolUse payload. Passing through unchanged.",
+                        result.proc.stderr,
+                    )
 
     def test_qwenwork_preserves_mcp_response_types(self):
         records = [{"name": "row", "details": "x" * 500}]
@@ -403,8 +445,29 @@ class SchemaHookContract(unittest.TestCase):
                     corpus.SCHEMA_AGENTS[agent],
                     "applied",
                 )
+                self.assertEqual(result.proc.returncode, 0, result.proc.stderr)
                 self.assertEqual(result.envelope, {})
                 self.assertEqual(result.spawns, [])
+                if os.name != "nt":
+                    self.assertIn(
+                        "failed to read BeforeModel payload. Passing through unchanged.",
+                        result.proc.stderr,
+                    )
+            with self.subTest(agent=agent, case="deep-json-stdin"):
+                result = contract_runner.run_case(
+                    corpus.SCHEMA_HOOK,
+                    _deep_json_object("llm_request"),
+                    corpus.SCHEMA_AGENTS[agent],
+                    "applied",
+                )
+                self.assertEqual(result.proc.returncode, 0, result.proc.stderr)
+                self.assertEqual(result.envelope, {})
+                self.assertEqual(result.spawns, [])
+                if os.name != "nt":
+                    self.assertIn(
+                        "failed to read BeforeModel payload. Passing through unchanged.",
+                        result.proc.stderr,
+                    )
 
     def test_timeout_kills_the_subprocess_and_passes_through(self):
         result = self.run_case(

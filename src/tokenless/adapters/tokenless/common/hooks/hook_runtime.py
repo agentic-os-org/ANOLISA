@@ -28,6 +28,7 @@ def pre_tool(
     try:
         input_data = json.load(sys.stdin)
     except (json.JSONDecodeError, EOFError, ValueError, RecursionError):
+        warn("failed to read PreToolUse payload. Passing through unchanged.")
         skip()
 
     if not isinstance(input_data, dict):
@@ -192,6 +193,8 @@ def run_hook(operation: str, adapter: ModuleType, agent_id: str) -> None:
             before_model(adapter, agent_id)
         else:
             raise ValueError(f"Unknown hook operation: {operation}")
-    except RecursionError:
-        warn(f"{operation} hook hit recursion limit. Passing through unchanged.")
+    except RecursionError as exc:
+        warn(
+            f"{operation} hook hit recursion limit ({exc}). Passing through unchanged."
+        )
         skip()
