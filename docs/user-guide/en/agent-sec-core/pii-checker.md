@@ -51,7 +51,9 @@ V2 keeps the existing top-level result fields and adds evidence metadata under `
 
 `bytes_scanned` retains the V1 prefix counter and can include an incomplete UTF-8 tail excluded
 from `scanned_bytes`. A `partial` result may still be `pass`: verdict only aggregates observed
-findings. Check coverage before treating evidence as complete.
+findings. Check coverage before treating evidence as complete. `--format text` prints
+`Truncated: true` when input was shortened and `Coverage: <status> (<reasons>)` when coverage is
+not complete, so the human-readable output is distinguishable from a complete scan.
 
 
 V2 bounds retained finding details while matching and builds redacted text incrementally.
