@@ -3,8 +3,14 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { EventStream } from "@earendil-works/pi-ai/compat";
 import { createSession as original } from "./resident-fixture.mjs";
+
+// Sample retained memory at the same point in each execution, independent of V8's heap limit.
+setFlagsFromString("--expose_gc");
+const collect = runInNewContext("gc");
 
 const root = process.env.AW_TEST_ROOT;
 const stats = { remaining:0, calls:0, before:0, after:0, model:0 };
@@ -52,6 +58,7 @@ export async function runWorker({ createSession }) {
     environment:{ AW_TEST_MODE:"allow", AW_TEST_TENANT:"long" } });
   const id = session.sessionManager.getSessionId();
   const samples = [];
+  let passed = false;
   const started = performance.now();
   try {
     for (const calls of [768,128,128,128,128]) {
@@ -62,9 +69,10 @@ export async function runWorker({ createSession }) {
       const status = JSON.parse(execFileSync(config.executable,["service","status","--config",join(root,"aw.json")],{timeout:5000})).result;
       assert.equal(status.resources.usage.invocations,0);
       assert.equal(status.resources.usage.correlations,0);
+      collect();
       samples.push({ calls:stats.calls, seconds:(performance.now()-started)/1000,
         aw:processStats(status.pid), worker:processStats(process.pid), resources:status.resources,
-        history_messages:session.agent.state.messages.length });
+        memory:process.memoryUsage(), history_messages:session.agent.state.messages.length });
     }
     assert.equal(stats.calls,1280);
     assert.equal(stats.before,1280);
@@ -74,7 +82,12 @@ export async function runWorker({ createSession }) {
       assert(samples.at(-1)[name].fds <= samples[0][name].fds + 4);
       assert(samples.at(-1)[name].threads <= samples[0][name].threads + 4);
     }
-    writeFileSync(join(root,"result.json"),JSON.stringify({ tasks:1, calls:stats.calls,
-      executions:samples.length, samples, stats, passed:true }));
-  } finally { await close(); }
+    passed = true;
+  } finally {
+    try { await close(); }
+    finally {
+      writeFileSync(join(root,"result.json"),JSON.stringify({ tasks:1, calls:stats.calls,
+        executions:samples.length, samples, stats, passed }));
+    }
+  }
 }
