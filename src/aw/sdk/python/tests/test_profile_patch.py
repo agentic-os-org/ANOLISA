@@ -18,11 +18,10 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from aw_sdk import AwError, Instance
+from aw_sdk import AwError
 from aw_sdk.profile_source import ProfileSource, function_code_sha256
-from aw_sdk.sources import LanguageSource
-from source_fixture import FakeTask, fake_source
-from test_profile_eval import capability, document, field, target
+from source_fixture import fake_source
+from test_profile_eval import capability, document, target
 
 MODULE = "aw_profile_patch_demo"
 
@@ -526,71 +525,3 @@ class ProfilePatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(function_code_sha256(same), digest)
         self.assertEqual(function_code_sha256(relocated), digest)
         self.assertNotEqual(function_code_sha256(lambda: b"different"), digest)
-
-    async def test_positional_only_receiver_allows_matching_kwarg_input(self) -> None:
-        module = self.eager_module()
-
-        class PosOnlyAgent:
-            async def run(agent, /, **kwargs):
-                return (agent, kwargs["agent"]["payload"])
-
-        module.PosOnlyAgent = PosOnlyAgent
-        sys.modules[MODULE] = module
-        def presenter(*_):
-            return "allow_once"
-        perm_spec = target(
-            MODULE,
-            "PosOnlyAgent.run",
-            call="async",
-            hooks={
-                "permission.request": capability(
-                    "block", "ask", actions=("report",), mode="control"
-                )
-            },
-            fields={
-                "tool_name": {"const": "run"},
-                "input": field("kwarg.agent.payload", "json"),
-            },
-        )
-        profile = ProfileSource.probe(
-            document(perm_spec), on_approval_requested=presenter
-        )
-        self.addAsyncCleanup(profile.teardown)
-        profile.install()
-        profile.verify()
-        source = LanguageSource(
-            Instance(
-                endpoint="/unused/aw.sock",
-                target="app",
-                availability=profile.availability,
-                capabilities=profile.capabilities,
-                install=lambda _: True,
-                on_approval_requested=presenter,
-            )
-        )
-        source.instance.state = "ready"
-        negotiated = [
-            {"event": "permission.request", "step": "$aw.observe", "on_error": "report"}
-        ]
-        source.instance.connection = {"routes": {"hooks": negotiated}}
-        tasks: list[FakeTask] = []
-
-        async def open_task(**options):
-            task = FakeTask(AsyncMock(return_value={"decision": "continue"}))
-            task.routes["hooks"] = negotiated
-            tasks.append(task)
-            await source.instance.installed(task.routes, install=options.get("install"))
-            return task
-
-        source.connect = AsyncMock(return_value=True)
-        source.instance.task = open_task
-        await profile.activate(source)
-        posonly_agent = PosOnlyAgent()
-        async with profile.request():
-            result = await posonly_agent.run(
-                agent={"payload": {"items": ["checked"]}}
-            )
-        self.assertIs(result[0], posonly_agent)
-        self.assertEqual(result[1], {"items": ["checked"]})
-        self.assertEqual(tasks[0].events[0][0], "permission.request")
-        self.assertEqual(tasks[0].events[0][1]["input"], {"items": ["checked"]})

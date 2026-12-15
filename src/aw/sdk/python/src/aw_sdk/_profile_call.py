@@ -23,7 +23,7 @@ from aw_sdk._execution_context import (
     current_execution_context,
     tool_execution,
 )
-from aw_sdk._profile_eval import CallFields
+from aw_sdk._profile_eval import INPUT_ISOLATION_EVENTS, CallFields
 from aw_sdk._profile_patch import Seam
 from aw_sdk._profile_stream import _RequestAsyncStream, _RequestStream
 from aw_sdk._source_helpers import matches_tool, tool_executed, validate_identity
@@ -192,7 +192,7 @@ class Invocation:
             self.session_id = validate_identity(dynamic)
 
         self.audit_after = "tool.after" in self.hooks and self.session._observe_after()
-        gated = bool({"tool.before", "permission.request"}.intersection(self.hooks))
+        gated = bool(INPUT_ISOLATION_EVENTS.intersection(self.hooks))
         if gated or self.audit_after:
             self.tool_name = validate_identity(self._field("tool_name"))
             mapped_id = self._field("call_id", optional=True)

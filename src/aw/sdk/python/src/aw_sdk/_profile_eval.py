@@ -53,6 +53,7 @@ EFFECTS = {
     "security.violation": ("block",),
 }
 TOOL_FIELDS = {"tool_name", "call_id", "input"}
+INPUT_ISOLATION_EVENTS = frozenset({"tool.before", "permission.request"})
 EVENT_FIELDS = {
     "tool.before": TOOL_FIELDS,
     "tool.after": TOOL_FIELDS | {"result"},
