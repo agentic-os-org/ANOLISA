@@ -124,6 +124,63 @@ class TestParseSchedulesUpdate:
         result, _ = parse_schedules_update("add '0 * * * *'", [])
         assert result == ["0 * * * *"]
 
+    def test_set_rejects_non_string_entries(self):
+        cases = [
+            ('set [[1, 2, 3, 4, 5]]', "cronSchedules[0] must be a string; got list"),
+            ('set [{"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}]', "cronSchedules[0] must be a string; got dict"),
+            ('set [12345]', "cronSchedules[0] must be a string; got int"),
+            ('set [true]', "cronSchedules[0] must be a string; got bool"),
+            ('set ["0 * * * *", null]', "cronSchedules[1] must be a string; got null"),
+        ]
+        for payload, expected in cases:
+            result, err = parse_schedules_update(payload, [])
+            assert result is None
+            assert err == expected
+
+        bad_expr, bad_err = parse_schedules_update('set ["bad"]', [])
+        assert bad_expr is None
+        assert bad_err == 'Invalid cron expression in array: "bad"'
+
+    def test_trims_padded_cron_expressions_across_actions(self):
+        added, err = parse_schedules_update('add "  0 * * * *  "', [])
+        assert err is None
+        assert added == ["0 * * * *"]
+
+        deduped, err = parse_schedules_update('add "0 * * * *"', added)
+        assert err is None
+        assert deduped == ["0 * * * *"]
+
+        removed, err = parse_schedules_update('remove "  0 * * * *  "', deduped)
+        assert err is None
+        assert removed == []
+
+        legacy = ["  0 * * * *  ", "\t5 4 * * *\t"]
+        for expr in ("  0 * * * *  ", "0 * * * *", "\t0 * * * *\t"):
+            legacy_added, err = parse_schedules_update(f'add "{expr}"', legacy)
+            assert err is None
+            assert legacy_added == legacy
+
+            legacy_removed, err = parse_schedules_update(f'remove "{expr}"', legacy)
+            assert err is None
+            assert legacy_removed == ["\t5 4 * * *\t"]
+        assert legacy == ["  0 * * * *  ", "\t5 4 * * *\t"]
+
+        plain, padded = "0 * * * *", "  0 * * * *  "
+        assert parse_schedules_update(f'remove "{padded}"', [plain, padded]) == ([plain], None)
+        assert parse_schedules_update(f'remove "{plain}"', [padded, plain]) == ([padded], None)
+
+        cleared, err = parse_schedules_update("set []", legacy)
+        assert err is None
+        assert cleared == []
+
+        replaced, err = parse_schedules_update('set ["  0 * * * *  ", "\\t5 4 * * *\\t"]', [])
+        assert err is None
+        assert replaced == ["0 * * * *", "5 4 * * *"]
+
+        blank_res, blank_err = parse_schedules_update('add "   "', [])
+        assert blank_res is None
+        assert blank_err is not None and "add requires" in blank_err
+
 
 class TestBuildCronLine:
     def test_basic(self):

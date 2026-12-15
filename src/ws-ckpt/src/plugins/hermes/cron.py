@@ -181,11 +181,27 @@ def _match_workspace(line: str, workspace: str, target: Optional[str] = None) ->
     )
 
 
+def _trim_cron_padding(expr: str) -> str:
+    return expr.strip(" \t")
+
+
+def _schedule_index(schedules: List[str], expr: str) -> Optional[int]:
+    # Prefer the exact saved entry; older configs may retain different padding.
+    normalized = _trim_cron_padding(expr)
+    fallback = None
+    for index, entry in enumerate(schedules):
+        if entry == expr:
+            return index
+        if fallback is None and isinstance(entry, str) and _trim_cron_padding(entry) == normalized:
+            fallback = index
+    return fallback
+
+
 def validate_cron_expr(expr: str) -> bool:
     """Return True if expr looks like a valid single-line 5-field cron expression."""
     if any(ch in expr for ch in _CRON_UNSAFE_SCHEDULE_CHARS):
         return False
-    return bool(_CRON_RE.match(expr.strip(" \t")))
+    return bool(_CRON_RE.match(_trim_cron_padding(expr)))
 
 
 def parse_schedules_update(value: str, current: List[str]) -> tuple[Optional[List[str]], Optional[str]]:
@@ -203,28 +219,36 @@ def parse_schedules_update(value: str, current: List[str]) -> tuple[Optional[Lis
 
     result = list(current)
     if sub_action == "add":
-        if not sub_val:
+        normalized = _trim_cron_padding(sub_val)
+        if not normalized:
             return None, "add requires a cron expression"
         if not validate_cron_expr(sub_val):
             return None, f'Invalid cron expression: "{sub_val}". Expected 5 fields, e.g. "0 * * * *"'
-        if sub_val not in result:
-            result.append(sub_val)
+        if _schedule_index(result, sub_val) is None:
+            result.append(normalized)
     elif sub_action == "remove":
-        if not sub_val:
+        normalized = _trim_cron_padding(sub_val)
+        if not normalized:
             return None, "remove requires a cron expression"
-        if sub_val in result:
-            result.remove(sub_val)
+        idx = _schedule_index(result, sub_val)
+        if idx is not None:
+            result.pop(idx)
         else:
-            return None, f'"{sub_val}" not found in current schedules'
+            return None, f'"{normalized}" not found in current schedules'
     elif sub_action == "set":
         try:
             parsed = _json.loads(sub_val)
             if not isinstance(parsed, list):
                 raise ValueError
-            for e in parsed:
-                if not validate_cron_expr(str(e)):
+            normalized_list: List[str] = []
+            for idx, e in enumerate(parsed):
+                if not isinstance(e, str):
+                    kind = "null" if e is None else type(e).__name__
+                    return None, f"cronSchedules[{idx}] must be a string; got {kind}"
+                if not validate_cron_expr(e):
                     return None, f'Invalid cron expression in array: "{e}"'
-            result = [str(e) for e in parsed]
+                normalized_list.append(_trim_cron_padding(e))
+            result = normalized_list
         except (ValueError, _json.JSONDecodeError):
             return None, "set requires a JSON array, e.g. '[\"0 * * * *\"]'"
     else:
