@@ -1,7 +1,6 @@
 from pathlib import Path
 
 import pytest
-
 from agent_sec_cli.code_scanner.errors import (
     ErrRuleRefResolve,
     ErrRuleValidation,

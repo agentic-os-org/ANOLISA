@@ -2,14 +2,13 @@ import pathlib
 from typing import Any, Dict, List
 
 import yaml
-from pydantic import ValidationError
-
 from agent_sec_cli.code_scanner.errors import (
     ErrRuleRefResolve,
     ErrRuleValidation,
     ErrRuleYamlParse,
 )
 from agent_sec_cli.code_scanner.models import Language, RuleDefinition
+from pydantic import ValidationError
 
 _RULES_DIR = pathlib.Path(__file__).parent
 
@@ -31,9 +30,7 @@ def _load_shared_defs(lang_dir: pathlib.Path) -> Dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _resolve_refs(
-    data: Dict[str, Any], shared: Dict[str, Any], rule_name: str
-) -> None:
+def _resolve_refs(data: Dict[str, Any], shared: Dict[str, Any], rule_name: str) -> None:
     """Resolve ``target_regexes_ref`` in *data* using *shared* definitions.
 
     If *data* contains a ``target_regexes_ref`` key, look it up in *shared*,
