@@ -311,6 +311,47 @@ test('importing another document starts at its root instead of an old URL node',
     'new root message');
 });
 
+test('back to an imported root does not replay the previous document highlight', async () => {
+  const page = viewer();
+  page.load('root');
+  page.requests[0].resolve(trajectory());
+  await new Promise((resolve) => setImmediate(resolve));
+  page.visitParams('type=session&id=root&highlight_call_id=one');
+  page.nodes(() => false);
+  assert.equal(page.detail().props.round.key, 1);
+
+  // A local copy can reuse both the session ID and the call ID.
+  const imported = trajectory('root');
+  imported.subagent_trajectories = [trajectory('child')];
+  page.complete(page.import(), imported);
+  page.nodes(() => false);
+  const localRoot = page.params();
+  assert.equal(localRoot.get('highlight_call_id'), 'one');
+  assert.equal(page.detail().props.round.key, 0);
+  const graph = page.nodes((node) => node.props?.root && node.props.onSelect)[0];
+  graph.props.onSelect(graph.props.root.children[0]);
+  page.nodes(() => false);
+  assert.equal(page.params().get('node'), 'child');
+
+  page.visitParams(localRoot);
+  page.nodes(() => false);
+  assert.equal(page.detail().props.round.key, 0);
+  assert.equal(page.detail().props.expandedSections.size, 0);
+  assert.equal(page.requests.length, 1);
+
+  // A subsequent server load should restore this same link normally.
+  page.load('root');
+  page.requests[1].resolve(trajectory());
+  await new Promise((resolve) => setImmediate(resolve));
+  page.visitParams('type=session&id=root');
+  page.nodes(() => false);
+  page.visitParams(localRoot);
+  page.nodes(() => false);
+  assert.deepEqual([...page.detail().props.expandedSections], ['3-toolcalls']);
+  assert.equal(page.detail().props.round.key, 1);
+  assert.equal(page.requests.length, 2);
+});
+
 test('a rejected import keeps the existing node selection and URL', () => {
   const previous = trajectory('previous');
   previous.subagent_trajectories = [trajectory('child')];

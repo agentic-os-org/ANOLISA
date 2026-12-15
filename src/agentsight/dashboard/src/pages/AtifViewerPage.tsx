@@ -747,7 +747,11 @@ export const AtifViewerPage: React.FC = () => {
   // Query that produced the document on screen, as opposed to the live form
   // fields: editing the input without pressing Load must not retarget the
   // causal panel (or store its history under an id that was never loaded).
-  const [loadedQuery, setLoadedQuery] = useState<{ type: 'session' | 'conversation'; id: string } | null>(null);
+  const [loadedQuery, setLoadedQuery] = useState<{
+    type: 'session' | 'conversation';
+    id: string;
+    inheritedRootCallId?: string | null;
+  } | null>(null);
 
   // Data state
   const [doc, setDoc] = useState<AtifDocument | null>(null);
@@ -977,10 +981,12 @@ export const AtifViewerPage: React.FC = () => {
     if (!nodeChanged && previousCall === callId) return;
     if (nodeChanged) setNodePath(urlPath);
     const target = tree ? findNodeByPath(tree, urlPath).doc ?? doc : doc;
-    const { sections, round } = linkedRound(target, callId, t);
+    // Import keeps the server URL. Back to the local root must not replay its old call.
+    const inherited = urlPath.length === 0 && callId === loadedQuery?.inheritedRootCallId;
+    const { sections, round } = linkedRound(target, inherited ? null : callId, t);
     setExpandedSections(sections);
     setSelectedRound(round);
-  }, [searchParams, tree, nodePath, doc, t]);
+  }, [searchParams, tree, nodePath, doc, loadedQuery, t]);
 
   // URL changes can reuse this mounted route. A button-driven load has already
   // claimed its target before updating the URL, so do not request it twice.
@@ -1050,7 +1056,11 @@ export const AtifViewerPage: React.FC = () => {
         setSearchParams(nextParams, { replace: true });
         setError(null);
         setQueryId(parsed.session_id ?? '');
-        setLoadedQuery({ type: 'session', id: parsed.session_id ?? '' });
+        setLoadedQuery({
+          type: 'session',
+          id: parsed.session_id ?? '',
+          inheritedRootCallId: nextParams.get('highlight_call_id'),
+        });
         setExpandedSections(new Set());
         setSelectedRound(initialRound(groupIntoRounds(stepsOf(parsed as AtifDocument), t), new Set()));
       } catch {
