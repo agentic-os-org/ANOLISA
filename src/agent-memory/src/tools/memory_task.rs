@@ -15,6 +15,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::os::fd::AsFd;
 
+use super::memory_timestamp::{compare_created_at_descending, parse_created_at};
 use crate::audit::AuditEntry;
 use crate::error::{MemoryError, Result};
 use crate::service::MemoryService;
@@ -302,7 +303,7 @@ fn load_all_tasks(svc: &MemoryService) -> Result<Vec<Task>> {
 
     let entries = match std::fs::read_dir(svc.mount.root.join(tasks_path)) {
         Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(tasks),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
 
@@ -349,12 +350,16 @@ fn load_all_tasks(svc: &MemoryService) -> Result<Vec<Task>> {
             continue;
         };
         task.id = stem.to_string();
-        tasks.push(task);
+        tasks.push((parse_created_at(&task.updated_at), task));
     }
 
-    // Sort by updated_at descending (most recent first).
-    tasks.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    Ok(tasks)
+    tasks.sort_by(|(left_time, left), (right_time, right)| {
+        compare_created_at_descending(
+            (left_time, &left.updated_at, &left.id),
+            (right_time, &right.updated_at, &right.id),
+        )
+    });
+    Ok(tasks.into_iter().map(|(_, task)| task).collect())
 }
 
 /// Save a task to the tasks/ directory. Task IO is anchored to the mount's
@@ -731,6 +736,37 @@ mod tests {
         // List done (should be empty JSON array, per documented schema).
         let list_done = memory_task_list(&svc, Some("done")).unwrap();
         assert_eq!(list_done, "[]");
+    }
+
+    #[test]
+    fn list_tasks_orders_updates_by_instant_before_text_and_id() {
+        let (_tmp, svc) = setup();
+        for (id, updated) in [
+            ("old", "2026-12-02T09:00:00+08:00"),
+            ("recent", "2026-12-02T02:00:00Z"),
+            ("b", "2026-12-02T02:00:00.250Z"),
+            ("a", "2026-12-02T02:00:00.250Z"),
+            ("unknown", "yesterday"),
+        ] {
+            svc.write(
+                &format!("tasks/{id}.md"),
+                &format!("---\nstatus: blocked\nupdated_at: {updated}\n---\n\nPlan\n"),
+                false,
+            )
+            .unwrap();
+        }
+        for filter in [None, Some("blocked")] {
+            let listed = memory_task_list(&svc, filter).unwrap();
+            let rows: serde_json::Value = serde_json::from_str(&listed).unwrap();
+            let ids: Vec<_> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, ["a", "b", "recent", "old", "unknown"]);
+            assert_eq!(rows[3]["updated_at"], "2026-12-02T09:00:00+08:00");
+        }
     }
 
     #[test]
