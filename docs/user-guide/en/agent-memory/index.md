@@ -504,6 +504,8 @@ A missing store root is an export error, not an empty archive. Scan and read fai
 
 `mem_export` stops with an error naming the affected path if it cannot scan a directory or read a Markdown file as UTF-8. It does not return a partial AMA archive as a successful export. Check file permissions or encoding and retry. Category and source filters require reading metadata, so a read failure can also block a filtered export. Metadata directories and non-Markdown files remain excluded.
 
+The `category` filter matches an explicit `category` in frontmatter or the category directory in `facts/<category>/...`. A folder such as `notes/lesson/` does not by itself tag its notes as `lesson`.
+
 Rust API callers using `ExportFilter.include_tasks = false` exclude the `tasks/` subtree before traversal or reading, so unreadable task directories or files do not block the requested export. The MCP `mem_export` tool includes tasks and retains error reporting for them.
 
 `mem_import` checks memory and task paths before an `overwrite` clears existing
