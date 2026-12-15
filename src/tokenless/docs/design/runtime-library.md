@@ -26,7 +26,7 @@ Python hook integrations keep host protocol rules in
 `adapters/tokenless/<host>/hook_adapter.py`: payload parsing, capability checks,
 and replacement envelopes belong to that host. For example, Cosh-NG serializes
 shell replacements as text, Claude Code preserves structured slots, QwenWork
-replaces single-stream shell `stdout` as text while preserving non-shell
+replaces eligible native shell slots as text while preserving non-shell
 structured MCP slots, and Qoder preserves its native Bash stdout object. `common/hooks` contains
 Protocol v2 transport, normalized result transformations, and lifecycle state.
 Its historical command files remain bootstrap entrypoints; host selection lives
@@ -107,9 +107,12 @@ retain raw tool values for UI and business logic and pass only copied, final mod
 On macOS, QwenWork registers PostToolUse and a PreToolUse hook for recovery commands.
 PostTool normalizes recognized
 workspace Shell MCP names to `Bash` and unwraps an exact single plain text block.
-Unknown block arrays pass through. Native Bash replaces only single-stream
-`stdout` in the host's text slot and passes through multi-stream, failed, or
-unfamiliar shell envelopes. The adapter checks net savings on the delivered text.
+Unknown block arrays pass through. Native Bash selects the dominant string stream (`stdout` or `stderr`) in the
+host's text slot and composes any non-empty sibling stream or non-zero exit
+code, without rejecting extra host metadata or telemetry keys. It passes
+through interrupted, signal-terminated (`signal` non-null), image,
+error-flagged, multimodal, conflicting-exit-code, or non-string-stream shell
+envelopes. The adapter checks net savings on the delivered text.
 
 PostTool uses the configured Tokenless data directory and can run the bundled
 binary. For standalone recovery commands on macOS, PreTool supplies the bundled

@@ -23,8 +23,8 @@ Tool Ready 在产品范围内硬关闭，不属于该 API。
 
 Python Hook 的宿主协议规则放在各自的
 `adapters/tokenless/<host>/hook_adapter.py`：输入解析、能力检查和返回信封由该宿主负责。
-例如 Cosh-NG 将 Shell 替换结果序列化为文本，Claude Code 保留结构化字段，千问办公将单流
-Shell 的 `stdout` 替换为文本并保留非 Shell 的结构化 MCP 字段，
+例如 Cosh-NG 将 Shell 替换结果序列化为文本，Claude Code 保留结构化字段，千问办公将符合条件的原生
+Shell 槽位替换为文本并保留非 Shell 的结构化 MCP 字段，
 Qoder 保留原生 Bash 的 stdout 对象。`common/hooks` 负责 Protocol v2 通信、归一化结果的
 通用转换和生命周期状态。原有命令文件保留为启动入口，宿主选择位于
 `adapters/tokenless/hook_dispatch.py`。Cosh 扩展随包携带自己的适配器，独立复制的千问办公
@@ -86,8 +86,9 @@ SDK 不保存进程级“当前 Session”。`before_model` 返回精确的可�
 
 macOS 千问办公注册 PostToolUse 和仅用于恢复的 PreToolUse。PostTool 将识别到的工作区
 Shell MCP 名称统一为 `Bash`。
-仅解包恰好一个普通文本块，未知块数组直接透传。原生 Bash 仅将单流 `stdout` 替换进宿主
-文本槽，对多流、失败或未知 Shell 包装保持透传，并按最终交付文本核验净节省。
+仅解包恰好一个普通文本块，未知块数组直接透传。原生 Bash 在宿主文本槽中选取主字符串流（`stdout` 或 `stderr`）并组合非空同级流与非零退出码，
+不再因额外的宿主元数据或遥测字段拒压；对被中断、信号终止（`signal` 非空）、图片、报错标记、
+多模态、退出码冲突或非字符串流的 Shell 信封保持透传，并按最终交付文本核验净节省。
 
 PostTool 使用配置的 Tokenless 数据目录，可以调用插件自带的二进制。macOS 上，PreTool 为独立的
 恢复命令提供插件自带的可执行文件和相同的数据目录，其他命令保持透传。此路径不可用时，
