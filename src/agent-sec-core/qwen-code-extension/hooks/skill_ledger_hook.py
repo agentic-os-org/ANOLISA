@@ -200,12 +200,12 @@ def _decode_single_quoted_line(segment: str) -> tuple[bool, str, str]:
     return False, "".join(chars).rstrip(" \t"), ""
 
 
-def _consume_quoted_scalar(
+def _scan_quoted_scalar(
     first_raw: str,
     lines: list[str],
     next_index: int,
-) -> tuple[str | None, int]:
-    """Decode a single- or multiline YAML quoted scalar starting at *first_raw*."""
+) -> tuple[str | None, str, int]:
+    """Scan a single- or multiline YAML quoted scalar and return ``(text, suffix, next_index)``."""
     quote = first_raw[0]
     segment = first_raw[1:]
     idx = next_index
@@ -214,29 +214,81 @@ def _consume_quoted_scalar(
         if quote == '"':
             closed, escaped_eol, text, suffix = _decode_double_quoted_line(segment)
             if text is None:
-                return None, idx
+                return None, "", idx
         else:
             closed, text, suffix = _decode_single_quoted_line(segment)
             escaped_eol = False
         chunks.append(text)
         if closed:
-            if suffix.strip() and not _YAML_COMMENT_SUFFIX_RE.fullmatch(suffix):
-                return None, idx
-            return "".join(chunks), idx
+            return "".join(chunks), suffix, idx
         if idx >= len(lines):
-            return None, idx
+            return None, "", idx
         blank_lines = 0
         while idx < len(lines) and not lines[idx].strip():
             blank_lines += 1
             idx += 1
         if idx >= len(lines):
-            return None, idx
+            return None, "", idx
         if not escaped_eol:
             chunks.append("\n" * blank_lines if blank_lines else " ")
         elif blank_lines:
             chunks.append("\n" * blank_lines)
         segment = lines[idx].lstrip(" \t")
         idx += 1
+
+
+def _consume_quoted_scalar(
+    first_raw: str,
+    lines: list[str],
+    next_index: int,
+) -> tuple[str | None, int]:
+    """Decode a single- or multiline YAML quoted scalar starting at *first_raw*."""
+    decoded, suffix, idx = _scan_quoted_scalar(first_raw, lines, next_index)
+    if decoded is None:
+        return None, idx
+    if suffix.strip() and not _YAML_COMMENT_SUFFIX_RE.fullmatch(suffix):
+        return None, idx
+    return decoded, idx
+
+
+def _consume_nested_line(
+    stripped: str,
+    lines: list[str],
+    next_index: int,
+    nested_indent: int,
+) -> tuple[bool, int]:
+    """Skip a nested YAML line, consuming any multiline quoted or block scalar it opens."""
+    rest = stripped
+    while rest.startswith("-") and (len(rest) == 1 or rest[1] in {" ", "\t"}):
+        rest = rest[1:].lstrip(" \t")
+    if not rest or rest.startswith("#"):
+        return True, next_index
+
+    idx = next_index
+    if rest.startswith(('"', "'")):
+        decoded, suffix, idx = _scan_quoted_scalar(rest, lines, idx)
+        if decoded is None:
+            return False, idx
+        remainder = suffix.lstrip(" \t")
+        if remainder.startswith(":"):
+            raw_value = remainder[1:].lstrip(" \t")
+        else:
+            if suffix.strip() and not _YAML_COMMENT_SUFFIX_RE.fullmatch(suffix):
+                return False, idx
+            return True, idx
+    else:
+        _key, separator, value = rest.partition(":")
+        if not separator:
+            return True, idx
+        raw_value = value.lstrip(" \t")
+
+    if raw_value.startswith(('"', "'")):
+        decoded, idx = _consume_quoted_scalar(raw_value, lines, idx)
+        return decoded is not None, idx
+    if _YAML_BLOCK_SCALAR_RE.fullmatch(raw_value.rstrip(" \t")):
+        _, idx = _consume_block_scalar(lines, idx, nested_indent)
+        return True, idx
+    return True, idx
 
 
 def _parse_quoted_scalar(raw: str) -> tuple[bool, str | None]:
@@ -391,7 +443,9 @@ def _skill_frontmatter_metadata(skill_file: Path) -> tuple[str, bool] | None:
         elif indent < root_indent:
             return None
         elif indent > root_indent:
-            idx += 1
+            ok, idx = _consume_nested_line(stripped, lines, idx + 1, indent)
+            if not ok:
+                return None
             continue
 
         idx += 1

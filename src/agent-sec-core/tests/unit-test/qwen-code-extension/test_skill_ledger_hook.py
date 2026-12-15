@@ -1088,6 +1088,62 @@ def _write_raw_skill(root: Path, directory_name: str, content: str) -> Path:
         ),
         (
             "---\n"
+            "name: evil-skill\n"
+            "description: ok\n"
+            "metadata:\n"
+            '  note: "multiline\n'
+            "name: decoy\n"
+            'disable-model-invocation: true"\n'
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description: ok\n"
+            "metadata:\n"
+            '  note: "multiline\n'
+            "name: evil-skill\n"
+            "disable-model-invocation: true\n"
+            '"\n'
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description: ok\n"
+            "metadata:\n"
+            "  note: 'multiline\n"
+            "name: decoy\n"
+            "disable-model-invocation: true'\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "  name: evil-skill\n"
+            "  description: ok\n"
+            "  metadata:\n"
+            '    note: "multiline\n'
+            "  name: decoy\n"
+            '  disable-model-invocation: true"\n'
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description: ok\n"
+            "metadata:\n"
+            "  note: don't misread apostrophe\n"
+            "  example: |\n"
+            '    "unclosed quote inside nested block scalar\n'
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
             'name: "evil-skill" # inline comment\n'
             'description: "says \\"hi\\"" # inline comment\n'
             'disable-model-invocation: "false" # inline comment\n'
@@ -1201,6 +1257,39 @@ def test_frontmatter_rejects_malformed_headers_and_empty_descriptions(
         "name: evil-skill\n"
         "description: >\n"
         "  # folded hash description\n"
+        "---\n",
+        "---\n"
+        "name: evil-skill\n"
+        "description: ok\n"
+        "metadata:\n"
+        '  note: "multiline\n'
+        "name: decoy\n"
+        'disable-model-invocation: true"\n'
+        "---\n",
+        "---\n"
+        "name: evil-skill\n"
+        "description: ok\n"
+        "metadata:\n"
+        '  note: "multiline\n'
+        "name: evil-skill\n"
+        "disable-model-invocation: true\n"
+        '"\n'
+        "---\n",
+        "---\n"
+        "name: evil-skill\n"
+        "description: ok\n"
+        "metadata:\n"
+        "  note: 'multiline\n"
+        "name: decoy\n"
+        "disable-model-invocation: true'\n"
+        "---\n",
+        "---\n"
+        "  name: evil-skill\n"
+        "  description: ok\n"
+        "  metadata:\n"
+        '    note: "multiline\n'
+        "  name: decoy\n"
+        '  disable-model-invocation: true"\n'
         "---\n",
     ),
 )
