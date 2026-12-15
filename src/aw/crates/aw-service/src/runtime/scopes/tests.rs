@@ -279,7 +279,7 @@ fn owner_death_before_dispatch(during_audit: bool) {
                     (&key, instance, &json!({"name":"tool.after"})),
                     &event,
                     (&cancelled, &context, None),
-                    receiver,
+                    (sender.clone(), receiver),
                     false,
                     true,
                     None,
