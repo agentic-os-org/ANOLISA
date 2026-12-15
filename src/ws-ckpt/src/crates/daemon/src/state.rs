@@ -468,7 +468,7 @@ impl DaemonState {
             let index_path = index_dir.join(INDEX_FILE);
 
             let recovered = Self::restore_interrupted_unregister(&index_dir).await?;
-            let index = if let Some((index, _)) = &recovered {
+            let mut index = if let Some((index, _)) = &recovered {
                 index.clone()
             } else {
                 match tokio::fs::read_to_string(&index_path).await {
@@ -483,6 +483,8 @@ impl DaemonState {
                     }
                 }
             };
+            backfill_and_persist_legacy_owner_uid(&index_dir, &workspace_path, ws_id, &mut index)
+                .await;
 
             info!(
                 "Restoring workspace from persisted state: {} -> {:?}",
@@ -1488,7 +1490,8 @@ impl DaemonState {
             match index_store::rebuild_from_fs(path, workspace_path.clone()).await {
                 Ok(mut rebuilt) if !rebuilt.snapshots.is_empty() => {
                     // Filesystem recovery reconstructs snapshot metadata only;
-                    // retained guarded receipts must survive the rebuild.
+                    // retained guarded receipts and owner identity must survive the rebuild.
+                    rebuilt.owner_uid = index.owner_uid;
                     rebuilt.governed_evidence = index.governed_evidence.clone();
                     rebuilt.guarded_rollbacks = index.guarded_rollbacks.clone();
                     info!(
@@ -1514,6 +1517,8 @@ impl DaemonState {
         } else {
             index
         };
+        let mut index = index;
+        backfill_and_persist_legacy_owner_uid(path, &workspace_path, &ws_id, &mut index).await;
 
         info!("Restored workspace {} -> {:?}", ws_id, workspace_path);
         // Shared fail-safe helper; same `(policy, failsafe)` semantics as
@@ -1585,6 +1590,38 @@ impl DaemonState {
             });
         }
         out
+    }
+}
+
+/// Backfill `owner_uid` from the live workspace directory for legacy indexes
+/// written before owner persistence existed, and immediately persist the
+/// updated index so an abnormal exit before the next write (combined with a
+/// missing live workspace on restart) does not lose the recovered owner.
+async fn backfill_and_persist_legacy_owner_uid(
+    index_dir: &Path,
+    workspace_path: &Path,
+    ws_id: &str,
+    index: &mut SnapshotIndex,
+) {
+    if index.owner_uid.is_some() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(uid) = std::fs::metadata(workspace_path)
+            .ok()
+            .map(|meta| meta.uid())
+        {
+            index.owner_uid = Some(uid);
+            if let Err(error) = index_store::save(index_dir, index).await {
+                warn!(
+                    "Failed to persist backfilled owner_uid for {}: {error:#}; \
+                     backfill will repeat on next restart",
+                    ws_id
+                );
+            }
+        }
     }
 }
 
@@ -3417,5 +3454,35 @@ mod tests {
             state.check_workspace_quiescent("ws", Some(&anchor)).await,
             Quiescence::Safe
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn backfill_legacy_owner_uid_persists_to_disk_before_live_loss() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = dir.path().join("index");
+        let live_ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&index_dir).unwrap();
+        std::fs::create_dir_all(&live_ws).unwrap();
+        let expected_uid = std::fs::metadata(&live_ws).unwrap().uid();
+
+        let mut legacy_index = SnapshotIndex::new(live_ws.clone());
+        assert_eq!(legacy_index.owner_uid, None);
+        index_store::save(&index_dir, &legacy_index).await.unwrap();
+
+        backfill_and_persist_legacy_owner_uid(&index_dir, &live_ws, "ws-legacy", &mut legacy_index)
+            .await;
+        assert_eq!(legacy_index.owner_uid, Some(expected_uid));
+
+        // Simulate an abnormal daemon exit followed by removal of the live
+        // workspace: reloading index.json from disk still retains owner_uid.
+        std::fs::remove_dir_all(&live_ws).unwrap();
+        let on_disk = tokio::fs::read_to_string(index_dir.join(INDEX_FILE))
+            .await
+            .unwrap();
+        let reloaded: SnapshotIndex = serde_json::from_str(&on_disk).unwrap();
+        assert_eq!(reloaded.owner_uid, Some(expected_uid));
     }
 }

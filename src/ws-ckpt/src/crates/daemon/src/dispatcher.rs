@@ -4024,9 +4024,17 @@ mod tests {
         };
         assert_eq!(items1.len(), 1);
         let cursor1 = cursor1.expect("uid A has a second snapshot so page 1 must emit a cursor");
+        let decoded_bytes = hex::decode(&cursor1).expect("cursor must be valid hex");
+        let decoded_json: serde_json::Value =
+            serde_json::from_slice(&decoded_bytes).expect("cursor payload must be valid JSON");
+        assert_eq!(decoded_json["after"]["workspace_id"], "ws-a");
+        assert_eq!(decoded_json["upper"]["workspace_id"], "ws-a");
+        assert_eq!(decoded_json["after"]["snapshot_id"], "snap-a1");
+        assert_eq!(decoded_json["upper"]["snapshot_id"], "snap-a2");
+        let decoded_text = String::from_utf8(decoded_bytes).expect("cursor JSON must be UTF-8");
         assert!(
-            !cursor1.contains("ws-b") && !cursor1.contains("snap-b"),
-            "cursor must not leak UID B metadata: {cursor1}"
+            !decoded_text.contains("ws-b") && !decoded_text.contains("snap-b"),
+            "decoded cursor must not leak UID B metadata: {decoded_text}"
         );
 
         let page2 = dispatch_with_context(
