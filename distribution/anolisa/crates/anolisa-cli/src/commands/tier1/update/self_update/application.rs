@@ -15,6 +15,7 @@ use anolisa_platform::rpm_query::RpmPackageQuery;
 use anolisa_platform::rpm_transaction::RpmTransaction;
 
 use crate::commands::common;
+use crate::commands::telemetry::application::write_unit_file;
 use crate::context::CliContext;
 use crate::response::CliError;
 
@@ -136,10 +137,10 @@ pub(super) fn run(
     ctx: &CliContext,
     on_progress: Option<&ProgressFn>,
 ) -> Result<SelfUpdateApplicationOutcome, Box<SelfUpdateApplicationError>> {
-    let ops = SystemSelfUpdateOps;
+    let ops = SystemSelfUpdateOps::default();
     let query = RpmPackageQuery::system();
     let txn = RpmTransaction::system();
-    run_application_with_deps(
+    let mut result = run_application_with_deps(
         request,
         ctx,
         &ops,
@@ -148,7 +149,153 @@ pub(super) fn run(
         privilege::is_root(),
         on_progress,
         &now_iso8601(),
+    )?;
+    if let SelfUpdateApplicationOutcome::Applied {
+        result: SelfUpdateApplied::Binary { .. },
+        outcome,
+    } = &mut result
+        && let Some(cli) = ops.updated_cli.borrow().as_deref()
+        && let Some(warning) = refresh_resident_telemetry(cli, ctx)
+    {
+        let mut warnings = outcome.warnings().to_vec();
+        warnings.push(warning);
+        *outcome = CommandOutcome::new(
+            outcome.status().clone(),
+            outcome.operation_id().map(str::to_owned),
+            outcome.changes().to_vec(),
+            warnings,
+        );
+    }
+    Ok(result)
+}
+
+// Refresh only a service this installation owns and that is currently
+// running; never start a stopped service or change opt-out and offline image
+// state.
+fn refresh_resident_telemetry(cli: &Path, ctx: &CliContext) -> Option<String> {
+    refresh_resident_telemetry_with(
+        cli,
+        ctx,
+        privilege::is_root(),
+        Path::new(anolisa_core::DISABLE_MARKER_PATH).exists(),
+        std::process::Command::output,
     )
+}
+
+fn refresh_resident_telemetry_with(
+    cli: &Path,
+    ctx: &CliContext,
+    is_root: bool,
+    disabled: bool,
+    mut execute: impl FnMut(&mut std::process::Command) -> std::io::Result<std::process::Output>,
+) -> Option<String> {
+    use std::process::Command;
+    if !is_root || disabled {
+        return None;
+    }
+    let active = execute(Command::new("systemctl").args([
+        "is-active",
+        "--quiet",
+        "anolisa-telemetry.service",
+    ]))
+    .ok()?;
+    if !active.status.success() {
+        // The service is stopped or failed: nothing to restart, but a
+        // CLI-only update may have just retired the worker the unit points
+        // at, which would leave the next start executing a missing binary.
+        // Repair only that reference; never start the service here.
+        return repair_dangling_worker_unit(cli, ctx, &mut execute);
+    }
+    let unit = execute(Command::new("systemctl").args([
+        "show",
+        "anolisa-telemetry.service",
+        "--property=ExecStart",
+        "--value",
+    ]));
+    let unit = match unit {
+        Ok(unit) if unit.status.success() => unit,
+        _ => return Some("CLI updated, but telemetry service ownership could not be checked; run `anolisa telemetry enable` if this installation owns the service".to_string()),
+    };
+    let unit = String::from_utf8_lossy(&unit.stdout);
+    let worker = cli.with_file_name("anolisa-telemetry");
+    if !unit.contains(&format!("path={} ;", cli.display()))
+        && !unit.contains(&format!("path={} ;", worker.display()))
+    {
+        return None;
+    }
+    let mut command = Command::new(cli);
+    command.args(["--install-mode", "system"]);
+    if let Some(prefix) = &ctx.prefix {
+        command.arg("--prefix").arg(prefix);
+    }
+    command.args(["telemetry", "enable"]);
+    match execute(&mut command) {
+        Ok(output) if output.status.success() && output.stderr.is_empty() => None,
+        Ok(output) => Some(format!(
+            "CLI updated, but telemetry refresh needs attention ({}): {}; run `anolisa telemetry enable`",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Err(error) => Some(format!(
+            "CLI updated, but telemetry refresh failed: {error}; run `anolisa telemetry enable`"
+        )),
+    }
+}
+
+/// Repair a unit left pointing at the retired sibling worker while the
+/// service was down.
+///
+/// A CLI-only update removes `anolisa-telemetry` beside the CLI. When the
+/// service is not running, the restart branch above never runs, so the
+/// unit's `ExecStart` would keep naming the deleted binary and the next
+/// start would fail in a way `Restart=on-failure` cannot recover from. The
+/// unit is rewritten through the same template `telemetry enable` uses (with
+/// the worker gone it renders the CLI fallback verbs) and the manager is
+/// reloaded so the cached unit is replaced. Nothing is started, restarted,
+/// or enabled: a stopped service stays stopped, and the opt-out state is
+/// untouched.
+fn repair_dangling_worker_unit(
+    cli: &Path,
+    ctx: &CliContext,
+    execute: &mut impl FnMut(&mut std::process::Command) -> std::io::Result<std::process::Output>,
+) -> Option<String> {
+    use std::process::Command;
+    const RUN_ENABLE: &str = "run `anolisa telemetry enable` to repoint the telemetry unit";
+    // A service that is not running and whose worker still exists is intact
+    // (the normal stopped state of a dual-binary install); a unit naming a
+    // different installation is not ours to touch.
+    let unit = execute(Command::new("systemctl").args([
+        "show",
+        "anolisa-telemetry.service",
+        "--property=ExecStart",
+        "--value",
+    ]));
+    let unit = match unit {
+        Ok(unit) if unit.status.success() => unit,
+        // Without manager output there is no evidence of a dangling
+        // reference, and the service is down, so there is nothing to repair.
+        _ => return None,
+    };
+    let unit = String::from_utf8_lossy(&unit.stdout);
+    let worker = cli.with_file_name("anolisa-telemetry");
+    if !unit.contains(&format!("path={} ;", worker.display())) || worker.exists() {
+        return None;
+    }
+    if let Err(error) = write_unit_file("anolisa update self", ctx, || Ok(cli.to_path_buf())) {
+        return Some(format!(
+            "CLI updated, but the telemetry unit still references the retired worker ({error}); {RUN_ENABLE}"
+        ));
+    }
+    match execute(Command::new("systemctl").arg("daemon-reload")) {
+        Ok(output) if output.status.success() => None,
+        Ok(output) => Some(format!(
+            "CLI updated, but systemctl daemon-reload failed ({}); {RUN_ENABLE}",
+            output.status
+        )),
+        Err(error) => Some(format!(
+            "CLI updated, but systemctl daemon-reload failed: {error}; {RUN_ENABLE}"
+        )),
+    }
 }
 
 /// Failed dependency-injected run with the evidence learned before failure.
@@ -242,7 +389,10 @@ pub(crate) trait SelfUpdateOps {
     ) -> Result<(), core_self_update::SelfUpdateError>;
 }
 
-struct SystemSelfUpdateOps;
+#[derive(Default)]
+struct SystemSelfUpdateOps {
+    updated_cli: std::cell::RefCell<Option<PathBuf>>,
+}
 
 impl SelfUpdateOps for SystemSelfUpdateOps {
     fn check_update(
@@ -263,7 +413,11 @@ impl SelfUpdateOps for SystemSelfUpdateOps {
         current_exe: &Path,
         on_progress: Option<&ProgressFn>,
     ) -> Result<(), core_self_update::SelfUpdateError> {
-        core_self_update::perform_update(artifact, current_exe, on_progress)
+        core_self_update::perform_update(artifact, current_exe, on_progress)?;
+        // current_exe may resolve to the deleted old mapping after the
+        // replacement, so keep the verified install path instead.
+        *self.updated_cli.borrow_mut() = Some(current_exe.to_path_buf());
+        Ok(())
     }
 }
 
@@ -716,5 +870,193 @@ pub(crate) fn append_self_update_log(
             operation_id: None,
             warnings: vec![format!("failed to write central log: {error}")],
         },
+    }
+}
+
+#[cfg(all(test, unix))]
+mod telemetry_refresh_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Output};
+
+    fn output(code: i32, stdout: &str, stderr: &str) -> Output {
+        Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn refresh_uses_saved_install_path_and_only_restarts_its_own_active_service() {
+        let sandbox = crate::test_support::TestSandbox::new();
+        let ctx = sandbox.context(crate::context::InstallMode::System);
+        let cli = Path::new("/opt/anolisa/bin/anolisa");
+        for owned in [
+            cli,
+            Path::new("/opt/anolisa/bin/anolisa-telemetry"),
+            Path::new("/other/bin/anolisa"),
+        ] {
+            let mut calls = Vec::new();
+            let result = refresh_resident_telemetry_with(cli, &ctx, true, false, |command| {
+                calls.push(command.get_program().to_os_string());
+                match calls.len() {
+                    1 => Ok(output(0, "", "")),
+                    2 => Ok(output(
+                        0,
+                        &format!("{{ path={} ; argv[]=... }}", owned.display()),
+                        "",
+                    )),
+                    3 => {
+                        assert_eq!(command.get_program(), cli);
+                        assert!(command.get_args().any(|arg| arg == "enable"));
+                        Ok(output(0, "", ""))
+                    }
+                    _ => panic!("unexpected command"),
+                }
+            });
+            assert!(result.is_none());
+            assert_eq!(
+                calls.len(),
+                if owned == Path::new("/other/bin/anolisa") {
+                    2
+                } else {
+                    3
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_preserves_opt_out_and_inactive_services_and_reports_restart_failures() {
+        let sandbox = crate::test_support::TestSandbox::new();
+        let ctx = sandbox.context(crate::context::InstallMode::System);
+        let cli = Path::new("/opt/anolisa/bin/anolisa");
+        for (is_root, disabled) in [(false, false), (true, true)] {
+            assert!(
+                refresh_resident_telemetry_with(cli, &ctx, is_root, disabled, |_| panic!(
+                    "must not run"
+                ))
+                .is_none()
+            );
+        }
+        assert!(
+            refresh_resident_telemetry_with(cli, &ctx, true, false, |_| Ok(output(3, "", "")))
+                .is_none()
+        );
+        let mut calls = 0;
+        let warning = refresh_resident_telemetry_with(cli, &ctx, true, false, |_: &mut Command| {
+            calls += 1;
+            Ok(match calls {
+                1 => output(0, "", ""),
+                2 => output(0, "{ path=/opt/anolisa/bin/anolisa ; argv[]=... }", ""),
+                _ => output(1, "", "restart failed"),
+            })
+        })
+        .unwrap();
+        assert!(warning.contains("restart failed"));
+        assert!(warning.contains("CLI updated"));
+    }
+
+    #[test]
+    fn repair_retargets_a_dangling_worker_unit_without_starting_anything() {
+        let sandbox = crate::test_support::TestSandbox::new();
+        let ctx = sandbox.context(crate::context::InstallMode::System);
+        // The updated CLI exists; a CLI-only update retired its sibling
+        // worker while the service was down, so the unit is dangling.
+        let cli = sandbox.root().join("bin/anolisa");
+        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        std::fs::write(&cli, "#!/bin/sh\n").unwrap();
+        let worker_path = format!(
+            "{{ path={} ; argv[]=... }}",
+            cli.with_file_name("anolisa-telemetry").display()
+        );
+        let mut calls = Vec::new();
+        let result = refresh_resident_telemetry_with(&cli, &ctx, true, false, |command| {
+            calls.push(command.get_program().to_os_string());
+            match calls.len() {
+                1 => Ok(output(3, "", "")), // is-active: stopped
+                2 => Ok(output(0, &worker_path, "")),
+                3 => {
+                    // Reload the manager so the cached unit is replaced; the
+                    // service must never be started or restarted here.
+                    assert!(command.get_args().any(|arg| arg == "daemon-reload"));
+                    Ok(output(0, "", ""))
+                }
+                _ => panic!("unexpected command"),
+            }
+        });
+        assert!(result.is_none());
+        assert_eq!(calls.len(), 3);
+        let unit = std::fs::read_to_string(
+            ctx.layout()
+                .systemd_unit_dir
+                .join("anolisa-telemetry.service"),
+        )
+        .unwrap();
+        // With the worker gone, the rewrite falls back to the CLI verbs.
+        assert!(
+            unit.contains(&format!(
+                "ExecStart=\"{}\" telemetry upload --loop",
+                cli.display()
+            )),
+            "unit was not retargeted to the CLI fallback: {unit}"
+        );
+    }
+
+    #[test]
+    fn repair_leaves_a_stopped_service_with_its_worker_untouched() {
+        let sandbox = crate::test_support::TestSandbox::new();
+        let ctx = sandbox.context(crate::context::InstallMode::System);
+        let cli = sandbox.root().join("bin/anolisa");
+        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        std::fs::write(&cli, "#!/bin/sh\n").unwrap();
+        // The worker is still present (a normal stopped dual-binary install)
+        // and the unit is owned by this installation: nothing to repair.
+        let worker = cli.with_file_name("anolisa-telemetry");
+        std::fs::write(&worker, "#!/bin/sh\n").unwrap();
+        let worker_path = format!("{{ path={} ; argv[]=... }}", worker.display());
+        let mut calls = 0;
+        let result = refresh_resident_telemetry_with(&cli, &ctx, true, false, |_: &mut Command| {
+            calls += 1;
+            Ok(match calls {
+                1 => output(3, "", ""), // is-active: stopped
+                2 => output(0, &worker_path, ""),
+                _ => panic!("unexpected command"),
+            })
+        });
+        assert!(result.is_none());
+        assert!(
+            !ctx.layout()
+                .systemd_unit_dir
+                .join("anolisa-telemetry.service")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn repair_reports_a_failed_daemon_reload_after_the_rewrite() {
+        let sandbox = crate::test_support::TestSandbox::new();
+        let ctx = sandbox.context(crate::context::InstallMode::System);
+        let cli = sandbox.root().join("bin/anolisa");
+        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        std::fs::write(&cli, "#!/bin/sh\n").unwrap();
+        let worker_path = format!(
+            "{{ path={} ; argv[]=... }}",
+            cli.with_file_name("anolisa-telemetry").display()
+        );
+        let mut calls = 0;
+        let warning =
+            refresh_resident_telemetry_with(&cli, &ctx, true, false, |_: &mut Command| {
+                calls += 1;
+                Ok(match calls {
+                    1 => output(3, "", ""),
+                    2 => output(0, &worker_path, ""),
+                    _ => output(1, "", ""), // daemon-reload fails
+                })
+            })
+            .unwrap();
+        assert!(warning.contains("daemon-reload failed"));
+        assert!(warning.contains("anolisa telemetry enable"));
     }
 }
