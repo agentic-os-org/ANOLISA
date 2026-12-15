@@ -1256,26 +1256,41 @@ pub(crate) fn read_disk_info_from(block_dir: &Path) -> Result<Vec<DiskInfo>> {
 /// and was typed HDD while its disks read SSD. [`md_member_disk_names`] closes
 /// that gap from the array's own `slaves` directory.
 fn resolve_md_array_types(disks: &mut [DiskInfo], block_dir: &Path) {
-    for index in 0..disks.len() {
-        let name = disks[index].name.clone();
-        if !name.starts_with("md") || disks[index].disk_type != DiskType::HDD {
+    // A member may itself be an array. Snapshot the links once so resolving
+    // a stack never has to reread sysfs or reorder the inventory.
+    let mut pending = Vec::new();
+    for (index, disk) in disks.iter().enumerate() {
+        if !disk.name.starts_with("md") || disk.disk_type != DiskType::HDD {
             continue;
         }
 
-        let member_disks = md_member_disk_names(&block_dir.join(&name));
-        let mut members = 0usize;
-        let mut solid_state = true;
-        for member in disks.iter() {
-            if member.holders.iter().any(|holder| holder == &name)
-                || member_disks.iter().any(|disk| disk == &member.name)
-            {
-                members += 1;
-                solid_state &= matches!(member.disk_type, DiskType::SSD | DiskType::NVMe);
+        let member_disks = md_member_disk_names(&block_dir.join(&disk.name));
+        let mut members = Vec::new();
+        for (i, member) in disks.iter().enumerate() {
+            if member.holders.contains(&disk.name) || member_disks.contains(&member.name) {
+                members.push(i);
             }
         }
+        if !members.is_empty() {
+            pending.push((index, members));
+        }
+    }
 
-        if members > 0 && solid_state {
-            disks[index].disk_type = DiskType::SSD;
+    // Only a newly resolved child can change its parent's answer. Stop on
+    // a pass without progress, even if the links form a cycle.
+    while !pending.is_empty() {
+        let before = pending.len();
+        pending.retain(|(index, members)| {
+            let solid_state = members
+                .iter()
+                .all(|&i| matches!(disks[i].disk_type, DiskType::SSD | DiskType::NVMe));
+            if solid_state {
+                disks[*index].disk_type = DiskType::SSD;
+            }
+            !solid_state
+        });
+        if pending.len() == before {
+            break;
         }
     }
 }
@@ -2844,6 +2859,52 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn nested_md_array_medium_is_independent_of_discovery_order() {
+        let dir = device_tree(&[]);
+        let member = |name: &str, disk_type: DiskType, holder: &str| DiskInfo {
+            name: name.into(),
+            disk_type,
+            scheduler: String::new(),
+            available_schedulers: vec![],
+            nr_requests: None,
+            read_ahead_kb: None,
+            rq_affinity: None,
+            hidden: false,
+            holders: vec![holder.into()],
+        };
+        // md0 spans two arrays. One branch has another md layer, so even
+        // two passes in parent-first order would miss the topmost device.
+        for children_first in [false, true] {
+            let mut disks = [
+                member("md0", DiskType::HDD, "dm-0"),
+                member("md1", DiskType::HDD, "md0"),
+                member("md2", DiskType::HDD, "md0"),
+                member("md3", DiskType::HDD, "md1"),
+                member("vda", DiskType::SSD, "md3"),
+                member("vdb", DiskType::SSD, "md2"),
+                member("md4", DiskType::HDD, "dm-1"),
+                member("vdc", DiskType::SSD, "md4"),
+                member("sda", DiskType::HDD, "md4"),
+                member("md5", DiskType::HDD, "md6"),
+                member("md6", DiskType::HDD, "md5"),
+            ];
+            if children_first {
+                disks.reverse();
+            }
+            resolve_md_array_types(&mut disks, &dir);
+            for disk in &disks {
+                match disk.name.as_str() {
+                    "md0" | "md1" | "md2" | "md3" => assert_eq!(disk.disk_type, DiskType::SSD),
+                    // A spinning member or an unresolved cycle prevents promotion.
+                    "md4" | "md5" | "md6" => assert_eq!(disk.disk_type, DiskType::HDD),
+                    _ => {}
+                }
+            }
+        }
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
