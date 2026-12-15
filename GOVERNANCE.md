@@ -248,3 +248,7 @@
 <a id="gov-045"></a>
 
 `(GOV-045)` **Provision numbering.** Main provisions use a single sequence starting at `GOV-001`. A complete paragraph, table or closely related list normally shares one identifier. Rules within a provision that need separate citations may use one level of suffixes, as in [`GOV-015-2`](#gov-015-2). Both languages share identifiers. New main provisions take the next number above the highest ever issued. New subprovisions take the next suffix under their parent. Moving or revising a provision preserves its identifier. Retain retired identifiers, record their retirement version and never reuse them.
+
+<a id="gov-046"></a>
+
+`(GOV-046)` **Forming the first core maintainer group.** The project initiator nominates the first core maintainers, publishes the names and reasons for each nomination, and invites community feedback. Each nominee must agree to serve. Once the maintainers of each active component confirm the initial roster and adoption procedure, the initiator publishes the result. Resolve any disputes over the roster or procedure before voting opens. The first core maintainers review and vote on the full charter. Once the charter takes effect, its rules govern appointments, departures and changes in responsibilities. The initial nomination procedure then expires.
