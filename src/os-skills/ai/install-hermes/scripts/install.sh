@@ -948,8 +948,10 @@ setup_venv() {
 }
 
 install_deps() {
-    # Skip if the venv was already verified as up-to-date by setup_venv
-    if [ "$VENV_DEPS_OK" = true ]; then
+    # A healthy minimal venv passes pip check without the optional extras.
+    # Termux uses its own dependency set regardless of --full.
+    if [ "$VENV_DEPS_OK" = true ] &&
+        { [ "$INSTALL_MINIMAL" = true ] || [ "$DISTRO" = "termux" ]; }; then
         log_success "Dependencies already satisfied, skipping installation"
         return 0
     fi
