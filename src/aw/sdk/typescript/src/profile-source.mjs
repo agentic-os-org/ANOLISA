@@ -8,7 +8,7 @@ import {
   Worker,
 } from "node:worker_threads";
 import { loadDescriptor } from "./deployment.mjs";
-import { lazyAsyncIterator, runProfileCall } from "./profile-call.mjs";
+import { lazyAsyncIterator, runProfileCall, runProfileFallback } from "./profile-call.mjs";
 import {
   fieldValue,
   intersectHooks,
@@ -19,6 +19,7 @@ import { ProfileSet } from "./profile-set.mjs";
 import {
   openProfileConnection,
   packProfileError,
+  profileStatus,
   unpackProfileError,
 } from "./profile-connection.mjs";
 import { SOURCE_PROTOCOL, sourceCapabilities } from "./source-profile.mjs";
@@ -112,12 +113,17 @@ class WorkerConnection {
     this.worker.unref();
   }
 
-  request(operation, args, signal, timeoutMs) {
+  request(operation, args, signal, timeoutMs, scope) {
     if (this.error) throw this.error;
     signal?.throwIfAborted();
     const { port1, port2 } = new MessageChannel();
     const wait = timeoutMs !== undefined;
     const unwrap = (reply) => {
+      // Revoke once, even if concurrent replies arrive out of order.
+      if (scope && reply.fallback !== undefined) {
+        scope.taskId = undefined;
+        scope.fallback = reply.fallback;
+      }
       if (reply.error) throw unpackProfileError(reply.error);
       return reply.value;
     };
@@ -397,7 +403,7 @@ export class ProfileSource {
           ...status,
           dispatch: ([operation, ...args], { signal, sync }) =>
             worker.request(operation, key === undefined ? args : [key, ...args], signal,
-              sync ? Math.min(2 ** 31 - 1, budget + 2 * timeoutMs + 1000) : undefined),
+              sync ? Math.min(2 ** 31 - 1, budget + 2 * timeoutMs + 1000) : undefined, status.scope),
         };
       };
       if (cooperative) {
@@ -423,9 +429,7 @@ export class ProfileSource {
         checkInstalled,
       );
       const bind = (active) => ({
-        sessionId: active.sessionId,
-        fallback: active.fallback,
-        routes: active.task?.routes,
+        ...profileStatus(active),
         dispatch: ([operation, ...args], { signal }) => {
           const options = { ...args.at(-1), signal };
           return active[operation](...args.slice(0, -1), options);
@@ -445,16 +449,26 @@ export class ProfileSource {
 
   #invoke(target, original, receiver, args, getCurrent, newTarget) {
     // Scope acquisition and the first iterator read can both run after the caller resumes.
-    const sessionAtEntry = this.options.requireSessionField && this.#phase === "active"
-      ? fieldValue(target.fields.session_id, { receiver, args })
-      : undefined;
+    const { fields } = target;
+    const cooperative = Boolean(this.#binding?.acquire);
+    const deferredTool = fields.tool_name && (cooperative || target.call === "async_iter");
+    let entry;
+    if (this.#phase === "active" && (this.options.requireSessionField || deferredTool)) {
+      const context = { receiver, args };
+      entry = {
+        cooperative,
+        sessionId: fieldValue(fields.session_id, context),
+        callId: fieldValue(fields.call_id, context),
+        toolName: fieldValue(fields.tool_name, context),
+      };
+    }
     const call = () =>
-      this.#call(target, original, receiver, args, getCurrent, newTarget, sessionAtEntry);
+      this.#call(target, original, receiver, args, getCurrent, newTarget, entry);
     if (
       target.call === "async_iter" &&
       this.#phase === "active" &&
       !this.#failure &&
-      !this.#binding.fallback &&
+      !this.#binding.scope?.fallback &&
       !newTarget
     ) {
       return lazyAsyncIterator(AsyncLocalStorage.bind(call));
@@ -462,7 +476,7 @@ export class ProfileSource {
     return call();
   }
 
-  #call(target, original, receiver, args, getCurrent, newTarget, sessionAtEntry) {
+  #call(target, original, receiver, args, getCurrent, newTarget, entry) {
     const ended = ["draining", "closed"].includes(this.#phase);
     const pending = this.#profileDigests && !this.#epoch;
     if (this.#failure || ((ended || pending) && this.#availability === "required"))
@@ -472,9 +486,10 @@ export class ProfileSource {
       newTarget
         ? Reflect.construct(fn, callArgs, newTarget)
         : Reflect.apply(fn, receiver, callArgs);
-    if (ended) return callNative(args);
+    const fallback = () => runProfileFallback(target, () => callNative(args));
+    if (ended) return fallback();
     this.#patches.verifyCurrent(target, original, fn);
-    if (!this.#epoch || this.#binding.fallback) return callNative(args);
+    if (!this.#epoch || this.#binding.scope?.fallback) return fallback();
     if (newTarget && target.call !== "sync")
       throw new AwError("source_verify_call_shape");
     const { promise, resolve } = Promise.withResolvers();
@@ -509,14 +524,12 @@ export class ProfileSource {
     };
     const start = (active) => {
       binding = active;
-      if (binding.fallback) {
+      if (binding.scope.fallback) {
         const pending = release();
-        if (pending?.then)
-          return pending.then(() => callNative(args));
-        return callNative(args);
+        return pending?.then ? pending.then(fallback) : fallback();
       }
       return runProfileCall({
-        target, receiver, args, options: this.options, binding, callNative, release, sessionAtEntry,
+        target, receiver, args, options: this.options, binding, callNative, release, entry,
       });
     };
     const sync = target.call === "sync" || target.call === "sync_iter";

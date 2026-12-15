@@ -659,7 +659,13 @@ asyncio.run(main())
   and `tool_name` in Python and `taskId`, `sessionId`, `callId` and `toolName`
   in Node.js. The task ID identifies the admitted child Scope. Use these
   fields for correlation only. The SDK sets the context during a wrapped
-  native call and each SDK-managed stream operation. Nested calls restore
+  native call and each SDK-managed stream operation. For `ProfileSource`
+  tools, the context uses the session and call IDs selected for the Hook.
+  If a mapped ID changes during admission, the SDK rejects the changed
+  call before native execution. A nested synchronous operation can use
+  the session ID to select a [carrier binding](../providers/sec-core.md#attribute-custom-sdk-tools)
+  that the host already owns. Keep the acknowledged Task and session epoch
+  for that binding in the host. Nested calls restore
   the caller's context. Denied calls publish no identity. During native
   fallback, outside a call, or in work that resumes after its operation
   ends, the getter returns `None` (Python) or `undefined` (Node.js).

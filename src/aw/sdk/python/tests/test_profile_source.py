@@ -149,6 +149,7 @@ class ProfileFixture(unittest.IsolatedAsyncioTestCase):
 
         async def open_task(**options: Any) -> FakeTask:
             task = FakeTask(handler)
+            task.binding = {"instance_id": f"task-{len(self.tasks)}"}
             task.routes["hooks"] = negotiated
             self.tasks.append(task)
             await source.instance.installed(task.routes, install=options.get("install"))
