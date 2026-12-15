@@ -1,72 +1,250 @@
-# ANOLISA Community Governance
+# ANOLISA Community Governance Charter · v1.0
 
 [中文版](GOVERNANCE_zh.md)
 
-This document defines the community roles, collaboration and decision-making processes, and component lifecycle rules for ANOLISA. ANOLISA develops an open, vendor-neutral system software stack for AI Agent workloads and welcomes individual developers, open-source communities, OS distributions, and organizations.
+**Adoption.** The charter takes effect only after a successful vote on the full text, publication of the result and merge into the default branch. See [`GOV-041`](#gov-041).
 
-## 1. Governance Principles
+<a id="anolisa-community-governance"></a>
 
-1. **Open and vendor-neutral** — Technical decisions are made in public based on engineering evidence and user value, keeping ANOLISA compatible across vendors and Agent frameworks.
-2. **Meritocracy** — Community responsibilities and review authority are earned through sustained, high-quality public contributions across code, documentation, OS Skills, test fixtures, issue triage, and reviews.
-3. **Clear boundaries** — Components operate autonomously within their own scope; cross-component contracts and shared protocols evolve through public proposals.
-4. **Security and quality baseline** — All participation follows [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), [SECURITY.md](SECURITY.md), and the repository engineering standards.
+<a id="1-governance-principles"></a>
 
-## 2. Community Roles and Contributor Ladder
+## 1. How we work together
 
-ANOLISA's roles align with the repository's ownership metadata in [`.github/components.json`](.github/components.json), [`.github/maintainers.json`](.github/maintainers.json), and [`.github/CODEOWNERS`](.github/CODEOWNERS).
+<a id="gov-001"></a>
 
-| Role | Responsibilities & Permissions | How to Reach This Role |
-| :--- | :--- | :--- |
-| **Community Member** | Use ANOLISA, participate in GitHub Discussions, report issues, reproduce bugs, and share real-world cases or test fixtures. | Open to anyone participating in public community channels. |
-| **Contributor** | Submit pull requests for code, documentation, OS Skills, compressors, AW Providers/Adapters, distribution packaging, or benchmarks; claim accepted issues via `/claim`. | Have at least one PR merged or make recognized substantive non-code contributions. |
-| **Triager / Reviewer** | Assist with issue classification and status transitions (tracked in `issue_triagers`), perform initial PR reviews, verify reproductions, and guide newcomers. | Demonstrate sustained, constructive issue triage, PR reviews, or multiple quality contributions in a component; nominated by a Component Maintainer and approved by two Maintainers. |
-| **Component Maintainer** | Own a component's roadmap, final PR approval and merge, releases, and community task curation (recorded in `.github/maintainers.json` and `.github/CODEOWNERS`). | Build a sustained track record of deep contributions and reviews in the component and understand its contracts and release gates; nominated by an existing Maintainer and approved by consensus of the component's Maintainers and Core Maintainers. |
-| **Core Maintainers** | Guide project-wide direction, cross-component contracts and shared protocols (such as AW), security coordination, component onboarding/graduation/deprecation, and cross-component dispute resolution. | Composed of representatives across active components and long-term cross-component maintainers; additions require majority approval from existing Core Maintainers. |
+`(GOV-001)` **Open participation and neutrality.** ANOLISA is open and vendor-neutral. Individuals and organizations may report problems, contribute code and join discussions regardless of their Agent framework. Maintainers explain technical choices in public using engineering evidence and user needs. Sensitive security and privacy details stay in confidential channels.
 
-### Activity and Emeritus Status
+<a id="gov-002"></a>
 
-- Any Triager, Reviewer, or Maintainer who needs to step back may request **Emeritus** status at any time, retaining recognition while being removed from active review queues.
-- If a Maintainer has no public community activity for **6 months**, Core Maintainers may transition them to Emeritus status after reaching out. Emeritus maintainers may return to active status upon request and brief confirmation.
+`(GOV-002)` **Component autonomy and collaboration.** Components manage their day-to-day work. Proposers notify other components and external users affected by a change. Sustained contributions earn responsibility. Code, documentation, tests, reproductions, triage and reviews all count. Authors are responsible for their submissions. Reviewers and maintainers are accountable for their decisions.
 
-## 3. Collaboration Flow and Agent-Assisted Operations
+<a id="2-community-roles-and-contributor-ladder"></a>
 
-ANOLISA combines public human governance with Agent-assisted automation so maintainers can scale triage and review responsibly:
+## 2. Roles and responsibilities
 
-1. **Direction Discovery** — Component maintainers publish candidate directions in GitHub Discussions under [Community Roadmap](https://github.com/agentic-os-org/ANOLISA/discussions/categories/community-roadmap).
-2. **Issue Intake & Triage** — Automated routing and Agent-assisted issue analysis help classify incoming reports, check completeness, and surface component context; human maintainers confirm scope and apply `status:accepted`, `good first issue`, or `action:helpwanted`.
-3. **Claiming & Progress** — Contributors claim eligible issues by commenting `/claim` and release them with `/unclaim` (see [Issues, Roadmap & Claiming](contribute/en/workflow.md) and [`specs/issue-claim-and-pr-lifecycle.md`](specs/issue-claim-and-pr-lifecycle.md)). Draft PRs do not lock issues without `/claim`, and maintainers or coordination assistants may post gentle progress check-ins on inactive claims.
-4. **Review & Merge** — Ready-for-review pull requests (`isDraft=false`) pass CI gates and `CODEOWNERS` review. Automated AI reviewers help surface potential issues, while human maintainers remain accountable for technical judgment and final merge decisions.
+<a id="gov-003"></a>
 
-### Service Expectations
+`(GOV-003)` **Community roles.** The table sets out the responsibilities, authority and selection of each community role.
 
-- **Initial response**: Maintainers aim to provide an initial response (assisted by automated triage where applicable) to new issues and ready-for-review PRs within **5 business days**.
-- **Inactive claims**: If a claimed issue has no visible progress (no issue update and no ready-for-review PR) for **7 days**, a maintainer or coordination assistant may post a polite check-in; after **14 days** without progress (or **7 days** after a check-in), a maintainer may release the claim via `/unclaim` so others can pick it up.
+| Role | Authority and responsibilities | How to participate |
+| --- | --- | --- |
+| Community member | Report problems, submit examples, suggest changes, participate in discussions and object to decisions affecting you. | Anyone can participate. |
+| Contributor | Claim tasks, propose changes, explain validation and respond to reviews. | Newcomers may submit work directly. A merged PR or recognized substantive non-code contribution establishes contributor status. |
+| Triager or reviewer | Classify and update issues, verify reproductions, conduct initial reviews and help newcomers. | Sustained contributions, nomination by a component maintainer and approval by two maintainers. |
+| Component maintainer | Manage the roadmap, issues, PRs, reviews and releases, approve local changes and assess cross-component proposals. | Sustained contributions and reviews, knowledge of the component and release requirements, nomination by a maintainer and consensus of the component and core maintainers. |
+| Core maintainer | Set direction, coordinate public protocols and security response, manage review capacity across the repository, decide component transitions and charter amendments, and resolve disputes. | Active component representatives and long-term cross-component maintainers constitute the group. New members need majority approval from current core maintainers. |
+| Repository administrator | Apply published decisions to repository settings, record changes and restore settings when needed. Follow [`GOV-028`](#gov-028) through [`GOV-033`](#gov-033) for urgent incidents. | The project lists administrators according to actual repository permissions. |
 
-## 4. Decision-Making Process
+<a id="gov-004"></a>
 
-ANOLISA uses tiered decision-making and favors **Lazy Consensus** (a public proposal passes if no substantive objection is raised during the review window):
+`(GOV-004)` **Public rosters and voting rights.** The project publishes the names and responsibilities of triagers, reviewers, maintainers and administrators, including a separate voting roster of core maintainers. Repository administration, code ownership or component maintainership alone does not confer a core vote.
 
-| Tier | Scope | Process & Review Window | Approvers |
-| :--- | :--- | :--- | :--- |
-| **L1 · Component-local changes** | Bug fixes, localized enhancements, documentation updates, component tests, and refactoring | Issue + PR | Component Maintainer (at least 1 approval) |
-| **L2 · Cross-component & public contracts** | Public CLI/config contract changes, AW Provider/Adapter protocol evolution, or multi-component breaking changes | Lightweight RFC via GitHub Discussions (`Ideas`) or design doc PR; minimum **5 business days** public comment window | Consensus among Maintainers of all affected components |
-| **L3 · Project-wide & governance** | Adding a new component, graduating or deprecating a component, amending this governance document, or changing licensing/security policy | Public RFC Discussion; minimum **7 business days** public comment window | Two-thirds majority of Core Maintainers |
+<a id="activity-and-emeritus-status"></a>
 
-When consensus cannot be reached at L1 or L2, the issue may be escalated to Core Maintainers for mediation or a formal vote.
+<a id="gov-005"></a>
 
-## 5. Component and Ecosystem Lifecycle
+`(GOV-005)` **Stepping back and returning.** Triagers, reviewers and maintainers can step back to emeritus status, retain recognition and leave active review queues. After six months without public community activity, core maintainers may contact a maintainer and move them to emeritus status. A request and brief confirmation allow a return to active service. Votes use the active roster published and verified before voting opens.
 
-ANOLISA separates **in-repo core components** (registered in [`.github/components.json`](.github/components.json)) from **independent ecosystem extensions** (such as out-of-tree AW Providers, external Agent Adapters, and community image catalog entries):
+<a id="3-collaboration-flow-and-agent-assisted-operations"></a>
 
-- **Independent extensions**: Developers can build and distribute AW Providers (`aw-provider/v1alpha2`) or external adapters independently in their own repositories. Submissions to [`providers/`](providers/README.md) or the [images catalog](docs/user-guide/en/getting-started/images.md) are reviewed by the relevant maintainers against contract tests and documentation checks.
-- **In-repo component lifecycle** (aligned with `status` in `.github/components.json`):
-  1. **`incubating`**: Approved via L3 discussion and satisfies [Component Onboarding Standard](specs/component-onboarding.md) (compilable skeleton, baseline tests, CI registration, clear positioning, and at least one owner).
-  2. **`active`**: Provides bilingual user/developer documentation, verified release or Preview artifacts, automated test coverage, and an active maintainer roster; promoted by Core Maintainers review.
-  3. **`deprecated`**: Superseded by architectural evolution or left without maintainers; moved to `deprecated/` with an advance migration notice and removed from default builds and active website navigation.
+## 3. Submitting and reviewing contributions
 
-## 6. Legal, Code of Conduct, and Amendments
+### Before and after submission
 
-- **License & DCO**: All contributions are licensed under the [Apache License 2.0](LICENSE). Every commit must include a `Signed-off-by` trailer (Developer Certificate of Origin) using the contributor's own Git identity.
-- **Code of Conduct**: All community spaces (GitHub, DingTalk groups, and events) are governed by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
-- **Security**: Do not disclose security vulnerabilities in public issues. Report them privately following [SECURITY.md](SECURITY.md).
-- **Amendments**: Changes to this governance document follow the L3 decision process and must keep the English and Chinese versions semantically synchronized.
+<a id="gov-006"></a>
+
+`(GOV-006)` **Proposing work.** Component maintainers publish roadmaps and open problems. Anyone may propose ideas in issues or Discussions. Automation can assist triage. Maintainers confirm scope and eligibility for claiming.
+
+<a id="gov-007"></a>
+
+`(GOV-007)` **Claiming work.** Contributors may claim and release eligible work. Check claims, direct assignments and open Ready PRs before starting. Drafts alone never reserve work. Closing one leaves independent claims and assignments intact.
+
+<a id="gov-008"></a>
+
+`(GOV-008)` **Submitting a Ready PR.** Keep unfinished work in forks. All authors, including maintainers and people responsible for automated submissions, complete the work, review it themselves and run applicable checks before submitting a Ready PR upstream. Report results and gaps that require upstream validation. Continue review revisions on the same PR.
+
+<a id="gov-009"></a>
+
+`(GOV-009)` **Handling draft PRs.** Upstream explains and closes PRs opened, reopened or converted as drafts. Drafts already open when the rule starts receive individual notice. Maintainers may close them only if they remain drafts at least 72 hours after notice.
+
+<a id="gov-010"></a>
+
+`(GOV-010)` **Accountability for AI assistance.** Authors using AI must understand their changes, disclose tool use under the contribution guide, answer questions and correct mistakes. Reviewers identify concrete gaps and allow clarification. Maintainers verify automated recommendations and decide whether to merge after required checks and code owner reviews.
+
+<a id="gov-011"></a>
+
+`(GOV-011)` **Author protections.** With appropriate permissions, maintainers may assist with CI problems, formatting and mechanical conflicts. A review request alone does not authorize changes to another person's branch. Review fixes must preserve the author's approach and credit.
+
+### What maintainers can decide directly
+
+<a id="gov-012"></a>
+
+`(GOV-012)` **Review priorities.** Component maintainers can publicly adjust submission requirements, validation evidence and review order for their component according to available capacity and backlog. Document the requirements in the contribution guide and apply the same criteria to comparable submissions.
+
+<a id="gov-013"></a>
+
+`(GOV-013)` **Submission limits.** One active core maintainer can adjust an existing concurrent submission limit based on repository-wide review capacity. Before an authorized administrator applies the change, publish the old and new values, reasons, scope, effective time, exemptions and reassessment date. A lower limit applies only to future submissions. It cannot justify closing existing issues or PRs.
+
+<a id="gov-014"></a>
+
+`(GOV-014)` **Duplicate submissions.** Component maintainers can explain and close duplicates with a link to the original discussion or implementation.
+
+<a id="gov-015"></a>
+
+`(GOV-015)` **Handling incomplete submissions.** Component maintainers follow these steps for clearly incomplete work, missing required validation or repeated failure to address a specific problem.
+
+<a id="gov-015-1"></a>
+
+`(GOV-015-1)` **Requesting more information.** Identify the specific problems and missing evidence and invite the author to respond. Pause review if necessary.
+<a id="gov-015-2"></a>
+
+`(GOV-015-2)` **When to close.** Component maintainers may close a submission if it still fails the published requirements after the author has had a reasonable opportunity to respond.
+<a id="gov-015-3"></a>
+
+`(GOV-015-3)` **Explaining closure.** State the grounds for closure. If multiple rounds of review have stalled, cite earlier findings and explain what remains missing.
+
+<a id="gov-016"></a>
+
+`(GOV-016)` **Assessing quality.** Frequency, AI use or silence alone cannot establish poor quality. Follow [`GOV-020`](#gov-020) and [`GOV-021`](#gov-021) for unanswered review findings.
+
+<a id="gov-017"></a>
+
+`(GOV-017)` **Requesting reconsideration.** Anyone affected can request reconsideration in the original thread or public decision record. A maintainer uninvolved in the original decision hears both sides, publishes the outcome and corrects mistakes, reopening submissions or restoring settings when appropriate. If no suitable reviewer is available or the dispute spans components, ask the core maintainers to arrange independent review. Use confidential channels for private or security-sensitive evidence.
+
+<a id="service-expectations"></a>
+
+### When progress stalls
+
+<a id="gov-018"></a>
+
+`(GOV-018)` **Initial response.** Maintainers aim to respond to new issues and Ready PRs within **five business days**.
+
+<a id="gov-019"></a>
+
+`(GOV-019)` **Releasing inactive claims.** After seven calendar days without visible progress, maintainers may check in. Release for inactivity requires 14 calendar days since the latest claim, assignment or progress update and at least seven calendar days since any subsequent check-in. Use `/unclaim` for bot-recorded claims. For direct assignments, a maintainer removes the assignee and updates labels.
+
+<a id="gov-020"></a>
+
+`(GOV-020)` **Following up on review findings.** Silence does not imply abandonment. Under the PR lifecycle, count calendar days from the later of the relevant review and the author's latest commit. Qualifying author activity restarts the clock. Maintainers can check in from day 7.
+
+<a id="gov-021"></a>
+
+`(GOV-021)` **Taking over outstanding fixes.** From day 14, maintainers may append review fixes to a writable branch when the approach is accepted, preserving existing commits. For a branch that rejects writes, work normally continues in a separate PR only from day 28. Explicit author consent permits earlier handover. Maintainers stop taking over when the author substantively resumes work. The [lifecycle specification](https://github.com/agentic-os-org/ANOLISA/blob/main/specs/issue-claim-and-pr-lifecycle.md) explains timing, permissions and recovery.
+
+<a id="4-decision-making-process"></a>
+
+## 4. Who decides and when to consult
+
+<a id="gov-022"></a>
+
+`(GOV-022)` **Limits of routine authority.** Routine management under [`GOV-012`](#gov-012) through [`GOV-017`](#gov-017) can proceed without a separate RFC for each decision. Changes to participation eligibility, approval or reconsideration authority, repository-wide merge requirements or measures that effectively stop submissions require L3. Changing a number or editing a guide cannot bypass these requirements. Routine authority does not permit mass closure of existing contributions. The specific draft transition in [`GOV-009`](#gov-009) still applies.
+
+<a id="gov-023"></a>
+
+`(GOV-023)` **Decision tiers and approvals.** The following table sets the consultation and approval requirements for each decision tier.
+
+| Scope | Proposal | Decision |
+| --- | --- | --- |
+| L1 · Routine component changes | Issue and PR, no uniform minimum comment period | At least one relevant component maintainer approves. |
+| L2 · Cross-component changes, public interfaces or configuration formats | Discussion or design PR, at least three business days for comments | All affected component maintainers reach consensus. |
+| L3 · Project governance, component admission, graduation or retirement, charter amendments, licensing or security policy | Public RFC Discussion, at least five business days for comments | At least two thirds of all active core maintainers explicitly approve. |
+
+<a id="gov-024"></a>
+
+`(GOV-024)` **Public protocol changes.** Changes to a public protocol the project commits to support follow L2. Proposers explain the impact, compatibility and necessary migration steps and obtain consensus from all affected component maintainers before implementation.
+
+<a id="gov-025"></a>
+
+`(GOV-025)` **Opening consultation.** Proposers identify the tier by impact and notify affected maintainers. L2 and L3 proposals must include the full text, comment dates, time zone and business calendar. The first full business day after publication starts the comment period.
+
+<a id="gov-026"></a>
+
+`(GOV-026)` **Objections and renewed consultation.** Anyone may raise concerns. Proposers explain their disposition. Material changes to authority, scope or compatibility commitments reopen consultation on affected sections. Disputed L1 and L2 decisions can go to the core maintainers for mediation or a vote.
+
+<a id="gov-027"></a>
+
+`(GOV-027)` **L3 voting and counting.** After L3 consultation, the proposer publishes the final text, verified active core roster, voting period and vote counter. Each person has one vote. Their last explicit vote before the deadline counts. Approval requires at least two thirds of the full roster, rounded up. Abstentions and non-voters remain in the denominator. Reactions do not count. The counter publishes individual votes, totals and effective arrangements. If the vote fails, existing rules continue.
+
+## 5. Responding to urgent incidents
+
+<a id="gov-028"></a>
+
+`(GOV-028)` **Emergency action.** When an incident seriously disrupts project operations and waiting for a routine decision would make the impact worse, one repository administrator may act within their existing permissions. Take only the minimum temporary, reversible steps needed to contain the impact. First record the original settings, restoration procedure, responsible person and deadline. The 24- and 72-hour deadlines run from activation, including weekends and holidays. Disclose only non-sensitive information about security or privacy matters.
+
+<a id="gov-029"></a>
+
+`(GOV-029)` **Independent confirmation.** Within 24 hours, publish the reasons, impact and restoration plan. A core maintainer uninvolved in the original decision must confirm continued need. Restore immediately on rejection or at the deadline without confirmation.
+
+<a id="gov-030"></a>
+
+`(GOV-030)` **Requesting an extension.** Within 72 hours, continued enforcement requires a public long-term proposal and approval from two core maintainers uninvolved in the original decision. The first reviewer can count. Otherwise restore at the deadline.
+
+<a id="gov-031"></a>
+
+`(GOV-031)` **Extension and restoration deadlines.** A temporary measure may be extended once without broadening or tightening restrictions. Use [`GOV-023`](#gov-023) to classify the long-term proposal. The decision deadline is the end of the second business day after the minimum comment period. If no minimum applies, count two full business days after publication of the long-term proposal. Restore if approval is missing at that deadline. If approved on time, the temporary measure may continue until the transition. Switch by the end of the first business day after approval or restore. Restore immediately when the problem ends or the proposal is withdrawn or rejected. Restarting a measure, extending debate or relabeling it as routine management cannot extend emergency authority.
+
+<a id="gov-032"></a>
+
+`(GOV-032)` **Limits of emergency authority.** This authority excludes mass closure of existing contributions, changes to others' branches or attribution, permanent bans, weaker merge requirements and changes to voting rules.
+
+<a id="gov-033"></a>
+
+`(GOV-033)` **Reconsideration and public reporting.** Anyone affected can request review under [`GOV-017`](#gov-017). The administrator publishes the outcome.
+
+<a id="5-component-and-ecosystem-lifecycle"></a>
+
+## 6. Components and independent extensions
+
+<a id="gov-034"></a>
+
+`(GOV-034)` **Component admission.** New components enter incubation through L3 approval and the onboarding requirements, including an owner, buildable code, checks and basic documentation.
+
+<a id="gov-035"></a>
+
+`(GOV-035)` **Component graduation.** Bilingual documentation, verifiable releases or preview installation, tests and an active team qualify a component for L3 graduation.
+
+<a id="gov-036"></a>
+
+`(GOV-036)` **Component retirement.** When a component is replaced or no longer maintained, retirement requires an L3 decision and advance migration notice. Retired components leave default builds and normal navigation.
+
+<a id="gov-037"></a>
+
+`(GOV-037)` **Independent extensions.** Developers may maintain and publish extensions independently. Relevant maintainers verify compatibility, tests and documentation for inclusion in the repository, catalog or distribution channels. ANOLISA owns its integration, release and compatibility commitments.
+
+<a id="6-legal-code-of-conduct-and-amendments"></a>
+
+## 7. Contribution terms, conduct and security
+
+<a id="gov-038"></a>
+
+`(GOV-038)` **Licensing and sign-off.** The [Apache License 2.0](https://github.com/agentic-os-org/ANOLISA/blob/main/LICENSE) covers all contributions. Each commit requires a Developer Certificate of Origin (DCO) `Signed-off-by` trailer using the contributor's own Git identity.
+
+<a id="gov-039"></a>
+
+`(GOV-039)` **Community conduct.** The [Code of Conduct](https://github.com/agentic-os-org/ANOLISA/blob/main/CODE_OF_CONDUCT.md) covers all community activities.
+
+<a id="gov-040"></a>
+
+`(GOV-040)` **Reporting vulnerabilities.** Report vulnerabilities privately under the [security policy](https://github.com/agentic-os-org/ANOLISA/blob/main/SECURITY.md).
+
+## 8. Amendments and effective date
+
+<a id="gov-041"></a>
+
+`(GOV-041)` **Initial adoption and transition.** After a successful initial vote on the full charter, **v1.0** takes effect at the later of publication of the result and merge of the approved English and Chinese texts into the default branch. New comment periods apply to subsequent proposals. Ongoing discussions retain their original procedures. Disputes over past decisions receive separate review.
+
+<a id="gov-042"></a>
+
+`(GOV-042)` **Charter and implementation.** This charter defines authority and responsibilities. Guides and automation implement the procedures. The charter prevails in a conflict.
+
+<a id="gov-043"></a>
+
+`(GOV-043)` **Charter amendments.** Substantive amendments follow L3 and keep both languages aligned. Equivalent translation fixes, typos and link corrections can follow ordinary documentation review. Resolve any dispute about a change in meaning publicly before selecting the procedure.
+
+<a id="gov-044"></a>
+
+`(GOV-044)` **Revision history.** The project records the change, rationale, decision link, effective time and transition. Charter versions, software releases and historical event identifiers have separate numbering.
+
+<a id="gov-045"></a>
+
+`(GOV-045)` **Provision numbering.** Main provisions use a single sequence starting at `GOV-001`. A complete paragraph, table or closely related list normally shares one identifier. Rules within a provision that need separate citations may use one level of suffixes, as in [`GOV-015-2`](#gov-015-2). Both languages share identifiers. New main provisions take the next number above the highest ever issued. New subprovisions take the next suffix under their parent. Moving or revising a provision preserves its identifier. Retain retired identifiers, record their retirement version and never reuse them.
