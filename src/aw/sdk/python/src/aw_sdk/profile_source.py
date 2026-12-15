@@ -462,10 +462,11 @@ class ProfileSource:
         The caller owns a supplied session and closes it after its last use.
         Otherwise this context opens and closes a session. Await all calls and
         exhaust their iterators in the same request. Explicit close/aclose can
-        release an iterator from another context. Request exit closes remaining
-        synchronous iterators in the context of their first read. After a deferred
-        target selects native fallback, this context yields the supplied session
-        or None and the application continues natively.
+        release an iterator from another context. Automatic sync cleanup
+        preserves the first reader's context but may run on another thread.
+        Exhaust or close thread-bound iterators on their owning thread.
+        After a deferred target selects native fallback, this context yields
+        the supplied session or None and the application continues natively.
         """
         if asyncio.get_running_loop() is not self._loop:
             raise AwError("source_activation_loop_required")
