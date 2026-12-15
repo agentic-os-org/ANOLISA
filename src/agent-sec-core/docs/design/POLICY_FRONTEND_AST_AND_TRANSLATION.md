@@ -717,7 +717,8 @@ requires the corresponding `context.input.arg_count` equality. Native
 `where.file` is expressed with `resource.path`, and `cwd` remains in `context.input`.
 
 The frontend accepts nonempty static policies, including principal conditions, nonempty
-`@id` labels and validated `@advice` on permit. It rejects unknown schema revisions,
+`@id` labels, validated `@advice` on permit and optional static `@message` on forbid.
+Only the Sandbox PDP uses this message to explain a denial. The frontend rejects unknown schema revisions,
 template slots and unsupported annotations. Each target checks its supported subset.
 
 The action-specific `FileReadContext`, `FileWriteContext` and `FileExecContext`

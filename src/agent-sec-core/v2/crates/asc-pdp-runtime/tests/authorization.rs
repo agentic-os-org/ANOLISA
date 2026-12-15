@@ -3,6 +3,7 @@ use asc_pdp_runtime::PdpRuntime;
 use asc_policy_types::cedar::{
     AuthorizationPolicy, AuthorizationPolicySet, CedarPolicySource, CedarSchemaReference,
 };
+use asc_policy_types::denial::Denial;
 use asc_policy_types::identifiers::{ResourceId, Revision};
 use serde_json::json;
 
@@ -98,8 +99,9 @@ when { resource.path == "/work/current/readonly" || resource.path like "/work/cu
             rights: vec![FileRight::Read],
             excluded_paths: vec![],
         });
-    let denied = runtime.evaluate(&input, 102).unwrap();
+    let (denied, denial) = runtime.evaluate_detailed(&input, 102).unwrap();
     assert_eq!(denied.verdict, DecisionVerdict::Deny);
+    assert_eq!(denial, Some(Denial::ExecutionRestriction));
 }
 
 const FILES: &str = r#"
@@ -411,13 +413,16 @@ fn effective_set_matches_agent_type_and_preserves_global_forbid_precedence() {
         runtime.evaluate(&request(), 100).unwrap().verdict,
         DecisionVerdict::Deny
     );
+    let (decision, denial) = effective_runtime(&[])
+        .unwrap()
+        .evaluate_detailed(&request(), 100)
+        .unwrap();
+    assert_eq!(decision.verdict, DecisionVerdict::Deny);
     assert_eq!(
-        effective_runtime(&[])
-            .unwrap()
-            .evaluate(&request(), 100)
-            .unwrap()
-            .verdict,
-        DecisionVerdict::Deny
+        denial,
+        Some(Denial::MissingPermission {
+            actions: &["process.spawn", "file.exec"],
+        })
     );
 }
 
@@ -463,12 +468,17 @@ when { resource.path == "/work" };"#;
 
     let forbid = r#"forbid(principal, action == SecCore::Action::"file.read", resource)
 when { resource.path == "/work" };"#;
-    let denied = PdpRuntime::from_policy_set(snapshot(forbid))
+    let (denied, denial) = PdpRuntime::from_policy_set(snapshot(forbid))
         .unwrap()
-        .evaluate(&input, 100)
+        .evaluate_detailed(&input, 100)
         .unwrap();
     assert_eq!(denied.verdict, DecisionVerdict::Deny);
-    assert!(denied.reason.contains("/work"), "{}", denied.reason);
+    assert_eq!(
+        denied.reason,
+        "Policy explicitly forbids file.read for the working directory."
+    );
+    assert!(!denied.reason.contains("/work"));
+    assert!(matches!(denial, Some(Denial::ExplicitForbid { .. })));
     assert!(denied.effective_permissions.is_none());
 }
 
@@ -512,14 +522,24 @@ fn effective_set_keeps_advice_network_policy_and_optional_type() {
 fn effective_set_does_not_ignore_a_forbid_evaluation_error() {
     let files = FILES.replace("principal,", "principal is SecCore::Subject,");
     let command = COMMAND.replace("principal,", "principal is SecCore::Subject,");
-    let failing = r#"forbid(principal is SecCore::Subject,
+    let failing = r#"@message("Never show this text on evaluation failure.")
+        forbid(principal is SecCore::Subject,
         action == SecCore::Action::"process.spawn", resource)
         when { context.input.arg_count + 9223372036854775807 > 0 };"#;
     let runtime = effective_runtime(&[&files, &command, failing]).unwrap();
-    let decision = runtime.evaluate(&request(), 100).unwrap();
+    let (decision, denial) = runtime.evaluate_detailed(&request(), 100).unwrap();
     assert_eq!(decision.verdict, DecisionVerdict::Deny);
-    assert!(decision.reason.contains("evaluation failed"));
-    assert!(decision.reason.contains("member-2"));
+    assert_eq!(
+        decision.reason,
+        "Policy evaluation failed for process.spawn."
+    );
+    assert!(decision.effective_permissions.is_none());
+    let Some(Denial::EvaluationError { failed_rules, .. }) = denial else {
+        panic!("expected failure provenance");
+    };
+    assert_eq!(failed_rules.len(), 1);
+    assert_eq!(failed_rules[0].policy_id.as_str(), "member-2");
+    assert_eq!(failed_rules[0].action, "process.spawn");
 }
 
 #[test]
@@ -538,6 +558,7 @@ when { resource.path == "/usr/bin/python3" };
     .unwrap();
     let decision = runtime.evaluate(&request(), 100).unwrap();
     assert_eq!(decision.verdict, DecisionVerdict::Deny);
+    assert_eq!(decision.reason, "Policy explicitly forbids file.exec.");
     assert!(decision.effective_permissions.is_none());
 }
 
@@ -545,12 +566,15 @@ when { resource.path == "/usr/bin/python3" };
 fn explicit_child_denies_survive_recursive_permissions() {
     let runtime = PdpRuntime::from_policy_set(snapshot(
         r#"
+@message("This subtree is private.")
 forbid(principal, action == SecCore::Action::"file.read", resource)
 when { resource.path == "/work/secrets" || resource.path like "/work/secrets/*" };
 "#,
     ))
     .unwrap();
-    let decision = runtime.evaluate(&request(), 100).unwrap();
+    let (decision, denial) = runtime.evaluate_detailed(&request(), 100).unwrap();
+    assert_eq!(denial, None);
+    assert!(!decision.reason.contains("private"));
     assert_eq!(
         decision.verdict,
         DecisionVerdict::Modify,
@@ -582,12 +606,13 @@ when {{ resource.path == "/usr/bin/python3" || resource.path == "/work" }};
 "#
         ),
     );
-    let decision = PdpRuntime::from_policy_set(publication)
+    let (decision, denial) = PdpRuntime::from_policy_set(publication)
         .unwrap()
-        .evaluate(&request(), 100)
+        .evaluate_detailed(&request(), 100)
         .unwrap();
     assert_eq!(decision.verdict, DecisionVerdict::Deny);
     assert!(decision.reason.contains("directory-only"));
+    assert_eq!(denial, Some(Denial::UnsupportedProjection));
 }
 
 #[test]
@@ -913,6 +938,7 @@ permit(principal, action == SecCore::Action::"process.spawn", resource);
         "additional",
         &format!(
             r#"{FILES}{COMMAND}
+@message("The replacement command is restricted.")
 forbid(principal, action == SecCore::Action::"file.exec", resource)
 when {{ context.input.args.contains({{index: 0, value: "safe.py"}}) }};
 "#
@@ -923,6 +949,7 @@ when {{ context.input.args.contains({{index: 0, value: "safe.py"}}) }};
         .evaluate(&input, 100)
         .unwrap();
     assert_eq!(denied.verdict, DecisionVerdict::Deny);
+    assert_eq!(denied.reason, "The replacement command is restricted.");
     assert!(denied.effective_permissions.is_none());
 }
 
@@ -965,8 +992,9 @@ when { context.input.args.contains({index: 0, value: "agent.py"}) };
 permit(principal, action == SecCore::Action::"process.spawn", resource)
 when { context.input.args.contains({index: 0, value: "safe.py"}) };
 "#)).unwrap();
-    let decision = runtime.evaluate(&request(), 100).unwrap();
+    let (decision, denial) = runtime.evaluate_detailed(&request(), 100).unwrap();
     assert_eq!(decision.verdict, DecisionVerdict::Deny);
+    assert_eq!(denial, Some(Denial::InvalidTransform));
     assert!(decision.reason.contains("second distinct transform"));
 }
 
@@ -984,14 +1012,172 @@ fn runtime_file_conditions_and_arbitrary_globs_are_not_projected() {
 }
 
 #[test]
+fn network_forbid_keeps_provenance_off_the_wire() {
+    let mut publication =
+        snapshot(r#"permit(principal, action == SecCore::Action::"network.use", resource);"#);
+    publication.policies.push(member(
+        "restricted",
+        r#"@id("R4")
+           @message("当前任务仅允许处理本地数据。")
+           forbid(principal is SecCore::Subject, action == SecCore::Action::"network.use", resource);"#,
+    ));
+    let runtime = PdpRuntime::from_policy_set(publication).unwrap();
+    let mut input = request();
+    let (allowed, denial) = runtime.evaluate_detailed(&input, 100).unwrap();
+    assert_eq!(allowed.verdict, DecisionVerdict::Allow);
+    assert_eq!(denial, None);
+    input.context.requested_permissions.network.mode = NetworkMode::Full;
+    let (decision, denial) = runtime.evaluate_detailed(&input, 100).unwrap();
+    assert_eq!(decision.verdict, DecisionVerdict::Deny);
+    assert!(decision.effective_permissions.is_none());
+    assert_eq!(decision.reason, "当前任务仅允许处理本地数据。");
+    assert_eq!(
+        serde_json::to_value(denial).unwrap(),
+        json!({
+            "reason_code": "explicit_forbid",
+            "matched_rules": [{
+                "action": "network.use", "rule_id": "R4", "policy_id": "restricted",
+                "revision": 1, "statement_id": "policy0"
+            }],
+            "omitted_rules": 0
+        })
+    );
+    let wire = serde_json::to_value(&decision).unwrap();
+    assert!(wire.get("denial").is_none());
+    assert!(wire.get("reason_code").is_none());
+    assert!(!wire.to_string().contains("restricted"));
+    assert_eq!(serde_json::from_value::<Decision>(wire).unwrap(), decision);
+}
+
+#[test]
+fn unsafe_rule_labels_are_omitted_without_losing_denial_provenance() {
+    for control in ['\u{202e}', '\u{2066}', '\u{061c}', '\u{200f}', '\u{2028}'] {
+        let text = format!(
+            r#"@id("a{control}b") @message("Visible denial reason.")
+               forbid(principal, action == SecCore::Action::"process.spawn", resource);"#
+        );
+        let runtime = PdpRuntime::from_policy_set(snapshot(&text)).unwrap();
+        let (decision, denial) = runtime.evaluate_detailed(&request(), 100).unwrap();
+        assert_eq!(decision.verdict, DecisionVerdict::Deny);
+        assert_eq!(decision.reason, "Visible denial reason.");
+        let details = serde_json::to_value(denial).unwrap();
+        let rule = &details["matched_rules"][0];
+        assert_eq!(rule["policy_id"], "policy");
+        assert_eq!(rule["action"], "process.spawn");
+        assert!(rule["statement_id"].is_string());
+        assert!(rule.get("rule_id").is_none(), "{control:?}");
+    }
+}
+
+#[test]
+fn both_invocation_views_contribute_distinct_messages_and_original_rule_ids() {
+    let mut publication = snapshot(
+        r#"@id("same") @message("Restricted launch.")
+           forbid(principal, action == SecCore::Action::"process.spawn", resource);
+           @message("Not applicable.")
+           forbid(principal, action == SecCore::Action::"file.exec", resource)
+           when { resource.path == "/usr/bin/other" };"#,
+    );
+    publication.policies.push(member(
+        "other",
+        r#"@id("same") @message("Restricted launch.")
+           forbid(principal, action == SecCore::Action::"file.exec", resource);
+           @message("  Execution disabled.  ")
+           forbid(principal, action == SecCore::Action::"file.exec", resource);"#,
+    ));
+    let evaluate = |set| {
+        PdpRuntime::from_policy_set(set)
+            .unwrap()
+            .evaluate_detailed(&request(), 100)
+            .unwrap()
+    };
+    let (decision, denial) = evaluate(publication.clone());
+    publication.policies.reverse();
+    let (reordered, other) = evaluate(publication);
+    assert_eq!(decision.verdict, DecisionVerdict::Deny);
+    assert_eq!(decision.reason, "Execution disabled. Restricted launch.");
+    assert_eq!(decision.reason, reordered.reason);
+    assert_eq!(denial, other);
+    let Some(Denial::ExplicitForbid { matched_rules, .. }) = denial else {
+        panic!("missing determining forbids");
+    };
+    assert_eq!(matched_rules.len(), 3);
+    assert_eq!(matched_rules[0].action, "file.exec");
+    assert_eq!(matched_rules[2].action, "process.spawn");
+    assert_ne!(matched_rules[0].policy_id, matched_rules[2].policy_id);
+    assert_eq!(matched_rules[0].rule_id, matched_rules[2].rule_id);
+}
+
+#[test]
+fn repeated_matches_bound_display_and_receipt_independently() {
+    use std::fmt::Write;
+    let mut rules = String::new();
+    for index in 0..18 {
+        writeln!(
+            rules,
+            r#"@message("Rule {index:02}.")
+            forbid(principal, action == SecCore::Action::"process.spawn", resource);"#
+        )
+        .unwrap();
+    }
+    let (decision, denial) = PdpRuntime::from_policy_set(snapshot(&rules))
+        .unwrap()
+        .evaluate_detailed(&request(), 100)
+        .unwrap();
+    assert_eq!(decision.reason, "Rule 00. Rule 01. Rule 02. …");
+    let Some(Denial::ExplicitForbid {
+        matched_rules,
+        omitted_rules,
+    }) = denial
+    else {
+        panic!("missing determining forbids");
+    };
+    assert_eq!(matched_rules.len(), 16);
+    assert_eq!(omitted_rules, 2);
+}
+
+#[test]
+fn only_required_launch_reads_can_turn_a_file_restriction_into_a_denial() {
+    let runtime = PdpRuntime::from_policy_set(snapshot(
+        r#"@message("Executable is private.")
+           forbid(principal, action == SecCore::Action::"file.read", resource)
+           when { resource.path == "/usr/bin/python3" };"#,
+    ))
+    .unwrap();
+    let (decision, denial) = runtime.evaluate_detailed(&request(), 100).unwrap();
+    assert_eq!(decision.verdict, DecisionVerdict::Deny);
+    assert_eq!(decision.reason, "Executable is private.");
+    assert!(matches!(denial, Some(Denial::ExplicitForbid { .. })));
+    let runtime = PdpRuntime::from_policy_set(AuthorizationPolicySet {
+        version: "command-only".into(),
+        policies: vec![member("command", COMMAND)],
+    })
+    .unwrap();
+    let (decision, denial) = runtime.evaluate_detailed(&request(), 100).unwrap();
+    assert_eq!(decision.verdict, DecisionVerdict::Deny);
+    assert_eq!(
+        denial,
+        Some(Denial::MissingPermission {
+            actions: &["file.read"]
+        })
+    );
+    assert!(!decision.reason.contains("/usr/bin"));
+}
+
+#[test]
 fn full_network_is_never_silently_downgraded() {
     let runtime = PdpRuntime::from_policy_set(snapshot("")).unwrap();
     let mut input = request();
     input.context.requested_permissions.network.mode = NetworkMode::Full;
+    let (decision, denial) = runtime.evaluate_detailed(&input, 100).unwrap();
+    assert_eq!(decision.verdict, DecisionVerdict::Deny);
     assert_eq!(
-        runtime.evaluate(&input, 100).unwrap().verdict,
-        DecisionVerdict::Deny
+        denial,
+        Some(Denial::MissingPermission {
+            actions: &["network.use"]
+        })
     );
+    assert_eq!(decision.reason, "No policy permits network.use.");
 }
 
 #[test]

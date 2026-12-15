@@ -96,7 +96,7 @@ fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use asc_daemon_core::{AuthorizationEvaluator, AuthorizationReceiptSink};
+    use asc_daemon_core::{AuthorizationEvaluator, AuthorizationReceiptSink, Denial};
     use asc_daemon_protocol::Decision;
     use asc_security_events::SecurityEvent;
     use std::sync::Arc;
@@ -108,7 +108,7 @@ mod tests {
             &self,
             _: &OsAuthorizationRequest,
             _: u64,
-        ) -> Result<Decision, AuthorizationError> {
+        ) -> Result<(Decision, Option<Denial>), AuthorizationError> {
             Err(AuthorizationError::Unavailable)
         }
     }

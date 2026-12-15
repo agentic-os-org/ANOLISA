@@ -234,7 +234,7 @@ fn extract_rule(
     if body
         .annotations
         .iter()
-        .any(|(name, value)| name != "id" || value.is_empty())
+        .any(|(name, value)| !matches!(name.as_str(), "id" | "message") || value.is_empty())
     {
         return Err("UNSUPPORTED_ANNOTATION");
     }

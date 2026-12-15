@@ -52,7 +52,7 @@ or general Cedar authorization service in this path.
 | Input | Translation |
 |---|---|
 | Unconstrained `principal` or `principal is SecCore::Subject` | Scope/Binding selects the process instance and process tree. File actions in the embedded schema apply to `Subject`. |
-| Nonempty `@id("label")` | Source metadata retained in the policy snapshot. It has no effect on file protection. |
+| Nonempty `@id("label")` and validated `@message` on `forbid` | Source metadata retained in the policy snapshot. Neither changes file protection. |
 | `action == SecCore::Action::"file.write"` | Accepted; `action in [...]` must be a nonempty list containing only that action |
 | `action == SecCore::Action::"file.read"` | `read: true` on exact files or directory trees. `action in [...]` may contain only this action. Combine read and write restrictions in separate statements. |
 | Unconstrained resource or `resource is SecCore::File` | Accepted |
@@ -109,7 +109,7 @@ rejects principal identity and hierarchy constraints and clauses that still refe
 the principal. Automatic deployment resolves supported `agentType` and `ownerUid`
 conditions through process discovery before translating the residual file rule.
 The shared frontend checks the schema revision, rejects templates and validates
-supported annotations. File forbid lowering accepts `@id` as metadata.
+supported annotations. File forbid lowering accepts `@id` and `@message` as metadata.
 
 Only these fixed target semantics are accepted:
 

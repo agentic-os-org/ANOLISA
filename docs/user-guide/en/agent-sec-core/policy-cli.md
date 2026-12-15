@@ -962,6 +962,27 @@ It reuses them while the PAP policy-set generation is unchanged and evaluates
 each request with its own attributes. Use `principal is SecCore::Subject` with
 the optional `agentType` attribute to match requests.
 
+To explain a Sandbox denial, add a static `@message` to a PAP `forbid`.
+For example, add this restriction to a policy that already permits local work.
+
+```cedar
+@id("R4")
+@message("This task is limited to local data.")
+forbid(principal is SecCore::Subject,
+       action == SecCore::Action::"network.use", resource);
+```
+
+The message must fit on one line of at most 512 UTF-8 bytes and contain
+at least one non-whitespace character with positive display width.
+Control characters and bidirectional controls are forbidden. Use text suitable for
+users and models. Keep secrets out of it. The PDP trims surrounding whitespace,
+deduplicates and sorts distinct messages, and displays up to three, with an
+ellipsis for more. Without a message it identifies the forbidden action.
+The annotation cannot change a grant or turn a permission reduction into a denial.
+Use it in managed policies only. When reverting to a daemon that rejects
+`@message`, restore a compatible pre-upgrade backup. Scope and Binding
+snapshots can retain the annotation after you remove it from the current policy.
+
 Updates and deletions take effect on subsequent requests. An empty set denies
 authorization. Read or validation failures stop new authorizations. Existing
 Scope/Binding snapshots and accepted decisions retain their bound versions.
