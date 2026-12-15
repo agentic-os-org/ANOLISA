@@ -359,6 +359,32 @@ mod tests {
         );
     }
 
+    fn prepared_git_update(root: &Path, name: &str) -> (ExtensionInstaller, ExtensionPreflight) {
+        let repository = git_fixture(root, name, "1.0.0", false);
+        let installer = ExtensionInstaller::new_with_git_fixture(
+            root.join("extensions"),
+            root.join("states"),
+            repository,
+        );
+        let install = installer
+            .preflight_git_install("https://example.com/update.git", None)
+            .unwrap();
+        installer
+            .commit(&install.operation_id, &install.capability_fingerprint)
+            .unwrap();
+        git_fixture(root, name, "1.1.0", false);
+        let update = installer.preflight_update(name).unwrap();
+        (installer, update)
+    }
+
+    fn assert_commit_journal_discarded(installer: &ExtensionInstaller, operation_id: &str) {
+        assert!(!installer
+            .store
+            .pending_commit_journal(operation_id)
+            .exists());
+        assert_eq!(installer.recover().unwrap().rolled_back_pending_commits, 0);
+    }
+
     #[test]
     fn path_copy_requires_matching_consent_fingerprint() {
         let temporary = tempfile::tempdir().unwrap();
@@ -944,6 +970,161 @@ mod tests {
             .state
             .source_selections
             .contains_key("example.later"));
+    }
+
+    #[test]
+    fn update_without_current_or_rollback_discards_journal() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (installer, update) = prepared_git_update(temporary.path(), "example.missing");
+        fs::remove_dir_all(installer.store.installation("example.missing")).unwrap();
+
+        let error = installer
+            .commit(&update.operation_id, &update.capability_fingerprint)
+            .unwrap_err();
+
+        assert_eq!(error.code(), "extension_update_recovery_conflict");
+        assert_commit_journal_discarded(&installer, &update.operation_id);
+    }
+
+    #[test]
+    fn update_precondition_failure_discards_journal() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (installer, update) = prepared_git_update(temporary.path(), "example.precondition");
+        fs::write(
+            installer
+                .store
+                .installation("example.precondition")
+                .join(PAYLOAD_DIR)
+                .join(EXTENSION_CONFIG_FILENAME),
+            r#"{"schemaVersion":1,"name":"example.precondition","version":"2.0.0","compatibility":{"cosh":">=0.12.0"}}"#,
+        )
+        .unwrap();
+
+        let error = installer
+            .commit(&update.operation_id, &update.capability_fingerprint)
+            .unwrap_err();
+
+        assert_eq!(error.code(), "extension_update_precondition_changed");
+        assert_commit_journal_discarded(&installer, &update.operation_id);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn update_switch_failure_discards_journal() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (installer, update) = prepared_git_update(temporary.path(), "example.switch");
+        let external = tempfile::tempdir_in("/dev/shm").unwrap();
+        fs::remove_dir(installer.store.root.join(ROLLBACK_DIR)).unwrap();
+        std::os::unix::fs::symlink(external.path(), installer.store.root.join(ROLLBACK_DIR))
+            .unwrap();
+
+        let error = installer
+            .commit(&update.operation_id, &update.capability_fingerprint)
+            .unwrap_err();
+
+        assert_eq!(error.code(), "extension_update_switch_failed");
+        assert_commit_journal_discarded(&installer, &update.operation_id);
+    }
+
+    #[test]
+    fn ambiguous_update_switch_discards_journal() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (installer, update) = prepared_git_update(temporary.path(), "example.ambiguous");
+        fs::write(installer.store.rollback(&update.operation_id), "ambiguous").unwrap();
+
+        let error = installer
+            .commit(&update.operation_id, &update.capability_fingerprint)
+            .unwrap_err();
+
+        assert_eq!(error.code(), "extension_update_recovery_conflict");
+        assert_commit_journal_discarded(&installer, &update.operation_id);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rolled_back_update_discards_journal() {
+        let temporary = tempfile::tempdir().unwrap();
+        let repository = git_fixture(temporary.path(), "example.rolled-back", "1.0.0", false);
+        let installer = ExtensionInstaller::new_with_git_fixture(
+            temporary.path().join("extensions"),
+            temporary.path().join("states"),
+            repository,
+        );
+        let install = installer
+            .preflight_git_install("https://example.com/rolled-back.git", None)
+            .unwrap();
+        installer
+            .commit(&install.operation_id, &install.capability_fingerprint)
+            .unwrap();
+        let external = tempfile::tempdir_in("/dev/shm").unwrap();
+        fs::remove_dir(installer.store.root.join(STAGING_DIR)).unwrap();
+        std::os::unix::fs::symlink(external.path(), installer.store.root.join(STAGING_DIR))
+            .unwrap();
+        git_fixture(temporary.path(), "example.rolled-back", "1.1.0", false);
+        let update = installer.preflight_update("example.rolled-back").unwrap();
+
+        let error = installer
+            .commit(&update.operation_id, &update.capability_fingerprint)
+            .unwrap_err();
+
+        assert_eq!(error.code(), "extension_update_rolled_back");
+        assert!(installer.store.installation("example.rolled-back").exists());
+        assert_commit_journal_discarded(&installer, &update.operation_id);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_install_publish_discards_journal() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = source_package(temporary.path(), "example.publish");
+        let installer = ExtensionInstaller::new(
+            temporary.path().join("extensions"),
+            temporary.path().join("states"),
+        );
+        installer.store.ensure_internal_dirs().unwrap();
+        let external = tempfile::tempdir_in("/dev/shm").unwrap();
+        fs::remove_dir(installer.store.root.join(STAGING_DIR)).unwrap();
+        std::os::unix::fs::symlink(external.path(), installer.store.root.join(STAGING_DIR))
+            .unwrap();
+        let preflight = installer.preflight_path_copy(&source).unwrap();
+
+        let error = installer
+            .commit(&preflight.operation_id, &preflight.capability_fingerprint)
+            .unwrap_err();
+
+        assert_eq!(error.code(), "extension_commit_failed");
+        assert_commit_journal_discarded(&installer, &preflight.operation_id);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_uninstall_staging_discards_journal() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = source_package(temporary.path(), "example.uninstall");
+        let installer = ExtensionInstaller::new(
+            temporary.path().join("extensions"),
+            temporary.path().join("states"),
+        );
+        let preflight = installer.preflight_path_copy(&source).unwrap();
+        installer
+            .commit(&preflight.operation_id, &preflight.capability_fingerprint)
+            .unwrap();
+        let external = tempfile::tempdir_in("/dev/shm").unwrap();
+        fs::remove_dir(installer.store.root.join(ROLLBACK_DIR)).unwrap();
+        std::os::unix::fs::symlink(external.path(), installer.store.root.join(ROLLBACK_DIR))
+            .unwrap();
+
+        let error = installer.uninstall("example.uninstall").unwrap_err();
+
+        assert_eq!(error.code(), "extension_uninstall_failed");
+        assert!(fs::read_dir(external.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".uninstall.json")
+        }));
+        assert_eq!(installer.recover().unwrap().restored_uninstalls, 0);
     }
 
     #[cfg(unix)]
