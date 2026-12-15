@@ -989,8 +989,9 @@ fn handle_plugin_with_adapter_roots(action: PluginAction, adapter_roots: &[PathB
 /// `.` and `..` in the caller's directory.
 fn resolve_workspace_arg(workspace: &str) -> String {
     let path = std::path::Path::new(workspace);
-    // If it looks like a workspace ID (no path separators), pass through unchanged
-    if !workspace.contains('/') && !workspace.contains('\\') {
+    // Generated workspace IDs are single `ws-...` components. Any other
+    // separator-free argument is a bare relative path, such as `relws`.
+    if !workspace.contains('/') && !workspace.contains('\\') && workspace.starts_with("ws-") {
         return workspace.to_string();
     }
     // Convert to absolute path WITHOUT following symlinks
@@ -3168,6 +3169,20 @@ mod tests {
     fn resolve_workspace_arg_passes_through_non_empty() {
         assert_eq!(resolve_workspace_arg("ws-abc123"), "ws-abc123");
         assert_eq!(resolve_workspace_arg("/abs/path"), "/abs/path");
+    }
+
+    #[test]
+    fn resolve_workspace_arg_resolves_bare_relative_path() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            resolve_workspace_arg("relws"),
+            cwd.join("relws").to_string_lossy()
+        );
+        assert_eq!(
+            resolve_workspace_arg("./relws"),
+            cwd.join("./relws").to_string_lossy()
+        );
+        assert_eq!(resolve_workspace_arg("ws-abc123"), "ws-abc123");
     }
 
     #[test]
