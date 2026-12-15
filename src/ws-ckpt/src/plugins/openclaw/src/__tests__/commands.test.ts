@@ -68,6 +68,17 @@ describe("CommandExecutor", () => {
       expect(r.exitCode).toBe(0);
     });
 
+    it.each(["- first item\n- second item", "--help"])(
+      "keeps a dash-prefixed message attached to its option: %j",
+      async (message) => {
+        mockSuccess("ok");
+        const metadata = '{"turn":1}';
+        await new CommandExecutor().checkpoint("/ws", "snap1", { message, metadata });
+        const args = promisifiedMock.mock.calls[0][1];
+        expect(args.slice(-3)).toEqual([`--message=${message}`, "--metadata", metadata]);
+      },
+    );
+
     it("with metadata", async () => {
       mockSuccess("ok");
       const exec = new CommandExecutor();

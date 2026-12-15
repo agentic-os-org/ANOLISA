@@ -220,6 +220,14 @@ class TestCheckpointManager:
         assert "--metadata" in args
 
     @patch("hermes.checkpoint_manager.subprocess.run")
+    def test_checkpoint_keeps_bullets_in_one_message_argument(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        message = "- first item\n- second item"
+        self._make("/ws").create_checkpoint("s1", message, {"turn": 1})
+        args = mock_run.call_args[0][0]
+        assert args[-3:] == [f"--message={message}", "--metadata", '{"turn": 1}']
+
+    @patch("hermes.checkpoint_manager.subprocess.run")
     def test_create_checkpoint_failure(self, mock_run):
         mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="snapshot already exists")
         mgr = self._make("/ws")
