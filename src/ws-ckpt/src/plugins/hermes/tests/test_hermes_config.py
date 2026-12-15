@@ -293,3 +293,81 @@ class TestLoadConfig:
         ), patch.dict(os.environ, {}, clear=True):
             cfg = load_config()
         assert cfg.workspace == str(valid_ws)
+
+    @pytest.mark.parametrize(
+        "bad_ws",
+        [
+            "/ws\n* * * * * evil",
+            "/ws\n",
+            "\n/ws",
+            "/ws\rname",
+            "/ws\r",
+            "/ws\tdir",
+            "\t/ws",
+            "\t",
+            "/ws\x7fdel",
+            Path("/ws\n"),
+        ],
+    )
+    @patch("builtins.print")
+    def test_workspace_control_chars_rejected(self, mock_print, bad_ws):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"workspace": bad_ws},
+        ), patch.dict(os.environ, {}, clear=True):
+            cfg = load_config()
+        assert cfg.workspace == ""
+        assert mock_print.called
+
+    @pytest.mark.parametrize("bad_env", ["/bad\n", "\n/bad", "\t", "/bad\t", "\r/bad"])
+    @patch("builtins.print")
+    def test_env_edge_control_chars_do_not_fallback_to_yaml(self, mock_print, bad_env):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"workspace": "/valid/yaml/ws"},
+        ), patch.dict(os.environ, {"WS_CKPT_WORKSPACE": bad_env}, clear=True):
+            cfg = load_config()
+        assert cfg.workspace == ""
+        assert mock_print.called
+
+    def test_yaml_leading_trailing_spaces_still_trimmed(self):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"workspace": "  /valid/ws  "},
+        ), patch.dict(os.environ, {}, clear=True):
+            cfg = load_config()
+        assert cfg.workspace == "/valid/ws"
+
+    def test_trailing_newline_workspace_does_not_sync_cron(self):
+        import hermes
+        from types import SimpleNamespace
+
+        ctx = SimpleNamespace(
+            register_tool=lambda *a, **kw: None,
+            register_hook=lambda *a, **kw: None,
+            register_command=lambda *a, **kw: None,
+        )
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={"workspace": "/valid/ws\n", "cronSchedules": ["0 * * * *"]},
+        ), patch.dict(os.environ, {}, clear=True), patch(
+            "hermes.cron._read_crontab"
+        ) as mock_read, patch(
+            "hermes.cron._write_crontab"
+        ) as mock_write:
+            hermes.register(ctx)
+        mock_read.assert_not_called()
+        mock_write.assert_not_called()
+
+    @patch("builtins.print")
+    def test_cron_schedules_trim_whitespace_and_ignore_blank(self, mock_print):
+        with patch(
+            "hermes.config._read_yaml_config",
+            return_value={
+                "workspace": "/ws",
+                "cronSchedules": ["  0 * * * *  ", "   ", "\t"],
+            },
+        ), patch.dict(os.environ, {}, clear=True):
+            cfg = load_config()
+        assert cfg.cron_schedules == ["0 * * * *"]
+        assert not mock_print.called
