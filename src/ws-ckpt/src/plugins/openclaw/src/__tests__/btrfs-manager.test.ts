@@ -75,6 +75,15 @@ describe("mapErrorToLLMMessage", () => {
     const msg = mapErrorToLLMMessage("\x1b[31mred error\x1b[0m");
     expect(msg).toBe("red error");
   });
+
+  it("does not misclassify specific errors containing 'timeout' in IDs or paths", () => {
+    expect(
+      mapErrorToLLMMessage("Snapshot 'timeout-backup' already exists", { id: "timeout-backup" }),
+    ).toContain("already exists in this workspace");
+    expect(
+      mapErrorToLLMMessage("/ws/timeout-dir: workspace has active write operations"),
+    ).toContain("Wait a moment and retry.");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1126,5 +1135,13 @@ describe("BtrfsManager with mocked executor", () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+
+  it("maps mixed-case, binary-not-found, and timeout errors consistently", () => {
+    expect(mapErrorToLLMMessage("Snapshot Already Exists", { id: "s9" })).toContain("s9");
+    expect(mapErrorToLLMMessage("Daemon Is Not Running")).toContain("not responding");
+    expect(mapErrorToLLMMessage("CWD Scan Failed")).toContain("retryable");
+    expect(mapErrorToLLMMessage("ws-ckpt binary not found on PATH")).toContain("PATH");
+    expect(mapErrorToLLMMessage("Command timed out after 240s")).toContain("timed out");
   });
 });
