@@ -150,6 +150,55 @@ class ConfigEnvTestCase(unittest.TestCase):
         env = installer.openclaw_env(args)
         self.assertEqual(env[CONFIG_ENV_VAR], str(self.selected))
 
+    def test_relative_config_survives_a_different_gateway_directory(self):
+        launch = self.tmpdir / "install dir"
+        launch.mkdir()
+        service = self.tmpdir / "home"
+        service.mkdir()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(launch)
+        args = make_args("--config", "settings.json")
+        installer.apply_config(
+            {"gateway": {"port": 19200}}, installer.resolved_config_path(args)
+        )
+        env = installer.openclaw_env(args)
+
+        os.chdir(service)
+        Path("settings.json").write_text('{"gateway":{"port":18200}}', encoding="utf-8")
+        selected = Path(env[CONFIG_ENV_VAR])
+        gateway = json.loads(selected.read_text(encoding="utf-8"))["gateway"]
+        self.assertEqual(gateway["port"], 19200)
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink traversal")
+    def test_relative_config_follows_symlink_before_parent_traversal(self):
+        child = self.tmpdir / "real" / "child"
+        child.mkdir(parents=True)
+        (self.tmpdir / "alias").symlink_to(child, target_is_directory=True)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.tmpdir)
+
+        args = make_args("--config", "alias/../settings.json")
+        selected = installer.resolved_config_path(args)
+        selected.write_text("{}", encoding="utf-8")
+        Path("settings.json").write_text("{}", encoding="utf-8")
+        # OpenClaw normalizes the override before opening it.
+        normalized = Path(os.path.abspath(installer.openclaw_env(args)[CONFIG_ENV_VAR]))
+        self.assertTrue(normalized.samefile(selected))
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink traversal")
+    def test_config_preserves_a_directory_link_after_parent_traversal(self):
+        launch = self.tmpdir / "launch"
+        launch.mkdir()
+        (self.tmpdir / "real").mkdir()
+        (self.tmpdir / "alias").symlink_to("real", target_is_directory=True)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(launch)
+        args = make_args("--config", "../alias/settings.json")
+        self.assertEqual(
+            installer.openclaw_env(args)[CONFIG_ENV_VAR],
+            str(Path.cwd().parent / "alias" / "settings.json"),
+        )
+
     def test_env_expands_a_home_relative_config_path(self):
         home = self.tmpdir / "home"
         home.mkdir()
