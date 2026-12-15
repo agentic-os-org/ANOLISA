@@ -74,27 +74,41 @@ def _clean_optional_str(value: str | None) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
-def load_yaml(path: Path) -> dict:
-    if not path.exists() and not path.is_symlink():
-        return {}
-    if path.is_dir():
-        raise ConfigFileError(f"Config path is a directory: {path}")
+def _expand_path(path: str | Path) -> Path:
+    raw = os.fspath(path)
     try:
-        with open(path, encoding="utf-8") as f:
+        return Path(raw).expanduser()
+    except RuntimeError:
+        home_env = os.environ.get("HOME", "").strip()
+        if home_env and (raw == "~" or raw.startswith(("~/", "~\\"))):
+            suffix = raw[2:] if len(raw) > 1 else ""
+            return Path(home_env) / suffix if suffix else Path(home_env)
+        return Path(raw)
+
+
+def load_yaml(path: Path | str) -> dict:
+    expanded = _expand_path(path)
+    if not expanded.exists() and not expanded.is_symlink():
+        return {}
+    if expanded.is_dir():
+        raise ConfigFileError(f"Config path is a directory: {expanded}")
+    try:
+        with open(expanded, encoding="utf-8") as f:
             loaded = yaml.safe_load(f)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-        raise ConfigFileError(f"Failed to read YAML config {path}: {exc}") from exc
+        raise ConfigFileError(f"Failed to read YAML config {expanded}: {exc}") from exc
     if loaded is None:
         return {}
     if not isinstance(loaded, dict):
         raise ConfigFileError(
-            f"Expected YAML mapping at top level of {path}, got {type(loaded).__name__}"
+            f"Expected YAML mapping at top level of {expanded}, got {type(loaded).__name__}"
         )
     return loaded
 
 
-def save_yaml(path: Path, data: dict) -> None:
-    target = path.resolve() if path.is_symlink() else path
+def save_yaml(path: Path | str, data: dict) -> None:
+    expanded = _expand_path(path)
+    target = expanded.resolve() if expanded.is_symlink() else expanded
     if target.is_dir():
         raise ConfigFileError(f"Config path is a directory: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -126,10 +140,11 @@ def prompt_input(label: str, default: str = "", hide_default: bool = False) -> s
     return val if val else default
 
 
-def update_config_file(path: Path, model: dict, judge: dict,
+def update_config_file(path: Path | str, model: dict, judge: dict,
                        user_agent_model: dict = None):
     """Update a single YAML config file with new model settings."""
-    data = load_yaml(path)
+    expanded_path = _expand_path(path)
+    data = load_yaml(expanded_path)
 
     # YAML aliases can share mappings across roles; each update needs its own copy.
     model_config = data.get("model")
@@ -159,7 +174,7 @@ def update_config_file(path: Path, model: dict, judge: dict,
     data["judge"] = judge_config
 
     if user_agent_model:
-        if "user_agent_model" in data or path.name in ("config.yaml", "config_user_agent.yaml"):
+        if "user_agent_model" in data or expanded_path.name in ("config.yaml", "config_user_agent.yaml"):
             user_agent_config = data.get("user_agent_model")
             user_agent_config = (
                 dict(user_agent_config) if isinstance(user_agent_config, dict) else {}
@@ -173,11 +188,12 @@ def update_config_file(path: Path, model: dict, judge: dict,
             )
             data["user_agent_model"] = user_agent_config
 
-    save_yaml(path, data)
+    save_yaml(expanded_path, data)
 
 
-def run_interactive(config_dir: Path, api_key: str = None):
+def run_interactive(config_dir: Path | str, api_key: str = None):
     """Run interactive configuration."""
+    config_dir = _expand_path(config_dir)
     print("=" * 60)
     print(" claw-eval Model Configuration")
     print("=" * 60)
@@ -254,7 +270,7 @@ def run_interactive(config_dir: Path, api_key: str = None):
 
 def run_cli(args):
     """Run CLI-based configuration."""
-    config_dir = Path(args.config_dir)
+    config_dir = _expand_path(args.config_dir)
 
     api_key = _clean_optional_str(args.api_key)
     if not api_key:
@@ -351,7 +367,7 @@ Examples:
     if has_cli_args:
         run_cli(args)
     else:
-        run_interactive(Path(args.config_dir), api_key=args.api_key)
+        run_interactive(_expand_path(args.config_dir), api_key=args.api_key)
 
 
 if __name__ == "__main__":
