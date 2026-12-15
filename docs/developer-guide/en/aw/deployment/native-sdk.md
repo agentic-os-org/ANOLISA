@@ -902,6 +902,7 @@ aw disconnect --socket "$AW_MANAGEMENT_SOCKET" --sdk-instance "$AW_SDK_INSTANCE"
 | --- | --- |
 | Active tasks exist during `disconnect` | Returns `sdk_control_busy`. Let tasks finish, then retry `aw disconnect`. |
 | CLI times out (`--timeout-ms`, default 5000, range 100–30000) or is interrupted | Confirmation state is unknown. Run `aw instance list` (or `aw service status`) before issuing another command; expired requests cannot be activated by a late Ready. |
+| The Service confirms that the current registration ended | An enabled SDK listener registers again and confirms Ready for new tasks. Existing tasks keep their failure or fallback state. |
 | Service restarts | Discovery IDs change. Run `aw instance list` again before selecting an instance. |
 | Two SDK instances share one PID | Each instance has a distinct `application_id`; use `--sdk-instance` instead of `--sdk-pid`. |
 | Instance was explicitly detached | Stays detached across Service recovery until another `aw connect`. Native application and Service keep running. |

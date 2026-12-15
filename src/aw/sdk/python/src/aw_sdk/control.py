@@ -50,12 +50,13 @@ class Controller:
 
     async def loop(self) -> None:
         while not self.stopped:
+            connection = self.instance.connection
             try:
                 await self.cycle()
             except Exception as error:
                 unavailable = isinstance(error, AwError) and error.unavailable
-                if unavailable and self.instance.connection:
-                    self.instance.lost(self.instance.connection, error)
+                if unavailable and connection is not None and self.instance.connection is connection:
+                    self.instance.lost(connection, error)
                 if not unavailable and not (
                     isinstance(error, AwError) and error.code == "stale_service"
                 ):
@@ -98,15 +99,33 @@ class Controller:
                 "request_id": str(uuid4()),
                 "owner": {"pid": os.getpid(), "start_ticks": ticks},
             }
-        return await self.call(
-            {
-                "action": "poll",
-                "key": instance.control_key,
-                "target": instance.target,
-                "availability": instance.availability,
-                "handle": instance.connection["handle"] if instance.connection else None,
-            }
-        )
+        connection = instance.connection
+        poll = {
+            "action": "poll",
+            "key": instance.control_key,
+            "target": instance.target,
+            "availability": instance.availability,
+            "handle": connection["handle"] if connection else None,
+        }
+        try:
+            return await self.call(poll)
+        except AwError as error:
+            if not connection or error.code != "sdk_control_not_ready":
+                raise
+            # A closing registration can still own work. Only retire a confirmed terminal handle.
+            snapshot = await instance._registration(
+                connection["identity"], {"action": "query", "key": connection["handle"]["key"]}
+            )
+            if (
+                instance.connection is not connection
+                or snapshot.get("handle") != connection["handle"]
+                or snapshot.get("state") not in ("released", "expired")
+            ):
+                raise
+            connection["released"] = True
+            instance.lost(connection, AwError(error.code))
+            # Read any pending detach before the normal reconnect path runs.
+            return await self.call({**poll, "handle": None})
 
     async def cycle(self) -> None:
         instance = self.instance

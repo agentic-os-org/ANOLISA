@@ -311,7 +311,9 @@ class Instance:
         if self.connection is connection:
             if self._presenter and self._presenter is not asyncio.current_task():
                 self._presenter.cancel()
-            self.state, self.retired, self.connection = "unavailable", connection, None
+            self.state = "unavailable"
+            self.retired = None if connection.get("released") else connection
+            self.connection = None
         for task in self.tasks:
             if task.connection is connection:
                 task.connection_error = error
