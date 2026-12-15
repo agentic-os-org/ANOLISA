@@ -435,6 +435,7 @@ mod tests {
             ExtensionInstaller::new(temporary.path().join("extensions"), state_dir.clone());
         let preflight = installer.preflight_path_copy(&source).unwrap();
 
+        let other = installer.preflight_path_copy(&source).unwrap();
         let pending = installer
             .commit_pending(&preflight.operation_id, &preflight.capability_fingerprint)
             .unwrap();
@@ -448,13 +449,46 @@ mod tests {
         installer.rollback_pending(pending).unwrap();
 
         assert!(!installer.store.installation("example.rollback").exists());
-        assert!(installer.store.staging(&preflight.operation_id).exists());
+        assert!(!installer.store.staging(&preflight.operation_id).exists());
+        assert!(!installer.store.operation(&preflight.operation_id).exists());
         assert!(!state::load(Some(&state_dir))
             .unwrap()
             .state
             .source_selections
             .contains_key("example.rollback"));
         assert!(!installer.store.receipt(&preflight.operation_id).exists());
+
+        let recovery = installer.recover().unwrap();
+        assert_eq!(recovery.rolled_back_pending_commits, 0);
+        assert_eq!(recovery.removed_orphan_staging, 0);
+        installer
+            .commit(&other.operation_id, &other.capability_fingerprint)
+            .unwrap();
+    }
+
+    #[test]
+    fn failed_rollback_keeps_recovery_artifacts() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = source_package(temporary.path(), "example.conflict");
+        let installer = ExtensionInstaller::new(
+            temporary.path().join("extensions"),
+            temporary.path().join("states"),
+        );
+        let preflight = installer.preflight_path_copy(&source).unwrap();
+        let id = &preflight.operation_id;
+        let pending = installer
+            .commit_pending(id, &preflight.capability_fingerprint)
+            .unwrap();
+        // A concurrent staging directory prevents the rollback rename.
+        fs::create_dir(installer.store.staging(id)).unwrap();
+
+        let error = installer.rollback_pending(pending).unwrap_err();
+
+        assert_eq!(error.code(), "extension_pending_rollback_conflict");
+        assert!(installer.store.operation(id).is_file());
+        assert!(installer.store.pending_commit_journal(id).is_file());
+        assert!(installer.store.staging(id).is_dir());
+        assert!(installer.store.installation("example.conflict").is_dir());
     }
 
     #[test]

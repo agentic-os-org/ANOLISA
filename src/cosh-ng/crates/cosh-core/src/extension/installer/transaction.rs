@@ -344,12 +344,15 @@ impl ExtensionInstaller {
         Ok(result)
     }
 
-    /// Restores package and state after candidate construction or health validation fails.
+    /// Restores package and state and discards the rejected candidate.
     pub fn rollback_pending(&self, pending: PendingMutation) -> Result<(), InstallerError> {
-        let operation_id = pending.result.operation_id.clone();
-        self.rollback_pending_locked(&operation_id, &pending.lock)?;
-        drop(pending.lock);
-        Ok(())
+        let operation_id = &pending.result.operation_id;
+        self.rollback_pending_locked(operation_id, &pending.lock)?;
+        // Explicit rejection ends this operation. Crash recovery still calls
+        // rollback_pending_locked directly so interrupted commits can be retried.
+        // Drop the record first so recovery can reap staging if cleanup stops.
+        remove_file_if_exists(&self.store.operation(operation_id))?;
+        remove_dir_if_exists(&self.store.staging(operation_id))
     }
 
     /// Starts a crash-recoverable desired-state or source-selection mutation.

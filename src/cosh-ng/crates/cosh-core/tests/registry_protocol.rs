@@ -737,10 +737,13 @@ fn registry_commit_rolls_back_when_required_runtime_health_fails() {
         .as_str()
         .unwrap()
         .starts_with("extension_candidate_validation_failed:"));
-    assert!(!home
-        .path()
-        .join(".copilot-shell/extensions/.managed/example.unhealthy")
-        .exists());
+    let root = home.path().join(".copilot-shell/extensions");
+    let id = preflight["data"]["operation_id"].as_str().unwrap();
+    assert!(!root.join(".managed/example.unhealthy").exists());
+    assert!(!root.join(format!(".operations/{id}.json")).exists());
+    assert!(!root.join(".staging").join(id).exists());
+    assert!(!root.join(format!(".rollback/{id}.commit.json")).exists());
+    assert!(source_root.path().join("cosh-extension.json").is_file());
     let listed =
         run_registry_request_with_context("extensions", "list", Value::Null, home.path(), None);
     assert!(listed["data"].as_array().unwrap().is_empty(), "{listed}");
