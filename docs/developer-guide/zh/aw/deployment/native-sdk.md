@@ -688,6 +688,7 @@ aw disconnect --socket "$AW_MANAGEMENT_SOCKET" --sdk-instance "$AW_SDK_INSTANCE"
 | --- | --- |
 | 执行 `disconnect` 时存在活动任务 | 返回 `sdk_control_busy`。等待活动任务结束后再重试 `aw disconnect`。 |
 | CLI 超时（`--timeout-ms`，默认 5000，范围 100–30000）或中断 | 确认结果未知。先用 `aw instance list`（或 `aw service status`）检查状态再继续操作；过期请求不会被迟到 Ready 激活。 |
+| Service 确认当前注册已终止 | 已启用挂接的 SDK 监听器会重新注册并为新任务确认 Ready。原任务保持失败或回退状态。 |
 | Service 重启 | 发现 ID 会变化。重新运行 `aw instance list` 后再选择实例。 |
 | 同一 PID 内存在两个 SDK 实例 | 各实例拥有独立 `application_id`，改用 `--sdk-instance` 代替 `--sdk-pid`。 |
 | 实例已被显式断开 | 即使 Service 恢复也保持未接入，直到再次 `aw connect`。原生应用与 Service 继续运行。 |

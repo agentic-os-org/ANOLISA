@@ -276,7 +276,7 @@ export class Instance {
       this.presenter?.abort();
       this.state = "unavailable";
       this.attachmentUnavailable = true;
-      this.retired = connection;
+      this.retired = connection.released ? undefined : connection;
       this.connection = undefined;
     }
     for (const task of this.tasks)
