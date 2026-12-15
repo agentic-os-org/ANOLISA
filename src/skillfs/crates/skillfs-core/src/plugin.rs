@@ -189,6 +189,7 @@ pub struct LoadedPackage {
     /// Valid server configurations, ordered by server name.
     pub servers: Vec<McpServer>,
     descriptor: PackageRoot,
+    skill_directories: BTreeMap<PathBuf, Vec<usize>>,
     manifest_bytes: Arc<[u8]>,
     mcp_bytes: Option<Arc<[u8]>>,
     has_skills_dir: bool,
@@ -269,6 +270,7 @@ fn load(
     let mut package = LoadedPackage {
         root: root.path().to_path_buf(),
         descriptor: root,
+        skill_directories: BTreeMap::new(),
         manifest,
         skills: skills.unwrap_or_default(),
         servers: Vec::new(),
@@ -276,6 +278,13 @@ fn load(
         mcp_bytes: None,
         has_skills_dir,
     };
+    for (index, skill) in package.skills.iter().enumerate() {
+        package
+            .skill_directories
+            .entry(skill.directory.clone())
+            .or_default()
+            .push(index);
+    }
     let mcp = mcp::discover(&package, plugin_data, diagnostics);
     package.servers = mcp.servers;
     package.mcp_bytes = mcp.bytes;

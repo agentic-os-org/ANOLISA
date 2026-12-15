@@ -48,23 +48,48 @@ impl SkillFs {
         })
     }
 
-    pub(super) fn projected_inbox_path(&self, path: &str) -> bool {
-        path.strip_prefix("/.skillfs-inbox/")
-            .and_then(|rest| rest.split('/').next())
-            .is_some_and(|name| self.packages.projected_package(name).is_some())
+    pub(super) fn projected_inbox_name<'a>(&self, path: &'a str) -> Option<&'a str> {
+        path.strip_prefix("/.skillfs-inbox/")?
+            .split('/')
+            .next()
+            .filter(|name| self.packages.projected_package(name).is_some())
     }
 
-    pub(super) fn package_readonly(&self, ino: u64, name: Option<&OsStr>) -> bool {
-        if self.packages.iter().next().is_none() {
-            return false;
+    fn check_package_identity(&self, id: &str, relative: &Path) -> Result<(), i32> {
+        if !id.is_empty() {
+            self.packages
+                .skill_owner(id, relative)
+                .map_err(|_| libc::ENOENT)?;
         }
-        let path = match name {
-            Some(name) => self.build_fuse_path(ino, name).ok(),
-            None => self.inodes.get_path(ino),
-        };
-        path.is_some_and(|path| {
-            self.package_path(&path).is_some() || self.projected_inbox_path(&path)
+        Ok(())
+    }
+
+    // A projection keeps its slot when the package directory changes. Never
+    // let a failed identity check fall through to a same-name legacy source.
+    pub(super) fn projection_visible(&self, name: &str) -> bool {
+        self.packages.projected_package(name).is_none_or(|id| {
+            self.check_package_identity(id, &Path::new("skills").join(name))
+                .is_ok()
         })
+    }
+
+    pub(super) fn package_errno(
+        &self,
+        ino: u64,
+        name: Option<&OsStr>,
+        visible_errno: i32,
+    ) -> Option<i32> {
+        self.packages.iter().next()?;
+        let path = match name {
+            Some(name) => self.build_fuse_path(ino, name).ok()?,
+            None => self.inodes.get_path(ino)?,
+        };
+        let visible = if let Some(key) = self.package_path(&path) {
+            self.check_package_identity(key.id, key.relative).is_ok()
+        } else {
+            self.projection_visible(self.projected_inbox_name(&path)?)
+        };
+        Some(if visible { visible_errno } else { libc::ENOENT })
     }
 
     // A named operation can create a hidden entry without a successful
@@ -75,10 +100,16 @@ impl SkillFs {
         operation: SkillEventKind,
         entries: &[(u64, &OsStr)],
     ) -> Option<i32> {
-        if !entries
-            .iter()
-            .any(|&(ino, name)| self.package_readonly(ino, Some(name)))
-        {
+        let mut readonly = false;
+        for &(ino, name) in entries {
+            if let Some(err) = self.package_errno(ino, Some(name), libc::EROFS) {
+                if err == libc::ENOENT {
+                    return Some(err);
+                }
+                readonly = true;
+            }
+        }
+        if !readonly {
             return None;
         }
         for &(parent, name) in entries {
@@ -99,16 +130,23 @@ impl SkillFs {
         if path.id.is_empty() {
             return Ok(PackageNode::Directory);
         }
+        self.check_package_identity(path.id, path.relative)?;
         let package = self.packages.get(path.id).ok_or(libc::ENOENT)?;
         let node = package.lookup_node(path.relative).map_err(|e| errno(&e))?;
-        match node {
-            PackageNode::Link(ref target)
-                if !symlink_policy::target_stays_in_view(path.link_path, target) =>
-            {
-                Err(libc::EPERM)
+        if let PackageNode::Link(target) = &node {
+            if !symlink_policy::target_stays_in_view(path.link_path, target) {
+                return Err(libc::EPERM);
             }
-            _ => Ok(node),
+            // The kernel resolves ordinary links in the logical package
+            // namespace, including links below a relocated Skill directory.
+            if let Some(relative) = symlink_policy::resolve_same_skill_relative(
+                path.relative.parent().ok_or(libc::ENOENT)?,
+                target,
+            ) {
+                self.check_package_identity(path.id, &relative)?;
+            }
         }
+        Ok(node)
     }
 
     pub(super) fn package_attr(&self, path: PackagePath<'_>) -> Result<FileAttr, i32> {
@@ -174,6 +212,7 @@ impl SkillFs {
         let names = if key.id.is_empty() {
             self.packages.iter().map(|(id, _)| id.to_owned()).collect()
         } else {
+            self.check_package_identity(key.id, key.relative)?;
             self.packages
                 .get(key.id)
                 .ok_or(libc::ENOENT)?
@@ -199,5 +238,92 @@ impl SkillFs {
             entries.push((self.inodes.readdir_ino(&child), kind, name));
         }
         Ok(entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+
+    use parking_lot::RwLock;
+    use skillfs_core::plugin::{PackageStore, load_package};
+    use skillfs_core::store::SkillStore;
+    use skillfs_core::transform::TransformPipeline;
+
+    use super::*;
+
+    #[test]
+    fn replaced_directory_hides_both_views_and_aliases() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut packages = PackageStore::new();
+        for id in ["reports", "other"] {
+            let dir = root.join(id);
+            fs::create_dir_all(dir.join("skills"))?;
+            fs::create_dir(dir.join("payload"))?;
+            fs::write(
+                dir.join("plugin.json"),
+                r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"reports"}"#,
+            )?;
+            fs::write(
+                dir.join("payload/SKILL.md"),
+                "---\nname: demo\ndescription: Demo description\n---\n",
+            )?;
+            symlink("../payload", dir.join("skills/demo"))?;
+            symlink("skills/demo/SKILL.md", dir.join("alias"))?;
+            symlink("SKILL.md", dir.join("payload/local"))?;
+            packages.register(
+                load_package(&dir, None).package.ok_or("bad fixture")?,
+                Some(id),
+            )?;
+        }
+        let mut store = SkillStore::new();
+        store.upsert(packages.project("reports", "demo", &store)?);
+        let fs = SkillFs::new_with_pipeline_and_staging(
+            root.join("mount"),
+            root.join("reports"),
+            Arc::new(RwLock::new(store)),
+            false,
+            TransformPipeline::empty(),
+            None,
+            Arc::new(packages),
+        );
+        let lookup = |path: &str| {
+            fs.package_path(path)
+                .ok_or(libc::ENOENT)
+                .and_then(|key| fs.package_node(key))
+                .map(|_| ())
+        };
+        let paths = [
+            "/skills/demo",
+            "/skills/demo/local",
+            "/plugins/reports/skills/demo/SKILL.md",
+            "/plugins/reports/payload",
+            "/plugins/reports/alias",
+        ];
+        let ino = fs
+            .inodes
+            .allocate("/skills/demo", FileType::Directory, FUSE_ROOT_ID);
+        let create = || fs.package_errno(ino, Some(OsStr::new("new")), libc::EROFS);
+        for path in paths {
+            assert_eq!(lookup(path), Ok(()), "{path}");
+        }
+        assert_eq!(create(), Some(libc::EROFS));
+        assert!(fs.get_skill_discover_content().contains("Demo description"));
+        assert!(fs.listed_skill_names(true).iter().any(|n| n == "demo"));
+
+        fs::rename(root.join("reports/payload"), root.join("old"))?;
+        fs::create_dir(root.join("reports/payload"))?;
+        fs::write(root.join("reports/payload/SKILL.md"), "replacement")?;
+        for path in paths {
+            assert_eq!(lookup(path), Err(libc::ENOENT), "{path}");
+        }
+        assert_eq!(create(), Some(libc::ENOENT));
+        assert!(!fs.get_skill_discover_content().contains("Demo description"));
+        assert!(!fs.listed_skill_names(true).iter().any(|n| n == "demo"));
+        assert_eq!(lookup("/plugins/other/skills/demo/SKILL.md"), Ok(()));
+        Ok(())
     }
 }

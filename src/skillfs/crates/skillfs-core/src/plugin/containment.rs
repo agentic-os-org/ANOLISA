@@ -408,6 +408,11 @@ impl PackageRoot {
 }
 
 impl Opened {
+    pub(super) fn ancestor(&self, path: &Path) -> Option<&Self> {
+        std::iter::successors(Some(self), |entry| entry.parent.as_deref())
+            .find(|entry| entry.path == path)
+    }
+
     pub(super) fn check_path(&self, root: &Path) -> io::Result<()> {
         let actual = fd_path(&self.file)?;
         if actual == self.path && actual.starts_with(root) {

@@ -262,6 +262,13 @@ fn write_staged(path: &Path, raw: &str, counter: &AtomicU64) -> Result<(), Box<d
     result.map_err(Into::into)
 }
 
+/// Only the supervisor's frozen mount file can carry package identity aliases.
+pub(super) fn is_worker_config(path: &Path, mountpoint: &Path) -> bool {
+    let id = instance_id_for(mountpoint);
+    std::env::var(live::INSTANCE_ENV).as_deref() == Ok(id.as_str())
+        && ManagedPaths::new(&id).mount_config == path
+}
+
 fn save_mount_config(
     config: &ManagedMountConfig,
     mountpoint: &Path,

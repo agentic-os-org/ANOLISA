@@ -223,6 +223,9 @@ Use `read_file` on any `source_path` to read the skill and learn how to use it.\
     }
 
     fn approved_discover_entry(&self, mut entry: DiscoverEntry) -> Option<DiscoverEntry> {
+        if !self.projection_visible(&entry.name) {
+            return None;
+        }
         let Some(resolver) = &self.active_resolver else {
             return Some(entry);
         };

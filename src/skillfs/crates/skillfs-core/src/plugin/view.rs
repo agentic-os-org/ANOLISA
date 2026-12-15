@@ -6,7 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use super::containment::{Kind, OpenError, Opened, PackageRoot, ReadError};
+use super::containment::{Kind, OpenError, Opened, ReadError};
 use super::{LoadedPackage, is_package_root_entry_visible};
 
 /// A logical package entry after applying component discovery and root filters.
@@ -38,14 +38,18 @@ fn single_link(count: impl Into<u64>) -> io::Result<()> {
 pub struct PackageResource<'a> {
     /// Metadata from the verified parent directory.
     pub stat: libc::stat,
-    root: &'a PackageRoot,
+    package: &'a LoadedPackage,
     relative: PathBuf,
 }
 
 impl PackageResource<'_> {
     /// Recheck the opened file because the name can change after lookup.
     pub fn open(self) -> io::Result<File> {
-        let entry = self.root.direct(&self.relative, Kind::RegularFile)?;
+        let entry = self
+            .package
+            .descriptor
+            .direct(&self.relative, Kind::RegularFile)?;
+        self.package.check_opened(&entry).map_err(|_| absent())?;
         single_link(entry.file.metadata()?.nlink())?;
         entry.file.try_clone()
     }
@@ -53,16 +57,23 @@ impl PackageResource<'_> {
 
 /// A discovered Skill whose document can change after discovery.
 pub struct PackageDocument<'a> {
-    root: &'a PackageRoot,
+    package: &'a LoadedPackage,
     relative: PathBuf,
 }
 
 impl PackageDocument<'_> {
     fn open(&self) -> io::Result<(Arc<Opened>, Metadata)> {
-        let entry = self
-            .root
-            .open_entry(&self.relative, Kind::RegularFile)
+        let root = &self.package.descriptor;
+        // A document link may leave its Skill. Check both its parent and
+        // the actual target anchored to the same opened directory.
+        let parent = root.direct(self.relative.parent().ok_or_else(absent)?, Kind::Directory)?;
+        self.package.check_opened(&parent).map_err(|_| absent())?;
+        let entry = root
+            .open_below(&parent, Path::new("SKILL.md"), Kind::RegularFile)
             .map_err(OpenError::into_io)?;
+        if entry.path != self.package.root.join(&self.relative) {
+            self.package.check_opened(&entry).map_err(|_| absent())?;
+        }
         let metadata = entry.file.metadata()?;
         single_link(metadata.nlink())?;
         Ok((entry, metadata))
@@ -76,10 +87,12 @@ impl PackageDocument<'_> {
     /// Read bounded UTF-8 and the metadata of the same opened file.
     pub fn read(&self) -> io::Result<(String, Metadata)> {
         let (entry, _) = self.open()?;
-        let (bytes, metadata) = entry.read_regular(self.root).map_err(|error| match error {
-            ReadError::TooLarge => io::Error::from_raw_os_error(libc::EFBIG),
-            ReadError::Io(e) => e,
-        })?;
+        let (bytes, metadata) = entry
+            .read_regular(&self.package.descriptor)
+            .map_err(|error| match error {
+                ReadError::TooLarge => io::Error::from_raw_os_error(libc::EFBIG),
+                ReadError::Io(e) => e,
+            })?;
         let raw =
             String::from_utf8(bytes).map_err(|_| io::Error::from_raw_os_error(libc::EILSEQ))?;
         Ok((raw, metadata))
@@ -127,11 +140,7 @@ impl LoadedPackage {
             }
             let mut parts = rest.components();
             if let Some(name) = parts.next() {
-                let skill = self
-                    .skills
-                    .iter()
-                    .find(|skill| name.as_os_str() == skill.name.as_str())
-                    .ok_or_else(absent)?;
+                let skill = self.skill(name.as_os_str()).ok_or_else(absent)?;
                 return Ok(skill
                     .directory
                     .strip_prefix(&self.root)
@@ -166,7 +175,10 @@ impl LoadedPackage {
             && path.components().count() == 3
             && path.ends_with("SKILL.md")
         {
-            return Ok(PackageNode::Skill(PackageDocument { root, relative }));
+            return Ok(PackageNode::Skill(PackageDocument {
+                package: self,
+                relative,
+            }));
         }
         let parent = root.direct(relative.parent().ok_or_else(absent)?, Kind::Directory)?;
         let name = Path::new(relative.file_name().ok_or_else(absent)?);
@@ -191,7 +203,7 @@ impl LoadedPackage {
                 single_link(stat.st_nlink)?;
                 Ok(PackageNode::Resource(PackageResource {
                     stat,
-                    root,
+                    package: self,
                     relative,
                 }))
             }
@@ -207,6 +219,7 @@ impl LoadedPackage {
             return Ok(self.skills.iter().map(|s| s.name.clone()).collect());
         }
         let dir = self.descriptor.direct(&relative, Kind::Directory)?;
+        self.check_opened(&dir).map_err(|_| absent())?;
         let mut names: Vec<_> = dir
             .names(&self.descriptor)?
             .into_iter()

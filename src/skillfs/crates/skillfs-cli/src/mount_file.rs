@@ -33,6 +33,9 @@ pub(super) struct MountFile {
 #[serde(deny_unknown_fields)]
 pub(super) struct PackageConfig {
     pub(super) root: PathBuf,
+    // Only a frozen worker configuration can supply the original alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    canonical_root: Option<PathBuf>,
     pub(super) id: Option<String>,
     /// Exact names to expose in the flat Skill namespace.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -91,9 +94,15 @@ pub(super) fn load(path: &Path) -> Result<Option<MountFile>> {
     {
         return Ok(None);
     }
-    Ok(Some(value.try_into().map_err(|e| {
-        format!("invalid mount config '{}': {e}", path.display())
-    })?))
+    let file: MountFile = value
+        .try_into()
+        .map_err(|e| format!("invalid mount config '{}': {e}", path.display()))?;
+    if file.packages.iter().any(|p| p.canonical_root.is_some())
+        && !super::managed::is_worker_config(path, &file.mountpoint)
+    {
+        return Err("canonical_root is reserved for managed workers".into());
+    }
+    Ok(Some(file))
 }
 
 /// Reject flags whose single-root semantics have not been adapted.
@@ -160,10 +169,19 @@ impl MountFile {
             if !package.root.is_absolute() {
                 return Err(format!("package root must be absolute: {:?}", package.root).into());
             }
+            let canonical = super::lexical_absolute(&package.root)?;
             package.root = package
                 .root
                 .canonicalize()
                 .map_err(|e| format!("cannot resolve package root {:?}: {e}", package.root))?;
+            if package.canonical_root.is_none() && canonical != package.root {
+                // A parent segment after a link can give the same spelling
+                // to two different directories.
+                if canonical.canonicalize()? != package.root {
+                    return Err(format!("ambiguous package root {canonical:?}").into());
+                }
+                package.canonical_root = Some(canonical);
+            }
             for (kind, path) in &claimed {
                 if package.root.starts_with(path) || path.starts_with(&package.root) {
                     return Err(format!(
@@ -214,7 +232,8 @@ pub(super) fn load_packages(
         let id = config.id.as_ref().unwrap_or(&package.manifest.name).clone();
         let version = package.manifest.version.clone();
         tracing::info!(package_id = ?id, root = ?config.root, ?version, "loaded package");
-        store.register(package, Some(&id))?;
+        let canonical = config.canonical_root.as_deref().unwrap_or(&config.root);
+        store.register_with_root(package, Some(&id), canonical)?;
         for name in &config.project {
             let entry = store.project(&id, name, flat)?;
             if flat.len() >= ParseConfig::default().max_skills {
@@ -583,6 +602,46 @@ mod tests {
             err.contains("duplicate skill name 'demo'"),
             "a same-source name collision must abort the mount, got: {err}"
         );
+    }
+
+    #[test]
+    fn frozen_package_retains_the_configured_alias_and_physical_root() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("physical");
+        let alias = temp.path().join("alias");
+        let skill = root.join("skills/demo");
+        std::fs::create_dir_all(&skill)?;
+        std::os::unix::fs::symlink(&root, &alias)?;
+        std::fs::write(
+            root.join("plugin.json"),
+            r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"reports"}"#,
+        )?;
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: demo\ndescription: Test\n---\n",
+        )?;
+        let spec = format!(
+            "mountpoint = {:?}\n[[packages]]\nroot = {:?}\n",
+            temp.path().join("mnt"),
+            alias.join("./")
+        );
+        let file = toml::from_str::<MountFile>(&spec)?.validate()?;
+        let frozen = toml::to_string(&file)?;
+        let config = temp.path().join("mount.toml");
+        std::fs::write(&config, &frozen)?;
+        assert!(load(&config).is_err());
+        std::fs::remove_file(&alias)?;
+        let replay = toml::from_str::<MountFile>(&frozen)?.validate()?;
+        let packages = load_packages(
+            &replay.packages,
+            &mut SkillStore::new(),
+            &mut IgnoreObservations,
+        )?;
+        let selected = packages
+            .resolve_skill(&alias.join("skills/demo"))?
+            .ok_or("missing skill")?;
+        assert_eq!(selected.directory, skill);
+        Ok(())
     }
 
     #[test]
