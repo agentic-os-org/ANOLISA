@@ -82,6 +82,9 @@ rm -rf %{buildroot}
 # -- main binary --
 install -d %{buildroot}%{_bindir}
 install -m 0755 target/release/anolisa %{buildroot}%{_bindir}/anolisa
+# Resident telemetry worker: the uploader service runs this slim binary so its
+# steady-state RSS does not carry the CLI's code pages.
+install -m 0755 target/release/anolisa-telemetry %{buildroot}%{_bindir}/anolisa-telemetry
 
 # -- default repo config --
 install -d %{buildroot}%{_sysconfdir}/anolisa
@@ -106,6 +109,7 @@ done
 
 %files
 %{_bindir}/anolisa
+%{_bindir}/anolisa-telemetry
 %dir %{_sysconfdir}/anolisa
 %config(noreplace) %{_sysconfdir}/anolisa/repo.toml
 %dir %{_datadir_anolisa}
