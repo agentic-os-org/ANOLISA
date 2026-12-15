@@ -521,25 +521,30 @@ export default definePluginEntry({
     api.on(
       "agent_end",
       async (
-        event: { messages?: unknown[] },
+        event: { messages?: unknown[]; success?: boolean },
         _ctx: Record<string, unknown>,
       ) => {
         try {
-          const messages = event.messages as Array<{ role: string; content: unknown }>;
-          if (!messages || messages.length === 0) return;
+          const messages = event.messages as Array<{
+            role: string;
+            content: unknown;
+            stopReason?: string;
+          }>;
+          if (event.success === false || !messages?.length) return;
 
-          // Find the last assistant message.
-          const lastAsst = [...messages]
+          // agent_end includes history. Never reach past an unanswered
+          // prompt or a failed reply to capture an earlier observation.
+          const latest = [...messages]
             .reverse()
-            .find((m) => m.role === "assistant");
-          if (!lastAsst?.content) return;
+            .find((m) => m?.role === "assistant" || m?.role === "user");
+          if (latest?.role !== "assistant" || !latest.content) return;
+          if (latest.stopReason === "error" || latest.stopReason === "aborted") return;
 
           // Normalize content: OpenClaw sends content as an array of
           // content blocks ({type:"text", text:"..."}), but the trigger
-          // regexes expect a string. Without normalization,
-          // re.test(lastAsst.content) coerces the array to
-          // "[object Object]" and no trigger ever matches.
-          const rawContent = lastAsst.content;
+          // regexes expect a string. Testing the array directly coerces
+          // its blocks to "[object Object]" and no trigger ever matches.
+          const rawContent = latest.content;
           const contentStr = typeof rawContent === "string"
             ? rawContent
             : Array.isArray(rawContent)
