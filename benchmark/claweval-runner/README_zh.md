@@ -100,6 +100,8 @@ uv run ce-runner batch --tag general --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --tasks-file tasks.txt --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --tasks-string T001zh_email_triage,T002zh_calendar --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --prefix M --range 1-10:2 --parallel 3 --config claw-eval/config.yaml   # 每隔一个 M 任务
+uv run ce-runner batch --prefix T --range 1-10 --resume-from traces/openclaw_20261215_120000 --config claw-eval/config.yaml
+uv run ce-runner batch --prefix T --range 1-10 --resume-from traces/openclaw_20261215_120000 --retry-failed --config claw-eval/config.yaml
 ```
 
 运行 `ce-runner batch --dry-run --prefix T --range 1-10 --trials 3` 可在评测前
@@ -137,6 +139,8 @@ ID 的会话时也遵循这一规则。后续轮次的会话记录缺失时，�
 | `--trace-prefix` | `openclaw` | trace 目录名前缀 |
 | `--skip-preflight` | false | 跳过 openclaw 插件 + docker 预检 |
 | `--dry-run` | false | 预览批量任务选择及请求的试验次数 |
+| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`） |
+| `--retry-failed` | false | 需配合 `--resume-from DIR` 使用；保留无 `error` 的试验，重跑报错及未执行的试验 |
 
 ## 输出
 

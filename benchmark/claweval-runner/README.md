@@ -107,6 +107,8 @@ uv run ce-runner batch --tag general --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --tasks-file tasks.txt --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --tasks-string T001zh_email_triage,T002zh_calendar --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --prefix M --range 1-10:2 --parallel 3 --config claw-eval/config.yaml   # every 2nd M task
+uv run ce-runner batch --prefix T --range 1-10 --resume-from traces/openclaw_20261215_120000 --config claw-eval/config.yaml
+uv run ce-runner batch --prefix T --range 1-10 --resume-from traces/openclaw_20261215_120000 --retry-failed --config claw-eval/config.yaml
 ```
 
 Preview batch selection before evaluation with `ce-runner batch --dry-run
@@ -146,6 +148,8 @@ ID. If the continuation transcript is missing, the runner reports that failure.
 | `--trace-prefix` | `openclaw` | Prefix for trace directory name |
 | `--skip-preflight` | false | Skip openclaw plugins + docker pre-flight checks |
 | `--dry-run` | false | Preview selected batch tasks and requested trial count |
+| `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`) |
+| `--retry-failed` | false | Requires `--resume-from DIR`; retains non-errored trials and re-runs errored and unattempted trials |
 
 ## Output
 

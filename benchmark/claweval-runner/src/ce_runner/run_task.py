@@ -459,6 +459,10 @@ Task filtering examples:
                          help="Skip openclaw plugins + docker pre-flight checks")
     p_batch.add_argument("--dry-run", action="store_true", default=False,
                          help="Preview selected tasks and trial count without evaluation setup")
+    p_batch.add_argument("--resume-from", default=None, metavar="DIR",
+                         help="Resume an interrupted or partial batch run in an existing trace directory")
+    p_batch.add_argument("--retry-failed", action="store_true", default=False,
+                         help="With --resume-from, re-run trials that recorded an error alongside unattempted trials")
 
     args = parser.parse_args()
 
