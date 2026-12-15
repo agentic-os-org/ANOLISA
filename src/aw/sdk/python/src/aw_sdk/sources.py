@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Iterable, Mapping
 from uuid import uuid4
 
+from aw_sdk._execution_context import ExecutionContext, current_execution_context
 from aw_sdk._source_helpers import (
     ActiveStream,
     compaction_fields,
@@ -49,6 +50,7 @@ __all__ = [
     "DEFAULT_EVENTS",
     "DEFAULT_MAX_STREAM_BYTES",
     "DEFAULT_MAX_STREAM_ITEMS",
+    "ExecutionContext",
     "Instrumentation",
     "LanguageSource",
     "SOURCE_PROTOCOL",
@@ -56,6 +58,7 @@ __all__ = [
     "SourceResultWithheld",
     "SourceSession",
     "confirm_source_routes",
+    "current_execution_context",
     "source_capabilities",
 ]
 

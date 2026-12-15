@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
-import { LanguageSource, SourceDenied } from "@anolisa/aw-sdk/sources";
+import { LanguageSource, SourceDenied, currentExecutionContext } from "@anolisa/aw-sdk/sources";
 
 class BrandNewJsAgent {
   constructor() {
@@ -41,6 +41,11 @@ async function checkToolSnapshots(session) {
     async function* readTool(value) {
       entered.resolve();
       await release.promise;
+      const identity = currentExecutionContext();
+      assert.equal(identity.taskId, session.task.binding.instance_id);
+      assert.equal(identity.sessionId, session.sessionId);
+      assert.equal(identity.toolName, "readTool");
+      assert.ok(identity.callId);
       yield value.command;
     }
     const options = { extractInput: (value) => ({ command: value.command }) };
@@ -56,6 +61,7 @@ async function checkToolSnapshots(session) {
     request.command = "revised";
     release.resolve();
     assert.deepEqual(await first, { done: false, value: "draft" });
+    assert.equal(currentExecutionContext(), undefined);
     assert.equal((await stream.next()).done, true);
   }
 }

@@ -24,6 +24,7 @@ import { AwError } from "./transport.mjs";
 
 import { SOURCE_PROTOCOL, DEFAULT_SOURCE_EVENTS, sourceCapabilities, confirmSourceRoutes } from "./source-profile.mjs";
 export { SOURCE_PROTOCOL, DEFAULT_SOURCE_EVENTS, sourceCapabilities, confirmSourceRoutes } from "./source-profile.mjs";
+export { currentExecutionContext } from "./execution-context.mjs";
 export { DEFAULT_MAX_STREAM_BYTES, SourceResultWithheld };
 
 export const DEFAULT_MAX_STREAM_ITEMS = 1024;

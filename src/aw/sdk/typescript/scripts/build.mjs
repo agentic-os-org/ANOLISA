@@ -26,6 +26,7 @@ for (const file of [
   "codex-worker-approval.mjs",
   "codex-worker-lifecycle.py",
   "deployment.mjs",
+  "execution-context.mjs",
   "transport.mjs",
   "control.mjs",
   "source-profile.mjs",

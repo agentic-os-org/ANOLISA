@@ -652,6 +652,17 @@ asyncio.run(main())
   `instrument`). Custom extractors must read the copied arguments and include
   every field required by policy; the SDK rechecks that projection before
   dispatch.
+- **Tool execution context**. To identify the tool at a nested operation, call
+  `current_execution_context()` from `aw_sdk.sources` (Python) or
+  `currentExecutionContext()` from `@anolisa/aw-sdk/sources` (Node.js).
+  The read-only `ExecutionContext` contains `task_id`, `session_id`, `call_id`
+  and `tool_name` in Python and `taskId`, `sessionId`, `callId` and `toolName`
+  in Node.js. The task ID identifies the admitted child Scope. Use these
+  fields for correlation only. The SDK sets the context during a wrapped
+  native call and each SDK-managed stream operation. Nested calls restore
+  the caller's context. Denied calls publish no identity. During native
+  fallback, outside a call, or in work that resumes after its operation
+  ends, the getter returns `None` (Python) or `undefined` (Node.js).
 - **Streams and result collection**: In TypeScript, use `wrapInputStream`,
   `wrapToolStream`, or `{ stream: true }` for generators or factories that need
   SDK-managed cleanup or result collection. With implicit detection, async

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from collections.abc import AsyncIterator as AsyncIteratorABC
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import copy_context
 from copy import deepcopy
 from decimal import Decimal
 import hashlib
+import inspect
 import json
 import math
 from pathlib import Path
@@ -358,19 +360,60 @@ def tool_executed() -> Iterator[None]:
         raise
 
 
+def is_lazy_result(value: Any) -> bool:
+    """Return True when value is a lazy iterator, generator or async iterator."""
+    return (
+        inspect.isgenerator(value)
+        or inspect.isasyncgen(value)
+        or isinstance(value, (Iterator, AsyncIteratorABC))
+    )
+
+
+def close_lazy_result(value: Any) -> None:
+    """Best-effort close of a synchronous generator or iterator."""
+    closer = getattr(value, "close", None)
+    if callable(closer):
+        try:
+            closer()
+        except BaseException:
+            pass
+
+
+async def aclose_lazy_result(value: Any) -> None:
+    """Best-effort close of a sync or async lazy result."""
+    acloser = getattr(value, "aclose", None)
+    if callable(acloser):
+        try:
+            await acloser()
+            return
+        except BaseException:
+            return
+    close_lazy_result(value)
+
+
 class ActiveStream:
     """Own the native generator and cancel its read before closing it."""
 
-    def __init__(self, stream: AsyncGenerator[Any, None]) -> None:
+    def __init__(
+        self,
+        stream: AsyncGenerator[Any, None],
+        native_step: Callable[[], AbstractContextManager] = nullcontext,
+    ) -> None:
+        self.native_step = native_step
         self.stream = stream
         self.context = copy_context()
         self.pending: asyncio.Task | None = None
         self.closing: asyncio.Task | None = None
 
+    async def _step(self, action: Callable[[], Any]) -> Any:
+        # A consumer can resume the stream from a different task at each yield.
+        with self.native_step():
+            return await action()
+
     async def read(self) -> Any:
         if self.closing is not None:
             raise AwError("source_session_closed")
-        self.pending = asyncio.create_task(anext(self.stream), context=self.context)
+        self.pending = asyncio.create_task(self._step(self.stream.__anext__), context=self.context)
         try:
             result = await asyncio.shield(self.pending)
         except asyncio.CancelledError:
@@ -393,7 +436,7 @@ class ActiveStream:
         if pending is not None:
             cancelled = pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
-        await asyncio.create_task(self.stream.aclose(), context=self.context)
+        await asyncio.create_task(self._step(self.stream.aclose), context=self.context)
         if pending is not None and (cancelled or self.pending is pending):
             self.pending = None
             if not pending.cancelled():
