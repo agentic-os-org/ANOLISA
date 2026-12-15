@@ -133,3 +133,31 @@ Strict mode rejects an applicable execution statement it cannot project.
 execution grants. If an execution restriction cannot be projected, it
 withholds all execution grants. A policy with no applicable execution
 statements preserves the workload's existing execution access.
+
+### Launch errors
+
+If the executable lacks an effective `file.exec` grant, the launcher names
+the path and suggests using an authorized program. When a matching Cedar
+`forbid` excludes that executable, its optional `@message` can explain why.
+For example, on a host where `/usr/bin/true` is a regular executable, run
+
+```bash
+agent-sec-cli landlock --policy '@message("Use the approved tool.") forbid(principal, action == SecCore::Action::"file.exec", resource is SecCore::File) when { resource.path == "/usr/bin/true" };' -- /usr/bin/true
+```
+
+```text
+agent-sec-cli: [Landlock] Cannot execute /usr/bin/true: Permission denied (os error 13). Cedar explicitly forbids file.exec. Use the approved tool.
+```
+
+If execution is already granted, check the interpreter and file permissions.
+For policy errors, check that grant paths exist. The existing JSON report
+carries the same hint in `error.message`. With Sandbox in `required` mode,
+startup requires an enabled Landlock ABI 3 or later. If Cosh inherits too
+many Landlock layers, the Shell tool returns this message before the command runs.
+
+```text
+Blocked by hook: [Landlock] Sandbox startup blocked: ruleset layer limit reached. Reduce nested Landlock sessions.
+```
+
+Start Cosh from a session with fewer nested Landlock launchers. These hints
+cover startup only.

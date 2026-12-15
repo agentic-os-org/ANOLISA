@@ -40,9 +40,32 @@ pub(super) struct Plan {
     pub diagnostics: Vec<Diagnostic>,
     pub has_applicable_rules: bool,
     pub handles_execution: bool,
+    pub exec_forbid: Option<String>,
 }
 
 impl Plan {
+    fn record_exec_forbid(&mut self, body: &Template, rule: &Rule, executable: &Path) {
+        // A restriction on a child can remove a whole directory grant. Only
+        // show a forbid message for the executable the rule actually covers.
+        if body.effect == Effect::Forbid
+            && rule.access.contains(AccessFs::Execute)
+            && rule.positive
+                == rule.scopes.iter().any(|scope| {
+                    executable == Path::new(&scope.path)
+                        || (scope.tree && executable.starts_with(&scope.path))
+                })
+        {
+            let message = body
+                .annotations
+                .iter()
+                .find(|(name, _)| name.as_str() == "message")
+                .map(|(_, text)| text.trim());
+            if self.exec_forbid.is_none() || message.is_some() {
+                self.exec_forbid = Some(message.unwrap_or_default().to_owned());
+            }
+        }
+    }
+
     fn record(&mut self, kind: DiagnosticKind, statement_id: &str, reason: impl Into<String>) {
         self.diagnostics
             .push(Diagnostic::new(kind, statement_id, reason));
@@ -139,6 +162,7 @@ pub(super) fn compile(
         diagnostics: Vec::new(),
         has_applicable_rules: false,
         handles_execution: false,
+        exec_forbid: None,
     };
     let mut statements = Vec::new();
     let mut total_paths = 0;
@@ -210,6 +234,7 @@ pub(super) fn compile(
                 "skipped setattr restriction; Landlock cannot enforce metadata changes",
             );
         }
+        plan.record_exec_forbid(body, &rule, executable);
         statements.push(Statement {
             label,
             restrict,

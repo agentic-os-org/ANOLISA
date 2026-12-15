@@ -113,3 +113,28 @@ agent-sec-cli landlock --check --policy 'permit(principal, action == SecCore::Ac
 参数和工作目录谓词需要运行时授权。严格模式会拒绝无法映射的适用执行规则。
 `--best-effort` 继续由 Landlock 管控执行，并撤去无法映射的执行授权。如果无法映射的是
 执行限制，则撤去全部执行授权。没有适用执行规则的策略保留工作负载原有的执行权限。
+
+### 启动失败排查
+
+如果目标程序缺少生效的 `file.exec` 授权，启动器会显示路径，并建议改用已授权的程序。
+若 Cedar 的 `forbid` 明确禁止执行该程序，可以用 `@message` 补充原因。
+在 `/usr/bin/true` 是普通可执行文件的主机上运行以下示例。
+
+```bash
+agent-sec-cli landlock --policy '@message("Use the approved tool.") forbid(principal, action == SecCore::Action::"file.exec", resource is SecCore::File) when { resource.path == "/usr/bin/true" };' -- /usr/bin/true
+```
+
+```text
+agent-sec-cli: [Landlock] Cannot execute /usr/bin/true: Permission denied (os error 13). Cedar explicitly forbids file.exec. Use the approved tool.
+```
+
+若目标已有执行授权，请检查解释器和文件权限。若策略应用失败，请检查授权路径是否存在。
+已有 JSON 报告的 `error.message` 也会显示相同提示。Sandbox 在 `required` 模式下
+需要内核启用 Landlock 且 ABI 至少为 3。如果 Cosh 继承的 Landlock 规则层数已达上限，
+Shell 工具会在命令执行前返回以下提示。
+
+```text
+Blocked by hook: [Landlock] Sandbox startup blocked: ruleset layer limit reached. Reduce nested Landlock sessions.
+```
+
+请减少外层 Landlock 启动器的嵌套次数，再重新启动 Cosh。这些提示只覆盖启动阶段。
