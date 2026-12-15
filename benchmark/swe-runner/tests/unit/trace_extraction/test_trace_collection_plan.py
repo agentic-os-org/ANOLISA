@@ -187,3 +187,21 @@ class TestCollect:
             instance_ids={"inst-1"},
             session_ids={"sess-1"},
         )
+
+
+@pytest.mark.parametrize("field", ["started_at_ns", "ended_at_ns"])
+@pytest.mark.parametrize("flag", [True, False])
+def test_boolean_window_bounds_are_not_epoch_nanoseconds(tmp_path, field, flag):
+    path = tmp_path / "run_metadata.json"
+    metadata = {"started_at_ns": 100, "ended_at_ns": 200, "session_ids": {"case": "run"}}
+    metadata[field] = flag
+    path.write_text(json.dumps(metadata), encoding="utf-8")
+    with pytest.raises(ExtractionError, match=field):
+        TraceCollectionPlan.resolve(run_metadata_path=path)
+
+
+def test_explicit_bounds_take_precedence_over_invalid_metadata(tmp_path):
+    path = tmp_path / "run_metadata.json"
+    path.write_text('{"started_at_ns":false,"ended_at_ns":true,"session_ids":{"case":"run"}}', encoding="utf-8")
+    plan = TraceCollectionPlan.resolve(start="0", end="1", run_metadata_path=path)
+    assert (plan.start_ns, plan.end_ns) == (0, 1_000_000_000)
