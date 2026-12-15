@@ -452,6 +452,39 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
                 "    option: 1\n",
                 {"plugins": {"enabled": [], "keep-plugin": {"option": 1}}},
             ),
+            (
+                "hash_without_preceding_space_preserved_and_real_comment_removed",
+                "plugins:\n"
+                "  enabled:\n"
+                "    - ws-ckpt#beta\n"
+                "    - ws-ckpt\n"
+                "    - ws-ckpt # note\n"
+                "    - keep\n"
+                "  ws-ckpt: {}\n",
+                {"plugins": {"enabled": ["ws-ckpt#beta", "keep"]}},
+            ),
+            (
+                "flow_enabled_hash_without_preceding_space_preserved",
+                "plugins:\n"
+                "  enabled: [ws-ckpt#beta, ws-ckpt, keep] # trailing comment\n"
+                "  ws-ckpt: {}\n",
+                {"plugins": {"enabled": ["ws-ckpt#beta", "keep"]}},
+            ),
+            (
+                "sibling_block_scalar_with_literal_braces_and_quotes",
+                "plugins:\n"
+                "  enabled: [ws-ckpt, other]\n"
+                "  ws-ckpt: {}\n"
+                "  other:\n"
+                "    note: |\n"
+                '      literal {brace and "quote\n',
+                {
+                    "plugins": {
+                        "enabled": ["other"],
+                        "other": {"note": 'literal {brace and "quote\n'},
+                    }
+                },
+            ),
         ]
         for label, extra_env in [("with_pyyaml", None), ("without_pyyaml", no_yaml_env)]:
             for name, content, expected in cases:
@@ -606,6 +639,54 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
                 "  enabled: [ws-ckpt]\n",
                 True,
             ),
+            (
+                "sibling_multiline_flow_mapping_containing_ws_ckpt",
+                "plugins:\n"
+                "  enabled: [ws-ckpt, keep]\n"
+                "  other: {\n"
+                "  ws-ckpt: {compat: true}\n"
+                "  }\n",
+                True,
+            ),
+            (
+                "sibling_nested_multiline_flow_mapping_containing_ws_ckpt",
+                "plugins:\n"
+                "  enabled: [ws-ckpt, keep]\n"
+                "  other:\n"
+                "    nested: {\n"
+                "  ws-ckpt: {compat: true}\n"
+                "    }\n",
+                True,
+            ),
+            (
+                "sibling_multiline_quoted_string_containing_ws_ckpt",
+                "plugins:\n"
+                "  enabled: [ws-ckpt, keep]\n"
+                '  other: "hello\n'
+                "  ws-ckpt: {compat: true}\n"
+                '  "\n',
+                True,
+            ),
+            (
+                "enabled_block_scalar_item_with_quoted_ws_ckpt_body",
+                "plugins:\n"
+                "  enabled:\n"
+                "    - |\n"
+                '      - "ws-ckpt"\n'
+                "    - keep\n"
+                "  ws-ckpt: {}\n",
+                True,
+            ),
+            (
+                "enabled_multiline_plain_scalar_item",
+                "plugins:\n"
+                "  enabled:\n"
+                "    - foo\n"
+                '      - "ws-ckpt"\n'
+                "    - keep\n"
+                "  ws-ckpt: {}\n",
+                True,
+            ),
         ]
 
         for label, extra_env in [("with_pyyaml", None), ("without_pyyaml", no_yaml_env)]:
@@ -693,7 +774,7 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
         spec_path.write_text(json.dumps(spec), encoding="utf-8")
         log_path.write_text("[]", encoding="utf-8")
         (hook_dir / "sitecustomize.py").write_text(
-            "import errno, json, os, stat, tempfile\n"
+            "import errno, json, os, signal, stat, tempfile\n"
             "spec = json.loads(open(os.environ['TEST_META_SPEC'], encoding='utf-8').read())\n"
             "log_path = os.environ['TEST_META_LOG']\n"
             "events = []\n"
@@ -720,111 +801,126 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
             "        staging_xattrs[fd] = dict(init_tmp_xattrs)\n"
             "    return h\n"
             "tempfile.NamedTemporaryFile = _ntf\n"
-            "def _replace_stat(st, uid=None, gid=None, mode=None):\n"
-            "    vals = list(st)\n"
-            "    if mode is not None:\n"
-            "        vals[stat.ST_MODE] = stat.S_IFMT(st.st_mode) | mode\n"
-            "    if uid is not None:\n"
-            "        vals[stat.ST_UID] = uid\n"
-            "    if gid is not None:\n"
-            "        vals[stat.ST_GID] = gid\n"
-            "    return os.stat_result(vals)\n"
-            "_orig_stat = os.stat\n"
-            "def _stat(path, *args, **kwargs):\n"
-            "    st = _orig_stat(path, *args, **kwargs)\n"
-            "    try:\n"
-            "        if isinstance(path, (str, bytes, os.PathLike)) and os.path.realpath(os.fsdecode(path)) == target:\n"
-            "            return _replace_stat(st, spec.get('orig_uid'), spec.get('orig_gid'), spec.get('orig_mode'))\n"
-            "    except OSError:\n"
-            "        pass\n"
-            "    return st\n"
-            "os.stat = _stat\n"
-            "_orig_fstat = os.fstat\n"
-            "def _fstat(fd):\n"
-            "    st = _orig_fstat(fd)\n"
-            "    if fd in staging_fds:\n"
-            "        return _replace_stat(st, staging_uid.get(fd), staging_gid.get(fd), staging_mode.get(fd))\n"
-            "    return st\n"
-            "os.fstat = _fstat\n"
-            "_orig_fchown = os.fchown\n"
-            "def _fchown(fd, uid, gid):\n"
-            "    if fd in staging_fds:\n"
-            "        _log(['fchown', uid, gid])\n"
-            "        err = spec.get('fail_fchown')\n"
-            "        if err is not None:\n"
-            "            raise OSError(err, os.strerror(err))\n"
-            "        staging_uid[fd] = uid\n"
-            "        staging_gid[fd] = gid\n"
-            "        return\n"
-            "    return _orig_fchown(fd, uid, gid)\n"
-            "os.fchown = _fchown\n"
-            "_orig_fchmod = os.fchmod\n"
-            "def _fchmod(fd, mode):\n"
-            "    if fd in staging_fds:\n"
-            "        _log(['fchmod', mode])\n"
-            "        err = spec.get('fail_fchmod')\n"
-            "        if err is not None:\n"
-            "            raise OSError(err, os.strerror(err))\n"
-            "        _orig_fchmod(fd, mode & 0o777)\n"
-            "        mask = spec.get('drop_mode_mask')\n"
-            "        staging_mode[fd] = (mode & mask) if mask is not None else mode\n"
-            "        return\n"
-            "    return _orig_fchmod(fd, mode)\n"
-            "os.fchmod = _fchmod\n"
             "_orig_listxattr = getattr(os, 'listxattr', None)\n"
             "def _listxattr(path):\n"
             "    if isinstance(path, (str, bytes, os.PathLike)) and os.path.realpath(os.fsdecode(path)) == target:\n"
             "        err = spec.get('fail_listxattr')\n"
             "        if err is not None:\n"
             "            raise OSError(err, os.strerror(err))\n"
+            "        if spec.get('only_mock_listxattr') and _orig_listxattr:\n"
+            "            return _orig_listxattr(path)\n"
             "        return list(orig_xattrs.keys())\n"
             "    return _orig_listxattr(path) if _orig_listxattr else []\n"
             "os.listxattr = _listxattr\n"
-            "_orig_getxattr = getattr(os, 'getxattr', None)\n"
-            "def _getxattr(path_or_fd, attr):\n"
-            "    if isinstance(path_or_fd, int) and path_or_fd in staging_fds:\n"
-            "        if attr in staging_xattrs[path_or_fd]:\n"
-            "            return staging_xattrs[path_or_fd][attr]\n"
-            "        raise OSError(errno.ENODATA, os.strerror(errno.ENODATA))\n"
-            "    if isinstance(path_or_fd, (str, bytes, os.PathLike)) and os.path.realpath(os.fsdecode(path_or_fd)) == target:\n"
-            "        err = spec.get('fail_getxattr', {}).get(attr)\n"
-            "        if err is not None:\n"
-            "            raise OSError(err, os.strerror(err))\n"
-            "        if attr in orig_xattrs:\n"
-            "            return orig_xattrs[attr]\n"
-            "        raise OSError(errno.ENODATA, os.strerror(errno.ENODATA))\n"
-            "    if _orig_getxattr:\n"
-            "        return _orig_getxattr(path_or_fd, attr)\n"
-            "    raise OSError(errno.ENODATA, os.strerror(errno.ENODATA))\n"
-            "os.getxattr = _getxattr\n"
-            "_orig_setxattr = getattr(os, 'setxattr', None)\n"
-            "def _setxattr(fd, attr, val):\n"
-            "    if isinstance(fd, int) and fd in staging_fds:\n"
-            "        _log(['setxattr', attr, bytes(val).decode('latin1')])\n"
-            "        err = spec.get('fail_setxattr', {}).get(attr)\n"
-            "        if err is not None:\n"
-            "            raise OSError(err, os.strerror(err))\n"
-            "        staging_xattrs[fd][attr] = bytes(val)\n"
-            "        return\n"
-            "    if _orig_setxattr:\n"
-            "        return _orig_setxattr(fd, attr, val)\n"
-            "    raise OSError(errno.EOPNOTSUPP, os.strerror(errno.EOPNOTSUPP))\n"
-            "os.setxattr = _setxattr\n"
-            "_orig_removexattr = getattr(os, 'removexattr', None)\n"
-            "def _removexattr(fd, attr):\n"
-            "    if isinstance(fd, int) and fd in staging_fds:\n"
-            "        _log(['removexattr', attr])\n"
-            "        err = spec.get('fail_removexattr', {}).get(attr)\n"
-            "        if err is not None:\n"
-            "            raise OSError(err, os.strerror(err))\n"
-            "        if attr in staging_xattrs[fd]:\n"
-            "            del staging_xattrs[fd][attr]\n"
+            "if not spec.get('only_mock_listxattr'):\n"
+            "    def _replace_stat(st, uid=None, gid=None, mode=None):\n"
+            "        vals = list(st)\n"
+            "        if mode is not None:\n"
+            "            vals[stat.ST_MODE] = stat.S_IFMT(st.st_mode) | mode\n"
+            "        if uid is not None:\n"
+            "            vals[stat.ST_UID] = uid\n"
+            "        if gid is not None:\n"
+            "            vals[stat.ST_GID] = gid\n"
+            "        return os.stat_result(vals)\n"
+            "    _orig_stat = os.stat\n"
+            "    def _stat(path, *args, **kwargs):\n"
+            "        st = _orig_stat(path, *args, **kwargs)\n"
+            "        try:\n"
+            "            if isinstance(path, (str, bytes, os.PathLike)) and os.path.realpath(os.fsdecode(path)) == target:\n"
+            "                return _replace_stat(st, spec.get('orig_uid'), spec.get('orig_gid'), spec.get('orig_mode'))\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "        return st\n"
+            "    os.stat = _stat\n"
+            "    _orig_fstat = os.fstat\n"
+            "    def _fstat(fd):\n"
+            "        st = _orig_fstat(fd)\n"
+            "        if fd in staging_fds:\n"
+            "            return _replace_stat(st, staging_uid.get(fd), staging_gid.get(fd), staging_mode.get(fd))\n"
+            "        return st\n"
+            "    os.fstat = _fstat\n"
+            "    _orig_fchown = os.fchown\n"
+            "    def _fchown(fd, uid, gid):\n"
+            "        if fd in staging_fds:\n"
+            "            _log(['fchown', uid, gid])\n"
+            "            err = spec.get('fail_fchown')\n"
+            "            if err is not None:\n"
+            "                raise OSError(err, os.strerror(err))\n"
+            "            staging_uid[fd] = uid\n"
+            "            staging_gid[fd] = gid\n"
             "            return\n"
+            "        return _orig_fchown(fd, uid, gid)\n"
+            "    os.fchown = _fchown\n"
+            "    _orig_fchmod = os.fchmod\n"
+            "    def _fchmod(fd, mode):\n"
+            "        if fd in staging_fds:\n"
+            "            _log(['fchmod', mode])\n"
+            "            err = spec.get('fail_fchmod')\n"
+            "            if err is not None:\n"
+            "                raise OSError(err, os.strerror(err))\n"
+            "            _orig_fchmod(fd, mode & 0o777)\n"
+            "            mask = spec.get('drop_mode_mask')\n"
+            "            staging_mode[fd] = (mode & mask) if mask is not None else mode\n"
+            "            return\n"
+            "        return _orig_fchmod(fd, mode)\n"
+            "    os.fchmod = _fchmod\n"
+            "    _orig_getxattr = getattr(os, 'getxattr', None)\n"
+            "    def _getxattr(path_or_fd, attr):\n"
+            "        if isinstance(path_or_fd, int) and path_or_fd in staging_fds:\n"
+            "            err = spec.get('fail_tmp_getxattr', {}).get(attr)\n"
+            "            if err is not None:\n"
+            "                raise OSError(err, os.strerror(err))\n"
+            "            if attr in staging_xattrs[path_or_fd]:\n"
+            "                return staging_xattrs[path_or_fd][attr]\n"
+            "            raise OSError(errno.ENODATA, os.strerror(errno.ENODATA))\n"
+            "        if isinstance(path_or_fd, (str, bytes, os.PathLike)) and os.path.realpath(os.fsdecode(path_or_fd)) == target:\n"
+            "            err = spec.get('fail_getxattr', {}).get(attr)\n"
+            "            if err is not None:\n"
+            "                raise OSError(err, os.strerror(err))\n"
+            "            if attr in orig_xattrs:\n"
+            "                return orig_xattrs[attr]\n"
+            "            raise OSError(errno.ENODATA, os.strerror(errno.ENODATA))\n"
+            "        if _orig_getxattr:\n"
+            "            return _orig_getxattr(path_or_fd, attr)\n"
             "        raise OSError(errno.ENODATA, os.strerror(errno.ENODATA))\n"
-            "    if _orig_removexattr:\n"
-            "        return _orig_removexattr(fd, attr)\n"
-            "    raise OSError(errno.EOPNOTSUPP, os.strerror(errno.EOPNOTSUPP))\n"
-            "os.removexattr = _removexattr\n",
+            "    os.getxattr = _getxattr\n"
+            "    _orig_setxattr = getattr(os, 'setxattr', None)\n"
+            "    def _setxattr(fd, attr, val):\n"
+            "        if isinstance(fd, int) and fd in staging_fds:\n"
+            "            _log(['setxattr', attr, bytes(val).decode('latin1')])\n"
+            "            err = spec.get('fail_setxattr', {}).get(attr)\n"
+            "            if err is not None:\n"
+            "                raise OSError(err, os.strerror(err))\n"
+            "            staging_xattrs[fd][attr] = bytes(val)\n"
+            "            return\n"
+            "        if _orig_setxattr:\n"
+            "            return _orig_setxattr(fd, attr, val)\n"
+            "        raise OSError(errno.EOPNOTSUPP, os.strerror(errno.EOPNOTSUPP))\n"
+            "    os.setxattr = _setxattr\n"
+            "    _orig_removexattr = getattr(os, 'removexattr', None)\n"
+            "    def _removexattr(fd, attr):\n"
+            "        if isinstance(fd, int) and fd in staging_fds:\n"
+            "            _log(['removexattr', attr])\n"
+            "            err = spec.get('fail_removexattr', {}).get(attr)\n"
+            "            if err is not None:\n"
+            "                raise OSError(err, os.strerror(err))\n"
+            "            if attr in staging_xattrs[fd]:\n"
+            "                del staging_xattrs[fd][attr]\n"
+            "                return\n"
+            "            raise OSError(errno.ENODATA, os.strerror(errno.ENODATA))\n"
+            "        if _orig_removexattr:\n"
+            "            return _orig_removexattr(fd, attr)\n"
+            "        raise OSError(errno.EOPNOTSUPP, os.strerror(errno.EOPNOTSUPP))\n"
+            "    os.removexattr = _removexattr\n"
+            "    _orig_fsync = os.fsync\n"
+            "    def _fsync(fd):\n"
+            "        _orig_fsync(fd)\n"
+            "        if fd in staging_fds:\n"
+            "            sig = spec.get('signal_on_fsync')\n"
+            "            if sig is not None:\n"
+            "                _log(['signal', sig])\n"
+            "                os.kill(os.getpid(), sig)\n"
+            "    os.fsync = _fsync\n",
             encoding="utf-8",
         )
         existing_py = os.environ.get("PYTHONPATH")
@@ -1067,11 +1163,44 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
                 "extended attributes",
             ),
             (
+                "listxattr_enosys_refuses_replacement",
+                {"orig_xattrs": {"user.review": "keep"}, "fail_listxattr": errno.ENOSYS},
+                "extended attributes",
+            ),
+            (
+                "staging_acl_getxattr_eio_fails_closed",
+                {
+                    "orig_mode": 0o640,
+                    "orig_xattrs": {},
+                    "tmp_xattrs": {"system.posix_acl_access": "\x02\x00default-acl"},
+                    "fail_tmp_getxattr": {"system.posix_acl_access": errno.EIO},
+                },
+                "system.posix_acl_access",
+            ),
+            (
+                "staging_selinux_getxattr_eio_fails_closed",
+                {
+                    "orig_xattrs": {"security.selinux": "u:r:t:s0\x00"},
+                    "tmp_xattrs": {"security.selinux": "u:r:t:s0\x00"},
+                    "fail_tmp_getxattr": {"security.selinux": errno.EIO},
+                },
+                "security.selinux",
+            ),
+            (
                 "removexattr_inherited_acl_failure",
                 {
                     "orig_xattrs": {},
                     "tmp_xattrs": {"system.posix_acl_access": "\x02\x00default-acl"},
                     "fail_removexattr": {"system.posix_acl_access": errno.EPERM},
+                },
+                "inherited ACL",
+            ),
+            (
+                "removexattr_inherited_acl_eopnotsupp_failure",
+                {
+                    "orig_xattrs": {},
+                    "tmp_xattrs": {"system.posix_acl_access": "\x02\x00default-acl"},
+                    "fail_removexattr": {"system.posix_acl_access": errno.EOPNOTSUPP},
                 },
                 "inherited ACL",
             ),
@@ -1101,6 +1230,114 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
                 self.assertEqual([p for p in self.home.iterdir() if p.name.endswith(".tmp")], [])
                 self.assertTrue(plugin_link.is_symlink())
                 self.assertTrue((skill / "SKILL.md").is_file())
+
+    def test_listxattr_enosys_preserves_real_user_xattr(self):
+        if not hasattr(os, "setxattr"):
+            self.skipTest("Python os.setxattr is unavailable on this platform")
+        plugin_link, skill = self._setup_plugin_and_skill()
+        original = (
+            "plugins:\n"
+            "  enabled:\n"
+            "    - ws-ckpt\n"
+            "    - keep-plugin\n"
+            "  ws-ckpt: {}\n"
+        )
+        self.config.write_text(original, encoding="utf-8")
+        try:
+            os.setxattr(self.config, "user.review", b"keep-real")
+        except OSError as exc:
+            if exc.errno in (
+                errno.ENOTSUP,
+                errno.EOPNOTSUPP,
+                errno.ENOSYS,
+                errno.EPERM,
+                errno.EACCES,
+            ):
+                self.skipTest(f"filesystem does not support user xattrs: {exc}")
+            raise
+        before_ino = self.config.stat().st_ino
+        env, _ = self._make_metadata_hook_env(
+            "real-enosys",
+            {
+                "target": str(self.config),
+                "only_mock_listxattr": True,
+                "fail_listxattr": errno.ENOSYS,
+            },
+        )
+        res = self.run_uninstall(extra_env=env, expect_rc=None)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("extended attributes", res.stderr)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), original)
+        self.assertEqual(self.config.stat().st_ino, before_ino)
+        self.assertEqual(os.getxattr(self.config, "user.review"), b"keep-real")
+        self.assertTrue(plugin_link.is_symlink())
+        self.assertTrue((skill / "SKILL.md").is_file())
+
+    def test_listxattr_eopnotsupp_allows_clean_replacement_with_mocks(self):
+        self.config.write_text(
+            "plugins:\n"
+            "  enabled: [ws-ckpt, keep]\n"
+            "  ws-ckpt: {}\n",
+            encoding="utf-8",
+        )
+        self.config.chmod(0o640)
+        env, _ = self._make_metadata_hook_env(
+            "listxattr-eopnotsupp",
+            {"target": str(self.config), "orig_mode": 0o640, "fail_listxattr": errno.EOPNOTSUPP},
+        )
+        self.run_uninstall(extra_env=env, expect_rc=0)
+        self.assertEqual(
+            yaml.safe_load(self.config.read_text(encoding="utf-8")),
+            {"plugins": {"enabled": ["keep"]}},
+        )
+
+    def test_sigterm_during_staging_cleans_only_own_tmp_and_retry_succeeds(self):
+        plugin_link, skill = self._setup_plugin_and_skill()
+        original = (
+            "plugins:\n"
+            "  enabled:\n"
+            "    - ws-ckpt\n"
+            "    - keep-plugin\n"
+            "  ws-ckpt:\n"
+            "    workspace: /work\n"
+        )
+        self.config.write_text(original, encoding="utf-8")
+        self.config.chmod(0o640)
+        before_ino = self.config.stat().st_ino
+        unrelated_tmp = self.home / ".unrelated.tmp"
+        unrelated_tmp.write_text("do not delete\n", encoding="utf-8")
+
+        env, log_path = self._make_metadata_hook_env(
+            "sigterm-staging",
+            {
+                "target": str(self.config),
+                "orig_mode": 0o640,
+                "signal_on_fsync": int(signal.SIGTERM),
+            },
+        )
+        res = self.run_uninstall(extra_env=env, expect_rc=None)
+        self.assertEqual(res.returncode, 128 + int(signal.SIGTERM), res.stderr)
+        self.assertIn(["signal", int(signal.SIGTERM)], json.loads(log_path.read_text(encoding="utf-8")))
+        self.assertEqual(self.config.read_text(encoding="utf-8"), original)
+        self.assertEqual(self.config.stat().st_ino, before_ino)
+        self.assertEqual(
+            [p.name for p in self.home.iterdir() if p.name.endswith(".tmp")],
+            [".unrelated.tmp"],
+        )
+        self.assertTrue(plugin_link.is_symlink())
+        self.assertTrue((skill / "SKILL.md").is_file())
+
+        self.run_uninstall(expect_rc=0)
+        self.assertEqual(
+            yaml.safe_load(self.config.read_text(encoding="utf-8")),
+            {"plugins": {"enabled": ["keep-plugin"]}},
+        )
+        self.assertEqual(
+            [p.name for p in self.home.iterdir() if p.name.endswith(".tmp")],
+            [".unrelated.tmp"],
+        )
+        self.assertFalse(plugin_link.exists())
+        self.assertFalse(skill.exists())
 
 
 if __name__ == "__main__":

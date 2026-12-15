@@ -40,21 +40,37 @@ if [ -f "$HERMES_CONFIG" ]; then
     config_rc=0
     python3 - "$HERMES_CONFIG" <<'PYEOF' || config_rc=$?
 from contextlib import suppress
-import errno, os, re, stat, sys, tempfile
+import errno, os, re, signal, stat, sys, tempfile
 
 PLUGINS_RE = re.compile(r"""^(?:plugins|"plugins"|'plugins')[ \t]*:(?:([ \t]+)(.*)|[ \t]*)$""")
 ENABLED_RE = re.compile(r"""^([ \t]*)(enabled|"enabled"|'enabled')[ \t]*:(?:([ \t]+.*)|[ \t]*)$""")
 WS_CKPT_RE = re.compile(r"""^[ \t]*(?:ws-ckpt|"ws-ckpt"|'ws-ckpt')[ \t]*:(?:([ \t]+)(.*)|[ \t]*)$""")
-ENABLED_ITEM_RE = re.compile(r"""^[ \t]*-[ \t]+(?:ws-ckpt|"ws-ckpt"|'ws-ckpt')[ \t]*(?:#.*)?$""")
+ENABLED_ITEM_RE = re.compile(r"""^[ \t]*-[ \t]+(?:ws-ckpt|"ws-ckpt"|'ws-ckpt')(?:[ \t]+#.*|[ \t]*)$""")
+BLOCK_SCALAR_START_RE = re.compile(r"""^[|>][+-]?[1-9]?[+-]?(?:[ \t]|$)""")
 BLOCK_SCALAR_END_RE = re.compile(r"""(?:^|[:\-?][ \t]+)[|>][+-]?[1-9]?[+-]?$""")
 DOC_MARKER_RE = re.compile(r"""^(?:---|\.\.\.)(?:[ \t]|$)""")
 ANCHOR_ALIAS_RE = re.compile(r"""(?:^|[\s,\[\{:?\-])(?:&|\*)[^\s,\[\]{}:]+""")
 MERGE_KEY_RE = re.compile(r"""^[ \t]*<<[ \t]*:""")
 WS_CKPT_MENTION_RE = re.compile(r"""(?:^|[\s,\[\{:,'"])ws-ckpt(?:$|[\s,\[\}\]:,'"])""")
+XATTR_UNSUPPORTED_ERRNOS = tuple(
+    e for e in (getattr(errno, "ENOTSUP", None), getattr(errno, "EOPNOTSUPP", None)) if e is not None
+)
+XATTR_MISSING_ERRNOS = tuple(
+    e
+    for e in (getattr(errno, "ENODATA", None), getattr(errno, "ENOATTR", None), getattr(errno, "ENOENT", None))
+    if e is not None
+)
+XATTR_ABSENT_ERRNOS = XATTR_UNSUPPORTED_ERRNOS + XATTR_MISSING_ERRNOS
 
 
 class CleanupError(Exception):
     pass
+
+
+class _TerminatedBySignal(BaseException):
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
 
 
 def _fail(reason):
@@ -128,8 +144,20 @@ def _clean_flow_list(rest):
 def _replace_header(line, empty_value):
     body = line.rstrip("\r\n")
     eol, colon = line[len(body):], body.index(":")
-    m = re.match(r"^([ \t]*)(#.*)$", body[colon + 1:])
+    m = re.match(r"^([ \t]+)(#.*)$", body[colon + 1:])
     return f"{body[:colon + 1]} {empty_value}{(' ' + m.group(2)) if m else ''}{eol}"
+
+
+def _block_scalar_parent_indent(body, indent):
+    pos, n, saw_dash = indent, len(body), False
+    while pos < n and body[pos] == "-" and (pos + 1 == n or body[pos + 1] in (" ", "\t")):
+        saw_dash = True
+        pos += 1
+        while pos < n and body[pos] in (" ", "\t"):
+            pos += 1
+    if saw_dash and pos < n and not body[pos:].startswith(("|", ">")):
+        return pos
+    return indent
 
 
 def _verify_with_pyyaml(original, cleaned):
@@ -181,13 +209,14 @@ def _clean_config_text(original):
 
     out, mode = [], "normal"
     seen_plugins = in_plugins = p_kept = p_removed = seen_enabled = seen_ws_ckpt = False
-    p_hdr, p_indent = -1, None
+    p_hdr, p_indent, sib_block_indent = -1, None, -1
     skip_indent, skip_children, skip_trivia = -1, True, []
-    en_indent, en_hdr, en_lines, en_kept, en_removed = -1, "", [], False, False
+    en_indent, en_item_indent, en_hdr, en_lines, en_kept, en_removed = -1, None, "", [], False, False
 
     def flush(exit_plugins=False):
-        nonlocal mode, skip_indent, skip_children, skip_trivia, en_indent, en_hdr, en_lines, en_kept, en_removed
-        nonlocal in_plugins, p_hdr, p_indent, p_kept, p_removed
+        nonlocal mode, skip_indent, skip_children, skip_trivia
+        nonlocal en_indent, en_item_indent, en_hdr, en_lines, en_kept, en_removed
+        nonlocal in_plugins, p_hdr, p_indent, sib_block_indent, p_kept, p_removed
         if mode == "skip_ws_ckpt":
             out.extend(skip_trivia)
             skip_indent, skip_children, skip_trivia = -1, True, []
@@ -195,12 +224,12 @@ def _clean_config_text(original):
             out.append(_replace_header(en_hdr, "[]") if (en_removed and not en_kept) else en_hdr)
             out.extend(en_lines)
             p_kept = True
-            en_indent, en_hdr, en_lines, en_kept, en_removed = -1, "", [], False, False
+            en_indent, en_item_indent, en_hdr, en_lines, en_kept, en_removed = -1, None, "", [], False, False
         mode = "normal"
         if exit_plugins:
             if p_removed and not p_kept and p_hdr >= 0:
                 out[p_hdr] = _replace_header(out[p_hdr], "{}")
-            in_plugins, p_hdr, p_indent, p_kept, p_removed = False, -1, None, False, False
+            in_plugins, p_hdr, p_indent, sib_block_indent, p_kept, p_removed = False, -1, None, -1, False, False
 
     for line in lines:
         body = line.rstrip("\r\n")
@@ -236,6 +265,8 @@ def _clean_config_text(original):
             elif mode == "in_enabled":
                 en_lines.append(line)
             elif mode == "normal":
+                if is_comment and sib_block_indent >= 0 and indent <= sib_block_indent:
+                    sib_block_indent = -1
                 out.append(line)
             continue
 
@@ -256,16 +287,39 @@ def _clean_config_text(original):
 
         if mode == "in_enabled":
             if indent > en_indent or (indent == en_indent and (stripped == "-" or stripped.startswith(("- ", "-\t")))):
+                if en_item_indent is None:
+                    en_item_indent = indent
+                if indent != en_item_indent or not (stripped == "-" or stripped.startswith(("- ", "-\t"))):
+                    _fail("unsupported multi-line or nested entry in plugins.enabled")
                 if ENABLED_ITEM_RE.match(body):
                     en_removed = p_removed = True
                 else:
-                    ic, _, iq, _, _ = _scan_line(body)
-                    if WS_CKPT_MENTION_RE.search(ic) or (iq and WS_CKPT_MENTION_RE.search(body)):
-                        _fail("unsupported ws-ckpt entry in plugins.enabled")
+                    item_rest = stripped[1:]
+                    if not item_rest.strip():
+                        _fail("unsupported multi-line entry in plugins.enabled")
+                    ic, iu, iq, bal, _ = _scan_line(item_rest)
+                    if (
+                        iq
+                        or not bal
+                        or BLOCK_SCALAR_START_RE.match(ic)
+                        or ic.startswith(("!", "?", "{", "["))
+                        or ic == "-"
+                        or ic.startswith(("- ", "-\t"))
+                        or ANCHOR_ALIAS_RE.search(iu)
+                        or WS_CKPT_MENTION_RE.search(ic)
+                    ):
+                        _fail("unsupported ws-ckpt, complex, or block-scalar entry in plugins.enabled")
                     en_kept = True
                     en_lines.append(line)
                 continue
             flush()
+
+        if sib_block_indent >= 0:
+            if indent > sib_block_indent:
+                p_kept = True
+                out.append(line)
+                continue
+            sib_block_indent = -1
 
         p_indent = indent if p_indent is None else p_indent
         if indent == p_indent:
@@ -293,7 +347,9 @@ def _clean_config_text(original):
                 if rq or ANCHOR_ALIAS_RE.search(ru) or rc.startswith(("!", "?")):
                     _fail("anchored, aliased, or complex plugins.enabled is not supported")
                 if rc == "":
-                    mode, en_indent, en_hdr, en_lines, en_kept, en_removed = "in_enabled", indent, line, [], False, False
+                    mode, en_indent, en_item_indent, en_hdr, en_lines, en_kept, en_removed = (
+                        "in_enabled", indent, None, line, [], False, False
+                    )
                     continue
                 flow = _clean_flow_list(rest)
                 if flow is not None and flow[3]:
@@ -301,6 +357,11 @@ def _clean_config_text(original):
                     out.append(f"{indent_str}{key_tok}:{flow[0]}[{', '.join(flow[1])}]{flow[2]}{eol}")
                     continue
 
+        _, su, sq, sbal, _ = _scan_line(body)
+        if sq or not sbal:
+            _fail("unsupported multi-line flow or quoted value under plugins:")
+        if BLOCK_SCALAR_END_RE.search(su):
+            sib_block_indent = _block_scalar_parent_indent(body, indent)
         p_kept = True
         out.append(line)
 
@@ -311,13 +372,15 @@ def _clean_config_text(original):
     return cleaned
 
 
-def _get_xattr_opt(target_or_fd, name):
+def _get_xattr_opt(target_or_fd, name, target_label):
     if not hasattr(os, "getxattr"):
         return None
     try:
         return os.getxattr(target_or_fd, name)
-    except OSError:
-        return None
+    except OSError as exc:
+        if exc.errno in XATTR_ABSENT_ERRNOS:
+            return None
+        _fail(f"cannot inspect extended attribute {name!r} for {target_label}: {exc.strerror or exc}")
 
 
 def _preserve_metadata(target, orig_stat, tmp_fd):
@@ -331,12 +394,13 @@ def _preserve_metadata(target, orig_stat, tmp_fd):
                 f"{exc.strerror or exc}"
             )
 
-    xattrs = []
+    xattrs, xattrs_supported = [], False
     if hasattr(os, "listxattr"):
         try:
             names = os.listxattr(target)
+            xattrs_supported = True
         except OSError as exc:
-            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+            if exc.errno not in XATTR_UNSUPPORTED_ERRNOS:
                 _fail(f"cannot read extended attributes from {target}: {exc.strerror or exc}")
             names = []
         for name in names:
@@ -346,7 +410,7 @@ def _preserve_metadata(target, orig_stat, tmp_fd):
                 _fail(f"cannot read extended attribute {name!r} from {target}: {exc.strerror or exc}")
 
     def _apply_xattr(name, val):
-        if _get_xattr_opt(tmp_fd, name) == val:
+        if _get_xattr_opt(tmp_fd, name, target) == val:
             return
         try:
             os.setxattr(tmp_fd, name, val)
@@ -363,14 +427,15 @@ def _preserve_metadata(target, orig_stat, tmp_fd):
 
     # Clear any directory-default ACL inherited by the new staging inode if original had none.
     if (
-        not acl_attrs
+        xattrs_supported
+        and not acl_attrs
         and hasattr(os, "removexattr")
-        and _get_xattr_opt(tmp_fd, "system.posix_acl_access") is not None
+        and _get_xattr_opt(tmp_fd, "system.posix_acl_access", target) is not None
     ):
         try:
             os.removexattr(tmp_fd, "system.posix_acl_access")
         except OSError as exc:
-            if exc.errno != getattr(errno, "ENODATA", None):
+            if exc.errno not in XATTR_MISSING_ERRNOS:
                 _fail(f"cannot clear inherited ACL on {target}: {exc.strerror or exc}")
 
     keep_mode = stat.S_IMODE(orig_stat.st_mode)
@@ -397,6 +462,19 @@ def _write_atomic(path, content):
     target_dir = os.path.dirname(target) or "."
     orig_stat = os.stat(target)
     staging = None
+    prev_handlers = {}
+
+    def _on_signal(signum, _frame):
+        for sig in prev_handlers:
+            signal.signal(sig, signal.SIG_IGN)
+        raise _TerminatedBySignal(signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        prev = signal.getsignal(sig)
+        if prev != signal.SIG_IGN:
+            prev_handlers[sig] = prev
+            signal.signal(sig, _on_signal)
+
     try:
         try:
             handle = tempfile.NamedTemporaryFile(
@@ -422,6 +500,8 @@ def _write_atomic(path, content):
         if staging is not None:
             with suppress(OSError):
                 os.unlink(staging)
+        for sig, prev in prev_handlers.items():
+            signal.signal(sig, prev)
 
 
 def main():
@@ -433,6 +513,8 @@ def main():
         if cleaned != original:
             _write_atomic(path, cleaned)
             print(f"ws-ckpt config removed from {path}")
+    except _TerminatedBySignal as exc:
+        sys.exit(128 + exc.signum)
     except (CleanupError, OSError, UnicodeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
