@@ -188,6 +188,15 @@ def response(data: dict) -> ToolResult:
             tool == "Bash"
             and isinstance(envelope, dict)
             and isinstance(envelope.get("stdout"), str)
+            and envelope.get("stderr") == ""
+        ):
+            # Claude Code merges stderr into stdout when exit status is 0, so
+            # the structured Bash envelope has one model-visible stream.
+            field = ("stdout", envelope["stdout"])
+        elif (
+            tool == "Bash"
+            and isinstance(envelope, dict)
+            and isinstance(envelope.get("stdout"), str)
             and envelope["stdout"].startswith("diff --git ")
         ):
             field = ("stdout", envelope["stdout"])

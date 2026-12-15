@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from hook_utils import SHELL_TOOLS, SKIP_TOOLS, skip, try_parse_json
@@ -22,6 +23,7 @@ class ToolResult:
     replace_with_text: bool
     exit_code: int | None = None
     text_slot: bool = False
+    recompose: Callable[[str], str] | None = None
 
     def content(self) -> str:
         value = self.field[1] if self.field is not None else self.value

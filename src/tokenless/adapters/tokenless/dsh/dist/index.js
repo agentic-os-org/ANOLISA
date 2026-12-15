@@ -216,6 +216,24 @@ function commandFailed(value) {
     || value.ok === false
 }
 
+/** Return foreground shell streams when structured stderr is non-empty. */
+function structuredShellStreams(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  if (value.kind !== 'foreground') return undefined
+  const stdout = value.stdout
+  const stderr = value.stderr
+  if (!stdout || typeof stdout !== 'object' || Array.isArray(stdout)
+    || typeof stdout.text !== 'string' || stdout.truncated === true) return undefined
+  if (!stderr || typeof stderr !== 'object' || Array.isArray(stderr)
+    || typeof stderr.text !== 'string' || stderr.text.length === 0) return undefined
+  return { stdout: stdout.text, stderr: stderr.text }
+}
+
+/** Match DSH renderResult's dual-stream framing. */
+function renderShellStreams(stdout, stderr) {
+  return `${stdout}\n[stderr]\n${stderr}`
+}
+
 /** Extract the failure payload while leaving diagnostic classification to Core. */
 function failureText(result, value) {
   const parts = []
@@ -504,7 +522,12 @@ export function apply(ctx, config = {}) {
     if (status === 'success') {
       if (!compressionEnabled || exec.parent !== undefined) return decision
       const effectiveContent = decision.content ?? result.content
-      const content = singleText(effectiveContent)
+      const rendered = singleText(effectiveContent)
+      const streams = !replacesValue && decision.content === undefined
+        && isCommand && rendered !== undefined
+        ? structuredShellStreams(effectiveValue)
+        : undefined
+      const content = streams ? streams.stdout : rendered
       if (content === undefined) return decision
       const retrieveResult = isTokenlessRetrieveCommand(exec.name, exec.arguments)
       const request = postToolRequest(
@@ -524,6 +547,15 @@ export function apply(ctx, config = {}) {
       const response = await runOperation(request, exec, config)
       if (response?.disposition !== 'applied' || typeof response.output !== 'string') {
         return decision
+      }
+      if (streams) {
+        const original = renderShellStreams(streams.stdout, streams.stderr)
+        const updated = renderShellStreams(response.output, streams.stderr)
+        if (updated.length >= original.length) return decision
+        return {
+          ...decision,
+          content: [{ type: 'text', text: updated }],
+        }
       }
       return {
         ...decision,

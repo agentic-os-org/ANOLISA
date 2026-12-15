@@ -30,7 +30,7 @@
       }
     },
     "dsh": {
-      "compatibleVersions": ">=0.1.0-rc.2 <0.2.0",
+      "compatibleVersions": ">=0.3.0-rc.2 <0.4.0",
       "method": "plugin",
       "pluginId": "@anolisa/dsh-tokenless",
       "capabilities": {

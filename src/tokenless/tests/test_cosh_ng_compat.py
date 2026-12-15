@@ -494,6 +494,70 @@ class TestCoshNGCompressResponseIntegration(CompressHookTestCase):
         self.assertIn("updatedToolResponse", specific)
         self.assertEqual(specific["updatedToolResponse"], "x" * 20)
 
+    def test_cosh_ng_framed_shell_text_preserves_stderr_and_exit_code(self):
+        """Real shell framing is detached before Core and re-attached after."""
+        stdout = "x" * 500
+        stderr = "warning: skipped 2 entries"
+        framed = f"{stdout}\n[stderr]\n{stderr}\n[exit code: 0]\n"
+        stdin_data = {
+            "tool_name": "Bash",
+            "tool_response": {
+                "llmContent": framed,
+                "returnDisplay": "Bash completed",
+            },
+        }
+        out = self._run_hook(
+            stdin_data,
+            env_overrides={"COSH_NG_VERSION": "0.6.0"},
+        )
+        specific = out.get("hookSpecificOutput", {})
+        self.assertEqual(
+            specific.get("updatedToolResponse"),
+            f"{stdout[:20]}\n[stderr]\n{stderr}\n[exit code: 0]\n",
+        )
+
+    def test_cosh_ng_framed_shell_text_preserves_exit_code_without_stderr(self):
+        """Trailing exit code framing survives primary-stream compression."""
+        stdout = "y" * 500
+        framed = f"{stdout}\n[exit code: 0]\n"
+        stdin_data = {
+            "tool_name": "Bash",
+            "tool_response": {
+                "llmContent": framed,
+                "returnDisplay": "Bash completed",
+            },
+        }
+        out = self._run_hook(
+            stdin_data,
+            env_overrides={"COSH_NG_VERSION": "0.6.0"},
+        )
+        specific = out.get("hookSpecificOutput", {})
+        self.assertEqual(
+            specific.get("updatedToolResponse"),
+            f"{stdout[:20]}\n[exit code: 0]\n",
+        )
+
+    def test_cosh_ng_framed_stderr_only_text_is_compressed_and_reframed(self):
+        """A framed stderr-only shell result keeps its leading section marker."""
+        stderr = "warning: " + "z" * 500
+        framed = f"\n[stderr]\n{stderr}\n[exit code: 1]\n"
+        stdin_data = {
+            "tool_name": "Bash",
+            "tool_response": {
+                "llmContent": framed,
+                "returnDisplay": "Bash failed",
+            },
+        }
+        out = self._run_hook(
+            stdin_data,
+            env_overrides={"COSH_NG_VERSION": "0.6.0"},
+        )
+        specific = out.get("hookSpecificOutput", {})
+        self.assertEqual(
+            specific.get("updatedToolResponse"),
+            f"\n[stderr]\n{stderr[:20]}\n[exit code: 1]\n",
+        )
+
     def test_cosh_ng_wrapped_string_response(self):
         """A JSON-string wrapper is unwrapped; only llmContent is compressed."""
         llm_content = _make_large_llm_content(500)

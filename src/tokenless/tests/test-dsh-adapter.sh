@@ -239,6 +239,64 @@ assert.deepEqual(requests(), [{
   },
 }])
 
+// Successful foreground shell output with non-empty stderr compresses only
+// stdout and re-renders the structured stderr framing when that shrinks output.
+const shellSuccessExec = { ...exec, name: 'Bash', arguments: { command: 'cargo test' } }
+const shellStdout = 'compiler output line\n'.repeat(40)
+const shellStderr = 'warning: unused variable\n'
+const shellValue = {
+  kind: 'foreground',
+  exitCode: 0,
+  signal: null,
+  timedOut: false,
+  stdout: { text: shellStdout, truncated: false },
+  stderr: { text: shellStderr, truncated: false },
+}
+clearRequests()
+const shellApplied = await listener(
+  shellSuccessExec,
+  success(`${shellStdout}\n[stderr]\n${shellStderr}`, shellValue),
+  async () => ({ kind: 'accept' }),
+)
+assert.deepEqual(shellApplied.content, [{
+  type: 'text',
+  text: `{"ok":true}\n[stderr]\n${shellStderr}`,
+}])
+let shellRequest = requests()[0].request
+assert.equal(shellRequest.input.content, shellStdout)
+assert.equal(shellRequest.input.status, 'success')
+assert.equal(shellRequest.input.content_origin, 'command_output')
+assert.equal(shellRequest.input.capabilities.replace_output, true)
+assert.equal(shellRequest.input.capabilities.replace_with_text, true)
+assert.equal(shellRequest.input.result_kind, 'tool')
+
+// When re-rendering would not shrink the result, keep the original decision.
+const shortStdout = 'hi'
+const shortDecision = { kind: 'accept' }
+clearRequests()
+assert.strictEqual(await listener(
+  shellSuccessExec,
+  success(`${shortStdout}\n[stderr]\n${shellStderr}`, {
+    ...shellValue,
+    stdout: { text: shortStdout, truncated: false },
+  }),
+  async () => shortDecision,
+), shortDecision)
+assert.equal(requests()[0].request.input.content, shortStdout)
+
+// Truncated stdout keeps the rendered-content path instead of rewriting it.
+clearRequests()
+const truncApplied = await listener(
+  shellSuccessExec,
+  success('rendered truncated output', {
+    ...shellValue,
+    stdout: { text: shellStdout, truncated: true },
+  }),
+  async () => ({ kind: 'accept' }),
+)
+assert.deepEqual(truncApplied.content, [{ type: 'text', text: '{"ok":true}' }])
+assert.equal(requests()[0].request.input.content, 'rendered truncated output')
+
 // A CLI found only through an absolute plugin path cannot support the bare
 // command emitted by a Marker.
 const isolatedPath = join(tmp, 'isolated-path')

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 from hook_utils import (
     SHELL_TOOLS,
@@ -79,6 +80,51 @@ def pre_tool_input(data: dict) -> tuple[str, dict | None]:
     return data.get("tool_name", ""), None
 
 
+_TRAILING_EXIT_CODE_RE = re.compile(r"\n\[exit code: -?\d+\]\n?$")
+_STDERR_SECTION_SEP = "\n[stderr]\n"
+
+
+def _unwrap_cosh_shell_text(text: str):
+    """Unwrap Cosh-NG shell framing around the primary stdout stream.
+
+    Returns ``(primary, recompose)`` or ``None`` when *text* has no shell
+    framing. The public command formatter appends a trailing
+    ``\n[exit code: N]\n`` and inserts ``\n[stderr]\n`` before stderr; the
+    legacy shell formatter may start a stderr-only body with ``[stderr]\n``.
+    """
+    body = text
+    suffix = ""
+    exit_match = _TRAILING_EXIT_CODE_RE.search(text)
+    if exit_match is not None:
+        suffix = text[exit_match.start() :]
+        body = text[: exit_match.start()]
+
+    if _STDERR_SECTION_SEP in body:
+        stdout_part, stderr_part = body.rsplit(_STDERR_SECTION_SEP, 1)
+        if stdout_part:
+            return (
+                stdout_part,
+                lambda compressed: (
+                    f"{compressed}{_STDERR_SECTION_SEP}{stderr_part}{suffix}"
+                ),
+            )
+        if stderr_part:
+            return (
+                stderr_part,
+                lambda compressed: f"{_STDERR_SECTION_SEP}{compressed}{suffix}",
+            )
+    if body.startswith("[stderr]\n"):
+        stderr_part = body[len("[stderr]\n") :]
+        if stderr_part:
+            return (
+                stderr_part,
+                lambda compressed: f"[stderr]\n{compressed}{suffix}",
+            )
+    if suffix and body:
+        return body, lambda compressed: f"{compressed}{suffix}"
+    return None
+
+
 def pre_tool_output(arguments: dict) -> dict:
     return {
         "hookSpecificOutput": {
@@ -120,15 +166,21 @@ def response(data: dict) -> ToolResult:
             value = wrapper["llmContent"]
     if isinstance(value, str) and is_skill_file(value):
         skip()
-    envelope = value
+    original_value = value
+    recompose = None
     if tool in SHELL_TOOLS and isinstance(value, str):
+        framed = _unwrap_cosh_shell_text(value)
+        if framed is not None:
+            value, recompose = framed
+    envelope = value
+    if tool in SHELL_TOOLS and isinstance(value, str) and recompose is None:
         parsed = try_parse_json(value)
         if isinstance(parsed, dict):
             envelope = parsed
     # Keep the legacy structured result route; current llmContent is text.
     minimum = 2000 if isinstance(value, dict) else 200
     field = None
-    if tool in SHELL_TOOLS:
+    if tool in SHELL_TOOLS and recompose is None:
         if (
             tool == "Bash"
             and isinstance(envelope, dict)
@@ -151,7 +203,7 @@ def response(data: dict) -> ToolResult:
         data.get("status", ""),
         data.get("is_error") is True
         or (isinstance(raw, dict) and raw.get("isError") is True),
-        process_result(value) if tool in SHELL_TOOLS else None,
+        process_result(original_value) if tool in SHELL_TOOLS else None,
     )
     return ToolResult(
         value,
@@ -162,11 +214,16 @@ def response(data: dict) -> ToolResult:
         status,
         can_replace,
         True,
+        recompose=recompose,
     )
 
 
 def response_output(data: dict, result: ToolResult, output: str, message: str) -> dict:
-    updated = result.replacement(output)
+    updated = (
+        result.recompose(output)
+        if result.recompose is not None
+        else result.replacement(output)
+    )
     # The host only consumes string replacements, including shell JSON.
     if not isinstance(updated, str):
         updated = json.dumps(updated, separators=(",", ":"), ensure_ascii=False)
