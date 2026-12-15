@@ -9,6 +9,10 @@ Releases from 0.7.2 onward follow
 
 ## [Unreleased]
 
+### Fixed
+
+- The Codex rewrite hook removes the per-call `env TOKENLESS_*` attribution prefix before returning a command. RTK filtering remains, and the resulting `tokenless rtk ...` command can match a saved Codex argv prefix on later calls.
+
 ## [0.9.9] - 2026-12-06
 
 ### Added

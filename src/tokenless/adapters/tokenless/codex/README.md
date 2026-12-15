@@ -76,6 +76,23 @@ Both `PreToolUse` (`tool-ready`) and `PostToolUse` (`response-diagnostics`) exit
 with empty stdout (`exit 0`); only `PreToolUse` (`rewrite-hook`) emits updated
 command arguments.
 
+## Codex approval rules and command rewriting
+
+Codex saves an approval as an argv prefix and compares it with the command
+this hook returns. Core wraps the RTK proxy in per-call `TOKENLESS_*`
+environment assignments. Codex does not split that form into an argv prefix,
+so a saved approval cannot match the next call.
+
+This adapter removes only that attribution prefix. The command Codex executes
+stays an RTK proxy, for example `tokenless rtk ssh user@host ...`. RTK still
+filters the output. The proxy path and the original command are stable, so
+one approval of that prefix matches later calls. `ssh`, `scp`, `rsync`,
+`gh`, and `git` stay on this path; they are not added to `exclude_commands`.
+
+The removed assignments carry statistics attribution and RTK outcome receipts.
+Their absence does not disable RTK filtering. A command that does not match
+the attribution prefix is returned unchanged.
+
 ## Configuration
 
 Configuration is managed through the `tokenless` CLI's environment and config file:
