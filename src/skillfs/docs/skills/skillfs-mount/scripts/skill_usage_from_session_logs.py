@@ -104,10 +104,18 @@ _GLOB_CHARS = "*?[]{}"
 _SKILL_PATH = r'skills/([^/\s&|;()<>"\x27`]+)'
 # A relative path starts a shell word or its assignment/option value
 # (e.g. --file=skills/web/patterns); elsewhere it needs a preceding slash.
-_FALLBACK_SKILL = re.compile(
-    rf"(?:/|(?:^|[{re.escape(_SHELL_WORD_DELIMITERS)}])(?:[\w.-]+=)?)" + _SKILL_PATH
-)
+_WORD_START = rf"(?:^|[{re.escape(_SHELL_WORD_DELIMITERS)}])(?:[\w.-]+=)?"
+_FALLBACK_SKILL = re.compile(rf"(?:/|{_WORD_START})" + _SKILL_PATH)
 _DIRECT_SKILL = re.compile("/" + _SKILL_PATH)
+_ROOT_PADDING = re.compile(rf"((?:(?<=/)|{_WORD_START})skills/)(?:/|\./)+")
+
+
+def _normalize_skill_separators(command: str) -> str:
+    """Ignore extra slashes and ./ after a skills root, never a parent component."""
+    # Keep ordinary commands out of the extra regex pass.
+    if "skills//" not in command and "skills/./" not in command:
+        return command
+    return _ROOT_PADDING.sub(r"\1", command)
 
 
 def _is_named_skill(name: str, known: dict | None) -> bool:
@@ -197,6 +205,9 @@ def find_skill_in_command(command: str,
     if not command:
         return None
 
+    # Normalize before ranking: an unpadded but shorter path must not win.
+    command = _normalize_skill_separators(command)
+
     # Longest (most specific) path first. With the boundary check above a
     # command that references exactly one skill matches it no matter the
     # dict order; when a command genuinely references several skills, the
@@ -217,6 +228,7 @@ def extract_skill_from_command_direct(command: str,
     if not command:
         return None
 
+    command = _normalize_skill_separators(command)
     return _first_skill_dir_name(_DIRECT_SKILL, command, skill_paths)
 
 

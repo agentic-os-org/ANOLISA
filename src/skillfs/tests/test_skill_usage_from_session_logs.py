@@ -565,6 +565,44 @@ class TestPrefixedSkillAttribution(SessionLogsTestCase):
         report = json.loads(output.read_text(encoding="utf-8"))
         self.assertEqual(report["by_agent"], {"agent-1": {"triage": 3}})
 
+    def test_redundant_separators_in_session_report(self) -> None:
+        self.write_log(
+            [
+                tool_call("cat skills//web/SKILL.md"),
+                tool_call("cat /ws/skills/./web/SKILL.md"),
+                tool_call("grep --file=skills//.//web/patterns.txt notes.txt"),
+                tool_call("cat docs/soft-skills//notes/README.md"),
+                tool_call("cat skills/./../notes/README.md"),
+                tool_call("ls skills//./*"),
+                tool_call("ls skills/./"),
+            ]
+        )
+        output = self.logs_dir / "report.json"
+        proc = self.run_cli("--mode", "all", "--output", str(output))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["by_agent"], {"agent-1": {"web": 3}})
+        self.assertEqual(report["by_date"], {"2026-01-01": {"web": 3}})
+        self.assertEqual(report["by_session"][0]["skills"], {"web": 3})
+        self.assertIn("Total skill calls: 3", proc.stdout)
+
+    def test_redundant_separators_preserve_known_path_priority(self) -> None:
+        skill_usage = self.import_script()
+        try:
+            paths = {"web": "/ws/skills/web", "web-search": "/ws/skills/web-search"}
+            self.assertEqual(
+                skill_usage.find_skill_in_command(
+                    "ls /ws/skills/web /ws/skills//./web-search", paths
+                ),
+                "web-search",
+            )
+            self.assertEqual(
+                skill_usage.extract_skill_from_command_direct("/ws/skills//web", paths),
+                "web",
+            )
+        finally:
+            self.release_script()
+
     def test_fallback_does_not_count_extensionless_files(self):
         workspace = self.logs_dir / "ws"
         (workspace / "skills" / "web").mkdir(parents=True)
