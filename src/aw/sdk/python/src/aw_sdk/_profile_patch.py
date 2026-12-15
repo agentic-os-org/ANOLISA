@@ -14,7 +14,7 @@ from importlib.machinery import ModuleSpec
 from types import ClassMethodDescriptorType, CodeType, ModuleType
 from typing import Any
 
-from aw_sdk._profile_eval import parse_path
+from aw_sdk._profile_eval import INPUT_ISOLATION_EVENTS, parse_path
 from aw_sdk.transport import AwError
 
 ABSENT = object()
@@ -149,9 +149,7 @@ class Seam:
             signature = inspect.signature(fn)
         except (TypeError, ValueError):
             signature = None
-        if receiver and {"tool.before", "permission.request"}.intersection(
-            target["hooks"]
-        ):
+        if receiver and INPUT_ISOLATION_EVENTS.intersection(target["hooks"]):
             root, _ = parse_path(target["fields"]["input"]["from"])
             first = (
                 next(iter(signature.parameters.values()), None) if signature else None
