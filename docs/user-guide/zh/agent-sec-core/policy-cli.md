@@ -504,6 +504,95 @@ PAP 管理的 Cedar 策略授权范围内：`effective = 请求 ∩ PAP 策略�
 
 本路径不读取或改写 base policy，不在本地计算 `effective`，也不执行命令。
 
+## 交互式需求确认与策略验证（未发布 V2）
+
+在任意目录运行本地向导，只需 CLI。选择 **2** 分析日志并生成报告，依次输入 `/logs/` 和 `/out/report.txt`。
+向导里输入 `/logs/` 等同于 `/logs/**`，包括目录和所有子目录中的文件。输入 `/logs` 只匹配该路径本身。
+相对路径需要显式提供绝对基准目录。CLI 不扫描工作区。
+
+当草稿包含读取输入和写入结果时，本地向导和模型预填向导都会询问如何保护原件、能否联网。
+如果只有一处输入，且多个原件保护规则缺少路径，可选 `1` 复用这一路径，或选 `2` 分别填写。
+没有保护和联网规则时，两次直接回车分别表示禁止所有原件改动、禁止联网。选 `3` 表示该项不新增规则。
+如果只禁止了修改内容，向导会单独追问删除权限。选 `1` 禁止所有改动、`2` 补充禁止删除、`3` 保留原规则。
+这一问没有默认值。明确禁止删除或禁止所有改动后，不再重复询问。
+如果输入与输出范围重叠，可以更换输出路径，或保留重叠范围且不为这项输入新增保护。
+
+核对编号规则和适用范围，输入选项后按回车。只按回车不会确认。
+
+| 输入 | 结果 |
+| --- | --- |
+| `1`、`y` 或 `yes` | 规则有效时生成未批准的预览。 |
+| `2` 或 `n` | 调整规则。选 `1` 修改、`2` 移除、`3` 添加、`5` 只改一条规则的路径、`0` 返回。未指定 `--agent-type` 时还可选 `4` 设置智能体类型。 |
+| `3` | 清空本轮回答，重新填写。 |
+| `q` | 在任意提示处退出，不生成策略。 |
+
+原有的 `确认`、`添加`、`修改 2`、`移除 2`、`范围 cosh`、`重新填写`、`取消` 仍然可用。
+任务含汉字或终端使用中文区域设置时，向导显示中文。
+标准输入和标准错误必须连接终端，标准输出可以重定向。示例用 `jq` 提取原始 Cedar 字节。
+
+```bash
+umask 077
+agent-sec-cli intent init --interactive --format json > review.json
+jq -j '.policy' review.json > candidate.cedar
+agent-sec-cli intent verify --requirements review.json --policy candidate.cedar
+```
+
+也可以按上文配置同版本 daemon 的 Intent 能力，用一句话预填需求。CLI 默认发起一次模型请求，发送带行号的
+任务文本。检查每行对应的规则和未映射的行，尤其留意同一行里的例外条件。行号只能帮助定位，无法保证模型理解
+了每个子句。后续问答留在本机，重新填写会复用草稿，无需再次调用模型。遇到按域名放行等无法表达的约束会停止导出。
+显式的 `--ttl` 和 `--include-policy` 仅适用于原有直接生成模式。
+
+如果模型标出“禁止数据外传”，向导会询问是否改为全面禁网。选 `1` 会同时阻断内网，选 `2` 停止生成。
+禁网无法防止其他渠道的数据外传。如果任务还需要联网，请拆分任务或另行配置数据保护措施。
+遇到请求限额，可等待后输入 `1` 重试（可能计费），或按 `q` 退出。只按回车不会重试。
+
+```bash
+agent-sec-cli intent propose --interactive --task '分析日志并生成报告' \
+  --agent-type cosh --format json > draft.json
+```
+
+脚本可将下例保存为 `rules.json`。省略 `agent_type` 时适用于所有主体。支持 1 至 64 条规则。
+动作包括 `read`、`exec`、`write`（含创建、删除、重命名和属性变更）、`modify`（普通写入）、
+`delete` 和 `network`（整个网络，不填路径）。文件目标使用绝对路径，后缀 `/**` 包括目录自身及所有后代。
+效果可选 `allow`、`deny` 或按命令确认的 `confirm`。`modify` 和 `delete` 不支持逐操作确认。
+可用更窄的禁令排除例外，禁令完全覆盖某项授权时会报冲突。
+
+```json
+{
+  "format_version": "asc.intent.requirements.v1",
+  "agent_type": "cosh",
+  "rules": [
+    {"action": "read", "effect": "allow", "path": "/logs/**"},
+    {"action": "write", "effect": "allow", "path": "/out/report.txt"},
+    {"action": "delete", "effect": "deny", "path": "/logs/**"},
+    {"action": "network", "effect": "deny"}
+  ]
+}
+```
+
+```bash
+agent-sec-cli intent init --requirements rules.json > proposed.cedar
+agent-sec-cli intent verify --requirements rules.json --policy proposed.cedar --symcc
+agent-sec-cli intent verify --requirements rules.json --policy proposed.cedar --active
+```
+
+- 向导 JSON 包含经审阅的 `requirements`、`policy`、各需求对应的语句编号（从 1 开始）和本地验证报告。
+  `verify` 只从预览中读取需求，独立验证传入的 Cedar，也可以验证手工修改的版本。请保留可信需求副本。
+  摘要只用于标识输入。上述命令均不批准或发布策略。
+- 有限检查用独立的需求解释器对照 Cedar 决策，按路径边界、主体类型、五种写操作、读、执行及整网请求划分。
+  可发现漏授权、额外授权、显式禁令或确认注解缺失。无法分析的条件或超过 8192 个请求的检查不会通过。
+  发现差异时返回具体请求和命中的语句编号。
+- `--symcc` 将候选与需求编译的参考策略做双向蕴含检查，覆盖 schema 中的请求环境，并用 Cedar 重放求解器反例。
+  将可信的 `cvc5` 放入 PATH，或用 `CVC5` 指向可执行文件。缺少求解器、超时或不支持的输入会使该项无法判定。
+  此项只比较允许和拒绝决策，无法验证审批注解，也无法发现用户需求本身的遗漏。
+- `--active` 需要本机 daemon 的策略管理员权限。它从 PAP 读取一个带版本的策略快照，追加候选后检查 Sandbox
+  选中的语句。指定主体时仅检查该主体。此视图只覆盖普通写入，反例的 `before` 字段记录追加前的决定。
+  策略变化后要重新检查。此检查不模拟替换发布，不证明部署、内核执行或实际审批结果。
+- `verify` 在终端显示结论和差异，重定向或通过管道输出时默认使用 JSON。可指定 `--format text` 或 `--format json`。
+  例如，明确禁止删除和未授权删除都可能返回拒绝，`--symcc` 的决策比较会通过，但缺少明确禁令仍会导致总体验证失败。
+  退出码 0 表示所请求的检查在上述范围内通过，3 表示发现违反需求的反例，
+  4 表示无法判定。参数或服务错误返回 1 或 2。中断问答不会输出半份策略。
+
 ## Intent init：从显式规则本地生成 Cedar
 
 `agent-sec-cli intent init` 在本机把显式的允许/拒绝规则编译为经过校验的

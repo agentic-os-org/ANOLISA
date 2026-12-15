@@ -221,6 +221,36 @@ impl IntentService {
             .complete(&self.model, system, input, deadline)
             .ok()
     }
+
+    /// Extract untrusted task fields under the authenticated request's deadline.
+    ///
+    /// # Errors
+    /// Rejects invalid input, model failures, cancellation and late results.
+    pub fn extract(
+        &self,
+        _peer: PeerCredentials,
+        task: &str,
+        deadline: Instant,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<asc_intent::requirements::Suggestions, IntentServiceError> {
+        use asc_daemon_protocol::intent::INTENT_TASK_BYTES;
+        if task.len() > INTENT_TASK_BYTES {
+            return Err(IntentServiceError::ResourceExhausted);
+        }
+        if task.trim().is_empty() || task.contains('\0') {
+            return Err(IntentServiceError::InvalidArgument);
+        }
+        let deadline = deadline.min(Instant::now() + asc_intent::INTENT_BUDGET);
+        if cancelled() || Instant::now() >= deadline {
+            return Err(IntentServiceError::DeadlineExceeded);
+        }
+        let response =
+            asc_intent::requirements::extract(self.provider.as_ref(), &self.model, task, deadline);
+        if cancelled() || Instant::now() >= deadline {
+            return Err(IntentServiceError::DeadlineExceeded);
+        }
+        response.map_err(|e| proposal_error(&ProposalError::Intent(e)))
+    }
 }
 
 fn proposal_error(error: &ProposalError) -> IntentServiceError {
@@ -299,13 +329,24 @@ mod tests {
                     let service = &service;
                     let cancelled = &cancelled;
                     threads.spawn(move || {
-                        service.propose(
-                            PeerCredentials::new(0, 0, pid),
-                            &format!("blocked-{pid}"),
-                            input(60),
-                            Instant::now() + Duration::from_secs(5),
-                            || cancelled.load(std::sync::atomic::Ordering::Relaxed),
-                        )
+                        let peer = PeerCredentials::new(0, 0, pid);
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let stopped = || cancelled.load(std::sync::atomic::Ordering::Relaxed);
+                        if pid % 2 == 0 {
+                            service
+                                .extract(peer, "Read logs", deadline, stopped)
+                                .map(|_| ())
+                        } else {
+                            service
+                                .propose(
+                                    peer,
+                                    &format!("blocked-{pid}"),
+                                    input(60),
+                                    deadline,
+                                    stopped,
+                                )
+                                .map(|_| ())
+                        }
                     })
                 })
                 .collect();

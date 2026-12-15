@@ -169,6 +169,11 @@ The output is an unapproved preview: forbid overrides permit, and anything no
 permit names stays denied by default. See the
 [Intent init reference](../../docs/user-guide/en/agent-sec-core/policy-cli.md#intent-init-generate-cedar-locally-from-explicit-rules).
 
+In unreleased V2, `intent init --interactive` asks for permissions locally.
+`intent propose --interactive` prefills the review with one model call.
+See [guided verification](../../docs/user-guide/en/agent-sec-core/policy-cli.md#guided-intent-and-verification-unreleased-v2)
+to check a candidate offline or together with a PAP snapshot.
+
 ## Security Architecture
 
 ```

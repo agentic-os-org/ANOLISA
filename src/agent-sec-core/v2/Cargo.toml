@@ -131,6 +131,7 @@ asc-security-summary = { path = "crates/asc-security-summary" }
 asc-sqlite-kernel = { path = "crates/asc-sqlite-kernel" }
 base64 = "0.22"
 cedar-policy = "=4.14.0"
+cedar-policy-symcc = "=0.8.0"
 cedar-policy-core = "=4.14.0"
 cedar-policy-formatter = "=4.14.0"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
