@@ -172,8 +172,8 @@ macOS 工作区 Shell 契约。Linux VM 执行仍不受支持，Hook 在非 macO
 适配器仅对独立的 `tokenless retrieve <hash>` 命令使用 `PreToolUse`。普通 Shell 命令按原始参数执行。
 `PostToolUse` 将符合条件的完整 Bash 及非 Bash 结果交给公共策略。`mcp_list`、`mcp_get`、`mcp_call`
 仅包含遥测信息的回调保持透传，避免用遥测替换真实内容；完整的 `mcp_call` 响应仍可正常压缩。
-被接受的结果通过 `updatedToolOutput` 替换原文：单流原生 Shell 的 `stdout` 与纯文本槽返回字符串
-（文本槽可使用 TOON，不把 Shell 包装序列化进输出），非 Shell 的结构化 MCP 对象和数组在最终交付文本同时减少字符数与估算 Token 数时保留类型。
+被接受的结果通过 `updatedToolOutput` 替换原文：符合条件的原生 Shell 信封与纯文本槽返回字符串
+（在文本中保留同级输出流与非零退出码，文本槽可使用 TOON 且不把 Shell 包装序列化进输出；被中断、信号终止、图片、报错标记或多模态 Shell 结果保持透传），非 Shell 的结构化 MCP 对象和数组在最终交付文本同时减少字符数与估算 Token 数时保留类型。
 文件内容受保护，不支持的内容原样返回。统计使用独立 Agent ID `qwenwork`。
 
 工作区 Shell 的结果恰好包含一个普通 MCP 文本块时，内容进入文本槽，支持 JSON 转 TOON。

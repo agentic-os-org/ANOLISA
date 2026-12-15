@@ -42,20 +42,6 @@ _QWENWORK_WORKSPACE_SHELLS = frozenset(
     }
 )
 _EXIT_CODE_KEYS = ("exit_code", "exitCode", "returncode", "return_code")
-_SHELL_ENVELOPE_KEYS = frozenset(
-    {
-        *_EXIT_CODE_KEYS,
-        "kind",
-        "stdout",
-        "stderr",
-        "interrupted",
-        "duration_ms",
-        "durationMs",
-        "isImage",
-        "error",
-        "isError",
-    }
-)
 _MULTIMODAL_BLOCK_TYPES = frozenset(
     {"image", "audio", "resource", "resource_link", "embedded_resource"}
 )
@@ -298,17 +284,27 @@ def _valid_exit_code(value: object) -> int | None:
     )
 
 
+def _is_unset_or_false(value: object) -> bool:
+    return value is None or value is False
+
+
 def _replaceable_shell_slot(envelope: dict, status: str) -> tuple[str, str] | None:
     """Return the replaceable shell text slot when replacement keeps execution facts."""
-    if status not in ("success", "error") or not envelope.keys() <= _SHELL_ENVELOPE_KEYS:
+    if status not in ("success", "error"):
         return None
     if envelope.get("kind") not in (None, "completed", "shell"):
         return None
-    if envelope.get("interrupted", False) is not False:
+    if not _is_unset_or_false(envelope.get("interrupted")):
         return None
-    if envelope.get("isImage", False) is not False:
+    if envelope.get("signal") is not None:
         return None
-    if envelope.get("error") is not None or envelope.get("isError", False) is not False:
+    if not _is_unset_or_false(envelope.get("isImage")):
+        return None
+    if envelope.get("error") is not None or not _is_unset_or_false(
+        envelope.get("isError")
+    ):
+        return None
+    if _contains_multimodal_blocks(envelope):
         return None
     for stream_key in ("stdout", "stderr"):
         stream_val = envelope.get(stream_key)

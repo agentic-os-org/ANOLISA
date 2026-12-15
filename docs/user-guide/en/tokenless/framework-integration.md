@@ -193,11 +193,13 @@ commands. Ordinary shell commands execute with their original arguments.
 policy. Metadata-only callbacks from `mcp_list`, `mcp_get`, or `mcp_call`
 pass through because replacing their real output with telemetry would lose content;
 full `mcp_call` responses still use normal compression. Accepted results replace
-the original through `updatedToolOutput`: single-stream native shell `stdout` and
-plain text slots return strings (so text slots can use TOON without serializing
-the shell envelope), while structured non-shell MCP objects and arrays retain
-their types when the delivered replacement decreases both characters and estimated
-tokens. File-content protection and unsupported-content passthrough apply.
+the original through `updatedToolOutput`: eligible native shell envelopes and
+plain text slots return strings (composing any sibling stream or non-zero exit
+code in text so text slots can use TOON without serializing the shell envelope,
+while passing through interrupted, signal-terminated, image, error-flagged, or
+multimodal shell results), while structured non-shell MCP objects and arrays
+retain their types when the delivered replacement decreases both characters and
+estimated tokens. File-content protection and unsupported-content passthrough apply.
 Statistics use the separate Agent ID `qwenwork`.
 
 A workspace Shell result containing exactly one plain MCP text block enters the
