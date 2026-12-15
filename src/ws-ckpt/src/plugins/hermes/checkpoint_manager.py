@@ -200,15 +200,21 @@ class CheckpointManager:
         snapshot_id: str,
         message: str = "",
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        workspace: Optional[str] = None,
     ) -> CheckpointResult:
         """Create a checkpoint (snapshot) of the workspace.
+
+        Hooks pass the selector they checked because another session can
+        change the configured default while a daemon call is in progress.
 
         Equivalent to:
             ws-ckpt checkpoint --workspace <ws> --snapshot <id> [--message <msg>] [--metadata <json>]
         """
+        target = workspace if workspace is not None else self._config.workspace
         args = [
             "checkpoint",
-            "--workspace", self._config.workspace,
+            "--workspace", target,
             "--snapshot", snapshot_id,
         ]
 

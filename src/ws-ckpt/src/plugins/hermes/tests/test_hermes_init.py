@@ -302,6 +302,32 @@ class TestOnSessionEnd:
 
 
 @pytest.mark.parametrize("hook", [h._on_session_start, h._on_session_end])
+def test_workspace_change_during_lookup_only_affects_next_hook(hook):
+    manager = CheckpointManager(
+        HermesPluginConfig(workspace="ws-default", auto_checkpoint=True)
+    )
+    commands = []
+
+    def run(args):
+        commands.append((args[0], args[args.index("--workspace") + 1]))
+        if args[0] == "status":
+            # A concurrent config update completes during the daemon lookup.
+            manager.set_workspace("/next")
+            return CommandOutput(0, '{"workspaces":[{"path":"/original"}]}', "")
+        return CommandOutput(0, "", "")
+
+    with (
+        patch("hermes.checkpoint_manager._manager", manager),
+        patch.object(manager, "_run", side_effect=run),
+        patch("hermes.cwd_inside_workspace", return_value=(False, "/other")),
+    ):
+        hook(session_id="first")
+        h._on_session_end(session_id="next")
+
+    assert [ws for cmd, ws in commands if cmd == "checkpoint"] == ["ws-default", "/next"]
+
+
+@pytest.mark.parametrize("hook", [h._on_session_start, h._on_session_end])
 def test_workspace_lookup_failure_recovers_on_next_operation(hook, capsys):
     manager = CheckpointManager(
         HermesPluginConfig(workspace="ws-default", auto_checkpoint=True)

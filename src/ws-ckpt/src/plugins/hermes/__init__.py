@@ -142,6 +142,7 @@ def _on_session_start(session_id: str = "", model: str = "", **_: Any) -> None:
         snapshot_id=snapshot_id,
         message="session-start",
         metadata=metadata,
+        workspace=ws,
     )
 
     if result.success:
@@ -224,6 +225,7 @@ def _on_session_end(
         snapshot_id=snapshot_id,
         message=truncated_message,
         metadata=metadata,
+        workspace=ws,
     )
 
     if result.success:
