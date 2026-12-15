@@ -54,6 +54,12 @@ def _parse_auto_checkpoint(raw: Any) -> bool:
     return False
 
 
+def workspace_override() -> str:
+    """Return the workspace selector that takes precedence over plugin YAML."""
+    raw = os.environ.get("WS_CKPT_WORKSPACE", "")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
 def load_config() -> HermesPluginConfig:
     """Load plugin config. Priority: env vars > config.yaml > defaults.
 
@@ -70,10 +76,7 @@ def load_config() -> HermesPluginConfig:
     yaml_cfg = _read_yaml_config()
 
     # workspace: env > yaml > empty (no fallback — caller must handle absence)
-    env_ws_raw = os.environ.get("WS_CKPT_WORKSPACE", "")
-    env_ws = env_ws_raw.strip() if isinstance(env_ws_raw, str) else ""
-    yaml_ws = _parse_workspace(yaml_cfg.get("workspace"))
-    workspace = env_ws or yaml_ws
+    workspace = workspace_override() or _parse_workspace(yaml_cfg.get("workspace"))
     if "\x00" in workspace:
         print(
             "[ws-ckpt] Ignoring invalid workspace configuration containing NUL character",

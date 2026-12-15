@@ -84,6 +84,49 @@ def config_harness(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ConfigHar
     return harness
 
 
+def test_environment_workspace_conflict_does_not_migrate_cron(
+    config_harness: ConfigHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = config_harness
+    monkeypatch.setenv("WS_CKPT_WORKSPACE", f" {harness.old_workspace} ")
+    monkeypatch.setattr(
+        "hermes.config._read_yaml_config", lambda: harness.load()["plugins"]["ws-ckpt"]
+    )
+    original_stored = copy.deepcopy(harness.stored)
+    result = json.loads(tools.handle_ws_ckpt_config(
+        {"action": "update", "key": "workspace", "value": harness.new_workspace}
+    ))
+
+    assert result["success"] is False
+    assert "WS_CKPT_WORKSPACE" in result["error"]
+    assert harness.stored == original_stored
+    assert harness.manager.config.workspace == harness.old_workspace
+    assert harness.writes == []
+
+    # A fresh manager must not leave a second workspace scheduled.
+    monkeypatch.setattr(checkpoint_manager, "_manager", None)
+    hermes._on_session_start()
+    assert cron.CrontabManager.list_installed(harness.old_workspace) == ["0 * * * *"]
+    assert cron.CrontabManager.list_installed(harness.new_workspace) == []
+
+
+@pytest.mark.parametrize("matching", [False, True])
+def test_blank_or_matching_workspace_override_allows_save(
+    config_harness: ConfigHarness, monkeypatch: pytest.MonkeyPatch, matching: bool
+) -> None:
+    harness = config_harness
+    target = harness.old_workspace if matching else harness.new_workspace
+    monkeypatch.setenv("WS_CKPT_WORKSPACE", f" {target} " if matching else "  ")
+    result = json.loads(tools.handle_ws_ckpt_config(
+        {"action": "update", "key": "workspace", "value": target}
+    ))
+
+    assert result["success"] is True
+    assert harness.stored["plugins"]["ws-ckpt"]["workspace"] == target
+    assert harness.manager.config.workspace == target
+    assert cron.CrontabManager.list_installed(target) == ["0 * * * *"]
+
+
 @pytest.mark.parametrize("failure", ["managed", "load", "save"])
 @pytest.mark.parametrize("key", ["workspace", "cronSchedules"])
 def test_rejected_update_keeps_active_configuration(

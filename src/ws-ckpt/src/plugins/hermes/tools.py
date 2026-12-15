@@ -19,7 +19,7 @@ import shutil
 import subprocess
 from typing import Any, Dict, Optional, Tuple
 
-from .config import load_config
+from .config import load_config, workspace_override
 from .checkpoint_manager import (
     DEFAULT_TIMEOUT_S,
     cwd_inside_workspace,
@@ -232,7 +232,8 @@ WS_CKPT_CONFIG_SCHEMA: Dict[str, Any] = {
         "autoCheckpoint (whether to auto-snapshot at the end of each conversation turn), "
         "workspace (default workspace absolute path; used by every command without -w. "
         "If the path is a symlink, use the link itself — do NOT replace it with the "
-        "resolved real path; the daemon registers and matches by the exact string you pass), "
+        "resolved real path; the daemon registers and matches by the exact string you pass. "
+        "A nonblank WS_CKPT_WORKSPACE overrides YAML and prevents switching workspaces), "
         "cronSchedules (scheduled cron snapshots using standard 5-field cron expressions; "
         "value format: 'add \"CRON_EXPR\"', 'remove \"CRON_EXPR\"', or 'set [\"CRON_EXPR\"]'; "
         "operates on the current workspace; "
@@ -618,6 +619,12 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
             return _err("workspace must be a single-line path without line breaks")
         if "\x00" in new_path or any(ord(ch) < 32 or ord(ch) == 127 for ch in new_path):
             return _err("workspace must not contain NUL or control characters")
+        override = workspace_override()
+        if override and new_path != override:
+            return _err(
+                "WS_CKPT_WORKSPACE overrides the configured workspace. "
+                "Unset it and restart Hermes before switching workspaces."
+            )
         # Refuse when the session cwd is inside the NEW workspace: ws-ckpt
         # replaces the workspace inode, so every ws-ckpt tool call from this
         # session would then be refused by the same guard — switching the
