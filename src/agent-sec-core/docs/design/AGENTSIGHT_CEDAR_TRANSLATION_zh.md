@@ -43,7 +43,7 @@ revision 3 源码还可包含 HTTP 凭据 permit；`project_pst(&syntax, PolicyD
 | 输入 | 映射 |
 |---|---|
 | 无约束 `principal` 或 `principal is SecCore::Subject` | Scope/Binding 选择进程实例及进程树。内置 schema 的文件动作适用于 `Subject`。 |
-| 非空 `@id("label")` | 在策略快照中保留为源数据，不影响文件保护。 |
+| 非空 `@id("label")` 和 `forbid` 上经过校验的 `@message` | 在策略快照中保留为源数据，不影响文件保护。 |
 | `action == SecCore::Action::"file.write"` | 支持；`action in [...]` 必须非空且只包含该 action |
 | `action == SecCore::Action::"file.read"` | 精确文件或目录树的 `read: true`。`action in [...]` 只能包含该 action。读写限制通过独立语句组合。 |
 | 无约束 resource 或 `resource is SecCore::File` | 支持 |
@@ -85,7 +85,7 @@ create/rename/setattr；`context.input` 下的 `program`、`mode`、`ownerUid`�
 任意 like 模式；无界补集；未支持的函数或表达式。常量 false 分支中的不支持条件也拒绝。
 AgentSight 拒绝主体身份、层级约束以及仍引用主体的条件。自动部署先通过进程发现核验受支持的
 `agentType` 和 `ownerUid` 条件，再转换剩余的文件规则。共享前端校验 schema 版本，拒绝模板槽位，
-并校验支持的注解。转换文件 `forbid` 时将 `@id` 视为元数据。
+并校验支持的注解。转换文件 `forbid` 时将 `@id` 和 `@message` 视为元数据。
 
 本目标只接受以下固定的后端语义差异：
 

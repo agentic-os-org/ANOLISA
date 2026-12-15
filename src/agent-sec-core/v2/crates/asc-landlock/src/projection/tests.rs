@@ -162,6 +162,7 @@ forbid(principal, action == SecCore::Action::"file.write", resource is SecCore::
 when { resource.path == "/releases/previous.zip" &&
        context.input.operation == SecCore::WriteOperation::"delete" };
 @id("9")
+@message("Project credentials are protected")
 forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
 when { resource.path == "/project/credentials" || resource.path like "/project/credentials/*" };
 @id("12")

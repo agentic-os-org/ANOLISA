@@ -130,7 +130,10 @@ pub(super) fn compile(
         // execution merely because its predicate cannot be represented.
         let controls_execution = may_control_execution(&body.action, &body.resource);
         plan.handles_execution |= controls_execution;
-        let guarded = body.annotations.keys().any(|name| name.as_str() != "id");
+        let guarded = body
+            .annotations
+            .keys()
+            .any(|name| !matches!(name.as_str(), "id" | "message"));
         let restrict = body.effect == Effect::Forbid || guarded;
         let rule = match lower(residual.body(), restrict, handled) {
             Ok(rule) => rule,

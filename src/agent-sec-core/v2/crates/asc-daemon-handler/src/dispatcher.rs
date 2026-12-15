@@ -545,7 +545,7 @@ mod tests {
 
         use asc_daemon_core::{
             AuthorizationError, AuthorizationEvaluator, AuthorizationReceiptSink,
-            AuthorizationService,
+            AuthorizationService, Denial,
         };
         use asc_daemon_protocol::authorization::{
             BackendSelection, ClaimPhase, Decision, DecisionClaim, DecisionVerdict, ExecutionPlan,
@@ -574,9 +574,9 @@ mod tests {
                 &self,
                 request: &OsAuthorizationRequest,
                 now: u64,
-            ) -> Result<Decision, AuthorizationError> {
+            ) -> Result<(Decision, Option<Denial>), AuthorizationError> {
                 let index = self.calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Decision {
+                let decision = Decision {
                     decision_id: format!("decision-{index}"),
                     request_id: request.request_id.clone(),
                     execution_id: request.context.execution_id.clone(),
@@ -591,7 +591,8 @@ mod tests {
                     approval_requirements: vec![],
                     warnings: vec![],
                     require_files: vec![],
-                })
+                };
+                Ok((decision, None))
             }
         }
 

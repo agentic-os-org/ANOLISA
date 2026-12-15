@@ -7,6 +7,7 @@ use asc_daemon_protocol::authorization::{
     AcceptedAuthorization, BackendSelection, ClaimPhase, ClaimResponse, Decision, DecisionClaim,
     DecisionVerdict, ExecutionPlan, ExecutionReceipt, OsAuthorizationRequest, ReceiptAck, Validate,
 };
+use asc_policy_types::denial::Denial;
 use asc_security_events::{EventResult, SecurityEvent};
 
 use crate::PeerCredentials;
@@ -21,7 +22,7 @@ const RECEIPT_GRACE_SECONDS: u64 = 86_400;
 
 /// Process-owned PDP port; requests cannot supply policies.
 pub trait AuthorizationEvaluator: Send + Sync {
-    /// Evaluates against one trusted policy snapshot.
+    /// Evaluates against one trusted policy snapshot and retains any denial details for audit.
     ///
     /// # Errors
     /// Returns invalid-input, policy-loading or evaluation failures.
@@ -29,7 +30,7 @@ pub trait AuthorizationEvaluator: Send + Sync {
         &self,
         request: &OsAuthorizationRequest,
         now: u64,
-    ) -> Result<Decision, AuthorizationError>;
+    ) -> Result<(Decision, Option<Denial>), AuthorizationError>;
 }
 
 /// Receipt storage port independent of the concrete event destinations.
@@ -45,6 +46,7 @@ struct PendingDecision {
     owner: u32,
     request: OsAuthorizationRequest,
     decision: Decision,
+    denial: Option<Denial>,
     accepted_at: Option<u64>,
     shell_executor: Option<ShellExecutor>,
     execution: Option<ExecutionPlan>,
@@ -169,7 +171,7 @@ impl AuthorizationService {
             });
             ensure_capacity(&pending, peer.uid())?;
         }
-        let decision = self.evaluator.evaluate(request, now)?;
+        let (decision, denial) = self.evaluator.evaluate(request, now)?;
         if decision.request_id != request.request_id
             || decision.execution_id != request.context.execution_id
             || decision.principal != request.context.agent
@@ -194,6 +196,7 @@ impl AuthorizationService {
                 owner: peer.uid(),
                 request: request.clone(),
                 decision: decision.clone(),
+                denial: denial.filter(|_| decision.verdict == DecisionVerdict::Deny),
                 accepted_at: None,
                 shell_executor: None,
                 claimed: false,
@@ -344,7 +347,7 @@ impl AuthorizationService {
             return Err(AuthorizationError::Conflict);
         }
         validate_receipt(&item.decision, item.accepted_backend, receipt)?;
-        let event = receipt_event(peer, receipt, &item.decision)?;
+        let event = receipt_event(peer, receipt, &item.decision, item.denial.as_ref())?;
         if item
             .failed_receipt
             .as_ref()
@@ -395,7 +398,7 @@ fn host_finished_event(
         },
         recorded_at: now,
     };
-    let mut event = receipt_event(peer, &receipt, decision)?;
+    let mut event = receipt_event(peer, &receipt, decision, None)?;
     event.details.insert("host_finished".into(), true.into());
     if claimed {
         // The wrapper may have been killed after producing side effects.
@@ -464,6 +467,7 @@ fn receipt_event(
     peer: PeerCredentials,
     receipt: &ExecutionReceipt,
     decision: &Decision,
+    denial: Option<&Denial>,
 ) -> Result<SecurityEvent, AuthorizationError> {
     let serde_json::Value::Object(mut details) =
         serde_json::to_value(receipt).map_err(|_| AuthorizationError::Internal)?
@@ -490,6 +494,15 @@ fn receipt_event(
         "warnings".into(),
         serde_json::to_value(&decision.warnings).map_err(|_| AuthorizationError::Internal)?,
     );
+    if let Some(denial) = denial {
+        let serde_json::Value::Object(mut fields) =
+            serde_json::to_value(denial).map_err(|_| AuthorizationError::Internal)?
+        else {
+            return Err(AuthorizationError::Internal);
+        };
+        fields.insert("message".into(), decision.reason.clone().into());
+        details.insert("denial".into(), fields.into());
+    }
     let mut event = SecurityEvent::new("authorization_receipt", "sandbox", details);
     event.uid = peer.uid();
     event.pid = peer.pid();
@@ -549,9 +562,9 @@ mod tests {
             &self,
             request: &OsAuthorizationRequest,
             now: u64,
-        ) -> Result<Decision, AuthorizationError> {
+        ) -> Result<(Decision, Option<Denial>), AuthorizationError> {
             let index = self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(Decision {
+            let decision = Decision {
                 decision_id: format!("decision-{index}"),
                 request_id: request.request_id.clone(),
                 execution_id: request.context.execution_id.clone(),
@@ -566,7 +579,12 @@ mod tests {
                 approval_requirements: vec![],
                 warnings: vec!["test warning".into()],
                 require_files: vec![],
-            })
+            };
+            let denial =
+                (self.verdict == DecisionVerdict::Deny).then_some(Denial::MissingPermission {
+                    actions: &["network.use"],
+                });
+            Ok((decision, denial))
         }
     }
     #[derive(Default)]
@@ -1146,6 +1164,7 @@ mod tests {
         assert_eq!(events[0].details["policy_version"], "publication-1");
         assert_eq!(events[0].details["principal"]["agentType"], "codex");
         assert_eq!(events[0].details["warnings"], json!(["test warning"]));
+        assert!(!events[0].details.contains_key("denial"));
     }
 
     #[test]
@@ -1214,15 +1233,35 @@ mod tests {
         report.approval = Some(true);
         assert!(service.report(peer(1000), &report).is_ok());
         for verdict in [DecisionVerdict::Deny, DecisionVerdict::Defer] {
-            let (service, _, _) = setup(verdict);
+            let (service, _, sink) = setup(verdict);
             let decision = service.evaluate(peer(1000), &request(), 100).unwrap();
             let mut report = receipt(&decision);
             assert!(matches!(
                 service.report(peer(1000), &report),
                 Err(AuthorizationError::InvalidArgument)
             ));
-            report.result = ExecutionResult::default();
+            assert!(sink.events.lock().unwrap().is_empty());
+            report.result = ExecutionResult {
+                error: Some("caller supplied explanation".into()),
+                ..Default::default()
+            };
             assert!(service.report(peer(1000), &report).unwrap().recorded);
+            let events = sink.events.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            let details = &events[0].details;
+            assert_eq!(details["result"]["error"], "caller supplied explanation");
+            if verdict == DecisionVerdict::Deny {
+                assert_eq!(
+                    details["denial"],
+                    json!({
+                        "reason_code": "missing_permission",
+                        "actions": ["network.use"],
+                        "message": "test"
+                    })
+                );
+            } else {
+                assert!(!details.contains_key("denial"));
+            }
         }
     }
 
