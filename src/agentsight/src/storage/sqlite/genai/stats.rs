@@ -212,6 +212,37 @@ mod latency_tests {
         drop(store);
         let _ = std::fs::remove_file(path);
     }
+
+    #[test]
+    fn agent_token_summary_excludes_pending_rows() {
+        let path =
+            std::env::temp_dir().join(format!("agentsight_ts_pending_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store =
+            GenAISqliteStore::new_with_path(&path, crate::config::PeriodicStoragePolicy::default())
+                .unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            for (call_id, status, input, output) in [
+                ("done", "complete", 100_i64, 10_i64),
+                ("pending", "pending", 0, 0),
+            ] {
+                conn.execute(
+                    "INSERT INTO genai_events \
+                     (call_id, event_type, start_timestamp_ns, status, \
+                      input_tokens, output_tokens, agent_name, event_json) \
+                     VALUES (?1, 'llm_call', 100, ?2, ?3, ?4, 'agent-a', '{}')",
+                    params![call_id, status, input, output],
+                )
+                .unwrap();
+            }
+        }
+        let summary = store.get_agent_token_summary().unwrap();
+        let agent = summary.iter().find(|r| r.agent_name == "agent-a").unwrap();
+        assert_eq!(agent.request_count, 1, "pending row must not be counted");
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[cfg(test)]
@@ -897,6 +928,7 @@ impl GenAISqliteStore {
                     COUNT(*)                        AS request_count
              FROM genai_events
              WHERE event_type = 'llm_call'
+               AND status = 'complete'
              GROUP BY COALESCE(NULLIF(TRIM(agent_name), ''), NULLIF(TRIM(process_name), ''), 'unknown') COLLATE NOCASE
              ORDER BY total_tokens DESC"
         ))?;
