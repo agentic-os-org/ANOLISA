@@ -14,6 +14,7 @@ default is ~/.copilot-shell, matching cosh's out-of-the-box location.
 
 import argparse
 import glob
+import heapq
 import json
 import os
 import sys
@@ -72,6 +73,11 @@ def parse_function_calls(file_path):
                 yield tool_name, skill_name, ts
 
 
+def top_counts(counts: Counter, limit: int) -> list:
+    """Break ties before the cutoff so glob order cannot decide which names appear."""
+    return heapq.nsmallest(max(0, limit), counts.items(), key=lambda x: (-x[1], x[0]))
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Count skill invocations across copilot-shell-format chat logs."
@@ -86,13 +92,13 @@ def main():
     parser.add_argument(
         "--all-tools",
         action="store_true",
-        help="Print every tool call, not only skill invocations",
+        help="Also show a separate top N list of tool call counts",
     )
     parser.add_argument(
         "--top",
         type=int,
         default=50,
-        help="Show only the top N entries (default: 50)",
+        help="Show the top N entries per list, breaking ties by name (default: 50)",
     )
     args = parser.parse_args()
 
@@ -119,7 +125,7 @@ def main():
 
     if args.all_tools:
         print("=== All Tool Call Statistics ===")
-        for name, count in tool_counter.most_common(args.top):
+        for name, count in top_counts(tool_counter, args.top):
             print(f"  {name}: {count}")
         print()
 
@@ -127,7 +133,7 @@ def main():
     if not skill_counter:
         print("  (no skill invocations found)")
     else:
-        for name, count in skill_counter.most_common(args.top):
+        for name, count in top_counts(skill_counter, args.top):
             print(f"  {name}: {count}")
 
     print(f"\nTotal skill invocations: {sum(skill_counter.values())}")

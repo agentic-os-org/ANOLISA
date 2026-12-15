@@ -128,5 +128,37 @@ class TestMalformedEntries(ChatLogsTestCase):
         self.assertIn("after: 1", proc.stdout)
 
 
+class TestTopCounts(ChatLogsTestCase):
+    def test_ties_at_cutoff_do_not_depend_on_encounter_order(self) -> None:
+        parts = [
+            skill_call("zulu"),
+            skill_call("alpha"),
+            skill_call("triage"),
+            skill_call("triage"),
+            {"functionCall": {"name": "write"}},
+            {"functionCall": {"name": "read"}},
+        ]
+        for calls in (parts, parts[::-1]):
+            with self.subTest(first=calls[0]):
+                self.write_log([event(calls)])
+                proc = self.run_cli("--all-tools", "--top", "2")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("6 tool calls total", proc.stdout)
+                self.assertIn("  skill: 4\n  read: 1\n", proc.stdout)
+                self.assertIn("  triage: 2\n  alpha: 1\n", proc.stdout)
+                self.assertNotIn("  write:", proc.stdout)
+                self.assertNotIn("  zulu:", proc.stdout)
+                self.assertIn("Total skill invocations: 4", proc.stdout)
+
+    def test_nonpositive_top_keeps_totals_without_rows(self) -> None:
+        self.write_log([event([skill_call("alpha"), skill_call("zulu")])])
+        for limit in ("0", "-1"):
+            with self.subTest(limit=limit):
+                proc = self.run_cli("--all-tools", "--top", limit)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn("\n  ", proc.stdout)
+                self.assertIn("Total skill invocations: 2", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
