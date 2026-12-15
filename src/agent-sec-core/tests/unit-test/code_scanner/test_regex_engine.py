@@ -6,7 +6,6 @@ exercise them indirectly through the scanner.
 """
 
 import pytest
-
 from agent_sec_cli.code_scanner.engine.regex_engine import (
     _match_with_targets,
     _normalize_python_parens,
@@ -199,16 +198,12 @@ class TestMatchWithTargets:
         rule = _make_rule(r"\bcat\b", [r"/etc/shadow"])
         # Trailing \\ inside double quotes ends the string, so `;` splits.
         assert (
-            _match_with_targets(
-                r'cat "foo\\"; echo /etc/shadow', rule, Language.BASH
-            )
+            _match_with_targets(r'cat "foo\\"; echo /etc/shadow', rule, Language.BASH)
             == []
         )
         # In Bash, backslash is literal inside single quotes, so 'foo\' closes before `;`.
         assert (
-            _match_with_targets(
-                r"cat 'foo\'; echo /etc/shadow", rule, Language.BASH
-            )
+            _match_with_targets(r"cat 'foo\'; echo /etc/shadow", rule, Language.BASH)
             == []
         )
 
