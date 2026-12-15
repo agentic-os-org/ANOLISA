@@ -92,7 +92,7 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
                 logger.warning("EVAL_SKIP_MALFORMED_PREDICTION type=%s", type(pred).__name__)
                 continue
             iid = pred.get("instance_id")
-            if not isinstance(iid, str) or not iid:
+            if not isinstance(iid, str) or not iid.strip():
                 logger.warning("EVAL_SKIP_PREDICTION_MISSING_ID keys=%s", sorted(pred))
                 continue
             keyed[iid] = pred
@@ -105,6 +105,9 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
 
     normalized: dict[str, dict] = {}
     for iid, pred in data.items():
+        if not iid.strip():
+            logger.warning("EVAL_SKIP_PREDICTION_MISSING_ID")
+            continue
         # Keep the existing skip behavior for malformed or empty records.
         if not isinstance(pred, dict):
             logger.warning("EVAL_SKIP_EMPTY_PATCH instance=%s", iid)
