@@ -25,6 +25,9 @@ serde_json = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+# Fixture transport frames for dispatcher regression tests.
+asc-daemon-service = { workspace = true, features = ["test-support"] }
+rustix = { workspace = true }
 # Test fixtures only: the query-port tests bind the real SQLite adapter. The
 # production dependency boundary (no storage crates in the handler) is
 # enforced by tests/v2/test_action_architecture.py.
