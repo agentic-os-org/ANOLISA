@@ -207,11 +207,18 @@ render_json_template \
   "model" "QP_MODEL_NAME"
 echo "  active_model.json 已写入"
 
-# 3d: Markdown 文件 — 复制到 ~/.qwenpaw/
+# 3d: Markdown 文件 — 复制到 ~/.qwenpaw/（原子替换避免写穿已有符号链接）
 for md_file in AGENTS.md SOUL.md PROFILE.md MEMORY.md BOOTSTRAP.md HEARTBEAT.md; do
   src="$SKILL_DIR/reference/$md_file"
+  dest="$QWENPAW_DIR/$md_file"
   if [ -f "$src" ]; then
-    cp "$src" "$QWENPAW_DIR/$md_file"
+    tmp_md=$(mktemp "$QWENPAW_DIR/.${md_file}.XXXXXX")
+    if cp "$src" "$tmp_md" && chmod 644 "$tmp_md" && python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_md" "$dest"; then
+      :
+    else
+      rm -f "$tmp_md"
+      exit 1
+    fi
   else
     echo "  警告: 找不到 $src，跳过"
   fi
