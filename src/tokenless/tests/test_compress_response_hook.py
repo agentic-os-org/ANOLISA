@@ -16,8 +16,10 @@ Uses subprocess to invoke the hook with a mock tokenless binary,
 avoiding Python version issues with the hook_utils module.
 """
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import stat
@@ -503,7 +505,6 @@ class TestBinaryFallbackPaths(unittest.TestCase):
             hook_utils._resolved_cache.clear()
 
 
-@unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
 class TestSkillFrontmatter(unittest.TestCase):
     def test_optional_utf8_bom(self) -> None:
         detect = TestBinaryFallbackPaths._hook_utils().is_skill_file
@@ -511,8 +512,30 @@ class TestSkillFrontmatter(unittest.TestCase):
             for field in ("name", "description"):
                 with self.subTest(bom=bom, field=field):
                     self.assertTrue(detect(f"{bom}---\r\n{field}: demo\r\n---\r\nBody"))
-            self.assertFalse(detect(f"{bom}plain text\nname: demo"))
-            self.assertFalse(detect(f"{bom}---\ntitle: demo\n---"))
+            with self.subTest(bom=bom, case="plain text"):
+                self.assertFalse(detect(f"{bom}plain text\nname: demo"))
+            with self.subTest(bom=bom, case="unrelated metadata"):
+                self.assertFalse(detect(f"{bom}---\ntitle: demo\n---"))
+        self.assertFalse(detect("\ufeff\ufeff---\nname: demo\n---\nBody"))
+
+    def test_codex_passes_through_skill_with_bom(self) -> None:
+        adapters = os.path.join(os.path.dirname(__file__), "..", "adapters", "tokenless")
+        hooks = os.path.join(adapters, "common", "hooks")
+        with mock.patch.object(sys, "path", [adapters, hooks, *sys.path]):
+            import hook_dispatch
+
+            adapter = hook_dispatch.load_adapter("codex")
+
+        skill = "\ufeff---\nname: demo\n---\nBody"
+        for response in (skill, {"llmContent": skill}):
+            with self.subTest(response=response):
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout), self.assertRaises(
+                    SystemExit
+                ) as skipped:
+                    adapter.response({"tool_name": "Read", "tool_response": response})
+                self.assertEqual(skipped.exception.code, 0)
+                self.assertEqual(json.loads(stdout.getvalue()), {})
 
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
