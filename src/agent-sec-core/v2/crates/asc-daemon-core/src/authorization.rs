@@ -96,6 +96,7 @@ impl PendingDecision {
         &mut self,
         peer: PeerCredentials,
         phase: ClaimPhase,
+        pidfd: Option<Arc<std::os::fd::OwnedFd>>,
     ) -> Result<AcceptedAuthorization, AuthorizationError> {
         if self.claimed || (phase == ClaimPhase::ExecuteShell) != self.request.context.shell_handoff
         {
@@ -103,7 +104,7 @@ impl PendingDecision {
         }
         let accepted_at = self.accepted_at.ok_or(AuthorizationError::Conflict)?;
         if self.request.context.shell_handoff {
-            self.shell_executor = Some(ShellExecutor::pin(peer)?);
+            self.shell_executor = Some(ShellExecutor::pin(peer, pidfd)?);
         }
         let execution = self.execution.take().ok_or(AuthorizationError::Conflict)?;
         self.claimed = true;
@@ -216,6 +217,20 @@ impl AuthorizationService {
         claim: &DecisionClaim,
         now: u64,
     ) -> Result<ClaimResponse, AuthorizationError> {
+        self.claim_with_pidfd(peer, claim, now, None)
+    }
+
+    /// Transfers a decision with an optional process descriptor from the authenticated socket.
+    ///
+    /// # Errors
+    /// Rejects foreign peers, expired acceptance, duplicate execution and invalid transitions.
+    pub fn claim_with_pidfd(
+        &self,
+        peer: PeerCredentials,
+        claim: &DecisionClaim,
+        now: u64,
+        pidfd: Option<Arc<std::os::fd::OwnedFd>>,
+    ) -> Result<ClaimResponse, AuthorizationError> {
         let accepting = matches!(claim.phase, ClaimPhase::Accept | ClaimPhase::AcceptShell);
         if claim
             .run_id
@@ -302,7 +317,7 @@ impl AuthorizationService {
             return Ok(response);
         }
         let mut response = response;
-        response.authorization = Some(item.execute(peer, claim.phase)?);
+        response.authorization = Some(item.execute(peer, claim.phase, pidfd)?);
         Ok(response)
     }
 
@@ -872,7 +887,11 @@ mod tests {
         assert!(service.claim(peer(1000), &claim, 103).is_err());
     }
 
-    fn claim_shell(service: &AuthorizationService, launcher: PeerCredentials) -> Decision {
+    fn claim_shell(
+        service: &AuthorizationService,
+        launcher: PeerCredentials,
+        pidfd: Option<Arc<std::os::fd::OwnedFd>>,
+    ) -> Decision {
         let decision = service.evaluate(launcher, &shell_request(), 100).unwrap();
         let mut plan = execution(&decision);
         plan.spec.launch.env.clear();
@@ -885,20 +904,48 @@ mod tests {
         service.claim(launcher, &claim, 101).unwrap();
         claim.phase = ClaimPhase::ExecuteShell;
         claim.execution = None;
-        service.claim(launcher, &claim, 102).unwrap();
+        service
+            .claim_with_pidfd(launcher, &claim, 102, pidfd)
+            .unwrap();
         decision
     }
 
     #[test]
     fn exited_shell_releases_quota_and_live_shell_outlives_decision_expiry() {
-        let (service, _, sink) = setup(DecisionVerdict::Allow);
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        verify_shell_exit_receipts(child, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shell_pidfd_keeps_live_quota_and_records_exit() {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+
         let mut child = std::process::Command::new("sleep")
             .arg("60")
             .spawn()
             .unwrap();
+        match pidfd_open(Pid::from_child(&child), PidfdFlags::empty()) {
+            Ok(fd) => verify_shell_exit_receipts(child, Some(Arc::new(fd))),
+            Err(error) => {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                assert_eq!(error, rustix::io::Errno::NOSYS, "pidfd_open failed");
+            }
+        }
+    }
+
+    fn verify_shell_exit_receipts(
+        mut child: std::process::Child,
+        pidfd: Option<Arc<std::os::fd::OwnedFd>>,
+    ) {
+        let (service, _, sink) = setup(DecisionVerdict::Allow);
         let launcher = PeerCredentials::new(1000, 1000, child.id());
         let decisions: Vec<_> = (0..MAX_PENDING_PER_UID)
-            .map(|_| claim_shell(&service, launcher))
+            .map(|_| claim_shell(&service, launcher, pidfd.clone()))
             .collect();
         service.reap_shell_receipts(100_000).unwrap();
         assert!(sink.events.lock().unwrap().is_empty());
@@ -909,6 +956,7 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         service.reap_shell_receipts(100_001).unwrap();
+        service.reap_shell_receipts(100_002).unwrap();
         let events = sink.events.lock().unwrap();
         assert_eq!(events.len(), MAX_PENDING_PER_UID);
         assert!(events.iter().all(|event| {
@@ -922,7 +970,11 @@ mod tests {
             execution: None,
             run_id: None,
         };
-        assert!(service.claim(launcher, &replay, 100_002).is_err());
+        assert!(
+            service
+                .claim_with_pidfd(launcher, &replay, 100_002, pidfd)
+                .is_err()
+        );
     }
 
     #[test]
@@ -931,7 +983,7 @@ mod tests {
         let launcher = PeerCredentials::new(1000, 1000, std::process::id());
         let mut decisions = Vec::new();
         for _ in 0..MAX_PENDING_PER_UID {
-            decisions.push(claim_shell(&service, launcher));
+            decisions.push(claim_shell(&service, launcher, None));
         }
         sink.fails.store(true, Ordering::SeqCst);
         for decision in &decisions {

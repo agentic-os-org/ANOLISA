@@ -14,5 +14,13 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+nix.workspace = true
+
+[features]
+# Fixture constructor for downstream crate tests that build transport frames
+# without a live Unix socket.
+test-support = []
+
 [lints]
 workspace = true

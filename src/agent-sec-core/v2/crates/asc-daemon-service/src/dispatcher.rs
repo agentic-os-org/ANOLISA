@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -17,6 +18,15 @@ pub struct PeerCredentials {
 impl PeerCredentials {
     pub(crate) const fn new(uid: u32, gid: u32, pid: u32) -> Self {
         Self { uid, gid, pid }
+    }
+
+    /// Builds transport peer credentials for fixture frames.
+    ///
+    /// Production transport always derives these values from the connected
+    /// socket; this constructor exists only under the `test-support` feature.
+    #[cfg(feature = "test-support")]
+    pub const fn for_test(uid: u32, gid: u32, pid: u32) -> Self {
+        Self::new(uid, gid, pid)
     }
 
     /// Returns the kernel-reported effective user ID.
@@ -71,11 +81,24 @@ impl DispatchControl {
     }
 }
 
+/// Stable process identity captured from a connected Unix socket.
+#[derive(Debug, Clone)]
+pub enum PeerPidfd {
+    /// A descriptor for the original peer, independent of numeric PID reuse.
+    Open(Arc<OwnedFd>),
+    /// The kernel does not expose a pidfd for the peer of a Unix socket.
+    Unsupported,
+    /// A supported lookup failed, so numeric PID lookup would be ambiguous.
+    Unavailable,
+}
+
 /// One bounded request frame and its trusted transport peer.
 #[derive(Debug, Clone)]
 pub struct DispatchRequest {
     /// Kernel-reported peer credentials captured before request decoding.
     pub peer: PeerCredentials,
+    /// Process-lifetime evidence obtained from the same socket as `peer`.
+    pub peer_pidfd: PeerPidfd,
     /// Request payload without the optional LF wire delimiter.
     pub payload: Vec<u8>,
     /// Deadline and cooperative cancellation signal for application dispatch.
