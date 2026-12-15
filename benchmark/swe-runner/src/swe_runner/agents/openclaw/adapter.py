@@ -129,12 +129,12 @@ class OpenClawAdapter(AgentAdapter):
         image_name = get_docker_image_name(instance)
         workspace_root = default_workspace_root(instance.instance_id)
         openclaw_workspace_root = workspace_root / "openclaw-workspace"
-        clean_openclaw_workspace_root(workspace_root)
         work_dir = prepare_workspace_from_image(
             image_name,
             instance_id=instance.instance_id,
             work_dir=workspace_root / "repo",
             pull_registry=settings.agent.docker_pull_registry,
+            reset_workspace=lambda: clean_openclaw_workspace_root(workspace_root),
         )
         base_revision = get_git_revision(work_dir)
         prompt = build_openclaw_prompt(

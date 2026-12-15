@@ -20,6 +20,7 @@ import contextlib
 import logging
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -95,6 +96,7 @@ def prepare_workspace_from_image(
     work_dir: Path | None = None,
     pull_timeout: int = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
     pull_registry: str | None = None,
+    reset_workspace: Callable[[], None] | None = None,
 ) -> Path:
     """Copy `/testbed` from a SWE-bench image into a host work directory."""
     target_dir = work_dir or _default_work_dir(instance_id)
@@ -105,6 +107,10 @@ def prepare_workspace_from_image(
         pull_registry=pull_registry,
         pull_timeout=pull_timeout,
     )
+    # Adapters may also own state outside the checkout. Keep it until
+    # the requested image or a usable offline fallback is available.
+    if reset_workspace is not None:
+        reset_workspace()
     if target_dir.exists():
         shutil.rmtree(target_dir, ignore_errors=True)
     target_dir.mkdir(parents=True, exist_ok=True)
