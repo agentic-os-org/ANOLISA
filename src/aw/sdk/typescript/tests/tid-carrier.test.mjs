@@ -4,6 +4,7 @@ import {
   chmodSync, closeSync, cpSync, fstatSync, mkdtempSync, openSync, readFileSync,
   readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -88,6 +89,30 @@ if (!isMainThread) {
     reset();
     publish();
     const denied = (code) => assert.throws(() => run(assert.fail), { code });
+
+    await t.test("a profile can select an existing host binding at a sync operation", async (t) => {
+      const { currentExecutionContext } = await import("../src/sources.mjs");
+      const { appFixture, field, hook, installProfile, policyFixture, profile, target, toolRoutes } =
+        await import("./profile-fixture.mjs");
+      const app = appFixture(t, {
+        "main.cjs": "exports.invoke = async (input, session, op) => { await Promise.resolve(); return op(); };",
+      });
+      const service = await policyFixture(t, app.root, [toolRoutes[0]]);
+      const source = await installProfile(t, profile([target("invoke", {
+        call: "async",
+        hooks: { "tool.before": hook(["block", "replace_input"], ["block"]) },
+        fields: { tool_name: { const: "read" }, input: field("arg.0", "json"), session_id: field("arg.1") },
+      })]), { resolveFrom: app.entry });
+      const { invoke } = createRequire(app.entry)("profile-fixture");
+      await source.activate({ endpoint: service.endpoint, target: "fixture" });
+      try {
+        const operation = () => run(() => check(2), currentExecutionContext().sessionId);
+        assert.equal(await invoke({}, "b", operation), 2);
+        check(0);
+      } finally {
+        await source.teardown();
+      }
+    });
 
     await t.test("success, nested collision, throw and thread reuse", () => {
       assert.equal(run(() => {

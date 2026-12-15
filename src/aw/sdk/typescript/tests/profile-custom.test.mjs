@@ -7,8 +7,8 @@ import { createRequire } from "node:module";
 import test from "node:test";
 import { functionCodeSha256, ProfileSource } from "../src/profile-source.mjs";
 import { profileDigests } from "../src/profile-set.mjs";
-import { BINARY, startAwService } from "./source-mutation-fixture.mjs";
-import { SourceDenied } from "../src/sources.mjs";
+import { BINARY, readProviderLog, startAwService } from "./source-mutation-fixture.mjs";
+import { currentExecutionContext, SourceDenied } from "../src/sources.mjs";
 import { appFixture, field, hook, installProfile, policyFixture, profile, target, toolRoutes } from "./profile-fixture.mjs";
 
 for (const [origin, bound, availability, blocked] of [
@@ -200,6 +200,49 @@ for (const call of ["sync", "async"]) {
     await assert.rejects(attach(), refused);
     await cli("disconnect", "--sdk-instance", application_id);
     await assert.rejects(attach(), refused);
+  });
+}
+
+for (const requireSessionField of [false, true]) {
+  test(`cooperative acquisition preserves mapped identity (required session: ${requireSessionField})`, {
+    skip: !BINARY, timeout: 15000,
+  }, async t => {
+    const { root, entry } = appFixture(t, {
+      "main.cjs": "exports.run = async (input, host, operation) => operation();",
+    });
+    const app = createRequire(entry)("profile-fixture");
+    const service = await startAwService(root, { observeOnly: true });
+    t.after(() => service.stop());
+    const doc = pinnedTool(app.run);
+    doc.targets[0].call = "async";
+    Object.assign(doc.targets[0].fields, {
+      session_id: field("arg.1.session"),
+      call_id: field("arg.1.call"),
+      tool_name: field("arg.1.name"),
+    });
+    const source = await installProfile(t, doc, { resolveFrom: entry, requireSessionField });
+    await source.activate({
+      endpoint: service.endpoint, target: "app", cooperative: true, reconnectMs: 100,
+    }, { waitForAttach: false });
+    await promisify(execFile)(BINARY, [
+      "connect", "--sdk-pid", String(process.pid), "--socket", service.endpoint,
+    ], { timeout: 6000 });
+
+    const original = { session: "a", call: "one", name: "run" };
+    for (const change of [{ session: "b", call: "two" }, { call: "two" }, { session: "b" }, { name: "other" }]) {
+      const host = { ...original };
+      const pending = app.run({}, host, assert.fail);
+      Object.assign(host, change);
+      await assert.rejects(pending, { code: "source_input_mutated" });
+    }
+    assert.deepEqual(readProviderLog(service.logPath), []);
+    const seen = await app.run({}, original, currentExecutionContext);
+    assert.equal(seen.sessionId, original.session);
+    assert.equal(seen.callId, original.call);
+    assert.equal(seen.toolName, original.name);
+    assert.equal(readProviderLog(service.logPath).length, 1);
+    assert.equal(currentExecutionContext(), undefined);
+    await source.teardown();
   });
 }
 
@@ -402,12 +445,16 @@ test("a lazy iterator binds the host session before its first next()", async t =
   const doc = pinnedTool(app.run);
   doc.targets[0].call = "async_iter";
   doc.targets[0].fields.session_id = field("arg.1.session");
+  doc.targets[0].fields.call_id = field("arg.1.call");
   const service = await policyFixture(t, root, [
     { event: "tool.before", step: "gate", on_error: "block", budget_ms: 1000 },
   ]);
   const source = await installProfile(t, doc, { resolveFrom: entry, requireSessionField: true });
   await source.activate({ endpoint: service.endpoint, target: "fixture" });
   const host = { session: "A" };
+  const changedCall = app.run({}, host);
+  host.call = "late";
+  await assert.rejects(changedCall.next(), { code: "source_input_mutated" });
   const stream = app.run({}, host);
   host.session = "B";
   await assert.rejects(stream.next(), { code: "source_input_mutated" });

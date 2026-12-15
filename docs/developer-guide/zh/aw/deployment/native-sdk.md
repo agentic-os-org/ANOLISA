@@ -512,6 +512,10 @@ asyncio.run(main())
   `task_id`、`session_id`、`call_id` 和 `tool_name`，在 Node.js 中包含
   `taskId`、`sessionId`、`callId` 和 `toolName`。任务 ID 标识已准入的子 Scope。
   这些字段仅用于关联操作。SDK 在被包装的原生工具调用及其管理的每次流操作期间设置上下文。
+  对于 `ProfileSource` 工具，上下文沿用 Hook 选定的会话 ID 和调用 ID。
+  如果映射的 ID 在准入期间发生变化，SDK 会在原生执行前拒绝已变更的调用。
+  嵌套的同步操作可按会话 ID 选择宿主已有的[线程归属绑定](../providers/sec-core.md#自定义-sdk-工具的线程归属)。
+  宿主须保留该绑定已确认的 Task 和会话 epoch。
   嵌套调用结束时恢复调用方的上下文。被拒绝的调用不会发布身份。原生回退期间、调用范围外，
   或异步工作在所属操作结束后恢复执行时，读取函数返回 `None`（Python）或 `undefined`（Node.js）。
 - **流与结果收集**：在 TypeScript 中，如需 SDK 管理流清理或收集工具结果，使用 `wrapInputStream`、
