@@ -33,6 +33,31 @@ class Policy(unittest.TestCase):
             self.assertEqual(reply["input_digest"], "a" * 64)
             self.assertEqual([item["type"] for item in reply["effects"]], ["block"] if blocked else [])
 
+    def test_observe_only_step_still_evaluates_the_allowlist(self) -> None:
+        reply = call(
+            method="invoke", operation="check", config={"allow": {"responses": ["primary"]}},
+            input_digest="a" * 64, allowed_effects=["observe"],
+            event={
+                "name": "model.before_request",
+                "model_request": {"api": "responses", "model": "primary"},
+            },
+        )
+        self.assertEqual(reply["status"], "ok")
+        self.assertEqual(reply["input_digest"], "a" * 64)
+        self.assertEqual(reply["effects"], [])
+
+    def test_denial_needs_block_admission(self) -> None:
+        reply = call(
+            method="invoke", operation="check", config={"allow": {"responses": ["primary"]}},
+            input_digest="a" * 64, allowed_effects=["observe"],
+            event={
+                "name": "model.before_request",
+                "model_request": {"api": "responses", "model": "fallback"},
+            },
+        )
+        self.assertEqual(reply["status"], "error")
+        self.assertEqual(reply["error_code"], "model_policy.unsupported")
+
     def test_invalid_configuration(self) -> None:
         for allow in [{}, {"custom": ["primary"]}, {"responses": "primary"}]:
             reply = call(method="validate_config", config={"allow": allow})
