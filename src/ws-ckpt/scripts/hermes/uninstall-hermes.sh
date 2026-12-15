@@ -311,10 +311,91 @@ def _clean_config_text(original):
     return cleaned
 
 
+def _get_xattr_opt(target_or_fd, name):
+    if not hasattr(os, "getxattr"):
+        return None
+    try:
+        return os.getxattr(target_or_fd, name)
+    except OSError:
+        return None
+
+
+def _preserve_metadata(target, orig_stat, tmp_fd):
+    tmp_stat = os.fstat(tmp_fd)
+    if (tmp_stat.st_uid, tmp_stat.st_gid) != (orig_stat.st_uid, orig_stat.st_gid):
+        try:
+            os.fchown(tmp_fd, orig_stat.st_uid, orig_stat.st_gid)
+        except OSError as exc:
+            _fail(
+                f"cannot preserve ownership ({orig_stat.st_uid}:{orig_stat.st_gid}) on {target}: "
+                f"{exc.strerror or exc}"
+            )
+
+    xattrs = []
+    if hasattr(os, "listxattr"):
+        try:
+            names = os.listxattr(target)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+                _fail(f"cannot read extended attributes from {target}: {exc.strerror or exc}")
+            names = []
+        for name in names:
+            try:
+                xattrs.append((name, os.getxattr(target, name)))
+            except OSError as exc:
+                _fail(f"cannot read extended attribute {name!r} from {target}: {exc.strerror or exc}")
+
+    def _apply_xattr(name, val):
+        if _get_xattr_opt(tmp_fd, name) == val:
+            return
+        try:
+            os.setxattr(tmp_fd, name, val)
+        except OSError as exc:
+            _fail(f"cannot preserve extended attribute {name!r} on {target}: {exc.strerror or exc}")
+
+    # Copy non-ACL xattrs before fchmod (user.* requires write permission for non-root owners).
+    acl_attrs = []
+    for name, val in xattrs:
+        if name in ("system.posix_acl_access", b"system.posix_acl_access"):
+            acl_attrs.append((name, val))
+        else:
+            _apply_xattr(name, val)
+
+    # Clear any directory-default ACL inherited by the new staging inode if original had none.
+    if (
+        not acl_attrs
+        and hasattr(os, "removexattr")
+        and _get_xattr_opt(tmp_fd, "system.posix_acl_access") is not None
+    ):
+        try:
+            os.removexattr(tmp_fd, "system.posix_acl_access")
+        except OSError as exc:
+            if exc.errno != getattr(errno, "ENODATA", None):
+                _fail(f"cannot clear inherited ACL on {target}: {exc.strerror or exc}")
+
+    keep_mode = stat.S_IMODE(orig_stat.st_mode)
+    try:
+        os.fchmod(tmp_fd, keep_mode)
+    except OSError as exc:
+        _fail(f"cannot preserve permissions ({oct(keep_mode)}) on {target}: {exc.strerror or exc}")
+
+    # Restore POSIX ACLs after fchmod so fchmod does not overwrite the ACL mask.
+    for name, val in acl_attrs:
+        _apply_xattr(name, val)
+
+    final_stat = os.fstat(tmp_fd)
+    if (
+        final_stat.st_uid != orig_stat.st_uid
+        or final_stat.st_gid != orig_stat.st_gid
+        or stat.S_IMODE(final_stat.st_mode) != keep_mode
+    ):
+        _fail(f"cannot verify preserved ownership/permissions on {target}")
+
+
 def _write_atomic(path, content):
     target = os.path.realpath(path) if os.path.islink(path) and os.path.exists(path) else path
     target_dir = os.path.dirname(target) or "."
-    keep_mode = stat.S_IMODE(os.stat(target).st_mode) if os.path.exists(target) else 0o600
+    orig_stat = os.stat(target)
     staging = None
     try:
         try:
@@ -333,9 +414,7 @@ def _write_atomic(path, content):
         with handle:
             handle.write(content)
             handle.flush()
-            if keep_mode != 0o600:
-                with suppress(OSError):
-                    os.fchmod(handle.fileno(), keep_mode)
+            _preserve_metadata(target, orig_stat, handle.fileno())
             os.fsync(handle.fileno())
         os.replace(staging, target)
         staging = None
