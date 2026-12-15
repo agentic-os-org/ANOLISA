@@ -7,14 +7,16 @@ vi.mock("fs", () => ({
   rmdirSync: vi.fn(),
   accessSync: vi.fn(),
   statSync: vi.fn(),
+  realpathSync: { native: vi.fn() },
   constants: { X_OK: 1 },
 }));
 
-vi.mock("../commands.js", () => ({
+vi.mock("../commands.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../commands.js")>(),
   runCrontab: vi.fn(),
 }));
 
-import { accessSync, statSync, mkdirSync, rmdirSync } from "fs";
+import { accessSync, statSync, mkdirSync, realpathSync, rmdirSync } from "fs";
 import { runCrontab } from "../commands.js";
 import {
   LOCK_DIR,
@@ -32,6 +34,7 @@ const mockStatSync = vi.mocked(statSync);
 beforeEach(() => {
   vi.clearAllMocks();
   vi.stubEnv("PATH", "/usr/bin:/bin");
+  vi.mocked(realpathSync.native).mockReturnValue(Buffer.from("/launch/session"));
   mockMkdirSync.mockImplementation(() => undefined);
   mockAccessSync.mockImplementation(() => undefined);
   mockStatSync.mockReturnValue({ isFile: () => true } as ReturnType<typeof statSync>);
@@ -147,6 +150,117 @@ describe("parseSchedulesUpdate", () => {
 const legacyArgs = String.raw`checkpoint -w '/ws' -i "cron-$(date +\%s)" -m "scheduled snapshot" --metadata '{"auto":true,"type":"cron"}' >/dev/null 2>&1`;
 
 describe("CrontabManager.sync", () => {
+  it.each(["./app", "ws-existing"])("rejects lossy cwd decoding for %s", async (workspace) => {
+    // A string lookup would silently select the valid sibling /session-�.
+    const raw = Buffer.concat([Buffer.from("/session-"), Buffer.from([0xff])]);
+    mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+    vi.mocked(realpathSync.native).mockImplementation((_path, encoding: unknown) =>
+      encoding === "buffer" ? raw : raw.toString("utf8"),
+    );
+    if (workspace === "ws-existing") vi.stubEnv("PATH", "bin");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await CrontabManager.sync(workspace, ["5 4 * * *"])).toBe(false);
+      expect(mockRunCrontab).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("UTF-8"));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("keeps a literal replacement character in a valid UTF-8 directory", async () => {
+    vi.mocked(realpathSync.native).mockReturnValue(Buffer.from("/session-\ufffd"));
+    mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+    expect(await CrontabManager.sync("./app", ["5 4 * * *"])).toBe(true);
+    expect(mockRunCrontab.mock.calls[1][1].input).toContain("checkpoint -w '/session-\ufffd/./app'");
+  });
+
+  it("anchors a relative selector at the renamed launch directory", async () => {
+    const fs = await vi.importActual<typeof import("fs")>("fs");
+    const root = fs.mkdtempSync(resolve("node_modules", "cron-cwd-"));
+    const old = resolve(root, "old");
+    const moved = resolve(root, "moved");
+    fs.mkdirSync(old);
+    // Vitest worker threads cannot chdir. Capture both lookups after a real
+    // rename in a child with its own cwd, then replay them at the fs boundary.
+    try {
+      const paths = JSON.parse(execFileSync(process.execPath, ["-e", `
+        const fs = require("node:fs");
+        const old = process.cwd();
+        fs.renameSync(old, process.argv[1]);
+        fs.mkdirSync(old);
+        console.log(JSON.stringify([old, fs.realpathSync.native(".")]));
+      `, moved], { cwd: old, encoding: "utf8" }));
+      const cached = vi.spyOn(process, "cwd").mockReturnValue(paths[0]);
+      try {
+        vi.mocked(realpathSync.native).mockReturnValue(Buffer.from(paths[1]));
+        vi.stubEnv("PATH", "bin");
+        mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+        expect(await CrontabManager.sync("./app", ["5 4 * * *"])).toBe(true);
+        const physical = fs.realpathSync(moved);
+        expect(mockRunCrontab.mock.calls[1][1].input).toContain(
+          `'${physical}/bin/ws-ckpt' checkpoint -w '${physical}/./app' -s`,
+        );
+        expect(realpathSync.native).toHaveBeenCalledWith(".", "buffer");
+      } finally {
+        cached.mockRestore();
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["relws", "/launch/session/relws"],
+    ["./project", "/launch/session/./project"],
+    ["./a\u0085b", "/launch/session/./a\u0085b"],
+    ["ws-dir/project", "/launch/session/ws-dir/project"],
+    ["ws-dir\\project", "/launch/session/ws-dir\\project"],
+    ["./ws-abc", "/launch/session/./ws-abc"],
+    ["alias/../live", "/launch/session/alias/../live"],
+    ["a\\b", "/launch/session/a\\b"],
+    [".", "/launch/session"],
+    ["..", "/launch"],
+    ["ws-abc", "ws-abc"],
+    ["/project", "/project"],
+  ])("keeps the CLI target for %s across resync and removal", async (selector, target) => {
+    const other = `0 9 * * * ws-ckpt ${legacyArgs.replace("'/ws'", "'/other/project'")}\n`;
+    const custom = `15 2 * * * ws-ckpt checkpoint -w '${selector}' -s nightly\n`;
+    let installed = other + custom + `5 3 * * * ws-ckpt ${legacyArgs.replace("'/ws'", `'${selector}'`)}\n`;
+    mockRunCrontab.mockImplementation(async (_args, opts) => {
+      if (opts?.input !== undefined) installed = opts.input;
+      return { exitCode: 0, stdout: installed, stderr: "" };
+    });
+    expect(await CrontabManager.listInstalled(selector)).toEqual(["5 3 * * *"]);
+    for (let i = 0; i < 2; i++) {
+      expect(await CrontabManager.sync(selector, ["5 4 * * *"])).toBe(true);
+      expect(installed).toContain(`checkpoint -w '${target}' -s`);
+      expect(await CrontabManager.listInstalled(selector)).toEqual(["5 4 * * *"]);
+    }
+    expect(await CrontabManager.remove(selector)).toBe(true);
+    expect(installed).toBe(other + custom);
+  });
+
+  it.each(["", "   ", "\u0085", " \u0085 "])("rejects blank workspace %j before resolving it", async (selector) => {
+    const diagnostics: CronSyncDiagnostics = {
+      lockError: { kind: "timeout", lockPath: "/previous", message: "previous timeout" },
+    };
+    expect(await CrontabManager.sync(selector, ["5 4 * * *"], { diagnostics })).toBe(false);
+    expect(diagnostics.lockError).toBeUndefined();
+    expect(mockMkdirSync).not.toHaveBeenCalled();
+    expect(realpathSync.native).not.toHaveBeenCalled();
+    expect(mockRunCrontab).not.toHaveBeenCalled();
+  });
+
+  it.each(["/bad\nname", "/bad\\%name", ""])("leaves the table untouched for unusable cwd %j", async (dir) => {
+    vi.mocked(realpathSync.native).mockImplementation(() => {
+      if (!dir) throw new Error("cwd unavailable");
+      return Buffer.from(dir);
+    });
+    expect(await CrontabManager.sync("./project", ["5 4 * * *"])).toBe(false);
+    expect(mockRunCrontab).not.toHaveBeenCalled();
+  });
+
   it("replaces old entries and adds new", async () => {
     mockRunCrontab
       .mockResolvedValueOnce({ exitCode: 0, stdout: `0 * * * * ws-ckpt ${legacyArgs}\n# comment\n`, stderr: "" })
