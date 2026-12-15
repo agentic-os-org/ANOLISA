@@ -12,7 +12,8 @@
 | **`aw/v1alpha2` 短策略** | `aw.yaml` + 同目录 `aw.deployment.json` | 声明标准能力意图（`enforce` / `best_effort`）与自定义 `hooks`，无需手写路径 | `aw.yaml`：[configuration-v1alpha2.schema.json](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/configuration-v1alpha2.schema.json) · `aw.deployment.json`：[deployment-v1alpha1.schema.json](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/deployment-v1alpha1.schema.json) |
 | **`aw/v1alpha1` 完整配置** | 单文件 `aw.yaml`（`kind: AWConfiguration`） | 精细定制 `spec.daemon`、`spec.agents`、`spec.providers` 与 `spec.events` | [configuration-v1alpha1.schema.json](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/configuration-v1alpha1.schema.json) |
 
-`aw config validate` 离线检查 Schema、引用与能力组合，无需安装框架。
+对完整配置和有部署绑定的短策略，`aw config validate` 离线检查 Schema、交叉引用和能力组合，无需安装框架。
+如果短策略缺少默认绑定文件，且未指定 `--binding` 和 `--against`，AW 仅校验短策略的 Schema。启动前请指定 `--binding FILE`，要求 AW 展开策略。指定的文件缺失或绑定文件的符号链接失效时，校验失败。
 `aw run` 校验实际入口与原生注册合同；插件和 SDK bridge 还要求就绪回执（Qoder CLI 使用原生命令 Hook，无启动回执）。
 
 ## 短能力策略（显式启用）

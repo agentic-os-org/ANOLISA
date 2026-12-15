@@ -41,6 +41,7 @@ Example report:
 | `warnings` | Inspect paths and complete cleanup (committed uninstall may exit `0` with warnings) |
 | `changed: false` | Edit left configuration bytes unchanged |
 | `policy_update_scope: true` | Offline scope validation passed; run `aw update` to activate |
+| `result.schema_only: true` | Only the short policy schema passed. The deployment binding was missing. Run validation with `--binding FILE` to check cross-references and capabilities before launch. AW omits this field for full checks. |
 | `result.config_revision` | Lowercase SHA-256 of raw `v1alpha1` bytes, or deterministic expanded JSON for a bound `v1alpha2` policy (unbound short policy reports source digest only) |
 | `result.policy_source_sha256`, `result.policy_mapping_sha256` | Short policy user-bytes digest and applied Adapter/target mapping digest (mapping omitted if unbound) |
 | `result.provider_versions` | Enabled Provider manifest versions keyed by Provider ID (omitted when empty) |

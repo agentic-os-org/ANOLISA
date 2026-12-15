@@ -158,7 +158,13 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 | 共用输出选项 | 可选 | 见[输出选项](#输出选项) |
 
 每个目标在全部已启用事件中最多选择 **64 个已启用步骤**（已禁用的事件/步骤及被工具选择器排除的步骤不计入）。
-通过时输出 `configuration valid`（带 `--against` 时输出 `policy update scope valid; runtime activation is not checked`）并退出 `0`；失败退出 `1`（`--json` 报 `invalid_configuration`）。脚本应解析 `--json`，见 [CLI 自动化参考](../../../developer-guide/zh/aw/reference/cli.md)。
+校验通过时，命令退出码为 `0`。根据输出确认校验范围。
+
+- `configuration valid` 表示完整的离线校验通过。
+- `schema-only check passed` 表示短策略缺少默认部署绑定，仅通过 Schema 校验。AW 跳过了交叉引用和能力检查。启动前请指定 `--binding FILE`，要求 AW 加载绑定文件。
+- `policy update scope valid; runtime activation is not checked` 表示 `--against` 策略更新范围校验通过。
+
+校验失败时，命令退出码为 `1`。配置有误时，`--json` 报告 `invalid_configuration`。脚本用法见 [CLI 自动化参考](../../../developer-guide/zh/aw/reference/cli.md)。
 
 ### `aw config descriptor`
 

@@ -52,6 +52,8 @@ pub(crate) enum Outcome {
         changed: bool,
     },
     ConfigurationChecked {
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        schema_only: bool,
         policy_update_scope: bool,
         config_revision: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -288,6 +290,9 @@ fn human_with(outcome: &Outcome, options: &Options) -> std::io::Result<()> {
         }
         Outcome::ConfigurationEdited { changed: true } => "Updated configuration".into(),
         Outcome::ConfigurationEdited { changed: false } => "Configuration unchanged".into(),
+        Outcome::ConfigurationChecked {
+            schema_only: true, ..
+        } => "schema-only check passed (missing deployment binding). Cross-references and capabilities were not checked.".into(),
         Outcome::ConfigurationChecked {
             policy_update_scope: false,
             ..

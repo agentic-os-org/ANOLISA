@@ -108,6 +108,7 @@ fn short_policy_runs_through_init_validate_show_and_descriptor() {
     let binding = root.path().join("aw.deployment.json");
     let checked = validate(&config);
     let result = &checked["result"];
+    assert!(result.get("schema_only").is_none());
     assert_eq!(
         result["policy_source_sha256"],
         "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
@@ -214,7 +215,18 @@ fn unbound_short_policy_validates_only_the_user_document() {
         include_bytes!("../../../tests/fixtures/aw.v1alpha2.yaml"),
     )
     .unwrap();
+    let output = run(&[
+        text("config"),
+        text("validate"),
+        text("--config"),
+        config.display().to_string(),
+    ]);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "schema-only check passed (missing deployment binding). Cross-references and capabilities were not checked.\n"
+    );
     let checked = validate(&config);
+    assert_eq!(checked["result"]["schema_only"], true);
     assert_eq!(
         checked["result"]["config_revision"],
         "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
@@ -225,6 +237,21 @@ fn unbound_short_policy_validates_only_the_user_document() {
     );
     assert!(checked["result"].get("policy_mapping_sha256").is_none());
     assert!(checked["result"].get("provider_versions").is_none());
+}
+
+#[test]
+fn broken_binding_link_fails_validation() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("aw.yaml");
+    fs::write(&config, "apiVersion: aw/v1alpha2\nproviders: {}\n").unwrap();
+    std::os::unix::fs::symlink("missing.json", config.with_extension("deployment.json")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_aw"))
+        .args(["config", "validate", "--config"])
+        .arg(config)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires deployment binding"));
 }
 
 #[test]

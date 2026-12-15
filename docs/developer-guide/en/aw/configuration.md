@@ -12,7 +12,8 @@ For starter recipes, begin with the [user guide](../../../user-guide/en/aw/index
 | **`aw/v1alpha2` short policy** | `aw.yaml` + sibling `aw.deployment.json` | Standard capability intent (`enforce` / `best_effort`) and custom `hooks` without repeating paths | `aw.yaml`: [configuration-v1alpha2.schema.json](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/configuration-v1alpha2.schema.json) · `aw.deployment.json`: [deployment-v1alpha1.schema.json](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/deployment-v1alpha1.schema.json) |
 | **`aw/v1alpha1` full configuration** | Single `aw.yaml` (`kind: AWConfiguration`) | Full control over `spec.daemon`, `spec.agents`, `spec.providers`, and `spec.events` | [configuration-v1alpha1.schema.json](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/configuration-v1alpha1.schema.json) |
 
-`aw config validate` checks schema, cross-references, and capability combinations offline without installed frameworks.
+For a full configuration or a short policy with a deployment binding, `aw config validate` checks the schema, cross-references, and capability combinations offline. You can run these checks without installed frameworks.
+If the default binding is absent and you omit both `--binding` and `--against`, AW checks only the short policy schema. Before launch, specify `--binding FILE` to require expansion. Validation fails if the specified file is missing or the binding is a broken symbolic link.
 `aw run` checks installed entrypoints and registration contracts; plugin and SDK bridges also verify readiness receipts (Qoder CLI uses native command Hooks without a startup receipt).
 
 ## Short capability policy (opt-in)
