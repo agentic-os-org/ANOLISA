@@ -1413,3 +1413,251 @@ impl asc_pap::ScopeDiscovery for Discovery {
         Ok(())
     }
 }
+
+struct TruncatedListAdministration {
+    policies: Vec<PreparedPolicy>,
+    scopes: Vec<PreparedScope>,
+    bindings: Vec<BindingView>,
+}
+
+impl TruncatedListAdministration {
+    fn slice<T: Clone>(records: &[T], limit: u32, offset: u32) -> ResourcePage<T> {
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(records.len());
+        let max_items = usize::try_from(limit).unwrap_or(usize::MAX).min(3);
+        let end = start.saturating_add(max_items).min(records.len());
+        ResourcePage {
+            items: records[start..end].to_vec(),
+            total: u64::try_from(records.len()).unwrap(),
+        }
+    }
+}
+
+impl PolicyAdministration for TruncatedListAdministration {
+    fn create_policy(
+        &self,
+        _: &Principal,
+        _: &str,
+        _: &PolicySource,
+    ) -> Result<PreparedPolicy, PolicyAdministrationError> {
+        Err(PolicyAdministrationError::Forbidden)
+    }
+
+    fn update_policy(
+        &self,
+        _: &Principal,
+        _: &ResourceId,
+        _: &str,
+        _: &PolicySource,
+    ) -> Result<PreparedPolicy, PolicyAdministrationError> {
+        Err(PolicyAdministrationError::Forbidden)
+    }
+
+    fn get_policy(
+        &self,
+        _: &Principal,
+        _: &ResourceId,
+        _: Revision,
+    ) -> Result<PolicyDetails, PolicyAdministrationError> {
+        Err(PolicyAdministrationError::Forbidden)
+    }
+
+    fn list_policies(
+        &self,
+        _: &Principal,
+        limit: u32,
+        offset: u32,
+    ) -> Result<ResourcePage<PreparedPolicy>, PolicyAdministrationError> {
+        Ok(Self::slice(&self.policies, limit, offset))
+    }
+
+    fn delete_policy_revision(
+        &self,
+        _: &Principal,
+        _: &ResourceId,
+        _: Revision,
+    ) -> Result<PreparedPolicy, PolicyAdministrationError> {
+        Err(PolicyAdministrationError::Forbidden)
+    }
+
+    fn get_scope(
+        &self,
+        _: &Principal,
+        _: &ResourceId,
+    ) -> Result<PreparedScope, PolicyAdministrationError> {
+        Err(PolicyAdministrationError::Forbidden)
+    }
+
+    fn list_scopes(
+        &self,
+        _: &Principal,
+        limit: u32,
+        offset: u32,
+    ) -> Result<ResourcePage<PreparedScope>, PolicyAdministrationError> {
+        Ok(Self::slice(&self.scopes, limit, offset))
+    }
+
+    fn get_binding(
+        &self,
+        _: &Principal,
+        _: &ResourceId,
+    ) -> Result<BindingView, PolicyAdministrationError> {
+        Err(PolicyAdministrationError::Forbidden)
+    }
+
+    fn list_bindings(
+        &self,
+        _: &Principal,
+        limit: u32,
+        offset: u32,
+    ) -> Result<ResourcePage<BindingView>, PolicyAdministrationError> {
+        Ok(Self::slice(&self.bindings, limit, offset))
+    }
+}
+
+#[tokio::test]
+async fn pap_list_endpoints_emit_next_offset_when_byte_truncated_and_omit_when_exhausted() {
+    let seed = RecordingAdministration::new();
+    let policies = (0..5)
+        .map(|index| {
+            let mut item = seed.policy();
+            item.policy_id = ResourceId::new(format!("policy-{index}")).unwrap();
+            item
+        })
+        .collect::<Vec<_>>();
+    let scopes = (0..5)
+        .map(|index| {
+            let mut item = seed.scope();
+            item.scope_id = ResourceId::new(format!("scope-{index}")).unwrap();
+            item
+        })
+        .collect::<Vec<_>>();
+    let bindings = (0..5)
+        .map(|index| {
+            let mut item = seed.binding.clone();
+            item.spec.binding_id = ResourceId::new(format!("binding-{index}")).unwrap();
+            item
+        })
+        .collect::<Vec<_>>();
+
+    let daemon = RunningPapDaemon::start_with_application(
+        PrincipalRole::PolicyAdministrator,
+        4 * 1024 * 1024,
+        TruncatedListAdministration {
+            policies,
+            scopes,
+            bindings,
+        },
+    )
+    .await;
+
+    for method in [
+        "policy.templates.list",
+        "policy.scopes.list",
+        "policy.bindings.list",
+    ] {
+        let first = support::request_json(
+            &daemon.socket_path,
+            &json!({"method": method, "params": {"limit": 100, "offset": 0}}),
+        )
+        .await;
+        assert_eq!(
+            first["result"]["items"].as_array().map(Vec::len),
+            Some(3),
+            "{method} first page should be truncated to 3 items"
+        );
+        assert_eq!(first["result"]["total"], json!(5));
+        assert_eq!(
+            first["result"]["nextOffset"],
+            json!(3),
+            "{method} truncated page must expose nextOffset=3"
+        );
+
+        let next = first["result"]["nextOffset"].as_u64().unwrap();
+        let second = support::request_json(
+            &daemon.socket_path,
+            &json!({"method": method, "params": {"limit": 100, "offset": next}}),
+        )
+        .await;
+        assert_eq!(
+            second["result"]["items"].as_array().map(Vec::len),
+            Some(2),
+            "{method} follow-up page should return remaining 2 items"
+        );
+        assert_eq!(second["result"]["total"], json!(5));
+        assert!(
+            second["result"].get("nextOffset").is_none(),
+            "{method} exhausted page must omit nextOffset"
+        );
+    }
+
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn real_sqlite_byte_budget_pagination_drains_all_policies_via_next_offset() {
+    use asc_pap::PapRepository as _;
+
+    let repo = Arc::new(SqlitePolicyRepository::temporary().unwrap());
+    let mut base = RecordingAdministration::new().policy();
+    base.credential_bindings.clear();
+    base.template = file_policy(
+        (0..200)
+            .map(|index| format!("/{index}{}", "x".repeat(3000)))
+            .collect(),
+    );
+
+    let mut expected_ids = Vec::new();
+    for index in 0..7 {
+        base.policy_id = ResourceId::new(format!("large-policy-{index}")).unwrap();
+        let stored = repo.put_policy(&base).unwrap();
+        expected_ids.push(stored.policy_id.as_str().to_owned());
+    }
+    expected_ids.sort();
+
+    let daemon = RunningPapDaemon::start_with_repository(
+        PrincipalRole::PolicyAdministrator,
+        4 * 1024 * 1024,
+        repo,
+    )
+    .await;
+
+    let mut collected_ids = Vec::new();
+    let mut offset = 0_u64;
+    let mut pages = 0_usize;
+    loop {
+        let response = support::request_json(
+            &daemon.socket_path,
+            &json!({"method": "policy.templates.list", "params": {"limit": 100, "offset": offset}}),
+        )
+        .await;
+        let result = &response["result"];
+        assert_eq!(result["total"], json!(7));
+        let items = result["items"].as_array().unwrap();
+        assert!(!items.is_empty(), "SQLite page must advance");
+        if pages == 0 {
+            assert!(
+                items.len() < 7,
+                "first page must hit the 3 MiB byte budget instead of returning all 7 policies"
+            );
+        }
+        for item in items {
+            collected_ids.push(item["policyId"].as_str().unwrap().to_owned());
+        }
+        pages += 1;
+        match result.get("nextOffset") {
+            Some(next) => {
+                offset = next.as_u64().unwrap();
+            }
+            None => break,
+        }
+    }
+
+    assert!(
+        pages > 1,
+        "should require multiple pages under 3 MiB budget"
+    );
+    assert_eq!(collected_ids, expected_ids);
+    daemon.stop().await;
+}

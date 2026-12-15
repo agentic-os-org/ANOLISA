@@ -676,3 +676,25 @@ class TestMainMonkeypatch:
         assert output["decision"] == "block"
         # confidence line not appended due to ValueError
         assert "置信度" not in output["reason"]
+
+    @pytest.mark.parametrize(
+        "verdict",
+        ["", "allow", "unknown", "skipped", "DENY"],
+        ids=["empty", "allow", "unknown", "skipped", "uppercase-deny"],
+    )
+    def test_unknown_string_verdict_fails_open_in_deny_mode(
+        self, monkeypatch, capsys, verdict
+    ):
+        """Unknown or empty string verdicts must fail open in deny mode."""
+
+        def fake_run(args, **kwargs):
+            return subprocess.CompletedProcess(
+                args=args,
+                returncode=0,
+                stdout=json.dumps({"verdict": verdict}),
+                stderr="",
+            )
+
+        monkeypatch.setattr(prompt_scanner_hook.subprocess, "run", fake_run)
+        output = self._run_main(monkeypatch, capsys, {"prompt": "hello"}, mode="deny")
+        assert output == {}

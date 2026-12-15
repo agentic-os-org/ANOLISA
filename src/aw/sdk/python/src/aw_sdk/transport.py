@@ -44,11 +44,13 @@ def register_sdk_command(instance: "Instance") -> dict:
         "action": "register_sdk",
         "sdk_version": SDK,
         "availability": instance.availability,
+        **({"scope_reload": True} if instance.reloadable else {}),
         "key": {"request_id": str(uuid4()), "owner": {"pid": os.getpid(), "start_ticks": ticks}},
         "target": instance.target,
         "capabilities": instance.capabilities,
         "cwd": instance.cwd,
         "environment": instance.environment,
+        **({"profile_digests": instance.profile_digests} if instance.profile_digests else {}),
         **({"callback_windows": instance.callback_windows} if instance.callback_windows else {}),
         **({"config": instance.config} if instance.config is not None else {}),
     }

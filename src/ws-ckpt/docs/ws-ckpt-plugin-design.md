@@ -252,6 +252,12 @@ plugins:
 
 - 已执行提供 plugin 注册安装脚本(Hermes / OpenClaw)
 - 安装 OpenClaw 插件需要 OpenClaw >= 2026.4.24
+  - OpenClaw `[2026.8.1, 2026.9.4)` 不支持 ws-ckpt 接管宿主已登记的活动工作区。
+    插件注册时，`ensureWorkspace` 可能通过 `ws-ckpt init` 将默认目录
+    `~/.openclaw/workspace` 替换为符号链接，使实际路径与宿主记录的别名目标不一致。
+    显式指定同一目录也会触发此检查，该版本区间的 Doctor 无法修复冲突。
+  - 安装前请升级到 OpenClaw 2026.9.4 或更高版本，或将 `workspace` 设为宿主从未登记过的独立目录。
+    其他受支持版本沿用默认工作区初始化流程，启用 `autoCheckpoint` 后由 `agent_end` 创建回合结束快照。
 - ws-ckpt CLI 已安装
 - ws-ckpt daemon 在线(`ws-ckpt status` 返回 0)
 - 启动 Agent 时 cwd 在工作区**外**——否则 CWD 守卫会自动禁用 `autoCheckpoint`,用户需手工 cd 出来再重启

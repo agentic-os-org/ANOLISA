@@ -13,9 +13,14 @@ pub mod service_paths;
 mod http_hosts;
 pub use http_hosts::{direct_model_transport, plaintext_http_hosts};
 
+mod expand;
 mod parsing;
 mod policy_update;
+mod short;
 mod validation;
+
+pub use expand::{AdapterPolicy, Deployment, ExpandedPolicy, ShellTool, DEPLOYMENT_SCHEMA};
+pub use short::{ShortPolicy, SHORT_SCHEMA};
 
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -60,6 +65,9 @@ pub enum Error {
     /// The schema bundled with this build could not be compiled.
     #[error("invalid bundled AW configuration schema")]
     InvalidSchema,
+    /// A validated JSON-compatible document could not be serialized.
+    #[error("AW configuration serialization failed: {0}")]
+    Serialization(#[from] serde_json::Error),
     /// A field violates the public shape; both locations are JSON Pointers.
     #[error("AW configuration field {path}: {reason} ({constraint})")]
     Shape {
@@ -77,6 +85,14 @@ pub enum Error {
         path: String,
         /// Failed constraint without configuration values.
         reason: &'static str,
+    },
+    /// A deployment binding cannot satisfy the requested short policy.
+    #[error("AW policy deployment field {path}: {reason}")]
+    Deployment {
+        /// Location in the deployment or its embedded configuration.
+        path: String,
+        /// Failed binding constraint without configuration values.
+        reason: String,
     },
 }
 

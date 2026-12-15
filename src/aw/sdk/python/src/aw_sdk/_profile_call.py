@@ -215,7 +215,7 @@ class Invocation:
                 hook.get("on_error") == "withhold_result" for hook in after
             )
             self.strict_after = self.withhold_on_error or any(
-                hook.get("replace_result") for hook in after
+                hook.get("replace_result") and hook.get("assurance") != "best_effort" for hook in after
             )
         mapped_id = self._field("call_id", optional=True)
         self.call_id = (

@@ -98,10 +98,20 @@ def register(ctx: Any) -> None:
     if Path.cwd().resolve() != Path(launch["cwd"]):
         raise ValueError("AW Hermes launch working directory changed")
 
+    before_hooks = [hook for hook in launch["hooks"] if hook["event"] == "tool.before"]
+
+    def route(name):
+        runtime = getattr(session, "reload_runtime", None)
+        return aw_result.before_action(before_hooks, name, runtime.before_plan if runtime else None)
+
+    session.guards_before = lambda name: route(name) == "block"
     callbacks = []
     seen = set()
     for hook in launch["hooks"]:
         event = hook.get("event")
+        if event == "compact.before":
+            # The Gateway prime receipt covers its private summary dispatch.
+            continue
         step = hook.get("step")
         action = hook.get("on_error")
         timeout = hook.get("timeout")
@@ -139,6 +149,8 @@ def register(ctx: Any) -> None:
                 spec, lambda response, result: _record_input(response, result, session)
             ) if launch.get("reloadable")
                         else session.skills.callback(callback, hook))
+        if event == "tool.before":
+            callback = _before_callback(callback, route, session, spec)
         callbacks.append((native_event, callback))
 
     # Hermes owns callback order, tool concurrency, timeout handling and the
@@ -149,7 +161,8 @@ def register(ctx: Any) -> None:
 
         def final(ids, name, args, result, outcome):
             payload = aw_result.payload(launch["cwd"], ids, name, args, result, outcome)
-            return aw_result.evaluate(launch, launch["binding"], payload)
+            runtime = getattr(session, "reload_runtime", None)
+            return aw_result.evaluate(launch, launch["binding"], payload, runtime.result_plan if runtime else None)
 
         restores = aw_result.install(final)
 
@@ -182,6 +195,27 @@ def _lifecycle_callback(event: str, command: list[str], timeout: int) -> Any:
     return callback
 
 
+def _before_callback(invoke, route, session, spec):
+    def callback(**values):
+        action = route(values.get("tool_name"))
+        if action == "block":
+            return invoke(**values)
+        runtime = getattr(session, "reload_runtime", None)
+        empty = runtime is not None and runtime.before_plan is not None and not runtime.before_plan["groups"]
+        if action == "report":
+            try:
+                result = invoke(**values)
+                if result is None:
+                    return None
+            except Exception:
+                pass
+            aw_result.LOG.warning("AW Hermes tool observation unavailable")
+        if empty:
+            aw_result.close_empty(spec, values)
+        return None
+    return callback
+
+
 def _input_callback(spec: Any, session: Any) -> Any:
     def callback(**kwargs: Any) -> Any:
         from agent.shell_hooks import _evaluate_result, _serialize_payload, _spawn
@@ -193,6 +227,8 @@ def _input_callback(spec: Any, session: Any) -> Any:
 
 
 def _record_input(response: Any, result: Any, session: Any) -> None:
+    if response and response.get("stderr"):
+        aw_result.LOG.warning("AW Hermes pre-tool callback reported a diagnostic")
     if isinstance(result, dict) and result.get("action") == "modify":
         raw = json.loads(response["stdout"])
         if response["returncode"] == 0 and raw.get("aw_checked_input") is True:
@@ -213,13 +249,13 @@ def _replacement_callback(launch: dict[str, Any], hook: dict[str, Any]) -> Any:
                    "session_id": session_id, "tool_name": tool_name, "tool_input": args,
                    "extra": {**kwargs, "result": result}}
         try:
-            completed = subprocess.run(argv, input=json.dumps(payload).encode(),
+            completed = subprocess.run(argv, input=json.dumps(aw_result.project_input(payload, [hook])).encode(),
                 capture_output=True, timeout=hook["timeout"], check=False)
             if completed.returncode != 0:
                 raise ValueError("AW replacement unavailable")
-            return aw_result.replacement(json.loads(completed.stdout))
+            return aw_result.replacement(json.loads(completed.stdout), best_effort=hook.get("assurance") == "best_effort")
         except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
             print("AW Hermes result replacement failed", file=sys.stderr)
-            return aw_result.WITHHELD if aw_result.selects(hook, tool_name) else None
+            return aw_result.WITHHELD if aw_result.protects_result([hook], tool_name) else None
 
     return callback

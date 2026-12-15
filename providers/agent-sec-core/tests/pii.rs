@@ -1,6 +1,8 @@
 //! PII content transport, fail-closed parsing and tool policy effects.
 #![cfg(target_os = "linux")]
 
+#[path = "pii/openclaw.rs"]
+mod openclaw;
 #[path = "pii/ruleset.rs"]
 mod ruleset;
 #[path = "support/fixture.rs"]

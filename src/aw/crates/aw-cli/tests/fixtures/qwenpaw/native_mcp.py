@@ -2,6 +2,8 @@
 
 from native_resident_support import *
 
+from unittest.mock import AsyncMock
+
 import mcp.types as types
 from mcp.server.lowlevel import Server
 from mcp.shared.memory import create_connected_server_and_client_session
@@ -13,7 +15,7 @@ from aw_resident_test.aw_mcp import managed_mcp_tools
 
 class NativeMcpTests(NativeFixture):
     @asynccontextmanager
-    async def fixture(self, *, hooks=None, mutate=None, result=None, handler=None):
+    async def fixture(self, *, hooks=None, mutate=None, result=None, handler=None, managed=True, middleware=None):
         server = Server("fixture")
         calls = []
         descriptor = types.Tool(name="read.record", description="Read a synthetic record",
@@ -38,7 +40,7 @@ class NativeMcpTests(NativeFixture):
             client = MCPClient(name="fixture", is_stateful=True,
                                mcp_config=HttpMCPConfig(url="http://fixture.invalid/mcp"))
             client._session, client._is_connected = session, True
-            tools = await managed_mcp_tools(client)
+            tools = await managed_mcp_tools(client) if managed else await client.list_tools()
             tool = tools[0]
             toolkit = Toolkit(tools=tools)
             async def dispatch(tool_call):
@@ -46,13 +48,53 @@ class NativeMcpTests(NativeFixture):
                     mutate(tool_call, tool)
                 async for chunk in agent.toolkit.call_tool(tool_call, agent.state):
                     yield chunk
-            mw, agent, coordinator = self.setup_agent(dispatch, toolkit=toolkit, hooks=hooks)
+            mw, agent, coordinator = self.setup_agent(dispatch, toolkit=toolkit, hooks=hooks, middleware=middleware)
             native_call = ToolCallBlock(id="model-parent", name=tool.name, input='{"value":3}')
             try:
                 yield SimpleNamespace(calls=calls, descriptor=descriptor, envelope=envelope,
                     tool=tool, mw=mw, agent=agent, coordinator=coordinator, call=native_call)
             finally:
                 await coordinator.shutdown()
+
+    async def test_optional_policy_before_attach_keeps_managed_mcp_binding_required(self):
+        with patch.object(sys, "path", [str(ROOT / "sdk/python/src"), *sys.path]):
+            from aw_resident_test.after_resident import DeferredResident
+            from aw_resident_test.deferred import DeferredPlugin
+
+        cases = [
+            (False, False, "tool.after", "best_effort"), (True, False, "tool.after", "best_effort"),
+            (False, True, "tool.after", "best_effort"), (True, True, "tool.after", "best_effort"),
+            (False, True, "tool.before", "enforce"), (False, True, "tool.after", "enforce"),
+        ]
+        for managed, activation_failure, event, assurance in cases:
+            with self.subTest(managed=managed, activation_failure=activation_failure, event=event, assurance=assurance):
+                availability = "required" if assurance == "enforce" else "native_fallback"
+                plugin = DeferredPlugin(endpoint="/unused", availability=availability,
+                                        tool_policy={event: {assurance: ["*"]}})
+                mw = DeferredResident({"hooks": [], "deferred_plugin": plugin}, PLUGIN.AwToolMiddleware, None)
+                if activation_failure:
+                    hook = {"event": event, "step": "check", "assurance": assurance, "budget_ms": 1000,
+                            "on_error": "block" if event == "tool.before" else "report",
+                            "replace_result": event == "tool.after"}
+                    task = SimpleNamespace(routes={"hooks": [hook], "policy_revision": "fixture"},
+                                           binding={"instance_id": "fixture"}, call=AsyncMock(side_effect=OSError()),
+                                           close_attachment=AsyncMock())
+                    plugin.instance.state = "ready"
+                    plugin.instance.task = AsyncMock(return_value=task)
+                async with self.fixture(managed=managed, middleware=mw) as f:
+                    result = (await self.request(mw, f.agent, [f.call]))[-1]
+                    if activation_failure:
+                        self.assertEqual(task.call.await_args.args[0]["method"], "enable_invocations")
+                        task.call.assert_awaited_once()
+                    if managed or event == "tool.before":
+                        self.assertEqual(result.state, ToolResultState.DENIED)
+                        self.assertEqual(f.calls, [])
+                    else:
+                        self.assertEqual(f.calls, [("read.record", {"value": 3})])
+                        if assurance == "enforce":
+                            self.assertIn("withheld", result.content[0].text)
+                        else:
+                            self.assertEqual(result.content[0].text, "native")
 
     async def test_actual_client_preserves_schema_annotations_and_complete_error(self):
         hooks = [{"event": event, "step": event, "on_error": "report", "budget_ms": 1000}

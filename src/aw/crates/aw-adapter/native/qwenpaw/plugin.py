@@ -55,6 +55,12 @@ def enforces_tool(hook, name):
     return active_step(hook) and selects_tool(hook, name)
 
 
+def holds_output(hook, *, streaming):
+    if hook.get("assurance") == "best_effort":
+        return streaming and hook.get("replace_result", False)
+    return hook.get("replace_result", False) or hook["on_error"] == "withhold_result"
+
+
 def tool_event(hooks, event, name):
     """Keep the full callback order when any active or shadow step opens the event."""
     ordered = [h for h in hooks if h["event"] == event]
@@ -72,7 +78,7 @@ def validate_hooks(config: dict[str, Any]) -> None:
     for hook in config["hooks"]:
         if not isinstance(hook, dict):
             raise ValueError("AW Hook route must be an object")
-        if hook.get("event") not in {"session.start", "input.submit", "tool.before", "tool.after", "turn.stop"}:
+        if hook.get("event") not in {"session.start", "input.submit", "tool.before", "tool.after", "turn.stop", "compact.before"}:
             raise ValueError("Unsupported AW native event")
         if not isinstance(hook.get("step"), str) or not hook["step"]:
             raise ValueError("AW step must be a nonempty string")
@@ -223,7 +229,7 @@ class AwToolMiddleware(MiddlewareBase):
                 return None
             if self.hook["event"] == "tool.after" and self.hook["on_error"] == "withhold_result":
                 raise CallbackFailure("strict_posttool_failed") from error
-            if self.hook.get("replace_result"):
+            if self.hook.get("replace_result") and self.hook.get("assurance") != "best_effort":
                 # An unconfirmed callback cannot authorize publication of the original.
                 raise CallbackFailure("unconfirmed_result_replacement") from error
             if self.hook["event"] == "tool.before" and self.hook["on_error"] == "block":

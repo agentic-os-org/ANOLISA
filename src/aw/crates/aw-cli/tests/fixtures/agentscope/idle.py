@@ -55,9 +55,14 @@ def main():
         def status():
             return json.loads(checked([aw, "service", "status", "--config", config], env=env).stdout)["result"]
 
+        def worker_instance(snapshot):
+            # Active replies add child Scopes in no guaranteed order.
+            (instance,) = [row for row in snapshot["instances"] if row["parent_instance_id"] is None]
+            return instance
+
         def update(value, busy=False):
             save(candidate, value)
-            command = ([aw, "update", "--instance", status()["instances"][0]["instance_id"]]
+            command = ([aw, "update", "--instance", worker_instance(status())["instance_id"]]
                        if args.native_start else [aw, "update", "--agent", "sdk"])
             completed = subprocess.run([*command, "--config", config, "--policy", candidate],
                                        env=env, capture_output=True, text=True, timeout=15)
@@ -74,7 +79,7 @@ def main():
             result = root / f"result-{index}.json"
             await_condition(result.exists, 30, "reply result")
             value = json.loads(result.read_text())
-            await_condition(lambda: status()["instances"][0]["requests"] == 0, 10, "reply drain")
+            await_condition(lambda: worker_instance(status())["requests"] == 0, 10, "reply drain")
             return value
 
         def executed():
@@ -91,7 +96,7 @@ def main():
                 worker = processes.start("worker", [aw, "run", "--config", config, "--agent", "sdk"])
             await_condition(lambda: (root / "worker-ready").exists() or processes.exited(worker), 30, "factory ready")
             assert not processes.exited(worker)
-            identity = status()["instances"][0]["process"]
+            identity = worker_instance(status())["process"]
             start(0)
             assert finish(0)["outcome"] == "ok" and executed() == 1
             update(blocked)
@@ -117,8 +122,9 @@ def main():
             start(6, text="risk")
             assert finish(6)["outcome"] == "ok" and executed() == 5
             final = status()
-            assert final["instances"][0]["process"] == identity
-            assert final["events"] == final["instances"][0]["requests"] == final["instances"][0]["tools"] == 0
+            instance = worker_instance(final)
+            assert instance["process"] == identity
+            assert final["events"] == instance["requests"] == instance["tools"] == 0
             (root / "stop-worker").touch()
             await_condition(lambda: processes.exited(worker), 15, "worker exit")
             assert status()["bindings"] == 0

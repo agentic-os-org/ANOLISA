@@ -4,6 +4,7 @@ use asc_action_runtime::AuditProjector;
 use asc_action_types::{ActionOutcome, AuditProjection, Failure};
 use serde_json::{Map, Value, json};
 
+use crate::aliyun;
 use crate::scanner::digest;
 use crate::{PiiScanReport, PiiScanRequest};
 
@@ -45,7 +46,7 @@ impl AuditProjector for PiiAuditProjector {
                     "confidence": finding.confidence,
                     "evidence_redacted": finding.evidence_redacted,
                     "span": finding.span,
-                    "metadata": safe_metadata(&finding.metadata),
+                    "metadata": safe_metadata(&finding.pii_type, &finding.metadata),
                 })
             })
             .collect();
@@ -88,7 +89,10 @@ fn request_fields(request: &PiiScanRequest) -> Map<String, Value> {
     fields
 }
 
-fn safe_metadata(metadata: &std::collections::BTreeMap<String, Value>) -> Map<String, Value> {
+fn safe_metadata(
+    finding_type: &str,
+    metadata: &std::collections::BTreeMap<String, Value>,
+) -> Map<String, Value> {
     let mut safe = Map::new();
     for (key, allowed) in [
         ("detector", &["regex", "custom_rule"][..]),
@@ -118,6 +122,13 @@ fn safe_metadata(metadata: &std::collections::BTreeMap<String, Value>) -> Map<St
     }
     if let Some(value) = metadata.get("evidence_omitted").and_then(Value::as_bool) {
         safe.insert("evidence_omitted".to_owned(), json!(value));
+    }
+    if metadata.get("provider").and_then(Value::as_str) == Some(aliyun::PROVIDER)
+        && let Some(kind) = metadata.get("credential_kind").and_then(Value::as_str)
+        && aliyun::known_audit_pair(finding_type, kind)
+    {
+        safe.insert("provider".into(), json!(aliyun::PROVIDER));
+        safe.insert("credential_kind".into(), json!(kind));
     }
     // The original spelling of a matched secret field is input-derived. It is
     // useful in the client result, but unnecessary for durable audit decisions.

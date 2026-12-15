@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { resolveSkill, bindSkillQuery, noteSkillRead } from "./skills.mjs";
+import { enforcesTool } from "./tool-hooks.mjs";
 import { invoke, callbackTimeoutMs, verifyHookEnvironment } from "./callback.mjs";
 import { randomUUID } from "node:crypto";
 import { Reload } from "./reload.mjs";
@@ -87,30 +88,40 @@ function compose(config, options) {
   daemonOwner(options.daemon, config);
   if (!config.resident && resolve(options.cwd ?? process.cwd()) !== config.cwd)
     throw new Error("Qoder Query cwd differs from the AW binding");
+  const aliases = {Bash: "bash", Read: "file_read", Write: "file_write", Edit: "file_write"};
+  const checked = name => !native && config.hooks.some(hook =>
+    hook.event === "tool.before" && hook.assurance !== "best_effort" &&
+    enforcesTool(hook, name, "qoder-sdk", aliases[name] ?? name));
   const hooks = Object.fromEntries(Object.entries(options.hooks ?? {}).map(([event, groups]) =>
     [event, groups.map((group) => ({ ...group, hooks: group.hooks.map((callback) =>
       async (payload, id, context) => {
         if (finalEnforcing) await final.wait(event, id);
-        const result = await callback(copy(payload), id, context);
+        const guarded = event === "PreToolUse" && checked(payload.tool_name);
+        const result = await callback(guarded || finalEnforcing ? copy(payload) : payload, id, context);
         if (finalEnforcing && (result?.systemMessage || result?.hookSpecificOutput?.additionalContext))
           throw new Error("AW Qoder final gate does not cover Hook context injection");
-        if (!native && event === "PreToolUse" && result?.hookSpecificOutput?.updatedInput !== undefined)
+        if (guarded && result?.hookSpecificOutput?.updatedInput !== undefined)
           return deny("Tool argument rewriting is unsupported with AW");
         return result;
       }) }))]));
   for (const [event, nativeEvents] of [
+    ["compact.before", ["PreCompact"]],
     ["session.start", ["SessionStart"]],
     ["session.end", ["SessionEnd"]],
     ["input.submit", ["UserPromptSubmit"]],
     ["tool.before", ["PreToolUse"]], ["tool.after", ["PostToolUse", "PostToolUseFailure"]],
   ]) {
-    const sessionEvent = event === "session.start" || event === "session.end";
+    const sessionEvent = event === "compact.before" || event === "session.start" || event === "session.end";
     if (final && (event === "input.submit" || sessionEvent)) continue;
     const routes = config.hooks.filter((hook) => hook.event === event);
     if (!routes.length && !(native && event === "tool.before") && !finalEnforcing &&
         !(final && event === "tool.after")) continue;
     const body = async (input, id, { signal }) => {
-      const payload = copy(input);
+      const payload = event === "compact.before" ? {
+        hook_event_name: input.hook_event_name, session_id: input.session_id, cwd: input.cwd,
+        compaction: { id: randomUUID(), trigger: input.trigger === "manual" ? "manual"
+          : input.trigger === "auto" ? "automatic" : "unknown" },
+      } : copy(input);
       if (event === "session.start" && payload.source === "compact") return {};
       if (final && !final.record(payload) && finalEnforcing) return deny("AW final gate does not cover this tool path");
       noteSkillRead(payload, config.skillState.query);
@@ -145,8 +156,9 @@ function compose(config, options) {
         timeout: routes.reduce((ms, hook) => ms + callbackTimeoutMs(hook), 1000) / 1000 });
   }
   const canUseTool = options.canUseTool && (async (name, input, context) => {
-    const result = await options.canUseTool(name, copy(input), context);
-    if (!native && result?.updatedInput !== undefined && !isDeepStrictEqual(result.updatedInput, input))
+    const guarded = checked(name);
+    const result = await options.canUseTool(name, guarded ? copy(input) : input, context);
+    if (guarded && result?.updatedInput !== undefined && !isDeepStrictEqual(result.updatedInput, input))
       return { behavior: "deny", message: "Tool argument rewriting is unsupported with AW" };
     return result;
   });

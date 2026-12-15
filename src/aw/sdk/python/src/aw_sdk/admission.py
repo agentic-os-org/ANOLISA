@@ -25,6 +25,16 @@ def report_attachment_fault(instance: Instance, error: BaseException) -> None:
     logging.getLogger(__name__).warning("AW attachment degraded cause=%s", code)
 
 
+def startup_tool_hooks(policy: dict) -> list[dict]:
+    """Local failure actions for a task whose Service routes are unavailable."""
+    return [
+        {"event": event, "step": mode, "step_tools": tools, "assurance": mode,
+         "on_error": ("block" if event == "tool.before" else "withhold_result")
+                     if mode == "enforce" else "report"}
+        for event, modes in policy.items() for mode, tools in modes.items()
+    ]
+
+
 class Admission:
     """Sources call prepare before protected input or the first native tool."""
 

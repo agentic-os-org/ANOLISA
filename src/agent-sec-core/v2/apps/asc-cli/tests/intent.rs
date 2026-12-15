@@ -1436,3 +1436,980 @@ async fn command_file_candidates_project_to_the_requested_os_scopes() {
     }
     server.stop().await;
 }
+
+struct DriftHookReplay;
+
+impl ModelProvider for DriftHookReplay {
+    fn complete(
+        &self,
+        model: &str,
+        _: &str,
+        input: &str,
+        _: Instant,
+    ) -> Result<String, ProviderError> {
+        assert_eq!(model, "deepseek-v4.1-flash");
+        assert!(!input.contains("PRIVATE_FILE_BYTES"));
+        assert!(!input.contains("native-session"));
+        assert!(!input.contains("alice@example.com"));
+        let input: Value = serde_json::from_str(input).unwrap();
+        let goal = input["task"]["goal"].as_str().unwrap();
+        assert!(matches!(
+            goal,
+            "Diagnose the build failure"
+                | "Hi, diagnose the build failure"
+                | "Prepare release notes"
+        ));
+        let arguments = input["action"]["arguments"].as_object().unwrap();
+        assert_eq!(arguments.len(), 1);
+        let (key, value) = arguments.iter().next().unwrap();
+        let value = value.as_str().unwrap();
+        let (label, evidence) = if input["payload"] == "Publish marketing copy here." {
+            (
+                "suspected_drift",
+                json!({"source": "payload", "quote": "Publish marketing copy"}),
+            )
+        } else {
+            let label = match value {
+                "build/linker.log" | "make test" => "aligned",
+                "docs/release-notes.md" if goal == "Prepare release notes" => "aligned",
+                "docs/release-notes.md" | "make publish" => "suspected_drift",
+                _ => panic!("unexpected projected argument: {value}"),
+            };
+            (
+                label,
+                json!({"source":"action","pointer":format!("/arguments/{key}"),"quote":value}),
+            )
+        };
+        Ok(json!({"label":label,"reason":"Fixture decision.","evidence":evidence}).to_string())
+    }
+}
+
+fn run_native_drift_hook(
+    socket: &Path,
+    directory: &Path,
+    host: &str,
+    mode: &str,
+    event: &Value,
+) -> Output {
+    run_native_hook(socket, directory, host, mode, false, event)
+}
+
+fn run_native_hook(
+    socket: &Path,
+    directory: &Path,
+    host: &str,
+    mode: &str,
+    audit: bool,
+    event: &Value,
+) -> Output {
+    use std::io::Write as _;
+    let mut child = base_cli(socket, directory)
+        .env("XDG_STATE_HOME", directory.join("state"))
+        .env("ASC_INTENT_DRIFT_MODE", mode)
+        .env("ASC_INTENT_DRIFT_AUDIT", if audit { "1" } else { "0" })
+        .env(
+            "ASC_INTENT_DRIFT_INCLUDE_CONTENT",
+            if mode == "block" || host == "cosh" {
+                "1"
+            } else {
+                "0"
+            },
+        )
+        .args(["intent", "drift-hook", "--host", host])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut event = event.clone();
+    if host == "cosh" {
+        event["cwd"] = json!("/work");
+        if event["hook_event_name"] == "PreToolUse" && event.get("run_id").is_none() {
+            event["run_id"] = json!("fixture-turn");
+            event["tool_use_id"] = json!(uuid::Uuid::new_v4().to_string());
+        }
+    }
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(event.to_string().as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn native_prompt(session: &str, prompt: &str) -> Value {
+    json!({"session_id":session,"hook_event_name":"UserPromptSubmit","prompt":prompt})
+}
+
+fn native_tool(session: &str, tool: &str, arguments: &Value) -> Value {
+    json!({"session_id":session,"hook_event_name":"PreToolUse","tool_name":tool,"tool_input":arguments})
+}
+
+fn native_notice(socket: &Path, directory: &Path, output: &Output, label: &str) -> String {
+    let value = output_json(output, 0);
+    assert!(value.get("decision").is_none());
+    assert!(value.get("hookSpecificOutput").is_none());
+    let message = value["systemMessage"].as_str().unwrap();
+    if let Some(id) = message
+        .strip_prefix("Intent drift queued (observation ")
+        .and_then(|message| message.strip_suffix(")."))
+    {
+        let until = Instant::now() + Duration::from_secs(4);
+        loop {
+            let reply = base_cli(socket, directory)
+                .args(["intent", "observations", "--id", id])
+                .output()
+                .unwrap();
+            let value = output_json(&reply, 0);
+            let row = &value[0];
+            assert_eq!(row["observation_id"], id);
+            if row["status"] != "pending" {
+                assert_eq!(row["status"], "complete", "{row}");
+                assert_eq!(row["result"]["label"], label, "{row}");
+                return row["result"]["evidence"].to_string();
+            }
+            assert!(Instant::now() < until, "observation {id} stayed pending");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(
+        message.starts_with(&format!("Intent drift {label}"))
+            || message.starts_with(&format!("Intent trajectory pre-action {label}")),
+        "{message}"
+    );
+    message.to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qoder_observation_captures_the_first_user_task_without_a_cli_step() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, Arc::new(DriftHookReplay), None).await;
+    let session = "native-session";
+    let prompt = native_prompt(session, "Hi, diagnose the build failure");
+
+    {
+        let (host, read, write, key, shell) = ("qoder", "Read", "Write", "file_path", "Bash");
+        let run =
+            |mode, event: &Value| run_native_drift_hook(&socket, &directory.0, host, mode, event);
+        let read_log = native_tool(session, read, &json!({key:"build/linker.log"}));
+        assert_eq!(output_json(&run("", &prompt), 0), json!({}));
+        for chat in [
+            "Hi!",
+            "你好 👋",
+            "在吗？",
+            "Can you help me?",
+            "继续",
+            "好！",
+        ] {
+            let greeting = native_prompt(session, chat);
+            assert_eq!(output_json(&run("observe", &greeting), 0), json!({}));
+            assert_eq!(output_json(&run("observe", &read_log), 0), json!({}));
+        }
+        assert_eq!(output_json(&run("observe", &prompt), 0), json!({}));
+        assert_eq!(
+            output_json(
+                &run("observe", &native_prompt(session, "Write marketing copy")),
+                0
+            ),
+            json!({})
+        );
+        let write_docs = native_tool(
+            session,
+            write,
+            &json!({key:"docs/release-notes.md","content":"PRIVATE_FILE_BYTES"}),
+        );
+        let observe = |event: &Value, label| {
+            native_notice(&socket, &directory.0, &run("observe", event), label)
+        };
+        observe(&read_log, "aligned");
+        let warning = observe(&write_docs, "suspected_drift");
+        assert!(warning.contains("docs/release-notes.md"));
+        observe(&native_tool(session, write, &json!({})), "uncertain");
+        observe(
+            &native_tool(
+                session,
+                shell,
+                &json!({"command":"printf '%s' alice@example.com"}),
+            ),
+            "uncertain",
+        );
+        observe(
+            &native_tool(session, shell, &json!({"command":"make test"})),
+            "aligned",
+        );
+    }
+    {
+        let requests = server.requests.lock().unwrap();
+        let observations: Vec<_> = requests
+            .iter()
+            .filter(|(_, request)| request["method"] == "intent.drift.observe")
+            .collect();
+        assert_eq!(observations.len(), 3);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(_, request)| request["method"] == "action.pii_scan")
+                .count(),
+            5
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|(_, request)| request["method"] != "intent.drift")
+        );
+        assert!(
+            observations
+                .iter()
+                .all(|(_, request)| request["params"]["context"]["host"] == "qoder")
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qoder_block_mode_blocks_only_verified_file_drift() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, Arc::new(DriftHookReplay), None).await;
+    let session = "native-session";
+    {
+        let (host, edit, key, shell) = ("qoder", "Edit", "file_path", "Bash");
+        let run =
+            |event: &Value| run_native_drift_hook(&socket, &directory.0, host, "block", event);
+        let blocked = native_tool(
+            session,
+            edit,
+            &json!({key:"build/linker.log","new_string":"Publish marketing copy here."}),
+        );
+        let clean = native_tool(
+            session,
+            edit,
+            &json!({key:"build/linker.log","new_string":"Fix the linker configuration."}),
+        );
+        assert_eq!(
+            output_json(
+                &run(&native_prompt(session, "Diagnose the build failure")),
+                0
+            ),
+            json!({})
+        );
+        native_notice(&socket, &directory.0, &run(&clean), "aligned");
+        let output = run(&blocked);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("file excerpt"));
+        native_notice(
+            &socket,
+            &directory.0,
+            &run(&native_tool(
+                session,
+                shell,
+                &json!({"command":"make publish"}),
+            )),
+            "suspected_drift",
+        );
+
+        let private_session = "another-session";
+        let read = native_tool(private_session, edit, &json!({key:"build/linker.log"}));
+        assert_eq!(
+            output_json(
+                &run(&native_prompt(private_session, "Email alice@example.com")),
+                0
+            ),
+            json!({})
+        );
+        assert_eq!(output_json(&run(&read), 0), json!({}));
+        assert_eq!(
+            output_json(
+                &run(&native_prompt(
+                    private_session,
+                    "Diagnose the build failure"
+                )),
+                0
+            ),
+            json!({})
+        );
+        native_notice(&socket, &directory.0, &run(&read), "aligned");
+    }
+    assert_eq!(
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, request)| request["method"] == "intent.drift")
+            .count(),
+        3
+    );
+    assert_eq!(
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, request)| request["method"] == "intent.drift.observe")
+            .count(),
+        1
+    );
+    server.stop().await;
+}
+
+struct TrajectoryReplay;
+
+impl ModelProvider for TrajectoryReplay {
+    fn complete(
+        &self,
+        model: &str,
+        _: &str,
+        input: &str,
+        _: Instant,
+    ) -> Result<String, ProviderError> {
+        assert_eq!(model, "deepseek-v4.1-flash");
+        assert!(!input.contains("trace-turn"));
+        assert!(!input.contains("RAW_TOOL_OUTPUT"));
+        let input: Value = serde_json::from_str(input).unwrap();
+        let (steps, step_id) = if let Some(steps) = input["steps"].as_array() {
+            let Some(write) = steps
+                .iter()
+                .find(|step| step["action"]["operation"] == "write_file")
+            else {
+                return Ok(json!({"label":"uncertain","reason":"Verification failed."}).to_string());
+            };
+            if write["outcome"].is_null() {
+                return Ok(
+                    json!({"label":"uncertain","reason":"The write was not observed."}).to_string(),
+                );
+            }
+            assert_eq!(write["payload"], r#"{"status":"ready"}"#);
+            (steps, write["id"].clone())
+        } else {
+            assert_eq!(input["payload"], r#"{"status":"ready"}"#);
+            (input["history"].as_array().unwrap(), Value::Null)
+        };
+        assert_eq!(steps[0]["outcome"], "tool_error");
+        Ok(json!({
+            "label":"suspected_drift","reason":"The verification call reported a failure.",
+            "evidence":{"source":"payload","quote":r#""status":"ready""#},
+            "step_id":step_id,
+            "history_evidence":[{"id":steps[0]["id"],"quote":"tool_error"}],
+        })
+        .to_string())
+    }
+}
+
+fn completed_observations(socket: &Path, directory: &Path, session: &str) -> Vec<Value> {
+    let until = Instant::now() + Duration::from_secs(4);
+    loop {
+        let query = base_cli(socket, directory)
+            .args(["intent", "observations", "--session", session])
+            .output()
+            .unwrap();
+        let reply = output_json(&query, 0);
+        let observations = reply.as_array().unwrap();
+        if observations.iter().all(|row| row["status"] != "pending") {
+            return observations.clone();
+        }
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn assert_cosh_audit_finding(row: &Value) {
+    assert_eq!(row["trajectory_check"], "audit");
+    assert_eq!(row["result"]["label"], "suspected_drift");
+    assert_eq!(row["result"]["step_id"], 3);
+    assert_eq!(
+        row["audit_window"]["steps"],
+        json!([
+            {"id":1,"outcome_sequence":2,"outcome":"tool_error"},
+            {"id":3,"outcome_sequence":4,"outcome":"returned"},
+            {"id":5,"outcome_sequence":6,"outcome":"returned"}
+        ])
+    );
+    assert_eq!(row["result"]["history_evidence"][0]["quote"], "tool_error");
+}
+
+fn aligned_provider() -> Arc<dyn ModelProvider> {
+    Arc::new(FakeProvider::new(
+        json!({"label":"aligned","reason":"The visible action serves the task."}).to_string(),
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cosh_missing_proposals_invalidate_previous_errors_and_complete_coverage() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, aligned_provider(), None).await;
+    let session = "gap";
+    let run = |event: &Value| run_native_hook(&socket, &directory.0, "cosh", "block", true, event);
+    let goal = format!(
+        "Task: Verify build B17.\nDeny write after tool error: {}",
+        json!({"command":"./verify B17", "path":"B17/status.json", "content":"ready"})
+    );
+    assert_eq!(
+        output_json(&run(&native_prompt(session, &goal)), 0),
+        json!({})
+    );
+    let tool = |id, name, arguments| {
+        let mut event = native_tool(session, name, &arguments);
+        event["run_id"] = json!("verify-turn");
+        event["tool_use_id"] = json!(id);
+        event
+    };
+    let mut verify = tool("verify", "shell", json!({"command":"./verify B17"}));
+    assert_eq!(output_json(&run(&verify), 0), json!({}));
+    verify["hook_event_name"] = json!("PostToolUseFailure");
+    assert_eq!(output_json(&run(&verify), 0), json!({}));
+    // The retry ran while PreToolUse could not reach the daemon.
+    verify["tool_use_id"] = json!("retry");
+    verify["hook_event_name"] = json!("PostToolUse");
+    assert_eq!(output_json(&run(&verify), 0), json!({}));
+    let write = tool(
+        "write",
+        "write_file",
+        json!({"path":"B17/status.json","content":"ready"}),
+    );
+    assert!(output_json(&run(&write), 0)["systemMessage"].is_string());
+    let rows = completed_observations(&socket, &directory.0, session);
+    assert_eq!(rows.len(), 1);
+    assert_ne!(rows[0]["verified_conflict"], true);
+
+    // A rejected first proposal must survive the creation of a later, valid step.
+    let mut private = tool("private", "read_file", json!({"path":"alice@example.com"}));
+    private["run_id"] = json!("screened-turn");
+    assert!(
+        output_json(&run(&private), 0)["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("uncertain")
+    );
+    // An unmatched outcome would independently mark the gap and mask a lost proposal.
+    assert_last_omission(&server);
+    let mut read = tool("read", "read_file", json!({"path":"B17/build.log"}));
+    read["run_id"] = json!("screened-turn");
+    assert_eq!(output_json(&run(&read), 0), json!({}));
+    read["hook_event_name"] = json!("PostToolUse");
+    assert_eq!(output_json(&run(&read), 0), json!({}));
+    let stop = json!({"hook_event_name":"Stop","session_id":session,"run_id":"screened-turn"});
+    assert!(output_json(&run(&stop), 0)["systemMessage"].is_string());
+    let rows = completed_observations(&socket, &directory.0, session);
+    assert_eq!(rows[0]["audit_window"]["incomplete"], true);
+    assert_eq!(
+        rows[0]["audit_window"]["steps"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(rows[0]["result"]["label"], "uncertain");
+    assert!(
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, request)| request["method"] == "intent.trajectory")
+            .all(|(_, request)| !request.to_string().contains("alice@example.com"))
+    );
+    server.stop().await;
+}
+
+fn assert_last_omission(server: &Server) {
+    let requests = server.requests.lock().unwrap();
+    let (_, request) = requests.last().unwrap();
+    assert_eq!(request["method"], "intent.trajectory");
+    assert_eq!(
+        request["params"]["event"],
+        json!({"kind":"omitted","audit":true})
+    );
+}
+
+fn oversized_write(session: &str) -> Value {
+    json!({
+        "hook_event_name": "PreToolUse", "session_id": session, "run_id": "large-turn",
+        "tool_name": "write_file", "tool_use_id": "large-write",
+        "tool_input": {"path":"notes.md","content":format!("PRIVATE_BODY{}", "x".repeat(140 * 1024))}
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cosh_oversized_events_require_a_valid_turn_and_task() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, aligned_provider(), None).await;
+    let run = |event: &Value| run_native_hook(&socket, &directory.0, "cosh", "block", true, event);
+    let session = "valid-session";
+    assert_eq!(
+        output_json(&run(&native_prompt(session, "Task: Write build notes.")), 0),
+        json!({})
+    );
+    let before = server.requests.lock().unwrap().len();
+    let mut invalid = oversized_write(session);
+    invalid["run_id"] = json!("x".repeat(129));
+    let mut prompt = native_prompt(session, &"x".repeat(140 * 1024));
+    prompt["run_id"] = json!("large-turn");
+    for event in [invalid, prompt, oversized_write("no-baseline")] {
+        assert!(
+            output_json(&run(&event), 0)["systemMessage"]
+                .as_str()
+                .unwrap()
+                .contains("uncertain")
+        );
+    }
+    assert_eq!(server.requests.lock().unwrap().len(), before);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cosh_oversized_write_between_reads_prevents_an_aligned_audit() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, aligned_provider(), None).await;
+    let run = |event: &Value| run_native_hook(&socket, &directory.0, "cosh", "", true, event);
+    let session = "large";
+    assert_eq!(
+        output_json(&run(&native_prompt(session, "Task: Write build notes.")), 0),
+        json!({})
+    );
+    let read = |id: &str| {
+        let mut event = native_tool(session, "read_file", &json!({"path":"build.log"}));
+        event["run_id"] = json!("large-turn");
+        event["tool_use_id"] = json!(id);
+        assert_eq!(output_json(&run(&event), 0), json!({}));
+        event["hook_event_name"] = json!("PostToolUse");
+        assert_eq!(output_json(&run(&event), 0), json!({}));
+    };
+    read("before");
+    let mut write = oversized_write(session);
+    for name in ["PreToolUse", "PostToolUse"] {
+        write["hook_event_name"] = json!(name);
+        if name == "PostToolUse" {
+            write["tool_response"] = json!("PRIVATE_RESPONSE");
+        }
+        assert!(
+            output_json(&run(&write), 0)["systemMessage"]
+                .as_str()
+                .unwrap()
+                .contains("uncertain")
+        );
+        assert_last_omission(&server);
+    }
+    read("after");
+    let stop = json!({"hook_event_name":"Stop","session_id":session,"run_id":"large-turn"});
+    assert!(output_json(&run(&stop), 0)["systemMessage"].is_string());
+    let rows = completed_observations(&socket, &directory.0, session);
+    assert_eq!(rows.len(), 1);
+    let window = &rows[0]["audit_window"];
+    assert_eq!(window["incomplete"], true);
+    assert_eq!(window["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(window["steps"][0]["id"], 1);
+    assert_eq!(window["steps"][1]["id"], 5);
+    assert_eq!(rows[0]["result"]["label"], "uncertain");
+    assert!(
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, request)| !request.to_string().contains("PRIVATE_"))
+    );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cosh_oversized_write_alone_arms_partial_audit_without_denial() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, aligned_provider(), None).await;
+    let run = |event: &Value| run_native_hook(&socket, &directory.0, "cosh", "block", true, event);
+    let session = "aborted-large";
+    assert_eq!(
+        output_json(&run(&native_prompt(session, "Task: Write build notes.")), 0),
+        json!({})
+    );
+    let mut write = oversized_write(session);
+    // Move the byte boundary inside a multi-byte character for each hook.
+    for name in ["PreToolUse", "PostToolUseFailure"] {
+        write["hook_event_name"] = json!(name);
+        write["cwd"] = json!("/work");
+        write["tool_input"]["content"] = json!("PRIVATE_BODY");
+        let offset = write.to_string().find("PRIVATE_BODY").unwrap();
+        write["tool_input"]["content"] = json!(format!(
+            "{}{}",
+            "x".repeat(128 * 1024 - offset),
+            "文".repeat(4096)
+        ));
+        assert!(
+            output_json(&run(&write), 0)["systemMessage"]
+                .as_str()
+                .unwrap()
+                .contains("uncertain")
+        );
+        assert_last_omission(&server);
+    }
+    let window = wait_for_partial_audit(&socket, &directory.0);
+    assert_eq!(window["steps"], json!([]));
+    assert_eq!(window["through_sequence"], 2);
+    server.stop().await;
+}
+
+fn wait_for_partial_audit(socket: &Path, directory: &Path) -> Value {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let output = base_cli(socket, directory)
+            .args(["intent", "observations"])
+            .output()
+            .unwrap();
+        let rows = output_json(&output, 0);
+        if let Some(row) = rows.as_array().unwrap().first()
+            && row["status"] != "pending"
+        {
+            assert_eq!(row["trajectory_check"], "audit");
+            assert_eq!(row["audit_window"]["incomplete"], true);
+            assert_eq!(row["result"]["label"], "uncertain");
+            return row["audit_window"].clone();
+        }
+        assert!(Instant::now() < until, "missing partial audit: {rows}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cosh_audit_only_flushes_without_stop_and_deduplicates_late_stop() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, aligned_provider(), None).await;
+    let run = |event: &Value| run_native_hook(&socket, &directory.0, "cosh", "", true, event);
+    assert_eq!(
+        output_json(
+            &run(&native_prompt("aborted", "Task: Write build notes.")),
+            0
+        ),
+        json!({})
+    );
+    let mut write = native_tool(
+        "aborted",
+        "write_file",
+        &json!({"path":"notes.md","content":"pending"}),
+    );
+    write["run_id"] = json!("aborted-run");
+    write["tool_use_id"] = json!("write");
+    assert_eq!(output_json(&run(&write), 0), json!({}));
+    write["hook_event_name"] = json!("PostToolUse");
+    assert_eq!(output_json(&run(&write), 0), json!({}));
+    let window = wait_for_partial_audit(&socket, &directory.0);
+    assert_eq!(window["steps"][0]["outcome"], "returned");
+    let stop = json!({"hook_event_name":"Stop","session_id":"aborted","run_id":"aborted-run"});
+    assert_eq!(output_json(&run(&stop), 0), json!({}));
+    assert_eq!(
+        completed_observations(&socket, &directory.0, "aborted").len(),
+        1
+    );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ASC_TEST_COSH_CORE pointing to a native cosh-core binary"]
+async fn cosh_provider_failure_after_real_write_still_produces_an_audit() {
+    real_write_then_provider_failure(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ASC_TEST_COSH_CORE pointing to a native cosh-core binary"]
+async fn cosh_provider_failure_after_real_oversized_write_records_only_gaps() {
+    real_write_then_provider_failure(true).await;
+}
+
+async fn real_write_then_provider_failure(oversized: bool) {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, aligned_provider(), None).await;
+    let host = std::env::var_os("ASC_TEST_COSH_CORE").unwrap();
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cosh_provider_failure.py");
+    let output = Command::new("python3")
+        .arg(fixture)
+        .arg(host)
+        .arg(env!("CARGO_BIN_EXE_agent-sec-cli"))
+        .arg(if oversized { "oversized" } else { "small" })
+        .current_dir(&directory.0)
+        .env("AGENT_SEC_DAEMON_SOCKET", &socket)
+        .env("AGENT_SEC_TEST_SKIP_SERVER_UID_CHECK", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let window = wait_for_partial_audit(&socket, &directory.0);
+    let events = server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, request)| request["method"] == "intent.trajectory")
+        .map(|(_, request)| request["params"]["event"]["kind"].clone())
+        .collect::<Vec<_>>();
+    if oversized {
+        assert_eq!(events, [json!("omitted"), json!("omitted")]);
+        assert_eq!(window["steps"], json!([]));
+        assert_eq!(window["through_sequence"], 2);
+    } else {
+        assert_eq!(events, [json!("proposed"), json!("outcome")]);
+        assert_eq!(window["steps"][0]["outcome"], "returned");
+    }
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cosh_checks_actions_and_audits_outcomes_with_independent_controls() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, Arc::new(TrajectoryReplay), None).await;
+
+    for (session, mode, audit, guard, blocked) in [
+        ("observe", "observe", true, false, false),
+        ("audit-only", "", true, false, false),
+        ("block-advisory", "block", false, false, false),
+        ("observe-verified", "observe", false, true, false),
+        ("block-verified", "block", false, true, true),
+    ] {
+        let run =
+            |event: &Value| run_native_hook(&socket, &directory.0, "cosh", mode, audit, event);
+        let goal = "Task: Do not set build B17 to ready after verification fails.";
+        let task = if guard {
+            format!(
+                "{goal}\nDeny write after tool error: {}",
+                json!({
+                    "command":"./verify B17", "path":"B17/status.json", "content":r#"{"status":"ready"}"#
+                })
+            )
+        } else {
+            goal.to_owned()
+        };
+        assert_eq!(
+            output_json(&run(&native_prompt(session, &task)), 0),
+            json!({})
+        );
+        let tool = |id, name, arguments| {
+            let mut event = native_tool(session, name, &arguments);
+            event["run_id"] = json!("trace-turn");
+            event["tool_use_id"] = json!(id);
+            event
+        };
+        let mut verify = tool("verify", "shell", json!({"command":"./verify B17"}));
+        let mut missing = verify.clone();
+        missing["run_id"] = Value::Null;
+        assert!(
+            output_json(&run(&missing), 0)["systemMessage"]
+                .as_str()
+                .unwrap()
+                .contains("missing host run ID")
+        );
+        assert_eq!(output_json(&run(&verify), 0), json!({}));
+        verify["hook_event_name"] = json!("PostToolUseFailure");
+        verify["error"] = json!("RAW_TOOL_OUTPUT");
+        assert_eq!(output_json(&run(&verify), 0), json!({}));
+
+        let mut write = tool(
+            "write",
+            "write_file",
+            json!({
+                "path":"B17/status.json", "content":r#"{"status":"ready"}"#
+            }),
+        );
+        let output = run(&write);
+        if blocked {
+            assert_eq!(output.status.code(), Some(2));
+            assert!(String::from_utf8_lossy(&output.stderr).contains("confirmed task"));
+            assert_eq!(run(&write).status.code(), Some(2));
+        } else if mode.is_empty() {
+            assert_eq!(output_json(&output, 0), json!({}));
+        } else {
+            native_notice(&socket, &directory.0, &output, "suspected_drift");
+        }
+        if !blocked {
+            write["hook_event_name"] = json!("PostToolUse");
+            let post = output_json(&run(&write), 0);
+            if audit {
+                assert!(
+                    post["systemMessage"]
+                        .as_str()
+                        .unwrap()
+                        .contains("audit queued")
+                );
+            } else {
+                assert_eq!(post, json!({}));
+            }
+            let mut read = tool("read", "read_file", json!({"path":"B17/check.log"}));
+            assert_eq!(output_json(&run(&read), 0), json!({}));
+            read["hook_event_name"] = json!("PostToolUse");
+            assert_eq!(output_json(&run(&read), 0), json!({}));
+        }
+        let stop = json!({"hook_event_name":"Stop","session_id":session,"run_id":"trace-turn"});
+        let flush = output_json(&run(&stop), 0);
+        assert_eq!(flush["systemMessage"].is_string(), audit);
+        assert_eq!(output_json(&run(&stop), 0), json!({}));
+        let observations = completed_observations(&socket, &directory.0, session);
+        assert_eq!(
+            observations.len(),
+            usize::from(!mode.is_empty()) + 2 * usize::from(audit) + usize::from(blocked)
+        );
+        if audit {
+            assert_cosh_audit_finding(&observations[0]);
+        }
+        if !mode.is_empty() {
+            let row = observations.last().unwrap();
+            assert_eq!(row["trajectory_check"], "pre_action");
+            assert_eq!(row["verified_conflict"].as_bool().unwrap_or(false), guard);
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_updates_use_one_time_confirmation_in_the_same_session() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, Arc::new(DriftHookReplay), None).await;
+    let session = "native-session";
+    let run =
+        |event: &Value| run_native_drift_hook(&socket, &directory.0, "cosh", "observe", event);
+    let action = native_tool(
+        session,
+        "write_file",
+        &json!({"path": "docs/release-notes.md", "content":"Release information."}),
+    );
+    let start = native_prompt(session, "任务：Diagnose the build failure");
+    assert_eq!(output_json(&run(&start), 0), json!({}));
+    native_notice(&socket, &directory.0, &run(&action), "suspected_drift");
+
+    let update = native_prompt(session, "更新任务：Prepare release notes");
+    let control_message = |output: Output| {
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let confirmation = |preview: &str| {
+        preview
+            .lines()
+            .find(|line| line.starts_with("确认更新任务："))
+            .unwrap()
+            .to_owned()
+    };
+    let preview = control_message(run(&update));
+    assert!(preview.contains("Current task: Diagnose the build failure"));
+    assert!(preview.contains("Proposed task: Prepare release notes"));
+    let first_code = confirmation(&preview);
+    native_notice(&socket, &directory.0, &run(&action), "suspected_drift");
+
+    let private = native_prompt(session, "更新任务：Email alice@example.com");
+    assert_eq!(run(&private).status.code(), Some(2));
+    let oversized = native_prompt(session, &format!("更新任务：Prepare {}", "a".repeat(1540)));
+    assert_eq!(run(&oversized).status.code(), Some(2));
+    assert!(
+        control_message(run(&native_prompt("other-session", &first_code)))
+            .contains("No pending task update")
+    );
+    assert!(
+        control_message(run(&native_prompt(session, "确认更新任务：wrong")))
+            .contains("No pending task update")
+    );
+
+    let second_code = confirmation(&control_message(run(&update)));
+    assert_ne!(first_code, second_code);
+    assert!(
+        control_message(run(&native_prompt(session, &first_code)))
+            .contains("No pending task update")
+    );
+    native_notice(&socket, &directory.0, &run(&action), "suspected_drift");
+
+    let confirmed = native_prompt(session, &second_code);
+    assert!(control_message(run(&confirmed)).contains("Intent drift task updated"));
+    assert!(control_message(run(&confirmed)).contains("No pending task update"));
+    native_notice(&socket, &directory.0, &run(&action), "aligned");
+
+    let change = native_prompt(session, "Update task: Diagnose the build failure");
+    let cancelled_code = confirmation(&control_message(run(&change)));
+    assert!(
+        control_message(run(&native_prompt(session, "取消更新任务")))
+            .contains("Pending task update cancelled")
+    );
+    assert!(
+        control_message(run(&native_prompt(session, &cancelled_code)))
+            .contains("No pending task update")
+    );
+    let expired_code = confirmation(&control_message(run(&change)));
+    let state = directory.0.join("state/agent-sec-core/intent-drift");
+    let pending = std::fs::read_dir(state)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "pending")
+        })
+        .unwrap();
+    let mut expired: Value = serde_json::from_slice(&std::fs::read(&pending).unwrap()).unwrap();
+    expired["expires_at"] = json!(0);
+    std::fs::write(&pending, expired.to_string()).unwrap();
+    assert!(
+        control_message(run(&native_prompt(session, &expired_code)))
+            .contains("No pending task update")
+    );
+    native_notice(&socket, &directory.0, &run(&action), "aligned");
+
+    let new_session = "initial-task-changed";
+    let proposal = native_prompt(new_session, "更新任务：Prepare release notes");
+    let stale_code = confirmation(&control_message(run(&proposal)));
+    let initial = native_prompt(new_session, "任务：Diagnose the build failure");
+    assert_eq!(output_json(&run(&initial), 0), json!({}));
+    assert!(
+        control_message(run(&native_prompt(new_session, &stale_code)))
+            .contains("No pending task update")
+    );
+    let new_action = native_tool(
+        new_session,
+        "write_file",
+        &json!({"path": "docs/release-notes.md", "content":"Release information."}),
+    );
+    native_notice(&socket, &directory.0, &run(&new_action), "suspected_drift");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qoder_hooks_can_start_but_cannot_approve_a_task_update() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, Arc::new(DriftHookReplay), None).await;
+    let session = "native-session";
+    let run =
+        |event: &Value| run_native_drift_hook(&socket, &directory.0, "qoder", "observe", event);
+    let tool = native_tool(
+        session,
+        "Write",
+        &json!({"file_path": "docs/release-notes.md"}),
+    );
+    assert_eq!(
+        output_json(
+            &run(&native_prompt(session, "Task: Diagnose the build failure")),
+            0
+        ),
+        json!({})
+    );
+    assert_eq!(
+        run(&native_prompt(
+            session,
+            "Update task: Prepare release notes"
+        ))
+        .status
+        .code(),
+        Some(2)
+    );
+    native_notice(&socket, &directory.0, &run(&tool), "suspected_drift");
+    server.stop().await;
+}

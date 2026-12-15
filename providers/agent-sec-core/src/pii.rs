@@ -208,24 +208,33 @@ pub(super) fn scan_daemon(
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or("invalid_budget")?;
-    let val = crate::daemon_client::call(
-        socket,
-        "action.pii_scan",
-        serde_json::json!({
-            "text": text,
-            "source": source.as_str(),
-            "includeLowConfidence": false,
-            "rawEvidence": false,
-            "redactOutput": redact_output,
-            "maxBytes": null,
-            "inputTruncated": false,
-            "inputBytesScanned": null,
-        }),
-        trace_context,
-        timeout,
-    )?;
-    let result: ScanResult = serde_json::from_value(val).map_err(|_| "invalid_scan_result")?;
-    parse_result(result, source, text.len(), deadline)
+    let params = serde_json::json!({
+        "text": text,
+        "source": source.as_str(),
+        "includeLowConfidence": false,
+        "rawEvidence": false,
+        "redactOutput": redact_output,
+        "maxBytes": null,
+        "inputTruncated": false,
+        "inputBytesScanned": null,
+    });
+    let request = crate::daemon_client::build_request("action.pii_scan", params, trace_context)?;
+    let (encoded, _) = crate::daemon_client::encode_bounded_request(&request)?;
+    let mut delay = Duration::from_millis(2);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let value = crate::daemon_client::exchange(socket, &encoded, remaining)?;
+        let result: ScanResult =
+            serde_json::from_value(value).map_err(|_| "invalid_scan_result")?;
+        if result.ok
+            || result.summary.get("error_type").and_then(Value::as_str) != Some("scan_busy")
+        {
+            return parse_result(result, source, text.len(), deadline);
+        }
+        // A busy scanner rejected admission before it started any scan.
+        std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
+        delay = (delay * 2).min(Duration::from_millis(10));
+    }
 }
 
 fn parse_result(

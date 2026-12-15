@@ -12,6 +12,38 @@ class ReviewResidentTests(NativeFixture):
         for case in json.loads(cases.read_text().replace("ADAPTER", "qwenpaw")):
             self.assertEqual(PLUGIN.selects_tool(case, case["name"]), case["selected"], case)
 
+    async def test_required_first_tool_attaches_within_the_startup_window(self):
+        from unittest.mock import AsyncMock, Mock
+        with patch.object(sys, "path", [str(ROOT / "sdk/python/src"), *sys.path]):
+            from aw_resident_test.after_resident import DeferredResident
+            from aw_resident_test.deferred import DeferredPlugin
+
+        hook = {"event": "tool.before", "step": "check", "on_error": "block", "budget_ms": 1000}
+        plugin = DeferredPlugin(endpoint="/unused", availability="required", attach_timeout_ms=1000,
+                                tool_policy={"tool.before": {"enforce": ["*"]}})
+        task = Mock(routes={"hooks": [hook], "policy_revision": "revision"},
+                    binding={"instance_id": "fixture"}, invoke_native=AsyncMock(return_value=(0, b"", b"")),
+                    watch_scope=AsyncMock(return_value=Mock(validate=AsyncMock())),
+                    call=AsyncMock(return_value={"invocations_per_binding": 1}), close_attachment=AsyncMock())
+        plugin.instance.task = AsyncMock(return_value=task)
+        mw = DeferredResident({"hooks": [], "deferred_plugin": plugin}, PLUGIN.AwToolMiddleware, None)
+        async def tool(call):
+            task.invoke_native.assert_awaited_once()
+            yield response()
+        mw, agent, coordinator = self.setup_agent(tool, middleware=mw)
+        try:
+            async def reply():
+                self.assertNotEqual(plugin.instance.state, "ready")
+                asyncio.get_running_loop().call_later(0.03, setattr, plugin.instance, "state", "ready")
+                async for item in Agent._acting(agent, self.call()):
+                    yield item
+            result = [item async for item in mw.on_reply(agent, {}, reply)]
+            self.assertEqual(result[-1].content[0].text, "native result")
+            self.assertFalse(plugin.instance.wait_for_attach)
+            task.invoke_native.assert_awaited_once()
+        finally:
+            await coordinator.shutdown()
+
     async def test_attachment_faults_stay_local_and_preserve_later_replies(self):
         from unittest.mock import AsyncMock, Mock
         with patch.object(sys, "path", [str(ROOT / "sdk/python/src"), *sys.path]):
@@ -59,7 +91,7 @@ class ReviewResidentTests(NativeFixture):
                             binding={"instance_id": "fixture"}, call=rpc, invoke_native=invoke,
                             watch_scope=AsyncMock(return_value=watch))
                 admission = Mock(task=task, prepare_attached=AsyncMock(), close=AsyncMock())
-                plugin = Mock(input_enabled=False, attach_timeout_ms=1000)
+                plugin = Mock(input_enabled=False, attach_timeout_ms=1000, tool_policy=None)
                 plugin.instance.capabilities = {"events": {"tool.after": ["replace_result"]}}
                 mw = after_resident.DeferredResident(
                     {"deferred_plugin": plugin, "hooks": []}, PLUGIN.AwToolMiddleware, None

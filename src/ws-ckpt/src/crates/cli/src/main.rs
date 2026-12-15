@@ -20,6 +20,7 @@ use ws_ckpt_common::{
 
 use std::cell::RefCell;
 
+mod checkpoint;
 mod rollback;
 
 /// Backend-usage advisory threshold (percent); CLI-side since daemon returns raw bytes.
@@ -170,6 +171,22 @@ enum Commands {
         /// Additional metadata as JSON string
         #[arg(long)]
         metadata: Option<String>,
+
+        /// Use a registered workspace and an exact generation. Read the operation from stdin
+        #[arg(long, requires = "json", conflicts_with_all = ["snapshot", "legacy_id", "message", "metadata"])]
+        guarded: bool,
+
+        /// Return a single versioned JSON result for a guarded operation
+        #[arg(long, requires = "guarded")]
+        json: bool,
+
+        /// Read the live generation for an exact registered path without creating a snapshot
+        #[arg(long, requires = "guarded", conflicts_with = "result")]
+        check: bool,
+
+        /// Look up a guarded operation by workspace ID and the original stdin JSON
+        #[arg(long, requires = "guarded")]
+        result: bool,
     },
 
     /// Rollback workspace to a specific snapshot
@@ -243,6 +260,10 @@ enum Commands {
         /// Opaque continuation token returned by a previous page
         #[arg(long)]
         cursor: Option<String>,
+
+        /// List newest snapshots first. Repeat this option with a reverse cursor.
+        #[arg(long)]
+        reverse: bool,
     },
 
     /// Show diff between two snapshots, or between a snapshot and the current workspace
@@ -356,6 +377,7 @@ enum PluginRuntime {
 async fn main() {
     let cli = Cli::parse();
     let is_daemon = matches!(cli.command, Commands::Daemon { .. });
+    let checkpoint_json = matches!(cli.command, Commands::Checkpoint { guarded: true, .. });
     let rollback_json = matches!(cli.command, Commands::Rollback { json: true, .. });
     let start = std::time::Instant::now();
 
@@ -369,7 +391,9 @@ async fn main() {
                         map.insert("elapsed_secs".to_string(), serde_json::json!(elapsed));
                     }
                     println!("{}", serde_json::to_string_pretty(&data).unwrap());
-                    if rollback_json && !rollback::succeeded(&data) {
+                    if (rollback_json && !rollback::succeeded(&data))
+                        || (checkpoint_json && !checkpoint::succeeded(&data))
+                    {
                         process::exit(1);
                     }
                 } else {
@@ -377,7 +401,7 @@ async fn main() {
                 }
             }
             // Post-command soft advisory: best-effort, silent on failure.
-            if !rollback_json {
+            if !rollback_json && !checkpoint_json {
                 print_health_advisory_if_needed().await;
             }
         }
@@ -492,7 +516,15 @@ async fn run(cli: Cli) -> Result<()> {
             legacy_id,
             message,
             metadata,
+            guarded,
+            check,
+            result,
+            ..
         } => {
+            if guarded {
+                emit_json(checkpoint::run_json(&workspace, check, result).await);
+                return Ok(());
+            }
             let id = match (snapshot, legacy_id) {
                 (_, Some(legacy)) => {
                     eprintln!("Warning: --id/-i is deprecated, use --snapshot/-s instead");
@@ -588,30 +620,37 @@ async fn run(cli: Cli) -> Result<()> {
             orphans,
             limit,
             cursor,
+            reverse,
         } => {
             let workspace = workspace.as_deref().map(resolve_workspace_arg);
             let explicit_page = limit.is_some() || cursor.is_some();
             let page_limit = limit.unwrap_or(DEFAULT_LIST_PAGE_LIMIT);
+            let request_page = |cursor| {
+                if reverse {
+                    Request::ListPageReverse {
+                        orphans_only: orphans,
+                        workspace: workspace.clone(),
+                        limit: page_limit,
+                        cursor,
+                    }
+                } else {
+                    Request::ListPage {
+                        orphans_only: orphans,
+                        workspace: workspace.clone(),
+                        limit: page_limit,
+                        cursor,
+                    }
+                }
+            };
             if explicit_page {
-                let request = Request::ListPage {
-                    orphans_only: orphans,
-                    workspace,
-                    limit: page_limit,
-                    cursor,
-                };
-                let response = send_request_to_daemon(&request).await?;
+                let response = send_request_to_daemon(&request_page(cursor)).await?;
                 handle_list_page_response(response, &format, true)?;
             } else {
                 let mut all = Vec::new();
                 let mut next_cursor = None;
                 loop {
-                    let request = Request::ListPage {
-                        orphans_only: orphans,
-                        workspace: workspace.clone(),
-                        limit: page_limit,
-                        cursor: next_cursor.take(),
-                    };
-                    let response = send_request_to_daemon(&request).await?;
+                    let response =
+                        send_request_to_daemon(&request_page(next_cursor.take())).await?;
                     next_cursor = accept_list_page(&mut all, response)?;
                     if next_cursor.is_none() {
                         break;
@@ -4198,13 +4237,36 @@ mod tests {
         let cli = Cli::try_parse_from(["ws-ckpt", "list"]).unwrap();
         match cli.command {
             Commands::List {
-                workspace, format, ..
+                workspace,
+                format,
+                reverse,
+                ..
             } => {
                 assert!(workspace.is_none());
                 assert_eq!(format, "table");
+                assert!(!reverse);
             }
             _ => panic!("expected List"),
         }
+    }
+
+    #[test]
+    fn list_parses_reverse_with_a_continuation() {
+        let command = Cli::try_parse_from([
+            "ws-ckpt",
+            "list",
+            "--reverse",
+            "--limit",
+            "20",
+            "--cursor",
+            "opaque",
+        ])
+        .unwrap();
+        assert!(matches!(
+            command.command,
+            Commands::List { reverse: true, limit: Some(20), cursor: Some(cursor), .. }
+                if cursor == "opaque"
+        ));
     }
 
     #[test]

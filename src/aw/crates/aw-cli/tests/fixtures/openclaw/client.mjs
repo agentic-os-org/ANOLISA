@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const args = process.argv.slice(2);
 const option = name => args[args.indexOf(name) + 1];
@@ -21,6 +22,13 @@ if (step === 'error') {
   process.exit(3);
 }
 if (step === 'signal') process.kill(process.pid, 'SIGTERM');
+if (step === 'parallel-a' || step === 'parallel-b') {
+  // Neither client can complete until the other has entered the callback.
+  const peer = step === 'parallel-a' ? 'parallel-b' : 'parallel-a';
+  writeFileSync(join(option('--binding'), step), '');
+  const signal = AbortSignal.timeout(2000);
+  while (!existsSync(join(option('--binding'), peer))) await delay(5, undefined, { signal });
+}
 if (step === 'slow') await new Promise(resolve => setTimeout(resolve, 50));
 if (step === 'timeout') await new Promise(resolve => setTimeout(resolve, 10000));
 record('end');

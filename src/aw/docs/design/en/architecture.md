@@ -57,7 +57,7 @@ on `aw-service`; tests in `aw-provider` also depend on `aw-config`; CLI integrat
 depend on `aw-cli`. The `aw` frontend calls AW configuration and local-extension APIs in-process.
 The standalone `aw-package` executable has been removed; its crate remains.
 AW CLI builds use `make -C src/aw build`; archive assembly uses
-`make -C distribution aw-packages VERSION=0.2.4 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"` and ordinary scripts under
+`make -C distribution aw-packages VERSION=0.3.0 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"` and ordinary scripts under
 `distribution/packaging/aw/`. Extension records, file verification and durable
 transactions live in the private `aw-package::store` module. Runtime file leases
 live in `aw-exec`, independently of package database access.
@@ -163,6 +163,21 @@ public read-only Ledger check and maps trust states; directory authorization and
 signing stay with the backend administrator. The Adapter pins or refreshes the
 actual native object and rejects source changes across checking. See the
 [Skill integration contract](../../../../../docs/developer-guide/en/aw/providers/sec-core.md#validate-skills-before-loading).
+
+### Short-policy expansion
+
+`aw-config` parses the user-owned `aw/v1alpha2` capability document and the
+separate `aw-deployment/v1alpha1` binding, then deterministically emits existing
+`aw/v1alpha1` execution JSON. `aw-adapter` owns native Shell selectors, Provider
+input mappings and authorized result slots. `aw-cli` combines them at
+configuration, startup, attachment and update boundaries; Service, Core and Host
+continue to consume one validated snapshot without framework-specific branches
+or per-call YAML parsing.
+
+The user-source digest, Adapter mapping digest and effective execution revision
+remain distinct. A binding supplies target argv, Provider protocol/programs and
+backend locations without adding them to the user policy. Custom Hooks remain in
+`aw/v1alpha1`; the short compiler handles only registered capabilities.
 
 ### Explicit policy updates
 

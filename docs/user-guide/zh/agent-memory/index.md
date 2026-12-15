@@ -305,8 +305,9 @@ sandbox 会话还有一层独立策略：默认 sandbox 不开放记忆工具，
 新文件仍按普通独占创建方式写入，并继承目标父目录的默认 ACL 和组。
 
 替换需要目标目录和元数据目录可读、可写且位于同一文件系统，并需要 Linux
-procfs 和容纳完整新内容的空闲空间。临时文件位于 `.anolisa/` 内，不会进入
-普通列表、搜索、Git 历史和快照。文件权限模式、POSIX access ACL 和 `user.*`
+procfs 和容纳完整新内容的空闲空间。暂存在 `.anolisa/` 下的临时文件不会进入
+普通列表、搜索、Git 历史和快照。写入中断后的清理见[配置](#配置)中的挂载打开清扫。
+文件权限模式、POSIX access ACL 和 `user.*`
 属性必须保留；复制失败会在替换前报错。所有者和组在权限允许时保留，否则会
 记录警告，说明新文件保留了写入用户身份或暂存目录的组。身份变化也可能改变
 基于所有者或组的访问权限。主机管理的标签和
@@ -418,6 +419,16 @@ allow/deny 修复。所有在运行时读取授权的校验（采集与整合一
 例如，`concepts: ["parser, writer", "rust"]` 包含两个概念，
 `files: ["src/a,b.rs"]` 包含一个文件引用。每个单行 JSON 字符串中的逗号、引号和反斜线
 仍属于该条目。
+
+`recent_memories`、`memory_auto_created` 和 `memory_sessions` 均按
+`created_at` 表示的实际时间从新到旧排列。未指定时区偏移的日期时间按 UTC 处理，
+日期和时间之间可用 `T` 或空格。只有日期的值按当天 UTC 零点处理。
+没有可用时间戳的条目排在最后。
+
+时间相同时，三个工具均按原始时间文本降序排列。若文本也相同，
+`recent_memories` 和 `memory_auto_created` 按源文件路径升序排列。
+`memory_sessions` 先按会话 ID 升序排列，会话 ID 相同时再按源文件路径升序排列。
+它在排序后才应用 `limit`。三个工具均返回原始的 `created_at` 文本。
 
 导入会先将换行等 ASCII 控制字符替换为空格，再存储 frontmatter。
 摘要排名反映这些规范化后的条目；AMA 导入往返不会保留控制字符。
@@ -563,7 +574,8 @@ BM25 + 稠密向量混合检索，通过 RRF（Reciprocal Rank Fusion, k=60）�
 ### 配置文件
 
 默认位置：`~/.anolisa/memory.toml`。该文件可选；文件不存在时，Agent Memory
-使用内置默认值。所有 struct 启用 `serde(deny_unknown_fields)`，配置项拼写错误
+使用内置默认值。通过 `--config` 指定的文件必须存在：显式路径不存在时启动直接
+失败，不会改用默认值。所有 struct 启用 `serde(deny_unknown_fields)`，配置项拼写错误
 会直接导致加载失败；排序参数越界同样加载失败：`[memory.index].time_decay_lambda`
 必须是有限且 ≥ 0 的数值，`[memory.index].time_decay_alpha` 必须是 0.0–1.0 之间的
 有限数值，与 `MEMORY_INDEX_TIME_DECAY_*` 环境变量的校验范围一致。启动时会直接报出
@@ -626,6 +638,13 @@ min_artifact_age_secs = 86400
 
 启用 reclaim 后，挂载打开时的清扫还会删除 `.anolisa/snapshots/` 下超过保留时长的崩溃残留：不完整的 `*.partial` 归档、缺 sidecar 的归档、缺归档的 sidecar，以及 restore 中断遗留的隐藏 `.<id>.staging` 目录。崩溃 restore 的 staging 目录包含整棵挂载树拷贝，因此 reclaim 也是防止该故障模式吃满磁盘的机制。
 
+同一次清扫还会删除 `.anolisa/` 根目录下残留的普通 `.memory-write-*.tmp`
+文件，即使 `.anolisa/snapshots/` 尚不存在。文件的最后修改时间距今至少达到
+`min_artifact_age_secs`（默认为 24 小时）才会被删除。此门槛也保护进行中的前台写入。
+若写入在最后一次修改暂存文件后停滞超过该时限，另一个进程打开同一挂载时可能清扫该暂存文件。
+写入会在提交时失败，原文件仍然保留。在 `[memory.snapshot_reclaim]` 中设置
+`enabled = false` 可禁用整个挂载打开清扫，包括这项临时文件清理。
+
 清扫还会修复损坏的 sidecar：当其归档结构完整（gzip 流完整，且所有条目均通过 restore 提取前运行的同一套检查：仅含普通文件与目录条目、无 `..` 路径穿越、无重名文件条目、无文件落在已提取路径上的冲突）时，从归档自身的元数据重新生成 sidecar。即使 sidecar 可以正常解析，归档超过保留时长后也会接受这些检查。无效归档会被删除，并在清扫汇总中单独计数；其 sidecar 超过自身保留时长后也会被删除。有效的快照对会被保留，元数据不会被重写。这项校验会在挂载打开时完整读取每个符合年龄条件的归档。
 
 如果归档打开或读取失败，清扫会保留归档及其 sidecar，记录警告并计入校验失败次数。权限或存储访问失败不能证明归档损坏；恢复访问后，可重新打开挂载以重试校验。
@@ -674,7 +693,7 @@ min_artifact_age_secs = 86400
 | `MEMORY_MAX_EPISODES` | 每会话最多情景数 | 10 |
 | `MEMORY_CONFLICT_DETECTION` | 冲突检测 | true |
 | `MEMORY_CONFLICT_THRESHOLD` | BM25 冲突阈值 | -2.0 |
-| `MEMORY_SNAPSHOT_RECLAIM_ENABLED` | 挂载打开时回收孤儿快照产物 | true |
+| `MEMORY_SNAPSHOT_RECLAIM_ENABLED` | 挂载打开时清理快照残留和原子写入遗留的临时文件 | true |
 | `MEMORY_SNAPSHOT_RECLAIM_MIN_AGE` | 产物删除前的最短保留时长（秒）；低于 60 秒下限的值 warn 后忽略（TOML 配置低于 60 则启动失败） | 86400 |
 
 数据存储：`~/.anolisa/memory/<namespace>/`。

@@ -210,4 +210,4 @@ def _run_metadata_mapping_keys(*payloads: dict[str, Any]) -> set[str]:
 
 
 def _safe_int(value: Any) -> int:
-    return value if isinstance(value, int) else 0
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0

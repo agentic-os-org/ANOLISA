@@ -3,9 +3,20 @@ import test from "node:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { evaluate, installTools } from "../../../../crates/aw-adapter/native/deepseek-harness/hooks.mjs";
+import { compactObservation, evaluate, installTools } from "../../../../crates/aw-adapter/native/deepseek-harness/hooks.mjs";
 import { parseDirective } from "../../../../crates/aw-adapter/native/deepseek-harness/callback.mjs";
 import { apply as applyPlugin } from "../../../../crates/aw-adapter/native/deepseek-harness/plugin.mjs";
+
+test("compaction preserves the native transaction and only its owning turn", () => {
+  const data = { compactionId: "op", sourceCommandId: "private", turn: null };
+  assert.deepEqual(compactObservation("s", data), {
+    seam: "compaction/start", session_id: "s", compaction: { id: "op", trigger: "manual" },
+  });
+  assert.deepEqual(compactObservation("s", { ...data, turn: 0 }), {
+    seam: "compaction/start", session_id: "s", turn_id: "0",
+    compaction: { id: "op", trigger: "automatic" },
+  });
+});
 
 test("only an admitted replacement can change both matching bash texts", () => {
   const hook = { event: "tool.after", step: "mask", on_error: "withhold_result" };
@@ -36,6 +47,21 @@ test("strict faults drain the remaining steps and take precedence over their rep
   } }, "tool.after", {});
   assert.deepEqual(seen, ["first", "last"]);
   assert.deepEqual(outcome, { aw_withheld: true });
+});
+
+test("output-only checks receive a bounded copy of large write arguments", async () => {
+  for (const assurance of ["enforce", "best_effort"]) {
+    const hooks = [{ event: "tool.after", step: "check", assurance, optional_tool_input: true }];
+    const args = { content: "x".repeat(1024 * 1024) };
+    const payload = { tool_call: { name: "write", input: args }, tool_response: { text: "written" } };
+    let received;
+    const outcome = await evaluate({ hooks, invoke(hook, frame) { received = frame; return {}; } },
+      "tool.after", payload);
+    assert.deepEqual(outcome, {});
+    assert.deepEqual(received.tool_call.input, { aw_input_omitted: true });
+    assert.deepEqual(received.tool_response, payload.tool_response);
+    assert.equal(payload.tool_call.input.content.length, 1024 * 1024);
+  }
 });
 
 test("a report-only observer failure preserves the approval step", async () => {
@@ -180,6 +206,7 @@ test("diagnostics expose bounded failure categories and never change delivery", 
   for (const [error, cause] of [
     [Error("callback_timeout"), "timeout"],
     [Error("native_input_limit"), "input_limit"],
+    [Error("event_size_limit"), "input_limit"],
     [Error("invalid_replacement_slot"), "invalid_reply"],
     [new SyntaxError("private-fixture"), "invalid_json"],
     [Error("callback_exit_1 private-fixture"), "unknown"],

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import operator
 import re
@@ -295,6 +296,37 @@ def _validate_json_tree(value: Any, depth: int = 0) -> None:
             raise ValueError("unsafe metadata integer")
     elif value is not None and type(value) not in (str, bool):
         raise ValueError("unsupported metadata value")
+
+
+def parse_profiles(payload: bytes | str | dict, binding: dict | None) -> list[dict]:
+    """Check deployment identity before resolving release pins or importing targets."""
+    if binding is None:
+        return [parse_profile(payload)]
+    expected = binding["profiles"]
+    if isinstance(payload, bytes) and len(expected) == 1:
+        payload = {next(iter(expected)): payload}
+    if (
+        binding["runtime"] != "python"
+        or not isinstance(payload, dict)
+        or payload.keys() != expected.keys()
+    ):
+        raise AwError("source_profile_binding_mismatch")
+    documents = []
+    for name in sorted(expected):
+        raw = payload[name]
+        if isinstance(raw, str):
+            raw = raw.encode()
+        if not isinstance(raw, bytes):
+            raise AwError("source_profile_binding_mismatch")
+        document = parse_profile(raw)
+        if document["origin"] == "builtin":
+            raw = json.dumps(
+                document, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+            ).encode()
+        if document["id"] != name or hashlib.sha256(raw).hexdigest() != expected[name]:
+            raise AwError("source_profile_binding_mismatch")
+        documents.append(document)
+    return documents
 
 
 def parse_profile(document: bytes | str | dict[str, Any]) -> dict[str, Any]:

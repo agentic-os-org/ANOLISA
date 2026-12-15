@@ -421,7 +421,16 @@ fn show_selects_only_one_matching_target_without_disclosing_configuration() {
         serde_json::from_slice::<Value>(&show(&[]).stdout).unwrap(),
         document
     );
-    assert!(!show(&["--agent", "second"]).status.success());
+    let targeted = show(&["--agent", "second"]);
+    assert!(
+        targeted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&targeted.stderr)
+    );
+    let targeted: Value = serde_json::from_slice(&targeted.stdout).unwrap();
+    assert_eq!(targeted["target"], "second");
+    assert!(targeted.get("hooks").is_some());
+    assert!(!targeted.to_string().contains("private"));
     assert!(
         !show(&["--sdk-target", "qoder-sdk", "--event", "tool.before"])
             .status

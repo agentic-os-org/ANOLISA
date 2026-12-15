@@ -1,5 +1,13 @@
 {
   "format": 1,
+  "capabilities": {
+    "tokenless": {
+      "provider": "tokenless",
+      "select": {
+        "tool_output_compression": "best_effort"
+      }
+    }
+  },
   "packages": [],
   "constraints": [
     {

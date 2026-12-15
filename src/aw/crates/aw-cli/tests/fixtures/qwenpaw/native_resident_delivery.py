@@ -13,12 +13,18 @@ ROUTER_SPEC.loader.exec_module(ROUTER)
 get_output = ROUTER.get_output
 
 
+async def read_chunks(entry):
+    return [chunk async for chunk in entry.stream.subscribe()]
+
+
 class DeliveryResidentTests(NativeFixture):
-    async def visible_output(self, coordinator, identifier="native"):
-        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+    def http_request(self, coordinator):
+        return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
             app_services=SimpleNamespace(tool_coordinator=coordinator))))
+
+    async def visible_output(self, coordinator, identifier="native"):
         try:
-            return await get_output("session", identifier, request)
+            return await get_output("session", identifier, self.http_request(coordinator))
         except HTTPException as error:
             self.assertEqual(error.status_code, 404)
             return None
@@ -32,10 +38,16 @@ class DeliveryResidentTests(NativeFixture):
 
     async def background_delivery(self, stage, fail, late=False):
         release, entered, finish = (asyncio.Event() for _ in range(3))
+        reader = None
+        async def offloaded(entry):
+            nonlocal reader
+            reader = asyncio.create_task(read_chunks(entry))
         async def tool(tool_call):
             await release.wait()
+            yield ToolChunk(content=[TextBlock(text="native chunk")], is_last=False)
             yield response("unverified background output")
         async def processor(result):
+            self.assertEqual(result.content[0].text, "reviewed")
             if stage == "processor":
                 entered.set()
                 await finish.wait()
@@ -47,7 +59,8 @@ class DeliveryResidentTests(NativeFixture):
             self.assertIsNot(entry, public)
             self.assertIs(entry.ctx, public.ctx)
             self.assertIs(entry.background_task, public.background_task)
-            self.assertIs(entry.stream, public.stream)
+            self.assertEqual(await asyncio.wait_for(reader, 1), [])
+            self.assertTrue(entry.stream.is_closed)
             self.assertTrue(entry.background_task.done())
             self.assertEqual(public.final_response.content, [])
             if stage == "completion":
@@ -56,6 +69,7 @@ class DeliveryResidentTests(NativeFixture):
                 if fail:
                     raise RuntimeError("completion rejected output")
         coordinator = ToolCoordinator(default_timeout_secs=0.02, offload_on_deadline=True)
+        coordinator.on_offloaded(offloaded)
         coordinator.on_completion(completed)
         if late:
             # A deadline can win after the native tool finishes, before the
@@ -68,28 +82,46 @@ class DeliveryResidentTests(NativeFixture):
                     return SimpleNamespace(type="deadline_reached")
                 return await original_next(entry, chunk_queue=chunk_queue)
             coordinator._await_next_event = completed_before_deadline
-        mw, agent, _ = self.setup_agent(tool, coordinator=coordinator)
+        hook = {"event": "tool.after", "step": "mask", "on_error": "report",
+                "assurance": "best_effort", "replace_result": True, "budget_ms": 1000}
+        mw, agent, _ = self.setup_agent(tool, coordinator=coordinator, hooks=[hook])
+        async def review(_hook, payload):
+            result = payload["tool_response"]
+            result["content"][0]["text"] = "reviewed"
+            return 0, json.dumps({"aw_replacement": result}).encode()
+        mw.scope.invoke = review
         agent._acting_middlewares[1]._background_result_processor = processor
         try:
             results = await asyncio.wait_for(self.request(mw, agent, [self.call()]), 2)
             self.assertTrue(results[0].metadata["offloaded"])
+            stream = await ROUTER.stream_output("session", "native", self.http_request(coordinator))
+            async def watch():
+                async for frame in stream.body_iterator:
+                    self.assertEqual(json.loads(frame.removeprefix("data: ")), {"type": "done"})
+                    return await self.visible_output(coordinator)
+                self.fail("missing SSE done event")
+            watcher = asyncio.create_task(watch())
             release.set()
             await asyncio.wait_for(entered.wait(), 2)
             visible = await self.visible_output(coordinator)
             self.assertIsNotNone(visible)
+            self.assertFalse(visible["is_closed"])
+            self.assertFalse(watcher.done())
             self.assertEqual(visible["content"], [])
             self.assertEqual(coordinator._completed_cache, {})
             self.assertEqual(await self.next_agent_hints(coordinator), [])
             self.assertFalse(mw.scope.closed)
             finish.set()
+            visible = await asyncio.wait_for(watcher, 2)
             await asyncio.wait_for(coordinator.shutdown(), 2)
-            visible = await self.visible_output(coordinator)
             hints = await self.next_agent_hints(coordinator)
             if fail:
                 self.assertIsNone(visible)
                 self.assertEqual(hints, [])
                 self.assertTrue(mw.failed)
             else:
+                self.assertTrue(visible["is_closed"])
+                self.assertEqual(visible["final_state"], "success")
                 self.assertEqual(visible["content"][0]["text"], "verified background output")
                 self.assertEqual(len(hints), 1)
                 self.assertIn("verified background output", str(hints))
@@ -104,15 +136,22 @@ class DeliveryResidentTests(NativeFixture):
 
     async def offloaded_callback_delivery(self, fail):
         entered, release, tool_release, completed = (asyncio.Event() for _ in range(4))
+        reader = None
         async def tool(tool_call):
             await tool_release.wait()
+            yield ToolChunk(content=[TextBlock(text="ordinary chunk")], is_last=False)
             yield response("verified offloaded output")
         async def offloaded(entry):
+            nonlocal reader
+            reader = asyncio.create_task(read_chunks(entry))
             entered.set()
             await release.wait()
             if fail:
                 raise RuntimeError("offloaded callback rejected output")
         async def completion(entry):
+            chunks = await asyncio.wait_for(reader, 1)
+            self.assertEqual([chunk.content[0].text for chunk in chunks], ["ordinary chunk"])
+            self.assertTrue(entry.stream.is_closed)
             completed.set()
         coordinator = ToolCoordinator(default_timeout_secs=0.02, offload_on_deadline=True)
         coordinator.on_offloaded(offloaded)
@@ -169,7 +208,18 @@ class DeliveryResidentTests(NativeFixture):
         async def tool(tool_call):
             yield response("private result awaiting finalization")
         coordinator = ToolCoordinator()
+        http = self.http_request(coordinator)
+        async def observe_finalization():
+            stream = await ROUTER.stream_output("session", "native", http)
+            frame = await anext(stream.body_iterator)
+            self.assertEqual(json.loads(frame.removeprefix("data: ")), {"type": "done"})
+            self.assertIsNone(await self.visible_output(coordinator))
+            with self.assertRaises(HTTPException) as missing:
+                await ROUTER.stream_output("session", "native", http)
+            self.assertEqual(missing.exception.status_code, 404)
         async def reject_after_native_drain(entry, *, chunk_queue):
+            nonlocal watcher
+            watcher = asyncio.create_task(observe_finalization())
             await entry.background_task
             pending = inspect.getclosurevars(coordinator.execute.__func__).nonlocals["pending_results"]
             call = current_call.get()
@@ -179,10 +229,12 @@ class DeliveryResidentTests(NativeFixture):
                              "private result awaiting finalization")
             call.owner.failed = True
             return SimpleNamespace(type="stream_closed")
+        watcher = None
         coordinator._await_next_event = reject_after_native_drain
         mw, agent, _ = self.setup_agent(tool, coordinator=coordinator)
         with self.assertRaises(ResidentFailure):
             await self.request(mw, agent, [self.call()])
+        await asyncio.wait_for(watcher, 2)
         pending = inspect.getclosurevars(coordinator.execute.__func__).nonlocals["pending_results"]
         self.assertEqual(pending, {})
         self.assertEqual(coordinator._completed_cache, {})

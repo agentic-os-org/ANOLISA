@@ -2,8 +2,8 @@
 
 use super::super::event_parser::is_csi_u_backspace_params;
 use super::{
-    capture_action_set, is_csi_final_byte, question_choice_count, CardInputState, RawInputCapture,
-    RawInputEvent,
+    capture_action_set, is_csi_final_byte, paste, question_choice_count, CardInputState,
+    RawInputCapture, RawInputEvent,
 };
 
 impl CardInputState {
@@ -20,9 +20,9 @@ impl CardInputState {
 
         if self.guide {
             match (params, final_byte) {
-                (b"200", b'~') => self.draft_paste = true,
-                (b"201", b'~') => self.draft_paste = false,
-                _ if !self.draft_paste => {}
+                (b"200", b'~') => self.pasting = true,
+                (b"201", b'~') => self.pasting = false,
+                _ if !self.pasting => {}
                 _ => return Some(final_idx + 1),
             }
         }
@@ -79,11 +79,11 @@ impl CardInputState {
                 self.draft.move_line_end();
                 events.extend(self.input_event(capture));
             }
-            (b"200", b'~') if matches!(capture, RawInputCapture::PromptDraft { .. }) => {
-                self.draft_paste = true;
+            (b"200", b'~') if paste::tracks_paste(capture) => {
+                self.pasting = true;
             }
-            (b"201", b'~') if matches!(capture, RawInputCapture::PromptDraft { .. }) => {
-                self.draft_paste = false;
+            (b"201", b'~') if paste::tracks_paste(capture) => {
+                self.pasting = false;
             }
             (_, b'~') => {
                 // Bracketed paste and keypad sequences such as Delete end with

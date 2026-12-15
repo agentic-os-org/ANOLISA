@@ -12,6 +12,7 @@ pub(super) fn update(args: &Arguments) -> Result<Exit> {
     args.check(
         &[
             "--config",
+            "--binding",
             "--socket",
             "--agent",
             "--instance",
@@ -32,13 +33,18 @@ pub(super) fn update(args: &Arguments) -> Result<Exit> {
         return Err("select --agent, --instance, or --pid".into());
     }
     let process = pid.map(|pid| read_process(pid)).transpose()?;
-    let config = super::read_file(
-        args.flags
-            .get("--policy")
-            .or_else(|| args.flags.get("--config"))
-            .ok_or("select --config or provide --policy with --socket")?,
-        aw_config::MAX_DOCUMENT_BYTES,
-    )?;
+    let path = args
+        .flags
+        .get("--policy")
+        .or_else(|| args.flags.get("--config"))
+        .ok_or("select --config or provide --policy with --socket")?;
+    let config = super::read_file(path, aw_config::MAX_DOCUMENT_BYTES)?;
+    let config = crate::configuration::from_bytes(
+        std::path::Path::new(path),
+        config,
+        args.flags.get("--binding").map(std::path::Path::new),
+    )?
+    .bytes;
     aw_config::Validator::new()?.parse(&config)?;
     super::run::install_signals()?;
     let deadline = Instant::now() + Duration::from_secs(30);

@@ -1,15 +1,18 @@
-"""Regression tests for clear_openclaw_gateway_port() error handling in install_openclaw.py."""
+"""Regression tests for gateway port listener parsing and cleanup in install_openclaw.py."""
 
 from __future__ import annotations
 
 import importlib.util
 import io
+import subprocess
 import sys
 import types
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
+
+sys.dont_write_bytecode = True
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
@@ -28,10 +31,208 @@ def _load_module():
     return module
 
 
+class GatewayPortListenersTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.module = _load_module()
+        self.args = types.SimpleNamespace(
+            dry_run=False,
+            gateway_port=18789,
+            gateway_status_timeout=8,
+        )
+        getpid_patcher = mock.patch.object(self.module.os, "getpid", return_value=7777)
+        self.addCleanup(getpid_patcher.stop)
+        getpid_patcher.start()
+
+    def test_fuser_timeout_falls_back_to_lsof(self) -> None:
+        def fake_find(name: str) -> str:
+            return {"fuser": "/usr/bin/fuser", "lsof": "/usr/bin/lsof"}.get(name, "")
+
+        lsof_result = subprocess.CompletedProcess(
+            ["/usr/bin/lsof", "-tiTCP:18789", "-sTCP:LISTEN"],
+            0,
+            stdout="4242\n",
+            stderr="",
+        )
+        with (
+            mock.patch.object(self.module, "find_command", side_effect=fake_find),
+            mock.patch.object(
+                self.module,
+                "run_command",
+                side_effect=[
+                    subprocess.TimeoutExpired(
+                        cmd=["/usr/bin/fuser", "-n", "tcp", "18789"],
+                        timeout=8,
+                    ),
+                    lsof_result,
+                ],
+            ) as run_mock,
+            redirect_stdout(io.StringIO()),
+        ):
+            pids = self.module.gateway_port_listeners(self.args)
+
+        self.assertEqual(pids, ["4242"])
+        self.assertEqual(
+            run_mock.call_args_list[0].args[0],
+            ["/usr/bin/fuser", "-n", "tcp", "18789"],
+        )
+        self.assertEqual(
+            run_mock.call_args_list[1].args[0],
+            ["/usr/bin/lsof", "-tiTCP:18789", "-sTCP:LISTEN"],
+        )
+
+    def test_fuser_stdout_not_concatenated_with_stderr(self) -> None:
+        def fake_find(name: str) -> str:
+            return "/usr/bin/fuser" if name == "fuser" else ""
+
+        fuser_result = subprocess.CompletedProcess(
+            ["/usr/bin/fuser", "-n", "tcp", "18789"],
+            0,
+            stdout="12345",
+            stderr="18789/tcp:\n",
+        )
+        with (
+            mock.patch.object(self.module, "find_command", side_effect=fake_find),
+            mock.patch.object(self.module, "run_command", return_value=fuser_result) as run_mock,
+            redirect_stdout(io.StringIO()),
+        ):
+            pids = self.module.gateway_port_listeners(self.args)
+
+        self.assertEqual(pids, ["12345"])
+        self.assertNotIn("-v", run_mock.call_args.args[0])
+
+    def test_stderr_numeric_uid_and_warnings_ignored_for_fuser_and_lsof(self) -> None:
+        def fake_find_fuser_only(name: str) -> str:
+            return "/usr/bin/fuser" if name == "fuser" else ""
+
+        fuser_with_uid_stderr = subprocess.CompletedProcess(
+            ["/usr/bin/fuser", "-n", "tcp", "18789"],
+            0,
+            stdout=" 4242\n",
+            stderr="18789/tcp: 1000\nCannot stat /proc/999/fd/1: Permission denied\n",
+        )
+        with (
+            mock.patch.object(self.module, "find_command", side_effect=fake_find_fuser_only),
+            mock.patch.object(self.module, "run_command", return_value=fuser_with_uid_stderr),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(self.module.gateway_port_listeners(self.args), ["4242"])
+
+        fuser_stderr_only = subprocess.CompletedProcess(
+            ["/usr/bin/fuser", "-n", "tcp", "18789"],
+            1,
+            stdout="",
+            stderr=(
+                "                     USER        PID ACCESS COMMAND\n"
+                "18789/tcp:           1000       4242 F.... openclaw-gateway\n"
+            ),
+        )
+        with (
+            mock.patch.object(self.module, "find_command", side_effect=fake_find_fuser_only),
+            mock.patch.object(self.module, "run_command", return_value=fuser_stderr_only),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(self.module.gateway_port_listeners(self.args), [])
+
+        def fake_find_both(name: str) -> str:
+            return {"fuser": "/usr/bin/fuser", "lsof": "/usr/bin/lsof"}.get(name, "")
+
+        lsof_with_warning = subprocess.CompletedProcess(
+            ["/usr/bin/lsof", "-tiTCP:18789", "-sTCP:LISTEN"],
+            0,
+            stdout="5150",
+            stderr=(
+                "lsof: WARNING: can't stat() fuse.portal file system /run/user/1000/doc\n"
+                "uid 1000 port 18789\n"
+            ),
+        )
+        with (
+            mock.patch.object(self.module, "find_command", side_effect=fake_find_both),
+            mock.patch.object(
+                self.module,
+                "run_command",
+                side_effect=[
+                    subprocess.CompletedProcess(
+                        ["/usr/bin/fuser", "-n", "tcp", "18789"],
+                        1,
+                        stdout="",
+                        stderr="18789/tcp: 1000\n",
+                    ),
+                    lsof_with_warning,
+                ],
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(self.module.gateway_port_listeners(self.args), ["5150"])
+
+    def test_filters_self_pid_and_non_positive_pids(self) -> None:
+        def fake_find_fuser_only(name: str) -> str:
+            return "/usr/bin/fuser" if name == "fuser" else ""
+
+        fuser_result = subprocess.CompletedProcess(
+            ["/usr/bin/fuser", "-n", "tcp", "18789"],
+            0,
+            stdout="0 00 -1 7777 4242 4242 8888\n",
+            stderr="18789/tcp:\n",
+        )
+        with (
+            mock.patch.object(self.module, "find_command", side_effect=fake_find_fuser_only),
+            mock.patch.object(self.module, "run_command", return_value=fuser_result),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(self.module.gateway_port_listeners(self.args), ["4242", "8888"])
+
+        def fake_find_lsof_only(name: str) -> str:
+            return "/usr/bin/lsof" if name == "lsof" else ""
+
+        lsof_result = subprocess.CompletedProcess(
+            ["/usr/bin/lsof", "-tiTCP:18789", "-sTCP:LISTEN"],
+            0,
+            stdout="0\n7777\n-9\n6161\n6161\n",
+            stderr="",
+        )
+        with (
+            mock.patch.object(self.module, "find_command", side_effect=fake_find_lsof_only),
+            mock.patch.object(self.module, "run_command", return_value=lsof_result),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(self.module.gateway_port_listeners(self.args), ["6161"])
+
+        def fake_find_both(name: str) -> str:
+            return {"fuser": "/usr/bin/fuser", "lsof": "/usr/bin/lsof"}.get(name, "")
+
+        with (
+            mock.patch.object(self.module, "find_command", side_effect=fake_find_both),
+            mock.patch.object(
+                self.module,
+                "run_command",
+                side_effect=[
+                    subprocess.CompletedProcess(
+                        ["/usr/bin/fuser", "-n", "tcp", "18789"],
+                        0,
+                        stdout="0 7777\n",
+                        stderr="18789/tcp:\n",
+                    ),
+                    subprocess.CompletedProcess(
+                        ["/usr/bin/lsof", "-tiTCP:18789", "-sTCP:LISTEN"],
+                        0,
+                        stdout="9191\n",
+                        stderr="",
+                    ),
+                ],
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(self.module.gateway_port_listeners(self.args), ["9191"])
+
+
 class ClearOpenClawGatewayPortTest(unittest.TestCase):
     def setUp(self) -> None:
         self.module = _load_module()
-        self.args = types.SimpleNamespace(dry_run=False, gateway_port=18789)
+        self.args = types.SimpleNamespace(
+            dry_run=False,
+            gateway_port=18789,
+            gateway_status_timeout=8,
+        )
 
     def test_permission_error_raises_clean_system_exit(self) -> None:
         with (
@@ -54,6 +255,106 @@ class ClearOpenClawGatewayPortTest(unittest.TestCase):
         message = str(raised.exception)
         self.assertIn("4242", message)
         self.assertIn("--gateway-port", message)
+
+    def test_vanished_pid_skipped_without_aborting(self) -> None:
+        with (
+            mock.patch.object(self.module, "gateway_port_listeners", return_value=["4242"]),
+            mock.patch.object(self.module, "process_command", return_value=""),
+            mock.patch.object(
+                self.module.os,
+                "kill",
+                side_effect=ProcessLookupError(3, "No such process"),
+            ) as kill_mock,
+            mock.patch.object(self.module.time, "sleep") as sleep_mock,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.module.clear_openclaw_gateway_port(self.args)
+
+        kill_mock.assert_called_once_with(4242, 0)
+        sleep_mock.assert_not_called()
+
+    def test_vanished_pid_skipped_while_live_openclaw_pid_stopped(self) -> None:
+        def fake_command(pid: str) -> str:
+            return "" if pid == "4242" else "openclaw-gateway --port 18789"
+
+        def fake_kill(pid: int, sig: int) -> None:
+            if pid == 4242 and sig == 0:
+                raise ProcessLookupError(3, "No such process")
+
+        with (
+            mock.patch.object(
+                self.module,
+                "gateway_port_listeners",
+                return_value=["4242", "5353"],
+            ),
+            mock.patch.object(self.module, "process_command", side_effect=fake_command),
+            mock.patch.object(self.module.os, "kill", side_effect=fake_kill) as kill_mock,
+            mock.patch.object(self.module.time, "sleep") as sleep_mock,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.module.clear_openclaw_gateway_port(self.args)
+
+        self.assertEqual(kill_mock.call_args_list, [mock.call(4242, 0), mock.call(5353, 15)])
+        sleep_mock.assert_called_once_with(1)
+
+    def test_live_unknown_pid_still_aborts_cleanly(self) -> None:
+        buf = io.StringIO()
+        with (
+            mock.patch.object(self.module, "gateway_port_listeners", return_value=["4242"]),
+            mock.patch.object(self.module, "process_command", return_value=""),
+            mock.patch.object(self.module.os, "kill", return_value=None) as kill_mock,
+            mock.patch.object(self.module.time, "sleep") as sleep_mock,
+            redirect_stdout(buf),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            self.module.clear_openclaw_gateway_port(self.args)
+
+        kill_mock.assert_called_once_with(4242, 0)
+        sleep_mock.assert_not_called()
+        self.assertIn("pid 4242: unknown", buf.getvalue())
+        self.assertIn("--gateway-port", str(raised.exception))
+
+    def test_empty_command_permission_error_raises_clean_system_exit(self) -> None:
+        with (
+            mock.patch.object(self.module, "gateway_port_listeners", return_value=["4242"]),
+            mock.patch.object(self.module, "process_command", return_value=""),
+            mock.patch.object(
+                self.module.os,
+                "kill",
+                side_effect=PermissionError(1, "Operation not permitted"),
+            ) as kill_mock,
+            mock.patch.object(self.module.time, "sleep") as sleep_mock,
+            redirect_stdout(io.StringIO()),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            self.module.clear_openclaw_gateway_port(self.args)
+
+        kill_mock.assert_called_once_with(4242, 0)
+        sleep_mock.assert_not_called()
+        message = str(raised.exception)
+        self.assertIn("4242", message)
+        self.assertIn("--gateway-port", message)
+
+    def test_sigterm_process_lookup_error_skips_sleep(self) -> None:
+        with (
+            mock.patch.object(self.module, "gateway_port_listeners", return_value=["4242"]),
+            mock.patch.object(
+                self.module,
+                "process_command",
+                return_value="openclaw-gateway --port 18789",
+            ),
+            mock.patch.object(
+                self.module.os,
+                "kill",
+                side_effect=ProcessLookupError(3, "No such process"),
+            ) as kill_mock,
+            mock.patch.object(self.module.time, "sleep") as sleep_mock,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.module.clear_openclaw_gateway_port(self.args)
+
+        kill_mock.assert_called_once_with(4242, 15)
+        sleep_mock.assert_not_called()
 
 
 if __name__ == "__main__":

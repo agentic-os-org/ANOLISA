@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
 import importlib
 import inspect
+import json
 import py_compile
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from importlib.util import module_from_spec, spec_from_file_location
@@ -54,6 +57,35 @@ class ProfilePatchTests(unittest.IsolatedAsyncioTestCase):
         module.module_function, module.Base, module.Child = module_function, Base, Child
         sys.modules[MODULE] = module
         return module
+
+    async def test_only_required_custom_deployments_need_activation(self) -> None:
+        module = self.eager_module()
+        pin = function_code_sha256(module.module_function)
+        for origin, bound, availability, blocked in (
+            ("custom", True, "required", True),
+            ("custom", False, "required", False),
+            ("custom", True, "native_fallback", False),
+            ("builtin", True, "required", False),
+        ):
+            doc = document(target(MODULE, "module_function", code_sha256=pin), origin=origin)
+            raw = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+            binding = {
+                "runtime": "python",
+                "profiles": {doc["id"]: hashlib.sha256(raw).hexdigest()},
+                "events": {"session.start": ["observe"]},
+                "failure_actions": {},
+            }
+            source = ProfileSource.for_deployment(
+                raw, binding=binding if bound else None, availability=availability
+            )
+            try:
+                if blocked:
+                    with self.assertRaisesRegex(AwError, "source_unavailable"):
+                        module.module_function()
+                else:
+                    self.assertEqual(module.module_function(), "module")
+            finally:
+                await source.teardown()
 
     async def test_patch_and_restore_function_and_descriptors(self) -> None:
         module = self.eager_module()
@@ -236,7 +268,7 @@ class ProfilePatchTests(unittest.IsolatedAsyncioTestCase):
         source.install()
         source.verify()
 
-    async def test_lazy_sourceless_fingerprint_and_restoration(self) -> None:
+    async def test_verify_loads_custom_sourceless_target_and_restores_it(self) -> None:
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(sys, "path", [directory, *sys.path]),
@@ -261,6 +293,7 @@ class ProfilePatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(MODULE, sys.modules)
             profile.install()
             profile.verify()
+            self.assertIn(MODULE, sys.modules)
             module = importlib.import_module(MODULE)
             profile.verify()
             self.assertEqual(function_code_sha256(module.run), digest)
@@ -273,6 +306,70 @@ class ProfilePatchTests(unittest.IsolatedAsyncioTestCase):
             await profile.teardown()
             self.assertIs(module.run, original)
 
+    async def test_teardown_stops_verification_before_next_import(self) -> None:
+        gate = types.ModuleType("aw_verify_gate")
+        gate.started = threading.Event()
+        gate.release = threading.Event()
+        gate.run = lambda: 42
+        sys.modules[gate.__name__] = gate
+        self.addCleanup(sys.modules.pop, gate.__name__, None)
+        names = ("aw_verify_first", "aw_verify_second")
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            sys, "path", [directory, *sys.path]
+        ):
+            for name in names:
+                self.addCleanup(sys.modules.pop, name, None)
+            (Path(directory) / f"{names[0]}.py").write_text(
+                "from aw_verify_gate import run, started, release\n"
+                "started.set()\nrelease.wait(5)\n"
+            )
+            (Path(directory) / f"{names[1]}.py").write_text("from aw_verify_gate import run\n")
+            pin = function_code_sha256(gate.run)
+            doc = document(
+                *(target(name, id=name, code_sha256=pin) for name in names),
+                origin="custom",
+            )
+            source = ProfileSource.probe(doc)
+            self.addAsyncCleanup(source.teardown)
+            source.install()
+            verifying = asyncio.create_task(asyncio.to_thread(source.verify))
+            try:
+                self.assertTrue(await asyncio.to_thread(gate.started.wait, 3))
+                await source.teardown()
+            finally:
+                gate.release.set()
+            with self.assertRaisesRegex(AwError, "source_unavailable"):
+                await verifying
+            self.assertIs(sys.modules[names[0]].run, gate.run)
+            self.assertIsNone(sys.modules.get(names[1]))
+
+    async def test_custom_mismatch_fails_verify_before_activation(self) -> None:
+        doc = document(target(MODULE, code_sha256="0" * 64), origin="custom")
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            sys, "path", [directory, *sys.path]
+        ):
+            (Path(directory) / f"{MODULE}.py").write_text("def run(): return 1\n")
+            source = ProfileSource.probe(doc)
+            self.addAsyncCleanup(source.teardown)
+            source.install()
+            with self.assertRaisesRegex(AwError, "source_probe_fingerprint_mismatch"):
+                source.verify()
+            self.assertNotIn(MODULE, sys.modules)
+
+    async def test_failed_deployment_restores_previously_installed_targets(self) -> None:
+        module = self.eager_module()
+        original = module.module_function
+        doc = document(
+            target(MODULE, "module_function", code_sha256=function_code_sha256(original)),
+            target("aw_missing_custom_module", code_sha256="0" * 64),
+            origin="custom",
+        )
+        finders = list(sys.meta_path)
+        with self.assertRaisesRegex(AwError, "source_probe_target_unavailable"):
+            ProfileSource.for_deployment(doc, binding=None, availability="required")
+        self.assertIs(module.module_function, original)
+        self.assertEqual(sys.meta_path, finders)
+
     async def test_lazy_mismatch_poisoning_and_native_fallback(self) -> None:
         module = self.eager_module()
         original = module.module_function
@@ -284,7 +381,7 @@ class ProfilePatchTests(unittest.IsolatedAsyncioTestCase):
                 MODULE, "module_function", code_sha256=function_code_sha256(original)
             ),
             target(lazy_name, code_sha256=fingerprint),
-            origin="custom",
+            origin="builtin",
         )
         with (
             tempfile.TemporaryDirectory() as directory,

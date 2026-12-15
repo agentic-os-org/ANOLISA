@@ -31,7 +31,7 @@ export function degradesAttachment(instance, error) {
 export class Admission {
   constructor(
     instance,
-    { events, timeoutMs = 5000, cwd, environment, deferAcknowledgement },
+    { events, timeoutMs = 5000, cwd, environment, deferAcknowledgement, toolPolicy },
   ) {
     if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 60000)
       throw new AwError("invalid_attach_timeout");
@@ -52,12 +52,23 @@ export class Admission {
     };
     this.controller = new AbortController();
     // Native Sources install these callbacks before the Task routes are available.
+    if (toolPolicy) {
+      const hooks = Object.entries(toolPolicy).flatMap(([event, modes]) =>
+        Object.entries(modes).map(([assurance, step_tools]) => ({
+          event, assurance, step_tools, step: assurance, budget_ms: 55000,
+          on_error: assurance === "best_effort" ? "report" :
+            event === "tool.after" ? "withhold_result" : "block",
+        })));
+      this.startupRoutes = { events: {}, hooks, explicit_hooks: true, nativeFallback: instance.options.availability === "native_fallback" };
+    }
     this.initial = {
       events: {},
-      hooks: this.options.events.map((event) => ({
+      hooks: [...(this.startupRoutes?.hooks ?? []), ...this.options.events.filter(
+        event => !this.startupRoutes || !event.startsWith("tool."),
+      ).map((event) => ({
         event,
         budget_ms: 55000 + timeoutMs,
-      })),
+      }))],
     };
   }
   get fallback() {
@@ -129,7 +140,7 @@ export class Admission {
   }
   async open() {
     const required = this.instance.options.availability === "required";
-    if (required || this.options.events.includes("input.submit")) {
+    if (required || (!this.startupRoutes && this.options.events.includes("input.submit"))) {
       const deadline = AbortSignal.timeout(this.options.timeoutMs);
       const bounded = AbortSignal.any([this.controller.signal, deadline]);
       while (this.instance.state !== "ready") {

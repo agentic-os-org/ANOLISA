@@ -25,7 +25,7 @@ function lifecycle(config, phase, identity = '') {
   });
 }
 
-export function registerReload(api, invoke) {
+export function registerReload(api, invoke, checked) {
   const config = api.pluginConfig;
   // OpenClaw loads separate registry views for Gateway and embedded agents.
   // Preserve admission across those views and native plugin reloads.
@@ -84,6 +84,7 @@ export function registerReload(api, invoke) {
       state.tools.set(call, tool);
       return await track(state, async () => {
         const result = await invoke(api, before, true, event, context);
+        checked?.(event, context, result);
         return result;
       });
     } catch {

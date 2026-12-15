@@ -105,6 +105,13 @@ namespace、PID、start time；发现、入队、重试和实际下发必须保�
 局部读失败保留规则，PID pin 始终保留。Active Scope 和 Policy 快照继续用于后续匹配实例，
 后端删除和本地 Binding 回收由既有 Reconciler 异步完成。
 
+`[TARGET]`（尚未实现）：自动发现发起的退役按**每条既有 Binding** 接受后端原子排空
+证明。根进程不再作为发现实例出现、但后端报告该 Binding 仍有受管成员时，仅保留该
+Binding 的部署；同一进程上的其他 Binding 独立判定，保留结果不写回发现/准入集合。
+观测失败时保留并重试。§3.1 的显式删除不受此门控影响，仍立即撤回；缺少排空证明的后端
+维持 `[CURRENT]` 自动清理，不声称满足该目标。见
+[文件 Binding 受管成员生命周期](FILE_BINDING_MEMBER_LIFECYCLE_zh.md)。
+
 ### 3.1 Scope 删除与清理顺序
 
 以下流程已接入 SQLite PAP、discovery 与 Reconciler。

@@ -12,11 +12,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn discovery_expired(error: &aw_service::Error) -> bool {
+    use std::io::ErrorKind;
+    match error {
+        aw_service::Error::Rejected(code) => {
+            matches!(code.as_str(), "deadline_range" | "deadline_exceeded")
+        }
+        aw_service::Error::Io(io) => {
+            matches!(io.kind(), ErrorKind::TimedOut | ErrorKind::UnexpectedEof)
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn run(args: &Arguments) -> Result<Exit> {
     args.check(
         &[
             "--action",
             "--config",
+            "--binding",
             "--socket",
             "--application",
             "--sdk-pid",
@@ -40,28 +54,42 @@ pub(super) fn run(args: &Arguments) -> Result<Exit> {
         .get("--sdk-pid")
         .map(|pid| -> Result<ProcessIdentity> { Ok(ProcessIdentity::read(pid.parse()?)?) })
         .transpose()?;
-    let _service = if process.is_some() && !args.flags.contains_key("--socket") {
+    let service;
+    let client = if process.is_some() && !args.flags.contains_key("--socket") {
         let config = Path::new(args.required("--config")?);
-        let bytes = super::read_file(config, aw_config::MAX_DOCUMENT_BYTES)?;
-        if let Some((client, socket)) = super::connection::selected(config, deadline, true)? {
-            if client.identity().config_revision != config_revision(&bytes) {
-                return Err("service configuration does not match the supplied file; use aw update for active instances or stop the service before attaching the edited configuration".into());
-            }
-            super::connection::remember(config, &socket, &client, deadline)?;
-            None
+        let raw = super::read_file(config, aw_config::MAX_DOCUMENT_BYTES)?;
+        // Preserve legacy mismatch reporting before validating edited input.
+        let short = aw_config::parse_value(&raw)
+            .ok()
+            .is_some_and(|value| value["apiVersion"] == "aw/v1alpha2");
+        let bytes = if short {
+            crate::configuration::load(config, args.flags.get("--binding").map(Path::new))?.bytes
         } else {
-            let service = aw_service::launch_service::ensure_service(
-                &bytes,
-                &std::env::current_exe()?,
-                deadline,
-            )?;
-            super::connection::remember(config, &service.paths.socket, &service.client, deadline)?;
-            Some(service)
-        }
+            raw
+        };
+        service = super::connection::connect_or_start(
+            config,
+            &bytes,
+            deadline,
+            || {
+                Ok(aw_service::launch_service::ensure_service_cancellable(
+                    &bytes,
+                    &std::env::current_exe()?,
+                    deadline,
+                    &super::run::CANCELLED,
+                )?)
+            },
+            |client| {
+                if client.identity().config_revision != config_revision(&bytes) {
+                    return Err("service configuration does not match the supplied file; use aw update for active instances or stop the service before attaching the edited configuration".into());
+                }
+                Ok(())
+            },
+        )?;
+        service.parts().0
     } else {
-        None
+        &super::connect_service(args, deadline)?
     };
-    let client = super::connect_service(args, deadline)?;
     let call = |command| {
         client.call_cancellable(
             Operation::SdkControl { command },
@@ -89,13 +117,10 @@ pub(super) fn run(args: &Arguments) -> Result<Exit> {
                 return Err("sdk_control_application_not_found".into());
             }
             process.check()?;
+            // The server may close an expired discovery RPC before writing a reply.
             let listing = match call(SdkControl::List) {
-                Err(error)
-                    if Instant::now() >= deadline
-                        && (matches!(&error, aw_service::Error::Rejected(code) if code == "deadline_range")
-                            || matches!(&error, aw_service::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)) =>
-                {
-                    return Err("sdk_control_application_not_found".into())
+                Err(error) if Instant::now() >= deadline && discovery_expired(&error) => {
+                    return Err("sdk_control_application_not_found".into());
                 }
                 result => result?,
             };

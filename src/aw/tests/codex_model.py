@@ -53,6 +53,12 @@ class Model:
                 command = "echo once >> AW_EXECUTED; printf sample-%s pii"
             if self.mode == "native-rewrite-deny":
                 command = "printf CANDIDATE > AW_MUST_NOT_EXIST"
+            if self.mode in ("shell_allowed", "compression_adopted", "compression_recoverable_failure", "responses_cmd_rejected"):
+                command = "printf x >> shell-executed && cat sample.json"
+            if self.mode in ("shell_denied", "shell_required_failure"):
+                command = "printf denied > denied.marker && cat sample.json"
+            if self.mode == "shell_changed_after_check":
+                command = "printf original > original.marker && cat sample.json"
             if self.mode in ("long", "replace-long"):
                 command = "sleep 1.2; printf AW_LONG_DONE"
             if self.mode == "worker-shell-environment":
@@ -87,7 +93,7 @@ class Model:
         elif command is not None:
             self.calls += 1
             item = {"type": "function_call", "id": f"fc_{self.calls}", "call_id": f"call_{self.calls}",
-                    "name": "exec_command", "arguments": json.dumps({"cmd": command, "yield_time_ms": 1000, "max_output_tokens": 1000})}
+                    "name": "exec_command", "arguments": json.dumps({"cmd": command, "yield_time_ms": 1000, "max_output_tokens": 10000 if self.mode in ("shell_allowed", "shell_denied", "shell_required_failure", "shell_changed_after_check", "compression_adopted", "compression_recoverable_failure", "responses_cmd_rejected") else 1000})}
         elif self.mode in ("long", "replace-long") and self.outputs and "Process running with session ID" in str(self.outputs[-1]):
             match = re.search(r"Process running with session ID (\d+)", str(self.outputs[-1]))
             assert match

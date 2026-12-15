@@ -586,7 +586,18 @@ agent-sec-cli capabilities --agent hermes --capability code-scan
 agent-sec-cli capabilities --agent qwen --capability pii-check --output json
 ```
 
-Supported capability names are `code-scan`, `prompt-scan`, `pii-check`, `skill-ledger`, `observability`, and `sandbox` (Cosh only); plugin-internal IDs such as `scan-code`, `prompt-scan-user-input`, or `pii-scan-user-input` are rejected. Table output is grouped by Agent and includes only `CAPABILITY`, `ENABLED`, `MODE`, `SCAN_MODE`, `TIMEOUT(s)`, and `DIAGNOSTICS`; `MODE` is the hook interaction mode, while `SCAN_MODE` is the prompt scanner engine mode (`fast`, `standard`, or `strict`). JSON output uses the same user-facing fields and sanitized `env` entries containing only `effective` and `default` values. Neither format exposes hook matcher lists, source labels, Agent config contents, config paths, or raw environment variable values. Diagnostics name the invalid setting and fallback behavior without echoing the original value.
+Supported capability names are `code-scan`, `prompt-scan`, `pii-check`, `skill-ledger`, `observability`, and the Cosh-only capabilities `sandbox` and `intent-drift`; plugin-internal IDs such as `scan-code`, `prompt-scan-user-input`, or `pii-scan-user-input` are rejected. Table output is grouped by Agent and includes only `CAPABILITY`, `ENABLED`, `MODE`, `SCAN_MODE`, `TIMEOUT(s)`, and `DIAGNOSTICS`; `MODE` is the hook interaction mode, while `SCAN_MODE` is the prompt scanner engine mode (`fast`, `standard`, or `strict`). JSON output uses the same user-facing fields and sanitized `env` entries containing only `effective` and `default` values. Neither format exposes hook matcher lists, source labels, Agent config contents, config paths, or raw environment variable values. Diagnostics name the invalid setting and fallback behavior without echoing the original value.
+
+Run `agent-sec-cli capabilities --agent cosh --capability intent-drift --output json`
+to inspect the current CLI environment. The capability defaults to disabled.
+An exact `ASC_INTENT_DRIFT_MODE=observe` or `block` enables pre-action checks.
+`ASC_INTENT_DRIFT_AUDIT=1` independently enables background audits. With audit
+alone, the view reports `enabled` and mode `-`. The `env` entry for
+`ASC_INTENT_DRIFT_INCLUDE_CONTENT=1` shows permission to include screened
+excerpts. This switch alone leaves checks disabled. Values are case-sensitive
+and whitespace is significant. The five-second timeout covers `intent-drift`
+on prompts and proposals. The `intent-trajectory` hook has one second for
+outcomes and `Stop`.
 
 The configured L2 backend is a deliberate exception: a model name is only useful verbatim, so `PROMPT_SCANNER_L2_MODEL` is reported case-preserved (escaped and length-capped) as an `env` entry of `prompt-scan`. Its `default` — and the `effective` value when the variable is unset — is the default backend reported by the native scanner engine, and a name no backend supports is reported as configured plus a diagnostic, because the engine rejects it at construction and scans then fail rather than falling back. Because host hooks are fail-open on a failed scan, this diagnostic is usually the only place the misconfiguration is visible before prompts start flowing unscanned. It has no table column, so read it with `--capability prompt-scan --output json`.
 

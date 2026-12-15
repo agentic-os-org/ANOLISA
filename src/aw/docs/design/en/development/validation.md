@@ -34,10 +34,23 @@ scope selection. Keep independent build caches, whole-job results and tested
 SHAs; a late artifact failure or cancellation must still block the result.
 Local entrypoints retain the same checks without requiring Actions orchestration.
 Scope selection must use the complete change and preserve candidate/tested SHA
-identity. Compile test harnesses once, enumerate them directly and reuse the
-build for the workspace run. Do not save CI time by skipping shared security,
-Tokenless or lifecycle tests based only on the changed Adapter. Gate changes
-need negative behavior tests for omissions, ignored tests and failure paths.
+identity.
+
+Check the layout of every workspace. On pull requests, include the ws-ckpt
+Provider in formatting, Clippy, inventory compilation and unit tests when
+the diff touches that Provider, its bundled Skill, the shared `aw-provider`
+protocol, or related build, packaging and CI inputs. Check all other
+Providers on every AW run. Outside pull requests, check all Providers.
+Reuse the build for two concurrent AW groups, shared tests and dedicated CLI
+Adapter suites. Both groups and the subsequent doctests share 600 seconds.
+
+Only a PR confined to recognized Adapter sources, packages, tests and
+fixtures may omit unrelated CLI suites. Accompanying AW user and developer
+guide pages do not expand the selection. Keep cross-Adapter consumers. Shared security,
+Tokenless and lifecycle tests, mixed-framework harnesses and new targets
+always run. Changes to shared code, gate inputs or unknown paths require
+every suite. Gate changes need negative tests for omissions, ignored tests
+and failure paths.
 
 Keep source files, protocol schemas and test fixtures separate from generated
 artifacts. Store build/test output under `target/`, bound process lifetimes and

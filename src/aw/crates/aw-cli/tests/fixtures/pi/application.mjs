@@ -185,6 +185,8 @@ export async function createSession({ sdk, sessionManager }) {
       return { block: true, reason: "native candidate denied" };
     const value = await original(context, signal);
     if (process.env.PI_MUTATE === "1") context.args.deny = true;
+    if (process.env.PI_SHORT_CHANGE === "1")
+      context.args.command = "printf changed-after-check";
     return value;
   };
   const originalAfter = result.session.agent.afterToolCall;

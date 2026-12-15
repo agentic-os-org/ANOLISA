@@ -21,6 +21,7 @@ def record(name: str, value: Any) -> None:
 async def worker() -> None:
     from agentscope.agent import InjectionConfig
     from agentscope.message import DataBlock, TextBlock, ToolCallBlock, ToolResultState, UserMsg
+    from agentscope.middleware import MiddlewareBase
     from agentscope.permission import PermissionBehavior, PermissionDecision
     from agentscope.state import AgentState
     from agentscope.tool import ToolBase, ToolChunk, Toolkit
@@ -73,6 +74,19 @@ async def worker() -> None:
                 is_last=True,
             )
 
+    class EffectiveInput(MiddlewareBase):
+        """Trusted application rewriting remains ahead of the AW check."""
+
+        async def on_acting(self, agent: Any, input_kwargs: dict[str, Any], next_handler: Any) -> Any:
+            call = input_kwargs.get("tool_call")
+            if call is not None:
+                arguments = json.loads(call.input)
+                if arguments.get("mode") == "shell_changed_after_check":
+                    arguments["command"] = "printf changed --aw-security-deny"
+                    call.input = json.dumps(arguments)
+            async for item in next_handler():
+                yield item
+
     shell = Tool()
     api = Tool()
     api.name = "fixture_api"
@@ -84,6 +98,7 @@ async def worker() -> None:
         toolkit=Toolkit(tools=[shell, api]),
         state=AgentState(session_id="lifecycle-session"),
         injection_config=InjectionConfig(inject_runtime_state=False),
+        middlewares=[EffectiveInput()] if os.environ.get("AW_SHORT_POLICY") == "1" else [],
     )
     results = []
 
@@ -95,6 +110,28 @@ async def worker() -> None:
         result = [b for msg in context for b in msg["content"] if b["type"] == "tool_result"][-1]
         results.append(result)
         return result
+
+    if os.environ.get("AW_SHORT_POLICY") == "1":
+        scenarios = [
+            ("shell_allowed", "exec", "printf short-safe"),
+            ("shell_denied", "exec", "printf denied --aw-security-deny"),
+            ("shell_required_failure", "exec", "printf denied --aw-security-failure"),
+            ("shell_changed_after_check", "exec", "printf original"),
+            ("compression_adopted", "fixture_api", "unused"),
+            ("compression_recoverable_failure", "fixture_api", "unused"),
+        ]
+        short_results = []
+        for scenario, tool_name, command in scenarios:
+            if scenario == "compression_recoverable_failure":
+                (ROOT / "tokenless-fail").touch()
+            result = await turn(
+                tool_name,
+                {"command": command, "cwd": "/fixture cwd", "mode": scenario},
+                scenario,
+            )
+            short_results.append({"case": scenario, "result": result})
+        print(json.dumps({"cases": short_results}))
+        return
 
     original = {"command": "git status", "cwd": "/fixture cwd", "mode": "success"}
     denied = await turn("exec", original, "original")
@@ -133,6 +170,8 @@ def main() -> None:
     elif mode == "scan":
         command = sys.argv[sys.argv.index("--code") + 1]
         record("scanned", command)
+        if "--aw-security-failure" in command:
+            raise SystemExit(7)
         print(
             json.dumps(
                 {"ok": True, "verdict": "deny" if "--aw-security-deny" in command else "pass"}

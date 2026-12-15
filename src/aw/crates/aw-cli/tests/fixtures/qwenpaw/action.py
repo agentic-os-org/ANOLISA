@@ -15,6 +15,7 @@ if protocol == "provider":
     if request["method"] == "describe":
         reply["operations"] = [
             {"name": "check", "events": ["tool.before"], "effects": ["observe", "block"]},
+            {"name": "compact", "events": ["compact.before"], "effects": ["observe"]},
             {"name": "record", "events": ["tool.after"], "effects": ["observe"]},
         ]
     elif request["method"] == "invoke":

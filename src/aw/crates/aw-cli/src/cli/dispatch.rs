@@ -17,11 +17,21 @@ pub(super) fn invoke(args: &Arguments, adapter: &dyn Adapter) -> Result<HookOutp
         &["--adapter", "--binding", "--event", "--step", "--on-error"],
         false,
     )?;
-    let binding = bridge::binding(args.required("--binding")?)?;
+    let event = args.required("--event")?;
+    let path = args.required("--binding")?;
+    let binding = if event == "compact.before" {
+        HookBinding::read(path)?
+    } else {
+        bridge::binding(path)?
+    };
     if binding.adapter != args.required("--adapter")? {
         return Err("stable callback adapter mismatch".into());
     }
-    let event = args.required("--event")?;
+    if event == "compact.before" {
+        let deadline = super::hook::deadline(args, &binding)?;
+        observe_compaction(adapter, binding, deadline)?;
+        return Ok(adapter.reply(false));
+    }
     let transport_deadline = Instant::now() + Duration::from_secs(59);
     let input = if binding.adapter == "hermes" && event == "tool.after" {
         super::hook::read_limited_input(transport_deadline, 4 * aw_provider::MAX_MESSAGE_BYTES)?
@@ -29,6 +39,57 @@ pub(super) fn invoke(args: &Arguments, adapter: &dyn Adapter) -> Result<HookOutp
         super::hook::read_input(transport_deadline)?
     };
     invoke_bound(adapter, binding, event, input, transport_deadline)
+}
+
+fn observe_compaction(
+    adapter: &dyn Adapter,
+    binding: HookBinding,
+    deadline: Instant,
+) -> Result<()> {
+    let input = super::hook::read_input(deadline)?;
+    let native = aw_adapter::callback::pre_compact(&input)?;
+    let normalized = adapter.normalize(&binding.native_context(), "compact.before", &native)?;
+    let client = Client::from_identity(&binding.socket, binding.binding.identity.clone());
+    let handle: EventHandle = serde_json::from_value(client.call(
+        Operation::OpenHookEvent {
+            instance_id: binding.binding.instance_id,
+            event: normalized,
+            native_input: serde_json::to_vec(&native)?,
+        },
+        deadline,
+    )?)?;
+    // The admitted order and deadline cover the whole native callback.
+    // Observation never adopts Provider output into native compaction.
+    for step in handle.steps {
+        match client.call(
+            Operation::InvokeStep {
+                event_id: handle.event_id.clone(),
+                instance_id: handle.instance_id.clone(),
+                step_id: step,
+                native_environment: None,
+            },
+            deadline,
+        ) {
+            Ok(output) => {
+                if output["status"] == "error" {
+                    eprintln!("AW compaction observer failed. See the instance audit.");
+                }
+            }
+            Err(error) => {
+                if let Err(close) = client.call(
+                    Operation::CloseEvent {
+                        event_id: handle.event_id,
+                        instance_id: handle.instance_id,
+                    },
+                    Instant::now() + super::hook::TRANSPORT_ALLOWANCE,
+                ) {
+                    eprintln!("AW compaction observation cleanup failed: {close}");
+                }
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn invoke_bound(
@@ -110,7 +171,9 @@ pub(super) fn invoke_bound(
                 )
             })
         };
-        if input.len() > aw_provider::MAX_MESSAGE_BYTES
+        if event == "tool.after"
+            && !plan.observe
+            && input.len() > aw_provider::MAX_MESSAGE_BYTES
             && !plan.groups.is_empty()
             && !plan.groups.iter().flatten().any(selected)
         {
@@ -218,7 +281,9 @@ pub(super) fn invoke_bound(
                                             || step
                                                 .result_policy
                                                 .as_ref()
-                                                .map_or(plan.replacement, |p| p.replaces_result))
+                                                .map_or(plan.replacement, |p| {
+                                                    p.replaces_result && !p.best_effort
+                                                }))
                                     {
                                         output.stdout = br#"{"aw_withheld":true}"#.to_vec();
                                     }
@@ -344,7 +409,10 @@ fn step_output(
         .result_policy
         .as_ref()
         .is_some_and(|p| p.replaces_result);
-    let checked = value["kind"] == "provider" && value["status"] == "ok" && has_projection;
+    let checked = value["kind"] == "provider"
+        && (value["status"] == "ok"
+            || (value["assurance"] == "best_effort" && value["failure_action"] == "report"))
+        && has_projection;
     let mut output = aw_adapter::callback::StepDelivery {
         on_error: &step.on_error,
         replaces_result: replaces,

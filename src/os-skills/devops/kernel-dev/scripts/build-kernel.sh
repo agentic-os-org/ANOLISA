@@ -114,7 +114,10 @@ get_latest_kernel() {
 build_srpm() {
     step "SRPM Method - Alinux4 Official Kernel"
     
-    local kernel_ver="${KERNEL_VERSION:-$(uname -r)}"
+    local kernel_ver="$KERNEL_VERSION"
+    if [ -z "$kernel_ver" ] || [ "$kernel_ver" = "latest" ]; then
+        kernel_ver="$(uname -r)"
+    fi
     local spec_file="$OUTPUT_DIR/SPECS/kernel.spec"
     
     info "Building kernel: $kernel_ver"
@@ -173,11 +176,17 @@ build_upstream() {
     step "Upstream Method - Latest from kernel.org"
     
     local kernel_ver
-    if [ "$KERNEL_VERSION" = "latest" ]; then
+    if [ -z "$KERNEL_VERSION" ] || [ "$KERNEL_VERSION" = "latest" ]; then
         kernel_ver=$(get_latest_kernel)
     else
         kernel_ver="$KERNEL_VERSION"
     fi
+    local major_ver="${kernel_ver%%.*}"
+    if [[ ! "$kernel_ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(-rc[0-9]+)?$ ]]; then
+        error "Invalid kernel version: $kernel_ver"
+        exit 1
+    fi
+    local download_url="https://cdn.kernel.org/pub/linux/kernel/v${major_ver}.x/linux-$kernel_ver.tar.xz"
     
     local src_dir="$WORK_DIR/linux-$kernel_ver"
     local tarball="$WORK_DIR/linux-$kernel_ver.tar.xz"
@@ -191,21 +200,27 @@ build_upstream() {
     cd "$WORK_DIR"
     
     # Download kernel source if not exists
-    if [ ! -f "$tarball" ]; then
+    if [ ! -s "$tarball" ]; then
+        rm -f "$tarball"
         info "Downloading kernel source..."
-        wget -q "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$kernel_ver.tar.xz" || {
+        wget -q "$download_url" || {
+            rm -f "$tarball"
             error "Failed to download kernel $kernel_ver"
             exit 1
         }
-        success "Downloaded: $tarball ($(ls -lh $tarball | awk '{print $5}'))"
+        success "Downloaded: $tarball ($(ls -lh "$tarball" | awk '{print $5}'))"
     else
         success "Source tarball exists: $tarball"
     fi
-    
+
     # Extract if not already extracted
     if [ ! -d "$src_dir" ]; then
         info "Extracting source..."
-        tar -xf "$tarball"
+        if ! tar -xf "$tarball"; then
+            rm -rf "$src_dir"
+            error "Failed to extract kernel archive: $tarball"
+            exit 1
+        fi
         success "Extracted to: $src_dir"
     else
         success "Source directory exists: $src_dir"

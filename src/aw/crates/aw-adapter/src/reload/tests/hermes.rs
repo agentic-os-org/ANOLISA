@@ -146,3 +146,76 @@ fn hermes_skill_plan_selects_only_matching_checks_and_preserves_budget() {
     value["spec"]["execution"]["default_event_budget_ms"] = json!(55001);
     assert!(plan(&value, "target", &selected, "tool.before").is_err());
 }
+
+#[test]
+fn hermes_before_plan_projects_selectors_assurance_and_shadow_tools() {
+    let mut value = document("hermes");
+    let empty = plan(&value, "target", &[], "tool.before").unwrap();
+    assert!(empty.groups.is_empty());
+    assert!(empty.shadow.is_none());
+
+    let mut enforced = steps("tool.before", false).pop().unwrap();
+    enforced.step_id = "scan".into();
+    enforced.on_error = "block".into();
+    enforced.step_tools = vec!["native:hermes:terminal".into()];
+    let plan_enforced = plan(&value, "target", &[enforced.clone()], "tool.before").unwrap();
+    let policy = plan_enforced.groups[0][0].result_policy.as_ref().unwrap();
+    assert!(!policy.best_effort);
+    assert!(policy.selects("hermes", "terminal"));
+    assert!(!policy.selects("hermes", "write_file"));
+    assert!(plan_enforced.shadow.is_none());
+
+    let mut best_effort = enforced.clone();
+    best_effort.assurance = Some("best_effort".into());
+    best_effort.on_error = "report".into();
+    let plan_best_effort = plan(&value, "target", &[best_effort], "tool.before").unwrap();
+    assert!(
+        plan_best_effort.groups[0][0]
+            .result_policy
+            .as_ref()
+            .unwrap()
+            .best_effort
+    );
+
+    let mut shadow_step = enforced.clone();
+    shadow_step.step_id = "shadow".into();
+    shadow_step.on_error = "report".into();
+    shadow_step.step_tools = vec!["native:hermes:write_file".into()];
+    value["spec"]["events"]["tool.before"] = json!({
+        "enabled": true,
+        "steps": [{"id": "scan", "mode": "enforce"}, {"id": "shadow", "mode": "shadow"}]
+    });
+    let mixed = plan(
+        &value,
+        "target",
+        &[enforced, shadow_step.clone()],
+        "tool.before",
+    )
+    .unwrap();
+    assert_eq!(mixed.groups.len(), 1);
+    assert!(
+        !mixed.groups[0][0]
+            .result_policy
+            .as_ref()
+            .unwrap()
+            .best_effort
+    );
+    assert_eq!(
+        mixed.shadow,
+        Some(json!({
+            "event_tools": ["*"],
+            "step_tools": ["native:hermes:write_file"],
+            "only": false
+        }))
+    );
+
+    let shadow_only = plan(&value, "target", &[shadow_step], "tool.before").unwrap();
+    assert_eq!(
+        shadow_only.shadow,
+        Some(json!({
+            "event_tools": ["*"],
+            "step_tools": ["native:hermes:write_file"],
+            "only": true
+        }))
+    );
+}

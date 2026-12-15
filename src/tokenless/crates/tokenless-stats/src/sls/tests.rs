@@ -240,6 +240,68 @@ fn test_sls_writer_skips_when_file_missing() {
     assert!(!path.exists(), "tokenless must not create the SLS file");
 }
 
+#[cfg(unix)]
+#[test]
+fn test_sls_writer_does_not_block_on_fifo_without_reader() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.jsonl");
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: c_path is a live NUL-terminated path in our private directory.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let writer = SlsWriter::with_path(path.clone());
+    let (done, finished) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        writer.write(&make_record());
+        done.send(()).unwrap();
+    });
+
+    let completed = finished.recv_timeout(Duration::from_secs(2)).is_ok();
+    // Unblock a regressed blocking open before joining, so failure leaves no
+    // stuck worker. Keep the reader alive until the worker has exited.
+    let _reader = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .unwrap();
+    let joined = worker.join();
+    assert!(completed, "SLS must not wait for a FIFO reader");
+    joined.unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sls_writer_does_not_write_to_fifo_with_reader() {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.jsonl");
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: c_path is a live NUL-terminated path in our private directory.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let mut reader = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .unwrap();
+    SlsWriter::with_path(path).write(&make_record());
+
+    let mut bytes = Vec::new();
+    // Every writer descriptor is already closed when write() returns, so an
+    // O_NONBLOCK read yields EOF rather than EAGAIN.
+    reader.read_to_end(&mut bytes).unwrap();
+    assert!(
+        bytes.is_empty(),
+        "SLS records must only reach regular files"
+    );
+}
+
 #[test]
 fn test_sls_writer_fail_silent_on_invalid_path() {
     // Path in a non-existent deep directory — the file is absent so the

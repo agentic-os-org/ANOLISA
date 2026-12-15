@@ -21,6 +21,8 @@ use crate::audit::AuditEntry;
 use crate::error::{MemoryError, Result};
 use crate::service::MemoryService;
 
+use super::memory_timestamp::{compare_created_at_descending, parse_created_at};
+
 // ── memory_about ────────────────────────────────────────────────
 
 /// Search for all memories related to a topic.
@@ -143,7 +145,7 @@ pub struct AutoCreatedEntry {
 /// List all memories created automatically (by consolidation or auto-capture).
 pub fn memory_auto_created(svc: &MemoryService, limit: usize) -> Result<String> {
     let meta_dir = svc.mount.meta_dir.clone();
-    let mut entries: Vec<(String, AutoCreatedEntry)> = Vec::new();
+    let mut entries = Vec::new();
 
     for dir_entry in WalkDir::new(&svc.mount.root)
         .follow_links(false)
@@ -189,7 +191,7 @@ pub fn memory_auto_created(svc: &MemoryService, limit: usize) -> Result<String> 
             .unwrap_or_else(|| "uncategorized".into());
 
         entries.push((
-            created_at.clone(),
+            parse_created_at(&created_at),
             AutoCreatedEntry {
                 path: rel_path,
                 title,
@@ -200,8 +202,12 @@ pub fn memory_auto_created(svc: &MemoryService, limit: usize) -> Result<String> 
         ));
     }
 
-    // Sort by created_at descending
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.sort_by(|(left_time, left), (right_time, right)| {
+        compare_created_at_descending(
+            (left_time, &left.created_at, &left.path),
+            (right_time, &right.created_at, &right.path),
+        )
+    });
     let entries: Vec<AutoCreatedEntry> = entries.into_iter().take(limit).map(|(_, e)| e).collect();
 
     svc.audit_log(

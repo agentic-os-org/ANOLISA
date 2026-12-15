@@ -922,6 +922,670 @@ fn serial_workers_update_two_confirmed_shared_attachments_even_after_restart() {
 }
 
 #[test]
+fn live_process_rebinds_after_automatic_route_and_binding_are_withdrawn() {
+    check_released_cgroup_recovery(ReclaimCase::Stable);
+}
+
+#[test]
+fn automatic_reclaim_recovers_when_children_fork_during_gather_or_final_verification() {
+    for skip_first_read in [false, true] {
+        check_released_cgroup_recovery(ReclaimCase::Fork { skip_first_read });
+    }
+}
+
+#[test]
+fn automatic_reclaim_retries_when_forks_exhaust_resampling() {
+    check_released_cgroup_recovery(ReclaimCase::Churn);
+}
+
+#[test]
+fn automatic_reclaim_retries_when_a_live_descendant_is_omitted_from_the_tree() {
+    check_released_cgroup_recovery(ReclaimCase::Omission);
+}
+
+#[test]
+fn automatic_reclaim_rejects_nested_foreign_members_during_gather_or_final_verification() {
+    for skip_first_read in [false, true] {
+        check_released_cgroup_recovery(ReclaimCase::Foreign { skip_first_read });
+    }
+}
+
+#[test]
+fn automatic_reclaim_recovers_a_valid_tree_after_a_post_rename_failure_and_other_detach() {
+    check_released_cgroup_save_failure(false);
+}
+
+#[test]
+fn automatic_reclaim_rechecks_members_after_a_post_rename_failure_and_other_detach() {
+    check_released_cgroup_save_failure(true);
+}
+
+fn check_released_cgroup_save_failure(reparent_child: bool) {
+    use asc_pcp::{AttemptSchedule, Disposition};
+
+    let ReleasedGateway {
+        fixture,
+        service,
+        restored,
+        original_cgroup,
+        recovered,
+        fresh,
+    } = prepare_released_gateway();
+    let state_dir = &fixture.config.state_dir;
+    let load_state = || crate::state::State::load(state_dir, &fixture.config.ports).unwrap();
+    let path = original_cgroup.strip_prefix('/').unwrap();
+    let release = load_state().released_cgroups[path].clone();
+    let clock = Arc::new(TestClock::default());
+    let worker = gateway_worker(&fixture, service.clone(), clock.clone());
+    assert_eq!(
+        worker
+            .reconcile(&fresh, &mut AttemptSchedule::default())
+            .unwrap(),
+        Disposition::Completed
+    );
+    assert_eq!(serving_bindings(&service), BTreeSet::from([fresh.clone()]));
+    assert_ne!(fixture.host.log().processes[&88].cgroup, original_cgroup);
+    let mut schedule = AttemptSchedule::default();
+    let at = fail_reclaim_save(&fixture, &worker, &recovered, &mut schedule);
+    let staged = load_state();
+    assert!(
+        staged.scopes[&release.scope_id]
+            .bindings
+            .contains_key(&recovered)
+    );
+    assert_eq!(staged.released_cgroups[path], release);
+
+    let generation = detach_other_binding_during_reclaim(
+        &fixture,
+        &worker,
+        &restored.scope_id,
+        &fresh,
+        &original_cgroup,
+        reparent_child,
+    );
+    let projection = load_state();
+    assert!(
+        !projection.scopes[&release.scope_id]
+            .bindings
+            .contains_key(&fresh)
+    );
+    assert_eq!(projection.released_cgroups.get(path), Some(&release));
+
+    drop(worker);
+    drop(service);
+    let service = fixture.service();
+    service.recover().unwrap();
+    assert_eq!(load_state().released_cgroups[path], release);
+    let pap = automatic_gateway_pap(&fixture, service.clone());
+    pap.sweep_deleting_scopes().unwrap();
+    service
+        .resume_observed(&restored.scope_id, generation, &[process(77)])
+        .unwrap();
+    assert!(!fixture.rules().contains("counter redirect"));
+    let worker = gateway_worker(&fixture, service.clone(), clock.clone());
+    clock.0.store(at, Ordering::Relaxed);
+    if reparent_child {
+        let before = fixture.host.log().rules.len();
+        let Disposition::Failed { error } = worker.reconcile(&recovered, &mut schedule).unwrap()
+        else {
+            panic!("expected pending reclaim to reject a process outside the tree");
+        };
+        assert_eq!(error.code, "GATEWAY_CANONICAL_BINDING_CONFLICT");
+        assert!(serving_bindings(&service).is_empty());
+        assert!(
+            fixture.host.log().rules[before..]
+                .iter()
+                .all(|rules| !rules.contains("counter redirect"))
+        );
+        assert_eq!(load_state().released_cgroups[path], release);
+        return;
+    }
+    assert_eq!(
+        worker.reconcile(&recovered, &mut schedule).unwrap(),
+        Disposition::Completed
+    );
+
+    assert_eq!(
+        fixture
+            .repository
+            .get_binding(&recovered)
+            .unwrap()
+            .status
+            .phase,
+        BindingStatus::Ready
+    );
+    assert_eq!(serving_bindings(&service), BTreeSet::from([recovered]));
+    assert_eq!(fixture.host.log().moves, [77, 79, 88]);
+    assert_eq!(fixture.host.log().processes[&79].cgroup, original_cgroup);
+    assert_eq!(fixture.rules().matches("counter redirect").count(), 1);
+    // Recovery prunes the record once PAP has confirmed the current owner.
+    assert_eq!(load_state().released_cgroups[path], release);
+    drop(worker);
+    drop(pap);
+    drop(service);
+    fixture.service().recover().unwrap();
+    assert!(!load_state().released_cgroups.contains_key(path));
+}
+
+fn fail_reclaim_save(
+    fixture: &Fixture,
+    worker: &asc_pcp::BindingReconciler,
+    id: &ResourceId,
+    schedule: &mut asc_pcp::AttemptSchedule,
+) -> u64 {
+    // Fail the ownership save after its renamed projection becomes visible.
+    crate::files::FAIL_NEXT_DIRECTORY_SYNC.set(Some(fixture.config.state_dir.clone()));
+    let disposition = worker.reconcile(id, schedule).unwrap();
+    let asc_pcp::Disposition::RetryAt { at } = disposition else {
+        panic!("expected a retry after the final save failed, got {disposition:?}");
+    };
+    let status = fixture.repository.get_binding(id).unwrap().status;
+    assert_ne!(status.phase, BindingStatus::Ready);
+    let error = status.error.unwrap();
+    assert_eq!(error.kind, FailureKind::Retryable);
+    assert_eq!(error.code, "GATEWAY_INTERNAL_ERROR");
+    assert_eq!(fixture.rules(), crate::nft::render_delete());
+    assert!(!fixture.host.log().active);
+    assert!(!fixture.config.runtime_dir.exists());
+    at
+}
+
+fn detach_other_binding_during_reclaim(
+    fixture: &Fixture,
+    worker: &asc_pcp::BindingReconciler,
+    scope_id: &ResourceId,
+    other: &ResourceId,
+    original_cgroup: &str,
+    reparent_child: bool,
+) -> u64 {
+    use asc_pcp::{AttemptSchedule, Disposition};
+
+    let generation = fixture
+        .repository
+        .automatic_scope_generation(scope_id)
+        .unwrap()
+        .unwrap();
+    {
+        let mut host = fixture.host.log();
+        host.processes.get_mut(&77).unwrap().cgroup = "/user.slice".into();
+        host.processes.remove(&88).unwrap();
+        if reparent_child {
+            host.processes.get_mut(&79).unwrap().parent = 0;
+        }
+    }
+    fixture
+        .repository
+        .sync_observed_scope_instances(
+            scope_id,
+            &[process(77)],
+            &BTreeMap::from([(process(77), UID)]),
+            Some(generation),
+        )
+        .unwrap();
+    let before = fixture.host.log().rules.len();
+    assert_eq!(
+        worker
+            .reconcile(other, &mut AttemptSchedule::default())
+            .unwrap(),
+        Disposition::Completed
+    );
+    let mut host = fixture.host.log();
+    assert!(
+        host.rules[before..]
+            .iter()
+            .all(|rules| !rules.contains("counter redirect"))
+    );
+    host.processes.get_mut(&77).unwrap().cgroup = original_cgroup.to_owned();
+    generation
+}
+
+#[derive(Clone, Copy)]
+enum ReclaimCase {
+    Stable,
+    Fork { skip_first_read: bool },
+    Churn,
+    Omission,
+    Foreign { skip_first_read: bool },
+}
+
+struct MembershipChange {
+    path: String,
+    pids: std::ops::Range<u32>,
+    foreign: bool,
+}
+
+impl MembershipChange {
+    fn arm(mut self, log: &mut HostLog, skip_first_read: bool) {
+        log.on_scope_read = Some((
+            self.path.clone(),
+            Box::new(move |log| {
+                assert_eq!(log.last_tree_root, 77);
+                if !skip_first_read {
+                    let pid = self.pids.next().unwrap();
+                    let mut child = TestProcess::new(if self.foreign { 0 } else { 77 });
+                    child.cgroup.clone_from(&log.processes[&77].cgroup);
+                    if self.foreign {
+                        child.cgroup.push_str("/nested");
+                    }
+                    log.processes.insert(pid, child);
+                }
+                if !self.pids.is_empty() {
+                    self.arm(log, false);
+                }
+                Ok(())
+            }),
+        ));
+    }
+}
+
+struct ReleasedGateway {
+    fixture: Fixture,
+    service: Arc<GatewayService>,
+    restored: PreparedScope,
+    original_cgroup: String,
+    recovered: ResourceId,
+    fresh: ResourceId,
+}
+
+fn prepare_released_gateway() -> ReleasedGateway {
+    use asc_pcp::{AttemptSchedule, Disposition};
+
+    let fixture = Fixture::new();
+    fixture.key(REAL);
+    let replacement = second_pair(&fixture);
+    let service = fixture.service();
+    let pap = automatic_gateway_pap(&fixture, service.clone());
+    let policy = QODER.replace("== 1000", &format!("== {UID}"));
+    source(&fixture, 1, &policy);
+    pap.sweep_deleting_scopes().unwrap();
+    let scope = fixture
+        .repository
+        .list_scopes(1, 0)
+        .unwrap()
+        .items
+        .remove(0);
+    service.enable().unwrap();
+    fixture
+        .host
+        .log()
+        .processes
+        .extend([(77, TestProcess::new(0)), (79, TestProcess::new(77))]);
+    let worker = gateway_worker(&fixture, service.clone(), Arc::new(TestClock::default()));
+    let reconcile = |worker: &asc_pcp::BindingReconciler, id: &ResourceId| {
+        assert_eq!(
+            worker
+                .reconcile(id, &mut AttemptSchedule::default())
+                .unwrap(),
+            Disposition::Completed,
+            "{id}"
+        );
+    };
+    let old = discover_shared(&fixture, &scope)
+        .remove(0)
+        .binding
+        .spec
+        .binding_id;
+    reconcile(&worker, &old);
+    assert_eq!(serving_bindings(&service), BTreeSet::from([old.clone()]));
+    let original_cgroup = fixture.host.log().processes[&77].cgroup.clone();
+
+    // This revision contains the file restriction but no credential route.
+    source(&fixture, 2, policy.split("@id").next().unwrap());
+    pap.sweep_deleting_scopes().unwrap();
+    assert_eq!(published(&fixture), []);
+    assert!(!fixture.rules().contains("counter redirect"));
+    reconcile(&worker, &old);
+    pap.sweep_deleting_scopes().unwrap();
+    assert!(matches!(
+        fixture.repository.get_binding(&old),
+        Err(asc_pap::PapError::NotFound)
+    ));
+    assert!(matches!(
+        fixture.repository.get_scope(&scope.scope_id),
+        Err(asc_pap::PapError::NotFound)
+    ));
+    assert_eq!(fixture.host.log().processes[&77].cgroup, original_cgroup);
+
+    drop(worker);
+    drop(pap);
+    drop(service);
+    let service = fixture.service();
+    service.recover().unwrap();
+    let pap = automatic_gateway_pap(&fixture, service.clone());
+    // Closing the last Scope retires its credential. Restore with a newly registered pair.
+    source_with_pair(&fixture, "qoder", 3, &policy, &replacement);
+    pap.sweep_deleting_scopes().unwrap();
+    let restored = fixture.repository.get_scope(&scope.scope_id).unwrap();
+    assert_eq!(published(&fixture).len(), 1);
+    assert!(!fixture.rules().contains("counter redirect"));
+
+    fixture.host.log().processes.insert(88, TestProcess::new(0));
+    let selected = [process(77), process(88)];
+    let generation = fixture
+        .repository
+        .automatic_scope_generation(&restored.scope_id)
+        .unwrap();
+    let mut bindings = fixture
+        .repository
+        .sync_observed_scope_instances(
+            &restored.scope_id,
+            &selected,
+            &BTreeMap::from([(selected[0].clone(), UID), (selected[1].clone(), UID)]),
+            generation,
+        )
+        .unwrap();
+    bindings.sort_by_key(|receipt| receipt.binding.spec.scope.process.pid);
+    let [recovered, fresh] = bindings
+        .try_into()
+        .map(|receipts: [_; 2]| receipts.map(|receipt| receipt.binding.spec.binding_id))
+        .unwrap();
+    assert_ne!(recovered, old);
+    ReleasedGateway {
+        fixture,
+        service,
+        restored,
+        original_cgroup,
+        recovered,
+        fresh,
+    }
+}
+
+fn check_released_cgroup_recovery(case: ReclaimCase) {
+    use asc_pcp::{AttemptSchedule, Disposition};
+
+    let ReleasedGateway {
+        fixture,
+        service,
+        original_cgroup,
+        recovered,
+        fresh,
+        ..
+    } = prepare_released_gateway();
+    let clock = Arc::new(TestClock::default());
+    let worker = gateway_worker(&fixture, service.clone(), clock.clone());
+    let foreign = matches!(case, ReclaimCase::Foreign { .. });
+    let expect_retry = matches!(case, ReclaimCase::Churn | ReclaimCase::Omission);
+    let change = match case {
+        ReclaimCase::Stable => None,
+        ReclaimCase::Fork { skip_first_read } | ReclaimCase::Foreign { skip_first_read } => {
+            Some((skip_first_read, 90..91))
+        }
+        ReclaimCase::Churn => Some((false, 90..94)),
+        ReclaimCase::Omission => {
+            fixture.host.log().omitted_tree_pid = Some(79);
+            None
+        }
+    };
+    if let Some((skip_first_read, pids)) = change {
+        MembershipChange {
+            path: original_cgroup.clone(),
+            pids,
+            foreign,
+        }
+        .arm(&mut fixture.host.log(), skip_first_read);
+    }
+    let before = fixture.host.log().rules.len();
+    let mut schedule = AttemptSchedule::default();
+    let disposition = worker.reconcile(&recovered, &mut schedule).unwrap();
+    assert!(fixture.host.log().on_scope_read.is_none());
+    if foreign || expect_retry {
+        let status = fixture.repository.get_binding(&recovered).unwrap().status;
+        assert!(serving_bindings(&service).is_empty());
+        assert!(
+            fixture.host.log().rules[before..]
+                .iter()
+                .all(|rules| !rules.contains("counter redirect"))
+        );
+        if foreign {
+            assert_eq!(status.phase, BindingStatus::ApplyFailed);
+            let error = status.error.unwrap();
+            assert_eq!(error.kind, FailureKind::Rejected);
+            assert_eq!(error.code, "GATEWAY_CANONICAL_BINDING_CONFLICT");
+            assert_eq!(disposition, Disposition::Failed { error });
+            assert_eq!(fixture.host.log().moves, [77, 79]);
+            return;
+        }
+        let Disposition::RetryAt { at } = disposition else {
+            panic!(
+                "expected automatic retry for continued membership changes, got {disposition:?}"
+            );
+        };
+        let error = status.error.unwrap();
+        assert_eq!(error.kind, FailureKind::Retryable);
+        assert_eq!(error.code, "GATEWAY_NOT_READY");
+        fixture.host.log().omitted_tree_pid = None;
+        clock.0.store(at, Ordering::Relaxed);
+        assert_eq!(
+            worker.reconcile(&recovered, &mut schedule).unwrap(),
+            Disposition::Completed
+        );
+    } else {
+        assert_eq!(disposition, Disposition::Completed);
+    }
+    assert_recovered_routes(
+        &fixture,
+        &service,
+        &worker,
+        recovered,
+        fresh,
+        &original_cgroup,
+    );
+}
+
+fn assert_recovered_routes(
+    fixture: &Fixture,
+    service: &GatewayService,
+    worker: &asc_pcp::BindingReconciler,
+    recovered: ResourceId,
+    fresh: ResourceId,
+    original_cgroup: &str,
+) {
+    use asc_pcp::{AttemptSchedule, Disposition};
+
+    assert_eq!(
+        worker
+            .reconcile(&fresh, &mut AttemptSchedule::default())
+            .unwrap(),
+        Disposition::Completed
+    );
+    for id in [&recovered, &fresh] {
+        let status = fixture.repository.get_binding(id).unwrap().status;
+        assert_eq!(status.phase, BindingStatus::Ready, "{status:?}");
+    }
+    assert_eq!(
+        serving_bindings(service),
+        BTreeSet::from([recovered, fresh])
+    );
+    assert_eq!(fixture.host.log().moves, [77, 79, 88]);
+    assert_eq!(fixture.host.log().processes[&79].cgroup, original_cgroup);
+    assert_eq!(fixture.rules().matches("counter redirect").count(), 2);
+    let projection =
+        crate::state::State::load(&fixture.config.state_dir, &fixture.config.ports).unwrap();
+    assert!(
+        !projection
+            .released_cgroups
+            .contains_key(original_cgroup.strip_prefix('/').unwrap())
+    );
+}
+
+#[test]
+fn released_cgroups_require_the_same_scope_uid_and_live_tree() {
+    use asc_pcp::{AttemptSchedule, Disposition};
+
+    for (fault, code) in [
+        ("other scope", "GATEWAY_CANONICAL_BINDING_CONFLICT"),
+        ("foreign UID", "GATEWAY_PROCESS_IDENTITY_REJECTED"),
+        ("recorded UID differs", "GATEWAY_CANONICAL_BINDING_CONFLICT"),
+        ("PID reused", "GATEWAY_CANONICAL_BINDING_CONFLICT"),
+        ("boot changed", "GATEWAY_CANONICAL_BINDING_CONFLICT"),
+        (
+            "PID namespace changed",
+            "GATEWAY_CANONICAL_BINDING_CONFLICT",
+        ),
+        ("unrecorded cgroup", "GATEWAY_CANONICAL_BINDING_CONFLICT"),
+        ("reparented member", "GATEWAY_CANONICAL_BINDING_CONFLICT"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.key(REAL);
+        let service = fixture.service();
+        let pair = fixture.pair_id();
+        let mut scope = grant_for(&fixture, "first", 1, UID, &pair, "original");
+        publish(&service, None, &scope, &[]).unwrap();
+        service.enable().unwrap();
+        fixture
+            .host
+            .log()
+            .processes
+            .extend([(77, TestProcess::new(0)), (79, TestProcess::new(77))]);
+        let worker = gateway_worker(&fixture, service.clone(), Arc::new(TestClock::default()));
+        let old = discover_shared(&fixture, &scope)
+            .remove(0)
+            .binding
+            .spec
+            .binding_id;
+        let reconcile = |id| {
+            worker
+                .reconcile(id, &mut AttemptSchedule::default())
+                .unwrap()
+        };
+        assert_eq!(reconcile(&old), Disposition::Completed);
+        let cgroup = fixture.host.log().processes[&77].cgroup.clone();
+        fixture
+            .repository
+            .sync_observed_scope_instances(
+                &scope.scope_id,
+                &[],
+                &BTreeMap::new(),
+                fixture
+                    .repository
+                    .automatic_scope_generation(&scope.scope_id)
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(reconcile(&old), Disposition::Completed);
+        assert!(!fixture.rules().contains("counter redirect"));
+
+        let path = cgroup.strip_prefix('/').unwrap();
+        assert_eq!(
+            service.lock().state.released_cgroups[path].process,
+            process(77)
+        );
+        let observed = inject_reclaim_fault(&fixture, &service, &mut scope, &cgroup, fault);
+        let generation = fixture
+            .repository
+            .automatic_scope_generation(&scope.scope_id)
+            .unwrap();
+        let binding = fixture
+            .repository
+            .sync_observed_scope_instances(
+                &scope.scope_id,
+                std::slice::from_ref(&observed),
+                &BTreeMap::from([(observed.clone(), UID)]),
+                generation,
+            )
+            .unwrap()
+            .remove(0)
+            .binding
+            .spec
+            .binding_id;
+        let Disposition::Failed { error } = reconcile(&binding) else {
+            panic!("expected terminal rejection for {fault}");
+        };
+        assert_eq!(error.kind, FailureKind::Rejected, "{fault}");
+        assert_eq!(error.code, code, "{fault}");
+        assert!(!fixture.rules().contains("counter redirect"), "{fault}");
+        assert_eq!(fixture.host.log().moves, [77, 79], "{fault}");
+    }
+}
+
+fn inject_reclaim_fault(
+    fixture: &Fixture,
+    service: &GatewayService,
+    scope: &mut PreparedScope,
+    cgroup: &str,
+    fault: &str,
+) -> CanonicalProcess {
+    let path = cgroup.strip_prefix('/').unwrap();
+    let mut observed = process(77);
+    match fault {
+        "other scope" => {
+            *scope = grant_for(fixture, "other", 1, UID, &fixture.pair_id(), "other");
+            publish(service, None, scope, &[]).unwrap();
+        }
+        "foreign UID" => fixture.host.log().processes.get_mut(&77).unwrap().uid = UID + 1,
+        "recorded UID differs" => {
+            service
+                .lock()
+                .state
+                .released_cgroups
+                .get_mut(path)
+                .unwrap()
+                .uid = UID + 1;
+        }
+        "PID reused" => {
+            observed.start_time += 1;
+            fixture.host.log().processes.get_mut(&77).unwrap().start = observed.start_time;
+        }
+        "boot changed" | "PID namespace changed" => {
+            if fault == "boot changed" {
+                observed.boot_id = "boot-2".into();
+            } else {
+                observed.pid_namespace = "pid:[2]".into();
+            }
+            fixture.host.log().fence =
+                Some((observed.boot_id.clone(), observed.pid_namespace.clone()));
+        }
+        "unrecorded cgroup" => {
+            observed = process(88);
+            let mut process = TestProcess::new(0);
+            process.cgroup = cgroup.replace("-77-", "-88-");
+            fixture.host.log().processes.insert(88, process);
+        }
+        "reparented member" => {
+            fixture.host.log().processes.get_mut(&79).unwrap().parent = 0;
+        }
+        _ => unreachable!(),
+    }
+    observed
+}
+
+#[test]
+fn detaching_an_unconfirmed_binding_does_not_record_a_release() {
+    let fixture = Fixture::new();
+    fixture.key(REAL);
+    let service = fixture.service();
+    let scope = grant_for(&fixture, "first", 1, UID, &fixture.pair_id(), "original");
+    publish(&service, None, &scope, &[]).unwrap();
+    service.enable().unwrap();
+    let binding = fixture.instance(&scope, 77, &[]).remove(0);
+    let client = GatewayBindingClient::new(service.clone());
+    let prepared = Fixture::prepared(&client, &binding);
+    assert!(client.create(&prepared).error.is_none());
+    let cgroup = fixture.host.log().processes[&77].cgroup.clone();
+    assert_eq!(fixture.host.log().moves, [77]);
+    assert_eq!(
+        fixture
+            .repository
+            .get_binding_snapshot(&binding.binding_id)
+            .unwrap()
+            .deployments,
+        []
+    );
+    assert!(client.delete(&[prepared.target]).error.is_none());
+    assert!(!fixture.rules().contains("counter redirect"));
+    assert_eq!(fixture.host.log().processes[&77].cgroup, cgroup);
+    let state =
+        crate::state::State::load(&fixture.config.state_dir, &fixture.config.ports).unwrap();
+    assert!(state.released_cgroups.is_empty());
+    assert!(
+        state
+            .scopes
+            .values()
+            .all(|domain| domain.bindings.is_empty())
+    );
+}
+
+#[test]
 fn binding_retries_wait_for_republication_after_gateway_withdrawal() {
     use asc_pcp::{AttemptSchedule, Disposition};
     let fixture = Fixture::new();

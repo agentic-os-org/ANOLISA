@@ -34,6 +34,72 @@ fn load(root: &Path) -> LoadedPackage {
 }
 
 #[test]
+fn mcp_commands_and_cwd_follow_package_visibility() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    manifest(root, "reports");
+    for name in [".payload", "runtime.v1", "local-client", "bin/runtime.v1"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    symlink(".payload", root.join("alias")).unwrap();
+    fs::create_dir_all(root.join(".payload/skills")).unwrap();
+    let dir = root.join(".payload/data");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Example\n---\n",
+    )
+    .unwrap();
+    fs::write(dir.join("run"), "script").unwrap();
+    symlink(".payload/skills", root.join("skills")).unwrap();
+    symlink("../data", root.join("skills/demo")).unwrap();
+    symlink("../../.payload/data/run", dir.join("hidden")).unwrap();
+    fs::create_dir(root.join("skills/broken")).unwrap();
+    fs::write(root.join("skills/broken/SKILL.md"), "invalid").unwrap();
+    fs::write(root.join("skills/broken/run"), "script").unwrap();
+    fs::create_dir(root.join("skills/.payload")).unwrap();
+    symlink("skills/broken", root.join("broken-alias")).unwrap();
+    let config = json!({
+        "$schema": MCP_SCHEMA,
+        "mcpServers": {
+            "ok": {"type":"stdio","command":"./bin/runtime.v1/server","cwd":"./bin/runtime.v1"},
+            "skill": {"type":"stdio","command":"./skills/demo/run","cwd":"./skills/demo"},
+            "broken": {"type":"stdio","command":"./skills/broken/run"},
+            "back": {"type":"stdio","command":"./skills/demo/../.payload/x"},
+            "cwd": {"type":"stdio","command":"tool","cwd":"${PLUGIN_ROOT}/skills/broken"},
+            "linked": {"type":"stdio","command":"./broken-alias/run"},
+            "valid-back": {"type":"stdio","command":"./skills/demo/../demo/run"},
+            "hidden": {"type":"stdio","command":"./skills/demo/hidden"},
+            "alias": {"type":"stdio","command":"./alias/server"},
+            "dot": {"type":"stdio","command":"tool","cwd":"${PLUGIN_ROOT}/.payload"},
+            "extension": {"type":"stdio","command":"tool","cwd":"./local-client"},
+            "namespace": {"type":"stdio","command":"./runtime.v1/server"}
+        }
+    })
+    .to_string();
+    fs::write(root.join("mcp.json"), &config).unwrap();
+    let result = load_package(root, None);
+    let package = result.package.unwrap();
+    assert_eq!(
+        package
+            .servers
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        ["ok", "skill", "valid-back"]
+    );
+    assert_eq!(package.mcp_bytes().unwrap().as_ref(), config.as_bytes());
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == DiagnosticSeverity::SkipServer)
+            .count(),
+        9
+    );
+}
+
+#[test]
 fn package_store_uses_manifest_name_and_allows_distinct_overrides() {
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
@@ -540,4 +606,159 @@ fn diagnoses_non_utf8_names_only_for_directories_with_skill_documents() {
         result.diagnostics[0].severity,
         DiagnosticSeverity::SkipSkill
     );
+}
+
+#[test]
+fn package_identity_keeps_logical_roots_and_checks_live_directories() {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let mut store = PackageStore::new();
+    for id in ["first", "second"] {
+        let root = base.join(id);
+        let alias = base.join(format!("{id}-alias"));
+        fs::create_dir(&root).unwrap();
+        manifest(&root, id);
+        write_skill(&root, "demo", "---\nname: demo\ndescription: Demo\n---\n");
+        fs::rename(root.join("skills/demo"), root.join("payload")).unwrap();
+        symlink("../payload", root.join("skills/demo")).unwrap();
+        symlink(&root, &alias).unwrap();
+        store.register_with_root(load(&root), None, &alias).unwrap();
+
+        let canonical = alias.join("skills/demo");
+        let skill = store.resolve_skill(&canonical).unwrap().unwrap();
+        let meta = fs::metadata(root.join("payload")).unwrap();
+        assert_eq!(skill.canonical_dir, canonical);
+        assert_eq!(skill.directory, root.join("payload"));
+        assert_eq!((skill.device, skill.inode), (meta.dev(), meta.ino()));
+        for path in ["skills/demo/file", "payload/file"] {
+            let owner = store.skill_owner(id, Path::new(path)).unwrap().unwrap();
+            assert_eq!(owner.canonical_dir, canonical);
+        }
+        for unknown in [
+            alias.join("skills/unknown"),
+            canonical.join("child"),
+            root.join("skills/demo"),
+        ] {
+            assert_eq!(
+                store.resolve_skill(&unknown).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+    }
+    assert!(
+        store
+            .resolve_skill(&base.join("elsewhere"))
+            .unwrap()
+            .is_none()
+    );
+    let first = base.join("first");
+    fs::rename(first.join("payload"), first.join("old")).unwrap();
+    fs::create_dir(first.join("payload")).unwrap();
+    assert!(
+        store
+            .resolve_skill(&base.join("first-alias/skills/demo"))
+            .is_err()
+    );
+    assert!(
+        store
+            .skill_owner("first", Path::new("payload/file"))
+            .is_err()
+    );
+    assert!(
+        store
+            .resolve_skill(&base.join("second-alias/skills/demo"))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn overlapping_skill_directories_have_no_unique_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    manifest(&root, "reports");
+    write_skill(
+        &root,
+        "inner",
+        "---\nname: inner\ndescription: Inner\n---\n",
+    );
+    write_skill(
+        &root,
+        "outer",
+        "---\nname: outer\ndescription: Outer\n---\n",
+    );
+    fs::rename(root.join("skills/inner"), root.join("skills/outer/data")).unwrap();
+    symlink("outer/data", root.join("skills/inner")).unwrap();
+    let mut store = PackageStore::new();
+    store.register(load(&root), None).unwrap();
+    assert!(store.resolve_skill(&root.join("skills/inner")).is_err());
+    assert!(
+        store
+            .skill_owner("reports", Path::new("skills/outer/data/file"))
+            .is_err()
+    );
+    assert!(
+        store
+            .resolve_skill(&root.join("skills/outer"))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn document_reads_check_the_current_owner_after_link_changes() {
+    use skillfs_core::plugin::PackageNode;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    manifest(root, "reports");
+    write_skill(root, "first", "---\nname: first\ndescription: First\n---\n");
+    write_skill(
+        root,
+        "second",
+        "---\nname: second\ndescription: Second\n---\n",
+    );
+    let package = load(root);
+    let path = Path::new("skills/first/SKILL.md");
+    let PackageNode::Skill(doc) = package.lookup_node(path).unwrap() else {
+        panic!("expected a Skill document");
+    };
+    fs::remove_file(root.join(path)).unwrap();
+    symlink("../second/SKILL.md", root.join(path)).unwrap();
+    assert!(doc.read().is_ok());
+    fs::rename(root.join("skills/second"), root.join("old")).unwrap();
+    write_skill(root, "second", "replacement");
+    assert_eq!(doc.read().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+}
+
+#[test]
+fn delayed_open_rejects_a_replaced_directory_for_both_file_kinds() {
+    use skillfs_core::plugin::PackageNode;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    manifest(root, "reports");
+    write_skill(root, "demo", "---\nname: demo\ndescription: Demo\n---\n");
+    let file = Path::new("skills/demo/notes");
+    fs::write(root.join(file), "first").unwrap();
+    let package = load(root);
+    let PackageNode::Resource(resource) = package.lookup_node(file).unwrap() else {
+        panic!("expected a resource");
+    };
+    let PackageNode::Skill(doc) = package
+        .lookup_node(Path::new("skills/demo/SKILL.md"))
+        .unwrap()
+    else {
+        panic!("expected a Skill document");
+    };
+    fs::rename(root.join("skills/demo"), root.join("old")).unwrap();
+    write_skill(root, "demo", "replacement");
+    fs::write(root.join(file), "replacement").unwrap();
+    assert_eq!(
+        resource.open().unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(doc.read().unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }

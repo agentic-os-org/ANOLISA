@@ -175,6 +175,19 @@ try {
   }
   if (reloadable) update("candidate.json");
   await safety({ session, turn, prompt, results, root, reloadable, update, state });
+  if (!reloadable) {
+    const messages = await prompt(allowed, "/compact");
+    assert(messages.some((message) => message.type === "system" && message.subtype === "compact_boundary"));
+    const compactions = events().filter((event) => event.name === "compact.before");
+    assert.equal(compactions.length, 1);
+    const [event] = compactions;
+    assert.equal(event.session_id, after.session_id);
+    assert.equal(event.compaction.trigger, "manual");
+    assert.match(event.compaction.id, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(event.native, {});
+    assert(!("compaction_context" in event));
+    results.push({ case: "manual-pre-compact", status: "passed" });
+  }
   assert.deepEqual(pids.map(({ pid }) => identity(pid)), pids);
   results.push({ case: "daemon-not-restarted", status: "passed" });
   fs.writeFileSync(path.join(root, "results.json"), JSON.stringify(results));

@@ -86,6 +86,7 @@ export async function startCodexWorker({
   const profile = { adapter: "codex", version: "0.166.0",
     entrypoint: interactive ? "gateway-approval-worker" : "gateway-worker" };
   const configured = await loadDescriptor({ configFile, descriptorFile, target, profile, requiresService: true });
+  const nativeFallback = configured.availability === "native_fallback" && !!configured.toolPolicy;
   const provider = gateway.provider;
   const selector = `model_provider=${JSON.stringify(provider)}`;
   const args = ["app-server", "--listen", "stdio://", "-c", selector,
@@ -148,6 +149,7 @@ export async function startCodexWorker({
       admission = starting.admission;
     }
     if (!admission) {
+      if (nativeFallback && (threads.get(id)?.active || starting)) return { code: 0, data: "{}" };
       if (event === "input.submit" && threads.get(id)?.active && !configured.inputEnabled) return { code: 0, data: "{}" };
       throw Error("Unadmitted Codex session");
     }
@@ -195,7 +197,7 @@ export async function startCodexWorker({
       if (tool && !enforcesTool(hook, name, "codex")) continue;
       if (code === 2) return { code, data: stderr };
       const reply = JSON.parse(stdout);
-      if (reply.continue === false && protects(hook) && typeof reply.reason === "string") {
+      if (reply.continue === false && (protects(hook) || hook.step === replacementStep && hook.replace_result) && typeof reply.reason === "string") {
         if (hook !== hooks.at(-1)) await task.closeEvent(hook, payload);
         return { code: 0, data: stdout };
       }
@@ -255,7 +257,7 @@ export async function startCodexWorker({
     require_final_input: true };
 
   function openAdmission() {
-    const admission = new Admission(instance, { events: Object.keys(events), timeoutMs: attachTimeoutMs });
+    const admission = new Admission(instance, { events: Object.keys(events), timeoutMs: attachTimeoutMs, toolPolicy: configured.toolPolicy });
     admissions.add(admission);
     return admission;
   }
@@ -280,7 +282,7 @@ export async function startCodexWorker({
     const admission = openAdmission();
     try {
       const routes = await admission.prepareAttached();
-      if (!routes && !catalogPath) throw Error("Codex direct tool mode unverified");
+      if (!routes && !nativeFallback && !catalogPath) throw Error("Codex direct tool mode unverified");
       // SessionStart has no originating RPC ID. Serialize only native thread
       // creation; concurrent requests share the same bounded attachment wait.
       const create = starts.then(async () => {
@@ -291,7 +293,7 @@ export async function startCodexWorker({
           // Bind the verified environment even if project configuration is reloaded.
           const config = { ...frame.params?.config, "shell_environment_policy.inherit": "none",
             "shell_environment_policy.experimental_use_profile": false };
-          if (!routes || interactive || protectsResults(routes)) {
+          if (interactive || (routes ? protectsResults(routes) : !nativeFallback)) {
             config["features.code_mode"] = false;
             config["features.code_mode_only"] = false;
           }
@@ -302,7 +304,7 @@ export async function startCodexWorker({
           if (typeof id !== "string" || !id || threads.has(id) || (starting.id && starting.id !== id))
             throw Error("Unexpected Codex thread identity");
           threadCount++;
-          await inventory(routes ?? guarded, id);
+          if (routes || !nativeFallback) await inventory(routes ?? guarded, id);
           if (routes && !routes.policy_revision) throw Error("Missing Codex Task revision");
           threads.set(id, { admission: routes ? admission : undefined, revision: routes?.policy_revision });
           return reply;
@@ -371,7 +373,7 @@ export async function startCodexWorker({
         if (!routes) {
           await release(thread.admission);
           thread.admission = undefined;
-          await inventory(guarded, frame.params.threadId);
+          if (!nativeFallback) await inventory(guarded, frame.params.threadId);
         }
         const reply = await native(frame);
         if (reply.error) await finishTurn(thread);

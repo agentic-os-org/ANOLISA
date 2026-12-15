@@ -37,6 +37,9 @@ pub struct ResultPolicy {
     step_tools: Vec<String>,
     /// Whether a failed check leaves the model without a verified replacement.
     pub replaces_result: bool,
+    /// Optional replacement faults preserve native output.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub best_effort: bool,
 }
 
 impl From<&AdmittedStep> for ResultPolicy {
@@ -45,6 +48,7 @@ impl From<&AdmittedStep> for ResultPolicy {
             event_tools: step.event_tools.clone(),
             step_tools: step.step_tools.clone(),
             replaces_result: step.execution.replaces_result(),
+            best_effort: step.assurance.as_deref() == Some("best_effort"),
         }
     }
 }
@@ -81,6 +85,9 @@ impl ResultPolicy {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
+    /// All consumers accept a bounded argument projection for this result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional_tool_input: bool,
     /// Shared event budget, independent of the native bridge's transport ceiling.
     pub budget_ms: u64,
     /// Groups execute in order; steps within a group execute concurrently.
@@ -92,6 +99,9 @@ pub struct Plan {
     /// Hermes source guard action for the active Skill checker, absent when disabled.
     #[serde(default)]
     pub skill_check: Option<String>,
+    /// Deferred shadow selectors for tool events that still need an open callback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<Value>,
 }
 
 /// Check the reusable native entrypoint; runtime bridges verify its protocol.
@@ -107,6 +117,11 @@ pub fn supported(capabilities: &AdapterCapabilities) -> Result<()> {
         | ("hermes", "chat" | "gateway") => Ok(()),
         _ => Err("runtime policy updates require a verified native entrypoint".into()),
     }
+}
+
+/// Only the application SDK can use scopes alone to fence policy updates.
+pub fn scope_reload_supported(adapter: &str) -> bool {
+    adapter == crate::adapter::catalog::SDK.name
 }
 
 /// Check the ordinary resident adapters and standard Source profiles with immutable task snapshots.
@@ -252,7 +267,12 @@ pub fn plan(document: &Value, target: &str, steps: &[AdmittedStep], event: &str)
         crate::adapters::hermes::validate_reload_submission(document, target)?;
     }
     let order = match adapter {
-        "qoder" if document["spec"]["agents"][target]["qoder"]["sequential"] == true => {
+        "qoder"
+            if document["spec"]["agents"][target]["qoder"]["sequential"] == true
+                || steps
+                    .iter()
+                    .any(|step| step.event == event && step.execution.replaces_result()) =>
+        {
             GroupOrder::Sequential
         }
         "qoder" => GroupOrder::Parallel,
@@ -290,9 +310,19 @@ pub fn plan(document: &Value, target: &str, steps: &[AdmittedStep], event: &str)
             }
             RouteError::UnsupportedSkillCheck => error.to_string(),
         })?;
-    let project_result = event == "tool.after"
-        && profile(adapter).is_some_and(|p| p.reload_selection != ReloadSelection::None);
+    let selection = profile(adapter).map_or(ReloadSelection::None, |p| p.reload_selection);
+    let project_before = event == "tool.before" && selection == ReloadSelection::Step;
+    let project_tools =
+        (event == "tool.after" && selection != ReloadSelection::None) || project_before;
+    let shadow = project_before
+        .then(|| aw_core::routes::callback_steps(document, steps, event))
+        .and_then(|chosen| {
+            chosen
+                .first()
+                .and_then(|first| aw_core::routes::shadow_tools(document, steps, first))
+        });
     Ok(Plan {
+        optional_tool_input: aw_core::routes::optional_tool_input(document, steps, event),
         budget_ms: scheduled.budget_ms,
         groups: scheduled
             .groups
@@ -304,7 +334,7 @@ pub fn plan(document: &Value, target: &str, steps: &[AdmittedStep], event: &str)
                         result_policy: steps
                             .iter()
                             .find(|admitted| {
-                                project_result
+                                project_tools
                                     && admitted.event == event
                                     && admitted.step_id == step.id
                             })
@@ -320,6 +350,7 @@ pub fn plan(document: &Value, target: &str, steps: &[AdmittedStep], event: &str)
             && (matches!(adapter, "qwenpaw" | "qoder-sdk")
                 || adapter::observation_enabled(document, target)),
         skill_check: scheduled.skill_check,
+        shadow,
     })
 }
 

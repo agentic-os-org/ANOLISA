@@ -72,13 +72,14 @@ def load_configuration(
         raise AwError("sdk_explicit_service_path_required")
     return {
         **hints,
+        **({"tool_policy": projection["tool_policy"]} if "tool_policy" in projection else {}),
         **({"session_start_enabled": True} if projection.get("observe_session_start") else {}),
         "target": selected,
         "endpoint": endpoint,
         "input_enabled": projection["input_enabled"],
         "availability": (
             "required"
-            if requires_service or projection["target_requires_service"]
+            if (requires_service and "tool_policy" not in projection) or projection["target_requires_service"]
             else "native_fallback"
         ),
     }

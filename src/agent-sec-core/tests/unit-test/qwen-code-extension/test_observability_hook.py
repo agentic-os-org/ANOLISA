@@ -574,3 +574,141 @@ def test_manifest_mounts_skill_ledger_code_scanner_observability_and_pii_hooks()
         )
         if event_name != "PreToolUse":
             assert len(entries) == 1
+
+
+def test_redaction_deduplicates_identical_sensitive_fields_in_one_record(monkeypatch):
+    scan_inputs = []
+
+    def fake_run(cmd, **kwargs):
+        if "scan-pii" in cmd:
+            scan_inputs.append(kwargs["input"])
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "redacted_text": kwargs["input"].replace(
+                            "alice@example.com", "a***@example.com"
+                        )
+                    }
+                ),
+                stderr="",
+            )
+        raise AssertionError("record command is invoked separately")
+
+    monkeypatch.setattr(observability_hook.subprocess, "run", fake_run)
+    record = _record(_base("UserPromptSubmit", prompt="email alice@example.com"))
+
+    redacted = observability_hook._redact_observability_record(record)
+
+    assert scan_inputs == ["email alice@example.com"]
+    assert redacted["metrics"]["prompt"] == "email a***@example.com"
+    assert redacted["metrics"]["user_input"] == "email a***@example.com"
+
+
+def test_redaction_caches_failed_scan_across_duplicate_sensitive_fields(monkeypatch):
+    scan_calls = 0
+
+    def fake_run(cmd, **_kwargs):
+        nonlocal scan_calls
+        if "scan-pii" in cmd:
+            scan_calls += 1
+            return SimpleNamespace(returncode=124, stdout="", stderr="timed out")
+        raise AssertionError("record command is invoked separately")
+
+    monkeypatch.setattr(observability_hook.subprocess, "run", fake_run)
+    record = _record(_base("UserPromptSubmit", prompt="email alice@example.com"))
+
+    redacted = observability_hook._redact_observability_record(record)
+
+    assert scan_calls == 1
+    assert "prompt" not in redacted["metrics"]
+    assert "user_input" not in redacted["metrics"]
+    assert redacted["metrics"]["pii_scan_input_sha256"]
+
+
+@pytest.mark.parametrize(
+    ("payload", "metric_key"),
+    [
+        (
+            _base("PreToolUse", tool_name="shell", tool_use_id="t1", tool_input=None),
+            "parameters",
+        ),
+        (
+            _base(
+                "PostToolUse", tool_name="shell", tool_use_id="t1", tool_response=None
+            ),
+            "result",
+        ),
+        (
+            _base(
+                "PostToolUseFailure", tool_name="shell", tool_use_id="t1", error=None
+            ),
+            "error",
+        ),
+        (
+            _base("Stop", last_assistant_message=None),
+            "response",
+        ),
+    ],
+)
+def test_redaction_skips_none_sensitive_metrics_without_invoking_cli(
+    monkeypatch, payload, metric_key
+):
+    scan_calls = 0
+
+    def fake_run(cmd, **_kwargs):
+        nonlocal scan_calls
+        if "scan-pii" in cmd:
+            scan_calls += 1
+            return SimpleNamespace(returncode=1, stdout="", stderr="unavailable")
+        raise AssertionError("record command is invoked separately")
+
+    monkeypatch.setattr(observability_hook.subprocess, "run", fake_run)
+    record = _record(payload)
+
+    redacted = observability_hook._redact_observability_record(record)
+
+    assert scan_calls == 0
+    assert metric_key in redacted["metrics"]
+    assert redacted["metrics"][metric_key] is None
+
+
+def test_redaction_cache_distinguishes_string_and_structured_values(monkeypatch):
+    scan_inputs = []
+
+    def fake_run(cmd, **kwargs):
+        if "scan-pii" in cmd:
+            scan_inputs.append(kwargs["input"])
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "redacted_text": kwargs["input"].replace(
+                            "alice@example.com", "a***@example.com"
+                        )
+                    }
+                ),
+                stderr="",
+            )
+        raise AssertionError("record command is invoked separately")
+
+    monkeypatch.setattr(observability_hook.subprocess, "run", fake_run)
+    record = {
+        "hook": "after_tool_call",
+        "observedAt": _TS,
+        "metadata": {
+            "sessionId": "session-123",
+            "runId": observability_hook._ZERO_RUN_ID,
+            "toolCallId": "tool-1",
+        },
+        "metrics": {
+            "prompt": '{"email":"alice@example.com"}',
+            "result": {"email": "alice@example.com"},
+        },
+    }
+
+    redacted = observability_hook._redact_observability_record(record)
+
+    assert len(scan_inputs) == 2
+    assert redacted["metrics"]["prompt"] == '{"email":"a***@example.com"}'
+    assert redacted["metrics"]["result"] == {"email": "a***@example.com"}

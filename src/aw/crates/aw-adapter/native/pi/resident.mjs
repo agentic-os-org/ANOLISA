@@ -75,12 +75,14 @@ export async function runWorker(app, sdk, core, args, {
         { deferAcknowledgement: Boolean(startup.resident_policy_reload) });
       if (startup.resident_policy_reload) {
         const snapshot = await scope.policy();
-        if (!snapshot && scope.unknownPolicy) {
+        if (!snapshot && scope.startupRoutes) {
+          policy = validateRoutes({ ...startup, explicit_hooks: scope.startupRoutes.explicit_hooks, hooks: scope.startupRoutes.hooks, replacement_step: null });
+        } else if (!snapshot && scope.unknownPolicy) {
           policy = startup;
         } else {
           if (!snapshot || !/^[a-f0-9]{64}$/.test(snapshot.policy_revision))
             throw new Error("AW resident policy handoff is malformed");
-          policy = validateRoutes({ ...startup, hooks: snapshot.hooks,
+          policy = validateRoutes({ ...startup, explicit_hooks: snapshot.explicit_hooks, hooks: snapshot.hooks,
             replacement_step: snapshot.events?.["tool.after"]?.replacement_step ?? null });
           if (policy.hooks.some(hook => hook.on_error === "withhold_result") &&
               startup.strict_output_supported !== true)
@@ -112,18 +114,33 @@ export async function runWorker(app, sdk, core, args, {
       const inputHooks = policy.hooks.filter(hook => hook.event === "input.submit");
       const checked = inputHooks.length > 0;
       const skillChecks = inputHooks.some(hook => hook.skill_check === true);
-      const boundary = checked ? inputBoundary(session) : null;
+      const boundary = checked ? inputBoundary(session, sdk.convertToLlm) : null;
       record = { scope, bridge, closing: null, pending: null, inputAbort: null,
         abort: session.abort.bind(session), dispose: session.dispose.bind(session) };
+      // Pi starts manual compaction with session.abort(), which synchronously
+      // calls agent.abort() before waiting for idle. Only that call stack is
+      // preparation. An abort while compaction is awaiting I/O still cancels.
+      let preparingCompact = false;
+      if (typeof session.compact === "function") {
+        const compact = session.compact.bind(session);
+        Object.defineProperty(session, "compact", { value: (...args) => {
+          scope.check();
+          preparingCompact = true;
+          try { return compact(...args); }
+          finally { preparingCompact = false; }
+        }, configurable: false, writable: false });
+      }
       if (checked) {
         const agentAbort = session.agent.abort.bind(session.agent);
         Object.defineProperty(session.agent, "abort", { value: () => {
+          if (preparingCompact) return agentAbort();
           scope.failed = true;
           record.inputAbort?.abort();
           return agentAbort();
         }, configurable: false, writable: false });
       }
       Object.defineProperty(session, "abort", { value: () => {
+        if (preparingCompact) return record.abort();
         scope.failed = true;
         record.inputAbort?.abort();
         // Cancellation closes the task, including an input event whose reply was lost.

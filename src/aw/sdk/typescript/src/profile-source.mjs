@@ -10,13 +10,15 @@ import {
 import { loadDescriptor } from "./deployment.mjs";
 import { lazyAsyncIterator, runProfileCall } from "./profile-call.mjs";
 import {
+  fieldValue,
   intersectHooks,
   parseFieldPath,
   validateProfile,
 } from "./profile-eval.mjs";
-import { ProfileSet, verifyProfileBinding } from "./profile-set.mjs";
+import { ProfileSet } from "./profile-set.mjs";
 import {
   openProfileConnection,
+  packProfileError,
   unpackProfileError,
 } from "./profile-connection.mjs";
 import { SOURCE_PROTOCOL, sourceCapabilities } from "./source-profile.mjs";
@@ -30,6 +32,9 @@ const cleanupUnconfirmed = (cause) =>
   new AwError("source_cleanup_unconfirmed", { cause });
 
 function wireCapabilities(hooks, targets, onApprovalRequested) {
+  // Method calls alone cannot prove a model send or compaction selection.
+  if (hooks["model.before_request"] || hooks["compact.before"])
+    throw new AwError("semantic_event_unavailable");
   const base = sourceCapabilities(Object.keys(hooks), {
     onApprovalRequested,
     replaceInput: hooks["tool.before"]?.effects.includes("replace_input"),
@@ -72,12 +77,28 @@ function deadline(promise, timeoutMs) {
 }
 
 class WorkerConnection {
-  constructor(options) {
+  constructor(options, checkInstalled) {
+    const { port1, port2 } = new MessageChannel();
+    this.wake = new Int32Array(new SharedArrayBuffer(4));
+    this.checks = port1;
+    this.confirm = (reply) => {
+      try {
+        checkInstalled();
+        reply.postMessage(null);
+      } catch (error) {
+        reply.postMessage(packProfileError(error));
+      } finally {
+        reply.close();
+      }
+    };
+    port1.on("message", this.confirm);
+    port1.unref();
     const env = { ...process.env };
     delete env.AW_PROFILE_BOOTSTRAP;
     delete env.NODE_OPTIONS;
     this.worker = new Worker(new URL("./profile-worker.mjs", import.meta.url), {
-      workerData: options,
+      workerData: { options, checks: port2, wake: this.wake },
+      transferList: [port2],
       execArgv: [],
       env,
     });
@@ -95,10 +116,7 @@ class WorkerConnection {
     if (this.error) throw this.error;
     signal?.throwIfAborted();
     const { port1, port2 } = new MessageChannel();
-    const wait =
-      timeoutMs === undefined
-        ? undefined
-        : new Int32Array(new SharedArrayBuffer(4));
+    const wait = timeoutMs !== undefined;
     const unwrap = (reply) => {
       if (reply.error) throw unpackProfileError(reply.error);
       return reply.value;
@@ -106,13 +124,23 @@ class WorkerConnection {
     try {
       this.worker.postMessage({ operation, args, port: port2, wait }, [port2]);
       if (wait) {
-        if (Atomics.wait(wait, 0, 0, timeoutMs) === "timed-out") {
-          port1.postMessage("cancel");
-          throw unavailable();
+        // The worker can need a live export check while this thread waits for RPC.
+        // Sample before reading both queues so a concurrent post cannot lose its wakeup.
+        const deadline = performance.now() + timeoutMs;
+        for (;;) {
+          const seen = Atomics.load(this.wake, 0);
+          const check = receiveMessageOnPort(this.checks);
+          if (check) {
+            this.confirm(check.message);
+            continue;
+          }
+          const reply = receiveMessageOnPort(port1);
+          if (reply) return unwrap(reply.message);
+          if (Atomics.wait(this.wake, 0, seen, deadline - performance.now()) === "timed-out") {
+            port1.postMessage("cancel");
+            throw unavailable();
+          }
         }
-        const reply = receiveMessageOnPort(port1);
-        if (!reply) throw unavailable();
-        return unwrap(reply.message);
       }
     } catch (error) {
       port1.close();
@@ -146,6 +174,7 @@ class WorkerConnection {
     try {
       await this.request("close", [options]);
     } finally {
+      this.checks.close();
       await this.worker.terminate();
     }
   }
@@ -158,6 +187,7 @@ function needsWorker(targets) {
 export class ProfileSource {
   #patches;
   #availability;
+  #profileDigests;
   #ledger = new Set();
   #cleanupFailure;
   #phase = "probed";
@@ -169,13 +199,14 @@ export class ProfileSource {
   #closing;
   #failure;
 
-  constructor(token, profile, hooks, options, patches) {
+  constructor(token, profile, hooks, options, patches, digests) {
     if (token !== profileToken)
       throw new AwError("source_profile_probe_required");
     this.profile = profile;
     this.hooks = hooks;
     this.options = Object.freeze({ ...options });
     this.#availability = options.availability ?? "required";
+    this.#profileDigests = digests;
     this.packageVersion = patches.packageVersion;
     this.#patches = patches;
     Object.freeze(this);
@@ -185,8 +216,12 @@ export class ProfileSource {
     return ProfileSource.probeSet([profile], options);
   }
 
-  static async probeSet(profiles, options = {}) {
-    const documents = profiles.map(validateProfile);
+  static async probeSet(profiles, options = {}, binding) {
+    // Validate and hash the same snapshot even if a caller supplied a shared byte buffer.
+    const inputs = Object.values(profiles).map(input => input instanceof Uint8Array ? Buffer.from(input) : input);
+    const documents = inputs.map(validateProfile);
+    if (!Array.isArray(profiles) && Object.keys(profiles).some((id, i) => documents[i].id !== id))
+      throw new AwError("source_profile_binding_mismatch");
     const targets = Object.freeze(documents.flatMap((profile) => profile.targets));
     const document = Object.freeze({ ...documents[0], targets });
     if (
@@ -199,17 +234,24 @@ export class ProfileSource {
       });
     if (targets.some(target => target.hooks["permission.request"] && !target.fields.input))
       throw new AwError("source_field_unavailable", { message: "permission.request.input" });
+    if (options.requireSessionField !== undefined && typeof options.requireSessionField !== "boolean")
+      throw new AwError("source_profile_invalid", {
+        message: "requireSessionField must be boolean",
+      });
+    if (options.requireSessionField && targets.some(({ fields }) => fields.session_id?.codec !== "text"))
+      throw new AwError("source_field_unavailable", { message: "session_id" });
     const hooks = intersectHooks(document.targets);
-    wireCapabilities(hooks, document.targets);
+    const capabilities = wireCapabilities(hooks, document.targets);
     if (
       !["required", "native_fallback"].includes(
         options.availability ?? "required",
       )
     )
       throw new AwError("availability_required");
-    const patches = new ProfileSet(documents, targets, options);
+    const patches = new ProfileSet(inputs, documents, targets, options);
+    const digests = patches.registrationDigests(binding, capabilities);
     await patches.probe();
-    return new ProfileSource(profileToken, document, hooks, options, patches);
+    return new ProfileSource(profileToken, document, hooks, options, patches, digests);
   }
 
   get state() {
@@ -319,8 +361,14 @@ export class ProfileSource {
       typeof location.target !== "string"
     )
       throw new AwError("source_profile_connection_required");
-    verifyProfileBinding(location.instrumentationProfiles, this.#patches.documents, capabilities);
-    this.#startup.signal.throwIfAborted();
+    if (location.instrumentationProfiles)
+      this.#profileDigests = this.#patches.registrationDigests(location.instrumentationProfiles, capabilities);
+    const checkInstalled = () => {
+      this.#startup.signal.throwIfAborted();
+      if (this.#failure) throw unavailable(this.#failure);
+      this.#patches.checkInstalled();
+    };
+    checkInstalled();
     this.#availability = location.availability;
     const request = {
       capabilities,
@@ -331,6 +379,7 @@ export class ProfileSource {
         endpoint: location.endpoint,
         target: location.target,
         availability: location.availability,
+        profileDigests: this.#profileDigests,
         cwd,
         environment,
         timeoutMs,
@@ -339,7 +388,7 @@ export class ProfileSource {
       session: { sessionId, timeoutMs, cwd, environment },
     };
     if (needsWorker(this.profile.targets)) {
-      const worker = new WorkerConnection(request);
+      const worker = new WorkerConnection(request, checkInstalled);
       this.#binding = { close: (options) => worker.close(options) };
       const status = await worker.request("prepare", [], this.#startup.signal);
       const bind = (status, key) => {
@@ -371,6 +420,7 @@ export class ProfileSource {
       const { source, session, acquire } = await openProfileConnection(
         request,
         this.#startup.signal,
+        checkInstalled,
       );
       const bind = (active) => ({
         sessionId: active.sessionId,
@@ -394,8 +444,12 @@ export class ProfileSource {
   }
 
   #invoke(target, original, receiver, args, getCurrent, newTarget) {
+    // Scope acquisition and the first iterator read can both run after the caller resumes.
+    const sessionAtEntry = this.options.requireSessionField && this.#phase === "active"
+      ? fieldValue(target.fields.session_id, { receiver, args })
+      : undefined;
     const call = () =>
-      this.#call(target, original, receiver, args, getCurrent, newTarget);
+      this.#call(target, original, receiver, args, getCurrent, newTarget, sessionAtEntry);
     if (
       target.call === "async_iter" &&
       this.#phase === "active" &&
@@ -408,9 +462,10 @@ export class ProfileSource {
     return call();
   }
 
-  #call(target, original, receiver, args, getCurrent, newTarget) {
+  #call(target, original, receiver, args, getCurrent, newTarget, sessionAtEntry) {
     const ended = ["draining", "closed"].includes(this.#phase);
-    if (this.#failure || (ended && this.#availability !== "native_fallback"))
+    const pending = this.#profileDigests && !this.#epoch;
+    if (this.#failure || ((ended || pending) && this.#availability === "required"))
       throw unavailable(this.#failure);
     const fn = getCurrent();
     const callNative = (callArgs) =>
@@ -461,7 +516,7 @@ export class ProfileSource {
         return callNative(args);
       }
       return runProfileCall({
-        target, receiver, args, options: this.options, binding, callNative, release,
+        target, receiver, args, options: this.options, binding, callNative, release, sessionAtEntry,
       });
     };
     const sync = target.call === "sync" || target.call === "sync_iter";

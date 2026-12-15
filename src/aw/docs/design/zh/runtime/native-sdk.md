@@ -19,6 +19,11 @@
 回复内的失败终态。防重放容量、owner 退出清理和代际检查沿用
 [独立登记](local-service.md#independent-registration)。
 
+目标包含自定义插桩时，`register_sdk` 必须携带 `profile_digests`，列出部署绑定中所有
+已验证的 Profile ID 及 SHA-256 摘要，包括同时使用的内置 Profile。其他登记省略该字段。
+Service 在准备实例前与本次准入快照逐项比对。缺失、多余或不一致均报
+`source_profile_binding_mismatch`。仅凭相同的 Hook 能力无法确定应用实际包装了哪些函数。
+
 `native_fallback` 要求注册目标适用的已启用事件都设置 `required: false`。策略更新按同一目标校验
 候选配置；如有冲突，当前策略继续生效。Provider 仍可明确拒绝，`on_error: block` 保留在线
 行为。策略错误和 Provider 故障均不能作为传输不可用的依据。
@@ -26,7 +31,7 @@
 ## 通用语义入口
 
 应用已安装回调时，可声明 `adapter: sdk`、`version: aw-hook-source/v1`、
-`entrypoint: application`。当前支持 `input.submit` 的 observe/block、
+`entrypoint: application`。当前支持 `input.submit` 和 `model.before_request` 的 observe/block、
 `tool.before` 的 observe/block、`tool.after` 的 observe，可按实际安装范围选择子集。
 不支持的事件、效果、失败动作和协议版本会在准入时被拒绝。应用自行启动；该 profile
 没有托管启动器。
@@ -38,6 +43,7 @@
 | 事件 | 必填字段 |
 | --- | --- |
 | `input.submit` | `session_id`、`turn_id`、`text` |
+| `model.before_request` | `session_id` 和包含 `request_id`、`attempt`、`model`、`api`、`body_sha256` 的 `model_request`，可选 `turn_id`。 |
 | `tool.before` | `session_id`、`call_id`、`name`、对象类型的 `input` |
 | `tool.after` | before 字段与 JSON `result` |
 
@@ -47,7 +53,7 @@ instance 身份由 Service 填充。来源提供稳定的原生 session/call 身
 
 返回值为 `decision: continue | block` 和
 `coverage: checked | unavailable | not_configured`。`checked` 表示配置步骤或观察已完成，
-应用仍须在提交输入、执行工具前采用 `block`。仅观察不授予阻断或最终交付保证；
+应用仍须在提交输入、发送模型请求或执行工具前采用 `block`。仅观察不授予阻断或最终交付保证；
 未配置策略与传输降级分别报告。`install(routes)` 负责确认实际安装的边界，控制效果
 须经应用侧采用验证后才能声明。
 

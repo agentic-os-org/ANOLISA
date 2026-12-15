@@ -36,7 +36,7 @@ def tool_binding(resolve, values, name):
     if check is not None:
         check(name)
     elif (binding is not None and binding.final_result and binding.scope != binding.launch["binding"]
-          and protects_result(binding.launch["hooks"], name)):
+          and protects_result([h for h in binding.launch["hooks"] if "assurance" not in h], name)):
         check_delivery()
     return binding
 
@@ -76,29 +76,89 @@ def opens(hook, name):
 
 def protects_result(hooks, name):
     return any(hook["event"] == "tool.after"
+               and hook.get("assurance") != "best_effort"
                and (hook.get("replace_result") or hook.get("on_error") == "withhold_result")
                and enforces(hook, name) for hook in hooks)
 
 
+def before_action(hooks, name, plan=None):
+    """Return the authority of the complete pre-tool event for this native identity."""
+    observe = False
+    if plan is not None:
+        shadow = plan.get("shadow") or {}
+        skill = plan.get("skill_check") if selects({"step_tools": ["skill_view"]}, name) else None
+        if skill == "block":
+            return "block"
+        observe = plan.get("observe") or skill or (shadow and selects(shadow, name))
+        hooks = (() if shadow.get("only") else
+                 (step.get("result_policy") or {} for group in plan["groups"] for step in group))
+    for hook in hooks:
+        if enforces(hook, name) and not (hook.get("best_effort") or hook.get("assurance") == "best_effort"):
+            return "block"
+        observe = observe or hook.get("observe") or opens(hook, name)
+    return "report" if observe else None
+
+
+def binding_action(binding, name):
+    if binding is not None:
+        return before_action((hook for hook, _ in binding.before), name,
+                             getattr(binding, "before_plan", None))
+
+
 def guards_before(binding, name):
-    return binding is not None and any(
-        enforces(hook, name) for hook, _ in binding.before)
+    return binding_action(binding, name) == "block"
+
+
+def close_empty(spec, values, cwd=None):
+    """Consume a reloadable chat correlation without serializing native arguments."""
+    from agent.shell_hooks import ShellHookSpec, _serialize_payload, _spawn
+    close = ShellHookSpec(event=spec.event, command=spec.command + " --close-event true",
+                          timeout=spec.timeout, fail_closed=False)
+    identity = {key: values.get(key) for key in
+                ("tool_name", "session_id", "parent_session_id", "api_request_id", "tool_call_id")}
+    try:
+        payload = _serialize_payload(spec.event, {**identity, "args": {}})
+        if cwd is not None:
+            payload = json.dumps({**json.loads(payload), "cwd": cwd})
+        response = _spawn(close, payload)
+        if response["returncode"] == 0:
+            return
+    except Exception:
+        pass
+    LOG.warning("AW Hermes empty tool event cleanup failed")
 
 
 def before_binding(resolve, values):
     """Dispatch observation inline and return only bindings that must guard native arguments."""
     name = values.get("tool_name")
     binding = tool_binding(resolve, values, name)
-    if guards_before(binding, name):
+    action = binding_action(binding, name)
+    if action == "block":
         binding.check()
         return binding
-    if binding is not None and any(opens(hook, name) for hook, _ in binding.before):
-        try:
-            binding.check()
-            for hook, spec in binding.before:
-                binding.invoke(hook, spec, "pre_tool_call", values)
-        except Exception:
+    plan = getattr(binding, "before_plan", None)
+    close = plan is not None and not plan["groups"] and binding.scope == binding.launch["binding"]
+    if not action and not close:
+        return None
+    try:
+        binding.check()
+    except Exception:
+        LOG.warning("AW Hermes pre-tool binding unavailable")
+        return None
+    if action == "report":
+        for hook, spec in binding.before:
+            try:
+                directive, response = binding.invoke(hook, spec, "pre_tool_call", values)
+                if not directive and not response.get("returncode"):
+                    if response.get("stderr"):
+                        LOG.warning("AW Hermes pre-tool callback reported a diagnostic")
+                    close = False  # Empty dispatch already closed the correlation.
+                    continue
+            except Exception:
+                pass
             LOG.warning("AW Hermes tool observation unavailable")
+    if close:
+        close_empty(binding.before[0][1], values, binding.cwd)
     return None
 
 
@@ -109,11 +169,11 @@ def checked_input(response):
         return False
 
 
-def replacement(reply):
+def replacement(reply, *, best_effort=False):
     if reply == {}:
         return None
     if isinstance(reply, dict) and reply.get("aw_withheld") is True:
-        return WITHHELD
+        return None if best_effort else WITHHELD
     if isinstance(reply, dict) and set(reply) == {"aw_replacement"} and isinstance(reply["aw_replacement"], str):
         return reply["aw_replacement"]
     raise ValueError("invalid Hermes result directive")
@@ -129,12 +189,13 @@ def select_result(hooks, payload, invoke, *, managed=False):
         return result
     withheld = False
     for hook in hooks:
-        strict = hook["on_error"] == "withhold_result" or hook.get("replace_result", False)
+        strict = protects_result([hook], name)
         try:
-            value = replacement(json.loads(invoke(hook)))
+            reply = json.loads(invoke(hook))
+            value = replacement(reply, best_effort=hook.get("assurance") == "best_effort")
             if not managed and not enforces(hook, name):
                 continue
-            if value == WITHHELD:
+            if value is not None and reply.get("aw_withheld") is True:
                 withheld = True
             elif value is not None:
                 result = value
@@ -145,15 +206,47 @@ def select_result(hooks, payload, invoke, *, managed=False):
     return WITHHELD if withheld else result
 
 
-def evaluate(launch, binding, payload):
+def project_input(payload, hooks):
+    if not any(hook.get("optional_tool_input") for hook in hooks):
+        return payload
+    args = payload["tool_input"]
+    if len(json.dumps(args, ensure_ascii=False, separators=(",", ":")).encode()) <= 256 * 1024:
+        return payload
+    extra = {key: value for key, value in payload["extra"].items() if key != "args"}
+    return {**payload, "tool_input": {"aw_input_omitted": True}, "extra": extra}
+
+
+def protects_plan(plan, name):
+    for group in plan["groups"]:
+        for step in group:
+            policy = step.get("result_policy")
+            if policy is None:
+                return True
+            if (not policy.get("best_effort") and selects(policy, name)
+                    and (policy["replaces_result"] or step["on_error"] == "withhold_result")):
+                return True
+    return False
+
+
+def evaluate(launch, binding, payload, plan=None, *, check=None):
+    hooks = launch["hooks"]
+    if plan is not None:
+        # The stable dispatch command serves many revisions. Use the admitted workspace policy
+        # for local frame limits and for failures before the Service can answer.
+        protected = protects_plan(plan, payload.get("tool_name"))
+        hooks = [{**hook, "optional_tool_input": plan.get("optional_tool_input", False),
+                  **({} if protected else {"assurance": "best_effort"})} for hook in hooks]
+
     def invoke(hook):
+        if check is not None:
+            check()
         return subprocess.run(
             [launch["binary"], "hook", "--binding", binding, "--adapter", "hermes",
              "--event", "tool.after", "--step", hook["step"], "--on-error", hook["on_error"]],
-            input=json.dumps(payload, allow_nan=False).encode(), capture_output=True,
+            input=json.dumps(project_input(payload, hooks), allow_nan=False).encode(), capture_output=True,
             timeout=hook["timeout"], check=True).stdout
 
-    return select_result(launch["hooks"], payload, invoke, managed=True)
+    return select_result(hooks, payload, invoke, managed=True)
 
 
 def install(evaluate_result):

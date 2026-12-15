@@ -85,6 +85,36 @@ def _scan(daemon, *args, input_text=None):
     return json.loads(result.stdout)
 
 
+def test_alibaba_cloud_assignment_keeps_full_mask_and_audit_metadata(
+    pii_daemon, pii_environment
+):
+    key = "sk-abcdefghijklmnopqrstuvwxyzFixture"
+    prefix = 'export DASHSCOPE_API_KEY="'
+    report = _scan(
+        pii_daemon,
+        "--stdin",
+        "--redact-output",
+        input_text=f'{prefix}{key}"',
+    )
+    assert report["verdict"] == "deny"
+    assert report["summary"]["scanner_version"] == "2.2.0"
+    assert report["summary"]["total"] == 1
+    assert report["redacted_text"] == f'{prefix}[REDACTED_API_KEY]"'
+    [finding] = report["findings"]
+    assert finding["type"] == "api_key"
+    assert finding["span"] == {
+        "start": len(prefix),
+        "end": len(prefix) + len(key),
+    }
+    assert finding["evidence_redacted"] == "[REDACTED_API_KEY]"
+    assert key not in json.dumps(report)
+    [event] = _events(pii_environment)
+    [audited] = event["details"]["result"]["findings"]
+    assert audited["metadata"]["provider"] == "alibaba_cloud"
+    assert audited["metadata"]["credential_kind"] == "model_studio_api_key"
+    assert key not in json.dumps(event)
+
+
 @pytest.mark.parametrize("source", ["tool_input", "tool_output", "model_input"])
 def test_cjk_adjacent_key_is_redacted_in_all_input_channels(
     source, pii_daemon, pii_environment, tmp_path
@@ -108,7 +138,7 @@ def test_cjk_adjacent_key_is_redacted_in_all_input_channels(
             input_text=stdin,
         )
         assert report["verdict"] == "deny"
-        assert report["summary"]["scanner_version"] == "2.1.2"
+        assert report["summary"]["scanner_version"] == "2.2.0"
         assert report["summary"]["coverage"] == {"status": "complete", "reasons": []}
         [finding] = report["findings"]
         assert finding["type"] == "api_key"
@@ -136,7 +166,7 @@ def test_negative_context_words_and_sanitized_audit(
         "--raw-evidence",
         "--redact-output",
     )
-    assert report["summary"]["scanner_version"] == "2.1.2"
+    assert report["summary"]["scanner_version"] == "2.2.0"
     if confidence is None:
         assert report["findings"] == []
         assert report["verdict"] == "pass"
@@ -192,7 +222,7 @@ def test_input_modes_unicode_redaction_and_one_event_per_scan(
         }
         assert report["ok"] and report["verdict"] == "deny"
         assert report["summary"]["source"] == source
-        assert report["summary"]["scanner_version"] == "2.1.2"
+        assert report["summary"]["scanner_version"] == "2.2.0"
         assert report["summary"]["coverage"] == {"status": "complete", "reasons": []}
         assert not report["summary"].get("findings_truncated", False)
         assert not report["summary"].get("redacted_text_omitted", False)
@@ -212,7 +242,7 @@ def test_input_modes_unicode_redaction_and_one_event_per_scan(
     for event in events:
         assert event["result"] == "succeeded"
         assert event["details"]["request"]["text_length"] == len(text)
-        assert event["details"]["result"]["summary"]["scanner_version"] == "2.1.2"
+        assert event["details"]["result"]["summary"]["scanner_version"] == "2.2.0"
         assert event["details"]["result"]["summary"]["source"] == source
     audit = json.dumps(events)
     for forbidden in [

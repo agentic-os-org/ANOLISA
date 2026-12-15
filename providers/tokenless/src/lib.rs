@@ -119,39 +119,60 @@ fn dispatch(
         return Ok(neutral);
     }
     let milliseconds = value["budget_ms"].as_f64().ok_or("invalid_budget")?;
-    let budget = Duration::try_from_secs_f64(milliseconds / 1000.0)
-        .map_err(|_| "invalid_budget")?
-        .min(timeout);
-    let deadline = started.checked_add(budget).ok_or("invalid_budget")?;
-    let session = protocol::Session::new(event, cli, data_dir, deadline)?;
+    let budget =
+        Duration::try_from_secs_f64(milliseconds / 1000.0).map_err(|_| "invalid_budget")?;
+    let budget = if before {
+        budget
+    } else {
+        post_tool_budget(budget)
+    };
+    let deadline = started
+        .checked_add(budget.min(timeout))
+        .ok_or("invalid_budget")?;
+    let session = protocol::Session::new(event, cli, data_dir, deadline);
     if before {
-        return session.pre_tool(value, rewrite, data_dir);
+        return session?.pre_tool(value, rewrite, data_dir);
     }
-    let result = session.post_tool(&event["tool"], optimization)?;
+    let replacement =
+        session.and_then(|session| replacement(&session, &event["tool"], optimization));
+    match replacement {
+        Ok(Some(output)) => Ok(json!({"input_digest":value["input_digest"],"effects":[{
+            "type":"replace_result","text":output,"reason_code":"tokenless_compressed"
+        }]})),
+        Ok(None) => Ok(neutral),
+        Err(code) => Err(code),
+    }
+}
+
+// Reserve time for cleanup and the Provider reply without consuming short requests.
+fn post_tool_budget(budget: Duration) -> Duration {
+    budget - (budget / 10).min(Duration::from_millis(100))
+}
+
+fn replacement(
+    session: &protocol::Session,
+    tool: &Value,
+    optimization: &'static str,
+) -> Result<Option<String>, &'static str> {
+    let result = session.post_tool(tool, optimization)?;
     let output = result["output"]
         .as_str()
         .ok_or("invalid_compression_result")?;
+    let original = tool["result_projection"]["text"]
+        .as_str()
+        .ok_or("invalid_projection")?;
     match result["disposition"]
         .as_str()
         .ok_or("invalid_compression_result")?
     {
-        "applied"
-            if output.is_empty()
-                || output.len()
-                    >= projection["text"]
-                        .as_str()
-                        .ok_or("invalid_projection")?
-                        .len() =>
-        {
+        "applied" if output.is_empty() || output.len() >= original.len() => {
             Err("non_shrinking_replacement")
         }
-        "applied" => Ok(
-            json!({"input_digest":value["input_digest"],"effects":[{"type":"replace_result","text":output,"reason_code":"tokenless_compressed"}]}),
-        ),
+        "applied" => Ok(Some(output.to_owned())),
         "dry_run" | "passthrough" | "no_savings" | "recoverability_unavailable"
-            if output == projection["text"] =>
+            if output == original =>
         {
-            Ok(neutral)
+            Ok(None)
         }
         "timeout" => Err("compression_timeout"),
         "tool_error" => Err("compression_error"),
@@ -171,4 +192,19 @@ pub enum Error {
     /// A response could not be constructed.
     #[error("AW Tokenless Provider response construction failed")]
     Internal,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_tool_reserve_scales_with_short_budgets_and_is_capped() {
+        for (budget, available) in [(10, 9), (100, 90), (2_000, 1_900)] {
+            assert_eq!(
+                post_tool_budget(Duration::from_millis(budget)),
+                Duration::from_millis(available)
+            );
+        }
+    }
 }

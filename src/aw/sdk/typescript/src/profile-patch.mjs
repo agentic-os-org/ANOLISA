@@ -156,34 +156,63 @@ function inspectSeam(exports, target, cjs) {
   return { owner, key, descriptor };
 }
 
+function sharedCommonJS(file) {
+  if (!file.path || file.importURL !== pathToFileURL(file.path).href) return;
+  const cached = Module._cache[file.path];
+  if (cached?.loaded && !types.isModuleNamespaceObject(cached.exports)) return cached;
+}
+
+function verifyGuard(exports, target, cjs) {
+  const { descriptor } = inspectSeam(exports, target, cjs);
+  const guard = guards.get(descriptorValue(descriptor));
+  if (guard?.target !== target)
+    throw new AwError("source_verify_unwritable_export", { message: target.id });
+  if (guard.live) verifyReplacement(target, guard.native, guard.live());
+}
+
+function verifyReplacement(target, original, current) {
+  if (current === original) return;
+  if (typeof current !== "function")
+    throw new AwError("source_verify_target_missing", { message: target.id });
+  verifyFingerprint(target, current);
+}
+
 function addDispatcher() {
   if (dispatchLoad) return;
   originalLoad = Module._load;
   const previous = originalLoad;
   function load(request, parent, isMain) {
-    const value = Reflect.apply(previous, this, arguments);
+    let value = Reflect.apply(previous, this, arguments);
     // Another loader can retain a reference to a detached dispatcher.
-    if (dispatchLoad !== load || request.startsWith("node:")) return value;
+    if (dispatchLoad !== load || Module.isBuiltin(request)) return value;
+    // Package imports and aliases can reach the same file under unrelated names.
     let filename;
-    for (const patches of active.values()) {
-      if (!patches.mayLoad(request)) continue;
-      if (!filename) {
-        try {
-          filename = Module._resolveFilename(request, parent, isMain);
-        } catch {
-          // Earlier loader customizations can return virtual CommonJS values.
-          return value;
-        }
-      }
-      patches.bindCJS(filename);
+    try {
+      filename = Module._resolveFilename(request, parent, isMain);
+    } catch {
+      // Earlier loader customizations can return virtual CommonJS values.
+      return value;
     }
-    return Module._cache[filename]?.exports ?? value;
+    for (const patches of active.values()) {
+      if (filename.startsWith(patches.root + "/"))
+        value = patches.bindCJS(filename)?.exports ?? value;
+    }
+    return value;
   }
   Module._load = dispatchLoad = load;
 }
 
+// A cycle can capture the hoisted function before its verified guard exists.
+export function callHoisted(guard, receiver, args, newTarget) {
+  if (!guard) throw new AwError("source_unavailable");
+  return newTarget ? Reflect.construct(guard, args, newTarget) : Reflect.apply(guard, receiver, args);
+}
+
 export function bindProfileExports(id, names, namespace, setters) {
-  active.get(id)?.bindESM(names, namespace, setters);
+  const owner = active.get(id);
+  if (owner) return owner.bindESM(names, namespace, setters);
+  // Teardown can finish while the backing module is still evaluating.
+  for (const [key, set] of Object.entries(setters)) set(namespace[key]);
 }
 
 function guardProperty(value, target, invoke, replacing) {
@@ -223,7 +252,7 @@ function restoreAll(actions) {
 }
 
 export class ProfilePatches {
-  constructor(profile, options) {
+  constructor(profile, options, custom) {
     this.id = randomUUID();
     this.parentURL = applicationURL(options.resolveFrom);
     const require = createRequire(this.parentURL);
@@ -231,7 +260,6 @@ export class ProfilePatches {
     if (!versionMatches(metadata.version, profile.package.versions))
       throw new AwError("source_probe_package_mismatch");
     this.root = root;
-    this.package = profile.package.name;
     this.packageVersion = metadata.version;
     this.modules = new Map();
     this.restores = [];
@@ -269,6 +297,7 @@ export class ProfilePatches {
       root,
       parentURL: this.parentURL,
       bridge: import.meta.url,
+      custom,
       enabled: this.enabled,
       modules: [...this.modules].map(([name, { targets }]) => [
         name,
@@ -366,32 +395,31 @@ export class ProfilePatches {
     }
   }
 
-  mayLoad(request) {
-    return (
-      request === this.package ||
-      request.startsWith(this.package + "/") ||
-      request.startsWith(".") ||
-      request.startsWith(this.root + "/")
-    );
-  }
-
   bindCJS(filename, verifying = false) {
-    const files = [...this.modules.values()].filter(
-      (file) => file.path === filename,
-    );
     const cached = Module._cache[filename];
-    if (!files.length || !cached?.loaded) return;
-    try {
-      if (types.isModuleNamespaceObject(cached.exports)) {
-        // require(esm) returns a raw namespace even when the import facade exists.
-        this.bindESM(
-          files.map((file) => file.name),
-          cached.exports,
-        );
-        return;
+    if (!cached?.loaded) return;
+    const url = pathToFileURL(filename).href;
+    const namespace = types.isModuleNamespaceObject(cached.exports);
+    let matched;
+    for (const file of this.modules.values()) {
+      const requireEntry = file.path === filename;
+      if (!requireEntry && (file.importURL !== url || !this.loaderOptions.custom.has(file.name)))
+        continue;
+      matched = cached;
+      // An import-only file can expose a distinct CommonJS value, including
+      // ESM's "module.exports". Only a declared require entry owns CJS patches.
+      if (!namespace && !requireEntry) {
+        for (const target of file.targets)
+          verifyGuard({ value: cached.exports }, target, true);
+        continue;
       }
-      for (const { targets } of files) {
-        for (const target of targets) {
+      try {
+        if (namespace) {
+          // require(esm) can return the raw namespace behind the import facade.
+          this.bindESM([file.name], cached.exports);
+          continue;
+        }
+        for (const target of file.targets) {
           const path =
             target.qualname === "default" &&
             typeof cached.exports === "function"
@@ -405,11 +433,12 @@ export class ProfilePatches {
             path,
           );
         }
+      } catch (error) {
+        if (verifying) throw error;
+        this.onFailure(error);
       }
-    } catch (error) {
-      if (verifying) throw error;
-      this.onFailure(error);
     }
+    return matched;
   }
 
   bindESM(names, namespace, setters) {
@@ -576,17 +605,49 @@ export class ProfilePatches {
   }
 
   verifyCurrent(target, original, current) {
-    if (current === original) return;
     try {
-      if (typeof current !== "function")
-        throw new AwError("source_verify_target_missing");
-      verifyFingerprint(target, current);
+      verifyReplacement(target, original, current);
     } catch (error) {
       this.onFailure(error);
     }
   }
 
+  checkInstalled() {
+    for (const ref of this.properties) {
+      if (ref.deref()?.installed() === false)
+        throw new AwError("source_verify_unwritable_export");
+    }
+    // Recheck both routes before registration without running module loaders again.
+    for (const name of this.loaderOptions.custom) {
+      const file = this.modules.get(name);
+      const { namespace } = file;
+      const cached = file.path && Module._cache[file.path];
+      if (!file.importURL || (cached?.loaded && file.importURL !== pathToFileURL(file.path).href)) {
+        const value = cached?.exports;
+        for (const target of file.targets) verifyGuard({ value }, target, true);
+      }
+      if (!namespace) continue;
+      const commonJS = sharedCommonJS(file);
+      for (const target of file.targets) {
+        if (commonJS) {
+          verifyGuard({ value: commonJS.exports }, target, true);
+          if (namespace.default !== commonJS.exports)
+            verifyGuard({ value: namespace.default }, target, true);
+          // Node exposes only statically detectable CJS names as ESM snapshots.
+          if (!Object.hasOwn(namespace, target.qualname.split(".")[0])) continue;
+        }
+        verifyGuard(namespace, target, false);
+      }
+    }
+  }
+
+  #assertActive() {
+    if (!active.has(this.id)) throw new AwError("source_unavailable");
+  }
+
   async verify() {
+    // Another package may have suspended verification while teardown restored all owners.
+    this.#assertActive();
     const loaded = parsedFiles();
     for (const file of this.modules.values()) {
       if (file.path) this.bindCJS(file.path, true);
@@ -595,23 +656,26 @@ export class ProfilePatches {
           message: file.name,
         });
       const url = file.importURL;
-      const commonJS =
-        file.path &&
-        url === pathToFileURL(file.path).href &&
-        Module._cache[file.path]?.loaded &&
-        !types.isModuleNamespaceObject(Module._cache[file.path].exports);
-      if (!url || !loaded.has(url) || file.bound || commonJS) continue;
+      if (!url || !loaded.has(url) || file.bound || sharedCommonJS(file)) continue;
       // The raw namespace pre-dates our facade. Only mutable nested seams can
       // still be confirmed, since existing named imports hold the raw binding.
       const namespace = await import(
         `aw-profile:${this.id}:original:${encodeURIComponent(url)}`
       );
-      if (!active.has(this.id)) throw new AwError("source_unavailable");
+      this.#assertActive();
       this.bindESM([file.name], namespace);
     }
-    for (const ref of this.properties) {
-      if (ref.deref()?.installed() === false)
-        throw new AwError("source_verify_unwritable_export");
+    for (const name of this.loaderOptions.custom) {
+      const file = this.modules.get(name);
+      // A distinct require build is checked by the dispatcher when first loaded.
+      if (file.importURL) {
+        const namespace = await import(file.importURL);
+        this.#assertActive();
+        file.namespace = namespace;
+      } else {
+        createRequire(this.parentURL)(file.path);
+        this.#assertActive();
+      }
     }
   }
 

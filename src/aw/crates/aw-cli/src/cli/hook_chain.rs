@@ -127,30 +127,49 @@ fn invoke(
         return Err("hook chain is incomplete".into());
     }
     let deadline = Instant::now() + Duration::from_millis(route.budget_ms + 2000);
-    let input = read_callback(event == "tool.after", deadline)?;
-    if input.len() > aw_provider::MAX_MESSAGE_BYTES {
-        #[derive(Deserialize)]
-        struct Identity {
-            tool_name: String,
+    let input = (|| -> Result<_> {
+        let input = read_callback(event == "tool.after", deadline)?;
+        if input.len() > aw_provider::MAX_MESSAGE_BYTES {
+            #[derive(Deserialize)]
+            struct Identity {
+                tool_name: String,
+            }
+            let name = serde_json::from_slice::<Identity>(&input)?.tool_name;
+            if chain
+                .steps
+                .iter()
+                .any(|step| step.selects(adapter_id, &name))
+            {
+                return Err("selected Codex callback exceeds size limit".into());
+            }
+            return Ok(None);
         }
-        let name = serde_json::from_slice::<Identity>(&input)?.tool_name;
-        if chain
-            .steps
-            .iter()
-            .any(|step| step.selects(adapter_id, &name))
+        let frame = aw_adapter::callback::normalize(
+            native,
+            adapter_id,
+            &binding.native_context(),
+            event,
+            input,
+            route.replacement_step.is_some(),
+        )?;
+        Ok(Some(frame))
+    })();
+    let (normalized, _, input) = match input {
+        Ok(Some(frame)) => frame,
+        Ok(None) => return Ok(native.reply(false)),
+        Err(error)
+            if event == "tool.after"
+                && chain.steps.iter().all(|step| {
+                    step.result_policy
+                        .as_ref()
+                        .is_some_and(|policy| policy.best_effort)
+                }) =>
         {
-            return Err("selected Codex callback exceeds size limit".into());
+            eprintln!("AW optional Codex callback unavailable: {error}");
+            return Ok(native.reply(false));
         }
-        return Ok(native.reply(false));
-    }
-    let (normalized, _, input) = aw_adapter::callback::normalize(
-        native,
-        adapter_id,
-        &binding.native_context(),
-        event,
-        input,
-        route.replacement_step.is_some(),
-    )?;
+        Err(error) => return Err(error),
+    };
     let result = (|| {
         for step in &chain.steps {
             let protects_result = event == "tool.after"
@@ -240,7 +259,7 @@ fn invoke(
                 aw_adapter::block_reason(adapter_id, &mut reply, "AW policy callback unavailable")?;
                 return Ok(reply);
             }
-            if protects_result {
+            if protects_result && step.result_policy.as_ref().is_none_or(|p| !p.best_effort) {
                 return Ok(aw_adapter::callback::codex_withheld());
             }
         }

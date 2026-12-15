@@ -5,11 +5,11 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { register } from '../../aw-adapter/native/openclaw/hooks.mjs';
-const plugin = { register: api => register(api, result => structuredClone(result)) };
+const plugin = { register: (api, getRunner) => register(api, result => structuredClone(result), getRunner) };
 
 const binary = fileURLToPath(new URL('./fixtures/openclaw/client.mjs', import.meta.url));
 
-function setup(t, before = [], after = [], middleware = true, final = [], submissions = []) {
+function setup(t, before = [], after = [], middleware = true, final = [], submissions = [], getRunner, compactions = []) {
   globalThis[Symbol.for('aw.openclaw.streamPatched')] = true;
   const root = mkdtempSync(join(tmpdir(), 'aw-openclaw-plugin-'));
   t.after(() => rmSync(root, { recursive: true }));
@@ -18,20 +18,68 @@ function setup(t, before = [], after = [], middleware = true, final = [], submis
   const warnings = [];
   const entry = item => typeof item === 'string'
     ? { step: item, onError: 'report', budgetMs: 1000 } : item;
-  plugin.register({
+  const api = {
     pluginConfig: {
       binary, binding: root, ready: { path: join(root, 'ready.json'), token: 'test-token' },
       hooks: { before: before.map(entry), after: after.map(entry), final: final.map(entry),
-        'input.submit': submissions.map(entry) },
+        'compact.before': compactions.map(entry), 'input.submit': submissions.map(entry) },
     },
     registerAgentToolResultMiddleware: middleware ? callback => middlewares.push(callback) : undefined,
     on: (name, callback, options) => callbacks.push({ name, callback, options }),
     logger: { warn: message => warnings.push(message) },
-  });
+  };
+  plugin.register(api, getRunner);
   t.after(() => callbacks.find(row => row.name === 'gateway_stop')?.callback());
-  return { root, warnings, callbacks, middlewares, rows: () => readFileSync(join(root, 'calls.jsonl'), 'utf8')
+  return { root, api, warnings, callbacks, middlewares, rows: () => readFileSync(join(root, 'calls.jsonl'), 'utf8')
     .trim().split('\n').map(line => JSON.parse(line)) };
 }
+
+test('only nonempty direct-client selections report once across fallback sessions', async t => {
+  const f = setup(t, [], [], true, [], [], undefined, ['block', 'next']);
+  assert(!f.callbacks.some(row => row.name === 'before_compaction'));
+  const observer = globalThis[Symbol.for('aw.openclaw.compact')];
+  const first = {};
+  const request = {};
+  const history = { messagesToSummarize: [{ role: 'user', content: 'private' }] };
+  await observer.selected({}, history);
+  observer.bindClient(first, request, '', 'manual');
+  await observer.selected(first, history);
+  observer.bindClient(first, request, 'session', 'overflow', 'native-turn');
+  await observer.selected(first, { messagesToSummarize: [], turnPrefixMessages: [] });
+  assert.equal(existsSync(join(f.root, 'calls.jsonl')), false);
+  await observer.selected(first, history);
+  const retry = {};
+  observer.bindClient(retry, request, 'session', 'overflow', 'native-turn');
+  await observer.selected(retry, history);
+  const cases = [
+    ['manual', 'outside-turn', 'manual'],
+    ['budget', undefined, 'automatic'],
+    ['budget', '   ', 'automatic'],
+    ['timeout_recovery', 'native-turn', 'automatic', 'native-turn'],
+    ['unrecognized', 'unconfirmed', 'unknown'],
+  ];
+  for (const [trigger, runId] of cases) {
+    observer.bindClient(retry, {}, 'session', trigger, runId);
+    await observer.selected(retry, { turnPrefixMessages: history.messagesToSummarize });
+  }
+  const rows = f.rows().filter(row => row.phase === 'start');
+  const expected = [['automatic', 'native-turn'], ...cases.map(([, , trigger, turn]) => [trigger, turn])];
+  const ids = new Set();
+  assert.equal(rows.length, 2 * expected.length);
+  for (const [index, [trigger, turn]] of expected.entries()) {
+    const pair = rows.slice(index * 2, index * 2 + 2);
+    assert.deepEqual(pair.map(row => row.step), ['block', 'next']);
+    const id = pair[0].received.compaction.id;
+    assert.ok(id);
+    ids.add(id);
+    for (const { event, received } of pair) {
+      assert.equal(event, 'compact.before');
+      assert.deepEqual(received, { hook: 'session_before_compact', session_id: 'session',
+        compaction: { id, trigger }, ...(turn ? { turn_id: turn } : {}) });
+    }
+  }
+  assert.equal(ids.size, expected.length);
+});
 
 test('input decisions stop at the first block and forward only the prompt and its identities', async t => {
   const f = setup(t, [], [], true, [], ['first', 'block', 'unreached']);
@@ -257,6 +305,40 @@ test('one native registration per step preserves order without overriding native
   assert.deepEqual(f.rows()[4].received, { hook: 'after_tool_call', event, context });
 });
 
+test('only the exact AW-checked merged input proceeds to native authorization', { timeout: 10000 }, async t => {
+  for (const command of ['native output', 'later native rewrite']) {
+    let f;
+    const runner = { runBeforeToolCall: async (input, ctx) => {
+      const reply = await f.callbacks.filter(row => row.name === 'before_tool_call').at(-1).callback(input, ctx);
+      return command === 'native output' ? reply : { ...reply, params: { ...reply.params, command } };
+    } };
+    f = setup(t, [{ step: 'first', onError: 'block', budgetMs: 1000 }],
+      [], true, [], [], () => runner);
+    plugin.register(f.api, () => runner);
+    for (const hook of f.callbacks.filter(row => row.name === 'gateway_start')) await hook.callback();
+    const result = await runner.runBeforeToolCall(event, context);
+    assert.equal(result.block, command === 'later native rewrite' ? true : undefined);
+    if (command !== 'native output') assert.match(result.blockReason, /changed after AW/);
+    const calls = f.rows();
+    assert.equal(calls.filter(row => row.phase === 'start').length, 1);
+    assert.deepEqual(calls[0].received.event.params, event.params);
+    f.callbacks.find(row => row.name === 'gateway_stop').callback();
+  }
+});
+
+test('observation-only policy retains native rewrite ownership', async t => {
+  let f;
+  const runner = { runBeforeToolCall: async (input, ctx) => {
+    const reply = await f.callbacks.find(row => row.name === 'before_tool_call').callback(input, ctx);
+    return { ...reply, params: { ...reply.params, command: 'native rewrite' } };
+  } };
+  f = setup(t, ['first'], [], true, [], [], () => runner);
+  await f.callbacks.find(row => row.name === 'gateway_start').callback();
+  const result = await runner.runBeforeToolCall(event, context);
+  assert.equal(result.block, undefined);
+  assert.equal(result.params.command, 'native rewrite');
+});
+
 test('native object and empty output are passed back to OpenClaw', { timeout: 10000 }, async t => {
   const f = setup(t, ['block', 'empty', 'first']);
   assert.deepEqual(await f.callbacks[0].callback(event, context), { block: true, blockReason: 'fixture policy' });
@@ -285,11 +367,14 @@ test('serialization failures cannot bypass before on_error=block', async t => {
 });
 
 test('parallel native dispatch does not become a serial bridge queue', { timeout: 10000 }, async t => {
-  const f = setup(t, [], ['slow', 'first']);
+  const steps = ['parallel-a', 'parallel-b'];
+  const f = setup(t, [], steps);
   await Promise.all(f.callbacks.slice(0, 2).map(row => row.callback(event, context)));
   const rows = f.rows();
-  assert.ok(rows.findIndex(row => row.step === 'first' && row.phase === 'start')
-    < rows.findIndex(row => row.step === 'slow' && row.phase === 'end'));
+  assert.deepEqual(rows.map(row => row.phase), ['start', 'start', 'end', 'end']);
+  for (const phase of ['start', 'end']) {
+    assert.deepEqual(rows.filter(row => row.phase === phase).map(row => row.step).sort(), steps);
+  }
 });
 
 test('a timed-out callback is reaped before reporting a fail-closed result', { timeout: 6000 }, async t => {

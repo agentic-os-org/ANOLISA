@@ -119,7 +119,7 @@ class QoderSdkNativeTests(GateFixture):
             ) as reports:
                 if credential:
                     native_acceptance.main()
-                    case_count = 35
+                    case_count = 36
                     self.assertEqual(observed, ["setup"] + ["native"] * case_count)
                     self.assertEqual(reports.call_count, case_count)
                 else:

@@ -3,6 +3,21 @@ use crate::adapter;
 use aw_core::admission::StepExecution;
 
 #[test]
+fn compact_projects_only_the_reply_session_and_attempt() {
+    let binding = NativeContext {
+        target: "app".into(),
+        instance_id: "instance".into(),
+        cwd: "/work".into(),
+    };
+    let native = json!({"event":"compact.before","session_id":"session",
+        "compaction":{"id":"attempt","trigger":"automatic"}});
+    let event = normalize(&binding, "compact.before", &native).unwrap();
+    assert_eq!(event["compaction"], native["compaction"]);
+    assert_eq!(event["native"], json!({}));
+    assert!(normalize(&binding, "turn.stop", &native).is_err());
+}
+
+#[test]
 fn session_start_requires_a_native_reply_and_session_id() {
     let binding = NativeContext {
         target: "app".into(),
@@ -78,6 +93,7 @@ fn replacement_registers_outermost_so_observers_unwind_first() {
     let steps: Vec<_> = ["observe", "user", "compress"]
         .into_iter()
         .map(|id| AdmittedStep {
+            assurance: None,
             post_permission: false,
             event: "tool.after".into(),
             step_id: id.into(),

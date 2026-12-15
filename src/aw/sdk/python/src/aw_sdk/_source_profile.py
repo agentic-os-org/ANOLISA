@@ -9,14 +9,18 @@ from aw_sdk.transport import AwError
 SOURCE_PROTOCOL = "aw-hook-source/v1"
 DEFAULT_MAX_STREAM_BYTES = 1024 * 1024
 SUPPORTED_EVENTS: dict[str, tuple[str, ...]] = {
+    "compact.before": ("observe",),
     "session.start": ("observe",),
     "turn.stop": ("observe", "block"),
     "session.end": ("observe",),
+    "model.before_request": ("observe", "block"),
     "input.submit": ("observe", "block"),
     "permission.request": ("observe", "block"),
     "tool.before": ("observe", "block"),
     "tool.after": ("observe",),
 }
+# Method calls alone cannot prove a model send or compaction selection.
+PROFILE_EVENTS = SUPPORTED_EVENTS.keys() - {"model.before_request", "compact.before"}
 DEFAULT_EVENTS: tuple[str, ...] = ("input.submit", "tool.before", "tool.after")
 
 
@@ -136,7 +140,10 @@ def route_has_strict_after(routes: Mapping[str, Any] | None) -> bool:
     return any(
         isinstance(hook, Mapping)
         and hook.get("event") == "tool.after"
-        and (bool(hook.get("replace_result")) or hook.get("on_error") == "withhold_result")
+        and (
+            hook.get("on_error") == "withhold_result"
+            or (hook.get("replace_result") and hook.get("assurance") != "best_effort")
+        )
         for hook in hooks
     )
 
@@ -166,3 +173,27 @@ def profile_capabilities(hooks: dict, on_approval_requested: Callable | None) ->
     ):
         capabilities["failure_actions"] = {"tool.after": ["withhold_result"]}
     return capabilities
+
+
+def check_source_capabilities(capabilities: dict, declared: dict) -> None:
+    # A route describes mutation and failure handling, but may omit a
+    # provider's block effect. Verify the registration ceiling as well.
+    for key in ("events", "failure_actions"):
+        expected = capabilities.get(key, {})
+        offered = declared.get(key, {})
+        if key == "events" and offered.keys() != expected.keys():
+            raise AwError("source_capabilities_mismatch")
+        if any(
+            not set(effects) <= set(expected.get(event, ()))
+            for event, effects in offered.items()
+        ):
+            raise AwError("source_capabilities_mismatch")
+
+
+def check_profile_binding(binding: dict, capabilities: dict) -> None:
+    """Require the exact deployment ceiling before installing any wrappers."""
+    for key in ("events", "failure_actions"):
+        if {event: set(effects) for event, effects in binding[key].items()} != {
+            event: set(effects) for event, effects in capabilities.get(key, {}).items()
+        }:
+            raise AwError("source_profile_binding_mismatch")

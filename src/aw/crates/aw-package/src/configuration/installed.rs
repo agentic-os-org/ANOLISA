@@ -122,7 +122,7 @@ mod tests {
             assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::WouldBlock);
             assert!(matches!(crate::filesystem::lock(&prefix), Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock));
             crate::filesystem::write_private(path, bytes)
-        }).unwrap();
+        }, false).unwrap();
         assert!(config.is_file());
         let _writer = crate::filesystem::lock(&prefix).unwrap();
     }

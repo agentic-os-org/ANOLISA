@@ -1,6 +1,8 @@
 //! Exercise the same peer-checked broker for multiple independent SDK roots.
 use super::*;
 
+const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn fixture() -> Fixture {
     let mut f = Fixture::new();
     let mut doc: Value = serde_json::from_slice(&f.runtime.bytes).unwrap();
@@ -27,7 +29,7 @@ fn setup(f: &Fixture, key: &str, timeout: u64) -> (String, String) {
     let mut doc: Value = serde_json::from_slice(&f.runtime.bytes).unwrap();
     doc["spec"]["agents"]["target"]["adapter"] = json!("sdk");
     doc["spec"]["events"] = json!({
-        "tool.before":{"enabled":true,"budget_ms":750,"approval_timeout_ms":timeout,"steps":[
+        "tool.before":{"enabled":true,"approval_timeout_ms":timeout,"steps":[
             {"id":"confirm","provider":"policy","operation":"confirm","effects":["ask"],"on_error":"block"},
             {"id":"wrap","provider":"policy","operation":"wrap","effects":["replace_input"],"on_error":"block"}]},
         "permission.request":{"enabled":true,"match":{"tools":["native:sdk:Shell"]},"approval_timeout_ms":timeout,"steps":[
@@ -55,11 +57,8 @@ fn setup(f: &Fixture, key: &str, timeout: u64) -> (String, String) {
 fn run(f: &Fixture, op: Operation) -> Result<Value> {
     f.runtime
         .authorize_registration_peer(&op, Some(&Process::read(std::process::id())?))?;
-    f.runtime.handle(
-        op,
-        Instant::now() + Duration::from_secs(2),
-        &AtomicBool::new(false),
-    )
+    f.runtime
+        .handle(op, Instant::now() + RPC_TIMEOUT, &AtomicBool::new(false))
 }
 
 fn emit(
@@ -120,10 +119,22 @@ fn poll(f: &Fixture, scope: &str, held: &Value, cwd: Value) -> Result<Value> {
 #[test]
 fn approval_is_scoped_single_use_and_resumes_the_same_tool_chain() {
     let f = fixture();
-    let (root, a) = setup(&f, "root-a", 5000);
+    let (root, a) = setup(&f, "root-a", 10000);
     let (other, b) = setup(&f, "root-b", 5000);
     let held = emit(&f, &a, "one", "tool.before", "confirm", false).unwrap();
+    // The event deadline is capped by the opening RPC. Keep the approval pending past it.
+    let past_open_deadline = Instant::now() + RPC_TIMEOUT;
     let request_id = held["approval_pending"].as_str().unwrap();
+    loop {
+        assert_eq!(
+            poll(&f, &a, &held, json!("/tmp")).unwrap()["approval_pending"],
+            request_id
+        );
+        if Instant::now() >= past_open_deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
     assert_eq!(
         emit(&f, &b, "deny", "permission.request", "check", false).unwrap()["code"],
         2
@@ -150,13 +161,6 @@ fn approval_is_scoped_single_use_and_resumes_the_same_tool_chain() {
     assert_eq!(next(&f, &root, vec![])["request"], lost);
     assert!(next(&f, &root, vec![request_id.into()])["request"].is_null());
     assert!(emit(&f, &a, "one", "tool.before", "wrap", false).is_err());
-    for _ in 0..6 {
-        assert_eq!(
-            poll(&f, &a, &held, json!("/tmp")).unwrap()["approval_pending"],
-            request_id
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
     answer(&f, &root, request_id, "allow_once").unwrap();
     assert!(answer(&f, &root, request_id, "reject_once").is_err());
     assert_eq!(

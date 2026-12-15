@@ -8,6 +8,7 @@ and starts the local gateway service.
 """
 
 import argparse
+import http.client
 import json
 import os
 import socket
@@ -16,11 +17,12 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 
-DEFAULT_CONFIG_PATH = Path("~/.openclaw/openclaw.json").expanduser()
+DEFAULT_CONFIG_PATH = Path("~/.openclaw/openclaw.json")
 
 # OpenClaw reads its configuration override from this variable; the installer
 # stamps it into every child command so the children use the selected config.
@@ -183,6 +185,70 @@ def ordered_unique(items):
         if item and item not in result:
             result.append(item)
     return result
+
+
+def extra_skill_dirs(config: dict) -> list:
+    skills = config.get("skills")
+    load = skills.get("load") if isinstance(skills, dict) else None
+    directories = load.get("extraDirs") if isinstance(load, dict) else None
+    if isinstance(directories, list) and all(
+        isinstance(directory, str) for directory in directories
+    ):
+        return directories
+    return []
+
+
+def find_dropped_provider_model_refs(existing, config, merged):
+    """Return agent model refs whose provider definition this run dropped.
+
+    A ref is reported only when its provider is configured in this run, the
+    model was listed under that provider in the existing config, it is no
+    longer listed in the merged config, and the ref is still present in
+    ``agents.defaults.models``. Malformed nested values are ignored.
+    """
+
+    def providers(value):
+        if not isinstance(value, dict):
+            return {}
+        models = value.get("models")
+        if not isinstance(models, dict):
+            return {}
+        result = models.get("providers")
+        return result if isinstance(result, dict) else {}
+
+    def model_ids(provider_config):
+        if not isinstance(provider_config, dict):
+            return set()
+        models = provider_config.get("models")
+        if not isinstance(models, list):
+            return set()
+        result = set()
+        for entry in models:
+            model_id = entry.get("id") if isinstance(entry, dict) else entry
+            if isinstance(model_id, str) and model_id:
+                result.add(model_id)
+        return result
+
+    agent_models = {}
+    if isinstance(merged, dict):
+        agents = merged.get("agents")
+        defaults = agents.get("defaults") if isinstance(agents, dict) else None
+        models = defaults.get("models") if isinstance(defaults, dict) else None
+        if isinstance(models, dict):
+            agent_models = models
+
+    existing_providers = providers(existing)
+    merged_providers = providers(merged)
+    dropped = []
+    for provider in providers(config):
+        if not isinstance(provider, str) or provider not in existing_providers:
+            continue
+        merged_ids = model_ids(merged_providers.get(provider))
+        for model_id in model_ids(existing_providers[provider]) - merged_ids:
+            ref = f"{provider}/{model_id}"
+            if ref in agent_models:
+                dropped.append(ref)
+    return sorted(dropped)
 
 
 def describe_json_shape(value):
@@ -539,26 +605,33 @@ def preflight_model_call(args, metadata):
         "messages": [{"role": "user", "content": "ping"}],
     }
     body = json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "User-Agent": "install-openclaw-preflight/1.0",
-            "anthropic-version": "2023-06-01",
-            "x-api-key": metadata["api_key"],
-        },
-    )
-
     print(f"  endpoint={url}")
     print(f"  model={metadata['model_id']}")
     try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            raise ValueError(
+                f"endpoint URL must use http:// or https:// with a host: {url}"
+            )
+        request = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "User-Agent": "install-openclaw-preflight/1.0",
+                "anthropic-version": "2023-06-01",
+                "x-api-key": metadata["api_key"],
+            },
+        )
         with urllib.request.urlopen(request, timeout=args.preflight_timeout) as response:
             response.read(1024)
     except urllib.error.HTTPError as exc:
-        error_body = exc.read().decode("utf-8", errors="replace")
+        try:
+            error_body = exc.read().decode("utf-8", errors="replace")
+        except (OSError, http.client.HTTPException):
+            error_body = ""
         message = extract_error_message(error_body)
         hint = preflight_hint(exc.code, metadata)
         detail = f"\n  provider message: {message}" if message else ""
@@ -569,7 +642,12 @@ def preflight_model_call(args, metadata):
             "Fix the values or rerun with --skip-preflight only if you want "
             "to defer validation to OpenClaw Gateway startup."
         ) from exc
-    except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        # urlopen reports failures before the status line as URLError (an
+        # OSError). A connection that closes or sends a non-HTTP reply while
+        # the response is read raises HTTPException, and a --base-url without
+        # a scheme or with a non-numeric port is rejected with ValueError or
+        # InvalidURL. None of them reached this message before.
         reason = getattr(exc, "reason", exc)
         raise SystemExit(
             "Model pre-flight check failed before writing OpenClaw config.\n"
@@ -661,7 +739,7 @@ def apply_config(config, config_path, *, dry_run=False):
     if config_path.exists():
         try:
             raw_existing = config_path.read_bytes()
-            existing = json.loads(raw_existing.decode("utf-8"))
+            existing = json.loads(raw_existing.decode("utf-8-sig"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise SystemExit(f"Invalid JSON in {config_path}: {exc}") from exc
         if not isinstance(existing, dict):
@@ -678,6 +756,15 @@ def apply_config(config, config_path, *, dry_run=False):
     merged = deep_merge(existing, config)
     merged = merge_plugin_allow(existing, merged)
 
+    previous_dirs = extra_skill_dirs(existing)
+    added_dirs = extra_skill_dirs(config)
+    if previous_dirs and added_dirs:
+        directories = list(previous_dirs)
+        for directory in added_dirs:
+            if directory not in directories:
+                directories.append(directory)
+        merged["skills"]["load"]["extraDirs"] = directories
+
     config_path.parent.mkdir(parents=True, exist_ok=True)
     if raw_existing is not None:
         backup_path = config_path.with_name(config_path.name + ".bak")
@@ -685,6 +772,16 @@ def apply_config(config, config_path, *, dry_run=False):
         write_private_bytes(backup_path, raw_existing)
 
     write_private_json(config_path, merged)
+
+    dropped_refs = find_dropped_provider_model_refs(existing, config, merged)
+    if dropped_refs:
+        print(
+            "  [WARN] Provider model definitions not listed in this run: "
+            + ", ".join(dropped_refs)
+            + ". Their agents.defaults.models entries were left unchanged; "
+            "re-run with --extra-model <model-id> to list them again if "
+            "still desired."
+        )
 
     for key in config:
         print(f"  [OK] {key}")
@@ -698,7 +795,32 @@ def resolved_config_path(args):
     ``~`` is expanded but the spelling is otherwise kept as given, so a symlinked
     config path stays the path the user selected and matches what apply_config writes.
     """
-    return Path(args.config).expanduser()
+    return expand_config_path(args.config)
+
+
+def expand_config_path(value):
+    """Expand a current-user ``~`` path, preferring an absolute ``HOME``.
+
+    Since Python 3.8, ``os.path.expanduser`` on Windows does not consult
+    ``HOME``. It uses ``USERPROFILE``, then ``HOMEDRIVE`` + ``HOMEPATH``.
+    An isolated absolute ``HOME`` would otherwise be ignored, and this
+    installer would write OpenClaw files into the interactive profile.
+    A missing or relative ``HOME``, and any ``~other`` path, keep that
+    platform result.
+    """
+    text = os.fspath(value)
+    home = os.environ.get("HOME", "")
+    home_path = Path(home)
+    if home and home_path.is_absolute() and _is_current_user_tilde(text):
+        relative = text[2:].replace("\\", "/").lstrip("/")
+        if not relative:
+            return home_path
+        return home_path.joinpath(*relative.split("/"))
+    return Path(os.path.expanduser(text))
+
+
+def _is_current_user_tilde(text):
+    return text == "~" or (len(text) > 1 and text[0] == "~" and text[1] in "/\\")
 
 
 def openclaw_env(args, *, base=None):
@@ -1045,12 +1167,23 @@ def tail_file(path, max_bytes=4000):
 
 
 def gateway_port_listeners(args):
-    pids = []
+    current_pid = os.getpid()
+
+    def _parse_pids(stdout):
+        parsed = []
+        for token in (stdout or "").split():
+            if not (token.isascii() and token.isdigit()):
+                continue
+            pid_num = int(token)
+            if pid_num <= 0 or pid_num == current_pid:
+                continue
+            pid = str(pid_num)
+            if pid not in parsed:
+                parsed.append(pid)
+        return parsed
+
     fuser = find_command("fuser")
-    if fuser:
-        fuser_cmd = [fuser, "-v", "-n", "tcp", str(args.gateway_port)]
-    else:
-        fuser_cmd = []
+    fuser_cmd = [fuser, "-n", "tcp", str(args.gateway_port)] if fuser else []
     try:
         result = (
             run_command(
@@ -1062,17 +1195,13 @@ def gateway_port_listeners(args):
             if fuser_cmd
             else None
         )
-    except FileNotFoundError:
+    except (FileNotFoundError, subprocess.TimeoutExpired):
         result = None
 
-    output = ""
     if result is not None:
-        output = (result.stdout or "") + (result.stderr or "")
-    for token in output.split():
-        if token.isdigit() and token not in pids:
-            pids.append(token)
-    if pids:
-        return pids
+        pids = _parse_pids(result.stdout)
+        if pids:
+            return pids
 
     lsof = find_command("lsof")
     if not lsof:
@@ -1090,10 +1219,7 @@ def gateway_port_listeners(args):
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return []
-    for token in ((result.stdout or "") + (result.stderr or "")).split():
-        if token.isdigit() and token not in pids:
-            pids.append(token)
-    return pids
+    return _parse_pids(result.stdout)
 
 
 def process_command(pid):
@@ -1118,11 +1244,24 @@ def clear_openclaw_gateway_port(args):
     if not pids:
         return
 
+    openclaw_listeners = []
     non_openclaw = []
     for pid in pids:
         command = process_command(pid)
+        if not command:
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError as exc:
+                raise SystemExit(
+                    f"Cannot inspect or stop listener pid {pid} on port {args.gateway_port}: {exc}. "
+                    "Stop that process with sufficient privileges or rerun with --gateway-port to choose another port."
+                ) from exc
         if "openclaw" not in command.lower():
             non_openclaw.append((pid, command or "unknown"))
+        else:
+            openclaw_listeners.append((pid, command))
 
     if non_openclaw:
         print(f"Port {args.gateway_port} is already in use by a non-OpenClaw process:")
@@ -1132,8 +1271,11 @@ def clear_openclaw_gateway_port(args):
             "Stop that process or rerun with --gateway-port to choose another port."
         )
 
-    for pid in pids:
-        command = process_command(pid)
+    if not openclaw_listeners:
+        return
+
+    stopped_any = False
+    for pid, command in openclaw_listeners:
         print(f"  # stopping stale OpenClaw listener pid {pid}: {command}")
         try:
             os.kill(int(pid), 15)
@@ -1144,7 +1286,10 @@ def clear_openclaw_gateway_port(args):
                 f"Cannot stop stale OpenClaw listener pid {pid} on port {args.gateway_port}: {exc}. "
                 "Stop that process with sufficient privileges or rerun with --gateway-port to choose another port."
             ) from exc
-    time.sleep(1)
+        else:
+            stopped_any = True
+    if stopped_any:
+        time.sleep(1)
 
 
 def print_gateway_logs(args):
@@ -1162,7 +1307,7 @@ def print_gateway_logs(args):
     except (FileNotFoundError, subprocess.TimeoutExpired):
         pass
 
-    log_path = Path(args.gateway_log).expanduser()
+    log_path = expand_config_path(args.gateway_log)
     if log_path.exists():
         print(tail_file(log_path))
 
@@ -1265,7 +1410,7 @@ def clear_read_only_operator_pairings(args):
     if not path.exists():
         return
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return
     if not isinstance(data, dict):
@@ -1293,7 +1438,7 @@ def cached_operator_has_write_scope(args):
     if not path.exists():
         return False
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
 
@@ -1316,7 +1461,7 @@ def clear_cached_operator_device_auth(args):
     except OSError:
         return
     try:
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         backup = path.with_name(path.name + ".bak")
         # The unreadable-but-retained bytes still carry the operator tokens.
@@ -1418,7 +1563,7 @@ def find_tokenless_adapter_dir():
     candidates = [
         os.environ.get("ANOLISA_TOKENLESS_ADAPTER_DIR", ""),
         "/usr/share/anolisa/adapters/tokenless",
-        os.path.expanduser("~/.local/share/anolisa/adapters/tokenless"),
+        str(expand_config_path("~/.local/share/anolisa/adapters/tokenless")),
     ]
     # Also try relative to the script's own location (source tree layout)
     script_dir = Path(__file__).resolve().parent
@@ -1590,7 +1735,12 @@ def parse_args():
         choices=["none", "token", "keep"],
         help="Use none for local single-machine setup; use keep to preserve existing gateway.auth.",
     )
-    parser.add_argument("--skills-extra-dir", action="append", default=[])
+    parser.add_argument(
+        "--skills-extra-dir",
+        action="append",
+        default=[],
+        help="Append a directory to the configured skill directories (repeatable).",
+    )
 
     parser.add_argument("--skip-install-openclaw", action="store_true")
     parser.add_argument("--force-install-openclaw", action="store_true")
@@ -1614,7 +1764,7 @@ def parse_args():
     )
     parser.add_argument(
         "--gateway-log",
-        default=str(Path("~/.openclaw/setup-gateway-start.log").expanduser()),
+        default=str(Path("~/.openclaw/setup-gateway-start.log")),
     )
     parser.add_argument("--doctor-fix", action="store_true")
     parser.add_argument(

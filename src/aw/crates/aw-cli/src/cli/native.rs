@@ -1,6 +1,6 @@
 //! Application-owned startup reuses native preparation and independent registration.
 
-use super::{adapter::HookBinding, read_file, Arguments, Exit, Result};
+use super::{adapter::HookBinding, Arguments, Exit, Result};
 use aw_adapter::{LaunchContext, LaunchFiles, LaunchInput, NativeOptions};
 use aw_exec::{CommandSpec, PackageLeases};
 use aw_service::{
@@ -63,6 +63,7 @@ pub(super) fn prepare_with(
         &[
             "--config",
             "--agent",
+            "--binding",
             "--native-settings",
             "--native-profile",
             "--native-state-dir",
@@ -72,7 +73,9 @@ pub(super) fn prepare_with(
         false,
     )?;
     let configuration = Path::new(args.required("--config")?).canonicalize()?;
-    let bytes = read_file(&configuration, aw_config::MAX_DOCUMENT_BYTES)?;
+    let bytes =
+        crate::configuration::load(&configuration, args.flags.get("--binding").map(Path::new))?
+            .bytes;
     let config = aw_config::Validator::new()?.parse(&bytes)?;
     let target = args.required("--agent")?;
     let agent = &config.as_value()["spec"]["agents"][target];
@@ -157,31 +160,22 @@ pub(super) fn prepare_with(
     let steps = aw_core::admission::preflight(&config, target, &capabilities)?;
     prepared.validate_steps(&steps)?;
     let deadline = Instant::now() + Duration::from_secs(30);
-    let selected = super::connection::selected(&configuration, deadline, true)?;
-    let service = if selected.is_none() {
-        Some(ensure_service(
-            &bytes,
-            &executable,
-            deadline,
-            gateway.is_some(),
-        )?)
-    } else {
-        None
-    };
-    let (client, socket) = match selected {
-        Some(selected) => selected,
-        None => {
-            let service = service.as_ref().ok_or("native service missing")?;
-            (service.client.clone(), service.paths.socket.clone())
-        }
-    };
-    if name == "qoder"
-        && client.call(Operation::Status, deadline)?["session_hook_protocol"]
-            != aw_service::SESSION_HOOK_VERSION
-    {
-        return Err("Qoder startup requires a service with session hook support; restart the service with the matching AW build".into());
-    }
-    super::connection::remember(&configuration, &socket, &client, deadline)?;
+    let service = super::connection::connect_or_start(
+        &configuration,
+        &bytes,
+        deadline,
+        || ensure_service(&bytes, &executable, deadline, gateway.is_some()),
+        |client| {
+            if name == "qoder"
+                && client.call(Operation::Status, deadline)?["session_hook_protocol"]
+                    != aw_service::SESSION_HOOK_VERSION
+            {
+                return Err("Qoder startup requires a service with session hook support; restart the service with the matching AW build".into());
+            }
+            Ok(())
+        },
+    )?;
+    let (client, socket) = service.parts();
     let state_dir = socket.parent().ok_or("native service directory missing")?;
     let request_id = fs::read_to_string("/proc/sys/kernel/random/uuid")?
         .trim()
@@ -260,7 +254,7 @@ pub(super) fn prepare_with(
             resident_policy_reload: !native,
             binding: registration.handle.binding.clone(),
             registration: Some(registration.clone()),
-            socket: aw_config::service_paths::semantic_socket(&socket),
+            socket: aw_config::service_paths::semantic_socket(socket),
             cwd,
             events: plan.events,
         };
@@ -305,7 +299,12 @@ fn ensure_service(
     gateway: bool,
 ) -> Result<launch_service::EnsuredService> {
     loop {
-        match launch_service::ensure_service(bytes, executable, deadline) {
+        match launch_service::ensure_service_cancellable(
+            bytes,
+            executable,
+            deadline,
+            &super::run::CANCELLED,
+        ) {
             Err(aw_service::Error::Io(error))
                 if gateway
                     && matches!(

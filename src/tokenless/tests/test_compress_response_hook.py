@@ -1053,6 +1053,79 @@ class TestReplacementProtocol(unittest.TestCase):
 
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
+class TestClaudeMcpSnapshot(unittest.TestCase):
+    tool = "mcp__playwright__browser_snapshot"
+    snapshot = (
+        "### Page\n- Page URL: https://example.test/\n### Snapshot\n```yaml\n"
+        + "".join(f'- link "Link {i}" [ref=e{i}] [cursor=pointer]\n' for i in range(1, 41))
+        + "```\n"
+    )
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = temp.name
+        _create_mock_claude(self.directory)
+
+    def run_snapshot(self, response: list, behavior: str, **event: object) -> tuple:
+        binary = _create_mock_tokenless(self.directory, behavior)
+        result = _run_hook(
+            {"tool_name": self.tool, "tool_response": response, **event},
+            agent_id="claude-code",
+            mock_tokenless_path=binary,
+            isolated_home=self.directory,
+        )
+        self.assertNotIn("_subprocess_error", result)
+        with open(os.path.join(self.directory, "request.json")) as captured:
+            return json.load(captured), result
+
+    def test_single_text_block_round_trips_its_mcp_envelope(self) -> None:
+        original = {"type": "text", "text": self.snapshot, "_meta": {"index": 0}}
+        request, result = self.run_snapshot([original], "compress-text")
+        self.assertEqual(request["content"], self.snapshot)
+        self.assertEqual(request["content_origin"], "api_response")
+        self.assertTrue(request["capabilities"]["replace_with_text"])
+        self.assertEqual(
+            result["hookSpecificOutput"]["updatedToolOutput"],
+            [{**original, "text": self.snapshot[:40]}],
+        )
+
+    def test_no_savings_keeps_the_original_output(self) -> None:
+        request, result = self.run_snapshot(
+            [{"type": "text", "text": self.snapshot}], "no-savings",
+        )
+        self.assertEqual(request["content"], self.snapshot)
+        self.assertEqual(result, {})
+
+    def test_multiple_blocks_remain_a_structured_result(self) -> None:
+        blocks = [
+            {"type": "text", "text": self.snapshot},
+            {"type": "image", "data": "abcd", "mimeType": "image/png"},
+        ]
+        request, result = self.run_snapshot(blocks, "no-savings")
+        self.assertEqual(json.loads(request["content"]), blocks)
+        self.assertFalse(request["capabilities"]["replace_with_text"])
+        self.assertEqual(result, {})
+
+    def test_error_keeps_original_result_and_disables_replacement(self) -> None:
+        blocks = [{"type": "text", "text": self.snapshot}]
+        request, result = self.run_snapshot(blocks, "no-savings", is_error=True)
+        self.assertEqual(json.loads(request["content"]), blocks)
+        self.assertEqual(request["status"], "error")
+        self.assertFalse(request["capabilities"]["replace_output"])
+        self.assertEqual(result, {})
+
+    def test_other_mcp_call_keeps_its_structured_slot(self) -> None:
+        blocks = [{"type": "text", "text": self.snapshot}]
+        request, result = self.run_snapshot(
+            blocks, "no-savings", tool_name="mcp__example__status",
+        )
+        self.assertEqual(json.loads(request["content"]), blocks)
+        self.assertFalse(request["capabilities"]["replace_with_text"])
+        self.assertEqual(result, {})
+
+
+@unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
 class TestClaudeVersionCacheHardening(unittest.TestCase):
     """The cached `claude --version` probe is private state under ~/.tokenless.
 
@@ -1102,6 +1175,92 @@ class TestClaudeVersionCacheHardening(unittest.TestCase):
             stat.S_IMODE(os.stat(cache).st_mode), 0o600,
             ".claude-version must be owner-only",
         )
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes are required")
+    def test_secure_write_text_tightens_existing_file_and_replaces_symlink(self):
+        secure_write_text = TestBinaryFallbackPaths._hook_utils().secure_write_text
+
+        target = os.path.join(self.isolated_home, ".tokenless", "state.txt")
+        os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("old")
+        os.chmod(target, 0o644)
+
+        observed_modes = []
+        real_replace = os.replace
+
+        def spy_replace(src, dst):
+            observed_modes.append(stat.S_IMODE(os.stat(src).st_mode))
+            return real_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=spy_replace):
+            secure_write_text(target, "new-content")
+        self.assertEqual(observed_modes, [0o600])
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+        with open(target, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "new-content")
+
+        victim = os.path.join(self.isolated_home, "victim.txt")
+        with open(victim, "w", encoding="utf-8") as f:
+            f.write("untouched")
+        link_path = os.path.join(self.isolated_home, ".tokenless", "link.txt")
+        os.symlink(victim, link_path)
+
+        secure_write_text(link_path, "replaced")
+        self.assertFalse(os.path.islink(link_path))
+        self.assertEqual(stat.S_IMODE(os.stat(link_path).st_mode), 0o600)
+        with open(victim, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "untouched")
+
+    def test_secure_write_text_relative_bare_filename(self):
+        secure_write_text = TestBinaryFallbackPaths._hook_utils().secure_write_text
+
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(self.isolated_home)
+            secure_write_text("bare.txt", "bare-content")
+        finally:
+            os.chdir(prev_cwd)
+
+        bare_path = os.path.join(self.isolated_home, "bare.txt")
+        with open(bare_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "bare-content")
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(bare_path).st_mode), 0o600)
+
+    def test_secure_write_text_cleans_up_temp_file_on_replace_failure(self):
+        secure_write_text = TestBinaryFallbackPaths._hook_utils().secure_write_text
+
+        state_dir = os.path.join(self.isolated_home, ".tokenless")
+        target = os.path.join(state_dir, "keep.txt")
+        secure_write_text(target, "original")
+
+        with mock.patch("os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                secure_write_text(target, "partial")
+
+        with open(target, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "original")
+        leftovers = [n for n in os.listdir(state_dir) if n.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_secure_write_text_cleans_up_when_close_fails(self):
+        secure_write_text = TestBinaryFallbackPaths._hook_utils().secure_write_text
+
+        state_dir = os.path.join(self.isolated_home, ".tokenless")
+        target = os.path.join(state_dir, "state.txt")
+        secure_write_text(target, "original")
+
+        with mock.patch("os.fdopen", side_effect=OSError(28, "No space left on device")), \
+             mock.patch("os.close", side_effect=OSError(4, "Interrupted system call")):
+            with self.assertRaises(OSError) as ctx:
+                secure_write_text(target, "new")
+
+        self.assertEqual(ctx.exception.errno, 28)
+        with open(target, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "original")
+        leftovers = [n for n in os.listdir(state_dir) if n.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
 
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
@@ -1645,10 +1804,11 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
         self.assertEqual(updated, {**envelope, "stdout": stdout[:40]})
         self.assertEqual(_spawn_log_lines(self.mock_bin), ["compress"])
 
-    def test_qwenwork_rewrapped_envelope_preserves_metadata(self):
+    def test_qwenwork_shell_envelope_allows_metadata_and_blocks_signal(self):
         log = "npm verbose progress line\n" * 150
-        # Non-empty stderr now compresses faithfully with explicit [stderr] preservation,
-        # while envelopes carrying unmodeled metadata fields stay non-replaceable.
+        # Non-empty stderr compresses faithfully with explicit [stderr] preservation,
+        # and extra host metadata/telemetry keys (including qwencode's signal: null)
+        # do not disable replacement.
         with_stderr = _run_hook(
             {
                 "tool_name": "Bash",
@@ -1671,21 +1831,49 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
             self.assertNotIn("cwd", captured_req)
             self.assertNotIn("original_command", captured_req)
 
-        extra_meta = {**self._bash_envelope(log, "warning"), "metadata": {"keep": True}}
-        result = _run_hook(
+        qwencode_meta = {
+            **self._bash_envelope(log, "warning"),
+            "kind": "completed",
+            "signal": None,
+            "telemetryExecutionId": "exec-12995",
+            "noOutputExpected": False,
+            "metadata": {"keep": True},
+        }
+        with_meta = _run_hook(
             {
                 "tool_name": "Bash",
-                "tool_response": extra_meta,
+                "tool_response": qwencode_meta,
                 "session_id": "s",
-                "tool_use_id": "t",
+                "tool_use_id": "t-meta",
             },
             agent_id="qwenwork",
             mock_tokenless_path=self.mock_bin,
             isolated_home=self.isolated_home,
         )
-        self.assertEqual(result, {})
+        self.assertEqual(
+            with_meta["hookSpecificOutput"]["updatedToolOutput"],
+            f"{log[:40]}\n[stderr]\nwarning",
+        )
         with open(os.path.join(self.tmpdir, "request.json")) as captured:
-            self.assertFalse(json.load(captured)["capabilities"]["replace_output"])
+            self.assertTrue(json.load(captured)["capabilities"]["replace_output"])
+
+        for bad_signal in ("SIGTERM", 9, "", 0):
+            with self.subTest(signal=bad_signal):
+                signaled = {**self._bash_envelope(log, ""), "signal": bad_signal}
+                result = _run_hook(
+                    {
+                        "tool_name": "Bash",
+                        "tool_response": signaled,
+                        "session_id": "s",
+                        "tool_use_id": "t-signal",
+                    },
+                    agent_id="qwenwork",
+                    mock_tokenless_path=self.mock_bin,
+                    isolated_home=self.isolated_home,
+                )
+                self.assertEqual(result, {})
+                with open(os.path.join(self.tmpdir, "request.json")) as captured:
+                    self.assertFalse(json.load(captured)["capabilities"]["replace_output"])
 
         clean = _run_hook(
             {
@@ -1808,6 +1996,21 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
                     {"kind": "completed", "stdout": long_out, "stderr": "", "exitCode": 1},
                     "[exit code: 1]",
                 ),
+                (
+                    {
+                        "kind": "completed",
+                        "stdout": long_out,
+                        "stderr": "",
+                        "exitCode": 0,
+                        "signal": None,
+                        "interrupted": None,
+                        "isImage": None,
+                        "isError": None,
+                        "telemetryExecutionId": "exec-1",
+                        "noOutputExpected": False,
+                    },
+                    "changed",
+                ),
             ):
                 with self.subTest(faithful_envelope=envelope):
                     result = _run_hook(
@@ -1823,9 +2026,25 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
             for bad_envelope in (
                 {"kind": "completed", "stdout": long_out, "stderr": "", "exitCode": False},
                 {"kind": "completed", "stdout": long_out, "stderr": "", "interrupted": True},
+                {"kind": "completed", "stdout": long_out, "stderr": "", "interrupted": 0},
+                {"kind": "completed", "stdout": long_out, "stderr": "", "signal": "SIGTERM"},
+                {"kind": "completed", "stdout": long_out, "stderr": "", "signal": 9},
+                {"kind": "aborted", "stdout": long_out, "stderr": "", "exitCode": 0},
+                {"kind": "timeout", "stdout": long_out, "stderr": "", "exitCode": 0},
                 {"stdout": long_out, "stderr": "", "isImage": True},
+                {"stdout": long_out, "stderr": "", "isImage": 0},
+                {"stdout": long_out, "stderr": "", "error": "execution failed"},
+                {"stdout": long_out, "stderr": "", "isError": True},
+                {"stdout": long_out, "stderr": "", "isError": "false"},
                 {"stdout": None, "stderr": "", "exitCode": 0},
-                {"stdout": long_out, "stderr": "", "exitCode": 0, "extra": "metadata"},
+                {
+                    "stdout": long_out,
+                    "stderr": "",
+                    "exitCode": 0,
+                    "content": [
+                        {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}
+                    ],
+                },
                 {"content": [{"type": "text", "text": long_out}]},
             ):
                 with self.subTest(envelope=list(bad_envelope.keys())):

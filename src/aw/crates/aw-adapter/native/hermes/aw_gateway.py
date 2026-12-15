@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 from . import aw_result, aw_skill
 from .aw_gateway_lifecycle import (GatewayLifecycle, LIFECYCLE_EVENTS, admission_terminal,
-                                   install_hook_identity, observe_command, register_retirement)
+                                   install_hook_identity, managed_tool_plans, observe_command, register_retirement)
 
 
 _bindings: dict[str, "Binding"] = {}
@@ -114,11 +114,12 @@ def _release(binding: "Binding") -> None:
 
 class Binding:
     def __init__(self, path: str, launch: dict[str, Any], ctx: Any, load: Any,
-                 *, workspace: Path | None = None, scope: str | None = None, lifecycle_hooks=()):
+                 *, workspace: Path | None = None, scope: str | None = None, lifecycle_hooks=(), before_plan=None, result_plan=None):
         from agent.shell_hooks import ShellHookSpec
 
         self.path, self.launch, self.ctx, self.load = path, launch, ctx, load
         self.final_result = launch.get("final_result", False)
+        self.before_plan, self.result_plan = before_plan, result_plan
         self.scope = scope or launch["binding"]
         self.identity = ""
         self.request_id = ""
@@ -130,7 +131,7 @@ class Binding:
         for hook in (*launch["hooks"], *lifecycle_hooks):
             event, step, action, timeout = (
                 hook.get("event"), hook.get("step"), hook.get("on_error"), hook.get("timeout"))
-            if (event not in (*LIFECYCLE_EVENTS, "tool.before", "tool.after") or not isinstance(step, str)
+            if (event not in (*LIFECYCLE_EVENTS, "compact.before", "tool.before", "tool.after") or not isinstance(step, str)
                     or not step or (action not in ("block", "report") and not (event == "tool.after" and action == "withhold_result" and launch.get("final_result")))
                     or isinstance(timeout, bool) or not isinstance(timeout, int)
                     or not 1 <= timeout <= 300 or (event, step) in seen):
@@ -143,7 +144,7 @@ class Binding:
                 "--adapter", "hermes", "--event", event, "--step", step,
                 "--on-error", action,
             ]
-            if event in LIFECYCLE_EVENTS:
+            if event in LIFECYCLE_EVENTS or event == "compact.before":
                 if action != "report" or hook.get("replace_result"):
                     raise ValueError("Hermes lifecycle callbacks require observation")
                 self.observers.setdefault(event, []).append((args, timeout))
@@ -156,6 +157,8 @@ class Binding:
                     raise ValueError("Hermes allows one tool result replacement step")
                 self.replacement = (hook, spec)
             elif event == "tool.before":
+                if before_plan and before_plan.get("skill_check"):
+                    hook = {**hook, "skill_check": True, "on_error": before_plan["skill_check"]}
                 self.before.append((hook, spec))
             else:
                 self.after.append((hook, spec))
@@ -167,8 +170,7 @@ class Binding:
             observe_command(command, native, timeout)
 
     def evaluate(self, payload):
-        self.check()
-        return aw_result.evaluate(self.launch, self.scope, payload)
+        return aw_result.evaluate(self.launch, self.scope, payload, self.result_plan, check=self.check)
 
     def check(self) -> None:
         current = self.load(self.path)
@@ -220,16 +222,12 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
         with discovery if discovery is not None else nullcontext(), _lock:
             if not _alive:
                 raise ValueError("AW Hermes Gateway plugin was unloaded")
-            # Policy step count alone cannot prove these Gateway callbacks are live.
-            registered = getattr(manager, "_hooks", None)
-            if not isinstance(registered, dict) or any(
-                    not manager.has_hook(name)
-                    or not any(active is callback for active in registered.get(name, ()))
-                    for name, callback in bridge_hooks):
+            if not lifecycle.callbacks_active(manager, bridge_hooks):
                 raise ValueError("AW Hermes Gateway callbacks are not active in the native registry")
             known = _known.get(session_id)
             if known is not None and (known[0] != path or known[1] != launch):
                 raise ValueError("Hermes session already belongs to another AW launch")
+            lifecycle.install_compaction(binding)
             _guard_manager(ctx)
             _known[session_id] = path, launch, ctx, load
         return {"adapter": "hermes", "token": launch["token"],
@@ -327,23 +325,23 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
                 return None
             if binding.replacement is None:
                 return None
-            _, spec = binding.replacement
+            hook, spec = binding.replacement
             binding.check()
             payload = {"hook_event_name": "transform_tool_result", "cwd": binding.cwd,
                        "session_id": values.get("session_id"), "tool_name": values.get("tool_name"),
                        "tool_input": values.get("args"),
-                       "extra": {**values, "result": values.get("result")}}
+                       "extra": values}
             from agent.shell_hooks import _spawn
-            response = _spawn(spec, json.dumps(payload, ensure_ascii=False))
+            response = _spawn(spec, json.dumps(aw_result.project_input(payload, [hook]), ensure_ascii=False))
             if response["returncode"] != 0 or response["error"] or response["timed_out"]:
                 raise ValueError("AW result replacement command failed")
-            return aw_result.replacement(json.loads(response["stdout"]))
+            return aw_result.replacement(json.loads(response["stdout"]), best_effort=hook.get("assurance") == "best_effort")
         except (Exception, SystemExit):
             print("AW Hermes Gateway result replacement failed", file=sys.stderr)
             if binding is None:
                 return aw_result.WITHHELD
             hook, _ = binding.replacement
-            return aw_result.WITHHELD if aw_result.selects(hook, values.get("tool_name")) else None
+            return aw_result.WITHHELD if aw_result.protects_result([hook], values.get("tool_name")) else None
         finally:
             try:
                 key = _identity(values, binding) if binding is not None else None
@@ -365,9 +363,7 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
     def verify_hooks():
         manager = ctx._manager
         with manager._discovery_lock:
-            if not _alive or any(not manager.has_hook(name) or
-                                 not any(fn is cb for fn in manager._hooks.get(name, ()))
-                                 for name, cb in bridge_hooks):
+            if not _alive or not lifecycle.callbacks_active(manager, bridge_hooks):
                 raise RuntimeError("AW Hermes Gateway callbacks are not active")
 
     def start_sdk(runner, config_file, descriptor_file, target, timeout_ms, **presenter):
@@ -437,7 +433,7 @@ def _guard_turns() -> None:
                     active = None
                 if active is None:
                     path, launch, ctx, load = known
-                    binding = Binding(path, launch, ctx, load)
+                    binding = Binding(path, launch, ctx, load, **managed_tool_plans(launch))
                     binding.identity = ref.session_id
                     binding.request_id = request_id
                     binding.admission_id = admission_id
@@ -563,7 +559,6 @@ def _install_guards(binding: Binding | None) -> None:
                 return tool_error("AW Hermes checked tool input changed")
         try:
             selected = prior[1] if prior else None
-            bridge_token = None
             expected = _expected_input.set(prior[0] if prior else None)
             bridge_token = _bridge_call.set(key) if function_name == "tool_call" else None
             with aw_skill.invocation(function_name, function_args, selected=selected):

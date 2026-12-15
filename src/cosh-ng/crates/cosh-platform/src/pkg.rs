@@ -45,10 +45,7 @@ pub fn pkg_install(
                 format!("package '{}' not found in any enabled repository", package),
                 "pkg",
             )
-            .with_hint(format!(
-                "Try 'cosh pkg search {}' to check availability",
-                package
-            )));
+            .with_hint(pkg_search_hint(package)));
         }
         return Ok(PkgInstallResult {
             package: package.to_string(),
@@ -98,10 +95,7 @@ pub fn pkg_install(
                 format!("package '{}' not found in any enabled repository", package),
                 "pkg",
             )
-            .with_hint(format!(
-                "Try 'cosh pkg search {}' to check availability",
-                package
-            )))
+            .with_hint(pkg_search_hint(package)))
         } else if dry_run && mgr == PkgManager::Dnf && is_dnf_dry_run_abort(&stderr, &stdout) {
             // dnf exits 1 once it declines the resolved transaction, so the
             // simulation succeeded: the package is installable.
@@ -129,10 +123,7 @@ pub fn pkg_install(
                 "pkg",
             )
             .recoverable(true)
-            .with_hint(format!(
-                "Try 'cosh pkg search {}' to check availability",
-                package
-            )))
+            .with_hint(pkg_search_hint(package)))
         }
     }
 }
@@ -342,7 +333,7 @@ pub fn pkg_remove(
                 format!("package '{}' is not installed", package),
                 "pkg",
             )
-            .with_hint("Check installed packages with 'cosh pkg list --installed'"));
+            .with_hint(PKG_LIST_INSTALLED_HINT));
         }
         return Ok(PkgRemoveResult {
             package: package.to_string(),
@@ -378,7 +369,7 @@ pub fn pkg_remove(
                     format!("package '{}' is not installed", package),
                     "pkg",
                 )
-                .with_hint("Check installed packages with 'cosh pkg list --installed'"))
+                .with_hint(PKG_LIST_INSTALLED_HINT))
             } else {
                 // Regular remove: preserve PkgBackendError for backward compat
                 Err(CoshError::new(
@@ -387,7 +378,7 @@ pub fn pkg_remove(
                     "pkg",
                 )
                 .recoverable(true)
-                .with_hint("Check installed packages with 'cosh pkg list --installed'"))
+                .with_hint(PKG_LIST_INSTALLED_HINT))
             }
         } else {
             Ok(PkgRemoveResult {
@@ -410,7 +401,7 @@ pub fn pkg_remove(
                     format!("package '{}' is not installed", package),
                     "pkg",
                 )
-                .with_hint("Check installed packages with 'cosh pkg list --installed'"))
+                .with_hint(PKG_LIST_INSTALLED_HINT))
             } else {
                 Err(CoshError::new(
                     ErrorCode::PkgBackendError,
@@ -418,7 +409,7 @@ pub fn pkg_remove(
                     "pkg",
                 )
                 .recoverable(true)
-                .with_hint("Check installed packages with 'cosh pkg list --installed'"))
+                .with_hint(PKG_LIST_INSTALLED_HINT))
             }
         } else if dry_run && mgr == PkgManager::Dnf && is_dnf_dry_run_abort(&stderr, &stdout) {
             // dnf exits 1 once it declines the resolved transaction, so the
@@ -728,7 +719,10 @@ fn parse_search_output(stdout: &str, mgr: PkgManager) -> Vec<PkgSearchEntry> {
             // dnf search output: "name.arch : summary"
             for line in stdout.lines() {
                 if let Some((name_part, summary)) = line.split_once(" : ") {
-                    let name = name_part.split('.').next().unwrap_or(name_part).trim();
+                    let name = name_part
+                        .rsplit_once('.')
+                        .map_or(name_part, |(name, _)| name)
+                        .trim();
                     results.push(PkgSearchEntry {
                         name: name.to_string(),
                         version: None,
@@ -947,9 +941,28 @@ fn parse_brew_list_output(output: &str) -> Vec<PkgListEntry> {
     results
 }
 
+// Recovery hints name the `cosh-cli` binary. `cosh` is the interactive shell
+// entry and hands an unknown first word such as `pkg` to bash as a script
+// path, so `cosh pkg ...` fails with "No such file or directory".
+fn pkg_search_hint(package: &str) -> String {
+    format!("Try 'cosh-cli pkg search {package}' to check availability")
+}
+
+const PKG_LIST_INSTALLED_HINT: &str =
+    "Check installed packages with 'cosh-cli pkg list --installed'";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_pkg_hints_name_the_cosh_cli_binary() {
+        assert_eq!(
+            pkg_search_hint("nginx"),
+            "Try 'cosh-cli pkg search nginx' to check availability"
+        );
+        assert!(PKG_LIST_INSTALLED_HINT.contains("'cosh-cli pkg list --installed'"));
+    }
     use crate::detect::{Distro, PkgManager};
 
     // --- parse_installed_version tests ---
@@ -996,6 +1009,31 @@ mod tests {
         assert_eq!(results[0].name, "nginx");
         assert_eq!(results[0].summary, "A high performance web server");
         assert_eq!(results[1].name, "nginx-filesystem");
+    }
+
+    #[test]
+    fn test_parse_search_dnf_preserves_dotted_names() {
+        let output = "=== Name Matched: python3.11 ===\n\
+                      python3.11.x86_64 : Version 3.11 of the Python interpreter\n\
+                      python3.11-devel.aarch64 : Libraries and header files\n\
+                      python3.11-docs.noarch : Documentation for Python 3.11\n";
+        let results = parse_search_output(output, PkgManager::Dnf);
+        let names: Vec<_> = results
+            .iter()
+            .map(|package| package.name.as_str())
+            .collect();
+        assert_eq!(names, ["python3.11", "python3.11-devel", "python3.11-docs"]);
+        assert_eq!(results[0].summary, "Version 3.11 of the Python interpreter");
+        assert_eq!(results[1].summary, "Libraries and header files");
+        assert_eq!(results[2].summary, "Documentation for Python 3.11");
+    }
+
+    #[test]
+    fn test_parse_search_dnf_without_arch() {
+        let results = parse_search_output("kernel : Linux kernel", PkgManager::Dnf);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].name, "kernel");
+        assert_eq!(results[0].summary, "Linux kernel");
     }
 
     #[test]
@@ -1778,19 +1816,25 @@ esac
 
     #[test]
     fn test_search_marks_installed_dnf() {
-        let search_output = "bash.x86_64 : The GNU Bourne Again shell\nnginx.x86_64 : A high performance web server\n";
+        let search_output = "bash.x86_64 : The GNU Bourne Again shell\n\
+                             nginx.x86_64 : A high performance web server\n\
+                             python3.11.x86_64 : Python interpreter\n\
+                             python3.11-devel.x86_64 : Python development files\n";
         let mut packages = parse_search_output(search_output, PkgManager::Dnf);
 
         let mut installed_set = HashSet::new();
         installed_set.insert("bash".to_string());
+        installed_set.insert("python3.11".to_string());
 
         for pkg in &mut packages {
             pkg.installed = installed_set.contains(&pkg.name);
         }
 
-        assert_eq!(packages.len(), 2);
+        assert_eq!(packages.len(), 4);
         assert!(packages[0].installed); // bash is installed
         assert!(!packages[1].installed); // nginx is not
+        assert!(packages[2].installed);
+        assert!(!packages[3].installed);
     }
 
     #[test]

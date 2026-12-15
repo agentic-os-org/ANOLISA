@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   parseWorkspaceCleanupJson,
   PluginConfigManager,
@@ -200,6 +200,58 @@ describe("PluginConfigManager", () => {
       cronSchedules: ["0 * * * *", "5 4 * * *"],
     });
     expect(mgr.getConfig().cronSchedules).toEqual(["0 * * * *", "5 4 * * *"]);
+  });
+
+  it("preserves explicit undefined cronSchedules", () => {
+    const mgr = new PluginConfigManager({ cronSchedules: undefined });
+    expect(mgr.getConfig().cronSchedules).toBeUndefined();
+  });
+
+  it.each([
+    { label: "string", raw: "0 * * * *", expectedType: "string" },
+    { label: "number", raw: 42, expectedType: "number" },
+    { label: "boolean", raw: true, expectedType: "boolean" },
+    { label: "null", raw: null, expectedType: "null" },
+    { label: "legacy map object", raw: { "/ws": ["0 * * * *"] }, expectedType: "object" },
+  ])("falls back to empty array for non-array cronSchedules ($label)", ({ raw, expectedType }) => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const mgr = new PluginConfigManager({
+        cronSchedules: raw as unknown as string[],
+      });
+      const first = mgr.getConfig();
+      const second = mgr.getConfig();
+      expect(first.cronSchedules).toEqual([]);
+      expect(first.cronSchedules).not.toBe(second.cronSchedules);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining(`got ${expectedType}`),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("handles circular object cronSchedules without throwing", () => {
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const mgr = new PluginConfigManager({
+        cronSchedules: circular as unknown as string[],
+      });
+      expect(mgr.getConfig().cronSchedules).toEqual([]);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("got object"),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("getConfig returns undefined instead of throwing if internal cronSchedules is non-array", () => {
+    const mgr = new PluginConfigManager();
+    (mgr as unknown as { config: { cronSchedules: unknown } }).config.cronSchedules = 123;
+    expect(mgr.getConfig().cronSchedules).toBeUndefined();
   });
 });
 

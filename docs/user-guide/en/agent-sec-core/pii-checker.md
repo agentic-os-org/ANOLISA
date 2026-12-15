@@ -46,7 +46,7 @@ V2 keeps the existing top-level result fields and adds evidence metadata under `
 | `coverage.reasons` | Safe codes for truncation, invalid rules, matching limits, or scan failure |
 | `input_sha256` | SHA-256 of text received by the detector; never a claim about omitted input |
 | `scanned_input_sha256`, `scanned_bytes` | Digest and byte length of the prefix actually scanned |
-| `scanner_version` | Detection semantics version; V2 currently reports `2.1.2` |
+| `scanner_version` | Detection semantics version. V2 currently reports `2.2.0`. |
 | `ruleset_id` | Identity of the scanner version and immutable built-in/custom rule configuration |
 
 `bytes_scanned` retains the V1 prefix counter and can include an incomplete UTF-8 tail excluded
@@ -84,7 +84,7 @@ transport failure while the worker still finalizes its safe scan error and relea
 ## Detection semantics version
 
 `summary.scanner_version` identifies detection behavior independently of the AgentSecCore package
-version and RPC schema. V2 reports `2.1.2` in successful and failed scan reports and audit results;
+version and RPC schema. V2 reports `2.2.0` in successful and failed scan reports and audit results;
 built-in findings use engine `regex_v2`, custom findings use `fancy_regex`. `ruleset_id` includes
 this version plus the built-in patterns and custom configuration, so rule-engine changes remain
 traceable even when the YAML bytes are unchanged. A CI commit SHA identifies the tested build;
@@ -115,6 +115,12 @@ part of an API key before such prose. Other Unicode letters retain the existing 
 checks: the scanner does not extract `lise@company.cn` from `élise@company.cn`, and an ASCII
 period followed by another domain label, including `alice@company.cn.中国`, remains rejected.
 Generic secret-field values still support Unicode and are not trimmed at CJK characters.
+
+Version 2.2.0 identifies Alibaba Cloud credentials using the documented variable names in
+`KEY=value` and `export KEY=value` text. Matching is case-sensitive and supports paired quotes
+around the value. AccessKey IDs produce `warn` findings. Secrets and tokens produce `deny`
+findings with a fully masked value. Alibaba attribution requires an approved variable name.
+An unlabeled value with an `LTAI` prefix no longer produces an Alibaba AccessKey ID finding.
 This change applies to V2; the retained Python V1 detector is unchanged.
 
 The retained V1 corpus checks unchanged behavior; separate positive, negative and resource-limit
@@ -208,7 +214,8 @@ adjustment.
 |----------|-------|------------------|
 | Personal data | `email`, `phone_cn`, `credit_card`, `cn_id` | `warn` |
 | Credentials | `private_key`, `bearer_token`, `api_key`, `jwt` | `deny` |
-| Alibaba Cloud credentials | `aliyun_access_key_id`, `aliyun_access_key_secret` | `deny` |
+| Alibaba Cloud AccessKey ID | `aliyun_access_key_id` | `warn` |
+| Alibaba Cloud AccessKey secret | `aliyun_access_key_secret` | `deny` |
 | Secret fields | `generic_secret_field` | `deny` |
 
 Credit card, Chinese ID, and JWT candidates are validated before becoming findings. Surrounding

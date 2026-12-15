@@ -36,7 +36,7 @@ from trace_context import with_trace_context
 # -- config ----------------------------------------------------------------
 
 _HOOK_ENABLED = env_flag_enabled("PROMPT_SCANNER_HOOK_ENABLED", True)
-MODE = os.environ.get("PROMPT_SCANNER_MODE", "observe").lower()
+MODE = os.environ.get("PROMPT_SCANNER_MODE", "observe").strip().lower()
 try:
     TIMEOUT = int(os.environ.get("PROMPT_SCANNER_TIMEOUT", "10"))
 except (ValueError, TypeError):
@@ -161,13 +161,10 @@ def main() -> None:
 
     # 5. Mode-based output
     verdict = scan_result.get("verdict", "pass")
-    # A malformed verdict (number/bool/null/list) is not a real "warn"/"deny":
-    # coerce it to "pass" so a bad CLI response fails open instead of blocking.
-    if not isinstance(verdict, str):
-        verdict = "pass"
-
-    if verdict in ("pass", "error"):
-        return  # allow (fail-open for error)
+    # Only explicit "warn"/"deny" verdicts can trigger enforcement; malformed,
+    # error, or unknown verdicts fail open instead of blocking.
+    if not isinstance(verdict, str) or verdict not in {"warn", "deny"}:
+        return  # allow (fail-open)
 
     # verdict is "warn" or "deny":
     # - agent-sec-cli 返回 warn 表示有风险但不严重

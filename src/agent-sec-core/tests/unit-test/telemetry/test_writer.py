@@ -2,8 +2,11 @@
 
 # ruff: noqa: I001
 
+import errno
 import json
 import logging
+import os
+import stat
 import subprocess
 import sys
 import threading
@@ -16,6 +19,7 @@ import agent_sec_cli.telemetry as telemetry
 import pytest
 from agent_sec_cli.security_events.schema import SecurityEvent
 from agent_sec_cli.telemetry import writer as telemetry_writer
+from agent_sec_cli.telemetry.config import telemetry_log_path_exists
 from agent_sec_cli.telemetry.writer import (
     TelemetryWriter,
     get_writer,
@@ -451,3 +455,290 @@ def test_get_writer_initializes_singleton_once_under_concurrency(
     assert len(writers) == barrier.parties
     assert all(writer is writers[0] for writer in writers)
     assert writers[0].path == path
+
+
+def _run_bounded(
+    fn,
+    *args,
+    timeout: float = 1.0,
+) -> tuple[bool, Exception | None]:
+    errors: list[Exception] = []
+
+    def _target() -> None:
+        try:
+            fn(*args)
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=_target, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout)
+    return not thread.is_alive(), errors[0] if errors else None
+
+
+def _read_nonblocking(fd: int) -> bytes:
+    try:
+        return os.read(fd, 1024)
+    except BlockingIOError:
+        return b""
+
+
+def test_exists_rejects_symlinks_and_non_regular_files(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    regular = tmp_path / "agent-sec-core.jsonl"
+    regular.write_text("", encoding="utf-8")
+    missing = tmp_path / "missing.jsonl"
+    directory = tmp_path / "dir.jsonl"
+    directory.mkdir()
+    symlink = tmp_path / "link.jsonl"
+    symlink.symlink_to(regular)
+    dangling = tmp_path / "dangling.jsonl"
+    dangling.symlink_to(missing)
+
+    monkeypatch.setenv("AGENT_SEC_TELEMETRY_LOG_PATH", str(regular))
+    assert TelemetryWriter(path=regular).exists() is True
+    assert telemetry_log_path_exists() is True
+
+    non_regular = [missing, directory, symlink, dangling]
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "pipe.jsonl"
+        os.mkfifo(fifo, 0o600)
+        non_regular.append(fifo)
+
+    for candidate in non_regular:
+        monkeypatch.setenv("AGENT_SEC_TELEMETRY_LOG_PATH", str(candidate))
+        assert TelemetryWriter(path=candidate).exists() is False
+        assert telemetry_log_path_exists() is False
+
+
+def test_writer_refuses_existing_symlink(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "external.jsonl"
+    target.write_text("seed\n", encoding="utf-8")
+    target.chmod(0o644)
+    link = tmp_path / "agent-sec-core.jsonl"
+    link.symlink_to(target)
+    log_failure = MagicMock()
+    monkeypatch.setattr(
+        telemetry_writer,
+        "_log_telemetry_write_failure",
+        log_failure,
+    )
+
+    TelemetryWriter(path=link).write({"seq": 1})
+
+    log_failure.assert_called_once()
+    exc = log_failure.call_args.args[0]
+    assert isinstance(exc, OSError)
+    assert exc.errno == errno.ELOOP
+    assert target.read_text(encoding="utf-8") == "seed\n"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+    assert link.is_symlink()
+
+
+def test_writer_refuses_dangling_symlink(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "missing.jsonl"
+    link = tmp_path / "agent-sec-core.jsonl"
+    link.symlink_to(target)
+    log_failure = MagicMock()
+    monkeypatch.setattr(
+        telemetry_writer,
+        "_log_telemetry_write_failure",
+        log_failure,
+    )
+
+    TelemetryWriter(path=link).write({"seq": 1})
+
+    log_failure.assert_called_once()
+    exc = log_failure.call_args.args[0]
+    assert isinstance(exc, OSError)
+    assert exc.errno == errno.ELOOP
+    assert not target.exists()
+    assert link.is_symlink()
+
+
+def test_record_telemetry_skips_symlink_target(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "external.jsonl"
+    target.write_text("seed\n", encoding="utf-8")
+    link = tmp_path / "agent-sec-core.jsonl"
+    link.symlink_to(target)
+    monkeypatch.setenv("AGENT_SEC_TELEMETRY_LOG_PATH", str(link))
+    monkeypatch.setattr(telemetry_writer, "_writer", None)
+    mapper = MagicMock(return_value={"component.name": "agent-sec-core"})
+    monkeypatch.setattr(
+        telemetry_writer,
+        "build_telemetry_security_event",
+        mapper,
+    )
+
+    record_security_event_telemetry(_event(), _TelemetryCtx())
+
+    mapper.assert_not_called()
+    assert target.read_text(encoding="utf-8") == "seed\n"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX only")
+def test_writer_fails_fast_on_readerless_fifo(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    fifo = tmp_path / "agent-sec-core.jsonl"
+    os.mkfifo(fifo, 0o600)
+    log_failure = MagicMock()
+    monkeypatch.setattr(
+        telemetry_writer,
+        "_log_telemetry_write_failure",
+        log_failure,
+    )
+    writer = TelemetryWriter(path=fifo)
+
+    finished, err = _run_bounded(writer.write, {"seq": 1})
+
+    assert finished
+    assert err is None
+    log_failure.assert_called_once()
+    exc = log_failure.call_args.args[0]
+    assert isinstance(exc, OSError)
+    assert exc.errno == errno.ENXIO
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX only")
+def test_writer_rejects_reader_backed_fifo(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    fifo = tmp_path / "agent-sec-core.jsonl"
+    os.mkfifo(fifo, 0o600)
+    log_failure = MagicMock()
+    flock_mock = MagicMock()
+    monkeypatch.setattr(
+        telemetry_writer,
+        "_log_telemetry_write_failure",
+        log_failure,
+    )
+    monkeypatch.setattr(telemetry_writer.fcntl, "flock", flock_mock)
+    writer = TelemetryWriter(path=fifo)
+    read_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        finished, err = _run_bounded(writer.write, {"seq": 1})
+        data = _read_nonblocking(read_fd)
+    finally:
+        os.close(read_fd)
+
+    assert finished
+    assert err is None
+    log_failure.assert_called_once()
+    exc = log_failure.call_args.args[0]
+    assert isinstance(exc, OSError)
+    assert exc.errno == errno.EINVAL
+    assert "not a regular file" in str(exc)
+    flock_mock.assert_not_called()
+    assert data == b""
+
+
+def test_record_telemetry_writes_normal_regular_file_without_warning(
+    monkeypatch,
+    tmp_path: Path,
+    caplog,
+) -> None:
+    path = tmp_path / "agent-sec-core.jsonl"
+    path.write_text("", encoding="utf-8")
+    monkeypatch.setenv("AGENT_SEC_TELEMETRY_LOG_PATH", str(path))
+    monkeypatch.setattr(telemetry_writer, "_writer", None)
+    caplog.set_level(logging.WARNING, logger="agent_sec_cli.telemetry.writer")
+
+    record_security_event_telemetry(_event(), _TelemetryCtx(agent_name="cosh"))
+
+    assert caplog.records == []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    written = json.loads(lines[0])
+    assert written["component.agent_name"] == "cosh"
+    assert written["seccore.verdict"] == "deny"
+
+
+@pytest.mark.parametrize(
+    ("err_no", "exc_cls"),
+    [
+        (errno.ENOENT, FileNotFoundError),
+        (errno.ENOTDIR, NotADirectoryError),
+    ],
+)
+def test_exists_and_record_telemetry_suppress_expected_missing_path_errors(
+    monkeypatch,
+    tmp_path: Path,
+    caplog,
+    err_no: int,
+    exc_cls: type[OSError],
+) -> None:
+    path = tmp_path / "agent-sec-core.jsonl"
+    monkeypatch.setenv("AGENT_SEC_TELEMETRY_LOG_PATH", str(path))
+    monkeypatch.setattr(telemetry_writer, "_writer", None)
+    caplog.set_level(logging.WARNING, logger="agent_sec_cli.telemetry.writer")
+
+    def fake_lstat(self: Path):
+        if self == path:
+            raise exc_cls(err_no, os.strerror(err_no), str(self))
+        return os.lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+
+    assert TelemetryWriter(path=path).exists() is False
+    record_security_event_telemetry(_event(), _TelemetryCtx())
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize(
+    ("err_no", "exc_cls"),
+    [
+        (errno.EACCES, PermissionError),
+        (errno.EIO, OSError),
+    ],
+)
+def test_record_telemetry_logs_unexpected_lstat_errors_once(
+    monkeypatch,
+    tmp_path: Path,
+    caplog,
+    err_no: int,
+    exc_cls: type[OSError],
+) -> None:
+    path = tmp_path / "agent-sec-core.jsonl"
+    monkeypatch.setenv("AGENT_SEC_TELEMETRY_LOG_PATH", str(path))
+    monkeypatch.setattr(telemetry_writer, "_writer", None)
+    mapper = MagicMock(return_value={"component.name": "agent-sec-core"})
+    monkeypatch.setattr(
+        telemetry_writer,
+        "build_telemetry_security_event",
+        mapper,
+    )
+    caplog.set_level(logging.WARNING, logger="agent_sec_cli.telemetry.writer")
+
+    def fake_lstat(self: Path):
+        if self == path:
+            raise exc_cls(err_no, os.strerror(err_no), str(self))
+        return os.lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+
+    with pytest.raises(exc_cls) as exc_info:
+        TelemetryWriter(path=path).exists()
+    assert exc_info.value.errno == err_no
+
+    record_security_event_telemetry(_event(), _TelemetryCtx())
+
+    mapper.assert_not_called()
+    assert len(caplog.records) == 1
+    record = caplog.records[0]
+    assert record.message == "telemetry JSONL write failed"
+    assert record.data["error_type"] == exc_cls.__name__
+    assert os.strerror(err_no) in record.data["error"]

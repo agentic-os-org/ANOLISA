@@ -7,7 +7,7 @@
 `aw_core::admission` 统一持有 Hook 策略准入规则和已准入步骤类型，并消费
 `aw_config::requirements` 提供的目标需求投影。该模块把配置解析结果、原始字节 SHA-256 版本号、目标 Agent、可信 Adapter
 能力声明与准入后的 Hook 步骤绑定为不可变 Core 类型，同时为已持有
-`aw_config::Configuration` 的调用方提供纯函数规则入口。
+`aw_config::Configuration` 的调用方提供规则入口。
 
 `crates/aw-service/src/runtime.rs` 与 `crates/aw-host/src/lib.rs` 的生产 Hook
 准备路径通过该接口执行，完整顺序为
@@ -17,8 +17,7 @@
 
 ## 准入阶段与类型
 
-`AdmissionEngine` 在初始化时离线编译内置 `aw-config` Schema，并提供两个纯函数式
-阶段转换及直接面向 `Configuration` 的辅助入口：
+`AdmissionEngine` 在初始化时离线编译内置 `aw-config` Schema，提供预检、证据准入以及直接面向 `Configuration` 的辅助入口。
 
 | 阶段 | 入口 | 输入 | 输出 |
 | --- | --- | --- | --- |
@@ -148,6 +147,14 @@ Profile 纯函数编译为 `python` 或 `js` 类型的 `SourceCapability`，供�
 - Node.js SDK 的可选 ProfileSource 核验包身份、安装 CJS 或 ESM 绑定，并通过现有
   SDK Scope 准入所支持的 Hook。Service 和 Provider 沿用应用直接接入 SDK 时的执行路由。
   接入步骤见 [TypeScript SDK 指南](../../../sdk/typescript/README.md)。
+- Node 部署可在 probe 或私有 preload 配置中启用 `requireSessionField: true`。
+  每个目标通过文本字段 `session_id` 选择宿主控制的参数或接收者属性。已激活的
+  Source 在调用入口记录 Session，在进入原函数前复核。需要强制执行时使用
+  required 可用性和固定摘要的 Descriptor。消费者沿用现有 Hook 事件。
+  对签名为 `readArtifact(input, sessionId, callId)` 的应用导出，从已安装依赖的应用目录运行
+  `node node_modules/@anolisa/aw-sdk/examples/session-tool/prepare.mjs 'app-tools#readArtifact' arg.1`
+  即可准备纯审计部署。追加 `--allow-session A` 可限制会话。包内示例使用短策略编译有消费者的部署，
+  并生成应用 preload 所需的私有文件。[启动说明](../../../sdk/typescript/README.md#bind-a-tool-to-its-host-session)
 - **多目标保守合并**：同一 Profile 中多个目标声明同一语义 Hook 事件时，
   `source_capability` 对 `effects` 与 `failure_actions` 取交集，仅当该事件的全部目标均为
   `control` 时才保留 `HookAuthority::Control`；否则降级为 `HookAuthority::Observe`
@@ -167,11 +174,12 @@ Profile 纯函数编译为 `python` 或 `js` 类型的 `SourceCapability`，供�
   `result` 及其子路径的 `security.violation` 控制门时，必须声明带 `buffer: true`
   的有界 `stream` 配置。
 
-`adapter: sdk` 目标通过 `sdk.profiles` 选择 AW 构建中内置的 Profile ID。
-配置校验拒绝未知 ID、重复项、混用运行时和重叠接点。离线求解与运行时预检使用同一套
-SDK 协议能力投影。同一事件由多个 Profile 声明时，效果与失败动作取交集。
-Descriptor 将该能力上限与 Profile ID、规范化 JSON 的 SHA-256 摘要绑定。
-SDK 启用前验证绑定，Service 拒绝超出能力上限的注册声明。旧 Descriptor 可继续省略该字段。
+对 `adapter: sdk` 目标，`sdk.profiles` 选择内置 ID，`sdk.profile_files` 声明私有文件及其摘要。
+配置校验仅检查声明和工具边界归属，无需访问文件系统。离线规划、Descriptor 编译和 Service 准入预检
+读取当前目标引用的文件。每个文件须声明自定义来源和独立 ID，不能占用内置 ID。
+组合后的 Profile 须使用同一运行时且目标函数互不重叠。Descriptor 将 SDK 的共同能力上限与每个 Profile ID 绑定，
+内置 Profile 对规范化 JSON 计算摘要，自定义 Profile 对文件原始字节计算摘要。
+SDK 激活前核验绑定，Service 拒绝超出上限的注册声明。
 
 托管启动和协作式准备复用公共 SDK 准入与 Scope 协议。语言插桩支持
 `session.start`、`session.end`、`input.submit`、`turn.stop`、`tool.before` 和
@@ -186,7 +194,7 @@ MCP Profile 在 JSON 输入绑定上声明 `optional: true`，映射 Python 具�
 两种 Profile 均将返回结果第一项的文本字段声明为可选。字段缺失时，只观察的回调收到 `null`。
 SDK 按 Scope 中的事件和步骤工具选择器确定本次调用的过滤及扣留要求。已有 Profile 沿用原字段语义。Python 沿替换路径逐层复制容器和声明的
 Pydantic v2 模型字段，保留原生返回类型和原对象。
-部署配置中的自定义 Profile 和其余七个可插桩事件归入 M3。
+其余可插桩事件仍待实现。
 参见 [SDK 部署](../../../../../docs/developer-guide/zh/aw/deployment/native-sdk.md#内置插桩-profile)。
 
 ## 不可变 Scope 路由编译与缓存
@@ -196,6 +204,10 @@ Pydantic v2 模型字段，保留原生返回类型和原对象。
 （`schedule_event`）。每个 `EventRoute` 持有整事件预算、可选的最终结果替换步骤 ID 与步骤
 `on_error` 策略，`HookRoute` 保留步骤注册顺序、`$aw.observe` 合成观测路由及
 `SkillCheck` 标记。
+
+短策略编译器设置 `spec.execution.explicit_hooks`。路由编译把该选择保留在快照中，
+即使目标投影或准入后没有步骤，也不补默认观察回调。启动时，`tool_policy` 为空对象表示
+没有适用的工具选择器。字段缺省时沿用启动策略未知时的处理。
 
 `aw-adapter` 各框架方言提供声明式 `RouteOptions` 并将 `RouteError` 映射为方言既有诊断文案。
 标准常驻 Source Profile 通过 `RouteOptions::standard(capabilities)` 编译；在后续 Source

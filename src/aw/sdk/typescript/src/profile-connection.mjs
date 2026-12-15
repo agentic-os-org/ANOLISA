@@ -11,10 +11,12 @@ import {
 export async function openProfileConnection(
   { capabilities, connection, session, cooperative, waitForAttach },
   signal,
+  checkInstalled,
 ) {
   const instance = new Instance({
     ...connection,
     capabilities,
+    checkInstalled,
     install: (routes) => confirmSourceRoutes(capabilities, routes),
   });
   const source = new LanguageSource(instance, { ownsInstance: true });

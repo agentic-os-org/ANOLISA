@@ -86,9 +86,17 @@ oauth_child_count="$(
 if [[ "$oauth_child_count" -ne 1 ]]; then
   fail "expected exactly one supervised OAuth subprocess entry, found $oauth_child_count"
 fi
-helper_ignored_count=$((helper_ignored_count + oauth_child_count))
-if [[ "$helper_ignored_count" -ne 4 ]]; then
-  fail "expected exactly four supervised private subprocess entries, found $helper_ignored_count"
+memory_child_count="$(
+  rg -U --count-matches '^#\[ignore = "executed and verified by the parent memory subprocess tests"\]\nfn memory_subprocess_fixture\(' \
+    crates/cosh-core/src/tool/save_memory/tests/subprocess.rs |
+    awk -F: '{ total += $NF } END { print total + 0 }'
+)"
+if [[ "$memory_child_count" -ne 1 ]]; then
+  fail "expected exactly one supervised memory subprocess entry, found $memory_child_count"
+fi
+helper_ignored_count=$((helper_ignored_count + oauth_child_count + memory_child_count))
+if [[ "$helper_ignored_count" -ne 5 ]]; then
+  fail "expected exactly five supervised private subprocess entries, found $helper_ignored_count"
 fi
 health_matrix_ignored_count="$(
   rg -U --count-matches '^[ \t]*#\[ignore = "isolated ALinux4 acceptance; requires independently frozen source probes"\]\n[ \t]*fn live_report_matrix\(' \

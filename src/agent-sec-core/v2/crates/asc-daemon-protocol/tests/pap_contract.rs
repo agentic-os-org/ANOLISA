@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use asc_daemon_protocol::method;
 use asc_daemon_protocol::{
     CreatePolicyParams, DaemonRequest, DaemonResponse, ErrorCode, ListParams, ListResult,
-    RequestId, ResourceParams, RevisionParams, UpdatePolicyParams, error_code,
+    RequestId, ResourceParams, RevisionParams, UpdatePolicyParams, error_code, next_list_offset,
 };
 use asc_policy_types::binding::{BindingStatus, BindingView, PreparedBinding};
 use asc_policy_types::policy::{PolicyDetails, PreparedPolicy};
@@ -84,14 +84,17 @@ fn method_results_reuse_complete_domain_contracts() {
     round_trip_value(&ListResult {
         items: vec![policy],
         total: 1,
+        next_offset: None,
     });
     round_trip_value(&ListResult {
         items: vec![scope],
         total: 1,
+        next_offset: Some(1),
     });
     round_trip_value(&ListResult {
         items: vec![binding],
         total: 1,
+        next_offset: None,
     });
 }
 
@@ -614,4 +617,54 @@ fn native_and_cedar_policies_round_trip_inside_typed_daemon_responses() {
         assert_ne!(duplicated, encoded);
         assert!(serde_json::from_str::<DaemonResponse<PreparedPolicy>>(&duplicated).is_err());
     }
+}
+
+#[test]
+fn list_result_next_offset_cursor_semantics_and_wire_omission() {
+    assert_eq!(next_list_offset(0, 3, 5), Some(3));
+    assert_eq!(next_list_offset(3, 2, 10), Some(5));
+    assert_eq!(next_list_offset(3, 2, 5), None);
+    assert_eq!(next_list_offset(0, 0, 5), None);
+    assert_eq!(next_list_offset(0, 0, 0), None);
+    assert_eq!(next_list_offset(10, 1, 5), None);
+    assert_eq!(
+        next_list_offset(u32::MAX, 1, u64::from(u32::MAX) + 2),
+        Some(u64::from(u32::MAX) + 1)
+    );
+    assert_eq!(next_list_offset(u32::MAX, 1, u64::from(u32::MAX) + 1), None);
+
+    let exhausted = ListResult {
+        items: vec![1_u32, 2],
+        total: 2,
+        next_offset: None,
+    };
+    assert_eq!(
+        serde_json::to_string(&exhausted).unwrap(),
+        r#"{"items":[1,2],"total":2}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<ListResult<u32>>(r#"{"items":[1,2],"total":2}"#).unwrap(),
+        exhausted
+    );
+    assert_eq!(
+        serde_json::from_str::<ListResult<u32>>(r#"{"items":[1,2],"total":2,"nextOffset":null}"#)
+            .unwrap(),
+        exhausted
+    );
+
+    let truncated = ListResult {
+        items: vec![1_u32, 2, 3],
+        total: 5,
+        next_offset: Some(3),
+    };
+    assert_eq!(
+        serde_json::to_value(&truncated).unwrap(),
+        json!({"items": [1, 2, 3], "total": 5, "nextOffset": 3})
+    );
+    round_trip_value(&truncated);
+
+    assert!(
+        serde_json::from_str::<ListResult<u32>>(r#"{"items":[1],"total":2,"next_offset":1}"#)
+            .is_err()
+    );
 }

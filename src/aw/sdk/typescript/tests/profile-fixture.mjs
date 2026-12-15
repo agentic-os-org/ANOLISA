@@ -200,6 +200,12 @@ if (!isMainThread) {
       frame = Buffer.concat([frame, chunk]);
       if (frame.length < 4 || frame.length < frame.readUInt32BE() + 4) return;
       const operation = JSON.parse(frame.subarray(4)).operation;
+      if (operation.method === "approval_next") {
+        // Teardown can cancel this background poll while the reply is in flight.
+        socket.on("error", (error) => {
+          if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
+        });
+      }
       const reply = Buffer.from(
         JSON.stringify({
           api_version: SERVICE,

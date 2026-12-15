@@ -1,5 +1,6 @@
 """Exercise the packaged Claude worker entry with actual offline CLI output."""
 
+import asyncio
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -212,6 +213,123 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
             patch("os.getsid", return_value=pid),
         ):
             yield Options
+
+    async def test_hook_assurance_applies_to_the_selected_tool_and_phase(self) -> None:
+        with self.sdk_stubs():
+            from aw_sdk_claude._native.aw_claude import Bridge
+
+            before = {"event": "tool.before", "step": "check", "assurance": "enforce",
+                      "on_error": "block", "budget_ms": 100, "replace_result": False,
+                      "step_tools": ["native:claude-sdk:Bash"]}
+            after = {"event": "tool.after", "step": "compact", "assurance": "best_effort",
+                     "on_error": "report", "budget_ms": 100, "replace_result": True}
+            bridge = Bridge({"hooks": [before, after]}, launch_bound=False)
+            self.assertTrue(bridge.guards_input("Bash"))
+            self.assertFalse(bridge.guards_input("Read"))
+            bridge.bind_settings({"effective": {"hooks": {"PreToolUse": [{"matcher": "Bash|Write", "hooks": [{}]}]}}})
+            bridge._invoke = AsyncMock(return_value={})
+            payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "true"}}
+            denied = await bridge.callback(payload, None, {})
+            self.assertEqual(denied["hookSpecificOutput"]["permissionDecision"], "deny")
+            bridge._invoke.assert_awaited_once_with(before, payload)
+            self.assertEqual(await bridge.callback({**payload, "tool_name": "Read"}, None, {}), {})
+            bridge.bind_settings({"effective": {"hooks": {"PreToolUse": [
+                {"matcher": "^Read(File)?$", "hooks": [{}]}]}}})
+            self.assertEqual(await bridge.callback(payload, None, {}), {})
+            bridge.set_routes([{**before, "assurance": "best_effort"}])
+            self.assertEqual(await bridge.callback(payload, None, {}), {})
+            del bridge._invoke
+            bridge.set_routes([after])
+            self.assertFalse(bridge.guards_input("Bash"))
+            bridge._transport = AsyncMock(side_effect=AwError("connection_lost"))
+            self.assertEqual(await bridge.callback({"hook_event_name": "PostToolUse",
+                                                   "tool_use_id": "call"}, "call", {}), {})
+            bridge._transport.assert_awaited_once()
+
+    async def test_attached_optional_post_survives_transport_loss(self) -> None:
+        with self.sdk_stubs() as Options:
+            from aw_sdk_claude import ResidentClaude
+            from aw_sdk_claude.optional import OptionalToolClient
+            from claude_agent_sdk import ClaudeSDKClient
+
+            worker = ResidentClaude(endpoint="/tmp/aw-optional.sock", target="app",
+                                    availability="native_fallback")
+            hook = {"event": "tool.after", "step": "compact", "assurance": "best_effort",
+                    "budget_ms": 100, "replace_result": True, "on_error": "report"}
+            snapshot = {"hooks": [hook]}
+            worker.instance.state = "ready"
+            worker.instance.connection = {"routes": snapshot}
+            task = AsyncMock()
+
+            async def open_task(*, install, **kwargs):
+                self.assertTrue(install(snapshot))
+                return task
+
+            worker.instance.task = open_task
+            original = object()
+            client = worker.create_client(Options(hooks={"PreToolUse": [original]}))
+            self.assertIsInstance(client, OptionalToolClient)
+            with (patch.object(ClaudeSDKClient, "connect", new=AsyncMock(), create=True),
+                  patch.object(ClaudeSDKClient, "disconnect", new=AsyncMock(), create=True)):
+                await client.connect()
+                self.assertEqual(client.options.hooks["PreToolUse"], [original])
+                callback, = client.options.hooks["PostToolUse"][0]["hooks"]
+                payload = {"hook_event_name": "PostToolUse", "tool_name": "Bash",
+                           "tool_response": {"stdout": "a long result"}, "tool_use_id": "call"}
+                replacement = {"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                                       "updatedToolOutput": {"stdout": "short"}}}
+                task.invoke_native.return_value = (0, json.dumps(replacement).encode(), b"")
+                self.assertEqual(await callback(payload, "call", {}), replacement)
+                task.invoke_native.side_effect = AwError("connection_lost", unavailable=True)
+                self.assertEqual(await callback(payload, "call", {}), {})
+                self.assertEqual(payload["tool_response"]["stdout"], "a long result")
+                await client.disconnect()
+                task.close_attachment.assert_awaited_once()
+
+    async def test_optional_detached_client_preserves_native_hooks(self) -> None:
+        with self.sdk_stubs() as Options:
+            from aw_sdk_claude import ResidentClaude
+            from aw_sdk_claude._native.aw_resident import DetachedClient
+
+            worker = ResidentClaude(endpoint="/tmp/aw-optional.sock", target="app",
+                                    availability="native_fallback")
+            options = Options(hooks={"PreToolUse": [object()]})
+            client = worker.create_client(options)
+            self.assertIsInstance(client, DetachedClient)
+            self.assertIs(client.options, options)
+            await worker.close()
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                await client.connect()
+
+    async def test_precompact_shares_metadata_and_continues_after_failure(self) -> None:
+        with self.sdk_stubs():
+            from aw_sdk_claude._native.aw_claude import Bridge
+
+            hooks = [
+                dict(event="compact.before", step=step, budget_ms=500, on_error="report",
+                     assurance="best_effort", replace_result=False)
+                for step in ("first", "second")
+            ]
+            bridge = Bridge({"hooks": hooks}, launch_bound=False)
+            bridge._transport = AsyncMock(side_effect=[TimeoutError, (0, b""), (2, b""), (0, b"")])
+            ids = set()
+            for trigger, expected in (("manual", "manual"), ("auto", "automatic")):
+                native = dict(hook_event_name="PreCompact", session_id="s", cwd="/work",
+                              trigger=trigger, custom_instructions="private", transcript_path="private")
+                with self.assertLogs(level="ERROR"):
+                    self.assertEqual(await bridge.compact_callback(native, None, {}), {})
+                first, second = bridge._transport.await_args_list[-2:]
+                report = first.args[1]
+                self.assertEqual(report, second.args[1])
+                self.assertEqual(report["compaction"]["trigger"], expected)
+                self.assertNotIn("private", json.dumps(report))
+                ids.add(report["compaction"]["id"])
+            self.assertEqual(len(ids), 2)
+
+            bridge._transport.side_effect = asyncio.CancelledError
+            with self.assertRaises(asyncio.CancelledError):
+                await bridge.compact_callback(native, None, {})
+            self.assertEqual(bridge._transport.await_count, 5)
 
     async def test_closing_fences_late_open_and_unconnected_stop_skips_killpg(self) -> None:
         pid = os.getpid()

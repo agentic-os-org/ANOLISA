@@ -9,7 +9,7 @@ import {
   validateProfile,
   versionMatches,
 } from "../src/profile-eval.mjs";
-import { verifyProfileBinding } from "../src/profile-set.mjs";
+import { profileDigests, verifyProfileBinding } from "../src/profile-set.mjs";
 import { ProfileSource } from "../src/profile-source.mjs";
 import { field, hook, profile, target } from "./profile-fixture.mjs";
 
@@ -211,6 +211,29 @@ test("evaluates own data fields without getters and rebuilds JSON and JSON text"
   );
 });
 
+test("readField rejects duplicate keys and excessive nesting in json_string payloads", () => {
+  const binding = field("arg.0", "json_string");
+  for (const raw of [
+    '{"command":"safe","command":"evil"}',
+    '{"command":"a","\\u0063ommand":"b"}',
+    '{"nested":{"x":1,"x":2}}',
+    '[{"\\ud83d\\ude00":true,"😀":false}]',
+  ]) {
+    assert.throws(
+      () => readField(binding, { args: [raw] }),
+      { code: "source_invalid_payload" },
+      raw,
+    );
+  }
+  const deep = '{"a":'.repeat(34) + "1" + "}".repeat(34);
+  assert.throws(
+    () => readField(binding, { args: [deep] }),
+    { code: "source_invalid_payload" },
+  );
+  const atLimit = '{"a":'.repeat(32) + "1" + "}".repeat(32);
+  assert.equal(typeof readField(binding, { args: [atLimit] }), "object");
+});
+
 test("turn.stop output is contract-valid but unavailable at SDK ingress", async () => {
   const document = profile([
     target("finish", {
@@ -228,9 +251,9 @@ test("matches the canonical descriptor digest for integer release keys", () => {
   const path = new URL("../../../crates/aw-contracts/tests/fixtures/canonical-vectors.json", import.meta.url);
   const { input, digest } = JSON.parse(readFileSync(path)).find(({ input }) => input.id === "release-keys");
   const binding = { runtime: "js", profiles: { [input.id]: digest }, events: {}, failure_actions: {} };
-  verifyProfileBinding(binding, [validateProfile(input)], { events: {} });
+  verifyProfileBinding(binding, profileDigests([input], [validateProfile(input)]), { events: {} });
   input.targets[0].code_sha256["2"] = "0".repeat(64);
-  assert.throws(() => verifyProfileBinding(binding, [input], { events: {} }), {
+  assert.throws(() => verifyProfileBinding(binding, profileDigests([input], [validateProfile(input)]), { events: {} }), {
     code: "source_profile_binding_mismatch",
   });
 });

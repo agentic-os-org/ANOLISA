@@ -22,6 +22,18 @@ Rust 字段模型，也不隐式填入默认值。Provider 私有对象保留有
 键，已有 wire 编码保持不变。Host 与服务根据完整原始配置字节计算版本，因此
 格式变化也会选择不同的 revision。
 
+## 短策略与部署绑定
+
+`aw/v1alpha2` 只包含能力意图。`aw-deployment/v1alpha1` 绑定事件为空的既有
+`AWConfiguration`、版本化能力 Provider 和可选的应用 Shell 映射。
+`ShortPolicy::expand` 将绑定与 `aw_adapter::policies()` 组合，并通过既有
+`Validator` 校验确定性的 v1alpha1 JSON。
+
+原文、映射和有效配置摘要分别独立。旧格式 Host 与 Service revision 保留精确原始
+字节；短策略运行快照使用展开后的 JSON 字节。展开位于 CLI 配置与实例准备边界，
+回调不读取 YAML，也不重建 Provider 映射。自定义 Provider、原生／布尔 Hook
+继续使用 v1alpha1，不根据能力名称推断其语义。
+
 ## Provider 与原生步骤形态
 
 Provider 省略 `protocol` 时选择仅执行 invoke 的 `aw-hook/v1alpha1`。步骤省略

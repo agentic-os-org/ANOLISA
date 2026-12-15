@@ -367,11 +367,14 @@ Binding Translator 接收 `GatewayBindingView`，其中只有 network PST、精�
 规则、版本或进程身份替代规范授权。Scope 聚合及代理 `agent-sec-gateway-plan/v2` 发布
 格式不变。旧内部 Binding v1 输入拒绝；已有清理引用仍可使用，无需 SQL schema 迁移。
 
-`<数据目录>/gateway/state.json` 只保存 enabled、generation 与 Scope 执行投影：owner UID、端口、
-撤销 fence、Binding 责任与完整实例身份。它不保存另一套授权规则。恢复必须从 PAP 读取
+`<数据目录>/gateway/state.json` 保存 enabled、generation 与执行投影，包括 Scope 的 owner UID、
+端口、撤销 fence、Binding 责任与完整实例身份。恢复授权必须从 PAP 读取
 canonical Scope、固定的 Policy revision 和 Binding，核对 lifecycle 与实例身份；不从 PID
 单独恢复、不读取 latest Policy 替代快照、不重读 real/fake 源文件。执行投影保存
-`sharedCgroups` 等清理责任；旧 Gateway 格式明确拒绝，不通过缺省字段恢复旧授权。
+`sharedCgroups` 等清理责任。卸载最后一个 Binding 引用时，Gateway 为曾确认部署且仍处于原 cgroup
+的存活根进程保留 `releasedCgroups` 记录。新 Binding 必须由 PAP 准入，匹配记录的 Scope、UID
+及完整进程身份，并通过存活成员核验，才能复用该 cgroup 并恢复路由。旧投影缺少该记录时，
+无主 cgroup 仍拒绝重绑。
 回滚须先关闭网关并确认撤流，不能直接回退二进制沿用新 Store/plan/投影；canonical
 Scope/Binding、Store 与 tombstone 不属于运行投影的清理范围，不提供本次迁移工具。
 

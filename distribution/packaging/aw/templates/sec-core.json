@@ -1,5 +1,13 @@
 {
   "format": 1,
+  "capabilities": {
+    "sec-core": {
+      "provider": "security",
+      "select": {
+        "shell_scan": "enforce"
+      }
+    }
+  },
   "packages": [],
   "constraints": [
     {

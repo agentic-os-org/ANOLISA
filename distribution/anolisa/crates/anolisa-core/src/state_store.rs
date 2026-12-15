@@ -14,6 +14,7 @@
 //! legacy file keep reading (and re-migrating) the v4 bytes forever.
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anolisa_platform::fs_layout::{FsLayout, InstallMode as LayoutInstallMode};
@@ -247,13 +248,18 @@ impl StateStore {
     /// `uid` disambiguates the scope of a user-mode legacy file — the old
     /// format recorded only the mode, not whose user scope it was.
     pub fn load(path: &Path, uid: u32) -> Result<Self, StateError> {
-        if !path.exists() {
-            return Ok(Self::empty());
-        }
-        let content = fs::read_to_string(path).map_err(|source| StateError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::empty());
+            }
+            Err(source) => {
+                return Err(StateError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
         let probe: VersionProbe = toml::from_str(&content).map_err(|source| StateError::Parse {
             path: path.to_path_buf(),
             source,
@@ -381,15 +387,35 @@ impl StateStore {
             return Ok(());
         }
         let backup = legacy_backup_path(path);
-        if backup.exists() {
-            return Ok(()); // first backup wins — it holds the original bytes
-        }
-        fs::copy(path, &backup)
-            .map(|_| ())
-            .map_err(|source| StateError::Io {
-                path: backup,
-                source,
-            })
+        let result = (|| -> io::Result<()> {
+            match check_legacy_backup(&backup) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                result => return result,
+            }
+            let directory = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+            staged.write_all(content.as_bytes())?;
+            staged
+                .as_file()
+                .set_permissions(fs::metadata(path)?.permissions())?;
+            staged.as_file().sync_all()?;
+            // A final backup name must never identify a partial copy. Keep
+            // the original first-backup-wins rule if another save published it.
+            match staged.persist_noclobber(&backup) {
+                Ok(_) => Ok(()),
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                    check_legacy_backup(&backup)
+                }
+                Err(error) => Err(error.error),
+            }
+        })();
+        result.map_err(|source| StateError::Io {
+            path: backup,
+            source,
+        })
     }
 
     /// Active installation for `(kind, name)`, if any.
@@ -560,6 +586,18 @@ fn installation_scope_label(scope: InstallationScope) -> String {
     }
 }
 
+// Check the entry itself both before staging and after a publication race.
+// A symlink at the backup name may point to unrelated data or nowhere.
+fn check_legacy_backup(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path)?.is_file() {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "expected a regular legacy backup file, move the conflicting entry aside and retry",
+    ))
+}
+
 /// Sibling path preserving the legacy file's original bytes.
 pub fn legacy_backup_path(path: &Path) -> PathBuf {
     let file_name = path
@@ -695,6 +733,29 @@ source_repo = "anolisa"
         assert!(store.installations.is_empty());
         assert!(store.quarantined.is_empty());
         assert!(!store.migrated_from_legacy());
+    }
+
+    #[test]
+    fn non_directory_ancestor_returns_io_error() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let parent = tmp.path().join("not-a-directory");
+        fs::write(&parent, "preserve").expect("write ancestor");
+        let path = parent.join("installed.toml");
+
+        match StateStore::load(&path, 1000) {
+            Err(StateError::Io {
+                path: actual,
+                source,
+            }) => {
+                assert_eq!(actual, path);
+                assert_eq!(source.kind(), std::io::ErrorKind::NotADirectory);
+            }
+            other => panic!("expected an IO error, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(parent).expect("read ancestor"),
+            "preserve"
+        );
     }
 
     #[test]

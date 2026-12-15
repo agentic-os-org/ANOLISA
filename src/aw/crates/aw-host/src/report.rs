@@ -78,8 +78,8 @@ pub enum Failure {
     /// A native nonzero or signal exit, checked before parsing stdout.
     #[error("Provider process did not exit successfully")]
     Exit,
-    /// The process closed stdin before the entire message was written.
-    #[error("Provider request was not completely written")]
+    /// The native result was truncated or the process closed stdin early.
+    #[error("incomplete Provider input")]
     IncompleteInput,
     /// A correlated, structured Provider error response.
     #[error("Provider returned an error response")]
@@ -176,6 +176,8 @@ pub struct StepTrace {
 
 /// Result of one claimed event step; the embedding Adapter owns effect adoption.
 pub struct Invocation {
+    /// Whether the admitted step may degrade to native delivery.
+    pub best_effort: bool,
     /// Correlated execution metadata, including the native process status when available.
     pub record: CallRecord,
     /// A neutral skip, typed Provider/native output or the original execution failure.

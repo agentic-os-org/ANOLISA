@@ -17,6 +17,20 @@ import tempfile
 FORBIDDEN_FIELDS = {"type", "transport", "disabled", "alwaysAllow", "scope"}
 
 
+class _DuplicateKeyError(ValueError):
+    """Keep ambiguous settings out of the malformed-file recovery path."""
+
+
+def _unique_object(pairs: list) -> dict:
+    # The default decoder silently drops every occurrence except the last.
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise _DuplicateKeyError(f"duplicate JSON key {key!a}")
+        obj[key] = value
+    return obj
+
+
 def _backup_privately(src_path, dst_path):
     """Copy ``src_path`` to ``dst_path`` via a private (0600) staging file and atomic replace."""
     dst_dir = os.path.dirname(os.path.abspath(dst_path)) or "."
@@ -57,9 +71,15 @@ def merge(json_str, config_path):
     the merge rewrites the whole file, so falling back would delete whatever
     the file held that is not `mcpServers`.
     """
+    if not config_path:
+        print("ERROR: Config path is required", file=sys.stderr)
+        sys.exit(1)
+
     try:
-        new = json.loads(json_str)
-    except json.JSONDecodeError as e:
+        new = json.loads(
+            json_str.removeprefix("\ufeff"), object_pairs_hook=_unique_object
+        )
+    except (json.JSONDecodeError, _DuplicateKeyError) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
     if not isinstance(new, dict):
@@ -73,13 +93,22 @@ def merge(json_str, config_path):
     if not servers:
         print("ERROR: No mcpServers found in input", file=sys.stderr)
         sys.exit(1)
+    # Reject the entire update before touching the settings or their backup.
+    if not _check_servers(servers, warn_unsupported=False):
+        sys.exit(1)
 
     # Read existing config
     existing = {}
     if os.path.exists(config_path):
         try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                existing = json.load(f)
+            with open(config_path, "r", encoding="utf-8-sig") as f:
+                existing = json.load(f, object_pairs_hook=_unique_object)
+        except _DuplicateKeyError as e:
+            print(
+                f"ERROR: {e} in {config_path}; refusing to overwrite it",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         except UnicodeDecodeError as e:
             # This merge rewrites the file, so an undecodable one is fatal:
             # the settings it holds may be ones this script cannot represent,
@@ -135,11 +164,16 @@ def merge(json_str, config_path):
     # mode: a fresh staging file must start private (`0600`) from creation via
     # `mkstemp` before any headers or `env` secrets are written, avoiding both
     # a pre-chmod world-readable window and a predictable `<target>.tmp` path.
-    # `realpath` first, because renaming onto a symlink replaces the link and
-    # leaves its target behind.
-    target = os.path.realpath(config_path)
+    # `realpath` valid symlinks so renaming writes through to the linked
+    # dotfile, while keeping dangling symlinks at their own path so `os.replace`
+    # replaces the broken link instead of creating its missing target or
+    # parent directories.
+    if os.path.islink(config_path) and not os.path.exists(config_path):
+        parent = os.path.realpath(os.path.dirname(config_path) or ".")
+        target = os.path.join(parent, os.path.basename(config_path))
+    else:
+        target = os.path.realpath(config_path)
     target_dir = os.path.dirname(target) or "."
-    os.makedirs(target_dir, exist_ok=True)
     try:
         keep_mode = stat.S_IMODE(os.stat(target).st_mode)
     except OSError:
@@ -147,6 +181,7 @@ def merge(json_str, config_path):
     staging = None
     fd = None
     try:
+        os.makedirs(target_dir, exist_ok=True)
         fd, staging = tempfile.mkstemp(
             dir=target_dir,
             prefix=f".{os.path.basename(target)}.",
@@ -156,7 +191,11 @@ def merge(json_str, config_path):
             fd = None
             json.dump(existing, f, indent=2, ensure_ascii=False)
             f.write("\n")
-        if keep_mode != 0o600:
+            f.flush()
+            if keep_mode != 0o600 and hasattr(os, "fchmod"):
+                os.fchmod(f.fileno(), keep_mode)
+            os.fsync(f.fileno())
+        if keep_mode != 0o600 and not hasattr(os, "fchmod"):
             os.chmod(staging, keep_mode)
         os.replace(staging, target)
         staging = None
@@ -186,9 +225,9 @@ def check(config_path):
         sys.exit(1)
 
     try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        with open(config_path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f, object_pairs_hook=_unique_object)
+    except (UnicodeDecodeError, json.JSONDecodeError, _DuplicateKeyError) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
     except OSError as e:
@@ -206,6 +245,13 @@ def check(config_path):
         print(f"No mcpServers in {config_path}")
         return
 
+    ok = _check_servers(servers, warn_unsupported=True)
+    if ok:
+        print(f"OK: {len(servers)} server(s) in {config_path}")
+    sys.exit(0 if ok else 1)
+
+
+def _check_servers(servers: dict, *, warn_unsupported: bool) -> bool:
     ok = True
     for name, cfg in servers.items():
         if not isinstance(cfg, dict):
@@ -222,15 +268,24 @@ def check(config_path):
             print(f"ERROR: [{name}] has multiple transport fields ({', '.join(has)}); "
                   f"use exactly one of command/httpUrl/url", file=sys.stderr)
             ok = False
+        for field in has:
+            value = cfg[field]
+            if not isinstance(value, str) or not value.strip():
+                print(
+                    f"ERROR: [{name}] {field} must be a non-empty string "
+                    f"(got {type(value).__name__})",
+                    file=sys.stderr,
+                )
+                ok = False
 
-        # No forbidden fields
-        bad = FORBIDDEN_FIELDS & cfg.keys()
-        if bad:
-            print(f"WARNING: [{name}] has unsupported fields: {bad}", file=sys.stderr)
+        if warn_unsupported:
+            bad = FORBIDDEN_FIELDS & cfg.keys()
+            if bad:
+                print(
+                    f"WARNING: [{name}] has unsupported fields: {bad}", file=sys.stderr
+                )
 
-    if ok:
-        print(f"OK: {len(servers)} server(s) in {config_path}")
-    sys.exit(0 if ok else 1)
+    return ok
 
 
 def main():

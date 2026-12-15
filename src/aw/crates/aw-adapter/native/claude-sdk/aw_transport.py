@@ -82,6 +82,8 @@ class ManagedTransport(Transport):
             or settings.get("allowManagedHooksOnly")
         ):
             raise CallbackFailure("Claude approvals require the installed SDK hooks")
+        if isinstance(settings, dict) and hasattr(self.bridge, "bind_settings"):
+            self.bridge.bind_settings(response, query)
         environment = settings.get("env", {}) if isinstance(settings, dict) else None
         if not isinstance(environment, dict) or any(
             not isinstance(key, str) or not isinstance(value, str)

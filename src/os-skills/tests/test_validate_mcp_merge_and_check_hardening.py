@@ -90,6 +90,22 @@ class TestValidateMcpHardening(unittest.TestCase):
                         merged["mcpServers"], {"fresh": {"command": "npx"}}
                     )
 
+    def test_merge_reports_an_unusable_parent_without_a_traceback(self) -> None:
+        payload = json.dumps({"mcpServers": {"demo": {"command": "npx"}}})
+        with tempfile.TemporaryDirectory() as tmp:
+            blocker = Path(tmp) / "settings"
+            blocker.write_text("keep me", encoding="utf-8")
+            for parent in (blocker, blocker / "nested"):
+                with self.subTest(parent=parent):
+                    target = parent / "mcp.json"
+                    result = _run(payload, "--merge", str(target))
+
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(f"ERROR: Cannot write {target}", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(blocker.read_text(encoding="utf-8"), "keep me")
+
     def test_check_reports_clean_error_on_directory_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             res = _run("--check", tmp)

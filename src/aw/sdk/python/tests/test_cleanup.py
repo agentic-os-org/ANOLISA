@@ -22,6 +22,99 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         await self.instance.connect()
         self.task = await self.instance.task()
 
+    async def test_listener_recovers_released_registration_in_same_service(self) -> None:
+        instance = self.instance
+        instance.reconnect_ms = 100
+        instance.listen(automatic=True)
+        await self.fixture.until(lambda: instance.application_id)
+        for _ in range(2):
+            previous = instance.connection
+            # Release the root at the Service only, leaving the listener's handle stale.
+            await instance._release_registration(previous.copy())
+            await self.fixture.until(
+                lambda: instance.state == "ready" and instance.connection is not previous
+            )
+            self.assertEqual(instance.connection["identity"], previous["identity"])
+            self.assertNotEqual(instance.connection["handle"], previous["handle"])
+            async with await instance.task() as task:
+                self.assertTrue(task._active_scope())
+        self.assertFalse(self.task._active_scope())
+        await self.task.close()
+        status = await rpc(self.fixture.endpoint, None, {"method": "status"}, 500)
+        self.assertEqual(status["result"]["bindings"], 1)
+
+    async def test_late_poll_timeout_preserves_replacement_task(self) -> None:
+        instance = self.instance
+        instance.reconnect_ms = 100
+        instance.listen(automatic=True)
+        await self.fixture.until(lambda: instance.application_id)
+        call = instance.controller.call
+        task = next_poll = None
+
+        async def late_timeout(command):
+            nonlocal task, next_poll
+            reply = await call(command)
+            if command["action"] == "poll":
+                if task is not None:
+                    next_poll = command
+                elif command["handle"] is None:
+                    # The application reconnects before the old poll reports its timeout.
+                    await instance.connect()
+                    task = await instance.task()
+                    raise AwError("ETIMEDOUT", unavailable=True, request_sent=True)
+            return reply
+
+        with patch.object(instance.controller, "call", late_timeout):
+            await instance._release_registration(instance.connection.copy())
+            await self.fixture.until(lambda: next_poll is not None)
+        self.assertEqual(next_poll["handle"], task.connection["handle"])
+        self.assertIs(instance.connection, task.connection)
+        self.assertTrue(task._active_scope())
+        await task.call({"method": "status"})
+        await task.close()
+
+    async def test_listener_confirms_terminal_state_for_the_current_handle(self) -> None:
+        instance = self.instance
+        connection = instance.connection
+        with patch.object(Controller, "loop", return_value=None):
+            instance.listen(automatic=True)
+        controller = instance.controller
+        await controller.cycle()
+        for snapshot in (
+            {"state": "closing", "handle": connection["handle"]},
+            {"state": "released", "handle": {"wrong": "registration"}},
+        ):
+            with (
+                patch.object(controller, "call", side_effect=AwError("sdk_control_not_ready")),
+                patch.object(instance, "_registration", return_value=snapshot),
+                self.assertRaisesRegex(AwError, "^sdk_control_not_ready$"),
+            ):
+                await controller.poll()
+            self.assertIs(instance.connection, connection)
+            self.assertTrue(self.task._active_scope())
+
+    async def test_pending_detach_precedes_recovery_of_released_registration(self) -> None:
+        await self.task.close()
+        instance = self.instance
+        # Drive each poll explicitly so the detach arrives between two polls.
+        with patch.object(Controller, "loop", return_value=None):
+            instance.listen(automatic=True)
+        controller = instance.controller
+        await controller.cycle()
+        await instance._release_registration(instance.connection.copy())
+        await controller.call({
+            "action": "request",
+            "application_id": instance.application_id,
+            "request_id": "detach",
+            "intent": "detach",
+            "timeout_ms": 3000,
+        })
+        await controller.cycle()
+        await controller.cycle()
+        self.assertFalse(controller.enabled)
+        self.assertEqual(instance.state, "detached")
+        self.assertIsNone(instance.connection)
+
     async def test_failed_event_drain_fences_only_its_task(self) -> None:
         sibling = await self.instance.task()
         original = ValueError("native failure")
@@ -395,6 +488,73 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([ref() for ref in refs if ref() is not None], [])
         self.assertIsNone(self.task.connection_error.__traceback__)
         await self.task.close()
+
+
+    async def test_service_rejected_input_fails_only_its_own_callback(self) -> None:
+        import os
+
+        sibling = await self.instance.task()
+        hook = self.task.routes["hooks"][0]
+        base = {**test_client.FIXTURE["native_before"], "cwd": os.getcwd()}
+        code, _, _ = await self.task.invoke_native(hook, base)
+        self.assertEqual(code, 0)
+        attempts = []
+
+        def recording(endpoint, identity, operation, timeout_ms):
+            attempts.append(operation.get("close"))
+            return rpc(endpoint, identity, operation, timeout_ms)
+
+        # Out-of-range integers, and a lone surrogate such as os.listdir()
+        # yields for a non-UTF-8 file name.
+        for probe in (1 << 64, -(1 << 63) - 1, 10**400, "caf\udce9.txt"):
+            attempts.clear()
+            with patch("aw_sdk.client.rpc", recording), self.assertRaises(AwError) as raised:
+                await self.task.invoke_native(hook, {**base, "probe": probe})
+            self.assertEqual(raised.exception.code, "sdk_input_invalid")
+            self.assertFalse(raised.exception.unavailable)
+            # The Service answered both the callback and its abort close_event.
+            self.assertEqual(attempts, [False, True])
+        self.assertEqual(self.instance.state, "ready")
+        self.assertIsNone(self.task.connection_error)
+        self.assertIsNone(sibling.connection_error)
+        self.assertTrue(self.task._active_scope())
+        for _ in range(2):
+            code, _, _ = await self.task.invoke_native(hook, base)
+            self.assertEqual(code, 0)
+        code, _, _ = await sibling.invoke_native(hook, base)
+        self.assertEqual(code, 0)
+        await asyncio.gather(self.task.close(), sibling.close())
+
+    async def test_real_connection_drop_on_callback_still_retires_the_registration(self) -> None:
+        import os
+        from pathlib import Path
+
+        hook = self.task.routes["hooks"][0]
+        base = {**test_client.FIXTURE["native_before"], "cwd": os.getcwd()}
+
+        async def drop(reader, writer) -> None:
+            writer.close()
+
+        # A peer that accepts and closes without replying, standing in at the Service endpoint.
+        endpoint = self.fixture.endpoint
+        os.rename(endpoint, f"{endpoint}.real")
+        try:
+            stub = await asyncio.start_unix_server(drop, endpoint)
+            Path(endpoint).chmod(0o600)
+            with self.assertRaises(AwError) as raised:
+                await self.task.invoke_native(hook, base)
+            stub.close()
+            await stub.wait_closed()
+        finally:
+            if os.path.exists(endpoint):
+                os.unlink(endpoint)
+            os.rename(f"{endpoint}.real", endpoint)
+        self.assertTrue(raised.exception.unavailable)
+        self.assertEqual(self.instance.state, "unavailable")
+        self.assertTrue(self.task.connection_error.unavailable)
+        with self.assertRaises(AwError) as fenced:
+            await self.task.call({"method": "status"})
+        self.assertTrue(fenced.exception.unavailable)
 
 
 class CleanupUnitTests(unittest.IsolatedAsyncioTestCase):

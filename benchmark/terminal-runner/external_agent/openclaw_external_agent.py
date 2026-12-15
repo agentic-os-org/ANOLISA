@@ -89,8 +89,8 @@ import logging
 import os
 import re
 import select
-import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from functools import partial
@@ -158,6 +158,11 @@ def _find_unquoted_heredoc(line: str) -> tuple[str, str, str] | None:
         if quote is None:
             return m.group(1), line[: m.start()], line[m.end():]
     return None
+
+
+def _dict_or_empty(value: Any) -> dict[str, Any]:
+    """Ignore malformed optional metadata without losing the rest of the reply."""
+    return value if isinstance(value, dict) else {}
 
 
 class OpenClawExternalAgent(BaseAgent):
@@ -316,7 +321,6 @@ class OpenClawExternalAgent(BaseAgent):
         agent_id = os.environ.get("OPENCLAW_AGENT_ID", "main")
 
         profile_config_dir = os.path.expanduser(f"~/.openclaw-{profile_name}")
-        profile_config_path = os.path.join(profile_config_dir, "openclaw.json")
 
         main_config_path = os.path.expanduser("~/.openclaw/openclaw.json")
         main_config: dict[str, Any] = {}
@@ -327,11 +331,18 @@ class OpenClawExternalAgent(BaseAgent):
         all_executions: list[dict[str, Any]] = []
         final_result: dict[str, Any] | None = None
 
-        # Clean up old profile for a fresh start (stale models.json can
-        # contain unreachable providers like codex -> chatgpt.com).
-        if os.path.exists(profile_config_dir):
-            shutil.rmtree(profile_config_dir)
-        os.makedirs(profile_config_dir)
+        # Two Harbor session IDs can normalize to the same profile name.
+        # Reserve a fresh directory without deleting another trial's state.
+        try:
+            os.makedirs(profile_config_dir, mode=0o700)
+        except FileExistsError:
+            profile_config_dir = tempfile.mkdtemp(
+                prefix=".openclaw-trial-", dir=os.path.dirname(profile_config_dir)
+            )
+            profile_name = os.path.basename(profile_config_dir).removeprefix(
+                ".openclaw-"
+            )
+        profile_config_path = os.path.join(profile_config_dir, "openclaw.json")
         profile_agents_dir = os.path.join(
             profile_config_dir, "agents", agent_id, "agent"
         )
@@ -351,7 +362,10 @@ class OpenClawExternalAgent(BaseAgent):
         # Stale entries from a previous run (e.g. ``custom/...``) would
         # cause ``Model override ... is not allowed for agent "main"``.
         if self.model_name:
-            defaults.setdefault("model", {})["primary"] = self.model_name
+            if isinstance(defaults.get("model"), str):
+                defaults["model"] = self.model_name
+            else:
+                defaults.setdefault("model", {})["primary"] = self.model_name
             allowed = defaults.setdefault("models", {})
             allowed[self.model_name] = allowed.get(self.model_name, {})
 
@@ -457,7 +471,7 @@ class OpenClawExternalAgent(BaseAgent):
             iteration += 1
 
             cmd = [
-                "openclaw", "--profile", self._profile_name,
+                "openclaw", "--profile", profile_name,
                 "agent", "--local", "--json",
                 "--agent", agent_id,
                 "--timeout", timeout,
@@ -486,7 +500,7 @@ class OpenClawExternalAgent(BaseAgent):
                 None, partial(self._sync_run_openclaw, cmd, self._extra_env)
             )
 
-            parsed = self._try_parse_json(stderr_text) or self._try_parse_json(stdout_text)
+            parsed = self._parse_openclaw_response(stdout_text, stderr_text)
             parsed_label = "dict" if isinstance(parsed, dict) else type(parsed).__name__
             self.logger.info(
                 "%s: iteration %d | returncode=%d | parsed=%s",
@@ -519,7 +533,7 @@ class OpenClawExternalAgent(BaseAgent):
                     returncode, stdout_text, stderr_text = await loop.run_in_executor(
                         None, partial(self._sync_run_openclaw, cmd, self._extra_env)
                     )
-                    parsed = self._try_parse_json(stderr_text) or self._try_parse_json(stdout_text)
+                    parsed = self._parse_openclaw_response(stdout_text, stderr_text)
 
             # Even an unsuccessful response can identify the trial transcript.
             if not oc_session_id and isinstance(parsed, dict):
@@ -670,7 +684,9 @@ class OpenClawExternalAgent(BaseAgent):
     ) -> dict[str, Any] | None:
         """Read OpenClaw session JSONL and extract per-round token usage."""
         sessions_dir = os.path.join(profile_dir, "agents", agent_id, "sessions")
-        jsonl_files = sorted(glob.glob(os.path.join(sessions_dir, "*.jsonl")))
+        jsonl_files = sorted(
+            glob.glob(os.path.join(glob.escape(sessions_dir), "*.jsonl"))
+        )
         if not jsonl_files:
             return None
 
@@ -1333,7 +1349,9 @@ class OpenClawExternalAgent(BaseAgent):
         commands: list[str] = []
 
         # Check payloads for toolCall entries.
-        payloads = parsed.get("payloads") or []
+        payloads = parsed.get("payloads")
+        if not isinstance(payloads, list):
+            payloads = []
         for item in payloads:
             if not isinstance(item, dict):
                 continue
@@ -1350,7 +1368,7 @@ class OpenClawExternalAgent(BaseAgent):
                             commands.append(args["command"])
 
         # Also check meta-level toolCalls.
-        meta = parsed.get("meta") or {}
+        meta = _dict_or_empty(parsed.get("meta"))
         for key in ("toolCalls", "tool_calls"):
             calls = meta.get(key, [])
             if isinstance(calls, list):
@@ -1372,31 +1390,64 @@ class OpenClawExternalAgent(BaseAgent):
         return [b.strip() for b in blocks if b.strip()]
 
     @staticmethod
-    def _try_parse_json(text: str) -> dict[str, Any] | None:
-        """Attempt to parse *text* as JSON, with ANSI-stripping and
-        substring fallback."""
+    def _is_agent_reply(data: dict[str, Any]) -> bool:
+        """Return whether *data* looks like an OpenClaw agent response envelope."""
+        return "payloads" in data or "meta" in data
+
+    @staticmethod
+    def _iter_json_dicts(text: str) -> list[dict[str, Any]]:
+        """Extract all top-level JSON objects from *text* after stripping ANSI codes."""
         cleaned = OpenClawExternalAgent._strip_ansi(text).strip()
         if not cleaned:
-            return None
+            return []
 
-        # Direct parse.
-        try:
-            parsed = json.loads(cleaned, strict=False)
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            pass
-
-        # Substring fallback: find outermost {...}.
-        start, end = cleaned.find("{"), cleaned.rfind("}")
-        if start != -1 and end > start:
+        results: list[dict[str, Any]] = []
+        decoder = json.JSONDecoder(strict=False)
+        pos = 0
+        while True:
+            brace = cleaned.find("{", pos)
+            if brace == -1:
+                break
             try:
-                parsed = json.loads(cleaned[start:end + 1], strict=False)
-                if isinstance(parsed, dict):
-                    return parsed
+                parsed, end = decoder.raw_decode(cleaned, brace)
             except json.JSONDecodeError:
-                pass
-        return None
+                pos = brace + 1
+                continue
+            if isinstance(parsed, dict):
+                results.append(parsed)
+            pos = max(end, brace + 1)
+        return results
+
+    @classmethod
+    def _parse_openclaw_response(
+        cls, stdout_text: str, stderr_text: str
+    ) -> dict[str, Any] | None:
+        """Select the OpenClaw agent reply across stdout and stderr.
+
+        Structured JSON log lines (e.g. ``{"level":"warn",...}``) on either
+        stream must not shadow a real agent envelope carrying ``payloads`` or
+        ``meta``.
+        """
+        candidates = [
+            *cls._iter_json_dicts(stdout_text),
+            *cls._iter_json_dicts(stderr_text),
+        ]
+        for candidate in candidates:
+            if cls._is_agent_reply(candidate):
+                return candidate
+        for candidate in candidates:
+            if candidate:
+                return candidate
+        return candidates[0] if candidates else None
+
+    @staticmethod
+    def _try_parse_json(text: str) -> dict[str, Any] | None:
+        """Attempt to parse *text* as JSON, preferring OpenClaw reply envelopes."""
+        candidates = OpenClawExternalAgent._iter_json_dicts(text)
+        for candidate in candidates:
+            if OpenClawExternalAgent._is_agent_reply(candidate):
+                return candidate
+        return candidates[0] if candidates else None
 
     @staticmethod
     def _extract_final_text(data: dict[str, Any]) -> str | None:
@@ -1404,7 +1455,7 @@ class OpenClawExternalAgent(BaseAgent):
         if not data:
             return None
 
-        meta = data.get("meta") or {}
+        meta = _dict_or_empty(data.get("meta"))
         for key in ("finalAssistantVisibleText", "finalAssistantRawText"):
             value = meta.get(key)
             if isinstance(value, str) and value.strip():
@@ -1450,9 +1501,9 @@ class OpenClawExternalAgent(BaseAgent):
 
         parsed = execution.get("parsed_json")
         if isinstance(parsed, dict):
-            meta = parsed.get("meta") or {}
-            agent_meta = meta.get("agentMeta") or {}
-            prompt_report = meta.get("systemPromptReport") or {}
+            meta = _dict_or_empty(parsed.get("meta"))
+            agent_meta = _dict_or_empty(meta.get("agentMeta"))
+            prompt_report = _dict_or_empty(meta.get("systemPromptReport"))
 
             metadata["openclaw"] = {
                 "provider": agent_meta.get("provider"),

@@ -339,14 +339,16 @@ The lifecycle SDK reads these environment defaults when constructing `TokenlessC
 | `html_extraction_enabled` | `TOKENLESS_HTML_EXTRACTION_ENABLED` | `True` |
 | `diff_compression_enabled` | `TOKENLESS_DIFF_COMPRESSION_ENABLED` | `True` |
 | `vcs_status_enabled` | `TOKENLESS_VCS_STATUS_ENABLED` | `True` |
+| `vcs_log_enabled` | `TOKENLESS_VCS_LOG_ENABLED` | `True` |
 | `mixed_content_enabled` | `TOKENLESS_MIXED_CONTENT_ENABLED` | `False` |
 | `browser_snapshot_enabled` | `TOKENLESS_BROWSER_SNAPSHOT_ENABLED` | `True` |
 | `rtk_rollout` *(since `0.9.8`)* | `~/.tokenless/config.json` / `TOKENLESS_RTK_ROLLOUT` | `RtkRolloutConfig()` (`search`/`build_test`: `posttool_native`; `vcs`/`lint`/`cloud_net`: `pretool_rtk`) |
 | `exclude_commands` *(since `0.9.8`)* | `~/.tokenless/config.json` / `TOKENLESS_EXCLUDE_COMMANDS` | `()` |
 
-Explicit constructor arguments override file and environment defaults. For Boolean environment
-variables, unset or empty values use the default; `1`, `true`, and `yes` enable the flag
-case-insensitively, and other values disable it. `rtk_rollout` (`RtkRolloutConfig` /
+Explicit constructor arguments override file and environment defaults. The SDK trims surrounding
+whitespace from Boolean environment variables. Unset or blank values use the default. The values
+`1`, `true`, and `yes` enable the flag regardless of case, and other nonblank values disable it.
+`rtk_rollout` (`RtkRolloutConfig` /
 `DomainRolloutMode`) and `exclude_commands` (command names or word prefixes excluded from both
 `pre_tool` RTK rewriting and `post_tool` command-output compression) require Tokenless `0.9.8`
 or later. `TokenlessSdk` forwards both to the `pre_tool` child process and

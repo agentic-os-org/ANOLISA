@@ -2,21 +2,19 @@
 
 [English](../../../en/aw/deployment/python-sdk.md)
 
-`anolisa-aw-sdk` 提供无框架耦合的 Python 3.11+ Linux 异步核心客户端，包含
-`Instance`、`Task`、`Admission`、`TaskScope`、部署 Descriptor 加载、协作式控制与
-语言级 Source Runtime（`aw_sdk.sources`）。框架专属集成作为独立可选 wheel 分发
-（`anolisa-aw-sdk-qwenpaw`、`anolisa-aw-sdk-claude`），不再物理捆绑在核心 wheel 中。
-应用保留原生启动、配置、权限和调度。AW／Provider 分别安装，Service 使用应用用户
-运行。当前 wheel 为源码构建候选，registry 发布沿 AW 发行流程。
+在 Linux（Python 3.11+）环境中，当应用自主管理启动、配置、权限和调度并需要共享 AW 策略与生命周期控制时，
+使用 `anolisa-aw-sdk`。核心 wheel 包含 `Instance`、`Task`、`Admission`、`TaskScope`、
+部署 Descriptor 加载、协作式控制与语言级 Source Runtime（`aw_sdk.sources`）。
+框架专属集成作为独立可选 wheel 分发（`anolisa-aw-sdk-qwenpaw` 与 `anolisa-aw-sdk-claude`）。
+AW 与 Provider 需单独安装，Service 以应用所属 Linux 用户运行。
 
-AW 应与语言包采用同一候选源码版本构建。未提供 `aw-sdk/v1` 的既有发行版会拒绝
-连接；协作式控制还要求 `aw-sdk-control/v1`。安装语言包不会升级 AW。
+> [!IMPORTANT]
+> 请使用与 Python wheel 相同的候选源码修订构建 AW。不包含 `aw-sdk/v1` 的旧版 AW 会拒绝连接；
+> 协作式控制还需要 `aw-sdk-control/v1`。安装这些 wheel 不会升级 AW。
 
-通用语言级 Source Runtime（`aw_sdk.sources`，含显式启用的 `replace_input`、
-`replace_result`、`withhold_result`、严格输出隔离与有界流缓冲）及无框架语义回调
-（`task.emit`）的完整包矩阵与规则见
-[通用应用接入](native-sdk.md#通用应用接入)。工具接收类实例时，参照其中的
-`snapshot_arg` 约定提供参数副本，使流迭代沿用已检查的输入。
+完整 8 包矩阵、`aw_sdk.sources` 显式改写选项（`replace_input`、`replace_result`、`withhold_result`）、
+严格输出隔离、有界流缓冲、`snapshot_arg` 及底层 `task.emit` 回调见
+[通用应用接入](native-sdk.md#通用应用接入)。
 
 | 包名 | 角色 | 主要导入 | Descriptor Profile |
 | --- | --- | --- | --- |
@@ -26,8 +24,10 @@ AW 应与语言包采用同一候选源码版本构建。未提供 `aw-sdk/v1` �
 
 ## 自研 Python Agent 零适配接入（`aw_sdk.sources`）
 
-仅安装核心包 `anolisa-aw-sdk`，在 `aw.yaml` 中配置 `adapter: sdk` 目标 `app`，
-启动 `aw service serve --config /absolute/aw.yaml` 并将私有 socket 设为 `AW_SOCKET`：
+1. 仅安装核心包 `anolisa-aw-sdk`。
+2. 在 `aw.yaml` 中配置 `adapter: sdk` 目标 `app`。
+3. 运行 `aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state`（与 `aw.yaml` 中的私有状态目录一致），将输出的语义 socket（`io.sock`）导出为 `AW_SOCKET`。
+4. 插桩 Agent 的输入与工具方法：
 
 ```python
 import asyncio
@@ -65,32 +65,34 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-使用可选包 `anolisa-aw-sdk-claude`（`ResidentClaude.from_config` 搭配
-`--profile claude-resident-hooks` 与 `aw connect --sdk-pid`）接入常驻 Claude Worker 时，
-见 [Claude SDK 指南](../agents/claude-sdk.md)。
+如需通过 `anolisa-aw-sdk-claude`（`ResidentClaude.from_config`、`--profile claude-resident-hooks`
+与 `aw connect --sdk-pid`）接入常驻 Claude Worker，见 [Claude SDK 指南](../agents/claude-sdk.md)。
 
 ## 安装与接入
 
-在应用环境安装核心 wheel，并按需仅安装实际使用的可选框架适配 wheel：
+1. 在应用环境安装核心 wheel，并按需安装所用的可选框架适配 wheel：
 
 ```bash
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.2.4-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.3.0-py3-none-any.whl
 # 可选框架适配包（按需安装）：
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.2.4-py3-none-any.whl
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.2.4-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.3.0-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.3.0-py3-none-any.whl
 ```
 
-顶层 `aw_sdk` 导入不加载任何 Agent 框架，核心 wheel 也不包含框架私有适配源码。`Instance` 接受绝对 `endpoint`、配置中的
-`target`、原生 `capabilities`、显式 `availability` 和 `install(routes)` 回调；
-还可传入 `cwd`、`environment`、`config`、`timeout_ms`、`reconnect_ms`。
-上下文默认采用应用目录和环境，目录应与原生 Agent 一致。wheel 不包含二进制或策略引擎。
+顶层 `aw_sdk` 导入不加载任何 Agent 框架，核心 wheel 也不含二进制、策略引擎或框架私有适配源码。
+直接集成时，构造 `Instance` 传入绝对 `endpoint`、`target`、原生 `capabilities`、显式 `availability`
+和 `install(routes)` 回调（可选：`cwd`、`environment`、`config`、`timeout_ms`、`reconnect_ms`），
+确保 `cwd` 与原生 Agent 工作目录一致。
 
-QwenPaw 接入时，在安装 `anolisa-aw-sdk` 的同时安装 `anolisa-aw-sdk-qwenpaw`，将安装后的
-`share/anolisa-aw-sdk-qwenpaw/examples/qwenpaw/` 示例复制到
-新的原生插件目录，启用 `plugins.aw-sdk`，并将 `AW_CONFIG` 设置为部署配置的绝对路径。
-兼容子路径 `aw_sdk.qwenpaw` 会在已安装该可选包时转发至 `aw_sdk_qwenpaw`，未安装时提示安装指引。
-沿用 `qwenpaw app`、原模型、权限和其他插件。初始化复用 AW 权威离线解析器，
-不启动 AW 或 sec-core。
+### QwenPaw 插件配置步骤
+
+1. 同时安装 `anolisa-aw-sdk` 与 `anolisa-aw-sdk-qwenpaw`（兼容路径 `aw_sdk.qwenpaw` 会在安装后自动转发至
+   `aw_sdk_qwenpaw`）。
+2. 将 `share/anolisa-aw-sdk-qwenpaw/examples/qwenpaw/` 复制到新的原生插件目录，启用 `plugins.aw-sdk`，
+   并将 `AW_CONFIG` 设为 `aw.yaml` 的绝对路径。保留 `qwenpaw app`、原模型、权限与其他插件；每个 App 只保留一种 AW 接线。
+3. 在 `aw.yaml` 中为 `daemon.endpoint` 或 `daemon.state_dir` 指定明确的私有绝对路径；多个 `qwenpaw` 目标时显式传入 `target`。
+4. 选择离线 CLI 解析或部署阶段编译的 [Descriptor](native-sdk.md#部署-descriptor)
+   （`--profile qwenpaw-installed-native-hooks`）加载插件。两条路径都不会启动 AW 或 `sec-core`：
 
 ```python
 from aw_sdk_qwenpaw import QwenPawPlugin
@@ -98,22 +100,17 @@ from aw_sdk_qwenpaw import QwenPawPlugin
 plugin = QwenPawPlugin.from_config("/absolute/aw.yaml")
 ```
 
-可将配置解析移至部署阶段：使用 `qwenpaw-installed-native-hooks` Profile 生成
-[Descriptor](native-sdk.md#部署-descriptor)，再传入其绝对路径：
-
 ```python
 plugin = QwenPawPlugin.from_config(
     "/absolute/aw.yaml", descriptor_file="/absolute/aw-qwenpaw.json"
 )
 ```
 
-此路径校验配置的准确字节，不调用 `aw`；Descriptor 错误会在注册原生 middleware 前
-使初始化失败。
+   Descriptor 路径直接核验配置原始字节而不调用 `aw`，任何 Descriptor 错误都会在注册原生中间件前失败。
 
-QwenPaw 专用入口同时尝试安装 Adapter 的插件隔离路径加速，仅适用于已验证的
-QwenPaw `2.1.1b3`。安装不启动服务，保留原生隔离与清理；其他版本或接点不可用时
-跳过加速。通过插件导入时，从安装后的加载过程开始生效，已经加载的插件保留此前耗时。
-业务有早期 Python 启动入口时，可在 QwenPaw 加载插件前调用，让后续全部插件受益：
+5. 已验证 QwenPaw `2.1.1b3` 的可选启动加速：导入插件时会自动为后续插件启用隔离路径加速且不启动服务。
+   若希望在进程启动早期覆盖全部插件加载，在 QwenPaw 加载插件前调用 `prepare_runtime()`（可重复调用，
+   持续至进程退出，返回布尔值表示是否生效）：
 
 ```python
 from aw_sdk_qwenpaw import prepare_runtime
@@ -121,48 +118,50 @@ from aw_sdk_qwenpaw import prepare_runtime
 accelerated = prepare_runtime()  # Before QwenPaw starts loading plugins.
 ```
 
-返回值表示加速是否已安装。重复调用安全，补丁持续到进程退出。这项 Adapter 可选优化
-不改变 SDK 能力准入及后续 PID 协作 attach；`aw run` 复用同一实现。关闭 AW 插件并移除
-显式初始化调用后，重启 App 即恢复原生解析。
+   关闭 AW 插件、移除显式调用并重启 App 即可恢复原生解析。
 
-只有一个 `qwenpaw` 目标时自动选择，多个目标时传入 `target`。
-`daemon.endpoint` 或 `daemon.state_dir` 采用明确的私有路径。
-配置 `session.start` 观察步骤后，每个 `agent.state.session_id` 的首次原生 `on_reply` 会在模型派发前打开 Scope 并报告开始，无工具回复同样适用。启用 `input.submit` 时，每个 reply 在模型派发前等待 Ready 和 Scope；
-仅配置 `tool.before`／`tool.after` 时，模型调用可与部署准备重叠，首次工具进入前等待
-Ready 并固定 Scope。内部准入门不执行未配置的 before 策略；工具策略下的纯文本回复不建远端 Scope。
+6. HTTP 就绪且部署侧准备好 `sec-core` 后，按 PID 挂接：
 
-HTTP 就绪后，部署方准备 sec-core，再执行
-`aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID`。
-此协作式选择需要已安装插件。配置式 resident 路径采用 required 可用性，默认等待
-5000 ms，支持工具前阻断与工具后替换／扣留；原生生成器、后台任务和最终结果交付
-沿用 resident 保障。每个 App 使用一种 AW 接线。
-初始未安装输入接点时，增加 `input.submit` 需要排空并重启，再重新 attach；已发起的模型
-请求无法补做输入检查。普通策略更新继续沿用空闲更新门。
+```bash
+aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID
+```
 
-需要显式管理公开 middleware 时，`QwenPawPlugin(instance)` 保留既有 Instance API、
-可选可用性和每个 reply 的 Task 归属，`ready` 对登记和 Scope 确认实际安装的路由。
-需要保护输出时使用 `QwenPawPlugin.from_config`。直接安装的公开中间件无法覆盖所有
-原生交付通道，因此拒绝结果替换路由。显式选择 `native_fallback` 且未配置输出保护时，
-脱离状态可直接交付原生内容。
+7. 确认 `aw connect` 返回 `completed`。
 
-配置式插件仅在首次挂接时限时等待。超时或失联后，没有可信策略的新请求会局部拒绝工具，
-没有输入检查时仍可生成文本。已经取得策略的请求可继续使用未命中工具，未核验的受保护结果
-保持隐藏。后台控制器恢复连接后，新请求自动恢复检查。
+### QwenPaw 插件运行行为
+
+- **事件边界**：
+  - 启用 `session.start` 时，每个 `agent.state.session_id` 的首次原生 `on_reply` 在模型派发前打开 Scope 并上报开始（含纯文本回复）。
+  - 启用 `input.submit` 时，每次回复在模型派发前等待 Ready 与 Scope；从无输入检查切换为启用 `input.submit` 需先排空并重启 App 再重挂。
+  - 仅配置 `tool.before`／`tool.after` 时，模型调用可与部署准备并行，首次工具调用前等待 Ready 并固定 Scope；无工具回复不建远端 Scope。
+- **配置式插件与直接中间件的区别**：`QwenPawPlugin.from_config` 固定 `required` 可用性（默认 5000 ms 等待），
+  支持工具前阻断与工具后替换／扣留。超时或失联后，无策略的新请求若无输入门禁仍可生成文本，但工具调用在本地拒绝；
+  已获策略的请求可继续执行未命中工具并隐藏未核验的受保护结果；后台控制器恢复连接后新请求自动恢复。
+  直接 `QwenPawPlugin(instance)` 支持 `native_fallback` 与单回复 Task，但因公开中间件无法覆盖全部原生交付通道而拒绝结果替换路由。
 
 ### 发布原生工具线程归属
 
-启用 [sec-core 会话注册表](../providers/sec-core.md#绑定-linux-工具会话)，让受信任的 Linux 应用在宿主 PID 命名空间运行。随包 QwenPaw 示例在构造插件时读取以下变量。
+先启用 [sec-core 会话注册表](../providers/sec-core.md#绑定-linux-工具会话)，并让受信任的 Linux 应用运行在宿主 PID 命名空间。
+
+> [!IMPORTANT]
+> - `AW_TID_CARRIER_MAP` 须指向已清零、可写的 `BPF_F_MMAPABLE` 数组（1024 项，4 字节键，16 字节值）；
+>   用户态联调可设为 `file:/run/aw-agent/threads.bin`（新建的应用用户所有、权限 `0600` 的 16384 字节全零文件）。
+>   内核强制执行要求 BPF 消费者加载会话策略并支持 fork 继承。
+> - `TidCarrier` 依赖 Linux `libatomic.so.1` 提供的无锁 64 位原子操作。
+> - 关闭载体或插件前，必须等待所有请求、子 Task、线程池任务完成，并用 `aclose()` 显式关闭未耗尽的异步工具流。
+>   生产者崩溃后，须先排空继承归属的任务并更换共享表，再启动新生产者。
+
+1. 在构造随包 QwenPaw 插件前导出以下环境变量（自动启用 `EPERM` 到 `AwError("tid_carrier_policy_denied")` 的转换）：
 
 ```bash
 export AW_TID_CARRIER_MAP=/sys/fs/bpf/aw/tid_sessions
 export AW_TID_SESSION_REGISTRY=/run/aw-agent/sessions.json
 ```
 
-固定路径应指向已清零、可写的 `BPF_F_MMAPABLE` 数组，包含 1024 项，键长 4 字节、值长 16 字节。用户态联调可将 `AW_TID_CARRIER_MAP` 设为 `file:/run/aw-agent/threads.bin`，准备一个由应用用户所有、权限为 `0600` 的 16384 字节全零文件。两个用户态映射可直接观察同一张表。内核强制执行需要 BPF 消费者加载会话策略并支持 fork 继承。
+   也可直接向 `QwenPawPlugin(instance)`、`QwenPawPlugin.from_config(...)` 或 `AfterOnlyPlugin(...)`
+   传入 `tid_carrier=carrier`。仅工具后部署需要外部生命周期管理方在首个工具调用前发布会话。
 
-也可向 `QwenPawPlugin(instance)`、`QwenPawPlugin.from_config(...)` 或 `AfterOnlyPlugin(...)` 传入 `tid_carrier=carrier`。仅安装 after 钩子时，由外部生命周期管理方在首个工具调用前发布会话。负责生命周期的插件在当前 SDK 注册期间为同一会话的并发回复共享一次启动确认。每次工具分发均核对活跃记录中的生命周期 Scope 实例 ID、绑定 epoch、目标及工作目录。插件逐步记录启动回调的确认结果。若某一步骤的回复丢失，插件检查该步骤是否为当前 Scope 和绑定 epoch 创建了待确认或活跃记录。凭此记录，同一注册的后续回复可以重试绑定。缺少凭据时，会话以 `tid_carrier_session_step_uncertain` 拒绝执行。验证成功后，并发回复共同等待同一次 Scope 释放；取消其中一个回复仍保留绑定凭据和释放任务。新注册不能接管旧绑定。
-
-直接使用 SDK 时可借用可写文件描述符。
+2. 直接使用 Python SDK 借用可写文件描述符：
 
 ```python
 from aw_sdk.tid_carrier import SessionSlotResolver, TidCarrier
@@ -177,109 +176,117 @@ finally:
     carrier.close()  # 等待所有工具流和已提交任务结束后关闭。
 ```
 
-线程归属表依赖 Linux `libatomic.so.1` 提供无锁 64 位原子操作。QwenPaw 在工具分发前解析活跃槽号，包装实际执行的工具函数或经核验的 MCP Driver 执行叶子方法（含实例重写的方法和后续添加的装饰器），原生治理与 Driver 审批流程保持 Harness 身份。工具可返回等待后生成的同步或异步生成器。同步调用、协程恢复、生成器迭代及清理完成时都会恢复先前状态，框架在让出执行权后看到的线程状态为零。每个异步流在同一 asyncio Task 上恢复执行并最终清理，流内的超时可以跨越 `yield` 生效。关闭 Toolkit 对外返回的迭代器，或退出工具调用、回复时，插件在原槽号下关闭仍未耗尽的内部工具流。异步流清理共用 60 秒的事件循环期限。若清理仍在等待，调用方收到 `tid_carrier_cleanup_timeout`，后续工具分发返回 `tid_carrier_cleanup_fenced`。清理结束前，载体保留映射和线程槽位。等待清理完成后关闭载体，再重启工作进程。此期限要求事件循环能够继续调度。活跃线程槽位冲突时也会拒绝执行。`translate_eperm=True` 将工具抛出的 `EPERM` 转为 `AwError("tid_carrier_policy_denied")`，使用环境变量的插件默认启用该转换。
+#### 线程归属保障与错误码
 
-执行中的工具创建 asyncio 子 Task 时，`install_executor()` 会记录当前会话槽号。子 Task 每次恢复执行时按单步绑定该槽号，即使多个任务共享显式 `contextvars.Context` 也不会跨挂起点泄漏 AW 上下文变量。工具或其子 Task 通过 `asyncio.to_thread` 或 `run_in_executor` 提交到默认或显式线程池的任务也继承该槽号。Harness 创建的 Task 保持 Harness 身份。独立调度的回调（包括 C 扩展回调）需要单独的执行边界。如果应用替换了事件循环上的任一钩子，下次安装会返回 `tid_carrier_executor_in_use`。fork 子进程通过内核任务继承获得归属。Python 映射使用 `MADV_DONTFORK`，子进程调用会被拒绝。共享表要求进程内的生产者可信。插件关闭前应等待请求、子 Task 和线程池任务结束。在事件循环清理异步生成器前，使用 `aclose()` 显式关闭尚未耗尽的工具流。生产者异常退出后，需要等待继承归属的任务结束，再更换共享表并启动新生产者。
+- **会话绑定凭据**：负责生命周期的插件会在当前 SDK 注册下让同一会话的并发回复共享一次启动确认，
+  每次派发核对活跃记录中的 Scope 实例 ID、绑定 epoch、目标与工作目录。回调结果不确定时，插件检查该步骤是否为
+  当前 Scope 与绑定 epoch 留下待确认或活跃记录，有凭据则允许同注册后续回复重试，无凭据则以
+  `tid_carrier_session_step_uncertain` 围栏拒绝。验证后并发回复共用同一次 Scope 释放；取消某个等待方不会破坏凭据与释放；
+  新注册不能接管旧绑定。
+- **执行包装与异步流**：QwenPaw 包装实际注册的工具函数或经核验的 MCP Driver 执行叶子方法（含实例重写与后续装饰器），
+  原生治理和 Driver 审批保持 Harness 身份。每次同步调用、协程恢复、生成器拉取和清理返回时都会恢复先前线程状态，
+  框架让出期间看到的槽位为零。每个异步流固定在同一 asyncio Task 上恢复和清理。离开工具／回复或关闭公开 Toolkit 迭代器时，
+  插件在原槽位下以 60 秒事件循环期限关闭剩余内部流；超时后调用方收到 `tid_carrier_cleanup_timeout`，
+  后续派发报 `tid_carrier_cleanup_fenced`，载体在清理完成前持续占用映射和线程槽位。活跃 TID 冲突同样阻止工具进入。
+- **子任务、线程池与 fork**：`install_executor()` 为工具创建的 asyncio 子 Task 传递槽位
+  （在共享 `contextvars.Context` 上不跨挂起点泄漏 AW 上下文变量），同时覆盖 `asyncio.to_thread` 与
+  `run_in_executor` 线程池任务；Harness 创建的 Task 保持 Harness 身份。独立调度的回调（含 C 扩展回调）需单独建立边界。
+  若应用替换了事件循环钩子，安装会抛出 `tid_carrier_executor_in_use`。fork 子进程通过内核任务继承获得归属；
+  Python 使用 `MADV_DONTFORK` 映射并拒绝子进程侧访问。
 
 ## 异步生命周期与可用性
 
-`await instance.connect()` 执行一次连接尝试；`instance.start()` 启动单一后台重连流程。
-`state`、`last_error` 暴露就绪状态和明确错误。`await instance.stop()` 停止重连；
-`await instance.close()` 释放任务和登记，原生 App 与共享 Service 继续按各自归属管理。
-直接集成可用 `await instance.task()` 创建任务，通过
-`await task.invoke_native(hook, payload)` 调用原生路由，在 `finally` 或 `async with`
-中关闭任务。结果为 `(code, stdout_bytes, stderr_bytes)`。
+| 调用 | 作用 |
+| --- | --- |
+| `await instance.connect()` | 执行一次连接尝试。 |
+| `instance.start()` | 启动单一后台重连循环（通过 `state`、`last_error` 查看状态）。 |
+| `await instance.stop()` | 停止后台重连。 |
+| `await instance.close()` | 释放持有的任务与登记，不影响原生 App 与共享 Service。 |
+| `await instance.task()` / `await task.invoke_native(hook, payload)` | 打开 Task 并调用原生路由，返回 `(code, stdout_bytes, stderr_bytes)`；务必在 `finally` 或 `async with` 中关闭。 |
 
-显式模式及策略约束与 [TypeScript SDK](native-sdk.md#可用性与任务归属)一致。
-`native_fallback` 要求注册目标适用的全部已启用事件设置 `required: false`。传输缺席／丢失经首次
-有界检测后使当前任务固定回退，后续回调立即返回中性结果；恢复仅影响新任务。
-生命周期 RPC 默认超时 1000 ms；回调 RPC 至少容纳事件预算加 1000 ms 传输余量，
-Service 保留同一事件截止时间。
-结果未知的回调和原生工具均不重放。
-
-`asyncio.CancelledError` 保留取消语义。配置／协议错误、Provider 失败和明确拒绝均不转为
-传输回退。before 拒绝阻止工具进入，post 处理错误沿原生任务传播。
-当前公开 middleware 尚未提供 resident Coordinator 的严格流式结果扣留、托管 MCP／凭据
-接点。其他 middleware 在 AW 之后改写参数的场景尚不具备最终输入保护保证。
-
-`required` 模式传输失联后退休连接，已有任务保持失败；后台重连继续，仅新任务使用恢复后的登记。
-Service 仍可达时，回调取消或失败先等待事件清理，再传播原异常。原生步骤之间提前结束时，调用
-`await task.close_event(hook, original_payload)`，随后可在同一 Task 内执行其他事件。
-原生生成器清理完成后再关闭 Task。
-
-使用 required 可用性及调用账本的原生 Source，在激活后可调用
-`await task.watch_scope(probe=..., on_failure=...)`。SDK 在模型和工具等待期间续租，
-向 owner 锁存桥接失败，并在原生排空后关闭 Task 时停止、汇合监视任务。
-配置式 QwenPaw 插件复用这项公共 Task 能力。
+- **可用性与超时**：模式与策略约束同 [TypeScript SDK](native-sdk.md#可用性与任务归属)。
+  `native_fallback` 要求目标下所有已启用事件设 `required: false`，传输丢失经首次有界检测后固定当前任务回退，
+  恢复仅作用于新任务。`required` 传输失联退休当前连接并使已有任务失败，后台重连供新任务使用。
+  生命周期 RPC 默认 1000 ms；回调 RPC 至少覆盖事件预算加 1000 ms 传输余量。AW 不重放结果未知的回调或工具。
+- **错误、取消与清理**：`asyncio.CancelledError` 保留取消语义。配置、协议、Provider 错误与明确拒绝不会降级为传输回退。
+  before 拒绝阻止工具进入；post 处理错误沿原生任务传播（公开中间件不含 resident Coordinator 流式结果扣留或托管
+  MCP／凭据接点，AW 之后改写参数的中间件不在最终输入保障内）。Service 可达时，失败或取消的回调会先排空事件再传播异常；
+  在有序步骤间提前停止时，调用 `await task.close_event(hook, original_payload)`。等待原生生成器排空后再关闭 Task。
+- **Scope 续租监视**：使用 `required` 可用性与调用账本的原生 Source 可在激活后调用
+  `await task.watch_scope(probe=..., on_failure=...)`，在等待期间自动续租、锁存桥接故障并在 Task 关闭时停止汇合。
+  配置式 QwenPaw 插件已复用该能力。
 
 ## 协作式控制
 
-原生回调安装后调用 `instance.listen(automatic=False)`，发布初始未接入的应用；
-`automatic=True` 同时启用自动接入与 CLI 控制。QwenPaw 插件默认等待显式 attach。正常启动 `qwenpaw app` 后，选择发现列表中的 ID
-执行链接中的 attach 命令。`QwenPawPlugin(instance, automatic=True)` 在后台完成首次连接和后续重连。
-`application_id` 提供发现 ID。命令、请求期限、空闲脱离和重启规则沿用
-[协作式控制](native-sdk.md#协作式-attach-与-detach)。
-`await instance.stop()` 撤下监听，`await instance.close()` 释放应用持有的资源。
+1. 安装原生回调后调用 `instance.listen(automatic=False)` 发布初始未接入的监听
+   （传入 `automatic=True` 同时开启自动接入与 CLI 控制）。
+2. QwenPaw 插件默认显式挂接；传 `QwenPawPlugin(instance, automatic=True)` 开启后台连接与重连。
+   通过 `application_id` 获取发现 ID。
+3. 按 [协作式控制](native-sdk.md#协作式-attach-与-detach) 中的命令、期限与重启规则使用
+   `aw instance list`、`aw connect` 和 `aw disconnect`。
+4. 调用 `await instance.stop()` 撤下监听，`await instance.close()` 释放资源。
 
 ## 工具后的延迟接入
 
-实验性 `AfterOnlyPlugin` 保留原生 `qwenpaw app` 启动，启动阶段不等待 AW 或 sec-core。
-从已安装 `anolisa-aw-sdk-qwenpaw` wheel 的 `share/anolisa-aw-sdk-qwenpaw/examples/qwenpaw-after/` 复制到新的原生插件目录，
-启用 `plugins.aw-after`，将 `AW_SOCKET` 设置为 AW 配置选择的私有 socket。
-该应用使用这一种 AW 接线，替代可选的 `aw-sdk` 插件；原模型、权限和其他 Hook 沿用业务配置。
+当 `qwenpaw app` 需要独立于 AW 与 `sec-core` 启动且仅执行 `tool.after` 策略时，使用实验性 `AfterOnlyPlugin`。
 
-启用插件后执行原生命令。HTTP 就绪后，通过 sec-core 既有部署入口启动／预热后端，
-再从另一个终端使用应用的实际 PID 接入：
+> [!IMPORTANT]
+> 请单独启用 `plugins.aw-after`（替代 `plugins.aw-sdk`）。本插件仅接受 `tool.after` 策略，
+> 拒绝 `input.submit` 与已配置的 `tool.before` 检查。
+
+1. 从已安装的 `anolisa-aw-sdk-qwenpaw` wheel 复制 `share/anolisa-aw-sdk-qwenpaw/examples/qwenpaw-after/`
+   到新的原生插件目录，启用 `plugins.aw-after`。
+2. 将 `AW_SOCKET` 设为 AW 配置中的私有 socket，正常启动 `qwenpaw app`。
+3. HTTP 就绪后，通过部署入口启动或预热 `sec-core`，再从另一终端按应用 PID 挂接：
 
 ```bash
 aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID \
   --timeout-ms 10000
 ```
 
-配置 `daemon.startup: on_demand` 后，`--sdk-pid` 配合配置文件会按需启动或复用 AW，等待应用发布 SDK 接线，并按准确 PID／
-启动身份选择一个实例。同进程存在多个 SDK 实例时改用 `--sdk-instance` 精确选择。
-命令等待应用确认 Ready，不向任意进程注入，也不启动 Agent。传入 `--socket` 时仅连接
-已有服务。CLI 不启动 sec-core，后端生命周期继续由部署方管理。
+   配置 `daemon.startup: on_demand` 时，`--sdk-pid` 会按需启动或复用 AW、等待监听并按精确 PID／启动身份确认 Ready
+   （同进程多实例时改用 `--sdk-instance`）。传入 `--socket` 仅连接已有 Service。CLI 不启动 Agent 或 `sec-core`。
 
-prompt 可在 attach 前进入模型。预装入口在首次工具前等待准备完成，创建 Scope 并确认
-仅工具后策略快照，复用 resident 的调用账本、Coordinator 暂扣及审核后模型／事件交付。
-只接受 `tool.after` 策略；内部 `tool.before` 观察路由用于关联，不执行工具前业务扫描。
-`input.submit` 和已配置的工具前检查会被拒绝。无工具的文本回复无需等待 AW。
-Scope 固定同一策略修订，直到原生工作完成清理。
+4. 确认 `aw connect` 返回 `completed`。
 
-插件固定使用 `required` 可用性。`attach_timeout_ms` 默认 5000，范围 100–60000；
-过早到达的工具等待剩余准备，超时拒绝派发。扫描失败扣留未检查输出，HTTP 进程继续存活；
-未知清理状态沿 resident 的失败围栏处理。不回退该任务，也不重放工具。
-该插件的 `reconnect_ms` 默认 100，控制 SDK 发现轮询。可通过 `cwd` 指定实例工作目录；
-每轮任务传入原生 workspace 和不含任务凭据的 Hook 环境。
-直接 Python 接入也可使用 `instance.task(cwd=..., environment=...)`，上下文按任务复制。
+### 延迟接入行为与停用
 
-停止时先排空活动任务、detach 选定实例，再按部署生命周期停止 AW／sec-core。
-仅禁用 `plugins.aw-after` 并重启原生 App 即可移除本地接点，同时取消这层附加保护。
-既有 `aw run` 行为保持。原生验收使用 QwenPaw 2.2.2.post1／AgentScope 2.0.10、
-本地模型与替换 Provider 夹具；`after-only-sdk` 覆盖延迟接入、普通／替换结果、扫描失败、
-脱离时纯文本回复及未接入时的有界拒绝。该验收不构成启动或业务时延承诺；原生与插件启动
-差值、后端准备和首次工具剩余等待分别实测。
+- **惰性 Scope 准入**：提示词可在挂接前进入模型，纯文本回复可不等待 AW 完成。首次工具调用前在
+  `attach_timeout_ms`（默认 5000 ms，范围 100–60000）内等待 Ready，创建仅工具后策略快照的 Scope，
+  并复用 resident 调用账本、Coordinator 扣留与审核交付。内部 `tool.before` 观察仅用于关联，不执行工具前扫描。
+- **故障语义**：固定为 `required` 可用性。超时拒绝工具派发；扫描失败扣留未检查输出同时保持 HTTP 进程存活；
+  清理状态未知保持失败围栏。无任务回退，不重放工具。`reconnect_ms` 默认 100 ms 用于发现轮询。
+  每轮任务传递原生工作目录与清洁 Hook 环境；直接 Python 调用也可通过 `instance.task(cwd=..., environment=...)` 指定。
+- **停用与移除**：排空活动任务后断开实例，再按部署生命周期停止 AW 与 `sec-core`。禁用 `plugins.aw-after`
+  并重启 `qwenpaw app` 即可移除该边界（同时移除这层附加保护；`aw run` 不受影响）。
+- **验收基线**：基于 QwenPaw `2.2.2.post1` 与 AgentScope `2.0.10` 的 `after-only-sdk` 套件验收。
+  部署时请分别实测插件启动差值、后端准备与首次工具剩余等待。
 
 ## 已验证范围
 
-默认 gate 在仓库外构建、安装 wheel，检查顶层导入无框架依赖，并运行共享生命周期、传输与协作控制测试。真实 App 验收采用 QwenPaw 2.2.2.post1／AgentScope 2.0.10、控制模型、原生配置
-和 observer 插件，核对服务缺席／在线、失联、恢复、AW 明确拒绝、公共原生事件与 shell
-副作用恰好一次。其他版本按能力协商，验收结论对应实际测试版本。
+默认门禁在仓库外构建并安装 wheel，检查顶层无框架导入并运行共享生命周期、传输与协作控制测试。
+真实 App 验收基于 QwenPaw `2.2.2.post1` / AgentScope `2.0.10`、受控模型与原生观察插件，
+覆盖服务缺席与在线、失联、恢复、AW 明确拒绝、公开原生事件与恰好一次 shell 副作用。
+其他版本按能力协商，需针对实际版本单独验收。
 
-原生 Skill、输入／结果改写、后台 offload 与托管 MCP 组合仍需单独验收后进入业务采用。
-现有 required 入口及其更完整接点见 [QwenPaw 指南](../agents/qwenpaw.md)。
+原生 Skill、输入／结果改写、后台 offload 与托管 MCP 组合上线前需单独验收。完整受管入口见
+[QwenPaw 指南](../agents/qwenpaw.md)。
 
 ## Hermes Gateway 工作进程
 
-独占进程的 Hermes 0.23.1 Gateway 可以自行启动 API，再由 AW 按 PID 挂接。
-在工作进程的 venv 中安装同版本的 `anolisa-aw-sdk` wheel，将 `hermes` 目标的 argv
-设为 `[/opt/hermes-agent/hermes, chat, --cli]`，让 AW 服务与工作进程使用同一系统用户。
-冻结安装使用官方修订 `3b421578588243f920886e6fe79a6faa87ea026e` 的完整源码树，
-将 `uv sync --frozen --no-install-project` 生成的依赖 venv 放在源码目录之外。
-镜像可移除 Git，AW 通过文件内容、可执行位和权限核验源码身份。
+独占进程的 Hermes `0.23.1` Gateway 可自行启动 API，再由 AW 按 PID 挂接。
 
-部署时将插件安装到工作进程的 profile，并用控制端实际使用的配置生成 descriptor。
+前提条件：
+
+- 在工作进程 venv 中安装同版本 `anolisa-aw-sdk` wheel。
+- 将 `hermes` 目标 `argv` 设为 `[/opt/hermes-agent/hermes, chat, --cli]`，AW 与工作进程使用同一 Linux 用户。
+- 冻结部署保留官方修订 `3b421578588243f920886e6fe79a6faa87ea026e` 的完整源码树，将 `uv sync --frozen --no-install-project`
+  生成的依赖 venv 放在源码树外；镜像不含 Git 时 AW 仍核验源码内容、可执行位与权限。
+- 启动 Python 前，使用无字节码缓存的只读源码树并设 `PYTHONDONTWRITEBYTECODE=1`，或将
+  `PYTHONPYCACHEPREFIX` 指向工作进程用户所有的新建空目录（权限 `0700`）。
+- 关闭 Gateway 的 profile 多路复用。
+
+1. 在工作进程 profile 中安装一次原生插件，并用控制端实际使用的配置编译 Descriptor：
 
 ```bash
 umask 077
@@ -289,13 +296,14 @@ aw config descriptor --config /srv/hermes/aw.yaml --agent hermes \
   --profile hermes-installed-native-hooks > /srv/hermes/descriptor.json
 ```
 
-启动工作进程时设置 `HERMES_HOME=/srv/hermes/profile`，保留已启用的
-`aw-native-hooks`，将已校验的源码加入 Python 导入路径。启动 Python 前，使用没有字节码缓存的只读源码树并设置
-`PYTHONDONTWRITEBYTECODE=1`，或将 `PYTHONPYCACHEPREFIX` 指向新建的空目录，
-目录属主为运行工作进程的用户，权限为 `0700`。
-关闭 Gateway 的 profile 多路复用。在异步入口初始化 runner 和 session authority，
-安装监听器后再开放 API。示例中的 `shutdown_requested` 为应用的停机事件，关闭监听器前需等待活动轮次结束。
-每个工作进程只安装一次监听器，调用 `close()` 后需启动新的工作进程才能再次监听。
+2. 在 Hermes profile 中配置 `plugins.hook_callback_timeout`：
+   - 启用 `session.start` 时，在挂接前将 `plugins.hook_callback_timeout` 设为 `0`，使 Hermes `0.23.1`
+     在各自调用线程上执行回调，确保并发会话启动全部到达 AW。
+   - 仅工具配置且含 `tool.before` 时，将 `plugins.hook_callback_timeout` 设为至少覆盖 AW 事件预算加 5 秒清理时间，
+     或设为 `0`（不限时）。
+3. 以 `HERMES_HOME=/srv/hermes/profile`、启用 `aw-native-hooks` 并将已校验源码加入 `PYTHONPATH` 启动工作进程。
+   在异步入口中先安装监听器再启动 API，停机时先排空活动轮次再调用 `control.close()`
+   （每个进程只安装一次监听；`close()` 后需启动新进程才能再次监听）：
 
 ```python
 from aw_sdk.hermes import listen
@@ -311,17 +319,20 @@ finally:
     await control.close()
 ```
 
-控制端使用同一系统用户，选择实际运行 Gateway 事件循环的 Python 进程 PID。
+4. 在同一 Linux 用户下，按运行 Gateway 事件循环的 Python PID 执行挂接：
 
 ```bash
 aw connect --config /srv/hermes/aw.yaml --sdk-pid "$WORKER_PID" --timeout-ms 30000
 ```
 
-启用 `session.start` 时，先在 Hermes 配置中设置 `plugins.hook_callback_timeout: 0`，再挂接 SDK Worker。Hermes 0.23.1 会在各自的调用线程上执行回调，并发启动的会话都能到达 AW。
-SDK Worker 首次收到受保护会话的 `on_session_start` 时，在会话工作目录中打开本轮 AW Task 并调用观察步骤，无工具调用的轮次也可触发。Worker 在本次挂接期间记住该会话 ID，同一会话切换模型并重建提示词时只保留首次上报。纯工具策略由本轮首次工具调用打开 Task，无工具轮次不会打开 Task。订阅 `turn.stop` 后，轮次完成时可以打开 Task。订阅 `session.end` 后，即使首轮中断，最终关闭时也可在已记录的工作目录中执行观察步骤。
-首次挂接超时后，本轮拒绝派发工具，模型仍可回复。后续轮次在挂接恢复前直接拒绝工具，
-省去重复等待。释放失败只影响已结束的 Task。仅配置结果检查时，自动元数据观察保留原生参数改写。
-仅配置工具 Hook 且启用 `tool.before` 时，将 Hermes 的 `plugins.hook_callback_timeout`
-设为至少覆盖 AW 事件预算加 5 秒清理时间，或设为 0 表示不限时。此 profile 支持工具前的 `observe`、`block` 和工具后的
-`observe`、`replace_result`。配置 `on_error: withhold_result` 后，结果检查失败会向模型历史写入
-`AW result withheld`。已发生的工具副作用仍然保留。更新配置后需重新生成 descriptor。
+5. 确认 `aw connect` 返回 `completed`。
+
+### Hermes Gateway 事件行为
+
+- **生命周期事件**：每个会话 ID 首次受保护的 `on_session_start` 会在会话工作目录打开本轮 AW Task（含无工具轮次），
+  并在本次挂接期间记住该 ID（切换模型重建提示词时保留首次上报）。纯工具策略在首个工具调用时打开 Task，无工具轮次不打开。
+  订阅 `turn.stop` 可在轮次完成时打开 Task；订阅 `session.end` 即使首轮中断也可在已记录工作目录执行观察。
+- **工具 Hook 与故障**：本 Profile 支持工具前 `observe`/`block` 与工具后 `observe`/`replace_result`。
+  首次挂接超时会阻断该轮工具派发，后续未就绪轮次直接拒绝工具而不重复等待，模型仍可回复。
+  配置 `on_error: withhold_result` 时，结果检查失败向模型历史写入 `AW result withheld`（已发生的工具副作用保留）。
+  仅结果检查时的自动元数据观察保留原生参数改写。释放错误保留在已排空 Task 上。修改配置后必须重新生成 Descriptor。

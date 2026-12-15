@@ -84,7 +84,7 @@ fn configure(flags: &BTreeMap<String, String>, check_args: Vec<String>) -> Resul
                     .into(),
             )),
         };
-    aw_package::configure(&Settings {
+    let settings = Settings {
         prefix,
         config: required("--config")?,
         state: required("--state-dir")?,
@@ -92,7 +92,12 @@ fn configure(flags: &BTreeMap<String, String>, check_args: Vec<String>) -> Resul
         qoder: optional("--qoder"),
         node: optional("--node"),
         openclaw: optional("--openclaw"),
-    })?;
+    };
+    if flags.contains_key("--short") {
+        aw_package::configure_short(&settings)?;
+    } else {
+        aw_package::configure(&settings)?;
+    }
     Ok(Outcome::Configured {
         config: required("--config")?.into(),
         provider_template: flags

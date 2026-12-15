@@ -336,8 +336,10 @@ exclusive-create behavior and their destination parent's default ACL and group.
 
 Replacement requires readable/writable destination and metadata directories on
 the same filesystem, Linux procfs, and enough free space for the complete new
-content. Temporary files stay under `.anolisa/`, outside ordinary listings,
-searches, Git history and snapshots. File mode, POSIX access ACLs and `user.*`
+content. Temporary files staged under `.anolisa/` stay outside ordinary
+listings, searches, Git history and snapshots. See the mount-open sweep in
+[Configuration](#configuration) for cleanup after an interruption.
+File mode, POSIX access ACLs and `user.*`
 attributes must be preserved; failures abort before replacement. Owner and group
 are preserved when permitted; otherwise a warning records that writer ownership
 or the staging group is retained. Changed ownership can change owner/group-based
@@ -473,6 +475,19 @@ written by `mem_import`, so these rankings survive an AMA export/import round tr
 For example, `concepts: ["parser, writer", "rust"]` contains two concepts, and
 `files: ["src/a,b.rs"]` contains one file reference. Commas, quotes and backslashes
 inside each single-line JSON string remain part of that entry.
+
+`recent_memories`, `memory_auto_created` and `memory_sessions` sort entries
+by the time represented by `created_at`, newest first. Date-times without an
+offset are interpreted as UTC and can use `T` or a space between the date
+and time. A date without a time means midnight UTC. Entries without a usable
+timestamp come last.
+
+For tied entries, all three tools sort the original timestamp text in
+descending order. If the text also matches, `recent_memories` and
+`memory_auto_created` sort by source path in ascending order.
+`memory_sessions` sorts by session ID in ascending order, then by source
+path in ascending order. It applies `limit` after sorting. All three tools
+return the original `created_at` text.
 
 Import replaces ASCII control characters, including newlines, with spaces
 before storing frontmatter. Summary rankings reflect those normalized entries;
@@ -627,7 +642,8 @@ Every successful tool call appends a JSONL line to `<mount>/.anolisa/audit.log`;
 ### Config file
 
 Default location: `~/.anolisa/memory.toml`. The file is optional; Agent Memory
-uses built-in defaults when it is absent. All structs enable
+uses built-in defaults when it is absent. A file named with `--config` must
+exist: a missing explicit path fails at startup instead of using the defaults. All structs enable
 `serde(deny_unknown_fields)` — typos hard-fail at load, and so do
 out-of-range ranking parameters: `[memory.index].time_decay_lambda` must be
 a finite number ≥ 0 and `[memory.index].time_decay_alpha` a finite number
@@ -698,6 +714,16 @@ archives, archives without a sidecar, sidecars without an archive, and hidden
 staging directory contains a full copy of the mount tree, so reclaim is also
 what keeps that failure mode from consuming disk.
 
+The same sweep removes stranded regular `.memory-write-*.tmp` files directly
+under `.anolisa/`, even when `.anolisa/snapshots/` does not exist. A file is
+eligible once its modification time is at least `min_artifact_age_secs` old
+(24 hours by default). This also protects in-flight foreground writes. If a
+write stalls after its last modification for longer than the configured age,
+another process opening the same mount can remove its staging file. Publishing then
+fails and the previous file stays in place. Set `enabled = false` in
+`[memory.snapshot_reclaim]` to disable the mount-open sweep, including this
+temporary-file cleanup.
+
 The sweep also repairs a truncated or unparseable sidecar when its archive is
 structurally valid — a full gzip stream whose entries all pass the same
 pre-extraction checks `restore` applies (only regular files and directories;
@@ -763,7 +789,7 @@ Every config key has a matching `MEMORY_*` env var. Priority: **env > config.tom
 | `MEMORY_MAX_EPISODES` | max episodes per session | 10 |
 | `MEMORY_CONFLICT_DETECTION` | conflict detection | true |
 | `MEMORY_CONFLICT_THRESHOLD` | BM25 conflict threshold | -2.0 |
-| `MEMORY_SNAPSHOT_RECLAIM_ENABLED` | reclaim orphaned snapshot artefacts at mount open | true |
+| `MEMORY_SNAPSHOT_RECLAIM_ENABLED` | enable mount-open cleanup of snapshot artefacts and stranded atomic-write temporary files | true |
 | `MEMORY_SNAPSHOT_RECLAIM_MIN_AGE` | minimum artefact age (seconds) before removal; values below the 60 s floor are ignored with a warning (a TOML value below 60 fails startup instead) | 86400 |
 
 Data storage: `~/.anolisa/memory/<namespace>/`.

@@ -364,7 +364,21 @@ backup = sys.argv[2] if len(sys.argv) > 2 else ""
 api_key = os.environ["CLAUDE_SETTINGS_API_KEY"]
 
 
-def write_staged(target, mode, writer, final_mode=0o600):
+def publish_backup(staging, target):
+    # A second run can share the timestamp. Publish complete bytes without
+    # replacing another run's backup, even when both writers start together.
+    candidate = target
+    suffix = 0
+    while True:
+        try:
+            os.link(staging, candidate)
+            return candidate
+        except FileExistsError:
+            suffix += 1
+            candidate = f"{target}.{suffix}"
+
+
+def write_staged(target, mode, writer, final_mode=0o600, *, is_backup=False):
     target_dir = os.path.dirname(target) or "."
     fd = None
     staging = None
@@ -378,13 +392,23 @@ def write_staged(target, mode, writer, final_mode=0o600):
         with os.fdopen(fd, mode, **open_kwargs) as handle:
             fd = None
             writer(handle)
-        if final_mode != 0o600:
+            handle.flush()
+            if final_mode != 0o600 and hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(handle.fileno(), final_mode)
+                except OSError:
+                    pass
+            os.fsync(handle.fileno())
+        if final_mode != 0o600 and not hasattr(os, "fchmod"):
             try:
                 os.chmod(staging, final_mode)
             except OSError:
                 pass
+        if is_backup and not os.path.islink(target):
+            return publish_backup(staging, target)
         os.replace(staging, target)
         staging = None
+        return target
     finally:
         if fd is not None:
             try:
@@ -403,7 +427,7 @@ def merge():
     try:
         with open(path, "rb") as handle:
             raw_existing = handle.read()
-        document = json.loads(raw_existing.decode("utf-8"))
+        document = json.loads(raw_existing.decode("utf-8-sig"))
     except FileNotFoundError:
         document = {}
     except (OSError, ValueError) as error:
@@ -424,27 +448,35 @@ def merge():
     env["ANTHROPIC_SMALL_FAST_MODEL"] = "qwen3-coder-plus"
 
     # Same file, atomically: a half-written settings.json is a broken Claude Code
-    # on the next start. The token lives in this file, so keep the mode the user
-    # chose for it (0600 is common); a fresh file starts private (0600 from
-    # creation via mkstemp) instead of umask-default.
+    # on the next start. Preserve valid dotfile symlinks by staging beside the
+    # resolved target, while keeping dangling symlinks at `path` so os.replace
+    # replaces the broken link instead of creating its missing target. The token
+    # lives in this file, so keep the mode the user chose for it (0600 is
+    # common); a fresh file starts private (0600 from creation via mkstemp)
+    # instead of umask-default.
+    target = (
+        os.path.realpath(path)
+        if os.path.islink(path) and os.path.exists(path)
+        else path
+    )
     try:
-        keep_mode = stat.S_IMODE(os.stat(path).st_mode)
+        keep_mode = stat.S_IMODE(os.stat(target).st_mode)
     except FileNotFoundError:
         keep_mode = 0o600
     if backup and raw_existing is not None:
         # This backup is our artifact holding the rotated key in cleartext:
         # stage privately (0600 from creation) and swap atomically so it never
         # exposes a pre-chmod window or follows a pre-existing symlink.
-        write_staged(
-            backup, "wb", lambda handle: handle.write(raw_existing), final_mode=0o600
+        backup_path = write_staged(
+            backup, "wb", lambda handle: handle.write(raw_existing), is_backup=True
         )
-        print(f"Existing settings backed up to {backup}")
+        print(f"Existing settings backed up to {backup_path}")
 
     def dump_settings(handle):
         json.dump(document, handle, indent=2, ensure_ascii=False)
         handle.write("\n")
 
-    write_staged(path, "w", dump_settings, final_mode=keep_mode)
+    write_staged(target, "w", dump_settings, final_mode=keep_mode)
     print(f"merged the DashScope env block into {path}")
 
 

@@ -47,7 +47,7 @@ AW 框架包含 `crates/` 下的 10 个 crate。具体 Provider 在 `providers/`
 依赖列省略 `aw-` 前缀。`aw-package` 的测试还依赖 `aw-service`，`aw-provider` 的测试还依赖 `aw-config`，CLI 集成测试还使用
 `aw-contracts` 和 `reqwest`。底层库不依赖 `aw-cli`；`aw` 在进程内调用配置与本地扩展管理 API。
 独立 `aw-package` 可执行文件已删除，Rust crate 保留。`make -C src/aw build`
-构建 AW CLI；`make -C distribution aw-packages VERSION=0.2.4 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"` 通过
+构建 AW CLI；`make -C distribution aw-packages VERSION=0.3.0 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"` 通过
 `distribution/packaging/aw/` 下的普通脚本组装独立归档。
 扩展记录、文件校验和持久事务位于 `aw-package` 私有 `store` 模块；
 运行时文件读锁位于 `aw-exec`，不依赖包数据库访问。
@@ -128,6 +128,18 @@ Qoder SDK 或 QwenPaw Adapter 提供 `aw_skill`（请求名称、规范化目录
 解析错误。sec-core Provider 调用公开的只读 Ledger 检查并映射信任状态，目录授权
 和签名由后端管理员管理。Adapter 固定或刷新实际原生对象，拒绝校验期间的源文件
 变化。字段与范围见 [Skill 集成合同](../../../../../docs/developer-guide/zh/aw/providers/sec-core.md#加载前校验-skill)。
+
+### 短策略展开
+
+`aw-config` 解析用户持有的 `aw/v1alpha2` 能力文档和独立的
+`aw-deployment/v1alpha1` 绑定，再确定性地生成既有 `aw/v1alpha1` 执行 JSON。
+`aw-adapter` 拥有原生 Shell 选择器、Provider 输入映射和获准结果槽。
+`aw-cli` 在配置、启动、挂接和更新边界组合这些输入；Service、Core 和 Host
+继续消费同一份已校验快照，不增加逐框架分支，也不在工具调用热路径解析 YAML。
+
+用户原文摘要、Adapter 映射摘要和实际执行 revision 分别记录。绑定提供目标 argv、
+Provider 协议／程序和 backend 位置，不把这些内容加入用户策略。自定义 Hook
+继续使用 `aw/v1alpha1`；短配置编译器只处理已注册能力。
 
 ### 显式策略更新
 

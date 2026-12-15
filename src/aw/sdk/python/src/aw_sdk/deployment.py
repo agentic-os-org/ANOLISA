@@ -251,6 +251,7 @@ def load_descriptor(
         value = json.loads(encoded.decode("utf-8"), object_pairs_hook=object_fields)
         optional = {
             "observe_session_start",
+            "tool_policy",
             "allow_plaintext_http_hosts",
             "model_transport",
             "instrumentation_profiles",
@@ -293,6 +294,20 @@ def load_descriptor(
         ):
             raise ValueError()
         hints = claude_transport_hints(value, actual_profile)
+        if "tool_policy" in value:
+            policy = value["tool_policy"]
+            if (not isinstance(policy, dict) or any(
+                event not in {"tool.before", "tool.after"} or not isinstance(modes, dict)
+                or not modes or any(
+                    mode not in {"enforce", "best_effort"} or not isinstance(tools, list)
+                    or not tools or any(not isinstance(tool, str) or not tool for tool in tools)
+                    for mode, tools in modes.items()
+                ) for event, modes in policy.items()
+            )):
+                raise ValueError()
+            if value["availability"] == "native_fallback" and any("enforce" in modes for modes in policy.values()):
+                raise ValueError()
+            hints["tool_policy"] = policy
         if "instrumentation_profiles" in value:
             binding = value["instrumentation_profiles"]
             validate_instrumentation(binding, actual_profile)
@@ -300,7 +315,7 @@ def load_descriptor(
     except (ValueError, TypeError, RecursionError):
         raise AwError("sdk_descriptor_invalid") from None
     if actual_profile != profile or (
-        requires_service and value["availability"] != "required"
+        requires_service and "tool_policy" not in value and value["availability"] != "required"
     ):
         raise AwError("sdk_descriptor_profile_mismatch")
     if (

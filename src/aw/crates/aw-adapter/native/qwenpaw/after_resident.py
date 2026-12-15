@@ -6,6 +6,7 @@ import os
 from copy import deepcopy
 
 from aw_sdk import Admission, AwError
+from aw_sdk.admission import startup_tool_hooks
 from .aw_resident import ResidentMiddleware
 from .aw_private import public_execution
 from .aw_submission import SubmissionDenied
@@ -181,23 +182,27 @@ class DeferredResident(ResidentMiddleware):
         if self.private:
             return super().reserve(invocation, tool)
         call = invocation.call
-        mcp = getattr(tool, "is_mcp", False)
-        selected = mcp or any(
+        managed_mcp = False
+        if getattr(tool, "is_mcp", False):
+            from .aw_mcp import ManagedMcpTool
+            managed_mcp = isinstance(tool, ManagedMcpTool)
+        selected = managed_mcp or any(
             tool_event(self.config["hooks"], event, call.name) for event in ("tool.before", "tool.after")
         )
         occupied = sum(not active.skip_registration for active in self.active.values())
         if selected and occupied < self.scope.invocation_limit:
             return True
-        if mcp or self.checks_input(call) or self.withhold(call):
+        if (managed_mcp or self.checks_input(call)
+                or (getattr(self.scope.plugin, "tool_policy", None) is None and self.withhold(call))):
             return False
         if selected:
             logging.getLogger(__name__).warning("AW observation skipped at invocation capacity")
         invocation.skip_registration = True
+        invocation.local_only = True
         return True
 
     async def register(self, invocation, arguments, tool=None):
-        if invocation.skip_registration:
-            invocation.local_only = True
+        if invocation.local_only:
             return
         await super().register(invocation, arguments, tool)
 
@@ -235,15 +240,24 @@ class DeferredResident(ResidentMiddleware):
         await super().observe_turn_stop(value)
 
     async def on_acting(self, agent, input_kwargs, next_handler):
-        try:
-            await self.scope.ensure()
-        except Exception as error:
-            self.check()
-            self.scope.degrade("admission", error)
-            denied = unavailable_tool(input_kwargs["tool_call"].id)
-            yield final_chunk(denied)
-            yield denied
-            return
+        plugin = self.scope.plugin
+        policy = getattr(plugin, "tool_policy", None)
+        if (policy is not None and plugin.instance.availability == "native_fallback"
+                and plugin.instance.state != "ready" and self.scope.task is None and not self.private):
+            # Native dispatch still needs the resident invocation owner before attach.
+            self.config = {**self.root_config, "hooks": startup_tool_hooks(policy)}
+        else:
+            try:
+                await self.scope.ensure()
+            except Exception as error:
+                self.check()
+                self.scope.degrade("admission", error)
+                if self.private or policy is None:
+                    denied = unavailable_tool(input_kwargs["tool_call"].id)
+                    yield final_chunk(denied)
+                    yield denied
+                    return
+                self.config = {**self.root_config, "hooks": startup_tool_hooks(policy)}
         stream = super().on_acting(agent, input_kwargs, next_handler)
         try:
             async for item in stream:

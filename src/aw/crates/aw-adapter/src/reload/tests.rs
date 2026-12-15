@@ -11,6 +11,7 @@ fn steps(event: &str, replacement: bool) -> Vec<AdmittedStep> {
     ["observe", "user", "compress"]
         .into_iter()
         .map(|id| AdmittedStep {
+            assurance: None,
             post_permission: false,
             event: event.into(),
             step_id: id.into(),
@@ -70,13 +71,16 @@ fn native_plans_preserve_qoder_parallelism_and_qwenpaw_onion_order() {
             .collect::<Vec<_>>(),
         ["observe", "user", "compress"]
     );
-    assert!(plan(
+    let qoder = plan(
         &document("qoder"),
         "target",
         &steps("tool.after", true),
-        "tool.after"
+        "tool.after",
     )
-    .is_err());
+    .unwrap();
+    assert!(qoder.replacement);
+    assert_eq!(qoder.groups.len(), 3);
+    assert!(qoder.groups.iter().all(|group| group.len() == 1));
 }
 
 #[test]

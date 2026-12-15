@@ -1,0 +1,41 @@
+name: CI / SkillFS plugin compatibility
+
+on:
+  schedule:
+    - cron: '17 19 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    if: github.repository == 'agentic-os-org/ANOLISA' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.86.0'
+      - name: Build SkillFS
+        working-directory: src/skillfs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fuse3 libfuse3-dev pkg-config
+          cargo build --locked -p skillfs
+      - name: Validate and mount pinned packages
+        id: corpus
+        working-directory: src/skillfs
+        shell: bash
+        run: |
+          python3 -u tests/plugin/corpus.py --cache "$RUNNER_TEMP/plugin-corpus" --fetch --mount \
+            2>&1 | tee "$RUNNER_TEMP/plugin-corpus.log"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.corpus.outcome != 'skipped' }}
+        with:
+          name: skillfs-plugin-compatibility
+          path: ${{ runner.temp }}/plugin-corpus.log
+          if-no-files-found: error

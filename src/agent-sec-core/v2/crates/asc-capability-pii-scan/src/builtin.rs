@@ -1,5 +1,6 @@
 //! Shipped regexes plus v1 context scoring and validators.
 
+use crate::aliyun;
 use crate::models::{Candidate, ScanError, Severity, Span, check_deadline};
 use crate::python_unicode::{DECIMAL_RANGES, WORD_RANGES};
 use crate::validators;
@@ -102,6 +103,7 @@ const CJK_WORD_RANGES: &[(char, char)] = &[
 
 pub(crate) struct BuiltinDetector {
     patterns: BTreeMap<String, Regex>,
+    aliyun_assignment: Regex,
 }
 
 struct Text<'a> {
@@ -246,9 +248,6 @@ impl BuiltinDetector {
                     // Keep candidate search linear and check detector-specific
                     // boundaries only where the body matches.
                     "_BEARER_RE" => python_pattern(&pattern.replacen(r"(?i)\b", "(?i)", 1)),
-                    "_ALIYUN_ACCESS_KEY_ID_RE" => {
-                        python_pattern(pattern.trim_start_matches(r"\b").trim_end_matches(r"\b"))
-                    }
                     "_CN_ID_RE" | "_PHONE_CN_RE" => python_pattern(
                         pattern
                             .trim_start_matches(r"(?<!\d)")
@@ -264,7 +263,10 @@ impl BuiltinDetector {
                     .map_err(|_| ScanError::InvalidBuiltin)
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self { patterns })
+        Ok(Self {
+            patterns,
+            aliyun_assignment: aliyun::assignment_pattern()?,
+        })
     }
 
     pub(crate) fn detect<'a>(&'a self, input: &'a str, deadline: Option<Instant>) -> Matches<'a> {
@@ -278,7 +280,7 @@ impl BuiltinDetector {
                 "_BEARER_RE",
                 "_SECRET_FIELD_RE",
                 "_API_KEY_RE",
-                "_ALIYUN_ACCESS_KEY_ID_RE",
+                "aliyun_assignment",
                 "_JWT_RE",
                 "_CREDIT_CARD_RE",
                 "_CN_ID_RE",
@@ -323,29 +325,46 @@ impl<'a> Iterator for Matches<'a> {
         if self.failed {
             return None;
         }
-        for cursor in &mut self.cursors {
-            if cursor.done || cursor.next.is_some() {
+        loop {
+            for cursor in &mut self.cursors {
+                if cursor.done || cursor.next.is_some() {
+                    continue;
+                }
+                match cursor.advance(self.detector, &self.text, self.deadline) {
+                    Ok(next) => {
+                        cursor.done = next.is_none();
+                        cursor.next = next;
+                    }
+                    Err(error) => {
+                        self.failed = true;
+                        return Some(Err(error));
+                    }
+                }
+            }
+            let index = self
+                .cursors
+                .iter()
+                .enumerate()
+                .filter_map(|(index, cursor)| cursor.next.as_ref().map(|next| (index, next)))
+                .min_by(|(_, a), (_, b)| a.compare(b))?
+                .0;
+            let next = self.cursors[index].next.take()?;
+            // Token-prefix matching can stop before punctuation in the same
+            // DashScope value. The complete assignment supplies its only finding.
+            if self.cursors[index].id == "_API_KEY_RE"
+                && self.cursors.iter().any(|cursor| {
+                    cursor.id == "aliyun_assignment"
+                        && cursor.next.as_ref().is_some_and(|assignment| {
+                            assignment.kind == "api_key"
+                                && assignment.bytes.start == next.bytes.start
+                                && assignment.bytes.end >= next.bytes.end
+                        })
+                })
+            {
                 continue;
             }
-            match cursor.advance(self.detector, &self.text, self.deadline) {
-                Ok(next) => {
-                    cursor.done = next.is_none();
-                    cursor.next = next;
-                }
-                Err(error) => {
-                    self.failed = true;
-                    return Some(Err(error));
-                }
-            }
+            return Some(Ok(next));
         }
-        let index = self
-            .cursors
-            .iter()
-            .enumerate()
-            .filter_map(|(index, cursor)| cursor.next.as_ref().map(|next| (index, next)))
-            .min_by(|(_, a), (_, b)| a.compare(b))?
-            .0;
-        self.cursors[index].next.take().map(Ok)
     }
 }
 
@@ -357,6 +376,14 @@ impl<'a> Cursor<'a> {
         deadline: Option<Instant>,
     ) -> Result<Option<Candidate<'a>>, ScanError> {
         check_deadline(deadline)?;
+        if self.id == "aliyun_assignment" {
+            return next_aliyun_assignment(
+                text,
+                &detector.aliyun_assignment,
+                &mut self.position,
+                deadline,
+            );
+        }
         let pattern = detector
             .patterns
             .get(self.id)
@@ -388,7 +415,7 @@ impl<'a> Cursor<'a> {
                 }
                 self.position = whole.end();
                 let found = if id == "_SECRET_FIELD_RE" {
-                    secret(text, &captures)?
+                    secret(text, &captures, deadline)?
                 } else {
                     basic(text, id, &captures)?
                 };
@@ -467,6 +494,7 @@ fn candidate<'a>(
         span,
         bytes: matched,
         metadata,
+        full_mask: None,
     }
 }
 
@@ -492,7 +520,6 @@ fn basic<'a>(
             metadata.insert("context".into(), json!("bearer"));
             ("bearer_token", 0.92, None)
         }
-        "_ALIYUN_ACCESS_KEY_ID_RE" => ("aliyun_access_key_id", 0.92, None),
         "_JWT_RE" if jwt_boundaries(text.input, matched) && validators::jwt(value) => {
             ("jwt", 0.94, Some("jwt_structure"))
         }
@@ -529,15 +556,64 @@ fn token_word(c: char) -> bool {
     word(c) && !cjk_word(c)
 }
 
+fn aliyun_assignment_start(input: &str, start: usize) -> bool {
+    !input[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|c| word(c) || matches!(c, '.' | '-' | '$' | ':'))
+}
+
+fn next_aliyun_assignment<'a>(
+    text: &Text<'a>,
+    pattern: &Regex,
+    position: &mut usize,
+    deadline: Option<Instant>,
+) -> Result<Option<Candidate<'a>>, ScanError> {
+    while let Some(captures) = pattern
+        .captures_from_pos(text.input, *position)
+        .map_err(|_| ScanError::Matching)?
+    {
+        check_deadline(deadline)?;
+        let assignment = captures.get(0).ok_or(ScanError::Matching)?;
+        let name = captures.get(1).ok_or(ScanError::Matching)?;
+        *position = assignment.end();
+        if !aliyun_assignment_start(text.input, name.start()) {
+            continue;
+        }
+        let value = aliyun::assignment_value(text.input, assignment.end(), deadline)?;
+        *position = value.next;
+        let Some(span) = value.contents else {
+            continue;
+        };
+        if aliyun::placeholder(&text.input[span.clone()]) {
+            continue;
+        }
+        let role = aliyun::role(name.as_str()).ok_or(ScanError::InvalidBuiltin)?;
+        let mut found = candidate(
+            text,
+            span,
+            role.finding_type(),
+            0.94,
+            BTreeMap::from([
+                ("provider".into(), json!(aliyun::PROVIDER)),
+                ("credential_kind".into(), json!(role.name())),
+            ]),
+        );
+        found.severity = role.severity();
+        found.full_mask = role.mask();
+        check_deadline(deadline)?;
+        return Ok(Some(found));
+    }
+    check_deadline(deadline)?;
+    Ok(None)
+}
+
 fn candidate_boundaries(id: &str, input: &str, matched: Match<'_>) -> bool {
     let before = || input[..matched.start()].chars().next_back();
     let after = || input[matched.end()..].chars().next();
     let decimal = |c| validators::decimal(c).is_some();
     match id {
         "_BEARER_RE" => !before().is_some_and(token_word),
-        "_ALIYUN_ACCESS_KEY_ID_RE" => {
-            !before().is_some_and(token_word) && !after().is_some_and(token_word)
-        }
         "_CN_ID_RE" => !before().is_some_and(decimal) && !after().is_some_and(token_word),
         "_PHONE_CN_RE" => !before().is_some_and(decimal) && !after().is_some_and(decimal),
         _ => true,
@@ -615,11 +691,9 @@ fn jwt_boundaries(input: &str, matched: Match<'_>) -> bool {
 fn secret<'a>(
     text: &Text<'a>,
     captures: &Captures<'_>,
+    deadline: Option<Instant>,
 ) -> Result<Option<Candidate<'a>>, ScanError> {
-    let field = captures
-        .name("full_name")
-        .ok_or(ScanError::Matching)?
-        .as_str();
+    let field = captures.name("full_name").ok_or(ScanError::Matching)?;
     let value = captures
         .name("double_value")
         .or_else(|| captures.name("single_value"))
@@ -627,19 +701,35 @@ fn secret<'a>(
     let Some(value) = value else {
         return Ok(None);
     };
-    if value.as_str().chars().count() < 12 && !field.to_lowercase().starts_with("accesskey") {
+    let name = field.as_str();
+    if value.as_str().chars().count() < 12 && !name.to_lowercase().starts_with("accesskey") {
         return Ok(None);
     }
     let matched = captures.name("quoted_value").ok_or(ScanError::Matching)?;
+    // The dedicated cursor owns this assignment, including filtered values.
+    // Use the actual key and content span; the legacy capture can include quotes.
+    if aliyun::role(name).is_some()
+        && aliyun_assignment_start(text.input, field.start())
+        && text.input[field.end()..matched.start()].trim_matches([' ', '\t']) == "="
+        && aliyun::assignment_value(text.input, matched.start(), deadline)?
+            .contents
+            .is_some_and(|span| span.start == value.start() && span.end >= value.end())
+    {
+        return Ok(None);
+    }
     let mut metadata = BTreeMap::new();
     metadata.insert("field".into(), json!(field_label(captures)?));
-    let normalized = field.to_lowercase().replace(['-', '_'], "");
-    let kind = match normalized.as_str() {
-        "accesskeysecret" => "aliyun_access_key_secret",
-        "apikey" => "api_key",
-        _ => "generic_secret_field",
+    let normalized = name.to_lowercase().replace(['-', '_'], "");
+    let kind = if normalized == "apikey" {
+        "api_key"
+    } else {
+        "generic_secret_field"
     };
-    Ok(Some(candidate(text, matched.range(), kind, 0.82, metadata)))
+    let mut found = candidate(text, matched.range(), kind, 0.82, metadata);
+    if normalized == "accesskeysecret" {
+        found.full_mask = Some(aliyun::SECRET_MASK);
+    }
+    Ok(Some(found))
 }
 
 // The client report retains metadata.field verbatim, so the label must stay

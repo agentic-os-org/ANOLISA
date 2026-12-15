@@ -1127,6 +1127,7 @@ impl GatewayService {
         &self,
         inner: &mut Inner,
     ) -> Result<BTreeMap<ScopeId, (PreparedScope, Plan)>, GatewayError> {
+        self.discard_confirmed_releases(&mut inner.state)?;
         let summaries = if self.config.store_dir.exists() {
             self.store(inner, false)?.list()
         } else {

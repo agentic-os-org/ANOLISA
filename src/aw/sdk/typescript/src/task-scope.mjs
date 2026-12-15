@@ -27,6 +27,7 @@ export class TaskScope extends Scope {
     this.admission = new Admission(this.instance, {
       events: Object.keys(this.instance.options.capabilities.events),
       timeoutMs: this.timeoutMs,
+      toolPolicy: this.instance.options.toolPolicy,
       cwd,
       environment,
       deferAcknowledgement: true,

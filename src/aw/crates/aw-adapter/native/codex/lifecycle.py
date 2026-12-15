@@ -10,12 +10,18 @@ import time
 
 def main() -> None:
     event = sys.argv[1]
-    if event not in {"session.start", "turn.stop", "session.end"}:
+    if event not in {"session.start", "turn.stop", "session.end", "compact.before"}:
         raise ValueError("unsupported Codex lifecycle event")
     config = json.loads(Path(os.environ["AW_CODEX_CONFIG"]).read_bytes())
     route = config["chains"].get(event)
     if route is None:
         return
+    if event == "compact.before":
+        binary = os.environ["AW_CODEX_BINARY"]
+        os.execv(binary, [
+            binary, "hook", "--adapter", "codex", "--binding", config["binding"],
+            "--event", event, "--step", "$aw.dispatch", "--on-error", "report",
+        ])
     data = sys.stdin.buffer.read(1024 * 1024 + 1)
     if len(data) > 1024 * 1024:
         raise ValueError("Codex lifecycle payload exceeds the native input limit")

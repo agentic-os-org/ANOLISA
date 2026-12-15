@@ -48,13 +48,6 @@ fn structured_tokens_keep_exact_spans_and_redaction_next_to_cjk_prose() {
                 Verdict::Warn,
             ),
             (
-                "aliyun_access_key_id",
-                "",
-                "LTAIabcdefghijkl",
-                "LTAI...[REDACTED]...ijkl",
-                Verdict::Deny,
-            ),
-            (
                 "bearer_token",
                 "Bearer ",
                 "Abcdefghijklmnop",
@@ -147,6 +140,8 @@ fn cjk_boundaries_preserve_other_unicode_and_ascii_continuations() {
         "alice@company.cn...中文".into(),
         "_LTAIabcdefghijkl".into(),
         "LTAIabcdefghijkl_".into(),
+        "中文LTAIabcdefghijkl".into(),
+        "LTAIabcdefghijkl中文".into(),
         "xBearer Abcdefghijklmnop".into(),
         "11010519491231002X_".into(),
     ] {

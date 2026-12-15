@@ -30,6 +30,7 @@ def structure(metadata: dict, root: Path) -> None:
             "sha2",
             "thiserror",
         },
+        "aw-provider-ask": {"aw-provider", "serde_json"},
         "aw-provider-tokenless": {
             "aw-exec",
             "aw-provider",
@@ -42,6 +43,7 @@ def structure(metadata: dict, root: Path) -> None:
             "sha2",
             "aw-provider-sec-core",
         },
+        "aw-provider-ws-ckpt": {"aw-provider", "libc", "serde", "serde_json", "sha2", "tempfile", "tokio"},
         "aw-provider-sec-core": {
             "serde_yaml_ng",
             "aw-host",
@@ -60,6 +62,7 @@ def structure(metadata: dict, root: Path) -> None:
         "aw-contracts": {"jsonschema", "serde", "serde_json", "sha2", "thiserror"},
         "aw-core": {
             "aw-config", "aw-contracts", "aw-provider", "serde_json", "sha2", "thiserror",
+            "rustix", "tempfile",  # Safe profile file opens and private test directories.
             "libc",  # Read-only Journal open flags; Core still forbids unsafe code.
         },
         "aw-config": {"aw-contracts", "jsonschema", "serde", "serde_json", "serde_yaml_ng", "thiserror"},
@@ -91,7 +94,12 @@ def structure(metadata: dict, root: Path) -> None:
     members = {
         p["name"]: p for p in metadata["packages"] if p["id"] in metadata["workspace_members"]
     }
-    providers = {"aw-provider-sec-core": "agent-sec-core", "aw-provider-tokenless": "tokenless"}
+    providers = {
+        "aw-provider-ask": "ask",
+        "aw-provider-sec-core": "agent-sec-core",
+        "aw-provider-tokenless": "tokenless",
+        "aw-provider-ws-ckpt": "ws-ckpt",
+    }
     if members.keys() != allowed.keys() - providers.keys():
         raise ValueError("AW workspace members changed; review the crate boundaries")
     independent = metadata.get("provider_workspaces", [])

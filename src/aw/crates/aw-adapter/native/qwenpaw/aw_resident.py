@@ -19,9 +19,9 @@ from agentscope.tool import ToolResponse, _toolkit
 
 from .aw_private import clear_execution, current_execution, public_execution, validate_execution
 from .aw_scope import Scope
-from .aw_submission import SubmissionDenied, check_submission
+from .aw_submission import SubmissionDenied, check_submission, observe_compaction, observe_turn_stop
 from .aw_skill import skill_context
-from .plugin import enforces_tool, final_chunk, unavailable_tool, withheld_response
+from .plugin import enforces_tool, final_chunk, holds_output, unavailable_tool, withheld_response
 
 
 class ResidentFailure(RuntimeError):
@@ -130,6 +130,7 @@ class Invocation:
     arguments: str
     identity: str = field(default_factory=lambda: str(uuid4()))
     hooks: set[asyncio.Task] = field(default_factory=set)
+    buffer_output: bool = False
     native_done: bool = False
     skip_registration: bool = False
     local_only: bool = False
@@ -352,7 +353,7 @@ class ResidentMiddleware(MiddlewareBase):
                 except StopAsyncIteration:
                     break
                 self.check()
-                await self.observe_turn_stop(value)
+                await observe_turn_stop(self, value)
                 yield value
         except SubmissionDenied:
             raise
@@ -379,27 +380,8 @@ class ResidentMiddleware(MiddlewareBase):
                 finally:
                     await settle(self.close_if_drained(), stage="request_close")
 
-    async def observe_turn_stop(self, value):
-        hooks = [hook for hook in self.config["hooks"] if hook["event"] == "turn.stop"]
-        if not hooks:
-            return
-        from agentscope.event import ReplyEndEvent
-
-        if not isinstance(value, ReplyEndEvent) or value.session_id != self.session:
-            return
-        payload = {"event": "turn.stop", "session_id": value.session_id,
-                   "turn_id": value.reply_id, "reason": str(value.finished_reason)}
-        for hook in hooks:
-            try:
-                middleware = self.evaluate(self.config, hook)
-                middleware.scope = self.scope
-                code, stdout, _stderr = await middleware._invoke(payload)
-                if code != 0 or stdout.strip():
-                    raise ResidentFailure("invalid_turn_stop_response")
-            except (OSError, TimeoutError, ValueError, RuntimeError) as error:
-                logging.getLogger(__name__).error(
-                    "AW turn.stop step %s failed: %s", hook["step"], type(error).__name__
-                )
+    async def on_compress_context(self, agent, input_kwargs, next_handler):
+        return await observe_compaction(self, agent, input_kwargs, next_handler)
 
     async def acquire_lease(self):
         # Keep the original acquisition owned when a cancelled caller stops
@@ -506,13 +488,13 @@ class ResidentMiddleware(MiddlewareBase):
         return len(self.active) < self.scope.invocation_limit
 
     def checks_input(self, call):
-        return any(h["event"] == "tool.before" and enforces_tool(h, call.name) for h in self.config["hooks"])
+        return any(h["event"] == "tool.before" and h.get("assurance") != "best_effort" and enforces_tool(h, call.name) for h in self.config["hooks"])
 
     def accepts_native_input(self, invocation):
         # Private execution and MCP keep their independent argument bindings.
         if self.private or getattr(invocation, "mcp_dispatch", None) is not None:
             return False
-        return (invocation.sequence is None and not invocation.local_only
+        return (invocation.sequence is None and (not invocation.local_only or invocation.skip_registration)
                 and (self.isolated_attachment or any(h["event"] == "tool.after" for h in self.config["hooks"]))
                 and not self.checks_input(invocation.call))
 
@@ -538,11 +520,13 @@ class ResidentMiddleware(MiddlewareBase):
             self.sequence = invocation.sequence = sequence
 
     async def prepare_dispatch(self, invocation, effective):
-        if invocation.sequence is not None or invocation.local_only:
+        if invocation.sequence is not None or (invocation.local_only and not invocation.skip_registration):
             return
         # No selected precondition was evaluated. Bind the actual execution copy
         # before dispatch, keeping the Coordinator's original request unchanged.
         invocation.call.input = invocation.arguments = effective
+        if invocation.local_only:
+            return
         await settle(self.register(invocation, json.loads(effective)), stage="invocation_register")
         denied = await self.hooks(invocation, "tool.before")
         if denied is not None and invocation.local_only:
@@ -550,24 +534,22 @@ class ResidentMiddleware(MiddlewareBase):
         if denied is not None or invocation.updated_input is not None:
             raise ResidentFailure("Unexpected decision on an unselected native input")
 
-    def withhold(self, call):
-        # A task-private redactor may need adjacent chunks to recognize a secret.
-        # Withhold native/UI chunks and redact the accumulated response instead.
-        return self.private or any(h["event"] == "tool.after"
-                                   and (h["on_error"] == "withhold_result" or h.get("replace_result", False))
-                                   and enforces_tool(h, call.name)
-                                   for h in self.config["hooks"])
+    def withhold(self, call, *, streaming=False):
+        return self.private or any(
+            holds_output(hook, streaming=streaming) for hook in self.config["hooks"]
+            if hook["event"] == "tool.after" and enforces_tool(hook, call.name)
+        )
 
     async def hooks(self, invocation, event, response=None):
         invocation.check()
         hooks = [h for h in self.config["hooks"] if h["event"] == event]
         if invocation.local_only:
-            strict = any(h["event"] == "tool.after" and h["on_error"] == "withhold_result"
-                         and enforces_tool(h, invocation.call.name) for h in self.config["hooks"])
-            if strict and not self.isolated_attachment:
+            legacy_strict = any("assurance" not in h and h["event"] == "tool.after" and h["on_error"] == "withhold_result"
+                                and enforces_tool(h, invocation.call.name) for h in self.config["hooks"])
+            if legacy_strict and not self.isolated_attachment:
                 raise ResidentFailure("AW cannot register a required result check")
             if event == "tool.before" and (
-                strict or self.private or getattr(invocation, "mcp_dispatch", None) is not None
+                legacy_strict or self.private or getattr(invocation, "mcp_dispatch", None) is not None
                 or self.checks_input(invocation.call)
             ):
                 return ToolResponse(id=invocation.call.id, state=ToolResultState.DENIED,
@@ -624,11 +606,10 @@ class ResidentMiddleware(MiddlewareBase):
         call = input_kwargs["tool_call"]
         tool = await agent.toolkit.check_tool_available(call.name, agent.state.tool_context.activated_groups)
         arguments = _json_loads_with_repair(call.input, tool.input_schema)
-        # Freeze the native parser's effective input before policy/registration.
-        # Native dispatch reparses this canonical input under an exact guard.
         call.input = frozen(arguments)
         self.check()
-        invocation = Invocation(self, call.model_copy(deep=True), None, frozen(arguments))
+        invocation = Invocation(self, call.model_copy(deep=True), None, call.input,
+                                buffer_output=self.withhold(call, streaming=True))
         if not self.reserve(invocation, tool):
             if self.isolated_attachment:
                 denied = unavailable_tool(call.id)
@@ -669,7 +650,7 @@ class ResidentMiddleware(MiddlewareBase):
                         if not invocation.offloaded and not invocation.native_done:
                             raise ResidentFailure("AW result preceded native cleanup")
                         terminal = value
-                    elif not self.withhold(call):
+                    elif not invocation.buffer_output:
                         yield value
         except BaseException:
             if invocation.entry is None:
@@ -693,6 +674,6 @@ class ResidentMiddleware(MiddlewareBase):
         if terminal is not None:
             if invocation.failure or self.failed:
                 raise ResidentFailure("AW rejected unverified native delivery")
-            if not invocation.offloaded and (invocation.rejection or self.withhold(call)):
+            if not invocation.offloaded and (invocation.rejection or invocation.buffer_output):
                 yield final_chunk(terminal)
             yield terminal

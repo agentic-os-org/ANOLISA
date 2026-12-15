@@ -102,10 +102,19 @@ export async function runWorker({ withSession }) {
     mkdirSync(cwd);
     await withSession({ cwd }, async session => {
       const prompt = session.prompt(id);
-      if (["abort", "changed", "rounded", "extension", "override", "missing-raw",
-        "final-mismatch", "unverified-stream", "duplicate-literal", "duplicate-escaped"].includes(id))
-        await assert.rejects(prompt);
-      else await prompt;
+      if (id === "abort") return assert.rejects(prompt);
+      await prompt;
+      if (["changed", "rounded", "extension", "override", "missing-raw", "final-mismatch",
+        "unverified-stream", "duplicate-literal", "duplicate-escaped"].includes(id)) {
+        // Cooperative preparation failures block one call and let the model continue.
+        const results = session.agent.state.messages.filter(message => message.role === "toolResult");
+        assert.equal(results.length, 1, id);
+        assert.equal(results[0].isError, true, id);
+        const text = id === "changed" ? "AW hook failed; configured failure action blocked the tool"
+          : "AW tool preparation failed";
+        assert.deepEqual(results[0].content, [{ type: "text", text }], id);
+        assert.equal(session.agent.state.messages.at(-1).content[0].text, "OK", id);
+      }
     });
     const expected = ["allow", "reject", "cancel", "abort", "expiry", "plain", "changed", "observer-ok", "observer-failure"].includes(id);
     const promptCount = presented.filter(request => request.toolCall.cwd === cwd).length;

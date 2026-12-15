@@ -13,21 +13,24 @@ function canonical(value) {
   return `{${members.join(",")}}`;
 }
 
-export function verifyProfileBinding(binding, documents, capabilities) {
+// Only custom files pin their original bytes.
+export function profileDigests(profiles, documents) {
+  return Object.fromEntries(documents.map((doc, i) => {
+    const input = profiles[i];
+    const raw = typeof input === "string" || input instanceof Uint8Array;
+    const bytes = doc.origin === "custom" && raw ? input : canonical(doc);
+    return [doc.id, createHash("sha256").update(bytes).digest("hex")];
+  }));
+}
+
+export function verifyProfileBinding(binding, digests, capabilities) {
   if (!binding) return;
-  const digests = Object.fromEntries(
-    documents.map((doc) => [
-      doc.id,
-      createHash("sha256").update(canonical(doc)).digest("hex"),
-    ]),
-  );
   const equal = (a, b) => canonical(a) === canonical(b);
   const normalized = (value) => Object.fromEntries(
     Object.entries(value).map(([event, effects]) => [event, [...effects].sort()]),
   );
   if (
     binding.runtime !== "js" ||
-    documents.some((doc) => doc.origin !== "builtin") ||
     !equal(binding.profiles, digests) ||
     !equal(normalized(binding.events), normalized(capabilities.events)) ||
     !equal(binding.failure_actions, capabilities.failure_actions ?? {})
@@ -35,19 +38,22 @@ export function verifyProfileBinding(binding, documents, capabilities) {
 }
 
 export class ProfileSet {
-  constructor(documents, targets, options) {
-    this.documents = documents;
+  constructor(profiles, documents, targets, options) {
+    this.digests = profileDigests(profiles, documents);
+    this.hasCustom = documents.some(doc => doc.origin === "custom");
     this.targets = targets;
-    const ids = new Set(this.documents.map(({ id }) => id));
+    const ids = new Set(documents.map(({ id }) => id));
     const seams = new Set(this.targets.map(({ module, qualname }) => `${module}:${qualname}`));
-    if (ids.size !== this.documents.length || seams.size !== this.targets.length)
+    if (ids.size !== documents.length || seams.size !== this.targets.length)
       throw new AwError("source_profile_binding_mismatch");
-    const groups = Map.groupBy(this.documents, (doc) => doc.package.name);
+    const groups = Map.groupBy(documents, (doc) => doc.package.name);
     this.owners = new Map();
     this.patches = [];
     for (const docs of groups.values()) {
       const targets = docs.flatMap((doc) => doc.targets);
-      const patches = new ProfilePatches({ ...docs[0], targets }, options);
+      const custom = new Set(docs.filter(doc => doc.origin === "custom")
+        .flatMap(doc => doc.targets.map(target => target.module)));
+      const patches = new ProfilePatches({ ...docs[0], targets }, options, custom);
       if (docs.some(({ package: spec }) => !versionMatches(patches.packageVersion, spec.versions)))
         throw new AwError("source_probe_package_mismatch");
       this.patches.push(patches);
@@ -55,6 +61,15 @@ export class ProfileSet {
         for (const target of file.targets) this.owners.set(target, patches);
     }
     this.packageVersion = this.patches[0].packageVersion;
+  }
+
+  registrationDigests(binding, capabilities) {
+    verifyProfileBinding(binding, this.digests, capabilities);
+    return binding && this.hasCustom ? this.digests : undefined;
+  }
+
+  checkInstalled() {
+    for (const patches of this.patches) patches.checkInstalled();
   }
 
   async probe() {
@@ -76,6 +91,7 @@ export class ProfileSet {
 
   async verify() {
     for (const patches of this.patches) await patches.verify();
+    this.checkInstalled();
   }
 
   verifyCurrent(target, ...args) {

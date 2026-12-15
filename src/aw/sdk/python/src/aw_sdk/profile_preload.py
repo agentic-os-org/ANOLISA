@@ -12,7 +12,6 @@ from pathlib import Path
 from threading import Event, Thread
 from typing import Any
 
-from aw_sdk._profile_bootstrap import configured_payload, verify_capabilities
 from aw_sdk._profile_eval import (
     MAX_PROFILE_BYTES,
     _reject_constant,
@@ -177,21 +176,14 @@ def preload() -> ProcessProfile | None:
     elif "endpoint" in value:
         descriptor = {"endpoint": value["endpoint"], "target": value.get("target")}
 
-    if "profiles" in value:
-        if descriptor is None:
-            raise AwError("source_profile_binding_mismatch")
-        profile, *additional = configured_payload(value["profiles"], descriptor)
-    else:
-        if descriptor and "instrumentation_profiles" in descriptor:
-            raise AwError("source_profile_binding_mismatch")
-        profile, additional = value["profile"], []
-    source = ProcessProfile(
-        profile, availability=availability, _additional_profiles=tuple(additional)
+    binding = descriptor and descriptor.get("instrumentation_profiles")
+    if ("profiles" in value) != (binding is not None):
+        raise AwError("source_profile_binding_mismatch")
+    source = ProcessProfile.for_deployment(
+        value["profiles"] if binding else value["profile"],
+        availability=availability,
+        binding=binding,
     )
-    if descriptor:
-        verify_capabilities(source, descriptor)
-    source.install()
-    source.verify()
     if descriptor is not None:
         runtime = _Runtime(source, value.get("timeoutMs", 5000), value.get("ready"))
         try:

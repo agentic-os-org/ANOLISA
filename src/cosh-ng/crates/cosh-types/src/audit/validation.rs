@@ -20,6 +20,12 @@ impl AuditEventV1 {
             ));
         }
         validate_token("event_id", &self.event_id, 128)?;
+        if let AuditEventType::Unknown(name) = &self.event_type {
+            validate_token("event_type", name, MAX_EVENT_TYPE_BYTES)?;
+        }
+        if let AuditComponentName::Other(name) = &self.component.name {
+            validate_token("component.name", name, MAX_COMPONENT_NAME_BYTES)?;
+        }
         validate_token("component.version", &self.component.version, 64)?;
         validate_token("subject.kind", &self.subject.kind, 64)?;
         if let Some(name) = &self.subject.name {

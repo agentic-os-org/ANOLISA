@@ -1,6 +1,6 @@
 //! Canonical Binding deployment and per-instance cleanup, independent of Scope retirement.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use asc_credential_store::ScopeId;
@@ -19,11 +19,12 @@ use asc_policy_types::target::{
 use serde::{Deserialize, Serialize};
 
 use crate::service::{Inner, diagnose};
-use crate::state::{Attachment, State};
+use crate::state::{Attachment, ReleasedCgroup, State};
 use crate::{GatewayError, GatewayErrorKind, GatewayService, ProcessIdentity};
 
 pub use asc_gateway_plan::GATEWAY_BINDING_FORMAT;
 const MAX_BINDING_BYTES: usize = 1024 * 1024;
+const MAX_RELEASE_RESAMPLES: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -41,6 +42,7 @@ struct AttachmentPlan {
     pins: Vec<ProcessIdentity>,
     unowned: BTreeSet<u32>,
     existing: Vec<SharedAttachment>,
+    reclaiming: bool,
 }
 
 struct SharedAttachment {
@@ -397,20 +399,117 @@ impl GatewayService {
         }
         // Existing descendants may exit; newly inherited descendants still need immediate
         // UID/group/cgroup validation before any route is handed back to the data plane.
-        for process in &self.host.process_tree(root.pid)? {
+        let tree = self.host.process_tree(root.pid)?;
+        for process in &tree {
             if process.pid != root.pid {
                 self.verify_tree_member(&inner.state, scope_id, process, root, uid)?;
             }
         }
         // Shared groups retain siblings and reparented descendants after root cleanup.
         for path in attachment.cgroups() {
-            for process in self.host.scope_processes(path)? {
+            let verify = |process: &ProcessIdentity| {
                 if process.pid != root.pid {
-                    self.verify_live_member(&inner.state, scope_id, &process, root, uid)?;
+                    self.verify_live_member(&inner.state, scope_id, process, root, uid)?;
+                }
+                Ok(())
+            };
+            if inner.state.released_cgroups.contains_key(path) {
+                self.verify_released_members(&attachment.process, &tree, path, uid, verify)?;
+            } else {
+                for process in self.host.scope_processes(path)? {
+                    verify(&process)?;
                 }
             }
         }
         Ok(())
+    }
+    fn verify_released_members(
+        &self,
+        root: &asc_policy_types::process_discovery::ProcessIdentity,
+        tree: &[ProcessIdentity],
+        path: &str,
+        uid: u32,
+        verify: impl Fn(&ProcessIdentity) -> Result<(), GatewayError>,
+    ) -> Result<(), GatewayError> {
+        let check = |pins: &BTreeMap<u32, &ProcessIdentity>, member: &ProcessIdentity| {
+            let result = (|| -> Result<bool, GatewayError> {
+                self.host.verify_process(member)?;
+                let Some(pin) = pins
+                    .get(&member.pid)
+                    .filter(|pin| pin.start_time == member.start_time)
+                else {
+                    return Ok(false);
+                };
+                match self.host.verify_process(pin) {
+                    Err(error) if error.is_process_exited() => {
+                        // A dead tree pin cannot establish ancestry for a live member.
+                        self.host.verify_process(member)?;
+                        return Ok(false);
+                    }
+                    result => result?,
+                }
+                self.verify_attachment(member, path, uid)?;
+                verify(member)?;
+                Ok(true)
+            })();
+            match result {
+                Err(error) if error.is_process_exited() && member.pid != root.pid => Ok(true),
+                result => result,
+            }
+        };
+        let mut refreshed = None;
+        let mut unmatched = Vec::new();
+        for attempt in 0..=MAX_RELEASE_RESAMPLES {
+            let pins: BTreeMap<_, _> = refreshed
+                .as_deref()
+                .unwrap_or(tree)
+                .iter()
+                .map(|pin| (pin.pid, pin))
+                .collect();
+            // An incomplete traversal can miss a member even when it was already
+            // observed. Only a separately verified parent chain can rule it out.
+            for member in unmatched.drain(..) {
+                if !check(&pins, &member)? {
+                    let root = pins
+                        .get(&root.pid)
+                        .ok_or_else(|| GatewayError::internal("missing root process pin"))?;
+                    match self.host.has_ancestor(&member, root) {
+                        Ok(false) => {
+                            return Err(GatewayError::new(
+                                GatewayErrorKind::Conflict,
+                                "released cgroup contains a process outside the Binding tree",
+                            ));
+                        }
+                        Ok(true) => {}
+                        Err(error) => {
+                            return Err(GatewayError::unavailable(format!(
+                                "cannot establish released cgroup ancestry: {error}"
+                            )));
+                        }
+                    }
+                }
+            }
+            // This enumeration can observe children forked after the latest tree capture.
+            for member in self.host.scope_processes(path)? {
+                if !check(&pins, &member)? {
+                    unmatched.push(member);
+                }
+            }
+            if unmatched.is_empty() {
+                return Ok(());
+            }
+            if attempt < MAX_RELEASE_RESAMPLES {
+                let current = self.host.process_tree(root.pid)?;
+                let root_pin = current
+                    .first()
+                    .ok_or_else(|| GatewayError::internal("empty process snapshot"))?;
+                self.verify_instance(root_pin, root)?;
+                refreshed = Some(current);
+            }
+        }
+        Err(GatewayError::unavailable(
+            "released cgroup membership kept changing during Binding verification",
+        ))
     }
     /// Validates a root-tree member; one outside every gateway cgroup is never routed.
     fn verify_tree_member(
@@ -454,6 +553,7 @@ impl GatewayService {
         )>,
     ) -> Result<(), GatewayError> {
         if observed.is_none() {
+            self.discard_confirmed_releases(&mut inner.state)?;
             inner.pins.retain(|binding, _| {
                 inner.state.scopes.values().any(|domain| {
                     domain.automatic && !domain.revoked && domain.bindings.contains_key(binding)
@@ -515,6 +615,57 @@ impl GatewayService {
         }
         Ok(())
     }
+    pub(crate) fn discard_confirmed_releases(&self, state: &mut State) -> Result<(), GatewayError> {
+        let mut consumed = Vec::new();
+        for (path, release) in &state.released_cgroups {
+            let Some(domain) = state.scopes.get(&release.scope_id) else {
+                continue;
+            };
+            if domain.revoked || domain.uid != release.uid {
+                continue;
+            }
+            let id = ResourceId::new(release.scope_id.as_str())
+                .map_err(|_| GatewayError::internal("invalid Scope identity"))?;
+            let scope = match self.repository.get_scope(&id) {
+                Ok(scope)
+                    if scope.status == ScopeStatus::Active
+                        && scope.owner_uid == Some(domain.uid) =>
+                {
+                    scope
+                }
+                Ok(_) | Err(PapError::NotFound) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for (id, attachment) in &domain.bindings {
+                if attachment.cgroup != *path || attachment.process != release.process {
+                    continue;
+                }
+                let snapshot = match self.repository.get_binding_snapshot(id) {
+                    Ok(snapshot) => snapshot,
+                    Err(PapError::NotFound) => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                // A crash before confirmation can leave a cleanup reference and release
+                // evidence together. Keep the full tree check for that pending reclaim.
+                if snapshot.binding.status.phase == BindingStatus::Ready
+                    && Self::attachment_eligible(
+                        &snapshot,
+                        &scope,
+                        attachment,
+                        AttachmentUse::OwnCgroup,
+                    )?
+                    && Self::confirmed_attachment(&snapshot, false)?
+                {
+                    consumed.push(path.clone());
+                    break;
+                }
+            }
+        }
+        for path in consumed {
+            state.released_cgroups.remove(&path);
+        }
+        Ok(())
+    }
     fn recover_pins(
         &self,
         inner: &Inner,
@@ -559,6 +710,7 @@ impl GatewayService {
                 "prepared Binding target differs from cleanup identity",
             ));
         }
+        self.discard_confirmed_releases(&mut inner.state)?;
         let mut plan = self.gather_attachment(&inner, &scope, &cleanup)?;
         let mut attached = self
             .gather_shared_attachments(&inner, &binding, &scope, &mut plan)
@@ -569,8 +721,12 @@ impl GatewayService {
             self.persist_attachment_plan(&mut inner, &binding, &plan)?;
             attached = self
                 .attach_unowned(&inner, &binding, &scope, &plan)
-                .and_then(|()| self.verify_attachment_plan(&mut inner, &binding, &scope, plan));
+                .and_then(|()| {
+                    self.verify_attachment_plan(&mut inner, &binding, &scope, &mut plan)
+                });
         }
+        // Keep the release record in both projections until PAP confirms the
+        // current target. A save can fail even after replacing the on-disk file.
         attached.map_err(|error| self.isolate_binding(&mut inner, &binding.binding_id, error))
     }
     /// Withdraws only `id`'s routes after a failed deployment, retaining its cleanup duty;
@@ -636,13 +792,25 @@ impl GatewayService {
             .first()
             .ok_or_else(|| GatewayError::internal("empty process snapshot"))?;
         self.verify_instance(root, &cleanup.process)?;
+        self.check_process(root, uid)?;
+        let actual = self.host.process_cgroup(root.pid)?;
+        let released_cgroups = &inner.state.released_cgroups;
+        let released = actual.strip_prefix('/').filter(|path| {
+            released_cgroups.get(*path).is_some_and(|release| {
+                release.scope_id == *id && release.uid == uid && release.process == cleanup.process
+            })
+        });
         let root_cgroup = self
-            .check_overlap(&inner.state, id, root)?
+            .check_cgroup_overlap(&inner.state, id, &actual, released)?
             .map(str::to_owned);
         let mut unowned = BTreeSet::new();
-        for process in &pins {
+        if root_cgroup.is_none() {
+            unowned.insert(root.pid);
+        }
+        for process in &pins[1..] {
             self.check_process(process, uid)?;
-            if let Some(cgroup) = self.check_overlap(&inner.state, id, process)? {
+            let actual = self.host.process_cgroup(process.pid)?;
+            if let Some(cgroup) = self.check_cgroup_overlap(&inner.state, id, &actual, released)? {
                 cgroups.insert(cgroup.to_owned());
             } else {
                 unowned.insert(process.pid);
@@ -691,6 +859,7 @@ impl GatewayService {
             pins,
             unowned,
             existing: Vec::new(),
+            reclaiming: released.is_some(),
         })
     }
     fn gather_shared_attachments(
@@ -753,10 +922,25 @@ impl GatewayService {
             }
         }
         for path in &plan.cgroups {
-            let processes = self.host.scope_processes(path)?;
-            for process in &processes {
-                self.verify_attachment(process, path, plan.uid)?;
-                self.check_overlap(&inner.state, &plan.scope_id, process)?;
+            let released =
+                (plan.reclaiming && path == &plan.attachment.cgroup).then_some(path.as_str());
+            if released.is_some() {
+                self.verify_released_members(
+                    &plan.attachment.process,
+                    &plan.pins,
+                    path,
+                    plan.uid,
+                    |process| {
+                        let actual = self.host.process_cgroup(process.pid)?;
+                        self.check_cgroup_overlap(&inner.state, &plan.scope_id, &actual, released)
+                            .map(drop)
+                    },
+                )?;
+            } else {
+                for process in self.host.scope_processes(path)? {
+                    self.verify_attachment(&process, path, plan.uid)?;
+                    self.check_overlap(&inner.state, &plan.scope_id, &process)?;
+                }
             }
         }
         Ok(())
@@ -949,7 +1133,7 @@ impl GatewayService {
         inner: &mut Inner,
         binding: &PreparedBinding,
         scope: &PreparedScope,
-        mut plan: AttachmentPlan,
+        plan: &mut AttachmentPlan,
     ) -> Result<(), GatewayError> {
         // Keep existing pidfds, including descendants no longer in a fresh root snapshot.
         inner
@@ -986,7 +1170,7 @@ impl GatewayService {
             inner,
             binding,
             scope,
-            &plan,
+            plan,
             &inner.pins[&binding.binding_id][0],
         )
     }
@@ -997,15 +1181,25 @@ impl GatewayService {
         process: &ProcessIdentity,
     ) -> Result<Option<&'a str>, GatewayError> {
         let actual = self.host.process_cgroup(process.pid)?;
+        self.check_cgroup_overlap(state, id, &actual, None)
+    }
+    fn check_cgroup_overlap<'a>(
+        &self,
+        state: &'a State,
+        id: &ScopeId,
+        actual: &str,
+        released: Option<&'a str>,
+    ) -> Result<Option<&'a str>, GatewayError> {
+        let within = |cgroup: &str| {
+            actual
+                .strip_prefix('/')
+                .and_then(|path| path.strip_prefix(cgroup))
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+        };
         let mut owned = None;
         for (other_id, domain) in &state.scopes {
             for cgroup in domain.bindings.values().flat_map(Attachment::cgroups) {
-                let path = format!("/{cgroup}");
-                if actual == path
-                    || actual
-                        .strip_prefix(&path)
-                        .is_some_and(|tail| tail.starts_with('/'))
-                {
+                if within(cgroup) {
                     if other_id != id {
                         return Err(GatewayError::new(
                             GatewayErrorKind::Conflict,
@@ -1016,7 +1210,8 @@ impl GatewayService {
                 }
             }
         }
-        // Even a generated destination name is not ownership until a Binding is recorded.
+        // A release is only a candidate for this deployment. Never use the name as evidence.
+        let owned = owned.or_else(|| released.filter(|path| within(path)));
         let prefix = format!("/{}/agent-sec-instance-", self.config.slice);
         if actual.starts_with(&prefix) && owned.is_none() {
             return Err(GatewayError::new(
@@ -1033,8 +1228,17 @@ impl GatewayService {
             return Err(GatewayError::invalid("gateway cleanup target mismatch"));
         }
         let mut inner = self.lock();
-        if let Some(domain) = inner.state.scopes.get(&cleanup.scope_id)
-            && let Some(attachment) = domain.bindings.get(&cleanup.binding_id)
+        let mut desired = inner.state.clone();
+        let detached = desired
+            .scopes
+            .get_mut(&cleanup.scope_id)
+            .and_then(|domain| {
+                domain
+                    .bindings
+                    .remove(&cleanup.binding_id)
+                    .map(|attachment| (domain.uid, attachment))
+            });
+        if let Some((_, attachment)) = &detached
             && attachment.process != cleanup.process
         {
             return Err(GatewayError::new(
@@ -1042,17 +1246,53 @@ impl GatewayService {
                 "cleanup belongs to another process instance",
             ));
         }
-        let mut desired = inner.state.clone();
-        if let Some(domain) = desired.scopes.get_mut(&cleanup.scope_id) {
-            domain.bindings.remove(&cleanup.binding_id);
-        }
         // Routing sees the candidate without this responsibility. Failed persistence restores
         // the old responsibility in memory, but never resumes the old routing.
         let original = std::mem::replace(&mut inner.state, desired);
+        let mut empty = Vec::new();
         let result = (|| {
             if inner.state.enabled {
                 let plans = self.active_plans(&mut inner)?;
                 self.route(&mut inner, &plans)?;
+            }
+            if let Some((uid, attachment)) = &detached {
+                let state = &mut inner.state;
+                let referenced: BTreeSet<_> = state
+                    .scopes
+                    .values()
+                    .flat_map(|domain| domain.bindings.values())
+                    .flat_map(Attachment::cgroups)
+                    .collect();
+                state.released_cgroups.retain(|path, release| {
+                    // An unconfirmed attachment still needs full reclaim verification.
+                    referenced.contains(path.as_str())
+                        || match self.host.process_cgroup(release.process.pid) {
+                            Ok(actual) => actual.strip_prefix('/') == Some(path),
+                            Err(error) => !error.is_process_exited(),
+                        }
+                });
+                for cgroup in attachment.cgroups() {
+                    // Every active reference retains cleanup ownership of a shared path.
+                    if referenced.contains(cgroup) {
+                        continue;
+                    }
+                    let members = self.host.scope_processes(cgroup)?;
+                    if members.is_empty() {
+                        state.released_cgroups.remove(cgroup);
+                        empty.push(cgroup);
+                    } else if cgroup == attachment.cgroup
+                        && self.confirm_release(&cleanup, target, *uid, cgroup, &members)?
+                    {
+                        state.released_cgroups.insert(
+                            cgroup.to_owned(),
+                            ReleasedCgroup {
+                                scope_id: cleanup.scope_id.clone(),
+                                uid: *uid,
+                                process: cleanup.process.clone(),
+                            },
+                        );
+                    }
+                }
             }
             inner.state.save(&self.config.state_dir)?;
             Ok(())
@@ -1062,32 +1302,51 @@ impl GatewayService {
             return Err(self.fail_closed(&mut inner, error));
         }
         inner.pins.remove(&cleanup.binding_id);
-        let cgroups: BTreeSet<_> = original
-            .scopes
-            .get(&cleanup.scope_id)
-            .and_then(|domain| domain.bindings.get(&cleanup.binding_id))
-            .into_iter()
-            .flat_map(Attachment::cgroups)
-            .map(str::to_owned)
-            .collect();
-        for cgroup in cgroups {
-            // A shared path belongs to every remaining Binding, not just the original root.
-            let retained = inner
-                .state
-                .scopes
-                .values()
-                .flat_map(|domain| domain.bindings.values())
-                .flat_map(Attachment::cgroups)
-                .any(|path| path == cgroup);
-            if !retained
-                && self.host.scope_processes(&cgroup)?.is_empty()
-                && let Some(scope) = cgroup.rsplit('/').next()
-            {
+        for cgroup in empty {
+            if let Some(scope) = cgroup.rsplit('/').next() {
                 self.host.remove_scope(scope)?;
             }
         }
         // Never kills or moves a process, and never retires a Scope fake.
         Ok(())
+    }
+
+    fn confirm_release(
+        &self,
+        cleanup: &Cleanup,
+        target: &TargetRef,
+        uid: u32,
+        cgroup: &str,
+        members: &[ProcessIdentity],
+    ) -> Result<bool, GatewayError> {
+        let Some(root) = members.iter().find(|p| p.pid == cleanup.process.pid) else {
+            return Ok(false);
+        };
+        let snapshot = match self.repository.get_binding_snapshot(&cleanup.binding_id) {
+            Ok(snapshot) => snapshot,
+            Err(PapError::NotFound) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        // An unconfirmed, possibly partial attachment cannot establish provenance.
+        if !snapshot.deployments.iter().any(|deployment| {
+            deployment.target == *target && deployment.last_confirmed == Some(Presence::Present)
+        }) {
+            return Ok(false);
+        }
+        let verified = self
+            .verify_instance(root, &cleanup.process)
+            .and_then(|()| self.check_process(root, uid))
+            .and_then(|()| self.host.process_cgroup(root.pid));
+        match verified {
+            Ok(actual) => Ok(actual.strip_prefix('/') == Some(cgroup)),
+            Err(error)
+                if error.is_process_exited()
+                    || error.kind() == GatewayErrorKind::PermissionDenied =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 

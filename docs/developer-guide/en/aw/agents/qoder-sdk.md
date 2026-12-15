@@ -2,12 +2,36 @@
 
 [中文版](../../../zh/aw/agents/qoder-sdk.md)
 
-For application-owned startup with explicit native fallback, see the [TypeScript SDK](../deployment/native-sdk.md).
+Use this guide to integrate `@qoder-ai/qoder-agent-sdk` (`1.0.56` / Worker
+`1.1.78` verified baseline; `1.0.57` / Worker `1.1.81` for the final tool-result
+gate) with AW on Node.js 22+. For application-owned startup with explicit
+`native_fallback`, see the [TypeScript SDK](../deployment/native-sdk.md).
+
+Choose your integration mode:
+
+| Mode | Entrypoint | Key capabilities |
+| --- | --- | --- |
+| Managed resident worker | `aw run --agent sdk` + `AW_QODER_SDK_BRIDGE` | `input.submit`, `tool.before`, `tool.after` (`replace_result`, `withhold_result`), `check_skill`, `compact.before`, managed MCP, `awExecutionFactory`, `awNativeExecutionFactory` |
+| Application-owned startup | `aw instance prepare --agent sdk` + `aw update` | Keep `node /absolute/application/worker.mjs`; update policy while idle |
+| Single-use Bash approvals | `@anolisa/aw-sdk-qoder` (`createQoderBashBridge`, `qoder-bash-approvals`) | Direct foreground Bash Query with `permission.request`, `tool.before` `ask`, and `post_permission` |
+| Final tool-result gate | `aw run` on SDK `1.0.57` / Worker `1.1.81` | Required `security.violation` (`on_error: block`) before native request encoding |
+
+### Context compaction (`compact.before`)
+
+Managed SDK `1.0.56` with Worker `1.1.78` supports `compact.before` on ordinary
+Query routes (`best_effort` compaction observer). Each `PreCompact` callback
+waits within budget and reports session, trigger, and a fresh operation ID
+without transcript content, paths, or custom instructions; observer failures
+leave compaction running. Cooperative bridge, reloadable tool-only mode, and
+final-result profiles do not register this callback.
 
 ## Dependencies and factories
 
-Verified baseline: `@qoder-ai/qoder-agent-sdk@1.0.56` with bundled international Worker 1.1.78. Use Node.js 22+, install the SDK in the application directory and retain SDK authentication. AW accepts other SDK/Worker releases with the required native interfaces and records their actual versions. Package identity, the declared site, Hook dispatch, invocation identity and Query cleanup remain checked at launch and use.
-Set a target under `spec` in a complete AW configuration.
+1. Install `@qoder-ai/qoder-agent-sdk@1.0.56` in your application directory and
+   retain SDK authentication. (AW accepts other releases with required native
+   interfaces and verifies package identity, Hook dispatch, invocation identity,
+   and cleanup.)
+2. Add a `qoder-sdk` target under `spec` in `aw.yaml`:
 
 ```yaml
 agents:
@@ -15,7 +39,9 @@ agents:
     adapter: qoder-sdk
     argv: [node, /absolute/application/worker.mjs]
 ```
-Use managed daemon and Query factories, closing both in finally.
+
+3. Route both `startDaemon` and `createQuery` through `AW_QODER_SDK_BRIDGE`,
+   handle `SIGTERM`/`SIGINT`, and close both in `finally`:
 
 ```javascript
 import { startDaemon, query, accessTokenFromEnv } from "@qoder-ai/qoder-agent-sdk";
@@ -64,7 +90,13 @@ try {
   }
 }
 ```
+
 ## Launch and validate
+
+1. Validate `aw.yaml`, run the worker, and verify status (for `sec-core`
+   composition, start from
+   [aw.sdk-security.yaml](../../../../../src/aw/crates/aw-service/examples/aw.sdk-security.yaml)
+   and start `sec-core` first):
 
 ```bash
 aw config validate --config /absolute/aw.yaml
@@ -73,33 +105,35 @@ aw service status --config /absolute/aw.yaml
 aw service stop --config /absolute/aw.yaml
 ```
 
-`startDaemon()` confirms daemon readiness; `createQuery()` confirms Query readiness after the SDK handshake. [Validate native behavior](../validation.md), including allow, block, Post failure and cleanup.
-For security composition, use the [SDK example](../../../../../src/aw/crates/aw-service/examples/aw.sdk-security.yaml), replace paths and start sec-core first.
+2. Confirm `startDaemon()` and `createQuery()` report readiness, then run
+   [native validation](../validation.md) for allow, block, post failure, and
+   cleanup.
 
-The shared sec-core Provider also supports [Skill validation before loading](../providers/sec-core.md#validate-skills-before-loading). Configure `check_skill` on `tool.before` for the native `Skill` tool and authorize its canonical source directories in the daemon.
-Skill resolution respects the Query's `settingSources`: `user` and `project`
-enable their catalogs, while `local` adds no Skill catalog. Project settings can
-enable `.agents/skills`. Same-name assets in multiple enabled directories, including
-case variants and native-unloadable assets, produce `skill_resolution_error`. Use
-unique names or narrow `settingSources`. Model-only Skills remain supported even
-when absent from the refresh response's displayable list.
-Local Workflow scripts in any enabled user/project source produce a resolution
-error, including unrelated filenames and directory entrypoints (`workflow.js` or
-`index.js`). The Worker converts JavaScript metadata into Skills, and the public
-API cannot prove which signing root was selected. Remove those local Workflow
-assets or exclude their source before enabling required Skill checks.
-A Query that has attempted native `Read` cannot establish a project's selected
-Skill source: the Worker can retain dynamically discovered Skills across reloads.
-With project sources enabled, later Skill checks return `skill_resolution_error`,
-including after failed/denied reads or idle policy updates. Start a new Query or
-use `settingSources: ["user"]` from Query creation for required Skill checks.
+### Skill validation rules (`check_skill`)
+
+Configure `check_skill` on `tool.before` for `Skill` using
+[Skill validation before loading](../providers/sec-core.md#validate-skills-before-loading)
+and authorize canonical source directories in `sec-core`:
+
+- `settingSources` controls catalogs: `user` and `project` enable their
+  catalogs (project settings can enable `.agents/skills`); `local` adds none.
+  Duplicate names across enabled directories (including case variants or
+  unloadable assets) return `skill_resolution_error`—use unique names or narrow
+  `settingSources`. Model-only Skills remain supported.
+- Local Workflow scripts (`workflow.js`, `index.js`, or other filenames) inside
+  enabled user/project sources return a resolution error because Worker converts
+  them to Skills without proving signing roots; remove them or exclude their
+  source before enabling required Skill checks.
+- Once a Query attempts native `Read` with project sources enabled, later Skill
+  checks return `skill_resolution_error` (even after failed/denied reads or idle
+  updates) because the Worker can cache dynamically discovered Skills. Start a
+  new Query or create the Query with `settingSources: ["user"]`.
 
 ## Start from the application
 
-A Node application can prepare its own AW instance and keep its normal startup
-command. Add the following once, before importing the bridge and creating a
-daemon or Query. The existing service must use the same `aw.yaml`; its `sdk`
-target must describe this application's Node executable and entrypoint.
+1. Before importing the bridge or creating a daemon/Query, prepare the instance
+   once (treat preparation failure as fatal; every protected Query—new or
+   resumed—must use the bridge):
 
 ```javascript
 import { execFileSync } from "node:child_process";
@@ -110,13 +144,9 @@ const instance = JSON.parse(execFileSync("aw", [
 Object.assign(process.env, instance.environment);
 ```
 
-Continue through the managed factories above. Preparation returns a pending
-instance; `startDaemon()` or initialized `createQuery()` confirms native readiness.
-Keep preparation failures fatal. Every protected Query must use the returned
-bridge, including new and resumed Queries. An application already running without
-that integration needs one restart.
-
-From the directory containing `aw.yaml`, start and inspect the application:
+2. From the directory containing `aw.yaml`, start your worker normally; from
+   another terminal, inspect status and update after closing all active Queries
+   (use `--instance INSTANCE` for multiple workers):
 
 ```bash
 node /absolute/application/worker.mjs
@@ -124,12 +154,8 @@ aw service status --config aw.yaml
 aw update --agent sdk
 ```
 
-Run the status and update commands in another terminal. Edit `aw.yaml` before
-updating; pause Query creation and close active Queries first. Multiple workers
-require `aw update --instance INSTANCE` to select one explicitly.
-The same resident policy, native configuration and cleanup rules apply to both
-startup modes. After closing all Queries and stopping the daemon, release the
-prepared instance in the application's `finally` block:
+3. After all Queries close and the daemon stops, release the instance in
+   `finally`:
 
 ```javascript
 execFileSync("aw", ["instance", "release", "--binding", instance.binding],
@@ -138,87 +164,66 @@ execFileSync("aw", ["instance", "release", "--binding", instance.binding],
 
 ## Native configuration
 
-Ordinary resident Queries retain native user/project/local settings, unknown keys,
-plugin paths, MCP configuration, Hook order, permissions and sessions. AW does not
-modify SDK or Worker files. The verified releases are SDK 1.0.54 / Worker 1.1.74
-and SDK 1.0.56 / Worker 1.1.78, with CN/global parser checks and global authenticated
-acceptance on Linux arm64. Other releases require validation of the interfaces AW uses.
-
-AW checks the input visible at its public `PreToolUse` callback. Native Hooks and
-permission handling can rewrite arguments afterward; those later arguments are
-not checked again at a final execution boundary. Post policy records retain the
-input snapshot checked by AW, while application Hooks receive native payloads.
-Native denial retains precedence. Hook commands and skill interpolation remain
-outside the model-tool boundary. This integration does not provide OS containment.
-Keep native Hooks enabled throughout the Query lifetime. Initialization rejects
-an effective `disableAllHooks: true` or `hooksConfig.enabled: false`, and rejects `hooksConfig.headlessFastMode: true`
-and the `headless-fast-hooks` CLI override before releasing
-a prompt; changing Hook availability during an active Query is unsupported.
-
-Omit `settingSources` to retain native defaults, or pass the application's native
-source list. Pass settings, plugins, Hooks and permissions unchanged. Route probes,
-ordinary Queries, warmed Queries and daemon creation through the bridge; configured
-AW admission failures must propagate. Application entries support `.js` and `.mjs`.
-
-Use `await bridge.startup({options})` for one-shot prewarming. It initializes without
-a prompt and checks scope validity again on `warm.query(prompt)`. Await `warm.close()`
-for an unused instance. Each warm object accepts one Query and holds its instance
-and task scope until closed; close it before an idle policy update. Follow
-[traffic readiness](../deployment/lifecycle.md#prepare-before-accepting-traffic)
-to overlap its preparation with configured input scanners. SDK/Worker files remain
-unchanged when AW starts and stops; removing AW integration means restarting
-through the application's native factories.
-
-Native in-process SDK MCP servers retain schema transforms and defaults: AW checks
-the parsed handler input, then checks the final SDK response after output validation
-and error conversion. Model callbacks delegate to that Query-owned MCP boundary.
-Cancellation retains the handler finalizer and scope until cleanup completes.
-External MCP callbacks check arguments visible at the public Hook; remote-server
-internals remain the server's responsibility. The explicit managed MCP/private
-execution factory below keeps its existing no-transform contract.
-
-For Pilot, retain its native Stop settings and grant the runtime wrapper using
-`qoder_sdk.runtime_launchers`. The wrapper must launch the selected SDK Worker;
-preserve its preload assets and environment. Explicit `declarative_plugins: true`
-and Queries using `awNativeExecutionFactory` retain their existing restrictive
-profiles below. Query dispatch and native MCP adoption still use private SDK
-interfaces, which require regression checks when upgrading the SDK.
+- **Preserved native settings**: Ordinary resident Queries keep user/project/
+  local settings, unknown keys, plugins, MCP config, Hook order, permissions,
+  and sessions without modifying SDK or Worker files (verified on SDK `1.0.54` /
+  Worker `1.1.74` and SDK `1.0.56` / Worker `1.1.78`). Application entries
+  support `.js` and `.mjs`.
+- **Hooks must stay enabled**: Initialization rejects `disableAllHooks: true`,
+  `hooksConfig.enabled: false`, `hooksConfig.headlessFastMode: true`, and
+  `headless-fast-hooks`. AW checks inputs at `PreToolUse`; later native Hook or
+  permission rewrites are not rechecked before execution, and AW preserves
+  native denials.
+- **One-shot prewarming**: Call `await bridge.startup({ options })`, recheck
+  Scope validity at `warm.query(prompt)`, and call `await warm.close()` if
+  unused or before an idle policy update. See
+  [traffic readiness](../deployment/lifecycle.md#prepare-before-accepting-traffic).
+- **In-process and external MCP**: Native in-process SDK MCP servers keep schema
+  defaults/transforms (AW checks parsed handler input and final SDK response).
+  External MCP checks public Hook arguments only.
+- **Pilot launchers**: Grant runtime wrappers via `qoder_sdk.runtime_launchers`
+  and preserve preload assets and environment. Explicit `declarative_plugins: true`
+  and `awNativeExecutionFactory` keep their restrictive profiles.
 
 ## Application constraints
 
 | Item | Requirement |
 | --- | --- |
-| Shutdown | Handle TERM/INT in both ordinary and `--reloadable` workers; stop admission and await cleanup before exiting. Without handlers, Node exits immediately and AW forcibly reclaims remaining SDK children. |
-| Factory coverage | Route every protected Query through the Bridge; direct native factories bypass AW checks |
-| Native settings | Ordinary resident Queries retain native configuration. Explicit declarative/command-consumer profiles retain their restrictions. Transport replacement remains unsupported; runtime wrappers/imports require [execution-asset grants](../configuration.md#qoder-sdk-execution-assets). |
-| Permissions and input | Preserve native denial; check public Hook input. Subsequent native rewrites remain unchecked before execution. |
-| Environment and authentication | Queries sharing a daemon cannot override env/auth; use native `daemon.auth()` for credential changes or separate daemons for different credentials |
-| Post checks | Ordinary resident Queries adopt `replace_result` for one text slot via `updatedToolOutput`, including `/file/content` in native `Read` text results; file metadata remains intact and PII checks also scan the retained envelope; `withhold_result` closes delivery on check failure. Restricted `--reloadable` mode remains observation-only. |
-| AgentSight | Each acknowledged Query owns bounded callback observation and closes it with its scope. Native session/tool-call association is verified; AgentSight source process identity requires separate verification and unavailable evidence retains unknown coverage |
-| Worktree | Ordinary callbacks carry parent Query cwd, so policies needing actual execution cwd cannot use worktrees; restricted mode rejects them |
+| Shutdown | Handle `SIGTERM`/`SIGINT` in ordinary and `--reloadable` workers; stop admission and drain cleanup before exiting (otherwise AW forcibly reclaims remaining SDK children). |
+| Factory coverage | Route every protected Query through the bridge; direct native factories bypass AW. |
+| Native settings | Ordinary resident Queries retain native config; declarative/command-consumer profiles keep restrictions; runtime wrappers/imports require [execution-asset grants](../configuration.md#qoder-sdk-execution-assets). |
+| Permissions and input | Preserve native denial; public Hook input is checked, subsequent native rewrites are unchecked. |
+| Environment and auth | Queries sharing a daemon cannot override env/auth; use `daemon.auth()` or separate daemons. |
+| Post checks | Ordinary resident Queries replace one text slot via `updatedToolOutput` (including `/file/content` in `Read` results while preserving file metadata); [failed foreground Bash](../deployment/native-sdk.md#configuration-driven-qoder-integration) uses a block reason retaining exit code in text only; `withhold_result` closes delivery on check failure. `--reloadable` is observation-only. |
+| AgentSight | Each acknowledged Query owns bounded callback observation; native session/tool association is verified, while AgentSight process identity requires separate verification. |
+| Worktree | Ordinary callbacks carry parent Query `cwd`, so cwd-sensitive policies cannot use worktrees; restricted mode rejects them. |
 
-Cleanup waits for native Query, Hook, permission, credential and MCP callbacks to drain. Failed or timed-out private lease cleanup fences new work; fix the cause and restart the worker.
+Cleanup waits for Query, Hook, permission, credential, and MCP callbacks to
+drain. Failed or timed-out private lease cleanup fences new work until worker
+restart.
 
 ## Managed MCP and private execution
 
-Use `await bridge.createSdkMcpServer(options)`, creating a new server for each Query. The native integration provides Query identity; `parentIdentity: "required"` requests a model tool ID and is rejected.
-AW rejects schema default/transform changes to approved arguments before entering the handler. Post failures use `withhold_result`; native structured results are retained.
-
-Opt into private execution with `options.awExecutionFactory`. Handlers consume `executionEnvironment()`; results are redacted before Post and delivery. Built-in Bash has no environment injection seam.
-See [private execution](../../../../../src/aw/docs/design/en/adapters/private-execution.md) for API and cleanup ordering, and [structured MCP](../../../../../src/aw/docs/design/en/adapters/structured-mcp.md) for identity.
+- Create one fresh server per Query with `await bridge.createSdkMcpServer(options)`
+  (`parentIdentity: "required"` is rejected). AW rejects schema default or
+  transform mutations to approved arguments before entering the handler; post
+  failures use `withhold_result` while preserving structured results.
+- Opt into private execution with `options.awExecutionFactory`: handlers consume
+  `executionEnvironment()`, and results are redacted before Post and delivery
+  (built-in Bash has no environment injection seam). See
+  [private execution](../../../../../src/aw/docs/design/en/adapters/private-execution.md)
+  and [structured MCP](../../../../../src/aw/docs/design/en/adapters/structured-mcp.md).
 
 ## Native Bash command consumers
 
 Use `options.awNativeExecutionFactory` when built-in Bash must run through an
-application-owned credential consumer. Grant the wrapper executable in the
-[execution-asset configuration](../configuration.md#qoder-sdk-execution-assets)
-first. Ordinary daemon and direct Queries support this factory; `--reloadable`
-rejects it.
+application-owned credential consumer (rejected by `--reloadable`).
 
-Merge the options below into the existing Query factory, retaining `daemon`,
-`cwd` and `settingSources: []`. The application supplies `approveTool`, its
-native permission callback, and `acquireConsumer`, which acquires a command-bound
-ticket and owns the execution process tree.
+1. Grant the wrapper executable in
+   [execution-asset configuration](../configuration.md#qoder-sdk-execution-assets).
+2. Merge `nativeBashOptions` into your Query factory (keep `daemon`, `cwd`,
+   `settingSources: []`, explicit `canUseTool`, and `permissionMode` of
+   `default` or `acceptEdits`; `bypass`/`auto` are rejected):
 
 ```javascript
 export function nativeBashOptions(bridge, approveTool, acquireConsumer) {
@@ -241,52 +246,30 @@ export function nativeBashOptions(bridge, approveTool, acquireConsumer) {
 }
 ```
 
-Every wrapper Query requires an explicit `canUseTool` callback and `default` or
-`acceptEdits` mode. Creation and permission changes reject bypass/auto and other
-modes. Every Bash Hook also checks the Worker-reported mode before acquisition.
-PreTool retains the logical command through native rule evaluation; only an
-explicit callback allowance publishes the wrapper through the SDK permission
-result. Application Hooks cannot rewrite the approved input. If the permission
-callback changes its input or returns a different
-`updatedInput`, AW denies that Bash call and releases its unused ticket.
+Consumer contract:
 
-SDK 1.0.56 / Worker 1.1.78 passes parsed JavaScript numbers to both
-`PreToolUse` and `canUseTool`. For example, a numeric field containing
-`9007199254740993` in the model stream reaches both callbacks as
-`9007199254740992`. The public callbacks alone cannot attest the original
-numeric tokens for an AW single-use approval.
-
-The factory receives frozen `{invocationId, nativeToolUseId, sessionId,
-policyRevision, toolName, input}` and `{signal}`. Its lease accepts exactly the
-four fields shown above; `commandWrapper` accepts only `executable` and `ticket`.
-The ticket is 16–256 base64url characters. The admitted executable receives two
-arguments: the ticket and the base64url-encoded original command. Bind the ticket
-to that command, isolate credentials, preserve the exit status and redact output.
-Native rules, the permission callback, AW policies and application Post input
-use the logical command; later execution metadata can show the wrapper handle.
-Use an opaque, short-lived ticket and keep it valid while approval is pending.
-
-`settle({signal})` must confirm that the process tree and consumer finalizers
-have ended, including after native timeout-backgrounding. Normal completion has
-no fixed task-length cap. Cancellation asks the consumer to stop and join within
-the shared cleanup deadline; bound acquisition and honor its signal. Clean up
-partial acquisition before throwing.
-AW holds finite-input EOF and native shutdown until consumer acknowledgement,
-then drains native work and original callbacks before `release()` revokes the
-ticket. Native rejection before publication releases the unused ticket without
-calling `settle`. If settlement or cleanup fails, retain ownership, diagnose the
-failure and restart the fenced worker. Ordering invariants are in the
-[execution design](../../../../../src/aw/docs/design/en/adapters/private-execution.md#native-bash-consumers).
+- The ticket must be 16–256 base64url characters, opaque, and short-lived; the
+  admitted executable receives `[ticket, base64url(originalCommand)]`, binds the
+  ticket to that command, isolates credentials, preserves exit status, and
+  redacts output.
+- Application Hooks and `canUseTool` cannot rewrite approved input (returning a
+  different `updatedInput` denies the call and releases the unused ticket). Note
+  that SDK `1.0.56` / Worker `1.1.78` passes parsed JS numbers to `PreToolUse`
+  and `canUseTool` (rounding `9007199254740993` to `9007199254740992`), so
+  public callbacks alone cannot attest original numeric tokens for single-use
+  approvals.
+- `settle({ signal })` must confirm the process tree and consumer finalizers
+  ended (including after timeout-backgrounding) before `release()` revokes the
+  ticket. Failed settlement or cleanup fences the worker until restart. See
+  [execution design](../../../../../src/aw/docs/design/en/adapters/private-execution.md#native-bash-consumers).
 
 ## Single-use Bash approvals
 
-`createQoderBashBridge` opens a fresh direct foreground Bash Query against the
-global SDK 1.0.56 and Worker 1.1.78. The factory verifies both JavaScript
-artifacts before use. Configure the target as `qoder-sdk`; use
-`qoder-bash-approvals` when generating an offline descriptor. The AW Service
-and the host's `onApprovalRequested(request, signal)` handler are required.
-Use the absolute config path, Query working directory, prompt, message consumer
-and application-owned native authorizer in this example.
+`createQoderBashBridge` opens a fresh direct foreground Bash Query against
+global SDK `1.0.56` and Worker `1.1.78` (verifying both fingerprints; compile
+offline descriptors with `--profile qoder-bash-approvals`). Only this direct
+entrypoint offers `post_permission` (Bash only, `default` permission mode, empty
+`settingSources`).
 
 ```javascript
 import { createQoderBashBridge } from "@anolisa/aw-sdk-qoder";
@@ -305,83 +288,52 @@ try {
 }
 ```
 
-A native `canUseTool` request uses the enabled `permission.request` route.
-A Provider asking at `tool.before` uses that event's separate decision budget.
-Both reach the same presenter, which displays `request.toolCall.rawInputJson`
-and the effective directory and returns `allow_once`, `reject_once` or
-`cancelled`. Withdraw the prompt when the supplied signal aborts. The bridge
-also accepts the Query's `abortController`. Each Query owns its AW Task and admits only its first Bash call. Start a new
-Query for another shell call. After a command changes directory, the Worker
-can retain that directory while its next Hook still reports the original cwd.
-The bridge checks Hook availability before submitting the prompt and verifies
-the directory identity across approval waits. It rejects `dir_path`, PTY and
-explicit background calls. If a timeout moves Bash into the background, the
-bridge requests `stopTask` and waits for its acknowledgment before closing
-the Query and releasing its Task, including when iteration ends early. A failed
-stop makes Query and bridge closure fail. The host retains the Scope until
-the application exits. Check for surviving Bash work before restarting it.
+Approval rules:
 
-A terminal Provider rewrite may change the command. AW holds it while the
-Worker checks the original command and publishes it in the permission response
-after native authorization. A matching native deny rule ends the call.
-The application can supply `canUseTool` for its existing native veto. If
-`permission.request` is enabled for Bash, the Worker permission callback
-also runs that AW route. With only a `tool.before` policy, provide the native
-authorizer for launcher handoff. An uncovered native permission request is
-denied when it has no authorizer. Pass applicable native rules using
-`permissionRules: { allow, deny, ask }`, or `allowedTools` and `disallowedTools`.
-
-Only this direct entrypoint offers `post_permission`. It selects Bash, default
-native permission mode and empty settings sources. Daemon, warmed Query,
-application Hooks, background requests and transport overrides have separate
-contracts. The presenter sees the exact model JSON only after its arguments
-match the Worker control input. Numeric tokens must represent the same finite
-binary64 value, including exact fractions such as `1000.5`. The Worker rounds
-`9007199254740993` and `1234.5678901234567890123`; those calls end before
-presentation or shell execution. Digits inside a command string retain their
-original text.
-The bridge uses the SDK’s `checkNativeApprovalInput(raw, input, true)` to
-compare the original JSON to native arguments and admit exactly represented
-large integers. It sends the held numeric values for the Service’s exact
-comparison. The default two-argument SDK check requires safe integers.
+- Both `permission.request` (native `canUseTool`) and `tool.before` (`ask`)
+  reach `onApprovalRequested(request, signal)`. Display
+  `request.toolCall.rawInputJson` and effective directory, return `allow_once`,
+  `reject_once`, or `cancelled`, and withdraw the prompt on abort.
+- Each Query admits **only its first Bash call** (start a new Query for another
+  shell call because `cd` can change Worker cwd while later Hooks still report
+  launch cwd). `dir_path`, PTY, and explicit background calls are rejected. If a
+  timeout backgrounds Bash, the bridge awaits `stopTask` before closing; a
+  failed stop keeps the Scope owned until process exit—check for surviving Bash
+  processes before restarting.
+- Terminal Provider rewrites are published after native authorization; AW
+  preserves native deny rules and `canUseTool` vetoes (with `tool.before`
+  only, supply a native authorizer for launcher handoff).
+- Numeric integrity: The bridge uses `checkNativeApprovalInput(raw, input, true)`
+  and verifies exact finite binary64 representation (preserving `1000.5` and
+  digits inside command strings; rounding inputs like `9007199254740993` or
+  `1234.5678901234567890123` fail before presentation or execution).
 
 ## Final tool-result gate
 
-SDK 1.0.57 / Worker 1.1.81 on Linux arm64 and x64 supports an opt-in
-`security.violation` gate for one foreground Bash Query. Enable that event with
-`required: true` and structured Provider steps using `on_error: block`.
-`tool.after` remains observation-only in this profile; use `on_error: report` there.
-Launch with `aw run`, use the managed daemon, and pass a string prompt plus
-`settingSources: []`, `persistSession: false`, `tools: ["Bash"]`, and `model: "auto"`.
-The returned Query exposes iteration and `close()`.
+SDK `1.0.57` / Worker `1.1.81` on Linux `arm64` and `x64` supports an opt-in
+`security.violation` gate (`required: true`, `on_error: block`; keep `tool.after`
+observation-only with `on_error: report`) for one foreground Bash Query under
+`aw run` with managed daemon, string prompt, `settingSources: []`,
+`persistSession: false`, `tools: ["Bash"]`, and `model: "auto"`.
 
-AW verifies the SDK and bundled Worker fingerprints before launch, installs
-process-local Node loader patches, and holds the first prompt until both the
-Worker instrumentation and native Hooks are ready. Installed package files stay
-unchanged. After application Post Hooks, the gate checks the serialized legacy
-request immediately before native request encoding. It binds each Bash result
-to its native session, call and arguments, and invokes the existing AW Provider
-chain. Denial, timeout, invalid identity or Provider failure substitutes
-`AW withheld the final tool result`; changed replay bytes are also withheld.
-
-This profile requires the global package and native legacy transport. Custom
-models/transports, SDK context mutation, MCP, plugins, background tool requests,
-additional user/notification turns, context compaction and policy updates are
-unsupported. A changed original context or an uncovered result envelope aborts
-model dispatch. Other published releases retain ordinary Post behavior; a
-required final gate rejects an unverified build before application launch.
-
-Five `final-1.0.57-*` cases in the [native matrix](../../../../../src/aw/tests/native-matrix.json)
-exercise safe output, post-AW mutation, timeout, Provider error and failed native
-Bash with hosted inference. The failure case verifies PostFailure, final `is_error`
-and model text quoting checked stderr. They require an authorized Qoder PAT and assert actual assistant
-output, policy records, unchanged packages and released processes/events.
-The network payload uses native encoding; the checked plaintext is the encoding
-input, and the hosted assistant response supplies delivery evidence.
+- AW verifies SDK/Worker fingerprints, installs process-local loader patches
+  (leaving package files intact), and checks the serialized legacy request right
+  before native encoding. Denial, timeout, invalid identity, Provider error, or
+  changed replay bytes substitute `AW withheld the final tool result`; altered
+  original context or uncovered envelopes abort dispatch.
+- Requires global package and native legacy transport; custom models/transports,
+  context mutation, MCP, plugins, background tools, extra turns, compaction, and
+  policy updates are unsupported. Five `final-1.0.57-*` cases in the
+  [native matrix](../../../../../src/aw/tests/native-matrix.json) cover live
+  hosted verification.
 
 ## Updates and long-running work
 
-Ordinary mode [updates policies](../deployment/policy-updates.md) after all Queries fully close; the next Query takes the new snapshot.
-Restricted `--reloadable` can update between requests in one Query. It requires an explicit daemon, `msg_lifecycle_v1` and native idle confirmation, and rejects strict Post, private leases, goals, background scheduling and worktrees.
-Consume Query output continuously; if consumption stops, stop dispatch and call `close()` or `return()`. This mode has no fixed output buffer limit and retains the 1024 Hook association and 64 active claims per kind limits.
-See the [update contract](../../../../../src/aw/docs/design/en/runtime/policy-reload.md) for the complete restricted entrypoint list.
+- **Ordinary mode**: Close all Queries first, then run `aw update`
+  ([policy updates](../deployment/policy-updates.md)).
+- **Restricted `--reloadable`**: Updates between requests in one Query (requires
+  explicit daemon, `msg_lifecycle_v1`, and native idle confirmation; rejects
+  strict Post, private leases, goals, background scheduling, and worktrees).
+  Consume Query output continuously (call `close()`/`return()` if stopping);
+  retains 1,024 Hook associations and 64 active claims per kind. See the
+  [update contract](../../../../../src/aw/docs/design/en/runtime/policy-reload.md).

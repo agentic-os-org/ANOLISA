@@ -308,6 +308,18 @@ pub(crate) fn shadow_reply() -> Value {
     })
 }
 
+pub(crate) fn failure_kind(error: &Failure) -> &'static str {
+    match error {
+        Failure::NativeEnvironment(_) => "native_environment",
+        Failure::Transport(_) => "transport",
+        Failure::Exit => "exit",
+        Failure::IncompleteInput => "incomplete_input",
+        Failure::Provider { .. } => "provider",
+        Failure::Protocol(_) => "protocol",
+        Failure::Decision(_) => "decision",
+    }
+}
+
 pub(crate) fn invocation(value: Invocation) -> (Value, Value) {
     let metadata = call(&value.record);
     let skipped = matches!(value.result, Ok(StepOutput::Skipped));
@@ -334,19 +346,7 @@ pub(crate) fn invocation(value: Invocation) -> (Value, Value) {
                 "exit_code": output.status.code(), "signal": output.status.signal()});
             ("ok", Value::Null, None)
         }
-        Err(error) => (
-            "error",
-            json!([]),
-            Some(match error {
-                Failure::NativeEnvironment(_) => "native_environment",
-                Failure::Transport(_) => "transport",
-                Failure::Exit => "exit",
-                Failure::IncompleteInput => "incomplete_input",
-                Failure::Provider { .. } => "provider",
-                Failure::Protocol(_) => "protocol",
-                Failure::Decision(_) => "decision",
-            }),
-        ),
+        Err(error) => ("error", json!([]), Some(failure_kind(&error))),
     };
     let action = value.failure_action.map(|action| match action {
         FailureAction::Report => "report",
@@ -379,6 +379,10 @@ pub(crate) fn invocation(value: Invocation) -> (Value, Value) {
     }
     let mut result = json!({"kind": kind, "status": status, "failure": failure,
         "failure_detail": failure_detail, "failure_action": action, "call": metadata});
+    if value.best_effort {
+        result["assurance"] = json!("best_effort");
+        record["assurance"] = json!("best_effort");
+    }
     if shadow && status == "error" {
         // Shadow failures remain available in the journal. An SDK callback
         // interprets an error status as a failed invocation even in report mode.
@@ -442,6 +446,7 @@ mod tests {
             ),
         ] {
             let (record, response) = invocation(Invocation {
+                best_effort: false,
                 record: CallRecord {
                     config_revision: "fixture".into(),
                     binding_id: "fixture".into(),
@@ -470,6 +475,7 @@ mod tests {
     #[test]
     fn shadow_failure_is_audited_and_returns_neutral_callback_effects() {
         let (record, response) = invocation(Invocation {
+            best_effort: false,
             record: CallRecord {
                 config_revision: "fixture".into(),
                 binding_id: "fixture".into(),

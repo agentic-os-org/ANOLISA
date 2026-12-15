@@ -30,7 +30,12 @@ ReadWritePaths=/sys/kernel/security/lua
 Client 私有状态位于 `/var/lib/agent-sec/lua-lsm`，恢复时应与 Policy 数据库一起保留。
 停止 SecCore 时 Lua 模块继续运行。发现根进程退出或管理员删除 Scope 时，daemon 会调度
 Binding 清理。模块卸载后，仍存活的后代失去这条 Binding 的保护。
-删除 Policy Template 仍保留已有 Scope 的冻结快照。
+删除 Policy Template 仍保留已有 Scope 的冻结快照。以上为 `[CURRENT]`。`[TARGET]`：
+自动发现路径按既有 Binding 分别保留模块，直到后端在同一实例上给出原子排空证明
+（双端 `ever` 栅栏且 `ever == exited`，随后拒绝新增成员）；显式删除 Scope 仍立即
+撤回。不支持该证明的模板/Client 维持 `[CURRENT]` 自动清理，不声称满足该目标。尚未
+实现，见
+[文件 Binding 受管成员生命周期](../../../docs/design/FILE_BINDING_MEMBER_LIFECYCLE_zh.md)。
 
 ## 实现
 

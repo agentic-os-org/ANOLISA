@@ -146,6 +146,33 @@ fn native_tool_boundaries_skip_mcp_profiles_in_plans_and_admission() {
 }
 
 #[test]
+fn method_profiles_cannot_observe_compaction() {
+    use aw_contracts::instrumentation::InstrumentationProfile;
+
+    for runtime in ["python", "js"] {
+        let profile = InstrumentationProfile::from_value(json!({
+            "version": "aw-instrumentation-profile/v1alpha1",
+            "id": "test.compact", "origin": "builtin", "runtime": runtime,
+            "package": {"name": "demo", "versions": ">=1"},
+            "targets": [{
+                "id": "run", "module": "demo", "qualname": "run", "call": "sync",
+                "hooks": {"compact.before": {
+                    "mode": "observe", "effects": ["observe"], "failure_actions": ["report"]
+                }},
+                "fields": {}
+            }]
+        }))
+        .unwrap();
+        assert!(matches!(
+            aw_core::instrumentation::source(&[&profile], "sdk"),
+            Err(aw_contracts::Error::Invariant(
+                "profile event is outside the SDK instrumentation surface"
+            ))
+        ));
+    }
+}
+
+#[test]
 fn sdk_application_admits_the_selected_mcp_tool_policy() {
     use aw_core::instrumentation;
     for id in ["mcp.client.python", "mcp.client.ts"] {
@@ -192,4 +219,44 @@ fn sdk_application_admits_the_selected_mcp_tool_policy() {
             assert_eq!(owner.kind, source.kind());
         }
     }
+}
+
+#[test]
+fn optional_replacement_does_not_displace_an_admitted_observer() {
+    let mut document = base_document();
+    let mut observer = super::step("inspect", "policy", &["observe"], "withhold_result");
+    observer["assurance"] = json!("enforce");
+    let mut replacement = super::step(
+        "compact",
+        "policy",
+        &["observe", "replace_result"],
+        "report",
+    );
+    replacement["assurance"] = json!("best_effort");
+    document["spec"]["events"] = json!({});
+    enable_event(
+        &mut document,
+        "tool.after",
+        true,
+        json!([observer, replacement]),
+    );
+    let config = parse_config(&document);
+    let mut caps = catalog_capabilities("qoder");
+    caps.events
+        .insert("tool.after".into(), vec!["observe".into()]);
+    caps.failure_actions
+        .insert("tool.after".into(), vec!["withhold_result".into()]);
+    let source = source_from_adapter(&caps).unwrap();
+    let plan = resolve_configuration(&config, "qoder", &[source]).unwrap();
+    assert_eq!(
+        plan.coverage().satisfied[0].unavailable_optional_steps,
+        ["compact"]
+    );
+    assert!(!plan.coverage().is_complete());
+    assert_eq!(plan.hook("tool.after").unwrap().steps[0].step_id, "inspect");
+    let actual = preflight(&config, "qoder", &caps).unwrap();
+    assert_eq!(actual.len(), 1);
+    assert_eq!(actual[0].step_id, "inspect");
+    let (_, shadow) = resolve_shadow_preflight(&config, "qoder", &caps).unwrap();
+    assert_eq!(actual, shadow);
 }

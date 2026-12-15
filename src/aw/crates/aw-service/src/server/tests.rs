@@ -323,3 +323,62 @@ fn preparation_returns_success_and_failure_with_an_idle_peer() {
         assert_eq!(result.is_ok(), target == "qoder", "{result:?}");
     }
 }
+
+#[test]
+fn complete_malformed_frames_get_an_input_error_while_lost_peers_get_none() {
+    use std::io::{Read, Write};
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let server = Server::bind(
+        include_bytes!("../../../aw-config/examples/aw.minimal.yaml").to_vec(),
+        directory.path().join("state"),
+    )
+    .unwrap();
+    let socket = server.socket_path();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    thread::scope(|scope| {
+        let stop = Arc::clone(&cancelled);
+        let worker = scope.spawn(move || server.run(&stop));
+        let cleanup = Stop {
+            cancelled,
+            socket: socket.clone(),
+        };
+        let expires = || Instant::now() + Duration::from_secs(5);
+        let send = |prefix: u32, body: &[u8]| {
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            stream.write_all(&prefix.to_be_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            stream
+        };
+        for body in [
+            &br#"{"api_version":"aw/v1alpha1","n":1e400}"#[..],
+            br#"{"n":18446744073709551616}"#,
+            br#"{"n":-9223372036854775809}"#,
+            br#"{"s":"caf\udce9.txt"}"#,
+            br#"{"n":1} trailing"#,
+            br#"{"method":"status"}"#,
+        ] {
+            let mut stream = send(body.len() as u32, body);
+            let reply: serde_json::Value = ipc::read(&mut stream, expires())
+                .unwrap_or_else(|error| panic!("{}: {error}", String::from_utf8_lossy(body)));
+            assert_eq!(reply["error"], "sdk_input_invalid", "{reply}");
+            assert!(reply["result"].is_null(), "{reply}");
+        }
+        // An oversized prefix or a frame cut short is a lost peer: no reply.
+        let oversized = send((ipc::MAX_FRAME + 1) as u32, b"");
+        let short = send(16, b"{\"n\":");
+        short.shutdown(std::net::Shutdown::Write).unwrap();
+        for mut stream in [oversized, short] {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+            assert!(rest.is_empty(), "{rest:?}");
+        }
+        let client = Client::connect(&socket, expires()).unwrap();
+        client.call(Operation::Status, expires()).unwrap();
+        drop(cleanup);
+        worker.join().unwrap().unwrap();
+    });
+}

@@ -39,6 +39,12 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
     let providers = spec["providers"].as_object().ok_or(Error::InvalidSchema)?;
     let events = spec["events"].as_object().ok_or(Error::InvalidSchema)?;
     for (name, provider) in providers {
+        require(
+            provider.get("include_compaction_context").is_none()
+                || provider["protocol"] == crate::PROVIDER_PROTOCOL,
+            &format!("/spec/providers/{name}/include_compaction_context"),
+            "compaction context requires a structured Provider",
+        )?;
         if let Some(view) = provider.get("view") {
             require(
                 view["transport"]["argv"][0]
@@ -134,6 +140,18 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
                 "configured reason codes belong only to boolean hooks",
             )?;
             validate_step_mode(name, step, protocol, providers, &path)?;
+            if step["assurance"] == "best_effort" {
+                require(
+                    step["on_error"] == "report"
+                        && !step["effects"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|e| e == "block" || e == "ask" || e == "replace_input"),
+                    &path,
+                    "best-effort steps require report and non-blocking effects",
+                )?;
+            }
             require(
                 !native || matches!(name.as_str(), "tool.before" | "tool.after"),
                 &path,
@@ -195,7 +213,7 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
     Ok(())
 }
 
-fn decision_event(name: &str) -> bool {
+pub(crate) fn decision_event(name: &str) -> bool {
     matches!(
         name,
         "input.submit"

@@ -54,7 +54,7 @@ pub(crate) fn prompt_counts(
     counts
 }
 
-/// Builds the SDK registration ceiling for a configured builtin profile set.
+/// Builds the SDK registration ceiling for a configured profile set.
 ///
 /// # Errors
 /// Rejects absent profiles or declarations outside the SDK integration surface.
@@ -63,8 +63,21 @@ pub fn instrumentation_capabilities(
 ) -> Result<AdapterCapabilities> {
     let source = instrumentation::source(profiles, catalog::SDK.name)
         .map_err(|error| error.to_string())?
-        .ok_or("SDK target requires configured builtin instrumentation profiles")?;
-    let capabilities = instrumentation::capabilities(&source);
+        .ok_or("SDK target requires configured instrumentation profiles")?;
+    sdk_capabilities(&source)
+}
+
+/// Validate the configured Source against the installed SDK integration.
+///
+/// # Errors
+/// Rejects non-SDK sources and unsupported effects.
+pub fn sdk_capabilities(
+    source: &aw_contracts::source::SourceCapability,
+) -> Result<AdapterCapabilities> {
+    if source.adapter() != catalog::SDK.name {
+        return Err("instrumentation requires the SDK adapter".into());
+    }
+    let capabilities = instrumentation::capabilities(source);
     crate::adapters::sdk::validate_capabilities(&capabilities)?;
     Ok(capabilities)
 }
@@ -106,6 +119,7 @@ const PROFILES: &[ProfileDefinition] = &[
         name: "qoder-public-hooks",
         build: || {
             let mut capabilities = catalog::QODER_SDK.capabilities("public-hooks/v1", "sdk-worker");
+            capabilities.events.remove("compact.before");
             capabilities.events.remove("session.end");
             observe_or_block_before(&mut capabilities);
             DeploymentProfile {
@@ -128,6 +142,7 @@ const PROFILES: &[ProfileDefinition] = &[
         build: || {
             let mut capabilities =
                 catalog::QWENPAW.capabilities("installed-native-hooks/v1", "app");
+            capabilities.events.remove("compact.before");
             capabilities
                 .failure_actions
                 .insert("tool.after".into(), vec!["withhold_result".into()]);

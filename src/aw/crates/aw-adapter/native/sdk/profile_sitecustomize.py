@@ -19,7 +19,24 @@ if _original is not None:
 try:
     from aw_sdk.profile_preload import preload
 
-    preload()
+    # CPython adds the script directory only after sitecustomize returns.
+    script = sys.argv[0] if sys.argv else ""
+    if (
+        not sys.flags.safe_path
+        and script not in ("-c", "-m", "-")
+        and os.path.isfile(script)
+    ):
+        directory = os.path.dirname(os.path.realpath(script))
+        sys.path.insert(0, directory)
+        try:
+            preload()
+        finally:
+            for index, entry in enumerate(sys.path):
+                if entry is directory:
+                    del sys.path[index]
+                    break
+    else:
+        preload()
 except BaseException as _error:  # noqa: BLE001
     # SystemExit from sitecustomize becomes a CPython fatal error with a traceback.
     # Startup must stop before the application sees unguarded entry points.

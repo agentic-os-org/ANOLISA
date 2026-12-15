@@ -55,6 +55,8 @@ from report_formatting import (
     render_table as render_table,
 )
 
+from report_paths import find_latest_batch_dir
+
 try:
     import yaml
     from report_evidence import index_report_tasks, load_grading_result, load_task_info
@@ -71,6 +73,9 @@ except ImportError:
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_DIR = SCRIPT_DIR.parent
 
+sys.path.insert(0, str(SCRIPT_DIR))
+from report_configuration import resolve_report_configuration  # noqa: E402
+
 FAILURE_CATEGORIES = [
     "search_unavailable",
     "tool_loop",
@@ -86,50 +91,18 @@ FAILURE_CATEGORIES = [
 
 # ── Config loading ──────────────────────────────────────────────────────────
 
-def load_config(config_path: str | None, cli_args) -> dict:
-    """Load settings from config YAML with CLI overrides."""
-    defaults = {
-        "trace_dir": None,
-        "tasks_dir": None,
-        "judge_api_key": "",
-        "judge_base_url": "",
-        "judge_model_id": "",
-    }
 
-    if config_path:
-        cfg_file = Path(config_path)
-        with open(cfg_file) as f:
-            cfg = yaml.safe_load(f) or {}
-
-        judge = cfg.get("judge", {})
-        dflts = cfg.get("defaults", {})
-        claw_eval_dir = cfg_file.parent
-
-        defaults["judge_api_key"] = judge.get("api_key", "")
-        defaults["judge_base_url"] = judge.get("base_url", "")
-        defaults["judge_model_id"] = judge.get("model_id", "")
-
-        defaults["trace_dir"] = str(claw_eval_dir / dflts.get("trace_dir", "traces"))
-        defaults["tasks_dir"] = str(claw_eval_dir / dflts.get("tasks_dir", "tasks"))
-
-    # CLI overrides
-    if cli_args.trace_dir:
-        defaults["trace_dir"] = cli_args.trace_dir
-    if cli_args.tasks_dir:
-        defaults["tasks_dir"] = cli_args.tasks_dir
-    if cli_args.judge_model:
-        defaults["judge_model_id"] = cli_args.judge_model
-    if cli_args.judge_base_url:
-        defaults["judge_base_url"] = cli_args.judge_base_url
-    if cli_args.judge_api_key:
-        defaults["judge_api_key"] = cli_args.judge_api_key
-
-    if defaults["trace_dir"] is None:
-        defaults["trace_dir"] = str(REPO_DIR / "claw-eval" / "traces")
-    if defaults["tasks_dir"] is None:
-        defaults["tasks_dir"] = str(REPO_DIR / "claw-eval" / "tasks")
-
-    return defaults
+def load_config(config_path: str | None, cli_args: argparse.Namespace) -> dict:
+    """Resolve report settings using the shared configuration precedence."""
+    return resolve_report_configuration(
+        config_path,
+        repository_dir=REPO_DIR,
+        trace_dir=cli_args.trace_dir,
+        tasks_dir=cli_args.tasks_dir,
+        judge_model=cli_args.judge_model,
+        judge_base_url=cli_args.judge_base_url,
+        judge_api_key=cli_args.judge_api_key,
+    )
 
 
 # ── Trial report generation ─────────────────────────────────────────────────
@@ -222,7 +195,7 @@ Do NOT include any other text or explanation. Only output the JSON."""
 
 
 def resolve_task_id(trace_filename: str) -> str:
-    base = trace_filename.replace(".jsonl", "")
+    base = trace_filename.removesuffix(".jsonl")
     parts = base.rsplit("_", 1)
     return parts[0] if len(parts) == 2 else base
 
@@ -274,7 +247,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
         scores = grading.get("scores", {}) if grading else {}
         passed = grading.get("passed", False) if grading else False
         task_score = grading.get("task_score", 0) if grading else 0
-        trial_id = trace_filename.replace(".jsonl", "").rsplit("_", 1)[-1]
+        trial_id = trace_filename.removesuffix(".jsonl").rsplit("_", 1)[-1]
 
         report = {
             "trace_file": trace_filename,
@@ -485,22 +458,32 @@ Examples:
         trace_dir = args.trace_dir
     elif settings["trace_dir"] and os.path.isdir(settings["trace_dir"]):
         # If trace_dir points to the parent "traces" dir, find latest
-        trace_dirs = [d for d in Path(settings["trace_dir"]).iterdir() if d.is_dir()]
-        if trace_dirs:
-            trace_dir = str(max(trace_dirs, key=lambda d: d.stat().st_mtime))
+        latest = find_latest_batch_dir(Path(settings["trace_dir"]))
+        if latest:
+            trace_dir = str(latest)
             print(f"Using latest trace dir: {trace_dir}", file=sys.stderr)
+        else:
+            print(f"Error: no batch results found in: {trace_dir}", file=sys.stderr)
+            sys.exit(1)
 
     if not os.path.isdir(trace_dir):
         print(f"Error: trace directory not found: {trace_dir}", file=sys.stderr)
         sys.exit(1)
 
-    # Validate judge config
-    if not settings["judge_api_key"]:
-        print("Error: judge api_key not configured. Use --config or --judge-api-key.", file=sys.stderr)
-        sys.exit(1)
-    if not settings["judge_model_id"]:
-        print("Error: judge model_id not configured. Use --config or --judge-model.", file=sys.stderr)
-        sys.exit(1)
+    has_traces = any(Path(trace_dir).glob("*.jsonl"))
+    if has_traces:
+        if not settings["judge_api_key"]:
+            print(
+                "Error: judge api_key not configured. Use --config or --judge-api-key.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if not settings["judge_model_id"]:
+            print(
+                "Error: judge model_id not configured. Use --config or --judge-model.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
     # Setup output directory: use trace directory name under output_base
     output_base = args.output_dir or "results"
@@ -509,7 +492,7 @@ Examples:
 
     report_dir = Path(output_dir) / "reports"
     report_dir.mkdir(parents=True, exist_ok=True)
-    if any(Path(trace_dir).glob("*.jsonl")):
+    if has_traces:
         generate_reports(
             trace_dir,
             settings["tasks_dir"],
@@ -572,11 +555,16 @@ Examples:
     with open(json_path, "w") as f:
         json.dump(structured, f, indent=2, ensure_ascii=False)
 
-    # Save batch_summary.json copy
-    batch_summary_src = os.path.join(trace_dir, "batch_summary.json")
-    if os.path.exists(batch_summary_src):
+    # The output base can be the parent of the trace directory.
+    batch_summary_src = Path(trace_dir) / "batch_summary.json"
+    batch_summary_dst = Path(output_dir) / "batch_summary.json"
+    if batch_summary_src.exists() and (
+        not batch_summary_dst.exists()
+        or not batch_summary_src.samefile(batch_summary_dst)
+    ):
         import shutil
-        shutil.copy2(batch_summary_src, os.path.join(output_dir, "batch_summary.json"))
+
+        shutil.copy2(batch_summary_src, batch_summary_dst)
 
     print(f"\nResults saved to: {output_dir}/")
     print(f"  Summary:  {txt_path}")

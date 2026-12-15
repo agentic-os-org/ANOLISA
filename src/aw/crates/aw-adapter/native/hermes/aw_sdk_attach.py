@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import get_ident
 
 from aw_sdk import Admission, Instance
+from aw_sdk.admission import startup_tool_hooks
 from aw_sdk.deployment import load_descriptor
 from . import aw_result
 from .aw_gateway_attach import Turn, install_turns
@@ -41,6 +42,7 @@ class SdkAttachment:
         if self.interactive:
             profile["version"] = "0.23.1"
         wiring = load_descriptor(config_file, descriptor_file, profile, target, requires_service=True)
+        self.tool_policy = wiring.get("tool_policy")
         self.ctx, self.verify_hooks = ctx, verify_hooks
         self.wait_ms = timeout_ms
         self.loop = asyncio.get_running_loop()
@@ -57,7 +59,7 @@ class SdkAttachment:
                 raise ValueError("Hermes SDK session.start requires plugins.hook_callback_timeout = 0")
             events["session.start"] = ["observe"]
         self.instance = Instance(
-            endpoint=wiring["endpoint"], target=wiring["target"], availability="required",
+            endpoint=wiring["endpoint"], target=wiring["target"], availability=wiring["availability"],
             capabilities={**profile, "events": events,
                           "failure_actions": {"tool.after": ["withhold_result"]}},
             callback_windows=_callback_windows(timeout, timeout_ms),
@@ -149,11 +151,19 @@ class SdkTurn(Turn):
         self.scope = Admission(self.owner.instance, events=list(self.owner.instance.capabilities["events"]),
                                timeout_ms=wait_ms, cwd=cwd,
                                install=self.owner.callbacks_installed)
+        if self.owner.instance.availability == "native_fallback" and self.owner.instance.state != "ready":
+            self.binding = SdkBinding(self.owner, None, self.session, cwd)
+            return
         try:
             self.owner.call(self.scope.prepare_attached, timeout=(wait_ms + _CALLBACK_GRACE_MS) / 1000)
         except Exception:
-            raise RuntimeError("AW Hermes turn could not be admitted") from None
-        self.binding = SdkBinding(self.owner, self.scope.task, self.session)
+            if (self.owner.tool_policy is None or self.owner.interactive or
+                    "session.start" in self.owner.instance.capabilities["events"]):
+                raise RuntimeError("AW Hermes turn could not be admitted") from None
+            logging.getLogger(__name__).warning("AW Hermes turn attachment unavailable")
+            self.binding = SdkBinding(self.owner, None, self.session, cwd)
+            return
+        self.binding = SdkBinding(self.owner, self.scope.task, self.session, cwd)
 
     def finish(self):
         self.seal()
@@ -169,13 +179,14 @@ class SdkBinding:
     after = ()
     replacement = None
 
-    def __init__(self, owner, task, session):
+    def __init__(self, owner, task, session, cwd=None):
         self.owner, self.task, self.identity = owner, task, session
-        self.cwd = task.cwd
-        self.observers = {hook["event"] for hook in task.routes["hooks"]}
-        self.before = [(hook, None) for hook in task.routes["hooks"] if hook["event"] == "tool.before"]
+        self.cwd = task.cwd if task is not None else cwd
+        self.hooks = task.routes["hooks"] if task is not None else startup_tool_hooks(owner.tool_policy)
+        self.observers = {hook["event"] for hook in self.hooks}
+        self.before = [(hook, None) for hook in self.hooks if hook["event"] == "tool.before"]
 
-        self.permission = [hook for hook in task.routes["hooks"] if hook["event"] == "permission.request"]
+        self.permission = [hook for hook in self.hooks if hook["event"] == "permission.request"]
         self.interactive = bool(self.permission or any(hook.get("ask") for hook, _ in self.before))
         if self.interactive:
             # Freeze the original arguments even for a permission-only configuration.
@@ -187,13 +198,13 @@ class SdkBinding:
             raise ValueError("Hermes Gateway session workspace changed")
 
     def check_tool(self, name):
-        if aw_result.protects_result(self.task.routes["hooks"], name):
+        if aw_result.protects_result([h for h in self.hooks if "assurance" not in h], name):
             if not self.task._active_scope():
                 raise RuntimeError("AW Hermes tool result check is unavailable")
             aw_result.check_delivery()
 
     def observe(self, event, payload):
-        for hook in self.task.routes["hooks"]:
+        for hook in self.hooks:
             if hook["event"] == event:
                 try:
                     code, stdout, _ = self.owner.call(self.task.invoke_native, hook, payload,
@@ -207,6 +218,10 @@ class SdkBinding:
     def invoke(self, hook, spec, event, values):
         from agent.shell_hooks import _parse_pre_tool_call
 
+        if self.task is None:
+            if hook["on_error"] == "block" and aw_result.enforces(hook, values.get("tool_name")):
+                return {"action": "block", "message": "AW tool check unavailable"}, {}
+            return None, {}
         if hook["event"] == "approval_binding":
             if values["tool_name"] == "terminal":
                 from .aw_approval import selected_payload
@@ -251,19 +266,24 @@ class SdkBinding:
         return None, {}
 
     def evaluate(self, payload):
+        if self.task is None:
+            if aw_result.protects_result(self.hooks, payload.get("tool_name")):
+                return aw_result.WITHHELD
+            return payload["extra"]["result"]
         try:
             self.check()
         except (OSError, ValueError):
-            if aw_result.protects_result(self.task.routes["hooks"], payload.get("tool_name")):
+            if aw_result.protects_result(self.hooks, payload.get("tool_name")):
                 raise
             logging.getLogger(__name__).warning("AW Hermes result observation unavailable")
             return payload["extra"]["result"]
 
         def invoke(hook):
-            code, stdout, _ = self.owner.call(self.task.invoke_native, hook, payload,
+            native = aw_result.project_input(payload, self.hooks)
+            code, stdout, _ = self.owner.call(self.task.invoke_native, hook, native,
                                               timeout=_callback_timeout(hook))
             if code:
                 raise ValueError("AW result callback failed")
             return stdout
 
-        return aw_result.select_result(self.task.routes["hooks"], payload, invoke)
+        return aw_result.select_result(self.hooks, payload, invoke)

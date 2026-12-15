@@ -39,7 +39,9 @@ class Instance:
         availability: str,
         install: Callable,
         on_approval_requested: Callable | None = None,
+        reloadable: bool = False,
         callback_windows: dict | None = None,
+        profile_digests: dict[str, str] | None = None,
         cwd: str | None = None,
         environment: dict[str, str] | None = None,
         config: str | None = None,
@@ -52,11 +54,15 @@ class Instance:
             raise AwError("ready_confirmation_required")
         if type(reconnect_ms) is not int or not 100 <= reconnect_ms <= 60000:
             raise AwError("invalid_reconnect_interval")
+        if type(reloadable) is not bool:
+            raise AwError("invalid_reloadable")
+        self.reloadable = reloadable
         self.endpoint, self.target = endpoint, target
         self.capabilities = presenter_capabilities(capabilities, on_approval_requested)
         self.on_approval_requested = on_approval_requested
         self._presenter = None
         self.callback_windows = deepcopy(callback_windows or {})
+        self.profile_digests = profile_digests
         self._availability, self.install = availability, install
         self.cwd = str(Path(cwd or os.getcwd()).resolve(strict=True))
         self.environment = dict(os.environ if environment is None else environment)
@@ -305,7 +311,9 @@ class Instance:
         if self.connection is connection:
             if self._presenter and self._presenter is not asyncio.current_task():
                 self._presenter.cancel()
-            self.state, self.retired, self.connection = "unavailable", connection, None
+            self.state = "unavailable"
+            self.retired = None if connection.get("released") else connection
+            self.connection = None
         for task in self.tasks:
             if task.connection is connection:
                 task.connection_error = error
@@ -469,8 +477,7 @@ class Task:
     ) -> ScopeWatch:
         """Renew native bridge validity until this Task closes after native drain."""
         if (
-            self.instance.availability != "required"
-            or self.fallback
+            self.fallback
             or self.binding is None
             or self.watch is not None
         ):

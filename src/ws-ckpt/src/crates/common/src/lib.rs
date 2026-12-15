@@ -56,8 +56,11 @@ pub const GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2: u16 = 2;
 /// Maximum UTF-8 byte length accepted for a guarded checkpoint identifier.
 pub const GUARDED_CHECKPOINT_ID_MAX_BYTES_V2: usize = 128;
 
-/// Maximum guarded-operation evidence records retained for one workspace.
-pub const GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2: usize = 256;
+/// Maximum guarded checkpoint receipts retained per workspace.
+pub const GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2: usize = 1000;
+
+/// Maximum guarded rollback receipts retained per workspace, independent of checkpoints.
+pub const GUARDED_ROLLBACK_EVIDENCE_LIMIT_V2: usize = 256;
 
 /// Snapshot advisory threshold; strict-greater filter shared by daemon and CLI.
 pub const ADVISORY_SNAPSHOT_LIMIT: u32 = 1000;
@@ -243,6 +246,18 @@ pub enum Request {
     /// positionally, so inserting a field would break older clients and
     /// the cosh-ng mirror of the status layout.
     WatcherHealth,
+    /// Read a page in descending (created_at, workspace ID, snapshot ID) order.
+    /// Keep this variant appended so existing bincode request layouts stay valid.
+    ListPageReverse {
+        /// Restrict the page to recovered orphan snapshots.
+        orphans_only: bool,
+        /// Workspace path or ID; absent means all registered workspaces.
+        workspace: Option<String>,
+        /// Maximum entries to return; must be greater than zero.
+        limit: u32,
+        /// Opaque continuation token returned by the previous reverse page.
+        cursor: Option<String>,
+    },
 }
 
 /// Field-level patch op: `Unchanged` (default) / `Set(v)`.
@@ -1468,17 +1483,17 @@ pub struct FileConfig {
     pub backend: BackendConfig,
 }
 
-/// Load config from a TOML file. Returns `FileConfig::default()` when the file
-/// does not exist.
+/// Load and validate config from a TOML file (`backend.type`, mount pins, and
+/// numeric ranges). Returns `FileConfig::default()` when the file does not exist.
 pub fn load_config_file(path: &Path) -> Result<FileConfig, WsCkptError> {
     let fc = load_config_file_unvalidated(path)?;
     validate_file_config(&fc, path)?;
     Ok(fc)
 }
 
-/// Parses the config without range validation so an update can overwrite an
-/// out-of-range value; [`save_config_file`] validates before writing. TOML
-/// syntax and field-type errors are still returned.
+/// Parses the config without value or `backend.type` validation so an update
+/// can overwrite an out-of-range field or unknown backend; [`save_config_file`]
+/// validates before writing. TOML syntax and field-type errors are still returned.
 pub fn load_config_file_unvalidated(path: &Path) -> Result<FileConfig, WsCkptError> {
     match std::fs::read_to_string(path) {
         Ok(content) => toml::from_str(&content)
@@ -1488,10 +1503,21 @@ pub fn load_config_file_unvalidated(path: &Path) -> Result<FileConfig, WsCkptErr
     }
 }
 
-/// Validate absolute mount pins and numeric ranges so downstream consumers
-/// (e.g. bootstrap's `f64 -> u64` cast on `avail * img_max_percent / 100.0`)
-/// never see NaN/Infinity/out-of-range values.
+/// Validate backend selection, absolute mount pins, and numeric ranges so
+/// downstream consumers (e.g. `parse_backend_type` or bootstrap's `f64 -> u64`
+/// cast on `avail * img_max_percent / 100.0`) never see unknown backend types
+/// or NaN/Infinity/out-of-range values.
 fn validate_file_config(fc: &FileConfig, path: &Path) -> Result<(), WsCkptError> {
+    match fc.backend.r#type.as_str() {
+        "auto" | "btrfs-base" | "btrfs-loop" => {}
+        other => {
+            return Err(WsCkptError::Config(format!(
+                "backend.type in {}: expected one of \"auto\", \"btrfs-base\", \"btrfs-loop\" (got {:?})",
+                path.display(),
+                other
+            )));
+        }
+    }
     if let Some(mount) = fc
         .backend
         .btrfs_base
@@ -2765,6 +2791,18 @@ mod tests {
             orphans_only: false,
             workspace: Some(ws), limit: 10, cursor: Some(cursor),
         } if ws == "/ws" && cursor == "opaque"));
+        let reverse = Request::ListPageReverse {
+            orphans_only: false,
+            workspace: Some("/ws".into()),
+            limit: 20,
+            cursor: Some("reverse".into()),
+        };
+        assert!(
+            matches!(round_trip_request(&reverse), Request::ListPageReverse {
+            orphans_only: false,
+            workspace: Some(ws), limit: 20, cursor: Some(cursor),
+        } if ws == "/ws" && cursor == "reverse")
+        );
 
         // A bincode string has an eight-byte length prefix.
         let mut payload = "x".repeat(MAX_FRAME_SIZE as usize - 8);

@@ -60,10 +60,9 @@ pub struct MemoryConfig {
     /// Consolidation: auto-extract facts from session audit logs on shutdown.
     #[serde(default)]
     pub consolidation: ConsolidationConfig,
-    /// Snapshot artefact reclaim: at mount open, remove orphaned snapshot
-    /// artefacts (stale `*.partial`, sidecar-less `*.tar.gz`, orphan
-    /// `*.json`) older than `min_artifact_age_secs`. The age guard keeps
-    /// an in-flight snapshot from another process out of the sweep.
+    /// At mount open, reclaim orphaned snapshot artefacts and atomic-write
+    /// staging files older than `min_artifact_age_secs`. The age guard
+    /// protects recent staging files from other processes.
     #[serde(default)]
     pub snapshot_reclaim: SnapshotReclaimConfig,
     /// Agent memory scope: "shared" (default, all agents see all memories),
@@ -213,8 +212,8 @@ pub struct SnapshotReclaimConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Minimum artefact age before it is eligible for removal, in seconds.
-    /// Default: 86400 (24 h) — an in-flight snapshot in another process is
-    /// never older than this while its writer is alive.
+    /// Default: 86400 (24 h). This gives snapshot and atomic-write staging
+    /// files time to be published before another process can reclaim them.
     #[serde(default = "default_reclaim_min_age_secs")]
     pub min_artifact_age_secs: u64,
 }
@@ -233,10 +232,9 @@ fn default_reclaim_min_age_secs() -> u64 {
 }
 
 /// Hard floor for `[memory.snapshot_reclaim].min_artifact_age_secs`. The
-/// age guard is the only protection an in-flight snapshot in another
-/// process has — there is no lock or pid file on the snapshot write — so
-/// a value below one minute must never reach the sweeper. TOML rejects it
-/// at startup (`validate`); the env override ignores it with a warning.
+/// age guard protects in-flight snapshots and atomic writes from another
+/// process's sweep. TOML rejects values below one minute at startup
+/// (`validate`), and the environment override ignores them with a warning.
 /// Single source of truth for both paths and for the docs' "60 s floor".
 pub const MIN_ARTIFACT_AGE_FLOOR: u64 = 60;
 
@@ -473,13 +471,20 @@ fn default_base_dir() -> String {
 
 impl AppConfig {
     pub fn load(config_path: Option<&Path>) -> Result<Self> {
-        let path = match config_path {
-            Some(p) => p.to_path_buf(),
-            None => Self::default_config_path(),
+        // Only the default `~/.anolisa/memory.toml` is optional. A path the
+        // operator names with `--config` is one they expect to be read, so a
+        // missing file (a typo, a wrong mount) must fail instead of silently
+        // starting on built-in defaults: that would drop every setting in it
+        // (user_id, base_dir, profile, embedding) without a log line, and
+        // memories would land in, or be searched from, the default store.
+        let (path, required) = match config_path {
+            Some(p) => (p.to_path_buf(), true),
+            None => (Self::default_config_path(), false),
         };
 
-        let mut config = if path.exists() {
-            let content = std::fs::read_to_string(&path).context("Failed to read config file")?;
+        let mut config = if required || path.exists() {
+            let content = std::fs::read_to_string(&path)
+                .with_context(|| format!("Failed to read config file {}", path.display()))?;
             toml::from_str(&content).context("Failed to parse config TOML")?
         } else {
             Self::default()
@@ -867,6 +872,20 @@ mod tests {
         let file = tempfile::NamedTempFile::new().expect("a temp dir must be writable");
         std::fs::write(file.path(), toml_src).expect("the temp config must be writable");
         AppConfig::load(Some(file.path()))
+    }
+
+    #[test]
+    fn load_rejects_missing_explicit_config_file() {
+        // `--config` with a mistyped path used to load the built-in defaults
+        // and exit 0, silently ignoring every setting the operator meant to
+        // apply. Only the default path is optional.
+        let dir = tempfile::tempdir().expect("a temp dir must be writable");
+        let missing = dir.path().join("no-such-memory.toml");
+        let err = AppConfig::load(Some(&missing))
+            .expect_err("an explicit config path that does not exist must not load");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("Failed to read config file"), "{msg}");
+        assert!(msg.contains("no-such-memory.toml"), "{msg}");
     }
 
     #[test]

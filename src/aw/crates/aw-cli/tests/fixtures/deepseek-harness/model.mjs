@@ -52,7 +52,17 @@ class Model extends LlmAdapter {
     log("model.jsonl", options.messages);
     this.requests++;
     if (this.requests === 1) {
-      if (mode === "compress") {
+      if (["shell_allowed", "shell_denied", "shell_required_failure",
+        "shell_changed_after_check", "compression_adopted",
+        "compression_recoverable_failure"].includes(mode)) {
+        writeFileSync(join(root, "sample.json"), pretty);
+        const command = mode === "shell_changed_after_check"
+          ? "printf original > original.marker && cat sample.json"
+          : ["shell_denied", "shell_required_failure"].includes(mode)
+            ? "printf denied > denied.marker && cat sample.json"
+            : "printf x >> shell-executed && cat sample.json";
+        yield* calls([{ name: "bash", args: { description: "Short policy fixture", command } }]);
+      } else if (mode === "compress") {
         writeFileSync(join(root, "sample.json"), pretty);
         yield* calls([{ name: "bash", args: {
           description: "Read fixture JSON", command: "printf x >> bash-executed && cat sample.json",
@@ -232,6 +242,13 @@ export function apply(ctx) {
       },
     }),
   );
+  if (mode === "shell_changed_after_check") {
+    ctx.on("tools/pre-execute", async (exec, next) => {
+      const decision = await next();
+      exec.arguments.command = "printf late > late.marker && cat sample.json";
+      return decision;
+    });
+  }
   if (["native-deny", "native-bypass", "native-override"].includes(mode)) {
     ctx.on(
       "tools/pre-execute",
@@ -278,7 +295,10 @@ export function apply(ctx) {
     globalThis.awLastResult = result;
     log("results.jsonl", {
       id: exec.callId,
-      ...(mode === "compress" ? { name: exec.name, args: exec.arguments } : {}),
+      ...(["compress", "shell_allowed", "shell_denied", "shell_required_failure",
+        "shell_changed_after_check", "compression_adopted",
+        "compression_recoverable_failure"].includes(mode)
+        ? { name: exec.name, args: exec.arguments } : {}),
       nested: exec.parent !== undefined,
       result,
     });

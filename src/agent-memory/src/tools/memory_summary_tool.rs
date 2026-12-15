@@ -4,14 +4,18 @@
 //! what the system remembers, how memories were created (auto vs manual),
 //! and which topics/categories dominate.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use walkdir::WalkDir;
 
 use crate::audit::AuditEntry;
 use crate::error::Result;
 use crate::service::MemoryService;
+
+use super::memory_timestamp::{compare_created_at_descending, parse_created_at};
 
 /// One entry in the recent memories list.
 #[derive(Debug, Serialize)]
@@ -22,6 +26,41 @@ pub struct MemorySummaryEntry {
     pub source: String,
     pub created_at: String,
 }
+
+// The normal display order puts the least desirable entry at the top of
+// the max-heap. The scan index preserves the old stable sort on exact ties.
+struct RecentCandidate {
+    time: Option<DateTime<Utc>>,
+    scan_index: usize,
+    entry: MemorySummaryEntry,
+}
+
+impl RecentCandidate {
+    fn key(&self) -> (&Option<DateTime<Utc>>, &str, &str) {
+        (&self.time, &self.entry.created_at, &self.entry.path)
+    }
+}
+
+impl Ord for RecentCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        compare_created_at_descending(self.key(), other.key())
+            .then_with(|| self.scan_index.cmp(&other.scan_index))
+    }
+}
+
+impl PartialOrd for RecentCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RecentCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RecentCandidate {}
 
 /// Structured memory overview.
 #[derive(Debug, Serialize)]
@@ -122,7 +161,7 @@ pub fn memory_summary(svc: &MemoryService, recent_limit: usize) -> Result<Memory
 
     let mut concept_counts: HashMap<String, usize> = HashMap::new();
     let mut file_counts: HashMap<String, usize> = HashMap::new();
-    let mut all_entries = Vec::new();
+    let mut recent = BinaryHeap::<RecentCandidate>::new();
 
     for dir_entry in WalkDir::new(&svc.mount.root)
         .follow_links(false)
@@ -179,9 +218,8 @@ pub fn memory_summary(svc: &MemoryService, recent_limit: usize) -> Result<Memory
         // Infer a missing category from paths such as facts/<category>/...
         let category = fields
             .category
-            .unwrap_or_else(|| rel_path.split('/').nth(1).unwrap_or("uncategorized"))
-            .to_owned();
-        *summary.by_category.entry(category.clone()).or_insert(0) += 1;
+            .unwrap_or_else(|| rel_path.split('/').nth(1).unwrap_or("uncategorized"));
+        *summary.by_category.entry(category.to_owned()).or_insert(0) += 1;
 
         // Import writes JSON arrays as block lists; use the export reader for
         // these fields without changing the scalar summary field semantics.
@@ -197,20 +235,41 @@ pub fn memory_summary(svc: &MemoryService, recent_limit: usize) -> Result<Memory
             *file_counts.entry(file_ref).or_insert(0) += 1;
         }
 
-        // Collect for recent memories sorting
-        let title = fields.title.unwrap_or(&rel_path).to_owned();
-        all_entries.push(MemorySummaryEntry {
-            path: rel_path,
-            title,
-            category,
-            source: source.to_owned(),
-            created_at: fields.created_at.unwrap_or_default().to_owned(),
+        if recent_limit == 0 {
+            continue;
+        }
+
+        // Compare borrowed fields before copying a potentially long title.
+        let created_at = fields.created_at.unwrap_or_default();
+        let time = parse_created_at(created_at);
+        if recent.len() == recent_limit {
+            let key = (&time, created_at, rel_path.as_str());
+            if recent
+                .peek()
+                .is_some_and(|last| !compare_created_at_descending(key, last.key()).is_lt())
+            {
+                continue;
+            }
+            recent.pop();
+        }
+        recent.push(RecentCandidate {
+            time,
+            scan_index: summary.total_memories,
+            entry: MemorySummaryEntry {
+                title: fields.title.unwrap_or(&rel_path).to_owned(),
+                category: category.to_owned(),
+                path: rel_path,
+                source: source.to_owned(),
+                created_at: created_at.to_owned(),
+            },
         });
     }
 
-    // Sort by created_at descending, take top N
-    all_entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    summary.recent_memories = all_entries.into_iter().take(recent_limit).collect();
+    summary.recent_memories = recent
+        .into_sorted_vec()
+        .into_iter()
+        .map(|candidate| candidate.entry)
+        .collect();
 
     // Top concepts (sorted by count descending)
     let mut concepts: Vec<(String, usize)> = concept_counts.into_iter().collect();

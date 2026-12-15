@@ -56,13 +56,13 @@ class TokenlessTests(GateFixture):
         ):
             event = {"pull_request": {"base": {"sha": "a" * 40}, "head": {"sha": "b" * 40}}}
             with self.subTest(path=path), patch.object(gate, "git", return_value=path):
-                self.assertEqual(gate.scope("pull_request", event, "c" * 40),
+                self.assertEqual(gate.scope("pull_request", event, "c" * 40).selected,
                                  not path.startswith("src/tokenless/"))
-                self.assertTrue(gate.scope("pull_request", event, "c" * 40, compatibility=True))
+                self.assertTrue(gate.scope("pull_request", event, "c" * 40).tokenless)
         for path in ("src/tokenless/README.md", "src/tokenless/adapters/other.js", "src/agent-memory/src/lib.rs"):
             with self.subTest(path=path), patch.object(gate, "git", return_value=path):
-                self.assertFalse(gate.scope("pull_request", event, "c" * 40))
-                self.assertFalse(gate.scope("pull_request", event, "c" * 40, compatibility=True))
+                self.assertFalse(gate.scope("pull_request", event, "c" * 40).selected)
+                self.assertFalse(gate.scope("pull_request", event, "c" * 40).tokenless)
         workflow = (AW.parents[1] / ".github/workflows/aw-ci.yml").read_text()
         for event in ("push", "pull_request"):
             block = re.split(r"\n  \w", workflow.split(f"  {event}:\n", 1)[1], maxsplit=1)[0]
@@ -86,21 +86,21 @@ class TokenlessTests(GateFixture):
         ):
             event = {"pull_request": {"base": {"sha": "a" * 40}, "head": {"sha": "b" * 40}}}
             with self.subTest(path=path), patch.object(gate, "git", return_value=path):
-                self.assertTrue(gate.scope("pull_request", event, "c" * 40))
-                self.assertFalse(gate.scope("pull_request", event, "c" * 40, compatibility=True))
+                self.assertTrue(gate.scope("pull_request", event, "c" * 40).selected)
+                self.assertFalse(gate.scope("pull_request", event, "c" * 40).tokenless)
         for path in ("src/tokenless/crates/tokenless-runtime/tests/runtime.rs",
                      "src/tokenless/crates/tokenless-cli/README.md"):
             with self.subTest(path=path), patch.object(gate, "git", return_value=path):
-                self.assertFalse(gate.scope("pull_request", event, "c" * 40, compatibility=True))
+                self.assertFalse(gate.scope("pull_request", event, "c" * 40).tokenless)
 
     def test_real_backend_selection_keeps_mixed_changes_and_forced_acceptance(self):
         paths = "src/aw/README.md\0distribution/packaging/aw/integration.py\0"
         event = {"pull_request": {"base": {"sha": "a" * 40}, "head": {"sha": "b" * 40}}}
         with patch.object(gate, "git", return_value=paths):
-            self.assertTrue(gate.scope("pull_request", event, "c" * 40, compatibility=True))
-        self.assertTrue(gate.scope("workflow_dispatch", {}, "a" * 40, compatibility=True))
+            self.assertTrue(gate.scope("pull_request", event, "c" * 40).tokenless)
+        self.assertTrue(gate.scope("workflow_dispatch", {}, "a" * 40).tokenless)
         push = {"before": "b" * 40, "after": "a" * 40, "forced": True}
-        self.assertTrue(gate.scope("push", push, "a" * 40, compatibility=True))
+        self.assertTrue(gate.scope("push", push, "a" * 40).tokenless)
 
     def test_required_check_rejects_missing_skipped_failed_or_stale_consumer_results(self):
         env = {"GITHUB_SHA": "a" * 40, "CANDIDATE_SHA": "a" * 40,

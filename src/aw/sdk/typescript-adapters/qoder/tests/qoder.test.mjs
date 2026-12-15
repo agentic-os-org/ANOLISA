@@ -37,10 +37,7 @@ test("native hooks/options survive composition and AW denial remains explicit", 
   assert.equal(attached.options.model, options.model);
   assert.equal(options.hooks.PreToolUse.length, 1);
   assert.equal(attached.options.hooks.PreToolUse.length, 2);
-  assert.equal(
-    attached.options.hooks.PreToolUse[0].hooks[0],
-    options.hooks.PreToolUse[0].hooks[0],
-  );
+  assert.deepEqual(await attached.options.hooks.PreToolUse[0].hooks[0](payload, "call"), {});
   const result = await callback(attached)(payload, "call");
   assert.equal(result.hookSpecificOutput.permissionDecision, "deny");
   assert.throws(
@@ -51,6 +48,18 @@ test("native hooks/options survive composition and AW denial remains explicit", 
       ),
     /already installed/,
   );
+});
+
+test("application Hook rewrites respect the admitted tool selectors", async () => {
+  const task = scope(assert.fail);
+  task.routes.hooks = [{ ...hook, step_tools: ["bash"] }];
+  const response = { hookSpecificOutput: { updatedInput: { label: "new" } } };
+  const options = { hooks: { PreToolUse: [{ hooks: [async () => response] }] } };
+  const wrapped = qoderOptions(task, options).options.hooks.PreToolUse[0].hooks[0];
+  assert.equal((await wrapped(payload)).hookSpecificOutput.permissionDecision, "deny");
+  assert.equal(await wrapped({ ...payload, tool_name: "Read" }), response);
+  task.prepareAttached = async () => undefined;
+  assert.equal((await wrapped(payload)).hookSpecificOutput.permissionDecision, "deny");
 });
 
 test("Provider and native identity failures deny, including lost transport", async () => {
@@ -200,14 +209,20 @@ test("public Qoder install only confirms the declared final Post replacement", (
   }
 });
 
-test("unexpected replacement from an observe step or a failed tool is refused", async () => {
-  for (const [name, input, forgedAt] of [
-    ["PostToolUse", post, "observe"],
-    ["PostToolUseFailure", failedPost, "replace"],
+test("unexpected Post directives are refused outside their event, tool and step", async () => {
+  const block = { decision: "block", reason: "Exit code 7\nsafe" };
+  for (const [name, input, forgedAt, forged] of [
+    ["PostToolUse", post, "observe", replacement],
+    ["PostToolUse", post, "replace", block],
+    ["PostToolUseFailure", failedPost, "replace", replacement],
+    ["PostToolUseFailure", failedPost, "observe", block],
+    ["PostToolUseFailure", { ...failedPost, tool_name: "Read" }, "replace", block],
+    ["PostToolUseFailure", failedPost, "replace", { ...block, reason: "" }],
+    ["PostToolUseFailure", failedPost, "replace", { ...block, extra: true }],
   ]) {
     const task = scope(async (selected) => ({
       code: 0,
-      stdout: Buffer.from(JSON.stringify(selected.step === forgedAt ? replacement : {})),
+      stdout: Buffer.from(JSON.stringify(selected.step === forgedAt ? forged : {})),
     }));
     task.routes = postRoutes();
     const attached = qoderOptions(task);
@@ -317,4 +332,67 @@ test("Qoder exposes admission errors to the installer and refuses only the unche
   assert.equal(decision.hookSpecificOutput.permissionDecision, "deny");
   assert(!JSON.stringify(decision).includes(failure.message));
   assert.equal(attached.failure, failure);
+});
+
+test("post-only assurance preserves native pre-hooks across large and repeated calls", async () => {
+  for (const assurance of ["enforce", "best_effort"]) {
+    const task = scope(assert.fail);
+    task.connectionError = true;
+    task.routes = {
+      hooks: [{ ...hook, event: "tool.after", assurance, replace_result: true, on_error: "report" }],
+      events: { "tool.after": { replacement_step: "policy", steps: { policy: "report" } } },
+    };
+    const rewrite = input => ({ hookSpecificOutput: { updatedInput: input.tool_input } });
+    const options = { hooks: { PreToolUse: [{ hooks: [rewrite] }] } };
+    const installed = qoderOptions(task, options).options.hooks;
+    assert.equal(installed.PreToolUse.length, 1);
+    assert.equal(installed.PreToolUse[0].hooks[0], rewrite);
+    const input = { ...payload, tool_input: { text: "x".repeat(1024 * 1024) } };
+    for (let i = 0; i < 257; i++) {
+      const result = await installed.PreToolUse[0].hooks[0](input);
+      assert.equal(result.hookSpecificOutput.updatedInput, input.tool_input);
+    }
+    const result = await installed.PostToolUse[0].hooks[0]({
+      ...payload, hook_event_name: "PostToolUse", tool_response: "original",
+    }, "call");
+    if (assurance === "best_effort") assert.deepEqual(result, {});
+    else assert.match(result.hookSpecificOutput.updatedToolOutput, /withheld/);
+  }
+});
+
+test("optional post input is projected on the AW copy and report failures leave the Query usable", async (t) => {
+  const input = { ...post, tool_name: "Write", tool_input: { content: "字".repeat(100000) } };
+  const task = scope(assert.fail);
+  task.routes = postRoutes();
+  for (const route of task.routes.hooks) {
+    route.assurance = "best_effort";
+    route.optional_tool_input = true;
+    route.step_tools = ["file_write"];
+  }
+  const integration = qoderOptions(task);
+  const run = integration.options.hooks.PostToolUse[0].hooks[0];
+  const diagnostic = t.mock.method(process.stderr, "write", () => true);
+  assert.deepEqual(await run({ ...input, tool_name: "Read" }, "call"), {});
+  assert.equal(diagnostic.mock.callCount(), 0);
+  let received;
+  task.invoke = async (_hook, frame) => {
+    received = frame.tool_input;
+    return { code: 0, stdout: Buffer.from("invalid response") };
+  };
+  assert.deepEqual(await run(input, "call"), {});
+  assert.deepEqual(diagnostic.mock.calls.map(call => call.arguments), [["AW callback failed at PostToolUse: invalid_json\n"]]);
+  assert.deepEqual(received, { aw_input_omitted: true });
+  assert.equal(input.tool_input.content.length, 100000);
+  assert.equal(integration.failure, undefined);
+  task.routes.hooks[0].optional_tool_input = false;
+  assert.deepEqual(await run(input, "call"), {});
+  assert.deepEqual(received, input.tool_input);
+  task.invoke = async () => { throw Error("event_size_limit"); };
+  assert.deepEqual(await run(input, "call"), {});
+  assert.deepEqual(diagnostic.mock.calls.at(-1).arguments, ["AW callback failed at PostToolUse: input_limit\n"]);
+  assert.equal(integration.failure, undefined);
+  task.prepareAttached = async () => { throw Error("offline"); };
+  task.startupRoutes = task.routes;
+  assert.deepEqual(await run(input, "call"), {});
+  assert.equal(integration.failure, undefined);
 });

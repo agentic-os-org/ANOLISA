@@ -77,6 +77,7 @@ export async function runPiWorker({
     endpoint: configured.endpoint,
     target: configured.target,
     availability: configured.availability,
+    toolPolicy: configured.toolPolicy,
     capabilities: binding.capabilities,
     onApprovalRequested,
     // Give Task release and event cleanup the same bound as the native bridge.
@@ -124,6 +125,8 @@ class PiAttachment extends Scope {
       this.snapshot = await this.remote.policy();
     } catch (error) {
       this.remote.invalidate();
+      this.startupRoutes = this.remote.admission?.startupRoutes;
+      this.unknownPolicy = !this.startupRoutes;
       // The session keeps unknownPolicy: text continues, protected tools and
       // configured input are refused locally.
       if (!error?.unavailable && error?.code !== "attachment_unavailable" &&

@@ -71,6 +71,7 @@ pub(super) fn sdk_worker_observed(source_id: &str) -> RouteOptions<'_> {
 fn sdk_worker_explicit(source_id: &str) -> RouteOptions<'_> {
     RouteOptions {
         events: super::lifecycle::CLAUDE_SDK,
+        include_tool_selectors: true,
         observe_events: &[],
         ..sdk_worker_observed(source_id)
     }
@@ -379,6 +380,7 @@ mod tests {
     #[test]
     fn skill_resolution_is_selected_only_for_its_operation_and_native_tool() {
         let mut step = AdmittedStep {
+            assurance: None,
             post_permission: false,
             event: "tool.before".into(),
             step_id: "skill".into(),
@@ -451,6 +453,7 @@ mod tests {
         let mk_step =
             |event: &str, step_id: &str, provider: &str, on_error: &str, op: &str, fx: &[&str]| {
                 AdmittedStep {
+                    assurance: None,
                     post_permission: false,
                     event: event.into(),
                     step_id: step_id.into(),
@@ -553,7 +556,7 @@ mod tests {
             );
             assert_eq!(
                 policy["hooks"][0].get("event_tools").is_some(),
-                matches!(adapter, "qoder-sdk" | "qwenpaw" | "pi"),
+                matches!(adapter, "claude-sdk" | "qoder-sdk" | "qwenpaw" | "pi"),
                 "{adapter}"
             );
             assert_eq!(

@@ -188,7 +188,7 @@ impl Runtime {
             let mut details = json!({"name":tool["name"],"nativeName":tool.get("native_name").unwrap_or(&tool["name"]),"inputDigest":digest(&tool["input"])?});
             if matches!(name, "tool.after" | "security.violation") {
                 let Some(status) = result_status.map(ResultStatus::as_str).or_else(|| {
-                    aw_adapter::completion::result_status(&host.capabilities().adapter, event)
+                    aw_adapter::completion::audit_result_status(&host.capabilities().adapter, event)
                 }) else {
                     return Ok(None);
                 };

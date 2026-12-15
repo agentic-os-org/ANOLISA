@@ -56,6 +56,7 @@ class FileInstallTests(unittest.TestCase):
         if provider:
             installed_binary = prefix / "libexec" / namespace / "aw/providers" / provider / binary
             resources = share / "aw/providers" / provider
+            expected[resources / "capabilities.json"] = REPOSITORY / component / "capabilities.json"
             expected[resources / "examples/aw.yaml"] = (
                 REPOSITORY / component / "examples/aw.yaml"
             )

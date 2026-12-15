@@ -41,6 +41,10 @@ pub struct BoundedOutput {
     pub stdout_truncated: bool,
     /// Whether stderr exceeded the size limit and was cut short.
     pub stderr_truncated: bool,
+    /// Whether a pipe remained open past the post-truncation drain deadline.
+    /// Collected bytes and the reaped status are retained; this does not imply
+    /// that the timed-out pipe exceeded the size limit.
+    pub drain_timed_out: bool,
 }
 
 /// Failure modes of [`output_with_timeout`].
@@ -144,6 +148,8 @@ impl Drop for ProcessGroupGuard {
 /// When either pipe exceeds the limit, the whole process group is killed
 /// immediately (before the deadline), the child is reaped, and the collected
 /// head of each pipe is returned with the corresponding truncated flag set.
+/// If a pipe stays open past the drain deadline, `drain_timed_out` is set
+/// separately; the collected bytes and reaped exit status are still returned.
 /// Callers serving an LLM should surface that partial output plus a hint on
 /// how to retrieve the rest, not a bare error.
 ///
@@ -315,6 +321,7 @@ async fn output_with_limit_mode(
                 stderr,
                 stdout_truncated: false,
                 stderr_truncated: false,
+                drain_timed_out: false,
             })
         }
         Ok(Ok(RunOutcome::Truncated {
@@ -334,10 +341,10 @@ async fn output_with_limit_mode(
             // be reading. Bound the drain so a descendant that escapes the
             // process group (e.g. via setsid) and keeps the pipe open cannot
             // block past the original deadline (issue #2841).
-            let stdout = join_or_default(&mut stdout_task, stdout_done, deadline)
+            let stdout = drain_reader(&mut stdout_task, stdout_done, deadline)
                 .await
                 .map_err(OutputError::Io)?;
-            let stderr = join_or_default(&mut stderr_task, stderr_done, deadline)
+            let stderr = drain_reader(&mut stderr_task, stderr_done, deadline)
                 .await
                 .map_err(OutputError::Io)?;
             Ok(BoundedOutput {
@@ -346,6 +353,7 @@ async fn output_with_limit_mode(
                 stderr: stderr.bytes,
                 stdout_truncated: stdout.truncated,
                 stderr_truncated: stderr.truncated,
+                drain_timed_out: stdout.drain_timed_out || stderr.drain_timed_out,
             })
         }
         Ok(Err(e)) => match kill_and_reap(&mut guard, &mut child, new_session).await {
@@ -407,6 +415,7 @@ async fn kill_and_reap(
 struct ReaderTask {
     handle: JoinHandle<()>,
     rx: tokio::sync::mpsc::UnboundedReceiver<std::io::Result<ReaderOutput>>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// Aborts the wrapped task on drop, so a stdin writer still blocked on a child
@@ -425,10 +434,11 @@ impl Drop for ReaderTask {
     }
 }
 
-/// Output collected from one pipe plus whether it hit the size limit.
+/// Output collected from one pipe, distinguishing size overflow from a drain timeout.
 struct ReaderOutput {
     bytes: Vec<u8>,
     truncated: bool,
+    drain_timed_out: bool,
 }
 
 fn spawn_reader<R>(reader: Option<R>, max_bytes: usize) -> ReaderTask
@@ -436,44 +446,58 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
-        let result = read_bounded(reader, max_bytes).await;
+        // Keep the buffer outside the read future so stopping a stuck pipe
+        // retains everything already read, without copying a second head.
+        let mut bytes = Vec::new();
+        let result = tokio::select! {
+            result = read_bounded(reader, max_bytes, &mut bytes) => {
+                result.map(|truncated| (truncated, false))
+            }
+            stopped = stop_rx => {
+                stopped.map(|()| (false, true)).map_err(std::io::Error::other)
+            }
+        };
+        let result = result.map(|(truncated, drain_timed_out)| ReaderOutput {
+            bytes,
+            truncated,
+            drain_timed_out,
+        });
         // The receiver may already be gone (caller cancelled); dropping the
         // result then is fine, the abort guard owns the cleanup.
         let _ = tx.send(result);
     });
-    ReaderTask { handle, rx }
+    ReaderTask {
+        handle,
+        rx,
+        stop: Some(stop_tx),
+    }
 }
 
-async fn read_bounded<R>(reader: Option<R>, max_bytes: usize) -> std::io::Result<ReaderOutput>
+async fn read_bounded<R>(
+    reader: Option<R>,
+    max_bytes: usize,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<bool>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let mut buf = Vec::new();
     let Some(mut r) = reader else {
-        return Ok(ReaderOutput {
-            bytes: buf,
-            truncated: false,
-        });
+        return Ok(false);
     };
     let mut chunk = [0u8; 8192];
     loop {
         let n = r.read(&mut chunk).await?;
         if n == 0 {
-            return Ok(ReaderOutput {
-                bytes: buf,
-                truncated: false,
-            });
+            return Ok(false);
         }
         if buf.len() + n > max_bytes {
             // Keep at most max_bytes; stopping early marks truncation
             // and lets the caller kill the still-running group.
             let take = max_bytes.saturating_sub(buf.len());
             buf.extend_from_slice(&chunk[..take]);
-            return Ok(ReaderOutput {
-                bytes: buf,
-                truncated: true,
-            });
+            return Ok(true);
         }
         buf.extend_from_slice(&chunk[..n]);
     }
@@ -496,16 +520,10 @@ async fn join_reader(task: &mut ReaderTask) -> std::io::Result<ReaderOutput> {
     recv_reader_result(task.rx.recv().await)
 }
 
-/// Awaits a reader task's result up to `deadline`, returning an empty output
-/// if the deadline fires. This prevents a descendant that escapes the process
-/// group and keeps a pipe open from blocking the caller past the original
-/// timeout.
-///
-/// On deadline the bytes already buffered are lost: the reader task owns its
-/// buffer and only hands it over through the channel when it finishes. The
-/// caller still learns the output was cut short, because the pipe that hit
-/// the size limit always reports through `done` with its flag intact.
-async fn join_or_default(
+/// Drains until `deadline`, then stops the reader while retaining its head.
+/// Read and task failures remain I/O errors; an open pipe instead reports
+/// `drain_timed_out`, independently of size truncation.
+async fn drain_reader(
     task: &mut ReaderTask,
     done: Option<ReaderOutput>,
     deadline: tokio::time::Instant,
@@ -514,10 +532,14 @@ async fn join_or_default(
         Some(out) => Ok(out),
         None => match tokio::time::timeout_at(deadline, join_reader(task)).await {
             Ok(res) => res,
-            Err(_) => Ok(ReaderOutput {
-                bytes: Vec::new(),
-                truncated: false,
-            }),
+            Err(_) => {
+                if let Some(stop) = task.stop.take() {
+                    // A closed receiver means the reader has already ended;
+                    // join_reader still surfaces its actual result or failure.
+                    let _ = stop.send(());
+                }
+                join_reader(task).await
+            }
         },
     }
 }
@@ -804,6 +826,63 @@ mod tests {
         assert!(!out.stdout_truncated);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn detached_pipe_holder() {
+        let Some(ready) = std::env::var_os("COSH_TEST_DETACHED_PIPE_HOLDER") else {
+            return;
+        };
+        // Re-enter this test in a separate process to avoid requiring a
+        // platform-specific `setsid` executable. Signal readiness only once
+        // the inherited stderr holder has escaped the supervised group.
+        nix::unistd::setsid().expect("detach pipe holder");
+        std::fs::write(ready, b"ready").expect("signal detached holder readiness");
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn truncation_with_stuck_stderr_preserves_head_status_and_drain_timeout() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let _fixture_guard = exclusive_process_tree_test().await;
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let pids = dir.path().join("pids");
+        let executable = std::env::current_exe().expect("test executable");
+        let quote = |path: &std::path::Path| {
+            format!("'{}'", path.to_string_lossy().replace("'", "'\"'\"'"))
+        };
+        let script = format!(
+            "COSH_TEST_DETACHED_PIPE_HOLDER={} {} \
+             --exact process::tests::detached_pipe_holder --nocapture >/dev/null & \
+             echo $$ $! > {}; \
+             while [ ! -e {} ]; do sleep 0.01; done; \
+             printf err >&2; printf head-overflow; exec sleep 30",
+            quote(&ready),
+            quote(&executable),
+            quote(&pids),
+            quote(&ready),
+        );
+
+        let started = Instant::now();
+        let result = output_with_limit(sh(&script), None, Duration::from_secs(2), 4).await;
+        // Install cleanup before inspecting the result: even a regression
+        // returning Err must not leave the escaped holder behind.
+        let pids = read_pids(&pids);
+        let _cleanup = PidCleanup(pids.clone());
+        let out = result.expect("truncation retains output even when stderr cannot reach EOF");
+        assert_eq!(out.stdout, b"head");
+        assert_eq!(out.stderr, b"err");
+        assert!(out.stdout_truncated);
+        assert!(!out.stderr_truncated);
+        assert!(out.drain_timed_out);
+        assert_eq!(out.status.signal(), Some(nix::libc::SIGKILL));
+        assert_process_gone(pids[0]);
+        assert!(ready.exists(), "holder must escape before truncation");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
     #[tokio::test]
     async fn stdout_over_limit_kills_group_before_deadline() {
         let _fixture_guard = exclusive_process_tree_test().await;
@@ -1008,10 +1087,10 @@ mod tests {
 
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
-        let out = join_or_default(&mut task, None, deadline).await.unwrap();
-
-        assert!(out.bytes.is_empty());
-        assert!(!out.truncated);
+        let out = drain_reader(&mut task, None, deadline)
+            .await
+            .expect("a held pipe returns its collected head with an incompleteness signal");
+        assert!(out.drain_timed_out);
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "drain must return at the deadline, took {:?}",
@@ -1029,15 +1108,15 @@ mod tests {
         let done = ReaderOutput {
             bytes: b"head".to_vec(),
             truncated: true,
+            drain_timed_out: false,
         };
         let expired = tokio::time::Instant::now() - Duration::from_secs(1);
 
-        let out = join_or_default(&mut task, Some(done), expired)
-            .await
-            .unwrap();
+        let out = drain_reader(&mut task, Some(done), expired).await.unwrap();
 
         assert_eq!(out.bytes, b"head");
         assert!(out.truncated);
+        assert!(!out.drain_timed_out);
     }
 
     // Multi-threaded runtime: the test thread polls with blocking sleeps

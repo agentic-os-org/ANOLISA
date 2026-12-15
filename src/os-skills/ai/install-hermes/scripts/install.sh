@@ -98,6 +98,14 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Later setup steps reuse both paths after entering the checkout.
+if [[ -n "$INSTALL_DIR" && "$INSTALL_DIR" != /* ]]; then
+    INSTALL_DIR="$PWD/$INSTALL_DIR"
+fi
+if [[ -n "$HERMES_HOME" && "$HERMES_HOME" != /* ]]; then
+    HERMES_HOME="$PWD/$HERMES_HOME"
+fi
+
 # ============================================================================
 # Helper functions
 # ============================================================================
@@ -440,6 +448,13 @@ install_node() {
         return 0
     fi
 
+    local node_dir="$HERMES_HOME/node"
+    if [ -e "$node_dir" ] || [ -L "$node_dir" ]; then
+        log_warn "Keeping existing path $node_dir. Skipping optional Node.js installation."
+        HAS_NODE=false
+        return 0
+    fi
+
     local arch=$(uname -m)
     local node_arch
     case "$arch" in
@@ -499,10 +514,15 @@ install_node() {
     fi
 
     log_info "Extracting to ~/.hermes/node/..."
-    if [[ "$tarball_name" == *.tar.xz ]]; then
-        tar xf "$tmp_dir/$tarball_name" -C "$tmp_dir"
-    else
-        tar xzf "$tmp_dir/$tarball_name" -C "$tmp_dir"
+    local tar_flags=xf
+    if [[ "$tarball_name" != *.tar.xz ]]; then
+        tar_flags=xzf
+    fi
+    if ! tar "$tar_flags" "$tmp_dir/$tarball_name" -C "$tmp_dir"; then
+        log_warn "Extraction failed"
+        rm -rf "$tmp_dir"
+        HAS_NODE=false
+        return 0
     fi
 
     local extracted_dir
@@ -515,21 +535,32 @@ install_node() {
         return 0
     fi
 
-    # Place into ~/.hermes/node/ and symlink binaries to ~/.local/bin/
-    rm -rf "$HERMES_HOME/node"
-    mkdir -p "$HERMES_HOME"
-    mv "$extracted_dir" "$HERMES_HOME/node"
+    # Publish by basename so a directory created during the download cannot
+    # become a parent of the extracted tree. mv -n can skip a move and exit 0.
+    local staged_node="$tmp_dir/node"
+    if ! mkdir -p "$HERMES_HOME" ||
+       ! mv "$extracted_dir" "$staged_node" ||
+       ! mv -n "$staged_node" "$HERMES_HOME/" ||
+       [ -e "$staged_node" ]; then
+        log_warn "Could not install Node.js at $node_dir without replacing an existing path."
+        rm -rf "$tmp_dir"
+        HAS_NODE=false
+        return 0
+    fi
     rm -rf "$tmp_dir"
 
     mkdir -p "$HOME/.local/bin"
-    ln -sf "$HERMES_HOME/node/bin/node" "$HOME/.local/bin/node"
-    ln -sf "$HERMES_HOME/node/bin/npm"  "$HOME/.local/bin/npm"
-    ln -sf "$HERMES_HOME/node/bin/npx"  "$HOME/.local/bin/npx"
+    local tool
+    for tool in node npm npx; do
+        if ! ln -s "$node_dir/bin/$tool" "$HOME/.local/bin/" 2>/dev/null; then
+            log_warn "Could not link $HOME/.local/bin/$tool. Using the managed Node.js bin directory for setup."
+        fi
+    done
 
-    export PATH="$HERMES_HOME/node/bin:$PATH"
+    export PATH="$node_dir/bin:$PATH"
 
     local installed_ver
-    installed_ver=$("$HERMES_HOME/node/bin/node" --version 2>/dev/null)
+    installed_ver=$("$node_dir/bin/node" --version 2>/dev/null)
     log_success "Node.js $installed_ver installed to ~/.hermes/node/"
     HAS_NODE=true
 }
@@ -769,7 +800,7 @@ check_venv_deps_satisfied() {
 clone_repo() {
     log_info "Installing to $INSTALL_DIR..."
 
-    if [ -d "$INSTALL_DIR" ]; then
+    if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
         if [ -d "$INSTALL_DIR/.git" ]; then
             log_info "Existing installation found, updating..."
             cd "$INSTALL_DIR"
@@ -833,8 +864,8 @@ clone_repo() {
                 fi
             fi
         else
-            log_error "Directory exists but is not a git repository: $INSTALL_DIR"
-            log_info "Remove it or choose a different directory with --dir"
+            log_error "Path exists but is not a git repository: $INSTALL_DIR"
+            log_info "Choose a different directory with --dir"
             exit 1
         fi
     else
@@ -846,7 +877,13 @@ clone_repo() {
            git clone --branch "$BRANCH" "$REPO_URL_SSH" "$INSTALL_DIR" 2>/dev/null; then
             log_success "Cloned via SSH"
         else
-            rm -rf "$INSTALL_DIR" 2>/dev/null  # Clean up partial SSH clone
+            # Git cleans up failed clones. A path left here may belong to
+            # another installer, so never remove it to make room for a retry.
+            if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
+                log_error "SSH clone failed and the destination exists: $INSTALL_DIR"
+                log_info "Check the path or choose a different directory with --dir"
+                exit 1
+            fi
             log_info "SSH failed, trying HTTPS..."
             if git clone --branch "$BRANCH" "$REPO_URL_HTTPS" "$INSTALL_DIR"; then
                 log_success "Cloned via HTTPS"
@@ -1241,19 +1278,29 @@ copy_config_templates() {
         return 1
     fi
 
-    # Create config.yaml at ~/.hermes/config.yaml (top level, easy to find)
-    if [ ! -f "$HERMES_HOME/config.yaml" ]; then
+    # Create config.yaml at ~/.hermes/config.yaml privately (0600) via
+    # umask 077 + mktemp + mv -f so a dangling symlink cannot be followed.
+    if [ ! -e "$HERMES_HOME/config.yaml" ]; then
         if [ -f "$INSTALL_DIR/cli-config.yaml.example" ]; then
-            cp "$INSTALL_DIR/cli-config.yaml.example" "$HERMES_HOME/config.yaml"
+            local config_tmp
+            config_tmp="$(umask 077 && mktemp "$HERMES_HOME/.config.yaml.XXXXXX")"
+            cat "$INSTALL_DIR/cli-config.yaml.example" > "$config_tmp" || { rm -f "$config_tmp"; return 1; }
+            if ! chmod 600 "$config_tmp" || ! mv -f "$config_tmp" "$HERMES_HOME/config.yaml"; then
+                rm -f "$config_tmp"
+                return 1
+            fi
             log_success "Created ~/.hermes/config.yaml from template"
         fi
     else
         log_info "~/.hermes/config.yaml already exists, keeping it"
     fi
 
-    # Create SOUL.md if it doesn't exist (global persona file)
-    if [ ! -f "$HERMES_HOME/SOUL.md" ]; then
-        cat > "$HERMES_HOME/SOUL.md" << 'SOUL_EOF'
+    # Create SOUL.md privately (0600) via umask 077 + mktemp + mv -f so a
+    # dangling symlink at SOUL.md cannot be followed.
+    if [ ! -e "$HERMES_HOME/SOUL.md" ]; then
+        local soul_tmp
+        soul_tmp="$(umask 077 && mktemp "$HERMES_HOME/.SOUL.md.XXXXXX")"
+        cat > "$soul_tmp" << 'SOUL_EOF' || { rm -f "$soul_tmp"; return 1; }
 # Hermes Agent Persona
 
 <!--
@@ -1270,6 +1317,10 @@ This file is loaded fresh each message -- no restart needed.
 Delete the contents (or this file) to use the default personality.
 -->
 SOUL_EOF
+        if ! chmod 600 "$soul_tmp" || ! mv -f "$soul_tmp" "$HERMES_HOME/SOUL.md"; then
+            rm -f "$soul_tmp"
+            return 1
+        fi
         log_success "Created ~/.hermes/SOUL.md (edit to customize personality)"
     fi
 
@@ -1308,8 +1359,8 @@ install_node_deps() {
     fi
 
     if [ -f "$INSTALL_DIR/package.json" ]; then
-        log_info "Configuring npm registry to $NPM_REGISTRY ..."
-        npm config set registry "$NPM_REGISTRY" 2>/dev/null || true
+        # Let npx inherit the mirror without changing the user's npmrc.
+        local -x npm_config_registry="$NPM_REGISTRY"
 
         log_info "Installing Node.js dependencies (browser tools)..."
         cd "$INSTALL_DIR"

@@ -166,6 +166,30 @@ class ResidentBridge(Bridge):
             raise
 
 
+class DetachedClient(ClaudeSDKClient):
+    """Run a native conversation for an optional policy until this client disconnects."""
+
+    def __init__(self, options: ClaudeAgentOptions, check_open: Callable[[], None]) -> None:
+        from .aw_mcp import native_servers
+
+        servers = native_servers(options.mcp_servers)
+        super().__init__(options=options if servers is options.mcp_servers else replace(options, mcp_servers=servers))
+        self._aw_check_open = check_open
+        self._aw_opening = False
+
+    @property
+    def _aw_live(self) -> bool:
+        return self._aw_opening or self._query is not None
+
+    async def connect(self, prompt: str | AsyncIterable[dict[str, Any]] | None = None) -> None:
+        self._aw_check_open()
+        self._aw_opening = True
+        try:
+            await super().connect(prompt)
+        finally:
+            self._aw_opening = False
+
+
 class ManagedClient(ClaudeSDKClient):
     """A public SDK client retains its conversation across drained executions."""
 

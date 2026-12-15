@@ -1,6 +1,9 @@
 /** Compose AW with Pi's installed callbacks, preserving native permission and result semantics. */
-import { callbackFailure, enforcesTool, opensToolEvent, protectsResult, requiresBefore, selectsTool } from "./tool-hooks.mjs";
+import { callbackFailure, enforcesTool, opensToolEvent, protectsResult, requiresBefore, resultInputJson, selectsTool } from "./tool-hooks.mjs";
 import { NativeInputLimit, run } from "./transport.mjs";
+import { observeCompaction } from "./compaction.mjs";
+import { validateRoutes } from "./routes.mjs";
+export { validateRoutes } from "./routes.mjs";
 import { modelProducer } from "./producer.mjs";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -12,42 +15,6 @@ export function configuration(config = JSON.parse(readFileSync(process.env.AW_NA
       throw new Error(`Missing AW ${key}`);
   }
   return validateRoutes(config);
-}
-
-export function validateRoutes(config) {
-  if (!Array.isArray(config.hooks))
-    throw new Error("AW hooks must be an array");
-  for (const hook of config.hooks) {
-    if (
-      !["session.start", "input.submit", "tool.before", "tool.after", "turn.stop", "session.end"].includes(hook.event) ||
-      typeof hook.step !== "string" ||
-      !hook.step ||
-      !["report", "block", "withhold_result"].includes(hook.on_error) ||
-      (hook.on_error === "withhold_result" && hook.event !== "tool.after") ||
-      [hook.event_tools, hook.step_tools].some(selectors => selectors !== undefined &&
-        (!Array.isArray(selectors) || !selectors.length || selectors.some(s => typeof s !== "string"))) ||
-      (hook.replace_result !== undefined && hook.replace_result !==
-        (hook.event === "tool.after" && hook.step === config.replacement_step)) ||
-      (hook.post_permission !== undefined && typeof hook.post_permission !== "boolean") ||
-      (hook.post_permission === true && (hook.event !== "tool.before" || hook.replace_input !== true)) ||
-      !Number.isInteger(hook.budget_ms) ||
-      hook.budget_ms < 1 ||
-      hook.budget_ms > 55000
-    ) {
-      throw new Error("Invalid AW Pi hook route");
-    }
-  }
-  const after = config.hooks.filter((hook) => hook.event === "tool.after");
-  if (
-    config.replacement_step != null &&
-    (typeof config.replacement_step !== "string" ||
-      !config.replacement_step ||
-      after.at(-1)?.step !== config.replacement_step)
-  )
-    throw new Error(
-      "Pi replacement step must be the last configured after step",
-    );
-  return config;
 }
 
 function observes(routes, name) {
@@ -189,6 +156,10 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   }
   if (agent[installed])
     throw new Error("AW Pi bridge already installed on this Agent");
+  const runner = session.extensionRunner;
+  if (config.hooks.some(hook => hook.event === "compact.before") &&
+      (typeof runner?.hasHandlers !== "function" || typeof runner.emit !== "function"))
+    throw new Error("AW compact.before requires Pi extension dispatch");
   const previousBefore = agent.beforeToolCall;
   const previousAfter = agent.afterToolCall;
   const active = new Map();
@@ -205,9 +176,12 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   const protectsTool = name => afterRoutes.some(hook => protects(hook, name));
   const strict = afterRoutes.some(hook => hook.on_error === "withhold_result");
   const cooperative = scope?.attached !== undefined;
+  const explicit = config.explicit_hooks === true;
+  const requiredBefore = name => beforeRoutes.some(hook => requiresBefore(hook, name, "pi"));
   // A result policy binds effective arguments after native preparation.
   const producer = scope ? modelProducer(scope, askRoutes.length > 0, name =>
-    !cooperative || beforeRoutes.some(hook => enforcesTool(hook, name, "pi"))
+    !cooperative || beforeRoutes.some(hook => enforcesTool(hook, name, "pi")),
+    name => !explicit || requiredBefore(name)
   ) : null;
   const previousEvents = agent.processEvents;
   if (strict && !cooperative && typeof previousEvents !== "function")
@@ -223,7 +197,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
           if (!rewrite || hook !== routes.at(-1)) throw new Error("invalid_pi_input_replacement");
           return { input: directive.aw_updated_input, wireInput: directive.wireInput };
         }
-        if (directive.aw_withheld) { withhold = true; continue; }
+        if (directive.aw_withheld) { withhold ||= hook.assurance !== "best_effort"; continue; }
         if (Object.hasOwn(directive, "aw_replacement"))
           return withhold ? { withhold: true } : { replacement: directive.aw_replacement, paired: directive.paired };
         if (directive.block)
@@ -278,8 +252,8 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
     const toolName = identifier(context.toolCall.name, "tool name");
     const checkBefore = opensToolEvent(beforeRoutes, toolName, "pi");
     const checkAfter = opensToolEvent(afterRoutes, toolName, "pi");
-    const protectedResult = protectsTool(toolName);
-    const enforceBefore = beforeRoutes.some(hook => cooperative
+    const protectedResult = afterRoutes.some(hook => !hook.assurance && protects(hook, toolName));
+    const enforceBefore = beforeRoutes.some(hook => cooperative || hook.assurance
       ? requiresBefore(hook, toolName, "pi")
       : enforcesTool(hook, toolName, "pi"));
     const needsPolicy = protectedResult || enforceBefore;
@@ -320,18 +294,20 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       throw new Error("Pi tool identity changed during preparation");
     if (active.has(call))
       throw new Error("Duplicate in-flight Pi tool call id");
-    if (active.size >= (config.scope?.invocationLimit ?? 512))
+    if (active.size >= (config.scope?.invocationLimit ?? 512)) {
+      if (explicit && !enforceBefore) return original;
       throw new Error("AW Pi in-flight tool capacity exceeded");
+    }
     // A selected event must submit its complete ordered step list to the Service.
     const unchecked = () => {
       if (needsPolicy) return { block: true, reason: "AW tool policy unavailable" };
-      active.set(call, { object: context.toolCall, name: toolName });
+      active.set(call, { object: context.toolCall, name: toolName, checkAfter });
       return original;
     };
     // Native permission may have awaited while the attachment was retired.
     if (scope?.attached === false) return unchecked();
     if (!checkBefore && !checkAfter) {
-      if (scope && !cooperative) await scope.validate();
+      if (scope && !cooperative && !explicit) await scope.validate();
       return unchecked();
     }
     let encoded;
@@ -342,7 +318,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       if (observes(beforeRoutes, toolName) || observes(afterRoutes, toolName))
         process.stderr.write("AW shadow evaluation skipped: unrepresentable Pi arguments\n");
       if (enforceBefore) return { block: true, reason: "AW could not encode bounded tool arguments" };
-      if (scope) {
+      if (scope && !explicit) {
         await scope.validate();
         scope.checkExecution();
       }
@@ -351,6 +327,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       active.set(call, { object: context.toolCall, name: toolName, checkAfter });
       return original;
     };
+    if (!checkBefore && !approval) encoded = resultInputJson(encoded, afterRoutes);
     if (!encoded || Buffer.byteLength(encoded) > 1024 * 1024) return oversized();
     const identity = {
       invocation_id: scope ? call : randomUUID(),
@@ -361,7 +338,10 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       try { await scope.register(identity.invocation_id, identity.tool_call.name, identity.tool_call.input); }
       catch (error) {
         if (error instanceof NativeInputLimit) return oversized();
-        if (!cooperative) throw error;
+        if (!cooperative) {
+          if (explicit && !needsPolicy) return unchecked();
+          throw error;
+        }
         signal?.throwIfAborted();
         scope.checkExecution();
         scope.retire();
@@ -395,7 +375,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
         return original;
       }
     }
-    if (config.scope && !approval) await config.scope.validate();
+    if (config.scope && !approval && (!explicit || enforceBefore)) await config.scope.validate();
     if (scope?.attached === false && needsPolicy)
       return { block: true, reason: "AW tool policy unavailable" };
     active.set(call, { identity, object: context.toolCall, name: toolName, checkAfter });
@@ -405,7 +385,8 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
     config.scope?.checkExecution();
     const entry = active.get(context.toolCall.id);
     const identity = entry?.identity;
-    if (scope && (!entry || entry.object !== context.toolCall || entry.name !== context.toolCall.name))
+    if (scope && (entry ? entry.object !== context.toolCall || entry.name !== context.toolCall.name
+      : !explicit))
       throw new Error("AW rejected a stale Pi completion object");
     if (!entry) {
       process.stderr.write("AW tool.after skipped: completed call lacks preparation identity\n");
@@ -432,8 +413,16 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       }
       return await complete(context, signal, identity, original);
     } finally {
-      if (scope && identity) await scope.finish(identity.invocation_id);
       active.delete(context.toolCall.id);
+      if (scope && identity) {
+        try { await scope.finish(identity.invocation_id); }
+        catch (error) {
+          signal?.throwIfAborted();
+          if (!explicit || protectsTool(entry.name)) throw error;
+          if (cooperative) scope.retire();
+          process.stderr.write("AW optional Pi completion cleanup unavailable\n");
+        }
+      }
     }
   };
   const complete = async (context, signal, identity, original) => {
@@ -544,6 +533,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   }
   agent[installed] = true;
   const lifecycle = {
+    "compact.before": config.hooks.filter(hook => hook.event === "compact.before"),
     "session.start": config.hooks.filter(hook => hook.event === "session.start"),
     "turn.stop": config.hooks.filter(hook => hook.event === "turn.stop"),
     "session.end": config.hooks.filter(hook => hook.event === "session.end"),
@@ -567,6 +557,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       }
     }
   }
+  const restoreCompact = observeCompaction(session, lifecycle["compact.before"], observeLifecycle);
   // Immediate abort and native errors may skip afterToolCall; the completion event still closes state.
   const unsubscribe = agent.subscribe((event) => {
     if (event.type === "tool_execution_end") {
@@ -647,6 +638,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       finally { active.clear(); checkedResults.clear(); producer?.clear(); }
     },
     dispose() {
+      restoreCompact?.();
       managed = false;
       if (agent.beforeToolCall === before)
         agent.beforeToolCall = previousBefore;

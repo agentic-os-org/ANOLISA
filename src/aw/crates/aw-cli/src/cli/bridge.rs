@@ -119,6 +119,9 @@ pub(super) fn invoke_bound(binding: HookBinding, bytes: Vec<u8>) -> Result<Exit>
     } else {
         None
     };
+    let request_start = matches!(phase, LifecyclePhase::RequestStart);
+    let result_plan =
+        binding.adapter == "hermes" && request_start && native["include_result_plan"] == true;
     let receipt = client.call(
         Operation::BridgeLifecycle {
             instance_id: binding.binding.instance_id.clone(),
@@ -128,6 +131,21 @@ pub(super) fn invoke_bound(binding: HookBinding, bytes: Vec<u8>) -> Result<Exit>
         },
         deadline,
     )?;
+    if binding.adapter == "hermes" && native["include_tool_plans"] == true && request_start {
+        println!(
+            "{}",
+            gateway::tool_plans(&client, &binding.binding.instance_id, deadline)?
+        );
+    } else if result_plan {
+        let reply = client.call(
+            Operation::HookPlan {
+                instance_id: binding.binding.instance_id.clone(),
+                event: "tool.after".into(),
+            },
+            deadline,
+        )?;
+        println!("{}", reply["plan"]);
+    }
     if let Some(name) = tool {
         // A missing policy from an older Service cannot authorize streaming.
         // Keep the acknowledged claim so the plugin can drain and release it.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import sys
@@ -18,6 +19,7 @@ from aw_sdk._profile_eval import (
     CallFields,
     compile_hooks,
     parse_profile,
+    parse_profiles,
     version_matches,
 )
 
@@ -68,6 +70,22 @@ def field(path: str, codec: str = "text") -> dict[str, str]:
 
 
 class ProfileContractTests(unittest.TestCase):
+    def test_deployment_digests_follow_profile_origin(self) -> None:
+        for origin in ("builtin", "custom"):
+            doc = document(target(code_sha256="0" * 64), origin=origin)
+            compact = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+            pretty = json.dumps(doc, indent=2).encode()
+            raw = compact if origin == "builtin" else pretty
+            binding = {
+                "runtime": "python",
+                "profiles": {doc["id"]: hashlib.sha256(raw).hexdigest()},
+            }
+            self.assertEqual(parse_profiles(pretty, binding), [doc])
+            self.assertEqual(parse_profiles({doc["id"]: pretty.decode()}, binding), [doc])
+            if origin == "custom":
+                with self.assertRaisesRegex(AwError, "source_profile_binding_mismatch"):
+                    parse_profiles(compact, binding)
+
     def test_shared_contract_vectors(self) -> None:
         vectors = (
             Path(__file__).resolve().parents[3]

@@ -2,16 +2,27 @@
 
 [English](../../../en/aw/agents/agentscope.md)
 
-从 `src/aw` 运行源码示例；先按[接入教程](../integration.md)构建 AW。
+本指南说明如何将 AgentScope（独立基线 `2.0.6`；QwenPaw 使用 `2.0.10`）通过受管启动（`aw run`）、
+应用自主启动（`aw instance prepare`）或单次工具审批接入 AW。先按[接入教程](../integration.md)构建 AW，
+再从 `src/aw` 运行源码示例。
+
+按场景选择接入方式：
+
+| 方式 | 入口 | 核心能力 |
+| --- | --- | --- |
+| 受管前台 worker | `aw run --agent agentscope` | `input.submit`、`tool.before`、`tool.after`（`replace_result`、`withhold_result`）、`compact.before`、`check_skill`、`aw update`、`execution_factory` |
+| 应用自主启动 | `aw instance prepare` + `AwBridge().create_agent(...)` | 保留原有 Python 启动命令，空闲时用 `aw update` 更新策略 |
+| 单次工具审批 | `aw_sdk_agentscope.approval_agent`（`agentscope-factory-approvals`） | 本地静态工具的交互式 `permission.request` 与 `tool.before` `ask` 审批 |
 
 ## 启动 AgentScope SDK
 
-独立 SDK 的已验证基线为 AgentScope 2.0.6，QwenPaw 的已验证运行时使用
-AgentScope 2.0.10。其他版本可通过相同的公共工厂与 middleware 合同接入。
-`argv` 指定 SDK 环境的 Python 和 `.py` 应用或 `-m MODULE`。AW 记录已安装版本，
-提供 `aw_agentscope` 与受保护的运行配置，等待真实公共工厂安装 middleware 后生成的回执。
+前提条件：
 
-在 `src/aw` 中，将该环境的 `python3` 放到 PATH 后执行：
+- 将 AgentScope 环境的 `python3` 放到 `PATH`（或在 `argv` 中填写绝对 Python 路径及 `.py` 脚本／`-m MODULE`）。
+- 已有应用必须在**每个**公共工厂中调用 `AwBridge().create_agent(...)`，原样传入原有 middleware 列表
+  （可信参数注入须排在 AW middleware 之前）。
+
+1. 从 `src/aw` 运行离线示例（使用确定性模型和本地 Echo 工具，无需凭据）：
 
 ```bash
 target/debug/aw run --config crates/aw-service/examples/aw.agentscope.yaml --agent agentscope
@@ -19,42 +30,40 @@ target/debug/aw service status --config crates/aw-service/examples/aw.agentscope
 target/debug/aw service stop --config crates/aw-service/examples/aw.agentscope.yaml
 ```
 
-示例使用确定性的离线 model 与本地 Echo 工具，无需凭据。before 布尔 Hook 返回
-false（没有 block 命中），after 返回 true（observe）。把 before 命令改为
-`printf true` 即可拒绝工具；原生 final response 为 denied，after 观察该拒绝。
-修改配置之前先停止服务。
+2. 确认默认运行放行 Echo（`before` 返回 `false`，`after` 返回 `true`）。如需验证阻断，先停止 Service，
+   将 `before` 命令改为 `printf true` 后重跑——工具会在执行前被拒绝，且 `after` 会观察到该拒绝。
 
-已有应用在**每个**公共工厂中使用 `AwBridge().create_agent(...)`，原样传入已有
-middleware 列表。可信参数注入应先于追加的 AW middleware。readiness 回执只
-覆盖所构造的 Agent，不覆盖其他工厂或直接 dispatch 路由。
-[工厂合同](../../../../../src/aw/docs/design/zh/adapters/agentscope-adapter.md)说明顺序、预算、
-调用身份与覆盖边界。
+### 工厂行为、Tokenless 与压缩观察
 
-before 等待并可在工具副作用前阻断；after 等待一次 final `ToolResponse`，保留
-success/error/interrupted，不重复中间 stream chunk。`on_acting` 之前的原生
-参数/权限拒绝、直接 Toolkit 调用和外部执行请求需要另接。每条 `aw run` 管理一个
-前台 worker；多个 worker 分别启动，共用 daemon。fork 型 Gunicorn supervisor
-与子 worker 自动接线仍需独立工厂接入。工具调用记录按调用回收，轮次结束释放 Scope。
-
-接入 PreTool 重试建议和最终 PostTool 压缩时，复制
-[SDK 生命周期示例](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.agentscope-lifecycle.yaml)，
-替换所有路径，并在 sec-core 映射 Toolkit 的准确工具名和参数指针。示例先做安全检查，
-再执行 Tokenless PreTool；工具完成后先观察原始结果，再压缩一个成功的文本槽。
-custom/native after Hook 放在最终压缩步骤之前；启用替换后 AW 按声明顺序执行此链。
-native 和观察 Hook 不替换响应；只有最后一个已准入的结构化替换步骤可以修改模型
-可见文本。Hook 故障按 report 处理后，后续步骤仍收到原始输入。
-只有观察的链保持原生逆序退出。
-
-PreTool 拒绝原始调用，向模型返回完整重试参数；每次新尝试重新经过原生权限和
-sec-core。带 RTK 归属的重试即使使用新 call ID 也不会重复压缩。文本槽适用条件、
-故障处理和遥测配置见
-[Tokenless 行为](../../../../user-guide/zh/aw/tokenless.md)。无效的最终响应替换指令会报告故障并保留原结果。
+- **Hook 执行边界**：`tool.before` 同步等待并可在产生副作用前阻断；`tool.after` 等待唯一最终
+  `ToolResponse`，保留成功、错误或中断状态且不重复中间流分片。`on_acting` 之前的原生参数／权限拒绝、
+  直接 Toolkit 调用与外部执行请求需另行接入。就绪回执仅覆盖所构造的 Agent。每条 `aw run` 管理一个前台 worker
+  （多 worker 请分别启动）；工具记录按次回收，Scope 随轮次结束释放。详见
+  [工厂合同](../../../../../src/aw/docs/design/zh/adapters/agentscope-adapter.md)。
+- **Tokenless PreTool 与 PostTool**：复制
+  [SDK 生命周期示例](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.agentscope-lifecycle.yaml)，
+  替换路径并在 `sec-core` 映射 Toolkit 的准确工具名和参数指针。安全检查先于 Tokenless PreTool；
+  完成观察器和自定义 Hook 放在唯一最终 `replace_result` 步骤之前（启用替换时按声明顺序执行；纯观察链保持原生逆序退出）。
+  PreTool 拒绝原调用并返回完整重试参数，使新尝试重新经过原生权限与 `sec-core`；带 RTK 归属的重试不会重复压缩。
+  无效替换指令报告故障并保留原结果。详见 [Tokenless 行为](../../../../user-guide/zh/aw/tokenless.md)。
+- **上下文压缩（`compact.before`）**：受管 `2.0.6` 工厂在 AgentScope 选出非空历史前缀、生成摘要前触发
+  `compact.before`（首次切分为空时重试且不触发），触发类型为 `unknown`。直接调用 `compress_context()` 时省略
+  `turn_id` 且须在启动时启用该事件；回复内沿用原生 `reply_id` 与当前策略快照。两条路径都会先执行私有执行租约脱敏
+  （脱敏失败则跳过投递）。在 Provider 绑定设置 `include_compaction_context: true` 可收到
+  `compaction_context.messages`（`scope: selected`，不含保留尾部与摘要指令）；无法编码、超 4,096 条或紧凑
+  UTF-8 JSON 超 256 KiB（脱敏前后均检查）时仅报元数据。观察不否决压缩。独立审批工厂未暴露此 Hook。
 
 ## 由应用自行启动
 
-Python 应用可以在导入 `AwBridge` 前自行准备 AW 实例，保留原来的启动命令。
-AW Service 应已使用本应用的 `aw.yaml` 启动，其中 `agentscope` 目标选择相同的
-Python 环境和入口。首次接入加入以下代码，然后重启应用：
+当 Python 进程需要保留原有启动命令时使用此流程。运行中的 AW Service 须使用该应用的 `aw.yaml`，
+且 `agentscope` 目标指向同一 Python 环境与入口。
+
+> [!IMPORTANT]
+> 每个 OS worker 必须在 fork **之后**分别准备实例并构造独立的 `AwBridge`。从父进程继承的桥接或 binding
+> 无法准入任务。
+
+1. 在导入 `AwBridge` 前执行一次实例准备，再用 `AwBridge().create_agent(...)` 构造每个受保护的 Agent
+   （准备或工厂失败时必须停止受保护派发）：
 
 ```python
 import json
@@ -71,11 +80,7 @@ sys.path[:0] = os.environ["PYTHONPATH"].split(os.pathsep)
 from aw_agentscope import AwBridge
 ```
 
-按上文使用 `AwBridge().create_agent(...)` 构造每个受保护的 Agent。
-实际 Agent 构造完成后才确认就绪；仅准备实例不会将 worker 标记为 Ready。
-准备或工厂失败时停止受保护任务的调度。
-
-在 `aw.yaml` 所在目录正常启动应用。在另一个终端检查实例，并从同一份配置应用更新：
+2. 在 `aw.yaml` 所在目录正常启动应用；在另一终端确认就绪（构造 Agent 后才标记 Ready），待活动回复排空后应用更新：
 
 ```bash
 python /absolute/application/worker.py
@@ -83,9 +88,9 @@ aw service status --config aw.yaml
 aw update --agent agentscope
 ```
 
-更新前暂停新回复，并完整排空已有回复。下一次回复通过既有常驻工厂采用更新后的输入和工具路由。
-多个 worker 使用 `aw update --instance INSTANCE` 选择一个实例。
-所有回复流和执行租约关闭后，在应用的 `finally` 中释放实例：
+   多 worker 时用 `aw update --instance INSTANCE` 指定目标。
+
+3. 所有回复流与执行租约关闭后，在应用的 `finally` 中释放实例：
 
 ```python
 subprocess.run(
@@ -94,15 +99,11 @@ subprocess.run(
 )
 ```
 
-每个 OS worker 在 fork 后分别准备实例并构造桥接模块。继承父进程的桥接对象或已准备的
-binding 不能用于接收任务。
-
 ## 在回复前检查用户输入
 
-启用[生命周期配置](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.agentscope-lifecycle.yaml)
-中的 `input.submit`，在写入 memory、请求模型之前执行 sec-core `scan_prompt` 和
-`scan_user_input`。工厂使用 AgentScope 2.0.6 原生 `on_reply` 中间件与公共 `Agent`
-子类管理回复生命周期。业务中间件保持原顺序，AW 检查它们传下来的实际输入。
+启用 [生命周期配置](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.agentscope-lifecycle.yaml)
+中的 `input.submit`，即可在写入 memory 和请求模型前运行 `sec-core` 的 `scan_prompt` 与 `scan_user_input`。
+工厂使用 AgentScope `2.0.6` 原生 `on_reply` 中间件，检查前置业务中间件传下的实际输入。
 
 | `reply` / `reply_stream` 的输入 | 检查行为 |
 | --- | --- |
@@ -112,18 +113,7 @@ binding 不能用于接收任务。
 | `None`、原生确认、中断和外部执行结果事件 | 沿用原生续跑，不产生新提交 |
 | 字符串、任意对象、用户媒体或非文本块 | 执行前抛出 `ValueError` |
 
-历史消息保留在 Agent state；再次显式传入的用户消息会作为新提交检查。
-启用检查时不支持直接调用私有 `_reply` 或嵌套派发子 Agent。同一 Agent 并发回复会
-抛出 `CallbackFailure`；单个前台 worker 内的不同 Agent 可以并发，分别拥有轮次 Scope。
-未配置输入路由时保留原生输入语义，每次回复仍使用独立 Scope。
-
-策略拒绝抛出 `aw_submission.SubmissionDenied`，模型请求和输入 memory 写入均为零。
-Provider 故障遵循 `on_error: block` 或 `report`；不支持的输入形状始终在执行前拒绝。
-清理完成后同一 Agent 可继续输入。每次公共 reply 调用建立一个 AW turn ID 与 Scope，
-纯模型回复也包含在内。输入步骤共享本轮身份和预算，工具调用复用本轮账本。
-正常返回、拒绝、异常和取消都会释放 Scope；关闭未确认时，后续分配须等待有界清理重试成功。
-
-完整消费 `reply_stream`，提前停止时在消费任务内显式关闭。可使用 `contextlib.aclosing`：
+1. 务必完整消费 `reply_stream` 或用 `contextlib.aclosing` 显式关闭，并捕获 `aw_submission.SubmissionDenied`：
 
 ```python
 from contextlib import aclosing
@@ -138,16 +128,21 @@ except SubmissionDenied as error:
     show_rejection(str(error))
 ```
 
-原生暂停回复及稍后的续跑分别对应独立 AW 轮次。`tool.after` 路由配置
-`on_error: withhold_result` 后抑制中间工具 chunk，全部检查和调用清理完成后
-发布受检最终内容。`reply_stream` 消费者和模型收到相同的采用文本或拦截占位结果。
-未配置严格 after 路由的目标保持原生中间 chunk。
+输入检查规则：
+
+- **拒绝与错误**：策略拒绝抛出 `SubmissionDenied`，不发模型请求且不写入 memory；清理后同一 Agent 可继续接收输入。
+  Provider 故障遵循 `on_error`（`block` 或 `report`）；不支持的输入形状始终在执行前失败。
+- **Scope 与并发**：每次公开回复（含纯模型回复与暂停回复的续跑）各自创建独立 turn ID 与 Scope。
+  历史消息保留在 Agent state 中；再次显式传入的用户消息会作为新提交检查。启用检查时不支持直接 `_reply` 或嵌套子 Agent。
+  同一 Agent 并发回复抛出 `CallbackFailure`；同一 worker 内不同 Agent 可并发并各自隔离 Scope。
+  Scope 关闭未确认时会阻塞后续分配，直到有界清理重试成功。
+- **严格工具后扣留**：`tool.after` 配置 `on_error: withhold_result` 时，AW 抑制中间工具分片，
+  待全部检查和清理完成后向 `reply_stream` 和模型交付受检终稿或扣留占位结果。
 
 ## 任务私有工具凭据
 
-在 `AwBridge.create_agent` 中传入 `execution_factory`，每次回复申请一份应用租约，
-未配置 `input.submit` 时同样生效。复用 `aw_private.PrivateExecution` 合同；工具创建
-子进程或客户端时，须显式消费 `execution_environment()`。
+向 `AwBridge.create_agent` 传入 `execution_factory`，每次回复获取一份租约（未配 `input.submit` 也生效），
+并在每个工具子进程或客户端中显式传入 `execution_environment()`：
 
 ```python
 import asyncio
@@ -175,75 +170,87 @@ agent = bridge.create_agent(
 process = await asyncio.create_subprocess_exec(command, env=execution_environment())
 ```
 
-`credential_service`、`model`、`toolkit` 和 `command` 由应用提供。
-同步脱敏函数须覆盖完整结果内容与 metadata，且重复调用保持幂等。AW 暂存工具分片，
-对最终 `ToolResponse` 脱敏后再交给公开 Hook 和模型。全部 Hook 和调用退休完成后，
-流消费者收到一个最终分片。原生参数与 worker 的全局环境保持原样，Hook 只接收 `hook_environment`。
+租约规则：
 
-AW 在申请凭据前保留回复占用，等待原生工具排空、子 Scope 关闭、凭据确认撤销后释放。
-申请和撤销各限时 60 秒。撤销失败或超时会保留占用并拒绝后续回复，需要重启 worker；
-晚到操作仍由原任务清理，不会进入新的任务执行。详见[租约合同](../../../../../src/aw/docs/design/zh/adapters/private-execution.md#agentscope-回复工厂)。
+- 提供同步且幂等的 `redact` 回调，覆盖完整结果正文与 metadata。AW 暂存工具分片，在交给公开 Hook 与模型前对最终
+  `ToolResponse` 脱敏，全部 Hook 和调用退休后仅交付一个最终分片。原生参数与全局环境不变，Hook 只收到 `hook_environment`。
+- 申请和撤销各有 60 秒超时。AW 在申请前保留占用，在工具排空、子 Scope 关闭及撤销确认后释放。
+  撤销失败或超时会锁定占用并拒绝后续回复，需重启 worker。详见
+  [租约合同](../../../../../src/aw/docs/design/zh/adapters/private-execution.md#agentscope-回复工厂)。
 
 ## 更新常驻 worker
 
-普通 `aw run` 在全部 `reply` / `reply_stream` 及清理结束后支持策略更新。
-Agent 和原生状态继续保留；下一次回复先取得不可变策略快照，再检查输入和派发工具。
-业务 middleware 保留原有顺序，输入与工具路由的增删整体生效。
+1. 暂停新派发，等待所有 `reply` / `reply_stream` 结束并显式关闭部分消费的流。
+2. 应用新策略并确认状态：
 
 ```bash
 aw update --config current.yaml --agent agentscope --policy next.yaml
 aw service status --config current.yaml
 ```
 
-更新前暂停派发。模型执行、活跃工具任务和未确认的清理都会保持 busy；
-部分消费的回复流须显式关闭。Scope 打开响应丢失时需重启 worker 后继续；
-子 Scope 已确认关闭但请求占用释放未确认时，下一次回复前重试释放。
-每个确认就绪的回复 Scope 独立保存有界回调观测，关闭前排空。AgentScope 来源身份
-仍为未核实，覆盖保持未知。可修改字段与版本选择见
-[策略更新](../deployment/policy-updates.md)。
+已有 Agent 与状态继续保留，下一次回复取得新的不可变策略快照（同步生效新增或删除的输入／工具路由并保留中间件顺序）。
+模型执行、活跃工具或未确认清理会使更新返回 busy。Scope 打开响应丢失会围栏后续回复直到重启 worker；
+子 Scope 关闭已确认但占用释放未确认时会在下一回复前重试。AgentScope 来源身份保持未核实（`coverage: unknown`）。
+详见 [策略更新](../deployment/policy-updates.md)。
 
 ## 启动多个 OS worker
 
-每个 worker 独立运行一条 `aw run`，共用配置、运行用户与 daemon。各 worker
-通过 `AwBridge.create_agent()` 构造 Agent，分别拥有实例身份、就绪回执和启动目录。
-
-在各 worker 的终端执行：
+1. 在各自终端使用同一配置与 Linux 用户分别运行 `aw run`（各 worker 通过 `AwBridge.create_agent()` 获得独立 `instance_id`）：
 
 ```bash
 aw run --config current.yaml --agent agentscope
 ```
 
-查看就绪实例，暂停目标 worker 的任务派发后更新其策略。将 `INSTANCE` 换为
-status 中该 worker 的 `instance_id`：
+2. 查看就绪实例，暂停目标 worker 派发后按 `instance_id` 更新：
 
 ```bash
 aw service status --config current.yaml
 aw update --config current.yaml --instance INSTANCE --policy next.yaml
 ```
 
-停止一个 launcher 会终止并排空对应 worker，其余 worker 保留自己的身份、策略和
-会话。全部 worker 退出后再停止共用 daemon。业务自管的 prefork/Gunicorn worker
-需要独立登记与工厂接入；跨 OS 进程继承同一个 `AwBridge` 仍不支持。
+停止一个 launcher 仅停止对应 worker；待全部 worker 退出后再停止共享 daemon。业务自管 prefork/Gunicorn worker
+须在 fork 后独立登记并构建工厂。
 
 ## Skill 信任检查
 
-通过[通用安全配置](../../../../user-guide/zh/aw/security.md#加载前校验-skill)
-为 `native:agentscope:Skill` 启用 `check_skill`。AW 解析 Toolkit 实际选择的
-对象，保留原生重名优先级，并固定受检对象直到本次调用结束。AgentScope 2.0.6
-会跳过 BOM manifest；直接读文件与自动注入上下文需要独立的策略接点。
+通过 [通用安全配置](../../../../user-guide/zh/aw/security.md#加载前校验-skill)
+为 `native:agentscope:Skill` 启用 `check_skill`。AW 解析 Toolkit 实际选中对象（保留原生重名优先级）并锁定受检对象至调用结束。
+AgentScope `2.0.6` 会跳过 BOM manifest；直接读文件与自动上下文注入需独立策略边界。
 
 ## 应用自管工厂的单次工具审批
 
-AgentScope 2.0.6 可安装独立适配包和配套 AW Python SDK。使用运行中 Service 的配置生成部署描述文件。在源码检出目录执行：
+前提条件（AgentScope `2.0.6`）：
+
+- 主模型与备用模型均须使用内置 `OpenAIChatModel(stream=False)`（流式模型、自定义模型类以及先解析对象的入口如非流式
+  `AnthropicChatModel` 均在准入时被拒绝）。
+- 使用标准 Toolkit 与实现 `ToolBase.call` 的静态本地工具清单。含 MCP 客户端或动态技能加载器的活跃工具组会被拒绝；
+  状态注入、工具中间件、MCP 与外部分发不在范围内（`post_permission: false`）。
+
+1. 安装可选 AgentScope 适配包与同版 AW Python SDK，在 `/srv/app/aw.yaml` 中启用带工具选择器的
+   `permission.request`（原生确认），和／或在 `tool.before` 配置声明 `ask` 的 Provider 步骤
+   （通过 `approval_timeout_ms` 限制人工等待时长），然后校验配置：
 
 ```sh
 python -m pip install ./src/aw/sdk/python ./src/aw/sdk/python-adapters/agentscope
-aw config descriptor --config /srv/app/aw.yaml --agent agentscope \
-  --profile agentscope-factory-approvals > /srv/app/agentscope.json
-chmod 600 /srv/app/agentscope.json
+aw config validate --config /srv/app/aw.yaml
 ```
 
-为原生确认启用 `permission.request` 并选择工具。需要策略触发提问时，在 `tool.before` 配置声明 `ask` 效果的 Provider 步骤。事件级 `approval_timeout_ms` 限制等待答复的时间。接收请求前在工厂安装业务审批回调：
+2. 确认 `/srv/app/aw.yaml` 不再改动后，基于该精确配置编译只读 `0400` 审批 Descriptor：
+
+```sh
+(
+  set -e
+  staged=$(mktemp)
+  trap 'rm -f "$staged"' EXIT
+  aw config descriptor --config /srv/app/aw.yaml --agent agentscope \
+    --profile agentscope-factory-approvals > "$staged"
+  install -m 0400 "$staged" /srv/app/agentscope.json
+)
+```
+
+3. 使用这套匹配的配置和 Descriptor 启动应用，通过 `approval_agent` 注册 `present(request, cancel_event)`
+   与 `tool_cwd`。审批界面须展示 `request["toolCall"]["rawInputJson"]` 与 `cwd`，返回 `allow_once`、
+   `reject_once` 或 `cancelled`，并在 `cancel_event` 触发时撤下弹窗：
 
 ```python
 from aw_sdk_agentscope import approval_agent
@@ -263,8 +270,11 @@ async with approval_agent(
     await agent.reply(message)
 ```
 
-应用提供原生 Agent 参数及 `present(request, cancel_event)`。回调展示 `request["toolCall"]["rawInputJson"]` 和 `cwd`，返回 `allow_once`、`reject_once` 或 `cancelled`，收到取消信号时撤回界面。工厂为 `RequireUserConfirmEvent` 中命中策略的每个调用分别请求决定，通过各自的 `ConfirmResult` 恢复，无持久授权。未选中的原生确认继续交给应用事件流处理。应用通过对应回复的 `UserConfirmResultEvent` 恢复执行。工厂会保留同一回复中尚未完成的各个调用的参数原文。恢复时的原生否决仍然生效。
+审批保障：
 
-主模型及配置的备用模型均须使用内置 `OpenAIChatModel(stream=False)`。其 Chat Completions 解析器将 HTTP 响应中的 `function.arguments` 字符串直接交给 `ToolCallBlock.input`。工厂独占模型调用中间件，从本次模型响应记录调用 ID、工具名和参数原文，在展示和分发前逐项核对。流式模型、自定义模型类和会先解析参数对象的入口（如非流式 `AnthropicChatModel`）均在准入时拒绝。
-
-已验范围为静态本地工具清单、标准 Toolkit 和实现 `ToolBase.call` 的本地工具，工厂负责回复和 acting 中间件。活跃工具组包含 MCP 客户端或动态技能加载器时，原生分发可能在重新查找工具期间挂起，命中审批策略的调用会被拒绝。执行前再次核对工具对象、原始 JSON 和有效目录。目录未知、需要修复的 JSON、重复键和会被 Python 舍入的小数都会阻止执行。`9007199254740993`、`1000.5` 及 Unicode 键均保留原值。共享 AW 协议接受 −2⁶³ 至 2⁶⁴−1（含端点）的整数，超出范围会在提问前拒绝。状态注入、工具中间件、MCP 与外部分发未纳入此配置，`post_permission` 保持 `false`。默认受管工厂沿用既有能力，在准入阶段拒绝审批策略。
+- `RequireUserConfirmEvent` 中每个命中调用分别获取单次 `ConfirmResult`，无持久授权；未选中的原生确认留在应用事件流。
+  通过同一回复的 `UserConfirmResultEvent` 恢复执行（恢复时原生否决仍生效）。
+- 工厂独占模型调用、回复与 acting 中间件，从模型响应直接记录调用 ID、工具名与 `function.arguments` 原文，
+  并在分发前再次核对工具对象、原始 JSON 与目录。目录未知、需修复的 JSON、重复键、Python 舍入的小数及超出
+  `[-2^63, 2^64 - 1]` 的整数都会阻断调用（`9007199254740993`、`1000.5` 与 Unicode 键原样保留）。
+  普通受管工厂会在准入阶段拒绝审批策略。

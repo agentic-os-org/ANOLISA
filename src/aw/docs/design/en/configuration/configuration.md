@@ -30,6 +30,21 @@ preserve finite JSON decimals and Unicode keys; existing wire encoding remains
 unchanged. The Host and service derive their revision from the complete original
 configuration bytes, so even formatting changes select a different revision.
 
+## Short policy and deployment binding
+
+`aw/v1alpha2` contains only capability intent. `aw-deployment/v1alpha1` binds an
+existing `AWConfiguration` with empty events, versioned capability Providers and
+optional application-specific Shell mappings. `ShortPolicy::expand` combines that
+binding with `aw_adapter::policies()` and validates deterministic v1alpha1 JSON
+through the existing `Validator`.
+
+The source, mapping and effective configuration digests are independent. Legacy
+Host and Service revisions retain exact original bytes; short-policy runtime
+snapshots use expanded JSON bytes. Expansion belongs to CLI configuration and
+instance-preparation boundaries, so callbacks do not read YAML or reconstruct
+Provider mappings. Custom Provider and native/boolean Hook forms remain v1alpha1
+inputs and are not inferred from capability names.
+
 ## Provider and native step forms
 
 An omitted Provider `protocol` selects the invoke-only `aw-hook/v1alpha1`

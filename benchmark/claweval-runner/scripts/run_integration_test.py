@@ -51,6 +51,7 @@ Examples:
 """
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -270,6 +271,40 @@ def _run_pytest(verbose: bool = False, report_file: str | None = None) -> bool:
     )
 
     return result.returncode == 0
+
+
+def _check_batch_artifacts(run_dir: Path, task_ids: list[str], trials: int) -> bool:
+    """Check both required files even if one is missing or malformed."""
+    ok = True
+    results = run_dir / "batch_results.json"
+    try:
+        data = json.loads(results.read_text(encoding="utf-8"))
+        if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+            raise ValueError("expected a list of task objects")
+        # Native substring filtering can select extra tasks.
+        by_id = {row["task_id"]: row for row in data}
+        for task_id in task_ids:
+            if task_id not in by_id:
+                raise ValueError(f"missing task {task_id}")
+            entries = by_id[task_id].get("trials")
+            if not isinstance(entries, list) or len(entries) != trials:
+                raise ValueError(f"{task_id}: expected {trials} trials")
+        print(f"   ✅ {results.name}: {len(task_ids)} 个预期任务，trials={trials}")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"   ❌ {results}: {error}")
+        ok = False
+
+    summary = run_dir / "batch_summary.json"
+    try:
+        data = json.loads(summary.read_text(encoding="utf-8"))
+        key = f"pass_hat_{trials}"
+        if not isinstance(data, dict) or key not in data:
+            raise ValueError(f"expected a summary object containing {key}")
+        print(f"   ✅ {summary.name}: {key}")
+    except (OSError, ValueError) as error:
+        print(f"   ❌ {summary}: {error}")
+        ok = False
+    return ok
 
 
 def _print_summary(phase1_ok: bool, phase2_ok: bool, phase3_ok: bool, elapsed: float):
@@ -543,62 +578,8 @@ def main():
                 latest_trace_dir = dirs[0]
 
         if latest_trace_dir:
-            batch_results = latest_trace_dir / "batch_results.json"
-            batch_summary = latest_trace_dir / "batch_summary.json"
-
             print(f"\n📁 最新trace目录: {latest_trace_dir.name}")
-            print(f"   batch_results.json: {'✅ 存在' if batch_results.exists() else '❌ 缺失'}")
-            print(f"   batch_summary.json: {'✅ 存在' if batch_summary.exists() else '❌ 缺失'}")
-
-            # Basic JSON format validation
-            if batch_results.exists():
-                try:
-                    import json
-                    with open(batch_results) as f:
-                        data = json.load(f)
-                    if isinstance(data, list):
-                        # Only validate that expected task_ids are present in batch_results
-                        # and their trial count == args.trials.
-                        # Extra tasks hit by --filter substring matching are not checked.
-                        print(f"   ✅ batch_results.json 格式正确 (list, 共 {len(data)} 个 task)")
-                        by_id = {e.get("task_id"): e for e in data}
-                        missing = [tid for tid in task_ids if tid not in by_id]
-                        if missing:
-                            print(f"   ❌ 预期 task 未出现在 batch_results: {missing}")
-                            phase2_ok = False
-                        else:
-                            mismatched = []
-                            for tid in task_ids:
-                                trials_list = by_id[tid].get("trials", [])
-                                if len(trials_list) != args.trials:
-                                    mismatched.append(
-                                        f"{tid}({len(trials_list)}/{args.trials})"
-                                    )
-                            if mismatched:
-                                print(f"   ❌ trials 数不匹配: {', '.join(mismatched)}")
-                                phase2_ok = False
-                            else:
-                                print(f"   ✅ 预期的 {len(task_ids)} 个 task 均输出且 trials={args.trials}")
-                    else:
-                        print(f"   ⚠️  batch_results.json 顶层不是list (可能是旧格式)")
-                except Exception as e:
-                    print(f"   ❌ batch_results.json 解析失败: {e}")
-                    phase2_ok = False
-
-            if batch_summary.exists():
-                try:
-                    import json
-                    with open(batch_summary) as f:
-                        data = json.load(f)
-                    hat_keys = [k for k in data if k.startswith("pass_hat_")]
-                    if hat_keys:
-                        print(f"   ✅ batch_summary.json 包含 {', '.join(hat_keys)}")
-                    else:
-                        print(f"   ⚠️  batch_summary.json 缺少 pass_hat_* 字段")
-                        phase2_ok = False
-                except Exception as e:
-                    print(f"   ❌ batch_summary.json 解析失败: {e}")
-                    phase2_ok = False
+            phase2_ok = _check_batch_artifacts(latest_trace_dir, task_ids, args.trials)
         else:
             print("\n⚠️  未找到trace目录")
             phase2_ok = False

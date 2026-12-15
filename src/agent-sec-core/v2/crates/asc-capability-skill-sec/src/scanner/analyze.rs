@@ -31,6 +31,7 @@ pub struct AnalyzeResult {
 /// # Errors
 /// A consumed deadline remains an execution failure, never a completed risk verdict.
 pub fn analyze(root: &Path, deadline: Instant) -> Result<AnalyzeResult, SkillSecError> {
+    check_deadline(deadline)?;
     let invalid = match root.symlink_metadata() {
         Ok(m) if m.file_type().is_symlink() => {
             Some(("root-symlink", "Skill root must not be a symbolic link."))
@@ -42,7 +43,25 @@ pub fn analyze(root: &Path, deadline: Instant) -> Result<AnalyzeResult, SkillSec
     if let Some((code, message)) = invalid {
         return Ok(failure(vec![json!({"code":code,"message":message})], 2));
     }
-    let tree = match open_tree(root, deadline) {
+    match open_directory(root) {
+        Ok(directory) => analyze_directory(root, directory, deadline),
+        Err(SkillSecError::Timeout) => Err(SkillSecError::Timeout),
+        Err(_) => Ok(failure(
+            vec![
+                json!({"code":"directory-read-error","message":"Skill directory is not readable."}),
+            ],
+            1,
+        )),
+    }
+}
+
+/// Analyzes the descriptor the caller authorized; the path only labels output and redaction.
+pub(crate) fn analyze_directory(
+    root: &Path,
+    directory: std::fs::File,
+    deadline: Instant,
+) -> Result<AnalyzeResult, SkillSecError> {
+    let tree = match open_tree(root, directory, deadline) {
         Ok(tree) => tree,
         Err(SkillSecError::Timeout) => return Err(SkillSecError::Timeout),
         Err(_) => {
@@ -120,9 +139,12 @@ pub fn analyze(root: &Path, deadline: Instant) -> Result<AnalyzeResult, SkillSec
     })
 }
 
-fn open_tree(root: &Path, deadline: Instant) -> Result<Option<ScanTree>, SkillSecError> {
+fn open_tree(
+    root: &Path,
+    directory: std::fs::File,
+    deadline: Instant,
+) -> Result<Option<ScanTree>, SkillSecError> {
     check_deadline(deadline)?;
-    let directory = open_directory(root)?;
     match statat(&directory, "SKILL.md", AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {}
         Ok(_) | Err(rustix::io::Errno::NOENT) => return Ok(None),
@@ -235,5 +257,44 @@ fn sanitize(value: &mut Value, roots: &[String]) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::Duration;
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(30)
+    }
+
+    #[test]
+    fn authorized_descriptor_ignores_an_exchange_and_restore() {
+        let temporary = tempfile::tempdir().unwrap();
+        let base = temporary.path().canonicalize().unwrap();
+        let skill = base.join("skill");
+        std::fs::create_dir(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "# benign\n").unwrap();
+        let foreign = base.join("foreign");
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Authorization holds this descriptor; the path is exchanged for an empty foreign tree.
+        let authorized = crate::filesystem::open_directory(&skill).unwrap();
+        let parked = base.join("parked");
+        std::fs::rename(&skill, &parked).unwrap();
+        std::fs::rename(&foreign, &skill).unwrap();
+
+        let result = analyze_directory(&skill, authorized, deadline()).unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.data["errors"], json!([]));
+
+        std::fs::rename(&skill, &foreign).unwrap();
+        std::fs::rename(&parked, &skill).unwrap();
+        let restored = analyze(&skill, deadline()).unwrap();
+        assert_eq!(restored.exit_code, 0);
+        assert_eq!(restored.data["errors"], json!([]));
     }
 }

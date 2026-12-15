@@ -1,6 +1,6 @@
 //! Action-runtime execution and explicit audit projection for the shared `SkillSec` service.
 
-use crate::service::{batch, require_batch_roots, with_key};
+use crate::service::{RootAccess, batch, require_batch_roots, with_key};
 use crate::{InitOptions, ScanOptions, SkillRoot, SkillSecError, SkillSecService, check_deadline};
 use asc_action_runtime::{AuditProjector, CapabilityExecutor, ExecutionControl};
 use asc_action_types::{ActionOutcome, AuditProjection, Failure, SkillSecCommand, SkillSecRequest};
@@ -28,7 +28,26 @@ pub struct DiscoveryError {
 
 struct PreparedRoots {
     roots: Vec<SkillRoot>,
+    /// Identities returned only as a minimal check verdict to a non-owner shared reader.
+    shared: std::collections::BTreeSet<crate::SkillIdentity>,
     errors: Vec<DiscoveryError>,
+}
+
+/// How ownership isolation classified one resolved identity for the caller.
+enum Access {
+    /// Full operation: filesystem owner, authenticated mount peer or administrator.
+    Full,
+    /// Minimal read-only check verdict within the administrator-authorized shared scope.
+    Shared,
+    Denied,
+}
+
+fn shared_verdict(value: &Value) -> Value {
+    json!({
+        "canonicalSkillDir": value["canonicalSkillDir"],
+        "skillName": value["skillName"],
+        "status": value["status"],
+    })
 }
 
 fn discovery_failed(output: &Value) -> bool {
@@ -54,6 +73,12 @@ pub trait SkillEnvironment: Send + Sync {
     /// This check is lexical; `resolve()` must still authenticate the physical mapping.
     fn manages(&self, _identity: &crate::SkillIdentity) -> bool {
         false
+    }
+
+    /// Authenticated owner UID of the mount covering this identity, when one does.
+    /// A mount is one trust domain: the configured peer UID owns every Skill it exposes.
+    fn owner_uid(&self, _identity: &crate::SkillIdentity) -> Option<u32> {
+        None
     }
 
     /// Optional integration health, independent of the last business result.
@@ -166,6 +191,7 @@ impl SkillSecExecutor {
         })
     }
 
+    #[allow(clippy::too_many_lines)] // One linear validation, discovery and authorization sequence.
     fn prepare(
         &self,
         request: &SkillSecRequest,
@@ -185,8 +211,10 @@ impl SkillSecExecutor {
                 "key rotation and force-keys are not supported".into(),
             ));
         }
+        let isolation = self.service.config()?.ownership_isolation;
         // Validate caller paths before discovery or resolution performs any target I/O.
         let mut identities = command.identities(&[])?;
+        let explicit: std::collections::BTreeSet<_> = identities.iter().cloned().collect();
         for identity in &identities {
             if !self.allowed(identity)? {
                 return Err(SkillSecError::ScopeDenied(identity.clone()));
@@ -200,6 +228,10 @@ impl SkillSecExecutor {
                 | SkillSecCommand::Check { all: true, .. }
                 | SkillSecCommand::Status { .. }
         );
+        let shared_capable = matches!(
+            command,
+            SkillSecCommand::Check { .. } | SkillSecCommand::Status { .. }
+        );
         let mut errors = Vec::new();
         if aggregate {
             let discovery = self.discover(deadline)?;
@@ -209,33 +241,122 @@ impl SkillSecExecutor {
         identities.extend(managed);
         identities.sort();
         identities.dedup();
-        for identity in &identities {
-            if !self.allowed(identity)? {
-                return Err(SkillSecError::ScopeDenied(identity.clone()));
-            }
+        let administrator = request.caller_uid == 0;
+        let caller = crate::access::Caller::new(
+            request.caller_uid,
+            request.caller_gid,
+            isolation && shared_capable && !administrator,
+        );
+        if isolation && !administrator {
+            // Batch diagnostics name other accounts' directories; only the administrator sees them.
+            errors.clear();
         }
         let mut roots = Vec::new();
+        let mut shared = std::collections::BTreeSet::new();
         for identity in identities {
-            match self.environment.resolve(&identity, deadline) {
-                Ok(root) => roots.push(root),
-                Err(SkillSecError::Timeout) => return Err(SkillSecError::Timeout),
-                Err(error) if aggregate => errors.push(DiscoveryError {
-                    root: identity,
-                    error: error.to_string(),
-                }),
-                Err(error) => return Err(error),
+            if !self.allowed(&identity)? {
+                return Err(SkillSecError::ScopeDenied(identity));
             }
+            if isolation
+                && !administrator
+                && let Some(owner) = self.environment.owner_uid(&identity)
+                && owner != request.caller_uid
+            {
+                // Mount ownership is authenticated lexically, before any resolver I/O.
+                if explicit.contains(&identity) {
+                    return Err(SkillSecError::OwnershipDenied(identity));
+                }
+                continue;
+            }
+            let mut root = match self.environment.resolve(&identity, deadline) {
+                Ok(root) => root,
+                Err(SkillSecError::Timeout) => return Err(SkillSecError::Timeout),
+                Err(error) => {
+                    if !aggregate {
+                        return Err(error);
+                    }
+                    if !isolation || administrator {
+                        errors.push(DiscoveryError {
+                            root: identity,
+                            error: error.to_string(),
+                        });
+                    }
+                    continue;
+                }
+            };
+            if isolation && !administrator {
+                let access = self.access(&identity, &mut root, &caller, shared_capable, deadline);
+                match access {
+                    Ok(Access::Full) => {}
+                    Ok(Access::Shared) => {
+                        shared.insert(identity.clone());
+                    }
+                    Ok(Access::Denied) if explicit.contains(&identity) => {
+                        return Err(SkillSecError::OwnershipDenied(identity));
+                    }
+                    Ok(Access::Denied) => continue,
+                    Err(SkillSecError::Timeout) => return Err(SkillSecError::Timeout),
+                    Err(_) if !explicit.contains(&identity) => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            roots.push(root);
         }
-        Ok(PreparedRoots { roots, errors })
+        Ok(PreparedRoots {
+            roots,
+            shared,
+            errors,
+        })
     }
 
+    fn access(
+        &self,
+        identity: &crate::SkillIdentity,
+        root: &mut SkillRoot,
+        caller: &crate::access::Caller,
+        shared_capable: bool,
+        deadline: Instant,
+    ) -> Result<Access, SkillSecError> {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Some(owner) = self.environment.owner_uid(identity) {
+            return Ok(if owner == caller.uid {
+                Access::Full
+            } else {
+                Access::Denied
+            });
+        }
+        // A resolved mount view without an authenticated owner cannot prove identity.
+        if !root.host_backed() {
+            return Ok(Access::Denied);
+        }
+        // Bind the owner and access check to the object every later operation re-verifies.
+        let directory = root.pin()?;
+        let owner = directory
+            .file
+            .metadata()
+            .map_err(|e| crate::io_error(directory.path.clone(), e))?
+            .uid();
+        if owner == caller.uid {
+            root.authorize(RootAccess::Owner(caller.uid));
+            return Ok(Access::Full);
+        }
+        if shared_capable && crate::access::readable(&directory, caller, deadline)? {
+            root.authorize(RootAccess::Shared(caller.clone()));
+            Ok(Access::Shared)
+        } else {
+            Ok(Access::Denied)
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // The closed command table keeps every operation visible.
     fn run(
         &self,
         request: &SkillSecRequest,
-        roots: &[SkillRoot],
+        prepared: &PreparedRoots,
         deadline: Instant,
     ) -> Result<(Value, i64), SkillSecError> {
         check_deadline(deadline)?;
+        let roots = prepared.roots.as_slice();
         let root = || required_root(roots);
         let service = &self.service;
         match &request.command {
@@ -288,8 +409,12 @@ impl SkillSecExecutor {
                 )
                 .map(|value| (value, 0)),
             SkillSecCommand::Analyze { .. } => analyze(root()?, deadline),
-            SkillSecCommand::Check { all, .. } => self.check(roots, *all, deadline),
-            SkillSecCommand::Status { verbose } => self.status(roots, *verbose, deadline),
+            SkillSecCommand::Check { all, .. } => {
+                self.check(roots, &prepared.shared, *all, deadline)
+            }
+            SkillSecCommand::Status { verbose } => {
+                self.status(roots, &prepared.shared, *verbose, deadline)
+            }
             SkillSecCommand::ListScanners {} => Ok(self.list_scanners()),
             SkillSecCommand::Audit {
                 verify_snapshots, ..
@@ -357,18 +482,27 @@ impl SkillSecExecutor {
     fn check(
         &self,
         roots: &[SkillRoot],
+        shared: &std::collections::BTreeSet<crate::SkillIdentity>,
         all: bool,
         deadline: Instant,
     ) -> Result<(Value, i64), SkillSecError> {
         if all {
             require_batch_roots(roots)?;
-            let (results, failed) =
+            let (mut results, failed) =
                 batch(roots, deadline, |root| self.service.check(root, deadline))?;
+            for (root, value) in roots.iter().zip(results.iter_mut()) {
+                if shared.contains(&root.identity) {
+                    *value = shared_verdict(value);
+                }
+            }
             let critical = failed || results.iter().any(critical);
             Ok((json!({"results":results}), i64::from(critical)))
         } else {
             let root = required_root(roots)?;
-            let value = self.service.check(root, deadline)?;
+            let mut value = self.service.check(root, deadline)?;
+            if shared.contains(&root.identity) {
+                value = shared_verdict(&value);
+            }
             let code = i64::from(critical(&value));
             Ok((value, code))
         }
@@ -377,13 +511,23 @@ impl SkillSecExecutor {
     fn status(
         &self,
         roots: &[SkillRoot],
+        shared: &std::collections::BTreeSet<crate::SkillIdentity>,
         verbose: bool,
         deadline: Instant,
     ) -> Result<(Value, i64), SkillSecError> {
         let service = &self.service;
+        let (isolation, pattern_count) = {
+            let config = service.config()?;
+            (config.ownership_isolation, config.patterns().count())
+        };
 
         let keys = service.key_status(deadline)?;
-        let (results, _) = batch(roots, deadline, |root| service.check(root, deadline))?;
+        let (mut results, _) = batch(roots, deadline, |root| service.check(root, deadline))?;
+        for (root, value) in roots.iter().zip(results.iter_mut()) {
+            if shared.contains(&root.identity) {
+                *value = shared_verdict(value);
+            }
+        }
         let mut breakdown =
             json!({"pass":0,"none":0,"drifted":0,"warn":0,"deny":0,"tampered":0,"error":0});
         for value in &results {
@@ -407,7 +551,7 @@ impl SkillSecExecutor {
         } else {
             "healthy"
         };
-        let mut value = json!({"command":"status","keys":keys,"config":{"managedSkillDirPatterns":service.config()?.patterns().count(),"registeredScanners":service.scanners().scanners().iter().map(|s| &s.name).collect::<Vec<_>>()},"skills":{"discovered":results.len(),"breakdown":breakdown,"health":health}});
+        let mut value = json!({"command":"status","keys":keys,"config":{"managedSkillDirPatterns":pattern_count,"registeredScanners":service.scanners().scanners().iter().map(|s| &s.name).collect::<Vec<_>>(),"ownershipIsolation":{"configured":isolation,"enforced":isolation,"source":"system configuration"}},"skills":{"discovered":results.len(),"breakdown":breakdown,"health":health}});
         if verbose {
             value["results"] = json!(results);
         }
@@ -446,7 +590,7 @@ impl CapabilityExecutor for SkillSecExecutor {
                         // No scan or baseline key may be created for an entirely failed selection.
                         (json!({"command": request.command.name(), "results": []}), 1)
                     } else {
-                        self.run(request, &prepared.roots, control.deadline)?
+                        self.run(request, &prepared, control.deadline)?
                     };
                     if !prepared.errors.is_empty() {
                         data["discoveryErrors"] = json!(prepared.errors);
@@ -547,8 +691,11 @@ fn event_verdict(command: &SkillSecCommand, output: &Value) -> Option<&'static s
 }
 
 fn analyze(root: &SkillRoot, deadline: Instant) -> Result<(Value, i64), SkillSecError> {
-    root.verify_mapping()?;
-    let result = crate::scanner::analyze(&root.io_dir, deadline)?;
+    // Analyze consumes the very descriptor authorization was evaluated on; a path swapped
+    // between preparation and execution cannot redirect the read.
+    let directory = root.open_verified()?;
+    root.revalidate(&directory, deadline)?;
+    let result = crate::scanner::analyze_directory(&root.io_dir, directory.file, deadline)?;
     root.verify_mapping()?;
     Ok((result.data, i64::from(result.exit_code)))
 }
@@ -569,7 +716,9 @@ fn critical(value: &Value) -> bool {
 /// Converts a domain failure without conflating a risk verdict with an execution error.
 pub fn error_outcome(error: &SkillSecError) -> ActionOutcome {
     let kind = match error {
-        SkillSecError::PermissionDenied | SkillSecError::ScopeDenied(_) => "PermissionDenied",
+        SkillSecError::PermissionDenied
+        | SkillSecError::ScopeDenied(_)
+        | SkillSecError::OwnershipDenied(_) => "PermissionDenied",
         SkillSecError::Busy => "Busy",
         SkillSecError::Unsupported(_) => "NotImplementedError",
         SkillSecError::Timeout => "TimeoutError",
@@ -698,6 +847,7 @@ mod tests {
                 force: false,
             },
             caller_uid: 0,
+            caller_gid: 0,
         };
         let outcome = executor.execute(
             &ExecutionControl {
@@ -744,6 +894,7 @@ mod tests {
                 scanners: None,
             },
             caller_uid: 0,
+            caller_gid: 0,
         };
         let invalid = executor.execute(
             &ExecutionControl {
@@ -829,6 +980,7 @@ mod tests {
                 findings: json!([{"rule":"risk","level":"deny","message":"unsafe"}]),
             },
             caller_uid: 1001,
+            caller_gid: 0,
         };
         let outcome = executor.execute(&control, &request);
         assert!(outcome.success, "{outcome:?}");
@@ -861,6 +1013,7 @@ mod tests {
             &SkillSecRequest {
                 command: SkillSecCommand::Status { verbose: true },
                 caller_uid: 1001,
+                caller_gid: 0,
             },
         );
         assert!(status.success, "{status:?}");
@@ -891,6 +1044,7 @@ mod tests {
                 scanners: Some(vec!["static-scanner".into()]),
             },
             caller_uid: 1001,
+            caller_gid: 0,
         };
         let result = executor.execute(
             &ExecutionControl {
@@ -932,6 +1086,7 @@ mod tests {
                 findings: json!([{"rule":"private-rule","level":"deny","message":"PRIVATE_SOURCE_MARKER","file":"private.py"}]),
             },
             caller_uid: 1001,
+            caller_gid: 0,
         };
         let control = ExecutionControl {
             deadline: deadline(),
@@ -947,6 +1102,7 @@ mod tests {
                 skill_dirs: Vec::new(),
             },
             caller_uid: 1001,
+            caller_gid: 0,
         };
         let outcome = executor.execute(&control, &check);
         assert_eq!(outcome.exit_code, 1);
@@ -1007,6 +1163,7 @@ mod tests {
                 scanners: None,
             },
             caller_uid: 1001,
+            caller_gid: 0,
         };
         let outcome = executor.execute(&control, &request);
         assert_eq!(outcome.exit_code, 1);
@@ -1046,6 +1203,7 @@ mod tests {
         let service = Arc::new(
             SkillSecService::new(
                 crate::SkillSecConfig {
+                    ownership_isolation: false,
                     default_skill_dirs: Vec::new(),
                     state_dir: directory.path().canonicalize().unwrap(),
                     managed_skill_dirs: Vec::new(),
@@ -1077,6 +1235,7 @@ mod tests {
                 &SkillSecRequest {
                     command,
                     caller_uid: 1001,
+                    caller_gid: 0,
                 },
             );
             assert_eq!(outcome.error_type, "FileNotFoundError");
@@ -1122,5 +1281,293 @@ mod tests {
         )
         .unwrap();
         assert!(command.identities(&[]).is_err());
+    }
+
+    fn isolation_service(
+        base: &std::path::Path,
+        state: std::path::PathBuf,
+    ) -> Arc<SkillSecService> {
+        Arc::new(
+            SkillSecService::new(
+                crate::SkillSecConfig {
+                    ownership_isolation: true,
+                    default_skill_dirs: Vec::new(),
+                    state_dir: state,
+                    managed_skill_dirs: vec![crate::ManagedSkillDir::new(base.join("*")).unwrap()],
+                },
+                crate::scanner::ScannerRegistry::default(),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// An identity that never exists in the local account database.
+    const FOREIGN: u32 = 0xF000_0001;
+
+    fn caller_identity() -> (u32, u32) {
+        (
+            nix::unistd::geteuid().as_raw(),
+            nix::unistd::getegid().as_raw(),
+        )
+    }
+
+    fn control() -> ExecutionControl {
+        ExecutionControl {
+            deadline: deadline(),
+            cancelled: false,
+        }
+    }
+
+    fn request(command: SkillSecCommand, uid: u32, gid: u32) -> SkillSecRequest {
+        SkillSecRequest {
+            command,
+            caller_uid: uid,
+            caller_gid: gid,
+        }
+    }
+
+    fn scan(skill: &crate::SkillIdentity) -> SkillSecCommand {
+        SkillSecCommand::Scan {
+            skill_dir: Some(skill.clone()),
+            all: false,
+            skill_dirs: Vec::new(),
+            force: false,
+            scanners: None,
+        }
+    }
+
+    fn check(skill: &crate::SkillIdentity) -> SkillSecCommand {
+        SkillSecCommand::Check {
+            skill_dir: Some(skill.clone()),
+            all: false,
+            skill_dirs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ownership_isolation_limits_private_skills_to_the_object_owner() {
+        let temporary = tempfile::tempdir().unwrap();
+        let base = temporary.path().canonicalize().unwrap();
+        // `tempfile` honors the umask, so pin the modes that make this Skill private.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = base.join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let skill = base.join("private");
+        std::fs::create_dir(&skill).unwrap();
+        std::fs::set_permissions(&skill, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: private\ndescription: private\n---\n",
+        )
+        .unwrap();
+        let service = isolation_service(&base, state);
+        service.initialize().unwrap();
+        let executor = SkillSecExecutor::new(service);
+        let identity = crate::SkillIdentity::new(&skill).unwrap();
+        let (uid, gid) = caller_identity();
+        let foreign: u32 = 0xF000_0001;
+
+        let own = executor.execute(&control(), &request(scan(&identity), uid, gid));
+        assert!(own.success, "{own:?}");
+        let denial = executor.execute(&control(), &request(scan(&identity), foreign, gid));
+        assert_eq!(denial.error_type, "PermissionDenied");
+        assert_eq!(
+            executor
+                .execute(&control(), &request(check(&identity), foreign, gid))
+                .error_type,
+            "PermissionDenied"
+        );
+        let status = executor.execute(
+            &control(),
+            &request(SkillSecCommand::Status { verbose: true }, foreign, gid),
+        );
+        assert!(status.success, "{status:?}");
+        assert_eq!(
+            status.data["output"]["config"]["ownershipIsolation"],
+            json!({"configured":true,"enforced":true,"source":"system configuration"})
+        );
+        assert_eq!(status.data["skillCount"], 0);
+    }
+
+    #[test]
+    fn shared_scope_returns_only_a_minimal_verdict_and_filters_aggregates() {
+        let temporary = tempfile::Builder::new()
+            .prefix("asc-shared-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let base = temporary.path().canonicalize().unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = base.join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let shared = base.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            shared.join("SKILL.md"),
+            "---\nname: shared\ndescription: shared\n---\n",
+        )
+        .unwrap();
+        let private = base.join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            private.join("SKILL.md"),
+            "---\nname: private\ndescription: private\n---\n",
+        )
+        .unwrap();
+        let service = isolation_service(&base, state);
+        service.initialize().unwrap();
+        let executor = SkillSecExecutor::new(service);
+        let shared_id = crate::SkillIdentity::new(&shared).unwrap();
+        let private_id = crate::SkillIdentity::new(&private).unwrap();
+        let (uid, gid) = caller_identity();
+        let foreign_gid = if gid == 0 { 1 } else { 12345 };
+        for identity in [&shared_id, &private_id] {
+            assert!(
+                executor
+                    .execute(&control(), &request(scan(identity), uid, gid))
+                    .success
+            );
+        }
+
+        let single = executor.execute(
+            &control(),
+            &request(check(&shared_id), FOREIGN, foreign_gid),
+        );
+        assert!(single.success, "{single:?}");
+        let verdict = &single.data["output"];
+        assert_eq!(verdict["status"], "pass");
+        assert_eq!(verdict.as_object().unwrap().len(), 3);
+        assert!(verdict.get("versionId").is_none());
+
+        let all = executor.execute(
+            &control(),
+            &request(
+                SkillSecCommand::Check {
+                    skill_dir: None,
+                    all: true,
+                    skill_dirs: Vec::new(),
+                },
+                FOREIGN,
+                foreign_gid,
+            ),
+        );
+        assert!(all.success, "{all:?}");
+        let results = all.data["output"]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["canonicalSkillDir"], json!(shared_id.path()));
+        assert_eq!(results[0].as_object().unwrap().len(), 3);
+
+        let status = executor.execute(
+            &control(),
+            &request(
+                SkillSecCommand::Status { verbose: true },
+                FOREIGN,
+                foreign_gid,
+            ),
+        );
+        assert!(status.success, "{status:?}");
+        assert_eq!(status.data["output"]["skills"]["discovered"], 1);
+        assert_eq!(
+            status.data["output"]["results"][0]
+                .as_object()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            executor
+                .execute(
+                    &control(),
+                    &request(check(&private_id), FOREIGN, foreign_gid)
+                )
+                .error_type,
+            "PermissionDenied"
+        );
+    }
+
+    struct OwnedMappingEnvironment {
+        root: SkillRoot,
+        owner: u32,
+    }
+
+    impl SkillEnvironment for OwnedMappingEnvironment {
+        fn manages(&self, identity: &crate::SkillIdentity) -> bool {
+            identity == &self.root.identity
+        }
+        fn owner_uid(&self, identity: &crate::SkillIdentity) -> Option<u32> {
+            (identity == &self.root.identity).then_some(self.owner)
+        }
+        fn resolve(
+            &self,
+            identity: &crate::SkillIdentity,
+            deadline: Instant,
+        ) -> Result<SkillRoot, SkillSecError> {
+            check_deadline(deadline)?;
+            assert_eq!(identity, &self.root.identity);
+            Ok(self.root.clone())
+        }
+    }
+
+    #[test]
+    fn authenticated_mount_peer_owns_every_skill_regardless_of_mode() {
+        let temporary = tempfile::Builder::new()
+            .prefix("asc-mount-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let base = temporary.path().canonicalize().unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = base.join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let skill = base.join("mapped");
+        std::fs::create_dir(&skill).unwrap();
+        std::fs::set_permissions(&skill, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: mapped\ndescription: mapped\n---\n",
+        )
+        .unwrap();
+        let service = isolation_service(&base, state);
+        service.initialize().unwrap();
+        let peer: u32 = 4242;
+        let executor =
+            SkillSecExecutor::new(service).with_environment(Arc::new(OwnedMappingEnvironment {
+                root: SkillRoot::direct(&skill).unwrap(),
+                owner: peer,
+            }));
+        let identity = crate::SkillIdentity::new(&skill).unwrap();
+        let certified = executor.execute(
+            &control(),
+            &request(
+                SkillSecCommand::Certify {
+                    skill_dir: identity.clone(),
+                    scanner: "custom".into(),
+                    scanner_version: None,
+                    findings: json!([]),
+                },
+                peer,
+                peer,
+            ),
+        );
+        assert!(certified.success, "{certified:?}");
+        // World-readable mode cannot widen a mount's single authenticated trust domain.
+        let denied = executor.execute(&control(), &request(check(&identity), peer + 1, peer));
+        assert_eq!(denied.error_type, "PermissionDenied");
+    }
+
+    #[test]
+    fn pinned_direct_root_rejects_a_replaced_directory() {
+        let (_temporary, _service, mut root) = fixture();
+        root.pin().unwrap();
+        let moved = root.io_dir.with_file_name("moved");
+        std::fs::rename(&root.io_dir, &moved).unwrap();
+        std::fs::create_dir(&root.io_dir).unwrap();
+        assert!(matches!(
+            root.open_verified(),
+            Err(SkillSecError::Integrity(_))
+        ));
     }
 }

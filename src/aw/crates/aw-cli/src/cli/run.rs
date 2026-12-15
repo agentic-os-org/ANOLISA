@@ -6,7 +6,7 @@ use super::{
 };
 use aw_adapter::LaunchFiles;
 use aw_exec::{CommandSpec, Limits, PackageLeases};
-use aw_service::{launch_service, Binding, Operation, RunOutcome};
+use aw_service::{Binding, Operation, RunOutcome};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -89,15 +89,21 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
             "--reloadable",
             "--config",
             "--agent",
+            "--binding",
             "--native-settings",
             "--native-profile",
             "--native-state-dir",
         ],
         true,
     )?;
-    let bytes = read_file(args.required("--config")?, 4 * 1024 * 1024)?;
-    let config = aw_config::Validator::new()?.parse(&bytes)?;
+    let bytes = crate::configuration::load(
+        Path::new(args.required("--config")?),
+        args.flags.get("--binding").map(Path::new),
+    )?
+    .bytes;
     let target = args.required("--agent")?;
+    let input = aw_core::admission::AdmissionEngine::new()?.load(&bytes, target)?;
+    let config = input.configuration();
     let agent = &config.as_value()["spec"]["agents"][target];
     // JSON Schema integers also accept decimal and exponent spellings.
     let shutdown_grace = Duration::from_millis(
@@ -138,17 +144,8 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
         cwd: cwd.clone(),
         environment: std::env::vars_os().collect::<BTreeMap<_, _>>(),
     };
-    let profiles = aw_config::instrumentation::profiles(target, agent)?;
-    if !profiles.is_empty() {
-        return super::profile_launch::launch(
-            args,
-            &bytes,
-            target,
-            name,
-            &profiles,
-            command,
-            shutdown_grace,
-        );
+    if !input.profiles().is_empty() {
+        return super::profile_launch::launch(args, &bytes, input, command, shutdown_grace);
     }
     let _agent_package_leases = PackageLeases::acquire([&mut command])?;
     let prepared = adapter.prepare(
@@ -195,33 +192,22 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
     if resident_policy_reload {
         aw_adapter::reload::resident_supported(&prepared.capabilities())?;
     }
-    let steps = aw_core::admission::preflight(&config, target, &capabilities.clone().into())?;
-    prepared.validate_steps(&steps)?;
+    let candidate = input.preflight(capabilities.clone().into())?;
+    let name = candidate.capabilities().adapter.as_str();
+    let steps = candidate.requirements();
+    prepared.validate_steps(steps)?;
     let configuration = Path::new(args.required("--config")?);
-    let remember_connection = args.flags.contains_key("--reloadable")
-        || resident_policy_reload
-        || super::connection::recorded(configuration)?;
-    if let Some((client, _)) =
-        super::connection::selected(configuration, Instant::now() + Duration::from_secs(5), true)?
-    {
-        if client.identity().config_revision != aw_service::launch_service::config_revision(&bytes)
-        {
-            return Err("configuration path already selects another service; use aw update for its active instances or stop it before launching the edited configuration".into());
-        }
-    }
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let service = launch_service::ensure_service(&bytes, &executable, deadline)?;
+    let service = super::connection::launch(
+        configuration,
+        &bytes,
+        &executable,
+        args.flags.contains_key("--reloadable") || resident_policy_reload,
+        Instant::now() + Duration::from_secs(30),
+    );
     if let Some(exit) = interrupted() {
         return Ok(exit);
     }
-    if remember_connection {
-        super::connection::remember(
-            configuration,
-            &service.paths.socket,
-            &service.client,
-            deadline,
-        )?;
-    }
+    let service = service?;
     let mut artifacts = Artifacts::create(&service.paths.state_dir)?;
     let binding_path = artifacts.0.join("binding.json");
     let mut instance = None;
@@ -232,7 +218,7 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
             files: &artifacts,
             binding_path: &binding_path,
             executable: &executable,
-            steps: &steps,
+            steps,
         })?;
         if name == "hermes" {
             hermes_command = Some(plan.command.clone());
@@ -273,7 +259,10 @@ pub(super) fn launch(args: &Arguments) -> Result<Exit> {
                 Instant::now() + Duration::from_secs(2),
             )?;
         }
-        if agent.get("evidence").is_some() {
+        if candidate.configuration().as_value()["spec"]["agents"][target]
+            .get("evidence")
+            .is_some()
+        {
             let observation = match service.client.call_cancellable(
                 Operation::StartObservation {
                     instance_id: binding.instance_id.clone(),

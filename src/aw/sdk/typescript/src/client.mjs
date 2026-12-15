@@ -29,6 +29,8 @@ export class Instance {
       throw new AwError("availability_required");
     if (typeof options.install !== "function")
       throw new AwError("ready_confirmation_required");
+    if (options.reloadable !== undefined && typeof options.reloadable !== "boolean")
+      throw new AwError("invalid_reloadable");
     const capabilities = structuredClone(options.capabilities);
     if (options.onApprovalRequested !== undefined && typeof options.onApprovalRequested !== "function")
       throw new AwError("approval_presenter_required");
@@ -104,9 +106,11 @@ export class Instance {
             action: "register_sdk",
             sdk_version: SDK,
             availability: o.availability,
+            ...(o.reloadable && { scope_reload: true }),
             key,
             target: o.target,
             capabilities: o.capabilities,
+            ...(o.profileDigests && { profile_digests: o.profileDigests }),
             cwd: this.cwd,
             environment: this.environment,
             ...(o.config === undefined ? {} : { config: o.config }),
@@ -135,6 +139,7 @@ export class Instance {
       this.pending.handle = result.handle;
       if ((await o.install(result.routes)) !== true)
         throw new AwError("ready_not_confirmed");
+      await o.checkInstalled?.();
       if (this.closed) throw new AwError("instance_closed");
       const ready = await call({
         method: "registration",
@@ -271,7 +276,7 @@ export class Instance {
       this.presenter?.abort();
       this.state = "unavailable";
       this.attachmentUnavailable = true;
-      this.retired = connection;
+      this.retired = connection.released ? undefined : connection;
       this.connection = undefined;
     }
     for (const task of this.tasks)

@@ -19,7 +19,7 @@ fn frozen_v1_builtin_responses_match() {
         let result = scanner
             .scan(case["text"].as_str().unwrap(), &options)
             .unwrap();
-        assert_eq!(result.summary.scanner_version, "2.1.2");
+        assert_eq!(result.summary.scanner_version, "2.2.0");
         assert!(
             result
                 .findings
@@ -46,26 +46,49 @@ fn frozen_v1_builtin_responses_match() {
             assert_eq!(expected["findings"][0]["confidence"], 0.51);
             expected["findings"][0]["confidence"] = serde_json::json!(0.86);
         }
-        if case["text"]
-            .as_str()
-            .unwrap()
-            .ends_with("\nid=LTAI5tQnKxExampleToken12")
-        {
-            for (index, kind, old, new) in [
-                (3, "aliyun_access_key_secret", 0.59, 0.94),
-                (4, "aliyun_access_key_id", 0.69, 1.0),
-            ] {
-                assert_eq!(expected["findings"][index]["type"], kind);
-                assert_eq!(expected["findings"][index]["confidence"], old);
-                expected["findings"][index]["confidence"] = serde_json::json!(new);
-            }
-        }
+        upgrade_aliyun_expectation(case["text"].as_str().unwrap(), &mut expected);
         upgrade_cjk_expectation(case["text"].as_str().unwrap(), &mut expected);
         // Engine provenance is intentionally versioned; all remaining fields match.
         for finding in expected["findings"].as_array_mut().unwrap() {
             finding["metadata"]["engine"] = serde_json::json!("regex_v2");
         }
         assert_eq!(actual, expected, "v1 fixture {index}: {:?}", case["text"]);
+    }
+}
+
+// 2.2.0 changes Alibaba attribution, keeping all remaining oracle fields.
+fn upgrade_aliyun_expectation(text: &str, expected: &mut Value) {
+    if text.ends_with("\nid=LTAI5tQnKxExampleToken12") {
+        let findings = expected["findings"].as_array_mut().unwrap();
+        assert_eq!(findings.len(), 5);
+        assert_eq!(findings[3]["type"], "aliyun_access_key_secret");
+        assert_eq!(findings[3]["confidence"], 0.59);
+        assert_eq!(findings[3]["evidence_redacted"], "abcd...[REDACTED]...3456");
+        assert_eq!(findings[4]["type"], "aliyun_access_key_id");
+        assert_eq!(findings[4]["confidence"], 0.69);
+        findings[3]["type"] = serde_json::json!("generic_secret_field");
+        findings[3]["confidence"] = serde_json::json!(0.94);
+        findings[3]["evidence_redacted"] = serde_json::json!("[REDACTED_SECRET]");
+        findings.pop();
+        expected["summary"]["total"] = serde_json::json!(4);
+        expected["summary"]["by_type"] = serde_json::json!({
+            "api_key": 1, "bearer_token": 1, "generic_secret_field": 1, "jwt": 1
+        });
+        expected["summary"]["by_category"] = serde_json::json!({"credential": 4});
+        expected["summary"]["by_severity"] = serde_json::json!({"deny": 4});
+    } else if matches!(
+        text,
+        "\u{1e4d0}LTAIabcdefghijklmnop" | "LTAIabcdefghijklmnop\u{1e4d0}"
+    ) {
+        assert_eq!(expected["summary"]["total"], 1);
+        assert_eq!(expected["findings"][0]["type"], "aliyun_access_key_id");
+        assert_eq!(expected["findings"][0]["confidence"], 0.92);
+        expected["verdict"] = serde_json::json!("pass");
+        expected["findings"] = serde_json::json!([]);
+        expected["summary"]["total"] = serde_json::json!(0);
+        for summary in ["by_type", "by_category", "by_severity"] {
+            expected["summary"][summary] = serde_json::json!({});
+        }
     }
 }
 
@@ -250,19 +273,14 @@ fn candidate_search_preserves_versioned_boundaries_and_redacted_spans() {
             "",
             Some("İabc...[REDACTED]...lmno"),
         ),
-        (
-            "aliyun_access_key_id",
-            "\u{11f02}",
-            key,
-            "!",
-            Some("LTAI...[REDACTED]...ijkl"),
-        ),
+        ("aliyun_access_key_id", "\u{11f02}", key, "!", None),
         ("aliyun_access_key_id", "_", key, "", None),
+        ("aliyun_access_key_id", "", key, "中", None),
         (
             "aliyun_access_key_id",
-            "",
+            "\u{11f02}ALIBABA_CLOUD_ACCESS_KEY_ID=",
             key,
-            "中",
+            "",
             Some("LTAI...[REDACTED]...ijkl"),
         ),
         ("cn_id", "中", id, "!", Some("１１０***********００２Ｘ")),
@@ -334,7 +352,7 @@ fn mixed_unicode_positions_and_overlapping_credentials_are_redacted() {
 fn scanner_version_reflects_detection_semantics() {
     // CJK token boundaries change findings and spans; version the report and
     // ruleset digest while retaining the previously added token prefixes.
-    assert_eq!(SCANNER_VERSION, "2.1.2");
+    assert_eq!(SCANNER_VERSION, "2.2.0");
     let report = PiiScanner::new()
         .unwrap()
         .scan(
@@ -342,7 +360,7 @@ fn scanner_version_reflects_detection_semantics() {
             &PiiScanOptions::default(),
         )
         .unwrap();
-    assert_eq!(report.summary.scanner_version, "2.1.2");
+    assert_eq!(report.summary.scanner_version, "2.2.0");
     assert!(report.findings.iter().any(|f| f.pii_type == "api_key"));
 }
 

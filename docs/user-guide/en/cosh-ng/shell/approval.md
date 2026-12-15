@@ -84,6 +84,20 @@ Non-git read-only commands keep their existing auto-approval behavior.
 To run specific git commands without a card, use trust mode or explicit
 `shell.readonly` overrides; both are deliberate operator choices.
 
+### Cargo `metadata` and `tree` in auto mode
+
+In the default `auto` mode, `cargo metadata` and `cargo tree` also require an
+approval card rather than running automatically under the built-in read-only
+allowlist. Cargo reads `.cargo/config.toml` from the repository and ancestor
+directories, and those files can execute arbitrary programs via `[build]`
+`rustc`, `rustc-wrapper`, or `rustc-workspace-wrapper`, credential providers,
+or git fetchers when resolving dependencies. The read-only classifier cannot
+inspect repository-local Cargo configuration, so `cargo metadata` and
+`cargo tree` ask first instead of running automatically (while bare version
+queries such as `cargo --version` stay read-only). To run them without a card,
+use trust mode or explicit `shell.readonly` overrides; both are deliberate
+operator choices.
+
 Enable trust mode with a second confirmation:
 
 ```text

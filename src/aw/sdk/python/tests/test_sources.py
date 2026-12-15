@@ -46,6 +46,34 @@ class SourceCapabilitiesTests(unittest.TestCase):
 
 
 class SourceRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reloadable_entry_drains_on_failure_or_cancellation(self) -> None:
+        source, tasks = fake_source(AsyncMock())
+        async with source.session() as lazy:
+            self.assertIsNone(lazy.task)
+
+        source.instance.reloadable = True
+        with self.assertRaisesRegex(AwError, "source_route_coverage_incomplete"):
+            async with source.session(events=["tool.after"]):
+                self.fail("incomplete routes must prevent entry")
+        self.assertTrue(tasks[0].closed)
+        self.assertFalse(source._sessions)
+
+        started = asyncio.Event()
+
+        async def pending(**kwargs: object) -> None:
+            started.set()
+            await asyncio.Future()
+
+        source.instance.task = pending
+        session = source.session()
+        entry = asyncio.create_task(session.__aenter__())
+        await asyncio.wait_for(started.wait(), 1)
+        entry.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await entry
+        self.assertTrue(session.closed)
+        self.assertFalse(source._sessions)
+
     async def test_instrument_observes_blocks_and_restores_cleanly(self) -> None:
         async def handler(event: str, payload: dict) -> dict[str, str]:
             if event == "input.submit" and payload["text"] == "block-input":

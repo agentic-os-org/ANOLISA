@@ -2,13 +2,18 @@
 
 [English](../../../en/aw/reference/packages.md)
 
-首次使用按[安装指南](../../../../user-guide/zh/aw/installation.md)操作。本文供打包、部署和自动化维护使用。
+本页面向打包、部署与自动化维护，说明本地 Provider 扩展的安装、包数据库结构与故障恢复流程。
+首次交互式安装见[安装指南](../../../../user-guide/zh/aw/installation.md)。
 
 ## 安装本地包
 
-`aw install` 接受解压后的本地 Provider 扩展，目录包含 `package.json` 与 `payload/`。
-描述须声明 `provider.protocol: aw-provider/v1alpha2`；`manifest.json`、AW core 和普通后端包均被拒绝。`--bundle` 必须为绝对路径。
-先将 `AW_PREFIX` 设为自己的绝对安装路径，再预览并执行。以下示例使用 user scope。
+`aw install` 仅接受包含 `package.json`（声明 `provider.protocol: aw-provider/v1alpha2`）和 `payload/` 的本地已解压 Provider 包，拒绝 `manifest.json`、AW core 与普通后端包。
+
+前提条件：
+- Linux 文件系统支持 `O_TMPFILE`、硬链接、原子重命名和目录持久同步。
+- `--bundle` 与 `--prefix` 均为绝对路径（单文件 `<= 1 GiB`，单 prefix 总量 `<= 4 GiB` 且最多 `32,767` 个文件）。
+
+1. 在 `user` scope 下预览、安装、校验并卸载（root 管理的安装须同时使用 `sudo` 和显式 `--scope system`，同一 prefix 保持统一 scope）：
 
 ```bash
 aw install --bundle /absolute/unpacked-bundle --prefix "$AW_PREFIX" --scope user --dry-run
@@ -18,43 +23,43 @@ aw doctor --prefix "$AW_PREFIX" --json
 aw uninstall --prefix "$AW_PREFIX" --scope user --yes
 ```
 
-root 管理的安装使用 `sudo` 和显式 `--scope system`，Provider 安装和移除保持相同 scope 与 prefix。
-声明的全部路径，包括 `bin/` 和 `share/`，都相对于同一个 prefix。精确版本依赖须已安装在同一 prefix 中。
-Provider 的 ID 和版本独立于 AW core。已有 Provider 升级使用新 prefix；安装器拒绝原地替换。
-
-AW、Provider 和后端通过各自 Makefile 与发行脚本构建；RPM 安装和文件归属由原生包管理器负责。
-这些安装不需要 AW 包记录，通过显式 `transport.argv` 配置 Provider 即可。操作见[构建说明](../../../../../contribute/zh/aw/building.md)。
-
-计划列出文件、依赖和阻碍；受阻计划返回 1。人类输出将阻碍写入 stderr，stdout 保持为空；JSON 沿用现有失败报告结构并保留完整计划。执行时重新校验输入。每文件最多 1 GiB，每 prefix 已登记内容最多 4 GiB、32767 个文件；恢复记录也受容量限制。
-文件系统需支持 `O_TMPFILE`、硬链接、原子重命名和目录持久同步。
+2. 核对退出码与输出：
+   - 受阻计划退出码为 `1`（人类模式将阻碍打印到 stderr 且 stdout 为空；`--json` 在失败信封内保留完整计划）。
+   - 升级 Provider 时安装到新 prefix（拒绝原地替换）。
+   - 由 RPM 或 Makefile 安装的 Provider 无需 AW 包记录，直接在 `transport.argv` 写绝对路径即可。构建方式见[构建说明](../../../../../contribute/zh/aw/building.md)。
 
 ## 数据库与文件归属
 
-| 范围 | 数据库 |
+| Scope | 包数据库路径 |
 | --- | --- |
-| user | `$XDG_STATE_HOME/aw/packages`，默认 `$HOME/.local/state/aw/packages` |
-| system | `/var/lib/aw/packages` |
+| `user`（默认） | `$XDG_STATE_HOME/aw/packages`（默认 `$HOME/.local/state/aw/packages`） |
+| `system` | `/var/lib/aw/packages` |
 
-`sudo` 不自动选择 system scope。指定 `--prefix` 的查询使用该安装记录的数据库位置。
-`installed.json` 保存 Provider 包及文件归属，`transactions/` 保存未完成操作。
-`<prefix>/.local-packages/installation.json` 保存数据库位置和管理方，`<prefix>/.local-install.lock` 保护该 prefix 内的文件。
-这些记录与 AW 运行时 `state_dir` 分开。AW 只接受当前 Provider 记录，不导入历史 receipt、ANOLISA 登记或原生 RPM 文件归属。
+- 仅使用 `sudo` 不会切换为 `system` scope。
+- `installed.json` 记录包清单与文件归属；`transactions/` 保存未完成事务；`<prefix>/.local-packages/installation.json` 记录数据库位置；`<prefix>/.local-install.lock` 保护 prefix 写入。
+- 包数据库独立于 AW 运行时 `state_dir`，不导入 RPM 归属或历史回执。
 
 ## 故障恢复
 
-遇到 `needs_recovery` 时，暂停包写入，选择原 scope 执行恢复。
+| 现象 | 处理动作 |
+| --- | --- |
+| `needs_recovery`（事务中断） | 暂停所有包写入，按原 scope 执行 `aw recover --json`（system scope 用 `sudo aw recover --scope system --json`）。 |
+| Payload 文件被修改或缺失 | 运行 `aw doctor --prefix "$AW_PREFIX" --json` 查看 `result.report.issues`，先用 `--keep-changed --dry-run` 预览，再用 `--keep-changed --yes` 执行。 |
+| `package_in_use` 或 `plan_blocked` | 停止占用文件的 AW 进程或处理反向依赖后重试。 |
+
+### 中断事务恢复（`aw recover`）
 
 ```bash
 aw recover --json
 sudo aw recover --scope system --json
 ```
 
-数据库已提交时完成清理，未提交时恢复旧文件和记录。冲突文件与备份会保留并报告路径，处理前不要删除它们。
-`doctor` 检查归属文件，失败时 JSON 的 `result.report.issues` 列出问题；它不自动修复。
-默认卸载拒绝被修改、缺失、有反向依赖或仍被 AW 使用的文件。显式 `--keep-changed` 移除选中包的登记及通过校验的未变化文件，同时保持已变化或缺失的 payload 路径原样。内容、权限模式、类型和路径缺失差异可保留；I/O 读取权限错误、校验限额、不安全的 prefix 或数据库路径、剩余依赖仍阻止移除。未选中包的文件继续严格校验。
+若数据库已提交，`aw recover` 完成后续清理；若未提交，则回滚并恢复旧文件与记录。保留报告的冲突或备份文件直至排查完成。
 
-使用 `aw uninstall --prefix "$AW_PREFIX" --scope user --keep-changed --dry-run` 预览，再将 `--dry-run` 换成 `--yes` 执行。JSON 预览的 `result.plan.preserved` 和成功结果的 `result.preserved` 列出保留的相对路径与观察到的原因，空列表省略。人类输出分别以 `KEEP PATH` 和 `KEPT PATH` 标识这些路径。即使规划后内容继续变化，这些路径也不会进入删除或回滚动作。
+### Payload 漂移恢复（`--keep-changed`）
 
-最后一个包移除后，空登记、位置文件和锁继续保留。prefix 已缺失时，会重建目录及这些元数据文件。保留的 payload 转为用户管理，可能与重新安装冲突；先移动保留文件或使用新 prefix。`aw recover` 处理被中断的事务，payload 漂移使用 `--keep-changed` 处理。完整步骤见[运行维护](../../../../user-guide/zh/aw/operations.md#升级与卸载)。
+1. 先执行 `aw uninstall --prefix "$AW_PREFIX" --scope user --keep-changed --dry-run` 预览保留路径，再将 `--dry-run` 替换为 `--yes` 执行。
+2. 核对保留路径：人类输出以 `KEEP PATH`（预览）和 `KEPT PATH`（移除后）标识；`--json` 列在 `result.plan.preserved` / `result.preserved`。
+3. 保留文件转为用户管理，不会进入删除或回滚；重装到同一 prefix 前需移走冲突路径，或改用新 prefix。
 
-报告格式见[CLI 自动化](cli.md)。事务和锁顺序见[包管理设计](../../../../../src/aw/docs/design/zh/packaging/package-management.md)，构建与发行验收见[贡献指南](../../../../../src/aw/CONTRIBUTING_zh.md)。
+最后一个包卸载后，空登记、定位文件与锁保留（prefix 缺失时自动重建）。详见[运行维护](../../../../user-guide/zh/aw/operations.md#升级与卸载)、[CLI 自动化](cli.md)与[包管理设计](../../../../../src/aw/docs/design/zh/packaging/package-management.md)。

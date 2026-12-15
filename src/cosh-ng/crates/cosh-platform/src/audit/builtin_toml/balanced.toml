@@ -32,6 +32,65 @@ subsystem = "shell"
 operation = { glob = "mkfs*" }
 
 # ==========================================================================
+# Shell: git dangerous global/diff flags that can execute arbitrary programs
+# or redirect repository resolution.
+# ==========================================================================
+
+[[rules]]
+name = "shell-deny-git-global-c"
+outcome = "Deny"
+reason = "Git global -c option can execute arbitrary programs via config overrides"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+target = "-c"
+
+[[rules]]
+name = "shell-deny-git-dangerous-flags"
+outcome = "Deny"
+reason = "Git config/exec/ext-diff option can execute arbitrary programs"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+arg = [{ key = { one_of = ["--config-env", "--exec-path", "--ext-diff", "--git-dir", "--work-tree"] } }]
+
+[[rules]]
+name = "shell-deny-git-dangerous-flags-eq"
+outcome = "Deny"
+reason = "Git config/exec/dir option can execute arbitrary programs"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+arg = [{ key = { glob = "--exec-path=*" } }]
+
+[[rules]]
+name = "shell-deny-git-config-env-eq"
+outcome = "Deny"
+reason = "Git config-env option can execute arbitrary programs"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+arg = [{ key = { glob = "--config-env=*" } }]
+
+[[rules]]
+name = "shell-deny-git-dir-eq"
+outcome = "Deny"
+reason = "Git directory override option"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+arg = [{ key = { glob = "--git-dir=*" } }]
+
+[[rules]]
+name = "shell-deny-git-work-tree-eq"
+outcome = "Deny"
+reason = "Git work-tree override option"
+[rules.matches]
+subsystem = "shell"
+operation = "git"
+arg = [{ key = { glob = "--work-tree=*" } }]
+
+# ==========================================================================
 # Shell: git mutating subcommands.
 # ==========================================================================
 
@@ -269,14 +328,21 @@ operation = "git"
 target = "branch"
 arg = [{ key = "--unset-upstream" }]
 
-# Catch-all for any remaining git subcommand (read-only fall-through).
+# Explicit read-only git subcommands (branch/stash mutators are denied above).
+# Unrecognized subcommands or global flags such as `-C` fall through to
+# RequireApproval instead of being auto-allowed.
 [[rules]]
-name = "shell-allow-git-fallback"
+name = "shell-allow-git-readonly"
 outcome = "Allow"
 reason = "Read-only or non-mutating git subcommand"
 [rules.matches]
 subsystem = "shell"
 operation = "git"
+target = { one_of = [
+  "status", "log", "diff", "show", "blame", "describe",
+  "rev-parse", "ls-files", "ls-tree", "shortlog", "grep",
+  "branch", "stash"
+] }
 
 # ==========================================================================
 # sed -i / --in-place — in-place edits mutate the file.
@@ -534,7 +600,7 @@ reason = "Command references sensitive sudoers configuration"
 subsystem = "shell"
 arg = [{ key = { glob = "/etc/sudoers.d/*" } }]
 
-# /proc/self/* — environment, cmdline, fd, etc.
+# /proc/self/*, /proc/thread-self/*, and sensitive /proc/<pid>/* files.
 [[rules]]
 name = "shell-sensitive-proc-self"
 outcome = "RequireApproval"
@@ -543,7 +609,55 @@ reason = "Command references process self-info"
 subsystem = "shell"
 arg = [{ key = { glob = "/proc/self/*" } }]
 
-# SSH keys and config: ~/.ssh/*, /home/*/.ssh/*, /root/.ssh/*
+[[rules]]
+name = "shell-sensitive-proc-thread-self"
+outcome = "RequireApproval"
+reason = "Command references process self-info"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/thread-self/*" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-environ"
+outcome = "RequireApproval"
+reason = "Command references process environment"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/environ" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-cmdline"
+outcome = "RequireApproval"
+reason = "Command references process command line"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/cmdline" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-mem"
+outcome = "RequireApproval"
+reason = "Command references process memory"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/mem" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-fd"
+outcome = "RequireApproval"
+reason = "Command references process file descriptors"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/fd/*" } }]
+
+[[rules]]
+name = "shell-sensitive-proc-pid-root"
+outcome = "RequireApproval"
+reason = "Command references process root filesystem"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "/proc/*/root/*" } }]
+
+# SSH keys and config: ~/.ssh/*, /home/*/.ssh/*, /root/.ssh/*, or relative .ssh/*
 [[rules]]
 name = "shell-sensitive-ssh-home"
 outcome = "RequireApproval"
@@ -568,7 +682,15 @@ reason = "Command references SSH key or configuration"
 subsystem = "shell"
 arg = [{ key = { glob = "~/.ssh/*" } }]
 
-# Shell history files: ~/.bash_history, /home/*/.bash_history, /root/.bash_history
+[[rules]]
+name = "shell-sensitive-ssh-any"
+outcome = "RequireApproval"
+reason = "Command references SSH key or configuration"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "*.ssh/*" } }]
+
+# Shell history files: bash/zsh history (absolute, tilde, or relative)
 [[rules]]
 name = "shell-sensitive-shell-history-home"
 outcome = "RequireApproval"
@@ -592,6 +714,22 @@ reason = "Command references shell command history"
 [rules.matches]
 subsystem = "shell"
 arg = [{ key = { glob = "~/.bash_history" } }]
+
+[[rules]]
+name = "shell-sensitive-bash-history-any"
+outcome = "RequireApproval"
+reason = "Command references shell command history"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "*.bash_history" } }]
+
+[[rules]]
+name = "shell-sensitive-zsh-history-any"
+outcome = "RequireApproval"
+reason = "Command references shell command history"
+[rules.matches]
+subsystem = "shell"
+arg = [{ key = { glob = "*.zsh_history" } }]
 
 # Standard per-user credential stores. These files hold plaintext
 # long-term credentials read by the AWS CLI, curl/netrc, git
@@ -664,11 +802,10 @@ operation = { one_of = [
   "uptime", "uname", "hostname", "whoami", "id", "pwd",
   "ls", "ll", "la", "cat", "head", "tail", "wc",
   "ps", "top", "htop", "df", "du", "free", "vm_stat",
-  "date", "env", "printenv", "which", "whereis", "type",
+  "date", "printenv", "which", "whereis", "type",
   "echo", "file", "stat", "readlink", "realpath",
-  "find", "locate", "grep", "rg", "ag", "awk", "sed",
+  "find", "locate", "grep", "rg", "ag",
   "sort", "uniq", "cut", "tr", "column",
-  "hg", "svn",
   "netstat", "ss", "ifconfig", "ip", "lsof", "nslookup", "dig",
   "journalctl"
 ] }

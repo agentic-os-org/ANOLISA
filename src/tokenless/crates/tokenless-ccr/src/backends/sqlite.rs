@@ -12,7 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, ffi};
 
 use crate::key::compute_key;
-use crate::store::{MAX_GENERATION, StashError, StashStore, StashWrite};
+use crate::store::{
+    ERR_ZERO_CAPACITY, ERR_ZERO_TTL, MAX_GENERATION, StashError, StashStore, StashWrite,
+};
 use crate::warn_soft;
 
 /// Default time-to-live for an entry: 1 hour. A retrieve window of an hour
@@ -81,12 +83,29 @@ impl SqliteStore {
     }
 
     /// Open (or create) a stash database with a custom TTL and capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `ttl_seconds` or `capacity` is zero, or if the
+    /// database cannot be opened or initialized.
     pub fn with_limits<P: AsRef<Path>>(
         path: P,
         ttl_seconds: u64,
         capacity: usize,
     ) -> Result<Self, StashError> {
         let path = path.as_ref();
+        if ttl_seconds == 0 {
+            return Err(StashError::Backend(format!(
+                "{ERR_ZERO_TTL} for stash database '{}'",
+                path.display()
+            )));
+        }
+        if capacity == 0 {
+            return Err(StashError::Backend(format!(
+                "{ERR_ZERO_CAPACITY} for stash database '{}'",
+                path.display()
+            )));
+        }
         // Pre-create with owner-only access to avoid a permissive window before
         // SQLite opens the file. Reapply the mode for existing databases.
         #[cfg(unix)]

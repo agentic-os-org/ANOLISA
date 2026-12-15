@@ -142,6 +142,9 @@ struct Native {
     /// Target name declared in the configuration
     #[arg(long, value_name = "TARGET")]
     agent: String,
+    /// Generated target and Provider binding for an aw/v1alpha2 policy
+    #[arg(long, value_name = "FILE")]
+    binding: Option<String>,
     /// Native framework profile, not an AW deployment profile
     #[arg(long, value_name = "NAME")]
     native_profile: Option<String>,
@@ -174,6 +177,9 @@ struct Endpoint {
     /// Explicit local service socket
     #[arg(long, value_name = "ABS_PATH")]
     socket: Option<String>,
+    /// Generated target and Provider binding for an aw/v1alpha2 policy
+    #[arg(long, value_name = "FILE")]
+    binding: Option<String>,
 }
 
 #[derive(Args, Debug, PartialEq)]
@@ -184,6 +190,9 @@ struct Serve {
     /// Absolute private service state directory
     #[arg(long, value_name = "ABS_DIR")]
     state_dir: String,
+    /// Generated target and Provider binding for an aw/v1alpha2 policy
+    #[arg(long, value_name = "FILE")]
+    binding: Option<String>,
 }
 
 #[derive(Args, Debug, PartialEq)]
@@ -194,6 +203,9 @@ struct Validate {
     /// Baseline for policy-only scope comparison; does not activate changes
     #[arg(long, value_name = "BASELINE_FILE")]
     against: Option<String>,
+    /// Generated target and Provider binding for an aw/v1alpha2 policy
+    #[arg(long, value_name = "FILE")]
+    binding: Option<String>,
     #[command(flatten)]
     output: crate::output::Options,
 }
@@ -224,6 +236,9 @@ struct Update {
     /// Separate candidate; defaults to --config for an existing connection
     #[arg(long, value_name = "FILE")]
     policy: Option<String>,
+    /// Generated target and Provider binding for an aw/v1alpha2 policy
+    #[arg(long, value_name = "FILE")]
+    binding: Option<String>,
     /// Optimistic concurrency precondition; no automatic retry on conflict
     #[arg(long, value_name = "SHA256")]
     expected_revision: Option<String>,
@@ -234,6 +249,9 @@ struct Inspect {
     /// Absolute configuration file for service and Provider view queries
     #[arg(long, value_name = "ABS_FILE")]
     config: String,
+    /// Generated target and Provider binding for an aw/v1alpha2 policy
+    #[arg(long, value_name = "FILE")]
+    binding: Option<String>,
     /// Required legacy JSON output; never a global option
     #[arg(long, required = true)]
     json: bool,
