@@ -66,6 +66,17 @@ pub(super) fn format(
     lines.join("\n")
 }
 
+pub(super) fn reviewed(decision: &Decision) -> String {
+    let mut lines = vec![
+        format!("Final command: {}", command(decision)),
+        format!("Directory: {}", display_text(&decision.launch.cwd)),
+    ];
+    for warning in &decision.warnings {
+        lines.push(format!("Warning: {}", display_text(warning)));
+    }
+    lines.join("\n")
+}
+
 fn command(decision: &Decision) -> String {
     std::iter::once(&decision.launch.resolved_program)
         .chain(&decision.launch.args)
@@ -121,6 +132,7 @@ fn approval(decision: &Decision, facts: &[PathFact]) -> String {
                 path,
                 right,
                 excluded_paths,
+                ..
             } => {
                 let action = match right {
                     FileRight::Read => "读",
@@ -275,6 +287,7 @@ mod tests {
             verdict,
             effective_permissions: Some(request.context.requested_permissions.clone()),
             reason: "Review file removal".into(),
+            permission_removals: vec![],
             approval_requirements: vec![],
             warnings: vec![],
             require_files: vec![],
@@ -403,6 +416,7 @@ mod tests {
             target: ApprovalTarget::Filesystem {
                 path: path.into(),
                 right,
+                scope: None,
                 excluded_paths: vec![],
             },
             message: Some(message.into()),

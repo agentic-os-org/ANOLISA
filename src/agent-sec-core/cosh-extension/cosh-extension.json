@@ -80,7 +80,7 @@
           {
             "type": "command",
             "name": "intent-drift",
-            "command": "python3 ${extensionPath}/hooks/intent_drift_hook.py",
+            "command": "python3 ${extensionPath}/hooks/intent_drift_hook.py --turn",
             "fail_open": true,
             "timeout": 5000
           }
@@ -252,7 +252,7 @@
           {
             "type": "command",
             "name": "intent-trajectory",
-            "command": "python3 ${extensionPath}/hooks/intent_drift_hook.py",
+            "command": "python3 ${extensionPath}/hooks/intent_drift_hook.py --turn",
             "fail_open": true,
             "timeout": 1000
           }

@@ -106,6 +106,28 @@ fn command_prompt_includes_schema_and_a_valid_example() {
 }
 
 #[test]
+fn descendants_only_requests_retry_without_silently_broadening_the_grant() {
+    let command = CommandInput {
+        command: "find src -type f".into(),
+        cwd: "/tmp".into(),
+    };
+    let tree = VALID.replace(r#"== "/tmp/a.csv""#, r#"like "/tmp/src/*""#);
+    let paired = tree.replace(
+        "resource.path like",
+        r#"resource.path == "/tmp/src" || resource.path like"#,
+    );
+    let model = Scripted::new(&[body(&tree), body(&paired)]);
+    let result = propose_command(&model, "fixture", &command, deadline()).unwrap();
+    assert!(matches!(result, CommandPolicyOutcome::Candidate { policy, .. } if policy == paired));
+    assert_eq!(model.calls(), 2);
+    let model = Scripted::new(&[body(&tree), body(&tree)]);
+    assert!(matches!(
+        propose_command(&model, "fixture", &command, deadline()).unwrap(),
+        CommandPolicyOutcome::NeedsClarification { .. }
+    ));
+}
+
+#[test]
 fn syntax_failures_are_repaired_by_one_retry() {
     let provider = Scripted::new(&[body(INVALID), body(VALID)]);
     let outcome = propose_command(&provider, "fixture", &input(), deadline()).unwrap();

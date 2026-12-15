@@ -1,11 +1,11 @@
 //! Optional upper PEP flow: prepare, authorize, approve, enforce and report.
 
-use crate::{PepError, SandboxBackend, prepare_launch, prepare_path_facts};
+use crate::{PepError, PermissionInput, SandboxBackend, prepare_launch, prepare_path_facts};
 use asc_daemon_protocol::authorization::{
-    AcceptedAuthorization, AgentPrincipal, CommandRequest, Decision, DecisionVerdict,
-    ExecutionPlan, ExecutionReceipt, ExecutionResult, ExecutionSpec, FileRight, LaunchSpec,
-    NetworkMode, OsAuthorizationRequest, OsPermissionSet, PathFact, ReceiptAck, RuleEffect,
-    Validate,
+    AcceptedAuthorization, AgentPrincipal, ApprovalTarget, CommandRequest, Decision,
+    DecisionVerdict, ExecutionPlan, ExecutionReceipt, ExecutionResult, ExecutionSpec, FileRight,
+    FileScope, LaunchSpec, NetworkMode, OsAuthorizationRequest, OsPermissionSet, PathFact,
+    ReceiptAck, RuleEffect, Validate,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -133,6 +133,53 @@ pub struct PreparedInvocation {
 }
 
 impl PreparedInvocation {
+    /// Bind a Cedar command and its explicit additions against one set of path identities.
+    ///
+    /// # Errors
+    /// Rejects additions that exceed the bound Cedar request or cannot be represented safely.
+    pub fn with_additions(
+        principal: &AgentPrincipal,
+        launch: LaunchSpec,
+        proposal: PermissionInput,
+        mut targets: Vec<ApprovalTarget>,
+    ) -> Result<Self, PepError> {
+        let additions = PermissionInput::from_additions(&targets)?;
+        let combined = proposal.clone().with_runtime(additions)?;
+        // Resolver reads belong to the launch baseline even when only the addition needs DNS.
+        let baseline = combined.launch_baseline(&launch)?;
+        let combined = combined.with_runtime(baseline.clone())?;
+        let mut prepared = Self::new(principal, launch, &combined)?;
+        let execution = &mut prepared.execution;
+        let context = &mut prepared.request.context;
+        context.requested_permissions = proposal
+            .with_runtime(baseline)?
+            .resolve_with_facts(&execution.launch, Some(&execution.path_facts))?;
+        // Describe the objects actually bound for execution, never a caller's scope hint.
+        for target in &mut targets {
+            if let ApprovalTarget::Filesystem { path, scope, .. } = target {
+                let fact = execution
+                    .path_facts
+                    .iter()
+                    .find(|fact| fact.path == *path && fact.canonical_path == *path)
+                    .ok_or_else(|| {
+                        PepError::Protocol("missing canonical additional path".into())
+                    })?;
+                *scope = Some(if fact.is_directory {
+                    FileScope::Subtree
+                } else {
+                    FileScope::Point
+                });
+            }
+        }
+        context.additional_permissions = targets;
+        prepared.request.validate()?;
+        let ceiling = prepared.request.context.combined_permissions()?;
+        // Cedar forbids and alias restrictions must survive conversion to explicit targets.
+        verify_ceiling(&ceiling, &execution.permissions, &execution.path_facts)?;
+        execution.permissions = ceiling;
+        Ok(prepared)
+    }
+
     /// Pins the command and permission objects before contacting the PDP.
     ///
     /// # Errors
@@ -308,11 +355,7 @@ impl PepRuntime {
                 )));
             }
         }
-        verify_ceiling(
-            permissions,
-            &prepared.request.context.requested_permissions,
-            &facts,
-        )?;
+        verify_ceiling(permissions, &prepared.execution.permissions, &facts)?;
         let caps = self.backend.capabilities()?;
         if !caps.strict_filesystem
             || (!permissions.execution.deny_paths.is_empty() && !caps.noexec)

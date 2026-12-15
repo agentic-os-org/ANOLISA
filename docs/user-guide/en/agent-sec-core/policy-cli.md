@@ -609,7 +609,12 @@ exact Cedar when a condition cannot be summarized. `--format cedar` writes `cave
 `// Not covered:` comments; a clarification prints only comments, so no permit can be
 mistaken for a result. When a required file target depends on shell parameter expansion,
 such as in `printf x > "$TARGET"` or `rm -rf "$DIR"`, supply the literal target path.
-The result is `needs_clarification` with a reason and no partial policy. Commands with no
+The result is `needs_clarification` with a reason and no partial policy.
+For a directory tree, request both the directory and its descendants for the same
+action. If a simple grant covers only descendants, the generator asks the model
+to correct it once. A repeated mismatch requires clarification. Check assumptions
+about local Git metadata and build output directories against your project.
+Commands with no
 file, process or network action, such as `pwd` or `echo` without redirection, can
 produce an empty candidate. It grants nothing and keeps its `caveats`. The CLI
 re-runs Cedar validation before rendering. Both outcomes exit `0`; an input the daemon

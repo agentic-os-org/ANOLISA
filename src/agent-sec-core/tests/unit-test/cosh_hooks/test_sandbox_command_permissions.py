@@ -46,6 +46,7 @@ def dynamic(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]:
         ),
     )
     monkeypatch.setenv(bridge.SOURCE_ENV, "command")
+    monkeypatch.delenv(bridge.APPROVAL_ENV, raising=False)
     monkeypatch.setenv(bridge.RUNTIME_ENV, str(tmp_path / "runtime.cedar"))
     monkeypatch.delenv("AGENT_SEC_COSH_SANDBOX_PERMISSIONS", raising=False)
     monkeypatch.setenv("COSH_HOOK_EMPTY_OUTPUT_POLICY", "block")
@@ -57,6 +58,29 @@ def dynamic(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]:
         "cwd": str(tmp_path),
         "task": "must not be forwarded",
     }
+
+
+@pytest.mark.parametrize("mode", ["manual", "auto", "shadow", "AUTO"])
+def test_guardian_command_mode(dynamic, monkeypatch, mode):
+    monkeypatch.setenv(bridge.APPROVAL_ENV, mode)
+    payloads = []
+
+    def run(argv, **kwargs):
+        if "propose-command" in argv:
+            return response(CANDIDATE)
+        timeout_ms = int(argv[argv.index("--timeout-ms") + 1])
+        assert timeout_ms == (5000 if mode == "manual" else 20000)
+        payloads.append(json.loads(kwargs["input"]))
+        return response(authorized("ask"))
+
+    monkeypatch.setattr(bridge.subprocess, "run", run)
+    result = bridge.prepare_authorized({**dynamic, "guardian": "auto"}, "pwd")
+    if mode == "AUTO":
+        assert result["decision"] == "block" and not payloads
+    else:
+        assert result["decision"] == "ask"
+        assert payloads[0].get("guardian", "manual") == mode
+        assert "task" not in payloads[0]
 
 
 def response(value: object, code: int = 0) -> SimpleNamespace:
@@ -240,7 +264,7 @@ def test_candidate_uses_same_command_cwd_and_private_cleaned_file(
         payload = json.loads(kwargs["input"])
         assert payload == {
             key: dynamic[key] for key in ("session_id", "run_id", "cwd")
-        } | {"tool_input": {"command": command}}
+        } | {"tool_input": {"command": command}, "command_mode": True}
         path = Path(args[args.index("--permissions") + 1])
         paths.append(path)
         assert path.read_text() == ""
@@ -336,9 +360,14 @@ def test_failures_never_fallback_and_clean_candidates(
     assert CANDIDATE["caveats"][0] not in result["systemMessage"]
 
 
+@pytest.mark.parametrize(("mode", "expected_ms"), [("manual", 5000), ("auto", 3750)])
 def test_generation_and_authorization_share_total_budget(
-    dynamic: dict[str, str], monkeypatch: pytest.MonkeyPatch
+    dynamic: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    expected_ms: int,
 ) -> None:
+    monkeypatch.setenv(bridge.APPROVAL_ENV, mode)
     clock = [100.0]
     monkeypatch.setattr(bridge.time, "monotonic", lambda: clock[0])
 
@@ -347,7 +376,7 @@ def test_generation_and_authorization_share_total_budget(
             clock[0] += 39
             return response(CANDIDATE)
         assert kwargs["timeout"] == 16
-        assert int(args[args.index("--timeout-ms") + 1]) == 5000
+        assert int(args[args.index("--timeout-ms") + 1]) == expected_ms
         return response(authorized())
 
     monkeypatch.setattr(bridge.subprocess, "run", run)
@@ -465,3 +494,29 @@ def test_dynamic_source_does_not_enable_all_shell_authorization(
     )
     guard.main()
     assert json.loads(capsys.readouterr().out) == {"decision": "allow"}
+
+
+def test_additional_permissions_are_only_forwarded_to_prepare(
+    dynamic: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    extra = {"network": {"enabled": True}}
+    event = dict(
+        dynamic, tool_input={"command": "ignored", "additional_permissions": extra}
+    )
+
+    def run(args: list[str], **kwargs: Any) -> SimpleNamespace:
+        if "propose-command" in args:
+            assert "input" not in kwargs
+            return response(CANDIDATE)
+        payload = json.loads(kwargs["input"])
+        assert payload["tool_input"] == {
+            "command": "pwd",
+            "additional_permissions": extra,
+        }
+        assert payload["command_mode"] is True
+        return response(authorized("ask"))
+
+    monkeypatch.setattr(bridge.subprocess, "run", run)
+    assert bridge.prepare_authorized(event, "pwd")["decision"] == "ask"
+    event["tool_input"]["additional_permissions"] = {}
+    assert bridge.prepare_authorized(event, "pwd")["decision"] == "block"

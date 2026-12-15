@@ -608,9 +608,21 @@ mod tests {
                 principal: request.context.agent.clone(),
                 launch: request.context.launch.clone(),
                 verdict: self.verdict,
-                effective_permissions: Some(request.context.requested_permissions.clone()),
+                effective_permissions: Some(request.context.combined_permissions().unwrap()),
                 reason: "test".into(),
-                approval_requirements: vec![],
+                permission_removals: vec![],
+                approval_requirements: request
+                    .context
+                    .additional_permissions
+                    .iter()
+                    .cloned()
+                    .map(
+                        |target| asc_daemon_protocol::authorization::ApprovalRequirement {
+                            target,
+                            message: None,
+                        },
+                    )
+                    .collect(),
                 warnings: vec!["test warning".into()],
                 require_files: vec![],
             };

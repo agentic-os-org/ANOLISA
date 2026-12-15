@@ -18,6 +18,8 @@ use serde::Deserialize;
 
 use super::{SandboxError, exit_status, read_permissions};
 
+mod additional;
+mod guardian;
 mod message;
 mod template;
 
@@ -50,7 +52,10 @@ pub enum HookCommand {
 
 #[derive(Deserialize)]
 struct HookInput {
+    #[serde(default)]
+    command_mode: bool,
     session_id: String,
+    guardian: Option<asc_daemon_protocol::guardian::Mode>,
     run_id: Option<String>,
     cwd: PathBuf,
     tool_input: ToolInput,
@@ -59,6 +64,7 @@ struct HookInput {
 #[derive(Deserialize)]
 struct ToolInput {
     command: String,
+    additional_permissions: Option<additional::Additional>,
 }
 
 struct HostApproved;
@@ -203,15 +209,10 @@ fn hook_permissions(
         Some(preset) => candidate.with_runtime(read_permissions(preset)?)?,
         None => candidate,
     };
-    Ok(candidate.with_launch_baseline(launch)?)
+    Ok(candidate)
 }
 
-fn prepare(
-    permissions: &Path,
-    runtime_permissions: Option<&Path>,
-    landlock: super::LandlockMode,
-    client: &DaemonAuthorizationClient,
-) -> Result<u8, SandboxError> {
+fn read_hook_input() -> Result<HookInput, SandboxError> {
     let mut bytes = Vec::new();
     std::io::stdin()
         .take(super::MAX_PERMISSION_BYTES + 1)
@@ -228,26 +229,104 @@ fn prepare(
             "hook requires session_id, absolute cwd and command".into(),
         ));
     }
-    if let Some(run) = &input.run_id {
-        claim(client, "", ClaimPhase::FinishRun, None, Some(run.clone()))?;
-    }
+    Ok(input)
+}
+
+fn build_request(
+    permissions: &Path,
+    runtime_permissions: Option<&Path>,
+    cwd: &Path,
+    tool: ToolInput,
+) -> Result<asc_pep_runtime::PreparedInvocation, SandboxError> {
     let launch = prepare_launch(
         "/bin/bash",
-        vec!["-c".into(), input.tool_input.command],
-        &input.cwd,
+        vec!["-c".into(), tool.command],
+        cwd,
         super::target_environment()?,
     )?;
     let permissions = hook_permissions(permissions, runtime_permissions, &launch)?;
+    let principal = AgentPrincipal {
+        agent_type: Some("cosh".into()),
+    };
+    if let Some(extra) = tool.additional_permissions {
+        return Ok(asc_pep_runtime::PreparedInvocation::with_additions(
+            &principal,
+            launch,
+            permissions,
+            extra.into_targets()?,
+        )?);
+    }
+    let permissions = permissions.with_launch_baseline(&launch)?;
+    Ok(asc_pep_runtime::PreparedInvocation::new(
+        &principal,
+        launch,
+        &permissions,
+    )?)
+}
+
+fn check_decision(
+    decision: &Decision,
+    client: &DaemonAuthorizationClient,
+    requested_extra: bool,
+    command_mode: bool,
+) -> Result<(), SandboxError> {
+    if requested_extra
+        && matches!(
+            decision.verdict,
+            DecisionVerdict::Allow | DecisionVerdict::Modify
+        )
+    {
+        PepRuntime::report_failure(
+            decision,
+            client,
+            "missing approval for additional permissions".into(),
+        )?;
+        return Err(SandboxError::Execution(
+            "additional permissions require a compatible daemon".into(),
+        ));
+    }
+    if command_mode && let Some(path) = additional::missing_output(decision) {
+        let reason = format!(
+            "PAP removed required write access to {path:?}. Target did not start. Choose a permitted output."
+        );
+        PepRuntime::report_failure(decision, client, reason.clone())?;
+        return Err(SandboxError::Execution(reason));
+    }
+    Ok(())
+}
+
+fn prepare(
+    permissions: &Path,
+    runtime_permissions: Option<&Path>,
+    landlock: super::LandlockMode,
+    client: &DaemonAuthorizationClient,
+) -> Result<u8, SandboxError> {
+    let input = read_hook_input()?;
+    // Only model review may use the longer timeout reserved by the command hook.
+    let review_client = client;
+    let local = input.guardian.map(|_| DaemonAuthorizationClient {
+        socket: client.socket.clone(),
+        timeout: client.timeout.min(Duration::from_secs(5)),
+    });
+    let client = local.as_ref().unwrap_or(client);
+    if let Some(run) = &input.run_id {
+        claim(client, "", ClaimPhase::FinishRun, None, Some(run.clone()))?;
+    }
+    let request = build_request(
+        permissions,
+        runtime_permissions,
+        &input.cwd,
+        input.tool_input,
+    )?;
     let mut runtime = PepRuntime::new(
         LinuxSandboxBackend::installed()?.with_options(LinuxSandboxOptions { landlock }),
     );
-    let (request, decision) = runtime.authorize(
-        &AgentPrincipal {
-            agent_type: Some("cosh".into()),
-        },
-        launch,
-        &permissions,
+    let decision = runtime.authorize_prepared(&request, client)?;
+    check_decision(
+        &decision,
         client,
+        !request.request.context.additional_permissions.is_empty(),
+        input.command_mode,
     )?;
     let output = if matches!(
         decision.verdict,
@@ -269,34 +348,51 @@ fn prepare(
                 return Err(error.into());
             }
         };
-        let message = message::format(&request.request, &decision, &execution.spec.path_facts);
-        let executable = std::env::current_exe()?
-            .into_os_string()
-            .into_string()
-            .map_err(|_| SandboxError::Environment)?;
-        let socket = client.socket.to_str().ok_or(SandboxError::Environment)?;
-        let command = [
-            executable.as_str(),
-            "--socket",
-            socket,
-            "sandbox",
-            "hook",
-            "execute",
-            &decision.decision_id,
-        ]
-        .into_iter()
-        .map(shell_quote)
-        .collect::<Vec<_>>()
-        .join(" ");
+        let mut message = message::format(&request.request, &decision, &execution.spec.path_facts);
+        let command = handoff_command(client, &decision.decision_id)?;
+        let mut ask = decision.verdict == DecisionVerdict::StepUp;
         claim(
             client,
             &decision.decision_id,
-            ClaimPhase::Accept,
+            guardian::accept_phase(ask, input.guardian),
             Some(execution),
             input.run_id,
         )?;
+        if ask && let Some(mode) = input.guardian {
+            let (action, notice) = guardian::review(
+                review_client,
+                client,
+                mode,
+                input.session_id,
+                &decision.decision_id,
+            );
+            match action {
+                guardian::Action::Allow => {
+                    ask = false;
+                    message = message::reviewed(&decision);
+                }
+                guardian::Action::Ask => {}
+                guardian::Action::Block => {
+                    claim(
+                        client,
+                        &decision.decision_id,
+                        ClaimPhase::Abandon,
+                        None,
+                        None,
+                    )?;
+                    serde_json::to_writer(
+                        std::io::stdout().lock(),
+                        &serde_json::json!({
+                            "decision":"block","reason":notice,"systemMessage":notice
+                        }),
+                    )?;
+                    return Ok(0);
+                }
+            }
+            message.push_str(notice);
+        }
         serde_json::json!({
-            "decision": if decision.verdict == DecisionVerdict::StepUp { "ask" } else { "allow" },
+            "decision": if ask { "ask" } else { "allow" },
             "reason":message, "systemMessage":message,
             "hookSpecificOutput":{"tool_input":{"command":command}}
         })
@@ -304,6 +400,28 @@ fn prepare(
     serde_json::to_writer(std::io::stdout().lock(), &output)?;
     writeln!(std::io::stdout().lock())?;
     Ok(0)
+}
+
+fn handoff_command(
+    client: &DaemonAuthorizationClient,
+    decision_id: &str,
+) -> Result<String, SandboxError> {
+    let executable = std::env::current_exe()?;
+    let executable = executable.to_str().ok_or(SandboxError::Environment)?;
+    let socket = client.socket.to_str().ok_or(SandboxError::Environment)?;
+    Ok([
+        executable,
+        "--socket",
+        socket,
+        "sandbox",
+        "hook",
+        "execute",
+        decision_id,
+    ]
+    .into_iter()
+    .map(shell_quote)
+    .collect::<Vec<_>>()
+    .join(" "))
 }
 
 pub(crate) fn shell_quote(value: &str) -> String {

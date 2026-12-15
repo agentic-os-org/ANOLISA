@@ -32,6 +32,10 @@ pub(crate) fn handle(
         );
     };
     let result = dispatch(service, peer, peer_pidfd, method, params);
+    response(id, result)
+}
+
+pub(crate) fn response(id: RequestId, result: Result<Value, AuthorizationError>) -> DaemonResponse {
     match result {
         Ok(value) => DaemonResponse::success(id, value),
         Err(error) => {

@@ -457,6 +457,7 @@ when { resource.path == "/work" };"#;
             target: ApprovalTarget::Filesystem {
                 path: "/work".into(),
                 right: FileRight::Read,
+                scope: None,
                 excluded_paths: vec![],
             },
             message: Some("Enter workspace".into()),
@@ -808,6 +809,7 @@ permit(principal, action == SecCore::Action::"network.use", resource);
                 target: ApprovalTarget::Filesystem {
                     path: "/work/input".into(),
                     right: FileRight::Read,
+                    scope: None,
                     excluded_paths: vec![]
                 },
                 message: Some("Customer data".into()),
@@ -816,6 +818,7 @@ permit(principal, action == SecCore::Action::"network.use", resource);
                 target: ApprovalTarget::Filesystem {
                     path: "/work/output".into(),
                     right: FileRight::Write,
+                    scope: None,
                     excluded_paths: vec![]
                 },
                 message: Some("Shared reports".into()),
@@ -846,6 +849,7 @@ when { resource.path == "/work/input" || resource.path like "/work/input/*" };
             target: ApprovalTarget::Filesystem {
                 path: "/work".into(),
                 right: FileRight::Write,
+                scope: None,
                 excluded_paths: vec!["/work/input".into()],
             },
             message: Some("Review workspace writes".into()),
@@ -894,6 +898,7 @@ when { resource.path == "/work" || resource.path like "/work/*" };
                 target: ApprovalTarget::Filesystem {
                     path: "/work".into(),
                     right: FileRight::Write,
+                    scope: None,
                     excluded_paths: vec![]
                 },
                 message: Some("Shared workspace".into())
@@ -1431,4 +1436,214 @@ when { resource.program like "/work/*" };
             decision.reason
         );
     }
+}
+
+#[test]
+fn extra_permissions_preserve_the_proposal_and_reject_invalid_targets() {
+    let mut context = request().context;
+    context.requested_permissions.filesystem.rules.pop();
+    context.requested_permissions.execution.cwd_entry = Some("/work".into());
+    context.additional_permissions = vec![
+        ApprovalTarget::Network,
+        ApprovalTarget::Filesystem {
+            path: "/work".into(),
+            right: FileRight::Read,
+            scope: Some(FileScope::Subtree),
+            excluded_paths: vec![],
+        },
+    ];
+    let merged = context.combined_permissions().unwrap();
+    assert_eq!(merged.network.mode, NetworkMode::Full);
+    assert_eq!(merged.execution.cwd_entry, None);
+    assert_eq!(context.requested_permissions.network.mode, NetworkMode::Off);
+    assert_eq!(
+        context.requested_permissions.execution.cwd_entry.as_deref(),
+        Some("/work")
+    );
+    for target in [
+        ApprovalTarget::Execution {
+            original_request: true,
+        },
+        ApprovalTarget::Filesystem {
+            path: "/".into(),
+            right: FileRight::Read,
+            scope: Some(FileScope::Subtree),
+            excluded_paths: vec![],
+        },
+        ApprovalTarget::Filesystem {
+            path: "/work".into(),
+            right: FileRight::Write,
+            scope: Some(FileScope::Subtree),
+            excluded_paths: vec!["/work/private".into()],
+        },
+    ] {
+        context.additional_permissions = vec![target];
+        assert!(context.combined_permissions().is_err());
+    }
+}
+
+#[test]
+fn subtree_approval_checks_only_required_rights_and_retains_file_constraints() {
+    let mut req = request();
+    req.context.requested_permissions.filesystem.rules[1].rights = vec![FileRight::Read];
+    let grant = |path: &str, right, scope| ApprovalTarget::Filesystem {
+        path: path.into(),
+        right,
+        scope: Some(scope),
+        excluded_paths: vec![],
+    };
+    let dir = "/work/reports";
+    let file = "/work/reports/summary";
+    let write_point = PdpRuntime::from_policy_set(snapshot(
+        r#"forbid(principal, action == SecCore::Action::"file.write", resource)
+            when { resource.path like "/work/reports/summary/*" };"#,
+    ))
+    .unwrap();
+    req.context.additional_permissions = vec![
+        grant(dir, FileRight::Read, FileScope::Subtree),
+        grant(file, FileRight::Write, FileScope::Point),
+    ];
+    let decision = write_point.evaluate(&req, 100).unwrap();
+    assert_eq!(
+        decision.verdict,
+        DecisionVerdict::StepUp,
+        "{}",
+        decision.reason
+    );
+    assert_eq!(decision.require_files, [file]);
+    for grant in &req.context.additional_permissions {
+        assert!(
+            decision
+                .approval_requirements
+                .iter()
+                .any(|item| item.target == *grant)
+        );
+    }
+
+    // The same file still prevents recursive writes and cannot itself be a directory.
+    for (path, right) in [(dir, FileRight::Write), (file, FileRight::Read)] {
+        req.context.additional_permissions[0] = grant(path, right, FileScope::Subtree);
+        assert_eq!(
+            write_point.evaluate(&req, 101).unwrap().verdict,
+            DecisionVerdict::Deny
+        );
+    }
+    let read_point = PdpRuntime::from_policy_set(snapshot(
+        r#"forbid(principal, action == SecCore::Action::"file.read", resource)
+            when { resource.path like "/work/reports/summary/*" };"#,
+    ))
+    .unwrap();
+    for right in [FileRight::Read, FileRight::Write] {
+        req.context.additional_permissions = vec![grant(dir, right, FileScope::Subtree)];
+        assert_eq!(
+            read_point.evaluate(&req, 102).unwrap().verdict,
+            DecisionVerdict::Deny
+        );
+    }
+}
+
+#[test]
+fn point_only_pap_permissions_cannot_trigger_directory_approval() {
+    let base = r#"permit(principal is SecCore::Subject, action == SecCore::Action::"process.spawn", resource);
+        permit(principal is SecCore::Subject, action == SecCore::Action::"file.read", resource);"#;
+    let point = r#"permit(principal is SecCore::Subject, action == SecCore::Action::"file.write", resource)
+        when { resource.path == "/work/out" };"#;
+    let tree = r#"permit(principal is SecCore::Subject, action == SecCore::Action::"file.write", resource)
+        when { resource.path == "/work/out" || resource.path like "/work/out/*" };"#;
+    let mut req = request();
+    req.context.requested_permissions.filesystem.rules[1].rights = vec![FileRight::Read];
+    for (policy, scope, verdict) in [
+        (point, None, DecisionVerdict::Deny),
+        (tree, None, DecisionVerdict::Deny),
+        (point, Some(FileScope::Subtree), DecisionVerdict::Deny),
+        (point, Some(FileScope::Point), DecisionVerdict::StepUp),
+        (tree, Some(FileScope::Subtree), DecisionVerdict::StepUp),
+    ] {
+        req.context.additional_permissions = vec![ApprovalTarget::Filesystem {
+            path: "/work/out".into(),
+            right: FileRight::Write,
+            scope,
+            excluded_paths: vec![],
+        }];
+        let (decision, denial) = effective_runtime(&[base, policy])
+            .unwrap()
+            .evaluate_detailed(&req, 100)
+            .unwrap();
+        assert_eq!(decision.verdict, verdict, "{}", decision.reason);
+        if verdict == DecisionVerdict::Deny {
+            assert_eq!(denial, Some(Denial::UnsupportedProjection));
+            assert!(decision.approval_requirements.is_empty());
+            assert!(decision.effective_permissions.is_none());
+        } else {
+            assert_eq!(
+                decision.approval_requirements[0].target,
+                req.context.additional_permissions[0]
+            );
+            assert_eq!(
+                decision.require_files.contains(&"/work/out".to_string()),
+                scope == Some(FileScope::Point)
+            );
+        }
+    }
+}
+
+#[test]
+fn extra_permissions_require_confirmation_within_the_pap_projection() {
+    let base = r#"permit(principal is SecCore::Subject, action == SecCore::Action::"process.spawn", resource);
+        permit(principal is SecCore::Subject, action == SecCore::Action::"file.read", resource);"#;
+    let allow = r#"permit(principal is SecCore::Subject, action == SecCore::Action::"file.write", resource);"#;
+    let deny = r#"forbid(principal is SecCore::Subject, action == SecCore::Action::"file.write", resource)
+        when { resource.path == "/work/private" || resource.path like "/work/private/*" };"#;
+    let mut req = request();
+    let target = ApprovalTarget::Filesystem {
+        path: "/work".into(),
+        right: FileRight::Write,
+        scope: Some(FileScope::Subtree),
+        excluded_paths: vec![],
+    };
+    req.context.requested_permissions.filesystem.rules[1].rights = vec![FileRight::Read];
+    req.context.additional_permissions.push(target.clone());
+    for (sources, reason) in [
+        (vec![base], RemovalReason::NoMatchingPermit),
+        (vec![base, allow, deny], RemovalReason::ExplicitForbid),
+    ] {
+        let (decision, denial) = effective_runtime(&sources)
+            .unwrap()
+            .evaluate_detailed(&req, 100)
+            .unwrap();
+        assert_eq!(decision.verdict, DecisionVerdict::Deny);
+        if reason == RemovalReason::NoMatchingPermit {
+            assert_eq!(
+                denial,
+                Some(Denial::MissingPermission {
+                    actions: &["file.write"]
+                })
+            );
+        } else {
+            assert!(
+                matches!(denial, Some(Denial::ExplicitForbid { matched_rules, .. })
+                if matched_rules.len() == 1 && matched_rules[0].action == "file.write")
+            );
+        }
+        assert!(decision.effective_permissions.is_none());
+        assert_eq!(decision.permission_removals[0].reason, reason);
+    }
+    let decision = effective_runtime(&[base, allow])
+        .unwrap()
+        .evaluate(&req, 100)
+        .unwrap();
+    assert_eq!(decision.verdict, DecisionVerdict::StepUp);
+    assert_eq!(decision.approval_requirements[0].target, target);
+    assert_eq!(decision.request_digest, req.digest().unwrap());
+    assert!(
+        decision
+            .effective_permissions
+            .unwrap()
+            .filesystem
+            .rules
+            .iter()
+            .any(|rule| rule.path == "/work"
+                && rule.effect == RuleEffect::Allow
+                && rule.rights.contains(&FileRight::Write))
+    );
 }

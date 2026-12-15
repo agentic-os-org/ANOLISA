@@ -1,6 +1,8 @@
 //! Intent acceptance tests using the real CLI, UDS, frozen models and kernel peer credentials.
 
 mod common;
+#[path = "intent/guardian.rs"]
+mod guardian;
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -143,6 +145,15 @@ impl Server {
         provider: Arc<dyn ModelProvider>,
         timeout: Option<Duration>,
     ) -> Self {
+        Self::configured(socket, provider, timeout, None).await
+    }
+
+    async fn configured(
+        socket: &Path,
+        provider: Arc<dyn ModelProvider>,
+        timeout: Option<Duration>,
+        authorization: Option<Arc<asc_daemon_core::AuthorizationService>>,
+    ) -> Self {
         let service = Arc::new(IntentService::new(provider, "fixture".into(), || {
             chrono::Utc::now().timestamp()
         }));
@@ -155,6 +166,10 @@ impl Server {
             ),
         )
         .with_intent(service);
+        let inner = match authorization {
+            Some(service) => inner.with_authorization(service),
+            None => inner,
+        };
         let requests = Arc::new(Mutex::new(Vec::new()));
         let dispatcher = Arc::new(Recording {
             inner,
