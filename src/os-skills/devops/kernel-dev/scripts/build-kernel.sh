@@ -168,7 +168,15 @@ build_srpm() {
     wait $build_pid
     
     success "SRPM build completed"
-    info "RPMs location: $OUTPUT_DIR/RPMS/x86_64/"
+    info "RPMs location: $OUTPUT_DIR/RPMS/$ARCH/"
+}
+
+validate_upstream_version() {
+    local kernel_ver="$1"
+    if [[ ! "$kernel_ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(-rc[0-9]+)?$ ]]; then
+        error "Invalid kernel version: $kernel_ver"
+        exit 1
+    fi
 }
 
 # Build using Upstream method (kernel.org)
@@ -181,11 +189,8 @@ build_upstream() {
     else
         kernel_ver="$KERNEL_VERSION"
     fi
+    validate_upstream_version "$kernel_ver"
     local major_ver="${kernel_ver%%.*}"
-    if [[ ! "$kernel_ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(-rc[0-9]+)?$ ]]; then
-        error "Invalid kernel version: $kernel_ver"
-        exit 1
-    fi
     local download_url="https://cdn.kernel.org/pub/linux/kernel/v${major_ver}.x/linux-$kernel_ver.tar.xz"
     
     local src_dir="$WORK_DIR/linux-$kernel_ver"
@@ -296,7 +301,7 @@ install_kernel() {
     
     if [ "$method" = "srpm" ]; then
         info "Installing RPM packages..."
-        $SUDO_CMD rpm -ivh "$OUTPUT_DIR/RPMS/x86_64/"kernel-*.rpm 2>&1 | tee -a "$LOG_FILE"
+        $SUDO_CMD rpm -ivh "$OUTPUT_DIR/RPMS/$ARCH/"kernel-*.rpm 2>&1 | tee -a "$LOG_FILE"
         
         info "Updating GRUB2 configuration..."
         $SUDO_CMD grub2-mkconfig -o /boot/grub2/grub.cfg 2>&1 | tee -a "$LOG_FILE"
@@ -306,11 +311,12 @@ install_kernel() {
     elif [ "$method" = "upstream" ]; then
         local requested_ver="${2:-latest}"
         local kernel_ver
-        if [ "$requested_ver" = "latest" ] || [ -z "$requested_ver" ]; then
+        if [ -z "$requested_ver" ] || [ "$requested_ver" = "latest" ]; then
             kernel_ver=$(get_latest_kernel)
         else
             kernel_ver="$requested_ver"
         fi
+        validate_upstream_version "$kernel_ver"
         local src_dir="$WORK_DIR/linux-$kernel_ver"
         
         cd "$src_dir"
@@ -387,6 +393,13 @@ EOF
 
 # Main execution
 main() {
+    case "$BUILD_METHOD" in
+        help|--help|-h)
+            usage
+            exit 0
+            ;;
+    esac
+
     echo "========================================"
     echo "  Alinux4 Kernel Build Automation"
     echo "========================================"
@@ -409,10 +422,6 @@ main() {
             ;;
         status)
             show_status
-            ;;
-        help|--help|-h)
-            usage
-            exit 0
             ;;
         *)
             error "Unknown method: $BUILD_METHOD"
