@@ -146,6 +146,31 @@ def test_invalid_yaml_propagates_parse_error(reporter, tmp_path):
         reporter.load_task_info("task", str(tmp_path))
 
 
+def test_task_index_skips_undecodable_unselected_manifest(reporter, tmp_path):
+    selected_dir = tmp_path / "renamed"
+    selected_dir.mkdir()
+    (selected_dir / "task.yaml").write_text(
+        "task_id: keep\ntask_name: Valid\n", encoding="utf-8"
+    )
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    (other_dir / "task.yaml").write_bytes(b"task_name: \xff\n")
+
+    indexed = reporter.index_report_tasks(str(tmp_path), {"keep"})
+
+    assert indexed["keep"]["task_id"] == "keep"
+    assert indexed["keep"]["task_name"] == "Valid"
+
+
+def test_task_index_propagates_undecodable_selected_manifest(reporter, tmp_path):
+    selected_dir = tmp_path / "keep"
+    selected_dir.mkdir()
+    (selected_dir / "task.yaml").write_bytes(b"task_name: \xff\n")
+
+    with pytest.raises(UnicodeDecodeError):
+        reporter.index_report_tasks(str(tmp_path), {"keep"})
+
+
 def test_caller_specific_classification_policy_is_retained(reporter):
     grading = {"task_score": 0.1, "judge_calls": []}
     scores = {"accuracy": 0.1, "presentation": 0.2, "efficiency_tokens": 0}
