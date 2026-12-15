@@ -1199,20 +1199,108 @@ class TestCertifyWorkflow(SkillDirTestCase):
 
         certify(self.skill_dir, self.backend, findings_path=findings_path)
         self._write_file("run.sh", "#!/bin/bash\necho v2\n")
-        with patch(
-            "agent_sec_cli.skill_ledger.core.certifier.save_manifest",
-            side_effect=OSError("disk full"),
+        original_write_to_file = SignedManifest.write_to_file
+
+        def fail_version_write(manifest_obj, path):
+            if str(path).endswith("v000002.json"):
+                raise OSError("disk full on version write")
+            return original_write_to_file(manifest_obj, path)
+
+        with patch.object(
+            SignedManifest,
+            "write_to_file",
+            autospec=True,
+            side_effect=fail_version_write,
         ):
-            with self.assertRaisesRegex(OSError, "disk full"):
+            with self.assertRaisesRegex(OSError, "disk full on version write"):
                 certify(self.skill_dir, self.backend, findings_path=findings_path)
 
         v2_snapshot = Path(
             self.skill_dir, ".skill-meta", "versions", "v000002.snapshot"
         )
         self.assertFalse(v2_snapshot.exists())
+        self.assertFalse(os.path.exists(self._manifest_path("v000002")))
         self.assertTrue(
             audit(self.skill_dir, self.backend, verify_snapshots=True)["valid"]
         )
+
+    def test_latest_write_failure_preserves_committed_version_snapshot_and_audit(self):
+        """If version JSON commits and only latest.json fails, retain its snapshot."""
+        findings_path = self._write_findings(
+            [{"rule": "r1", "level": "pass", "message": "clean"}]
+        )
+        certify(self.skill_dir, self.backend, findings_path=findings_path)
+        self._write_file("run.sh", "#!/bin/bash\necho v2\n")
+        original_write_to_file = SignedManifest.write_to_file
+
+        def fail_latest_only(manifest_obj, path):
+            if str(path).endswith("latest.json"):
+                raise OSError("latest pointer write failed")
+            return original_write_to_file(manifest_obj, path)
+
+        with patch.object(
+            SignedManifest,
+            "write_to_file",
+            autospec=True,
+            side_effect=fail_latest_only,
+        ):
+            with self.assertRaisesRegex(OSError, "latest pointer write failed"):
+                certify(self.skill_dir, self.backend, findings_path=findings_path)
+
+        v2_snapshot = Path(
+            self.skill_dir, ".skill-meta", "versions", "v000002.snapshot"
+        )
+        self.assertTrue(os.path.isfile(self._manifest_path("v000002")))
+        self.assertTrue(v2_snapshot.is_dir())
+        self.assertEqual(self._read_manifest()["versionId"], "v000001")
+
+        recovered = certify(self.skill_dir, self.backend, findings_path=findings_path)
+        latest = self._read_manifest()
+
+        self.assertEqual(recovered["versionId"], "v000003")
+        self.assertEqual(latest["previousVersionId"], "v000002")
+        self.assertTrue(
+            audit(self.skill_dir, self.backend, verify_snapshots=True)["valid"]
+        )
+
+    def test_scan_tampered_recovery_clears_revoked_always_allow_and_exposure(self):
+        """scan_skill recovery after tampering must not reactivate revoked always_allow."""
+        deny_findings = self._write_findings(
+            [{"rule": "r1", "level": "deny", "message": "risk"}]
+        )
+        certify(self.skill_dir, self.backend, findings_path=deny_findings)
+        decide_skill(self.skill_dir, self.backend, action="always_allow")
+
+        self._write_file("run.sh", "#!/bin/bash\necho v2\n")
+        certify(self.skill_dir, self.backend, findings_path=deny_findings)
+        decide_skill(self.skill_dir, self.backend, action="block")
+
+        tampered = self._read_manifest("v000002")
+        tampered["scanStatus"] = "pass"
+        self._write_manifest(tampered, "v000002")
+        self._write_manifest(tampered)
+
+        deny_scan = ScanEntry(
+            scanner="code-scanner",
+            status="deny",
+            findings=[{"rule": "r1", "level": "deny", "message": "risk"}],
+        )
+        with patch(
+            "agent_sec_cli.skill_ledger.core.certifier._auto_invoke_scanners",
+            return_value=[deny_scan],
+        ):
+            recovered = scan_skill(self.skill_dir, self.backend)
+
+        latest = self._read_manifest()
+        summary = build_exposure_summary(self.skill_dir, self.backend)
+
+        self.assertEqual(recovered["versionId"], "v000003")
+        self.assertEqual(recovered["auditEvents"][0]["fromStatus"], "tampered")
+        self.assertEqual(latest["previousVersionId"], "v000001")
+        self.assertIsNone(latest["userDecision"])
+        self.assertIsNone(summary["activeVersionId"])
+        self.assertIsNone(summary["userDecision"])
+        self.assertEqual(summary["reasonCode"], "latest_risk_pending_decision")
 
     def test_failed_certify_does_not_remember_skill_dir(self):
         """A failed certify call must not persist the skill dir into config."""

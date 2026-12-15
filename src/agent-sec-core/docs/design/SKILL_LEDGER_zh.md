@@ -379,7 +379,7 @@ GPG 仍是**分发签名**（sign-skill.sh → trusted-keys → verifier.py）�
 
 `scan --all` 和默认 `init` baseline 对 raw 用户默认根 `$XDG_DATA_HOME/anolisa/skills/`（回退为 `~/.local/share/anolisa/skills/`）的直接子目录也应用批量跳过：仅当来源为 host、未被 `managedSkillDirs` 覆盖且实际账本写入目标不可写时，返回 `status=skipped`、`reasonCode=readonly_default_skill`、`persisted=false`，不运行 scanner、不写账本或自动纳管。已纳管的用户 Skill、显式扫描、SkillFS backing 和 resolver 错误仍保持原有错误语义；可写目录正常扫描。已有 `.skill-meta` 时检查该目录的写入权限，否则检查 Skill 根目录。
 
-新版本只会链接历史中最近的完整可信 artifact：候选的 schema、`versionId`/文件名、`skillName`、manifestHash、签名与 snapshot 必须全部匹配。版本号从该可信父版本之后选择首个未被版本 JSON 或 snapshot 占用的编号；没有可信父版本时从 `v000001` 起选择首个空槽。这样既不覆盖损坏或部分写入的证据，也不允许无效 latest 或孤立的超大编号控制恢复可用性。无可信父版本时两个 previous 字段均为 `null`；只有可信父版本的 `always_allow` 决策可以继承。
+新版本只会链接历史中最近的完整可信 artifact：候选的 schema、`versionId`/文件名、`skillName`、manifestHash、签名与 snapshot 必须全部匹配。版本号从该可信父版本之后选择首个未被版本 JSON 或 snapshot 占用的编号；没有可信父版本时从 `v000001` 起选择首个空槽。这样既不覆盖损坏或部分写入的证据，也不允许无效 latest 或孤立的超大编号控制恢复可用性。无可信父版本时两个 previous 字段均为 `null`；仅当本次更新属于已验真的干净 `drifted` 变更且该可信父版本为磁盘上最高版本 artifact 时，才会继承其 `always_allow` 决策（`tampered` 恢复或跨过更新的未验真/缺失版本工件时均清空 `userDecision`）。
 
 **`skill-ledger certify <skill_dir> --findings <findings.json> [--scanner <name>] [--scanner-version <ver>] [--delete-findings]`** — 导入外部 findings
 

@@ -40,6 +40,7 @@ from agent_sec_cli.skill_ledger.core.version_chain import (
     load_latest_manifest,
     next_version_id,
     save_manifest,
+    version_json_path,
 )
 from agent_sec_cli.skill_ledger.errors import (
     FindingsFileError,
@@ -485,7 +486,10 @@ def _persist_manifest_update(
     try:
         save_manifest(skill_dir, manifest, write_version=True)
     except Exception:
-        if created_snapshot is not None:
+        if (
+            created_snapshot is not None
+            and not version_json_path(skill_dir, manifest.versionId).exists()
+        ):
             shutil.rmtree(created_snapshot, ignore_errors=True)
         raise
 
