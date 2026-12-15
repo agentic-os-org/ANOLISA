@@ -40,7 +40,7 @@ def index_report_tasks(tasks_dir: str, task_ids: set[str]) -> dict:
         try:
             with path.open(encoding="utf-8") as stream:
                 data = yaml.safe_load(stream)
-        except yaml.YAMLError:
+        except (yaml.YAMLError, UnicodeDecodeError):
             if path.parent.name in task_ids:
                 raise
             continue
