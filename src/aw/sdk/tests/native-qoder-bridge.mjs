@@ -165,7 +165,9 @@ async function warmPost(fail) {
     await attach();
     if (fail) await writeFile(root + "/fail", "");
     session = integration.bind(warm.query(
-      `Use Bash exactly once to execute cat ${fixture}. Reply with the exact output of Bash. Do not retry.`,
+      `Use Bash exactly once to execute cat ${fixture}. Do not retry. ` +
+      "Copy the complete tool result verbatim into your answer, including any error message. " +
+      "Do not summarize or explain it.",
     ));
     const messages = [];
     for await (const message of session) messages.push(message);
