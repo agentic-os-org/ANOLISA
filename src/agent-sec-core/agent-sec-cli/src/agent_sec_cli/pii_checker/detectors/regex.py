@@ -525,20 +525,41 @@ class RegexPiiDetector:
 
     def _detect_credit_cards(self, text: str, candidates: list[PiiCandidate]) -> None:
         for match in _CREDIT_CARD_RE.finditer(text):
-            # Consume the whole expression even when only a suffix would validate.
+            # Consume the whole expression, then validate space-delimited
+            # fragments independently when the whole expression is invalid.
             value = match.group(0).rstrip(" -")
             span = (match.start(), match.start() + len(value))
             if validate_credit_card(value):
-                self._add_candidate(
-                    candidates,
-                    pii_type="credit_card",
-                    value=value,
-                    span=span,
-                    confidence=_score_with_context(
-                        text, *span, _BASE_CONFIDENCE["credit_card"]
-                    ),
-                    metadata={"validator": "luhn"},
+                self._add_credit_card(text, candidates, value, span)
+                continue
+            for fragment in re.finditer(r"[^ ]+", value):
+                fragment_value = fragment.group(0).rstrip(" -")
+                fragment_span = (
+                    span[0] + fragment.start(),
+                    span[0] + fragment.start() + len(fragment_value),
                 )
+                if validate_credit_card(fragment_value):
+                    self._add_credit_card(
+                        text, candidates, fragment_value, fragment_span
+                    )
+
+    def _add_credit_card(
+        self,
+        text: str,
+        candidates: list[PiiCandidate],
+        value: str,
+        span: tuple[int, int],
+    ) -> None:
+        self._add_candidate(
+            candidates,
+            pii_type="credit_card",
+            value=value,
+            span=span,
+            confidence=_score_with_context(
+                text, *span, _BASE_CONFIDENCE["credit_card"]
+            ),
+            metadata={"validator": "luhn"},
+        )
 
     def _detect_cn_ids(self, text: str, candidates: list[PiiCandidate]) -> None:
         for match in _CN_ID_RE.finditer(text):

@@ -46,7 +46,7 @@ V2 keeps the existing top-level result fields and adds evidence metadata under `
 | `coverage.reasons` | Safe codes for truncation, invalid rules, matching limits, or scan failure |
 | `input_sha256` | SHA-256 of text received by the detector; never a claim about omitted input |
 | `scanned_input_sha256`, `scanned_bytes` | Digest and byte length of the prefix actually scanned |
-| `scanner_version` | Detection semantics version. V2 currently reports `2.2.0`. |
+| `scanner_version` | Detection semantics version. V2 currently reports `2.2.1`. |
 | `ruleset_id` | Identity of the scanner version and immutable built-in/custom rule configuration |
 
 `bytes_scanned` retains the V1 prefix counter and can include an incomplete UTF-8 tail excluded
@@ -84,7 +84,7 @@ transport failure while the worker still finalizes its safe scan error and relea
 ## Detection semantics version
 
 `summary.scanner_version` identifies detection behavior independently of the AgentSecCore package
-version and RPC schema. V2 reports `2.2.0` in successful and failed scan reports and audit results;
+version and RPC schema. V2 reports `2.2.1` in successful and failed scan reports and audit results;
 built-in findings use engine `regex_v2`, custom findings use `fancy_regex`. `ruleset_id` includes
 this version plus the built-in patterns and custom configuration, so rule-engine changes remain
 traceable even when the YAML bytes are unchanged. A CI commit SHA identifies the tested build;
@@ -123,6 +123,14 @@ findings with a fully masked value. Alibaba attribution requires an approved var
 An unlabeled value with an `LTAI` prefix no longer produces an Alibaba AccessKey ID finding.
 This change applies to V2; the retained Python V1 detector is unchanged.
 
+Version 2.2.1 applies the approved card-recognition contract adjustment to both V1
+and V2. Complete expressions are validated first as before. When the complete
+expression fails validation, the detector validates each whitespace-delimited
+fragment independently after trimming trailing spaces/hyphens and emits a finding
+only for fragments that pass the supported format, network prefix/length and Luhn
+checks. Hyphen-connected and other malformed fragments remain rejected, and spans,
+confidence and redaction format are unchanged.
+
 The retained V1 corpus checks unchanged behavior; separate positive, negative and resource-limit
 cases define V2 changes. These checks cover the supported formats, not a guarantee of zero errors
 on arbitrary data. Short/unlabeled secrets, formats outside the 11 types, and contextual ambiguity
@@ -131,7 +139,8 @@ still need application-specific rules and representative examples.
 ### Supported card-number formats
 
 Version 2.0.1 and the retained Python detector require a complete numeric format,
-a supported network prefix paired with its allowed length, then Luhn. Prefixes and
+a supported network prefix paired with its allowed length, then Luhn; version 2.2.1
+adds independent validation of whitespace-delimited fragments. Prefixes and
 lengths follow [these pinned card-type definitions](https://github.com/braintree/credit-card-type/blob/c50db7708ce3945a1cf00aca4220ee2356d2a580/src/lib/card-types.ts):
 
 | Network | Supported digit counts |
@@ -151,12 +160,24 @@ Repeated/mixed separators and unconventional splitting are rejected. Existing Un
 decimal normalization and character spans are retained. Every network requires Luhn;
 all-zero values fail the network-prefix check.
 
-The detector validates the entire run of digits, spaces and hyphens. It never retries
-inside an invalid run: `1-4111111111111111` is rejected, while
+The detector first validates the entire run of digits, spaces and hyphens. If that
+fails, it validates each whitespace-delimited fragment in the same run independently
+and masks only fragments that pass the same structure and checksum rules. This keeps
+valid card numbers detectable beside phone numbers or other numeric identifiers:
+`4111111111111111 13812345678` masks the card and phone, and
+`4111-1111-1111-1111 13812345678` masks the card. It never retries inside a fragment:
+`1-4111111111111111`, `4111111111111111-13812345678` and other hyphen-connected or
+malformed fragments remain rejected as card findings, while
 `card-4111111111111111` and `/cards/4111111111111111/` remain detectable. Trailing
-spaces/hyphens without a following digit stay outside the finding. Commas and newlines
-separate expressions; two card numbers joined only by spaces form one rejected run.
-The same rule removes version/timestamp path false positives without exempting paths.
+spaces/hyphens without a following digit stay outside the finding, including per
+fragment: `4111111111111111- 13812345678` masks the card and keeps the hyphen, and
+`4111111111111111  4000000000000002-` masks both cards; standalone
+`4111111111111111-` becomes `[REDACTED_CARD:1111]-`. Commas and newlines
+separate expressions; two card numbers joined only by spaces validate as independent
+fragments and are both masked. A space-grouped card must form the complete expression;
+it is not reassembled from fragments when joined to another whitespace-separated
+number. The same rule removes version/timestamp path false positives without
+exempting paths.
 
 This is a deliberately bounded format/network set, not an issued-card lookup. Formats
 outside it can be missed, and unrelated numeric identifiers can still satisfy every
