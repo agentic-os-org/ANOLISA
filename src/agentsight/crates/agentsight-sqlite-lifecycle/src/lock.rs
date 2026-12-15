@@ -149,6 +149,15 @@ mod tests {
     }
 
     #[test]
+    fn non_contention_os_and_custom_errors_are_not_classified_as_busy() {
+        let custom_error = std::io::Error::other("non-contention failure");
+        assert!(!is_lock_contention(&custom_error));
+
+        let other_os_error = std::io::Error::from_raw_os_error(0);
+        assert!(!is_lock_contention(&other_os_error));
+    }
+
+    #[test]
     fn competing_lock_is_busy_until_guard_drops() {
         let database_path = test_path();
         let first = MaintenanceLock::try_acquire(&database_path).unwrap();
