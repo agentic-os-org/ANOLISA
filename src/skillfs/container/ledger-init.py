@@ -38,9 +38,11 @@ def seed(package: Path, source: Path) -> list[Path]:
             inventory[str(path.relative_to(package))] = [digest, mode & 0o111]
 
     marker = source / ".skillfs-seed.json"
+    if source.exists() and not source.is_dir():
+        raise ValueError("source exists and is not a directory")
     if source.exists() and any(source.iterdir()):
         # ponytail: upgrades use a new volume; add migration only with a version policy.
-        if not marker.is_file() or json.loads(marker.read_text()) != inventory:
+        if marker.is_symlink() or not marker.is_file() or json.loads(marker.read_text()) != inventory:
             raise ValueError("seed differs or is unrecognized; use a new source volume and rescan")
         if source.stat().st_uid != os.geteuid() or source.stat().st_mode & 0o077:
             raise ValueError("existing source must be owned by this UID with mode 0700")
