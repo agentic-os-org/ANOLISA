@@ -1645,38 +1645,35 @@ def install_dingtalk_plugin(args):
     )
 
 
-def start_gateway(args):
-    env = openclaw_env(args)
-    if args.doctor_fix:
-        run_command(
-            ["openclaw", "doctor", "--fix"],
+def _run_gateway_step(cmd, env, args):
+    try:
+        return run_command(
+            cmd,
             env=env,
             dry_run=args.dry_run,
             check=False,
             timeout=args.gateway_command_timeout,
         )
-    run_command(
-        ["openclaw", "gateway", "stop"],
-        env=env,
-        dry_run=args.dry_run,
-        check=False,
-        timeout=args.gateway_command_timeout,
-    )
+    except subprocess.TimeoutExpired:
+        print(
+            f"Warning: {' '.join(cmd)} timed out after {args.gateway_command_timeout}s; continuing",
+            file=sys.stderr,
+        )
+        return None
+
+
+def start_gateway(args):
+    env = openclaw_env(args)
+    if args.doctor_fix:
+        _run_gateway_step(["openclaw", "doctor", "--fix"], env, args)
+    _run_gateway_step(["openclaw", "gateway", "stop"], env, args)
     clear_openclaw_gateway_port(args)
-    run_command(
+    _run_gateway_step(
         ["openclaw", "gateway", "install", "--port", str(args.gateway_port)],
-        env=env,
-        dry_run=args.dry_run,
-        check=False,
-        timeout=args.gateway_command_timeout,
+        env,
+        args,
     )
-    run_command(
-        ["openclaw", "gateway", "restart"],
-        env=env,
-        dry_run=args.dry_run,
-        check=False,
-        timeout=args.gateway_command_timeout,
-    )
+    _run_gateway_step(["openclaw", "gateway", "restart"], env, args)
     wait_gateway_ready(args)
     ensure_gateway_write_scope(args)
 
