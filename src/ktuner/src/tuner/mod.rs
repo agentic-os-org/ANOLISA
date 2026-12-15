@@ -4453,7 +4453,7 @@ mod tests {
         let marker_cmd = dir.0.join("pwned_cmd");
         let marker_bt = dir.0.join("pwned_bt");
         let payload = format!(
-            "1'; touch {}; $(touch {}); `touch {}` #",
+            "1'; touch {}; $(touch {}); `touch {}`; echo '",
             marker_sq.display(),
             marker_cmd.display(),
             marker_bt.display()
@@ -4478,12 +4478,12 @@ mod tests {
             .status()
             .unwrap();
         assert!(
-            status.success(),
-            "quoted script must execute cleanly: {script}"
-        );
-        assert!(
             !marker_sq.exists() && !marker_cmd.exists() && !marker_bt.exists(),
             "shell metacharacters in applied value must never execute: {script}"
+        );
+        assert!(
+            status.success(),
+            "quoted script must execute cleanly: {script}"
         );
         assert_eq!(
             fs::read_to_string(&node).unwrap(),
@@ -4536,12 +4536,12 @@ mod tests {
             .status()
             .unwrap();
         assert!(
-            status.success(),
-            "quoted paths must execute cleanly: {script}"
-        );
-        assert!(
             !marker.exists(),
             "shell metacharacters in recorded path must never execute: {script}"
+        );
+        assert!(
+            status.success(),
+            "quoted paths must execute cleanly: {script}"
         );
         assert_eq!(fs::read_to_string(&quoted_node).unwrap().trim(), "4096");
     }
