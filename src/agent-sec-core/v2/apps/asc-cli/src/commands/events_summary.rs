@@ -551,7 +551,11 @@ fn summarize_pii_scan(events: &[Value]) -> String {
                 }
             };
             *verdict_counts.entry(verdict).or_insert(0) += 1;
-            if let Some(by_type) = result_of(event).get("summary").and_then(Value::as_object) {
+            if let Some(by_type) = result_of(event)
+                .get("summary")
+                .and_then(|summary| summary.get("by_type"))
+                .and_then(Value::as_object)
+            {
                 for (pii_type, count) in by_type {
                     if let Some(count) = count.as_u64() {
                         *type_counts.entry(pii_type.clone()).or_insert(0) += count;
@@ -1160,5 +1164,25 @@ mod tests {
         assert!(text.contains("Skills tracked: 2"), "{text}");
         assert!(text.contains("Tampered (1):"), "{text}");
         assert!(text.contains("System Status: Needs attention"), "{text}");
+    }
+
+    #[test]
+    fn pii_finding_types_aggregate_summary_by_type() {
+        let events = vec![scan_event(
+            "pii_scan",
+            "succeeded",
+            &json!({"result": {
+                "verdict": "deny",
+                "summary": {
+                    "bytes_scanned": 24,
+                    "scanned_bytes": 24,
+                    "total": 1,
+                    "by_type": {"email": 1}
+                }
+            }}),
+        )];
+        let text = format_summary(&events, "last 24 hours");
+        assert!(text.contains("  Finding types: email: 1"), "{text}");
+        assert!(!text.contains("bytes_scanned"), "{text}");
     }
 }
