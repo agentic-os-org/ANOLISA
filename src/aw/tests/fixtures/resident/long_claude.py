@@ -70,6 +70,7 @@ async def main():
         },
     )
     samples = []
+    passed = False
     client = create_client(options)
     config = json.loads(Path(os.environ["AW_CLAUDE_CONFIG"]).read_text())
     started = time.monotonic()
@@ -114,28 +115,33 @@ async def main():
         assert hooks == {"PreToolUse": 1280, "PostToolUse": 1280}
         assert len(sessions) == 1
         for name in ("aw", "worker"):
-            assert samples[-1][name]["rss_kib"] - samples[0][name]["rss_kib"] < 65536
+            assert samples[-1][name]["rss_kib"] - samples[0][name]["rss_kib"] < 65536, (
+                name,
+                samples[0][name]["rss_kib"],
+                samples[-1][name]["rss_kib"],
+            )
             assert samples[-1][name]["fds"] <= samples[0][name]["fds"] + 4
             assert samples[-1][name]["threads"] <= samples[0][name]["threads"] + 4
-        (ROOT / "result.json").write_text(
-            json.dumps(
-                {
-                    "tasks": 1,
-                    "calls": 1280,
-                    "executions": 5,
-                    "mcp_calls": 640,
-                    "native_calls": 640,
-                    "samples": samples,
-                    "state": state,
-                    "passed": True,
-                }
-            )
-        )
+        passed = True
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
         assert not thread.is_alive()
+        (ROOT / "result.json").write_text(
+            json.dumps(
+                {
+                    "tasks": 1,
+                    "calls": state["issued"],
+                    "executions": len(samples),
+                    "mcp_calls": state["mcp"],
+                    "native_calls": state["issued"] // 2,
+                    "samples": samples,
+                    "state": state,
+                    "passed": passed,
+                }
+            )
+        )
 
 
 asyncio.run(main())
