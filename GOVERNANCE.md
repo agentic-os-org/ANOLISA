@@ -65,7 +65,7 @@
 
 <a id="gov-009"></a>
 
-`(GOV-009)` **Handling draft PRs.** Upstream explains and closes PRs opened, reopened or converted as drafts. Drafts already open when the rule starts receive individual notice. Maintainers may close them only if they remain drafts at least 72 hours after notice.
+`(GOV-009)` **Handling draft PRs.** Upstream does not accept PRs opened or reopened as drafts. A PR already submitted for formal review may temporarily return to Draft for revisions. Formal review pauses and resumes on the same PR when it returns to Ready, preserving the discussion. If it remains a draft beyond the limit, maintainers or automation may explain and close it. Drafts open before activation receive individual notice and a transition period. The [lifecycle specification](https://github.com/agentic-os-org/ANOLISA/blob/main/specs/issue-claim-and-pr-lifecycle.md) defines the time limits, reminders and transition procedure.
 
 <a id="gov-010"></a>
 

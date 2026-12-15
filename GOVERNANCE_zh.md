@@ -65,7 +65,7 @@
 
 <a id="gov-009"></a>
 
-`(GOV-009)` **处理草稿。** 新建、重开或转回草稿的 PR 会收到说明并关闭。规则启用时已有的草稿须逐单通知，通知满 72 小时后，维护者才可关闭仍为草稿的 PR。
+`(GOV-009)` **处理草稿。** 上游不接受以 Draft 状态新建或重开的 PR。已进入正式评审的 PR 可限时转回 Draft 调整，期间暂停正式评审。恢复 Ready 后在原 PR 继续评审，保留已有讨论。调整超期仍为 Draft 的，说明原因后可关闭。规则启用前已有的草稿须逐单通知并留出过渡期。调整期限、提醒和过渡办法见[生命周期规范](https://github.com/agentic-os-org/ANOLISA/blob/main/specs/issue-claim-and-pr-lifecycle.md)。
 
 <a id="gov-010"></a>
 
