@@ -20,8 +20,17 @@ from collections.abc import Mapping
 
 from swe_runner.agents.input_manifest import CollectedInputManifest
 from swe_runner.agents.lifecycle import PreparedAgentRun
-from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts
+from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts, resolve_optional_path
 from swe_runner.run.io.manifest_records import directory_tree_record, file_record, redacted_json_file
+
+
+def _normalize_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped or "\x00" in stripped:
+        return None
+    return stripped
 
 
 def collect_openclaw_input_manifest(
@@ -30,22 +39,25 @@ def collect_openclaw_input_manifest(
 ) -> CollectedInputManifest:
     """Collect OpenClaw-specific files and sections for the input manifest."""
     artifacts = OpenClawArtifacts.from_metadata(metadata)
+    openclaw_profile = _normalize_text(artifacts.openclaw_profile)
+    openclaw_injection_mode = _normalize_text(artifacts.openclaw_injection_mode)
+    openclaw_profile_dir = resolve_optional_path(artifacts.openclaw_profile_dir)
+    openclaw_config_path = resolve_optional_path(artifacts.openclaw_config_path)
+    openclaw_workspace_root = resolve_optional_path(artifacts.openclaw_workspace_root)
+    openclaw_agents_path = resolve_optional_path(artifacts.openclaw_agents_path)
+
     has_openclaw_metadata = any(
         (
-            artifacts.openclaw_profile,
-            artifacts.openclaw_profile_dir,
-            artifacts.openclaw_config_path,
-            artifacts.openclaw_workspace_root,
-            artifacts.openclaw_injection_mode,
-            artifacts.openclaw_agents_path,
+            openclaw_profile,
+            openclaw_profile_dir,
+            openclaw_config_path,
+            openclaw_workspace_root,
+            openclaw_injection_mode,
+            openclaw_agents_path,
         )
     )
     if prepared.settings.agent.name != "openclaw" and not has_openclaw_metadata:
         return CollectedInputManifest()
-
-    openclaw_config_path = artifacts.openclaw_config_path
-    openclaw_profile_dir = artifacts.openclaw_profile_dir
-    openclaw_agents_path = artifacts.openclaw_agents_path
 
     return CollectedInputManifest(
         files={
@@ -55,10 +67,11 @@ def collect_openclaw_input_manifest(
         },
         sections={
             "openclaw": {
-                "profile": artifacts.openclaw_profile,
-                "profile_dir": openclaw_profile_dir,
-                "config_path": openclaw_config_path,
-                "injection_mode": artifacts.openclaw_injection_mode,
+                "profile": openclaw_profile,
+                "profile_dir": str(openclaw_profile_dir) if openclaw_profile_dir is not None else None,
+                "config_path": str(openclaw_config_path) if openclaw_config_path is not None else None,
+                "workspace_root": str(openclaw_workspace_root) if openclaw_workspace_root is not None else None,
+                "injection_mode": openclaw_injection_mode,
                 "config_redacted": redacted_json_file(openclaw_config_path),
             }
         },
