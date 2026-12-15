@@ -48,6 +48,35 @@ const EXIT_PROTOCOL_MISMATCH: i32 = 65;
 const EXIT_TURN_FAILURE: i32 = 1;
 const EXIT_PARENT_LOST: i32 = 75;
 
+async fn fire_session_start_hooks<W: io::Write>(engine: &mut CoshCore, writer: &mut W) {
+    let cwd_str = engine.cwd().to_string_lossy().to_string();
+    let result = engine
+        .hook_system
+        .fire_session_start(&engine.session_id, &cwd_str)
+        .await;
+    engine
+        .audit
+        .record_session_hook_decision("session_start", "observed");
+    for notification in &result.notifications {
+        engine.emit(
+            writer,
+            &OutputMessage::hook_notification(
+                &notification.hook_name,
+                &notification.message,
+                None,
+                notification.decision.as_deref(),
+            ),
+        );
+    }
+    if let Some(context) = &result.additional_context {
+        engine
+            .messages
+            .push(crate::provider::Message::system(&format!(
+                "[Hook context] {context}"
+            )));
+    }
+}
+
 pub async fn run(
     args: &CliArgs,
     mut config: CoreConfig,
@@ -126,14 +155,17 @@ pub async fn run(
             Arc::new(tools),
         )
     } else {
-        let generation_id =
-            crate::extension::state::publish_next_generation(None).unwrap_or_else(|error| {
-                tracing::error!(code = %error.code(), "failed to persist extension generation: {error}");
-                1
-            });
         let Some(manager) = ext_manager.as_mut() else {
             unreachable!("legacy profile always constructs its extension manager");
         };
+        let generation_id = (|| -> Result<u64, crate::extension::state::ExtensionStateError> {
+            let lock = manager.lock_store()?;
+            crate::extension::state::publish_next_generation(None, &lock)
+        })()
+        .unwrap_or_else(|error| {
+            tracing::error!(code = %error.code(), "failed to persist extension generation: {error}");
+            1
+        });
         RuntimeSnapshotBuilder::new(manager, &config, project_root.clone(), generation_id)
             .with_shell_evidence(args.enable_shell_evidence_tool)
             .with_skill_loading(!args.bare)
@@ -233,6 +265,9 @@ pub async fn run(
                     false,
                 ),
             );
+        }
+        if !args.execution_profile.is_brokered() && !args.cosh_shell_transport {
+            fire_session_start_hooks(&mut engine, &mut writer).await;
         }
         let start = std::time::Instant::now();
         let turn_result = engine
@@ -665,33 +700,7 @@ where
                 if !protocol.profile.is_brokered()
                     && (fire_session_start || !args.cosh_shell_transport)
                 {
-                    // ─── Hook: SessionStart ───
-                    let cwd_str = engine.cwd().to_string_lossy().to_string();
-                    let ss_result = engine
-                        .hook_system
-                        .fire_session_start(&engine.session_id, &cwd_str)
-                        .await;
-                    engine
-                        .audit
-                        .record_session_hook_decision("session_start", "observed");
-                    for n in &ss_result.notifications {
-                        engine.emit(
-                            writer,
-                            &OutputMessage::hook_notification(
-                                &n.hook_name,
-                                &n.message,
-                                None,
-                                n.decision.as_deref(),
-                            ),
-                        );
-                    }
-                    if let Some(ref ctx) = ss_result.additional_context {
-                        engine
-                            .messages
-                            .push(crate::provider::Message::system(&format!(
-                                "[Hook context] {ctx}"
-                            )));
-                    }
+                    fire_session_start_hooks(engine, writer).await;
                 }
 
                 // A resumed session may already exceed the soft threshold;
