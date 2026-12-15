@@ -690,3 +690,22 @@ def test_model_input_source_preserves_detection_and_masks_evidence() -> None:
     assert "api_key" in _types(result)
     assert secret not in str(result)
     assert "redacted_text" not in result
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "accessKeySecret",
+        "access_key_secret",
+        "ACCESS_KEY_SECRET",
+        "access-key-secret",
+    ],
+)
+def test_short_access_key_secret_spellings_share_the_length_exemption(field):
+    result = _scan(f"{field}=short123")
+    assert result["verdict"] == "deny"
+    assert _types(result) == {"aliyun_access_key_secret"}
+
+    plain_short = _scan("password=short123")
+    assert plain_short["verdict"] == "pass"
+    assert plain_short["findings"] == []
