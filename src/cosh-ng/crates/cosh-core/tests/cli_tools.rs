@@ -99,15 +99,17 @@ fn unknown_tools_fail_before_authentication() {
 }
 
 #[test]
-fn empty_tools_remain_valid() {
-    let output = run_with_tools("");
+fn empty_tool_selections_remain_valid() {
+    for selection in ["", "empty"] {
+        let output = run_with_tools(selection);
 
-    assert!(
-        output.status.success(),
-        "status={:?}\nstderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
+        assert!(
+            output.status.success(),
+            "selection={selection:?} status={:?}\nstderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]
