@@ -716,9 +716,13 @@ skillfs classify /path/to/skills --dry-run
 to a secondary view.
 
 To choose which skills to keep in the default view, use the `skillfs-mount`
-skill's `skill_usage_from_session_logs.py` report on OpenClaw logs. It counts
-references such as `skills/triage/SKILL.md`, not ordinary project files such
-as `docs/soft-skills/communication/README.md`.
+skill's `skill_usage_from_session_logs.py` report on OpenClaw logs. The script
+in this source tree counts both shell references such as
+`cat skills/triage/SKILL.md` and native `read` requests for
+`skills/<name>/SKILL.md`. It uses `path`, or `file_path` if `path` is absent.
+Reading `docs/soft-skills/communication/SKILL.md` adds no calls. Counts
+estimate usage from requests, even if a read later fails. The script shipped
+with v0.6.1 only checks shell commands.
 
 For copilot-shell chat logs, `skill_usage_from_chat_logs.py` ranks skills by
 decreasing call count, then by ascending name before applying `--top N`

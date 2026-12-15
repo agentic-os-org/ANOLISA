@@ -78,6 +78,63 @@ class SessionLogsTestCase(unittest.TestCase):
         )
 
 
+class TestNativeSkillReads(SessionLogsTestCase):
+    @staticmethod
+    def event(*calls):
+        content = [
+            {"type": "toolCall", "name": name, "arguments": args}
+            for name, args in calls
+        ]
+        message = {"role": "assistant", "content": content}
+        return json.dumps({"timestamp": TS, "message": message})
+
+    def test_read_and_shell_requests_share_the_same_totals(self):
+        self.write_log([
+            self.event(
+                ("read", {"path": "/work space/skills/web-search/SKILL.md"}),
+                ("read", {"path": "skills/笔记 1/SKILL.md"}),
+            ),
+            tool_call("cat skills/web-search/SKILL.md"),
+        ])
+        output = self.logs_dir / "usage.json"
+        proc = self.run_cli("--mode", "all", "--output", str(output))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Total skill calls: 3", proc.stdout)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        expected = {"web-search": 2, "笔记 1": 1}
+        self.assertEqual(report["by_agent"], {"agent-1": expected})
+        self.assertEqual(report["by_date"], {"2026-01-01": expected})
+        session, = report["by_session"]
+        self.assertEqual(session["skills"], expected)
+        self.assertEqual(session["dates"], report["by_date"])
+        self.assertEqual(session["calls"], 3)
+
+    def test_only_read_requests_for_skill_entries_count(self):
+        path = "skills/web/SKILL.md"
+        invalid = [
+            None, 5, {}, [], "", "docs/soft-skills/web/SKILL.md", "docs/SKILL.md",
+            "skills/web/README.md", "skills/web/docs/SKILL.md", "skills//SKILL.md",
+            "skills/../SKILL.md", "skills/./SKILL.md", "skills/*/SKILL.md",
+            "skills/web/SKILL.md.bak", "skills/w\0eb/SKILL.md",
+        ]
+        self.write_log([
+            self.event(*[("read", {"path": value}) for value in invalid]),
+            self.event(
+                ("write", {"path": path}), ("edit", {"path": path}),
+                ("read", {"command": "cat skills/other/SKILL.md"}),
+            ),
+            self.event(
+                ("read", {"file_path": path}),
+                ("read", {"path": path, "file_path": "skills/other/SKILL.md"}),
+            ),
+        ])
+        output = self.logs_dir / "usage.json"
+        proc = self.run_cli("--mode", "all", "--output", str(output))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["by_agent"], {"agent-1": {"web": 2}})
+
+
 class TestSessionLogDiscovery(SessionLogsTestCase):
     def test_non_regular_entries_are_skipped(self):
         self.write_log([tool_call("cat /skills/web/SKILL.md")])

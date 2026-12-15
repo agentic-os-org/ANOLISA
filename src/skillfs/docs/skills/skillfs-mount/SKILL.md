@@ -40,8 +40,10 @@ python3 <skill_dir>/scripts/skill_usage_from_chat_logs.py
 copilot-shell 报告按调用次数从高到低排列，次数相同时按名称升序排列，再截取
 `--top N`（默认 50）项。`--all-tools` 增加的工具列表也单独按此规则展示。
 
-OpenClaw 报告按命令中的技能路径估算使用次数：`cat skills/triage/SKILL.md` 计入
-`triage`，读取 `docs/soft-skills/communication/README.md` 不计入技能调用。
+OpenClaw 报告按请求估算使用次数。`cat skills/triage/SKILL.md` 和用原生 `read`
+读取 `skills/triage/SKILL.md` 各计入 `triage` 一次，即使读取最终失败也会计数。
+原生 `read` 使用 `path`，缺少该字段时使用 `file_path`。
+读取 `docs/soft-skills/communication/SKILL.md` 不计入技能调用。
 
 输出示例：
 ```
