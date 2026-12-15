@@ -1,5 +1,6 @@
 //! Native callbacks and observation selectors for one admitted event.
 
+use super::{RouteError, SkillCheck};
 use crate::admission::{matches_tool_selectors, AdmittedStep, StepExecution};
 use serde_json::{json, Value};
 
@@ -75,4 +76,24 @@ pub fn matches_skill_tool(step: &AdmittedStep, source_id: &str, tool_name: &str)
             Some(tool_name),
             Some(tool_name),
         )
+}
+
+pub(super) fn eval_skill_check(
+    step: &AdmittedStep,
+    rule: SkillCheck<'_>,
+) -> Result<bool, RouteError> {
+    let checks_skill_op = matches!(
+        &step.execution,
+        StepExecution::Provider { operation, .. } if operation == "check_skill"
+    );
+    match rule {
+        SkillCheck::None => Ok(false),
+        SkillCheck::Tool {
+            source_id,
+            tool_name,
+        } => Ok(matches_skill_tool(step, source_id, tool_name)),
+        SkillCheck::InputSubmit => Ok(step.event == "input.submit" && checks_skill_op),
+        SkillCheck::Unsupported if checks_skill_op => Err(RouteError::UnsupportedSkillCheck),
+        SkillCheck::Unsupported => Ok(false),
+    }
 }

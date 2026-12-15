@@ -1,0 +1,18 @@
+{
+  "apiVersion": "aw-provider-capabilities/v1alpha1",
+  "version": "0.1.0",
+  "capabilities": {
+    "auto_snapshot": {
+      "modes": ["best_effort"],
+      "tool_class": "all",
+      "bindings": [
+        {
+          "id": "checkpoint",
+          "event": "input.submit",
+          "operation": "checkpoint",
+          "effects": ["observe"]
+        }
+      ]
+    }
+  }
+}

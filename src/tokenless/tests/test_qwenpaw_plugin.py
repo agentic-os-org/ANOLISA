@@ -941,6 +941,237 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agent.state.middle_context[plugin.STATE_KEY]["visible_markers"], ["m1"])
         self.assertEqual(len(result["tools"]), 1)
 
+    def test_register_refuses_a_wheel_missing_post_tool_exit_code(self) -> None:
+        @dataclass(frozen=True)
+        class _PreExitCodePostToolRequest:
+            result_kind: object
+            tool_name: str
+            content: str
+            status: object
+            content_origin: object
+            output_optimization: object
+            capabilities: object
+            attribution: object
+            command: str | None = None
+
+        api = _FakeApi()
+        with mock.patch.object(core, "PostToolRequest", _PreExitCodePostToolRequest):
+            with self.assertLogs(plugin.logger, level="ERROR") as logs:
+                plugin.plugin.register(api)
+        self.assertIn("lacks PostToolRequest.exit_code", logs.output[0])
+        self.assertEqual(api.middlewares, [])
+        self.assertEqual(api.tools, [])
+
+    async def test_shell_nonzero_exit_envelope_routes_as_error_with_exit_code_and_recovery(
+        self,
+    ) -> None:
+        seen = []
+
+        async def pre_tool(request):
+            return core.PreToolResponse(
+                arguments=request.arguments,
+                action=core.PreToolAction.PASSTHROUGH,
+                output_optimization=core.OutputOptimization.NONE,
+            )
+
+        async def post_tool(request):
+            seen.append(request)
+            if request.exit_code == 127:
+                return _post_response(
+                    request.content, additional_context="ENV_DEPENDENCY_MISSING"
+                )
+            return _post_response("E1-summary")
+
+        self.sdk.pre_tool = pre_tool
+        self.sdk.post_tool = post_tool
+
+        raw_fail = (
+            "Command failed with exit code 1.\n"
+            "[stdout]\n" + ("build line\n" * 20) + "[stderr]\nerror: failed"
+        )
+        call = _Call(
+            id="call-fail-1",
+            name="execute_shell_command",
+            input='{"command": "make"}',
+        )
+
+        async def fail_handler(**_kwargs):
+            yield _ToolResponse(content=[_TextBlock(text=raw_fail)])
+
+        items = await _collect(
+            self.middleware.on_acting(self.agent, {"tool_call": call}, fail_handler)
+        )
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].status, core.ToolResultStatus.ERROR)
+        self.assertEqual(seen[0].exit_code, 1)
+        self.assertEqual(
+            seen[0].capabilities.recovery,
+            core.RecoveryMethod.tool("tokenless_retrieve"),
+        )
+        self.assertFalse(seen[0].content.startswith("Command failed with exit code"))
+        self.assertEqual(
+            items[0].content,
+            [_TextBlock(text="Command failed with exit code 1.\nE1-summary")],
+        )
+
+        seen.clear()
+        raw_127 = "Command failed with exit code 127.\n[stderr]\nsh: rg: not found"
+        call_127 = _Call(
+            id="call-fail-127",
+            name="execute_shell_command",
+            input='{"command": "rg foo"}',
+        )
+
+        async def handler_127(**_kwargs):
+            yield _ToolResponse(content=[_TextBlock(text=raw_127)])
+
+        items_127 = await _collect(
+            self.middleware.on_acting(self.agent, {"tool_call": call_127}, handler_127)
+        )
+        self.assertEqual(seen[0].status, core.ToolResultStatus.ERROR)
+        self.assertEqual(seen[0].exit_code, 127)
+        self.assertEqual(
+            items_127[0].content,
+            [
+                _TextBlock(text=raw_127),
+                _TextBlock(text="ENV_DEPENDENCY_MISSING"),
+            ],
+        )
+
+    async def test_shell_exit_zero_framing_unwraps_primary_stream_and_reattaches_stderr(
+        self,
+    ) -> None:
+        seen = []
+
+        async def pre_tool(request):
+            return core.PreToolResponse(
+                arguments=request.arguments,
+                action=core.PreToolAction.PASSTHROUGH,
+                output_optimization=core.OutputOptimization.NONE,
+            )
+
+        async def post_tool(request):
+            seen.append(request)
+            return _post_response("COMPACT")
+
+        self.sdk.pre_tool = pre_tool
+        self.sdk.post_tool = post_tool
+
+        dual_text = '{"rows": [' + ("1, " * 40) + "1]}\n[stderr]\nbenign warning"
+        call = _Call(
+            id="call-dual",
+            name="execute_shell_command",
+            input='{"command": "query"}',
+        )
+
+        async def dual_handler(**_kwargs):
+            yield _ToolResponse(content=[_TextBlock(text=dual_text)])
+
+        dual_items = await _collect(
+            self.middleware.on_acting(self.agent, {"tool_call": call}, dual_handler)
+        )
+        self.assertEqual(seen[0].status, core.ToolResultStatus.SUCCESS)
+        self.assertIsNone(seen[0].exit_code)
+        self.assertNotIn("[stderr]", seen[0].content)
+        self.assertEqual(
+            dual_items[0].content,
+            [_TextBlock(text="COMPACT\n[stderr]\nbenign warning")],
+        )
+
+        seen.clear()
+        stderr_only = (
+            "Command executed successfully (no output).\n[stderr]\n"
+            + ("progress line\n" * 20)
+        )
+
+        async def stderr_handler(**_kwargs):
+            yield _ToolResponse(content=[_TextBlock(text=stderr_only)])
+
+        stderr_items = await _collect(
+            self.middleware.on_acting(self.agent, {"tool_call": call}, stderr_handler)
+        )
+        self.assertEqual(seen[0].content, "progress line\n" * 20)
+        self.assertEqual(
+            stderr_items[0].content,
+            [
+                _TextBlock(
+                    text="Command executed successfully (no output).\n[stderr]\nCOMPACT"
+                )
+            ],
+        )
+
+        # Empty or non-shrinking framed replacements keep original text intact.
+        for bad_out in ("   ", "X" * len(dual_text)):
+            self.sdk.post_tool = lambda _req, out=bad_out: _async_return(
+                _post_response(out)
+            )
+            kept = await _collect(
+                self.middleware.on_acting(
+                    self.agent, {"tool_call": call}, dual_handler
+                )
+            )
+            self.assertEqual(kept[0].content, [_TextBlock(text=dual_text)])
+
+    async def test_non_shell_tools_do_not_parse_shell_framing(self) -> None:
+        seen = []
+
+        async def post_tool(request):
+            seen.append(request)
+            return _post_response(request.content)
+
+        self.sdk.post_tool = post_tool
+        framed = "Command failed with exit code 2.\n[stderr]\nnot a shell tool"
+        call = _Call(id="call-web", name="web_fetch", input="{}")
+
+        async def handler(**_kwargs):
+            yield _ToolResponse(content=[_TextBlock(text=framed)])
+
+        await _collect(
+            self.middleware.on_acting(self.agent, {"tool_call": call}, handler)
+        )
+        self.assertEqual(seen[0].status, core.ToolResultStatus.SUCCESS)
+        self.assertIsNone(seen[0].exit_code)
+        self.assertEqual(seen[0].content, framed)
+
+    async def test_shell_text_with_failure_prefix_without_stream_section_stays_success(
+        self,
+    ) -> None:
+        seen = []
+
+        async def pre_tool(request):
+            return core.PreToolResponse(
+                arguments=request.arguments,
+                action=core.PreToolAction.PASSTHROUGH,
+                output_optimization=core.OutputOptimization.NONE,
+            )
+
+        async def post_tool(request):
+            seen.append(request)
+            return _post_response(request.content)
+
+        self.sdk.pre_tool = pre_tool
+        self.sdk.post_tool = post_tool
+        plain_output = "Command failed with exit code 1.\nordinary stdout line"
+        call = _Call(
+            id="call-echo-prefix",
+            name="execute_shell_command",
+            input='{"command": "echo ..."}',
+        )
+
+        async def handler(**_kwargs):
+            yield _ToolResponse(content=[_TextBlock(text=plain_output)])
+
+        await _collect(
+            self.middleware.on_acting(self.agent, {"tool_call": call}, handler)
+        )
+        self.assertEqual(seen[0].status, core.ToolResultStatus.SUCCESS)
+        self.assertIsNone(seen[0].exit_code)
+        self.assertEqual(seen[0].content, plain_output)
+
+
+async def _async_return(value):
+    return value
+
 
 if __name__ == "__main__":
     unittest.main()

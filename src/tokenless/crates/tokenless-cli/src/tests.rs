@@ -1435,10 +1435,6 @@ fn run_command_stats_status_reads_config_file_retention() {
     assert_eq!(config.stats_retention_days(), Some(45));
     assert_eq!(config.stats_text_retention_days(), Some(1));
     assert_eq!(TokenlessConfig::file_retention_keys_present(), (true, true));
-    assert_eq!(retention_source(None, false), "default");
-    assert_eq!(retention_source(None, true), "config file");
-    assert_eq!(retention_source(Some(None), false), "env override");
-    assert_eq!(retention_source(Some(Some(10)), true), "env override");
     assert_eq!(
         format_retention_days(config.stats_retention_days()),
         "45 days"
@@ -1447,6 +1443,32 @@ fn run_command_stats_status_reads_config_file_retention() {
         format_retention_days(config.stats_text_retention_days()),
         "1 day"
     );
+    assert!(run_command(Commands::Stats(StatsCommands::Status)).is_ok());
+}
+
+#[test]
+fn stats_status_uses_valid_boolean_config_fields_after_blank_overrides() {
+    let _cfg = PersistConfigGuard::with_file_and_env(
+        r#"{"stats_enabled":"false","sls_enabled":false}"#,
+        " \t ",
+        "\n",
+        "",
+    );
+    let keys = TokenlessConfig::file_status_keys_present();
+    let stats_env = env_bool_override("TOKENLESS_STATS_ENABLED");
+    let sls_env = env_bool_override("TOKENLESS_SLS_ENABLED");
+    let config = TokenlessConfig::load();
+    assert!(config.is_stats_enabled());
+    assert!(!config.is_sls_enabled());
+    assert_eq!(
+        config_source(stats_env.is_some(), keys.has_stats_enabled),
+        "default"
+    );
+    assert_eq!(
+        config_source(sls_env.is_some(), keys.has_sls_enabled),
+        "config file"
+    );
+    assert_eq!(config_source(true, true), "env override");
     assert!(run_command(Commands::Stats(StatsCommands::Status)).is_ok());
 }
 

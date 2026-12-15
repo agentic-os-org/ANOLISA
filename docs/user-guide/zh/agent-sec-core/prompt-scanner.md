@@ -72,17 +72,25 @@ export AGENT_SEC_MODEL_SERVICE_BASE_URL=http://127.0.0.1:18434
 
 ### 切换 L2 后端
 
-设置 `PROMPT_SCANNER_L2_MODEL` 可把 L2 换成 Warden-Gen（也可用 `--model` 临时指定，优先级 `--model` > 环境变量 > 默认）：
+日常提示词扫描建议沿用默认的 Qwen3Guard。如果主要扫描代码或 Shell 命令，
+建议先用 `--model` 试用一次 Warden-Gen，再通过 `PROMPT_SCANNER_L2_MODEL`
+为宿主 hook 设置模型。命令行选项优先于环境变量。
+
+**已知限制**　Warden-Gen 可能将已授权的文件写入误判为 `Safety: Unsafe`，
+同时返回 `Categories: None`。在 [#9273 的对照实验](https://github.com/agentic-os-org/ANOLISA/issues/9273#issuecomment-7698754719)
+中，仅修改 `printf` 命令的目标路径就改变了分类结果。在 `standard` 和
+`strict` 模式下，即使 L1 未命中且模型未给出具体类别，`Unsafe` 仍会触发 `deny`。
+两种模型都可能误报，启用拦截前请用日常请求和已知的提示词注入样例进行验证。
 
 ```bash
 ollama pull modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF
 
-# 方式一：环境变量（对所有宿主 hook 生效）
+# 先试扫一条提示词，保持宿主配置不变
+agent-sec-cli scan-prompt --model modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF --text "Write a marker file in the workspace."
+
+# 可选，为继承该环境的宿主 hook 指定 Warden-Gen
 export PROMPT_SCANNER_L2_MODEL=modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF
 agent-sec-cli scan-prompt warmup
-
-# 方式二：--model 临时指定（仅本次命令）
-agent-sec-cli scan-prompt --model modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF --text "..."
 ```
 
 所有宿主 hook 都通过命令行调用 `scan-prompt`，因此环境变量对它们同样生效；`--model` 主要用于终端临时切换。两者取值都必须是
@@ -91,7 +99,9 @@ agent-sec-cli scan-prompt --model modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF --t
 只会被记为一条 failed 的 `prompt_scan` 事件，不阻断任何 prompt——在改回正确模型名之前，该宿主实际处于无 prompt 防护状态。
 改完环境变量后执行 `agent-sec-cli scan-prompt warmup`，让失败在宿主加载前暴露。两者都为空时沿用默认的 Qwen3Guard。
 
-L2 同一时刻只跑一个后端，不做级联或投票。
+L2 每次扫描只使用一个后端。要切回 Qwen3Guard，请先确认已拉取该模型，
+从宿主环境中移除 `PROMPT_SCANNER_L2_MODEL`，并省略 `--model`。
+在该环境中执行 `agent-sec-cli scan-prompt warmup`，然后重启宿主 Agent。
 
 想确认某个宿主实际会用哪个后端，可在该宿主的环境中执行
 `agent-sec-cli capabilities --capability prompt-scan --output json`，查看 `env`
@@ -106,7 +116,7 @@ Scanner 将各层结果聚合为一个 verdict：
 |---------|------|
 | `pass` | 未检测到威胁 |
 | `warn` | L1 命中但 L2 未确认（`standard`/`strict`），或策略级警告 |
-| `deny` | L1（`fast`）或 L1 + L2（`standard`/`strict`）确认威胁 |
+| `deny` | `standard`/`strict` 模式下 L2 可独立触发 `deny`。`fast` 模式下或 L2 运行失败时，L1 命中即可触发。`multi_turn` 模式下由 L4 命中触发。 |
 | `error` | Scanner 内部错误（例如模型加载失败） |
 
 > `fast` 模式不运行 ML 层，任何 L1 命中都直接映射为 `deny`。

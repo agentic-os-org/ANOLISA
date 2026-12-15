@@ -150,12 +150,14 @@ cat ~/.config/cosh/config.toml | grep -A5 hooks
 # Reinstall the plugin
 ws-ckpt plugin install --runtime openclaw
 
-# Verify plugin registration
-anolisa status ws-ckpt
-
-# Check OpenClaw plugin directory
-ls ~/.config/openclaw/plugins/
+# Verify registration as the Agent user with the same profile and state directory
+openclaw plugins list --json
 ```
+
+Check for `ws-ckpt` in the list. The default plugin directory is
+`~/.openclaw/extensions/ws-ckpt`; with a custom `OPENCLAW_STATE_DIR`, use its
+`extensions/ws-ckpt` directory. Component installation does not confirm host
+plugin registration. See [Plugin Installation](../ws-ckpt/framework-integration.md#plugin-installation).
 
 ---
 
@@ -180,7 +182,7 @@ sudoedit /etc/ws-ckpt/config.toml
 If a fresh installation points `btrfs_mount` at an invalid mount, remove that
 setting, set `[backend]`'s `type` to `"auto"`, and restart with
 `sudo systemctl restart ws-ckpt`. For an existing installation, check
-[storage backend selection](../ws-ckpt/index.md#storage-backend-selection)
+[storage backend selection](../ws-ckpt/configuration.md#storage-backend-selection)
 before changing storage so you do not lose access to existing snapshots.
 
 ---
@@ -189,11 +191,18 @@ before changing storage so you do not lose access to existing snapshots.
 
 **Cause**: ws-ckpt workspace is set to the Agent's CWD or a parent directory.
 
-**Solution**: Change the workspace path to a dedicated project directory:
+**Solution**: Start the Agent outside the original target directory and set the
+plugin's default workspace to a dedicated project directory. In OpenClaw, ask
+the Agent to update `workspace` with the `ws-ckpt-config` tool, for example:
+“Set the default workspace to `/home/user/projects/my-project`.” For Hermes:
 
 ```bash
-ws-ckpt config set workspace.path /home/user/projects/my-project
+hermes config set plugins.ws-ckpt.workspace /home/user/projects/my-project
 ```
+
+`ws-ckpt config` configures daemon settings and workspace retention; it does not
+provide `config set workspace.path`. Confirm the workspace is ready afterward;
+see [Plugin Configuration](../ws-ckpt/framework-integration.md#plugin-configuration).
 
 ---
 
@@ -210,7 +219,7 @@ same path.
 
 ```bash
 # Confirm whether it is a mount point
-findmnt /path/to/workspace
+findmnt --mountpoint /path/to/workspace
 
 # In-place SkillFS mount
 skillfs stop /path/to/workspace

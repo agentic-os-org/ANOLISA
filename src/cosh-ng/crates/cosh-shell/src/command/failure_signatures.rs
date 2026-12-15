@@ -20,14 +20,14 @@ impl BoundedOutput {
             if head.len() < CLASSIFIER_SIDE_LINES && head_bytes < CLASSIFIER_SIDE_BYTES {
                 let available = CLASSIFIER_SIDE_BYTES - head_bytes;
                 if available > 1 {
-                    let text = prefix_bytes(line, available - 1).to_string();
-                    head_bytes += text.len() + 1;
-                    head.push((index, normalize_output(&text)));
+                    let normalized = normalize_output(prefix_bytes(line, available - 1));
+                    head_bytes += normalized.len() + 1;
+                    head.push((index, normalized));
                 }
             }
 
-            let text = suffix_bytes(line, CLASSIFIER_SIDE_BYTES - 1).to_string();
-            let line_bytes = text.len() + 1;
+            let normalized = normalize_output(suffix_bytes(line, CLASSIFIER_SIDE_BYTES - 1));
+            let line_bytes = normalized.len() + 1;
             while tail.len() >= CLASSIFIER_SIDE_LINES
                 || tail_bytes + line_bytes > CLASSIFIER_SIDE_BYTES
             {
@@ -37,7 +37,7 @@ impl BoundedOutput {
                 tail_bytes -= removed.len() + 1;
             }
             tail_bytes += line_bytes;
-            tail.push_back((index, normalize_output(&text)));
+            tail.push_back((index, normalized));
         }
 
         let tail_start = tail.front().map(|(index, _)| *index).unwrap_or(usize::MAX);

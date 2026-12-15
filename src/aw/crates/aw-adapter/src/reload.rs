@@ -119,6 +119,11 @@ pub fn supported(capabilities: &AdapterCapabilities) -> Result<()> {
     }
 }
 
+/// Only the application SDK can use scopes alone to fence policy updates.
+pub fn scope_reload_supported(adapter: &str) -> bool {
+    adapter == crate::adapter::catalog::SDK.name
+}
+
 /// Check the ordinary resident adapters and standard Source profiles with immutable task snapshots.
 pub fn resident_supported(capabilities: &AdapterCapabilities) -> Result<()> {
     crate::adapters::sdk_tools::resident_supported(capabilities)

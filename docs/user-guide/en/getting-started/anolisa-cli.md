@@ -60,6 +60,13 @@ An installation in the other scope does not make the selected scope
 "already installed." Reinstalling or changing an existing record is handled
 by lifecycle planning rather than silently overwriting it.
 
+For raw installs, `--version <version>` requires an exact published version.
+An unavailable pin fails with `INVALID_ARGUMENT` (exit 2), listing installable
+versions for the requested target when available. The list is highest-first:
+SemVer order when all matching versions are valid SemVer, otherwise
+lexicographic order for the whole list. `--json` retains the standard error
+envelope.
+
 RPM installs support Yum 3 and DNF 4. ANOLISA prefers yum and uses dnf when
 yum is absent. Use `sudo` to check dependencies and conflicts before installing:
 
@@ -154,12 +161,25 @@ In a user view with records in both scopes, the user record is active and the
 system record remains visible as shadowed state. A system-mode view reads only
 the system root; it does not enumerate other users' state.
 
+If the selected scope's installed state cannot be read, the command reports an
+error. An unreadable visible system state in a user view produces a warning;
+the visible results may be incomplete. A missing state file is treated as empty.
+
 Untracked RPM observations use the same package resolver as installation.
 An index mapping takes precedence over historical package aliases and
 capabilities: an old cosh-ng RPM providing `anolisa-component(cosh)` is shown
 under cosh-ng. `action=install`
 identifies a lifecycle action; it is not a native dependency check. Use the
 RPM install dry-run to check whether the packages can coexist.
+
+### env
+
+`anolisa env` reports detected host facts. On Linux and macOS, each external
+`uname` and Linux `ldd` probe has a three-second timeout and a 64 KiB limit
+per output stream.
+If a probe times out or exceeds the limit, the kernel is reported as unknown
+or the existing Linux libc fallback is used. Commands may perform more than
+one detection, so their total duration can exceed one probe timeout.
 
 ### doctor
 
@@ -385,6 +405,12 @@ anolisa bug
 
 `--level` is an alias for `--severity`.
 
+A missing central log produces an empty result. `anolisa logs` reports log-access
+errors; `--limit 0` returns no records without reading the file. `anolisa bug`
+reports an error when its own scope's log cannot be read. For a component in
+another scope, it marks the recent logs unavailable and continues the report.
+Log reads preserve the source file and its permissions.
+
 `--since` accepts an inclusive RFC3339 lower bound. Time-zone offsets and
 fractional seconds are compared as instants: `2026-10-01T08:30:00+08:00` and
 `2026-10-01T00:30:00Z` select the same time window. `--limit` keeps the most recent
@@ -393,6 +419,13 @@ matching entries in append order.
 An invalid `--since` value returns `INVALID_ARGUMENT`. Records whose `started_at`
 cannot be parsed as RFC3339 do not match a time filter; omit `--since` to inspect
 them. Malformed JSON remains a query error. These queries do not modify the log.
+
+`anolisa bug --limit N` selects the most recent warn/error records by RFC3339
+timestamp and lists the selected window oldest first. Fractional seconds and
+time-zone offsets compare as instants; equal instants keep their file order.
+Records with invalid timestamps remain available but sort before valid ones,
+so they do not displace dated records from a small report. The source log is
+unchanged.
 
 With `--component cosh-ng`, `anolisa bug` also asks the installed
 `cosh-shell` binary to export its sanitized diagnostic bundle to a fresh
@@ -411,6 +444,15 @@ produced, the report says so explicitly and prints the manual
 ---
 
 ## Recovery Behavior
+
+The first write of legacy installed state (schema 4 or earlier) preserves its
+original bytes in an `installed.toml.v4.bak` sibling before migration. ANOLISA
+finishes and syncs this backup before publishing its name. A failed backup
+write leaves the legacy state available for retry. ANOLISA keeps an existing
+regular backup file, including one created by an earlier version. If a
+directory, symbolic link or other non-regular entry occupies the backup path,
+migration stops without changing the legacy state. Move the conflicting entry
+aside and retry.
 
 Install, uninstall, update, adopt, and repair write recovery intent in the
 selected state root before their lifecycle side effects. Native package
@@ -446,6 +488,9 @@ inspection.
 | `--no-color` | Disable colored output |
 | `--version` | Show the CLI version |
 | `--help` | Show command help |
+
+For `anolisa env`, `--quiet` suppresses human output. When combined with
+`--json`, the command still emits its JSON envelope.
 
 ---
 

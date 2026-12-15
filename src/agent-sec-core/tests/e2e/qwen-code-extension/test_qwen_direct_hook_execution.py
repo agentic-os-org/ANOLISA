@@ -404,7 +404,8 @@ def test_qwen_pii_hook_sources_and_security_events(tmp_path) -> None:
     assert secret not in observability_text
 
     events = [json.loads(line) for line in event_text.splitlines()]
-    assert len(events) == 8
+    # The shared prompt is scanned once by the observability hook.
+    assert len(events) == 7
     assert all(
         event["event_type"] == "pii_scan"
         and event["category"] == "pii_scan"
@@ -418,7 +419,6 @@ def test_qwen_pii_hook_sources_and_security_events(tmp_path) -> None:
         "tool_output",
         "model_output",
         "model_output",
-        "observability",
         "observability",
     ]
     assert [event.get("tool_call_id") for event in events[:6]] == [

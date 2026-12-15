@@ -2,61 +2,67 @@
 
 [English](README.md)
 
-通过公共 sec-core CLI 提供代码、PII 安全检查与 Skill 校验。本目录维护桥接实现，后端由对应组件提供。
+`sec-core` Provider 将 AgentSecCore 的代码扫描、PII 脱敏、Skill 校验、会话绑定与单次 Bash 沙箱能力接入 Linux 上的 AW。
+本目录维护 AW 桥接程序（`aw-provider-sec-core`），后端 CLI 与守护进程由 `src/agent-sec-core` 提供。
 
-可选的 **bind_session** 操作为 Linux 工具线程归属分配持久会话槽号。 [会话注册表约定](../../docs/developer-guide/zh/aw/providers/sec-core.md#绑定-linux-工具会话)。
+## 支持的操作
 
-`sandbox_bash` 操作通过 AgentSecCore 为单次 Bash 调用准备沙箱权限，并返回 AW
-`replace_input` 效果。Linux 部署和 Hermes、Pi 示例配置见
-[AW Bash 沙箱指南](../../docs/user-guide/zh/agent-sec-core/sandbox.md#为-aw-的-bash-调用启用沙箱)。
+| 操作 | Hook 阶段 | 用途 | 文档 |
+| --- | --- | --- | --- |
+| `scan_code` | `tool.before` | 执行前扫描代码或 Shell 参数 | [配置指南](../../docs/developer-guide/zh/aw/providers/sec-core.md#配置-provider) |
+| `scan_prompt`、`scan_user_input` | `input.submit` | 模型调用前阻断提示词注入与敏感用户输入 | [提交检查配置](../../docs/developer-guide/zh/aw/providers/sec-core.md#用户提交检查) |
+| `scan_tool_input`、`scan_tool_output`、`check_final_tool_output` | `tool.before`、`tool.after` | 阻断敏感工具参数，并对工具输出中的 PII 脱敏或替换 | [工具 PII 示例](examples/aw.tool-pii.yaml) |
+| `check_skill` | `tool.before`、`input.submit` | 加载前校验原生 `Skill`（Hermes 为 `skill_view`，Pi 为斜杠 Skill 输入） | [Skill 校验](../../docs/developer-guide/zh/aw/providers/sec-core.md#加载前校验-skill) · [Pi 接线](../../docs/developer-guide/zh/aw/agents/pi.md#校验-skill-输入) |
+| `sandbox_bash` | `tool.before` | 通过 `replace_input` 为单次 Bash 调用准备沙箱权限 | [AW Bash 沙箱指南](../../docs/user-guide/zh/agent-sec-core/sandbox.md#为-aw-的-bash-调用启用沙箱) |
+| `bind_session` | `session.start` | 为 Linux 工具线程归属分配持久会话槽号 | [会话注册表约定](../../docs/developer-guide/zh/aw/providers/sec-core.md#绑定-linux-工具会话) |
 
-通过 Hook 步骤的 `match.tools` 选择代码工具，使用 `bash` 等标准名称或精确的
-`native:<adapter>:<name>` 选择器。Provider `config.tools` 按规范化的
-`event.tool.name` 映射输入。
-选中的工具缺少映射时默认返回错误；显式配置 `unmapped_tool: observe` 可只观察而不扫描。
-必需的安全步骤使用 `mode: block` 和 `on_error: block`，阻断风险和检查失败。
+## 选择传输方式与失败行为
 
-随附 Qoder 示例在前后两个阶段都选择原生 `Bash`。未列出的工具保留原生行为，
-步骤记录为跳过。SDK 映射与输入提取规则见[配置指南](../../docs/developer-guide/zh/aw/providers/sec-core.md#配置-provider)。
+| 选项 | 可选值 | 行为说明 |
+| --- | --- | --- |
+| `--transport` | `cli`（默认）\| `daemon` | `daemon` 直接经 `--socket` 执行扫描操作，不拉起 `agent-sec-cli` 子进程。启用 `check_skill` 或 `sandbox_bash` 时仍需传 `--cli`。切回 `--transport cli` 即可回退。 |
+| `pii.output_mode` | `mask` \| `replace_result` \| `observe` | `mask` 脱敏敏感片段并保留上下文（需返回 `summary.ruleset_id` 的 V2 后端）；`replace_result` 用安全提示替换整段文本槽；`observe` 仅报告风险。 |
+| `unmapped_tool` | 报错（默认）\| `observe` | 被选中但未在 `config.tools` 中映射的工具默认返回错误；设为 `observe` 后仅观察不扫描。 |
+| `on_error` | `block` \| `withhold_result` | 必需的前置安全检查使用 `mode: block` 和 `on_error: block`；必需的输出检查使用 `on_error: withhold_result`。 |
 
-普通 resident Qoder SDK 和 QwenPaw 入口还可通过 `input.submit` 调用 `scan_prompt`
-和 `scan_user_input`。配置 Prompt、PII 阻断与 `on_error: block`，
-在模型请求前阻断注入风险、敏感用户文本及检查故障，见[提交检查配置](../../docs/developer-guide/zh/aw/providers/sec-core.md#用户提交检查)。
+在每个 Hook 步骤中，使用 `match.tools` 按标准名（如 `bash`）或精确选择器（`native:<adapter>:<name>`）匹配工具，并在 `config.tools` 中按规范化的 `event.tool.name` 映射输入。
+随附的 [Qoder 示例](examples/aw.yaml)在前后两个阶段都匹配原生 `Bash`，未列出的工具保持原生行为。
+启用 Skill 校验时，设置 `config.skill: true`，并在 `tool.before`（Pi 上为 `input.submit`）绑定 `check_skill`。
 
-Qoder SDK、QwenPaw 和 AgentScope 可在原生 `Skill` 工具加载指令前校验对象。
-Hermes 原生 `skill_view` 使用同一检查。设置 `config.skill: true`，在 `tool.before` 选择 `check_skill`；目录授权、
-信任状态与本地来源范围见 [Skill 校验](../../docs/developer-guide/zh/aw/providers/sec-core.md#加载前校验-skill)。
+## 构建、安装与测试
 
-Pi Coding Agent 常驻 worker 在 `input.submit` 复用 `check_skill` 校验本地 Skill 命令，
-配置见 [Pi 接线](../../docs/developer-guide/zh/aw/agents/pi.md#校验-skill-输入)。
+在 Linux 的仓库根目录依次执行以下步骤：
 
-维护人按 [CODEOWNERS](../../.github/CODEOWNERS) 由 @kongche-jbw 负责。
-桥接代码使用 [Apache-2.0](../../LICENSE)，后端来源见 [agent-sec-core](../../src/agent-sec-core/README_zh.md)。
+1. 编译桥接程序。
 
-在 `aw-provider-sec-core` 中传入 `--transport daemon`（默认 `cli`），即可不启动
-`agent-sec-cli` 子进程而直接经 `--socket` 执行 `scan_code`、`scan_prompt`、
-`scan_user_input`、`scan_tool_input` `scan_tool_output` 和 `check_final_tool_output`（在使用 `check_skill` 或 `sandbox_bash`
-时仍需 `--cli`；切回 `--transport cli` 即可回退）。详见
-[配置与运行](../../docs/developer-guide/zh/aw/providers/sec-core.md)。
+   ```bash
+   make -C providers/agent-sec-core build
+   ```
 
-[工具 PII 示例](examples/aw.tool-pii.yaml)适用于 Qoder SDK 和 QwenPaw。示例阻断敏感参数，并设置 `pii.output_mode: mask`，由 sec-core 脱敏工具结果中的敏感片段，保留上下文。该模式需要返回 `summary.ruleset_id` 的 V2 agent-sec-core 后端。`observe` 仅报告风险，`replace_result` 用固定提示替换整个文本槽。必需输出检查使用 `on_error: withhold_result`。
+2. 暂存安装到目标根目录。省略 `DESTDIR` 可按当前权限直接安装；设置 `AWPRJ` 可为私有路径添加命名空间。
 
-- [配置与运行](../../docs/developer-guide/zh/aw/providers/sec-core.md)
-- [配置示例](examples/aw.yaml)
-- [协作与分发约定](../README_zh.md)
+   ```bash
+   make -C providers/agent-sec-core install PREFIX=/usr/local DESTDIR="$PWD/target/aw-root"
+   ```
 
-从仓库根目录构建和测试。
+   安装只复制桥接程序（`aw-provider-sec-core`）、示例、私有 schema 和文档，不安装也不启动 `agent-sec-core` 后端。
 
-```bash
-make -C providers/agent-sec-core build
-make -C providers/agent-sec-core install PREFIX=/usr/local DESTDIR="$PWD/target/aw-root"
-cargo test --locked --manifest-path providers/agent-sec-core/Cargo.toml
-cargo test --locked --manifest-path providers/agent-sec-core/Cargo.toml --features testing --test daemon_transport
-```
+3. 运行单元测试与 daemon 传输测试。
 
-Cargo 包名与二进制名保留为 `aw-provider-sec-core`。独立归档分发使用
-[构建指南](../../contribute/zh/aw/building.md)生成匹配的包。
+   ```bash
+   cargo test --locked --manifest-path providers/agent-sec-core/Cargo.toml
+   cargo test --locked --manifest-path providers/agent-sec-core/Cargo.toml --features testing --test daemon_transport
+   ```
 
-安装只复制预构建桥接程序、示例、已有私有 schema 和文档，不安装或启动后端。
-省略 `DESTDIR` 后，按调用者权限直接安装；`AWPRJ` 可为私有路径增加命名空间。
-运行配置使用最终程序的绝对 `transport.argv`。
+   确认两条 `cargo test` 命令均返回 `0 failed`。
+
+运行时在 `providers.sec-core.transport.argv` 中填写 `aw-provider-sec-core` 的绝对路径。
+独立归档构建步骤见[源码构建指南](../../contribute/zh/aw/building.md)。
+
+## 维护信息与参考
+
+- 维护人：`@kongche-jbw`（[CODEOWNERS](../../.github/CODEOWNERS)）
+- 许可证：[Apache-2.0](../../LICENSE)
+- 后端源码：[agent-sec-core](../../src/agent-sec-core/README_zh.md)
+- 完整配置与运维：[sec-core Provider 指南](../../docs/developer-guide/zh/aw/providers/sec-core.md)
+- 配置示例：[aw.yaml](examples/aw.yaml) · [aw.tool-pii.yaml](examples/aw.tool-pii.yaml) · [协作与分发约定](../README_zh.md)

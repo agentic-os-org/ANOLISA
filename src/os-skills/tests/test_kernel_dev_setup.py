@@ -55,7 +55,9 @@ echo 'Copyright (C) 2022 Free Software Foundation, Inc.'
 """ % GCC_VERSION_LINE
 
 
-def build_env(root: Path, with_gcc: bool) -> Path:
+def build_env(
+    root: Path, with_gcc: bool, *, build_dir_mode: str = "dir"
+) -> Path:
     """Create the redirected filesystem plus a hermetic mock PATH."""
     bindir = root / "bin"
     bindir.mkdir()
@@ -89,8 +91,27 @@ def build_env(root: Path, with_gcc: bool) -> Path:
     )
 
     build_dir = root / "lib" / "modules" / KERNEL_VER / "build"
-    build_dir.mkdir(parents=True)
-    (build_dir / "Makefile").write_text("# stub kernel build tree\n")
+    build_dir.parent.mkdir(parents=True)
+    if build_dir_mode == "dir":
+        build_dir.mkdir()
+        (build_dir / "Makefile").write_text("# stub kernel build tree\n")
+    elif build_dir_mode == "valid_symlink":
+        target = root / "usr" / "src" / "kernels" / KERNEL_VER
+        target.mkdir(parents=True)
+        (target / "Makefile").write_text("# stub kernel build tree\n")
+        build_dir.symlink_to(target, target_is_directory=True)
+    elif build_dir_mode == "dangling_symlink":
+        build_dir.symlink_to(root / "usr" / "src" / "kernels" / KERNEL_VER)
+    elif build_dir_mode == "symlink_to_file":
+        not_a_dir = root / "not-a-build-dir"
+        not_a_dir.write_text("regular file\n")
+        build_dir.symlink_to(not_a_dir)
+    elif build_dir_mode == "empty_dir":
+        build_dir.mkdir()
+    elif build_dir_mode == "missing":
+        pass
+    else:
+        raise ValueError(f"unsupported build_dir_mode: {build_dir_mode}")
 
     return bindir
 
@@ -113,9 +134,10 @@ def run_setup(
     *,
     common_install_status: int = 0,
     kernel_install_status: int = 0,
+    build_dir_mode: str = "dir",
 ) -> subprocess.CompletedProcess[str]:
     """Run the redirected setup.sh with PATH limited to the mock bin dir."""
-    bindir = build_env(root, with_gcc)
+    bindir = build_env(root, with_gcc, build_dir_mode=build_dir_mode)
     script = redirected_script(root)
     env = {
         "PATH": str(bindir),
@@ -220,6 +242,82 @@ class TestKernelDevSetup(unittest.TestCase):
         self.assertNotIn("Kernel development packages installed", output)
         self.assertNotIn("Setup Complete", output)
         self.assertNotIn("Your kernel development environment is ready", output)
+
+    def test_dangling_build_symlink_fails_setup(self) -> None:
+        """A broken /lib/modules/<ver>/build symlink must fail setup."""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                build_dir_mode="dangling_symlink",
+            )
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("broken", output)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_symlink_to_regular_file_fails_setup(self) -> None:
+        """A build symlink targeting a non-directory file must fail setup."""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                build_dir_mode="symlink_to_file",
+            )
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("not a directory", output)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_empty_build_directory_without_makefile_fails_setup(self) -> None:
+        """An empty build directory lacking Kbuild Makefile must fail setup."""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                build_dir_mode="empty_dir",
+            )
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("Makefile", output)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_missing_build_directory_fails_setup(self) -> None:
+        """A missing build directory must fail setup cleanly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                build_dir_mode="missing",
+            )
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("not found", output)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_valid_build_symlink_completes_setup(self) -> None:
+        """A valid symlink to a populated kernel build directory must pass."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            proc = run_setup(
+                root,
+                with_gcc=True,
+                bash=self.bash,
+                build_dir_mode="valid_symlink",
+            )
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, output)
+        self.assertIn(str(root / "usr" / "src" / "kernels" / KERNEL_VER), proc.stdout)
+        self.assertIn("Setup Complete", proc.stdout)
 
 
 if __name__ == "__main__":

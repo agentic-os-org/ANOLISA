@@ -348,6 +348,98 @@ fn test_audit_check_without_action_hints_at_cosh_cli_help() {
 
 // --- audit check: envelope shape & decision payload ---
 
+/// Write `count` version 1 policy decisions, one millisecond apart, spread
+/// round-robin over `segments` private segments of the sandbox store, so
+/// consecutive decisions sit in different files. Returns their
+/// `occurred_at` stamps oldest first.
+fn write_policy_decision_segments(sandbox: &Path, count: usize, segments: usize) -> Vec<String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let day = sandbox.join("v1/segments/2026-12-01");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&day)
+        .unwrap();
+    let mut files = (0..segments)
+        .map(|segment| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(day.join(format!("cosh-cli-1796083200000-{segment}-page.jsonl")))
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let mut stamps = Vec::with_capacity(count);
+    for index in 0..count {
+        let millis = index % 1000;
+        let seconds = index / 1000;
+        let stamp = format!("2026-12-01T00:00:{seconds:02}.{millis:03}Z");
+        let record = serde_json::json!({
+            "schema": "cosh.audit.event",
+            "schema_version": 1,
+            "event_id": format!("00000000-0000-4000-8000-{index:012}"),
+            "event_type": "policy.decision",
+            "occurred_at": stamp,
+            "observed_at": stamp,
+            "sequence": index / segments,
+            "component": {"name": "cosh-cli", "version": "0.31.0"},
+            "identity": {},
+            "actor": {"kind": "user", "uid": 1000, "euid": 1000},
+            "outcome": {"status": "allowed", "retryable": false},
+            "subject": {"kind": "policy_action", "name": "status"},
+            "data": {"decision": "allow", "reason_code": "matched_rule"},
+            "redaction": {"policy_version": "audit-redaction-v1", "status": "clean"}
+        });
+        writeln!(files[index % segments], "{record}").unwrap();
+        stamps.push(stamp);
+    }
+    stamps
+}
+
+fn audit_log_stamps(output: &std::process::Output) -> Vec<String> {
+    assert_audit_success(output)["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["occurred_at"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn test_audit_log_reads_past_the_first_thousand_decisions() {
+    for segments in [1, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("audit.log");
+        // Resolve the sandbox (and set its private mode) before seeding it.
+        let _ = cosh_bin_with_audit_sandbox(&log);
+        let stamps =
+            write_policy_decision_segments(&dir.path().canonicalize().unwrap(), 1205, segments);
+
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args(["audit", "log", "--limit", "3"])
+            .output()
+            .unwrap();
+        let expected: Vec<String> = stamps.iter().rev().take(3).cloned().collect();
+        assert_eq!(
+            audit_log_stamps(&output),
+            expected,
+            "--limit must return the most recent decisions ({segments} segments)"
+        );
+
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args(["audit", "log"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            audit_log_stamps(&output),
+            stamps,
+            "the unlimited listing must hold every decision, oldest first ({segments} segments)"
+        );
+    }
+}
+
 #[test]
 fn test_audit_check_returns_deny_decision_for_rm() {
     let dir = tempfile::tempdir().unwrap();
@@ -661,6 +753,176 @@ fn test_audit_export_publishes_only_the_stable_four_files() {
             "summary.json"
         ]
     );
+}
+
+fn run_audit_export(log: &Path, destination: &Path, force: bool) -> Output {
+    let mut command = cosh_bin_with_audit_sandbox(log);
+    command
+        .args(["audit", "export", "--output"])
+        .arg(destination);
+    if force {
+        command.arg("--force");
+    }
+    command.output().unwrap()
+}
+
+fn export_created_count(log: &Path) -> usize {
+    let output = cosh_bin_with_audit_sandbox(log)
+        .args(["audit", "events", "--event", "export.created"])
+        .output()
+        .unwrap();
+    assert_audit_success(&output)["data"]["events"]
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+#[test]
+fn test_audit_export_force_replaces_intact_bundle() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    let original = assert_audit_success(&run_audit_export(&log, &destination, false));
+    let replacement = assert_audit_success(&run_audit_export(&log, &destination, true));
+
+    assert_ne!(
+        original["data"]["manifest_sha256"],
+        replacement["data"]["manifest_sha256"]
+    );
+    assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 4);
+    assert!(!std::fs::read_dir(directory.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".incident.audit-")
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_audit_export_force_records_publication_even_if_cleanup_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    let manifest = destination.join("manifest.json");
+    let state = || {
+        cosh_platform::audit::state::read_state(directory.path())
+            .unwrap()
+            .unwrap()
+    };
+    assert_audit_success(&run_audit_export(&log, &destination, false));
+    let original = std::fs::read(&manifest).unwrap();
+    assert_eq!(export_created_count(&log), 1);
+
+    // The parent allows both renames. Keep a handle to restore the old
+    // directory's permissions after it moves to the backup path.
+    let old = std::fs::File::open(&destination).unwrap();
+    old.set_permissions(std::fs::Permissions::from_mode(0o500))
+        .unwrap();
+    let output = run_audit_export(&log, &destination, true);
+    old.set_permissions(std::fs::Permissions::from_mode(0o700))
+        .unwrap();
+
+    let failure = assert_audit_failure(&output);
+    assert_eq!(failure["error"]["code"], "AuditExportError");
+    assert!(failure["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("export published"));
+    let backup_manifest = std::fs::read_dir(directory.path())
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".incident.audit-backup-")
+        })
+        .unwrap()
+        .path()
+        .join("manifest.json");
+    assert_eq!(std::fs::read(&backup_manifest).unwrap(), original);
+    let published: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(published["event_count"], 1);
+    assert_eq!(state().last_export_error.unwrap().code, "auditexporterror");
+    assert_eq!(export_created_count(&log), 2);
+
+    // The replacement is an intact bundle and can itself be replaced.
+    assert_audit_success(&run_audit_export(&log, &destination, true));
+    assert_eq!(export_created_count(&log), 3);
+    assert!(state().last_export_error.is_none());
+    assert_eq!(std::fs::read(&backup_manifest).unwrap(), original);
+}
+
+#[test]
+fn test_audit_export_force_preserves_added_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    assert_audit_success(&run_audit_export(&log, &destination, false));
+    let manifest = destination.join("manifest.json");
+    let before = std::fs::read(&manifest).unwrap();
+    let attachments = destination.join("attachments");
+    std::fs::create_dir(&attachments).unwrap();
+    let notes = attachments.join("notes.txt");
+    std::fs::write(&notes, b"incident notes").unwrap();
+
+    let result = assert_audit_failure(&run_audit_export(&log, &destination, true));
+    assert_eq!(result["error"]["code"], "AuditExportError");
+    assert_eq!(std::fs::read(&manifest).unwrap(), before);
+    assert_eq!(std::fs::read(&notes).unwrap(), b"incident notes");
+    assert_eq!(export_created_count(&log), 1);
+}
+
+#[test]
+fn test_audit_export_force_preserves_edited_bundle_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    assert_audit_success(&run_audit_export(&log, &destination, false));
+    let summary = destination.join("summary.json");
+    let edited = br#"{"notes":"manual incident notes"}"#;
+    std::fs::write(&summary, edited).unwrap();
+
+    let result = assert_audit_failure(&run_audit_export(&log, &destination, true));
+    assert_eq!(result["error"]["code"], "AuditExportError");
+    assert_eq!(std::fs::read(&summary).unwrap(), edited);
+}
+
+#[test]
+fn test_audit_export_force_preserves_edited_checksums() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    assert_audit_success(&run_audit_export(&log, &destination, false));
+    let checksums = destination.join("SHA256SUMS");
+    let edited = b"edited checksums\n";
+    std::fs::write(&checksums, edited).unwrap();
+
+    let result = assert_audit_failure(&run_audit_export(&log, &destination, true));
+    assert_eq!(result["error"]["code"], "AuditExportError");
+    assert_eq!(std::fs::read(&checksums).unwrap(), edited);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_audit_export_force_preserves_bundle_with_linked_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    assert_audit_success(&run_audit_export(&log, &destination, false));
+    let summary = destination.join("summary.json");
+    let target = directory.path().join("saved-summary.json");
+    std::fs::rename(&summary, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &summary).unwrap();
+
+    let result = assert_audit_failure(&run_audit_export(&log, &destination, true));
+    assert_eq!(result["error"]["code"], "AuditExportError");
+    assert_eq!(std::fs::read_link(&summary).unwrap(), target);
 }
 
 #[test]

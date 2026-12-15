@@ -205,8 +205,8 @@ raise SystemExit(result.returncode)
                         "--cli", str(tokenless), "--data-dir", str(runtime / "tokenless")]},
                         "timeout_ms": 4000, "max_output_bytes": 1048576, "config": {"version": 1}},
                 }, "events": {}}}
-        capabilities = {"shell_scan": {"provider": "security", "version": "0.2.4"},
-                        "tool_output_compression": {"provider": "tokenless", "version": "0.2.4"}}
+        capabilities = {"shell_scan": {"provider": "security", "version": "0.3.0"},
+                        "tool_output_compression": {"provider": "tokenless", "version": "0.3.0"}}
         config = short_policy.write(document, runtime, capabilities)
         assert short_policy.digest() == DIGEST
         environment = {"PATH": str(args.node.parent) + ":/usr/bin:/bin",

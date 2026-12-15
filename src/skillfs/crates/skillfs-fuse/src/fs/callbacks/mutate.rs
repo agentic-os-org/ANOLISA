@@ -1356,6 +1356,24 @@ impl SkillFs {
             _ => resolved_new_physical,
         };
 
+        // A category promotion claims the destination leaf even though the
+        // inbox only treats the first component as a Skill name.
+        if newname
+            .to_str()
+            .and_then(|name| self.packages.projected_package(name))
+            .is_some()
+            && self.source_root_for(&new_physical).is_some_and(|source| {
+                skillfs_core::store::would_load_categorized_skill(
+                    &source,
+                    &old_physical,
+                    &new_physical,
+                )
+            })
+        {
+            reply.error(libc::EROFS);
+            return;
+        }
+
         debug!(
             old = %old_path, new = %new_path,
             ?old_physical, ?new_physical,
@@ -1975,6 +1993,10 @@ impl SkillFs {
         mut new_entry: skillfs_core::SkillEntry,
         new_name: &str,
     ) -> Option<skillfs_core::store::LoadError> {
+        // The backing layout can change between rename validation and refresh.
+        if self.packages.projected_package(new_name).is_some() {
+            return None;
+        }
         adopt_directory_name(&mut new_entry, new_name);
         // Rename parsing records the manifest under the write path's
         // physical spelling, which addresses the source through the

@@ -1348,7 +1348,7 @@ daemon 按请求完成检查，任务和动作均来自本次请求。
 
 该方法面向经过内核认证的本地调用方，沿用 Intent 请求预算、35 秒调度时限和每
 UID 同时一个、全局同时四个的模型调用限制。模型请求只调用一次。送往模型的 JSON
-状态最多 4 KiB，任务目标和交付物各最多 512 字节，动作名称和目标标识各最多 256 字节，
+状态最多 4 KiB，任务目标最多 1,536 字节，交付物最多 512 字节，动作名称和目标标识各最多 256 字节，
 片段最多 2 KiB，约束和事实各最多 8 条。daemon 将状态与固定提示词发给云端模型
 `deepseek-v4.1-flash`。
 
@@ -1362,6 +1362,39 @@ UID 同时一个、全局同时四个的模型调用限制。模型请求只调�
 返回 `unavailable`，取消或过期返回 `deadline_exceeded`。结果供调用方判断意图漂移。
 `drift_api_checks_grounding_and_validates_input_before_cloud_use` 覆盖实际 dispatcher、
 原文核对、模型选择和调用前的输入检查。
+
+### 19.3 [TARGET V2，已实现] Cosh 事前动作检查与事后轨迹审计
+
+`intent.trajectory` 使用 `asc.intent.trajectory.request.v2`。请求包含本地
+`context`、Cosh `run_id`、工作目录 `cwd` 和事件 `event`。
+`proposed` 和 `outcome` 携带工具名和参数的摘要，用于关联并发现参数变化。
+`proposed` 还携带经过筛查的动作状态，使用 `synchronous` 请求事前检查，
+使用 `audit` 启用该轮的后台审计。`outcome` 携带宿主失败标记和 `audit` 开关。
+投影失败或 Cosh 工具事件超过 128 KiB 时，CLI 发送 `omitted`，仅携带 `audit`
+和信封关联信息。超限事件按会话、任务版本、轮次和工作目录关联，不发送参数、
+工具结果或摘要。未匹配的 `outcome` 也记为缺口。
+缺口使先前的失败失去自动拦截效力。
+原始工具结果留在宿主内。CLI 与 daemon 须一起升级。
+
+daemon 按 UID、会话、任务实例、轮次和工作目录划分内存轨迹。默认最多 64 个
+轨迹分区，每 UID 最多 4 个，每分区最多 32 条调用，空闲 30 分钟后回收。
+普通返回记为 `returned`，宿主失败记为 `tool_error`。缺少匹配结果的
+调用保持执行未知。
+
+事前检查在 `proposed` 上冻结最多三条相关结果。对于写入及编辑，正文不可见或
+为空，或相关命令仅有普通返回时，返回 `uncertain`。`verified_conflict`
+表示 daemon 核验了已确认任务里的精确限制和拟调用效果。`block` 通过 Cosh
+拒绝该次调用，其他结论供宿主观察。事前模型调用复用单 UID 限额，预算为 3.2 秒。
+
+事后审计由四次结果、相关错误后的写入或 `flush` 触发，最多八个步骤、20 KiB，执行预算为 4 秒。
+首个待审回执满 3 秒后，daemon 的定时器会在下一次检查时提交部分窗口，检查间隔 250 毫秒。
+分区淘汰时提前提交。部分窗口、裁剪和证据缺口都会设置 `incomplete`，此时 `aligned` 降为
+`uncertain`。仅有缺口时在本地记录 `uncertain`。
+`intent.drift.observations` 按调用方隔离记录。字段 `trajectory_check`
+区分 `pre_action` 和 `audit`。审计记录包含 `audit_window`，其中
+`through_sequence` 为证据截止位置，`steps` 包含纳入审计的候选及结果事件序号
+和状态，`incomplete` 标注证据缺口。发现可用 `step_id` 指向相关动作，
+用 `history_evidence` 引用已核对的结果。早先的事前结论按当时的证据保留。
 
 ## V2 sandbox 授权扩展
 

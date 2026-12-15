@@ -43,7 +43,8 @@ JSON，不含 `$include`，并设置 `gateway.mode: local`；适配器不解析 
 | 点位 | 原生调度 | AW 行为 |
 | --- | --- | --- |
 | `before_tool_call` | 按插件优先级降序串行，同级按注册顺序 | 每个 AW 步骤注册一个默认优先级回调；阻断后原生链结束 |
-| `after_tool_call` | 回调并发执行，返回值被忽略 | 每个 AW 步骤注册一个回调；记录观察，不改写工具结果 |
+| `after_tool_call` | 回调并发执行，返回值被忽略 | 记录原始结果的观察事件 |
+| `registerAgentToolResultMiddleware` | 在结果交付模型前执行 | 将[获准的替换](../../../../../../docs/developer-guide/zh/aw/agents/openclaw.md#工具结果替换)写入原生结果 |
 
 OpenClaw 向每个 before 回调提供原始参数的副本。已有插件返回的参数修改由 OpenClaw
 合并，不会作为新事件快照逐步传给后续 AW 步骤。AW 保留这一原生行为，不声称检查
@@ -91,5 +92,5 @@ HTTP/RPC 接口不会携带相同的 session/run 标识，也不经过相同的 
 长期运行的 Gateway 可能达到该上限，正常一次工具调用通常占用两个事件。后续事件
 失败按 `on_error` 处理，并显示诊断。生产保留策略和按会话更新实例属于后续工作。
 
-本适配器不覆盖已有 Gateway 接管、工具结果持久化或结果中间件、通用审批对话框、
+本适配器不覆盖已有 Gateway 接管、工具结果持久化、通用审批对话框、
 OS 强制执行或最后一道受保护安全检查。

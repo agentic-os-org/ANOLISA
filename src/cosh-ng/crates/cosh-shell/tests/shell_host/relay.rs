@@ -122,14 +122,26 @@ fn xtrace_record_contains_secret(rendered: &str, trace_prefix: &str, secret: &st
         .any(|record| record.contains(trace_prefix) && record.contains(secret))
 }
 
-fn exact_screen_text_occurrences(screen: &str, expected: &str) -> usize {
+/// Counts rendered occurrences even when the expected text spans screen rows.
+/// An ASCII alphanumeric on the same row makes the match a longer token; a
+/// following row does not.
+fn exact_screen_text_occurrences(rows: &[String], expected: &str) -> usize {
+    let screen = rows.concat();
+    let mut row_ends = Vec::with_capacity(rows.len());
+    let mut end_of_row = 0;
+    for row in rows {
+        end_of_row += row.len();
+        row_ends.push(end_of_row);
+    }
     screen
         .match_indices(expected)
         .filter(|(start, _)| {
-            screen
-                .as_bytes()
-                .get(start + expected.len())
-                .is_none_or(|next| !next.is_ascii_alphanumeric())
+            let end = start + expected.len();
+            match screen.as_bytes().get(end) {
+                None => true,
+                Some(next) if !next.is_ascii_alphanumeric() => true,
+                Some(_) => row_ends.contains(&end),
+            }
         })
         .count()
 }
@@ -225,6 +237,37 @@ fn raw_relay_bash_renders_wrapped_ascii_slash_submission_exactly_once() {
     );
 }
 
+struct ShellReadyActions {
+    ready: Option<std::sync::mpsc::Receiver<()>>,
+    actions: std::vec::IntoIter<RawRelayAction>,
+}
+
+impl Read for ShellReadyActions {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if let Some(ready) = self.ready.take() {
+            ready
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?;
+        }
+        loop {
+            match self.actions.next() {
+                Some(RawRelayAction::Write(bytes)) => {
+                    buffer[..bytes.len()].copy_from_slice(&bytes);
+                    return Ok(bytes.len());
+                }
+                Some(RawRelayAction::Wait(duration)) => std::thread::sleep(duration),
+                Some(RawRelayAction::Resize(_)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "slash screen fixtures do not resize",
+                    ));
+                }
+                None => return Ok(0),
+            }
+        }
+    }
+}
+
 fn assert_bash_slash_screen(
     test_id: &str,
     command: &str,
@@ -256,15 +299,30 @@ fn assert_bash_slash_screen(
     config.winsize.ws_row = 50;
     let mut rendered = Vec::new();
     actions.push(RawRelayAction::line("exit"));
-    let output = run_raw_relay_bash_with_actions(&config, actions, &mut rendered)
-        .expect("slash screen relay");
+    let (sender, ready) = std::sync::mpsc::channel();
+    let input = ShellReadyActions {
+        ready: Some(ready),
+        actions: actions.into_iter(),
+    };
+    // Wait for the enhanced prompt before recalling history. Otherwise CPU
+    // starvation can submit the arrow key before Readline is initialized.
+    let output = run_raw_relay_bash_with_observer(&config, input, &mut rendered, |events, _| {
+        if events
+            .iter()
+            .any(|event| event.kind == ShellEventKind::ShellReady)
+        {
+            let _ = sender.send(());
+        }
+        Ok(())
+    })
+    .expect("slash screen relay");
 
     // The enhanced shell adds a UTF-8 ownership glyph outside PS1. Remove
     // that decoration so this oracle exercises only ASCII column semantics.
     let ascii_rendered: Vec<u8> = rendered.iter().copied().filter(u8::is_ascii).collect();
     let screen = render_terminal_screen(&ascii_rendered, usize::from(width), 50);
     assert_eq!(
-        exact_screen_text_occurrences(&screen.concat(), command),
+        exact_screen_text_occurrences(&screen, command),
         1,
         "screen: {screen:#?}"
     );
@@ -2801,4 +2859,35 @@ fn raw_relay_bash_large_bracketed_paste_echo_is_bounded() {
         "recovery probe must execute (joined form is execution-only)"
     );
     assert_eq!(output.exit_status, Some(0), "shell must exit cleanly");
+}
+
+#[test]
+fn screen_occurrence_oracle_counts_a_wrapped_command_once() {
+    let rows = |lines: &[&str]| {
+        lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        exact_screen_text_occurrences(&rows(&["/mode aaaa", "aaaa", "exit"]), "/mode aaaaaaaa"),
+        1
+    );
+    assert_eq!(
+        exact_screen_text_occurrences(
+            &rows(&["[root@host ~]#  /mode", "[root@host ~]# /mode"]),
+            "/mode"
+        ),
+        2
+    );
+    assert_eq!(
+        exact_screen_text_occurrences(&rows(&["/modex"]), "/mode"),
+        0
+    );
+    assert_eq!(
+        exact_screen_text_occurrences(&rows(&["/mode", "/mode"]), "/mode"),
+        2
+    );
+    assert_eq!(exact_screen_text_occurrences(&rows(&[]), "/mode"), 0);
 }

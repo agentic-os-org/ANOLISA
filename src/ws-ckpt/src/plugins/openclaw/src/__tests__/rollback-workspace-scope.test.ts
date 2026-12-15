@@ -8,7 +8,7 @@ import { DEFAULT_CONFIG } from "../config.js";
 import { registerHooks } from "../hooks.js";
 import { register } from "../index.js";
 import { registerTools } from "../tool-registry.js";
-import { pluginState, workspaceRegistrationPath } from "../state.js";
+import { defaultWorkspaceError, pluginState, workspaceRegistrationPath } from "../state.js";
 import { CrontabManager } from "../cron.js";
 import { loadPersistedConfig, persistConfig } from "../persist.js";
 import { WS_CKPT_TOOL_NAMES } from "../whitelist.js";
@@ -135,7 +135,9 @@ describe("registered rollback and turn-end workspace scope", () => {
     return tool("ws-ckpt-checkpoint", sessionA).execute("checkpoint", { id: "manual", workspace: explicit });
   }
   async function start() { await hooks.get("session_start")!({}); }
-  async function end(owner = sessionA) { await hooks.get("agent_end")!({}, owner); }
+  async function end(owner: Owner & { runId?: string } = sessionA, event: unknown = {}) {
+    await hooks.get("agent_end")!(event, owner);
+  }
   function targets(command: string) {
     return calls.filter((args) => args[0] === command).map((args) => args[args.indexOf("--workspace") + 1]);
   }
@@ -632,27 +634,88 @@ describe("registered rollback and turn-end workspace scope", () => {
     expect(persistConfig).not.toHaveBeenCalled();
   });
 
-  it("dispatches each turn's message when another session finishes during the first ID lookup", async () => {
+  function checkpointMessages() {
+    return calls.filter((args) => args[0] === "checkpoint")
+      .map((args) => args[args.indexOf("--message") + 1]);
+  }
+
+  function buildPrompt(prompt: string, context: Owner & { runId?: string }) {
+    hooks.get("before_prompt_build")!({ prompt, messages: [] }, context);
+  }
+
+  it("dispatches each run's message when another session finishes during the first ID lookup", async () => {
     const id = "ws-default";
     await configure(id);
-    const receive = hooks.get("message_received")!;
     const lookup = pauseNextIdLookup(id);
-    receive({ content: "session A message" }, sessionA);
-    const first = end(sessionA);
+    const runA = { ...sessionA, runId: "run-a" };
+    const runB = { ...sessionB, runId: "run-b" };
+    buildPrompt("session A message", runA);
+    const first = end(runA);
     await lookup.entered;
     try {
-      receive({ content: "session B message" }, sessionB);
-      await end(sessionB);
+      buildPrompt("session B message", runB);
+      await end(runB);
     } finally {
       lookup.release();
       await first;
-      receive({}, sessionB);
     }
-    const messages = calls
-      .filter((args) => args[0] === "checkpoint")
-      .map((args) => args[args.indexOf("--message") + 1]);
     expect(checkpoints()).toEqual([id, id]);
-    expect(messages).toEqual(["session B message", "session A message"]);
+    expect(checkpointMessages()).toEqual(["session B message", "session A message"]);
+  });
+
+  it("keeps overlapping runs in the same session separate and consumes each description once", async () => {
+    const runA = { ...sessionA, runId: "run-a" };
+    const runB = { ...sessionA, runId: "run-b" };
+    buildPrompt("first run", runA);
+    buildPrompt("x".repeat(81), runB);
+    await end(runB);
+    await end(runA);
+    await end(runA);
+    expect(checkpointMessages()).toEqual([`${"x".repeat(80)}...`, "first run", "turn end"]);
+  });
+
+  it("uses a neutral description when either hook omits the run ID", async () => {
+    const run = { ...sessionA, runId: "run-a" };
+    buildPrompt("missing run ID", sessionA);
+    await end(run);
+    buildPrompt("known run", run);
+    await end(sessionA);
+    await end(run);
+    expect(checkpointMessages()).toEqual(["turn end", "turn end", "known run"]);
+  });
+
+  it("consumes pending descriptions when automatic checkpoints are disabled", async () => {
+    const run = { ...sessionA, runId: "run-a" };
+    buildPrompt("pending description", run);
+    const config = pluginState.resolvedConfig!;
+    config.autoCheckpoint = false;
+    await end(run);
+    config.autoCheckpoint = true;
+    await end(run);
+    expect(checkpointMessages()).toEqual(["turn end"]);
+  });
+
+  it("evicts the oldest description at capacity and keeps tracking new runs", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const oldest = { ...sessionA, runId: "oldest" };
+      const newest = { ...sessionA, runId: "newest" };
+      buildPrompt("oldest run", oldest);
+      for (let i = 0; i < 255; i++) {
+        buildPrompt(`other ${i}`, { ...sessionB, runId: `other-${i}` });
+      }
+      buildPrompt("newest run", newest);
+      await end(oldest);
+      await end({ ...sessionB, runId: "other-0" });
+      await end(newest);
+      const later = { ...sessionA, runId: "later" };
+      buildPrompt("later run", later);
+      await end(later);
+      expect(checkpointMessages()).toEqual(["turn end", "other 0", "newest run", "later run"]);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("description limit"));
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it.each(["path", "ID"])("refuses a workspace update from inside the target selected by %s", async (selector) => {
@@ -978,6 +1041,128 @@ describe("registered rollback and turn-end workspace scope", () => {
     await rollback(anchor);
     await end();
     expect(checkpoints()).toEqual([workspace]);
+  });
+
+  it("never falls back to init for a bare workspace ID even when a same-named directory exists in cwd", async () => {
+    const decoyDir = path.join(root, "ws-default");
+    fs.mkdirSync(decoyDir);
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(root);
+    const baseRun = run.getMockImplementation()!;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // Initial JSON status succeeds for cwd check, but ensureWorkspace's
+      // subsequent status check fails (e.g., unregistered or transient error).
+      // Mirror the CLI's relative symlink_metadata check for init against cwd.
+      run.mockImplementation(async (bin: string, args: string[]) => {
+        if (args[0] === "status" && !args.includes("json") && args.includes("ws-default")) {
+          calls.push(args);
+          throw Object.assign(new Error("workspace not found"), {
+            code: 1,
+            stdout: "",
+            stderr: "workspace not found",
+          });
+        }
+        if (args[0] === "init") {
+          calls.push(args);
+          const target = args[args.indexOf("--workspace") + 1];
+          if (fs.existsSync(path.resolve(process.cwd(), target))) {
+            return { stdout: "initialized", stderr: "" };
+          }
+          const stderr = `path does not exist: ${target}`;
+          throw Object.assign(new Error(stderr), { code: 1, stdout: "", stderr });
+        }
+        return baseRun(bin, args);
+      });
+
+      const result = await updateWorkspace("ws-default");
+      expect(result.content[0].text).toContain("WARNING: workspace setup failed for ws-default");
+      expect(targets("init")).toEqual([]);
+      expect(pluginState.manager!.getWorkspacePath()).toBeNull();
+
+      // session_start retry must also fail cleanly without invoking init.
+      await start();
+      expect(targets("init")).toEqual([]);
+      expect(checkpoints()).toEqual([]);
+      expect(pluginState.manager!.getWorkspacePath()).toBeNull();
+    } finally {
+      cwd.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("revokes an already-bound bare ID when a same-ID config update fails plain status, blocks default rollback, and recovers on retry", async () => {
+    const decoyDir = path.join(root, "ws-default");
+    fs.mkdirSync(decoyDir);
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(root);
+    const baseRun = run.getMockImplementation()!;
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    let failPlainStatus = false;
+    try {
+      run.mockImplementation(async (bin: string, args: string[]) => {
+        if (args[0] === "list" && args.includes("ws-default")) {
+          calls.push(args);
+          return {
+            stdout: JSON.stringify([{ snapshot: "before-edit", created_at: "2026-10-05T12:00:00Z" }]),
+            stderr: "",
+          };
+        }
+        if (failPlainStatus && args[0] === "status" && !args.includes("json") && args.includes("ws-default")) {
+          calls.push(args);
+          throw Object.assign(new Error("status failed"), {
+            code: 1,
+            stdout: "",
+            stderr: "status failed",
+          });
+        }
+        return baseRun(bin, args);
+      });
+
+      // 1. Same bare ID binds successfully first.
+      const bound = await configure("ws-default");
+      expect(bound.content[0].text).not.toContain("WARNING");
+      expect(pluginState.manager!.getWorkspacePath()).toBe("ws-default");
+      expect(pluginState.manager!.getStore().getAll().map((item) => item.snapshot)).toEqual(["before-edit"]);
+      expect(defaultWorkspaceError()).toBeUndefined();
+      expect(targets("init")).toEqual([]);
+
+      // 2. Re-updating the same bare ID where JSON status passes but plain status fails
+      //    must revoke the existing binding & cache and block default operations.
+      failPlainStatus = true;
+      const failedUpdate = await updateWorkspace("ws-default");
+      expect(failedUpdate.content[0].text).toContain("WARNING: workspace setup failed for ws-default");
+      expect(targets("init")).toEqual([]);
+      expect(pluginState.manager!.getWorkspacePath()).toBeNull();
+      expect(pluginState.manager!.getStore().count).toBe(0);
+      expect(defaultWorkspaceError()).toContain("Default workspace ws-default is not ready");
+
+      for (const operation of [await rollback(), await rollback(undefined, true), await checkpoint()]) {
+        expect(operation.details?.status).toBe("failed");
+        expect(operation.content[0].text).toContain("Default workspace ws-default is not ready");
+      }
+      await end();
+      await start();
+      expect(targets("rollback")).toEqual([]);
+      expect(checkpoints()).toEqual([]);
+      expect(targets("init")).toEqual([]);
+      expect(pluginState.manager!.getWorkspacePath()).toBeNull();
+
+      // 3. After plain status recovers, retrying the same ID re-binds cleanly.
+      failPlainStatus = false;
+      const recovered = await configure("ws-default");
+      expect(recovered.content[0].text).not.toContain("WARNING");
+      expect(pluginState.manager!.getWorkspacePath()).toBe("ws-default");
+      expect(pluginState.manager!.getStore().getAll().map((item) => item.snapshot)).toEqual(["before-edit"]);
+      expect(defaultWorkspaceError()).toBeUndefined();
+      expect(targets("init")).toEqual([]);
+
+      expect((await checkpoint()).details?.status).not.toBe("failed");
+      expect((await rollback()).details?.status).not.toBe("failed");
+      expect(checkpoints()).toEqual(["ws-default"]);
+      expect(targets("rollback")).toEqual(["ws-default"]);
+    } finally {
+      cwd.mockRestore();
+      errorSpy.mockRestore();
+    }
   });
 });
 

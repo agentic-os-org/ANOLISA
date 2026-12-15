@@ -1,6 +1,7 @@
 /** Compose AW with Pi's installed callbacks, preserving native permission and result semantics. */
 import { callbackFailure, enforcesTool, opensToolEvent, protectsResult, requiresBefore, resultInputJson, selectsTool } from "./tool-hooks.mjs";
 import { NativeInputLimit, run } from "./transport.mjs";
+import { observeCompaction } from "./compaction.mjs";
 import { validateRoutes } from "./routes.mjs";
 export { validateRoutes } from "./routes.mjs";
 import { modelProducer } from "./producer.mjs";
@@ -155,6 +156,10 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   }
   if (agent[installed])
     throw new Error("AW Pi bridge already installed on this Agent");
+  const runner = session.extensionRunner;
+  if (config.hooks.some(hook => hook.event === "compact.before") &&
+      (typeof runner?.hasHandlers !== "function" || typeof runner.emit !== "function"))
+    throw new Error("AW compact.before requires Pi extension dispatch");
   const previousBefore = agent.beforeToolCall;
   const previousAfter = agent.afterToolCall;
   const active = new Map();
@@ -528,6 +533,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   }
   agent[installed] = true;
   const lifecycle = {
+    "compact.before": config.hooks.filter(hook => hook.event === "compact.before"),
     "session.start": config.hooks.filter(hook => hook.event === "session.start"),
     "turn.stop": config.hooks.filter(hook => hook.event === "turn.stop"),
     "session.end": config.hooks.filter(hook => hook.event === "session.end"),
@@ -551,6 +557,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       }
     }
   }
+  const restoreCompact = observeCompaction(session, lifecycle["compact.before"], observeLifecycle);
   // Immediate abort and native errors may skip afterToolCall; the completion event still closes state.
   const unsubscribe = agent.subscribe((event) => {
     if (event.type === "tool_execution_end") {
@@ -631,6 +638,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
       finally { active.clear(); checkedResults.clear(); producer?.clear(); }
     },
     dispose() {
+      restoreCompact?.();
       managed = false;
       if (agent.beforeToolCall === before)
         agent.beforeToolCall = previousBefore;

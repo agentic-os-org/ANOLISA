@@ -27,6 +27,7 @@ from swe_runner.cli_commands import (
     evaluate_patches_command,
     run_instances_command,
 )
+from swe_runner.evaluation import PredictionInputError
 from swe_runner.run.execution.orchestrator import DuplicateInstanceError
 from swe_runner.trace_extraction import ExtractionError, SqliteUsageError, build_usage_report
 
@@ -119,6 +120,11 @@ def run(
         help="Sampling seed override; vary it across repeats, which only takes effect above temperature 0",
     ),
     redo: bool = typer.Option(False, "--redo", help="Re-run already completed instances"),
+    retry_failed: bool = typer.Option(
+        False,
+        "--retry-failed",
+        help="Retry unsuccessful saved runs while keeping successful runs; conflicts with --redo",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
 ) -> None:
     """Run SWE-bench evaluation with the specified agent."""
@@ -146,6 +152,7 @@ def run(
             temperature=temperature,
             seed=seed,
             redo=redo,
+            retry_failed=retry_failed,
             verbose=verbose,
         )
     except (CommandUsageError, DuplicateInstanceError) as e:
@@ -180,7 +187,12 @@ def run(
 @app.command()
 def evaluate(
     predictions: Path = typer.Option("./output/run/preds.json", "--predictions", "-p", help="Path to preds.json file"),
-    subset: str = typer.Option("lite", "--subset", "-s", help="Dataset subset (lite/verified/full/multilingual)"),
+    subset: str = typer.Option(
+        "lite",
+        "--subset",
+        "-s",
+        help="Dataset alias (lite/verified/full/multilingual), custom dataset ID, or dataset path",
+    ),
     split: str = typer.Option("test", "--split", help="Dataset split"),
     output: Path = typer.Option("./output", "--output", "-o", help="Output root directory"),
     workers: int = typer.Option(4, "--workers", "-w", help="Number of parallel workers"),
@@ -208,7 +220,7 @@ def evaluate(
             namespace=namespace,
             verbose=verbose,
         )
-    except CommandUsageError as e:
+    except (CommandUsageError, PredictionInputError) as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(code=1) from None
 
@@ -254,7 +266,7 @@ def analyze_traces(
         raise typer.Exit(code=1) from None
 
     if isinstance(result, dict):
-        console.print(json.dumps(result, ensure_ascii=True, sort_keys=True, indent=2), markup=False, soft_wrap=True)
+        typer.echo(json.dumps(result, ensure_ascii=True, sort_keys=True, indent=2))
         return
 
     if result.recorded_trace_count is not None:

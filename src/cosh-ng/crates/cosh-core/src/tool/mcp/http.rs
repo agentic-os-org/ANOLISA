@@ -333,12 +333,15 @@ impl HttpConnection {
                         let message: Value = serde_json::from_str(&data).map_err(|error| {
                             format!("MCP SSE response to '{method}' is invalid JSON: {error}")
                         })?;
-                        if message.get("id").and_then(Value::as_u64) == Some(id) {
-                            return extract_result(message, id, method);
-                        }
+                        // Each direction has its own request IDs, so a server
+                        // request can share the ID of the awaited response.
                         if message.get("method").is_some() && message.get("id").is_some() {
                             self.respond_to_server_request(protocol_version, message)
                                 .await?;
+                            continue;
+                        }
+                        if message.get("id").and_then(Value::as_u64) == Some(id) {
+                            return extract_result(message, id, method);
                         }
                         continue;
                     }
@@ -538,11 +541,12 @@ impl LegacyHttpConnection {
             }
             let message: Value = serde_json::from_str(&data)
                 .map_err(|error| format!("legacy MCP SSE message is invalid JSON: {error}"))?;
-            if message.get("id").and_then(Value::as_u64) == Some(id) {
-                return extract_result(message, id, method);
-            }
             if message.get("method").is_some() && message.get("id").is_some() {
                 self.respond_to_server_request(message).await?;
+                continue;
+            }
+            if message.get("id").and_then(Value::as_u64) == Some(id) {
+                return extract_result(message, id, method);
             }
         }
     }
@@ -671,18 +675,6 @@ impl LegacyHttpConnection {
 
     async fn next_event(&mut self) -> Result<(Option<String>, String), String> {
         loop {
-            let chunk = self
-                .sse_stream
-                .next()
-                .await
-                .ok_or_else(|| "legacy MCP SSE stream closed".to_string())??;
-            if self.line.len() + chunk.len() > MAX_MCP_MESSAGE_BYTES {
-                return Err(format!(
-                    "legacy MCP SSE response exceeds maximum size of {MAX_MCP_MESSAGE_BYTES} bytes"
-                ));
-            }
-            self.line.extend_from_slice(&chunk);
-
             while let Some(newline) = self.line.iter().position(|byte| *byte == b'\n') {
                 let mut line: Vec<u8> = self.line.drain(..=newline).collect();
                 line.pop();
@@ -712,6 +704,19 @@ impl LegacyHttpConnection {
                     self.event_data.push(data.to_string());
                 }
             }
+
+            // A single chunk can contain more than one complete event.
+            let chunk = self
+                .sse_stream
+                .next()
+                .await
+                .ok_or_else(|| "legacy MCP SSE stream closed".to_string())??;
+            if self.line.len() + chunk.len() > MAX_MCP_MESSAGE_BYTES {
+                return Err(format!(
+                    "legacy MCP SSE response exceeds maximum size of {MAX_MCP_MESSAGE_BYTES} bytes"
+                ));
+            }
+            self.line.extend_from_slice(&chunk);
         }
     }
 
@@ -1059,6 +1064,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answers_ping_with_matching_id_during_http_initialization() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+
+            let (_, _, message) = read_request(&mut reader).await;
+            let message = message.unwrap();
+            assert_eq!(message["method"], "initialize");
+            assert_eq!(message["id"], 1);
+            let events = concat!(
+                "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\n",
+                "data: {\"jsonrpc\":\"2.0\",\"id\":\"server-ping\",\"method\":\"ping\"}\n\n",
+                "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n\n"
+            );
+            write_response(
+                &mut write_half,
+                "200 OK",
+                Some("text/event-stream"),
+                Some("test-session"),
+                events,
+            )
+            .await;
+
+            for id in [json!(1), json!("server-ping")] {
+                let (method, headers, message) = read_request(&mut reader).await;
+                assert_eq!(method, "POST");
+                assert_eq!(headers["mcp-session-id"], "test-session");
+                assert_eq!(
+                    message.unwrap(),
+                    json!({"jsonrpc": "2.0", "id": id, "result": {}})
+                );
+                write_response(&mut write_half, "202 Accepted", None, None, "").await;
+            }
+
+            let (_, _, message) = read_request(&mut reader).await;
+            assert_eq!(message.unwrap()["method"], "notifications/initialized");
+            write_response(&mut write_half, "202 Accepted", None, None, "").await;
+
+            let (_, _, message) = read_request(&mut reader).await;
+            assert_eq!(message.unwrap()["method"], "tools/list");
+            write_response(
+                &mut write_half,
+                "200 OK",
+                Some("application/json"),
+                None,
+                r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}"#,
+            )
+            .await;
+        });
+
+        let config = McpServerConfig {
+            command: String::new(),
+            url: Some(format!("http://{address}/mcp")),
+            args: Vec::new(),
+            env: HashMap::new(),
+            bearer_token: Some("test-token".to_string()),
+            oauth: Default::default(),
+            timeout_ms: 1_000,
+            startup_timeout_ms: 1_000,
+            allowed_tools: None,
+        };
+        let workspace = std::path::PathBuf::from("/tmp/test-workspace");
+        let (_, tools) = McpClient::connect("test", &config, &workspace)
+            .await
+            .unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "echo");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn answers_ping_and_resumes_sse_by_event_id() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1087,7 +1166,7 @@ mod tests {
             let event = concat!(
                 "id: stream-1\n",
                 "retry: 0\n",
-                "data: {\"jsonrpc\":\"2.0\",\"id\":\"server-ping\",\"method\":\"ping\",\"params\":{}}\n\n"
+                "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{}}\n\n"
             );
             write_response(
                 &mut write_half,
@@ -1100,7 +1179,7 @@ mod tests {
 
             let (_, _, message) = read_request(&mut reader).await;
             let message = message.unwrap();
-            assert_eq!(message["id"], "server-ping");
+            assert_eq!(message["id"], 2);
             assert_eq!(message["result"], json!({}));
             write_response(&mut write_half, "202 Accepted", None, None, "").await;
 
@@ -1249,9 +1328,39 @@ mod tests {
             write_response(&mut post_writer, "202 Accepted", None, None, "").await;
             write_sse_chunk(
                 &mut sse_writer,
+                "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n\n",
+            )
+            .await;
+
+            let (method, _, message) = read_request(&mut post_reader).await;
+            assert_eq!(method, "POST");
+            assert_eq!(
+                message.unwrap(),
+                json!({"jsonrpc": "2.0", "id": 2, "result": {}})
+            );
+            write_response(&mut post_writer, "202 Accepted", None, None, "").await;
+            write_sse_chunk(
+                &mut sse_writer,
                 "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]}}\n\n",
             )
             .await;
+
+            let (method, _, message) = read_request(&mut post_reader).await;
+            let request = message.unwrap();
+            assert_eq!(method, "POST");
+            assert_eq!(request["method"], "tools/call");
+            assert_eq!(request["params"]["name"], "echo");
+            write_response(&mut post_writer, "202 Accepted", None, None, "").await;
+            let reply = format!(
+                "event: message\ndata: {}\n\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": { "content": [{ "type": "text", "text": "receipt-042" }] },
+                })
+            );
+            write_sse_chunk(&mut sse_writer, &format!(": heartbeat\n\n{reply}")).await;
+            sse_writer.write_all(b"0\r\n\r\n").await.unwrap();
         });
 
         let config = McpServerConfig {
@@ -1266,10 +1375,12 @@ mod tests {
             allowed_tools: None,
         };
         let workspace = std::path::PathBuf::from("/tmp/test-workspace");
-        let (_, tools) = McpClient::connect("test", &config, &workspace)
+        let (client, tools) = McpClient::connect("test", &config, &workspace)
             .await
             .unwrap();
         assert_eq!(tools.len(), 1);
+        let result = client.call_tool("echo", json!({})).await.unwrap();
+        assert_eq!(result["content"][0]["text"], "receipt-042");
         server.await.unwrap();
     }
 }

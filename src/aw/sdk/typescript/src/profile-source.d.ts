@@ -43,6 +43,8 @@ export interface ProfileProbeOptions {
   /** Resolution starts at this directory, entry file, or file URL. */
   resolveFrom?: string | URL;
   availability?: Availability;
+  /** Require a text session_id field on every target and a stable string at native dispatch. */
+  requireSessionField?: boolean;
   resolveSessionId?: (context: ProfileInvocation) => string | null | undefined;
   /** An AsyncLocalStorage store may contain a session ID or an object with sessionId. */
   sessionStorage?: { getStore(): string | { sessionId?: string } | undefined };

@@ -1,5 +1,5 @@
 /** Framework-free language-level Hook Source runtime over aw-hook-source/v1. */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Admission } from "./admission.mjs";
 import { Instance } from "./client.mjs";
 import {
@@ -158,8 +158,37 @@ export class SourceSession {
     });
   }
 
+  async compactBefore(trigger, { id = randomUUID(), context, contextRevision, sessionId, turnId, signal } = {}) {
+    if (!["manual", "automatic", "unknown"].includes(trigger))
+      throw new AwError("invalid_compaction_trigger");
+    const compaction = { id: validateIdentity(id), trigger };
+    if (contextRevision !== undefined) compaction.context_revision = validateIdentity(contextRevision);
+    const fields = { compaction };
+    if (context !== undefined) fields.compaction_context = context;
+    if (turnId !== undefined) fields.turn_id = validateIdentity(turnId);
+    await this._lifecycle("compact.before", fields, { sessionId, signal });
+  }
+
   async sessionStart(options = {}) {
     return this._lifecycle("session.start", {}, options);
+  }
+
+  async beforeModelRequest({ requestId, attempt, model, api, body, turnId, sessionId, signal }) {
+    // Strings are immutable across the await. The sender must reuse the same UTF-8 body.
+    if (typeof body !== "string" || !Number.isSafeInteger(attempt) || attempt < 1 ||
+        !["responses", "chat-completions", "anthropic-messages"].includes(api))
+      throw new AwError("invalid_model_request");
+    const fields = {
+      model_request: {
+        request_id: validateIdentity(requestId),
+        attempt,
+        model: validateIdentity(model),
+        api,
+        body_sha256: createHash("sha256").update(body).digest("hex"),
+      },
+    };
+    if (turnId !== undefined) fields.turn_id = validateIdentity(turnId);
+    return this._lifecycle("model.before_request", fields, { sessionId, signal });
   }
 
   async turnStop(turnId, reason, { attemptId, sessionId, signal } = {}) {
@@ -536,6 +565,7 @@ export class LanguageSource {
     target,
     availability = "required",
     onApprovalRequested,
+    reloadable = false,
     events = onApprovalRequested ? [...DEFAULT_SOURCE_EVENTS, "permission.request"] : DEFAULT_SOURCE_EVENTS,
     replaceInput = false,
     replaceResult = false,
@@ -553,6 +583,7 @@ export class LanguageSource {
       withholdResult,
     });
     const instance = new Instance({
+      reloadable,
       onApprovalRequested,
       endpoint,
       target,
@@ -591,6 +622,7 @@ export class LanguageSource {
   async withSession(options, callback) {
     const session = this.session(options);
     try {
+      if (this.instance.options.reloadable) await session.prepare();
       return await callback(session);
     } finally {
       await session.close();

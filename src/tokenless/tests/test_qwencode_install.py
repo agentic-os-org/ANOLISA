@@ -38,6 +38,7 @@ class QwenCodeInstallTests(unittest.TestCase):
         self.template = self.plugin / "qwen-extension.json.in"
         self.installed = self.root / "installed"
         self.log = self.root / "qwen.log"
+        self.uninstall_status = self.root / "uninstall-status"
         self.settings = self.home / ".qwen/settings.json"
         self.settings.write_text(
             json.dumps(
@@ -68,6 +69,9 @@ case "${1:-} ${2:-}" in
         ;;
     'extensions uninstall')
         [ "${3:-}" = tokenless ]
+        if [ -f "$QWEN_TEST_ROOT/uninstall-status" ]; then
+            exit "$(cat "$QWEN_TEST_ROOT/uninstall-status")"
+        fi
         rm -f "$QWEN_TEST_ROOT/installed"
         rm -rf "$HOME/.qwen/extensions/tokenless"
         ;;
@@ -566,6 +570,56 @@ esac
         )
         return metadata
 
+    def create_dangling_registration(self) -> Path:
+        extension = self.home / ".qwen/extensions/tokenless"
+        extension.parent.mkdir(parents=True)
+        extension.symlink_to(self.root / "missing-source", target_is_directory=True)
+        return extension
+
+    def test_cli_uninstall_rejects_dangling_registration_link(self) -> None:
+        extension = self.create_dangling_registration()
+        source = extension.readlink()
+        for status in (0, 1):
+            with self.subTest(cli_status=status):
+                self.uninstall_status.write_text(str(status), encoding="utf-8")
+
+                result = self.run_uninstall(dry_run=False)
+
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("plugin removal is incomplete", result.stderr)
+                self.assertNotIn("plugin removed via qwen CLI", result.stdout)
+                self.assertTrue(extension.is_symlink())
+                self.assertEqual(extension.readlink(), source)
+
+    def test_cli_uninstall_removes_dangling_registration_link(self) -> None:
+        extension = self.create_dangling_registration()
+
+        result = self.run_uninstall(dry_run=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(extension.is_symlink())
+        self.assertIn("plugin removed via qwen CLI", result.stdout)
+
+    def test_cli_uninstall_succeeds_when_registration_is_already_absent(self) -> None:
+        self.uninstall_status.write_text("1", encoding="utf-8")
+
+        result = self.run_uninstall(dry_run=False)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("extensions uninstall tokenless", self.log.read_text())
+
+    def test_cli_dry_run_preserves_dangling_registration_link(self) -> None:
+        extension = self.create_dangling_registration()
+        source = extension.readlink()
+
+        result = self.run_uninstall(dry_run=True)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("DRY-RUN:", result.stdout)
+        self.assertFalse(self.log.exists())
+        self.assertTrue(extension.is_symlink())
+        self.assertEqual(extension.readlink(), source)
+
     def test_manual_uninstall_rejects_remaining_link_registration(self) -> None:
         metadata = self.create_link_registration()
         before = metadata.read_bytes()
@@ -630,6 +684,29 @@ esac
 
     def test_public_uninstall_keeps_link_resources_until_cli_retry(self) -> None:
         metadata = self.create_link_registration()
+        receipt, package = self.create_public_uninstall_receipt()
+        before = {
+            path: path.read_bytes() for path in (receipt, metadata, self.manifest)
+        }
+
+        result = self.run_public_uninstall(receipt, cli_available=False)
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("plugin removal is incomplete", result.stderr)
+        self.assertNotIn("Deregistered the qwencode adapter", result.stdout)
+        for path, content in before.items():
+            self.assertEqual(path.read_bytes(), content)
+        self.assertTrue((self.plugin / "scripts/uninstall.sh").exists())
+        self.assertFalse(package.exists())
+
+        result = self.run_public_uninstall(receipt, cli_available=True)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(metadata.parent.exists())
+        self.assertFalse(self.plugin.parent.exists())
+        self.assertFalse(receipt.exists())
+
+    def create_public_uninstall_receipt(self) -> tuple[Path, Path]:
         adapters = self.plugin.parent
         scripts = self.plugin / "scripts"
         scripts.mkdir()
@@ -672,25 +749,36 @@ esac
             ),
             encoding="utf-8",
         )
-        before = {
-            path: path.read_bytes() for path in (receipt, metadata, self.manifest)
-        }
+        return receipt, package
 
-        result = self.run_public_uninstall(receipt, cli_available=False)
+    def test_public_uninstall_keeps_dangling_link_resources_until_cli_retry(
+        self,
+    ) -> None:
+        extension = self.create_dangling_registration()
+        source = extension.readlink()
+        self.manifest.write_text('{"name":"tokenless"}', encoding="utf-8")
+        receipt, package = self.create_public_uninstall_receipt()
+        script = self.plugin / "scripts/uninstall.sh"
+        before = {path: path.read_bytes() for path in (receipt, script, self.manifest)}
+        self.uninstall_status.write_text("1", encoding="utf-8")
+
+        result = self.run_public_uninstall(receipt, cli_available=True)
 
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("plugin removal is incomplete", result.stderr)
         self.assertNotIn("Deregistered the qwencode adapter", result.stdout)
         for path, content in before.items():
             self.assertEqual(path.read_bytes(), content)
-        self.assertTrue((scripts / "uninstall.sh").exists())
+        self.assertTrue(extension.is_symlink())
+        self.assertEqual(extension.readlink(), source)
         self.assertFalse(package.exists())
 
+        self.uninstall_status.unlink()
         result = self.run_public_uninstall(receipt, cli_available=True)
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(metadata.parent.exists())
-        self.assertFalse(adapters.exists())
+        self.assertFalse(extension.is_symlink())
+        self.assertFalse(self.plugin.parent.exists())
         self.assertFalse(receipt.exists())
 
     def run_public_uninstall(

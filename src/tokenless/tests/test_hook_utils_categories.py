@@ -206,8 +206,9 @@ def deep_nesting_warning(payload: str) -> str:
     """
     try:
         json.loads(payload)
-    except RecursionError:
-        return "maximum recursion depth"
+    except RecursionError as exc:
+        # Python 3.15 may include a process-specific stack usage count.
+        return str(exc).partition(" (used ")[0]
     return "Layer layer_1_skip must be a dict"
 
 
@@ -311,7 +312,9 @@ class MalformedCategoryTest(CategoryImportTest):
         # IsADirectoryError escaped the old FileNotFoundError-only handler.
         sandbox = self.make_sandbox()
         (sandbox / CATEGORIES_NAME).mkdir()
-        self.assert_falls_back(self.import_categories(sandbox), "Is a directory")
+        with self.assertRaises(OSError) as caught:
+            (sandbox / CATEGORIES_NAME).read_bytes()
+        self.assert_falls_back(self.import_categories(sandbox), caught.exception.strerror)
 
     @unittest.skipIf(
         hasattr(os, "geteuid") and os.geteuid() == 0,
@@ -322,7 +325,13 @@ class MalformedCategoryTest(CategoryImportTest):
         path = self.write_categories(sandbox, shipped_categories())
         path.chmod(0o000)
         self.addCleanup(path.chmod, 0o600)
-        self.assert_falls_back(self.import_categories(sandbox), "Permission denied")
+        try:
+            path.read_bytes()
+        except PermissionError as exc:
+            warning = exc.strerror
+        else:
+            self.skipTest("The current filesystem still allows reads after chmod(0)")
+        self.assert_falls_back(self.import_categories(sandbox), warning)
 
     def test_invalid_utf8_falls_back(self):
         # Regression control: UnicodeDecodeError is a ValueError, so this path

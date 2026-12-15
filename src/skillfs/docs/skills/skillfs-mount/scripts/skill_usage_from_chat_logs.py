@@ -36,7 +36,9 @@ def parse_function_calls(file_path):
                 continue
             try:
                 obj = json.loads(line.decode("utf-8").strip())
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (ValueError, RecursionError):
+                # ValueError covers invalid UTF-8, JSON syntax and oversized
+                # integers. Excessive nesting can raise RecursionError.
                 continue
 
             # A non-object line (array/scalar) has no message/parts; skip it

@@ -5,6 +5,8 @@
 mod app_server;
 #[path = "codex/audit.rs"]
 mod audit;
+#[path = "codex/compaction.rs"]
+mod compaction;
 #[allow(dead_code)]
 #[path = "launcher/support.rs"]
 mod support;

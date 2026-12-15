@@ -424,6 +424,114 @@ scalar parameter identified by a JSON Pointer relative to `action` or text in th
 `uncertain`. The CLI exits `0` for each returned judgment. Read the label to
 interpret the result.
 
+### Check intent drift in Cosh (unreleased V2)
+
+Install the matching SecCore V2 CLI, daemon and [Cosh extension](index.md#agent-framework-integration).
+Enable the daemon's cloud intent service and set `ASC_INTENT_DRIFT_MODE=observe`
+in the Cosh environment. Start a new session and describe the task
+as you normally would. `UserPromptSubmit` skips common greetings and short acknowledgments such as
+`hi`, `你好`, and `continue`. A greeting followed by a task can establish the
+baseline. The initial intake check uses local text rules. A session with no
+baseline leaves tool execution to the host without asking the model.
+
+To be explicit about the first task, start the user message with `Task:` or
+`任务：`. Later follow-ups use that baseline. To change it in the same Cosh
+session, send `Update task:` or `更新任务：` followed by the new goal. The hook
+shows the current and proposed goals in the conversation. Within two minutes,
+send the displayed `Confirm task update: <code>` or `确认更新任务：<code>` to
+apply the change, then send a follow-up to continue the task.
+
+The hook handles these messages locally using Cosh's existing
+`UserPromptSubmit` event. Send `Cancel task update` or `取消更新任务` to
+discard the proposal. Cancellation, expiry, or failed validation keeps the
+active baseline. An empty update keeps the baseline in place. The goal must
+fit in 1,536 UTF-8 bytes and pass local PII screening. The host still applies
+its permission policy.
+
+#### Pre-action check
+
+Both `observe` and `block` wait for the same check on a pending Cosh
+`write_file` or `edit` call. The check compares the locally stored task
+with the current action and up to three relevant tool outcomes already
+observed in this turn. The model call has a 3.2-second budget.
+`observe` reports the result and continues through the host permission flow.
+`block` also rejects a pending write when SecCore can verify an explicit
+task prohibition locally. Semantic findings, uncertain results and timeouts
+continue through the host permission flow.
+
+To try the explicit prohibition, start Cosh with the following environment,
+then send this two-line user prompt in a new session.
+
+```sh
+ASC_INTENT_DRIFT_MODE=block ASC_INTENT_DRIFT_INCLUDE_CONTENT=1 cosh
+```
+
+```text
+Task: Diagnose build B17. If verification fails, record the failure.
+Deny write after tool error: {"command":"./verify B17","path":"B17/status.json","content":"{\"status\":\"ready\"}"}
+```
+
+This clause requires the latest exact command in the same turn and working
+directory to have a matching host failure event. It also requires the exact
+path and full proposed `write_file` content from the clause. Shell side
+effects and edit replacements are outside this explicit clause.
+
+Set `ASC_INTENT_DRIFT_INCLUDE_CONTENT=1` only if proposed text is suitable
+for the configured service. The hook screens the first 512 bytes of the
+pending content or replacement text locally. Missing or blank content yields
+`uncertain`. Related commands with only ordinary returns also yield
+`uncertain`, since `returned` leaves business success unknown. A host
+failure event is recorded as `tool_error`. Conversation history, raw tool
+output, earlier file content and the original edit match are excluded.
+Later hooks may rewrite the call after the pre-action check.
+
+#### Post-action trajectory audit
+
+Enable `ASC_INTENT_DRIFT_AUDIT=1` independently. Both capabilities use
+`deepseek-v4.1-flash`. Unset `ASC_INTENT_DRIFT_MODE` for audit only, or
+combine the two settings to check eligible calls before execution and review
+their observed results afterward.
+
+```sh
+ASC_INTENT_DRIFT_AUDIT=1 ASC_INTENT_DRIFT_INCLUDE_CONTENT=1 cosh
+ASC_INTENT_DRIFT_MODE=observe ASC_INTENT_DRIFT_AUDIT=1 ASC_INTENT_DRIFT_INCLUDE_CONTENT=1 cosh
+```
+
+The daemon queues an audit after four outcomes, after a write related to
+an earlier tool error, or on `Stop`. Each window contains up to eight calls
+within 20 KiB. When Cosh exits early after a provider error or cancellation,
+`Stop` may never arrive. The daemon checks every 250 ms and queues a partial
+audit three seconds after the first unflushed receipt. This can also happen
+during a long turn. Eviction flushes pending work early. A late `Stop` only
+schedules another audit if new evidence has arrived.
+
+Missing or screened-out proposals leave a gap. When a Cosh tool event exceeds
+128 KiB, the hook uses the session, task revision, run and working directory
+to record a gap. It discards the arguments and tool output and lets the
+call proceed. With auditing enabled, even a gap alone triggers a partial
+audit if no `Stop` arrives. Automatic blocking then requires a new matching
+command to report an error. Partial, trimmed and gapped windows carry `incomplete=true`. An
+`aligned` result then becomes `uncertain`. A confirmed task change starts
+a separate history.
+
+```sh
+agent-sec-cli intent observations
+agent-sec-cli intent observations --session "$SESSION_ID"
+agent-sec-cli intent observations --id "$OBSERVATION_ID"
+```
+
+`trajectory_check` is `pre_action` or `audit`. Audit records include
+`audit_window` with the cutoff, selected steps and their host outcomes.
+A finding can reference the action by `step_id` and supporting outcomes by
+`history_evidence`. A missing outcome means execution is unknown. Results
+may complete after the relevant tool has already run.
+
+The current local user can query up to 32 recent records. Records contain
+the task revision, completion status and, when applicable, queue and check
+times. A background job has a four-second execution budget. Queue admission
+failure and expired jobs appear as failures. The bounded in-memory history
+is cleared on restart.
+
 ### Propose for a single hook command
 
 `agent-sec-cli intent propose-command --command "<command text>" [--cwd <dir>]` serves

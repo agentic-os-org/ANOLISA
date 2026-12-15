@@ -1,5 +1,6 @@
 """Exercise the packaged Claude worker entry with actual offline CLI output."""
 
+import asyncio
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -299,6 +300,36 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
             await worker.close()
             with self.assertRaisesRegex(RuntimeError, "closed"):
                 await client.connect()
+
+    async def test_precompact_shares_metadata_and_continues_after_failure(self) -> None:
+        with self.sdk_stubs():
+            from aw_sdk_claude._native.aw_claude import Bridge
+
+            hooks = [
+                dict(event="compact.before", step=step, budget_ms=500, on_error="report",
+                     assurance="best_effort", replace_result=False)
+                for step in ("first", "second")
+            ]
+            bridge = Bridge({"hooks": hooks}, launch_bound=False)
+            bridge._transport = AsyncMock(side_effect=[TimeoutError, (0, b""), (2, b""), (0, b"")])
+            ids = set()
+            for trigger, expected in (("manual", "manual"), ("auto", "automatic")):
+                native = dict(hook_event_name="PreCompact", session_id="s", cwd="/work",
+                              trigger=trigger, custom_instructions="private", transcript_path="private")
+                with self.assertLogs(level="ERROR"):
+                    self.assertEqual(await bridge.compact_callback(native, None, {}), {})
+                first, second = bridge._transport.await_args_list[-2:]
+                report = first.args[1]
+                self.assertEqual(report, second.args[1])
+                self.assertEqual(report["compaction"]["trigger"], expected)
+                self.assertNotIn("private", json.dumps(report))
+                ids.add(report["compaction"]["id"])
+            self.assertEqual(len(ids), 2)
+
+            bridge._transport.side_effect = asyncio.CancelledError
+            with self.assertRaises(asyncio.CancelledError):
+                await bridge.compact_callback(native, None, {})
+            self.assertEqual(bridge._transport.await_count, 5)
 
     async def test_closing_fences_late_open_and_unconnected_stop_skips_killpg(self) -> None:
         pid = os.getpid()

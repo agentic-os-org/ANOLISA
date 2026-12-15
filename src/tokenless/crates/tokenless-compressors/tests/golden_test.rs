@@ -231,6 +231,8 @@ fn reassemble(output: &str, store: &InMemoryStore) -> String {
     result
 }
 
+// Deliberately `;`-only: this test helper mirrors the diff path's narrower
+// grammar, not production `clean_terminal`.
 fn strip_sgr_for_expected_reassembly(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut rest = input;

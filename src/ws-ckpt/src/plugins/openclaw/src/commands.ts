@@ -31,6 +31,52 @@ const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 /** The ws-ckpt CLI binary name. */
 const WS_CKPT_BIN = "ws-ckpt";
 
+function formatExecError(error: unknown, command: string): CommandOutput {
+  const err = (typeof error === "object" && error !== null ? error : {}) as {
+    code?: number | string | null;
+    signal?: string | null;
+    killed?: boolean;
+    cmd?: string;
+    stdout?: string | Buffer;
+    stderr?: string | Buffer;
+    message?: string;
+  };
+  const rawStderr = err.stderr != null ? String(err.stderr) : "";
+  const rawMessage = typeof err.message === "string" ? err.message : "";
+  const trimmedMessage = rawMessage.trim();
+  const embedsCmd =
+    typeof err.cmd === "string" &&
+    err.cmd.trim().length > 0 &&
+    rawMessage.includes(err.cmd);
+
+  let stderr: string;
+  if (rawStderr.trim()) {
+    stderr = rawStderr;
+  } else if (err.killed && err.signal) {
+    stderr = `Command "${command}" terminated by ${err.signal} (possible timeout)`;
+  } else if (err.signal) {
+    stderr = `Command "${command}" terminated by ${err.signal}`;
+  } else if (
+    trimmedMessage &&
+    !embedsCmd &&
+    !/^Command failed:/i.test(trimmedMessage)
+  ) {
+    stderr = rawMessage;
+  } else if (typeof err.code === "number") {
+    stderr = `Command "${command}" exited with code ${err.code}`;
+  } else if (typeof err.code === "string" && err.code.trim()) {
+    stderr = `Command "${command}" failed (${err.code.trim()})`;
+  } else {
+    stderr = "Unknown command error";
+  }
+
+  return {
+    exitCode: typeof err.code === "number" ? err.code : 1,
+    stdout: err.stdout != null ? String(err.stdout) : "",
+    stderr,
+  };
+}
+
 /**
  * Executes ws-ckpt CLI commands and returns structured output.
  *
@@ -88,7 +134,13 @@ export class CommandExecutor {
     ];
 
     if (options?.message) {
-      args.push("--message", options.message);
+      // A separate value starting with a dash (e.g. a Markdown bullet)
+      // would be parsed as another CLI option.
+      if (options.message.startsWith("-")) {
+        args.push(`--message=${options.message}`);
+      } else {
+        args.push("--message", options.message);
+      }
     }
 
     if (options?.metadata) {
@@ -207,7 +259,7 @@ export class CommandExecutor {
   public async resolveWorkspacePath(workspace: string): Promise<string> {
     // Mirror the CLI's ID-or-path distinction; a local directory with the
     // same name must not override the daemon's ID lookup. Dot entries are paths.
-    if (workspace === "." || workspace === ".." || /[/\\]/.test(workspace)) return workspace;
+    if (isWorkspacePathSelector(workspace)) return workspace;
     try {
       const output = await this.status(workspace, "json");
       if (output.exitCode !== 0) throw new Error(output.stderr || output.stdout);
@@ -310,21 +362,14 @@ export class CommandExecutor {
       };
     } catch (error: unknown) {
       // execFile rejects with an error that may contain exit code and output.
-      const err = error as {
-        code?: number | string;
-        stdout?: string;
-        stderr?: string;
-        message?: string;
-      };
-
-      return {
-        exitCode: typeof err.code === "number" ? err.code : 1,
-        stdout: err.stdout ?? "",
-        stderr: err.stderr ?? err.message ?? "Unknown command error",
-      };
+      return formatExecError(error, WS_CKPT_BIN);
     }
   }
 
+}
+
+export function isWorkspacePathSelector(workspace: string): boolean {
+  return workspace === "." || workspace === ".." || /[/\\]/.test(workspace);
 }
 
 export function extractTiming(stdout: string): string {
@@ -355,17 +400,7 @@ export async function runCrontab(
       });
       return { exitCode: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
     } catch (error: unknown) {
-      const err = error as {
-        code?: number | string;
-        stdout?: string;
-        stderr?: string;
-        message?: string;
-      };
-      return {
-        exitCode: typeof err.code === "number" ? err.code : 1,
-        stdout: err.stdout ?? "",
-        stderr: err.stderr ?? err.message ?? "Unknown command error",
-      };
+      return formatExecError(error, "crontab");
     } finally {
       if (tmpDir !== undefined) {
         try { unlinkSync(join(tmpDir, "crontab")); } catch { /* file may not exist */ }
@@ -381,16 +416,6 @@ export async function runCrontab(
     });
     return { exitCode: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
   } catch (error: unknown) {
-    const err = error as {
-      code?: number | string;
-      stdout?: string;
-      stderr?: string;
-      message?: string;
-    };
-    return {
-      exitCode: typeof err.code === "number" ? err.code : 1,
-      stdout: err.stdout ?? "",
-      stderr: err.stderr ?? err.message ?? "Unknown command error",
-    };
+    return formatExecError(error, "crontab");
   }
 }

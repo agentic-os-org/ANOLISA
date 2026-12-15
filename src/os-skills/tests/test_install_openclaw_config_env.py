@@ -466,6 +466,36 @@ class ConfigEnvTestCase(unittest.TestCase):
         written = json.loads(selected.read_text(encoding="utf-8"))
         self.assertIn("models", written)
 
+    def test_rerun_appends_new_extra_skill_dirs_in_order(self) -> None:
+        selected = self.tmpdir / "existing-openclaw.json"
+        original = json.dumps({
+            "skills": {"load": {"extraDirs": ["/fixture/first", "/fixture/second"], "watch": False}}
+        })
+        selected.write_text(original, encoding="utf-8")
+        argv = (
+            "--config", str(selected), "--skip-gateway",
+            "--skills-extra-dir", "/fixture/new",
+            "--skills-extra-dir", "/fixture/second",
+            "--skills-extra-dir", "/fixture/new",
+            "--skills-extra-dir", "/fixture/last",
+        )
+        expected = {
+            "extraDirs": ["/fixture/first", "/fixture/second", "/fixture/new", "/fixture/last"],
+            "watch": False,
+        }
+
+        self.run_main(*argv)
+
+        written = json.loads(selected.read_text(encoding="utf-8"))
+        self.assertEqual(written["skills"]["load"], expected)
+        self.assertEqual(selected.with_suffix(".json.bak").read_text(encoding="utf-8"), original)
+
+        self.run_main(*argv)
+        self.run_main("--config", str(selected), "--skip-gateway")
+
+        written = json.loads(selected.read_text(encoding="utf-8"))
+        self.assertEqual(written["skills"]["load"], expected)
+
     def test_children_really_read_the_selected_config_not_the_default_fixture(self):
         """Executable reproduction: a stub `openclaw` reports which config it read."""
         home = self.tmpdir / "home"

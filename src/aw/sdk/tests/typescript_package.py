@@ -36,11 +36,34 @@ def pack(package: Path, destination: Path, environment: dict[str, str]) -> Path:
     return artifact
 
 
+def check_session_tool_example(app: Path, environment: dict[str, str], binary: str) -> None:
+    package = app / "node_modules" / "session-tools"
+    package.mkdir()
+    (package / "package.json").write_text(json.dumps({
+        "name": package.name, "version": "1.0.0",
+        "exports": {"import": "./index.mjs", "require": "./index.cjs"},
+    }))
+    implementation = "async function read(input) { return input; }"
+    (package / "index.cjs").write_text(f"exports.read = {implementation};")
+    esm = package / "index.mjs"
+    esm.write_text("export async function read(value) { return value; }")
+    command = ["node", "node_modules/@anolisa/aw-sdk/examples/session-tool/prepare.mjs",
+               "session-tools#read", "arg.1"]
+    env = dict(environment, AW_BINARY=str(Path(binary).resolve()))
+    failed = subprocess.run(command, cwd=app, env=env, capture_output=True, text=True, timeout=20)
+    assert failed.returncode != 0 and "source_probe_fingerprint_mismatch" in failed.stderr, failed.stderr
+    assert not (app / ".aw-session-tool").exists()
+    esm.write_text(f"export {implementation}")
+    run(command, app, env)
+    assert (app / ".aw-session-tool/bootstrap.json").is_file()
+
+
 def assert_core_tarball_boundary(artifact: Path) -> None:
     with tarfile.open(artifact, "r:gz") as archive:
         names = [member.name for member in archive.getmembers() if member.isfile()]
     expected = {"package/" + path for path in """
         README.md package.json examples/application.mjs examples/custom-profile.mjs examples/language-source.mjs
+        examples/session-tool/prepare.mjs
         dist/LICENSE dist/native/shared/scope.mjs dist/native/shared/transport.mjs dist/native/shared/tool-hooks.mjs
         dist/vendor/es-module-lexer/LICENSE dist/vendor/es-module-lexer/lexer.mjs
     """.split()}
@@ -115,6 +138,7 @@ def main(binary: str, packages: tuple[Path, Path, Path, Path, Path] | None = Non
             core_root,
             environment,
         )
+        check_session_tool_example(core_root, environment, binary)
         # Observe transitive imports from the public root in a fresh Node process.
         loader = core_root / "check-root.mjs"
         loader.write_text("""export async function resolve(specifier, context, next) {

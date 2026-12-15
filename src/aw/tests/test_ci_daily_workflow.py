@@ -69,10 +69,18 @@ class DailyWorkflowTests(GateFixture):
 
     def test_contract_build_and_cache_share_a_single_target(self) -> None:
         checks = self.jobs["checks"]
+        self.assertIn("adapters: ${{ steps.scope.outputs.adapters }}", self.jobs["scope"])
+        self.assertIn("AW_ADAPTER_TESTS: ${{ needs.scope.outputs.adapters }}", checks)
+        self.assertIn("ws_ckpt: ${{ steps.scope.outputs.ws_ckpt }}", self.jobs["scope"])
+        self.assertIn("AW_CHECK_WS_CKPT: ${{ needs.scope.outputs.ws_ckpt }}", checks)
+        self.assertEqual(self.triggers.count("'src/ws-ckpt/src/skills/ws-ckpt/**'"), 2)
+        # Faster optimized CLI clients exposed busy updates after native callbacks.
+        self.assertNotIn("CARGO_PROFILE_TEST_OPT_LEVEL", checks)
         self.assertIn(
             "          workspaces: |\n"
             "            src/aw -> target/cargo-contracts\n"
             "            providers/agent-sec-core\n"
+            "            providers/ask\n"
             "            providers/tokenless\n",
             checks,
         )

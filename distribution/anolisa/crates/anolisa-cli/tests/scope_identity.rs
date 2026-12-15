@@ -417,6 +417,67 @@ fn json(output: &Output) -> serde_json::Value {
     })
 }
 
+#[cfg(unix)]
+#[test]
+fn system_status_observes_rpm_for_quarantined_component() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = ScopeFixture::new();
+    let layout = FsLayout::system(Some(fixture.system_prefix.clone()));
+    std::fs::create_dir_all(&layout.etc_dir).expect("config dir");
+    std::fs::write(
+        layout.etc_dir.join("repo.toml"),
+        format!(
+            r#"schema_version = 1
+default_backend = "rpm"
+[backends.rpm]
+base_url = "file://{}"
+[backends.rpm.package_map]
+legacy-name = "legacy-rpm"
+"#,
+            fixture._tmp.path().join("repo/v1").display(),
+        ),
+    )
+    .expect("repo config");
+
+    let bin = fixture._tmp.path().join("rpm-bin");
+    std::fs::create_dir(&bin).expect("stub directory");
+    let rpm = bin.join("rpm");
+    std::fs::write(
+        &rpm,
+        "#!/bin/sh\n[ \"$1\" = -q ] && [ \"$2\" = --qf ] && [ \"$4\" = legacy-rpm ] || exit 1\nprintf '%s\\n' 'legacy-rpm|2|1.2.3|4|x86_64'\n",
+    )
+    .expect("rpm stub");
+    std::fs::set_permissions(&rpm, std::fs::Permissions::from_mode(0o755)).expect("executable rpm");
+
+    let output = common::run_with_path_env(
+        &[
+            "--json",
+            "--install-mode",
+            "system",
+            "--prefix",
+            &fixture.system_prefix.to_string_lossy(),
+            "status",
+            "legacy-name",
+        ],
+        &[("PATH", &bin)],
+    );
+    let envelope = json(&output);
+    assert!(output.status.success(), "status must succeed: {envelope}");
+    let record = &envelope["data"]["components"][0];
+    assert_eq!(record["name"], "legacy-name");
+    assert_eq!(record["status"], "observed");
+    assert_eq!(record["rpm_package"], "legacy-rpm");
+    assert_eq!(record["rpm_evr"], "2:1.2.3-4");
+
+    let quarantined = &envelope["data"]["quarantined"][0];
+    assert_eq!(quarantined["name"], "legacy-name");
+    assert_eq!(quarantined["status"], "needs-attention");
+    let hint = quarantined["hint"].as_str().expect("quarantine hint");
+    assert!(hint.contains("repair legacy-name"), "{hint}");
+    assert!(hint.contains("forget legacy-name"), "{hint}");
+}
+
 #[test]
 fn forget_exact_system_identity_does_not_mutate_user_alias_target() {
     let fixture = ScopeFixture::new();

@@ -80,7 +80,8 @@ else
 fi
 
 plugin_state="missing"
-plugin_detail="$PLUGIN_ID"
+plugin_detail=""
+plugin_note=""
 if [ -n "$OPENCLAW_BIN" ] && [ -x "$OPENCLAW_BIN" ]; then
     plugins_json="$(env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$OPENCLAW_STATE_DIR" "$OPENCLAW_BIN" plugins list --json 2>/dev/null || true)"
     plugins_txt="$(env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$OPENCLAW_STATE_DIR" "$OPENCLAW_BIN" plugins list 2>/dev/null || true)"
@@ -92,15 +93,48 @@ if [ -n "$OPENCLAW_BIN" ] && [ -x "$OPENCLAW_BIN" ]; then
 fi
 if [ "$plugin_state" = "missing" ] && [ -n "$OPENCLAW_STATE_DIR" ] \
    && [ -d "${OPENCLAW_STATE_DIR%/}/extensions/${PLUGIN_ID}" ]; then
-    plugin_state="installed"
-    plugin_detail="${OPENCLAW_STATE_DIR%/}/extensions/${PLUGIN_ID}"
+    # The CLI copies these entries into the extension directory and OpenClaw
+    # loads them at startup. A directory that exists without them is an
+    # incomplete install: reporting it as installed would skip the reinstall
+    # that puts the files back. A dangling symlink counts as missing rather
+    # than invalid: the actionable answer is the absent file, not its type.
+    plugin_dir="${OPENCLAW_STATE_DIR%/}/extensions/${PLUGIN_ID}"
+    plugin_detail="$plugin_dir"
+    plugin_missing=()
+    plugin_invalid=()
+    for name in package.json openclaw.plugin.json dist/index.js; do
+        entry="$plugin_dir/$name"
+        if [ ! -e "$entry" ]; then
+            plugin_missing+=("$name")
+        elif [ ! -f "$entry" ]; then
+            plugin_invalid+=("$name")
+        fi
+    done
+    if [ ${#plugin_missing[@]} -eq 0 ] && [ ${#plugin_invalid[@]} -eq 0 ]; then
+        plugin_state="installed"
+    else
+        plugin_state="incomplete"
+        if [ ${#plugin_missing[@]} -gt 0 ]; then
+            plugin_note="$plugin_note; missing ${plugin_missing[*]}"
+        fi
+        if [ ${#plugin_invalid[@]} -gt 0 ]; then
+            plugin_note="$plugin_note; not a regular file: ${plugin_invalid[*]}"
+        fi
+    fi
 fi
-if [ "$plugin_state" != "missing" ]; then
-    field "${PLUGIN_ID} plugin" "${plugin_state} (${plugin_detail})"
-else
-    field "${PLUGIN_ID} plugin" "missing"
-    note_install_missing "${PLUGIN_ID} plugin"
-fi
+case "$plugin_state" in
+    incomplete)
+        field "${PLUGIN_ID} plugin" "incomplete (${plugin_detail})${plugin_note}"
+        note_install_missing "${PLUGIN_ID} plugin"
+        ;;
+    missing)
+        field "${PLUGIN_ID} plugin" "missing"
+        note_install_missing "${PLUGIN_ID} plugin"
+        ;;
+    *)
+        field "${PLUGIN_ID} plugin" "${plugin_state} (${plugin_detail})"
+        ;;
+esac
 
 runtime_bin="$(command -v tokenless 2>/dev/null || true)"
 if [ -n "$runtime_bin" ]; then

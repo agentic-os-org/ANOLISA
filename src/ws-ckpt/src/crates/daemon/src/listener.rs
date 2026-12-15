@@ -58,18 +58,28 @@ pub async fn run_listener(
     }
 
     info!("Waiting for in-flight connections to complete...");
-    let drain = async { while join_set.join_next().await.is_some() {} };
-    if tokio::time::timeout(Duration::from_secs(10), drain)
-        .await
-        .is_err()
-    {
+    if !drain_connections(&mut join_set, Duration::from_secs(10)).await {
         error!("Timed out waiting for in-flight connections; aborting remaining tasks");
-        join_set.abort_all();
     }
 
     let _ = std::fs::remove_file(&state.socket_path);
     info!("Listener shut down");
     Ok(())
+}
+
+/// Drain accepted connections, aborting and joining them if graceful shutdown
+/// exceeds its deadline. Joining after abort is required before the daemon
+/// persists its final state; otherwise a handler can still be unwinding while
+/// shutdown writes the same workspace indexes.
+async fn drain_connections(join_set: &mut JoinSet<()>, timeout: Duration) -> bool {
+    let drain = async { while join_set.join_next().await.is_some() {} };
+    if tokio::time::timeout(timeout, drain).await.is_ok() {
+        return true;
+    }
+
+    join_set.abort_all();
+    while join_set.join_next().await.is_some() {}
+    false
 }
 
 async fn wait_before_retry(delay: Duration, cancel: &CancellationToken) -> bool {
@@ -197,6 +207,36 @@ mod listener_startup_tests {
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(retry.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_connection_drain_aborts_and_joins_every_task() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropSignal(Arc<AtomicBool>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let task_dropped = Arc::clone(&dropped);
+        let mut join_set = JoinSet::new();
+        join_set.spawn(async move {
+            let _signal = DropSignal(task_dropped);
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+
+        let graceful = drain_connections(&mut join_set, Duration::from_secs(1)).await;
+
+        assert!(!graceful, "the pending handler must exceed the deadline");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "aborted handler must be dropped"
+        );
+        assert!(join_set.is_empty(), "aborted handler must be joined");
     }
 }
 

@@ -76,10 +76,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         REQUESTS.append(body)
         if self.path.endswith("count_tokens"):
-            self.reply(json.dumps({"input_tokens": 1}).encode(), "application/json")
+            self.reply(json.dumps({"input_tokens": 50000 if MODE == "precompact" else 1}).encode(), "application/json")
             return
         inference = sum("messages" in request for request in REQUESTS)
-        done = inference % 2 == 0
+        done = MODE == "precompact" or inference % 2 == 0
         tool_input: dict[str, Any] = {"value": f"tool_native_{len(REQUESTS)}"}
         if BASH:
             tool_input = {
@@ -132,14 +132,14 @@ class Handler(BaseHTTPRequestHandler):
                 }
             )
         message = {
-            "id": "msg_local",
+            "id": f"msg_{len(REQUESTS)}" if MODE == "precompact" else "msg_local",
             "type": "message",
             "role": "assistant",
             "model": "claude-sonnet-4-6",
             "content": blocks,
             "stop_reason": "end_turn" if done else "tool_use",
             "stop_sequence": None,
-            "usage": {"input_tokens": 1, "output_tokens": 1},
+            "usage": {"input_tokens": 50000 if MODE == "precompact" else 1, "output_tokens": 1},
         }
         if not body.get("stream"):
             self.reply(json.dumps(message).encode(), "application/json")

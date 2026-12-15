@@ -31,7 +31,7 @@ from aw_sdk._profile_patch import (
 from aw_sdk._profile_stream import _Request
 from aw_sdk._source_helpers import validate_identity
 from aw_sdk._source_profile import (
-    SUPPORTED_EVENTS,
+    PROFILE_EVENTS,
     check_profile_binding,
     check_source_capabilities,
     profile_capabilities,
@@ -81,7 +81,7 @@ class ProfileSource:
         }
         self._digests = dict(_binding["profiles"]) if _binding and self._custom_modules else None
         self._hooks = compile_hooks(targets)
-        if any(event not in SUPPORTED_EVENTS for event in self._hooks):
+        if not self._hooks.keys() <= PROFILE_EVENTS:
             raise AwError("semantic_event_unavailable")
         for document in documents:
             package = document["package"]

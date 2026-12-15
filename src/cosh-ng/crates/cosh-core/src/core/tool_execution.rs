@@ -342,7 +342,8 @@ impl CoshCore {
     ///
     /// # Errors
     ///
-    /// Propagates audit-recording failures, which abort the turn.
+    /// Pairs audit-recording failures with an unexecuted result before returning
+    /// the error, so the caller can close the remaining batch and abort the turn.
     pub(super) async fn dispatch_ask_user_tool_call<W, R>(
         &mut self,
         scope: CoreAuditScope<'_>,
@@ -408,8 +409,13 @@ impl CoshCore {
             }
         };
 
-        self.audit
-            .record_tool_execution_started(scope, &call.name, &tool_data)?;
+        if let Err(error) = self
+            .audit
+            .record_tool_execution_started(scope, &call.name, &tool_data)
+        {
+            self.reject_tool_audit_failure(scope, writer, call, &tool_data, &error);
+            return Err(error);
+        }
         let tool_start = Instant::now();
         let wait = self
             .handle_ask_user(&params, Some(&call.id), reader, writer)
@@ -489,6 +495,27 @@ impl CoshCore {
             self.emit_provider_native_tool_result(writer, &call.id, &result);
         }
         result
+    }
+
+    /// Close a requested call whose required audit barrier prevented execution.
+    pub(super) fn reject_tool_audit_failure<W: Write>(
+        &mut self,
+        scope: CoreAuditScope<'_>,
+        writer: &mut W,
+        call: &PendingToolCall,
+        tool_data: &AuditToolData,
+        error: &str,
+    ) {
+        let result = self.reject_tool_arguments(
+            scope,
+            &call.name,
+            &call.id,
+            tool_data,
+            format!("Tool call not executed: required audit record failed: {error}"),
+        );
+        if !(call.name == ask_user_question::TOOL_NAME && self.tools.supports_ask_user_question()) {
+            self.emit_provider_native_tool_result(writer, &call.id, &result);
+        }
     }
 
     /// Fail a tool call whose arguments were rejected before execution.

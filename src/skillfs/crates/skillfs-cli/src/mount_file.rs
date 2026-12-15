@@ -6,7 +6,11 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use skillfs_core::{ParseConfig, store::SkillStore};
+use skillfs_core::{
+    ParseConfig,
+    plugin::{PackageStore, load_package},
+    store::SkillStore,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -17,7 +21,33 @@ pub(super) struct MountFile {
     /// Dedicated output directory, outside all sources.
     pub(super) mountpoint: PathBuf,
     /// Highest-precedence source first.
+    #[serde(default)]
     pub(super) sources: Vec<PathBuf>,
+    /// Explicit plugin roots, independent of legacy source ordering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) packages: Vec<PackageConfig>,
+}
+
+/// A package keeps its own namespace even when its Skills share names.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PackageConfig {
+    pub(super) root: PathBuf,
+    // Only a frozen worker configuration can supply the original alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    canonical_root: Option<PathBuf>,
+    pub(super) id: Option<String>,
+    /// Exact names to expose in the flat Skill namespace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) project: Vec<String>,
+}
+
+/// Origin of a selected Skill in both configuration and worker reports.
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct PackageOrigin {
+    pub(super) package_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) version: Option<String>,
 }
 
 /// Borrowed observations of the existing validation and merge decisions.
@@ -27,7 +57,13 @@ pub(super) trait Observer {
     /// Record one validated, canonical, deduplicated source.
     fn source(&mut self, _path: &Path) {}
     /// Record an accepted whole-skill winner.
-    fn selected(&mut self, _source: &Path, _name: &str, _entry: &skillfs_core::SkillEntry) {}
+    fn selected(
+        &mut self,
+        _source: &Path,
+        _entry: &skillfs_core::SkillEntry,
+        _origin: Option<PackageOrigin>,
+    ) {
+    }
     /// Record a loaded copy hidden by an earlier source.
     fn shadowed(&mut self, _source: &Path, _name: &str, _entry: &skillfs_core::SkillEntry) {}
     /// Record a nonblocking failed copy hidden by an earlier source.
@@ -42,7 +78,7 @@ pub(super) trait Observer {
     fn rejected(&mut self, _name: Option<&str>) {}
 }
 
-struct IgnoreObservations;
+pub(super) struct IgnoreObservations;
 
 impl Observer for IgnoreObservations {}
 
@@ -52,12 +88,21 @@ pub(super) fn load(path: &Path) -> Result<Option<MountFile>> {
         .map_err(|e| format!("cannot read config '{}': {e}", path.display()))?;
     let value: toml::Value =
         toml::from_str(&text).map_err(|e| format!("invalid config '{}': {e}", path.display()))?;
-    if value.get("sources").is_none() && value.get("mountpoint").is_none() {
+    if value.get("packages").is_none()
+        && value.get("sources").is_none()
+        && value.get("mountpoint").is_none()
+    {
         return Ok(None);
     }
-    Ok(Some(value.try_into().map_err(|e| {
-        format!("invalid mount config '{}': {e}", path.display())
-    })?))
+    let file: MountFile = value
+        .try_into()
+        .map_err(|e| format!("invalid mount config '{}': {e}", path.display()))?;
+    if file.packages.iter().any(|p| p.canonical_root.is_some())
+        && !super::managed::is_worker_config(path, &file.mountpoint)
+    {
+        return Err("canonical_root is reserved for managed workers".into());
+    }
+    Ok(Some(file))
 }
 
 /// Reject flags whose single-root semantics have not been adapted.
@@ -91,7 +136,7 @@ impl MountFile {
 
     /// Validate every source before callers may start observing skill loads.
     pub(super) fn validate_observed(mut self, observer: &mut impl Observer) -> Result<Self> {
-        if self.sources.is_empty() {
+        if self.sources.is_empty() && self.packages.is_empty() {
             return Err("mount config sources must not be empty".into());
         }
         if !self.mountpoint.is_absolute() || self.sources.iter().any(|p| !p.is_absolute()) {
@@ -118,9 +163,97 @@ impl MountFile {
                 roots.push(root);
             }
         }
+        let mut claimed = vec![("mountpoint", self.mountpoint.as_path())];
+        claimed.extend(roots.iter().map(|p| ("source", p.as_path())));
+        for package in &mut self.packages {
+            if !package.root.is_absolute() {
+                return Err(format!("package root must be absolute: {:?}", package.root).into());
+            }
+            let canonical = super::lexical_absolute(&package.root)?;
+            package.root = package
+                .root
+                .canonicalize()
+                .map_err(|e| format!("cannot resolve package root {:?}: {e}", package.root))?;
+            if package.canonical_root.is_none() && canonical != package.root {
+                // A parent segment after a link can give the same spelling
+                // to two different directories.
+                if canonical.canonicalize()? != package.root {
+                    return Err(format!("ambiguous package root {canonical:?}").into());
+                }
+                package.canonical_root = Some(canonical);
+            }
+            for (kind, path) in &claimed {
+                if package.root.starts_with(path) || path.starts_with(&package.root) {
+                    return Err(format!(
+                        "package root {:?} and {kind} {path:?} must not overlap",
+                        package.root
+                    )
+                    .into());
+                }
+            }
+            claimed.push(("package root", &package.root));
+        }
         self.sources = roots;
         Ok(self)
     }
+}
+
+/// Keep diagnostics for individual components without rejecting valid siblings.
+pub(super) fn load_packages(
+    packages: &[PackageConfig],
+    flat: &mut SkillStore,
+    observer: &mut impl Observer,
+) -> Result<PackageStore> {
+    let mut store = PackageStore::new();
+    for config in packages {
+        let validation = load_package(&config.root, None);
+        for d in &validation.diagnostics {
+            tracing::warn!(root = ?config.root, effect = d.severity.as_str(),
+                path = ?d.path, field = ?d.json_pointer, "{}", d.message);
+        }
+        let package = validation.package.ok_or_else(|| {
+            format!(
+                "invalid package {:?}: {}",
+                config.root,
+                validation
+                    .diagnostics
+                    .first()
+                    .map_or("invalid manifest", |d| d.message)
+            )
+        })?;
+        if package.root != config.root {
+            return Err(
+                format!("package root changed during validation: {:?}", config.root).into(),
+            );
+        }
+        package
+            .check_single_links()
+            .map_err(|e| format!("package {:?}: {e}", config.root))?;
+        let id = config.id.as_ref().unwrap_or(&package.manifest.name).clone();
+        let version = package.manifest.version.clone();
+        tracing::info!(package_id = ?id, root = ?config.root, ?version, "loaded package");
+        let canonical = config.canonical_root.as_deref().unwrap_or(&config.root);
+        store.register_with_root(package, Some(&id), canonical)?;
+        for name in &config.project {
+            let entry = store.project(&id, name, flat)?;
+            if flat.len() >= ParseConfig::default().max_skills {
+                return Err(format!(
+                    "projecting '{name}' from package '{id}' exceeds the combined skill limit"
+                )
+                .into());
+            }
+            observer.selected(
+                &config.root,
+                &entry,
+                Some(PackageOrigin {
+                    package_id: id.clone(),
+                    version: version.clone(),
+                }),
+            );
+            flat.upsert(entry);
+        }
+    }
+    Ok(store)
 }
 
 const MAX_SYMLINK_DEPTH: usize = 40;
@@ -146,7 +279,7 @@ fn push_components(stack: &mut Vec<PathPart>, path: &Path) {
 
 /// Resolve an absolute mountpoint component-by-component without `Path::exists()`
 /// so dangling symlinks, loops, non-directories, and I/O errors are not masked.
-fn resolve_mountpoint(path: &Path) -> Result<PathBuf> {
+pub(super) fn resolve_mountpoint(path: &Path) -> Result<PathBuf> {
     let mut resolved = PathBuf::new();
     let mut pending = Vec::new();
     push_components(&mut pending, path);
@@ -247,7 +380,7 @@ pub(super) fn load_sources_observed(
                 )
                 .into());
             }
-            observer.selected(root, name, entry);
+            observer.selected(root, entry, None);
             merged.upsert(entry.clone());
         }
         // The loader reports a failed SKILL.md (e.g. oversized) without
@@ -472,6 +605,46 @@ mod tests {
     }
 
     #[test]
+    fn frozen_package_retains_the_configured_alias_and_physical_root() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("physical");
+        let alias = temp.path().join("alias");
+        let skill = root.join("skills/demo");
+        std::fs::create_dir_all(&skill)?;
+        std::os::unix::fs::symlink(&root, &alias)?;
+        std::fs::write(
+            root.join("plugin.json"),
+            r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"reports"}"#,
+        )?;
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: demo\ndescription: Test\n---\n",
+        )?;
+        let spec = format!(
+            "mountpoint = {:?}\n[[packages]]\nroot = {:?}\n",
+            temp.path().join("mnt"),
+            alias.join("./")
+        );
+        let file = toml::from_str::<MountFile>(&spec)?.validate()?;
+        let frozen = toml::to_string(&file)?;
+        let config = temp.path().join("mount.toml");
+        std::fs::write(&config, &frozen)?;
+        assert!(load(&config).is_err());
+        std::fs::remove_file(&alias)?;
+        let replay = toml::from_str::<MountFile>(&frozen)?.validate()?;
+        let packages = load_packages(
+            &replay.packages,
+            &mut SkillStore::new(),
+            &mut IgnoreObservations,
+        )?;
+        let selected = packages
+            .resolve_skill(&alias.join("skills/demo"))?
+            .ok_or("missing skill")?;
+        assert_eq!(selected.directory, skill);
+        Ok(())
+    }
+
+    #[test]
     fn canonical_roots_and_mount_overlap() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("source");
@@ -480,6 +653,7 @@ mod tests {
         std::os::unix::fs::symlink(&root, &alias).unwrap();
         let file = MountFile {
             mountpoint: temp.path().join("new/mount"),
+            packages: vec![],
             sources: vec![root.clone(), alias.clone()],
         }
         .validate()
@@ -489,6 +663,7 @@ mod tests {
             assert!(
                 MountFile {
                     mountpoint,
+                    packages: vec![],
                     sources: vec![root.clone()]
                 }
                 .validate()
@@ -663,6 +838,7 @@ mod tests {
     fn validate_with(mountpoint: PathBuf, root: &Path) -> Result<MountFile> {
         MountFile {
             mountpoint,
+            packages: vec![],
             sources: vec![root.to_path_buf()],
         }
         .validate()

@@ -112,7 +112,7 @@ pub(crate) fn connect_service(args: &Arguments, deadline: Instant) -> Result<aw_
         if args.flags.contains_key("--socket") {
             return Err("choose --config or --socket".into());
         }
-        if let Some(client) = connection::connect(Path::new(config), deadline)? {
+        if let Some(client) = connection::connect_recorded(Path::new(config), deadline)? {
             return Ok(client);
         }
         let bytes = crate::configuration::load(

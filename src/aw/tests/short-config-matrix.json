@@ -6,7 +6,7 @@
   "providers": {
     "sec-core": {
       "package": "aw-provider-sec-core",
-      "version": "0.2.4",
+      "version": "0.3.0",
       "protocol": "aw-provider/v1alpha2",
       "program": "libexec/aw/providers/sec-core/aw-provider-sec-core",
       "backend": {
@@ -37,7 +37,7 @@
     },
     "tokenless": {
       "package": "aw-provider-tokenless",
-      "version": "0.2.4",
+      "version": "0.3.0",
       "protocol": "aw-provider/v1alpha2",
       "program": "libexec/aw/providers/tokenless/aw-provider-tokenless",
       "backend": {
@@ -145,7 +145,8 @@
         }
       ],
       "compression": {
-        "result_pointers": ["/content/0/text"],
+        "result_pointers": ["", "/content/0/text", "/details/aggregated"],
+        "paired_result_pointers": [["/content/0/text", "/details/aggregated"]],
         "consumer": "registerAgentToolResultMiddleware result in the OpenClaw Agent/model pipeline",
         "limitations": ["A later middleware needs a final gate when it can replace the AW-reviewed result"]
       },

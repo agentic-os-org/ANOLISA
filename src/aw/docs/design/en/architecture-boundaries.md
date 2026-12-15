@@ -100,6 +100,7 @@ ANOLISA/
 │   ├── tests/                     # Regression matrix, native inventory and shared checks
 │   └── scripts/                   # Unified gate
 ├── providers/                     # Independent concrete Provider collaboration
+│   ├── ask/                       # Shell approval
 │   ├── agent-sec-core/            # Own workspace, lockfile, source and tests
 │   └── tokenless/                 # Own workspace, lockfile, source and tests
 ├── src/agent-sec-core/            # Security engine and public product interfaces
@@ -109,8 +110,8 @@ ANOLISA/
 ```
 
 `providers/` accepts first-party and community implementations. External
-repositories and other implementation languages are also supported. The two
-bundled Rust implementations retain the `aw-provider-sec-core` and
+repositories and other implementation languages are also supported. The Rust
+implementations use the `aw-provider-ask`, `aw-provider-sec-core` and
 `aw-provider-tokenless` package and binary names. AW has neither normal nor
 development dependencies on them.
 
@@ -128,7 +129,7 @@ It directly calls `aw-package` for local Provider management and offline
 editing. File verification and transactions stay in its private `store` module;
 runtime leases belong to `aw-exec`. Product installation remains the distributor
 or native manager responsibility. `make -C src/aw build` builds the AW CLI, while
-`make -C distribution aw-packages VERSION=0.2.4 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"` invokes ordinary build/package scripts in
+`make -C distribution aw-packages VERSION=0.3.0 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"` invokes ordinary build/package scripts in
 `distribution/packaging/aw/`. Independent backend delivery and configuration
 defaults belong to distribution. `aw-service` provides
 the client and service as a library. Libraries do not depend on `aw-cli`.
@@ -213,7 +214,7 @@ Core and backend installation remains outside AW's Provider management API.
 ## Regression boundary
 
 Run `python3 src/aw/scripts/check.py` from the repository root. It checks formatting,
-Clippy, locked tests and rustdoc for all three workspaces, then validates their
+Clippy, locked tests and rustdoc for the framework and each Provider workspace, then validates their
 combined runnable inventory, capability matrix and Python/JavaScript digest vectors.
 Missing Provider workspaces, reverse dependencies, missing matrix cases, ignored
 required tests and invalid source layout must fail.

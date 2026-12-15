@@ -209,6 +209,29 @@ describe("extractCjkTrigrams", () => {
     assert.ok(trigrams.includes("吉野家"), "BMP names keep working");
     assert.equal(trigrams.length, 8, "10 BMP code points -> 8 trigrams");
   });
+
+
+  it("never forms trigrams across separators or non-CJK text", () => {
+    for (const separator of [" ", ",", "\n", "\uFF0C", " routing "]) {
+      assert.deepEqual(
+        extractCjkTrigrams(`\u8BB0\u5FC6\u5E93${separator}\u6570\u636E\u5E93`),
+        ["\u8BB0\u5FC6\u5E93", "\u6570\u636E\u5E93"],
+        `separator ${JSON.stringify(separator)} must break a CJK run`,
+      );
+    }
+  });
+
+  it("does not join separate short CJK runs to reach three characters", () => {
+    assert.deepEqual(extractCjkTrigrams("\u8BB0\u5FC6 \u6570\u636E"), []);
+    assert.deepEqual(extractCjkTrigrams("\u8BB0,\u5FC6,\u5E93"), []);
+  });
+
+  it("deduplicates separate runs while preserving their first occurrence", () => {
+    assert.deepEqual(
+      extractCjkTrigrams("\u8BB0\u5FC6\u5E93 \u6570\u636E\u5E93 \u8BB0\u5FC6\u5E93"),
+      ["\u8BB0\u5FC6\u5E93", "\u6570\u636E\u5E93"],
+    );
+  });
 });
 
 describe("buildRecallQueries", () => {
@@ -234,6 +257,17 @@ describe("buildRecallQueries", () => {
   it("retains a complete emoji when all its bytes fit", () => {
     const prefix = "a".repeat(MAX_QUERY_BYTES - 4);
     assert.ok(buildRecallQueries(prefix + "🙂 suffix").includes(prefix + "🙂"));
+  });
+
+
+  it("uses real CJK segments while preserving the raw mixed prompt fallback", () => {
+    const prompt = "\u8BB0\u5FC6\u5E93\uFF0C\u6570\u636E\u5E93";
+    const queries = buildRecallQueries(prompt);
+    assert.equal(queries[0], "\u8BB0\u5FC6\u5E93 \u6570\u636E\u5E93");
+    assert.equal(queries.at(-1), prompt);
+    for (const token of queries[0].split(" ")) {
+      assert.ok(prompt.includes(token), "each extracted token exists in the prompt");
+    }
   });
 
   it("returns deduplicated candidates", () => {

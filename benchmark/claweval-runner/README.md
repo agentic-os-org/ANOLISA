@@ -8,7 +8,7 @@ Orchestrate [claw-eval](https://github.com/claw-eval/claw-eval) evaluation tasks
 
 ```bash
 # 1. Clone the anolisa monorepo and enter this runner
-git clone <anolisa-repo-url>
+git clone https://github.com/agentic-os-org/ANOLISA.git anolisa
 cd anolisa/benchmark/claweval-runner
 
 # 2. One-shot environment setup (see below for what it does).
@@ -89,6 +89,10 @@ All commands below assume `uv run` (project venv is auto-resolved).
 The runner currently uses the MCP SDK 1.x FastMCP interfaces. Its dependency
 range excludes SDK 2.x until those server interfaces are migrated; fresh installs
 and lock updates therefore stay on the supported 1.x line.
+
+Task definitions and nonempty config YAML must contain a mapping at the root.
+Lists and scalars are rejected with the offending filename. An empty optional
+config still allows environment-based settings; an empty task definition is invalid.
 
 > **`--config` is required unless the model/judge env vars are exported.** `run`/`batch` do **not** auto-load `claw-eval/config.yaml`; pass `--config claw-eval/config.yaml` (written by `scripts/configure_model.py`), or export `MODEL_API_KEY`/`MODEL_BASE_URL`/`MODEL_ID` and `JUDGE_API_KEY`/`JUDGE_BASE_URL`/`JUDGE_MODEL_ID`.
 
@@ -267,7 +271,7 @@ Core logic: `src/ce_runner/tool_injector.py`
 | `scripts/run_task_compare.py` | Run a task in native + ce-runner modes for comparison |
 | `scripts/list_tasks.py` | List tasks grouped by prefix (T/M/C) and difficulty |
 | `scripts/debug_task.py` | Single-task interactive debug with verbose output |
-| `scripts/analyze.py` | Analyze batch trace artifacts |
+| `scripts/analyze.py` | Analyze batch trace artifacts. With no raw JSONL traces, rebuild summaries from `batch_results.json` and any saved per-trial reports without judge credentials. |
 | `scripts/summarize_results.py` | Summarize batch results. With `--config`, a relative `defaults.trace_dir` (default: `traces`) is relative to the YAML file's directory. Use `--input` to select a specific results file instead. |
 | `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals; report missing archives as `missing_session` and missing traces as `missing_trace` while streaming JSONL records |
 | `scripts/generate_trial_reports.py` | Generate per-trial detailed reports |
@@ -287,6 +291,11 @@ uv run python scripts/prompt_task.py T001zh_email_triage --prompt "List the avai
 To inspect the task definition without starting services or calling a model,
 read `claw-eval/tasks/T001zh_email_triage/task.yaml` instead.
 
+Session conversion writes assistant `usage.input` and `usage.output` as
+integer token counts. For example, `"8"` and `8.0` both produce `8`. Missing
+counts still default to zero. An invalid count such as `true`, `-1` or `1.5`
+stops conversion before it writes a trace.
+
 The offline token comparison marks a trial `insufficient_evidence` when any
 supplied token count is not a non-negative integer. Other trials still appear
 in the summary and CSV. Integer strings and explicit zeros are accepted.
@@ -297,6 +306,26 @@ Fixed-port per-trial sandboxes attempt stop and force removal when startup
 readiness fails or is interrupted, before any handle reaches the caller.
 Shutdown also attempts removal after a failed stop. Cleanup warnings expose
 unreleased resources, and the original startup failure remains visible.
+
+### Select tasks for trial reports
+
+Use repeatable `--task-id` to generate detailed reports for only the requested
+tasks, including every trial belonging to each task:
+
+```bash
+python scripts/generate_trial_reports.py \
+  --config claw-eval/config_general.yaml \
+  --trace-dir /path/to/traces --output-dir /path/to/selected-reports \
+  --task-id C01zh_mortgage_prepay --task-id C01en_mortgage_prepay
+```
+
+IDs match the existing trace filename convention: `TASK_ID_TRIAL_ID.jsonl`
+resolves to `TASK_ID` by removing its last underscore-separated suffix. Matching
+is exact, preserves sorted filename order, and repeated IDs do not duplicate
+trials. Surrounding selector whitespace is ignored. Empty or unknown IDs stop
+with a usage error before output creation or trial classification. Without
+`--task-id`, every discovered trace is processed as before. Only selected trials
+can trigger judge calls; existing report files for other tasks are left intact.
 
 ## Troubleshooting
 
@@ -312,6 +341,12 @@ python scripts/list_tasks.py --tasks-dir ./custom-tasks --prefix T --format json
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --difficulty hard --format names > selected-tasks.txt
 uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.txt --config claw-eval/config.yaml
 ```
+
+`scripts/analyze.py` and `scripts/summarize_results.py` select the latest directory containing
+`batch_results.json`, so a newer single-task run or unfinished batch does not hide completed
+batch results. A configured `defaults.trace_dir` can name a batch directory or its parent;
+relative paths are resolved from the configuration file's directory. `--input` remains an
+exact file selection for `summarize_results.py`.
 
 | Issue | Fix |
 |---|---|

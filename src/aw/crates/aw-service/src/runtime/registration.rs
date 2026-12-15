@@ -26,6 +26,7 @@ const MAX_REGISTRATIONS: usize = 4096;
 pub(super) struct Record {
     id: String,
     fingerprint: String,
+    scope_reload: bool,
     process: Process,
     cancellation: Arc<AtomicBool>,
     snapshot: Mutex<Value>,
@@ -60,13 +61,13 @@ impl Runtime {
                 policy_revision,
             } => {
                 let record = self.registration_handle(&handle, peer)?;
-                let instances = self
+                let mut instances = self
                     .instances
                     .lock()
                     .map_err(|_| rejected("state_poisoned"))?;
                 let instance = instances
-                    .get(&record.id)
-                    .and_then(Option::as_ref)
+                    .get_mut(&record.id)
+                    .and_then(Option::as_mut)
                     .filter(|instance| !instance.closing)
                     .ok_or_else(|| rejected("registration_unavailable"))?;
                 let mut owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
@@ -83,12 +84,19 @@ impl Runtime {
                     return Err(rejected("registration_policy_mismatch"));
                 }
                 if owner.acknowledge_by.is_some() {
+                    if record.scope_reload && instance.reload.is_some() {
+                        return Err(rejected("reload_already_enabled"));
+                    }
                     self.lifecycle_record(
                         "registration_ready",
                         &record.id,
                         json!({"policy_revision":policy_revision,"process":owner.process.metadata(),
                             "evidence":"adapter_acknowledgement"}),
                     )?;
+                    if record.scope_reload {
+                        instance.reload =
+                            Some(super::policy::Reload::for_sdk(owner.process.clone()));
+                    }
                     owner.acknowledge_by = None;
                     record
                         .snapshot
@@ -239,9 +247,11 @@ impl Runtime {
                 serde_json::to_vec(&command).map_err(|_| rejected("registration_encoding"))?
             )
         );
-        let (sdk, callback_windows, profile_digests) = match &mut command {
+        let (sdk, callback_windows, profile_digests, scope_reload) = match &mut command {
             RegistrationCommand::RegisterSdk {
                 sdk_version,
+                scope_reload,
+                capabilities,
                 profile_digests,
                 callback_windows,
                 availability,
@@ -250,13 +260,19 @@ impl Runtime {
                 if sdk_version != crate::SDK_VERSION {
                     return Err(rejected("sdk_protocol_version"));
                 }
+                if *scope_reload
+                    && !aw_adapter::reload::scope_reload_supported(&capabilities.adapter)
+                {
+                    return Err(rejected("registration_adapter_unsupported"));
+                }
                 (
                     Some(*availability),
                     std::mem::take(callback_windows),
                     profile_digests.take(),
+                    *scope_reload,
                 )
             }
-            _ => (None, Default::default(), None),
+            _ => (None, Default::default(), None, false),
         };
         let native = matches!(&command, RegistrationCommand::RegisterNative { .. });
         let (key, target, capabilities, cwd, environment, config) = match command {
@@ -318,6 +334,7 @@ impl Runtime {
             let record = Arc::new(Record {
                 id: self.identifier()?,
                 fingerprint,
+                scope_reload,
                 process,
                 cancellation: Arc::new(AtomicBool::new(false)),
                 snapshot: Mutex::new(json!({"state":"preparing","key":key})),

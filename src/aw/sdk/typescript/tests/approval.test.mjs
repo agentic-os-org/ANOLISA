@@ -3,7 +3,8 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { appFixture, field, hook, installProfile, profile, target } from "./profile-fixture.mjs";
-import { sourceCapabilities } from "../src/sources.mjs";
+import { spawnSync } from "node:child_process";
+import { LanguageSource, sourceCapabilities } from "../src/sources.mjs";
 import test from "node:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
@@ -294,3 +295,52 @@ test("generic profile refuses a terminal rewrite after approval at registration"
     }), { code: "binding_preflight" });
   } finally { await source.teardown(); }
 });
+
+test("application policy updates require opt-in and a released session",
+  { skip: !BINARY, timeout: 20000 }, async (t) => {
+    const dir = await mkdtemp("/tmp/aw-reload-");
+    const service = await startAwService(dir, { observeOnly: true });
+    t.after(async () => {
+      await service.stop();
+      await rm(dir, { recursive: true, force: true });
+    });
+    const options = { endpoint: join(dir, "s", "io.sock"), target: "app" };
+    const policy = join(dir, "aw.json");
+    const candidate = JSON.parse(readFileSync(policy, "utf8"));
+    candidate.spec.events = {};
+    writeFileSync(policy, JSON.stringify(candidate));
+    const update = () => spawnSync(BINARY, [
+      "update", "--socket", service.endpoint, "--agent", "app", "--policy", policy,
+    ], { encoding: "utf8", timeout: 5000 });
+    const fixed = LanguageSource.create(options);
+    try {
+      await fixed.connect();
+      assert.match(update().stderr, /unsupported/);
+    } finally {
+      await fixed.close();
+    }
+    const source = LanguageSource.create({ ...options, reloadable: true });
+    try {
+      await source.connect();
+      await assert.rejects(
+        source.withSession({ events: ["tool.after"] }, () => assert.fail("unexpected entry")),
+        { code: "source_route_coverage_incomplete" },
+      );
+      await source.withSession({ sessionId: "active" }, async (session) => {
+        assert.match(update().stderr, /busy/);
+        const result = await session.beforeTool("read", {});
+        assert.equal(result.decision.coverage, "checked");
+        assert.match(update().stderr, /busy/);
+      });
+      const applied = update();
+      assert.equal(applied.status, 0, applied.stderr);
+      assert.equal(readProviderLog(service.logPath).length, 1);
+      await source.withSession({ sessionId: "next" }, async (session) => {
+        const result = await session.beforeTool("read", {});
+        assert.equal(result.decision.decision, "continue");
+        assert.equal(readProviderLog(service.logPath).length, 1);
+      });
+    } finally {
+      await source.close();
+    }
+  });

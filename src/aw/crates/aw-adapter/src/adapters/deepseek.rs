@@ -149,10 +149,13 @@ impl Adapter for DeepSeek {
     }
 
     fn normalize(&self, binding: &NativeContext, event: &str, native: &Value) -> Result<Value> {
-        if matches!(event, "session.start" | "turn.stop") && native["event"] == event {
+        if matches!(event, "session.start" | "turn.stop" | "compact.before")
+            && native["event"] == event
+        {
             if !matches!(
                 (event, native["seam"].as_str()),
-                ("session.start", Some("agent/created" | "bridge/runTask"))
+                ("compact.before", Some("compaction/start"))
+                    | ("session.start", Some("agent/created" | "bridge/runTask"))
                     | ("turn.stop", Some("turn/end"))
             ) {
                 return Err("DeepSeek lifecycle event comes from a different native seam".into());
@@ -232,6 +235,8 @@ impl PreparedLaunch for Prepared {
         if self.version == RESULT_GATE_RELEASE {
             caps.failure_actions
                 .insert("tool.after".into(), vec!["withhold_result".into()]);
+        } else {
+            caps.events.remove("compact.before");
         }
         caps
     }
@@ -345,6 +350,7 @@ impl PreparedLaunch for Prepared {
 pub(crate) fn route_options(_: &str) -> aw_core::routes::RouteOptions<'static> {
     aw_core::routes::RouteOptions {
         events: &[
+            "compact.before",
             "session.start",
             "input.submit",
             "tool.before",
@@ -467,6 +473,17 @@ mod tests {
             instance_id: "instance".into(),
             cwd: "/work".into(),
         };
+        let mut compact = json!({"event":"compact.before","seam":"compaction/start",
+            "session_id":"session","compaction":{"id":"operation","trigger":"manual"}});
+        let event = DeepSeek
+            .normalize(&binding, "compact.before", &compact)
+            .unwrap();
+        assert_eq!(event["compaction"], compact["compaction"]);
+        assert_eq!(event["native"], json!({}));
+        compact["seam"] = json!("compaction/end");
+        assert!(DeepSeek
+            .normalize(&binding, "compact.before", &compact)
+            .is_err());
         for (event, seam, reason) in [
             ("session.start", "agent/created", Value::Null),
             ("turn.stop", "turn/end", json!("aborted")),

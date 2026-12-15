@@ -149,27 +149,19 @@ pub(super) fn launch(
     let descriptor = &deployment.descriptor;
     let configuration = Path::new(args.required("--config")?);
     let deadline = Instant::now() + Duration::from_secs(30);
-    let recorded = super::connection::recorded(configuration)?;
-    if let Some((client, _)) = super::connection::selected(configuration, deadline, true)? {
-        if client.identity().config_revision != descriptor.configuration_sha256() {
-            return Err("selected service differs from the profile configuration".into());
-        }
-    }
-    let service =
-        aw_service::launch_service::ensure_service(bytes, &std::env::current_exe()?, deadline)?;
+    let service = super::connection::launch(
+        configuration,
+        bytes,
+        &std::env::current_exe()?,
+        false,
+        deadline,
+    );
     if let Some(exit) = run::interrupted() {
         return Ok(exit);
     }
+    let service = service?;
     if service.paths.semantic_socket() != Path::new(descriptor.endpoint()) {
         return Err("selected service differs from the profile endpoint".into());
-    }
-    if recorded {
-        super::connection::remember(
-            configuration,
-            &service.paths.socket,
-            &service.client,
-            deadline,
-        )?;
     }
     let artifacts = run::Artifacts::create(&service.paths.state_dir)?;
     let dir = artifacts.0.canonicalize()?;

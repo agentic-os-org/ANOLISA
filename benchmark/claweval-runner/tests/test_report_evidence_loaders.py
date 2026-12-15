@@ -174,6 +174,82 @@ def test_standalone_help_imports(entry):
     assert "--trace-dir" in result.stdout
 
 
+@pytest.mark.parametrize(
+    ("entry", "selected"),
+    [
+        ("analyze.py", None),
+        ("generate_trial_reports.py", None),
+        ("generate_trial_reports.py", "invoice.jsonl"),
+    ],
+)
+def test_report_commands_preserve_jsonl_inside_task_ids(
+    tmp_path: Path, entry: str, selected: str | None
+) -> None:
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    tasks = tmp_path / "tasks"
+    output = tmp_path / "output"
+    reports = output
+    trial_id = "abcd1234"
+    results = {"invoice.json": 1.0, "invoice.jsonl": 0.8}
+    for task_id, score in results.items():
+        task = tasks / task_id
+        task.mkdir(parents=True)
+        (task / "task.yaml").write_text(
+            f"task_id: {task_id}\ntask_name: Import {task_id}\n", encoding="utf-8"
+        )
+        (traces / f"{task_id}_{trial_id}.jsonl").write_text(
+            json.dumps(
+                {
+                    "type": "grading_result",
+                    "task_id": task_id,
+                    "task_score": score,
+                    "passed": True,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    command = [
+        sys.executable,
+        str(SCRIPTS / entry),
+        "--trace-dir",
+        str(traces),
+        "--tasks-dir",
+        str(tasks),
+        "--output-dir",
+        str(output),
+        "--judge-api-key",
+        "fixture-key",
+        "--judge-model",
+        "fixture-model",
+    ]
+    if entry == "analyze.py":
+        (traces / "batch_results.json").write_text("[]", encoding="utf-8")
+        reports = output / traces.name / "reports"
+    if selected is not None:
+        command.extend(["--task-id", selected])
+
+    run = subprocess.run(
+        command, capture_output=True, text=True, timeout=20, check=False
+    )
+    assert run.returncode == 0, run.stderr
+    expected_ids = {selected} if selected is not None else set(results)
+    assert {path.name for path in reports.glob("*.json")} == {
+        f"{task_id}_{trial_id}.json" for task_id in expected_ids
+    }
+    for task_id in expected_ids:
+        report = json.loads(
+            (reports / f"{task_id}_{trial_id}.json").read_text(encoding="utf-8")
+        )
+        assert report["trace_file"] == f"{task_id}_{trial_id}.jsonl"
+        assert report["task_id"] == task_id
+        assert report["task_name"] == f"Import {task_id}"
+        assert report["trial_id"] == trial_id
+        assert report["task_score"] == results[task_id]
+
+
 @pytest.mark.parametrize("swap", [False, True])
 def test_generated_report_uses_declared_task_rubric(
     reporter, tmp_path, monkeypatch, swap

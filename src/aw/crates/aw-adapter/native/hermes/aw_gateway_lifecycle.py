@@ -17,6 +17,18 @@ LIFECYCLE_EVENTS = {
     "session.end": "on_session_finalize",
 }
 
+COMPACTION_TRIGGERS = {
+    "manual": "manual",
+    "auto": "automatic",
+    "idle": "automatic",
+    "turn_start_threshold": "automatic",
+    "engine_preflight": "automatic",
+    "pre_api": "automatic",
+    "post_tool": "automatic",
+    "overflow": "automatic",
+    "gateway_hygiene": "automatic",
+}
+
 
 def payload(event, session, cwd, values):
     if not isinstance(session, str) or not session:
@@ -77,6 +89,77 @@ class GatewayLifecycle:
 
     def pending_end(self, root):
         return root in self.finalizing or any(entry[0] == root for entry in self.closes.values())
+
+    @staticmethod
+    def callbacks_active(manager, bridge_hooks):
+        # The step count alone cannot prove the native callbacks are installed.
+        registered = getattr(manager, "_hooks", None)
+        return isinstance(registered, dict) and all(
+            manager.has_hook(name) and any(active is cb for active in registered.get(name, ()))
+            for name, cb in bridge_hooks)
+
+    @staticmethod
+    def install_compaction(binding) -> None:
+        if "compact.before" not in binding.observers:
+            return
+        from agent import conversation_compression as compression
+        from agent.context_compressor import ContextCompressor
+        from . import aw_gateway as gateway
+
+        name = "_run_summary_dispatch"
+        if any(module is compression and attr == name for module, attr, _, _ in gateway._restores):
+            return
+        original = compression._run_summary_dispatch
+        scan = ContextCompressor._scan_window_handoffs
+        dispatch_owner = ContextVar("aw_summary_owner", default=None)
+
+        def dispatch(agent, *args, **kwargs):
+            # The compressor runs in this calling context. Retain ownership
+            # through native cancellation checks and the selection pass.
+            token = dispatch_owner.set((agent, getattr(agent, "_inflight_turn_id", None)))
+            try:
+                return original(agent, *args, **kwargs)
+            finally:
+                dispatch_owner.reset(token)
+
+        def selected(compressor, *args, **kwargs):
+            window = scan(compressor, *args, **kwargs)
+            owner = dispatch_owner.get()
+            if owner is None or not window.turns_to_summarize:
+                return window
+            agent, turn = owner
+            try:
+                telemetry = compressor._active_compression_telemetry
+                session = telemetry["session_id"]
+                if agent.context_compressor is not compressor or session != agent.session_id:
+                    return window
+                with gateway._lock:
+                    binding = gateway._bindings.get(session)
+                if binding and "compact.before" in binding.observers:
+                    # Hermes scans once after removing previous handoff rows,
+                    # before choosing a summary or a deterministic fallback.
+                    trigger = COMPACTION_TRIGGERS.get(telemetry["trigger_source"], "unknown")
+                    report = {
+                        "hook_event_name": "summary_dispatch", "session_id": session,
+                        "cwd": binding.cwd,
+                        "compaction": {"id": telemetry["attempt_id"], "trigger": trigger},
+                    }
+                    # Hermes retains _current_turn_id after the turn is persisted.
+                    # Never attribute a delayed selection to a newer turn.
+                    if (isinstance(turn, str) and turn and turn == getattr(agent, "_current_turn_id", None)
+                            and turn == getattr(agent, "_inflight_turn_id", None)):
+                        report["turn_id"] = turn
+                    binding.observe("compact.before", report)
+            except Exception as error:
+                logging.getLogger(__name__).warning("AW compact.before failed: %s", type(error).__name__)
+            return window
+
+        ContextCompressor._scan_window_handoffs = selected
+        compression._run_summary_dispatch = dispatch
+        gateway._restores.extend([
+            (ContextCompressor, "_scan_window_handoffs", scan, selected),
+            (compression, name, original, dispatch),
+        ])
 
     def hooks(self):
         return [(name, partial(self.observe, event)) for event, name in LIFECYCLE_EVENTS.items()]

@@ -7,10 +7,12 @@ from contextlib import contextmanager
 from contextvars import copy_context
 from copy import deepcopy
 from decimal import Decimal
+import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Any, AsyncGenerator, Callable, Iterator, Mapping
+from typing import Any, AsyncGenerator, Callable, Iterable, Iterator, Mapping
+from uuid import uuid4
 
 from aw_sdk.transport import AwError
 
@@ -21,6 +23,23 @@ def validate_identity(value: Any) -> str:
     if not isinstance(value, str) or not value.strip() or len(value.encode("utf-8")) > 512:
         raise AwError("source_invalid_identity")
     return value
+
+
+def compaction_fields(
+    trigger: str, operation_id: str | None, context_revision: str | None, turn_id: str | None
+) -> dict[str, Any]:
+    if trigger not in ("manual", "automatic", "unknown"):
+        raise AwError("invalid_compaction_trigger")
+    compaction = {
+        "id": str(uuid4()) if operation_id is None else validate_identity(operation_id),
+        "trigger": trigger,
+    }
+    if context_revision is not None:
+        compaction["context_revision"] = validate_identity(context_revision)
+    fields: dict[str, Any] = {"compaction": compaction}
+    if turn_id is not None:
+        fields["turn_id"] = validate_identity(turn_id)
+    return fields
 
 
 def matches_tool(selectors: list[str], name: str, native_name: str | None = None) -> bool:
@@ -34,6 +53,28 @@ def matches_tool(selectors: list[str], name: str, native_name: str | None = None
         )
         for selector in selectors
     )
+
+
+def model_request_fields(
+    request_id: str, attempt: int, model: str, api: str, body: bytes, turn_id: str | None,
+) -> dict[str, Any]:
+    """Keep the immutable HTTP body local to the sender."""
+    if (
+        type(attempt) is not int or not 1 <= attempt <= 2**53 - 1
+        or api not in ("responses", "chat-completions", "anthropic-messages")
+        or not isinstance(body, bytes)
+    ):
+        raise AwError("invalid_model_request")
+    fields: dict[str, Any] = {"model_request": {
+        "request_id": validate_identity(request_id),
+        "attempt": attempt,
+        "model": validate_identity(model),
+        "api": api,
+        "body_sha256": hashlib.sha256(body).hexdigest(),
+    }}
+    if turn_id is not None:
+        fields["turn_id"] = validate_identity(turn_id)
+    return fields
 
 
 def reply_directive(result: dict) -> Any:
@@ -199,6 +240,27 @@ def find_class_descriptor(target: Any, attr: str) -> Any:
 
 def is_slot_descriptor(descriptor: Any) -> bool:
     return type(descriptor).__name__ == "member_descriptor"
+
+
+def instrumentation_specs(
+    input_methods: Iterable[str] | Mapping[str, Mapping[str, Any]],
+    tool_methods: Iterable[str] | Mapping[str, str | Mapping[str, Any]],
+) -> tuple[dict[str, Mapping[str, Any]], dict[str, dict[str, Any]]]:
+    input_spec = (
+        dict(input_methods)
+        if isinstance(input_methods, Mapping)
+        else {name: {} for name in input_methods}
+    )
+    tool_spec: dict[str, dict[str, Any]] = {}
+    if isinstance(tool_methods, Mapping):
+        for attr, spec in tool_methods.items():
+            tool_spec[attr] = {"name": spec} if isinstance(spec, str) else dict(spec)
+    else:
+        for attr in tool_methods:
+            tool_spec[attr] = {}
+    if set(input_spec) & set(tool_spec):
+        raise AwError("source_method_conflict")
+    return input_spec, tool_spec
 
 
 class Instrumentation:

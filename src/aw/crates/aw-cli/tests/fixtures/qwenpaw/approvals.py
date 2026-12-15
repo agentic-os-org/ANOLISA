@@ -179,8 +179,10 @@ async def run(root, aw, document, output):
     )
     assert rejected.returncode and b"must select disjoint tools" in rejected.stderr, rejected.stderr
     # Direct SDK registration must enforce the same rule without a descriptor.
+    # Only the management endpoint accepts a different configuration snapshot.
+    management = str(root / "s/aw.sock")
     direct = Instance(
-        endpoint=plugin.instance.endpoint,
+        endpoint=management,
         target="app",
         capabilities=plugin.instance.capabilities,
         availability="required",
@@ -616,6 +618,7 @@ async def run(root, aw, document, output):
         plugin = QwenPawApprovalPlugin.from_config(
             str(document), on_approval_requested=present, **options
         )
+        plugin.instance.endpoint = management
         plugin.instance.config = json.dumps(routing_config(root, mixed))
         plugin.register(api)
         try:

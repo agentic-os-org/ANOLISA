@@ -44,6 +44,7 @@ def register_sdk_command(instance: "Instance") -> dict:
         "action": "register_sdk",
         "sdk_version": SDK,
         "availability": instance.availability,
+        **({"scope_reload": True} if instance.reloadable else {}),
         "key": {"request_id": str(uuid4()), "owner": {"pid": os.getpid(), "start_ticks": ticks}},
         "target": instance.target,
         "capabilities": instance.capabilities,

@@ -112,8 +112,8 @@ fn short_policy_runs_through_init_validate_show_and_descriptor() {
         result["policy_source_sha256"],
         "a4a93fe4320f37dcff9062a2acaedcc461feeb205b87047f944cb9b1a7bd4c64"
     );
-    assert_eq!(result["provider_versions"]["sec-core"], "0.2.4");
-    assert_eq!(result["provider_versions"]["tokenless"], "0.2.4");
+    assert_eq!(result["provider_versions"]["sec-core"], "0.3.0");
+    assert_eq!(result["provider_versions"]["tokenless"], "0.3.0");
     assert_eq!(result["config_revision"].as_str().unwrap().len(), 64);
 
     let output = run(&[

@@ -19,6 +19,90 @@ const fixture = JSON.parse(
   await readFile(new URL("../../../tests/fixtures/deployment.json", import.meta.url)),
 );
 
+test("Pi observes each native pre-compaction dispatch and preserves extension decisions", async () => {
+  const calls = [];
+  const decision = { cancel: true };
+  const runner = {
+    createContext: () => ({ cwd: "/work" }),
+    hasHandlers: type => type === "other",
+    emit(event) { calls.push(event.type); return decision; },
+  };
+  const original = { ...runner };
+  const session = {
+    agent: { subscribe: () => () => {} }, extensionRunner: runner,
+    sessionManager: { getSessionId: () => "session" },
+  };
+  const scope = { async invoke(hook, payload) {
+    calls.push(payload);
+    throw new Error("observer unavailable");
+  } };
+  const hooks = [{ event: "compact.before", step: "record", on_error: "report", budget_ms: 1000 }];
+  const bridge = installSessionBridge(session, "/work", scope, { hooks });
+  try {
+    assert.ok(runner.hasHandlers("session_before_compact"));
+    assert.ok(runner.hasHandlers("other"));
+    let selectionReads = 0;
+    for (const reason of ["manual", "threshold", "overflow"]) {
+      const event = { type: "session_before_compact", reason, get preparation() { selectionReads++; } };
+      assert.equal(await runner.emit(event), decision);
+    }
+    assert.equal(selectionReads, 0);
+    assert.deepEqual(calls.filter(x => typeof x === "string"), Array(3).fill("session_before_compact"));
+    const reports = [calls[0], calls[2], calls[4]];
+    assert.deepEqual(reports.map(x => x.compaction.trigger), ["manual", "automatic", "automatic"]);
+    assert.equal(new Set(reports.map(x => x.compaction.id)).size, 3);
+    assert.ok(reports.every(x => x.session_id === "session" && !("preparation" in x) && !("compaction_context" in x)));
+  } finally {
+    bridge.dispose();
+  }
+  assert.deepEqual(runner, original);
+});
+
+test("Pi snapshots only authorized selected messages and skips unavailable content", async () => {
+  const reports = [];
+  const runner = {
+    createContext: () => ({ cwd: "/work" }),
+    hasHandlers: () => false,
+    emit() { return { cancel: true }; },
+  };
+  const session = {
+    agent: { subscribe: () => () => {} }, extensionRunner: runner,
+    sessionManager: { getSessionId: () => "session" },
+  };
+  const scope = { async invoke(_hook, payload) {
+    reports.push(payload);
+    return { code: 0, stdout: Buffer.alloc(0) };
+  } };
+  const hook = { event: "compact.before", step: "save", on_error: "report",
+    include_compaction_context: true, budget_ms: 1000 };
+  const bridge = installSessionBridge(session, "/work", scope, { hooks: [hook] });
+  const emit = (messagesToSummarize, turnPrefixMessages = []) => runner.emit({
+    type: "session_before_compact", reason: "manual", branchEntries: ["outside selection"],
+    preparation: { messagesToSummarize, turnPrefixMessages, previousSummary: "previous" },
+  });
+  try {
+    const user = { role: "user", content: "before" };
+    const prefix = { role: "assistant", content: [{ type: "text", text: "prefix" }] };
+    const result = emit([user], [prefix]);
+    user.content = "after";
+    assert.deepEqual(await result, { cancel: true });
+    assert.deepEqual(reports.shift().compaction_context, {
+      scope: "selected", messages: [{ role: "user", content: "before" }, prefix],
+    });
+    const cycle = {};
+    cycle.loop = cycle;
+    for (const invalid of [[], [null], [cycle], Array(4097).fill({}),
+        [{ text: "界".repeat(90000) }], [{ counter: 1n }]]) {
+      assert.deepEqual(await emit(invalid), { cancel: true });
+      const report = reports.shift();
+      assert.equal(report.compaction.trigger, "manual");
+      assert.ok(!Object.hasOwn(report, "compaction_context"));
+    }
+  } finally {
+    bridge.dispose();
+  }
+});
+
 test("a Pi session start reaches its admitted Scope without a tool", async () => {
   const observed = [];
   const scope = { async invoke(hook, payload) {
@@ -159,6 +243,7 @@ test("worker capabilities follow the seams the loaded worker provides", () => {
     { ...piProfile, post_permission: true, events: undefined, failure_actions: undefined },
   );
   assert.deepEqual(Object.keys(strict.capabilities.events).sort(), [
+    "compact.before",
     "input.submit",
     "session.end",
     "session.start",

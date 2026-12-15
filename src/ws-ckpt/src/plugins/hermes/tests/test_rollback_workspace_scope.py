@@ -390,11 +390,86 @@ def test_hook_lookup_failure_is_visible_and_consumed(
     assert adapter.rollback(adapter.default)["success"]
     adapter.state.status_fail = True
     adapter.end()
-    assert "status unavailable" in capsys.readouterr().out
-    assert adapter.checkpoints() == ["ws-default"]
+    out = capsys.readouterr().out
+    assert "status unavailable" in out
+    assert "Automatic checkpoint skipped" in out
+    assert adapter.manager.config.auto_checkpoint is True
+    assert adapter.checkpoints() == []
     adapter.state.status_fail = False
     adapter.end()
-    assert adapter.checkpoints() == ["ws-default", "ws-default"]
+    assert adapter.checkpoints() == ["ws-default"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "payload"),
+    [
+        ("fail", None),
+        ("timeout", None),
+        ("bad_json", "not json"),
+        ("ambiguous", '{"workspaces":[{"path":"/a"},{"path":"/b"}]}'),
+        ("nul_path", '{"workspaces":[{"path":"/a\\u0000b"}]}'),
+        ("rel_path", '{"workspaces":[{"path":"relative"}]}'),
+    ],
+)
+def test_start_and_end_recover_from_lookup_errors_without_replaying_old_turn(
+    adapter: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    payload: str | None,
+) -> None:
+    hooks = {}
+    hermes.register(
+        SimpleNamespace(
+            register_hook=lambda name, fn: hooks.__setitem__(name, fn),
+            register_tool=lambda **kw: None,
+        )
+    )
+    adapter.configure("ws-default")
+    adapter.state.status_fail = mode == "fail"
+    adapter.state.status_payload = payload
+
+    assert adapter.rollback(adapter.default)["success"]
+    hooks["pre_llm_call"](user_message="failed turn msg", session_id="conv-a")
+    with monkeypatch.context() as mp:
+        if mode == "timeout":
+
+            def run_timeout(argv, **kwargs):
+                adapter.calls.append(argv)
+                if argv[1] == "status":
+                    raise subprocess.TimeoutExpired(argv, 240)
+                return subprocess.CompletedProcess(argv, 0, "done", "")
+
+            mp.setattr(subprocess, "run", run_timeout)
+
+        hooks["on_session_start"]()
+    assert adapter.manager.config.auto_checkpoint is True
+    assert not any(argv[1] in ("init", "checkpoint") for argv in adapter.calls)
+
+    # The recovered turn still honors the pending rollback marker.
+    adapter.state.status_fail = False
+    adapter.state.status_payload = None
+    hooks["on_session_end"](session_id="conv-a")
+    assert adapter.manager.config.auto_checkpoint is True
+    assert adapter.checkpoints() == []
+
+    # Turn-end lookup failure also consumes turn message and rollback marker.
+    assert adapter.rollback(adapter.default)["success"]
+    hooks["pre_llm_call"](user_message="old msg", session_id="conv-a")
+    adapter.state.status_fail = True
+    hooks["on_session_end"](session_id="conv-a")
+    assert adapter.manager.config.auto_checkpoint is True
+    assert adapter.manager.rollback_workspaces_by_session == {}
+
+    # Recovery uses the fresh turn message after consuming the failed turn.
+    adapter.state.status_fail = False
+    hooks["pre_llm_call"](user_message="fresh turn msg", session_id="conv-a")
+    hooks["on_session_end"](session_id="conv-a")
+    ckpt_msgs = [
+        argv[argv.index("--message") + 1]
+        for argv in adapter.calls
+        if argv[1] == "checkpoint"
+    ]
+    assert ckpt_msgs == ["fresh turn msg"]
 
 
 def test_path_rollback_adds_no_status_lookup(adapter: SimpleNamespace) -> None:

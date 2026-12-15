@@ -79,7 +79,7 @@ function decimalValue(text) {
 
 // JSON.parse validates the grammar but discards earlier members with the same
 // decoded name. Walk the original strings and object boundaries to find them.
-function checkUniqueMembers(raw) {
+export function checkUniqueMembers(raw) {
   const objects = [];
   const tokens = /[{}]|("(?:[^"\\]|\\.)*")(?:[ \t\r\n]*(:))?/g;
   for (const [token, name, colon] of raw.matchAll(tokens)) {

@@ -64,6 +64,13 @@ fn sdk_negotiates_without_relaxing_the_old_registration_shape() {
     let f = Fixture::new();
     let mut value =
         serde_json::to_value(command(&f, "negotiation", Availability::Required)).unwrap();
+    assert!(value.get("scope_reload").is_none());
+    value["scope_reload"] = json!(true);
+    code(
+        f.call(serde_json::from_value(value.clone()).unwrap()),
+        "registration_adapter_unsupported",
+    );
+    value.as_object_mut().unwrap().remove("scope_reload");
     value["sdk_version"] = json!("aw-sdk/v0");
     code(
         f.call(serde_json::from_value(value.clone()).unwrap()),

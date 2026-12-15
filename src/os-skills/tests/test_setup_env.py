@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Regression tests for anolisa-guide/scripts/setup_env.py."""
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+# Must precede the local import below so importing setup_env does not create a
+# __pycache__ directory inside the skill tree (which breaks test_raw_packaging).
+sys.dont_write_bytecode = True
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "others" / "anolisa-guide" / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import setup_env
+
+
+class TestSetupEnvSymlinkSafety(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name)
+
+    def test_check_venv_rejects_symlinked_venv_dir_without_running_python(self):
+        target_dir = self.root / "real_target"
+        (target_dir / "bin").mkdir(parents=True)
+        fake_python = target_dir / "bin" / "python"
+        fake_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        venv_link = self.root / "venv_link"
+        venv_link.symlink_to(target_dir)
+
+        with (
+            mock.patch.object(setup_env, "VENV_DIR", venv_link),
+            mock.patch.object(setup_env.subprocess, "run") as run_mock,
+        ):
+            self.assertFalse(setup_env.check_venv())
+
+        run_mock.assert_not_called()
+
+    def test_create_venv_rejects_symlink_target_and_dangling_symlink(self):
+        target_dir = self.root / "real_target"
+        target_dir.mkdir()
+        dir_link = self.root / "venv_dir_link"
+        dir_link.symlink_to(target_dir)
+        dangling_link = self.root / "venv_dangling_link"
+        dangling_link.symlink_to(self.root / "missing_target")
+
+        for link in (dir_link, dangling_link):
+            with (
+                mock.patch.object(setup_env, "VENV_DIR", link),
+                mock.patch.object(setup_env, "CACHE_DIR", self.root / "cache"),
+                mock.patch.object(setup_env.subprocess, "run") as run_mock,
+            ):
+                self.assertFalse(setup_env.create_venv())
+            run_mock.assert_not_called()
+
+        self.assertEqual(list(target_dir.iterdir()), [])
+
+    def test_create_venv_rejects_regular_file_at_venv_dir(self):
+        blocker = self.root / "venv_file"
+        blocker.write_text("not a directory", encoding="utf-8")
+
+        with (
+            mock.patch.object(setup_env, "VENV_DIR", blocker),
+            mock.patch.object(setup_env, "CACHE_DIR", self.root / "cache"),
+            mock.patch.object(setup_env.subprocess, "run") as run_mock,
+        ):
+            self.assertFalse(setup_env.create_venv())
+
+        run_mock.assert_not_called()
+
+    def test_install_dependencies_rejects_symlinked_venv_dir(self):
+        target_dir = self.root / "real_target"
+        (target_dir / "bin").mkdir(parents=True)
+        (target_dir / "bin" / "python").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (target_dir / "bin" / "pip").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        venv_link = self.root / "venv_link"
+        venv_link.symlink_to(target_dir)
+
+        with (
+            mock.patch.object(setup_env, "VENV_DIR", venv_link),
+            mock.patch.object(setup_env.subprocess, "run") as run_mock,
+        ):
+            self.assertFalse(setup_env.install_dependencies())
+
+        run_mock.assert_not_called()
+
+
+class TestSetupEnvSubprocessResilience(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name)
+        self.venv_dir = self.root / "isolated" / ".venv"
+        self.cache_dir = self.root / "cache" / "reference"
+
+    def test_create_venv_creates_venv_parent_and_sets_timeout(self):
+        ok = subprocess.CompletedProcess(args=[], returncode=0, stdout=b"", stderr=b"")
+
+        with (
+            mock.patch.object(setup_env, "VENV_DIR", self.venv_dir),
+            mock.patch.object(setup_env, "CACHE_DIR", self.cache_dir),
+            mock.patch.object(setup_env.subprocess, "run", return_value=ok) as run_mock,
+        ):
+            self.assertTrue(setup_env.create_venv())
+
+        self.assertTrue(self.venv_dir.parent.is_dir())
+        self.assertTrue(self.cache_dir.is_dir())
+        run_mock.assert_called_once()
+        _, kwargs = run_mock.call_args
+        self.assertIsNotNone(kwargs.get("timeout"))
+        self.assertGreater(kwargs["timeout"], 0)
+
+    def test_create_venv_returns_false_on_timeout_and_oserror(self):
+        for exc in (
+            subprocess.TimeoutExpired(cmd=["python3", "-m", "venv"], timeout=60),
+            OSError("spawn failed"),
+        ):
+            with (
+                mock.patch.object(setup_env, "VENV_DIR", self.venv_dir),
+                mock.patch.object(setup_env, "CACHE_DIR", self.cache_dir),
+                mock.patch.object(setup_env.subprocess, "run", side_effect=exc),
+            ):
+                self.assertFalse(setup_env.create_venv())
+
+    def test_install_dependencies_uses_python_m_pip_instead_of_pip_script(self):
+        (self.venv_dir / "bin").mkdir(parents=True)
+        venv_python = self.venv_dir / "bin" / "python"
+        venv_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ok = subprocess.CompletedProcess(args=[], returncode=0, stdout=b"", stderr=b"")
+
+        with (
+            mock.patch.object(setup_env, "VENV_DIR", self.venv_dir),
+            mock.patch.object(setup_env.subprocess, "run", return_value=ok) as run_mock,
+        ):
+            self.assertTrue(setup_env.install_dependencies())
+
+        run_mock.assert_called_once()
+        cmd = run_mock.call_args[0][0]
+        self.assertEqual(
+            cmd[:5],
+            [str(venv_python), "-m", "pip", "install", "--quiet"],
+        )
+        self.assertIn("--disable-pip-version-check", cmd)
+        for dep in setup_env.DEPENDENCIES:
+            self.assertIn(dep, cmd)
+
+    def test_install_dependencies_returns_false_on_timeout_and_oserror(self):
+        (self.venv_dir / "bin").mkdir(parents=True)
+        (self.venv_dir / "bin" / "python").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (self.venv_dir / "bin" / "pip").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        for exc in (
+            subprocess.TimeoutExpired(cmd=["python", "-m", "pip"], timeout=120),
+            OSError("exec failed"),
+        ):
+            with (
+                mock.patch.object(setup_env, "VENV_DIR", self.venv_dir),
+                mock.patch.object(setup_env.subprocess, "run", side_effect=exc) as run_mock,
+            ):
+                self.assertFalse(setup_env.install_dependencies())
+            run_mock.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

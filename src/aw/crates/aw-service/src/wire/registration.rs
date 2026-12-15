@@ -100,6 +100,9 @@ pub enum RegistrationCommand {
         /// Bounded native callbacks declared by the installed worker, keyed by event.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         callback_windows: BTreeMap<String, CallbackWindow>,
+        /// Use application scopes as the idle boundary for policy updates.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        scope_reload: bool,
         /// Immutable availability choice for this instance and its tasks.
         availability: Availability,
         /// Recovery key scoped to the authenticated application owner.

@@ -119,6 +119,7 @@ const PROFILES: &[ProfileDefinition] = &[
         name: "qoder-public-hooks",
         build: || {
             let mut capabilities = catalog::QODER_SDK.capabilities("public-hooks/v1", "sdk-worker");
+            capabilities.events.remove("compact.before");
             capabilities.events.remove("session.end");
             observe_or_block_before(&mut capabilities);
             DeploymentProfile {
@@ -141,6 +142,7 @@ const PROFILES: &[ProfileDefinition] = &[
         build: || {
             let mut capabilities =
                 catalog::QWENPAW.capabilities("installed-native-hooks/v1", "app");
+            capabilities.events.remove("compact.before");
             capabilities
                 .failure_actions
                 .insert("tool.after".into(), vec!["withhold_result".into()]);

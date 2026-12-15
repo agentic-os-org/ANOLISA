@@ -5,7 +5,10 @@ use asc_daemon_core::PeerCredentials;
 use asc_daemon_core::intent::{
     CommandInput, CommandPolicyOutcome, IntentInput, IntentService, IntentServiceError,
 };
-use asc_daemon_protocol::intent::drift::{DriftParams, REQUEST_VERSION};
+use asc_daemon_protocol::intent::drift::{
+    DriftParams, ObservationAccepted, ObservationsParams, ObserveParams, REQUEST_VERSION,
+    TRAJECTORY_VERSION, TrajectoryParams,
+};
 use asc_daemon_protocol::intent::{
     INTENT_COMMAND_REQUEST_VERSION, INTENT_REQUEST_BYTES, INTENT_REQUEST_VERSION,
     INTENT_TASK_BYTES, IntentCommandParams, IntentCommandResult, IntentProposeParams,
@@ -27,6 +30,33 @@ pub(crate) fn handle(
             serde_json::to_vec(&request).map_err(|_| IntentServiceError::InvalidArgument)?;
         if encoded.len() >= INTENT_REQUEST_BYTES {
             return Err(IntentServiceError::ResourceExhausted);
+        }
+        if request.method == method::INTENT_TRAJECTORY {
+            return handle_trajectory(request_id.as_str(), request.params, peer, control, service);
+        }
+        if request.method == method::INTENT_DRIFT_OBSERVE {
+            let params: ObserveParams<DriftState> = serde_json::from_value(request.params)
+                .map_err(|_| IntentServiceError::InvalidArgument)?;
+            if params.format_version != REQUEST_VERSION {
+                return Err(IntentServiceError::InvalidArgument);
+            }
+            if control.is_cancelled() || std::time::Instant::now() >= control.deadline() {
+                return Err(IntentServiceError::DeadlineExceeded);
+            }
+            let observation_id = request_id.as_str().to_owned();
+            service
+                .ok_or(IntentServiceError::Unavailable)?
+                .enqueue_observation(peer, observation_id.clone(), params.context, params.state)?;
+            return serde_json::to_value(ObservationAccepted { observation_id })
+                .map_err(|_| IntentServiceError::Internal);
+        }
+        if request.method == method::INTENT_DRIFT_OBSERVATIONS {
+            let filter: ObservationsParams = serde_json::from_value(request.params)
+                .map_err(|_| IntentServiceError::InvalidArgument)?;
+            let observations = service
+                .ok_or(IntentServiceError::Unavailable)?
+                .observations(peer, &filter)?;
+            return serde_json::to_value(observations).map_err(|_| IntentServiceError::Internal);
         }
         if request.method == method::INTENT_DRIFT {
             let params: DriftParams<DriftState> = serde_json::from_value(request.params)
@@ -90,6 +120,26 @@ pub(crate) fn handle(
             DaemonResponse::error(request_id, code, &error.to_string())
         }
     }
+}
+
+fn handle_trajectory(
+    request_id: &str,
+    params: serde_json::Value,
+    peer: PeerCredentials,
+    control: &DispatchControl,
+    service: Option<&IntentService>,
+) -> Result<serde_json::Value, IntentServiceError> {
+    let params: TrajectoryParams<DriftState> =
+        serde_json::from_value(params).map_err(|_| IntentServiceError::InvalidArgument)?;
+    if params.format_version != TRAJECTORY_VERSION {
+        return Err(IntentServiceError::InvalidArgument);
+    }
+    let result = service
+        .ok_or(IntentServiceError::Unavailable)?
+        .trajectory_event(peer, request_id, params, control.deadline(), || {
+            control.is_cancelled()
+        })?;
+    serde_json::to_value(result).map_err(|_| IntentServiceError::Internal)
 }
 
 fn decode(params: IntentProposeParams) -> Result<IntentInput, IntentServiceError> {
