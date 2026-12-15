@@ -5,9 +5,13 @@ type Deferred = PromiseLike<unknown> | Iterator<unknown> | AsyncIterator<unknown
 /** Publishes trusted AW session identity on the calling Linux thread. */
 export class TidCarrier {
   private constructor();
+  /** Borrow a writable BPF array or private test file during construction. */
+  static fromFd(fd: number, registryPath: string): TidCarrier;
   static fromBpfPin(pin: string, registryPath: string): TidCarrier;
   /** File-backed test fixture without kernel enforcement. */
   static fromMmapFile(file: string, registryPath: string): TidCarrier;
+  /** Release the mapping after all calls finish. Repeated closes are safe. */
+  close(): void;
   /** Only synchronous operations on the current thread, including child creation. */
   runToolSync<T>(
     task: Task,

@@ -12,7 +12,6 @@ import inspect
 import json
 import mmap
 import os
-import stat
 import threading
 from types import coroutine
 from typing import Any, Callable, Self
@@ -21,12 +20,11 @@ from aw_sdk._tid_map import (
     AW_ROLE_AGENT_TOOL,
     AW_ROLE_HARNESS,
     AW_TID_ABI_VERSION,
-    SIZE,
     SLOTS,
     STRIDE,
     check_atomics,
-    check_map,
     claim,
+    map_region,
     open_pin,
     open_private,
     store,
@@ -157,12 +155,6 @@ class TidCarrier:
     def __init__(
         self, fd: int, resolver: SessionSlotResolver, *, translate_eperm: bool = False
     ) -> None:
-        info = os.fstat(fd)
-        if stat.S_ISREG(info.st_mode):
-            if info.st_size != SIZE:
-                raise AwError("tid_carrier_invalid_size")
-        else:
-            check_map(fd)
         self.resolver = resolver
         self.translate_eperm = translate_eperm
         self._tgid = os.getpid()
@@ -173,9 +165,7 @@ class TidCarrier:
         self._threads = {}
         self._active = 0
         self._loops = {}
-        self._region = mmap.mmap(
-            fd, SIZE, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE
-        )
+        self._region = map_region(fd)
         try:
             self._region.madvise(mmap.MADV_DONTFORK)
             self._base = ctypes.addressof(ctypes.c_char.from_buffer(self._region))
@@ -186,7 +176,7 @@ class TidCarrier:
 
     @classmethod
     def from_fd(cls, fd: int, resolver: SessionSlotResolver, **options: Any) -> Self:
-        """Borrow a writable BPF array or regular shared file descriptor."""
+        """Borrow a writable BPF array or private fixture FD during construction."""
         return cls(fd, resolver, **options)
 
     @classmethod

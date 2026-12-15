@@ -176,7 +176,9 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID
 
 Enable the
 [sec-core session registry](../providers/sec-core.md#bind-linux-tool-sessions)
-and run the trusted Linux process in the host PID namespace.
+and run the trusted Linux process in the host PID namespace for a host-ID
+consumer. For delegated maps, follow the [descriptor ownership and local PID
+requirements](../providers/sec-core.md#attribute-custom-sdk-tools).
 
 > [!IMPORTANT]
 > - `AW_TID_CARRIER_MAP` must point to a writable, initially zeroed

@@ -28,7 +28,11 @@
  *
  * Consumers single-copy load owner and state, require the exact pid_tgid,
  * and consult inherited task storage first. Missing carrier identity is
- * unbound. This ABI assumes a trusted producer and host PID namespace.
+ * unbound. The trusted producer uses getpid() and gettid() in its local
+ * PID namespace. A consumer using host IDs requires a host-namespace
+ * producer. For local IDs, the launcher must bind a separate array to each
+ * process instance. The consumer must select that array by process instance
+ * and compare IDs in the producer's namespace. Never select by PID alone.
  */
 struct aw_tid_entry {
     __u64 owner;

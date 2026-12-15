@@ -46,8 +46,16 @@ function identity(task, sessionId, sessionEpoch) {
 }
 
 export class TidCarrier {
+  #open;
   #run;
   #registry;
+
+  /** Borrow a descriptor from the trusted launcher during construction. */
+  static fromFd(fd, registryPath) {
+    if (!Number.isInteger(fd) || fd < 0 || fd > 0x7fffffff)
+      throw new AwError("tid_carrier_invalid_fd");
+    return new TidCarrier(fd, registryPath);
+  }
 
   static fromBpfPin(pin, registryPath) {
     return new TidCarrier(pin, registryPath, true);
@@ -58,8 +66,8 @@ export class TidCarrier {
     return new TidCarrier(file, registryPath, false);
   }
 
-  constructor(path, registryPath, pinned) {
-    if (!isAbsolute(path) || !isAbsolute(registryPath))
+  constructor(source, registryPath, pinned) {
+    if ((pinned !== undefined && !isAbsolute(source)) || !isAbsolute(registryPath))
       throw new AwError("tid_carrier_path_must_be_absolute");
     this.#registry = registryPath;
     let native;
@@ -71,7 +79,15 @@ export class TidCarrier {
         cause,
       });
     }
-    this.#run = (slot, fn) => native(path, pinned, slot, fn);
+    // Path callers can provision the map before the first admitted tool.
+    // A borrowed FD is valid only for the duration of this constructor.
+    if (pinned === undefined) this.#run = native(source, pinned);
+    else this.#open = () => native(source, pinned);
+  }
+
+  close() {
+    this.#run?.();
+    this.#open = this.#run = undefined;
   }
 
   #row(sessionId, instanceId) {
@@ -91,6 +107,7 @@ export class TidCarrier {
 
   /** The caller must keep all attributed work on this thread until fn returns. */
   runToolSync(task, sessionId, sessionEpoch, fn) {
+    if (!this.#run && !this.#open) throw new AwError("tid_carrier_closed");
     if (typeof fn !== "function" || types.isProxy(fn) ||
         types.isAsyncFunction(fn) || types.isGeneratorFunction(fn) ||
         Object.prototype.toString.call(fn) !== "[object Function]")
@@ -107,6 +124,7 @@ export class TidCarrier {
       throw new AwError("tid_carrier_session_unbound");
     for (const [key, value] of Object.entries(expected))
       if (row[key] !== value) throw new AwError("tid_carrier_binding_mismatch");
+    this.#run ??= this.#open();
     return this.#run(row.slot, () => {
       const result = fn();
       if (typeof result?.then === "function" || typeof result?.next === "function" ||

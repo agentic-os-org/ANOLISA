@@ -141,7 +141,8 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID
 
 ### 发布原生工具线程归属
 
-先启用 [sec-core 会话注册表](../providers/sec-core.md#绑定-linux-工具会话)，并让受信任的 Linux 应用运行在宿主 PID 命名空间。
+先启用 [sec-core 会话注册表](../providers/sec-core.md#绑定-linux-工具会话)，如果消费者使用宿主机 ID，请让受信任的 Linux 应用运行在宿主机 PID 命名空间。
+使用启动器传入的映射时，请遵循[描述符归属与本地 PID 要求](../providers/sec-core.md#自定义-sdk-工具的线程归属)。
 
 > [!IMPORTANT]
 > - `AW_TID_CARRIER_MAP` 须指向已清零、可写的 `BPF_F_MMAPABLE` 数组（1024 项，4 字节键，16 字节值）；
