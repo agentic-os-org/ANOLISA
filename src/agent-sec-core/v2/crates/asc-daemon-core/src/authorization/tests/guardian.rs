@@ -72,6 +72,59 @@ fn accept_with(
     (decision, claim)
 }
 
+#[test]
+fn acceptance_binds_every_additional_scope_even_without_policy_file_constraints() {
+    use asc_daemon_protocol::authorization::{ApprovalTarget, FileRight, FileScope, PathFact};
+    for phase in [ClaimPhase::Accept, ClaimPhase::AcceptAuto] {
+        let (service, _, _) = setup(DecisionVerdict::StepUp);
+        let mut input = request();
+        input.context.agent.agent_type = Some("cosh".into());
+        let grants = [
+            ("/work/log", FileScope::Point),
+            ("/work/out", FileScope::Subtree),
+        ];
+        input.context.additional_permissions = grants
+            .iter()
+            .map(|(path, scope)| ApprovalTarget::Filesystem {
+                path: (*path).into(),
+                right: FileRight::Write,
+                scope: Some(*scope),
+                excluded_paths: vec![],
+            })
+            .collect();
+        let decision = service.evaluate(peer(1), &input, 100).unwrap();
+        assert!(decision.require_files.is_empty());
+        let mut plan = execution(&decision);
+        for (path, scope) in grants {
+            plan.spec.path_facts.push(PathFact {
+                path: path.into(),
+                canonical_path: path.into(),
+                is_directory: scope == FileScope::Subtree,
+                device: 1,
+                inode: if scope == FileScope::Subtree { 2 } else { 1 },
+            });
+        }
+        let claim = |plan| {
+            service.claim(
+                peer(1),
+                &DecisionClaim {
+                    decision_id: decision.decision_id.clone(),
+                    run_id: Some("run".into()),
+                    phase,
+                    execution: Some(plan),
+                },
+                101,
+            )
+        };
+        for i in 0..grants.len() {
+            let mut mismatch = plan.clone();
+            mismatch.spec.path_facts[i].is_directory ^= true;
+            assert!(matches!(claim(mismatch), Err(AuthorizationError::Conflict)));
+        }
+        claim(plan).unwrap();
+    }
+}
+
 fn check(
     service: &AuthorizationService,
     uid: u32,

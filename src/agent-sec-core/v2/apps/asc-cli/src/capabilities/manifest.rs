@@ -285,6 +285,10 @@ const COSH_SANDBOX: &[EnvSpec] = &[
         name: "AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS",
         kind: EnvKind::Literal(""),
     },
+    EnvSpec {
+        name: "AGENT_SEC_COSH_SANDBOX_APPROVAL_MODE",
+        kind: EnvKind::Literal("manual"),
+    },
 ];
 
 /// Limits the sandbox and intent views to its implemented Cosh integration.

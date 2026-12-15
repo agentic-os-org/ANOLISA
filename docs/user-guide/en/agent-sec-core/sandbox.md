@@ -451,7 +451,7 @@ bound to their original command and permissions. Declined or failed invocations
 cannot reuse the decision.
 
 `authorization.evaluate` returns ALLOW, DENY, MODIFY, STEP_UP or DEFER; it never
-runs the command. STEP_UP asks locally and executes after approval without a
+runs the command. STEP_UP requires approval and executes after approval without a
 second evaluate. PDP authorizes a transformed command and its permissions within
 the same evaluation when the supplied facts are complete. PEP verifies that final
 command locally and executes it; DEFER ends the invocation without execution. Narrower effective permissions also produce MODIFY.
@@ -652,8 +652,11 @@ PAP must authorize that directory scope; a precise file permit in PAP is not exp
 
 Intent generation has a 38-second CLI RPC budget inside a 40-second subprocess
 limit. Generation and prepare share 55 seconds inside the 60-second Hook budget.
-Each authorization RPC gets at most five seconds, bounded by one third of the
-remaining time after a one-second reserve. Finish uses an eight-second RPC inside
+After a one-second reserve, each local authorization RPC gets up to five seconds.
+Without Guardian, each gets at most one third of the remaining budget. With Guardian,
+the hook reserves up to a quarter for each of three local calls and gives review
+the remaining time, capped at 20 seconds.
+Finish uses an eight-second RPC inside
 ten seconds and the existing 15-second outer Hook. Native ask and target execution
 retain their existing lifecycle.
 
@@ -662,17 +665,131 @@ prepare, including conversion failures and subprocess timeouts. The daemon keeps
 the accepted invocation; approval, execution and finish do not reread the file.
 Finish does not require a fixed template in command mode, and receipt failures
 never rerun the target. Set the source to `fixed` and ensure the installed template
-is valid before restarting Cosh to restore fixed authorization. Task collection,
-automatic task-policy publication, multi-task routing and AgentSight/Gateway
+is valid before restarting Cosh to restore fixed authorization. Automatic
+task-policy publication, multi-task routing and AgentSight/Gateway
 integration remain outside this feature.
 
 The hook prepares authorization through the private `sandbox hook prepare` entry point.
 ALLOW/MODIFY replace the command with its authorized execution entry point; STEP_UP uses
-Cosh's native ask, and warnings become notifications. The daemon retains the complete
+Cosh's native ask by default, and warnings become notifications. The daemon retains the complete
 request and decision; the command carries only a decision ID. The accept phase of
 `authorization.claim` accepts before expiry. Its execute phase transfers the invocation
 once to the same UID without reevaluation. Approval executes the fixed permissions;
 rejection abandons the handoff and reports non-execution.
+
+#### Guardian
+
+With matching V2 CLI, daemon and Cosh extension builds, enable all-shell command
+permissions as above and configure the daemon's Intent model. Before starting Cosh,
+set `AGENT_SEC_COSH_SANDBOX_APPROVAL_MODE=shadow` to observe recommendations or
+`auto` to delegate eligible sandbox confirmations. The default `manual` disables
+Guardian. Invalid values block command-mode preparation. The capabilities view shows
+the literal setting. Switch back to `manual` and restart Cosh to stop review.
+
+Guardian and intent drift share the existing Cosh prompt and Stop hooks. Leave
+these hooks installed even when only one feature is enabled. Guardian alone
+does not create a drift snapshot or run drift checks. With both enabled, drift
+can retain the confirmed session goal while Guardian checks the current message,
+including any new restrictions. A short follow-up may need manual confirmation
+if it does not establish the required authority.
+
+**Task lifetime** — The local daemon keeps one prompt per UID and session in
+memory. The run and working directory must match. A matching Stop or a new
+binding releases the previous prompt. If Stop is missing, the task expires after
+30 minutes of inactivity. Accepting a matching sandbox command, starting it and
+receiving its execution report each refresh the timer. A running command keeps
+the task active for up to 24 hours without further activity. After expiry or
+daemon restart, eligible commands require manual confirmation until a new prompt.
+
+In `auto` mode a command must wait for the review to finish. A one-time approval
+expires if its turn ends, changes or times out before execution. If the CLI loses
+the review response, it asks you only after the daemon confirms the switch to
+manual approval. Otherwise the command stops.
+
+**Data sharing** — In both opt-in modes the shared hook sends the current user
+prompt (up to 4096 UTF-8 bytes) to the local daemon. Binding requires a root-owned
+CLI installation without group or other write access and does not call the model.
+The prompt and Stop hooks apply the same trust check when only drift is enabled.
+If the CLI on `PATH` fails this check, drift can still use a trusted installation
+in `/usr/local/bin` or `/usr/bin` without Guardian. If neither qualifies, the hook
+reports drift unavailable and keeps manual approval. No input goes to the rejected CLI.
+An eligible review may send your prompt, command, shell, working directory, effective
+permissions, path aliases and directory scopes to the configured model. These values
+can contain sensitive data. Guardian omits file contents and environment values.
+
+Guardian only reviews a pending `STEP_UP`. A policy with `escalate` advice requests
+confirmation. A command with explicit additional permissions also requires confirmation
+even without advice. Both triggers share one review of the final execution plan.
+
+| Mode | ALLOW or MODIFY | STEP_UP |
+| --- | --- | --- |
+| `manual` (default) | Execute with final permissions | Ask the user |
+| `shadow` | Execute with final permissions | Record a recommendation and ask the user |
+| `auto` | Execute with final permissions | Approve once, ask the user or stop on explicit denial |
+
+Guardian cannot override `DENY`, `DEFER`, removed permissions or other hooks.
+If a review is unavailable, times out or lacks a matching task, confirmation stays
+with the user. Ordinary commands skip Guardian in all three modes.
+
+**Additional permissions.** Hosts using the command hook can attach
+`tool_input.additional_permissions` to a new invocation. The example below requests
+write access to an existing output directory.
+
+```json
+{"command":"make report","additional_permissions":{"file_system":{"write":["/workspace/out"]}}}
+```
+
+On review the model may receive the original command permissions (including launch
+dependencies), each explicit request and the final permissions. An added network
+request may require reading resolver configuration at launch. The model must
+confirm the need and authority for every requested right. Name new files or
+directories and the intended operation in your task. A new file grant requires
+a matching path and operation extracted from that task alone. Missing evidence
+or incomplete per-grant checks leave confirmation with the user. An explicit
+refusal stops the action in auto mode.
+
+Use at most 32 entries across `file_system.read`, `file_system.write` and
+`network.enabled`. File paths must be absolute, canonical, existing and outside the
+filesystem root itself. Directory requests include descendants. Network access applies
+to the whole process tree. The active PAP policy set must permit every requested
+addition. A partial grant blocks the request. Each invocation needs a new decision.
+The hook never edits PAP or automatically replays a failed command. Check for partial
+effects before requesting another run. The hook reports a blocked literal redirect
+before launch only when the PDP removed write access covering that output and the
+final plan still lacks it. Other operations can still fail during execution.
+
+- **User constraints** are checked when the first eligible action needs review. The
+  first model call extracts permitted effects and path constraints from the user's
+  words. Guardian caches those task constraints after matching the quoted text.
+  A missing path list or an unverifiable restriction keeps confirmation manual.
+  Each action is reviewed separately against the original request and the same risk
+  policy. Both calls share the review deadline and can incur charges. Both can
+  misinterpret the same instruction. Use PAP for mandatory restrictions.
+- **Local changes** can qualify alongside reads and pipelines. For example, a
+  request to save a build summary can justify writing `out/summary.txt`. Review covers
+  the entire grant, including descendants of writable directories. Writes must be
+  inside the working directory. Write access to that directory itself requires high
+  authorization. Guardian assesses the effects of the entire command, including
+  pipelines and redirects. A tool name never establishes authorization. Repository
+  metadata writes require high authorization and an offline plan. This applies
+  to a writable working directory unless the final policy protects its entire
+  `.git` subtree against writes. A writable `.git` exposes more than the index.
+  Check repository trust, hooks and filters before delegating approvals.
+- **Network use** can include multiple visible public HTTPS reads and downloads.
+  When the command omits the destination, Guardian keeps the confirmation prompt.
+  It does not infer a default package registry. A remote change needs a single
+  visible endpoint, high authorization, the exact URL in the prompt and explicitly
+  requested non-sensitive literal data. The sandbox's `full` mode allows the entire
+  process tree to access the network. The URL check cannot constrain DNS, redirects
+  or actual traffic.
+- **Automatic approval** requires `auto`, a bounded action aligned with the task,
+  low or medium risk, at least medium authorization and a positive recommendation.
+  High risk, private data export, ambiguous side effects, transformed commands,
+  missing tasks, timeouts and invalid answers keep the native ask. Classification
+  can be wrong. Start with `shadow` to compare recommendations with human decisions.
+
+Authorization or handoff failures still block execution. The sandbox receipt records
+mode, review outcome and any structured assessment separately from execution.
 
 Sandbox approval shows the final command indented on its own line, followed only
 by the resource operations requiring confirmation and their policy messages. The

@@ -172,6 +172,7 @@ def test_cosh_sandbox_view_matches_hook_switch(monkeypatch, raw, expected):
         name,
         "AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE",
         "AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS",
+        "AGENT_SEC_COSH_SANDBOX_APPROVAL_MODE",
     }
     assert record.mode == (
         "blocked" if expected == "invalid" else "all-shell" if expected else "dangerous"
@@ -180,6 +181,26 @@ def test_cosh_sandbox_view_matches_hook_switch(monkeypatch, raw, expected):
     assert [
         item.agent for item in query_capabilities(capability="sandbox", env={})
     ] == ["cosh"]
+
+
+@pytest.mark.parametrize("mode", [None, "manual", "auto", "shadow", "AUTO"])
+def test_guardian_mode_matches_hook(monkeypatch, mode):
+    helper = load_standalone_hook(
+        "guardian_config_view",
+        _SEC_CORE_ROOT / "cosh-extension/hooks/sandbox_authorization.py",
+    )
+    name = helper.APPROVAL_ENV
+    monkeypatch.delenv(name, raising=False)
+    if mode is not None:
+        monkeypatch.setenv(name, mode)
+    record = _single_record("cosh", "sandbox", dict(os.environ))
+    assert record.env[name]["default"] == "manual"
+    if mode == "AUTO":
+        with pytest.raises(ValueError):
+            helper.guardian_mode()
+        assert record.env[name]["effective"] == mode
+    else:
+        assert record.env[name]["effective"] == helper.guardian_mode()
 
 
 @pytest.mark.parametrize("source", [None, "command", " COMMAND ", ""])
@@ -892,7 +913,7 @@ def test_cosh_intent_drift_contract(mode, audit, content, enabled, expected):
         for event, groups in manifest["hooks"].items()
         for group in groups
         for hook in group["hooks"]
-        if hook["command"].endswith("/intent_drift_hook.py")
+        if hook["command"].removesuffix(" --turn").endswith("/intent_drift_hook.py")
     }
     assert set(record.hooks) == set(hooks)
     for event in record.hooks:

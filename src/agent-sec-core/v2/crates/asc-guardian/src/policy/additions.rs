@@ -44,6 +44,7 @@ impl TaskScope {
                     path,
                     right,
                     excluded_paths,
+                    ..
                 } => {
                     if !excluded_paths.is_empty()
                         || !self.permits_extra(cwd, path, *right, request.requested)

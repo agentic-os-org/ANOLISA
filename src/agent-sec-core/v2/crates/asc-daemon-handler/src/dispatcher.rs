@@ -166,6 +166,46 @@ impl DaemonDispatcher {
         })
     }
 
+    fn guardian(
+        &self,
+        request_id: RequestId,
+        peer: PeerCredentials,
+        control: &asc_daemon_service::DispatchControl,
+        request: DaemonRequest,
+    ) -> DaemonResponse {
+        let (Some(service), Some(intent)) = (&self.authorization, &self.intent) else {
+            return DaemonResponse::error(
+                request_id,
+                error_code::UNAVAILABLE,
+                "guardian unavailable",
+            );
+        };
+        let result = if request.method == method::GUARDIAN_BIND {
+            serde_json::from_value(request.params)
+                .map_err(|_| asc_daemon_core::AuthorizationError::InvalidArgument)
+                .and_then(|task| service.bind_task(peer, task))
+                .map(|()| serde_json::Value::Null)
+        } else if request.method == method::GUARDIAN_END {
+            serde_json::from_value(request.params)
+                .map_err(|_| asc_daemon_core::AuthorizationError::InvalidArgument)
+                .and_then(|end| service.end_task(peer, end))
+                .map(|()| serde_json::Value::Null)
+        } else {
+            serde_json::from_value(request.params)
+                .map_err(|_| asc_daemon_core::AuthorizationError::InvalidArgument)
+                .and_then(|review| {
+                    service.review(peer, &review, intent, control.deadline(), || {
+                        control.is_cancelled()
+                    })
+                })
+                .and_then(|result| {
+                    serde_json::to_value(result)
+                        .map_err(|_| asc_daemon_core::AuthorizationError::Internal)
+                })
+        };
+        crate::authorization::response(request_id, result)
+    }
+
     fn handle_inner(
         &self,
         request_id: RequestId,
@@ -192,6 +232,9 @@ impl DaemonDispatcher {
             );
         }
         match method_id {
+            MethodId::GuardianBind | MethodId::GuardianEnd | MethodId::GuardianReview => {
+                self.guardian(request_id, peer, control, request)
+            }
             MethodId::IntentPropose
             | MethodId::IntentProposeCommand
             | MethodId::IntentDrift
@@ -295,6 +338,9 @@ impl RequestDispatcher for DaemonDispatcher {
                 .map(std::time::Duration::from_millis);
         }
         let request: DaemonRequest = serde_json::from_slice(payload).ok()?;
+        if request.method == method::GUARDIAN_REVIEW {
+            return Some(std::time::Duration::from_secs(20));
+        }
         if method::is_intent_method(&request.method) {
             return Some(std::time::Duration::from_secs(35));
         }
@@ -589,6 +635,7 @@ mod tests {
                     effective_permissions: Some(request.context.requested_permissions.clone()),
                     reason: "test".into(),
                     approval_requirements: vec![],
+                    permission_removals: vec![],
                     warnings: vec![],
                     require_files: vec![],
                 };

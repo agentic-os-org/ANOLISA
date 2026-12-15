@@ -420,12 +420,37 @@ PDP 求值该路径的 file.read，Linux 后端在私有根中创建目录并挂
 当前 PAP 集合的参与条件及独立授权配置移除见 Sandbox 指南；任务限制须实际参与
 请求策略集并以 forbid 或受约束的 permit 表达，不能依赖旧的分层交集语义。
 安装约束与回归见 DPROC-V2-SANDBOX-TEMPLATE-1。Hook 准备最终决定，
-通过 `authorization.claim(accept)` 在期限内接收；Cosh 原生 ask 后，前台执行入口用
+通过 `authorization.claim(accept)` 在期限内接收。默认由 Cosh 原生 ask 确认，前台执行入口用
 `claim(execute)` 一次性取回 daemon 保管的请求与决定，再调用 `PepRuntime::resume`。
 这一步不重新求值，也不把权限、环境或审批状态放进可修改的本地凭据。
 执行器正常结束时上报回执。Cosh NG 的 PostToolUse 在工具成功和失败后都会触发，已领取决定但缺少回执时记为结果未知。
 若其他前置 Hook 阻断，Cosh NG 不通知 sandbox。只有同一轮再次申请 sandbox 时才能回收该名额；若本轮就此结束，名额会保留到 daemon 重启。等待审批不设清理时限。
 原版 Cosh 中，同一次调用只由 sandbox Hook 改写命令。交接按 peer UID 隔离，daemon 重启后失效。
 Gateway/ACP 接入仍不包含在本期。
+
+在 command 模式中，可通过 [Guardian](../../../../docs/user-guide/zh/agent-sec-core/sandbox.md#guardian)
+委托本次沙箱审批。Guardian 和意图漂移共用 UserPromptSubmit 和 Stop 两个事件的处理入口，可独立启用。
+Guardian 绑定本轮原话，意图漂移保留已确认的会话目标。候选生成仍只接收命令与目录。
+只有 STEP_UP 交接进入复核。追加资源通过同一请求的 additional_permissions 传入，
+先经 PAP 投影，再要求确认。permission_removals 记录收紧的文件权限，即使同一请求还需要审批。
+没有通过审批的计划不能启动。
+auto 仅在复核通过时免去当前 Hook 的询问，shadow 保留人工审批。
+[asc-guardian](../../v2/crates/asc-guardian/src/lib.rs) 在首次复核时只根据用户任务提取操作类别和文件范围。
+逐字校验引用后按绑定缓存操作标记和路径约束，不缓存命令审批结果。缺少路径列表或无法核实禁止项时，
+不缓存本次提取结果并保留人工确认。更换绑定会隔离旧结果。
+对比 `requested_permissions`、`additional_permissions` 与最终计划。新增文件权限需要用户原话中对应的
+路径及操作。每项追加权限都需要独立的授权和必要性结论，缺项、重复或顺序不符均不能自动通过。
+[计划检查](../../v2/crates/asc-guardian/src/policy/plan.rs) 复用 PEP 的 Linux 启动依赖列表，
+检查已保存计划的读写范围、路径别名和网络目标。父目录写权限覆盖 `.git` 时按元数据写入处理。
+通过后在 pending 锁外
+等待提取并对照原始任务复核具体命令，复核总时限最多 20 秒。引用匹配仅验证来源，不能证明语义正确。
+[通用风险策略](../../v2/crates/asc-guardian/prompts/policy.md) 规定授权、风险和数据流判断标准，
+与[复核输入和输出协议](../../v2/crates/asc-guardian/prompts/reviewer.md) 编译成同一条系统提示词。
+[任务约束提取](../../v2/crates/asc-guardian/prompts/task.md) 只接收用户任务。
+多个公开 HTTPS 目标只可用于公开读取。目标缺失时转人工，不推断默认包源。远端变更仍要求单个明确目标。
+本地根据任务相关性、授权程度、风险、作用范围和网络数据流复核模型建议，返回前
+重新确认任务及交接仍有效。Guardian 复用 Intent 的模型提供方与并发预算，不读取 advice。
+已有 PDP 五态、权限上限和一次领取规则保持不变。依赖宿主正确标识用户输入，
+同 UID 的 session_id 与 run_id 只用于关联，不能证明调用方是 Cosh。
 
 参考：[Cedar 前端开发基线](https://github.com/agentic-os-org/ANOLISA/tree/af1bc18a99ba02e7d800eb8e940a6ba107075fe8/src/agent-sec-core/v2/crates/asc-policy-cedar) · [Codex 权限模型](https://github.com/openai/codex/blob/1c0c45bfc372fb7d7d581508fdef5eef8235eab7/codex-rs/protocol/src/permissions.rs) · [Claude Code sandbox](https://code.claude.com/docs/en/sandboxing) · [Cedar 授权规则](https://docs.cedarpolicy.com/auth/authorization.html) · [AGT advice](https://github.com/microsoft/agent-governance-toolkit/blob/70a4ab8e8a0434f481ba85a52ccf988a0572ceeb/policy-engine/spec/schema/cedar_advice.schema.json) · [Linux 挂载选项](https://man7.org/linux/man-pages/man2/mount.2.html) · [bubblewrap 挂载接口](https://github.com/containers/bubblewrap/blob/main/bwrap.xml)。

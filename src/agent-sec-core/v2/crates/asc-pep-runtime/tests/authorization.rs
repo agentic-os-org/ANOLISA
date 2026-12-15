@@ -35,6 +35,7 @@ impl AuthorizationClient for Client {
             verdict: self.verdict,
             effective_permissions: Some(request.context.requested_permissions.clone()),
             reason: "test".into(),
+            permission_removals: vec![],
             approval_requirements: vec![],
             warnings: vec![],
             require_files: vec![],

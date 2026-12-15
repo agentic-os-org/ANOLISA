@@ -381,6 +381,7 @@ fn file_grant(path: &str, right: FileRight) -> asc_daemon_protocol::authorizatio
     asc_daemon_protocol::authorization::ApprovalTarget::Filesystem {
         path: path.into(),
         right,
+        scope: None,
         excluded_paths: Vec::new(),
     }
 }

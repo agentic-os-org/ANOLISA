@@ -1,4 +1,4 @@
-//! Project native Agent hook events into advisory `SecCore` drift checks.
+//! Capture native task context once for independent drift checks and Guardian review.
 
 use std::io::{self, Read as _, Write as _};
 use std::path::Path;
@@ -27,6 +27,9 @@ const LOCAL_EVENT_BUDGET: Duration = Duration::from_millis(500);
 pub(crate) struct DriftHook {
     #[arg(long, value_enum)]
     host: Runtime,
+    /// Set only by the Cosh turn adapter after checking the installed CLI.
+    #[arg(long)]
+    guardian: bool,
 }
 
 // Deserialize only native routing fields on overflow. Serde skips unknown
@@ -122,8 +125,15 @@ impl DriftHook {
         let synchronous = matches!(flag.as_deref(), Ok("observe" | "block"));
         let audit = matches!(self.host, Runtime::Cosh)
             && std::env::var("ASC_INTENT_DRIFT_AUDIT").as_deref() == Ok("1");
-        let notice = if synchronous || audit {
-            match self.handle_event(&Check {
+        let guardian = self.guardian
+            && matches!(self.host, Runtime::Cosh)
+            && command_sandbox_enabled()
+            && matches!(
+                std::env::var("AGENT_SEC_COSH_SANDBOX_APPROVAL_MODE").as_deref(),
+                Ok("auto" | "shadow")
+            );
+        let notice = if synchronous || audit || guardian {
+            let check = Check {
                 socket,
                 timeout,
                 interrupted,
@@ -131,7 +141,8 @@ impl DriftHook {
                 block: flag.as_deref() == Ok("block"),
                 synchronous,
                 audit,
-            }) {
+            };
+            match self.handle_event(&check, guardian) {
                 Ok(notice) => notice,
                 Err(error) => Some(Notice::Observe(format!(
                     "Intent drift check unavailable ({error})."
@@ -159,7 +170,11 @@ impl DriftHook {
         Ok(0)
     }
 
-    fn handle_event(&self, check: &Check<'_>) -> Result<Option<Notice>, IntentFailure> {
+    fn handle_event(
+        &self,
+        check: &Check<'_>,
+        guardian: bool,
+    ) -> Result<Option<Notice>, IntentFailure> {
         let mut stdin = io::stdin().lock();
         let mut raw = Vec::new();
         stdin
@@ -169,7 +184,8 @@ impl DriftHook {
         if raw.len() > EVENT_BYTES {
             // The cut can split a UTF-8 character. Replay the bytes so fields
             // following large arguments are still reachable without buffering them.
-            if matches!(self.host, Runtime::Cosh)
+            if (check.synchronous || check.audit)
+                && matches!(self.host, Runtime::Cosh)
                 && let Ok(envelope) =
                     serde_json::from_reader::<_, CoshEnvelope>(raw.as_slice().chain(stdin))
             {
@@ -183,8 +199,36 @@ impl DriftHook {
         if !valid_session_id(&event.session_id) {
             return Err(IntentFailure::Response);
         }
+        let drift = check.synchronous || check.audit;
         match event.hook_event_name.as_str() {
-            "UserPromptSubmit" => self.capture_prompt(&event, check),
+            "UserPromptSubmit" => {
+                // The session goal can span many turns. Guardian needs this turn's
+                // exact words even when drift retains the original session goal.
+                let notice = if drift {
+                    self.capture_prompt(&event, check)
+                } else {
+                    Ok(None)
+                };
+                if guardian
+                    && !matches!(notice, Ok(Some(Notice::StopPrompt(_))))
+                    && check.guardian_turn(&event).is_err()
+                {
+                    return Ok(Some(Notice::Observe(
+                        "Guardian task unavailable. Manual approval retained.".into(),
+                    )));
+                }
+                notice
+            }
+            "Stop" if guardian => {
+                // Stop is best effort. An unavailable daemon must not prevent audit flush.
+                let _ = check.guardian_turn(&event);
+                if drift {
+                    self.record_trajectory(&event, check)
+                } else {
+                    Ok(None)
+                }
+            }
+            _ if !drift => Ok(None),
             "PreToolUse" => {
                 let Some(snapshot) = Snapshot::read(self.host, &event.session_id)? else {
                     return Ok(None);
@@ -552,6 +596,15 @@ fn task_candidate(text: &str, explicit: bool) -> bool {
             == 3
 }
 
+// Other integrations do not opt into synchronous shell inspection.
+fn command_sandbox_enabled() -> bool {
+    std::env::var("AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE").as_deref() == Ok("command")
+        && std::env::var("AGENT_SEC_COSH_SANDBOX_ALL_SHELL").is_ok_and(|value| {
+            let value = value.trim();
+            value == "1" || value.eq_ignore_ascii_case("true")
+        })
+}
+
 struct Projection {
     operation: &'static str,
     input_key: &'static str,
@@ -598,6 +651,69 @@ struct Check<'a> {
 }
 
 impl Check<'_> {
+    fn guardian_turn(&self, event: &Event) -> Result<(), IntentFailure> {
+        use asc_daemon_protocol::{
+            guardian::{End, Task},
+            method::{GUARDIAN_BIND, GUARDIAN_END},
+        };
+        let run_id = event
+            .run_id
+            .as_ref()
+            .filter(|id| valid_session_id(id))
+            .ok_or(IntentFailure::Response)?
+            .clone();
+        let session_id = event.session_id.clone();
+        let (method, params) = if event.hook_event_name == "Stop" {
+            (
+                GUARDIAN_END,
+                serde_json::to_value(End { session_id, run_id }),
+            )
+        } else {
+            let cwd = event
+                .cwd
+                .as_deref()
+                .map(Path::new)
+                .filter(|p| p.is_absolute())
+                .ok_or(IntentFailure::Response)?
+                .canonicalize()?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| IntentFailure::Response)?;
+            let prompt = event
+                .prompt
+                .as_ref()
+                .filter(|text| !text.trim().is_empty() && text.len() <= 4096)
+                .ok_or(IntentFailure::Response)?
+                .clone();
+            (
+                GUARDIAN_BIND,
+                serde_json::to_value(Task {
+                    session_id,
+                    run_id,
+                    cwd,
+                    prompt,
+                }),
+            )
+        };
+        let request = DaemonRequest {
+            method: method.into(),
+            params: params.map_err(|_| IntentFailure::Response)?,
+            compatibility: None,
+            trace_context: None,
+        };
+        let response = asc_daemon_client::call_interruptible(
+            self.socket,
+            &request,
+            self.remaining()?.min(LOCAL_EVENT_BUDGET),
+            || self.interrupted.load(Ordering::Relaxed),
+        )
+        .map_err(|_| IntentFailure::Transport)?;
+        match response {
+            DaemonResponse::Success(response) if response.result == Value::Null => Ok(()),
+            _ => Err(IntentFailure::Response),
+        }
+    }
+
     fn omit(
         &self,
         context: ObservationContext,

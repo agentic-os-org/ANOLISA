@@ -1296,7 +1296,8 @@ CLI 只渲染候选，不交互、不产生请求，也不产生授权；任务�
 `caveats` 随候选返回。模型 `unresolved` 转成 `needs_clarification` 并丢弃部分策略。
 简单文件重定向或 `cat`、`rm` 的文件目标依赖 shell 参数展开时，本地返回带原因的
 `needs_clarification`。提示词要求对其它无法静态确定的必要文件目标也返回 `unresolved`。
-非规范路径或
+命令候选中的简单文件授权若只覆盖后代而缺少同动作的目录本身，允许模型在原预算内修正一次，
+仍不满足时要求澄清。不会在本地为候选增加目录权限。非规范路径或
 不支持的身份、模板、注解同样要求澄清。语法或类型错误返回 `internal`。空 `unresolved`
 和 Strict 均不能证明需求完整、最小权限或审批。提示词要求可确定部分照常输出、不确定部分
 写入 `caveats`，不得以根目录、整个 cwd 或全网络权限兜底；没有语义完备性证明器。
@@ -1407,6 +1408,38 @@ daemon 按 UID、会话、任务实例、轮次和工作目录划分内存轨迹
 | `authorization.evaluate` | `OsAuthorizationRequest` → `Decision` | 读取一个有效策略版本、求值；不启动进程、不等待 ask。 |
 | `authorization.claim` | `DecisionClaim` → `ClaimResponse` | accept 在期限内接收；execute 向同 UID 一次性转交原请求、决定与已固定的执行状态；abandon 关闭未执行交接。不重新授权。 |
 | `authorization.report` | `ExecutionReceipt` → `ReceiptAck` | 校验当前 peer 对决策的归属和执行引用，确认日志持久化；不重新授权或执行。 |
+| `guardian.bind` | `{session_id,run_id,cwd,prompt}` → `null` | V2 可选。按 peer UID 和会话在内存中保留当前轮任务。重复绑定同一轮返回冲突。匹配的命令接收、执行和回执刷新 30 分钟空闲期限。执行中缺少回执的任务最多保留至最后活动后 24 小时。 |
+| `guardian.end` | `{session_id,run_id}` → `null` | V2 可选。Cosh Stop 仅释放 peer UID、会话和轮次都匹配的任务，重复或迟到的通知无副作用。 |
+| `guardian.review` | `{session_id,decision_id,mode}` → `{decision_id,outcome}` | V2 可选。只复核已接收、尚未领取的同 UID Cosh STEP_UP。重复复核返回冲突。 |
+
+Guardian 协议见 [guardian.rs](../../v2/crates/asc-daemon-protocol/src/guardian.rs)。
+绑定仅保留本轮用户任务。首次符合条件的审批请求在复核期限内提取授权依据。
+复核 UDS 派发上限 20 秒，客户端可提前超时。替换任务不会把旧结果交给新任务。
+每个 UID 最多 16 个任务，总数最多 1024。任务空闲 30 分钟后过期，执行中的任务按上表保留。
+session_id、run_id 各限
+128 字节，cwd 和 prompt 各限 4096 字节。轮次由已接收的交接提供，不能在复核时替换。
+mode 取 `auto` 或 `shadow`，outcome 取 `approve_once`、`deny`、`ask`、`no_task` 或 `unavailable`。
+auto 模式用 `accept_auto` 接收 STEP_UP，在复核完成前禁止领取。收到 `approve_once` 后，
+daemon 在领取时核对原任务绑定是否仍然有效，Stop、替换任务或过期都会使批准失效。
+`deny` 阻断领取，其他结果交由用户确认。若客户端未收到匹配的结果，必须通过
+`manual_fallback` 确认转人工，无法确认时阻断。转人工后，迟到的复核结果无效。
+已生效的批准和拒绝不能改为人工确认。
+shadow 保持 PDP 原有确认要求。ALLOW 和 MODIFY 的执行回执仍不填 approval。复核不消费
+交接，不修改原决定。回执的 `details.guardian` 记录 mode 和 outcome。若模型返回有效评估，
+可选的 task_effects 记录 local_read、write、fetch 和 remote_change 布尔值。可选的 assessment
+记录 constraints、alignment、authorization、risk、scope、network_effect 和 recommendation
+枚举值。追加申请的 grant_checks 按顺序记录 index、authorized、necessary，不记录任务原文、授权引用或自由文本。
+
+V2 的 `asc-guardian` 独立处理任务约束、逐项检查及结论。daemon 保留会话绑定、并发限制、
+交接和回执。无 V1 接口变更。Cosh command 模式有追加申请时在 context 中传递
+`requested_permissions`（命令原始申请及启动依赖）和 `additional_permissions`（显式追加项）。
+请求摘要绑定这两部分。PDP 和 PEP 使用同一套规则合并权限，合并结果不单独传输。
+PEP 根据固定的路径信息填写文件系统追加项的 `scope`，单个文件用 `point`，目录用 `subtree`。
+PDP 按当前 PAP 策略检查合并结果，任何追加项未完整保留都会拒绝本次请求。
+只覆盖单个文件的规则不能用于目录审批。文件系统追加项缺少 `scope` 时拒绝申请，策略 advice
+仍可省略该字段。即使 PAP 允许整个目录，daemon 接收执行计划时也会逐项核对声明的范围与
+绑定对象的实际类型。执行后端仍会校验对象身份。
+回滚时应配套恢复 CLI 和 daemon，或先改用 manual 暂停自动审批。
 
 类型定义见 [`authorization.rs`](../../v2/crates/asc-daemon-protocol/src/authorization.rs)。
 公共 `AuthorizationRequest<C>` 是 PARC 信封，字段为 request_id、
