@@ -101,6 +101,78 @@ fn secondary_projection_keeps_its_origin_and_mounted_discovery_path() {
 }
 
 #[test]
+fn replacing_a_skill_directory_hides_both_views_until_remount() {
+    use std::io::Read;
+
+    if !live_fuse_available() {
+        return;
+    }
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("physical")).unwrap();
+    symlink(root.join("physical"), root.join("first")).unwrap();
+    let first = package(root, "first", &["demo"]);
+    let source = root.join("first/skills");
+    let other = source.join("other/SKILL.md");
+    fs::rename(&other, source.join("demo/shared.md")).unwrap();
+    symlink("../demo/shared.md", &other).unwrap();
+    let config = configure(root, &[], &(first + &package(root, "second", &[])));
+    let mount = root.join("new-mount");
+    let _stop = StopMount(root, &mount);
+    start_mount(root, &config);
+
+    let flat = mount.join("skills");
+    let pkg = mount.join("plugins/first/skills");
+    let discover = flat.join("skill-discover/SKILL.md");
+    let mut opened = fs::File::open(flat.join("demo/SKILL.md")).unwrap();
+    assert!(
+        fs::read_to_string(&discover)
+            .unwrap()
+            .contains("From first")
+    );
+    // The other Skill no longer depends on the original document target.
+    fs::remove_file(&other).unwrap();
+    fs::write(&other, "Updated companion").unwrap();
+    // Delete the original so the filesystem could reuse its inode.
+    fs::remove_dir_all(source.join("demo")).unwrap();
+    skill(
+        &source,
+        "demo",
+        "---\nname: demo\ndescription: Replacement\n---\nNew\n",
+    );
+
+    for dir in [&pkg, &flat] {
+        assert_eq!(
+            fs::read(dir.join("demo/SKILL.md")).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(
+            !fs::read_dir(dir)
+                .unwrap()
+                .any(|e| e.unwrap().file_name() == "demo")
+        );
+    }
+    assert!(
+        !fs::read_to_string(&discover)
+            .unwrap()
+            .contains("From first")
+    );
+    let mut original = String::new();
+    opened.read_to_string(&mut original).unwrap();
+    assert!(original.contains("first body"));
+    assert!(
+        fs::read_to_string(mount.join("plugins/second/skills/demo/SKILL.md"))
+            .unwrap()
+            .contains("second body")
+    );
+    assert!(
+        fs::read_to_string(pkg.join("other/SKILL.md"))
+            .unwrap()
+            .contains("Updated companion")
+    );
+}
+
+#[test]
 fn projected_metadata_and_listing_do_not_require_readable_contents() {
     if !live_fuse_available() {
         return;

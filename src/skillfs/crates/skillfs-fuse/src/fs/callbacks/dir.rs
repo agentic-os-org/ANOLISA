@@ -49,7 +49,7 @@ impl SkillFs {
     /// skill can still be addressed directly even when absent from this list.
     pub(in crate::fs) fn listed_skill_names(&self, sorted: bool) -> Vec<String> {
         let mut names = self.primary_skill_names();
-        names.retain(|n| !is_reserved_lifecycle_name(n));
+        names.retain(|n| !is_reserved_lifecycle_name(n) && self.projection_visible(n));
         if self.staging_matcher.is_some() {
             let store = self.store.read();
             names.retain(|n| !self.store_entry_is_staging_private(&store, n));

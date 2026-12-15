@@ -314,8 +314,12 @@ Top-level dot entries and extension directories are hidden. The mount
 keeps the original bytes of a valid `mcp.json`, including any skipped
 server entries. Review diagnostics before enabling a server in your client.
 SkillFS starts no servers. Restart the mount to refresh discovery and JSON.
-Reopening an indexed Skill reads its current source. Open handles keep the
-transformed text they received at open.
+Reopen a file to read edits within the same Skill directory. Open handles
+keep the transformed text they received at open. If you replace a Skill
+directory or change its link target, SkillFS hides that Skill in both the
+package and its flat projection. Remount to load the new directory.
+The mount keeps one directory handle per accepted Skill. If startup reports
+`Too many open files`, raise the open file limit or mount fewer packages.
 
 Repeat `[[packages]]` for more plugins. Each `id` defaults to the manifest
 name and must be a unique path segment. Package roots must be separate

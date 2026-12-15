@@ -30,10 +30,9 @@
 //! ## `skill.resolveLiveSource`
 //!
 //! A read-only query that maps a caller-supplied canonical Skill directory
-//! to its physical live/backing source. It is O(path depth): it opens the
-//! live Skill directory one path component at a time and never scans the
-//! whole Skill root. It has no side effects — no scan, manifest, policy
-//! decision, or activation write. See `dispatch_resolve_live_source`.
+//! to its physical live/backing source. If a package index is configured,
+//! it checks the registered identity before consulting the ordinary root.
+//! It triggers no scan, manifest build, policy decision or activation write.
 //!
 //! ## Security
 //!
@@ -56,6 +55,7 @@ use std::sync::Arc;
 use crate::path::SkillLayout;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use skillfs_core::plugin::PackageStore;
 use tracing::{debug, info, warn};
 
 use super::activation::{ACTIVATION_XATTR, ActivationRecord};
@@ -487,12 +487,26 @@ pub fn dispatch_request(
     raw: &serde_json::Value,
     ctx: Option<&ControlSocketContext>,
 ) -> ControlResponse {
+    dispatch_with_packages(req, raw, ctx, None)
+}
+
+fn dispatch_with_packages(
+    req: &ControlRequest,
+    raw: &serde_json::Value,
+    ctx: Option<&ControlSocketContext>,
+    packages: Option<&PackageStore>,
+) -> ControlResponse {
     match req.method.as_str() {
         "ping" => ControlResponse::ok(serde_json::json!({ "pong": true })),
         "status" => ControlResponse::ok(serde_json::json!({ "status": "ready" })),
+        // The legacy write methods carry only a name, which can refer to
+        // different Skills across package roots.
+        "meta.writeActivation" | "meta.setActivationXattr" if packages.is_some() => {
+            ControlResponse::err("not_configured", "package control queries are read-only")
+        }
         "meta.writeActivation" => dispatch_meta_write_activation(raw, ctx),
         "meta.setActivationXattr" => dispatch_meta_set_activation_xattr(raw, ctx),
-        "skill.resolveLiveSource" => dispatch_resolve_live_source(raw, ctx),
+        "skill.resolveLiveSource" => dispatch_resolve_live_source(raw, ctx, packages),
         other => ControlResponse::err("unknown_method", format!("unknown method '{other}'")),
     }
 }
@@ -985,6 +999,7 @@ fn set_activation_xattr_fd(
 fn dispatch_resolve_live_source(
     raw: &serde_json::Value,
     ctx: Option<&ControlSocketContext>,
+    packages: Option<&PackageStore>,
 ) -> ControlResponse {
     let ctx = match ctx {
         Some(c) => c,
@@ -1006,11 +1021,12 @@ fn dispatch_resolve_live_source(
         }
     };
 
-    match super::resolver::resolve_live_source(
+    match super::resolver::resolve_with_packages(
         &ctx.canonical_root,
         &ctx.source_root,
         ctx.layout,
         canonical_skill_dir,
+        packages,
     ) {
         Ok(result) => ControlResponse::ok(result),
         Err(e) => ControlResponse::err(e.code, e.message),
@@ -1700,11 +1716,11 @@ impl Drop for BoundSocketGuard {
 pub struct ControlSocketServer {
     socket_path: PathBuf,
     authentication: ControlSocketAuthentication,
-    context: Option<Arc<ControlSocketContext>>,
+    context: Option<ControlSocketContext>,
+    packages: Option<Arc<PackageStore>>,
     shutdown: Arc<AtomicBool>,
 }
 
-#[derive(Clone)]
 enum ControlSocketAuthentication {
     Executable(TrustedPeerConfig),
     Hmac {
@@ -1770,6 +1786,7 @@ impl ControlSocketServer {
             socket_path: config.socket_path,
             authentication: ControlSocketAuthentication::Executable(config.trusted_peer),
             context: None,
+            packages: None,
             shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -1787,12 +1804,20 @@ impl ControlSocketServer {
             socket_path,
             authentication: ControlSocketAuthentication::Hmac { secret, uid, gid },
             context: None,
+            packages: None,
             shutdown: Arc::new(AtomicBool::new(false)),
         })
     }
 
     pub fn with_context(mut self, context: ControlSocketContext) -> Self {
-        self.context = Some(Arc::new(context));
+        self.context = Some(context);
+        self
+    }
+
+    /// Resolve registered package Skills before the root from [Self::with_context].
+    /// A nonempty package registry disables legacy activation writes.
+    pub fn with_packages(mut self, packages: Arc<PackageStore>) -> Self {
+        self.packages = Some(packages).filter(|p| p.iter().next().is_some());
         self
     }
 
@@ -1838,11 +1863,9 @@ impl ControlSocketServer {
         }
 
         let shutdown = self.shutdown.clone();
-        let authentication = self.authentication.clone();
-        let context = self.context.clone();
         let socket_path = self.socket_path.clone();
 
-        match &authentication {
+        match &self.authentication {
             ControlSocketAuthentication::Executable(peer) => info!(
                 socket = %socket_path.display(),
                 trusted_peer_exe = %peer.exe_path.display(),
@@ -1857,17 +1880,9 @@ impl ControlSocketServer {
             ),
         }
 
-        let shutdown_for_thread = shutdown.clone();
         let thread = std::thread::Builder::new()
             .name("skillfs-control-socket".to_string())
-            .spawn(move || {
-                run_server_loop(
-                    &listener,
-                    &authentication,
-                    context.as_deref(),
-                    &shutdown_for_thread,
-                );
-            })?;
+            .spawn(move || run_server_loop(&listener, &self))?;
 
         // Ownership transfers to the handle only after every fallible
         // startup step has completed.
@@ -1887,12 +1902,8 @@ impl ControlSocketServer {
 /// latency without a per-request thread or a self-pipe.
 const ACCEPT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
-fn run_server_loop(
-    listener: &UnixListener,
-    authentication: &ControlSocketAuthentication,
-    ctx: Option<&ControlSocketContext>,
-    shutdown: &AtomicBool,
-) {
+fn run_server_loop(listener: &UnixListener, server: &ControlSocketServer) {
+    let shutdown = &server.shutdown;
     // Non-blocking accept + shutdown-flag poll. This makes shutdown
     // reliable and bounded even if the socket path is later replaced by
     // another object (connecting to the path to unblock a blocking
@@ -1904,7 +1915,7 @@ fn run_server_loop(
                 if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                handle_connection(stream, authentication, ctx);
+                handle_connection(stream, server);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(ACCEPT_POLL_INTERVAL);
@@ -1929,18 +1940,14 @@ const CONNECTION_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// Maximum request body size (bytes) accepted from a peer.
 const MAX_CONTROL_REQUEST_BYTES: u64 = 64 * 1024;
 
-fn handle_connection(
-    mut stream: UnixStream,
-    authentication: &ControlSocketAuthentication,
-    ctx: Option<&ControlSocketContext>,
-) {
+fn handle_connection(mut stream: UnixStream, server: &ControlSocketServer) {
     // The listener is non-blocking; ensure the accepted stream is blocking
     // so the read timeout governs the per-connection hold time.
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(CONNECTION_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CONNECTION_READ_TIMEOUT));
 
-    let (credentials, authenticated_session) = match authentication {
+    let (credentials, authenticated_session) = match &server.authentication {
         ControlSocketAuthentication::Executable(config) => {
             let peer_identity = match identify_peer(&stream) {
                 Ok(id) => id,
@@ -2057,7 +2064,12 @@ fn handle_connection(
     }
 
     let resp = match parse_request_with_raw(&line) {
-        Ok((req, raw)) => dispatch_request(&req, &raw, ctx),
+        Ok((req, raw)) => dispatch_with_packages(
+            &req,
+            &raw,
+            server.context.as_ref(),
+            server.packages.as_deref(),
+        ),
         Err(err_resp) => err_resp,
     };
 
@@ -3413,7 +3425,7 @@ mod tests {
             "schemaVersion": "1",
             "method": "skill.resolveLiveSource",
         });
-        let resp = dispatch_resolve_live_source(&raw, Some(&ctx));
+        let resp = dispatch_resolve_live_source(&raw, Some(&ctx), None);
         assert!(!resp.ok);
         assert_eq!(resp.error.unwrap().code, "invalid_request");
     }
@@ -3421,7 +3433,7 @@ mod tests {
     #[test]
     fn resolve_without_context_is_not_configured() {
         let raw = resolve_req("/x/y");
-        let resp = dispatch_resolve_live_source(&raw, None);
+        let resp = dispatch_resolve_live_source(&raw, None, None);
         assert!(!resp.ok);
         assert_eq!(resp.error.unwrap().code, "not_configured");
     }
@@ -4905,6 +4917,77 @@ mod tests {
             let dir = root.join(rel);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("SKILL.md"), "---\nname: x\ndescription: y\n---\n").unwrap();
+        }
+
+        #[test]
+        fn server_resolves_package_identities_without_allowing_name_only_writes() {
+            use std::fs;
+            use std::os::unix::fs::symlink;
+
+            let dir = private_tempdir();
+            let legacy = private_tempdir();
+            seed_skill(legacy.path(), "x");
+            let root = dir.path().join("reports");
+            let live = root.join(".payload");
+            let canonical = root.join("skills/x");
+            seed_skill(&root, ".payload");
+            fs::create_dir(root.join("skills")).unwrap();
+            symlink("../.payload", &canonical).unwrap();
+            fs::write(
+                root.join("plugin.json"),
+                r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"reports"}"#,
+            ).unwrap();
+            let package = skillfs_core::plugin::load_package(&root, None)
+                .package
+                .unwrap();
+            let mut packages = PackageStore::new();
+            packages.register(package, None).unwrap();
+
+            let socket_path = dir.path().join("test.sock");
+            let handle = ControlSocketServer::new(ControlSocketConfig {
+                socket_path: socket_path.clone(),
+                trusted_peer: self_exe_config(),
+            })
+            .with_context(test_ctx(legacy.path()))
+            .with_packages(Arc::new(packages))
+            .start()
+            .unwrap();
+            let send = |req: serde_json::Value| -> ControlResponse {
+                serde_json::from_str(&connect_and_send(&socket_path, &req.to_string())).unwrap()
+            };
+            let resolve = |path: &Path| send(resolve_req(path.to_str().unwrap()));
+            let result = resolve(&canonical).result.unwrap();
+            let meta = fs::metadata(&live).unwrap();
+            assert_eq!(result["canonicalSkillDir"], canonical.to_str().unwrap());
+            assert_eq!(result["liveSkillDir"], live.to_str().unwrap());
+            assert_eq!(result["skillId"], "x");
+            assert_eq!(result["identity"]["device"], meta.dev());
+            assert_eq!(result["identity"]["inode"], meta.ino());
+            assert_eq!(
+                resolve(&legacy.path().join("x")).result.unwrap()["managed"],
+                true
+            );
+            assert_eq!(resolve(dir.path()).result.unwrap()["managed"], false);
+            assert_eq!(resolve(&live).error.unwrap().code, "skill_not_found");
+            assert_eq!(
+                resolve(&root.join("skills/./x")).error.unwrap().code,
+                "invalid_canonical_path"
+            );
+
+            for method in ["meta.writeActivation", "meta.setActivationXattr"] {
+                let response = send(serde_json::json!({
+                    "schemaVersion": "1", "method": method, "skillName": "x",
+                    "activation": {"schemaVersion": 1, "target": null}
+                }));
+                assert_eq!(response.error.unwrap().code, "not_configured");
+            }
+            fs::rename(&live, root.join(".old")).unwrap();
+            seed_skill(&root, ".payload");
+            assert_eq!(
+                resolve(&canonical).error.unwrap().code,
+                "live_source_unavailable"
+            );
+            handle.shutdown();
         }
 
         #[test]

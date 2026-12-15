@@ -14,6 +14,8 @@
 
 use std::path::{Component, Path};
 
+use skillfs_core::plugin::PackageStore;
+
 use crate::path::SkillLayout;
 
 use super::skill_dir::{SkillDirError, open_verified_skill_dir};
@@ -59,6 +61,16 @@ pub fn resolve_live_source(
     layout: SkillLayout,
     canonical_skill_dir: &str,
 ) -> Result<serde_json::Value, ResolveError> {
+    resolve_with_packages(canonical_root, live_root, layout, canonical_skill_dir, None)
+}
+
+pub(super) fn resolve_with_packages(
+    canonical_root: &Path,
+    live_root: &Path,
+    layout: SkillLayout,
+    canonical_skill_dir: &str,
+    packages: Option<&PackageStore>,
+) -> Result<serde_json::Value, ResolveError> {
     // 1. Raw-string lexical validation, BEFORE constructing a `Path` or
     //    doing containment. `Path::components()` normalizes embedded `.`
     //    segments and a NUL byte would only surface at CString time, so an
@@ -67,6 +79,30 @@ pub fn resolve_live_source(
     validate_canonical_syntax(canonical_skill_dir)?;
 
     let requested = Path::new(canonical_skill_dir);
+
+    // Package ownership takes precedence over the single-root layout.
+    // Only a path outside all packages may fall through to that layout.
+    if let Some(packages) = packages {
+        let skill = packages.resolve_skill(requested).map_err(|error| {
+            let code = match error.kind() {
+                std::io::ErrorKind::NotFound => "skill_not_found",
+                _ => "live_source_unavailable",
+            };
+            ResolveError::new(code, format!("cannot resolve package Skill: {error}"))
+        })?;
+        if let Some(skill) = skill {
+            let live = skill.directory.to_str().ok_or_else(|| {
+                ResolveError::new("live_source_unavailable", "package Skill path is not UTF-8")
+            })?;
+            return Ok(mapping(
+                canonical_skill_dir,
+                &skill.name,
+                live,
+                skill.device,
+                skill.inode,
+            ));
+        }
+    }
 
     // 2. Lexical containment against the canonical root. The user path is
     //    never canonicalized; containment is purely component-wise so the
@@ -142,18 +178,25 @@ pub fn resolve_live_source(
     let relative_skill_dir = components.join("/");
     let live_skill_dir = live_root.join(&relative_skill_dir);
 
-    Ok(serde_json::json!({
+    Ok(mapping(
+        canonical_skill_dir,
+        &relative_skill_dir,
+        &live_skill_dir.to_string_lossy(),
+        identity.dev,
+        identity.ino,
+    ))
+}
+
+fn mapping(canonical: &str, id: &str, live: &str, device: u64, inode: u64) -> serde_json::Value {
+    serde_json::json!({
         "managed": true,
-        "canonicalSkillDir": canonical_skill_dir,
-        "skillId": relative_skill_dir,
-        "relativeSkillDir": relative_skill_dir,
-        "liveSkillDir": live_skill_dir.to_string_lossy(),
-        "identity": {
-            "device": identity.dev,
-            "inode": identity.ino,
-        },
+        "canonicalSkillDir": canonical,
+        "skillId": id,
+        "relativeSkillDir": id,
+        "liveSkillDir": live,
+        "identity": { "device": device, "inode": inode },
         "transport": "shared_path",
-    }))
+    })
 }
 
 /// Reject illegal canonical paths on the raw string, before any `Path`

@@ -1,9 +1,13 @@
 //! Index accepted packages and classify entries in their root views.
 
 use std::collections::{BTreeMap, btree_map::Entry};
-use std::path::{Component, Path};
+use std::ffi::OsStr;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 
-use super::{LoadedPackage, PluginError};
+use super::containment::{Kind, OpenError, Opened, PackageRoot};
+use super::{LoadedPackage, PackageSkill, PluginError};
 use crate::{SkillEntry, store::SkillStore};
 
 /// Registry of accepted packages, keyed by their configured ID or manifest name.
@@ -11,6 +15,7 @@ use crate::{SkillEntry, store::SkillStore};
 pub struct PackageStore {
     packages: BTreeMap<String, LoadedPackage>,
     projections: BTreeMap<String, String>,
+    roots: BTreeMap<PathBuf, String>,
 }
 
 impl PackageStore {
@@ -27,6 +32,18 @@ impl PackageStore {
         package: LoadedPackage,
         id: Option<&str>,
     ) -> Result<(), PluginError> {
+        let root = package.root.clone();
+        self.register_with_root(package, id, &root)
+    }
+
+    /// Register under the absolute, lexically normalized root from the mount
+    /// configuration. I/O stays anchored to the physical package descriptor.
+    pub fn register_with_root(
+        &mut self,
+        mut package: LoadedPackage,
+        id: Option<&str>,
+        canonical_root: &Path,
+    ) -> Result<(), PluginError> {
         let id = id.unwrap_or(&package.manifest.name);
         let mut components = Path::new(id).components();
         if id.is_empty()
@@ -41,6 +58,33 @@ impl PackageStore {
         }
         match self.packages.entry(id.to_owned()) {
             Entry::Vacant(slot) => {
+                if !canonical_root.is_absolute()
+                    || self.roots.contains_key(canonical_root)
+                    || self.roots.contains_key(&package.root)
+                {
+                    return Err(PluginError::ResolvePath {
+                        path: canonical_root.to_owned(),
+                        source: io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "expected a unique absolute package root",
+                        ),
+                    });
+                }
+                for skill in &mut package.skills {
+                    skill.canonical_dir = canonical_root.join("skills").join(&skill.name);
+                    // A deleted directory's inode can be reused immediately.
+                    // Keep only its handle, without the whole ancestor chain.
+                    let pin = skill
+                        .open_verified(&package.descriptor)
+                        .and_then(|dir| dir.file.try_clone())
+                        .map_err(|source| PluginError::ResolvePath {
+                            path: skill.canonical_dir.clone(),
+                            source,
+                        })?;
+                    skill.pin = Some(pin);
+                }
+                self.roots.insert(canonical_root.to_owned(), id.to_owned());
+                self.roots.insert(package.root.clone(), id.to_owned());
                 slot.insert(package);
                 Ok(())
             }
@@ -50,6 +94,41 @@ impl PackageStore {
                 incoming: package.root,
             }),
         }
+    }
+
+    /// Resolve only an accepted canonical directory. Unknown paths inside
+    /// a managed root must not fall through to another resolver.
+    pub fn resolve_skill(&self, canonical_skill_dir: &Path) -> io::Result<Option<&PackageSkill>> {
+        let Some(id) = canonical_skill_dir
+            .ancestors()
+            .find_map(|p| self.roots.get(p))
+        else {
+            return Ok(None);
+        };
+        let package = self.get(id).ok_or(io::ErrorKind::NotFound)?;
+        let name = canonical_skill_dir
+            .file_name()
+            .ok_or(io::ErrorKind::NotFound)?;
+        let skill = package
+            .skill(name)
+            .filter(|s| s.canonical_dir.as_os_str() == canonical_skill_dir.as_os_str())
+            .ok_or(io::ErrorKind::NotFound)?;
+        package.checked_owner(&skill.directory)
+    }
+
+    /// Return the owner of a mounted package path, including resource
+    /// aliases. Ordinary links are resolved by the mounted namespace.
+    pub fn skill_owner(&self, id: &str, relative: &Path) -> io::Result<Option<&PackageSkill>> {
+        let package = self.get(id).ok_or(io::ErrorKind::NotFound)?;
+        let physical = match package.physical(relative) {
+            Ok(path) => path,
+            // Unknown names still go through normal lookup and write rules.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        // SKILL.md may change its link target. PackageDocument checks the
+        // actual target when it opens the file.
+        package.checked_owner(&package.root.join(physical))
     }
 
     /// Claim a flat name and return its validated entry for the view index.
@@ -64,7 +143,7 @@ impl PackageStore {
     ) -> Result<SkillEntry, PluginError> {
         let skill = self
             .get(id)
-            .and_then(|package| package.skills.iter().find(|s| s.name == name))
+            .and_then(|package| package.skill(name.as_ref()))
             .ok_or_else(|| PluginError::MissingPackageSkill {
                 id: id.to_owned(),
                 name: name.to_owned(),
@@ -105,6 +184,77 @@ impl PackageStore {
         self.packages
             .iter()
             .map(|(id, package)| (id.as_str(), package))
+    }
+}
+
+impl LoadedPackage {
+    // Discovery sorts accepted Skills by logical directory name.
+    pub(super) fn skill(&self, name: &OsStr) -> Option<&PackageSkill> {
+        let index = self
+            .skills
+            .binary_search_by(|s| OsStr::new(&s.name).cmp(name))
+            .ok()?;
+        self.skills.get(index)
+    }
+
+    fn owner(&self, path: &Path) -> io::Result<Option<&PackageSkill>> {
+        let mut owners = path
+            .ancestors()
+            .filter_map(|p| self.skill_directories.get(p))
+            .flatten();
+        let Some(index) = owners.next() else {
+            return Ok(None);
+        };
+        let skill = self.skills.get(*index).ok_or(io::ErrorKind::InvalidData)?;
+        if owners.next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ambiguous Skill ownership",
+            ));
+        }
+        Ok(Some(skill))
+    }
+
+    fn checked_owner(&self, path: &Path) -> io::Result<Option<&PackageSkill>> {
+        let Some(skill) = self.owner(path)? else {
+            return Ok(None);
+        };
+        skill.open_verified(&self.descriptor)?;
+        Ok(Some(skill))
+    }
+
+    // A name can change between lookup and open. Check the directory in
+    // the opened file's own descriptor chain before returning any bytes.
+    pub(super) fn check_opened(&self, entry: &Opened) -> io::Result<()> {
+        if let Some(skill) = self.owner(&entry.path)? {
+            let dir = entry
+                .ancestor(&skill.directory)
+                .ok_or(io::ErrorKind::NotFound)?;
+            skill.verify(dir)?;
+        }
+        Ok(())
+    }
+}
+
+impl PackageSkill {
+    // Resolve the logical name again to catch a retargeted directory link.
+    fn open_verified(&self, root: &PackageRoot) -> io::Result<std::sync::Arc<Opened>> {
+        let dir = root
+            .open_entry(&Path::new("skills").join(&self.name), Kind::Directory)
+            .map_err(OpenError::into_io)?;
+        self.verify(&dir)?;
+        Ok(dir)
+    }
+
+    fn verify(&self, dir: &Opened) -> io::Result<()> {
+        let meta = dir.file.metadata()?;
+        if dir.path != self.directory || (meta.dev(), meta.ino()) != (self.device, self.inode) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Skill directory changed",
+            ));
+        }
+        Ok(())
     }
 }
 

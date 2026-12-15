@@ -19,6 +19,11 @@ non-package mounts keep their protocols.
 
 ## One identity per Skill
 
+The package store and both mounted views now share a directory identity.
+The S1 server can query the store through `with_packages`. The CLI still
+disables the control socket for package mounts. External state and
+refresh require the sec-core integration described below.
+
 For package root `/srv/reports` and Skill `summarize`, both
 `/plugins/reports/skills/summarize` and `/skills/summarize` use
 `canonicalSkillDir = /srv/reports/skills/summarize`. Preserve the

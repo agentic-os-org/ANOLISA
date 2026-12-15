@@ -27,7 +27,7 @@ impl SkillFs {
         };
         debug!(parent, ?name, "lookup");
         if (self.package_only && path_str == "/.skillfs-inbox")
-            || self.projected_inbox_path(&path_str)
+            || self.projected_inbox_name(&path_str).is_some()
         {
             return reply.error(libc::ENOENT);
         }

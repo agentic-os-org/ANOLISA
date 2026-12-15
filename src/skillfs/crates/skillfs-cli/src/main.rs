@@ -2320,7 +2320,11 @@ async fn cmd_mount(
             resolver: active_resolver.clone(),
             protocol_event_writer: Some(protocol_event_writer.clone()),
         };
-        let handle = match server.with_context(ctx).start() {
+        let handle = match server
+            .with_context(ctx)
+            .with_packages(options.packages.clone())
+            .start()
+        {
             Ok(handle) => handle,
             Err(e) => {
                 return Err(abort_after_pid_file(
