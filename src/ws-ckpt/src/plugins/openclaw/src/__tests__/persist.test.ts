@@ -105,6 +105,18 @@ describe("loadPersistedConfig", () => {
       "utf-8"
     );
   });
+
+  it("parses valid JSON with a leading UTF-8 BOM", () => {
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(
+      `\uFEFF${JSON.stringify({ autoCheckpoint: true, workspace: "/ws", cronSchedules: ["0 * * * *"] })}`
+    );
+    expect(loadPersistedConfig()).toEqual({
+      autoCheckpoint: true,
+      workspace: "/ws",
+      cronSchedules: ["0 * * * *"],
+    });
+  });
 });
 
 describe("persistConfig", () => {
@@ -256,5 +268,22 @@ describe("persistConfig", () => {
       .toBe("disk full (temporary file cleanup failed: permission denied)");
     expect(mockRenameSync).not.toHaveBeenCalled();
     expect(mockRmSync).toHaveBeenCalledExactlyOnceWith(mockWriteFileSync.mock.calls[0][0], { force: true });
+  });
+
+  it("preserves existing keys when ws-ckpt.json has a leading UTF-8 BOM", () => {
+    mockReadFileSync.mockReturnValue(
+      `\uFEFF${JSON.stringify({ workspace: "/ws", cronSchedules: ["0 * * * *"] })}`
+    );
+    mockMkdirSync.mockReturnValue(undefined);
+    mockWriteFileSync.mockReturnValue(undefined);
+    mockRenameSync.mockReturnValue(undefined);
+
+    expect(persistConfig({ autoCheckpoint: true })).toBe("");
+    const written = JSON.parse(mockWriteFileSync.mock.calls[0][1] as string);
+    expect(written).toEqual({
+      workspace: "/ws",
+      cronSchedules: ["0 * * * *"],
+      autoCheckpoint: true,
+    });
   });
 });

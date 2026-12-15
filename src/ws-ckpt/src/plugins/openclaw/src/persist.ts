@@ -9,6 +9,14 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function parseJsonObject(raw: string): Record<string, unknown> | null {
+  const cleaned = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+  const parsed: unknown = JSON.parse(cleaned);
+  return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : null;
+}
+
 function resolveConfigPath(): string {
   const stateDir =
     process.env.OPENCLAW_STATE_DIR?.trim() ||
@@ -21,8 +29,8 @@ export function loadPersistedConfig(): Partial<PluginConfig> {
     const p = resolveConfigPath();
     if (!fs.existsSync(p)) return {};
     const raw = fs.readFileSync(p, "utf-8");
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const parsed = parseJsonObject(raw);
+    if (!parsed) return {};
     const result: Partial<PluginConfig> = {};
     if (typeof parsed.autoCheckpoint === "boolean") result.autoCheckpoint = parsed.autoCheckpoint;
     if (typeof parsed.workspace === "string") result.workspace = parsed.workspace;
@@ -47,10 +55,7 @@ export function persistConfig(partial: Partial<PersistableKeys>): string {
 
     let existing: Record<string, unknown> = {};
     try {
-      const parsed = JSON.parse(raw);
-      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-        existing = parsed;
-      }
+      existing = parseJsonObject(raw) ?? {};
     } catch (err) {
       if (!(err instanceof SyntaxError)) throw err;
     }
