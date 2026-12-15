@@ -831,7 +831,15 @@ def openclaw_env(args, *, base=None):
     just wrote, instead of the default config or an unrelated inherited override.
     """
     env = dict(os.environ if base is None else base)
-    env[CONFIG_ENV_VAR] = str(resolved_config_path(args))
+    # A gateway service can start outside the installer's working directory.
+    # OpenClaw collapses ".." lexically, which can skip a directory symlink
+    # traversed by Python. Resolve through the last ".." and keep later links.
+    selected = resolved_config_path(args).absolute()
+    for parent in selected.parents:
+        if parent.name == os.pardir:
+            selected = parent.resolve() / selected.relative_to(parent)
+            break
+    env[CONFIG_ENV_VAR] = str(selected)
     return env
 
 
