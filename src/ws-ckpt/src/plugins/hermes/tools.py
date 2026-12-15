@@ -489,7 +489,7 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
             "Current ws-ckpt plugin configuration:",
             f"  autoCheckpoint: {cfg.auto_checkpoint}",
             f"  autoCheckpointRuntime: {runtime_auto_checkpoint}{runtime_note}",
-            f"  workspace:      {cfg.workspace}",
+            f"  workspace:      {ws or cfg.workspace}",
         ]
         if cfg.cron_schedules:
             lines.append("  cronSchedules:")
