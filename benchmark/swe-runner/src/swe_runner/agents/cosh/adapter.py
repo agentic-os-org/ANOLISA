@@ -16,9 +16,11 @@
 
 import contextlib
 import logging
+import shutil
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 from swe_runner.agents import (
     AgentAdapter,
@@ -41,6 +43,19 @@ logger = logging.getLogger(__name__)
 STEP_LIMIT_EXIT_CODE = 53
 
 
+DEFAULT_MIN_CONTAINER_SLEEP_SECONDS = 7200
+CONTAINER_SLEEP_HEADROOM_SECONDS = 600
+
+
+def _cosh_container_timeout(agent_timeout: int) -> str:
+    """Ensure the background container outlives the configured agent timeout."""
+    budget = max(
+        DEFAULT_MIN_CONTAINER_SLEEP_SECONDS,
+        max(0, int(agent_timeout)) + CONTAINER_SLEEP_HEADROOM_SECONDS,
+    )
+    return f"{budget}s"
+
+
 class CoshAdapter(AgentAdapter):
     """Adapter for the cosh CLI tool."""
 
@@ -56,6 +71,7 @@ class CoshAdapter(AgentAdapter):
         docker = DockerManager(
             image_name,
             instance_id=instance.instance_id,
+            container_timeout=_cosh_container_timeout(settings.agent.timeout),
             pull_registry=settings.agent.docker_pull_registry,
         )
         work_dir = docker.start()
@@ -98,9 +114,10 @@ class CoshAdapter(AgentAdapter):
         instance_id = prepared.instance.instance_id
         thread_name = threading.current_thread().name
 
-        cmd = [self._cosh_path, "--yolo", prompt]
+        cmd = [self._cosh_path, "--yolo"]
         if max_turns > 0:
             cmd.extend(["--max-session-turns", str(max_turns)])
+        cmd.append(prompt)
 
         logger.info(
             "COSH_AGENT_START instance=%s thread=%s cwd=%s timeout=%ss max_turns=%s",
@@ -123,7 +140,19 @@ class CoshAdapter(AgentAdapter):
             )
         except subprocess.TimeoutExpired:
             raise AgentTimeoutError(f"Agent timed out after {timeout}s") from None
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            missing_target = Path(exc.filename) if exc.filename else None
+            work_dir_path = Path(work_dir)
+            cosh_exists = (
+                Path(self._cosh_path).is_file()
+                or shutil.which(self._cosh_path) is not None
+            )
+            if missing_target == work_dir_path or (
+                cosh_exists and not work_dir_path.is_dir()
+            ):
+                raise FileNotFoundError(
+                    f"Agent working directory does not exist: {work_dir}"
+                ) from None
             raise AgentNotFoundError(f"'{self._cosh_path}' not found in PATH") from None
 
         duration = time.monotonic() - start_time
