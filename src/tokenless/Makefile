@@ -349,6 +349,7 @@ test-qwenwork: test-qwenwork-hooks test-qwenwork-install
 test-qwenwork-hooks:
 	python3 tests/run-parallel.py -- \
 		'python3 tests/test_compress_response_hook.py' \
+		'python3 tests/test_qwenwork_qwencode_shell_envelope.py' \
 		'python3 tests/test_hook_contract.py' \
 		'python3 tests/test_rewrite_hook.py' \
 		'python3 tests/test_rewrite_benchmark.py' \

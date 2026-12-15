@@ -1967,6 +1967,19 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
                     {"kind": "completed", "stdout": long_out, "stderr": "", "exitCode": 1},
                     "[exit code: 1]",
                 ),
+                (
+                    {
+                        "kind": "completed",
+                        "stdout": long_out,
+                        "stderr": "warn",
+                        "exitCode": 0,
+                        "signal": None,
+                        "interrupted": False,
+                        "telemetryExecutionId": "exec-123",
+                        "noOutputExpected": False,
+                    },
+                    "[stderr]\nwarn",
+                ),
             ):
                 with self.subTest(faithful_envelope=envelope):
                     result = _run_hook(
@@ -1982,6 +1995,8 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
             for bad_envelope in (
                 {"kind": "completed", "stdout": long_out, "stderr": "", "exitCode": False},
                 {"kind": "completed", "stdout": long_out, "stderr": "", "interrupted": True},
+                {"kind": "completed", "stdout": long_out, "stderr": "", "exitCode": 0, "signal": "SIGTERM"},
+                {"kind": "completed", "stdout": long_out, "stderr": "", "exitCode": 0, "noOutputExpected": True},
                 {"stdout": long_out, "stderr": "", "isImage": True},
                 {"stdout": None, "stderr": "", "exitCode": 0},
                 {"stdout": long_out, "stderr": "", "exitCode": 0, "extra": "metadata"},

@@ -42,16 +42,23 @@ _QWENWORK_WORKSPACE_SHELLS = frozenset(
     }
 )
 _EXIT_CODE_KEYS = ("exit_code", "exitCode", "returncode", "return_code")
+# Safe keys observed on QwenWork Bash PostToolUse envelopes (including qwencode
+# host metadata: signal, telemetryExecutionId, and noOutputExpected). Non-null
+# signal termination or non-false/non-null noOutputExpected are rejected in
+# _replaceable_shell_slot() so replacement never drops execution facts.
 _SHELL_ENVELOPE_KEYS = frozenset(
     {
         *_EXIT_CODE_KEYS,
         "kind",
         "stdout",
         "stderr",
+        "signal",
         "interrupted",
         "duration_ms",
         "durationMs",
+        "telemetryExecutionId",
         "isImage",
+        "noOutputExpected",
         "error",
         "isError",
     }
@@ -300,13 +307,27 @@ def _valid_exit_code(value: object) -> int | None:
 
 def _replaceable_shell_slot(envelope: dict, status: str) -> tuple[str, str] | None:
     """Return the replaceable shell text slot when replacement keeps execution facts."""
-    if status not in ("success", "error") or not envelope.keys() <= _SHELL_ENVELOPE_KEYS:
+    if status not in ("success", "error"):
+        return None
+    if not envelope.keys() <= _SHELL_ENVELOPE_KEYS:
+        unknown_keys = sorted(envelope.keys() - _SHELL_ENVELOPE_KEYS)
+        warn(
+            "qwenwork PostToolUse: skipping replacement for unknown shell "
+            f"envelope keys: {', '.join(unknown_keys)}"
+        )
         return None
     if envelope.get("kind") not in (None, "completed", "shell"):
+        return None
+    if envelope.get("signal") is not None:
         return None
     if envelope.get("interrupted", False) is not False:
         return None
     if envelope.get("isImage", False) is not False:
+        return None
+    if envelope.get("noOutputExpected") not in (None, False):
+        return None
+    telemetry_id = envelope.get("telemetryExecutionId")
+    if telemetry_id is not None and not isinstance(telemetry_id, str):
         return None
     if envelope.get("error") is not None or envelope.get("isError", False) is not False:
         return None
