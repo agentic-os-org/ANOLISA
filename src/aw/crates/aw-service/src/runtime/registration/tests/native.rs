@@ -173,6 +173,28 @@ impl Native {
 }
 
 #[test]
+fn final_native_reply_releases_event_before_policy_update() -> Result<()> {
+    let f = Native::new();
+    f.associate();
+    f.lifecycle(LifecyclePhase::Ready);
+    f.lifecycle(LifecyclePhase::RequestStart);
+    let event = f.open(true, "automatic")?;
+    assert_eq!(f.invoke(&event)?["status"], "ok");
+    assert_eq!(f.operation(Operation::Status)?["events"], 0);
+    let audit = f
+        .fixture
+        .runtime
+        .audit
+        .read(event["event_id"].as_str().unwrap_or_default())?;
+    assert_eq!(audit["terminal"], true);
+    let last = audit["records"].as_array().and_then(|rows| rows.last());
+    assert!(last.is_some_and(|row| row["record"]["phase"] == "closed"));
+    f.lifecycle(LifecyclePhase::RequestEnd);
+    f.update()?;
+    Ok(())
+}
+
+#[test]
 fn direct_native_events_require_process_bridge_and_active_request() {
     let f = Native::new();
     for native in [false, true] {
