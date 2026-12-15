@@ -15,7 +15,7 @@
 # limitations under the License.
 
 """Configure openclaw settings.
-   
+
 Sets:
   1. contextWindow = 256000 on all model definitions
   2. reserveTokensFloor = 40000 under agents.defaults.compaction (env: CE_RESERVE_TOKENS)
@@ -28,6 +28,7 @@ Sets:
   9. gateway.port = 18789 (if not configured)
 """
 
+import argparse
 from contextlib import suppress
 import json
 import os
@@ -36,7 +37,28 @@ import sys
 import tempfile
 from pathlib import Path
 
-OPENCLAW_CONFIG = Path.home() / ".openclaw" / "openclaw.json"
+
+def _safe_home() -> Path:
+    try:
+        return Path.home()
+    except RuntimeError:
+        home_env = os.environ.get("HOME", "").strip()
+        return Path(home_env) if home_env else Path.cwd()
+
+
+def _expand_path(path: str | Path) -> Path:
+    raw = os.fspath(path)
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError:
+        home_env = os.environ.get("HOME", "").strip()
+        if home_env and (raw == "~" or raw.startswith(("~/", "~\\"))):
+            suffix = raw[2:] if len(raw) > 1 else ""
+            return Path(home_env) / suffix if suffix else Path(home_env)
+        return Path(raw)
+
+
+OPENCLAW_CONFIG = _safe_home() / ".openclaw" / "openclaw.json"
 _DEFAULT_OPENCLAW_CONFIG = OPENCLAW_CONFIG
 
 _ALLOWED_IMAGE_MIMES = ["image/jpeg", "image/png", "image/gif", "image/webp"]
@@ -51,14 +73,19 @@ def _configure_stdio() -> None:
                 stream.reconfigure(errors="replace")
 
 
-def resolve_config_path() -> Path:
-    """Resolve openclaw.json path, honouring monkeypatched OPENCLAW_CONFIG and env var."""
+def resolve_config_path(config_path: str | Path | None = None) -> Path:
+    """Resolve openclaw.json path: explicit arg > monkeypatched global > env > default."""
+    if config_path:
+        return _expand_path(config_path)
     if OPENCLAW_CONFIG != _DEFAULT_OPENCLAW_CONFIG:
-        return Path(OPENCLAW_CONFIG)
+        return _expand_path(OPENCLAW_CONFIG)
     env_path = os.environ.get("OPENCLAW_CONFIG", "").strip()
     if env_path:
-        return Path(env_path).expanduser()
-    return Path(OPENCLAW_CONFIG)
+        return _expand_path(env_path)
+    return _safe_home() / ".openclaw" / "openclaw.json"
+
+
+resolve_openclaw_config_path = resolve_config_path
 
 
 def _ensure_dict(mapping: dict, key: str) -> dict:
@@ -107,9 +134,10 @@ def _normalize_model_input(model_entry: dict) -> bool:
     return False
 
 
-def write_config_atomically(config: dict, config_path: Path) -> None:
+def write_config_atomically(config: dict, config_path: Path | str) -> None:
     """Publish a complete config without truncating the current file first."""
-    target = config_path.resolve()
+    expanded = _expand_path(config_path)
+    target = expanded.resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o600
     fd, temporary_path = tempfile.mkstemp(
@@ -129,9 +157,28 @@ def write_config_atomically(config: dict, config_path: Path) -> None:
         raise
 
 
-def main() -> None:
+def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Configure openclaw settings for claw-eval + ce-runner",
+    )
+    parser.add_argument(
+        "--config",
+        "-c",
+        default=None,
+        help="Path to openclaw.json (default: $OPENCLAW_CONFIG or ~/.openclaw/openclaw.json)",
+    )
+    if argv is None:
+        if sys.argv and Path(sys.argv[0]).name == Path(__file__).name:
+            argv = sys.argv[1:]
+        else:
+            argv = []
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
     _configure_stdio()
-    config_path = resolve_config_path()
+    args = _parse_cli_args(argv)
+    config_path = resolve_config_path(args.config)
     try:
         with open(config_path, encoding="utf-8") as f:
             config = json.load(f)
@@ -234,8 +281,10 @@ def main() -> None:
     old_mimes = cc_images.get("allowedMimes", "not set")
     cc_images["allowedMimes"] = list(_ALLOWED_IMAGE_MIMES)
     changes.append(f"  gateway.http.endpoints.chatCompletions.images.allowUrl: {old_allow} -> true")
-    changes.append(f"  gateway.http.endpoints.chatCompletions.images.allowedMimes: "
-                   f"{old_mimes} -> {_ALLOWED_IMAGE_MIMES}")
+    changes.append(
+        f"  gateway.http.endpoints.chatCompletions.images.allowedMimes: "
+        f"{old_mimes} -> {_ALLOWED_IMAGE_MIMES}"
+    )
 
     # 8. Set agents.defaults.skipBootstrap = true
     old_sb = defaults.get("skipBootstrap", "not set")
@@ -273,4 +322,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])
