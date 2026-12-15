@@ -257,6 +257,40 @@ describe("handlers — validation", () => {
     expect(r.text).toContain("s2");
   });
 
+  it("renders a list larger than the argument limit of a single function call", async () => {
+    const count = 140_000;
+    const row = { snapshot: "middle", createdAt: "2024-01-01T00:00:00Z" };
+    const rows = Array(count).fill(row);
+    rows[0] = { ...row, snapshot: "first" };
+    rows[count - 1] = { ...row, snapshot: "last" };
+    mockManager.listCheckpoints.mockResolvedValue(rows);
+
+    const result = await handleListCheckpoints();
+    expect(result.isError).toBe(false);
+    expect(result.text.split("\n")).toHaveLength(count + 4);
+    expect(result.text).toContain("\nfirst  ");
+    expect(result.text).toMatch(/\nlast  [^\n]+$/);
+  });
+
+  it("keeps wide metadata intact without widening every short row to match", async () => {
+    const metadata = { note: "x".repeat(4096) };
+    const createdAt = "2024-01-01T00:00:00Z";
+    mockManager.listCheckpoints.mockResolvedValue([
+      { snapshot: "wide", createdAt, metadata },
+      { snapshot: "short", createdAt, message: "next" },
+    ]);
+
+    const result = await handleListCheckpoints();
+    expect(result.isError).toBe(false);
+    const lines = result.text.split("\n");
+    expect(lines[4]).toContain(JSON.stringify(metadata));
+    expect(lines[4]).toContain("  full");
+    expect(lines[5]).toContain("next");
+    for (const index of [2, 3, 5]) {
+      expect(lines[index].length).toBeLessThan(512);
+    }
+  });
+
   it("handleDelete requires snapshot", async () => {
     const r = await handleDelete();
     expect(r.isError).toBe(true);

@@ -236,9 +236,16 @@ export async function handleListCheckpoints(): Promise<{
         ? `summary (omitted: ${(cp.omittedFields ?? []).join(", ") || "details"})`
         : "full",
     ]);
-    const widths = header.map((h, i) =>
-      Math.max(h.length, ...rows.map((r) => r[i].length)),
-    );
+    // The CLI aggregates pages. Spreading every row into Math.max can
+    // exceed the runtime's argument limit. Bound only alignment padding:
+    // padEnd preserves longer values without expanding every other row.
+    const maxAlignmentWidth = 96;
+    const widths = header.map((h) => h.length);
+    for (const row of rows) {
+      for (let i = 0; i < row.length; i++) {
+        widths[i] = Math.max(widths[i], Math.min(row[i].length, maxAlignmentWidth));
+      }
+    }
     const fmt = (cols: string[]) =>
       cols.map((c, i) => c.padEnd(widths[i])).join("  ");
     const lines: string[] = [
@@ -246,8 +253,8 @@ export async function handleListCheckpoints(): Promise<{
       "",
       fmt(header),
       widths.map((w) => "-".repeat(w)).join("  "),
-      ...rows.map(fmt),
     ];
+    for (const row of rows) lines.push(fmt(row));
     return { text: lines.join("\n"), isError: false };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
