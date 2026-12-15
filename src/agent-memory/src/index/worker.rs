@@ -835,12 +835,15 @@ fn embed_sync(
 }
 
 fn is_under_meta(mount: &MountPointLite, path: &Path) -> bool {
-    // notify event paths may not match `mount.meta_dir` byte-for-byte
-    // (bind mounts, /var → /private/var on macOS, symlinked tmpfs).
-    // Canonicalize before comparing so .anolisa/ events don't leak into
-    // the index just because of a path-form mismatch.
+    // notify event paths may not match `mount.meta_dir` / `mount.root`
+    // byte-for-byte (bind mounts, /var → /private/var on macOS, symlinked
+    // tmpfs). Check both canonical and raw paths so `.anolisa/` and
+    // reserved `.git*` entries (including deleted paths where
+    // `canonicalize()` falls back) never leak into the search index.
     let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    canon.starts_with(&mount.meta_dir) || crate::safe_fs::is_under_git(&canon, &mount.root)
+    canon.starts_with(&mount.meta_dir)
+        || crate::ns::is_reserved_mount_entry(&canon, &mount.root)
+        || crate::ns::is_reserved_mount_entry(path, &mount.root)
 }
 
 fn relative(mount: &MountPointLite, path: &Path) -> Option<String> {
@@ -2196,6 +2199,59 @@ mod tests {
         };
         let lite = mount.clone_lite();
         assert_eq!(lite.root_fd.as_raw_fd(), mount.root_fd.as_raw_fd());
+    }
+
+    #[test]
+    fn index_excludes_reserved_git_files_while_keeping_github_user_dir() {
+        let (_tmp, mount, store) = setup();
+        let root = mount.root.clone();
+
+        for rel in [
+            ".gitignore",
+            ".gitattributes",
+            ".gitmodules",
+            ".git/config",
+            ".git/logs/HEAD",
+            ".anolisa/secret.md",
+            ".github/guide.md",
+            "notes/visible.md",
+        ] {
+            write(&root, rel, "quartzsentinel marker");
+        }
+
+        full_scan(&mount, &store, None, None).unwrap();
+
+        let mut indexed: Vec<String> = store
+            .lock()
+            .unwrap()
+            .search("quartzsentinel", 20, false)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.path)
+            .collect();
+        indexed.sort();
+        assert_eq!(indexed, vec![".github/guide.md", "notes/visible.md"]);
+
+        let mut pending_modify = HashSet::new();
+        let mut pending_remove = HashSet::new();
+        for rel in [
+            ".gitignore",
+            ".gitattributes",
+            ".gitmodules",
+            ".git/HEAD",
+            ".anolisa/audit.log",
+            ".github/guide.md",
+        ] {
+            let ev = notify::Event::new(EventKind::Create(notify::event::CreateKind::File))
+                .add_path(root.join(rel));
+            classify(&mount, ev, &mut pending_modify, &mut pending_remove);
+        }
+
+        assert_eq!(
+            pending_modify,
+            HashSet::from([root.join(".github/guide.md")])
+        );
+        assert!(pending_remove.is_empty());
     }
 }
 

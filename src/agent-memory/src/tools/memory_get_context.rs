@@ -6,6 +6,7 @@ use walkdir::WalkDir;
 use crate::audit::AuditEntry;
 use crate::error::Result;
 use crate::index::extractor::is_indexable;
+use crate::ns::is_reserved_mount_entry;
 use crate::ns::paths::relative_to_mount;
 use crate::safe_fs;
 use crate::service::MemoryService;
@@ -22,7 +23,6 @@ const TOKEN_TO_BYTES: usize = 4;
 /// walks the file tree, sorts by mtime desc, and emits markdown sections.
 pub fn memory_get_context(svc: &MemoryService, max_tokens: usize) -> Result<String> {
     let max_bytes = max_tokens.saturating_mul(TOKEN_TO_BYTES);
-    let meta_dir = svc.mount.meta_dir.clone();
 
     // Collect candidates with mtime. WalkDir gives us absolute paths;
     // we compute the mount-relative form early so we can route the actual
@@ -34,14 +34,10 @@ pub fn memory_get_context(svc: &MemoryService, max_tokens: usize) -> Result<Stri
     for entry in WalkDir::new(&svc.mount.root)
         .follow_links(false)
         .into_iter()
-        // Skip the OS-managed meta dir (.anolisa/) and the git mirror
-        // (.git/) — neither is user memory. `.git/` was previously
-        // leaked here (only the index worker excluded it), surfacing
-        // git internals like `.git/logs/HEAD` as context. Share the
-        // predicate with the worker via safe_fs::is_under_git.
-        .filter_entry(|e| {
-            !e.path().starts_with(&meta_dir) && !crate::safe_fs::is_under_git(e.path(), &root)
-        })
+        // Skip OS-managed metadata (.anolisa/) and all reserved git
+        // infrastructure (.git/, .gitignore, .gitattributes, .gitmodules, ...),
+        // keeping the exclusion rule in lockstep with ns::is_reserved_first_segment.
+        .filter_entry(|e| !is_reserved_mount_entry(e.path(), &root))
     {
         let entry = match entry {
             Ok(e) => e,

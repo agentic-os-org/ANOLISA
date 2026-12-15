@@ -37,8 +37,8 @@ pub struct GrepHit {
     pub text: String,
 }
 
-/// Regex search across files under `opts.dir`. The `.anolisa` meta dir is
-/// always excluded; non-UTF8 lines are skipped.
+/// Regex search across files under `opts.dir`. The `.anolisa` meta dir and
+/// reserved `.git*` entries are always excluded; non-UTF8 lines are skipped.
 pub fn grep(svc: &MemoryService, pattern: &str, opts: GrepOptions) -> Result<Vec<GrepHit>> {
     if pattern.is_empty() {
         let err = MemoryError::InvalidArgument("empty pattern".into());
@@ -82,13 +82,14 @@ pub fn grep(svc: &MemoryService, pattern: &str, opts: GrepOptions) -> Result<Vec
     };
 
     let max = opts.max.unwrap_or(DEFAULT_MAX_HITS);
-    let meta_dir = svc.mount.root.join(svc.mount.meta_dir_name());
+    let root = &svc.mount.root;
     let mut hits = Vec::new();
 
     'outer: for entry in WalkDir::new(&dir)
+        .follow_links(false)
         .max_depth(MAX_DEPTH)
         .into_iter()
-        .filter_entry(|e| !e.path().starts_with(&meta_dir))
+        .filter_entry(|e| !crate::ns::is_reserved_mount_entry(e.path(), root))
     {
         let entry = match entry {
             Ok(e) => e,
