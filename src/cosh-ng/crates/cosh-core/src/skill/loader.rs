@@ -81,14 +81,12 @@ pub fn parse_skill_content(
     let normalized = normalize_skill_file_content(content);
     let trimmed = normalized.trim_start();
 
-    if !trimmed.starts_with("---") {
+    // Both the opening and closing `---` markers must be the only content
+    // on their line, ignoring whitespace.
+    let (open_line, after_open) = trimmed.split_once('\n')?;
+    if open_line.trim_end() != "---" {
         return None;
     }
-
-    // Skip the opening `---` line and scan line-by-line for the closing
-    // `---` marker (must be the only content on its line, ignoring whitespace).
-    let after_open = &trimmed[3..];
-    let after_open = after_open.strip_prefix('\n').unwrap_or(after_open);
 
     let mut frontmatter_lines: Vec<&str> = Vec::new();
     let mut body_rest: Option<&str> = None;
@@ -346,5 +344,31 @@ mod tests {
         let path = dir.path().join("nofm.md");
         std::fs::write(&path, "Just a markdown body without frontmatter.").unwrap();
         assert!(parse_skill_file(&path, SkillLevel::User, dir.path()).is_none());
+    }
+
+    #[test]
+    fn non_exact_opening_fence_returns_none() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content) in [
+            ("thematic.md", "----\n---\nBody."),
+            ("attached.md", "---not-frontmatter\n---\nBody."),
+            ("trailing_text.md", "--- heading\nname: x\n---\nBody."),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            assert!(
+                parse_skill_file(&path, SkillLevel::User, dir.path()).is_none(),
+                "{name} unexpectedly parsed as frontmatter"
+            );
+        }
+    }
+
+    #[test]
+    fn opening_fence_with_trailing_spaces_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spaced.md");
+        std::fs::write(&path, "---   \t\nname: spaced\ndescription: ok\n---\nBody.").unwrap();
+        let skill = parse_skill_file(&path, SkillLevel::User, dir.path()).unwrap();
+        assert_eq!(skill.name, "spaced");
     }
 }
