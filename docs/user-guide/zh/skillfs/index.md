@@ -636,6 +636,10 @@ skillfs classify /path/to/skills --dry-run
 `skills/triage/SKILL.md` 这样的技能路径引用，不会把
 `docs/soft-skills/communication/README.md` 这样的普通项目文件计为技能调用。
 
+对于 copilot-shell 聊天日志，`skill_usage_from_chat_logs.py` 按技能调用次数从高到低排列，
+次数相同时按名称升序排列，再截取 `--top N`（默认 50）项。
+`--all-tools` 增加的工具列表也单独按此规则展示。
+
 ## Views 与 Discovery
 
 source 目录下的 `skillfs-views.toml` 控制可见性：

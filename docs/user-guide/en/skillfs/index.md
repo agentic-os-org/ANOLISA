@@ -720,6 +720,10 @@ skill's `skill_usage_from_session_logs.py` report on OpenClaw logs. It counts
 references such as `skills/triage/SKILL.md`, not ordinary project files such
 as `docs/soft-skills/communication/README.md`.
 
+For copilot-shell chat logs, `skill_usage_from_chat_logs.py` ranks skills by
+decreasing call count, then by ascending name before applying `--top N`
+(default: 50). The optional `--all-tools` list uses the same rule separately.
+
 ## Views and Discovery
 
 `skillfs-views.toml` in the source directory controls visibility:
