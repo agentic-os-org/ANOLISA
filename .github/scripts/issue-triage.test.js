@@ -391,6 +391,153 @@ test('records notification state on the trusted triage comment', async () => {
   assert.match(calls[0].body, /anolisa-ai-triage-notified:anolisa-2262-v1/);
 });
 
+test('retries a transient GitHub write failure when recording notification state', async () => {
+  let attempts = 0;
+  const sleeps = [];
+  const github = {
+    rest: {
+      issues: {
+        getComment: async () => ({
+          data: {
+            user: { login: 'github-actions[bot]' },
+            body: '<!-- anolisa-ai-triage:anolisa-2262-v1 -->\nSummary',
+          },
+        }),
+        updateComment: async () => {
+          attempts += 1;
+          if (attempts < 3) {
+            const error = new Error('fetch failed');
+            error.status = 500;
+            throw error;
+          }
+        },
+      },
+    },
+  };
+  const updated = await triage.recordNotification({
+    github,
+    context: { repo: { owner: 'alibaba', repo: 'anolisa' } },
+    commentId: 42,
+    decisionId: 'anolisa-2262-v1',
+    retry: { sleep: async (ms) => sleeps.push(ms) },
+  });
+  assert.equal(updated, true);
+  assert.equal(attempts, 3);
+  assert.deepEqual(sleeps, [800, 1600]);
+});
+
+test('retries a transient GitHub read failure when recording notification state', async () => {
+  let reads = 0;
+  let updates = 0;
+  const sleeps = [];
+  const github = {
+    rest: {
+      issues: {
+        getComment: async () => {
+          reads += 1;
+          if (reads === 1) {
+            const error = new Error('socket hang up');
+            error.code = 'ECONNRESET';
+            throw error;
+          }
+          return {
+            data: {
+              user: { login: 'github-actions[bot]' },
+              body: '<!-- anolisa-ai-triage:anolisa-2262-v1 -->\nSummary',
+            },
+          };
+        },
+        updateComment: async () => {
+          updates += 1;
+        },
+      },
+    },
+  };
+  const updated = await triage.recordNotification({
+    github,
+    context: { repo: { owner: 'alibaba', repo: 'anolisa' } },
+    commentId: 42,
+    decisionId: 'anolisa-2262-v1',
+    retry: { sleep: async (ms) => sleeps.push(ms) },
+  });
+  assert.equal(updated, true);
+  assert.equal(reads, 2);
+  assert.equal(updates, 1);
+  assert.deepEqual(sleeps, [800]);
+});
+
+test('stops retrying a persistent transient GitHub failure when recording notification state', async () => {
+  let attempts = 0;
+  const sleeps = [];
+  const github = {
+    rest: {
+      issues: {
+        getComment: async () => ({
+          data: {
+            user: { login: 'github-actions[bot]' },
+            body: '<!-- anolisa-ai-triage:anolisa-2262-v1 -->\nSummary',
+          },
+        }),
+        updateComment: async () => {
+          attempts += 1;
+          const error = new Error('service unavailable');
+          error.status = 503;
+          throw error;
+        },
+      },
+    },
+  };
+  await assert.rejects(
+    () =>
+      triage.recordNotification({
+        github,
+        context: { repo: { owner: 'alibaba', repo: 'anolisa' } },
+        commentId: 42,
+        decisionId: 'anolisa-2262-v1',
+        retry: { sleep: async (ms) => sleeps.push(ms) },
+      }),
+    /service unavailable/
+  );
+  assert.equal(attempts, 3);
+  assert.deepEqual(sleeps, [800, 1600]);
+});
+
+test('does not retry a non-transient GitHub failure when recording notification state', async () => {
+  let attempts = 0;
+  const sleeps = [];
+  const github = {
+    rest: {
+      issues: {
+        getComment: async () => ({
+          data: {
+            user: { login: 'github-actions[bot]' },
+            body: '<!-- anolisa-ai-triage:anolisa-2262-v1 -->\nSummary',
+          },
+        }),
+        updateComment: async () => {
+          attempts += 1;
+          const error = new Error('Not Found');
+          error.status = 404;
+          throw error;
+        },
+      },
+    },
+  };
+  await assert.rejects(
+    () =>
+      triage.recordNotification({
+        github,
+        context: { repo: { owner: 'alibaba', repo: 'anolisa' } },
+        commentId: 42,
+        decisionId: 'anolisa-2262-v1',
+        retry: { sleep: async (ms) => sleeps.push(ms) },
+      }),
+    /Not Found/
+  );
+  assert.equal(attempts, 1);
+  assert.deepEqual(sleeps, []);
+});
+
 test('refuses to record notification state on an untrusted comment', async () => {
   const github = {
     rest: {

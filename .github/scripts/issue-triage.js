@@ -3,6 +3,20 @@
 const DECISION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const TRUSTED_BOT_LOGIN = 'github-actions[bot]';
 const DECISION_SOURCES = new Set(['classifier', 'structured-form']);
+const NOTIFICATION_ATTEMPTS = 3;
+const NOTIFICATION_RETRY_DELAY_MS = 800;
+const TRANSIENT_GITHUB_STATUSES = new Set([500, 502, 503, 504]);
+const TRANSIENT_NETWORK_CODES = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+]);
 
 function unique(values) {
   return [...new Set((values || []).filter(Boolean))];
@@ -190,11 +204,56 @@ async function writeSummary(core, rows) {
     .write();
 }
 
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientGitHubError(error) {
+  const status = Number(error?.status);
+  if (Number.isInteger(status) && status > 0) {
+    return TRANSIENT_GITHUB_STATUSES.has(status);
+  }
+  const code = String(error?.code || '').toUpperCase();
+  if (TRANSIENT_NETWORK_CODES.has(code)) return true;
+  const message = String(error?.message || '').toLowerCase();
+  return (
+    message.includes('fetch failed') ||
+    message.includes('timed out') ||
+    message.includes('timeout') ||
+    message.includes('socket hang up') ||
+    message.includes('bad gateway') ||
+    message.includes('service unavailable') ||
+    message.includes('gateway timeout')
+  );
+}
+
+async function withTransientRetry(
+  operation,
+  {
+    attempts = NOTIFICATION_ATTEMPTS,
+    delayMs = NOTIFICATION_RETRY_DELAY_MS,
+    sleep = defaultSleep,
+  } = {}
+) {
+  if (!Number.isInteger(attempts) || attempts < 1) {
+    throw new Error('retry attempts must be a positive integer');
+  }
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (attempt >= attempts || !isTransientGitHubError(error)) throw error;
+      await sleep(delayMs * attempt);
+    }
+  }
+}
+
 async function recordNotification({
   github,
   context,
   commentId,
   decisionId,
+  retry = {},
 }) {
   const numericCommentId = Number(commentId);
   if (!Number.isInteger(numericCommentId) || numericCommentId <= 0) {
@@ -207,22 +266,30 @@ async function recordNotification({
   const triageMarker = `<!-- anolisa-ai-triage:${decisionId} -->`;
   const notificationMarker =
     `<!-- anolisa-ai-triage-notified:${decisionId} -->`;
-  const response = await github.rest.issues.getComment({
-    owner,
-    repo,
-    comment_id: numericCommentId,
-  });
+  const response = await withTransientRetry(
+    () =>
+      github.rest.issues.getComment({
+        owner,
+        repo,
+        comment_id: numericCommentId,
+      }),
+    retry
+  );
   const comment = response.data;
   if (!hasTrustedFirstLineMarker(comment, triageMarker)) {
     throw new Error('triage comment is not a trusted decision record');
   }
   if ((comment.body || '').includes(notificationMarker)) return false;
-  await github.rest.issues.updateComment({
-    owner,
-    repo,
-    comment_id: numericCommentId,
-    body: `${comment.body}\n${notificationMarker}`,
-  });
+  await withTransientRetry(
+    () =>
+      github.rest.issues.updateComment({
+        owner,
+        repo,
+        comment_id: numericCommentId,
+        body: `${comment.body}\n${notificationMarker}`,
+      }),
+    retry
+  );
   return true;
 }
 
@@ -407,6 +474,7 @@ module.exports = {
   parseDecision,
   parsePolicy,
   recordNotification,
+  isTransientGitHubError,
   sanitizePublicText,
   run,
   selectComponent,
