@@ -132,6 +132,36 @@ checker.check_equal(errors, source, target)
 assert len(errors) == 1 and target in errors[0], errors
 PYEOF
 
+# One unreadable contract must not hide the drift of every later contract, and
+# the Python < 3.11 fallback parser must accept the same TOML the parser does.
+TEST_ROOT="$WORK_DIR/contracts" python3 - <<'PYEOF'
+import importlib.util
+import os
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("component_versions", "scripts/check-component-versions.py")
+checker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(checker)
+root = Path(os.environ["TEST_ROOT"])
+root.mkdir()
+checker.ROOT = root
+(root / "source.toml").write_text('version = "1.0.0"\n')
+(root / "drifted.toml").write_text('version = "2.0.0"\n')
+checker.TOML_CONTRACTS = (("source.toml", "missing.toml"), ("source.toml", "drifted.toml"))
+checker.VERSION_TEMPLATES = ()
+errors = []
+checker.check_contracts(errors)
+assert len(errors) == 2, errors
+assert any("missing.toml" in error for error in errors), errors
+assert any("drifted.toml" in error for error in errors), errors
+
+checker.tomllib = None
+(root / "quoted.toml").write_text("version = '1.2.3'  # pinned by hand\n")
+assert checker.read_toml_version("quoted.toml") == "1.2.3"
+(root / "commented.toml").write_text('version = "1.2.3"   # pinned by hand\n')
+assert checker.read_toml_version("commented.toml") == "1.2.3"
+PYEOF
+
 # The tree must be back in its pre-test state and synchronized.
 if ! cmp -s "$CATALOG" "$SNAPSHOT"; then
     echo "ERROR: catalog differs from its pre-test state" >&2

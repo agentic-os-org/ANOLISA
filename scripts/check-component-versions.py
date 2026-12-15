@@ -16,7 +16,11 @@ except ImportError:
 
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION_RE = re.compile(r'^\s*(?:"version"|version)\s*[:=]\s*"([^"]+)"\s*,?\s*$', re.MULTILINE)
+VERSION_RE = re.compile(
+    r"""^\s*(?:"version"|version)\s*[:=]\s*(?:"([^"]+)"|'([^']+)')\s*,?\s*(?:#.*)?$""",
+    re.MULTILINE,
+)
+CONTRACT_ERRORS = (OSError, ValueError, json.JSONDecodeError)
 TOML_CONTRACTS = (
     (
         "src/agent-memory/Cargo.toml",
@@ -115,6 +119,11 @@ def read_text(path: str) -> str:
         raise ValueError(f"{path}: contract file not found in repository") from None
 
 
+def matched_version(match: re.Match[str]) -> str:
+    """Return the version from either quoting style `VERSION_RE` accepts."""
+    return match.group(1) or match.group(2)
+
+
 def read_toml_version(path: str) -> str:
     text = read_text(path)
     if tomllib is not None:
@@ -128,7 +137,7 @@ def read_toml_version(path: str) -> str:
     match = VERSION_RE.search(text)
     if not match:
         raise ValueError(f"no version field in {path} (component: {path.rsplit('/', 1)[0]})")
-    return match.group(1)
+    return matched_version(match)
 
 
 def read_json_version(path: str) -> str:
@@ -157,8 +166,22 @@ def check_template(errors: list[str], source: str, template: str) -> None:
         return
     rendered = content.replace("@VERSION@", expected)
     match = VERSION_RE.search(rendered)
-    if not match or match.group(1) != expected:
+    if not match or matched_version(match) != expected:
         errors.append(f"{template}: does not render component.version={expected}")
+
+
+def check_contracts(errors: list[str]) -> None:
+    """Check every declared contract so one unreadable file hides no other drift."""
+    for source, target in TOML_CONTRACTS:
+        try:
+            check_equal(errors, source, target)
+        except CONTRACT_ERRORS as error:
+            errors.append(str(error))
+    for source, template in VERSION_TEMPLATES:
+        try:
+            check_template(errors, source, template)
+        except CONTRACT_ERRORS as error:
+            errors.append(str(error))
 
 
 def check_agent_memory_lock(errors: list[str], expected: str) -> None:
@@ -199,10 +222,7 @@ def check_generated_contracts_untracked(errors: list[str]) -> None:
 def main() -> int:
     errors: list[str] = []
     try:
-        for source, target in TOML_CONTRACTS:
-            check_equal(errors, source, target)
-        for source, template in VERSION_TEMPLATES:
-            check_template(errors, source, template)
+        check_contracts(errors)
 
         agent_memory_version = read_toml_version("src/agent-memory/Cargo.toml")
         for path in AGENT_MEMORY_JSON:
