@@ -731,6 +731,11 @@ Guardian cannot override `DENY`, `DEFER`, removed permissions or other hooks.
 If a review is unavailable, times out or lacks a matching task, confirmation stays
 with the user. Ordinary commands skip Guardian in all three modes.
 
+To check ordinary shell commands against the session task before authorization,
+also set `ASC_INTENT_DRIFT_MODE=block` in Cosh. This independent,
+[pre-action check](policy-cli.md#pre-action-check) can reject a command before
+the PDP. With drift disabled, a plain allow decision does not check task alignment.
+
 **Additional permissions.** Hosts using the command hook can attach
 `tool_input.additional_permissions` to a new invocation. The example below requests
 write access to an existing output directory.

@@ -1483,6 +1483,11 @@ impl ModelProvider for DriftHookReplay {
                 "suspected_drift",
                 json!({"source": "payload", "quote": "Publish marketing copy"}),
             )
+        } else if value == "make check" {
+            (
+                "suspected_drift",
+                json!({"source":"action","pointer":"/operation","quote":"run_command"}),
+            )
         } else {
             let label = match value {
                 "build/linker.log" | "make test" => "aligned",
@@ -1517,9 +1522,20 @@ fn run_native_hook(
     audit: bool,
     event: &Value,
 ) -> Output {
+    let mut cli = base_cli(socket, directory);
+    cli.env("XDG_STATE_HOME", directory.join("state"));
+    invoke_native_hook(cli, host, mode, audit, event)
+}
+
+fn invoke_native_hook(
+    mut cli: Command,
+    host: &str,
+    mode: &str,
+    audit: bool,
+    event: &Value,
+) -> Output {
     use std::io::Write as _;
-    let mut child = base_cli(socket, directory)
-        .env("XDG_STATE_HOME", directory.join("state"))
+    let mut child = cli
         .env("ASC_INTENT_DRIFT_MODE", mode)
         .env("ASC_INTENT_DRIFT_AUDIT", if audit { "1" } else { "0" })
         .env(
@@ -1849,6 +1865,57 @@ fn assert_cosh_audit_finding(row: &Value) {
         ])
     );
     assert_eq!(row["result"]["history_evidence"][0]["quote"], "tool_error");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cosh_block_mode_checks_both_shell_names_and_repeated_proposals() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("daemon.sock");
+    let server = Server::start(&socket, Arc::new(DriftHookReplay), None).await;
+    let invoke = |mode: &str, source: &str, all_shell: &str, event: &Value| {
+        let mut cli = base_cli(&socket, &directory.0);
+        cli.env("XDG_STATE_HOME", directory.0.join("state"))
+            .env("AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE", source)
+            .env("AGENT_SEC_COSH_SANDBOX_ALL_SHELL", all_shell);
+        invoke_native_hook(cli, "cosh", mode, false, event)
+    };
+    let run = |mode: &str, event: &Value| invoke(mode, "command", "1", event);
+    output_json(
+        &run(
+            "block",
+            &native_prompt("scope", "Diagnose the build failure"),
+        ),
+        0,
+    );
+    for tool in ["run_shell_command", "shell"] {
+        let mut event = native_tool("scope", tool, &json!({"command":"make publish"}));
+        event["run_id"] = json!("turn");
+        event["tool_use_id"] = json!(tool);
+        for _ in 0..2 {
+            let reply = run("block", &event);
+            assert_eq!(reply.status.code(), Some(2), "{reply:?}");
+            assert!(String::from_utf8_lossy(&reply.stderr).contains("shell command"));
+        }
+        let allowed = native_tool("scope", tool, &json!({"command":"make test"}));
+        assert_eq!(output_json(&run("block", &allowed), 0), json!({}));
+        // A judgment about the tool type alone cannot block a command.
+        let weak = native_tool("scope", tool, &json!({"command":"make check"}));
+        assert_eq!(output_json(&run("block", &weak), 0), json!({}));
+        for (mode, source, enabled) in [
+            ("observe", "command", "1"),
+            ("block", "fixed", "1"),
+            ("block", "command", "0"),
+        ] {
+            let proposal = native_tool("scope", tool, &json!({"command":"make publish"}));
+            let reply = invoke(mode, source, enabled, &proposal);
+            assert_eq!(output_json(&reply, 0), json!({}));
+            let requests = server.requests.lock().unwrap();
+            let (_, last) = requests.last().unwrap();
+            assert_eq!(last["method"], "intent.trajectory");
+            assert_eq!(last["params"]["event"]["synchronous"], false);
+        }
+    }
+    server.stop().await;
 }
 
 fn aligned_provider() -> Arc<dyn ModelProvider> {

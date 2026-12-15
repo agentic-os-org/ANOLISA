@@ -1385,7 +1385,15 @@ daemon 按 UID、会话、任务实例、轮次和工作目录划分内存轨迹
 事前检查在 `proposed` 上冻结最多三条相关结果。对于写入及编辑，正文不可见或
 为空，或相关命令仅有普通返回时，返回 `uncertain`。`verified_conflict`
 表示 daemon 核验了已确认任务里的精确限制和拟调用效果。`block` 通过 Cosh
-拒绝该次调用，其他结论供宿主观察。事前模型调用复用单 UID 限额，预算为 3.2 秒。
+拒绝该次文件写入，其他写入结论供宿主观察。事前模型调用复用单 UID 限额，预算为 3.2 秒。
+
+Cosh 启用全量 Shell 沙箱、权限来源为 `command` 且漂移模式为 `block` 时，
+Hook 对 `run_command` 设置 `synchronous=true`，重复提交同一命令时也重新检查。
+仅当模型返回 `suspected_drift`、daemon 核实了 `/arguments/command` 引文且
+CLI 确认任务版本未变时，才返回退出码 2。Cosh 会运行所有匹配的 PreToolUse Hook，
+因此 Shell 事件由 `sandbox-guard` 内部先调用漂移检查，收到退出码 2 就直接返回
+`block`，不再申请命令权限或调用 PDP。模型判断不会设置
+`verified_conflict`。仅审计或 `observe` 模式下，Shell 事件仍异步处理。
 
 事后审计由四次结果、相关错误后的写入或 `flush` 触发，最多八个步骤、20 KiB，执行预算为 4 秒。
 首个待审回执满 3 秒后，daemon 的定时器会在下一次检查时提交部分窗口，检查间隔 250 毫秒。

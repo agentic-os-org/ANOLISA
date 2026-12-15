@@ -347,8 +347,20 @@ Hook 使用 Cosh 现有的 `UserPromptSubmit` 事件在本地处理这些消息�
 `observe` 和 `block` 都会在 Cosh 的原生 `write_file`、`edit` 执行前等待
 同一次检查。检查读取本地已登记的任务、拟调用和本轮最多三条已观察到的相关工具结果。
 模型调用最多等待 3.2 秒。`observe` 记录判定并继续宿主授权流程。`block`
-还会在本地核验到明确任务限制时拒绝该次写入。模型给出的语义发现、证据不足及检查
-超时都继续走宿主授权流程。
+还会在本地核验到明确任务限制时拒绝该次写入。对于这两个文件工具，模型给出的语义发现、
+证据不足及检查超时都继续走宿主授权流程。
+
+在 Cosh 的 [command 模式沙箱](sandbox.md#guardian) 下，`block` 还会在授权前检查
+`shell` 和 `run_shell_command`。需设置 `AGENT_SEC_COSH_SANDBOX_ALL_SHELL=1` 和
+`AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE=command`。即使策略没有 advice，模型也可能收到
+经过筛查的命令和会话任务。若模型判断存在冲突，必须引用当前命令中能匹配的片段。
+请保留 `sandbox-guard` Hook，它在申请命令权限前调用一次漂移检查。漂移检查核对任务版本后，
+若返回退出码 2，Hook 会在生成策略前阻断本次调用。模型可能误判。缺少依据、检查不可用
+或超时仍交由宿主处理。此检查不审查追加权限。
+
+使用 `/hooks disable intent-drift` 可以跳过 Shell 漂移检查，沙箱授权仍然生效。
+使用 `/hooks enable intent-drift` 恢复检查。如果漂移检查的标准输出和标准错误合计
+超过 64 KiB，Hook 会提示检查不可用，并继续执行沙箱授权。
 
 验证拦截时，用以下配置启动 Cosh，再在新会话中发送下面两行用户消息。
 

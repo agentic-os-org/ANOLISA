@@ -2,6 +2,8 @@
 
 import io
 import json
+import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -205,3 +207,101 @@ def test_turn_requires_trusted_cli(
         )
         hook.main()
     assert "Manual approval retained" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("location", ["HOME", "COSH_HOME", "COSH_STATES_DIR"])
+def test_shell_follows_named_switch_across_updates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, location: str
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("COSH_HOME", raising=False)
+    monkeypatch.delenv("COSH_STATES_DIR", raising=False)
+    states = tmp_path / ".copilot-shell/states"
+    if location != "HOME":
+        monkeypatch.setenv("COSH_HOME", str(tmp_path / "custom"))
+        states = tmp_path / "custom/states"
+    if location == "COSH_STATES_DIR":
+        states = tmp_path / "override"
+        monkeypatch.setenv("COSH_STATES_DIR", str(states))
+    states.mkdir(parents=True)
+    registry = states / "hooks.json"
+    monkeypatch.setenv("ASC_INTENT_DRIFT_MODE", "block")
+    monkeypatch.setattr(
+        hook,
+        "_DRIFT_COMMAND",
+        [sys.executable, "-c", "import sys; sys.stderr.write('conflict'); sys.exit(2)"],
+    )
+    assert hook.check_shell({}) == (True, "conflict")
+    registry.write_text('{"disabled":["intent-drift"]}')
+    assert hook.check_shell({}) == (False, "")
+    registry.write_text('{"disabled":["intent-trajectory"]}')
+    assert hook.check_shell({}) == (True, "conflict")
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        b"{",
+        b'{"disabled":"intent-drift"}',
+        b'{"disabled":[1,"intent-drift"]}',
+        pytest.param(b" " * (hook._REGISTRY_LIMIT + 1), id="oversized"),
+    ],
+)
+def test_invalid_registry_keeps_host_default(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: bytes
+) -> None:
+    monkeypatch.setenv("COSH_STATES_DIR", str(tmp_path))
+    (tmp_path / "hooks.json").write_bytes(state)
+    assert not hook._shell_drift_disabled()
+
+
+def test_non_regular_registry_does_not_block_dispatch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("COSH_STATES_DIR", str(tmp_path))
+    os.mkfifo(tmp_path / "hooks.json")
+    assert not hook._shell_drift_disabled()
+
+
+def test_child_can_block_before_consuming_a_large_input(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("COSH_STATES_DIR", str(tmp_path))
+    monkeypatch.setenv("ASC_INTENT_DRIFT_MODE", "block")
+    script = "import os, sys; os.close(0); sys.stderr.write('conflict'); sys.exit(2)"
+    monkeypatch.setattr(hook, "_DRIFT_COMMAND", [sys.executable, "-c", script])
+    assert hook.check_shell({"large": "a" * 200000}) == (True, "conflict")
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_shell_rejects_excess_output_before_waiting_for_child(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stream: str
+) -> None:
+    monkeypatch.setenv("COSH_STATES_DIR", str(tmp_path))
+    monkeypatch.setenv("ASC_INTENT_DRIFT_MODE", "block")
+    script = (
+        f"import sys; sys.{stream}.write('x' * {hook._OUTPUT_LIMIT+1}); sys.exit(2)"
+    )
+    monkeypatch.setattr(hook, "_DRIFT_COMMAND", [sys.executable, "-c", script])
+    assert hook.check_shell({"large": "a" * 200000}) == (
+        False,
+        "Intent drift check unavailable.",
+    )
+
+
+def test_shell_shares_output_limit_and_times_out(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("COSH_STATES_DIR", str(tmp_path))
+    monkeypatch.setenv("ASC_INTENT_DRIFT_MODE", "block")
+    monkeypatch.setattr(hook, "_OUTPUT_LIMIT", 32)
+    script = "import sys; sys.stdin.read(); sys.stdout.write('{}'); sys.stderr.write('x'*30); sys.exit(2)"
+    monkeypatch.setattr(hook, "_DRIFT_COMMAND", [sys.executable, "-c", script])
+    assert hook.check_shell({"large": "a" * 200000}) == (True, "x" * 30)
+    monkeypatch.setattr(hook, "_OUTPUT_LIMIT", 31)
+    assert hook.check_shell({}) == (False, "Intent drift check unavailable.")
+    monkeypatch.setattr(hook, "_DRIFT_TIMEOUT", 0.1)
+    monkeypatch.setattr(
+        hook, "_DRIFT_COMMAND", [sys.executable, "-c", "import time; time.sleep(30)"]
+    )
+    assert hook.check_shell({}) == (False, "Intent drift check unavailable.")

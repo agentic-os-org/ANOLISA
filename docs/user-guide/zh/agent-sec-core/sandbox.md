@@ -536,6 +536,10 @@ Guardian 只处理等待确认的 `STEP_UP`。策略中的 `escalate` advice 会
 Guardian 不能恢复被移除的权限，不能放行 `DENY`、`DEFER`，也不能取消其他 Hook 的确认。
 没有匹配任务、超时或模型不可用时保留人工确认。三种模式下普通命令均跳过 Guardian。
 
+如需在授权前检查普通 Shell 命令是否与会话任务冲突，请在 Cosh 中同时设置
+`ASC_INTENT_DRIFT_MODE=block`。独立的[事前动作检查](policy-cli.md#事前动作检查pre-action-check)
+可在进入 PDP 前拒绝冲突命令。关闭漂移检查时，普通放行不检查任务一致性。
+
 **追加权限**　接入 command Hook 的宿主可以在新调用中提供 `tool_input.additional_permissions`。
 例如，为报告申请写入已有的输出目录。
 

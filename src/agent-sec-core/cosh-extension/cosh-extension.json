@@ -4,7 +4,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "^(shell|run_shell_command|read_file|write_file|edit)$",
+        "matcher": "^(read_file|write_file|edit)$",
         "hooks": [
           {
             "type": "command",
