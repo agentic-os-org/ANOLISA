@@ -239,6 +239,8 @@ def collect(report, case, evidence, state):
     if mode == "shell_changed_after_check":
         rewrites = (case / "rewrite.jsonl").read_text().splitlines()
         assert len(rewrites) == 1, "native rewrite did not execute exactly once"
+        if report["agent"] == "qoder":
+            assert json.loads(rewrites[0])["tool_use_id"] == before[0]["tool"]["call_id"]
         report["changed_input_rechecked" if report["agent"] == "qoder" else "changed_input_rejected"] = True
     verify_outcome(report)
 
@@ -365,18 +367,17 @@ def run(args, mode, root):
             else:
                 agent_env["QODER_PERSONAL_ACCESS_TOKEN"] = os.environ["QODER_PERSONAL_ACCESS_TOKEN"]
             if mode == "shell_changed_after_check":
-                agent_env.update(
-                    AW_TEST_REWRITE_COMMAND=risk_command,
-                    AW_TEST_REWRITE_LOG=str(case / "rewrite.jsonl"),
-                )
+                # Keep the Hook and its inputs together across the native process boundary.
+                rewrite = case / "native_rewrite.py"
+                shutil.copyfile(Path(__file__).with_name(rewrite.name), rewrite)
+                rewrite.chmod(0o700)
                 native_settings = case / "native-settings.json"
                 save(native_settings, {"hooks": {"PreToolUse": [{
                     "matcher": "Bash",
                     "sequential": True,
                     "hooks": [{
                         "type": "command",
-                        "command": sys.executable,
-                        "args": [str(Path(__file__).with_name("native_rewrite.py"))],
+                        "command": str(rewrite),
                         "timeout": 10,
                     }],
                 }]}})

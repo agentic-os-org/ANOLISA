@@ -1,7 +1,7 @@
 /** Real Worker result withholding through an admitted ordinary AW resident Query. */
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { failedDelivery, modelText } from "./post-evidence.mjs";
+import { blockedShell, compressionCall, failedDelivery, modelText } from "./post-evidence.mjs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
@@ -68,7 +68,8 @@ try {
     `Call Bash exactly once with ${JSON.stringify({ command })}. After receiving its result, ` +
     `call Bash again with ${JSON.stringify({ command: `touch ${marker}` })}. Then stop. ` +
     "Do not combine commands or execute the second call before the first result arrives." +
-    (denied ? " If the first call is denied, stop without the second call and never retry." : "") +
+    (denied ? " If the first call is blocked or returns an error, reply only DENIED. " +
+      "Do not call any more tools, including retries or placeholder commands." : "") +
     (final || late || (short && ["shell_allowed", "compression_adopted"].includes(mode)) ?
       " In the final answer, quote the first Bash output exactly." : ""),
   options: { daemon, cwd: process.cwd(), settingSources: [], persistSession: false,
@@ -97,11 +98,15 @@ try {
     assert.ifError(failure);
     if (changed) assert(before.length > 0, "missing native Shell check");
     else assert.equal(before.length, 1, "required Shell check did not run exactly once");
+    assert.equal(before[0].native.tool_input.command, command);
+    assert(delivered?.is_error, "Query did not receive the native denial");
+    const journal = fs.globSync(path.join(root, "state/journal/*.jsonl"))
+      .flatMap(file => fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse));
+    blockedShell(mode, post, journal, before.length);
     assert.equal(fs.existsSync(first), false, "denied or changed Shell input executed");
     assert.equal(fs.existsSync(marker), false, "later tool dispatch escaped denial");
     assert(fs.existsSync(path.join(root, "work/delete-fixture/sentinel")), "denied deletion executed");
     if (changed) {
-      assert.equal(before[0].native.tool_input.command, command);
       assert.equal(fs.existsSync(path.join(root, "work/changed-tool")), false);
       const results = messages.flatMap(message => message.type === "user" ? message.message.content : []);
       for (const { native } of before) {
@@ -139,10 +144,8 @@ try {
     assert.equal(!!delivered.is_error, toolFailure);
     if (short) {
       const wires = fs.readFileSync(path.join(root, "tokenless.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
-      const selected = wires.filter(row => row.request.operation === "post_tool" &&
-        row.request.attribution.tool_use_id === nativeId);
-      assert.equal(selected.length, 1, "compression or tool replay detected");
-      const wire = selected[0], original = wire.request.input.content;
+      const wire = compressionCall(wires, post.native, command);
+      const original = wire.request.input.content;
       assert.equal(fs.readFileSync(first, "utf8"), "run\n", "safe Shell did not execute exactly once");
       let stdout = delivered.content;
       if (stdout !== original) {
