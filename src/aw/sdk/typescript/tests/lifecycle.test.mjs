@@ -513,6 +513,14 @@ test(
       const { tool_use_id, tool_name, tool_input } = payload();
       await scope.register(tool_use_id, tool_name, tool_input);
       assert.equal((await scope.invoke(hook, payload())).code, 0);
+      await scope.register("mismatch", tool_name, {});
+      await assert.rejects(
+        scope.task.invoke(hook, { ...payload(), tool_use_id: "mismatch" }),
+        { code: "invocation_input_mismatch" },
+      );
+      await scope.finish("mismatch");
+      await scope.register("next", tool_name, tool_input);
+      assert.equal((await scope.task.invoke(hook, { ...payload(), tool_use_id: "next" })).code, 0);
       await scope.drain();
       await assert.rejects(
         scope.command("ready", {}),

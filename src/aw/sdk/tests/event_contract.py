@@ -41,7 +41,7 @@ print(json.dumps(out))
                 "startup": "external",
                 "endpoint": "auto",
                 "state_dir": str(state),
-                "limits": {"connections": 1},
+                "limits": {"connections": 1, "events": 1},
             },
             "execution": {"guarantee": "native_hook", "default_event_budget_ms": 20000},
             "audit": {"enabled": True, "payload": "metadata_only"},
@@ -110,7 +110,7 @@ print(json.dumps(out))
                 for outcome in ("cancelled", "aborted"):
                     call = f"{outcome}-{attempt}"
                     expected.extend([call, f"fresh-{call}", f"fresh-{call}"])
-            expected.extend(["scope-close", "next-task", "next-task"])
+            expected.extend(["scope-close", "mismatch", "next-task", "next-task"])
             assert (root / "event-calls").read_text().splitlines() == expected
         finally:
             service.terminate()
