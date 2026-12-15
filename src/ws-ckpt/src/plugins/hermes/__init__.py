@@ -56,9 +56,7 @@ def _warn_checkpoint_skipped(reason: str) -> None:
     )
 
 
-def _resolve_workspace_or_skip(
-    workspace: str, warning_prefix: str
-) -> str | None:
+def _resolve_workspace_or_skip(workspace: str, warning_prefix: str) -> str | None:
     """Resolve a workspace or skip this operation if lookup fails."""
     try:
         return resolve_workspace_path(workspace)
@@ -142,6 +140,7 @@ def _on_session_start(session_id: str = "", model: str = "", **_: Any) -> None:
         snapshot_id=snapshot_id,
         message="session-start",
         metadata=metadata,
+        workspace=resolved_workspace,
     )
 
     if result.success:
@@ -186,9 +185,7 @@ def _on_session_end(
         return
 
     warning_prefix = (
-        "rollback suppression lookup failed"
-        if restored
-        else "workspace lookup failed"
+        "rollback suppression lookup failed" if restored else "workspace lookup failed"
     )
     resolved_workspace = _resolve_workspace_or_skip(ws, warning_prefix)
     if resolved_workspace is None:
@@ -224,6 +221,7 @@ def _on_session_end(
         snapshot_id=snapshot_id,
         message=truncated_message,
         metadata=metadata,
+        workspace=resolved_workspace,
     )
 
     if result.success:

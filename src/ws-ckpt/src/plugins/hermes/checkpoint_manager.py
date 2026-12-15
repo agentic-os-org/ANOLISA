@@ -71,9 +71,13 @@ def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) 
     if "timeout" in lowered:
         return f"Command timed out.{ctx_str}"
     if "already exists" in lowered:
-        return f"Snapshot already exists in this workspace. Use a different ID.{ctx_str}"
+        return (
+            f"Snapshot already exists in this workspace. Use a different ID.{ctx_str}"
+        )
     if "active write" in lowered or "write operations" in lowered:
-        return f"Workspace has active write operations. Wait a moment and retry.{ctx_str}"
+        return (
+            f"Workspace has active write operations. Wait a moment and retry.{ctx_str}"
+        )
     if "insufficient" in lowered:
         return f"Insufficient disk space for snapshot. Delete old snapshots to free space.{ctx_str}"
     # daemon flattens anyhow chains via `format!("{:#}", e)`, so inner io errors leak generic substrings.
@@ -187,7 +191,7 @@ class CheckpointManager:
     # High-level operations
     # ------------------------------------------------------------------
 
-    def init_workspace(self, workspace: Optional[str] = None) -> CommandOutput:
+    def init_workspace(self, workspace: str | None = None) -> CommandOutput:
         """Initialize a workspace for ws-ckpt management.
 
         Equivalent to: ws-ckpt init --workspace <ws>
@@ -200,16 +204,20 @@ class CheckpointManager:
         snapshot_id: str,
         message: str = "",
         metadata: Optional[Dict[str, Any]] = None,
+        workspace: Optional[str] = None,
     ) -> CheckpointResult:
         """Create a checkpoint (snapshot) of the workspace.
 
         Equivalent to:
             ws-ckpt checkpoint --workspace <ws> --snapshot <id> [--message <msg>] [--metadata <json>]
         """
+        target = workspace if workspace is not None else self._config.workspace
         args = [
             "checkpoint",
-            "--workspace", self._config.workspace,
-            "--snapshot", snapshot_id,
+            "--workspace",
+            target,
+            "--snapshot",
+            snapshot_id,
         ]
 
         if message:
@@ -217,7 +225,7 @@ class CheckpointManager:
             # that result again drops the marker, so only shorten what still
             # exceeds the limit and leave room for the marker.
             if len(message) > MSG_TRUNCATE_LEN:
-                message = message[:MSG_TRUNCATE_LEN - 3] + "..."
+                message = message[: MSG_TRUNCATE_LEN - 3] + "..."
             args.extend(["--message", message])
 
         if metadata:
@@ -278,7 +286,9 @@ def resolve_workspace_path(workspace: str) -> str:
     if workspace in (".", "..") or "/" in workspace or "\\" in workspace:
         return workspace
     try:
-        output = get_manager()._run(["status", "--workspace", workspace, "--format", "json"])
+        output = get_manager()._run(
+            ["status", "--workspace", workspace, "--format", "json"]
+        )
         if output.exit_code:
             raise ValueError(output.stderr or output.stdout)
         report = json.loads(output.stdout)
