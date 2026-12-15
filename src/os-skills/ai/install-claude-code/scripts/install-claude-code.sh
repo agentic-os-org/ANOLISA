@@ -427,7 +427,7 @@ def merge():
     try:
         with open(path, "rb") as handle:
             raw_existing = handle.read()
-        document = json.loads(raw_existing.decode("utf-8"))
+        document = json.loads(raw_existing.decode("utf-8-sig"))
     except FileNotFoundError:
         document = {}
     except (OSError, ValueError) as error:
