@@ -167,16 +167,22 @@ def test_prepare_cleans_stale_workspace_after_cached_image_check(tmp_path: Path)
         assert not stale.exists()
         return CommandResult(tuple(cmd), 0, "", "")
 
+    def check_checkout(work_dir: Path) -> str:
+        assert work_dir == root / "repo"
+        assert (root / "repo").is_dir()
+        assert not stale.exists()
+        raise RuntimeError("checkout ready")
+
     with (
         patch("swe_runner.agents.openclaw.adapter.default_workspace_root", return_value=root),
         patch("swe_runner.run.workspace.docker.run_command", side_effect=run),
         patch("swe_runner.run.workspace.docker.install_repo_exclude_rules"),
-        patch("swe_runner.agents.openclaw.adapter.get_git_revision", side_effect=RuntimeError("checkout ready")),
+        patch("swe_runner.agents.openclaw.adapter.get_git_revision", side_effect=check_checkout),
         pytest.raises(RuntimeError, match="checkout ready"),
     ):
         OpenClawAdapter().prepare(make_instance(), make_settings(tmp_path))
 
-    assert (root / "repo").is_dir()
+    assert not root.exists()
     assert not stale.exists()
 
 
