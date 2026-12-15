@@ -102,6 +102,11 @@ Han/Hiragana/Katakana/Hangul Script_Extensions 表的交集。通用字段、上
 换行），两个引擎都保留常规置信度 finding。冻结的 V1 语料不含换行结尾的 URI 前缀用例，
 oracle 字节不变。
 
+短凭据的脱敏调整是相对冻结 V1 语料的预期输出差异。对于默认保留首尾各 4 个字符的凭据，
+Rust V2 会完全脱敏不超过 16 个 Unicode 字符的值，更长的值仍保留首尾。
+这一规则同时适用于 finding 证据和可选的脱敏文本。`tests/compatibility.rs` 只调整 8 条历史
+16 字符样例的 `evidence_redacted` 预期，检测结果、span、verdict 和原始语料保持不变。
+
 V1 顶层字段仍为 `ok`、`verdict`、`summary`、`findings`、`elapsed_ms` 和可选
 `redacted_text`。`summary` 将执行状态与覆盖状态分开：
 
