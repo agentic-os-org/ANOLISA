@@ -264,7 +264,7 @@ pub(crate) enum PreservationPolicy {
     /// Preserve recent runs and stop before the first incomplete run in history.
     RecentCompletedRuns(usize),
     /// Keep no complete run unconditionally; the latest *completed* run may be
-    /// summarized.
+    /// summarized. An incomplete trailing run is never cut.
     ///
     /// Used by explicit manual compaction and as the last emergency fallback
     /// before failing closed.
@@ -319,16 +319,16 @@ fn select_through_latest_completed_run(
         return Ok(None);
     }
     let mut candidates = Vec::with_capacity(runs.len());
-    let mut prefix_is_complete = true;
     for (index, run) in runs.iter().copied().enumerate() {
-        prefix_is_complete &= transcript_ends_with_complete_agent_run(messages, run);
-        if !prefix_is_complete {
-            continue;
+        let is_trailing_run = index + 1 == runs.len();
+        if is_trailing_run && !transcript_ends_with_complete_agent_run(messages, run) {
+            break;
         }
-        let cut = runs
-            .get(index + 1)
-            .map(|next| next.start)
-            .unwrap_or(messages.len());
+        let cut = if is_trailing_run {
+            messages.len()
+        } else {
+            runs[index + 1].start
+        };
         if cut > compacted_through {
             candidates.push(cut);
         }
@@ -464,6 +464,26 @@ mod tests {
         assert_eq!(
             select_latest_completed(&older_complete, u64::MAX, 0).unwrap(),
             Some(first_run_end)
+        );
+    }
+
+    #[test]
+    fn manual_selection_ignores_closed_incomplete_run_before_completed_run() {
+        let mut messages = vec![
+            Message::user("interrupted run"),
+            Message::assistant_with_tool_calls("", vec![tool_call("call-1")]),
+            Message::tool_result("call-1", "output", false),
+        ];
+        let first_run_end = messages.len();
+        messages.extend(run_with_tools("completed run", "call-2"));
+
+        assert_eq!(
+            select_latest_completed(&messages, u64::MAX, 0).unwrap(),
+            Some(first_run_end)
+        );
+        assert_eq!(
+            select_latest_completed(&messages, 0, 0).unwrap(),
+            Some(messages.len())
         );
     }
 
