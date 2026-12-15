@@ -30,6 +30,7 @@ _MAX_FRONTMATTER_LINES = 128
 _ENV_VAR_PATTERN = re.compile(r"\$(?:(\w+)|{([^}]+)})", flags=re.ASCII)
 _YAML_COMMENT_SUFFIX_RE = re.compile(r"[ \t]+#.*")
 _YAML_INLINE_COMMENT_RE = re.compile(r"[ \t]+#")
+_YAML_MAPPING_SEP_RE = re.compile(r":(?:[ \t]|$)")
 _YAML_BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-]?\d*|\d*[+-]?)(?:[ \t]+#.*)?$")
 _YAML_DOUBLE_QUOTED_ESCAPES: dict[str, str] = {
     '"': '"',
@@ -251,44 +252,83 @@ def _consume_quoted_scalar(
     return decoded, idx
 
 
+def _split_mapping_entry(text: str) -> tuple[str, str] | None:
+    """Split an unquoted YAML mapping line, preferring ``: ``/``:\\t``/EOL."""
+    match = _YAML_MAPPING_SEP_RE.search(text)
+    if match is not None:
+        return (
+            text[: match.start()].rstrip(" \t"),
+            text[match.start() + 1 :].lstrip(" \t"),
+        )
+    key, separator, value = text.partition(":")
+    if not separator:
+        return None
+    return key.rstrip(" \t"), value.lstrip(" \t")
+
+
 def _consume_nested_line(
     stripped: str,
     lines: list[str],
     next_index: int,
     nested_indent: int,
-) -> tuple[bool, int]:
-    """Skip a nested YAML line, consuming any multiline quoted or block scalar it opens."""
+) -> int:
+    """Skip a nested YAML line, consuming any valid multiline scalar it opens."""
     rest = stripped
+    content_indent = nested_indent
+    had_sequence_marker = False
     while rest.startswith("-") and (len(rest) == 1 or rest[1] in {" ", "\t"}):
-        rest = rest[1:].lstrip(" \t")
+        had_sequence_marker = True
+        after_dash = rest[1:]
+        trimmed = after_dash.lstrip(" \t")
+        content_indent += 1 + (len(after_dash) - len(trimmed))
+        rest = trimmed
     if not rest or rest.startswith("#"):
-        return True, next_index
+        return next_index
 
-    idx = next_index
     if rest.startswith(('"', "'")):
-        decoded, suffix, idx = _scan_quoted_scalar(rest, lines, idx)
+        decoded, suffix, end_idx = _scan_quoted_scalar(rest, lines, next_index)
         if decoded is None:
-            return False, idx
+            return next_index
         remainder = suffix.lstrip(" \t")
-        if remainder.startswith(":"):
+        if end_idx == next_index and remainder.startswith(":"):
             raw_value = remainder[1:].lstrip(" \t")
+            plain_indent = content_indent
         else:
             if suffix.strip() and not _YAML_COMMENT_SUFFIX_RE.fullmatch(suffix):
-                return False, idx
-            return True, idx
+                return next_index
+            return end_idx
     else:
-        _key, separator, value = rest.partition(":")
-        if not separator:
-            return True, idx
-        raw_value = value.lstrip(" \t")
+        match = _YAML_MAPPING_SEP_RE.search(rest)
+        if match is None:
+            if had_sequence_marker and _YAML_BLOCK_SCALAR_RE.fullmatch(
+                rest.rstrip(" \t")
+            ):
+                _, end_idx = _consume_block_scalar(lines, next_index, nested_indent)
+                return end_idx
+            if not rest.startswith(("{", "[", "?", "&", "!", "*")):
+                continuation_indent = (
+                    nested_indent if had_sequence_marker else nested_indent - 1
+                )
+                _, end_idx = _consume_block_scalar(
+                    lines, next_index, continuation_indent
+                )
+                return end_idx
+            return next_index
+        raw_value = rest[match.start() + 1 :].lstrip(" \t")
+        plain_indent = content_indent
 
     if raw_value.startswith(('"', "'")):
-        decoded, idx = _consume_quoted_scalar(raw_value, lines, idx)
-        return decoded is not None, idx
+        decoded, end_idx = _consume_quoted_scalar(raw_value, lines, next_index)
+        if decoded is None:
+            return next_index
+        return end_idx
     if _YAML_BLOCK_SCALAR_RE.fullmatch(raw_value.rstrip(" \t")):
-        _, idx = _consume_block_scalar(lines, idx, nested_indent)
-        return True, idx
-    return True, idx
+        _, end_idx = _consume_block_scalar(lines, next_index, plain_indent)
+        return end_idx
+    if raw_value and not raw_value.startswith(("#", "{", "[", "&", "!", "*")):
+        _, end_idx = _consume_block_scalar(lines, next_index, plain_indent)
+        return end_idx
+    return next_index
 
 
 def _parse_quoted_scalar(raw: str) -> tuple[bool, str | None]:
@@ -443,22 +483,22 @@ def _skill_frontmatter_metadata(skill_file: Path) -> tuple[str, bool] | None:
         elif indent < root_indent:
             return None
         elif indent > root_indent:
-            ok, idx = _consume_nested_line(stripped, lines, idx + 1, indent)
-            if not ok:
-                return None
+            idx = _consume_nested_line(stripped, lines, idx + 1, indent)
             continue
 
         idx += 1
-        key, separator, value = stripped.partition(":")
-        if not separator:
+        mapping_entry = _split_mapping_entry(stripped)
+        if mapping_entry is None:
             continue
-        key = key.rstrip(" \t")
-        raw_value = value.lstrip(" \t")
+        key, raw_value = mapping_entry
 
         if raw_value.startswith(('"', "'")):
-            decoded, idx = _consume_quoted_scalar(raw_value, lines, idx)
+            decoded, end_idx = _consume_quoted_scalar(raw_value, lines, idx)
             if decoded is None:
-                return None
+                if key in {"name", "description", "disable-model-invocation"}:
+                    return None
+                continue
+            idx = end_idx
             if key == "name":
                 name = decoded.strip() or None
             elif key == "description":
@@ -497,6 +537,8 @@ def _skill_frontmatter_metadata(skill_file: Path) -> tuple[str, bool] | None:
             }
         elif key == "disable-model-invocation":
             disable_model_invocation = unquoted.lower() == "true"
+        if not raw_value.startswith(("{", "[", "&", "!", "*")):
+            _, idx = _consume_block_scalar(lines, idx, root_indent)
 
     if name is None or not description_present:
         return None

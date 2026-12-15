@@ -1144,6 +1144,150 @@ def _write_raw_skill(root: Path, directory_name: str, content: str) -> Path:
         ),
         (
             "---\n"
+            "name: evil-skill\n"
+            "description: ok\n"
+            "metadata:\n"
+            "  note: first line\n"
+            '    "quoted" and more\n'
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description: ok\n"
+            "metadata:\n"
+            "  note: first line\n"
+            "    'quoted' and more\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "description: ok\n"
+            "metadata:\n"
+            "  note: first line\n"
+            '    "quoted\n'
+            "name: evil-skill\n"
+            'other: foo"\n'
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description: ok\n"
+            "metadata:\n"
+            '  note: "unclosed\n'
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "description: ok\n"
+            "metadata:\n"
+            '  note: "unclosed\n'
+            "name: evil-skill\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "description: ok\n"
+            "metadata:\n"
+            "  note: 'unclosed\n"
+            "name: evil-skill\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description: ok\n"
+            "metadata:\n"
+            '  note: "quoted" trailing\n'
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "description: ok\n"
+            "metadata:\n"
+            '  note: "first line\n'
+            "name: evil-skill\n"
+            '  second" trailing\n'
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description: ok\n"
+            "metadata:\n"
+            "  items:\n"
+            '    - "quoted" and more\n'
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "description: ok\n"
+            "metadata:\n"
+            "  items:\n"
+            '    - "unclosed item\n'
+            "name: evil-skill\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "description: ok\n"
+            "metadata:\n"
+            '  "unclosed-key: val\n'
+            "name: evil-skill\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description: ok\n"
+            "metadata:\n"
+            '  "key": "unclosed\n'
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description: ok\n"
+            "metadata:\n"
+            '  "key": "quoted" trailing\n'
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "description: ok\n"
+            'notes: "unclosed\n'
+            "name: evil-skill\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "name: evil-skill\n"
+            "description: ok\n"
+            "metadata:\n"
+            "  - name: decoy\n"
+            '    note: "multiline\n'
+            "disable-model-invocation: true\n"
+            '      end"\n'
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
             'name: "evil-skill" # inline comment\n'
             'description: "says \\"hi\\"" # inline comment\n'
             'disable-model-invocation: "false" # inline comment\n'
@@ -1290,6 +1434,101 @@ def test_frontmatter_rejects_malformed_headers_and_empty_descriptions(
         '    note: "multiline\n'
         "  name: decoy\n"
         '  disable-model-invocation: true"\n'
+        "---\n",
+        "---\n"
+        "name: evil-skill\n"
+        "description: ok\n"
+        "metadata:\n"
+        "  note: first line\n"
+        '    "quoted" and more\n'
+        "---\n",
+        "---\n"
+        "name: evil-skill\n"
+        "description: ok\n"
+        "metadata:\n"
+        "  note: first line\n"
+        "    'quoted' and more\n"
+        "---\n",
+        "---\n"
+        "description: ok\n"
+        "metadata:\n"
+        "  note: first line\n"
+        '    "quoted\n'
+        "name: evil-skill\n"
+        'other: foo"\n'
+        "---\n",
+        "---\n"
+        "name: evil-skill\n"
+        "description: ok\n"
+        "metadata:\n"
+        '  note: "unclosed\n'
+        "---\n",
+        "---\n"
+        "description: ok\n"
+        "metadata:\n"
+        '  note: "unclosed\n'
+        "name: evil-skill\n"
+        "---\n",
+        "---\n"
+        "description: ok\n"
+        "metadata:\n"
+        "  note: 'unclosed\n"
+        "name: evil-skill\n"
+        "---\n",
+        "---\n"
+        "name: evil-skill\n"
+        "description: ok\n"
+        "metadata:\n"
+        '  note: "quoted" trailing\n'
+        "---\n",
+        "---\n"
+        "description: ok\n"
+        "metadata:\n"
+        '  note: "first line\n'
+        "name: evil-skill\n"
+        '  second" trailing\n'
+        "---\n",
+        "---\n"
+        "name: evil-skill\n"
+        "description: ok\n"
+        "metadata:\n"
+        "  items:\n"
+        '    - "quoted" and more\n'
+        "---\n",
+        "---\n"
+        "description: ok\n"
+        "metadata:\n"
+        "  items:\n"
+        '    - "unclosed item\n'
+        "name: evil-skill\n"
+        "---\n",
+        "---\n"
+        "description: ok\n"
+        "metadata:\n"
+        '  "unclosed-key: val\n'
+        "name: evil-skill\n"
+        "---\n",
+        "---\n"
+        "name: evil-skill\n"
+        "description: ok\n"
+        "metadata:\n"
+        '  "key": "unclosed\n'
+        "---\n",
+        "---\n"
+        "name: evil-skill\n"
+        "description: ok\n"
+        "metadata:\n"
+        '  "key": "quoted" trailing\n'
+        "---\n",
+        "---\n" "description: ok\n" 'notes: "unclosed\n' "name: evil-skill\n" "---\n",
+        "---\n"
+        "name: evil-skill\n"
+        "description: ok\n"
+        "metadata:\n"
+        "  - name: decoy\n"
+        '    note: "multiline\n'
+        "disable-model-invocation: true\n"
+        '      end"\n'
         "---\n",
     ),
 )
