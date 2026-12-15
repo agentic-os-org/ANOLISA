@@ -182,7 +182,7 @@ def before_model(adapter: ModuleType, agent_id: str) -> None:
     # 2. Read stdin JSON
     try:
         input_data = json.load(sys.stdin)
-    except (json.JSONDecodeError, EOFError, ValueError):
+    except (json.JSONDecodeError, EOFError, ValueError, RecursionError):
         warn("failed to read BeforeModel payload. Passing through unchanged.")
         skip()
     if not isinstance(input_data, dict):

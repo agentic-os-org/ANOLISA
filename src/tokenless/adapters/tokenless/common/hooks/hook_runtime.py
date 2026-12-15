@@ -27,7 +27,7 @@ def pre_tool(
 ) -> None:
     try:
         input_data = json.load(sys.stdin)
-    except (json.JSONDecodeError, EOFError, ValueError):
+    except (json.JSONDecodeError, EOFError, ValueError, RecursionError):
         skip()
 
     if not isinstance(input_data, dict):
@@ -113,7 +113,7 @@ def pre_tool(
 def post_tool(adapter: ModuleType, agent_id: str) -> None:
     try:
         data = json.load(sys.stdin)
-    except (json.JSONDecodeError, EOFError, ValueError):
+    except (json.JSONDecodeError, EOFError, ValueError, RecursionError):
         warn("failed to read PostToolUse payload. Passing through unchanged.")
         skip()
     if not isinstance(data, dict):
@@ -181,13 +181,17 @@ def post_tool(adapter: ModuleType, agent_id: str) -> None:
 
 
 def run_hook(operation: str, adapter: ModuleType, agent_id: str) -> None:
-    if operation in ("pre_tool", "pre_tool_recovery"):
-        pre_tool(adapter, agent_id, recovery_only=operation == "pre_tool_recovery")
-    elif operation == "post_tool":
-        post_tool(adapter, agent_id)
-    elif operation == "before_model":
-        from schema_runtime import before_model
+    try:
+        if operation in ("pre_tool", "pre_tool_recovery"):
+            pre_tool(adapter, agent_id, recovery_only=operation == "pre_tool_recovery")
+        elif operation == "post_tool":
+            post_tool(adapter, agent_id)
+        elif operation == "before_model":
+            from schema_runtime import before_model
 
-        before_model(adapter, agent_id)
-    else:
-        raise ValueError(f"Unknown hook operation: {operation}")
+            before_model(adapter, agent_id)
+        else:
+            raise ValueError(f"Unknown hook operation: {operation}")
+    except RecursionError:
+        warn(f"{operation} hook hit recursion limit. Passing through unchanged.")
+        skip()
