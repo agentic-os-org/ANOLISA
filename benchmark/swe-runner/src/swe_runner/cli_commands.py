@@ -20,6 +20,7 @@ import datetime
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 from swe_runner.agents import agent_supports_run_option
 from swe_runner.common.logging_config import setup_logging
@@ -214,7 +215,7 @@ def evaluate_patches_command(
         raise CommandUsageError(f"Predictions file not found: {predictions}")
 
     resolved_predictions = predictions.resolve()
-    actual_run_id = run_id or f"eval-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    actual_run_id = run_id or f"eval-{datetime.datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex}"
     evaluate_output = command_output_dir(output, EVALUATE_OUTPUT_SUBDIR)
     setup_logging(evaluate_output, verbose=verbose, suffix=EVALUATE_OUTPUT_SUBDIR)
 
