@@ -663,6 +663,176 @@ fn test_audit_export_publishes_only_the_stable_four_files() {
     );
 }
 
+fn run_audit_export(log: &Path, destination: &Path, force: bool) -> Output {
+    let mut command = cosh_bin_with_audit_sandbox(log);
+    command
+        .args(["audit", "export", "--output"])
+        .arg(destination);
+    if force {
+        command.arg("--force");
+    }
+    command.output().unwrap()
+}
+
+fn export_created_count(log: &Path) -> usize {
+    let output = cosh_bin_with_audit_sandbox(log)
+        .args(["audit", "events", "--event", "export.created"])
+        .output()
+        .unwrap();
+    assert_audit_success(&output)["data"]["events"]
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+#[test]
+fn test_audit_export_force_replaces_intact_bundle() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    let original = assert_audit_success(&run_audit_export(&log, &destination, false));
+    let replacement = assert_audit_success(&run_audit_export(&log, &destination, true));
+
+    assert_ne!(
+        original["data"]["manifest_sha256"],
+        replacement["data"]["manifest_sha256"]
+    );
+    assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 4);
+    assert!(!std::fs::read_dir(directory.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".incident.audit-")
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_audit_export_force_records_publication_even_if_cleanup_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    let manifest = destination.join("manifest.json");
+    let state = || {
+        cosh_platform::audit::state::read_state(directory.path())
+            .unwrap()
+            .unwrap()
+    };
+    assert_audit_success(&run_audit_export(&log, &destination, false));
+    let original = std::fs::read(&manifest).unwrap();
+    assert_eq!(export_created_count(&log), 1);
+
+    // The parent allows both renames. Keep a handle to restore the old
+    // directory's permissions after it moves to the backup path.
+    let old = std::fs::File::open(&destination).unwrap();
+    old.set_permissions(std::fs::Permissions::from_mode(0o500))
+        .unwrap();
+    let output = run_audit_export(&log, &destination, true);
+    old.set_permissions(std::fs::Permissions::from_mode(0o700))
+        .unwrap();
+
+    let failure = assert_audit_failure(&output);
+    assert_eq!(failure["error"]["code"], "AuditExportError");
+    assert!(failure["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("export published"));
+    let backup_manifest = std::fs::read_dir(directory.path())
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".incident.audit-backup-")
+        })
+        .unwrap()
+        .path()
+        .join("manifest.json");
+    assert_eq!(std::fs::read(&backup_manifest).unwrap(), original);
+    let published: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(published["event_count"], 1);
+    assert_eq!(state().last_export_error.unwrap().code, "auditexporterror");
+    assert_eq!(export_created_count(&log), 2);
+
+    // The replacement is an intact bundle and can itself be replaced.
+    assert_audit_success(&run_audit_export(&log, &destination, true));
+    assert_eq!(export_created_count(&log), 3);
+    assert!(state().last_export_error.is_none());
+    assert_eq!(std::fs::read(&backup_manifest).unwrap(), original);
+}
+
+#[test]
+fn test_audit_export_force_preserves_added_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    assert_audit_success(&run_audit_export(&log, &destination, false));
+    let manifest = destination.join("manifest.json");
+    let before = std::fs::read(&manifest).unwrap();
+    let attachments = destination.join("attachments");
+    std::fs::create_dir(&attachments).unwrap();
+    let notes = attachments.join("notes.txt");
+    std::fs::write(&notes, b"incident notes").unwrap();
+
+    let result = assert_audit_failure(&run_audit_export(&log, &destination, true));
+    assert_eq!(result["error"]["code"], "AuditExportError");
+    assert_eq!(std::fs::read(&manifest).unwrap(), before);
+    assert_eq!(std::fs::read(&notes).unwrap(), b"incident notes");
+    assert_eq!(export_created_count(&log), 1);
+}
+
+#[test]
+fn test_audit_export_force_preserves_edited_bundle_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    assert_audit_success(&run_audit_export(&log, &destination, false));
+    let summary = destination.join("summary.json");
+    let edited = br#"{"notes":"manual incident notes"}"#;
+    std::fs::write(&summary, edited).unwrap();
+
+    let result = assert_audit_failure(&run_audit_export(&log, &destination, true));
+    assert_eq!(result["error"]["code"], "AuditExportError");
+    assert_eq!(std::fs::read(&summary).unwrap(), edited);
+}
+
+#[test]
+fn test_audit_export_force_preserves_edited_checksums() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    assert_audit_success(&run_audit_export(&log, &destination, false));
+    let checksums = destination.join("SHA256SUMS");
+    let edited = b"edited checksums\n";
+    std::fs::write(&checksums, edited).unwrap();
+
+    let result = assert_audit_failure(&run_audit_export(&log, &destination, true));
+    assert_eq!(result["error"]["code"], "AuditExportError");
+    assert_eq!(std::fs::read(&checksums).unwrap(), edited);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_audit_export_force_preserves_bundle_with_linked_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    assert_audit_success(&run_audit_export(&log, &destination, false));
+    let summary = destination.join("summary.json");
+    let target = directory.path().join("saved-summary.json");
+    std::fs::rename(&summary, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &summary).unwrap();
+
+    let result = assert_audit_failure(&run_audit_export(&log, &destination, true));
+    assert_eq!(result["error"]["code"], "AuditExportError");
+    assert_eq!(std::fs::read_link(&summary).unwrap(), target);
+}
+
 #[test]
 fn test_audit_log_limit_is_newest_first_for_all_sizes() {
     let dir = tempfile::tempdir().unwrap();
