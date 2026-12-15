@@ -142,7 +142,7 @@ pub struct ExportArgs {
     /// Explicit output directory.
     #[arg(long)]
     output: PathBuf,
-    /// Replace only a directory containing a valid cosh audit manifest.
+    /// Replace only an intact four-file cosh audit export.
     #[arg(long)]
     force: bool,
     /// Inclusive lower bound as duration or RFC 3339 timestamp.
