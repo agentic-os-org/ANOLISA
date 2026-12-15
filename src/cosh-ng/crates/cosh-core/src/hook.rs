@@ -67,6 +67,12 @@ pub struct HookOutput {
     #[serde(default, deserialize_with = "deserialize_present_string")]
     pub decision: Option<String>,
     pub reason: Option<String>,
+    /// Model-safe explanation for why approval was requested. Unlike `reason`
+    /// or `systemMessage`, this field is explicitly safe to return to the model
+    /// after a denial and must not contain commands, permission previews, or
+    /// secrets.
+    #[serde(alias = "approvalReason")]
+    pub approval_reason: Option<String>,
     #[serde(alias = "systemMessage")]
     pub system_message: Option<String>,
     #[serde(alias = "hookSpecificOutput")]
@@ -189,6 +195,10 @@ pub struct PreToolUseResult {
     pub decision: HookDecision,
     pub tool_input_patch: Option<Value>,
     pub notifications: Vec<HookNotification>,
+    /// Bounded, redacted explanations from hooks that requested approval for
+    /// this tool call. These are safe to return to the model if the user denies
+    /// the request; UI-only notification text is never included.
+    pub approval_reasons: Vec<String>,
     /// Hook execution failures, including explicitly configured fail-open hooks.
     pub hook_failures: Vec<HookFailure>,
 }
@@ -598,6 +608,7 @@ impl HookSystem {
                 decision: HookDecision::Passthrough,
                 tool_input_patch: None,
                 notifications: vec![],
+                approval_reasons: vec![],
                 hook_failures: vec![],
             };
         }
@@ -613,6 +624,7 @@ impl HookSystem {
                 decision: HookDecision::Passthrough,
                 tool_input_patch: None,
                 notifications: vec![],
+                approval_reasons: vec![],
                 hook_failures: vec![],
             };
         }
@@ -1252,6 +1264,9 @@ impl HookSystem {
         output.reason = output
             .reason
             .map(|value| crate::redaction::redact_text(&value));
+        output.approval_reason = output
+            .approval_reason
+            .map(|value| crate::redaction::redact_text(&value));
         output.system_message = output
             .system_message
             .map(|value| crate::redaction::redact_text(&value));
@@ -1274,6 +1289,7 @@ impl HookSystem {
         let mut decision = HookDecision::Passthrough;
         let mut tool_input_patch: Option<Value> = None;
         let mut notifications = Vec::new();
+        let mut approval_reasons = Vec::new();
         let mut hook_failures = Vec::new();
 
         for (i, execution) in outputs {
@@ -1296,6 +1312,15 @@ impl HookSystem {
             let out = execution.output;
             self.collect_notifications(&out, &name, &mut notifications);
 
+            if classify_hook_decision(out.decision.as_deref()) == HookDecisionClass::Ask {
+                if let Some(reason) = out.approval_reason.as_deref() {
+                    if let Some(reason) = model_safe_approval_reason(reason) {
+                        if !approval_reasons.contains(&reason) {
+                            approval_reasons.push(reason);
+                        }
+                    }
+                }
+            }
             decision = fold_decision(decision, out.decision.as_deref(), out.reason.clone());
 
             if let Some(ref specific) = out.hook_specific_output {
@@ -1312,6 +1337,7 @@ impl HookSystem {
             decision,
             tool_input_patch,
             notifications,
+            approval_reasons,
             hook_failures,
         }
     }
@@ -1529,6 +1555,25 @@ fn fold_decision(current: HookDecision, raw: Option<&str>, reason: Option<String
     }
 }
 
+const MAX_APPROVAL_REASON_CHARS: usize = 500;
+
+fn model_safe_approval_reason(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let redacted = crate::redaction::redact_text(trimmed);
+    let truncated = redacted.chars().count() > MAX_APPROVAL_REASON_CHARS;
+    let mut bounded = redacted
+        .chars()
+        .take(MAX_APPROVAL_REASON_CHARS)
+        .collect::<String>();
+    if truncated {
+        bounded.push('…');
+    }
+    Some(bounded)
+}
+
 /// Extract `additionalContext` from `hook_specific_output` and append-merge
 /// into the running accumulator.
 fn fold_additional_context(current: &mut Option<String>, specific: &Option<Value>) {
@@ -1733,6 +1778,20 @@ mod tests {
 
         assert!(!serialized.contains(secret), "{serialized}");
         assert!(serialized.contains("<redacted>"), "{serialized}");
+    }
+
+    #[test]
+    fn approval_reason_is_bounded_and_redacted() {
+        let reason = format!(
+            "network access token=sk-approval-secret {}",
+            "x".repeat(600)
+        );
+        let safe = model_safe_approval_reason(&reason).expect("non-empty reason");
+
+        assert!(safe.contains("network access token=<redacted>"), "{safe}");
+        assert!(!safe.contains("sk-approval-secret"), "{safe}");
+        assert!(safe.ends_with('…'));
+        assert!(safe.chars().count() <= MAX_APPROVAL_REASON_CHARS + 1);
     }
 
     #[test]

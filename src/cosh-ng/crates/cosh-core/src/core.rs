@@ -1687,6 +1687,7 @@ impl CoshCore {
                     hook_status,
                     hook_decision,
                 );
+                let approval_reasons = hook_result.approval_reasons.clone();
 
                 let (outcome, params) = match hook_result.decision {
                     HookDecision::Block(reason) | HookDecision::HookFailure(reason) => {
@@ -1993,10 +1994,17 @@ impl CoshCore {
                                 }
                                 ApprovalResult::Denied(reason) => {
                                     self.metrics.approval_deny += 1;
-                                    ToolResult::error(format!(
+                                    let mut message = format!(
                                         "Tool call denied: {}",
                                         reason.unwrap_or_else(|| "no reason given".to_string())
-                                    ))
+                                    );
+                                    if !approval_reasons.is_empty() {
+                                        message.push_str(
+                                            " The tool did not run. Approval was required: ",
+                                        );
+                                        message.push_str(&approval_reasons.join("; "));
+                                    }
+                                    ToolResult::error(message)
                                 }
                                 ApprovalResult::Interrupted => {
                                     self.metrics.approval_deny += 1;

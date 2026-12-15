@@ -74,6 +74,20 @@ Cosh 将 `COSH_HOOK_EMPTY_OUTPUT_POLICY` 设置为当次调用实际使用的 `b
 默认超时为 60 秒；需要快速完成的检查可以设置更短的 `timeout`。
 同一事件的多个 Hook 需要按顺序运行时，设置 `sequential = true`。
 
+Hook 返回 `ask` 时，可以附带可选的 `approvalReason`：
+
+```json
+{
+  "decision": "ask",
+  "approvalReason": "network access",
+  "systemMessage": "Review the full command before approving"
+}
+```
+
+`approvalReason` 是用户拒绝请求后返回给模型的工具错误中的安全说明。Core 会针对该次
+工具调用去除首尾空白、脱敏、限制长度并去重。不要在其中填写命令、权限预览或密钥；
+`reason` 和 `systemMessage` 仍只用于 UI，不会复制到面向模型的拒绝信息中。
+
 ## 添加上下文或子进程变量
 
 `hookSpecificOutput.additional_context` 会把文本加入 Agent 上下文。`env` 只注入 Hook 子进程：
