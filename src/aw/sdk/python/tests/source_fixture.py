@@ -14,6 +14,9 @@ class FakeTask:
         self.routes = {"events": {}, "hooks": []}
         self.events: list[tuple[str, dict]] = []
 
+    def _active_scope(self) -> bool:
+        return not self.fallback and not self.closed
+
     async def emit(self, event: str, payload: dict, *, string_binding: bool = False) -> dict[str, str]:
         self.events.append((event, payload))
         return await self._handler(event, payload)
@@ -36,6 +39,7 @@ def fake_source(handler, *, events=None, availability: str = "required", fallbac
     async def open_task(**_: object) -> FakeTask:
         task = FakeTask(handler, fallback=fallback)
         task.routes["hooks"] = [{"event": event} for event in source.instance.capabilities["events"]]
+        task.binding = {"instance_id": f"task-{len(tasks)}"}
         tasks.append(task)
         return task
 

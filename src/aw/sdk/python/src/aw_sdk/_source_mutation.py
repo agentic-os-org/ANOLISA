@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator as AsyncIteratorABC
 from collections.abc import Iterator as IteratorABC
+from contextlib import AbstractContextManager
 from copy import deepcopy
 import functools
 import inspect
@@ -11,9 +12,13 @@ import json
 from uuid import uuid4
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Mapping
 
+from aw_sdk._execution_context import admitted_task_id, tool_execution
 from aw_sdk._source_helpers import (
     ActiveStream,
+    aclose_lazy_result,
+    close_lazy_result,
     default_extract_input,
+    is_lazy_result,
     is_plain_json,
     isolate_call_args,
     normalize_json,
@@ -35,37 +40,6 @@ def _serialize_input_projection(value: dict[str, Any]) -> str:
         return json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":"))
     except (TypeError, ValueError) as error:
         raise AwError("source_invalid_payload") from error
-
-
-def is_lazy_result(value: Any) -> bool:
-    """Return True when value is a lazy iterator, generator or async iterator."""
-    return (
-        inspect.isgenerator(value)
-        or inspect.isasyncgen(value)
-        or isinstance(value, (IteratorABC, AsyncIteratorABC))
-    )
-
-
-def close_lazy_result(value: Any) -> None:
-    """Best-effort close of a synchronous generator or iterator."""
-    closer = getattr(value, "close", None)
-    if callable(closer):
-        try:
-            closer()
-        except BaseException:
-            pass
-
-
-async def aclose_lazy_result(value: Any) -> None:
-    """Best-effort close of a sync or async lazy result."""
-    acloser = getattr(value, "aclose", None)
-    if callable(acloser):
-        try:
-            await acloser()
-            return
-        except BaseException:
-            return
-    close_lazy_result(value)
 
 
 def json_encoded_bytes(value: Any) -> int:
@@ -262,6 +236,7 @@ async def _deliver_buffered_sync(
     session: Any,
     snapshot: dict[str, Any],
     call_id: str,
+    native_step: Callable[[], AbstractContextManager],
     observe_result: Callable[..., Any],
     extract_result: Callable[[Any], Any] | None,
     apply_result: Callable[[Any, Any], Any] | None,
@@ -271,13 +246,14 @@ async def _deliver_buffered_sync(
 ) -> IteratorABC[Any]:
     """Buffer, audit, and replay a synchronous lazy result."""
     custom_extract = extract_result is not None
-    checked_items = buffer_sync_iterator(
-        result,
-        max_stream_items=max_stream_items,
-        max_stream_bytes=max_stream_bytes,
-        snapshot_result=snapshot_result,
-        custom_extract=custom_extract,
-    )
+    with native_step():
+        checked_items = buffer_sync_iterator(
+            result,
+            max_stream_items=max_stream_items,
+            max_stream_bytes=max_stream_bytes,
+            snapshot_result=snapshot_result,
+            custom_extract=custom_extract,
+        )
     decision = await observe_result(
         checked_items,
         snapshot,
@@ -306,6 +282,7 @@ async def deliver_strict_result(
     session: Any = None,
     snapshot: dict[str, Any],
     call_id: str,
+    native_step: Callable[[], AbstractContextManager],
     observe_result: Callable[..., Any],
     extract_result: Callable[[Any], Any] | None,
     apply_result: Callable[[Any, Any], Any] | None,
@@ -319,16 +296,19 @@ async def deliver_strict_result(
     with tool_executed():
         if is_lazy_result(result):
             if inspect.isasyncgen(result) or isinstance(result, AsyncIteratorABC):
-                await aclose_lazy_result(result)
+                with native_step():
+                    await aclose_lazy_result(result)
                 raise AwError("source_stream_withhold_requires_buffering")
             if not buffer_stream:
-                close_lazy_result(result)
+                with native_step():
+                    close_lazy_result(result)
                 raise AwError("source_stream_withhold_requires_buffering")
             return await _deliver_buffered_sync(
                 result,
                 session=session,
                 snapshot=snapshot,
                 call_id=call_id,
+                native_step=native_step,
                 observe_result=observe_result,
                 extract_result=extract_result,
                 apply_result=apply_result,
@@ -363,6 +343,7 @@ async def run_tool_stream(
     *,
     snapshot: dict[str, Any],
     call_id: str,
+    native_step: Callable[[], AbstractContextManager],
     observe_result: Callable[..., Any],
     extract_result: Callable[[Any], Any] | None,
     apply_result: Callable[[list[Any], Any], Any] | None,
@@ -379,7 +360,7 @@ async def run_tool_stream(
     buffered_after = strict_after or (buffer_stream and observe_after)
     custom_extract = extract_result is not None
     items: list[Any] | None = [] if observe_after else None
-    stream = ActiveStream(fn(*call_args, **call_kwargs))
+    stream = ActiveStream(fn(*call_args, **call_kwargs), native_step)
     session._active_streams.add(stream)
 
     async def finish(buffered: list[Any], *, strict: bool) -> dict[str, Any] | None:
@@ -498,6 +479,7 @@ def build_tool_wrapper(
     custom_extract_input = extract_input is not None
     custom_extract_result = extract_result is not None
     is_sync_gen = inspect.isgeneratorfunction(fn)
+    session_id = session.session_id
 
     async def admit_call(args: tuple[Any, ...], kwargs: dict[str, Any]):
         call_args, call_kwargs = isolate_call_args(args, kwargs, snapshot_arg)
@@ -507,7 +489,7 @@ def build_tool_wrapper(
             extract_call_id(*call_args, **call_kwargs) if extract_call_id is not None else None
         )
         resolved_call, snapshot, decision = await session.before_tool(
-            tool_name, raw_input, call_id=call_id
+            tool_name, raw_input, call_id=call_id, session_id=session_id
         )
         session._require_open()
         if snapshot_tool_input(input_extractor(*call_args, **call_kwargs)) != original_snapshot:
@@ -524,7 +506,10 @@ def build_tool_wrapper(
             rebuilt_input = snapshot_tool_input(input_extractor(*call_args, **call_kwargs))
             if _serialize_input_projection(rebuilt_input) != _serialize_input_projection(snapshot):
                 raise AwError("source_input_replace_mismatch")
-        return resolved_call, snapshot, call_args, call_kwargs
+        native_step = functools.partial(
+            tool_execution, admitted_task_id(session.task), session_id, resolved_call, tool_name
+        )
+        return resolved_call, snapshot, call_args, call_kwargs, native_step
 
     async def observe_result(
         result: Any,
@@ -544,14 +529,14 @@ def build_tool_wrapper(
                 is_stream=is_stream,
             )
             return await session._after_admitted_tool(
-                tool_name, snapshot, projected, call_id=call_id, normalized=True
+                tool_name, snapshot, projected, call_id=call_id, normalized=True, session_id=session_id
             )
 
     if inspect.isasyncgenfunction(fn):
 
         @functools.wraps(fn)
         async def wrapped_stream(*args: Any, **kwargs: Any) -> AsyncIterator[Any]:
-            resolved_call, snapshot, call_args, call_kwargs = await admit_call(args, kwargs)
+            resolved_call, snapshot, call_args, call_kwargs, native_step = await admit_call(args, kwargs)
             session._require_open()
             inner = run_tool_stream(
                 session,
@@ -560,6 +545,7 @@ def build_tool_wrapper(
                 call_kwargs,
                 snapshot=snapshot,
                 call_id=resolved_call,
+                native_step=native_step,
                 observe_result=observe_result,
                 extract_result=extract_result,
                 apply_result=apply_result,
@@ -579,20 +565,22 @@ def build_tool_wrapper(
 
     @functools.wraps(fn)
     async def wrapped(*args: Any, **kwargs: Any) -> Any:
-        resolved_call, snapshot, call_args, call_kwargs = await admit_call(args, kwargs)
+        resolved_call, snapshot, call_args, call_kwargs, native_step = await admit_call(args, kwargs)
         if is_sync_gen and session._strict_after() and not buffer_stream:
             raise AwError("source_stream_withhold_requires_buffering")
 
         async def invoke() -> Any:
-            result = fn(*call_args, **call_kwargs)
-            if inspect.isawaitable(result):
-                result = await result
+            with native_step():
+                result = fn(*call_args, **call_kwargs)
+                if inspect.isawaitable(result):
+                    result = await result
             if session._strict_after():
                 return await deliver_strict_result(
                     result,
                     session=session,
                     snapshot=snapshot,
                     call_id=resolved_call,
+                    native_step=native_step,
                     observe_result=observe_result,
                     extract_result=extract_result,
                     apply_result=apply_result,
@@ -616,6 +604,7 @@ def build_tool_wrapper(
                             session=session,
                             snapshot=snapshot,
                             call_id=resolved_call,
+                            native_step=native_step,
                             observe_result=observe_result,
                             extract_result=extract_result,
                             apply_result=apply_result,

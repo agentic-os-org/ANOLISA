@@ -11,6 +11,17 @@ import type {
 } from "./index.js";
 import { AwError } from "./index.js";
 
+/** Read-only identifiers for the current tool call. */
+export interface ExecutionContext {
+  readonly taskId: string;
+  readonly sessionId: string;
+  readonly callId: string;
+  readonly toolName: string;
+}
+
+/** Return the identity during native tool execution, or undefined outside it. */
+export function currentExecutionContext(): ExecutionContext | undefined;
+
 export type SourceEvent =
   | "compact.before"
   | "session.start"

@@ -506,6 +506,14 @@ asyncio.run(main())
   返回独立副本（例如 `snapshotArg: req => new RequestData(req.text)`）；缺少回调或返回原对象报
   `source_input_snapshot_required`。可在 `toolMethods`／`tool_methods` 中逐方法设置（Python 也支持在
   `instrument` 上设置默认值）。自定义提取器须读取参数副本并覆盖所有策略检查字段，SDK 会在派发前复核投影。
+- **工具执行上下文**。要在嵌套操作中识别当前工具，Python 调用 `aw_sdk.sources` 的
+  `current_execution_context()`，Node.js 调用 `@anolisa/aw-sdk/sources` 的
+  `currentExecutionContext()`。只读的 `ExecutionContext` 在 Python 中包含
+  `task_id`、`session_id`、`call_id` 和 `tool_name`，在 Node.js 中包含
+  `taskId`、`sessionId`、`callId` 和 `toolName`。任务 ID 标识已准入的子 Scope。
+  这些字段仅用于关联操作。SDK 在被包装的原生工具调用及其管理的每次流操作期间设置上下文。
+  嵌套调用结束时恢复调用方的上下文。被拒绝的调用不会发布身份。原生回退期间、调用范围外，
+  或异步工作在所属操作结束后恢复执行时，读取函数返回 `None`（Python）或 `undefined`（Node.js）。
 - **流与结果收集**：在 TypeScript 中，如需 SDK 管理流清理或收集工具结果，使用 `wrapInputStream`、
   `wrapToolStream` 或 `{ stream: true }`。自动识别模式下异步生成器返回迭代器、工厂返回 Promise，
   `await wrapped(...args)` 可统一接收。准入 `tool.after` 时，SDK 最多收集 `maxStreamItems`／

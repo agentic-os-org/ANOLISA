@@ -7,7 +7,7 @@ import sys
 from unittest import TestCase
 
 from aw_sdk import AwError
-from aw_sdk.sources import LanguageSource, SourceDenied, SourceSession
+from aw_sdk.sources import LanguageSource, SourceDenied, SourceSession, current_execution_context
 
 
 class BrandNewPythonAgent:
@@ -55,6 +55,10 @@ async def check_tool_snapshots(session: SourceSession) -> None:
         async def read_tool(*, request):
             entered.set()
             await release.wait()
+            identity = current_execution_context()
+            assert identity.task_id == session.task.binding["instance_id"]
+            assert identity.session_id == session.session_id
+            assert identity.tool_name == "readTool" and identity.call_id
             yield command_of(request)
 
         snapshot = None
@@ -79,6 +83,7 @@ async def check_tool_snapshots(session: SourceSession) -> None:
             request.command = "revised"
         release.set()
         assert await first == "draft"
+        assert current_execution_context() is None
         assert [item async for item in stream] == []
 
 
