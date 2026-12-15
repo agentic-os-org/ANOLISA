@@ -632,9 +632,11 @@ skillfs classify /path/to/skills --dry-run
 `skillfs-views.toml`；前 N 个 skills 进入 default view，其余进入 secondary view。
 
 选择默认视图中的技能时，可使用 `skillfs-mount` 技能附带的
-`skill_usage_from_session_logs.py` 分析 OpenClaw 日志。报告会统计
-`skills/triage/SKILL.md` 这样的技能路径引用，不会把
-`docs/soft-skills/communication/README.md` 这样的普通项目文件计为技能调用。
+`skill_usage_from_session_logs.py` 分析 OpenClaw 日志。当前源码中的脚本会统计
+`cat skills/triage/SKILL.md` 等 shell 命令中的技能引用，以及通过原生 `read`
+读取 `skills/<name>/SKILL.md` 的请求。脚本优先使用 `path`，缺少该字段时使用
+`file_path`。读取 `docs/soft-skills/communication/SKILL.md` 不计入技能调用。
+报告按请求估算使用量，即使读取最终失败也会计数。v0.6.1 随附的脚本只检查 shell 命令。
 
 对于 copilot-shell 聊天日志，`skill_usage_from_chat_logs.py` 按技能调用次数从高到低排列，
 次数相同时按名称升序排列，再截取 `--top N`（默认 50）项。
