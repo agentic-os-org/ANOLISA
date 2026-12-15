@@ -61,11 +61,11 @@
 
 <a id="gov-008"></a>
 
-`(GOV-008)` **Submitting a Ready PR.** Keep unfinished work in forks. All authors, including maintainers and people responsible for automated submissions, complete the work, review it themselves and run applicable checks before submitting a Ready PR upstream. Report results and gaps that require upstream validation. Continue review revisions on the same PR.
+`(GOV-008)` **Requesting review.** All contributors and maintainers can open or reopen a Draft PR for development, feedback and early validation. Authors, including those responsible for automated submissions, complete the change, review it themselves and run applicable checks before marking it Ready for review. Report results and any checks that require upstream infrastructure.
 
 <a id="gov-009"></a>
 
-`(GOV-009)` **Handling draft PRs.** Upstream does not accept PRs opened or reopened as drafts. A PR already submitted for formal review may temporarily return to Draft for revisions. Formal review pauses and resumes on the same PR when it returns to Ready, preserving the discussion. If it remains a draft beyond the limit, maintainers or automation may explain and close it. Drafts open before activation receive individual notice and a transition period. The [lifecycle specification](https://github.com/agentic-os-org/ANOLISA/blob/main/specs/issue-claim-and-pr-lifecycle.md) defines the time limits, reminders and transition procedure.
+`(GOV-009)` **Draft collaboration.** Draft and Ready PRs share the applicable concurrency limit. Drafts stay open while work progresses. Formal review and its response target apply only while Ready. Changing state preserves the thread and activity record. Maintainers or automation may close inactive drafts after a reminder and a reasonable opportunity to respond. Authors may reopen them when work resumes. The [lifecycle specification](https://github.com/agentic-os-org/ANOLISA/blob/main/specs/issue-claim-and-pr-lifecycle.md) defines progress and timing.
 
 <a id="gov-010"></a>
 
@@ -137,7 +137,7 @@
 
 <a id="gov-022"></a>
 
-`(GOV-022)` **Limits of routine authority.** Routine management under [`GOV-012`](#gov-012) through [`GOV-017`](#gov-017) can proceed without a separate RFC for each decision. Changes to participation eligibility, approval or reconsideration authority, repository-wide merge requirements or measures that effectively stop submissions require L3. Changing a number or editing a guide cannot bypass these requirements. Routine authority does not permit mass closure of existing contributions. The specific draft transition in [`GOV-009`](#gov-009) still applies.
+`(GOV-022)` **Limits of routine authority.** Routine management under [`GOV-012`](#gov-012) through [`GOV-017`](#gov-017) can proceed without a separate RFC for each decision. Changes to participation eligibility, approval or reconsideration authority, repository-wide merge requirements or measures that effectively stop submissions require L3. Changing a number or editing a guide cannot bypass these requirements. Routine authority does not permit blanket closure of existing contributions. Apply [`GOV-009`](#gov-009) to each draft individually.
 
 <a id="gov-023"></a>
 
