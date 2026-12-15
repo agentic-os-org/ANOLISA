@@ -1410,7 +1410,7 @@ def clear_read_only_operator_pairings(args):
     if not path.exists():
         return
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return
     if not isinstance(data, dict):
@@ -1438,7 +1438,7 @@ def cached_operator_has_write_scope(args):
     if not path.exists():
         return False
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
 
@@ -1461,7 +1461,7 @@ def clear_cached_operator_device_auth(args):
     except OSError:
         return
     try:
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         backup = path.with_name(path.name + ".bak")
         # The unreadable-but-retained bytes still carry the operator tokens.
