@@ -52,8 +52,8 @@ systems, SRE, security, framework, or distro engineer), follow these steps — d
    - **Claiming & Ready PRs** ([`contribute/en/workflow.md`](../contribute/en/workflow.md),
      [`specs/issue-claim-and-pr-lifecycle.md`](issue-claim-and-pr-lifecycle.md)):
      Confirm scope on an Issue, then post a comment containing only `/claim`
-     (release with `/unclaim`). Keep drafts in your fork. Self-review and
-     test before opening a Ready PR upstream. Draft closure leaves claims
+     (release with `/unclaim`). Use drafts to collaborate. Self-review and
+     test before requesting formal review. Draft closure leaves claims
      intact. Maintainers may check in after 7 days and release inactive
      claims after 14 days.
    - **Local gates & PR submission** ([`CONTRIBUTING.md`](../CONTRIBUTING.md),

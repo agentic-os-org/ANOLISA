@@ -246,11 +246,11 @@ PR title 使用 `type(scope): description`。prelint workflow 会把标题、分
 
 ### Draft PR 与认领规则
 
-所有贡献者、维护者和机器人都只能向 ANOLISA 提交 **Ready for review** 的 PR。在个人 Fork 开发和测试，也可以向自己的 Fork 提 PR，检查差异和描述。早期方案在 Issue 或 Discussions 讨论。
+可以新建 Draft PR 进行早期协作，也可以直接以 Ready 提交完成的工作。两种状态共用适用的并发上限。长期工作建议关联跟踪 Issue、RFC 或开发 Fork。
 
-- 在可认领的 Issue 下评论 [`/claim`](.github/TRIAGE.md#claiming-community-work) 并同步进展，无法继续时用 `/unclaim` 释放。连续 7 天无进展时维护者可跟进，满 14 天后可按[生命周期规则](specs/issue-claim-and-pr-lifecycle_zh.md)释放认领。
-- 完成改动并自审，写明检查项、结果和验证缺口。评审中需要修改时继续更新原 Ready PR。
-- 新建或重开的草稿会按规则关闭。正式评审中如需较大调整，可暂时转回 Draft 暂停评审，在[累计调整期限](specs/issue-claim-and-pr-lifecycle_zh.md#限时调整)内恢复 Ready，在原 PR 继续评审。反复切换不重置额度。启用时已有的草稿另行通知并保留过渡期。关闭草稿保留分支和认领。
+- 在符合条件的 Issue 中用 [`/claim`](.github/TRIAGE.md#claiming-community-work) 认领，同步进展，无法继续时用 `/unclaim` 释放。
+- 请求正式评审前完成改动、自审和适用检查，写明结果和缺口。首次转为 Ready 时启动评审，保留已有讨论。转回 Draft 时暂停正式评审。
+- 活跃草稿可以长期保留。闲置 7 天提醒，闲置满 14 天且提醒满 7 天后才可关闭。提醒后首次收到符合条件的正式修改要求，还会留出 7 天响应时间。切换状态或重开保留进展记录。详见[如何报告进展](specs/issue-claim-and-pr-lifecycle_zh.md#草稿闲置规则)。
 
 ### 评审意见无人处理
 

@@ -1,236 +1,269 @@
 'use strict';
 
-const NOTICE = '<!-- anolisa-ready-pr:transition -->';
-const CLOSURE = '<!-- anolisa-ready-pr:closure -->';
-const HOUR = 60 * 60 * 1000;
-const GRACE_MS = 72 * HOUR;
-const REMINDER_MS = 5 * 24 * HOUR;
-const LIMIT_MS = 7 * 24 * HOUR;
-const REMINDER = '<!-- anolisa-ready-pr:reminder -->';
-const EXPIRED = '<!-- anolisa-ready-pr:expired -->';
-const GUIDANCE = [
-  'Please keep work in progress in your fork and discuss the design on the issue.',
-  'If this PR closes, finish the change, self-review and test it, then submit a Ready PR linking this thread.',
-  'Your branch and any issue claim are unchanged.',
-  '[Contribution guide](https://github.com/agentic-os-org/ANOLISA/blob/main/CONTRIBUTING.md#draft-prs-and-claiming)',
-].join(' ');
+const { createHash } = require('node:crypto');
 
-function selectedNumbers(input) {
-  const values = String(input || '').split(',').map(value => value.trim());
-  if (values.length > 25 || values.some(value => !/^[1-9]\d{0,8}$/.test(value))) {
-    throw new Error('Supply 1 to 25 comma-separated PR numbers.');
+const DAY = 24 * 60 * 60 * 1000;
+const REMINDER = 7 * DAY;
+const EXPIRY = 14 * DAY;
+const REVIEW_WINDOW = 7 * DAY;
+const MAX_UPDATES = 2;
+const POLICY = 'https://github.com/agentic-os-org/ANOLISA/blob/main/specs/issue-claim-and-pr-lifecycle.md#draft-inactivity';
+const BOT = 'github-actions[bot]';
+
+// Preserve section hints and context to distinguish identical edits in
+// different functions. A pure line-number shift should keep the same digest.
+function patchDigest(files) {
+  const hash = createHash('sha256');
+  for (const file of files) {
+    const changes = file.patch?.replace(/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/gm, '@@');
+    hash.update(JSON.stringify([
+      file.filename, file.previous_filename, file.status,
+      changes || file.sha,
+    ]));
   }
-  return [...new Set(values.map(Number))];
+  return hash.digest('hex');
 }
 
-function openDraft(pr) {
-  return pr.state === 'open' && pr.draft === true;
+function timestamp(value) {
+  const time = Date.parse(value);
+  if (!Number.isFinite(time)) throw new Error('Invalid activity timestamp');
+  return time;
 }
 
-// Only conversions after activation consume time. An initial draft or a
-// reopened draft cannot obtain a fresh revision window by changing state.
-function draftStatus(pr, events, since, now) {
-  if (pr.state !== 'OPEN' || pr.isDraft !== true) return null;
-  let elapsed = 0;
-  let start = null;
-  let latest = null;
-  for (const event of events) {
-    const at = Date.parse(event.createdAt);
-    if (!Number.isFinite(at) || at > now) throw new Error('Invalid PR timeline timestamp');
-    if (at < since) continue;
-    latest = event.__typename;
-    if (latest === 'ConvertToDraftEvent') {
-      if (start !== null) throw new Error('Missing end of draft interval');
-      start = at;
-    } else if (latest === 'ReadyForReviewEvent' || latest === 'ClosedEvent') {
-      if (start !== null) {
-        if (at < start) throw new Error('Out-of-order PR timeline');
-        elapsed += at - start;
-        start = null;
-      }
-    } else if (latest !== 'ReopenedEvent') {
-      throw new Error('Unknown PR timeline event');
+// State changes and updated_at never enter this calculation. Keep the last
+// patch across Ready and closed intervals, including a subsequent reopen.
+function activity(pr, previous, digest, comments, now, simulate = false) {
+  let baseline = previous?.baseline ?? now;
+  if (previous && previous.digest !== digest) baseline = now;
+  baseline = Math.max(baseline, timestamp(pr.created_at));
+
+  const updates = [];
+  for (const comment of comments) {
+    if (comment.user?.type !== 'User') continue;
+    const at = timestamp(comment.created_at);
+    if (comment.user.id !== pr.user.id &&
+        ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(comment.author_association) &&
+        /^\/draft-progress[ \t]+\S/.test(comment.body)) {
+      baseline = Math.max(baseline, at);
+    } else if (comment.user.id === pr.user.id && comment.body?.trim()) {
+      updates.push(at);
     }
   }
-  if (start !== null) {
-    elapsed += now - start;
-    if (elapsed >= LIMIT_MS) return 'expired';
-    if (elapsed >= REMINDER_MS) return 'remind';
-    return 'revising';
+
+  // Persist consumed credits so editing or deleting a reply cannot buy more.
+  let credits = previous?.baseline === baseline ? previous.credits : 0;
+  let lastProgress = Math.max(baseline, previous?.lastProgress ?? 0);
+  for (const at of updates.sort((a, b) => a - b)) {
+    if (credits >= MAX_UPDATES) break;
+    if (at > lastProgress) {
+      lastProgress = at;
+      credits++;
+    }
   }
-  // Ignore inconsistent snapshots while a state change is being published.
-  if (latest === 'ReadyForReviewEvent' || latest === 'ClosedEvent') return null;
-  if (latest === 'ReopenedEvent' || Date.parse(pr.createdAt) >= since) return 'initial';
-  return 'legacy';
+  const state = { head: pr.head.sha, baseline, digest, lastProgress, credits };
+  if (now - lastProgress < REMINDER) return { state, decision: 'active' };
+
+  const marker = `<!-- anolisa-draft-idle:${lastProgress} -->`;
+  const notice = botComment(comments, marker);
+  const samePeriod = lastProgress === previous?.lastProgress;
+  // No simulated timestamp can authorize a live closure. An actual bot
+  // comment always supersedes the simulation, even during a shadow run.
+  if (simulate && samePeriod && !notice && previous.shadowRemindedAt != null) {
+    state.shadowRemindedAt = previous.shadowRemindedAt;
+  }
+  const notifiedAt = notice ? timestamp(notice.created_at) : state.shadowRemindedAt;
+  if (notifiedAt == null) return { state, marker, decision: 'remind' };
+
+  if (samePeriod && previous.reviewNoticeAt === notifiedAt) {
+    state.reviewNoticeAt = notifiedAt;
+    state.changeRequestedAt = previous.changeRequestedAt;
+  }
+  if (now - lastProgress < EXPIRY || now - notifiedAt < REMINDER) {
+    return { state, decision: 'waiting' };
+  }
+
+  const closeMarker = `<!-- anolisa-draft-close:${lastProgress}:${notifiedAt} -->`;
+  const explained = Boolean(botComment(comments, closeMarker));
+  return { state, marker, decision: 'close', notice, notifiedAt, closeMarker, explained };
 }
 
-async function readStatus(github, repo, number, since, clock) {
-  const events = [];
+function botComment(comments, marker) {
+  return comments.find(comment =>
+    comment.user?.login === BOT && comment.body?.split(/\r?\n/, 1)[0] === marker
+  );
+}
+
+// Only read reviews for a draft that would otherwise close. Keep the first
+// eligible timestamp even if that review is later dismissed.
+async function firstChangeRequest(github, repo, pr, after) {
+  // Fetch only requests for changes and leave the REST budget for comments.
+  const candidates = [];
   let cursor = null;
-  let pr;
   do {
     const { repository } = await github.graphql(`
       query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
         repository(owner: $owner, name: $repo) {
           pullRequest(number: $number) {
-            state isDraft createdAt
-            timelineItems(first: 100, after: $cursor, itemTypes: [
-              CONVERT_TO_DRAFT_EVENT, READY_FOR_REVIEW_EVENT, CLOSED_EVENT, REOPENED_EVENT
-            ]) {
+            reviews(first: 100, after: $cursor, states: [CHANGES_REQUESTED]) {
+              nodes { author { __typename login } submittedAt }
               pageInfo { hasNextPage endCursor }
-              nodes {
-                __typename
-                ... on ConvertToDraftEvent { createdAt }
-                ... on ReadyForReviewEvent { createdAt }
-                ... on ClosedEvent { createdAt }
-                ... on ReopenedEvent { createdAt }
-              }
             }
           }
         }
-      }`, { ...repo, number, cursor });
-    pr = repository.pullRequest;
-    if (pr.state !== 'OPEN' || !pr.isDraft) return null;
-    const { nodes, pageInfo } = pr.timelineItems;
-    events.push(...nodes);
+      }`, { ...repo, number: pr.number, cursor });
+    const { nodes, pageInfo } = repository.pullRequest.reviews;
+    for (const { author, submittedAt } of nodes) {
+      if (author?.__typename !== 'User' || author.login === pr.user.login) continue;
+      const at = timestamp(submittedAt);
+      if (at > after) candidates.push({ login: author.login, at });
+    }
     if (!pageInfo.hasNextPage) break;
+    if (!pageInfo.endCursor || pageInfo.endCursor === cursor) throw new Error('Incomplete review history');
     cursor = pageInfo.endCursor;
-    if (!cursor) throw new Error('Incomplete PR timeline');
   } while (cursor);
-  return draftStatus(pr, events, since, clock());
-}
-
-async function processDraft({ github, repo, core, mode, operation, number, start, clock }) {
-  const { pulls, issues } = github.rest;
-  const migration = operation === 'notify' || operation === 'close';
-  const current = () => readStatus(github, repo, number, start, clock);
-  const status = await current();
-  core.info(`[${mode}] #${number} ${status || 'no open draft'}`);
-  if (!status || status === 'revising') return;
-  if (migration && status !== 'legacy') return;
-  if (!migration && status === 'legacy') return;
-  if (mode === 'shadow') return;
-
-  const thread = { ...repo, issue_number: number };
-  const comments = await github.paginate(issues.listComments, { ...thread, per_page: 100 });
-  function previous(marker) {
-    return comments.find(comment =>
-      comment.user?.login === 'github-actions[bot]' &&
-      comment.body?.split(/\r?\n/, 1)[0] === marker
-    );
-  }
-
-  if (operation === 'notify' || status === 'remind') {
-    const reminder = status === 'remind';
-    const marker = reminder ? REMINDER : NOTICE;
-    if (previous(marker) || await current() !== status) return;
-    const message = reminder
-      ? 'This PR has spent at least 5 of its 7 cumulative days in Draft during revisions. ' +
-        'Return it to Ready before the limit to continue review on this PR.'
-      : 'ANOLISA now requires new PRs to be ready for review. If your work is complete, ' +
-        'select **Ready for review** within 72 hours. After that, a maintainer may close this draft.';
-    await issues.createComment({ ...thread, body: [marker, message, GUIDANCE].join('\n\n') });
-    return;
-  }
-
-  if (migration) {
-    const notified = Date.parse(previous(NOTICE)?.created_at);
-    if (!Number.isFinite(notified) || notified < start || clock() - notified < GRACE_MS) {
-      core.info(`#${number} needs a bot notice at least 72 hours old. Skipping.`);
-      return;
-    }
-  } else {
-    const expired = status === 'expired';
-    const marker = expired ? EXPIRED : CLOSURE;
-    if (!previous(marker)) {
-      if (await current() !== status) return;
-      const message = expired
-        ? 'This PR reached the cumulative 7-day Draft revision limit.'
-        : 'Please open or reopen upstream PRs only when ready for review.';
-      await issues.createComment({ ...thread, body: [marker, message, GUIDANCE].join('\n\n') });
-    }
-  }
-
-  // A promotion or a new conversion can supersede a queued close.
-  if (await current() !== status) return;
-  await pulls.update({ ...repo, pull_number: number, state: 'closed' });
-  core.info(`Closed #${number} (${status}).`);
-}
-
-async function run({ github, context, core, mode = 'shadow', since, clock = Date.now }) {
-  if (mode !== 'apply' && mode !== 'shadow') {
-    throw new Error('PR_READY_MODE must be apply or shadow');
-  }
-  const { repo, payload } = context;
-  const { pulls } = github.rest;
-  const manual = context.eventName === 'workflow_dispatch';
-  let operation;
-  let numbers;
-  if (manual) {
-    operation = payload.inputs.operation;
-    if (!['preview', 'notify', 'close', 'scan'].includes(operation)) {
-      throw new Error('Unknown draft operation.');
-    }
-  } else if (context.eventName === 'schedule') {
-    operation = 'scan';
-  } else if (context.eventName === 'pull_request_target' &&
-             ['opened', 'reopened'].includes(payload.action) &&
-             payload.pull_request.draft === true) {
-    operation = 'event';
-    numbers = [payload.pull_request.number];
-  } else {
-    return;
-  }
-
-  // A fixed public start date protects pre-policy drafts from the scheduled
-  // sweep. A missing date never enables writes, including on manual runs.
-  const start = Date.parse(since);
-  const canonical = Number.isFinite(start) ? new Date(start).toISOString() : '';
-  const validStart = since && (since === canonical || since === canonical.replace('.000Z', 'Z'));
-  if (operation !== 'preview' && !validStart) {
-    if (mode === 'shadow' && !since) {
-      core.info('No PR_READY_SINCE configured. Preview only.');
-      if (operation === 'event') return;
-      operation = 'preview';
-    } else {
-      throw new Error('Set PR_READY_SINCE to the UTC start time (YYYY-MM-DDTHH:mm:ssZ).');
-    }
-  }
-  if (operation === 'scan' || operation === 'preview') {
-    const openPulls = await github.paginate(pulls.list, {
-      ...repo, state: 'open', per_page: 100,
+  candidates.sort((a, b) => a.at - b.at);
+  for (const review of candidates) {
+    const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+      ...repo, username: review.login,
     });
-    const drafts = openPulls.filter(openDraft);
-    core.info(`Open PRs: ${openPulls.length}. Open drafts: ${drafts.length}.`);
-    if (operation === 'preview') {
-      for (let offset = 0; offset < drafts.length; offset += 25) {
-        core.info(drafts.slice(offset, offset + 25).map(pr => pr.number).join(','));
-      }
-      return;
-    }
-    numbers = drafts.filter(pr => Date.parse(pr.updated_at) >= start).map(pr => pr.number);
-  } else if (manual) {
-    numbers = selectedNumbers(payload.inputs.numbers);
-  }
-  if (clock() < start) {
-    core.info('The configured policy start is in the future.');
-    return;
-  }
-
-  // A single locked thread or unavailable timeline must not starve later PRs.
-  const failures = [];
-  for (const number of numbers) {
-    try {
-      await processDraft({ github, repo, core, mode, operation, number, start, clock });
-    } catch (error) {
-      if (operation !== 'scan') throw error;
-      core.error(`#${number}: ${error.message}`);
-      failures.push(number);
+    if (['write', 'maintain', 'admin'].includes(data.permission)) {
+      return review.at;
     }
   }
-  if (failures.length) {
-    throw new Error(`Check draft processing for PRs: ${failures.join(', ')}`);
-  }
+  return null;
 }
 
-module.exports = { draftStatus, run };
+async function inspect({ github, repo, pr, previous, clock, simulate }) {
+  const pull = { ...repo, pull_number: pr.number };
+  let digest = previous?.digest;
+  if (!digest || previous.head !== pr.head.sha) {
+    const files = await github.paginate(github.rest.pulls.listFiles, { ...pull, per_page: 100 });
+    if (!files.length || files.length >= 3000) throw new Error('Incomplete PR file list');
+    digest = patchDigest(files);
+  }
+  const now = clock();
+  if (!previous || previous.digest !== digest || now - previous.baseline < REMINDER) {
+    return activity(pr, previous, digest, [], now, simulate);
+  }
+
+  const thread = { ...repo, issue_number: pr.number, per_page: 100 };
+  const comments = await github.paginate(github.rest.issues.listComments, thread);
+  if (pr.review_comments !== 0) {
+    const inline = await github.paginate(github.rest.pulls.listReviewComments, {
+      ...pull, per_page: 100, since: new Date(previous.baseline).toISOString(),
+    });
+    comments.push(...inline);
+  }
+
+  const result = activity(pr, previous, digest, comments, now, simulate);
+  if (result.decision !== 'close') return result;
+
+  const { state, notifiedAt } = result;
+  const requested = state.changeRequestedAt ?? await firstChangeRequest(github, repo, pr, notifiedAt);
+  if (requested != null) {
+    state.reviewNoticeAt = notifiedAt;
+    state.changeRequestedAt = requested;
+    if (now - requested < REVIEW_WINDOW) return { state, decision: 'review-window' };
+  }
+  return result;
+}
+
+function progressGuidance(state) {
+  const remaining = MAX_UPDATES - state.credits;
+  const count = remaining === 1 ? '1 more progress comment' : '2 more progress comments';
+  const options = remaining === 0
+    ? 'Both author updates have been used for this period.'
+    : `You can restart the clock with ${count} this period.`;
+  return options + ' Push a changed patch or ask another maintainer to confirm design or test progress ' +
+    'with `/draft-progress <reason or link>` to start a new period.';
+}
+
+function reminderBody({ state, marker }) {
+  return [
+    marker,
+    'This draft has been idle for at least 7 days.',
+    progressGuidance(state),
+    'It may close after 14 idle days and at least 7 days from this reminder. ' +
+      'The first request for changes from another maintainer after this reminder also gives you 7 days to respond.',
+    `[Draft policy](${POLICY})`,
+  ].join('\n\n');
+}
+
+function closureBody({ state, notice, closeMarker }) {
+  return [
+    closeMarker,
+    `This draft is due to close after 14 idle days and at least 7 days since the [reminder](${notice.html_url}).`,
+    `Last progress recorded at ${new Date(state.lastProgress).toISOString()}.`,
+    'You can reopen this PR when work resumes. Reopening alone keeps the existing deadlines.',
+    progressGuidance(state),
+    `If we missed progress, request a component maintainer's review in this thread. [Draft policy](${POLICY})`,
+  ].join('\n\n');
+}
+
+async function checkDraft({ github, core, repo, pr, previous, clock, budget, simulate }) {
+  const options = { github, repo, pr, previous, clock, simulate };
+  const result = await inspect(options);
+  const { decision, state } = result;
+  core.info(`#${pr.number} ${decision}, last progress ${new Date(state.lastProgress).toISOString()}`);
+  if (simulate) {
+    if (decision === 'remind') state.shadowRemindedAt = clock();
+    if (decision === 'close') budget.wouldClose++;
+    return state;
+  }
+  const explain = decision === 'close' && !result.explained;
+  if (!['remind', 'close'].includes(decision) || budget.remaining < (explain ? 2 : 1)) return state;
+
+  const pull = { ...repo, pull_number: pr.number };
+  const thread = { ...repo, issue_number: pr.number };
+  const readLive = async () => {
+    const fresh = await inspect({ ...options, previous: state });
+    if (fresh.decision !== decision || fresh.marker !== result.marker ||
+        fresh.closeMarker !== result.closeMarker) return false;
+    const { data } = await github.rest.pulls.get(pull);
+    return data.state === 'open' && data.draft === true && data.head.sha === state.head;
+  };
+  if (!await readLive()) return state;
+  if (decision === 'remind' || explain) {
+    budget.remaining--;
+    await github.rest.issues.createComment({
+      ...thread, body: explain ? closureBody(result) : reminderBody(result),
+    });
+    // Post the reason first so a failed comment cannot leave a silent closure.
+    if (!explain || !await readLive()) return state;
+  }
+  budget.remaining--;
+  await github.rest.pulls.update({ ...pull, state: 'closed' });
+  core.info(`Closed inactive draft #${pr.number}.`);
+  return state;
+}
+
+async function run({ github, context, core, mode = 'shadow', previous = {}, clock = Date.now }) {
+  if (!['apply', 'shadow'].includes(mode)) throw new Error('Invalid PR_READY_MODE');
+  const { repo } = context;
+  const scheduled = context.eventName === 'schedule';
+  const apply = scheduled && mode === 'apply';
+  const pulls = await github.paginate(github.rest.pulls.list, {
+    ...repo, state: 'open', per_page: 100,
+  });
+  const drafts = pulls.filter(pr => pr.state === 'open' && pr.draft === true);
+  core.info(`[${apply ? 'apply' : 'shadow'}] Open PRs: ${pulls.length}. Drafts: ${drafts.length}.`);
+  const records = { ...previous };
+  const failures = [];
+  // Bound write bursts when a large cohort first reaches a threshold.
+  const budget = { remaining: 25, wouldClose: 0 };
+  for (const pr of drafts) {
+    try {
+      records[pr.number] = await checkDraft({
+        github, core, repo, pr, previous: previous[pr.number], clock, budget, simulate: !apply,
+      });
+    } catch (error) {
+      core.error(`#${pr.number}: ${error.message}`);
+      failures.push(pr.number);
+    }
+  }
+  if (!apply) core.info(`[shadow] Drafts eligible for closure: ${budget.wouldClose}`);
+  if (failures.length) core.setFailed(`Inspect drafts: ${failures.join(', ')}`);
+  return records;
+}
+
+module.exports = { activity, patchDigest, run };

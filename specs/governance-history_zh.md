@@ -4,11 +4,9 @@
 
 现行规则以 `main` 上的[社区治理](../GOVERNANCE_zh.md)和 [PR 生命周期规范](issue-claim-and-pr-lifecycle_zh.md)为准。治理版本独立于软件发布，按顺序编号。分支上的提案不生效。
 
-## G30 · 上游仅接受已准备好评审的 PR
+## G30 · 管理闲置草稿，首次 Ready 时通知
 
-本次 PR 生命周期调整在[跟踪单 #12975](https://github.com/agentic-os-org/ANOLISA/issues/12975) 关联的实施 PR 合入 `main` 时生效。治理章程和决策流程保持不变。
-
-本次引入治理版本记录，替换 G25 和 G29 中有关草稿的条款。所有作者完成工作后再提交。启用执行后，新建和重开的草稿会关闭。Ready PR 可转回 Draft [限时调整](issue-claim-and-pr-lifecycle_zh.md#限时调整)，保留原讨论。认领和指派仍独立处理。工作流[默认只记录](../.github/TRIAGE.md#rollout)，启用前的存量草稿另行通知和清理。
+见[实施 PR](https://github.com/agentic-os-org/ANOLISA/pull/12977)和[跟踪单](https://github.com/agentic-os-org/ANOLISA/issues/12975)。本次保留 G25 的草稿协作方式，调整 G29 中切换状态对评审的影响，并补充治理历史。评审和通知调整在合入时生效。[闲置扫描](issue-claim-and-pr-lifecycle_zh.md#草稿闲置规则)默认只观察，[执行](../.github/TRIAGE.md#rollout)须另行启用。活跃草稿可以长期保留，状态切换保留进展和认领记录。章程提案单独审议。
 
 ## 更新记录
 

@@ -298,22 +298,20 @@ Before requesting review, confirm that:
 
 ### Draft PRs and claiming
 
-Submit only **Ready for review** PRs to ANOLISA. This applies to contributors,
-maintainers and bots. Develop and test in your fork. You can open a PR against
-your own fork to review the diff and description. Discuss early ideas on the
-issue or in Discussions.
+Open a Draft PR for early collaboration, or submit a completed change as
+Ready. Both count toward the applicable open PR limit. For long-running
+work, link a tracking issue, RFC or development fork.
 
-- Reserve eligible work with [`/claim`](.github/TRIAGE.md#claiming-community-work).
-  Post progress on the issue or use `/unclaim` if you cannot continue.
-  Maintainers may check in after 7 inactive days and release the claim after
-  14 days under the [lifecycle rules](specs/issue-claim-and-pr-lifecycle.md).
-- Self-review the complete change and report checks, results and any gaps.
-  Address review feedback on the same Ready PR.
-- New or reopened drafts close under the policy. For substantial revisions,
-  temporarily return a Ready PR to Draft. Review pauses. Return it to Ready
-  on the same thread within the [cumulative revision limit](specs/issue-claim-and-pr-lifecycle.md#draft-revision-window).
-  Prior draft time still counts. Drafts open at activation receive separate
-  notice and a transition period. Closure preserves the branch and claim.
+- Use [`/claim`](.github/TRIAGE.md#claiming-community-work) on eligible issues.
+  Keep progress visible there and release the claim with `/unclaim` if needed.
+- Before requesting formal review, finish the change, self-review and
+  report checks and gaps. Returning to Draft pauses review. The first Ready
+  transition starts the review process without losing earlier discussion.
+- Active drafts can stay open. After 7 idle days expect a reminder. Closure
+  requires 14 idle days and at least 7 days after that reminder. The first
+  qualifying request for changes after the reminder also gives you 7 days
+  to respond. Reopening or toggling state preserves the activity record.
+  See [how to report progress](specs/issue-claim-and-pr-lifecycle.md#draft-inactivity).
 
 ### Unaddressed review feedback
 

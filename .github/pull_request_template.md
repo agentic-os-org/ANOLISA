@@ -1,5 +1,5 @@
-<!-- Open upstream only when complete, self-reviewed and tested. Keep early
-drafts in your fork. A Ready PR can return to Draft for time-limited revisions. -->
+<!-- Use Draft for collaboration. Mark Ready after self-review and applicable
+checks. Link design discussions or progress on longer-running work. -->
 
 ## Why
 

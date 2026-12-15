@@ -6,19 +6,16 @@ Use the [charter](../GOVERNANCE.md) and [PR lifecycle](issue-claim-and-pr-lifecy
 on `main` for current rules. Governance revisions have their own sequence,
 independent of software releases. A proposal on a branch has no effect.
 
-## G30 · Upstream PRs must be ready for review
+## G30 · Manage inactive drafts and announce the first Ready state
 
-This PR lifecycle change takes effect when the implementing PR linked from
-[issue #12975](https://github.com/agentic-os-org/ANOLISA/issues/12975)
-merges into `main`. The charter and decision process remain unchanged.
-
-This revision introduces the governance record and replaces the draft rules
-in G25 and G29. All authors submit completed work. New and reopened
-drafts close in apply mode. A Ready PR may return to Draft for
-[time-limited revisions](issue-claim-and-pr-lifecycle.md#draft-revision-window)
-without losing its discussion. Claims and assignments remain independent.
-[Rollout](../.github/TRIAGE.md#rollout) starts in shadow mode with separate
-notice and cleanup for pre-activation drafts.
+See [the implementation](https://github.com/agentic-os-org/ANOLISA/pull/12977)
+and [tracking issue](https://github.com/agentic-os-org/ANOLISA/issues/12975).
+This change preserves draft collaboration under G25, updates G29's handling
+of draft transitions and records governance history. Review and notification
+changes start on merge. The [inactivity scan](issue-claim-and-pr-lifecycle.md#draft-inactivity)
+starts in shadow mode. [Enforcement](../.github/TRIAGE.md#rollout) requires
+separate activation. Active drafts can stay open. State toggles preserve
+progress and claims. The charter proposal has its own adoption process.
 
 ## Maintaining the record
 
