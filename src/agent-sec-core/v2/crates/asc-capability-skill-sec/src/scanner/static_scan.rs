@@ -72,9 +72,9 @@ pub(super) fn scan(
     let rules = load_rules()?;
     let mut findings = Vec::new();
     let skill_text = read_manifest(tree, deadline, &mut findings)?;
-    let (metadata, body) = skill_text
+    let (metadata, body, front_matter_scan) = skill_text
         .as_ref()
-        .map_or((json!({}), String::new()), |text| {
+        .map_or((json!({}), String::new(), None), |text| {
             manifest(text, &mut findings)
         });
     let mut files = Vec::new();
@@ -132,13 +132,13 @@ pub(super) fn scan(
     for rule in &rules {
         check_deadline(deadline)?;
         if rule.target == "skill" && skill_text.is_some() {
-            apply(rule, "SKILL.md", &body, &mut findings);
+            apply_skill(rule, &body, front_matter_scan.as_deref(), &mut findings);
         }
         if rule.target == "all_text" || rule.target == "code" {
             for file in &files {
                 check_deadline(deadline)?;
                 if rule.target == "all_text" || file.is_code {
-                    apply(rule, &file.path, &file.text, &mut findings);
+                    apply(rule, &file.path, &file.text, None, &mut findings);
                 }
             }
         }
@@ -246,11 +246,16 @@ fn read_manifest(
     }
 }
 
-fn manifest(text: &str, findings: &mut Vec<Finding>) -> (Value, String) {
+const FRONT_MATTER_MAX_DEPTH: usize = 32;
+const FRONT_MATTER_MAX_NODES: usize = 10_000;
+const FRONT_MATTER_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+fn manifest(text: &str, findings: &mut Vec<Finding>) -> (Value, String, Option<String>) {
     let split_text = split_lines(text);
     let lines: Vec<_> = split_text.lines().collect();
     let mut metadata = json!({});
     let mut body = text.to_owned();
+    let mut front_matter_scan = None;
     if lines.first().is_some_and(|line| line.trim() == "---") {
         if let Some(closing) = lines
             .iter()
@@ -259,11 +264,23 @@ fn manifest(text: &str, findings: &mut Vec<Finding>) -> (Value, String) {
             .find_map(|(i, line)| (line.trim() == "---").then_some(i))
         {
             body = lines[closing + 1..].join("\n");
-            match super::metadata::parse(&lines[1..closing].join("\n")) {
-                Ok(parsed) => {
-                    if parsed.is_object() {
-                        metadata = parsed;
-                    } else if truthy(&parsed) {
+            let raw = lines[1..closing].join("\n");
+            if let Ok(parsed) = super::metadata::parse(&raw) {
+                if parsed.is_object() {
+                    metadata = parsed;
+                    let (scan, complete) = front_matter_scan_text(&raw, &metadata);
+                    if !complete {
+                        findings.push(manifest_error(
+                            "skill-frontmatter-invalid",
+                            "SKILL.md front matter exceeds metadata scan limits.",
+                            "Skill metadata exceeds scan limits",
+                            "Keep SKILL.md front matter small and non-recursive.",
+                        ));
+                    }
+                    front_matter_scan = Some(scan);
+                } else {
+                    front_matter_scan = Some(raw);
+                    if truthy(&parsed) {
                         findings.push(manifest_error(
                             "skill-frontmatter-invalid",
                             "SKILL.md front matter must be a YAML object.",
@@ -272,12 +289,14 @@ fn manifest(text: &str, findings: &mut Vec<Finding>) -> (Value, String) {
                         ));
                     }
                 }
-                _ => findings.push(manifest_error(
+            } else {
+                front_matter_scan = Some(raw);
+                findings.push(manifest_error(
                     "skill-frontmatter-invalid",
                     "SKILL.md front matter is invalid YAML.",
                     "Invalid Skill metadata",
                     "Fix YAML syntax in SKILL.md front matter.",
-                )),
+                ));
             }
         } else {
             findings.push(manifest_error(
@@ -305,7 +324,178 @@ fn manifest(text: &str, findings: &mut Vec<Finding>) -> (Value, String) {
             ));
         }
     }
-    (metadata, body)
+    (metadata, body, front_matter_scan)
+}
+
+enum MetadataWalk<'a> {
+    Value(&'a Value, usize),
+    Key(&'a str),
+}
+
+fn front_matter_scan_text(raw: &str, metadata: &Value) -> (String, bool) {
+    let (mut scan, complete) = collect_metadata_strings(metadata);
+    let comments = yaml_comment_text(raw);
+    if !comments.is_empty() {
+        if !scan.is_empty() {
+            scan.push('\n');
+        }
+        scan.push_str(&comments);
+    }
+    (scan, complete)
+}
+
+fn collect_metadata_strings(metadata: &Value) -> (String, bool) {
+    let mut out = String::new();
+    let mut stack = vec![MetadataWalk::Value(metadata, 0)];
+    let mut nodes = 0usize;
+    while let Some(item) = stack.pop() {
+        nodes += 1;
+        if nodes > FRONT_MATTER_MAX_NODES {
+            return (out, false);
+        }
+        match item {
+            MetadataWalk::Key(key) => {
+                if !push_metadata_scalar(&mut out, key) {
+                    return (out, false);
+                }
+            }
+            MetadataWalk::Value(value, depth) => match value {
+                Value::String(text) => {
+                    if !push_metadata_scalar(&mut out, text) {
+                        return (out, false);
+                    }
+                }
+                Value::Array(items) => {
+                    if depth >= FRONT_MATTER_MAX_DEPTH {
+                        return (out, false);
+                    }
+                    for item in items.iter().rev() {
+                        stack.push(MetadataWalk::Value(item, depth + 1));
+                    }
+                }
+                Value::Object(map) => {
+                    if depth >= FRONT_MATTER_MAX_DEPTH {
+                        return (out, false);
+                    }
+                    for (key, value) in map.iter().rev() {
+                        stack.push(MetadataWalk::Value(value, depth + 1));
+                        stack.push(MetadataWalk::Key(key));
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    (out, true)
+}
+
+fn push_metadata_scalar(out: &mut String, value: &str) -> bool {
+    let normalized = value
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', " ");
+    if out.len() + normalized.len() > FRONT_MATTER_MAX_BYTES {
+        return false;
+    }
+    if !normalized.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&normalized);
+    }
+    true
+}
+
+fn yaml_comment_text(raw: &str) -> String {
+    let mut comments: Vec<String> = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut block_indent: Option<usize> = None;
+    for line in raw.lines() {
+        let indent = line.chars().take_while(|ch| *ch == ' ').count();
+        if let Some(parent_indent) = block_indent {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if indent > parent_indent {
+                continue;
+            }
+            block_indent = None;
+        }
+        let stripped = line.trim_start_matches([' ', '\t']);
+        if quote.is_none() && stripped.starts_with('#') {
+            comments.push(stripped.to_owned());
+            continue;
+        }
+        let mut comment_start: Option<usize> = None;
+        let mut chars = line.char_indices().peekable();
+        let mut prev: Option<char> = None;
+        while let Some((index, ch)) = chars.next() {
+            match quote {
+                Some('\'') => {
+                    if ch == '\'' {
+                        if line[index + ch.len_utf8()..].starts_with('\'') {
+                            chars.next();
+                        } else {
+                            quote = None;
+                        }
+                    }
+                }
+                Some('"') => {
+                    if ch == '\\' {
+                        chars.next();
+                    } else if ch == '"' {
+                        quote = None;
+                    }
+                }
+                _ => match ch {
+                    '\'' | '"'
+                        if index == 0
+                            || matches!(prev, Some(' ' | '\t' | ':' | ',' | '[' | '{')) =>
+                    {
+                        quote = Some(ch);
+                    }
+                    '#' if index == 0 || matches!(prev, Some(' ' | '\t')) => {
+                        comment_start = Some(index);
+                        break;
+                    }
+                    _ => {}
+                },
+            }
+            prev = Some(ch);
+        }
+        let code = if let Some(start) = comment_start {
+            comments.push(line[start..].to_owned());
+            &line[..start]
+        } else {
+            line
+        };
+        if quote.is_none() && is_block_scalar_header(code) {
+            block_indent = Some(indent);
+        }
+    }
+    comments.join("\n")
+}
+
+fn is_block_scalar_header(code: &str) -> bool {
+    let stripped = code.trim_end();
+    if stripped.is_empty() {
+        return false;
+    }
+    let token_start = stripped
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| *ch == ' ' || *ch == '\t')
+        .map_or(0, |(index, ch)| index + ch.len_utf8());
+    let token = &stripped[token_start..];
+    let mut chars = token.chars();
+    if !matches!(chars.next(), Some('|' | '>')) {
+        return false;
+    }
+    if !chars.all(|ch| ch.is_ascii_digit() || ch == '+' || ch == '-') {
+        return false;
+    }
+    let prefix = stripped[..token_start].trim_end();
+    prefix.ends_with(':') || prefix.ends_with('-')
 }
 
 fn manifest_error(rule: &str, message: &str, title: &str, remediation: &str) -> Finding {
@@ -364,10 +554,17 @@ fn is_code(path: &str, text: &str) -> bool {
             .any(|m| first.contains(m))
 }
 
-fn apply(rule: &Rule, path: &str, text: &str, findings: &mut Vec<Finding>) {
+fn apply_skill(rule: &Rule, body: &str, front_matter: Option<&str>, findings: &mut Vec<Finding>) {
+    apply(rule, "SKILL.md", body, None, findings);
+    if let Some(front_matter) = front_matter.filter(|text| !text.is_empty()) {
+        apply(rule, "SKILL.md", front_matter, Some(1), findings);
+    }
+}
+
+fn apply(rule: &Rule, path: &str, text: &str, line: Option<u64>, findings: &mut Vec<Finding>) {
     match rule.regex.find(text) {
         Ok(Some(matched)) => findings.push(item(&rule.id, &rule.severity, &rule.message, Some(path),
-            Some(u64::try_from(text[..matched.start()].bytes().filter(|c| *c == b'\n').count()).unwrap_or(u64::MAX) + 1),
+            Some(line.unwrap_or_else(|| u64::try_from(text[..matched.start()].bytes().filter(|c| *c == b'\n').count()).unwrap_or(u64::MAX) + 1)),
             json!({"category":rule.category,"title":rule.title,"remediation":rule.remediation,"matchedText":excerpt(matched.as_str())}))),
         Ok(None) => {},
         Err(error) => findings.push(item("scanner-rule-error", "medium", &format!("Static rule '{}' failed during scan: {error}", rule.id), None, None,
