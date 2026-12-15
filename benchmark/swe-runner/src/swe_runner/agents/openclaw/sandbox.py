@@ -16,10 +16,12 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
 import shutil
+import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -305,6 +307,46 @@ def _release_context_engine_slot(config: dict[str, object]) -> None:
         logger.info("OPENCLAW_CONTEXT_ENGINE_SLOT_RELEASED inherited=%s", released)
 
 
+def _ensure_agent_list(config: dict[str, object]) -> list[object]:
+    agents = config.setdefault("agents", {})
+    if not isinstance(agents, dict):
+        raise RuntimeError("Invalid OpenClaw config: agents must be an object")
+    agent_list = agents.setdefault("list", [])
+    if not isinstance(agent_list, list):
+        raise RuntimeError("Invalid OpenClaw config: agents.list must be an array")
+    return agent_list
+
+
+def validate_staged_openclaw_profile(
+    staged_dir: Path,
+    *,
+    tokenless: bool = False,
+    headroom: bool = False,
+    temperature: float | None = None,
+    seed: int | None = None,
+) -> None:
+    """Validate staged profile config and host prerequisites before replacing an active profile."""
+    config = copy.deepcopy(load_openclaw_config(staged_dir / "openclaw.json"))
+    _ensure_agent_list(config)
+    _apply_openclaw_stability_defaults(config, temperature=temperature, seed=seed)
+    if "plugins" in config and not isinstance(config["plugins"], dict):
+        raise RuntimeError("Invalid OpenClaw config: plugins must be an object")
+    if tokenless:
+        _request_verbose_markers(_enable_plugin(config, _TOKENLESS_PLUGIN_ID))
+    if headroom:
+        _enable_plugin(config, _HEADROOM_PLUGIN_ID)
+        _claim_context_engine_slot(config, _HEADROOM_PLUGIN_ID)
+    else:
+        _release_context_engine_slot(config)
+
+    if tokenless:
+        _resolve_host_plugin_extension(_TOKENLESS_PLUGIN_ID, "--tokenless")
+        for binary_name in _TOKENLESS_BINARY_NAMES:
+            _resolve_host_tokenless_binary(binary_name)
+    if headroom:
+        _resolve_host_plugin_extension(_HEADROOM_PLUGIN_ID, "--headroom")
+
+
 # Subprocess bounds: these calls run while preparing sandboxes and inside
 # the cleanup callback (remove_agent_containers runs in prepared.cleanup()),
 # so an unresponsive CLI or docker daemon must fail the instance visibly
@@ -385,19 +427,29 @@ class OpenClawSandboxManager:
         self._check_agent_config(spec)
 
     def remove_agent_containers(self, agent_id: str) -> None:
-        run_command(
-            [self._cli_path, "--profile", self._profile, "sandbox", "recreate", "--agent", agent_id, "--force"],
-            check=True,
-            timeout=_SANDBOX_RECREATE_TIMEOUT_SECONDS,
-        )
-        self.remove_stale_agent_containers(agent_id)
+        try:
+            run_command(
+                [self._cli_path, "--profile", self._profile, "sandbox", "recreate", "--agent", agent_id, "--force"],
+                check=True,
+                timeout=_SANDBOX_RECREATE_TIMEOUT_SECONDS,
+            )
+        finally:
+            self.remove_stale_agent_containers(agent_id)
 
     def remove_stale_agent_containers(self, agent_id: str) -> None:
         scope_key = build_openclaw_agent_scope_key(agent_id)
-        result = run_command(
-            ["docker", "ps", "-aq", "--filter", f"label={_OPENCLAW_SANDBOX_SESSION_LABEL}={scope_key}"],
-            timeout=_SANDBOX_DOCKER_TIMEOUT_SECONDS,
-        )
+        try:
+            result = run_command(
+                ["docker", "ps", "-aq", "--filter", f"label={_OPENCLAW_SANDBOX_SESSION_LABEL}={scope_key}"],
+                timeout=_SANDBOX_DOCKER_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning(
+                "OPENCLAW_STALE_SANDBOX_LIST_FAILED agent_id=%s error=%s",
+                agent_id,
+                exc,
+            )
+            return
         if result.returncode != 0:
             logger.warning(
                 "OPENCLAW_STALE_SANDBOX_LIST_FAILED agent_id=%s stderr=%s",
@@ -410,10 +462,19 @@ class OpenClawSandboxManager:
         if not container_ids:
             return
 
-        remove_result = run_command(
-            ["docker", "rm", "-f", *container_ids],
-            timeout=_SANDBOX_DOCKER_TIMEOUT_SECONDS,
-        )
+        try:
+            remove_result = run_command(
+                ["docker", "rm", "-f", *container_ids],
+                timeout=_SANDBOX_DOCKER_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning(
+                "OPENCLAW_STALE_SANDBOX_REMOVE_FAILED agent_id=%s containers=%s error=%s",
+                agent_id,
+                ",".join(container_ids),
+                exc,
+            )
+            return
         if remove_result.returncode != 0:
             logger.warning(
                 "OPENCLAW_STALE_SANDBOX_REMOVE_FAILED agent_id=%s containers=%s stderr=%s",
@@ -430,13 +491,7 @@ class OpenClawSandboxManager:
         )
 
     def _ensure_agent_list(self, config: dict[str, object]) -> list[object]:
-        agents = config.setdefault("agents", {})
-        if not isinstance(agents, dict):
-            raise RuntimeError("Invalid OpenClaw config: agents must be an object")
-        agent_list = agents.setdefault("list", [])
-        if not isinstance(agent_list, list):
-            raise RuntimeError("Invalid OpenClaw config: agents.list must be an array")
-        return agent_list
+        return _ensure_agent_list(config)
 
     def _agent_entry(
         self,
