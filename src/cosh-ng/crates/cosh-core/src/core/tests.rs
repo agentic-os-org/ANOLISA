@@ -4179,6 +4179,91 @@ async fn rejected_tool_arguments_are_reported_to_the_shell_as_a_failed_tool() {
 }
 
 #[tokio::test]
+async fn malformed_tool_arguments_fire_post_tool_hooks() {
+    let suffix = std::process::id();
+    let post_capture = std::env::temp_dir().join(format!("cosh-malformed-post-{suffix}.json"));
+    let failure_capture =
+        std::env::temp_dir().join(format!("cosh-malformed-failure-{suffix}.json"));
+    let _ = std::fs::remove_file(&post_capture);
+    let _ = std::fs::remove_file(&failure_capture);
+    let hook = |name: &str, capture: &std::path::Path| config::HookDefinition {
+        command: "cat > \"$HOOK_CAPTURE\"; printf '{}'".to_string(),
+        name: Some(name.to_string()),
+        matcher: Some("shell".to_string()),
+        timeout: Some(5000),
+        sequential: None,
+        fail_open: false,
+        require_output_when_env: None,
+        env: std::collections::BTreeMap::from([(
+            "HOOK_CAPTURE".to_string(),
+            capture.display().to_string(),
+        )]),
+    };
+
+    let mut config = CoreConfig::default();
+    config.agent.approval_mode = ApprovalMode::Trust;
+    config.hooks = config::HooksConfig {
+        enabled: true,
+        post_tool_use: vec![hook("capture-post", &post_capture)],
+        post_tool_use_failure: vec![hook("capture-failure", &failure_capture)],
+        ..Default::default()
+    };
+    let tools = ToolRegistry::with_defaults_for_test();
+    let mut core = CoshCore::new_legacy(
+        config,
+        Box::new(MockProvider::new(vec![
+            unparseable_shell_turn("call-hooks"),
+            vec![
+                GenerateEvent::TextDelta("done".to_string()),
+                GenerateEvent::MessageEnd,
+            ],
+        ])),
+        tools,
+    );
+    let mut reader = empty_reader().await;
+    let mut output = Vec::new();
+
+    core.handle_user_message("run", &mut reader, &mut output)
+        .await
+        .expect("one rejection is recoverable");
+
+    let post: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&post_capture).expect("PostToolUse hook must run"),
+    )
+    .unwrap();
+    assert_eq!(post["hook_event_name"], "PostToolUse");
+    assert_eq!(post["tool_name"], "shell");
+    assert_eq!(post["tool_use_id"], "call-hooks");
+    assert_eq!(post["tool_input"], r#"{"command":"echo hello"#);
+    assert!(
+        post["tool_response"]["llmContent"]
+            .as_str()
+            .unwrap()
+            .contains("code=invalid_json"),
+        "{post}"
+    );
+
+    let failure: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&failure_capture).expect("PostToolUseFailure hook must run"),
+    )
+    .unwrap();
+    assert_eq!(failure["hook_event_name"], "PostToolUseFailure");
+    assert_eq!(failure["tool_name"], "shell");
+    assert_eq!(failure["tool_use_id"], "call-hooks");
+    assert_eq!(failure["tool_input"], r#"{"command":"echo hello"#);
+    assert!(
+        failure["error"]
+            .as_str()
+            .unwrap()
+            .contains("code=invalid_json"),
+        "{failure}"
+    );
+
+    let _ = std::fs::remove_file(&post_capture);
+    let _ = std::fs::remove_file(&failure_capture);
+}
+
+#[tokio::test]
 async fn three_consecutive_argument_rejections_stop_the_run() {
     let (result, output) = run_shell_turns(vec![
         unparseable_shell_turn("call-1"),
