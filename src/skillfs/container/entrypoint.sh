@@ -50,7 +50,9 @@ log "uid=$(id -u) gid=$(id -g) source=${SOURCE_DIR:-<unset>} mountpoint=${MOUNTP
 # list, not a single argument.
 declare -a extra=()
 if [[ -n "$EXTRA_ARGS" ]]; then
-	read -r -a extra <<<"$EXTRA_ARGS"
+	# `read` stops at the first newline, and a Kubernetes block scalar ends every
+	# line with one, so normalize newlines before splitting the argument list.
+	read -r -a extra <<<"${EXTRA_ARGS//$'\n'/ }"
 fi
 
 # `--foreground` keeps SkillFS as a direct child that this container's PID 1

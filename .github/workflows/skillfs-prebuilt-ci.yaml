@@ -57,6 +57,9 @@ jobs:
       - name: Run bundled skill regression tests
         run: python3 -m unittest discover -s src/skillfs/tests -p 'test_skill_usage*.py'
 
+      - name: Run container script regression tests
+        run: python3 -m unittest discover -s src/skillfs/tests -p 'test_container_scripts.py' -v
+
       - name: Run component raw package tests
         run: python3 src/skillfs/tests/test_raw_packaging.py
 
