@@ -2470,7 +2470,7 @@ async fn handle_reload() -> Result<()> {
 async fn handle_unregister(workspace: &str, force: bool) -> Result<()> {
     let workspace = resolve_workspace_arg(workspace);
     if !force {
-        println!("Remove the registration for {} only if its live subvolume is missing. No data will be restored; snapshots, backups, and snapshot metadata are retained.", workspace);
+        println!("Remove the registration for {} only if its live subvolume is missing. No data will be restored; snapshots, backups, and snapshot metadata are retained.", escape_terminal_text(&workspace));
         eprint!("Proceed? [y/N] ");
         io::stderr().flush()?;
         let mut line = String::new();
@@ -2487,8 +2487,12 @@ async fn handle_unregister(workspace: &str, force: bool) -> Result<()> {
         } => {
             println!(
                 "Registration removed: {}. The live subvolume was missing; no data was restored.",
-                workspace
+                escape_terminal_text(&workspace)
             );
+            let retained_paths = retained_paths
+                .iter()
+                .map(|path| escape_terminal_text(path))
+                .collect::<Vec<_>>();
             println!(
                 "Retained recovery locations (if present): {}",
                 retained_paths.join(", ")

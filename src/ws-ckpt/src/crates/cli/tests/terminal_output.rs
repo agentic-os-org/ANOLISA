@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use ws_ckpt_common::{
-    decode_payload, encode_frame, ErrorCode, GuardedRollbackRejectionCodeV2, RecoveryPreview,
-    Request, Response, StatusReport, WorkspaceGenerationTokenV2, WorkspaceInfo,
+    decode_payload, encode_frame, escape_terminal_text, ErrorCode, GuardedRollbackRejectionCodeV2,
+    RecoveryPreview, Request, Response, StatusReport, WorkspaceGenerationTokenV2, WorkspaceInfo,
     GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2,
 };
 
@@ -468,4 +468,27 @@ fn partial_recovery_returns_failure_for_a_workspace_and_a_batch() {
             assert!(stdout.is_empty(), "{stdout}");
         }
     }
+}
+
+#[test]
+fn unregister_receipt_escapes_workspace_and_retained_paths() {
+    let socket_dir = SocketDir::new();
+    let workspace = "ws\ntitle\u{1b}]0;w2pwn\u{7}\\tail";
+    let retained = "/var/tmp/retained\\path\n\u{1b}[31m".to_string();
+    let output = run_cli(
+        &socket_dir,
+        &["unregister", "-w", workspace, "--force"],
+        vec![Response::UnregisterOk {
+            workspace: workspace.into(),
+            retained_paths: vec![retained.clone()],
+        }],
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let expected = format!(
+        "Registration removed: {}. The live subvolume was missing; no data was restored.\nRetained recovery locations (if present): {}\nRestore or create the workspace directory before running init again.\n",
+        escape_terminal_text(workspace),
+        escape_terminal_text(&retained),
+    );
+    assert_eq!(stdout, expected);
+    assert!(!stdout.chars().any(|c| c.is_control() && c != '\n'));
 }
