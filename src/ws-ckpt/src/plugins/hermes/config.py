@@ -35,13 +35,20 @@ def _read_yaml_config() -> dict:
         return {}
 
 
+def _has_control_chars(value: str) -> bool:
+    """Return True if value contains NUL or any ASCII control character."""
+    return "\x00" in value or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
 def _parse_workspace(raw: Any) -> str:
-    """Return a stripped workspace path from YAML, ignoring non-path values."""
+    """Return a stripped workspace path from YAML, preserving control chars for rejection."""
     if isinstance(raw, str):
-        return raw.strip()
+        return raw if _has_control_chars(raw) else raw.strip()
     if isinstance(raw, os.PathLike):
         path = os.fspath(raw)
-        return path.strip() if isinstance(path, str) else ""
+        if not isinstance(path, str):
+            return ""
+        return path if _has_control_chars(path) else path.strip()
     return ""
 
 
@@ -71,15 +78,22 @@ def load_config() -> HermesPluginConfig:
 
     # workspace: env > yaml > empty (no fallback — caller must handle absence)
     env_ws_raw = os.environ.get("WS_CKPT_WORKSPACE", "")
-    env_ws = env_ws_raw.strip() if isinstance(env_ws_raw, str) else ""
-    yaml_ws = _parse_workspace(yaml_cfg.get("workspace"))
-    workspace = env_ws or yaml_ws
-    if "\x00" in workspace:
+    if isinstance(env_ws_raw, str) and _has_control_chars(env_ws_raw):
         print(
-            "[ws-ckpt] Ignoring invalid workspace configuration containing NUL character",
+            "[ws-ckpt] Ignoring invalid workspace configuration containing NUL or control characters",
             flush=True,
         )
         workspace = ""
+    else:
+        env_ws = env_ws_raw.strip() if isinstance(env_ws_raw, str) else ""
+        yaml_ws = _parse_workspace(yaml_cfg.get("workspace"))
+        workspace = env_ws or yaml_ws
+        if _has_control_chars(workspace):
+            print(
+                "[ws-ckpt] Ignoring invalid workspace configuration containing NUL or control characters",
+                flush=True,
+            )
+            workspace = ""
 
     # autoCheckpoint: env > yaml > False
     env_auto = os.environ.get("WS_CKPT_AUTO_CHECKPOINT", "").strip()
@@ -95,6 +109,7 @@ def load_config() -> HermesPluginConfig:
         skipped: List[Any] = []
         for entry in raw_cron:
             if isinstance(entry, str):
+                entry = entry.strip()
                 if not entry:
                     continue
                 if validate_cron_expr(entry):

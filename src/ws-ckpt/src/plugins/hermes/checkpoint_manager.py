@@ -291,9 +291,9 @@ def resolve_workspace_path(workspace: str) -> str:
         raise ValueError(
             f"Cannot resolve workspace {workspace!r}: workspace path is empty."
         )
-    if "\x00" in workspace:
+    if "\x00" in workspace or any(ord(ch) < 32 or ord(ch) == 127 for ch in workspace):
         raise ValueError(
-            f"Cannot resolve workspace {workspace!r}: workspace path contains NUL character."
+            f"Cannot resolve workspace {workspace!r}: workspace path contains NUL or control characters."
         )
     if workspace in (".", "..") or "/" in workspace or "\\" in workspace:
         return workspace
