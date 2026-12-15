@@ -55,9 +55,14 @@ public snapshots have no valid portable components. Two conformance
 fixtures test failure isolation. Keep both the source and published
 revisions of `github/awesome-copilot`. They expose different components.
 
-A missing or changed archive stops the test. Check the pinned revision and
-SHA-256 before you replace a cached archive. The tree ID refers to the
-exported directory, which can differ from the repository tree.
+Each `FAIL` line identifies the package and the reason. The runner checks
+the remaining packages, reports the failure and pass counts, and exits
+with status 1 if any package fails.
+
+If an archive is missing or fails verification, the runner marks all its
+packages as failed and continues with the next archive. Check the pinned
+revision and SHA-256 before you replace a cached archive. The tree ID
+refers to the exported directory, which can differ from the repository tree.
 
 For a validation difference, compare the reported Skill names, server
 names and transports, and diagnostics with the lock. Each diagnostic

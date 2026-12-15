@@ -56,7 +56,7 @@ def git_tree(root):
     for path in root.iterdir():
         name = os.fsencode(path.name)
         if path.is_symlink():
-            mode, data = b"120000", os.fsencode(path.readlink())
+            mode, data = b"120000", os.readlink(os.fsencode(path))
             blob = hashlib.sha1(b"blob %d\0" % len(data) + data)
         elif path.is_dir():
             entries.append((name + b"/", b"40000 " + name + b"\0" + git_tree(path)))
@@ -195,19 +195,39 @@ def main():
         sources = tomllib.load(lock)["archive"]
     check_coverage(sources)
     os.environ.setdefault("RUST_LOG", "error")
-    passed = skills = servers = 0
+    return replay(sources, args.cache, args.fetch, args.mount)
+
+
+def replay(sources, cache, fetch, mount):
+    passed = failed = skills = servers = 0
     for source in sources:
         label = f"{source['repo']}@{source['rev'][:10]}"
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp).resolve() / "source"
             print(f"Checking {label}", flush=True)
-            unpack(source, args.cache, args.fetch, dest)
+            try:
+                unpack(source, cache, fetch, dest)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                for package in source["package"]:
+                    print(f"FAIL {label}/{package['path']}  {error}", flush=True)
+                    failed += 1
+                continue
             for package in source["package"]:
                 path = package["path"]
                 print(f"  {path} ({category(source, package)})", flush=True)
-                n_skills, n_servers, diagnostics = check_package(
-                    dest / path, package, args.mount
-                )
+                try:
+                    n_skills, n_servers, diagnostics = check_package(
+                        dest / path, package, mount
+                    )
+                except (
+                    OSError,
+                    ValueError,
+                    RuntimeError,
+                    subprocess.SubprocessError,
+                ) as error:
+                    print(f"FAIL {label}/{path}  {error}", flush=True)
+                    failed += 1
+                    continue
                 print(
                     f"PASS {label}/{path}  {n_skills} Skills, {n_servers} MCP servers, {diagnostics} diagnostics",
                     flush=True,
@@ -215,8 +235,12 @@ def main():
                 passed += 1
                 skills += n_skills
                 servers += n_servers
+    if failed:
+        print(f"Packages: {failed} failed, {passed} passed.")
+        return 1
     print(f"Passed {passed} packages, {skills} Skills, {servers} MCP servers.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
