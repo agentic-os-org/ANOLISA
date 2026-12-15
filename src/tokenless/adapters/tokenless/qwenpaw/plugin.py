@@ -22,6 +22,7 @@ import inspect
 import json
 import logging
 import os
+import re
 from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
 from typing import Any
@@ -137,6 +138,7 @@ _REQUIRED_SDK_FIELDS = {
         "command",
         "content",
         "content_origin",
+        "exit_code",
         "output_optimization",
         "result_kind",
         "status",
@@ -194,6 +196,61 @@ def _missing_sdk_surface(sdk: Any) -> list[str]:
             or (field not in parameters and not takes_any_keyword)
         )
     return missing
+
+
+_FAILED_SHELL_HEADER_RE = re.compile(
+    r"^(Command failed with exit code (-?\d+)\.)(?:\n(.*))?$",
+    re.DOTALL,
+)
+_NO_STDOUT_SUCCESS_PREFIX = "Command executed successfully (no output).\n[stderr]\n"
+_STDERR_SECTION_SEP = "\n[stderr]\n"
+
+
+def _unwrap_qwenpaw_shell_text(
+    text: str,
+) -> tuple[int | None, str, Callable[[str], str] | None]:
+    """Parse QwenPaw's ``execute_shell_command`` text framing.
+
+    Returns ``(exit_code, core_content, recompose)`` where ``recompose`` is
+    ``None`` when *text* carries no framing wrapper that needs re-attachment.
+
+    Failure envelopes (``Command failed with exit code N.`` followed by no body
+    or a ``[stdout]\\n`` / ``[stderr]\\n`` stream section) pass the entire body
+    to Core's error branch together with ``exit_code`` so stderr diagnostics
+    remain visible to error classification, whereas exit-0 envelopes detach any
+    trailing ``[stderr]`` section before compressing stdout and re-attach it
+    untouched afterwards.
+    """
+    failed = _FAILED_SHELL_HEADER_RE.match(text)
+    if failed is not None:
+        header = failed.group(1)
+        exit_code = int(failed.group(2))
+        body = failed.group(3)
+        if not body:
+            return exit_code, text, None
+        if body.startswith(("[stdout]\n", "[stderr]\n")):
+            return exit_code, body, lambda compressed: f"{header}\n{compressed}"
+
+    if text.startswith(_NO_STDOUT_SUCCESS_PREFIX):
+        stderr_only = text[len(_NO_STDOUT_SUCCESS_PREFIX) :]
+        if stderr_only:
+            return (
+                None,
+                stderr_only,
+                lambda compressed: f"{_NO_STDOUT_SUCCESS_PREFIX}{compressed}",
+            )
+        return None, text, None
+
+    if _STDERR_SECTION_SEP in text:
+        stdout_part, stderr_part = text.rsplit(_STDERR_SECTION_SEP, 1)
+        if stdout_part:
+            return (
+                None,
+                stdout_part,
+                lambda compressed: f"{compressed}{_STDERR_SECTION_SEP}{stderr_part}",
+            )
+
+    return None, text, None
 
 
 _SDKS: dict[str, Any] = {}
@@ -371,32 +428,51 @@ class TokenlessMiddleware(MiddlewareBase):
             ToolResultStatus,
         )
 
-        status = {
+        base_status = {
             ToolResultState.SUCCESS: ToolResultStatus.SUCCESS,
             ToolResultState.ERROR: ToolResultStatus.ERROR,
             ToolResultState.INTERRUPTED: ToolResultStatus.INTERRUPTED,
             ToolResultState.DENIED: ToolResultStatus.DENIED,
         }[response.state]
-        # Recoverable compression needs the static retrieve tool; RTK output
-        # and failed results stay lossless-only, as in tokenless_agentscope.
-        recovery = (
-            RecoveryMethod.tool(RETRIEVE_TOOL)
-            if status is ToolResultStatus.SUCCESS
-            and optimization == OutputOptimization.NONE
-            else RecoveryMethod()
+        is_shell_output = (
+            origin == "command_output" and base_status is ToolResultStatus.SUCCESS
         )
         content = list(response.content)
         extra_context: str | None = None
         for index, block in enumerate(content):
             if not isinstance(block, TextBlock):
                 continue
+            exit_code: int | None = None
+            core_content = block.text
+            recompose: Callable[[str], str] | None = None
+            block_status = base_status
+            if is_shell_output:
+                exit_code, core_content, recompose = _unwrap_qwenpaw_shell_text(
+                    block.text
+                )
+                if exit_code is not None and exit_code != 0:
+                    block_status = ToolResultStatus.ERROR
+            # Recoverable compression needs the static retrieve tool; RTK output
+            # and failed results without a known shell exit code stay lossless-only.
+            recovery = (
+                RecoveryMethod.tool(RETRIEVE_TOOL)
+                if (
+                    block_status is ToolResultStatus.SUCCESS
+                    or (
+                        block_status is ToolResultStatus.ERROR
+                        and exit_code is not None
+                    )
+                )
+                and optimization == OutputOptimization.NONE
+                else RecoveryMethod()
+            )
             try:
                 transformed = await self.sdk.post_tool(
                     PostToolRequest(
                         result_kind=ResultKind.TOOL,
                         tool_name=tool_name,
-                        content=block.text,
-                        status=status,
+                        content=core_content,
+                        status=block_status,
                         content_origin=ContentOrigin(origin),
                         output_optimization=optimization,
                         capabilities=PostToolCapabilities(
@@ -406,6 +482,7 @@ class TokenlessMiddleware(MiddlewareBase):
                         ),
                         attribution=attribution,
                         command=command,
+                        exit_code=exit_code,
                     )
                 )
             except Exception:
@@ -420,8 +497,17 @@ class TokenlessMiddleware(MiddlewareBase):
                 )
                 return response
             extra_context = extra_context or transformed.additional_context
-            if transformed.output != block.text:
-                content[index] = block.model_copy(update={"text": transformed.output})
+            if transformed.output != core_content:
+                if recompose is None:
+                    content[index] = block.model_copy(
+                        update={"text": transformed.output}
+                    )
+                elif transformed.output.strip():
+                    candidate_text = recompose(transformed.output)
+                    if len(candidate_text) < len(block.text):
+                        content[index] = block.model_copy(
+                            update={"text": candidate_text}
+                        )
         if extra_context is not None:
             content.append(TextBlock(text=extra_context))
         if content == response.content:
