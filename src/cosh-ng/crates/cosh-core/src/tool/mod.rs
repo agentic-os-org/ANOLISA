@@ -276,6 +276,8 @@ impl ToolContext {
 pub struct ToolResult {
     pub output: String,
     pub is_error: bool,
+    /// Numeric process status, independent of capture and other tool errors.
+    pub exit_code: Option<i32>,
 }
 
 impl ToolResult {
@@ -283,6 +285,7 @@ impl ToolResult {
         Self {
             output: output.into(),
             is_error: false,
+            exit_code: None,
         }
     }
 
@@ -290,6 +293,7 @@ impl ToolResult {
         Self {
             output: output.into(),
             is_error: true,
+            exit_code: None,
         }
     }
 }

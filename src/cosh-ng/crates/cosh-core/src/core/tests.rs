@@ -2438,8 +2438,11 @@ async fn approval_receipt_disarms_the_residual_timeout_for_a_slow_host_command()
     assert!(matches!(
         result,
         ApprovalResult::HostExecutedShell {
-            exit_code: Some(0),
-            ..
+            result: ToolResult {
+                is_error: false,
+                exit_code: Some(0),
+                ..
+            }
         }
     ));
 }
@@ -2799,6 +2802,96 @@ fn control_wait_tool_events(calls: &[(&str, &str, &str)]) -> Vec<GenerateEvent> 
     }
     events.push(GenerateEvent::MessageEnd);
     events
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn post_tool_use_reports_status_from_the_executed_tool() {
+    let events = control_wait_tool_events(&[
+        ("ok", "shell", r#"{"command":"printf 'exit code: 9'"}"#),
+        ("failed", "shell", r#"{"command":"exit 7"}"#),
+        ("missing", "read_file", "{}"),
+    ]);
+    let mut core = control_wait_core(events, ToolRegistry::with_defaults_for_test());
+    assert_post_tool_status(
+        &mut core,
+        "",
+        &[
+            ("ok", "[false, 0]"),
+            ("failed", "[true, 7]"),
+            ("missing", r#"[true, "absent"]"#),
+        ],
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn post_tool_use_omits_unavailable_host_exit_code() {
+    for (status, code, expected) in [
+        ("timed_out", -1, r#"[true, "absent"]"#),
+        ("timed_out", 0, r#"[true, "absent"]"#),
+        ("timed_out", 7, r#"[true, "absent"]"#),
+        ("not_executed", -1, r#"[true, "absent"]"#),
+        ("completed_untracked", -1, r#"[true, "absent"]"#),
+        ("failed", -1, r#"[true, "absent"]"#),
+        ("failed", 0, "[true, 0]"),
+        ("completed", 0, "[false, 0]"),
+        ("completed", 127, "[true, 127]"),
+    ] {
+        let events = control_wait_tool_events(&[("host", "shell", r#"{"command":"df -h"}"#)]);
+        let mut core = control_wait_core(events, ToolRegistry::with_defaults_for_test());
+        core.config.agent.approval_mode = ApprovalMode::Recommend;
+        let response = serde_json::json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "req-0",
+                "response": {
+                    "behavior": "host_executed_shell",
+                    "result": {
+                        "llmContent": "host evidence",
+                        "metadata": {"status": status, "exit_code": code}
+                    }
+                }
+            }
+        });
+        assert_post_tool_status(&mut core, &format!("{response}\n"), &[("host", expected)]).await;
+    }
+}
+
+#[cfg(unix)]
+async fn assert_post_tool_status(core: &mut CoshCore, input: &str, expected: &[(&str, &str)]) {
+    core.hook_system = crate::hook::HookSystem::from_config(&config::HooksConfig {
+        enabled: true,
+        post_tool_use: vec![config::HookDefinition {
+            name: Some("report-status".into()),
+            command: r#"python3 -c 'import json,sys
+d = json.load(sys.stdin)
+response = d["tool_response"]
+assert response["llmContent"] == response["returnDisplay"]
+status = [d.get("is_error"), d.get("exit_code", "absent")]
+print(json.dumps({"hook_specific_output": {"additionalContext": json.dumps(status)}}))'"#
+                .to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut reader = BufReader::new(input.as_bytes()).lines();
+    core.handle_user_message("check status", &mut reader, &mut Vec::new())
+        .await
+        .unwrap();
+    for &(id, status) in expected {
+        let message = core
+            .messages
+            .iter()
+            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(id))
+            .expect("tool result");
+        let crate::provider::MessageContent::Text(text) = &message.content else {
+            panic!("expected a text tool result");
+        };
+        assert!(text.contains(status), "{id}: {text}");
+    }
 }
 
 fn control_wait_core(first_turn: Vec<GenerateEvent>, tools: ToolRegistry) -> CoshCore {
@@ -4234,6 +4327,8 @@ async fn malformed_tool_arguments_fire_post_tool_hooks() {
     assert_eq!(post["hook_event_name"], "PostToolUse");
     assert_eq!(post["tool_name"], "shell");
     assert_eq!(post["tool_use_id"], "call-hooks");
+    assert_eq!(post["is_error"], true);
+    assert!(post.get("exit_code").is_none());
     assert_eq!(post["tool_input"], r#"{"command":"echo hello"#);
     assert!(
         post["tool_response"]["llmContent"]
