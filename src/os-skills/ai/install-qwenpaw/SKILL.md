@@ -36,6 +36,8 @@ bash scripts/setup.sh sk-76f003xxx dingxxxxx your_secret qwen3-235b-a22b-thinkin
 
 脚本会自动完成：检查 uv → 安装 QwenPaw → 创建目录 → 写入配置（替换占位符）→ 验证文件 → 后台启动服务。
 
+脚本先生成三份 JSON 配置的临时文件，全部写入成功后再逐个替换目标文件。如果模板有误或临时文件写入失败，原有配置会保留。如果替换过程中断，请在重试前核对下方列出的三份配置是否一致。
+
 执行前需要先将本 skill 目录上传到服务器，或通过工具将 `scripts/setup.sh` 和 `reference/` 目录写入服务器。
 
 ---
