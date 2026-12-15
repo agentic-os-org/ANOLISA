@@ -437,12 +437,13 @@ export async function handleConfig(
     // neither is set, and reports the chosen ws via `usedWorkspace`.
 
     if (key === "maxSnapshotsNum") {
-      if (value === undefined) {
+      const trimmed = value?.trim();
+      if (!trimmed) {
         return { text: "maxSnapshotsNum requires a value (positive integer, or \"unset\" to restore inherit-global)", isError: true };
       }
 
       // unset = restore default (delete policy.toml) so admin's later global toggle wins.
-      if (value === "unset") {
+      if (trimmed === "unset") {
         const cmd = new CommandExecutor();
         const result = await cmd.config(undefined, { reset: true });
         if (result.exitCode !== 0) {
@@ -454,7 +455,6 @@ export async function handleConfig(
       // --- set path ---
       // parseInt("20abc") returns 20 (silent truncation); reject anything that
       // isn't a clean positive-integer literal so we match hermes's int(value).
-      const trimmed = value.trim();
       if (!/^[1-9]\d*$/.test(trimmed)) {
         return { text: "maxSnapshotsNum must be a positive integer", isError: true };
       }
@@ -468,12 +468,13 @@ export async function handleConfig(
     }
 
     if (key === "maxSnapshotsDuration") {
-      if (value === undefined) {
+      const trimmed = value?.trim();
+      if (!trimmed) {
         return { text: "maxSnapshotsDuration requires a value (e.g. \"7d\", \"24h\", or \"unset\" to restore inherit-global)", isError: true };
       }
 
       // unset = restore default (delete policy.toml) so admin's later global toggle wins.
-      if (value === "unset") {
+      if (trimmed === "unset") {
         const cmd = new CommandExecutor();
         const result = await cmd.config(undefined, { reset: true });
         if (result.exitCode !== 0) {
@@ -483,12 +484,19 @@ export async function handleConfig(
       }
 
       // --- set path ---
+      // Reject unitless numeric strings (e.g. "7", "  7  ", "+7", "  +7  "):
+      // parse_cleanup_retention tries u32 before duration, which accepts an
+      // optional leading "+" and would silently turn a duration update into
+      // a count-based cleanup policy.
+      if (/^\+?\d+$/.test(trimmed)) {
+        return { text: 'maxSnapshotsDuration must include a unit (e.g. "7d", "24h")', isError: true };
+      }
       const cmd = new CommandExecutor();
-      const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: value });
+      const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: trimmed });
       if (result.exitCode !== 0) {
         return { text: `Failed to configure workspace: ${result.stderr}`, isError: true };
       }
-      return { text: `Updated workspace policy for ${result.usedWorkspace}: maxSnapshotsDuration = ${value} (auto-cleanup enabled, keep ${value})`, isError: false };
+      return { text: `Updated workspace policy for ${result.usedWorkspace}: maxSnapshotsDuration = ${trimmed} (auto-cleanup enabled, keep ${trimmed})`, isError: false };
     }
 
     if (key === "autoCheckpoint") {

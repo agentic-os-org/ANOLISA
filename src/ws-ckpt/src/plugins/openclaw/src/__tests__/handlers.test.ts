@@ -768,6 +768,13 @@ describe("handleConfig", () => {
     expect(r.text).toContain("unset");
   });
 
+  it("update maxSnapshotsNum unset with whitespace", async () => {
+    promisifiedMock.mockResolvedValue({ stdout: "reset", stderr: "" });
+    const r = await handleConfig("update", "maxSnapshotsNum", "  unset  ");
+    expect(r.isError).toBe(false);
+    expect(r.text).toContain("unset");
+  });
+
   it("update maxSnapshotsNum unset failure", async () => {
     const err: any = new Error("fail");
     err.code = 1;
@@ -781,6 +788,37 @@ describe("handleConfig", () => {
   it("update maxSnapshotsDuration without value returns error", async () => {
     const r = await handleConfig("update", "maxSnapshotsDuration");
     expect(r.isError).toBe(true);
+  });
+
+  it("update maxSnapshotsDuration empty or whitespace returns error", async () => {
+    for (const val of ["", "   "]) {
+      const r = await handleConfig("update", "maxSnapshotsDuration", val);
+      expect(r.isError).toBe(true);
+      expect(r.text).toContain("requires a value");
+    }
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it("update maxSnapshotsDuration trims value and unset", async () => {
+    promisifiedMock.mockResolvedValue({ stdout: "ok", stderr: "" });
+    const setRes = await handleConfig("update", "maxSnapshotsDuration", "  7d  ");
+    expect(setRes.isError).toBe(false);
+    expect(setRes.text).toContain("maxSnapshotsDuration = 7d");
+    expect(promisifiedMock.mock.calls[0][1]).toContain("7d");
+
+    promisifiedMock.mockResolvedValue({ stdout: "reset", stderr: "" });
+    const unsetRes = await handleConfig("update", "maxSnapshotsDuration", "  unset  ");
+    expect(unsetRes.isError).toBe(false);
+    expect(promisifiedMock.mock.calls[1][1]).toContain("--reset");
+  });
+
+  it("update maxSnapshotsDuration rejects unitless numeric values without calling CLI", async () => {
+    for (const val of ["7", "  7  ", "+7", "  +7  "]) {
+      const r = await handleConfig("update", "maxSnapshotsDuration", val);
+      expect(r.isError).toBe(true);
+      expect(r.text).toContain("must include a unit");
+    }
+    expect(promisifiedMock).not.toHaveBeenCalled();
   });
 
   it("update maxSnapshotsDuration success", async () => {
