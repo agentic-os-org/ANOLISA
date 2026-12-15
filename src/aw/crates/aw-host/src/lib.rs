@@ -181,6 +181,7 @@ impl PreparedProviders {
 /// unmanaged executables and imported code remain the caller's responsibility.
 /// The Host starts only Provider children, never an Agent, daemon or audit writer.
 pub struct Host {
+    optional_tool_input: bool,
     policy: AdmittedPolicy,
     protocol: Protocol,
     providers: BTreeMap<String, Provider>,
@@ -314,6 +315,11 @@ impl Host {
             return Err(prepared.into_failure(cause));
         }
         Ok(Self {
+            optional_tool_input: aw_core::routes::optional_tool_input(
+                policy.configuration().as_value(),
+                policy.steps(),
+                "tool.after",
+            ),
             policy,
             protocol: prepared.protocol,
             providers: prepared.providers,
@@ -397,6 +403,20 @@ impl Host {
     /// Admitted steps in configuration order within each event; no scheduling implied.
     pub fn steps(&self) -> &[AdmittedStep] {
         self.policy.steps()
+    }
+
+    // Direct Service events can bypass the Adapter's early frame reduction.
+    // Preserve exact approval snapshots for the protocol's consistency check.
+    fn provider_event(&self, value: &Value) -> Result<Value, Error> {
+        let mut event = value.clone();
+        if self.optional_tool_input
+            && event["name"] == "tool.after"
+            && event["tool"].get("raw_input_json").is_none()
+            && encode(&event["tool"]["input"])?.len() > 256 * 1024
+        {
+            event["tool"]["input"] = json!({"aw_input_omitted": true});
+        }
+        Ok(event)
     }
 
     pub(crate) fn record(
