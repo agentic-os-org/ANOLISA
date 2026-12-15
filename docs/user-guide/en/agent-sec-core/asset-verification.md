@@ -9,7 +9,9 @@
 
 Asset Verification checks the distribution integrity of Skill directories. It verifies a
 GPG-signed manifest, checks the SHA-256 digest of every manifest entry, and rejects additional
-non-hidden regular files that the manifest does not cover.
+non-hidden regular files that the manifest does not cover. Non-hidden symlinks below the
+supplied Skill root are rejected as unexpected entries, and a manifest entry that is, or whose
+parent directory below the supplied Skill root is, a symlink is rejected with `<SYMLINK>`.
 
 This command validates release or deployment signatures. It is separate from
 [Skill Ledger](skill-ledger.md), which uses Ed25519 signatures to maintain a local runtime history.
@@ -52,8 +54,17 @@ Each candidate must contain:
 
 The verifier loads trusted `.asc` public keys from the packaged
 `agent_sec_cli/asset_verify/trusted-keys/` directory. A missing manifest or signature, an untrusted
-or invalid signature, a missing or modified manifest entry, or an additional unsigned regular file
-fails that candidate.
+or invalid signature, a missing or modified manifest entry, a non-hidden file, dangling, or
+directory symlink below the supplied Skill root, a symlink on a manifest path or one of its parent
+directories below that root, or an additional unsigned non-hidden regular file fails that
+candidate.
+
+Symlink checks apply to non-hidden entries below the supplied Skill root. Hidden files and
+directories (names starting with `.`, including `.skill-meta`) are never signed or verified, so
+symlinks with hidden names are ignored. When `--skill` names a Skill directory that is itself a
+symlink, verification follows that supplied root and does not reject it; regular discovery skips a
+dangling root entry. Verification reads the filesystem state once and is not a defense against
+concurrent replacement while it runs.
 
 ## Default Discovery Roots
 
@@ -129,7 +140,12 @@ batch signing, and CI/CD usage.
   signed with the Asset Verification format.
 - `ERR_SIG_INVALID`: verify that the signing public key is installed in the packaged
   `trusted-keys/` directory and re-sign if the manifest changed.
-- `ERR_HASH_MISMATCH` or `ERR_UNEXPECTED_FILE`: inspect the Skill contents, then restore the signed
-  release or deliberately re-sign the reviewed content.
+- `ERR_HASH_MISMATCH` or `ERR_UNEXPECTED_FILE`: inspect the Skill contents for modified or
+  additional files and for symlinks. A manifest entry reported with `<SYMLINK>`, and a symlink
+  reported as an unexpected file, cannot be repaired by re-signing alone because
+  `tools/sign-skill.sh` does not sign symlinks. Remove the symlink or replace it with deliberately
+  reviewed real file or directory content, regenerate the manifest and signature, and verify
+  again. For other findings, restore the signed release or deliberately re-sign the reviewed
+  content.
 - An operation error before an outcome: check `config.conf`, the trusted-key directory, and the type
   and permissions of every existing discovery root.
