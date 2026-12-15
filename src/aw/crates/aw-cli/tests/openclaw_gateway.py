@@ -21,6 +21,45 @@ import threading
 import uuid
 
 
+def wait_for_post_tools(state: Path, turns: int, *, native_aw: Path | None = None) -> None:
+    """Each model turn runs one tool. Its journal closes after all Providers exit."""
+    deadline = time.monotonic() + 8
+    while True:
+        completed = 0
+        for path in (state / "journal").glob("*.jsonl"):
+            data = path.read_bytes()
+            if not data.endswith(b"\n"):
+                continue  # The service can still be appending a record.
+            rows = data.splitlines()
+            plan = json.loads(rows[0])["record"]["plan"]
+            if plan.get("event", {}).get("name") != "tool.after":
+                continue
+            last = json.loads(rows[-1])["record"]
+            if last.get("phase") == "closed":
+                assert last["status"] == "completed", last
+                completed += 1
+        if completed >= turns:
+            break
+        assert time.monotonic() < deadline, f"completed {completed}/{turns} tool.after events"
+        time.sleep(0.05)
+
+    # Native agent_end can release the request after the tool journal closes.
+    if native_aw is None:
+        return
+    busy = f"turn {turns} timed out before the idle check"
+    while (remaining := deadline - time.monotonic()) > 0:
+        status = json.loads(subprocess.check_output(
+            [native_aw, "service", "status", "--socket", state / "aw.sock"], timeout=min(3, remaining)
+        ))["result"]
+        (instance,) = status["instances"]
+        events, requests, tools = status["events"], instance["requests"], instance["tools"]
+        if events == requests == tools == 0:
+            return
+        busy = f"turn {turns} still busy: {events=} {requests=} {tools=}"
+        time.sleep(0.05)
+    raise AssertionError(busy)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--package", type=Path, required=True)
@@ -365,22 +404,22 @@ print(json.dumps({{'ok': True,
             turn_ms = []
             labels = (("ALLOW", "SAFE", "DENY") if args.final_gate_enforce else ("ALLOW", "DENY"))
             labels += ("SAFE",) * args.benchmark_turns
-            for label in labels:
+            for turn, label in enumerate(labels, 1):
                 started = time.monotonic()
                 client = start("agent-"+label.lower(),[args.node,args.package / "openclaw.mjs","agent","--session-id",str(uuid.uuid4()),
                     "--thinking","off","--timeout","25","--json","--message",label],environment)
                 assert client.wait(timeout=35)==0,"local fixture Agent turn failed"
                 turn_ms.append(round((time.monotonic() - started) * 1000, 3))
                 if args.native_start:
+                    wait_for_post_tools(state, turn, native_aw=args.aw)
                     config["spec"]["providers"]["policy"]["timeout_ms"] -= 10
                     write(config_file, config)
                     update = subprocess.run([str(args.aw), "update", "--config", str(config_file),
                         "--agent", "openclaw"], cwd=runtime, env=environment,
                         capture_output=True, timeout=15, check=False)
                     assert update.returncode == 0, update.stderr.decode()
-            deadline = time.monotonic()+8
-            while not (runtime / "barrier-after-two").exists() and time.monotonic()<deadline:
-                time.sleep(0.05)
+            if not args.native_start:
+                wait_for_post_tools(state, len(labels))
             provider_inputs = [json.loads(path.read_text()) for path in runtime.glob("provider-*.json")]
             invocations = [item for item in provider_inputs if isinstance(item,dict) and item.get("method")=="invoke"]
             commands = [item["event"]["tool"]["input"].get("command") for item in invocations
@@ -437,8 +476,9 @@ print(json.dumps({{'ok': True,
                 assert (workspace / "safe.marker").read_text()=="AW_SAFE"
             assert not (workspace / "denied.marker").exists()
             native_rows = [json.loads(line) for line in (runtime / "raw-calls.jsonl").read_text().splitlines()]
-            before_count = (4 if args.final_gate_enforce else 2) + 2 * args.benchmark_turns
-            after_count = (6 if args.final_gate_enforce else 4) + 2 * args.benchmark_turns
+            # DENY stops before both native Before steps. Fallback and cron skip tools.
+            before_count = 2 * (len(labels) - 1)
+            after_count = 2 * len(labels)
             assert len([row for row in native_rows if row["hook"]=="before_tool_call"])==before_count,native_rows
             assert len([row for row in native_rows if row["hook"]=="after_tool_call"])==after_count,native_rows
             proof = {"status":"passed","kind":"official Agent turns with a local model fixture","commands":commands,
