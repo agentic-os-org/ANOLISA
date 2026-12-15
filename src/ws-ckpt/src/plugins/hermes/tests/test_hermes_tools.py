@@ -1056,6 +1056,12 @@ class TestHandlerFailurePaths:
         result = json.loads(handle_ws_ckpt_rollback({"target": "snap1"}))
         assert result["success"] is False
 
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "created"))
+    @patch("hermes.tools._reject_if_cwd_inside_workspace", return_value=None)
+    def test_manual_checkpoint_preserves_option_like_message(self, _cwd, cmd):
+        handle_ws_ckpt_checkpoint({"id": "s1", "workspace": "/ws", "message": "--help"})
+        assert cmd.call_args[0][0][-1] == "--message=--help"
+
     # explicit workspace in checkpoint
     @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "created"))
     @patch("hermes.tools._reject_if_cwd_inside_workspace", return_value=None)

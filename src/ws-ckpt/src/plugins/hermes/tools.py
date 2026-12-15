@@ -22,6 +22,7 @@ from typing import Any, Dict, Optional, Tuple
 from .config import load_config
 from .checkpoint_manager import (
     DEFAULT_TIMEOUT_S,
+    checkpoint_message_args,
     cwd_inside_workspace,
     cwd_inside_workspace_reason,
     get_manager,
@@ -738,8 +739,8 @@ def handle_ws_ckpt_checkpoint(args: Dict[str, Any], **_kwargs) -> str:
 
     message = (args.get("message") or "").strip() or "manual checkpoint"
 
-    cmd = ["ws-ckpt", "checkpoint", "-w", workspace, "-s", snapshot_id,
-           "-m", message]
+    cmd = ["ws-ckpt", "checkpoint", "-w", workspace, "-s", snapshot_id]
+    cmd.extend(checkpoint_message_args(message))
     success, output = _run_ws_ckpt_cmd(cmd)
     return _ok(output) if success else _err(output)
 

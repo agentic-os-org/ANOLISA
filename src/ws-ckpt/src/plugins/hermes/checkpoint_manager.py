@@ -43,6 +43,13 @@ class CheckpointResult:
     reason: Optional[str] = None
 
 
+def checkpoint_message_args(message: str) -> List[str]:
+    """Keep a leading dash (e.g. a Markdown bullet) out of CLI option parsing."""
+    if message.startswith("-"):
+        return [f"--message={message}"]
+    return ["--message", message]
+
+
 def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) -> str:
     """Map CLI stderr to a user-friendly error message.
 
@@ -218,7 +225,7 @@ class CheckpointManager:
             # exceeds the limit and leave room for the marker.
             if len(message) > MSG_TRUNCATE_LEN:
                 message = message[:MSG_TRUNCATE_LEN - 3] + "..."
-            args.extend(["--message", message])
+            args.extend(checkpoint_message_args(message))
 
         if metadata:
             args.extend(["--metadata", json.dumps(metadata)])

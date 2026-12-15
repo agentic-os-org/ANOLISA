@@ -88,7 +88,13 @@ export class CommandExecutor {
     ];
 
     if (options?.message) {
-      args.push("--message", options.message);
+      // A separate value starting with a dash (e.g. a Markdown bullet)
+      // would be parsed as another CLI option.
+      if (options.message.startsWith("-")) {
+        args.push(`--message=${options.message}`);
+      } else {
+        args.push("--message", options.message);
+      }
     }
 
     if (options?.metadata) {
