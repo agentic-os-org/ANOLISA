@@ -420,7 +420,7 @@ you need the restored tree to remain unchanged.
 | `mem_export` | — | `category`, `source` | export the store as an AMA JSON string (does not write a file) |
 | `mem_import` | `json_data` | `strategy` (skip-existing/overwrite, default skip-existing), `dry_run` (default false) | import memory from an AMA JSON string |
 | `memory_task_save` | `title` | `status`, `progress`, `next_steps`, `blockers`, `files_modified`, `decisions`, `context`, `id` | save/update a task; returns the task id (pass `id` to update an existing task) |
-| `memory_task_list` | — | `status` (in-progress/blocked/done/cancelled) | JSON array of task summaries |
+| `memory_task_list` | — | `status` (in-progress/blocked/done/cancelled) | JSON array of task summaries, newest update first across time zones, with missing or invalid timestamps last |
 | `memory_task_resume` | `id` | — | resume task context (formatted for continuing in a new session) |
 | `memory_task_close` | `id` | `reason` | close a task (mark done) |
 | `memory_summary` | — | `recent_limit` (default 10) | memory store statistics overview JSON |
