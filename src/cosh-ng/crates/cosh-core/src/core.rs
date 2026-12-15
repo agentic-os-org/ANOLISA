@@ -2111,6 +2111,13 @@ impl CoshCore {
                         )
                         .await;
                     self.emit_hook_notifications(writer, &failure_hook.notifications, Some(&tc.id));
+                    // Mirror the PostToolUse context contract: the failure
+                    // hook's additional_context is appended to the failing
+                    // tool result so the next provider request carries it. A
+                    // later sandbox-bypass retry replaces this result entirely.
+                    if let Some(ref extra) = failure_hook.additional_context {
+                        result.output = format!("{}\n[Hook context] {extra}", result.output);
+                    }
                     let bypass_requested = failure_hook.sandbox_bypass_request.is_some();
                     self.audit.record_hook_decision(
                         tool_scope,

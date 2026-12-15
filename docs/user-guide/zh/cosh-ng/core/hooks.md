@@ -76,7 +76,9 @@ Cosh 将 `COSH_HOOK_EMPTY_OUTPUT_POLICY` 设置为当次调用实际使用的 `b
 
 ## 添加上下文或子进程变量
 
-`hookSpecificOutput.additional_context` 会把文本加入 Agent 上下文。`env` 只注入 Hook 子进程：
+`hookSpecificOutput.additional_context` 会把文本加入 Agent 上下文：`PostToolUse`
+追加到工具结果，`PostToolUseFailure` 追加到失败的工具结果，
+`UserPromptSubmit` / `SessionStart` 以上下文消息加入。`env` 只注入 Hook 子进程：
 
 ```toml
 [[hooks.SessionStart]]

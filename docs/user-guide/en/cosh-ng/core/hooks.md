@@ -89,8 +89,10 @@ multiple Hooks for an event must run in order.
 
 ## Add context or child-process variables
 
-`hookSpecificOutput.additional_context` adds text to the Agent context. An
-`env` map is injected into the Hook child only:
+`hookSpecificOutput.additional_context` adds text to the Agent context.
+`PostToolUse` appends it to the tool result, `PostToolUseFailure` appends it
+to the failing tool result, and `UserPromptSubmit` / `SessionStart` add it as
+a context message. An `env` map is injected into the Hook child only:
 
 ```toml
 [[hooks.SessionStart]]
