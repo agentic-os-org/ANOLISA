@@ -136,6 +136,7 @@ fn request() -> OsAuthorizationRequest {
         OsAuthorizationContext {
             execution_id: "execution-1".into(),
             shell_handoff: false,
+            additional_permissions: Vec::new(),
             agent: AgentPrincipal {
                 agent_type: Some("codex".into()),
             },
