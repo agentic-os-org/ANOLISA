@@ -199,7 +199,7 @@ function main() {
     console.warn(
       `anolisa-tokenless: No prebuilt binary available for ${platform()}-${arch()}.`,
     );
-    console.warn('You can build from source: https://github.com/alibaba/anolisa/tree/main/src/tokenless');
+    console.warn('You can build from source: https://github.com/agentic-os-org/ANOLISA/tree/main/src/tokenless');
     process.exit(0);
   }
 
@@ -208,7 +208,7 @@ function main() {
       'anolisa-tokenless: musl-based Linux distributions (e.g. Alpine) are not supported by the prebuilt binaries.',
     );
     console.error(
-      'Build from source for your libc: https://github.com/alibaba/anolisa/tree/main/src/tokenless',
+      'Build from source for your libc: https://github.com/agentic-os-org/ANOLISA/tree/main/src/tokenless',
     );
     process.exit(1);
   }
@@ -226,7 +226,7 @@ function main() {
       'Try: npm install --include=optional  or  check npm install logs for details.',
     );
     console.error(
-      'You can also build from source: https://github.com/alibaba/anolisa/tree/main/src/tokenless',
+      'You can also build from source: https://github.com/agentic-os-org/ANOLISA/tree/main/src/tokenless',
     );
     // The platform is supported, so the platform package is effectively a
     // required dependency — fail the install instead of leaving bin stubs.

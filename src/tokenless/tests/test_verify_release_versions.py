@@ -62,11 +62,11 @@ def _requirements_text(path_version: str, wheel_version: str) -> str:
     """Build a requirements.txt body shaped like the qwenpaw template."""
     return (
         "# Installed by QwenPaw's plugin loader into its Python environment.\n"
-        "anolisa-tokenless @ https://github.com/alibaba/anolisa/releases/download/"
+        "anolisa-tokenless @ https://github.com/agentic-os-org/ANOLISA/releases/download/"
         f"tokenless/v{path_version}/anolisa_tokenless-{wheel_version}-cp311-abi3-"
         "manylinux_2_17_x86_64.manylinux2014_x86_64.whl ; "
         'sys_platform == "linux" and platform_machine == "x86_64"\n'
-        "anolisa-tokenless @ https://github.com/alibaba/anolisa/releases/download/"
+        "anolisa-tokenless @ https://github.com/agentic-os-org/ANOLISA/releases/download/"
         f"tokenless/v{path_version}/anolisa_tokenless-{wheel_version}-cp311-abi3-"
         "manylinux_2_17_aarch64.manylinux2014_aarch64.whl ; "
         'sys_platform == "linux" and platform_machine == "aarch64"\n'
@@ -100,7 +100,7 @@ class TestReferencedWheelVersions(unittest.TestCase):
 
     def test_commented_wheel_reference_ignored(self):
         text = (
-            "# anolisa-tokenless @ https://github.com/alibaba/anolisa/"
+            "# anolisa-tokenless @ https://github.com/agentic-os-org/ANOLISA/"
             "releases/download/tokenless/v0.9.0-rc.1/"
             "anolisa_tokenless-0.9.0rc1-cp311-abi3-manylinux_2_17_x86_64.whl\n"
             "other-pkg==1.0 # anolisa_tokenless-0.9.0-cp311-abi3-win_amd64.whl\n"
@@ -116,7 +116,7 @@ class TestReferencedWheelVersions(unittest.TestCase):
 
     def test_url_fragment_preserved_by_strip_comments_and_ignored_for_matching(self):
         url = (
-            "anolisa-tokenless @ https://github.com/alibaba/anolisa/releases/download/"
+            "anolisa-tokenless @ https://github.com/agentic-os-org/ANOLISA/releases/download/"
             "tokenless/v0.9.0-rc.1/anolisa_tokenless-0.9.0rc1-cp311-abi3-"
             "manylinux_2_17_x86_64.whl#sha256=deadbeef"
         )
@@ -240,7 +240,7 @@ class TestRequirementsReferenceContract(unittest.TestCase):
     def test_tag_only_without_wheel_url_rejected(self):
         """A matching release tag path alone must not satisfy the wheel pin."""
         text = (
-            "anolisa-tokenless @ https://github.com/alibaba/anolisa/"
+            "anolisa-tokenless @ https://github.com/agentic-os-org/ANOLISA/"
             "releases/download/tokenless/v0.9.0-rc.1/not-a-wheel.tar.gz\n"
         )
         self.assert_rejects("0.9.0-rc.1", text, "no wheel URL")
@@ -273,7 +273,7 @@ class TestRequirementsReferenceContract(unittest.TestCase):
     def test_tag_path_does_not_cross_whitespace_or_newlines(self):
         """A truncated tag path must not match across newlines into another URL."""
         text = (
-            "anolisa-tokenless @ https://github.com/alibaba/anolisa/"
+            "anolisa-tokenless @ https://github.com/agentic-os-org/ANOLISA/"
             "releases/download/tokenless/v0.9.0-rc.1\n"
             "anolisa-tokenless @ https://example.com/downloads/"
             "anolisa_tokenless-0.9.0rc1-cp311-abi3-"
@@ -284,7 +284,7 @@ class TestRequirementsReferenceContract(unittest.TestCase):
     def test_wheel_url_does_not_cross_whitespace(self):
         """A broken wheel prefix must not match across whitespace into a tag."""
         text = (
-            "anolisa-tokenless @ https://github.com/alibaba/anolisa/"
+            "anolisa-tokenless @ https://github.com/agentic-os-org/ANOLISA/"
             "releases/download/tokenless/v0.9.0-rc.1/"
             "anolisa_tokenless-0.9.0rc1 extra-cp311-abi3.whl\n"
         )
@@ -293,7 +293,7 @@ class TestRequirementsReferenceContract(unittest.TestCase):
     def test_split_tag_and_wheel_across_lines_or_tokens_rejected(self):
         """Each wheel URL must carry its own release tag path on the same URL."""
         split_other_pkg = (
-            "other-pkg @ https://github.com/alibaba/anolisa/releases/download/"
+            "other-pkg @ https://github.com/agentic-os-org/ANOLISA/releases/download/"
             "tokenless/v0.9.0-rc.1/other-1.0-py3-none-any.whl\n"
             "anolisa-tokenless @ https://mirror.example/dl/"
             "anolisa_tokenless-0.9.0rc1-cp311-abi3-manylinux_2_17_x86_64.whl\n"
@@ -301,7 +301,7 @@ class TestRequirementsReferenceContract(unittest.TestCase):
         self.assert_rejects("0.9.0-rc.1", split_other_pkg, "/tokenless/v0.9.0-rc.1/")
 
         split_tarball = (
-            "anolisa-tokenless @ https://github.com/alibaba/anolisa/releases/download/"
+            "anolisa-tokenless @ https://github.com/agentic-os-org/ANOLISA/releases/download/"
             "tokenless/v0.9.0-rc.1/not-a-wheel.tar.gz\n"
             "anolisa-tokenless @ https://mirror.example/dl/"
             "anolisa_tokenless-0.9.0rc1-cp311-abi3-manylinux_2_17_x86_64.whl\n"
@@ -327,7 +327,7 @@ class TestRequirementsReferenceContract(unittest.TestCase):
     def test_url_hash_fragment_accepted_and_fragment_smuggling_rejected(self):
         """Pip `#sha256=...` URL fragments are valid; URLs hidden in fragments are not."""
         hashed = (
-            "anolisa-tokenless @ https://github.com/alibaba/anolisa/releases/download/"
+            "anolisa-tokenless @ https://github.com/agentic-os-org/ANOLISA/releases/download/"
             "tokenless/v0.9.0-rc.1/anolisa_tokenless-0.9.0rc1-cp311-abi3-"
             "manylinux_2_17_x86_64.whl#sha256=deadbeef ; "
             'sys_platform == "linux" # inline comment\n'
@@ -335,7 +335,7 @@ class TestRequirementsReferenceContract(unittest.TestCase):
         self.assert_accepts("0.9.0-rc.1", hashed)
         smuggled = (
             "anolisa-tokenless @ https://mirror.example/other.whl#"
-            "https://github.com/alibaba/anolisa/releases/download/"
+            "https://github.com/agentic-os-org/ANOLISA/releases/download/"
             "tokenless/v0.9.0-rc.1/anolisa_tokenless-0.9.0rc1-cp311-abi3-"
             "manylinux_2_17_x86_64.whl\n"
         )

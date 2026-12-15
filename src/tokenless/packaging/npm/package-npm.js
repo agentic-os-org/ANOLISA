@@ -391,7 +391,7 @@ function packagePlatform(target, binaryPaths) {
     license: 'Apache-2.0',
     repository: {
       type: 'git',
-      url: 'git+https://github.com/alibaba/anolisa.git',
+      url: 'git+https://github.com/agentic-os-org/ANOLISA.git',
       directory: 'src/tokenless',
     },
     os: [target.npm_os],
@@ -620,10 +620,10 @@ process.exit(1);
     license: 'Apache-2.0',
     repository: {
       type: 'git',
-      url: 'git+https://github.com/alibaba/anolisa.git',
+      url: 'git+https://github.com/agentic-os-org/ANOLISA.git',
       directory: 'src/tokenless',
     },
-    homepage: 'https://github.com/alibaba/anolisa/tree/main/src/tokenless',
+    homepage: 'https://github.com/agentic-os-org/ANOLISA/tree/main/src/tokenless',
     keywords: ['anolisa', 'tokenless', 'llm', 'token-optimization', 'compression', 'cli'],
     bin: binMap,
     files: ['bin/', 'scripts/', 'adapters/', 'README.md', 'LICENSE'],

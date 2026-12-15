@@ -115,17 +115,17 @@ raw 压缩包。每个平台提供 `.tar.gz`、SHA256 校验和、CycloneDX SBOM
 一次安装全部已发行技能：
 
 ```
-/extensions install https://github.com/alibaba/ANOLISA?path=src/os-skills
+/extensions install https://github.com/agentic-os-org/ANOLISA?path=src/os-skills
 ```
 
 或按分类单独安装：
 
 ```
-/extensions install https://github.com/alibaba/ANOLISA?path=src/os-skills/ai
-/extensions install https://github.com/alibaba/ANOLISA?path=src/os-skills/system-admin
-/extensions install https://github.com/alibaba/ANOLISA?path=src/os-skills/devops
-/extensions install https://github.com/alibaba/ANOLISA?path=src/os-skills/security
-/extensions install https://github.com/alibaba/ANOLISA?path=src/os-skills/aliyun
+/extensions install https://github.com/agentic-os-org/ANOLISA?path=src/os-skills/ai
+/extensions install https://github.com/agentic-os-org/ANOLISA?path=src/os-skills/system-admin
+/extensions install https://github.com/agentic-os-org/ANOLISA?path=src/os-skills/devops
+/extensions install https://github.com/agentic-os-org/ANOLISA?path=src/os-skills/security
+/extensions install https://github.com/agentic-os-org/ANOLISA?path=src/os-skills/aliyun
 ```
 
 或从本地路径安装：

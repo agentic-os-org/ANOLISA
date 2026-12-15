@@ -15,7 +15,7 @@ ARG VERSION=unknown
 LABEL org.opencontainers.image.title="AgentSight" \
       org.opencontainers.image.description="eBPF-based observability for AI agents" \
       org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.source="https://github.com/alibaba/anolisa"
+      org.opencontainers.image.source="https://github.com/agentic-os-org/ANOLISA"
 
 RUN sed -i -e "s/cloud.aliyuncs/aliyun/g" /etc/yum.repos.d/*.repo
 

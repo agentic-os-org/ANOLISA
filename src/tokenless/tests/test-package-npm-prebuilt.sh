@@ -199,6 +199,15 @@ version = re.search(
     r'(?ms)^\[workspace\.package\]\s*$.*?^version\s*=\s*"([^"]+)"',
     (root / "Cargo.toml").read_text(),
 ).group(1)
+repo = "https://github.com/agentic-os-org/ANOLISA"
+npm = root / "npm"
+checked = json.loads((npm / "package.json").read_text())
+assert checked["repository"]["url"] == repo
+for target in ("win32-x64", "linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"):
+    platform = json.loads((npm / "platforms" / target / "package.json").read_text())
+    built = json.loads((npm / "dist" / f"tokenless-{target}" / "package.json").read_text())
+    assert platform["repository"]["url"] == repo, target
+    assert built["repository"]["url"] == f"git+{repo}.git", target
 source = root / "adapters/tokenless"
 manifest = json.loads((source / "manifest.json.in").read_text().replace("@VERSION@", version))
 assert "qwenwork" in manifest["targets"]
@@ -214,6 +223,11 @@ required = (
     "hooks/shared/compress_response_hook.py", "hooks/shared/tool_categories.json",
 )
 for package in packages:
+    built = json.loads((package / "package.json").read_text())
+    assert built["repository"]["url"] == f"git+{repo}.git", package
+    assert built["homepage"] == checked["homepage"] == f"{repo}/tree/main/src/tokenless"
+    readme = (package / "README.md").read_text()
+    assert f"git clone {repo}.git anolisa\ncd anolisa/src/tokenless\n" in readme, package
     adapters = package / "adapters/tokenless"
     assert json.loads((adapters / "manifest.json").read_text()) == manifest
     assert json.loads((adapters / "qwenwork/.qoder-plugin/plugin.json").read_text()) == plugin

@@ -60,7 +60,7 @@ version = "1.4.1"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.89"
-repository = "https://github.com/alibaba/anolisa"
+repository = "https://github.com/agentic-os-org/ANOLISA"
 publish = false
 
 [workspace.dependencies]

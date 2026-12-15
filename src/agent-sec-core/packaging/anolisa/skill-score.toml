@@ -8,7 +8,7 @@ domain = "security"
 display_name = "Agent Security Core optional Skill Score runtime"
 owner = "agent-sec-core-team"
 license = "Apache-2.0"
-repository = "https://github.com/alibaba/anolisa"
+repository = "https://github.com/agentic-os-org/ANOLISA"
 
 [component.contract]
 schema_version = "1.0"

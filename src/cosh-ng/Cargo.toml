@@ -16,7 +16,7 @@ version = "0.31.0"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0"
-repository = "https://github.com/alibaba/anolisa"
+repository = "https://github.com/agentic-os-org/ANOLISA"
 
 [workspace.dependencies]
 agent-client-protocol = "=2.0.0"

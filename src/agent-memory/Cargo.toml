@@ -9,8 +9,8 @@ rust-version = "1.85"
 description = "Agent memory — filesystem memory for AI agents (Rust MCP Server, Linux-only)"
 license = "Apache-2.0"
 authors = ["Shile Zhang"]
-repository = "https://github.com/alibaba/anolisa"
-homepage = "https://github.com/alibaba/anolisa"
+repository = "https://github.com/agentic-os-org/ANOLISA"
+homepage = "https://github.com/agentic-os-org/ANOLISA"
 keywords = ["memory", "agent", "mcp", "filesystem"]
 categories = ["filesystem", "command-line-utilities"]
 

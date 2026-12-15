@@ -815,7 +815,7 @@ esac
 UNAMEEOF
     chmod +x "$MACOS_PROBE_BIN/uname"
     for architecture in arm64 x86_64; do
-        wheel_url="https://github.com/alibaba/anolisa/releases/download/tokenless/v0.0.0-test/"
+        wheel_url="https://github.com/agentic-os-org/ANOLISA/releases/download/tokenless/v0.0.0-test/"
         wheel_url+="anolisa_tokenless-0.0.0-test-cp311-abi3-macosx_11_0_${architecture}.whl"
         status="$(PROBE_ARCH="$architecture" probe_case 404 "$MACOS_PROBE_BIN")"
         if [ "$status" -eq 1 ] && used_tool curl &&

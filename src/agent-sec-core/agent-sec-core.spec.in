@@ -33,7 +33,7 @@ Release:        %{anolis_release}%{?dist}
 Summary:        Agent Security Core Package (metapackage)
 
 License:        Apache-2.0
-URL:            https://github.com/alibaba/anolisa
+URL:            https://github.com/agentic-os-org/ANOLISA
 Source0:        %{name}-%{version}.tar.gz
 
 # Build dependencies

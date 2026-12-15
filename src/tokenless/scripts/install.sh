@@ -2,7 +2,7 @@
 # Standalone installer for Tokenless CLI.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/alibaba/anolisa/main/src/tokenless/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/agentic-os-org/ANOLISA/main/src/tokenless/scripts/install.sh | bash
 #
 # Environment variables:
 #   TOKENLESS_VERSION      Version to install (default: latest npm release).
@@ -54,7 +54,7 @@
 
 set -euo pipefail
 
-REPO="alibaba/anolisa"
+REPO="agentic-os-org/ANOLISA"
 NPM_PACKAGE="anolisa-tokenless"
 NPM_REGISTRY="https://registry.npmjs.org"
 DEFAULT_INSTALL_DIR="${HOME}/.local/bin"

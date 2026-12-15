@@ -48,7 +48,7 @@
 
 ```bash
 # Clone the repository
-git clone https://github.com/alibaba/anolisa.git
+git clone https://github.com/agentic-os-org/ANOLISA.git anolisa
 cd anolisa/src/agent-sec-core/agent-sec-cli
 
 # Install in development mode (uv manages .venv automatically)
@@ -442,7 +442,7 @@ Use backend-skill in folder dev-tools to create a new rust backend called crypto
 
 ## Contributing
 
-We welcome contributions! Please see our [Contributing Guide](https://github.com/alibaba/anolisa/blob/main/CONTRIBUTING.md) for details.
+We welcome contributions! Please see our [Contributing Guide](https://github.com/agentic-os-org/ANOLISA/blob/main/CONTRIBUTING.md) for details.
 
 1. Fork the repository
 2. Create a feature branch (`git checkout -b feature/amazing-feature`)
@@ -460,7 +460,7 @@ This project is licensed under the Apache License 2.0 - see the [LICENSE](../LIC
 
 ## Acknowledgments
 
-- Part of the [ANOLISA](https://github.com/alibaba/anolisa) project
+- Part of the [ANOLISA](https://github.com/agentic-os-org/ANOLISA) project
 - Developed by Alibaba Cloud and the open-source community
 - Inspired by security best practices for AI Agent platforms
 
@@ -468,6 +468,6 @@ This project is licensed under the Apache License 2.0 - see the [LICENSE](../LIC
 
 ## Support
 
-- **Issues:** [GitHub Issues](https://github.com/alibaba/anolisa/issues)
-- **Discussions:** [GitHub Discussions](https://github.com/alibaba/anolisa/discussions)
+- **Issues:** [GitHub Issues](https://github.com/agentic-os-org/ANOLISA/issues)
+- **Discussions:** [GitHub Discussions](https://github.com/agentic-os-org/ANOLISA/discussions)
 - **Email:** [anolisa@lists.openanolis.cn](mailto:anolisa@lists.openanolis.cn)

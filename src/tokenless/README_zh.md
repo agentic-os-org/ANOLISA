@@ -192,7 +192,7 @@ curl 路径是独立安装脚本，优先使用 npm，失败时回退到源码�
 ```bash
 npm install -g anolisa-tokenless
 
-curl -fsSL https://raw.githubusercontent.com/alibaba/anolisa/main/src/tokenless/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/agentic-os-org/ANOLISA/main/src/tokenless/scripts/install.sh | bash
 ```
 
 由于两者都不注册组件，`anolisa adapter enable` 对它们不适用；请改用
@@ -298,8 +298,8 @@ printf 'name: Alice\nage: 30\n' | tokenless decompress-toon
 从源码构建适合开发者。
 
 ```bash
-git clone <repo-url>
-cd Token-Less
+git clone https://github.com/agentic-os-org/ANOLISA.git anolisa
+cd anolisa/src/tokenless
 
 # 完整安装，构建并安装二进制，随后部署所有 adapter
 make setup

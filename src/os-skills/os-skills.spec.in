@@ -6,7 +6,7 @@ Release:        1%{?dist}
 Summary:        OS Skill for ANOLISA Agentic OS
 
 License:        Apache-2.0
-URL:            https://github.com/alibaba/anolisa
+URL:            https://github.com/agentic-os-org/ANOLISA
 Source0:        %{name}-%{version}.tar.gz
 
 BuildArch:      noarch

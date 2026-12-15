@@ -9,7 +9,7 @@ Release:        %{anolis_release}%{?dist}
 Summary:        AI-oriented workspace snapshot tool based on btrfs
 
 License:        Apache-2.0
-URL:            https://github.com/alibaba/anolisa
+URL:            https://github.com/agentic-os-org/ANOLISA
 Source0:        %{name}-%{version}.tar.gz
 Source1:        %{name}-%{version}-vendor.tar.gz
 

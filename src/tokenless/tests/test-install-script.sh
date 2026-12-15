@@ -833,7 +833,8 @@ assert_no_file "source build does not install rtk" "$S1_DIR/rtk"
 assert_not_contains "no unbound-variable error from the EXIT trap" "$RUN_OUTPUT" "unbound variable"
 assert_not_contains "no leftover-tempdir warning" "$RUN_OUTPUT" "No such file or directory"
 assert_eq "no temporary source tree left behind" "$(find "$TEST_DIR/source-build/tmp" -mindepth 1 | wc -l | tr -d ' ')" "0"
-assert_contains "requests the version tag archive" "$(curl_log source-build)" "archive/refs/tags/tokenless/v${FAKE_VERSION}.tar.gz"
+assert_contains "requests the version tag archive" "$(curl_log source-build)" \
+  "https://github.com/agentic-os-org/ANOLISA/archive/refs/tags/tokenless/v${FAKE_VERSION}.tar.gz"
 assert_not_contains "never requests the main branch archive" "$(curl_log source-build)" "refs/heads/main"
 assert_eq "receipt records the source method" "$(receipt_value source-build method)" "source"
 assert_eq "receipt records the version" "$(receipt_value source-build version)" "$FAKE_VERSION"
@@ -911,7 +912,7 @@ pass "missing tag fails the install"
 assert_contains "requests the pinned tag" "$(curl_log missing-tag)" "archive/refs/tags/tokenless/vdoes-not-exist.tar.gz"
 assert_not_contains "never falls back to main" "$(curl_log missing-tag)" "refs/heads/main"
 assert_contains "explains the no-main-fallback contract" "$RUN_OUTPUT" "never falls back to the 'main' branch"
-assert_contains "reports the missing tag" "$RUN_OUTPUT" "does not exist on alibaba/anolisa"
+assert_contains "reports the missing tag" "$RUN_OUTPUT" "does not exist on agentic-os-org/ANOLISA"
 assert_no_file "installs nothing" "$TEST_DIR/missing-tag/home/.local/bin/tokenless"
 
 # A transport failure (not a 404) must also stop the install without fetching main.

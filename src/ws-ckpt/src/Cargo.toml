@@ -7,4 +7,4 @@ version = "0.7.6"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Alibaba Cloud"]
-repository = "https://github.com/alibaba/anolisa"
+repository = "https://github.com/agentic-os-org/ANOLISA"

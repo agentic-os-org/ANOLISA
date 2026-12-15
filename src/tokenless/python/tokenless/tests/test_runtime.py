@@ -67,7 +67,7 @@ class TokenlessRuntimeTests(unittest.TestCase):
         self.assertIsNotNone(metadata)
         assert metadata is not None
         self.assertIn(
-            "https://github.com/alibaba/anolisa/blob/main/src/tokenless/README.md",
+            "https://github.com/agentic-os-org/ANOLISA/blob/main/src/tokenless/README.md",
             metadata,
         )
         self.assertNotIn("../../README.md", metadata)
