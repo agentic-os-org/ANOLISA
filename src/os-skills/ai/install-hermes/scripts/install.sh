@@ -808,10 +808,13 @@ clone_repo() {
             local autostash_ref=""
             if [ -n "$(git status --porcelain)" ]; then
                 local stash_name
-                stash_name="hermes-install-autostash-$(date -u +%Y%m%d-%H%M%S)"
+                stash_name="hermes-install-autostash-$(date -u +%Y%m%d-%H%M%S)-$$-$RANDOM"
                 log_info "Local changes detected, stashing before update..."
                 git stash push --include-untracked -m "$stash_name"
-                autostash_ref="$(git rev-parse --verify refs/stash)"
+                # A dirty submodule shows up in status, but stash push can
+                # succeed without saving anything in the parent. Only restore
+                # an entry bearing this invocation's marker.
+                autostash_ref="$(git stash list -1 --format=%H --grep-reflog="$stash_name$")"
             fi
 
             git fetch origin
