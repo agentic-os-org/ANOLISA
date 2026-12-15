@@ -972,6 +972,9 @@ def main() -> int:
         report, verdict = write_quick_report(results)
     else:
         repo_root = SCRIPT_DIR.parents[4]
+        # Only checks produced by this attempt can validate the resumed campaign.
+        # The child may fail its preflight before it publishes any progress.
+        (results / "regression.json").unlink(missing_ok=True)
         try:
             run_command(
                 "full regression",
