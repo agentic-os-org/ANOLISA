@@ -128,6 +128,58 @@ def test_profile_manager_uses_empty_config_when_only_the_default_base_config_is_
     assert json.loads(profile.config_path.read_text(encoding="utf-8")) == {}
 
 
+@pytest.mark.parametrize("mirror", [None, "mirror.test"])
+def test_prepare_preserves_previous_workspace_on_image_failure(tmp_path: Path, mirror: str | None) -> None:
+    root = tmp_path / "workspace"
+    markers = [root / "repo" / "edit", root / "openclaw-workspace" / "notes"]
+    for marker in markers:
+        marker.parent.mkdir(parents=True)
+        marker.write_text("previous run", encoding="utf-8")
+
+    settings = make_settings(tmp_path)
+    settings.agent.docker_pull_registry = mirror
+    failed = CommandResult(("docker",), 1, "", "image unavailable")
+    success = CommandResult(("docker",), 0, "", "")
+    # A mirror pull can succeed while tagging the canonical name fails.
+    with (
+        patch("swe_runner.agents.openclaw.adapter.default_workspace_root", return_value=root),
+        patch("swe_runner.run.workspace.docker.run_command", side_effect=[success if mirror else failed, failed]) as run,
+        pytest.raises(RuntimeError, match="image unavailable"),
+    ):
+        OpenClawAdapter().prepare(make_instance(), settings)
+
+    assert [call.args[0][1] for call in run.call_args_list] == ["pull", "tag" if mirror else "image"]
+    assert [marker.read_text(encoding="utf-8") for marker in markers] == ["previous run", "previous run"]
+
+
+def test_prepare_cleans_stale_workspace_after_cached_image_check(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    stale = root / "openclaw-workspace" / "notes"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("previous run", encoding="utf-8")
+
+    def run(cmd: list[str], **kwargs: object) -> CommandResult:
+        if cmd[1] == "pull":
+            return CommandResult(tuple(cmd), 1, "", "offline")
+        if cmd[1] == "image":
+            assert stale.exists()
+            return CommandResult(tuple(cmd), 0, "sha256:cached", "")
+        assert not stale.exists()
+        return CommandResult(tuple(cmd), 0, "", "")
+
+    with (
+        patch("swe_runner.agents.openclaw.adapter.default_workspace_root", return_value=root),
+        patch("swe_runner.run.workspace.docker.run_command", side_effect=run),
+        patch("swe_runner.run.workspace.docker.install_repo_exclude_rules"),
+        patch("swe_runner.agents.openclaw.adapter.get_git_revision", side_effect=RuntimeError("checkout ready")),
+        pytest.raises(RuntimeError, match="checkout ready"),
+    ):
+        OpenClawAdapter().prepare(make_instance(), make_settings(tmp_path))
+
+    assert (root / "repo").is_dir()
+    assert not stale.exists()
+
+
 def test_prepare_creates_case_profile_and_single_local_sandbox_agent(tmp_path: Path) -> None:
     base_config = tmp_path / "base-openclaw.json"
     base_config.write_text('{"agents": {"list": [{"id": "main"}]}}', encoding="utf-8")
