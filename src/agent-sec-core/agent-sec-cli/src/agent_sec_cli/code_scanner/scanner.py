@@ -1,8 +1,9 @@
 import time
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from agent_sec_cli.code_scanner.engine.code_extractor import (
-    extract_inline_code,
+    extract_inline_blocks,
+    mask_inline_payloads,
 )
 from agent_sec_cli.code_scanner.engine.llm_engine import scan_with_llm
 from agent_sec_cli.code_scanner.engine.regex_engine import run_regex_rules
@@ -62,6 +63,54 @@ def _error_result(
     )
 
 
+def _run_for_language(
+    code: str, language: Language, rules: Optional[List[str]]
+) -> List[Finding]:
+    """Run the rules for *language* on one piece of code."""
+    active = load_rules(language)
+    if rules is not None:
+        enabled = set(rules)
+        active = [rule for rule in active if rule.rule_id in enabled]
+    return run_regex_rules(code, active, language)
+
+
+def _merge_findings(findings: List[Finding]) -> List[Finding]:
+    """Combine findings for the same rule across inline and outer scans."""
+    merged: dict[str, Finding] = {}
+    for finding in findings:
+        existing = merged.get(finding.rule_id)
+        if existing is None:
+            merged[finding.rule_id] = finding.model_copy(
+                update={"evidence": list(finding.evidence)}
+            )
+            continue
+        evidence = list(existing.evidence)
+        for item in finding.evidence:
+            if item not in evidence:
+                evidence.append(item)
+        existing.evidence = evidence
+    return list(merged.values())
+
+
+def _scan_with_inline_blocks(
+    code: str,
+    blocks: List[Any],
+    rules: Optional[List[str]],
+) -> List[Finding]:
+    """Scan every inline block in its language and the outer shell command.
+
+    Inline payloads are masked in the outer text so Python or nested shell
+    text cannot trigger unrelated outer rules, while executed command
+    substitutions (``$(...)``, backticks) stay visible to shell rules.
+    """
+    findings = _run_for_language(
+        mask_inline_payloads(code, blocks), Language.BASH, rules
+    )
+    for block in blocks:
+        findings.extend(_run_for_language(block.code, block.language, rules))
+    return _merge_findings(findings)
+
+
 def scan(
     code: str,
     language: Language,
@@ -90,20 +139,20 @@ def scan(
         return scan_with_llm(code, language)
 
     try:
-        # For bash code, attempt inline extraction to detect nested python etc.
+        findings: List[Finding] = []
         if language == Language.BASH:
-            # NOTE: nested Python-in-Bash-in-Python is not handled for now.
-            # Also not handled: multi-command strings where only one part
-            # is an interpreter call (e.g. "cd /tmp && python3 -c 'code'").
-            inline = extract_inline_code(code)
-            if inline is not None:
-                code, language = inline
-
-        all_rules = load_rules(language)
-        if rules is not None:
-            enabled = set(rules)
-            all_rules = [r for r in all_rules if r.rule_id in enabled]
-        findings = run_regex_rules(code, all_rules, language)
+            blocks = extract_inline_blocks(code)
+            if blocks:
+                findings = _scan_with_inline_blocks(code, blocks, rules)
+                inline_languages = {block.language for block in blocks}
+                if inline_languages == {Language.PYTHON}:
+                    language = Language.PYTHON
+                else:
+                    language = Language.BASH
+            else:
+                findings = _run_for_language(code, Language.BASH, rules)
+        else:
+            findings = _run_for_language(code, language, rules)
         verdict = _compute_verdict(findings)
         summary = _build_summary(findings, language)
         elapsed = (time.monotonic_ns() - start) // 1_000_000

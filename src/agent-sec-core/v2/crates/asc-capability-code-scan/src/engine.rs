@@ -537,17 +537,22 @@ pub fn run_regex_rules(
     rules: &[RuleDefinition],
     language: Language,
 ) -> Result<Vec<Finding>, CodeScanError> {
-    run_regex_rules_for_inputs(&[code], rules, language)
+    Ok(run_regex_rules_for_inputs(&[(0, code)], rules, language)?
+        .into_iter()
+        .map(|(_, finding)| finding)
+        .collect())
 }
 
+/// Compile each rule once for a batch. Keep the source position of its first
+/// hit so independent language batches can be merged in encounter order.
 pub(crate) fn run_regex_rules_for_inputs(
-    inputs: &[&str],
+    inputs: &[(usize, &str)],
     rules: &[RuleDefinition],
     language: Language,
-) -> Result<Vec<Finding>, CodeScanError> {
+) -> Result<Vec<(usize, Finding)>, CodeScanError> {
     let normalized_inputs: Vec<Option<String>> = inputs
         .iter()
-        .map(|code| {
+        .map(|(_, code)| {
             if language == Language::Bash
                 && (code.contains('\\') || code.contains('\'') || code.contains('"'))
             {
@@ -560,7 +565,7 @@ pub(crate) fn run_regex_rules_for_inputs(
         .collect();
     let input_len = inputs
         .iter()
-        .map(|code| code.len())
+        .map(|(_, code)| code.len())
         .chain(
             normalized_inputs
                 .iter()
@@ -592,8 +597,9 @@ pub(crate) fn run_regex_rules_for_inputs(
             None
         };
         let mut evidence = Vec::new();
+        let mut first_hit = None;
         // Match independently: joining calls could manufacture a shell pipeline.
-        for (idx, code) in inputs.iter().enumerate() {
+        for (idx, &(position, code)) in inputs.iter().enumerate() {
             let mut matched =
                 match_single_input(code, &pattern, &targets, prefilter.as_ref(), language)?;
             if let Some(norm) = normalized_inputs[idx].as_deref() {
@@ -607,18 +613,22 @@ pub(crate) fn run_regex_rules_for_inputs(
                     .collect();
                 matched.extend(additions);
             }
-            evidence.extend(matched);
+            if !matched.is_empty() {
+                first_hit.get_or_insert(position);
+                evidence.extend(matched);
+            }
         }
-        if evidence.is_empty() {
-            continue;
-        }
-        findings.push(Finding {
-            rule_id: rule.rule_id.clone(),
-            severity: rule.severity,
-            desc_zh: rule.desc_zh.clone(),
-            desc_en: rule.desc_en.clone(),
-            evidence,
-        });
+        let Some(position) = first_hit else { continue };
+        findings.push((
+            position,
+            Finding {
+                rule_id: rule.rule_id.clone(),
+                severity: rule.severity,
+                desc_zh: rule.desc_zh.clone(),
+                desc_en: rule.desc_en.clone(),
+                evidence,
+            },
+        ));
     }
     Ok(findings)
 }

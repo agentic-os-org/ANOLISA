@@ -1,6 +1,6 @@
 //! Scan orchestration: the single entry point that turns code into a verdict.
 //!
-//! It validates input, scans Bash input alongside an extracted interpreter payload,
+//! It validates input, scans Bash input alongside its inline interpreter payloads,
 //! optionally narrows the rule set, runs the regex engine, and assembles a
 //! [`ScanResult`]. Every failure is turned into an error result rather than
 //! propagated, because the caller must always receive a verdict.
@@ -10,10 +10,9 @@ use std::time::Instant;
 
 use crate::engine::run_regex_rules_for_inputs;
 use crate::errors::CodeScanError;
-use crate::extractor::{extract_inline_code, extract_python_shell_commands};
+use crate::extractor::{extract_inline_blocks, extract_python_shell_commands};
 use crate::findings::{Finding, Verdict, build_summary, compute_verdict, merge_findings};
 use crate::rules::{Language, load_rules};
-use crate::run_regex_rules;
 
 /// Engine version reported in every result.
 ///
@@ -115,13 +114,12 @@ pub fn scan(code: &str, language: Language, rules: Option<&[String]>, mode: &str
     // Resolved before the pipeline runs so that a failure reports the language
     // actually scanned. V1 rebinds its `code`/`language` locals inside the try
     // block, so its error handler already sees the rewritten language.
-    let (target, language) = resolve_target(code, language);
-    let findings = scan_with_regex(&target, language, rules).and_then(|mut findings| {
-        if matches!(target, Cow::Owned(_)) {
-            merge_findings(&mut findings, scan_with_regex(code, Language::Bash, rules)?);
-        }
-        Ok(findings)
-    });
+    let targets = match resolve_targets(code, language) {
+        Ok(targets) => targets,
+        Err(error) => return ScanResult::error(language, elapsed_ms(start), &error),
+    };
+    let language = targets[0].1;
+    let findings = scan_with_regex(&targets, rules);
 
     match findings {
         Ok(findings) => {
@@ -141,52 +139,61 @@ pub fn scan(code: &str, language: Language, rules: Option<&[String]>, mode: &str
     }
 }
 
-/// Returns the code and language that will actually be scanned.
-///
-/// A Bash command may wrap an inline interpreter call; rewriting code and
-/// language together is what makes a python-in-bash snippet report
-/// `language = python`. Nested interpreters are out of scope, matching V1.
-///
-/// Kept separate from the pipeline so the success and error paths cannot
-/// disagree about the language.
-fn resolve_target(code: &str, language: Language) -> (Cow<'_, str>, Language) {
-    if language == Language::Bash
-        && let Some((inline_code, inline_language)) = extract_inline_code(code)
-    {
-        return (Cow::Owned(inline_code), inline_language);
-    }
-    (Cow::Borrowed(code), language)
-}
-
-/// Loads the rule set for `language`, narrows it, and runs the regex engine.
-///
-/// # Errors
-/// Propagates the first rule- or engine-layer failure so [`scan`] can render it
-/// as an error result.
-fn scan_with_regex(
+/// Keep the first payload as the reported language. The complete original
+/// Bash command is always scanned last, including when a payload is Bash.
+fn resolve_targets(
     code: &str,
     language: Language,
+) -> Result<Vec<(Cow<'_, str>, Language)>, CodeScanError> {
+    let mut targets = if language == Language::Bash {
+        extract_inline_blocks(code)?
+    } else {
+        Vec::new()
+    };
+    targets.push((Cow::Borrowed(code), language));
+    Ok(targets)
+}
+
+/// Keep snippets separate so matches cannot cross argument boundaries. Batch
+/// by language to avoid recompiling the entire rule set for every snippet.
+fn scan_with_regex(
+    targets: &[(Cow<'_, str>, Language)],
     rules: Option<&[String]>,
 ) -> Result<Vec<Finding>, CodeScanError> {
-    let mut rule_set = load_rules(language)?;
-    if let Some(enabled) = rules {
-        rule_set.retain(|rule| enabled.iter().any(|id| id == &rule.rule_id));
-    }
-    let mut findings = run_regex_rules(code, &rule_set, language)?;
-    if language == Language::Python {
-        let commands = extract_python_shell_commands(code);
-        if !commands.is_empty() {
-            let mut shell_rules = load_rules(Language::Bash)?;
-            if let Some(enabled) = rules {
-                shell_rules.retain(|rule| enabled.iter().any(|id| id == &rule.rule_id));
+    let mut python = Vec::new();
+    let mut bash = Vec::new();
+    for (position, (code, language)) in targets.iter().enumerate() {
+        match language {
+            Language::Bash => bash.push((position, code.as_ref())),
+            Language::Python => {
+                python.push((position, code.as_ref()));
+                for command in extract_python_shell_commands(code) {
+                    bash.push((position, command));
+                }
             }
-            merge_findings(
-                &mut findings,
-                run_regex_rules_for_inputs(&commands, &shell_rules, Language::Bash)?,
-            );
         }
     }
-    Ok(findings)
+    let single_input = python.len() + bash.len() == 1;
+    let mut hits = Vec::new();
+    for (language, inputs) in [(Language::Python, python), (Language::Bash, bash)] {
+        if inputs.is_empty() {
+            continue;
+        }
+        let mut rule_set = load_rules(language)?;
+        if let Some(enabled) = rules {
+            rule_set.retain(|rule| enabled.contains(&rule.rule_id));
+        }
+        hits.extend(run_regex_rules_for_inputs(&inputs, &rule_set, language)?);
+    }
+    // Stable ordering retains the rule order within each payload.
+    hits.sort_by_key(|(position, _)| *position);
+    let findings = hits.into_iter().map(|(_, finding)| finding).collect();
+    if single_input {
+        return Ok(findings);
+    }
+    let mut merged = Vec::new();
+    merge_findings(&mut merged, findings);
+    Ok(merged)
 }
 
 /// Whole milliseconds elapsed since `start`, saturating rather than wrapping.
@@ -233,19 +240,20 @@ mod tests {
         // V1 rebinds its code/language locals before entering the pipeline, so
         // an error result carries the rewritten language. Resolve once before
         // either the success or error path for the same contract in V2.
-        let (code, language) = resolve_target(
+        let targets = resolve_targets(
             r#"python3 -c "import os; os.system('rm -rf /')""#,
             Language::Bash,
-        );
-        assert_eq!(language, Language::Python);
-        assert_eq!(code, "import os; os.system('rm -rf /')");
+        )
+        .unwrap();
+        assert_eq!(targets[0].1, Language::Python);
+        assert_eq!(targets[0].0, "import os; os.system('rm -rf /')");
 
-        let (code, language) = resolve_target("rm -rf /tmp/test", Language::Bash);
-        assert_eq!(language, Language::Bash);
-        assert!(matches!(code, Cow::Borrowed(_)));
+        let targets = resolve_targets("echo hello", Language::Bash).unwrap();
+        assert_eq!(targets[0].1, Language::Bash);
+        assert!(matches!(targets[0].0, Cow::Borrowed(_)));
 
-        let (_, language) = resolve_target("bash -c 'rm -rf /'", Language::Python);
-        assert_eq!(language, Language::Python);
+        let targets = resolve_targets("bash -c 'echo ok'", Language::Python).unwrap();
+        assert_eq!(targets[0].1, Language::Python);
     }
 
     #[test]
@@ -399,6 +407,92 @@ mod tests {
             assert!(result.ok, "{code}: {}", result.summary);
             assert_eq!(result.verdict, expected.verdict, "{code}");
             assert_eq!(result.findings, expected.findings, "{code}");
+        }
+    }
+
+    #[test]
+    fn inline_findings_follow_the_first_matching_block_across_languages() {
+        let rules = [
+            "shell-persistence".to_owned(),
+            "py-unsafe-deserialization".to_owned(),
+        ];
+        let bash = "sh -c 'systemctl enable fixture.service'";
+        let python = "python -c 'pickle.loads(sample)'";
+        for (command, first, second) in [
+            (format!("{bash};{python};{bash}"), &rules[0], &rules[1]),
+            (format!("{python};{bash};{python}"), &rules[1], &rules[0]),
+        ] {
+            let result = scan(&command, Language::Bash, Some(&rules), "regex");
+            assert_eq!(
+                result
+                    .findings
+                    .iter()
+                    .map(|f| &f.rule_id)
+                    .collect::<Vec<_>>(),
+                [first, second]
+            );
+        }
+    }
+
+    #[test]
+    fn inline_later_payload_is_scanned_with_its_own_rules() {
+        let rules = ["py-unsafe-deserialization".to_owned()];
+        let expected = scan(
+            "pickle.loads(sample)",
+            Language::Python,
+            Some(&rules),
+            "regex",
+        );
+        assert_eq!(expected.verdict, Verdict::Warn);
+        for code in [
+            r#"python3 -c "print(1)" && python3 -c "pickle.loads(sample)""#,
+            r"sh -c 'echo ok' | python -c 'pickle.loads(sample)'",
+            r"python -c 'pickle.loads(sample)';python -c 'pickle.loads(sample)'",
+        ] {
+            let result = scan(code, Language::Bash, Some(&rules), "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert_eq!(result.findings, expected.findings, "{code}");
+            assert_eq!(
+                scan(code, Language::Bash, Some(&[]), "regex").verdict,
+                Verdict::Pass
+            );
+        }
+    }
+
+    #[test]
+    fn inline_interpreter_can_follow_a_separator_without_space() {
+        for separator in [";", "&&", "||", "|", "&", "\n"] {
+            let code = format!("echo ok{separator}python3 -c 'pickle.loads(sample)'");
+            let result = scan(&code, Language::Bash, None, "regex");
+            assert_eq!(result.language, Language::Python, "{code}");
+            assert_eq!(result.verdict, Verdict::Warn, "{code}");
+        }
+    }
+
+    #[test]
+    fn inline_substitutions_are_commands_inside_double_quotes() {
+        for code in [
+            r#"echo "$(python3 -c 'pickle.loads(sample)')""#,
+            r#"echo "`python3 -c 'pickle.loads(sample)'`""#,
+            r#"echo "$(echo "$(python3 -c 'pickle.loads(sample)')")""#,
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert_eq!(result.verdict, Verdict::Warn, "{code}");
+            assert_eq!(result.language, Language::Python, "{code}");
+        }
+    }
+
+    #[test]
+    fn inline_literal_text_and_comments_are_not_commands() {
+        for code in [
+            r#"echo "example python3 -c 'pickle.loads(sample)'""#,
+            r#"echo 'example python3 -c "pickle.loads(sample)"'"#,
+            r#"echo "\$(python3 -c 'pickle.loads(sample)')""#,
+            "echo \"$(echo ok # python -c 'pickle.loads(sample)'\n)\"",
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert_eq!(result.language, Language::Bash, "{code}");
+            assert_eq!(result.verdict, Verdict::Pass, "{code}");
         }
     }
 
