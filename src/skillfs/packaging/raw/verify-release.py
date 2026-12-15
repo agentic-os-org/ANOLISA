@@ -19,16 +19,30 @@ def verify(root: Path, contract_path: Path, os_name: str, arch: str) -> str:
     ):
         raise ValueError(f"invalid workspace version: {version!r}")
     contract = tomllib.loads(contract_path.read_text())
-    component = contract["component"]
-    if component["name"] != "skillfs" or component["version"] != version:
+    component = contract.get("component")
+    if not isinstance(component, dict):
+        raise ValueError("raw contract component must be a table")
+    if component.get("name") != "skillfs" or component.get("version") != version:
         raise ValueError("raw contract identity does not match skillfs workspace")
-    platform = component["platform"]
+    platform = component.get("platform")
+    if (
+        not isinstance(platform, dict)
+        or not isinstance(platform.get("os"), list)
+        or not isinstance(platform.get("arch"), list)
+    ):
+        raise ValueError("raw contract platform must define os and arch lists")
     if os_name not in platform["os"] or arch not in platform["arch"]:
         raise ValueError(f"raw contract does not support {os_name}/{arch}")
-    if component["layout"]["modes"] != ["system"]:
+    layout = component.get("layout")
+    if not isinstance(layout, dict) or layout.get("modes") != ["system"]:
         raise ValueError("skillfs requires system install mode")
     rpm = tomllib.loads((root / "packaging/anolisa/rpm/component.toml").read_text())
-    if rpm["component"]["name"] != "skillfs" or rpm["component"]["version"] != version:
+    rpm_component = rpm.get("component")
+    if (
+        not isinstance(rpm_component, dict)
+        or rpm_component.get("name") != "skillfs"
+        or rpm_component.get("version") != version
+    ):
         raise ValueError("RPM component identity does not match workspace")
     if not (root / "docs/skills/skillfs-mount/SKILL.md").is_file():
         raise ValueError("missing bundled skillfs-mount/SKILL.md")

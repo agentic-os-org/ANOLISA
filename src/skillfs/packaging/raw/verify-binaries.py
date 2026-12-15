@@ -22,7 +22,10 @@ def verify(binary: Path, arch: str, metadata: Path | None, version: str) -> None
         for key, expected in (("version", version), ("target_os", "linux"), ("target_arch", arch)):
             if build[key] != expected:
                 raise ValueError(f"build metadata {key} does not match {expected}")
-        if build["binaries"]["skillfs"] != hashlib.sha256(blob).hexdigest():
+        binaries = build.get("binaries")
+        if not isinstance(binaries, dict) or not isinstance(binaries.get("skillfs"), str):
+            raise ValueError("build metadata missing binaries.skillfs")
+        if binaries["skillfs"] != hashlib.sha256(blob).hexdigest():
             raise ValueError("skillfs SHA-256 does not match build metadata")
 
 

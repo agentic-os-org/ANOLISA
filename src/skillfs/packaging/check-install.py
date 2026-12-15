@@ -23,6 +23,8 @@ def validate(destination: str, targets: list[str]) -> None:
             raise ValueError("DESTDIR contains traversal")
         check_ancestors(Path(destination))
     for target in targets:
+        if ":" not in target:
+            raise ValueError(f"invalid installation target: {target}")
         kind, raw_path = target.split(":", 1)
         if kind not in ("file", "tree") or not raw_path.startswith("/"):
             raise ValueError(f"invalid installation target: {target}")
@@ -44,6 +46,8 @@ def validate(destination: str, targets: list[str]) -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        raise SystemExit("ERROR: usage: check-install.py <destdir> [kind:path ...]")
     try:
         validate(sys.argv[1], sys.argv[2:])
     except (OSError, ValueError) as error:
