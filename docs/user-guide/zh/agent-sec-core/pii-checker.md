@@ -47,6 +47,8 @@ V2 保留原有顶层结果字段，在 `summary` 中增加证据元数据：
 
 `bytes_scanned` 保留 V1 前缀计数，可能包含被 `scanned_bytes` 排除的不完整 UTF-8 尾部。
 `partial` 结果仍可能为 `pass`：verdict 只聚合已发现的 findings。判断证据是否完整时必须检查 coverage。
+`--format text` 在输入被截断时输出 `Truncated: true`，在 coverage 不完整时输出
+`Coverage: <status> (<reasons>)`，使可读文本结果与完整扫描可区分。
 
 
 V2 在匹配过程中限制保留的 finding 明细，增量构造脱敏文本，并将返回报告限制在 512 KiB

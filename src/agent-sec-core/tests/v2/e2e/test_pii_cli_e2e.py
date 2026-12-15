@@ -274,6 +274,38 @@ def test_empty_warning_low_confidence_and_text_output(pii_daemon):
     assert "Redacted text:" in text.stdout and "alice@company.cn" not in text.stdout
 
 
+def test_text_output_surfaces_max_bytes_input_truncation(pii_daemon):
+    complete = pii_daemon.cli(
+        "scan-pii",
+        "--text",
+        "alice@company.cn",
+        "--format",
+        "text",
+        "--source",
+        "manual",
+        "--redact-output",
+    )
+    truncated = pii_daemon.cli(
+        "scan-pii",
+        "--text",
+        "alice@company.cnXYZ",
+        "--max-bytes",
+        "16",
+        "--format",
+        "text",
+        "--source",
+        "manual",
+        "--redact-output",
+    )
+    assert complete.returncode == 0 and truncated.returncode == 0
+    assert complete.stderr == truncated.stderr == ""
+    assert "Truncated:" not in complete.stdout
+    assert "Coverage:" not in complete.stdout
+    assert complete.stdout != truncated.stdout
+    assert "Truncated: true" in truncated.stdout
+    assert "Coverage: partial (input_truncated)" in truncated.stdout
+
+
 def test_dense_report_retains_complete_verdict_and_one_terminal_event(
     pii_daemon, pii_environment
 ):
