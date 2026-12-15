@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::skill::{metadata_render, METADATA_RENDER_MAX};
 
 const CONTEXT_DIR: &str = ".copilot-shell";
-const CONTEXT_BASENAME: &str = "CONTEXT.md";
+pub(crate) const CONTEXT_BASENAME: &str = "CONTEXT.md";
 const CONTEXT_FILE: &str = ".copilot-shell/CONTEXT.md";
 pub(crate) const MAX_CONTEXT_FILE_BYTES: u64 = 64 * 1024;
 
@@ -107,14 +107,12 @@ fn open_confined_context_read(root: &Path) -> std::io::Result<File> {
     File::open(path)
 }
 
-/// Opens `<root>/.copilot-shell/CONTEXT.md` for read/write without traversing
-/// symlinks at either `.copilot-shell` or `CONTEXT.md`.
+/// Pins the context directory for the lock, file access and atomic replacement.
 #[cfg(unix)]
-pub(crate) fn open_confined_context_write(root: &Path) -> Result<File, String> {
+pub(crate) fn open_confined_context_dir(root: &Path) -> Result<File, String> {
     use rustix::fs::{mkdirat, openat, Mode, OFlags, CWD};
     use rustix::io::Errno;
 
-    let display = root.join(CONTEXT_FILE);
     let root_fd = openat(
         CWD,
         root,
@@ -156,9 +154,17 @@ pub(crate) fn open_confined_context_write(root: &Path) -> Result<File, String> {
             ));
         }
     };
+    Ok(File::from(dir_fd))
+}
+
+/// Opens the current context in the pinned directory after acquiring the memory lock.
+#[cfg(unix)]
+pub(crate) fn open_confined_context_write(dir: &File, display: &Path) -> Result<File, String> {
+    use rustix::fs::{openat, Mode, OFlags};
+    use rustix::io::Errno;
 
     let file_fd = openat(
-        &dir_fd,
+        dir,
         CONTEXT_BASENAME,
         OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::from_bits_truncate(0o644),

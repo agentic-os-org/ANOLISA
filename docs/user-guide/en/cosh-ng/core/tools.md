@@ -25,6 +25,38 @@ leaves the file unchanged. Include more surrounding text to identify one
 occurrence. With `replace_all=true`, `edit` replaces non-overlapping matches
 from left to right: replacing `aba` with `X` in `ababa` produces `Xba`.
 
+## Persistent memories
+
+`save_memory` adds a fact to `.copilot-shell/CONTEXT.md` under the project root
+by default. With `scope="global"`, it uses the home directory instead. An
+already saved fact is not added again.
+
+Core skips a context file larger than 64 KiB (65,536 bytes) when loading a
+session. Each scope has its own limit. If the current file or the proposed
+Markdown exceeds it, the save fails and existing bytes stay intact. Shorten
+the fact or reduce the file size before retrying.
+
+Saves stage and sync the updated context before replacing the existing file.
+An error before replacement preserves the existing bytes, so a later retry can
+add the fact after storage recovers. If replacement succeeds but syncing the
+parent directory fails, the tool reports the memory as saved and warns
+that the directory sync failed. You do not need to repeat the save.
+
+Concurrent saves lock `.copilot-shell/.cosh-memory.lock` before opening the
+current context. Keep the lock file while any Core instance is running. Use the
+updated version and the same OS account for all concurrent writers. The lock
+is private to its owner. Older versions lock the context inode and do not
+share this coordination.
+
+Core still rejects symbolic links at `.copilot-shell` or `CONTEXT.md` and
+requires a regular context file. It refuses updates to files with multiple
+hard links to keep their contents in sync.
+
+Atomic replacement requires read, creation and replacement permission in the target
+directory. It preserves Unix mode bits. The new inode does not inherit owner,
+group, ACLs or extended attributes. The Markdown format is unchanged, so
+rollback needs no data migration. Stop concurrent writers before downgrading.
+
 ## Approval choices
 
 | Core mode | ReadOnly | FileEdit | Shell, network, MCP, external |

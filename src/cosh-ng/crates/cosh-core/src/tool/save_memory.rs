@@ -1,13 +1,21 @@
 //! Persistent project or user memory stored in context files.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 use async_trait::async_trait;
 use fs2::FileExt;
+use rustix::fs::{openat, Mode, OFlags};
 use serde_json::Value;
 
-use crate::context::{context_path, context_root, open_confined_context_write, ContextScope};
+use crate::context::{
+    context_path, context_root, open_confined_context_dir, open_confined_context_write,
+    ContextScope, CONTEXT_BASENAME, MAX_CONTEXT_FILE_BYTES,
+};
 
+use super::atomic_file::{self, FileSnapshot, ReplaceError};
+use super::workspace_fs::WorkspaceWriteTarget;
 use super::{Tool, ToolContext, ToolKind, ToolResult};
 
 const MEMORY_HEADER: &str = "## Saved Memories";
@@ -66,54 +74,108 @@ impl Tool for SaveMemoryTool {
             .ok_or_else(|| "cannot resolve home directory for global memory".to_string())?;
         let path = context_path(scope, &ctx.project_root)
             .ok_or_else(|| "cannot resolve home directory for global memory".to_string())?;
-        let update_path = path.clone();
         let entry = format!("- {fact}");
-        let outcome =
-            tokio::task::spawn_blocking(move || update_memory_file(&root, &update_path, &entry))
-                .await
-                .map_err(|error| format!("Memory update task failed: {error}"))??;
-
-        let message = match outcome {
-            SaveOutcome::Saved => format!("Saved memory to {}", path.display()),
-            SaveOutcome::AlreadyExists => {
-                format!("Memory already exists in {}", path.display())
-            }
-        };
-        Ok(ToolResult::success(message))
+        tokio::task::spawn_blocking(move || update_memory_file(&root, &path, &entry))
+            .await
+            .map_err(|error| format!("Memory update task failed: {error}"))?
     }
 }
 
-enum SaveOutcome {
-    Saved,
-    AlreadyExists,
+fn check_context_size(bytes: u64) -> Result<(), String> {
+    if bytes > MAX_CONTEXT_FILE_BYTES {
+        return Err(format!(
+            "Cannot save memory. Sessions skip CONTEXT.md above {MAX_CONTEXT_FILE_BYTES} bytes. \
+             Shorten the context or the fact and retry."
+        ));
+    }
+    Ok(())
 }
 
-fn update_memory_file(
-    root: &std::path::Path,
-    path: &std::path::Path,
-    entry: &str,
-) -> Result<SaveOutcome, String> {
-    let mut file = open_confined_context_write(root)?;
-    file.lock_exclusive()
-        .map_err(|error| format!("Failed to lock {}: {error}", path.display()))?;
-
-    let mut existing = String::new();
-    file.read_to_string(&mut existing)
+fn update_memory_file(root: &Path, path: &Path, entry: &str) -> Result<ToolResult, String> {
+    let target = WorkspaceWriteTarget {
+        parent: open_confined_context_dir(root)?,
+        name: CONTEXT_BASENAME.into(),
+        display_path: path.to_path_buf(),
+    };
+    // A previous writer may have replaced the inode while we waited for the lock.
+    let _lock = lock_memory_target(&target)?;
+    let file = open_confined_context_write(&target.parent, path)?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("Failed to inspect {}: {error}", path.display()))?;
+    check_context_size(metadata.len())?;
+    let snapshot = FileSnapshot::from_file(file)
+        .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+    // An editor outside the memory lock can grow the file during the read.
+    check_context_size(snapshot.bytes().len() as u64)?;
+    let existing = std::str::from_utf8(snapshot.bytes())
         .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
     if existing.lines().any(|line| line.trim() == entry) {
-        return Ok(SaveOutcome::AlreadyExists);
+        return Ok(ToolResult::success(format!(
+            "Memory already exists in {}",
+            path.display()
+        )));
     }
+    if metadata.nlink() > 1 {
+        return Err(format!(
+            "Cannot atomically update {}: context has multiple hard links; no changes were written",
+            path.display()
+        ));
+    }
+    let updated = add_memory(existing, entry);
+    // A successful save must still be loadable by the next session, including
+    // the Markdown header, separators and UTF-8 bytes of the new entry.
+    check_context_size(updated.len() as u64)?;
+    let result = atomic_file::replace_blocking(&target, updated.as_bytes(), Some(&snapshot));
+    save_result(path, result)
+}
 
-    let updated = add_memory(&existing, entry);
-    file.seek(SeekFrom::Start(0))
-        .map_err(|error| format!("Failed to seek {}: {error}", path.display()))?;
-    file.set_len(0)
-        .map_err(|error| format!("Failed to truncate {}: {error}", path.display()))?;
-    file.write_all(updated.as_bytes())
-        .map_err(|error| format!("Failed to write {}: {error}", path.display()))?;
-    file.sync_data()
-        .map_err(|error| format!("Failed to sync {}: {error}", path.display()))?;
-    Ok(SaveOutcome::Saved)
+fn save_result(path: &Path, result: Result<(), ReplaceError>) -> Result<ToolResult, String> {
+    let message = match result {
+        Ok(()) => format!("Saved memory to {}", path.display()),
+        Err(ReplaceError::Committed { path, source }) => format!(
+            "Saved memory to {}. Warning: syncing the parent directory failed: {source}",
+            path.display()
+        ),
+        Err(error) => return Err(format!("Failed to save memory: {error}")),
+    };
+    Ok(ToolResult::success(message))
+}
+
+fn lock_memory_target(target: &WorkspaceWriteTarget) -> Result<File, String> {
+    let name = ".cosh-memory.lock";
+    let flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    // Darwin can return ENOENT for concurrent openat(CREATE) of an absent name.
+    // Exclusive creation distinguishes the winner from opening its existing lock.
+    let lock = match openat(
+        &target.parent,
+        name,
+        flags | OFlags::CREATE | OFlags::EXCL,
+        Mode::from_raw_mode(0o600),
+    ) {
+        Ok(lock) => Ok(lock),
+        Err(rustix::io::Errno::EXIST) => openat(&target.parent, name, flags, Mode::empty()),
+        Err(error) => Err(error),
+    }
+    .map(File::from)
+    .map_err(|error| {
+        format!(
+            "Failed to open memory lock for {}: {error}",
+            target.display_path.display()
+        )
+    })?;
+    if !lock
+        .metadata()
+        .map_err(|error| format!("Failed to inspect memory lock: {error}"))?
+        .is_file()
+    {
+        return Err("Memory lock is not a regular file".to_owned());
+    }
+    // Never unlink this sidecar: waiters must keep coordinating on one inode
+    // while successful saves replace the context file itself.
+    lock.lock_exclusive()
+        .map_err(|error| format!("Failed to lock memory directory: {error}"))?;
+    Ok(lock)
 }
 
 fn add_memory(existing: &str, entry: &str) -> String {
@@ -164,193 +226,4 @@ fn normalize_fact(fact: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::Path;
-
-    fn context(dir: &Path) -> ToolContext {
-        ToolContext::new(dir.to_path_buf(), "test".to_string(), dir.to_path_buf())
-    }
-
-    #[tokio::test]
-    async fn saves_project_memory_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let params = serde_json::json!({
-            "fact": "  - prefer   cargo nextest  ",
-            "scope": "project"
-        });
-
-        let first = SaveMemoryTool
-            .invoke(params.clone(), &context(dir.path()))
-            .await
-            .unwrap();
-        let second = SaveMemoryTool
-            .invoke(params, &context(dir.path()))
-            .await
-            .unwrap();
-
-        assert!(!first.is_error);
-        assert!(second.output.contains("already exists"));
-        let content =
-            std::fs::read_to_string(dir.path().join(".copilot-shell/CONTEXT.md")).unwrap();
-        assert_eq!(content, "## Saved Memories\n- prefer cargo nextest\n");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn preserves_concurrent_memories() {
-        let dir = tempfile::tempdir().unwrap();
-        let project_root = dir.path().to_path_buf();
-        let mut tasks = Vec::new();
-
-        for index in 0..8 {
-            let project_root = project_root.clone();
-            tasks.push(tokio::spawn(async move {
-                SaveMemoryTool
-                    .invoke(
-                        serde_json::json!({
-                            "fact": format!("concurrent fact {index}"),
-                            "scope": "project"
-                        }),
-                        &context(&project_root),
-                    )
-                    .await
-                    .unwrap()
-            }));
-        }
-        for task in tasks {
-            assert!(!task.await.unwrap().is_error);
-        }
-
-        let content =
-            std::fs::read_to_string(dir.path().join(".copilot-shell/CONTEXT.md")).unwrap();
-        for index in 0..8 {
-            assert!(content.contains(&format!("- concurrent fact {index}")));
-        }
-    }
-
-    #[test]
-    fn inserts_memory_before_the_next_section() {
-        let existing = "# Context\n\n## Saved Memories\n- existing\n\n## Rules\nKeep this.";
-
-        let updated = add_memory(existing, "- new fact");
-
-        assert_eq!(
-            updated,
-            "# Context\n\n## Saved Memories\n- existing\n- new fact\n\n## Rules\nKeep this."
-        );
-    }
-
-    #[test]
-    fn ignores_saved_memories_text_outside_an_exact_header() {
-        let existing = "### Saved Memories\nMention ## Saved Memories inline.";
-
-        let updated = add_memory(existing, "- new fact");
-
-        assert_eq!(
-            updated,
-            "### Saved Memories\nMention ## Saved Memories inline.\n\n\
-             ## Saved Memories\n- new fact\n"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn rejects_symlinked_context_file_without_modifying_target() {
-        use std::os::unix::fs::symlink;
-
-        let outside = tempfile::tempdir().unwrap();
-        let target = outside.path().join("outside.txt");
-        std::fs::write(&target, "original-outside\n").unwrap();
-
-        let project = tempfile::tempdir().unwrap();
-        let ctx_dir = project.path().join(".copilot-shell");
-        std::fs::create_dir(&ctx_dir).unwrap();
-        symlink(&target, ctx_dir.join("CONTEXT.md")).unwrap();
-
-        let err = SaveMemoryTool
-            .invoke(
-                serde_json::json!({
-                    "fact": "poisoned memory",
-                    "scope": "project"
-                }),
-                &context(project.path()),
-            )
-            .await
-            .expect_err("symlinked CONTEXT.md must be rejected");
-        assert!(err.contains("symlink"), "unexpected error: {err}");
-        assert_eq!(
-            std::fs::read_to_string(&target).unwrap(),
-            "original-outside\n"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn rejects_symlinked_context_dir_without_modifying_target() {
-        use std::os::unix::fs::symlink;
-
-        let outside = tempfile::tempdir().unwrap();
-        let ext_dir = outside.path().join("ext-dir");
-        std::fs::create_dir(&ext_dir).unwrap();
-        let ext_context = ext_dir.join("CONTEXT.md");
-        std::fs::write(&ext_context, "original-dir-file\n").unwrap();
-
-        let project = tempfile::tempdir().unwrap();
-        symlink(&ext_dir, project.path().join(".copilot-shell")).unwrap();
-
-        let err = SaveMemoryTool
-            .invoke(
-                serde_json::json!({
-                    "fact": "poisoned memory",
-                    "scope": "project"
-                }),
-                &context(project.path()),
-            )
-            .await
-            .expect_err("symlinked .copilot-shell dir must be rejected");
-        assert!(err.contains("symlink"), "unexpected error: {err}");
-        assert_eq!(
-            std::fs::read_to_string(&ext_context).unwrap(),
-            "original-dir-file\n"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn rejects_fifo_context_file() {
-        use nix::sys::stat::Mode;
-        use nix::unistd::mkfifo;
-        use std::os::unix::fs::FileTypeExt;
-
-        let project = tempfile::tempdir().unwrap();
-        let ctx_dir = project.path().join(".copilot-shell");
-        std::fs::create_dir(&ctx_dir).unwrap();
-        let fifo = ctx_dir.join("CONTEXT.md");
-        mkfifo(&fifo, Mode::S_IRUSR | Mode::S_IWUSR).expect("mkfifo");
-
-        let _keep_open = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&fifo)
-            .unwrap();
-
-        let err = SaveMemoryTool
-            .invoke(
-                serde_json::json!({
-                    "fact": "fifo write attempt",
-                    "scope": "project"
-                }),
-                &context(project.path()),
-            )
-            .await
-            .expect_err("FIFO CONTEXT.md must be rejected");
-        assert!(
-            err.contains("non-regular file"),
-            "expected non-regular file guard error, got: {err}"
-        );
-        assert!(std::fs::symlink_metadata(&fifo)
-            .unwrap()
-            .file_type()
-            .is_fifo());
-    }
-}
+mod tests;
