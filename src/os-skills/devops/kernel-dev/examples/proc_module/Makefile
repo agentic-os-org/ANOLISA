@@ -1,7 +1,7 @@
 obj-m += proc_module.o
 
 KERNEL_DIR := /lib/modules/$(shell uname -r)/build
-PWD := $(shell pwd)
+MODULE_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 MODULE_NAME := proc_module
 PROC_NAME := hello_proc
 
@@ -20,12 +20,17 @@ check-deps:
 	@echo "✓ Kernel build directory: $(KERNEL_DIR)"
 
 modules:
-	make -C $(KERNEL_DIR) M=$(PWD) modules
+	make -C $(KERNEL_DIR) M=$(MODULE_DIR) modules
 
 clean:
-	make -C $(KERNEL_DIR) M=$(PWD) clean
+	make -C $(KERNEL_DIR) M=$(MODULE_DIR) clean
 
 rebuild: clean all
+
+# Finish cleaning before either build prerequisite when rebuilding.
+ifneq ($(filter clean rebuild,$(MAKECMDGOALS)),)
+check-deps modules: | clean
+endif
 
 install:
 	sudo insmod $(MODULE_NAME).ko
