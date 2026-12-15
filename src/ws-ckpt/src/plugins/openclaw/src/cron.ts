@@ -12,9 +12,21 @@ const UNSAFE_WORKSPACE_RE = /\\%/;
 const LOCK_DIR = join(tmpdir(), "ws-ckpt-cron.lock");
 const SYNC_RETRIES = 3;
 
+function trimCronPadding(expr: string): string {
+  return expr.replace(/^[ \t]+|[ \t]+$/g, "");
+}
+
+function scheduleIndex(schedules: string[], expr: string): number {
+  // Prefer the exact saved entry; older configs may retain different padding.
+  const exact = schedules.indexOf(expr);
+  if (exact >= 0) return exact;
+  const normalized = trimCronPadding(expr);
+  return schedules.findIndex((entry) => typeof entry === "string" && trimCronPadding(entry) === normalized);
+}
+
 export function validateCronExpr(expr: string): boolean {
   if (UNSAFE_SCHEDULE_RE.test(expr)) return false;
-  return CRON_RE.test(expr.replace(/^[ \t]+|[ \t]+$/g, ""));
+  return CRON_RE.test(trimCronPadding(expr));
 }
 
 // Read the five schedule fields and the single launcher word emitted by either plugin.
@@ -127,35 +139,45 @@ function matchesWorkspace(line: string, workspace: string): boolean {
 export type ParseResult = { schedules: string[] } | { error: string };
 
 export function parseSchedulesUpdate(value: string, current: string[]): ParseResult {
-  const spaceIdx = value.indexOf(" ");
-  const subAction = (spaceIdx >= 0 ? value.slice(0, spaceIdx) : value).toLowerCase();
-  let subVal = spaceIdx >= 0 ? value.slice(spaceIdx + 1).trim() : "";
+  const trimmedInput = value.trim();
+  const spaceIdx = trimmedInput.indexOf(" ");
+  const subAction = (spaceIdx >= 0 ? trimmedInput.slice(0, spaceIdx) : trimmedInput).toLowerCase();
+  let subVal = spaceIdx >= 0 ? trimmedInput.slice(spaceIdx + 1).trim() : "";
   if (subVal.length >= 2 && subVal[0] === subVal[subVal.length - 1] && (subVal[0] === '"' || subVal[0] === "'")) {
     subVal = subVal.slice(1, -1);
   }
 
   const result = [...current];
   if (subAction === "add") {
-    if (!subVal) return { error: "add requires a cron expression" };
+    const normalized = trimCronPadding(subVal);
+    if (!normalized) return { error: "add requires a cron expression" };
     if (!validateCronExpr(subVal)) {
       return { error: `Invalid cron expression: "${subVal}". Expected 5 fields, e.g. "0 * * * *"` };
     }
-    if (!result.includes(subVal)) result.push(subVal);
+    if (scheduleIndex(result, subVal) < 0) result.push(normalized);
   } else if (subAction === "remove") {
-    if (!subVal) return { error: "remove requires a cron expression" };
-    const idx = result.indexOf(subVal);
-    if (idx < 0) return { error: `"${subVal}" not found in current schedules` };
+    const normalized = trimCronPadding(subVal);
+    if (!normalized) return { error: "remove requires a cron expression" };
+    const idx = scheduleIndex(result, subVal);
+    if (idx < 0) return { error: `"${normalized}" not found in current schedules` };
     result.splice(idx, 1);
   } else if (subAction === "set") {
     try {
       const parsed = JSON.parse(subVal);
       if (!Array.isArray(parsed)) throw new Error("not an array");
-      for (const e of parsed) {
-        if (!validateCronExpr(String(e))) {
+      const normalizedList: string[] = [];
+      for (let idx = 0; idx < parsed.length; idx++) {
+        const e = parsed[idx];
+        if (typeof e !== "string") {
+          const kind = e === null ? "null" : Array.isArray(e) ? "array" : typeof e;
+          return { error: `cronSchedules[${idx}] must be a string; got ${kind}` };
+        }
+        if (!validateCronExpr(e)) {
           return { error: `Invalid cron expression in array: "${e}"` };
         }
+        normalizedList.push(trimCronPadding(e));
       }
-      return { schedules: parsed.map(String) };
+      return { schedules: normalizedList };
     } catch {
       return { error: "set requires a JSON array, e.g. '[\"0 * * * *\"]'" };
     }
