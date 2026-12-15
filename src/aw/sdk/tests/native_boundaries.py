@@ -47,7 +47,8 @@ def verify_replacement_failure(root: Path, port: int, payload: dict) -> None:
 
 def verify_service_loss(root: Path, port: int, payload: dict) -> None:
     """Remove only the fixture socket during dispatch and recover in the same App."""
-    socket = root / "state/aw.sock"
+    # The configured SDK sends Hook RPCs over the semantic endpoint.
+    socket = root / "state/io.sock"
     offline = socket.with_suffix(".offline")
     marker = root / "work/disconnected"
     source = root / "work/raw.txt"
