@@ -13,30 +13,6 @@ PLUGIN_DST="${HERMES_HOME%/}/plugins/ws-ckpt"
 PLUGIN_BACKUP_ROOT="${HERMES_HOME%/}/plugins-backups"
 SKILL_DST="${HERMES_SKILLS_DIR%/}/ws-ckpt"
 
-shell_quote() {
-    local input="$1"
-    local out=""
-    while [[ "$input" == *"'"* ]]; do
-        out+="${input%%\'*}'\\''"
-        input="${input#*\'}"
-    done
-    printf "'%s%s'" "$out" "$input"
-}
-
-format_restore_command() {
-    local dst_q bak_q src_q missing_msg_q refuse_msg_q
-    dst_q="$(shell_quote "$1")"
-    bak_q="$(shell_quote "$2")"
-    src_q="$(shell_quote "$3")"
-    missing_msg_q="$(shell_quote "ERROR: backup not found: $2")"
-    refuse_msg_q="$(shell_quote "ERROR: refusing to replace $1 (expected symlink -> $3)")"
-    printf 'if [ ! -e %s ]; then printf '\''%%s\\n'\'' %s >&2; false; elif [ -L %s ] && [ "$(readlink -- %s)" = %s ]; then rm -- %s && mv -- %s %s; elif [ ! -e %s ] && [ ! -L %s ]; then mv -- %s %s; else printf '\''%%s\\n'\'' %s >&2; false; fi' \
-        "$bak_q" "$missing_msg_q" \
-        "$dst_q" "$dst_q" "$src_q" "$dst_q" "$bak_q" "$dst_q" \
-        "$dst_q" "$dst_q" "$bak_q" "$dst_q" \
-        "$refuse_msg_q"
-}
-
 choose_dry_run_backup_slot() {
     local base="$1"
     local candidate="$base"
@@ -106,9 +82,7 @@ if PLUGIN_SRC=$(find_plugin_src hermes); then
             echo "DRY-RUN: ln -sfn $PLUGIN_SRC $PLUGIN_DST"
         fi
         if [ -n "$backup_dst" ]; then
-            restore_cmd="$(format_restore_command "$PLUGIN_DST" "$backup_dst" "$PLUGIN_SRC")"
             echo "DRY-RUN: preserve existing ws-ckpt path at $backup_dst (automatic rollback on link failure)"
-            echo "DRY-RUN: To restore it: $restore_cmd"
         fi
         if [ -n "$HERMES_BIN" ] && [ -x "$HERMES_BIN" ]; then
             echo "DRY-RUN: HERMES_HOME=${HERMES_HOME%/} timeout --kill-after=5s 30s $HERMES_BIN plugins enable ws-ckpt"
@@ -139,9 +113,7 @@ if PLUGIN_SRC=$(find_plugin_src hermes); then
             echo "ERROR: failed to move existing '$PLUGIN_DST' to backup '$backup_dst' (exit $mv_rc); refusing to replace destination." >&2
             exit "$mv_rc"
         fi
-        restore_cmd="$(format_restore_command "$PLUGIN_DST" "$backup_dst" "$PLUGIN_SRC")"
         echo "Preserved existing ws-ckpt path at: $backup_dst"
-        echo "To restore it: $restore_cmd"
     fi
     if [ "$same_plugin_dir" != "1" ]; then
         ln_rc=0

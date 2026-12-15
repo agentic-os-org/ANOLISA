@@ -109,7 +109,7 @@ class TestHermesInstallAndDetect(unittest.TestCase):
         self.assertEqual(self.plugin_dst.resolve(), self.plugin_src.resolve())
         self.assertFalse(self.backup_root.exists())
 
-    def test_install_replaces_existing_real_directory_and_preserves_restorable_backup(self):
+    def test_install_replaces_existing_real_directory_and_preserves_backup(self):
         # Simulate a manual or incomplete plugin directory with custom user files.
         self.plugin_dst.mkdir(parents=True)
         (self.plugin_dst / "stale.py").write_text("# stale copy\n", encoding="utf-8")
@@ -129,11 +129,11 @@ class TestHermesInstallAndDetect(unittest.TestCase):
         self.assertFalse((self.plugin_dst / "hermes").exists())
         # Backup must stay outside plugins/ so Hermes does not scan it as a duplicate plugin.
         self.assertEqual(list((self.home / "plugins").iterdir()), [self.plugin_dst])
+        self.assertNotIn("To restore it:", proc.stdout)
 
         backup_path = Path(
             self._extract_prefixed_line(proc.stdout, "Preserved existing ws-ckpt path at: ")
         )
-        restore_cmd = self._extract_prefixed_line(proc.stdout, "To restore it: ")
         self.assertTrue(backup_path.is_dir())
         self.assertFalse(backup_path.is_symlink())
         self.assertEqual(
@@ -148,43 +148,8 @@ class TestHermesInstallAndDetect(unittest.TestCase):
             (backup_path / "nested/note.txt").read_text(encoding="utf-8"),
             "keep me\n",
         )
-
-        # Executing the reported restore command recovers the exact original directory.
-        restore = subprocess.run(
-            ["sh", "-c", restore_cmd],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(restore.returncode, 0, restore.stderr)
-        self.assertTrue(self.plugin_dst.is_dir())
-        self.assertFalse(self.plugin_dst.is_symlink())
-        self.assertEqual(
-            (self.plugin_dst / "local-settings.json").read_text(encoding="utf-8"),
-            '{"retention": 14, "custom": true}\n',
-        )
-        self.assertEqual(
-            (self.plugin_dst / "nested/note.txt").read_text(encoding="utf-8"),
-            "keep me\n",
-        )
         self.assertTrue((self.plugin_src / "plugin.yaml").is_file())
         self.assertTrue((self.plugin_src / "__init__.py").is_file())
-
-        # Re-running the restore command after backup was already restored refuses safely.
-        second_restore = subprocess.run(
-            ["sh", "-c", restore_cmd],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertNotEqual(second_restore.returncode, 0)
-        self.assertIn("backup not found", second_restore.stderr)
-        self.assertTrue(self.plugin_dst.is_dir())
-        self.assertFalse(self.plugin_dst.is_symlink())
-        self.assertEqual(
-            (self.plugin_dst / "local-settings.json").read_text(encoding="utf-8"),
-            '{"retention": 14, "custom": true}\n',
-        )
 
     def test_install_backup_uses_unique_slot_without_overwriting_existing_entries(self):
         stub_bin = self.root / "date-stub-bin"
@@ -311,111 +276,7 @@ class TestHermesInstallAndDetect(unittest.TestCase):
         self.assertTrue(backup_path.is_file())
         self.assertEqual(backup_path.read_text(encoding="utf-8"), "custom file content\n")
 
-    def test_install_restore_regular_file_twice_preserves_restored_file(self):
-        self.plugin_dst.parent.mkdir(parents=True, exist_ok=True)
-        self.plugin_dst.write_text("unique regular file\n", encoding="utf-8")
-
-        proc = self.run_install()
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertTrue(self.plugin_dst.is_symlink())
-        backup_path = Path(
-            self._extract_prefixed_line(proc.stdout, "Preserved existing ws-ckpt path at: ")
-        )
-        restore_cmd = self._extract_prefixed_line(proc.stdout, "To restore it: ")
-        self.assertNotIn("rm -f", restore_cmd)
-        self.assertTrue(backup_path.is_file())
-
-        first = subprocess.run(["sh", "-c", restore_cmd], capture_output=True, text=True, timeout=30)
-        self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertTrue(self.plugin_dst.is_file())
-        self.assertFalse(self.plugin_dst.is_symlink())
-        self.assertEqual(self.plugin_dst.read_text(encoding="utf-8"), "unique regular file\n")
-        self.assertFalse(backup_path.exists())
-
-        # Second execution must fail safely without deleting the restored regular file.
-        second = subprocess.run(
-            ["sh", "-c", restore_cmd], capture_output=True, text=True, timeout=30
-        )
-        self.assertNotEqual(second.returncode, 0)
-        self.assertIn("backup not found", second.stderr)
-        self.assertTrue(self.plugin_dst.is_file())
-        self.assertFalse(self.plugin_dst.is_symlink())
-        self.assertEqual(self.plugin_dst.read_text(encoding="utf-8"), "unique regular file\n")
-
-    def test_install_restore_command_refuses_when_backup_missing_or_target_changed(self):
-        self.plugin_dst.parent.mkdir(parents=True, exist_ok=True)
-        self.plugin_dst.write_text("original user content\n", encoding="utf-8")
-
-        proc = self.run_install()
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        backup_path = Path(
-            self._extract_prefixed_line(proc.stdout, "Preserved existing ws-ckpt path at: ")
-        )
-        restore_cmd = self._extract_prefixed_line(proc.stdout, "To restore it: ")
-
-        # 1. Target replaced by a different symlink: refuse and keep both intact.
-        other_target = self.root / "other-plugin"
-        other_target.mkdir()
-        self.plugin_dst.unlink()
-        self.plugin_dst.symlink_to(other_target, target_is_directory=True)
-        r_other_link = subprocess.run(
-            ["sh", "-c", restore_cmd], capture_output=True, text=True, timeout=30
-        )
-        self.assertNotEqual(r_other_link.returncode, 0)
-        self.assertIn("refusing", r_other_link.stderr)
-        self.assertTrue(self.plugin_dst.is_symlink())
-        self.assertEqual(self.plugin_dst.resolve(), other_target.resolve())
-        self.assertEqual(backup_path.read_text(encoding="utf-8"), "original user content\n")
-
-        # 2. Target replaced by a user regular file while backup still exists: refuse safely.
-        self.plugin_dst.unlink()
-        self.plugin_dst.write_text("user replacement file\n", encoding="utf-8")
-        r_user_file = subprocess.run(
-            ["sh", "-c", restore_cmd], capture_output=True, text=True, timeout=30
-        )
-        self.assertNotEqual(r_user_file.returncode, 0)
-        self.assertIn("refusing", r_user_file.stderr)
-        self.assertEqual(self.plugin_dst.read_text(encoding="utf-8"), "user replacement file\n")
-        self.assertEqual(backup_path.read_text(encoding="utf-8"), "original user content\n")
-
-        # 3. Target replaced by a user directory while backup still exists: refuse safely.
-        self.plugin_dst.unlink()
-        self.plugin_dst.mkdir()
-        (self.plugin_dst / "keep.txt").write_text("keep dir\n", encoding="utf-8")
-        r_user_dir = subprocess.run(
-            ["sh", "-c", restore_cmd], capture_output=True, text=True, timeout=30
-        )
-        self.assertNotEqual(r_user_dir.returncode, 0)
-        self.assertIn("refusing", r_user_dir.stderr)
-        self.assertEqual((self.plugin_dst / "keep.txt").read_text(encoding="utf-8"), "keep dir\n")
-        self.assertEqual(backup_path.read_text(encoding="utf-8"), "original user content\n")
-
-        # 4. Backup missing while target is installer symlink: refuse without unlinking target.
-        (self.plugin_dst / "keep.txt").unlink()
-        self.plugin_dst.rmdir()
-        self.plugin_dst.symlink_to(self.plugin_src, target_is_directory=True)
-        saved_backup_bytes = backup_path.read_bytes()
-        backup_path.unlink()
-        r_missing_bak = subprocess.run(
-            ["sh", "-c", restore_cmd], capture_output=True, text=True, timeout=30
-        )
-        self.assertNotEqual(r_missing_bak.returncode, 0)
-        self.assertIn("backup not found", r_missing_bak.stderr)
-        self.assertTrue(self.plugin_dst.is_symlink())
-        self.assertEqual(self.plugin_dst.resolve(), self.plugin_src.resolve())
-
-        # 5. Backup present while target is absent (e.g. after uninstall): restores cleanly.
-        backup_path.write_bytes(saved_backup_bytes)
-        self.plugin_dst.unlink()
-        r_absent_dst = subprocess.run(
-            ["sh", "-c", restore_cmd], capture_output=True, text=True, timeout=30
-        )
-        self.assertEqual(r_absent_dst.returncode, 0, r_absent_dst.stderr)
-        self.assertTrue(self.plugin_dst.is_file())
-        self.assertEqual(self.plugin_dst.read_text(encoding="utf-8"), "original user content\n")
-        self.assertFalse(backup_path.exists())
-
-    def test_install_reports_backup_and_restore_before_ln_for_sigterm_recovery(self):
+    def test_install_reports_backup_path_before_ln_on_sigterm(self):
         self.plugin_dst.mkdir(parents=True)
         (self.plugin_dst / "local-settings.json").write_text(
             '{"sigterm": true}\n', encoding="utf-8"
@@ -457,21 +318,10 @@ class TestHermesInstallAndDetect(unittest.TestCase):
         backup_path = Path(
             self._extract_prefixed_line(stdout, "Preserved existing ws-ckpt path at: ")
         )
-        restore_cmd = self._extract_prefixed_line(stdout, "To restore it: ")
+        self.assertNotIn("To restore it:", stdout)
         self.assertTrue(backup_path.is_dir())
         self.assertEqual(
             (backup_path / "local-settings.json").read_text(encoding="utf-8"),
-            '{"sigterm": true}\n',
-        )
-
-        # Executing the printed restore command recovers the interrupted install cleanly.
-        recovered = subprocess.run(
-            ["sh", "-c", restore_cmd], capture_output=True, text=True, timeout=30
-        )
-        self.assertEqual(recovered.returncode, 0, recovered.stderr)
-        self.assertTrue(self.plugin_dst.is_dir())
-        self.assertEqual(
-            (self.plugin_dst / "local-settings.json").read_text(encoding="utf-8"),
             '{"sigterm": true}\n',
         )
 
@@ -491,30 +341,21 @@ class TestHermesInstallAndDetect(unittest.TestCase):
         expected_slot = self.backup_root / "ws-ckpt.backup.20261213-054500"
         expected_backup = expected_slot / "ws-ckpt"
         self.assertNotIn("rm -rf", proc.stdout)
-        self.assertNotIn("rm -f", proc.stdout)
+        self.assertNotIn("To restore it:", proc.stdout)
         self.assertIn(f"DRY-RUN: mkdir -p {expected_slot}", proc.stdout)
         self.assertIn(f"DRY-RUN: mv {self.plugin_dst} {expected_backup}", proc.stdout)
         self.assertIn(f"DRY-RUN: ln -sfn {self.plugin_src} {self.plugin_dst}", proc.stdout)
-        dry_restore_cmd = self._extract_prefixed_line(proc.stdout, "DRY-RUN: To restore it: ")
-        self.assertTrue(dry_restore_cmd.startswith("if [ ! -e "))
-        self.assertIn("readlink --", dry_restore_cmd)
+        self.assertIn(
+            f"DRY-RUN: preserve existing ws-ckpt path at {expected_backup}",
+            proc.stdout,
+        )
         self.assertFalse(self.plugin_dst.is_symlink())
         self.assertTrue(settings_file.is_file())
         self.assertEqual(settings_file.read_text(encoding="utf-8"), '{"dry": true}\n')
         self.assertFalse(self.backup_root.exists())
 
-        # Live install with the same timestamp prints the exact same guarded restore command.
-        live = self.run_install(prepend_bin=stub_bin)
-        self.assertEqual(live.returncode, 0, live.stderr)
-        live_restore_cmd = self._extract_prefixed_line(live.stdout, "To restore it: ")
-        self.assertEqual(dry_restore_cmd, live_restore_cmd)
-
-        # Restore back to real directory, keep an occupied first slot, and verify dry-run skips it.
-        restored = subprocess.run(
-            ["sh", "-c", live_restore_cmd], capture_output=True, text=True, timeout=30
-        )
-        self.assertEqual(restored.returncode, 0, restored.stderr)
-        expected_slot.mkdir(parents=True, exist_ok=True)
+        # If the first timestamped slot already exists, dry-run reports the next free slot.
+        expected_slot.mkdir(parents=True)
         proc2 = self.run_install(dry_run=True, prepend_bin=stub_bin)
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
         next_slot = self.backup_root / "ws-ckpt.backup.20261213-054500.1"
