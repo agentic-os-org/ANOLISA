@@ -454,7 +454,9 @@ impl Turn {
         self.audit |= audit;
         let input = synchronous
             .then(|| self.action_input(state))
-            .filter(|input| fresh || input.verified_conflict);
+            .filter(|input| {
+                fresh || input.verified_conflict || state.action.operation == "run_command"
+            });
         if fresh {
             self.register(tool_id, fingerprint, state.clone());
         }
@@ -772,7 +774,9 @@ fn validate_event(params: &TrajectoryParams<DriftState>) -> Result<(), IntentSer
     } = event
     {
         state.prepare().map_err(|error| drift_error(&error))?;
-        if !valid_projection(state) || (*synchronous && !is_write(state)) {
+        if !valid_projection(state)
+            || (*synchronous && !is_write(state) && state.action.operation != "run_command")
+        {
             return Err(IntentServiceError::InvalidArgument);
         }
     }

@@ -110,7 +110,7 @@ fn trajectory_notice(
 
 enum Notice {
     Observe(String),
-    FileDrift(String),
+    BlockingDrift(String),
     StopPrompt(String),
 }
 
@@ -156,12 +156,12 @@ impl DriftHook {
                 writeln!(io::stderr().lock(), "{message}")?;
                 return Ok(2);
             }
-            Some(Notice::FileDrift(message)) if flag.as_deref() == Ok("block") => {
+            Some(Notice::BlockingDrift(message)) if flag.as_deref() == Ok("block") => {
                 // Both native hosts stop the pending call when a command hook exits with 2.
                 writeln!(io::stderr().lock(), "{message}")?;
                 return Ok(2);
             }
-            Some(Notice::Observe(message) | Notice::FileDrift(message)) => {
+            Some(Notice::Observe(message) | Notice::BlockingDrift(message)) => {
                 json!({"systemMessage": message})
             }
             None => json!({}),
@@ -248,7 +248,7 @@ impl DriftHook {
                 let context = (!check.block || projection.content_key.is_none()).then_some(context);
                 let notice =
                     check.observe(&projection, event.tool_input.as_ref(), snapshot, context)?;
-                if matches!(notice, Notice::FileDrift(_))
+                if matches!(notice, Notice::BlockingDrift(_))
                     && Snapshot::read(self.host, &event.session_id)?
                         .is_none_or(|current| current.revision != revision)
                 {
@@ -309,7 +309,11 @@ impl DriftHook {
                 )));
             }
         };
-        let synchronous = check.synchronous && projection.content_key.is_some();
+        // Shell conflicts are checked by the optional blocking drift hook,
+        // before sandbox authorization. Observation-only mode stays asynchronous.
+        let shell =
+            check.block && projection.operation == "run_command" && command_sandbox_enabled();
+        let synchronous = shell || check.synchronous && projection.content_key.is_some();
         let revision = context.task_revision.clone();
         let reply = drift::trajectory(
             TrajectoryParams {
@@ -332,7 +336,18 @@ impl DriftHook {
             },
             check.interrupted,
         )?;
-        if check.block && reply.verified_conflict {
+        // A model judgment is distinct from a verified file guard. Require a
+        // checked quote of the current command, never a previous tool outcome.
+        let command_conflict = shell
+            && reply.result.as_ref().is_some_and(|result| {
+                result.label == Label::SuspectedDrift
+                    && matches!(
+                        &result.evidence,
+                        Some(Evidence::Action { pointer, quote })
+                            if pointer == "/arguments/command" && !quote.trim().is_empty()
+                    )
+            });
+        if check.block && (reply.verified_conflict || command_conflict) {
             if Snapshot::read(self.host, &event.session_id)?
                 .is_none_or(|current| current.revision != revision)
             {
@@ -341,10 +356,18 @@ impl DriftHook {
                 )));
             }
             if let Some(id) = reply.observation_id {
-                return Ok(Some(Notice::FileDrift(format!(
+                if command_conflict {
+                    return Ok(Some(Notice::BlockingDrift(format!(
+                        "Intent drift detected a shell command conflicting with the current task (observation {id})."
+                    ))));
+                }
+                return Ok(Some(Notice::BlockingDrift(format!(
                     "Intent trajectory rejected a write conflicting with the confirmed task (observation {id})."
                 ))));
             }
+        }
+        if shell && reply.result.is_some() {
+            return Ok(None);
         }
         Ok(trajectory_notice(reply, synchronous))
     }
@@ -793,7 +816,7 @@ impl Check<'_> {
                     notice("suspected_drift")
                 );
                 if projection.content_key.is_some() {
-                    Ok(Notice::FileDrift(message))
+                    Ok(Notice::BlockingDrift(message))
                 } else {
                     Ok(Notice::Observe(message))
                 }

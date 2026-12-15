@@ -60,6 +60,88 @@ def dynamic(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]:
     }
 
 
+@pytest.mark.parametrize("tool", ["shell", "run_shell_command"])
+@pytest.mark.parametrize(
+    "outcome", ["block", "observe", "timeout", "invalid", "disabled"]
+)
+def test_shell_drift_precedes_sandbox_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    tool: str,
+    outcome: str,
+) -> None:
+    event = {
+        "hook_event_name": "PreToolUse",
+        "tool_name": tool,
+        "tool_input": {"command": "make publish"},
+    }
+    calls = []
+
+    def drift(payload: dict[str, Any]) -> subprocess.CompletedProcess:
+        argv = guard.intent_drift_hook._DRIFT_COMMAND
+        assert "drift-hook" in argv and payload == event
+        calls.append("drift")
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(argv, 4.5)
+        if outcome == "invalid":
+            return subprocess.CompletedProcess(argv, 0, "[]", "")
+        if outcome == "block":
+            return subprocess.CompletedProcess(argv, 2, "", "task conflict")
+        return subprocess.CompletedProcess(argv, 0, '{"systemMessage":"observed"}', "")
+
+    def authorize(payload: dict[str, Any], command: str) -> dict[str, Any]:
+        assert payload == event and command == "make publish"
+        calls.append("prepare")
+        return {"decision": "ask", "systemMessage": "approval"}
+
+    monkeypatch.setenv(bridge.ALL_SHELL_ENV, "1")
+    monkeypatch.setenv(bridge.SOURCE_ENV, "command")
+    monkeypatch.setenv(
+        "ASC_INTENT_DRIFT_MODE",
+        {"disabled": "", "observe": "observe"}.get(outcome, "block"),
+    )
+    monkeypatch.delenv("ASC_INTENT_DRIFT_AUDIT", raising=False)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(event)))
+    monkeypatch.setenv("COSH_STATES_DIR", str(tmp_path))
+    monkeypatch.setattr(guard.intent_drift_hook, "_run_shell_drift", drift)
+    monkeypatch.setattr(guard, "prepare_authorized", authorize)
+    guard.main()
+    result = json.loads(capsys.readouterr().out)
+    if outcome == "block":
+        assert calls == ["drift"]
+        assert result["decision"] == "block" and result["reason"] == "task conflict"
+    else:
+        assert calls == (["prepare"] if outcome == "disabled" else ["drift", "prepare"])
+        assert result["decision"] == "ask"
+        notice = {"disabled": "", "observe": "observed\n"}.get(
+            outcome, "Intent drift check unavailable.\n"
+        )
+        assert result["systemMessage"] == notice + "approval"
+
+
+def test_audit_without_all_shell_keeps_legacy_command_rewrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    event = {"tool_name": "shell", "tool_input": {"command": "sudo echo ok"}}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(event)))
+    monkeypatch.setattr(guard.os, "getuid", lambda: 0)
+    monkeypatch.delenv(bridge.ALL_SHELL_ENV, raising=False)
+    monkeypatch.delenv("ASC_INTENT_DRIFT_MODE", raising=False)
+    monkeypatch.setenv("ASC_INTENT_DRIFT_AUDIT", "1")
+    monkeypatch.setenv("COSH_STATES_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        guard.intent_drift_hook,
+        "_run_shell_drift",
+        lambda *args, **kwargs: response({"systemMessage": "observed"}),
+    )
+    guard.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["decision"] == "allow"
+    assert result["systemMessage"].startswith("observed\n")
+    assert result["hookSpecificOutput"]["tool_input"]["command"] == "echo ok"
+
+
 @pytest.mark.parametrize("mode", ["manual", "auto", "shadow", "AUTO"])
 def test_guardian_command_mode(dynamic, monkeypatch, mode):
     monkeypatch.setenv(bridge.APPROVAL_ENV, mode)
