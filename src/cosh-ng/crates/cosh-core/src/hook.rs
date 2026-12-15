@@ -657,6 +657,8 @@ impl HookSystem {
     }
 
     /// Fires `PostToolUse` hooks registered for this tool.
+    /// The payload includes `is_error` for every result and `exit_code` only
+    /// when the process returned a numeric status.
     ///
     /// Same disabled-passthrough, deadline, and decision-fold semantics as
     /// [`Self::fire_pre_tool_use`], except that failed hooks (including
@@ -670,7 +672,7 @@ impl HookSystem {
         tool_use_id: &str,
         tool_name: &str,
         tool_input: &Value,
-        tool_response: &str,
+        result: &crate::tool::ToolResult,
         skill_context: Option<&Value>,
     ) -> PostToolUseResult {
         if !self.enabled {
@@ -701,8 +703,12 @@ impl HookSystem {
             "tool_use_id": tool_use_id,
             "tool_name": tool_name,
             "tool_input": tool_input,
-            "tool_response": Self::wrap_tool_response(tool_response),
+            "tool_response": Self::wrap_tool_response(&result.output),
+            "is_error": result.is_error,
         });
+        if let Some(code) = result.exit_code {
+            event_data["exit_code"] = code.into();
+        }
         if let Some(ctx) = skill_context {
             event_data["skill_context"] = ctx.clone();
         }
@@ -2823,7 +2829,7 @@ mod tests {
                 "call-42",
                 "shell",
                 &serde_json::json!({"command": "ls"}),
-                "hello",
+                &crate::tool::ToolResult::success("hello"),
                 None,
             )
             .await;
@@ -2872,7 +2878,7 @@ mod tests {
                 "call-1",
                 "skill",
                 &serde_json::json!({"action": "invoke", "name": "demo"}),
-                "",
+                &crate::tool::ToolResult::success(""),
                 Some(&skill_ctx),
             )
             .await;
@@ -3150,7 +3156,7 @@ mod tests {
                 "call-1",
                 "shell",
                 &serde_json::json!({"command": "ls"}),
-                "original output here",
+                &crate::tool::ToolResult::success("original output here"),
                 None,
             )
             .await;
@@ -3210,7 +3216,7 @@ mod tests {
                 "call-1",
                 "shell",
                 &serde_json::json!({"command": "ls"}),
-                "original",
+                &crate::tool::ToolResult::success("original"),
                 None,
             )
             .await;
@@ -3252,7 +3258,7 @@ mod tests {
                 "call-1",
                 "shell",
                 &serde_json::json!({"command": "ls"}),
-                "original output",
+                &crate::tool::ToolResult::success("original output"),
                 None,
             )
             .await;
