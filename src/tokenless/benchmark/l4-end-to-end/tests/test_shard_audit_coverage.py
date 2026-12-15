@@ -107,3 +107,21 @@ def test_shard_metrics_require_prompts_and_gold_for_every_requested_id(
         "host1": summary["shard_coverage"],
         "host2": None,
     }
+
+
+def test_gold_files_only_counts_real_patch_headers() -> None:
+    spec = importlib.util.spec_from_file_location("audit_headers", SCRIPT)
+    audit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(audit)
+    patch = (
+        "diff --git a/docs/example patch.md b/docs/example patch.md\n"
+        "--- a/docs/example patch.md\t\n"
+        "+++ b/docs/example patch.md\t\n"
+        "@@ -1,2 +1,2 @@\n"
+        " diff --git a/context.py b/context.py\n"
+        "-diff --git a/removed.py b/removed.py\n"
+        "+diff --git a/example.py b/example.py\n"
+        "diff --git a/old.py b/new.py\n"
+        "similarity index 100%\nrename from old.py\nrename to new.py\n"
+    )
+    assert audit.gold_files(patch) == {"docs/example patch.md", "old.py"}

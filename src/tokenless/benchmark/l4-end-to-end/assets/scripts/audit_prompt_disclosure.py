@@ -55,7 +55,20 @@ def added_lines(patch):
 
 def gold_files(patch):
     """Paths the gold patch modifies, from its ``diff --git a/... b/...`` headers."""
-    return set(re.findall(r"diff --git a/(\S+) b/\S+", patch))
+    files = set()
+    for line in patch.split("\n"):
+        if not line.startswith("diff --git a/"):
+            continue
+        # Git leaves spaces unquoted. Match the repeated path first because
+        # a filename can itself contain the apparent " b/" separator.
+        header = line.rstrip("\r")
+        match = re.fullmatch(r"diff --git a/(.+) b/\1", header)
+        if not match:
+            # Preserve the original source-path convention for renames.
+            match = re.fullmatch(r"diff --git a/(\S+) b/\S+", header)
+        if match:
+            files.add(match.group(1))
+    return files
 
 
 def bucket(ratios):
