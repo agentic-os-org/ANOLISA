@@ -40,15 +40,17 @@ import time
 from pathlib import Path
 
 from . import batch_runner
-from .sandbox import (execute_task_sandbox, convert_and_grade_sandbox)
-from .infra import check_gateway, cleanup_config, cleanup_mock_services
+from .sandbox import (_atomic_write_json, execute_task_sandbox,
+                      convert_and_grade_sandbox)
+from .infra import (_resolve_config_path, check_gateway, cleanup_config,
+                    cleanup_mock_services, kill_mcp_bridges)
 
 # Add claw-eval to path (repo root is two levels up from src/ce_runner/)
 _CLAW_EVAL_SRC = Path(__file__).resolve().parent.parent.parent / "claw-eval" / "src"
 if _CLAW_EVAL_SRC.is_dir():
     sys.path.insert(0, str(_CLAW_EVAL_SRC))
 
-from ._common import (DEFAULT_AGENT_TIMEOUT_S, OPENCLAW_CONFIG, load_config,
+from ._common import (DEFAULT_AGENT_TIMEOUT_S, load_config,
                        load_task_yaml, log, make_trace_dir,
                        require_valid_config)
 
@@ -65,7 +67,9 @@ def get_judge_config(config: dict) -> dict:
     if not specified in config. Validation/abort on missing fields is delegated
     to :func:`require_valid_config` at the CLI entry points.
     """
-    judge = config.get("judge", {})
+    cfg = config if isinstance(config, dict) else {}
+    raw_judge = cfg.get("judge")
+    judge = raw_judge if isinstance(raw_judge, dict) else {}
     api_key = judge.get("api_key") or os.environ.get("JUDGE_API_KEY", "")
     base_url = judge.get("base_url") or os.environ.get("JUDGE_BASE_URL", "")
     model = judge.get("model_id") or os.environ.get("JUDGE_MODEL_ID", "")
@@ -79,7 +83,9 @@ def get_model_config(config: dict) -> dict:
     if not specified in config. Validation/abort on missing fields is delegated
     to :func:`require_valid_config` at the CLI entry points.
     """
-    model = config.get("model", {})
+    cfg = config if isinstance(config, dict) else {}
+    raw_model = cfg.get("model")
+    model = raw_model if isinstance(raw_model, dict) else {}
     api_key = model.get("api_key") or os.environ.get("MODEL_API_KEY", "")
     base_url = model.get("base_url") or os.environ.get("MODEL_BASE_URL", "")
     model_id = model.get("model_id") or os.environ.get("MODEL_ID", "")
@@ -91,8 +97,11 @@ def get_user_agent_config(config: dict) -> dict:
 
     Falls back to judge config if user_agent_model is not specified.
     """
-    ua = config.get("user_agent_model", {})
-    judge = config.get("judge", {})
+    cfg = config if isinstance(config, dict) else {}
+    raw_ua = cfg.get("user_agent_model")
+    ua = raw_ua if isinstance(raw_ua, dict) else {}
+    raw_judge = cfg.get("judge")
+    judge = raw_judge if isinstance(raw_judge, dict) else {}
     api_key = ua.get("api_key") or judge.get("api_key") or os.environ.get("JUDGE_API_KEY", "")
     base_url = ua.get("base_url") or judge.get("base_url") or os.environ.get("JUDGE_BASE_URL", "")
     model_id = ua.get("model_id") or judge.get("model_id") or os.environ.get("JUDGE_MODEL_ID", "")
@@ -184,7 +193,8 @@ def run_single(args):
     if getattr(args, "sandbox_tools", False):
         log("[WARNING] --sandbox-tools is deprecated: always-sandbox mode is now the default")
 
-    cfg = load_config(config_path) if config_path else {}
+    raw_cfg = load_config(config_path) if config_path else {}
+    cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
     judge_config = get_judge_config(cfg)
     model_config = get_model_config(cfg)
     ua_config = get_user_agent_config(cfg)
@@ -205,18 +215,21 @@ def run_single(args):
 
     wall_start = time.time()
 
-    skip_cleanup_dirs = cfg.get("runner", {}).get("skip_cleanup_agent_dirs", False)
+    raw_runner = cfg.get("runner")
+    runner_cfg = raw_runner if isinstance(raw_runner, dict) else {}
+    skip_cleanup_dirs = bool(runner_cfg.get("skip_cleanup_agent_dirs", False))
 
-    gateway_port = check_gateway(OPENCLAW_CONFIG)
+    openclaw_config_path = _resolve_config_path()
+    gateway_port = check_gateway(openclaw_config_path)
     if not gateway_port:
         log(f"[ERROR] openclaw gateway is not running")
         sys.exit(1)
     log(f"  Gateway: running on port {gateway_port}")
 
     # atexit emergency cleanup: if this process crashes (uncaught exception,
-    # sys.exit, KeyboardInterrupt), kill residual mock services and remove
-    # orphan agent/MCP config. Batch mode has its own atexit handler; this
-    # one is only for single-task mode.
+    # sys.exit, KeyboardInterrupt), kill residual mock services/MCP bridges and
+    # remove orphan agent/MCP config. Batch mode has its own atexit handler;
+    # this one is only for single-task mode.
     import atexit
     _cleanup_done = {"done": False}
 
@@ -230,7 +243,12 @@ def run_single(args):
         except Exception as e:
             log(f"[atexit-cleanup] cleanup_mock_services failed: {e}")
         try:
-            cleanup_config(skip_dirs=False)
+            kill_mcp_bridges(task_yaml)
+            log("[atexit-cleanup] kill_mcp_bridges succeeded")
+        except Exception as e:
+            log(f"[atexit-cleanup] kill_mcp_bridges failed: {e}")
+        try:
+            cleanup_config(config_path=openclaw_config_path, skip_dirs=False)
             log("[atexit-cleanup] cleanup_config succeeded")
         except Exception as e:
             log(f"[atexit-cleanup] cleanup_config failed: {e}")
@@ -245,10 +263,17 @@ def run_single(args):
         timeout=timeout,
         gateway_port=gateway_port,
         ua_config=ua_config,
+        config_path=openclaw_config_path,
+        skip_cleanup_dirs=skip_cleanup_dirs,
     )
     if exec_result.get("error"):
         log(f"[ERROR] {exec_result['error']}")
-        cleanup_config(skip_dirs=skip_cleanup_dirs)
+        cleanup_config(
+            config_path=openclaw_config_path,
+            skip_dirs=skip_cleanup_dirs,
+        )
+        _cleanup_done["done"] = True
+        atexit.unregister(_emergency_cleanup)
         sys.exit(1)
 
     log(f"\n[Phase 2+3] Converting and grading...")
@@ -259,11 +284,13 @@ def run_single(args):
         audit_data_path=exec_result.get("audit_data_path") or None,
     )
     cleanup_config(
+        config_path=openclaw_config_path,
         skip_dirs=skip_cleanup_dirs,
         preserve_session_file=(
             result["session_origin_file"] if result.get("session_archive_file") == "" else None
         ),
     )
+    _cleanup_done["done"] = True
     atexit.unregister(_emergency_cleanup)
 
     result["wall_time_s"] = round(time.time() - wall_start, 2)
@@ -272,10 +299,10 @@ def run_single(args):
     trace_path = result.get("trace_file")
     archive_path = result.get("session_archive_file")
     if trace_path or archive_path:
-        import json as _json
         session_map_file = os.path.join(trace_dir, "session_map.json")
-        with open(session_map_file, "w") as _f:
-            _json.dump({
+        _atomic_write_json(
+            Path(session_map_file),
+            {
                 "trace_dir": trace_dir,
                 "sessions_dir": "sessions",
                 "entries": [{
@@ -288,7 +315,8 @@ def run_single(args):
                                      if archive_path else ""),
                     "original_session_path": result.get("session_origin_file") or "",
                 }],
-            }, _f, indent=2, ensure_ascii=False)
+            },
+        )
         log(f" Session map: {session_map_file}")
 
     if result.get("error"):

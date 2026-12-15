@@ -18,15 +18,85 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
+import sys
+import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import httpx
 
 from .agent import last_agent_error, run_agent, run_agent_with_user_agent
-from ._common import (DEFAULT_AGENT_TIMEOUT_S, OPENCLAW_CONFIG, load_task_yaml,
-                       log)
+from ._common import DEFAULT_AGENT_TIMEOUT_S, load_task_yaml, log
+
+
+def _atomic_write_json(path: Path, payload: object) -> None:
+    """Write *payload* as UTF-8 JSON atomically via temp file + fsync + replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _resolve_snapshot_timeout(task_data: dict) -> float:
+    """Return a valid positive finite snapshot timeout in seconds (default 10.0)."""
+    env_cfg = task_data.get("environment")
+    raw = env_cfg.get("env_snapshot_timeout", 10.0) if isinstance(env_cfg, dict) else 10.0
+    if isinstance(raw, bool) or raw is None:
+        return 10.0
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 10.0
+    if not math.isfinite(val) or val <= 0:
+        return 10.0
+    return val
+
+
+def _decode_json_object(resp: httpx.Response, endpoint: str) -> tuple[dict | None, str | None]:
+    """Decode *resp* as a JSON dict and surface HTTP >= 400 or schema errors cleanly."""
+    status_code = getattr(resp, "status_code", 200)
+    try:
+        payload = resp.json()
+    except Exception as exc:
+        if isinstance(status_code, int) and status_code >= 400:
+            return None, f"{endpoint} returned HTTP {status_code}: {exc}"
+        return None, f"{endpoint} returned invalid JSON: {exc}"
+
+    if not isinstance(payload, dict):
+        if isinstance(status_code, int) and status_code >= 400:
+            return (
+                None,
+                f"{endpoint} returned HTTP {status_code}: expected JSON object, "
+                f"got {type(payload).__name__}",
+            )
+        return None, f"{endpoint} returned unexpected JSON {type(payload).__name__}"
+
+    if isinstance(status_code, int) and status_code >= 400:
+        detail = (
+            payload.get("error")
+            or payload.get("detail")
+            or payload.get("message")
+            or f"HTTP {status_code}"
+        )
+        return None, f"{endpoint} returned HTTP {status_code}: {detail}"
+
+    return payload, None
 
 
 def _normalize_read_response(data: dict) -> dict:
@@ -36,17 +106,27 @@ def _normalize_read_response(data: dict) -> dict:
     (with "frames" containing image_b64) instead of the simple
     {"encoding": "base64", "content": ...} that save_env_snapshot and graders
     (VisualGraderMixin.collect_screenshots_from_snapshot) expect. Extract the
-    raw image data from the first frame so downstream consumers see a uniform
-    schema. Non-media responses are returned unchanged.
+    raw image data from the first valid frame so downstream consumers see a
+    uniform schema. Non-media or error responses are returned unchanged.
     """
-    if isinstance(data, dict) and data.get("frames") and not data.get("encoding"):
-        frames = data["frames"]
-        if frames and frames[0].get("image_b64"):
-            return {
-                "content": frames[0]["image_b64"],
-                "encoding": "base64",
-                "mime_type": frames[0].get("mime_type", "image/png"),
-            }
+    if (
+        not isinstance(data, dict)
+        or data.get("encoding")
+        or data.get("error")
+        or data.get("status") == "error"
+    ):
+        return data
+    frames = data.get("frames")
+    if isinstance(frames, list):
+        for frame in frames:
+            if isinstance(frame, dict):
+                image_b64 = frame.get("image_b64")
+                if isinstance(image_b64, str) and image_b64:
+                    return {
+                        "content": image_b64,
+                        "encoding": "base64",
+                        "mime_type": frame.get("mime_type") or "image/png",
+                    }
     return data
 
 
@@ -55,22 +135,32 @@ def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
 
     Runs env_snapshot_commands and reads env_snapshot_files declared in task.yaml.
     """
-    timeout = task_data.get("environment", {}).get("env_snapshot_timeout", 10)
-    client = httpx.Client(timeout=max(timeout + 5, 15.0))
+    task_data = task_data if isinstance(task_data, dict) else {}
+    timeout = _resolve_snapshot_timeout(task_data)
+    client = httpx.Client(timeout=max(timeout + 5.0, 15.0))
     snapshot: dict = {}
+
+    raw_commands = task_data.get("env_snapshot_commands")
+    commands = raw_commands if isinstance(raw_commands, list) else []
+    raw_files = task_data.get("env_snapshot_files")
+    file_patterns = raw_files if isinstance(raw_files, list) else []
 
     try:
         # Run commands first (they may generate files we need to collect)
-        for cmd in task_data.get("env_snapshot_commands", []):
+        for cmd in commands:
             try:
                 resp = client.post(
                     f"{sandbox_url}/exec",
                     json={"command": cmd, "timeout_seconds": timeout},
                 )
-                cmd_result = resp.json()
+                cmd_result, err = _decode_json_object(resp, "/exec")
+                if err is not None:
+                    snapshot[f"cmd:{cmd}"] = {"error": err}
+                    log(f"  [WARNING] env_snapshot command failed: {cmd}: {err}")
+                    continue
                 snapshot[f"cmd:{cmd}"] = cmd_result
                 exit_code = cmd_result.get("exit_code", "?")
-                stderr = (cmd_result.get("stderr") or "")[:200]
+                stderr = str(cmd_result.get("stderr") or "")[:200]
                 log(f"  [env_snapshot] cmd exit={exit_code}: {cmd[:80]}")
                 if stderr:
                     log(f"  [env_snapshot]   stderr: {stderr}")
@@ -79,30 +169,69 @@ def collect_env_snapshot(sandbox_url: str, task_data: dict) -> dict:
                 log(f"  [WARNING] env_snapshot command failed: {cmd}: {exc}")
 
         # Collect files
-        for pattern in task_data.get("env_snapshot_files", []):
+        for pattern in file_patterns:
             try:
                 if "*" in pattern or "?" in pattern:
                     resp = client.post(
                         f"{sandbox_url}/glob",
                         json={"pattern": pattern, "max_files": 50},
                     )
-                    file_list = resp.json().get("files", [])
+                    glob_result, err = _decode_json_object(resp, "/glob")
+                    if err is not None:
+                        snapshot[f"file:{pattern}"] = {"error": err}
+                        log(f"  [WARNING] env_snapshot file failed: {pattern}: {err}")
+                        continue
+                    raw_file_list = glob_result.get("files")
+                    if raw_file_list is None:
+                        file_list = []
+                    elif isinstance(raw_file_list, list):
+                        file_list = raw_file_list
+                    else:
+                        err = (
+                            f"/glob returned invalid 'files' field "
+                            f"({type(raw_file_list).__name__})"
+                        )
+                        snapshot[f"file:{pattern}"] = {"error": err}
+                        log(f"  [WARNING] env_snapshot file failed: {pattern}: {err}")
+                        continue
                     log(f"  [env_snapshot] glob '{pattern}' -> {len(file_list)} file(s)")
                     for f_entry in file_list:
+                        if (
+                            not isinstance(f_entry, dict)
+                            or not isinstance(f_entry.get("path"), str)
+                            or not f_entry["path"]
+                        ):
+                            log(
+                                f"  [WARNING] env_snapshot glob '{pattern}' skipped "
+                                f"malformed entry: {f_entry!r}"
+                            )
+                            continue
+                        entry_path = f_entry["path"]
                         try:
                             resp2 = client.post(
                                 f"{sandbox_url}/read",
-                                json={"path": f_entry["path"]},
+                                json={"path": entry_path},
                             )
-                            snapshot[f"file:{f_entry['path']}"] = _normalize_read_response(resp2.json())
+                            read_result, read_err = _decode_json_object(resp2, "/read")
+                            if read_err is not None:
+                                snapshot[f"file:{entry_path}"] = {"error": read_err}
+                            else:
+                                snapshot[f"file:{entry_path}"] = _normalize_read_response(
+                                    read_result
+                                )
                         except Exception as exc:
-                            snapshot[f"file:{f_entry['path']}"] = {"error": str(exc)}
+                            snapshot[f"file:{entry_path}"] = {"error": str(exc)}
                 else:
                     resp = client.post(
                         f"{sandbox_url}/read",
                         json={"path": pattern},
                     )
-                    snapshot[f"file:{pattern}"] = _normalize_read_response(resp.json())
+                    read_result, read_err = _decode_json_object(resp, "/read")
+                    if read_err is not None:
+                        snapshot[f"file:{pattern}"] = {"error": read_err}
+                        log(f"  [WARNING] env_snapshot file failed: {pattern}: {read_err}")
+                    else:
+                        snapshot[f"file:{pattern}"] = _normalize_read_response(read_result)
             except Exception as exc:
                 snapshot[f"file:{pattern}"] = {"error": str(exc)}
                 log(f"  [WARNING] env_snapshot file failed: {pattern}: {exc}")
@@ -136,41 +265,69 @@ def save_env_snapshot(snapshot: dict, trace_path: str, task_id: str) -> str:
     snapshot_dir.mkdir(parents=True, exist_ok=True)
 
     # Save the full snapshot as JSON for grader
-    snapshot_json = str(snapshot_dir / "env_snapshot.json")
-    with open(snapshot_json, "w") as f:
-        json.dump(snapshot, f, indent=2, ensure_ascii=False)
+    snapshot_json_path = snapshot_dir / "env_snapshot.json"
+    _atomic_write_json(snapshot_json_path, snapshot)
 
-    # Also save binary files (screenshots, etc.)
+    # Also save binary files (screenshots, etc.) without clobbering env_snapshot.json
+    # or duplicate basenames from distinct sandbox directories.
+    used_names: set[str] = {"env_snapshot.json"}
     for key, entry in sorted(snapshot.items()):
-        if key.startswith("file:"):
-            file_path = key[len("file:"):]
-            if isinstance(entry, dict) and entry.get("encoding") == "base64" and entry.get("content"):
-                filename = Path(file_path).name
-                out_path = snapshot_dir / filename
-                try:
-                    out_path.write_bytes(base64.b64decode(entry["content"]))
-                except Exception:
-                    pass
+        if not key.startswith("file:"):
+            continue
+        file_path = key[len("file:"):]
+        if not (
+            isinstance(entry, dict)
+            and entry.get("encoding") == "base64"
+            and isinstance(entry.get("content"), str)
+            and entry["content"]
+        ):
+            continue
+        filename = PurePosixPath(file_path.replace("\\", "/")).name
+        if filename in ("", ".", ".."):
+            continue
 
-    return snapshot_json
+        candidate = filename
+        if candidate.lower() in used_names:
+            p_name = PurePosixPath(filename)
+            stem = p_name.stem or filename
+            suffix = p_name.suffix
+            counter = 2
+            while True:
+                candidate = f"{stem}_{counter}{suffix}"
+                if candidate.lower() not in used_names:
+                    break
+                counter += 1
+
+        out_path = snapshot_dir / candidate
+        try:
+            decoded = base64.b64decode(entry["content"])
+            out_path.write_bytes(decoded)
+            used_names.add(candidate.lower())
+        except Exception:
+            pass
+
+    return str(snapshot_json_path)
 
 
 def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                          model_config: dict, sandbox_image: str = None,
                          timeout: int = DEFAULT_AGENT_TIMEOUT_S,
                          gateway_port: int = 0,
-                         ua_config: dict = None) -> dict:
+                         ua_config: dict = None,
+                         config_path: str | None = None,
+                         skip_cleanup_dirs: bool = False) -> dict:
     """Execute a sandbox task using openclaw agent with Docker container."""
-    from .infra import (cleanup_mock_services, configure_tools,
-                        reset_services, restart_gateway,
-                        start_mock_services)
+    from .infra import (_resolve_config_path, cleanup_mock_services,
+                        configure_tools, kill_mcp_bridges, reset_services,
+                        restart_gateway, start_mock_services)
     from claw_eval.config import SandboxConfig
     from claw_eval.models.task import TaskDefinition
     from claw_eval.runner.sandbox_runner import SandboxRunner
 
     task_def = TaskDefinition.from_yaml(task_yaml)
     task_id = task_def.task_id
-    task_data = load_task_yaml(task_yaml)
+    raw_task_data = load_task_yaml(task_yaml)
+    task_data = raw_task_data if isinstance(raw_task_data, dict) else {}
 
     try:
         # --- Start Docker container ---
@@ -182,9 +339,13 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
         run_id = f"{task_id}-{int(time.time())}-{os.getpid()}"
         log(f"  [sandbox] Starting container claw-agent-{run_id}...")
         handle = runner.start_container(run_id=run_id)
-        sandbox_url = handle.sandbox_url
+        injector = None
+        tool_ctx = None
+        succeeded = False
 
         try:
+            sandbox_url = handle.sandbox_url
+
             # --- Inject task files ---
             n_injected = runner.inject_files(handle, task_def, task_dir=task_dir)
             expected = len(task_def.sandbox_files) if task_def.sandbox_files else 0
@@ -193,13 +354,21 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                 log(f"  [WARNING] inject_files: only {n_injected}/{expected} files injected")
 
             # --- Configure MCP with sandbox bridge ---
-            agent_id, _injector, _ctx = configure_tools(task_yaml, sandbox_url=sandbox_url)
+            if config_path is not None:
+                agent_id, injector, tool_ctx = configure_tools(
+                    task_yaml, sandbox_url=sandbox_url, config_path=config_path
+                )
+            else:
+                agent_id, injector, tool_ctx = configure_tools(
+                    task_yaml, sandbox_url=sandbox_url
+                )
             cleanup_mock_services()
             reset_services(task_yaml)
             start_mock_services(task_yaml, task_dir)
 
+            active_config_path = _resolve_config_path(config_path, context=tool_ctx)
             try:
-                if not restart_gateway(OPENCLAW_CONFIG, gateway_port):
+                if not restart_gateway(active_config_path, gateway_port):
                     return {"task_id": task_id, "error": "Gateway restart timed out"}
             except RuntimeError as e:
                 return {"task_id": task_id, "error": f"Gateway user-bus check failed: {e}"}
@@ -208,10 +377,12 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
             session_id = f"claweval-{task_id}-{int(time.time())}-{os.getpid()}"
 
             # Use multi-round dialogue for user_agent tasks
-            ua_enabled = (
-                ua_config
+            ua_section = task_data.get("user_agent")
+            ua_enabled = bool(
+                isinstance(ua_config, dict)
                 and ua_config.get("api_key")
-                and task_data.get("user_agent", {}).get("enabled", False)
+                and isinstance(ua_section, dict)
+                and ua_section.get("enabled", False)
             )
             if ua_enabled:
                 session_file = run_agent_with_user_agent(
@@ -243,17 +414,47 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                 audit = fetch_audit_data(task_data)
                 if audit:
                     audit_dir = os.path.join(trace_dir, "audit_snapshots")
-                    os.makedirs(audit_dir, exist_ok=True)
                     audit_data_path = os.path.join(audit_dir, f"{snapshot_stem}.json")
-                    with open(audit_data_path, "w", encoding="utf-8") as af:
-                        json.dump(audit, af, indent=2, ensure_ascii=False)
+                    _atomic_write_json(Path(audit_data_path), audit)
                     log(f"  [audit] saved {list(audit.keys())} -> {audit_data_path}")
             except Exception as audit_exc:
                 log(f"  [audit] WARN: failed to pre-fetch audit data: {audit_exc}")
 
+            succeeded = True
+
         finally:
-            cleanup_mock_services()
-            runner.stop_container(handle)
+            cleanup_interrupt: BaseException | None = None
+            teardown_steps = (
+                ("cleanup_mock_services", cleanup_mock_services),
+                ("kill_mcp_bridges", lambda: kill_mcp_bridges(task_yaml)),
+                (
+                    "injector.cleanup",
+                    (
+                        (lambda: injector.cleanup(tool_ctx, skip_dirs=True))
+                        if skip_cleanup_dirs
+                        else (lambda: injector.cleanup(tool_ctx))
+                    )
+                    if (not succeeded and injector is not None and tool_ctx is not None)
+                    else None,
+                ),
+                ("stop_container", lambda: runner.stop_container(handle)),
+            )
+            for step_name, step_fn in teardown_steps:
+                if step_fn is None:
+                    continue
+                try:
+                    step_fn()
+                except Exception as cleanup_exc:
+                    log(f"  [sandbox] WARN: {step_name} failed during teardown: {cleanup_exc}")
+                except BaseException as interrupt_exc:
+                    if cleanup_interrupt is None:
+                        cleanup_interrupt = interrupt_exc
+                    log(
+                        f"  [sandbox] WARN: {step_name} interrupted during teardown: "
+                        f"{type(interrupt_exc).__name__}"
+                    )
+            if cleanup_interrupt is not None and sys.exc_info()[0] is None:
+                raise cleanup_interrupt
 
         return {
             "task_id": task_id,
