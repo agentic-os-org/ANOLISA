@@ -76,7 +76,9 @@ def merge(json_str, config_path):
         sys.exit(1)
 
     try:
-        new = json.loads(json_str, object_pairs_hook=_unique_object)
+        new = json.loads(
+            json_str.removeprefix("\ufeff"), object_pairs_hook=_unique_object
+        )
     except (json.JSONDecodeError, _DuplicateKeyError) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
