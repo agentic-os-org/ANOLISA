@@ -1,3 +1,6 @@
+<!-- Open upstream only when complete, self-reviewed and tested. Keep drafts
+in your fork. ANOLISA closes upstream drafts, including conversions back to Draft. -->
+
 ## Why
 
 <!-- What problem does this change solve? Why is it needed now? -->

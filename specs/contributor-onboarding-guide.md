@@ -49,12 +49,13 @@ systems, SRE, security, framework, or distro engineer), follow these steps — d
      # Narrow to one component: add --label "component:<scope>"
      ```
 4. **Summarize the end-to-end collaboration and governance loop**:
-   - **Claiming & Draft PRs** ([`contribute/en/workflow.md`](../contribute/en/workflow.md),
+   - **Claiming & Ready PRs** ([`contribute/en/workflow.md`](../contribute/en/workflow.md),
      [`specs/issue-claim-and-pr-lifecycle.md`](issue-claim-and-pr-lifecycle.md)):
      Confirm scope on an Issue, then post a comment containing only `/claim`
-     (release with `/unclaim`). Opening a Draft PR does **not** lock an issue
-     without `/claim` and does not trigger formal review; maintainers may check
-     in after 7 days and release inactive claims after 14 days.
+     (release with `/unclaim`). Keep drafts in your fork. Self-review and
+     test before opening a Ready PR upstream. Draft closure leaves claims
+     intact. Maintainers may check in after 7 days and release inactive
+     claims after 14 days.
    - **Local gates & PR submission** ([`CONTRIBUTING.md`](../CONTRIBUTING.md),
      [`specs/commit-message-standard.md`](commit-message-standard.md)): Run the
      affected component's own local gate (do not rely solely on

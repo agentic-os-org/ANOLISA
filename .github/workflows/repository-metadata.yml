@@ -19,6 +19,8 @@ on:
       - ".github/scripts/issue-claim.js"
       - ".github/scripts/issue-claim.test.js"
       - ".github/scripts/pr-labels.test.js"
+      - ".github/scripts/pr-ready*.js"
+      - ".github/workflows/pr-ready.yml"
       - ".github/workflows/pr-opened.yml"
       - ".github/scripts/issue-triage.js"
       - ".github/scripts/issue-triage.test.js"
@@ -59,6 +61,8 @@ on:
       - ".github/scripts/issue-claim.js"
       - ".github/scripts/issue-claim.test.js"
       - ".github/scripts/pr-labels.test.js"
+      - ".github/scripts/pr-ready*.js"
+      - ".github/workflows/pr-ready.yml"
       - ".github/workflows/pr-opened.yml"
       - ".github/scripts/issue-triage.js"
       - ".github/scripts/issue-triage.test.js"
@@ -131,6 +135,7 @@ jobs:
         run: |
           node --check .github/scripts/issue-triage.js
           node --check .github/scripts/issue-claim.js
+          node --check .github/scripts/pr-ready.js
           node --check .github/scripts/sec-core-issue-analysis.js
           node --check .github/scripts/issue-analysis.js
           node --check .github/scripts/sec-core-issue-runtime.js
@@ -141,6 +146,7 @@ jobs:
             .github/scripts/issue-triage.test.js \
             .github/scripts/issue-claim.test.js \
             .github/scripts/pr-labels.test.js \
+            .github/scripts/pr-ready.test.js \
             .github/scripts/sec-core-issue-analysis.test.js \
             .github/scripts/issue-analysis.test.js
           python3 .github/scripts/test_dingtalk_notification.py

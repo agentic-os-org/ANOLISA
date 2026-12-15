@@ -10,7 +10,7 @@ name: Automation / PR Opened
 
 on:
   pull_request_target:
-    types: [opened]
+    types: [opened, ready_for_review]
     branches: [main]
 
 permissions:
@@ -19,6 +19,7 @@ permissions:
 
 jobs:
   label:
+    if: github.event.pull_request.draft == false
     name: Auto Label
     runs-on: anolisa-k8s-general-ci-x64
     steps:
@@ -105,6 +106,7 @@ jobs:
             }
 
   notify:
+    if: github.event.pull_request.draft == false
     name: DingTalk Notification
     runs-on: anolisa-k8s-general-ci-x64
     env:

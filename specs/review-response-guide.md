@@ -49,7 +49,8 @@ unwilling or unable to continue:
   restart the window nor end an ongoing takeover. Substantive review replies
   are not subject to this limit; counting and reset rules are in the linked
   lifecycle specification.
-- Converting the PR back to Draft pauses the response clock entirely.
+- Keep the PR Ready while addressing feedback. Converting it to Draft
+  triggers closure and does not pause or reset the response clock.
 - Closing the PR yourself is an acceptable answer at any time; maintainers do
   not treat it as a rejection of your work.
 

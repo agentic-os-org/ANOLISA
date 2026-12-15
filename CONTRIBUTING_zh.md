@@ -246,12 +246,11 @@ PR title 使用 `type(scope): description`。prelint workflow 会把标题、分
 
 ### Draft PR 与认领规则
 
-在早期探索或未完成自检时可使用 **Draft PR**（`isDraft=true`），完成准备后再点击 **Ready for review**（`isDraft=false`）进入正式评审与合入门禁：
+所有贡献者、维护者和机器人都只能向 ANOLISA 提交 **Ready for review** 的 PR。在个人 Fork 开发和测试，也可以向自己的 Fork 提 PR，检查差异和描述。早期方案在 Issue 或 Discussions 讨论。
 
-- 仅创建 Draft PR **不会**自动认领或锁定对应 Issue。如需在开发期间占锁，请先在可认领 Issue 中评论 `/claim`（见 [`.github/TRIAGE.md`](.github/TRIAGE.md#claiming-community-work)）。
-- 除非作者在评论中明确请求早期反馈，否则 Draft PR 不会进入正式代码评审。
-- 认领 Issue 后如需更多时间，请在 Issue 中简短回复进展；无法继续时请及时评论 `/unclaim`。连续 7 天无可见进展时维护者可能礼貌跟进，满 14 天无进展（仅静置 Draft PR 不计为正式提交）时维护者可评论 `/unclaim` 释放认领。
-- 当关联 Issue 已由其他正式 PR 合入解决或关闭时，未合入的正式撞车 PR 会由维护者致谢、说明结论并关闭；尚未转为 Ready for review 的 Draft PR 不阻塞原 Issue 结案。
+- 在可认领的 Issue 下评论 [`/claim`](.github/TRIAGE.md#claiming-community-work) 并同步进展，无法继续时用 `/unclaim` 释放。连续 7 天无进展时维护者可跟进，满 14 天后可按[生命周期规则](specs/issue-claim-and-pr-lifecycle_zh.md)释放认领。
+- 完成改动并自审，写明检查项、结果和验证缺口。评审中需要修改时继续更新原 Ready PR。
+- 上游工作流会说明原因并关闭新建、重开或转回 Draft 的 PR，保留分支和认领。请回到 Fork 完成工作，再次核对归属，提交新 Ready PR 并链接原讨论。规则生效时已有的草稿，从该 PR 收到通知起至少有 72 小时可将已完成的工作标为 Ready。
 
 ### 评审意见无人处理
 
@@ -259,7 +258,7 @@ PR title 使用 `type(scope): description`。prelint workflow 会把标题、分
 
 - **提醒**：满 7 个自然日，维护者或协作 Agent 可发一条提醒，列出未完成项，说明纯口头保活上限，并预告仍无使窗口重新起算的作者活动时，分支可写时从第 14 个自然日起可接管，分支不可写时从第 28 个自然日起可转入接力 PR。
 - **接管**：满 14 个自然日且分支可写时，维护者可在你的分支上追加一个修复 commit，不在你的分支上改写、squash 或 force-push 已有 commit，不改变实现方案；接管后由维护者保证 CI。
-- **你的选择**：你的评论、新提交或 Draft 切换按下述生命周期规则使窗口重新起算并解除接管。评审意见仍未解决且没有新提交时，纯口头保活最多 2 次重置窗口并解除接管，第 3 次起两者均不触发；实质回应评审意见不受该次数限制。已推送的修复 commit 保留在分支上；随时可以自己关闭 PR，不需要解释。分支不接受维护者编辑时（组织拥有的 fork 无法开启该选项），请自行推送修复；自沉默基准起满 28 个自然日仍无使窗口重新起算的作者活动时，剩余工作可能在接力 PR 中继续，优先保留你的 commit，确需在接力分支上重写时以 `Co-authored-by` 注明署名；明确表示无法继续并同意交接时，接力直接开始，无需等待。
+- **你的选择**：你的评论或新提交按下述生命周期规则使窗口重新起算并解除接管。评审意见仍未解决且没有新提交时，纯口头保活最多 2 次重置窗口并解除接管，第 3 次起两者均不触发；实质回应评审意见不受该次数限制。已推送的修复 commit 保留在分支上；随时可以自己关闭 PR，不需要解释。分支不接受维护者编辑时（组织拥有的 fork 无法开启该选项），请自行推送修复；自沉默基准起满 28 个自然日仍无使窗口重新起算的作者活动时，剩余工作可能在接力 PR 中继续，优先保留你的 commit，确需在接力分支上重写时以 `Co-authored-by` 注明署名；明确表示无法继续并同意交接时，接力直接开始，无需等待。
 
 完整规则（何时算沉默、接管边界、生命周期矩阵与自动化规则）见 [`specs/issue-claim-and-pr-lifecycle.md`](specs/issue-claim-and-pr-lifecycle.md#6-unaddressed-review-feedback-on-a-ready-pr)。
 

@@ -149,8 +149,8 @@ positives before reporting. The rules below belong to the verification phase.
 
 ## When reviewing someone else's PR
 
-- **Skip Draft PRs by default**: do not run unsolicited formal reviews on Draft
-  PRs (`isDraft=true`) unless the author explicitly asks for early feedback (see
+- **Review only Ready PRs upstream**. Discuss early designs on the issue or
+  in Discussions. Drafts follow the closure policy (see
   [`specs/issue-claim-and-pr-lifecycle.md`](issue-claim-and-pr-lifecycle.md)).
 - **State the problem, don't prescribe the fix**: give the fact, the evidence
   (`file:line`), and the impact — let the author choose how to address it. This

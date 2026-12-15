@@ -115,23 +115,58 @@ and update `status:*` labels directly.
 
 ## Draft PRs, competing PRs, and issue closure
 
-ANOLISA treats a GitHub Draft PR (`isDraft=true`) as the author's personal
-work-in-progress rather than a formal submission for review or delivery:
+All upstream PRs must be ready for review. The [Ready PR workflow](workflows/pr-ready.yml)
+runs only in `agentic-os-org/ANOLISA`. It uses the policy script from upstream
+`main` and never runs contributor code. On receiving an `opened`, `reopened`
+or `converted_to_draft` event, it explains and closes open drafts. Formal
+reviewers skip drafts. The PR Opened workflow labels and announces Ready submissions to `main`,
+including drafts promoted during migration. Independent CI can still run.
 
-- **Claim lock**: Opening a Draft PR without an active `/claim` does **not**
-  lock the linked issue; other contributors may still `/claim` the issue and
-  submit a ready-for-review PR. Holding a `/claim` lock protects the issue
-  while active, even with a Draft PR, subject to the inactivity cadence above.
-- **Review boundary**: Maintainers and automated/AI reviewers do not start
-  formal merge-gate reviews on Draft PRs unless the author explicitly requests
-  early feedback (or a maintainer manually triggers review). Formal review
-  begins when the author marks the PR **Ready for review** (`isDraft=false`).
-- **Issue closure and competing PRs**: When a linked issue is resolved by a
-  merged PR or closed as not planned, any superseded **ready-for-review** PR
-  (`isDraft=false`) must be explicitly closed by a maintainer or component
-  owner with a polite note linking the merged PR or decision. Lingering
-  unconverted **Draft PRs** (`isDraft=true`) do not block closing the issue;
-  a brief courtesy note to the author is optional.
+### Transition for existing drafts
+
+Maintainers with Actions write access use **Actions → Automation / Ready PRs →
+Run workflow** on `main`. Merging the policy does not sweep the backlog.
+
+1. Run `preview` (default). Save the open draft numbers and run URL. Record
+   the total number of open PRs, including Ready PRs, for comparison.
+2. Run `notify` with one reviewed batch of up to 25 comma-separated numbers.
+   Each open draft receives one transition notice. Authors can mark completed
+   work Ready. Record each batch and run URL for follow-up. Manual batches
+   run serially with [up to 100 pending runs](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
+   Check each run for completion before starting the cleanup phase.
+3. After 72 hours, run `close` with the same batch. Each PR must still be an
+   open draft with a first-line `<!-- anolisa-ready-pr:transition -->` notice
+   from `github-actions[bot]` at least 72 hours old. Missing or recent notices
+   are skipped. Review the log and repeat for remaining batches.
+4. On failure, fix the cause and rerun the batch. Already closed PRs are
+   skipped. The final state check and GitHub close call are separate. If a
+   Ready PR was closed during that interval, verify its state and reopen it
+   as Ready. Disable **Automation / Ready PRs** to stop new runs and cancel
+   in-flight runs. Disabling the workflow does not reopen closed PRs.
+
+### Find drafts missed by automation
+
+When an upstream workflow uses `GITHUB_TOKEN` to convert a PR to Draft,
+[GitHub suppresses the follow-up workflow](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow).
+Run `preview` after migration, after an automated draft conversion and when
+resuming enforcement after an outage or shadow mode. Check each remaining
+draft against the saved batches, its timeline and the workflow logs.
+
+- For a draft dating from before adoption or an uncertain transition date, use `notify` for
+  missing notices. Wait at least 72 hours from each notice before running
+  `close`. Reuse a valid notice if a batch was canceled or skipped.
+- For a confirmed post-adoption draft missed by the event workflow, check
+  that enforcement is in `apply` mode. Explain the policy, link the
+  [contribution guide](../CONTRIBUTING.md#draft-prs-and-claiming) and recheck
+  that the PR is open and still a draft immediately before closing it manually.
+- Run `preview` again. Record actual closures, promotions to Ready and the
+  new total of all open PRs separately. A promotion leaves the PR open.
+
+### Issue closure
+
+Draft closure never changes assignments or claims. Close superseded Ready PRs
+with thanks and a link to the merged PR or decision. A draft never blocks issue
+closure.
 
 For the full ownership-signal precedence, lifecycle matrix, standalone PR
 handling, and AI agent rules, see
@@ -139,11 +174,11 @@ handling, and AI agent rules, see
 
 ## Automation mode
 
-The repository variable `COMMUNITY_AUTOMATION_MODE` controls the triage and
-claim workflows:
+The repository variable `COMMUNITY_AUTOMATION_MODE` controls the triage, claim
+and Ready PR workflows:
 
 - `apply` permits validated triage labels, comments, notifications, allowlisted
-  reporter assignments, and claimant assignments.
+  reporter assignments, claimant assignments and draft PR enforcement.
 - `shadow` writes only Action logs and summaries.
 
 Any other value is rejected without changing the issue. This fail-closed

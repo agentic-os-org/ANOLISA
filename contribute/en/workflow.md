@@ -56,17 +56,17 @@ The claim bot records ownership in a visible marker comment and updates the labe
 ### Keeping Claims Healthy
 
 - Claim one issue at a time so tasks remain available to other contributors.
-- Opening a Draft PR without `/claim` does **not** lock an issue; if you want to reserve an accepted issue while iterating in a Draft PR, comment `/claim` first.
-- Share a brief progress update in the issue if work takes longer than expected (an unchanged Draft PR does not extend an inactive claim indefinitely).
+- Use `/claim` to reserve eligible work. Drafts have no effect on claims.
+- Share a brief progress update in the issue if work takes longer than expected.
 - The claim workflow does not automatically expire claims on a schedule. After **7 days** without visible progress, a maintainer or coordination assistant may post a polite check-in; after **14 days** without visible progress (or **7 days** after a check-in), a maintainer may comment `/unclaim` to release the claim so others can pick it up.
 
 ## 4. Submitting and Reviewing Your PR
 
-1. Use a **Draft PR** (`isDraft=true`) for early work-in-progress or prototype feedback, and mark it **Ready for review** (`isDraft=false`) once ready for formal code review and merge gates. Draft PRs do not enter formal review unless you explicitly ask for early feedback in a comment.
+1. Discuss the design on the issue. Develop in your fork and optionally use a PR against that fork to self-review.
 2. Follow the local build, lint, and test gates for the affected component in the [General Contribution Guide](../../CONTRIBUTING.md).
 3. Sign off every commit with `git commit -s` (`Signed-off-by`) and follow [`specs/commit-message-standard.md`](../../specs/commit-message-standard.md).
-4. Fill out the PR template completely and link the issue (`closes #<number>`).
+4. Self-review, fill out the PR template with results and gaps, and link the issue (`closes #<number>`). Submit only completed work as **Ready for review**. Upstream closes new, reopened and converted drafts.
 5. Address feedback from CI checks, AI-assisted review comments (verify suggestions against the code), and `CODEOWNERS` reviewers.
-6. When a linked issue is resolved by another PR or closed as not planned, competing ready-for-review PRs are closed by maintainers with a courtesy note linking the resolution; lingering unconverted Draft PRs do not block issue closure.
+6. When a linked issue is resolved by another PR or closed as not planned, competing ready-for-review PRs are closed by maintainers with a courtesy note linking the resolution. Drafts do not block issue closure.
 
 For the full ownership-signal precedence, `/claim` × Draft PR lifecycle matrix, and AI agent rules, see [`specs/issue-claim-and-pr-lifecycle.md`](../../specs/issue-claim-and-pr-lifecycle.md). See [Community Governance](../../GOVERNANCE.md) for response expectations, decision tiers, and how sustained contributions lead to Triager, Reviewer, and Maintainer roles.
