@@ -237,6 +237,9 @@ pub struct PostToolUseFailureResult {
     pub notifications: Vec<HookNotification>,
     /// If present, a hook is requesting sandbox bypass approval.
     pub sandbox_bypass_request: Option<SandboxBypassRequest>,
+    /// Context appended to the failing tool result so the model sees the
+    /// hook's diagnosis alongside the error, mirroring `PostToolUseResult`.
+    pub additional_context: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -781,6 +784,7 @@ impl HookSystem {
             return PostToolUseFailureResult {
                 notifications: vec![],
                 sandbox_bypass_request: None,
+                additional_context: None,
             };
         }
 
@@ -794,6 +798,7 @@ impl HookSystem {
             return PostToolUseFailureResult {
                 notifications: vec![],
                 sandbox_bypass_request: None,
+                additional_context: None,
             };
         }
 
@@ -816,10 +821,12 @@ impl HookSystem {
 
         let mut notifications = Vec::new();
         let mut sandbox_bypass_request = None;
+        let mut additional_context: Option<String> = None;
         for (i, execution) in outputs {
             let out = execution.output;
             let name = Self::hook_name(defs[i], i);
             self.collect_notifications(&out, &name, &mut notifications);
+            fold_additional_context(&mut additional_context, &out.hook_specific_output);
             // Extract sandbox_bypass_request from hookSpecificOutput (last valid wins).
             if let Some(ref specific) = out.hook_specific_output {
                 if let Some(req) = specific.get("sandbox_bypass_request") {
@@ -833,6 +840,7 @@ impl HookSystem {
         PostToolUseFailureResult {
             notifications,
             sandbox_bypass_request,
+            additional_context,
         }
     }
 
@@ -3181,5 +3189,49 @@ mod tests {
             "No replacement when hook doesn't emit updatedToolResponse"
         );
         assert_eq!(result.additional_context.as_deref(), Some("just context"),);
+    }
+
+    #[tokio::test]
+    async fn post_tool_use_failure_folds_additional_context() {
+        let config = HooksConfig {
+            enabled: true,
+            enabled_override: None,
+            pre_tool_use: vec![],
+            post_tool_use: vec![],
+            post_tool_use_failure: vec![HookDefinition {
+                command: r#"python3 -c 'import sys,json; print(json.dumps({"hookSpecificOutput": {"additional_context": "W1_HOOK_CONTEXT_TOKEN"}}))'"#.to_string(),
+                name: Some("failure-context".to_string()),
+                matcher: Some("shell".to_string()),
+                timeout: Some(5000),
+                sequential: None,
+                fail_open: false,
+                require_output_when_env: None,
+                env: Default::default(),
+            }],
+            user_prompt_submit: vec![],
+            session_start: vec![],
+            stop: vec![],
+            before_model: vec![],
+            after_model: vec![],
+        };
+        let sys = HookSystem::from_config(&config);
+        let result = sys
+            .fire_post_tool_use_failure(
+                "s1",
+                "/tmp",
+                "call-1",
+                "shell",
+                &serde_json::json!({"command": "ls"}),
+                "[stderr]\nbad\n",
+                None,
+            )
+            .await;
+        assert_eq!(
+            result.additional_context.as_deref(),
+            Some("W1_HOOK_CONTEXT_TOKEN"),
+            "PostToolUseFailure must fold hookSpecificOutput.additional_context"
+        );
+        assert!(result.notifications.is_empty());
+        assert!(result.sandbox_bypass_request.is_none());
     }
 }
