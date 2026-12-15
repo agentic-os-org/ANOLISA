@@ -124,12 +124,17 @@ def cached_diff(
         config=(
             ("core.quotepath", "off"),
             # Submitted patches must keep the ``a/`` and ``b/`` prefixes that
-            # ``patch -p1`` expects. A user's ``diff.noprefix`` or
-            # ``diff.mnemonicPrefix`` setting would otherwise leak into the
+            # ``patch -p1`` expects and expand renames/copies into full
+            # delete/add hunks. A user's ``diff.noprefix``,
+            # ``diff.mnemonicPrefix``, ``diff.srcPrefix``/``diff.dstPrefix``,
+            # or ``diff.renames`` setting would otherwise leak into the
             # prediction and make it unappliable, or hide the path the patch
             # policy reads when it drops temporary root helper scripts.
             ("diff.noprefix", "false"),
             ("diff.mnemonicPrefix", "false"),
+            ("diff.srcPrefix", "a/"),
+            ("diff.dstPrefix", "b/"),
+            ("diff.renames", "false"),
         ),
         check=True,
         preserve_newlines=True,
