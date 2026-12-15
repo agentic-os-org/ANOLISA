@@ -791,6 +791,8 @@ export const AtifViewerPage: React.FC = () => {
     setExpandedSections(new Set());
     setSelectedRound(initialRound(groupIntoRounds(stepsOf(node.doc), t), new Set()));
     const next = new URLSearchParams(searchParamsRef.current);
+    // Manual selection starts at the default round. Call IDs can repeat across nodes.
+    next.delete('highlight_call_id');
     if (node.path.length > 0) next.set('node', encodeNodePath(node.path));
     else next.delete('node');
     setSearchParams(next);

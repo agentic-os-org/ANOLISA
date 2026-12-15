@@ -284,7 +284,6 @@ test('importing another document starts at its root instead of an old URL node',
   page.load('previous');
   page.requests[0].resolve(previous);
   await new Promise((resolve) => setImmediate(resolve));
-  page.visitParams('type=session&id=previous&highlight_call_id=old-call');
   let graph = page.nodes((node) => node.props?.root && node.props.onSelect)[0];
   graph.props.onSelect(graph.props.root.children[0]);
   page.nodes(() => false);
@@ -292,6 +291,9 @@ test('importing another document starts at its root instead of an old URL node',
   assert.deepEqual(graph.props.selectedPath, ['child']);
   assert.equal(page.params().get('node'), 'child');
 
+  // Import from a highlighted child link, independent of the preceding graph click.
+  page.visitParams('type=session&id=previous&node=child&highlight_call_id=old-call');
+  page.nodes(() => false);
   const imported = trajectory('imported');
   imported.steps[2].message = 'new root message';
   imported.subagent_trajectories = [trajectory('child')];
@@ -339,6 +341,36 @@ test('a successful import without the former child still selects its root', () =
   graph = page.nodes((node) => node.props?.root && node.props.onSelect)[0];
   assert.deepEqual(Array.from(graph.props.selectedPath), []);
   assert.equal(page.params().get('node'), null);
+});
+
+test('forward navigation to a manually selected child does not replay the parent highlight', async () => {
+  const root = trajectory();
+  root.subagent_trajectories = [trajectory('child')]; // Both nodes have a call named "one".
+  const page = viewer();
+  page.load('root');
+  page.requests[0].resolve(root);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const link = 'type=session&id=root&highlight_call_id=one&interruption_id=keep';
+  page.visitParams(link);
+  page.nodes(() => false);
+  assert.equal(page.detail().props.round.key, 1);
+  const graph = page.nodes((node) => node.props?.root && node.props.onSelect)[0];
+  graph.props.onSelect(graph.props.root.children[0]);
+  const child = page.params();
+  assert.equal(child.get('node'), 'child');
+  assert.equal(child.get('interruption_id'), 'keep');
+  assert.equal(page.detail().props.round.key, 0);
+
+  page.visitParams(link);
+  page.nodes(() => false);
+  assert.deepEqual([...page.detail().props.expandedSections], ['3-toolcalls']);
+  page.visitParams(child);
+  page.nodes(() => false);
+  assert.equal(page.detail().props.round.key, 0);
+  assert.equal(page.detail().props.expandedSections.size, 0);
+  assert.equal(child.has('highlight_call_id'), false);
+  assert.equal(page.requests.length, 1);
 });
 
 test('history restores the highlighted round and sections within the URL node', async () => {
