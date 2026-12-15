@@ -28,21 +28,70 @@ Sets:
   9. gateway.port = 18789 (if not configured)
 """
 
+import argparse
 import json
 import os
 import stat
+import sys
 import tempfile
 from pathlib import Path
 
-OPENCLAW_CONFIG = Path.home() / ".openclaw" / "openclaw.json"
+def _safe_home() -> Path:
+    try:
+        return Path.home()
+    except RuntimeError:
+        home_env = os.environ.get("HOME", "").strip()
+        return Path(home_env) if home_env else Path.cwd()
+
+
+def _expand_path(path: str | Path) -> Path:
+    raw = os.fspath(path)
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError:
+        home_env = os.environ.get("HOME", "").strip()
+        if home_env and (raw == "~" or raw.startswith(("~/", "~\\"))):
+            suffix = raw[2:] if len(raw) > 1 else ""
+            return Path(home_env) / suffix if suffix else Path(home_env)
+        return Path(raw)
+
+
+_DEFAULT_OPENCLAW_CONFIG = _safe_home() / ".openclaw" / "openclaw.json"
+
+
+def _initial_openclaw_config() -> Path:
+    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
+    if env_config:
+        return _expand_path(env_config)
+    return _DEFAULT_OPENCLAW_CONFIG
+
+
+_INITIAL_OPENCLAW_CONFIG = _initial_openclaw_config()
+OPENCLAW_CONFIG = _INITIAL_OPENCLAW_CONFIG
 
 _ALLOWED_IMAGE_MIMES = ["image/jpeg", "image/png", "image/gif", "image/webp"]
 
 
-def write_config_atomically(config: dict, config_path: Path) -> None:
+def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
+    """Resolve openclaw.json path: explicit arg > patched global > env > default."""
+    if config_path:
+        return _expand_path(config_path)
+    if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
+        return _expand_path(OPENCLAW_CONFIG)
+    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
+    if env_config:
+        return _expand_path(env_config)
+    return _safe_home() / ".openclaw" / "openclaw.json"
+
+
+def write_config_atomically(config: dict, config_path: Path | str) -> None:
     """Publish a complete config without truncating the current file first."""
-    target = config_path.resolve()
-    mode = stat.S_IMODE(target.stat().st_mode)
+    expanded = _expand_path(config_path)
+    target = expanded.resolve()
+    try:
+        mode = stat.S_IMODE(target.stat().st_mode)
+    except OSError:
+        mode = 0o600
     fd, temporary_path = tempfile.mkstemp(
         prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
     )
@@ -61,8 +110,28 @@ def write_config_atomically(config: dict, config_path: Path) -> None:
         raise
 
 
-def main() -> None:
-    with open(OPENCLAW_CONFIG) as f:
+def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Configure openclaw settings for claw-eval + ce-runner",
+    )
+    parser.add_argument(
+        "--config",
+        "-c",
+        default=None,
+        help="Path to openclaw.json (default: $OPENCLAW_CONFIG or ~/.openclaw/openclaw.json)",
+    )
+    if argv is None:
+        if sys.argv and Path(sys.argv[0]).name == Path(__file__).name:
+            argv = sys.argv[1:]
+        else:
+            argv = []
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = _parse_cli_args(argv)
+    config_path = resolve_openclaw_config_path(args.config)
+    with open(config_path, encoding="utf-8") as f:
         config = json.load(f)
 
     changes: list[str] = []
@@ -158,12 +227,12 @@ def main() -> None:
 
     # Publish only after the full serialization succeeds; OpenClaw may read
     # this file while the gateway is running.
-    write_config_atomically(config, OPENCLAW_CONFIG)
+    write_config_atomically(config, config_path)
 
-    print(f"Updated {OPENCLAW_CONFIG}:")
+    print(f"Updated {config_path}:")
     for c in changes:
         print(c)
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])
