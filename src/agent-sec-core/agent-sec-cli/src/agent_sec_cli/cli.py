@@ -364,7 +364,9 @@ def _resolve_time_range(
     """
     if last_hours is not None:
         now = time.time()
-        since_epoch = now - last_hours * 3600
+        # A window longer than the time since the epoch already covers every
+        # event; clamp so huge or infinite values cannot overflow datetime.
+        since_epoch = max(now - last_hours * 3600, 0.0)
         # Relative ranges are epoch-based already; emit UTC before querying SQLite.
         since = epoch_to_utc_iso(since_epoch)
         until = epoch_to_utc_iso(now)
