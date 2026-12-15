@@ -48,6 +48,35 @@ const EXIT_PROTOCOL_MISMATCH: i32 = 65;
 const EXIT_TURN_FAILURE: i32 = 1;
 const EXIT_PARENT_LOST: i32 = 75;
 
+async fn fire_session_start_hooks<W: io::Write>(engine: &mut CoshCore, writer: &mut W) {
+    let cwd_str = engine.cwd().to_string_lossy().to_string();
+    let result = engine
+        .hook_system
+        .fire_session_start(&engine.session_id, &cwd_str)
+        .await;
+    engine
+        .audit
+        .record_session_hook_decision("session_start", "observed");
+    for notification in &result.notifications {
+        engine.emit(
+            writer,
+            &OutputMessage::hook_notification(
+                &notification.hook_name,
+                &notification.message,
+                None,
+                notification.decision.as_deref(),
+            ),
+        );
+    }
+    if let Some(context) = &result.additional_context {
+        engine
+            .messages
+            .push(crate::provider::Message::system(&format!(
+                "[Hook context] {context}"
+            )));
+    }
+}
+
 pub async fn run(
     args: &CliArgs,
     mut config: CoreConfig,
@@ -236,6 +265,9 @@ pub async fn run(
                     false,
                 ),
             );
+        }
+        if !args.execution_profile.is_brokered() && !args.cosh_shell_transport {
+            fire_session_start_hooks(&mut engine, &mut writer).await;
         }
         let start = std::time::Instant::now();
         let turn_result = engine
@@ -668,33 +700,7 @@ where
                 if !protocol.profile.is_brokered()
                     && (fire_session_start || !args.cosh_shell_transport)
                 {
-                    // ─── Hook: SessionStart ───
-                    let cwd_str = engine.cwd().to_string_lossy().to_string();
-                    let ss_result = engine
-                        .hook_system
-                        .fire_session_start(&engine.session_id, &cwd_str)
-                        .await;
-                    engine
-                        .audit
-                        .record_session_hook_decision("session_start", "observed");
-                    for n in &ss_result.notifications {
-                        engine.emit(
-                            writer,
-                            &OutputMessage::hook_notification(
-                                &n.hook_name,
-                                &n.message,
-                                None,
-                                n.decision.as_deref(),
-                            ),
-                        );
-                    }
-                    if let Some(ref ctx) = ss_result.additional_context {
-                        engine
-                            .messages
-                            .push(crate::provider::Message::system(&format!(
-                                "[Hook context] {ctx}"
-                            )));
-                    }
+                    fire_session_start_hooks(engine, writer).await;
                 }
 
                 // A resumed session may already exceed the soft threshold;
