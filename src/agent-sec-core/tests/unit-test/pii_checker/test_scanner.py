@@ -690,3 +690,24 @@ def test_model_input_source_preserves_detection_and_masks_evidence() -> None:
     assert "api_key" in _types(result)
     assert secret not in str(result)
     assert "redacted_text" not in result
+
+
+@pytest.mark.parametrize("marker", ["latest", "fastest", "greatest", "contest"])
+def test_negative_context_markers_require_word_boundaries(marker):
+    result = _scan(f"app:{marker} passwd=Sup3rS3cretPassw0rd")
+    assert result["verdict"] == "deny"
+    assert "generic_secret_field" in _types(result)
+
+    phone = _scan(f'{{"tag":"{marker}","phone":"13812345678"}}')
+    assert phone["verdict"] == "warn"
+    assert "phone_cn" in _types(phone)
+
+
+@pytest.mark.parametrize(
+    "context",
+    ["test", "example", "dummy", "sample", "acct@example.invalid"],
+)
+def test_negative_context_still_downranks_fixture_words(context):
+    result = _scan(f"{context} passwd=Sup3rS3cretPassw0rd")
+    assert result["verdict"] == "pass"
+    assert result["findings"] == []

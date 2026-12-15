@@ -85,6 +85,22 @@ _POSITIVE_CONTEXT = (
     "访问密钥",
 )
 _NEGATIVE_CONTEXT = ("example", "dummy", "test", "sample", ".invalid")
+
+
+def _context_marker_pattern(marker: str) -> str:
+    """Match a context marker on word boundaries instead of as a substring."""
+    escaped = re.escape(marker)
+    left = r"(?<![a-z0-9])" if marker[:1].isalnum() else ""
+    right = r"(?![a-z0-9])" if marker[-1:].isalnum() else ""
+    return f"{left}{escaped}{right}"
+
+
+# A marker like "test" must not match inside "latest", "fastest" or "contest";
+# fixture words separated by punctuation, hyphens (normalized to underscores)
+# or whitespace still downrank.
+_NEGATIVE_CONTEXT_RE = re.compile(
+    "|".join(_context_marker_pattern(marker) for marker in _NEGATIVE_CONTEXT)
+)
 _RESERVED_EMAIL_DOMAINS = frozenset(
     {
         "example",
@@ -226,7 +242,7 @@ def _score_with_context(text: str, start: int, end: int, base: float) -> float:
     compact_context = context.replace("-", "_")
     if any(marker in compact_context for marker in _POSITIVE_CONTEXT):
         score += _CONTEXT_POSITIVE_DELTA
-    if any(marker in compact_context for marker in _NEGATIVE_CONTEXT):
+    if _NEGATIVE_CONTEXT_RE.search(compact_context):
         score += _CONTEXT_NEGATIVE_DELTA
     return max(0.0, min(1.0, score))
 
