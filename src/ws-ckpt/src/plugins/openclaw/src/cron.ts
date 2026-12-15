@@ -1,7 +1,8 @@
-import { accessSync, constants, mkdirSync, rmdirSync, statSync } from "fs";
+import { isUtf8 } from "node:buffer";
+import { accessSync, constants, mkdirSync, realpathSync, rmdirSync, statSync } from "fs";
 import { tmpdir } from "os";
-import { delimiter, isAbsolute, join } from "path";
-import { runCrontab } from "./commands.js";
+import { delimiter, dirname, isAbsolute, join } from "path";
+import { isWorkspacePathSelector, runCrontab } from "./commands.js";
 
 const CRON_RE = /^\S+(?:[ \t]+\S+){4}$/;
 const LINE_BREAK_RE = /[\n\r]/;
@@ -31,12 +32,31 @@ function shellQuote(s: string): string {
   return "'" + s.replace(/'/g, "'\\''") + "'";
 }
 
+function physicalCwd(): string | null {
+  // Node can cache process.cwd() across an external directory rename.
+  // Resolve only the launch directory, preserving the selector's spelling.
+  try {
+    // Decoding first can silently point to a sibling containing a literal U+FFFD.
+    const raw = realpathSync.native(".", "buffer");
+    if (!isUtf8(raw)) {
+      console.warn("[ws-ckpt] Cannot schedule snapshots here. Use a working directory with a valid UTF-8 path.");
+      return null;
+    }
+    return raw.toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
 function resolveCronBinary(): string | null {
   // Mirror execFile's Unix PATH search so cron's restricted PATH cannot change the target.
   for (const directory of (process.env.PATH ?? "/usr/bin:/bin").split(delimiter)) {
-    const absoluteDirectory = isAbsolute(directory)
-      ? directory
-      : `${process.cwd()}${directory ? `/${directory}` : ""}`;
+    let absoluteDirectory = directory;
+    if (!isAbsolute(directory)) {
+      const cwd = physicalCwd();
+      if (cwd === null) return null;
+      absoluteDirectory = directory ? `${cwd}/${directory}` : cwd;
+    }
     const binary = `${absoluteDirectory}/ws-ckpt`;
     try {
       accessSync(binary, constants.X_OK);
@@ -48,6 +68,20 @@ function resolveCronBinary(): string | null {
     return /[\n\r%]/.test(binary) ? null : binary;
   }
   return null;
+}
+
+// Match the CLI's selector in the plugin's cwd, before cron changes it.
+function cronWorkspace(workspace: string): string | null {
+  // Match Rust's Unicode whitespace check. JS trim() misses U+0085 (NEL).
+  if (!/\P{White_Space}/u.test(workspace)) return null;
+  const isId = workspace.startsWith("ws-") && !isWorkspacePathSelector(workspace);
+  if (isAbsolute(workspace) || isId) return workspace;
+  const cwd = physicalCwd();
+  if (cwd === null) return null;
+  if (workspace === ".") return cwd;
+  if (workspace === "..") return dirname(cwd);
+  // path.join would collapse symlink/.. before the filesystem sees it.
+  return cwd === "/" ? `/${workspace}` : `${cwd}/${workspace}`;
 }
 
 function snapshotArgs(workspace: string, idFlag: "-s" | "-i"): string {
@@ -122,7 +156,6 @@ async function withLock(
   const interval = 50;
   let waited = 0;
   let acquired = false;
-  if (options?.diagnostics) options.diagnostics.lockError = undefined;
   while (!acquired) {
     try {
       mkdirSync(LOCK_DIR, { mode: 0o700 });
@@ -193,16 +226,18 @@ async function writeCrontab(lines: string[]): Promise<boolean> {
   return result.exitCode === 0;
 }
 
-function matchesWorkspace(line: string, workspace: string): boolean {
+function matchesWorkspace(line: string, workspace: string, target: string): boolean {
   const job = CRON_JOB.exec(line);
   if (!job) return false;
   const launcher = job[1].replace(/^'|'$/g, "");
   if (launcher !== "ws-ckpt" && !(launcher.startsWith("/") && launcher.endsWith("/ws-ckpt"))) {
     return false;
   }
-  // The original plugin used -i for the generated snapshot ID.
+  // Older jobs used the literal relative selector or the original -i flag.
   const args = line.slice(job[0].length);
-  return args === snapshotArgs(workspace, "-s") || args === snapshotArgs(workspace, "-i");
+  const matches = (selector: string) =>
+    args === snapshotArgs(selector, "-s") || args === snapshotArgs(selector, "-i");
+  return matches(target) || (target !== workspace && matches(workspace));
 }
 
 export type ParseResult = { schedules: string[] } | { error: string };
@@ -270,11 +305,14 @@ export class CrontabManager {
     schedules: string[],
     options?: CronSyncOptions,
   ): Promise<LockOutcome> {
+    if (options?.diagnostics) options.diagnostics.lockError = undefined;
+    const target = cronWorkspace(workspace);
+    if (target === null) return { ok: false };
     return withLock(async () => {
       // Fail closed: never touch the crontab when an interpolated value
       // could split a line or inject stdin via % (see buildCronLine).
       if (
-        LINE_BREAK_RE.test(workspace) ||
+        LINE_BREAK_RE.test(target) ||
         schedules.some((s) => UNSAFE_SCHEDULE_RE.test(s))
       ) {
         return false;
@@ -282,16 +320,16 @@ export class CrontabManager {
       // A backslash before % cannot reach the job intact, so refuse to
       // install new lines for it; removal (empty schedules) still drops
       // entries the exact ownership match recognizes.
-      if (schedules.length > 0 && UNSAFE_WORKSPACE_RE.test(workspace)) {
+      if (schedules.length > 0 && UNSAFE_WORKSPACE_RE.test(target)) {
         return false;
       }
       const binary = schedules.length > 0 ? resolveCronBinary() : "";
       if (binary === null) return false;
       const lines = await readCrontab();
       if (lines === null) return false;
-      const kept = lines.filter((l) => !matchesWorkspace(l, workspace));
+      const kept = lines.filter((l) => !matchesWorkspace(l, workspace, target));
       for (const s of schedules) {
-        kept.push(buildCronLine(workspace, s, binary));
+        kept.push(buildCronLine(target, s, binary));
       }
       return writeCrontab(kept);
     }, options);
@@ -375,11 +413,13 @@ export class CrontabManager {
   }
 
   static async listInstalled(workspace: string): Promise<string[]> {
+    const target = cronWorkspace(workspace);
+    if (target === null) return [];
     const lines = await readCrontab();
     if (lines === null) return [];
     const result: string[] = [];
     for (const line of lines) {
-      if (!matchesWorkspace(line, workspace)) continue;
+      if (!matchesWorkspace(line, workspace, target)) continue;
       const parts = line.split(/\s+/);
       if (parts.length >= 5) result.push(parts.slice(0, 5).join(" "));
     }
