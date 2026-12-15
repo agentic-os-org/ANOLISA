@@ -410,6 +410,38 @@ class ConfigEnvTestCase(unittest.TestCase):
         env = recorder.env_of("openclaw", "agent", "--message")
         self.assertEqual(env[CONFIG_ENV_VAR], str(self.selected))
 
+    def test_agent_check_uses_the_installed_port(self):
+        args = make_args("--config", str(self.selected), "--gateway-port", "19137")
+        recorder = ChildCallRecorder()
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            installer, "run_command", recorder
+        ):
+            installer.run_gateway_write_smoke(args, timeout=5)
+        env = recorder.env_of("openclaw", "agent", "--message")
+        self.assertEqual(env.get("OPENCLAW_GATEWAY_PORT"), "19137")
+
+    def test_local_checks_ignore_inherited_endpoints_without_changing_the_parent(self):
+        args = make_args("--config", str(self.selected), gateway_ready_timeout=0)
+        stale = {
+            "OPENCLAW_GATEWAY_PORT": "19138",
+            "OPENCLAW_GATEWAY_URL": "ws://127.0.0.1:19139",
+        }
+        recorder = ChildCallRecorder()
+        with patch.dict(os.environ, stale), patch.object(
+            installer, "run_command", recorder
+        ), patch.object(installer, "print_gateway_logs", lambda *_: None):
+            installer.wait_gateway_ready(args)
+            installer.run_gateway_write_smoke(args, timeout=5)
+            for key, value in stale.items():
+                self.assertEqual(os.environ[key], value)
+
+        for command in ("gateway status --deep", "agent --message"):
+            with self.subTest(command=command):
+                env = recorder.env_of(command)
+                self.assertIsNone(env.get("OPENCLAW_GATEWAY_URL"))
+                self.assertEqual(env.get("OPENCLAW_GATEWAY_PORT"), str(args.gateway_port))
+                self.assertEqual(env[CONFIG_ENV_VAR], str(self.selected))
+
     def test_deep_gateway_status_receives_the_selected_config(self):
         args = make_args("--config", str(self.selected), gateway_ready_timeout=0)
         recorder = ChildCallRecorder()
