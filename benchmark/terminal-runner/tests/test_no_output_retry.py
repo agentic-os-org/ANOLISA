@@ -270,3 +270,44 @@ def test_invalid_payloads_keep_valid_metadata(runner: Any) -> None:
     runner.OpenClawExternalAgent()._populate_context(context, result)
     assert context.metadata["openclaw"]["session_id"] == "abc"
     assert context.metadata["final_message"] == "TASK_COMPLETE"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["stderr_warning", "stdout_warning_stderr_reply", "same_stream_warning"],
+)
+def test_json_warning_does_not_hide_agent_reply(runner: Any, mode: str) -> None:
+    warning = '{"level":"warn","message":"using cached settings"}'
+    _, stdout_reply, _ = _reply("```bash\nprintf done\n```")
+    if mode == "stderr_warning":
+        first = (0, stdout_reply, warning)
+    elif mode == "stdout_warning_stderr_reply":
+        first = (0, warning, stdout_reply)
+    else:
+        first = (0, f"{warning}\n{stdout_reply}", "")
+
+    result, commands = _run_loop(
+        runner,
+        [first, _reply("TASK_COMPLETE")],
+    )
+
+    assert result["returncode"] == 0
+    assert len(result["harbor_executions"]) == 1
+    assert len(commands) == 2
+    assert commands[1][commands[1].index("--session-id") + 1] == "fixture-session"
+
+
+def test_json_warning_on_retry_still_recovers_reply_and_session(runner: Any) -> None:
+    failure = (-9, "", "no stdout for 1s (likely API hang)")
+    warning = '{"level":"warn","message":"using cached settings"}'
+    _, stdout_reply, _ = _reply("```bash\nprintf done\n```")
+
+    result, commands = _run_loop(
+        runner,
+        [failure, (0, stdout_reply, warning), _reply("TASK_COMPLETE")],
+    )
+
+    assert result["returncode"] == 0
+    assert len(result["harbor_executions"]) == 1
+    assert len(commands) == 3
+    assert commands[2][commands[2].index("--session-id") + 1] == "fixture-session"
