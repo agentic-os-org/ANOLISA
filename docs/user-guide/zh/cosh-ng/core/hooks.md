@@ -47,6 +47,7 @@ timeout = 60000
 | `BeforeModel` / `AfterModel` | 模型请求前后 | 不可以 |
 
 使用 `matcher` 限制工具事件。Hook 命令从 stdin 接收一个 JSON 对象，其中包含 `hook_event_name`、`session_id`、`cwd`，以及 `tool_name`、`tool_input` 等事件数据。
+执行前因参数格式错误被拒绝的调用仍会触发 `PostToolUse` 与 `PostToolUseFailure`，错误文本为拒绝原因。`tool_input` 在参数可解析时为其 JSON 值，否则为原始参数字符串。
 
 ## 返回决策
 
