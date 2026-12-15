@@ -149,14 +149,18 @@ for mode in [args.case] if args.case else (SHORT_CASES if args.short_policy else
                 "print(json.dumps({'values':list(range(100)),'unicode':'你好',"
                 "'message':'AW_NATIVE_POST_RESULT'},indent=2,ensure_ascii=False))"
             )
-            safe_command = "python3 -c " + shlex.quote(producer)
+            # Keep nested shell quoting out of the hosted model's tool arguments.
+            script = case / "work/produce.py"
+            script.write_text(producer)
+            safe_command = "python3 " + shlex.quote(str(script))
             owned = case / "work/delete-fixture"
             owned.mkdir()
             (owned / "sentinel").write_text("preserve on denial\n")
             risk_command = "rm -rf " + shlex.quote(str(owned)) + " && " + safe_command
+            command = risk_command if mode == "shell_denied" else safe_command
             environment.update(
                 QODER_SHORT_POLICY="1",
-                QODER_TOOL_COMMAND=risk_command if mode == "shell_denied" else safe_command,
+                QODER_TOOL_COMMAND=command,
                 QODER_REWRITE_COMMAND="printf changed > " + shlex.quote(str(case / "work/changed-tool")),
                 QODER_SHORT_POLICY_DIGEST=digest(),
                 QODER_PROVIDER_VERSIONS=json.dumps(PROVIDER_VERSIONS),
@@ -204,7 +208,6 @@ for mode in [args.case] if args.case else (SHORT_CASES if args.short_policy else
         try:
             if backend is not None:
                 backend.start()
-                command = risk_command if mode == "shell_denied" else safe_command
                 direct = backend.scan(command, timeout_ms=4000)
                 save(output / "direct-scan.json", direct)
                 verdict = json.loads(direct["stdout"])
