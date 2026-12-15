@@ -13,11 +13,12 @@ This PR lifecycle change takes effect when the implementing PR linked from
 merges into `main`. The charter and decision process remain unchanged.
 
 This revision introduces the governance record and replaces the draft rules
-in G25 and G29. All authors keep unfinished changes in forks. New, reopened
-and converted upstream drafts receive an explanation and close. Draft status
-no longer pauses review follow-up. Claims and assignments remain independent.
-Existing drafts get [individual notice and at least 72 hours](../.github/TRIAGE.md#transition-for-existing-drafts)
-before a separate cleanup.
+in G25 and G29. All authors submit completed work. New and reopened
+drafts close in apply mode. A Ready PR may return to Draft for
+[time-limited revisions](issue-claim-and-pr-lifecycle.md#draft-revision-window)
+without losing its discussion. Claims and assignments remain independent.
+[Rollout](../.github/TRIAGE.md#rollout) starts in shadow mode with separate
+notice and cleanup for pre-activation drafts.
 
 ## Maintaining the record
 

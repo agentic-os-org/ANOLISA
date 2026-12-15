@@ -65,7 +65,7 @@ The claim bot records ownership in a visible marker comment and updates the labe
 1. Discuss the design on the issue. Develop in your fork and optionally use a PR against that fork to self-review.
 2. Follow the local build, lint, and test gates for the affected component in the [General Contribution Guide](../../CONTRIBUTING.md).
 3. Sign off every commit with `git commit -s` (`Signed-off-by`) and follow [`specs/commit-message-standard.md`](../../specs/commit-message-standard.md).
-4. Self-review, fill out the PR template with results and gaps, and link the issue (`closes #<number>`). Submit only completed work as **Ready for review**. Upstream closes new, reopened and converted drafts.
+4. Self-review, fill out the PR template with results and gaps, and link the issue (`closes #<number>`). Submit only completed work as **Ready for review**. Upstream closes new and reopened drafts. For substantial revisions, use the [temporary draft window](../../specs/issue-claim-and-pr-lifecycle.md#draft-revision-window).
 5. Address feedback from CI checks, AI-assisted review comments (verify suggestions against the code), and `CODEOWNERS` reviewers.
 6. When a linked issue is resolved by another PR or closed as not planned, competing ready-for-review PRs are closed by maintainers with a courtesy note linking the resolution. Drafts do not block issue closure.
 

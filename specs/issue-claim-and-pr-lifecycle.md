@@ -69,24 +69,48 @@ work or treats unsubmitted drafts as permanent locks:
 
 ## 2. Draft PR Semantics (`isDraft=true` vs. `isDraft=false`)
 
-ANOLISA accepts only **Ready for review** PRs (`isDraft=false`) from all
-authors, including maintainers and automation, on every upstream branch.
+All contributors, maintainers and automation must open upstream PRs **Ready
+for review** (`isDraft=false`). Discuss early designs in an issue or Discussion.
+Use `/claim` on eligible issues. Develop, self-review and test in a fork, then
+submit complete work with results and any upstream-only validation gaps.
 
-1. Discuss the design on the issue or in Discussions. Use `/claim` on eligible
-   issues. Develop, test, self-review and rehearse the PR in your own fork.
-2. Open a Ready PR once the change is complete. Report applicable checks,
-   results and any gaps requiring upstream infrastructure. Respond to findings
-   on the same Ready PR. Changes requested during review are expected.
-3. The upstream workflow explains and closes drafts on receiving creation,
-   reopening or conversion events. Maintainers
-   [check for missed events](../.github/TRIAGE.md#find-drafts-missed-by-automation)
-   when GitHub suppresses a workflow trigger. GitHub creates the PR before
-   the workflow runs. Other CI may already have started. After closure, finish in your fork,
-   recheck ownership and submit a new Ready PR linking the previous thread.
-4. For drafts already open at adoption, maintainers notify each PR and allow
-   at least 72 hours from that notice before a separate cleanup. Authors may
-   mark completed work Ready during this period. Reopening as Draft or
-   converting back to Draft triggers the normal rule immediately.
+### Draft revision window
+
+- **New and reopened drafts.** Explain and close PRs opened or reopened as
+  Draft. Reopening a closed PR as Draft gives it no new revision window.
+- **Ready → Draft.** For substantial revisions, temporarily convert an open
+  Ready PR to Draft. Keep its thread, branch and review history. Pause formal
+  review and maintainer takeover while it is a draft. The PR still counts
+  toward applicable limits that include drafts. Claims remain subject to §4.
+- **Cumulative limit.** Allow **7 days (168 hours) per PR** in revision
+  drafts. Starting at policy activation, sum the elapsed time from each
+  conversion to Draft until Ready or closure, including the current open
+  interval. Ready and closed time do not count. Commits, comments and state
+  changes never reset prior usage. For example, 3 draft days, 2 Ready days
+  and 2 more draft days consume 5 days and leave 2.
+- **Reminder and closure.** At the first check with at least **5 days
+  (120 hours)** used and time remaining, post one reminder per PR. At or
+  beyond 168 hours, explain and close only if still an open draft. Checks
+  run every four hours and can be delayed. If a check first sees an expired
+  draft, proceed directly to closure.
+- **Draft → Ready.** Resume formal review on the same PR without a new PR
+  announcement. Never close a Ready PR because of prior draft time. A
+  subsequent conversion uses only the remaining allowance. The separate
+  silence baseline in §6 does not reset on conversion.
+
+### Transition and activation
+
+Drafts open when enforcement starts get individual notice and **at least
+72 hours** before a separate cleanup of remaining legacy drafts. Earlier
+time does not consume the revision allowance. Once promoted, a later
+conversion follows the revision window. An old notice cannot close it.
+
+The [Ready PR workflow](../.github/workflows/pr-ready.yml) starts in read-only
+`shadow` mode. Publish the effective time before enabling enforcement.
+Other CI may run before a draft is detected. Maintainers
+[check for missed events](../.github/TRIAGE.md#find-drafts-missed-by-automation).
+After closure, finish in your fork, check ownership and link the prior
+discussion in a Ready PR.
 
 Closing a draft leaves the branch, issue, claim and assignment intact. It
 does not signal abandonment, consent to takeover or delivery. See the
@@ -103,8 +127,8 @@ across every combination of claim lock and PR state:
 | --- | :---: | :---: | --- |
 | **1a. Marker-backed `/claim` lock** (trusted `github-actions[bot]` claim marker) within the activity window, no PR yet | **Yes** — do not start duplicate implementation; coordinate in the issue | No (no PR yet) | If inactive past the release window (§4), check in and release with `/unclaim` before reassigning or implementing |
 | **1b. Direct non-bot GitHub `assignee`** (no bot claim marker), no PR yet | **Yes** — do not start duplicate implementation; coordinate in the issue | No (no PR yet) | `/unclaim` does not clear marker-free assignments (§4); a maintainer clears the lock by removing the native GitHub assignee and updating `status:*` labels (removing `status:in-progress` and restoring `status:accepted` when ready) |
-| **2. Draft without independent ownership** | No | No | Close under §2. Issue closure can proceed independently. |
-| **3. Draft with an active claim or assignment** | Yes, through the independent lock only | No | Close under §2. The lock still follows §4. |
+| **2. Draft without independent ownership** | No | No | Apply §2, including the revision window. Issue closure can proceed independently. |
+| **3. Draft with an active claim or assignment** | Yes, through the independent lock only | No | Apply §2. The lock still follows §4. |
 | **4. Ready-for-review open PR (`isDraft=false`) linking `closes/fixes/resolves #<n>`** | **Yes** — active delivery in flight; coordinate on the PR instead of opening duplicate work | **Yes** — enters formal review and merge gates | **Competing formal PR MUST be explicitly resolved**: after the winning PR merges (or the issue closes as not planned), a maintainer or component owner MUST thank the author, link the merged PR or decision, and close the superseded PR |
 
 ---
@@ -184,8 +208,9 @@ close the pull request at any time.
 - **Activity by the author that restarts the window**: pull request comments
   or review replies posted by the author, subject to the status-only reply
   limit below, and any new commit pushed by the author. Changing draft
-  status neither pauses nor restarts the window. Stop takeover work on a
-  draft or closed PR and follow §2. A reply that explicitly
+  status neither pauses nor restarts this silence clock. Suspend reviews
+  and takeover while the PR is a draft. Resume on Ready under §2 and
+  stop on closure. A reply that explicitly
   states the author cannot continue and agrees to hand over is the exception:
   it moves the PR directly to the relay.
 - **Status-only reply limit**: while review findings remain outstanding and

@@ -1,5 +1,5 @@
-<!-- Open upstream only when complete, self-reviewed and tested. Keep drafts
-in your fork. ANOLISA closes upstream drafts, including conversions back to Draft. -->
+<!-- Open upstream only when complete, self-reviewed and tested. Keep early
+drafts in your fork. A Ready PR can return to Draft for time-limited revisions. -->
 
 ## Why
 

@@ -309,11 +309,11 @@ issue or in Discussions.
   14 days under the [lifecycle rules](specs/issue-claim-and-pr-lifecycle.md).
 - Self-review the complete change and report checks, results and any gaps.
   Address review feedback on the same Ready PR.
-- Upstream automation explains and closes drafts on creation, reopening or
-  conversion to Draft. Your branch and issue claim remain intact. Finish the
-  work in your fork, check ownership again and link the old thread in a new
-  Ready PR. For drafts open at adoption, you have at least 72 hours after
-  notice on the PR to mark completed work Ready.
+- New or reopened drafts close under the policy. For substantial revisions,
+  temporarily return a Ready PR to Draft. Review pauses. Return it to Ready
+  on the same thread within the [cumulative revision limit](specs/issue-claim-and-pr-lifecycle.md#draft-revision-window).
+  Prior draft time still counts. Drafts open at activation receive separate
+  notice and a transition period. Closure preserves the branch and claim.
 
 ### Unaddressed review feedback
 

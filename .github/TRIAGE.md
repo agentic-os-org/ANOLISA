@@ -115,12 +115,30 @@ and update `status:*` labels directly.
 
 ## Draft PRs, competing PRs, and issue closure
 
-All upstream PRs must be ready for review. The [Ready PR workflow](workflows/pr-ready.yml)
-runs only in `agentic-os-org/ANOLISA`. It uses the policy script from upstream
-`main` and never runs contributor code. On receiving an `opened`, `reopened`
-or `converted_to_draft` event, it explains and closes open drafts. Formal
-reviewers skip drafts. The PR Opened workflow labels and announces Ready submissions to `main`,
-including drafts promoted during migration. Independent CI can still run.
+The [Ready PR workflow](workflows/pr-ready.yml) runs only in
+`agentic-os-org/ANOLISA` using the policy script from upstream `main`. It never
+runs code from the PR. The [lifecycle specification](../specs/issue-claim-and-pr-lifecycle.md#draft-revision-window)
+defines the cumulative revision allowance. New and reopened drafts are
+handled immediately in apply mode. The scheduled scan handles revisions.
+Drafts skip formal review. Promotion to Ready runs labeling on `main`
+without repeating the new PR announcement. Other CI can still run.
+
+### Rollout
+
+1. Leave the independent repository variable `PR_READY_MODE` at its default
+   `shadow`. Without a start time the workflow only previews the backlog.
+   To simulate enforcement, set `PR_READY_SINCE` to a UTC timestamp in
+   `YYYY-MM-DDTHH:mm:ssZ` format and run `scan` in shadow mode. Inspect the
+   per-PR classifications in the logs.
+2. After approval, announce an activation time, set `PR_READY_SINCE` to
+   that time and set `PR_READY_MODE=apply`. No writes occur before that
+   time. Missing or invalid dates block enforcement. Keep the activation
+   timestamp fixed across pauses and retries. Never backdate it to a
+   shadow trial.
+3. To pause writes, set `PR_READY_MODE=shadow` and cancel any queued or
+   active runs. Time in revision drafts still accrues. Inspect a shadow
+   scan before resuming. Disabling this workflow leaves triage and claims
+   unchanged.
 
 ### Transition for existing drafts
 
@@ -130,7 +148,7 @@ Run workflow** on `main`. Merging the policy does not sweep the backlog.
 1. Run `preview` (default). Save the open draft numbers and run URL. Record
    the total number of open PRs, including Ready PRs, for comparison.
 2. Run `notify` with one reviewed batch of up to 25 comma-separated numbers.
-   Each open draft receives one transition notice. Authors can mark completed
+   Each eligible legacy draft receives one notice. Authors can mark completed
    work Ready. Record each batch and run URL for follow-up. Manual batches
    run serially with [up to 100 pending runs](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
    Check each run for completion before starting the cleanup phase.
@@ -146,21 +164,21 @@ Run workflow** on `main`. Merging the policy does not sweep the backlog.
 
 ### Find drafts missed by automation
 
-When an upstream workflow uses `GITHUB_TOKEN` to convert a PR to Draft,
-[GitHub suppresses the follow-up workflow](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow).
-Run `preview` after migration, after an automated draft conversion and when
-resuming enforcement after an outage or shadow mode. Check each remaining
-draft against the saved batches, its timeline and the workflow logs.
+GitHub can [suppress follow-up events](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
+from `GITHUB_TOKEN`. Every four hours the workflow scans open drafts updated
+since activation. It reads the GitHub timeline, including all conversion,
+Ready, close and reopen events. It sends one reminder at 120 cumulative
+hours and explains and closes remaining revision drafts at 168 hours.
+A scan also detects missed new and reopened drafts. A failed PR lookup is
+reported at the end of the scan so later PRs can still be processed.
 
-- For a draft dating from before adoption or an uncertain transition date, use `notify` for
-  missing notices. Wait at least 72 hours from each notice before running
-  `close`. Reuse a valid notice if a batch was canceled or skipped.
-- For a confirmed post-adoption draft missed by the event workflow, check
-  that enforcement is in `apply` mode. Explain the policy, link the
-  [contribution guide](../CONTRIBUTING.md#draft-prs-and-claiming) and recheck
-  that the PR is open and still a draft immediately before closing it manually.
-- Run `preview` again. Record actual closures, promotions to Ready and the
-  new total of all open PRs separately. A promotion leaves the PR open.
+Use `preview` after a migration or outage to list every open draft. Compare
+the numbers with saved batches. Run `scan` in shadow mode to inspect current
+policy decisions. In apply mode `scan` can write across all eligible PRs.
+Only `notify` and `close` act on pre-activation drafts, and both ignore PRs
+that have since returned to Ready and started a revision window. Check the
+timeline for failed or inconsistent records before retrying. Repeat
+`preview` and compare actual closures, promotions and total open PRs.
 
 ### Issue closure
 
@@ -174,11 +192,10 @@ handling, and AI agent rules, see
 
 ## Automation mode
 
-The repository variable `COMMUNITY_AUTOMATION_MODE` controls the triage, claim
-and Ready PR workflows:
+The repository variable `COMMUNITY_AUTOMATION_MODE` controls triage and claim workflows independently of `PR_READY_MODE`.
 
 - `apply` permits validated triage labels, comments, notifications, allowlisted
-  reporter assignments, claimant assignments and draft PR enforcement.
+  reporter assignments and claimant assignments.
 - `shadow` writes only Action logs and summaries.
 
 Any other value is rejected without changing the issue. This fail-closed

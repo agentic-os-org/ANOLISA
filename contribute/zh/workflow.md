@@ -65,7 +65,7 @@ ANOLISA 将组件归属、工作流状态与社区可认领标识拆开维护：
 1. 在 Issue 中讨论方案，在个人 Fork 开发，也可以向自己的 Fork 提 PR 自审。
 2. 按[通用贡献指南](../../CONTRIBUTING_zh.md)运行受影响组件的本地构建、lint 与测试门禁。
 3. 使用 `git commit -s` 为每个 Commit 添加 `Signed-off-by`，并遵守 [`specs/commit-message-standard.md`](../../specs/commit-message-standard.md)。
-4. 自审后在 PR 模板写明验证结果和缺口，关联对应 Issue（`closes #<number>`）。完成后以 **Ready for review** 提交。上游会关闭新建、重开或转回 Draft 的 PR。
+4. 自审后在 PR 模板写明验证结果和缺口，关联对应 Issue（`closes #<number>`）。完成后以 **Ready for review** 提交。上游会关闭新建或重开的草稿。需要较大修改时，可转回 Draft [限时调整](../../specs/issue-claim-and-pr-lifecycle_zh.md#限时调整)。
 5. 响应 CI 检查、AI 辅助评审（请结合实际代码核实建议）以及 `CODEOWNERS` 维护者的反馈。
 6. 当关联 Issue 由其他正式 PR 合入解决或关闭时，未合入的正式撞车 PR 会由维护者致谢、关联结论并关闭；尚未转为 Ready for review 的 Draft PR 不阻塞原 Issue 结案。
 

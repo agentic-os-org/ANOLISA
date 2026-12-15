@@ -250,7 +250,7 @@ PR title 使用 `type(scope): description`。prelint workflow 会把标题、分
 
 - 在可认领的 Issue 下评论 [`/claim`](.github/TRIAGE.md#claiming-community-work) 并同步进展，无法继续时用 `/unclaim` 释放。连续 7 天无进展时维护者可跟进，满 14 天后可按[生命周期规则](specs/issue-claim-and-pr-lifecycle_zh.md)释放认领。
 - 完成改动并自审，写明检查项、结果和验证缺口。评审中需要修改时继续更新原 Ready PR。
-- 上游工作流会说明原因并关闭新建、重开或转回 Draft 的 PR，保留分支和认领。请回到 Fork 完成工作，再次核对归属，提交新 Ready PR 并链接原讨论。规则生效时已有的草稿，从该 PR 收到通知起至少有 72 小时可将已完成的工作标为 Ready。
+- 新建或重开的草稿会按规则关闭。正式评审中如需较大调整，可暂时转回 Draft 暂停评审，在[累计调整期限](specs/issue-claim-and-pr-lifecycle_zh.md#限时调整)内恢复 Ready，在原 PR 继续评审。反复切换不重置额度。启用时已有的草稿另行通知并保留过渡期。关闭草稿保留分支和认领。
 
 ### 评审意见无人处理
 

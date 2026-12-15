@@ -8,7 +8,7 @@
 
 本次 PR 生命周期调整在[跟踪单 #12975](https://github.com/agentic-os-org/ANOLISA/issues/12975) 关联的实施 PR 合入 `main` 时生效。治理章程和决策流程保持不变。
 
-本次引入治理版本记录，替换 G25 和 G29 中有关草稿的条款。所有作者将未完成的改动留在 Fork。上游工作流会说明原因并关闭新建、重开或转回 Draft 的 PR。切换草稿状态不再暂停评审跟进。认领和指派仍独立处理。存量草稿[逐单通知，至少等待 72 小时](../.github/TRIAGE.md#transition-for-existing-drafts)后另行清理。
+本次引入治理版本记录，替换 G25 和 G29 中有关草稿的条款。所有作者完成工作后再提交。启用执行后，新建和重开的草稿会关闭。Ready PR 可转回 Draft [限时调整](issue-claim-and-pr-lifecycle_zh.md#限时调整)，保留原讨论。认领和指派仍独立处理。工作流[默认只记录](../.github/TRIAGE.md#rollout)，启用前的存量草稿另行通知和清理。
 
 ## 更新记录
 

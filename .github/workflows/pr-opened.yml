@@ -106,7 +106,7 @@ jobs:
             }
 
   notify:
-    if: github.event.pull_request.draft == false
+    if: github.event.action == 'opened' && github.event.pull_request.draft == false
     name: DingTalk Notification
     runs-on: anolisa-k8s-general-ci-x64
     env:

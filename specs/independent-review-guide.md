@@ -150,7 +150,7 @@ positives before reporting. The rules below belong to the verification phase.
 ## When reviewing someone else's PR
 
 - **Review only Ready PRs upstream**. Discuss early designs on the issue or
-  in Discussions. Drafts follow the closure policy (see
+  in Discussions. Pause formal review during draft revisions (see
   [`specs/issue-claim-and-pr-lifecycle.md`](issue-claim-and-pr-lifecycle.md)).
 - **State the problem, don't prescribe the fix**: give the fact, the evidence
   (`file:line`), and the impact — let the author choose how to address it. This
