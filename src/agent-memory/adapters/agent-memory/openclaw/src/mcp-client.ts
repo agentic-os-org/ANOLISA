@@ -137,6 +137,7 @@ export class McpStdioClient {
   private respawnAttempts = 0;
   private giveUp = false;
   private startingPromise: Promise<void> | null = null;
+  private stoppingPromise: Promise<void> | null = null;
   private readonly config: AgentMemoryConfig;
   // Bounded ring buffer for child stderr so a chatty/looping subprocess
   // can't blow up the gateway's log volume.
@@ -152,6 +153,11 @@ export class McpStdioClient {
 
   /** Lazy-start: spawn + initialize on first use. */
   private async ensureStarted(): Promise<void> {
+    // A failed write can reject before the old worker exits. Its exit
+    // handler must finish draining pending calls before we replace it.
+    if (this.stoppingPromise) {
+      await this.stoppingPromise;
+    }
     if (this.disposed) {
       throw new Error("agent-memory client is disposed");
     }
@@ -193,7 +199,7 @@ export class McpStdioClient {
       }
 
       // Send initialized notification (no response expected).
-      this.sendNotification("notifications/initialized");
+      await this.sendNotification("notifications/initialized");
 
       this.initialized = true;
       // Successful init: reset the respawn counter so the next crash
@@ -272,6 +278,17 @@ export class McpStdioClient {
       detached: false,
     });
     this.proc = child;
+
+    // A failed write also emits an independent error on the pipe. The
+    // write callback rejects the caller, but cannot consume this event.
+    // Reap a worker that can no longer accept requests without replaying
+    // calls that may already have taken effect.
+    child.stdin.on("error", () => {
+      if (this.proc !== child || this.deliberateStop) return;
+      void this.stop().catch((err) => {
+        console.error("[agent-memory] failed to stop worker after stdin error", err);
+      });
+    });
 
     // Decode both child streams through the stream's own incremental UTF-8
     // decoder. A pipe can split one JSON-RPC reply anywhere, including inside
@@ -388,9 +405,12 @@ export class McpStdioClient {
   }
 
   /** Send a JSON-RPC notification (no id, no response expected). */
-  private sendNotification(method: string, params?: Record<string, unknown>): void {
+  private async sendNotification(
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<void> {
     if (!this.proc || this.proc.killed) {
-      return;
+      throw new Error("agent-memory process not running");
     }
     const notification: Record<string, unknown> = {
       jsonrpc: "2.0",
@@ -400,14 +420,16 @@ export class McpStdioClient {
       notification.params = params;
     }
     const payload = JSON.stringify(notification) + "\n";
-    // Notifications have no id, so a write failure can't reject any
-    // pending call — log it instead of swallowing silently.
-    this.proc.stdin!.write(payload, (err) => {
-      if (err) {
-        console.error(
-          `[agent-memory] failed to send notification '${method}': ${err.message}`,
-        );
-      }
+    const stdin = this.proc.stdin!;
+    // There is no reply to await, but startup still depends on delivery.
+    return new Promise<void>((resolve, reject) => {
+      stdin.write(payload, (err) => {
+        if (err) {
+          reject(new Error(`Failed to write '${method}' to agent-memory stdin: ${err.message}`));
+        } else {
+          resolve();
+        }
+      });
     });
   }
 
@@ -561,10 +583,22 @@ export class McpStdioClient {
 
   /** Gracefully shut down the worker, allowing a later startup retry. */
   async stop(): Promise<void> {
+    if (this.stoppingPromise) {
+      return this.stoppingPromise;
+    }
     const child = this.proc;
     if (!child) {
       return;
     }
+    this.stoppingPromise = this.stopWorker(child);
+    try {
+      await this.stoppingPromise;
+    } finally {
+      this.stoppingPromise = null;
+    }
+  }
+
+  private async stopWorker(child: ChildProcess): Promise<void> {
     this.initialized = false;
     this.deliberateStop = true;
 

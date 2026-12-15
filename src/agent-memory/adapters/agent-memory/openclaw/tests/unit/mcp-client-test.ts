@@ -141,6 +141,55 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     assert.equal(await client.callTool("memory_get_context", {}), "replacement");
   });
 
+  for (const phase of ["initialize", "tool"]) {
+    it(`recovers when the worker closes stdin during ${phase}`, {
+      timeout: 10_000,
+    }, async (context) => {
+      const directory = await mkdtemp(join(tmpdir(), "memory-stdin-"));
+      const binaryPath = join(directory, "worker.cjs");
+      const log = join(directory, "requests");
+      const client = new McpStdioClient({ ...cfg, binaryPath });
+      context.after(async () => {
+        await client.stop();
+        await rm(directory, { recursive: true, force: true });
+      });
+      // Close the read end before replying. The host's next write then
+      // hits a real broken pipe while the child is still alive.
+      await writeFile(binaryPath, `#!${process.execPath}
+const fs = require("node:fs");
+const log = ${JSON.stringify(log)};
+const first = !fs.existsSync(log);
+setTimeout(() => process.exit(1), 15_000);
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.id === undefined) return;
+  const init = request.method === "initialize";
+  const op = init ? "initialize" : request.params.arguments.op;
+  fs.appendFileSync(log, op + "\\n");
+  if (op === "pending") return;
+  if (first && op === "${phase}") fs.closeSync(0);
+  const result = init ? {} : { content: [{ type: "text", text: op }] };
+  console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }));
+});
+`, { mode: 0o700 });
+
+      const call = (op: string) => client.callTool("memory_get_context", { op });
+      let pending: Promise<void> | undefined;
+      if (phase === "tool") {
+        pending = assert.rejects(call("pending"), /exited|stdin/);
+        assert.equal(await call("tool"), "tool");
+      }
+      await assert.rejects(call("failed"), /stdin|EPIPE/);
+      assert.equal(await call("retry"), "retry");
+      await pending;
+      const before = phase === "tool" ? ["initialize", "pending", "tool"] : ["initialize"];
+      assert.deepEqual(
+        (await readFile(log, "utf8")).trim().split("\n"),
+        [...before, "initialize", "retry"],
+      );
+    });
+  }
+
   for (const ignoreEof of [false, true]) {
     it(`stop() waits for ${ignoreEof ? "SIGKILL" : "stdin EOF"} before returning`, {
       timeout: 10_000,
