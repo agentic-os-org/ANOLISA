@@ -143,6 +143,10 @@ agent-sec-cli intent init --allow-read '/data/**' --allow-write '/data/out/**' -
 输出是未批准的预览：forbid 优先于 permit，未被 permit 列出的一切默认拒绝。详见
 [Intent init 命令参考](../../docs/user-guide/zh/agent-sec-core/policy-cli.md#intent-init从显式规则本地生成-cedar)。
 
+未发布的 V2 支持 `intent init --interactive` 在本地问答生成策略，
+`intent propose --interactive` 可用一次模型调用预填需求。
+离线验证和叠加 PAP 快照检查见[交互式需求确认与策略验证](../../docs/user-guide/zh/agent-sec-core/policy-cli.md#交互式需求确认与策略验证未发布-v2)。
+
 ## 安全防护架构
 
 ```

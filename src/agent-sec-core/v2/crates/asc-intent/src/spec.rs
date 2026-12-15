@@ -186,12 +186,12 @@ pub fn compile_spec(spec: &IntentSpec) -> Result<Artifact, SpecError> {
 /// A path literal or a directory subtree; the subtree prefix never carries a trailing slash
 /// except for the root itself.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum PathPattern {
+pub(crate) enum PathPattern {
     Exact(String),
     Subtree(String),
 }
 
-fn parse_path(raw: &str) -> Result<PathPattern, SpecError> {
+pub(crate) fn parse_path(raw: &str) -> Result<PathPattern, SpecError> {
     // `char::is_control` misses bidi controls, and line or paragraph separators would reflow the
     // verbatim preview a reviewer reads.
     if raw.chars().any(|ch| {
@@ -273,7 +273,7 @@ fn push_network_rule(out: &mut String, effect: &str) {
     );
 }
 
-fn cedar_string(value: &str) -> String {
+pub(crate) fn cedar_string(value: &str) -> String {
     // Path validation already rejects backslashes and control characters, so quotes are the only
     // character that still needs escaping inside a Cedar string literal.
     format!("\"{}\"", value.replace('"', "\\\""))

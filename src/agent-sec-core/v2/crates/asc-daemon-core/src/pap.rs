@@ -188,6 +188,17 @@ impl<T> From<Page<T>> for ResourcePage<T> {
 /// apply server-owned authorization. Implementations must delegate domain
 /// semantics to PAP rather than reimplementing them.
 pub trait PolicyAdministration: Send + Sync {
+    /// Read one complete request-policy generation under the policy read authority.
+    ///
+    /// # Errors
+    /// Denies unauthorized access and unavailable stores without returning partial data.
+    fn authorization_snapshot(
+        &self,
+        _principal: &Principal,
+    ) -> Result<asc_policy_types::cedar::AuthorizationPolicySet, PolicyAdministrationError> {
+        Err(PolicyAdministrationError::Forbidden)
+    }
+
     /// Creates one Policy with a server-generated identity.
     ///
     /// # Errors
@@ -338,6 +349,14 @@ where
         require_policy_administrator(principal)?;
         PapService::policy_details(self, id, revision)
             .map_err(|error| project_pap_error(error, Some(NotFoundResource::PolicyRevision)))
+    }
+
+    fn authorization_snapshot(
+        &self,
+        principal: &Principal,
+    ) -> Result<asc_policy_types::cedar::AuthorizationPolicySet, PolicyAdministrationError> {
+        require_policy_administrator(principal)?;
+        PapService::authorization_policies(self).map_err(|error| project_pap_error(error, None))
     }
 
     fn list_policies(

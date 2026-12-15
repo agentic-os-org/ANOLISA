@@ -203,6 +203,14 @@ The workspace now exposes `action.code_scan`, `action.pii_scan` and `action.prom
 through the common Action Runtime. PII migration and its future policy boundary are described in the
 [two-stage PII design](../docs/design/PII_V2_MIGRATION.md).
 
+## Guided authoring and verification
+
+`intent init --interactive` and `intent init --requirements` compile reviewed requirements locally.
+`intent propose --interactive` uses `intent.extract` once for untrusted suggestions. Local review
+and `intent verify` share the finite interpreter. The optional `--active` view uses the administrator-only
+`intent.authorization_snapshot` method. Only `--symcc` starts a local solver.
+See [the guided CLI reference](../../../docs/user-guide/en/agent-sec-core/policy-cli.md#guided-intent-and-verification-unreleased-v2).
+
 ## Intent candidates
 
 `agent-sec-cli intent propose` sends only the task text to the configured model,

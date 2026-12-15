@@ -1406,6 +1406,20 @@ CLI 确认任务版本未变时，才返回退出码 2。Cosh 会运行所有匹
 和状态，`incomplete` 标注证据缺口。发现可用 `step_id` 指向相关动作，
 用 `history_evidence` 引用已核对的结果。早先的事前结论按当时的证据保留。
 
+### 19.4 [TARGET V2，已实现] 交互式需求提取与只读验证
+
+`intent.extract` 的参数为 `{"format_version":"asc.intent.extract.v1","task":"Read logs"}`。
+沿用任务大小和超时限制。同一 UID 的多个请求可并发提取，取消或超时后丢弃结果。单次调用返回未确认的建议，例如
+`{"rules":[{"action":"read","effect":"allow","path":null,"line":1}],"unresolved":[]}`。
+行号从 1 开始。缺失路径由 CLI 本地补全，存在无法表达的条件时停止导出。此方法不生成候选或记录审批。
+缺失路径使用 `path: null`，无需放入 `unresolved`。其中 `unsupported:host` 表示无法按网络目标过滤。
+只有精确的 `ask:external_transfer` 可由本地向导询问是否将外传限制改为全面禁网。
+用户必须明确选择，且最终规则中必须保留禁网要求。其他条目一律阻止导出，旧客户端仍可拒绝全部非空列表。
+
+`intent.authorization_snapshot` 仅接受空对象 `{}`，仅策略管理员可以读取。
+返回 `AuthorizationPolicySet`，包含版本和可参与请求授权的策略及修订。无法取得完整快照时报错。
+CLI 在本地追加候选并按 Sandbox 的语句选择规则检查，快照和本地问答均不发送给模型。
+
 ## V2 sandbox 授权扩展
 
 `authorization.evaluate`、`authorization.claim` 与 `authorization.report` 使用现有 UDS、JSON 信封和 peer UID，

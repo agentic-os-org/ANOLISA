@@ -145,7 +145,7 @@ impl Server {
         provider: Arc<dyn ModelProvider>,
         timeout: Option<Duration>,
     ) -> Self {
-        Self::configured(socket, provider, timeout, None).await
+        Self::configured(socket, provider, timeout, None, None).await
     }
 
     async fn configured(
@@ -153,13 +153,29 @@ impl Server {
         provider: Arc<dyn ModelProvider>,
         timeout: Option<Duration>,
         authorization: Option<Arc<asc_daemon_core::AuthorizationService>>,
+        baseline: Option<&str>,
     ) -> Self {
+        let pap = PapService::new(Arc::new(SqlitePolicyRepository::temporary().unwrap()));
+        let mut principals = RootManagedPrincipalPolicy::default();
+        if let Some(text) = baseline {
+            use asc_policy_types::{authoring::PolicySource, cedar::CedarPolicySource};
+            pap.create_policy(
+                "existing",
+                &PolicySource::Cedar(CedarPolicySource {
+                    schema: asc_policy_cedar::schema::embedded_reference(),
+                    text: text.into(),
+                }),
+            )
+            .unwrap();
+            principals =
+                RootManagedPrincipalPolicy::with_admin_uids([nix::unistd::getuid().as_raw()]);
+        }
         let service = Arc::new(IntentService::new(provider, "fixture".into(), || {
             chrono::Utc::now().timestamp()
         }));
         let inner = DaemonDispatcher::new(
-            PapService::new(Arc::new(SqlitePolicyRepository::temporary().unwrap())),
-            Arc::new(RootManagedPrincipalPolicy::default()),
+            pap,
+            Arc::new(principals),
             asc_daemon::scan_application(
                 asc_action_runtime::testing::discarding_finalizer(),
                 Arc::new(asc_capability_pii_scan::PiiRuleSet::builtin().unwrap()),
@@ -309,6 +325,39 @@ async fn intent_drift_checks_a_command_without_a_text_payload() {
     let result = output_json(&check_drift(&state), 0);
     assert_eq!(result["label"], "uncertain");
     assert!(result["evidence"].is_null());
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_requires_policy_administration_even_with_an_empty_store() {
+    if nix::unistd::getuid().is_root() {
+        return;
+    }
+    let d = common::Directory::new();
+    let socket = d.0.join("daemon.sock");
+    let server = Server::start(&socket, Arc::new(FakeProvider::new(String::new())), None).await;
+    let spec = json!({"format_version":"asc.intent.requirements.v1","rules":[{"action":"network","effect":"deny"}]});
+    fs::write(d.0.join("rules.json"), spec.to_string()).unwrap();
+    fs::write(
+        d.0.join("test.cedar"),
+        r#"forbid(principal,action == SecCore::Action::"network.use",resource);"#,
+    )
+    .unwrap();
+    let denied = base_cli(&socket, &d.0)
+        .args([
+            "intent",
+            "verify",
+            "--requirements",
+            "rules.json",
+            "--policy",
+            "test.cedar",
+            "--active",
+        ])
+        .output()
+        .unwrap();
+    assert!(denied.stdout.is_empty());
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("policy administrator"));
     server.stop().await;
 }
 
@@ -2465,4 +2514,688 @@ async fn qoder_hooks_can_start_but_cannot_approve_a_task_update() {
     );
     native_notice(&socket, &directory.0, &run(&tool), "suspected_drift");
     server.stop().await;
+}
+
+// Keep stdout separate: a single prompt there would corrupt redirected Cedar or JSON.
+fn guided(dir: &Path, socket: &Path, args: &[&str], answers: &str) -> Output {
+    let output = Command::new("python3")
+        .current_dir(dir)
+        .env("LC_ALL", "C.UTF-8")
+        .env("AGENT_SEC_TEST_SKIP_SERVER_UID_CHECK", "1")
+        .args([
+            "-c",
+            r"
+import os, pty, subprocess, sys
+master, slave = pty.openpty()
+child = subprocess.Popen(sys.argv[2:], stdin=slave, stderr=slave, stdout=subprocess.PIPE)
+os.write(master, sys.argv[1].encode())
+try:
+    out, _ = child.communicate(timeout=25)
+finally:
+    child.kill()
+    child.wait()
+os.set_blocking(master, False)
+sys.stderr.buffer.write(os.read(master, 65536))
+sys.stdout.buffer.write(out)
+sys.exit(child.returncode)
+",
+            answers,
+            env!("CARGO_BIN_EXE_agent-sec-cli"),
+            "--socket",
+        ])
+        .arg(socket)
+        .arg("intent")
+        .args(args)
+        .arg("--interactive")
+        .output()
+        .unwrap();
+    assert!(!output.stdout.starts_with(b"Review"));
+    output
+}
+
+#[test]
+fn local_questions_work_without_service_and_preserve_redirection() {
+    let d = common::Directory::new();
+    let socket = d.0.join("absent");
+    let result = guided(
+        &d.0,
+        &socket,
+        &["init", "--format", "json"],
+        "2\nlogs/**\n/var\n/data/report\n1\n2\nyes\n",
+    );
+    let preview = output_json(&result, 0);
+    assert_eq!(preview["approved"], false);
+    assert_eq!(preview["requirements"]["rules"][0]["path"], "/var/logs/**");
+    assert!(preview["policy"].as_str().unwrap().contains("@advice"));
+    let result = guided(
+        &d.0,
+        &socket,
+        &["init"],
+        "3\n2\n/old\nedit 1\n1\n1\n/input\nadd\n6\n2\nremove 1\nyes\n",
+    );
+    assert_eq!(
+        result.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let cedar = String::from_utf8(result.stdout).unwrap();
+    assert!(cedar.contains("network.use") && !cedar.contains("/old") && !cedar.contains("/input"));
+    for input in ["cancel\n", "1\n2\n1\n/a\ncancel\n"] {
+        let stopped = guided(&d.0, &socket, &["init"], input);
+        assert_eq!(stopped.status.code(), Some(2));
+        assert!(stopped.stdout.is_empty());
+    }
+    for args in [
+        vec!["init", "--interactive"],
+        vec!["init", "--interactive", "--allow-read", "/a"],
+        vec!["propose", "--interactive", "--task", "read"],
+    ] {
+        let failed = base_cli(&socket, &d.0)
+            .arg("intent")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(failed.status.code(), Some(2));
+        assert!(failed.stdout.is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_extraction_keeps_answers_local_and_detects_existing_grants() {
+    let d = common::Directory::new();
+    let socket = d.0.join("daemon.sock");
+    let provider = Arc::new(FakeProvider::new(
+        json!({"rules":[{"action":"read","effect":"allow","path":null,"line":1}],"unresolved":[]})
+            .to_string(),
+    ));
+    let baseline = r#"permit(principal is SecCore::Subject,
+        action == SecCore::Action::"file.read",resource is SecCore::File)
+        when {resource.path like "/outside/*"};"#;
+    let server = Server::configured(&socket, provider, None, None, Some(baseline)).await;
+    let result = guided(
+        &d.0,
+        &socket,
+        &[
+            "propose",
+            "--task",
+            "Read a file",
+            "--format",
+            "json",
+            "--agent-type",
+            "cosh",
+        ],
+        "/data/private\nyes\n",
+    );
+    let preview = output_json(&result, 0);
+    assert!(
+        preview["policy"]
+            .as_str()
+            .unwrap()
+            .contains("/data/private")
+    );
+    {
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1["method"], "intent.extract");
+        assert!(!requests[0].1.to_string().contains("/data/private"));
+    }
+    fs::write(d.0.join("review.json"), preview.to_string()).unwrap();
+    let candidate = preview["policy"].as_str().unwrap();
+    fs::write(d.0.join("review.cedar"), candidate).unwrap();
+    let run = |flags: &[&str]| {
+        base_cli(&socket, &d.0)
+            .args([
+                "intent",
+                "verify",
+                "--requirements",
+                "review.json",
+                "--policy",
+                "review.cedar",
+            ])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let verified = output_json(&run(&[]), 0);
+    assert_eq!(verified["scope"], "candidate_only");
+    let active = output_json(&run(&["--active"]), 3);
+    assert_eq!(active["report"]["violations"][0]["view"], "active_sandbox");
+    assert_eq!(active["report"]["violations"][0]["before"], "allow");
+    let human = run(&["--active", "--format", "text"]);
+    assert_eq!(human.status.code(), Some(3));
+    let message = String::from_utf8_lossy(&human.stdout);
+    assert!(message.contains("Sandbox with candidate") && message.contains("/outside/"));
+    assert!(message.contains("before allowed") && message.contains("Extra access"));
+    assert!(active["report"]["baseline_version"].is_string());
+    assert!(
+        active["report"]["violations"][0]["target"]
+            .as_str()
+            .unwrap()
+            .starts_with("/outside/")
+    );
+    fs::write(
+        d.0.join("review.cedar"),
+        candidate.replace("/data/private", "/other"),
+    )
+    .unwrap();
+    assert_eq!(output_json(&run(&[]), 3)["status"], "violated");
+    server.stop().await;
+    assert!(!run(&["--active"]).status.success());
+}
+
+#[test]
+fn text_verification_distinguishes_missing_denies_from_equal_decisions() {
+    let d = common::Directory::new();
+    let socket = d.0.join("absent");
+    let mut rules = json!({"format_version":"asc.intent.requirements.v1","rules":[
+        {"action":"read","effect":"allow","path":"/docs/**"}
+    ]});
+    let spec = d.0.join("rules.json");
+    fs::write(&spec, rules.to_string()).unwrap();
+    let preview = base_cli(&socket, &d.0)
+        .args(["intent", "init", "--requirements", "rules.json"])
+        .output()
+        .unwrap();
+    assert!(preview.status.success());
+    fs::write(d.0.join("candidate.cedar"), preview.stdout).unwrap();
+    let verify = || {
+        let mut cmd = base_cli(&socket, &d.0);
+        cmd.env("LC_ALL", "zh_CN.UTF-8").args([
+            "intent",
+            "verify",
+            "--requirements",
+            "rules.json",
+            "--policy",
+            "candidate.cedar",
+            "--format",
+            "text",
+        ]);
+        if let Some(path) = std::env::var_os("CVC5") {
+            cmd.env("CVC5", path).arg("--symcc");
+        }
+        cmd.output().unwrap()
+    };
+    let passed = verify();
+    assert!(passed.status.success());
+    assert!(String::from_utf8_lossy(&passed.stdout).starts_with("验证通过"));
+
+    let entries = rules["rules"].as_array_mut().unwrap();
+    entries.push(json!({"action":"delete","effect":"deny","path":"/docs/**"}));
+    fs::write(&spec, rules.to_string()).unwrap();
+    let failed = verify();
+    assert_eq!(failed.status.code(), Some(3));
+    let message = String::from_utf8_lossy(&failed.stdout);
+    assert!(message.starts_with("验证未通过"));
+    assert!(message.contains("删除 /docs") && message.contains("R2"));
+    assert!(message.contains("明确禁止") && message.contains("未授权"));
+    if std::env::var_os("CVC5").is_some() {
+        assert!(message.contains("允许和拒绝结果一致"));
+    }
+}
+
+#[test]
+fn offline_requirements_roundtrip_and_solver_status() {
+    let d = common::Directory::new();
+    let socket = d.0.join("absent");
+    let rules = json!({"format_version":"asc.intent.requirements.v1","rules":[{"action":"read","effect":"allow","path":"/one"}]});
+    fs::write(d.0.join("rules.json"), rules.to_string()).unwrap();
+    let preview = base_cli(&socket, &d.0)
+        .args([
+            "intent",
+            "init",
+            "--requirements",
+            "rules.json",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let result = output_json(&preview, 0);
+    let text = result["policy"].as_str().unwrap();
+    fs::write(d.0.join("test.cedar"), text).unwrap();
+    let verify = |solver: &std::ffi::OsStr| {
+        base_cli(&socket, &d.0)
+            .env("CVC5", solver)
+            .args([
+                "intent",
+                "verify",
+                "--requirements",
+                "rules.json",
+                "--policy",
+                "test.cedar",
+                "--symcc",
+            ])
+            .output()
+            .unwrap()
+    };
+    let missing = std::ffi::OsStr::new("/no-solver");
+    let report = output_json(&verify(missing), 4);
+    assert_eq!(report["status"], "inconclusive");
+    assert_eq!(report["symcc"]["candidate_decisions"], "unknown");
+    assert_eq!(
+        report["report"]["requirements_sha256"],
+        result["verification"]["requirements_sha256"]
+    );
+    if let Some(path) = std::env::var_os("CVC5") {
+        assert_eq!(
+            output_json(&verify(&path), 0)["symcc"]["candidate_decisions"],
+            "equivalent"
+        );
+        fs::write(d.0.join("test.cedar"), text.replace("/one", "/two")).unwrap();
+        assert!(output_json(&verify(&path), 3)["symcc"]["counterexample"].is_string());
+    }
+    fs::write(d.0.join("test.cedar"), text.replace("/one", "/other")).unwrap();
+    assert_eq!(output_json(&verify(missing), 3)["status"], "violated");
+    let human = |policy: &str| {
+        fs::write(d.0.join("test.cedar"), policy).unwrap();
+        base_cli(&socket, &d.0)
+            .env("LC_ALL", "C")
+            .env("CVC5", missing)
+            .args([
+                "intent",
+                "verify",
+                "--requirements",
+                "rules.json",
+                "--policy",
+                "test.cedar",
+                "--format",
+                "text",
+                "--symcc",
+            ])
+            .output()
+            .unwrap()
+    };
+    let unknown = human(text);
+    assert_eq!(unknown.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&unknown.stdout).contains("Inconclusive"));
+    let mismatch = human(&text.replace("/one", "/other"));
+    assert_eq!(mismatch.status.code(), Some(3));
+    let message = String::from_utf8_lossy(&mismatch.stdout);
+    assert!(
+        message.contains("Expected") && message.contains("Actual") && message.contains("SymCC")
+    );
+    fs::write(d.0.join("test.cedar"), "invalid").unwrap();
+    assert!(!verify(missing).status.success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsupported_model_constraints_block_output() {
+    let d = common::Directory::new();
+    let socket = d.0.join("daemon.sock");
+    let provider = Arc::new(FakeProvider::new(
+        json!({"rules":[],"unresolved":["Cannot limit by hostname"]}).to_string(),
+    ));
+    let server = Server::start(&socket, provider, None).await;
+    let result = guided(
+        &d.0,
+        &socket,
+        &["propose", "--task", "Allow example.org only"],
+        "yes\n",
+    );
+    assert_eq!(result.status.code(), Some(2));
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Cannot limit by hostname"));
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transfer_substitution_requires_a_separate_local_choice_and_final_ban() {
+    let d = common::Directory::new();
+    let socket = d.0.join("daemon.sock");
+    let draft = json!({"rules":[
+        {"action":"read","effect":"allow","path":null,"line":1},
+        {"action":"write","effect":"allow","path":null,"line":1},
+        {"action":"modify","effect":"deny","path":null,"line":1},
+        {"action":"delete","effect":"deny","path":null,"line":1}
+    ],"unresolved":["ask:external_transfer"]});
+    let server = Server::start(
+        &socket,
+        Arc::new(FakeProvider::new(draft.to_string())),
+        None,
+    )
+    .await;
+    let args = [
+        "propose",
+        "--task",
+        "财务报表，禁止修改或删除原件，禁止外传",
+        "--format",
+        "json",
+    ];
+    let run = |choices: &str| guided(&d.0, &socket, &args, &format!("/data/\n/out\n{choices}"));
+    let result = run("1\n\n1\ny\n");
+    let rules = &output_json(&result, 0)["requirements"]["rules"];
+    assert_eq!(rules[2]["path"], "/data/**");
+    assert_eq!(rules[3]["path"], "/data/**");
+    assert_eq!(rules[4]["action"], "network");
+    assert_eq!(rules[4]["effect"], "deny");
+    let prompts = String::from_utf8_lossy(&result.stderr);
+    assert!(prompts.contains("内网服务") && prompts.contains("请输入选项编号"));
+    let separate = run("2\n/data/\n/data/\n1\ny\n");
+    assert_eq!(output_json(&separate, 0)["requirements"]["rules"], *rules);
+    for input in ["1\n2\n", "1\n1\nremove 5\ny\nq\n"] {
+        let rejected = run(input);
+        assert_eq!(rejected.status.code(), Some(2));
+        assert!(rejected.stdout.is_empty());
+    }
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transfer_does_not_override_unsupported_conditions_or_network_grants() {
+    for draft in [
+        json!({"rules":[],"unresolved":["ask:external_transfer","unsupported:host","other constraint"]}),
+        json!({"rules":[{"action":"network","effect":"allow","path":null,"line":1}],"unresolved":["ask:external_transfer"]}),
+    ] {
+        let d = common::Directory::new();
+        let socket = d.0.join("daemon.sock");
+        let server = Server::start(
+            &socket,
+            Arc::new(FakeProvider::new(draft.to_string())),
+            None,
+        )
+        .await;
+        let result = guided(
+            &d.0,
+            &socket,
+            &["propose", "--task", "仅允许访问 example.org，禁止外传"],
+            "1\ny\n",
+        );
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        let prompts = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            prompts.contains("冲突")
+                || prompts.contains("域名") && prompts.contains("other constraint")
+        );
+        server.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn content_only_protection_leaves_deletion_for_explicit_review() {
+    let d = common::Directory::new();
+    let socket = d.0.join("daemon.sock");
+    let draft = json!({"rules":[
+        {"action":"read","effect":"allow","path":"/docs/**","line":1},
+        {"action":"write","effect":"allow","path":"/out","line":1},
+        {"action":"modify","effect":"deny","path":"/docs/**","line":1},
+        {"action":"network","effect":"confirm","path":null,"line":1}
+    ],"unresolved":[]});
+    let server = Server::start(
+        &socket,
+        Arc::new(FakeProvider::new(draft.to_string())),
+        None,
+    )
+    .await;
+    let args = [
+        "propose",
+        "--task",
+        "读取 /docs/** 输出 /out 禁止修改，联网需确认",
+        "--format",
+        "json",
+    ];
+    for (answer, action, count) in [("1", "write", 4), ("2", "modify", 5), ("3", "modify", 4)] {
+        let result = guided(
+            &d.0,
+            &socket,
+            &args,
+            &format!("{answer}\nn\n5\n4\n5\n2\n/moved\ny\n"),
+        );
+        let rules = &output_json(&result, 0)["requirements"]["rules"];
+        assert_eq!(rules.as_array().unwrap().len(), count);
+        assert_eq!(rules[1]["path"], "/moved");
+        assert!(rules[1]["line"].is_null());
+        assert_eq!(rules[1]["effect"], "allow");
+        assert_eq!(rules[2]["action"], action);
+        assert_eq!(rules[3]["effect"], "confirm");
+        if count == 5 {
+            assert_eq!(rules[4]["action"], "delete");
+            assert_eq!(rules[4]["effect"], "deny");
+        }
+        assert!(String::from_utf8_lossy(&result.stderr).contains("没有明确禁止删除"));
+    }
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chinese_report_answers_stay_local_and_defaults_require_final_review() {
+    let d = common::Directory::new();
+    let socket = d.0.join("daemon.sock");
+    let draft = json!({"rules":[
+        {"action":"read","effect":"allow","path":null,"line":1},
+        {"action":"write","effect":"allow","path":null,"line":1}
+    ],"unresolved":[]});
+    let server = Server::start(
+        &socket,
+        Arc::new(FakeProvider::new(draft.to_string())),
+        None,
+    )
+    .await;
+    let args = [
+        "propose",
+        "--task",
+        "分析日志并生成报告",
+        "--format",
+        "json",
+    ];
+    let result = guided(
+        &d.0,
+        &socket,
+        &args,
+        "/srv/demo/logs/\n/srv/demo/out/report.txt\n\n\n范围 cosh\n确认\n",
+    );
+    let preview = output_json(&result, 0);
+    let prompts = String::from_utf8_lossy(&result.stderr);
+    for text in [
+        "从哪里读取",
+        "将结果写到哪里",
+        "如何保护原件",
+        "能否联网",
+        "任务描述会发送给",
+    ] {
+        assert_eq!(prompts.matches(text).count(), 1, "{prompts}");
+    }
+    assert!(prompts.contains("禁止联网") && prompts.contains("删除、重命名"));
+    assert_eq!(preview["requirements"]["agent_type"], "cosh");
+    let rules = &preview["requirements"]["rules"];
+    assert_eq!(rules.as_array().unwrap().len(), 4);
+    assert_eq!(
+        rules[2],
+        json!({"action":"write","effect":"deny","path":"/srv/demo/logs/**","line":null})
+    );
+    assert_eq!(rules[3]["action"], "network");
+    assert_eq!(rules[3]["effect"], "deny");
+    assert_eq!(preview["approved"], false);
+    assert!(preview["policy"].as_str().unwrap().contains("cosh"));
+    {
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1["method"], "intent.extract");
+        assert!(!requests[0].1.to_string().contains("/srv/demo"));
+    }
+    let restarted = guided(
+        &d.0,
+        &socket,
+        &args,
+        "logs/\n/first\n/out\n\n\n范围 cosh\n重新填写\nlogs/\n/new\n/out\n3\n3\n移除 9\n确认\n",
+    );
+    let revised = output_json(&restarted, 0);
+    assert!(String::from_utf8_lossy(&restarted.stderr).contains("有效编号"));
+    assert_eq!(revised["requirements"]["rules"][0]["path"], "/new/logs/**");
+    assert_eq!(
+        revised["requirements"]["rules"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(revised["requirements"]["agent_type"], json!(null));
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    let cancelled = guided(&d.0, &socket, &args, "/in\n/out\n\n\n\n取消\n");
+    assert_eq!(cancelled.status.code(), Some(2));
+    assert!(cancelled.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&cancelled.stderr).contains("已取消"));
+    assert!(String::from_utf8_lossy(&cancelled.stderr).contains("只按回车不会确认"));
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_task_skips_answered_questions_and_respects_requested_scope() {
+    let d = common::Directory::new();
+    let socket = d.0.join("daemon.sock");
+    let draft = json!({"rules":[
+        {"action":"read","effect":"allow","path":"/logs/**","line":1},
+        {"action":"write","effect":"allow","path":"/out","line":1},
+        {"action":"delete","effect":"deny","path":"/logs/**","line":1},
+        {"action":"network","effect":"confirm","path":null,"line":1}
+    ],"unresolved":[]});
+    let server = Server::start(
+        &socket,
+        Arc::new(FakeProvider::new(draft.to_string())),
+        None,
+    )
+    .await;
+    let result = guided(
+        &d.0,
+        &socket,
+        &[
+            "propose",
+            "--task",
+            "Read /logs/** and write /out without deleting logs. Confirm network access.",
+            "--agent-type",
+            "cosh",
+            "--format",
+            "json",
+        ],
+        "agent other\nyes\n",
+    );
+    let preview = output_json(&result, 0);
+    let prompts = String::from_utf8_lossy(&result.stderr);
+    assert!(!prompts.contains("Protect originals?") && !prompts.contains("Network access?"));
+    assert!(prompts.contains("Scope is fixed"));
+    assert!(!prompts.contains("Which file") && !prompts.contains("Where should"));
+    assert_eq!(preview["requirements"]["agent_type"], "cosh");
+    assert_eq!(preview["requirements"]["rules"][3]["effect"], "confirm");
+    assert_eq!(preview["requirements"]["rules"][2]["action"], "delete");
+    server.stop().await;
+}
+
+#[test]
+fn review_shortcuts_require_explicit_confirmation_after_adjustments() {
+    let d = common::Directory::new();
+    let socket = d.0.join("absent");
+    let args = ["init", "--format", "json"];
+    for confirm in ["1", "y", "Y", "yes", "确认"] {
+        let answers = format!("3\n2\n/old\n\n{confirm}\n");
+        let result = guided(&d.0, &socket, &args, &answers);
+        let prompts = String::from_utf8_lossy(&result.stderr);
+        assert!(prompts.contains("1/y") && prompts.contains("2/n") && prompts.contains("q Quit"));
+        assert!(prompts.contains("Enter alone does not confirm"));
+        assert_eq!(output_json(&result, 0)["approved"], false);
+    }
+    let result = guided(
+        &d.0,
+        &socket,
+        &args,
+        concat!(
+            "3\n2\n/old\n3\n3\n2\n/new\n",
+            "n\n4\ncosh\n2\n1\n1\n4\n2\n/edited\n",
+            "2\n3\n6\n2\n2\n2\n2\ny\n",
+        ),
+    );
+    let preview = output_json(&result, 0);
+    assert_eq!(preview["requirements"]["agent_type"], "cosh");
+    let rules = &preview["requirements"]["rules"];
+    assert_eq!(rules.as_array().unwrap().len(), 1);
+    assert_eq!(rules[0]["path"], "/edited");
+    assert_eq!(rules[0]["effect"], "deny");
+    for input in [
+        "q\n",
+        "3\n2\nQ\n",
+        "3\n2\n/a\nn\n0\nq\n",
+        "3\n2\n/a\n2\n1\nq\n",
+    ] {
+        let stopped = guided(&d.0, &socket, &args, input);
+        assert_eq!(stopped.status.code(), Some(2), "{input}");
+        assert!(stopped.stdout.is_empty());
+    }
+    let invalid = guided(&d.0, &socket, &args, "3\n2\n/a\n2\n2\n1\n1\ny\nq\n");
+    let prompts = String::from_utf8_lossy(&invalid.stderr);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty());
+    assert_eq!(prompts.matches("1/y Generate preview").count(), 1);
+    assert_eq!(
+        prompts.matches("Resolve the issues above first.").count(),
+        2
+    );
+}
+
+#[test]
+fn local_review_reprompts_for_invalid_paths_and_blocks_invalid_previews() {
+    let d = common::Directory::new();
+    let socket = d.0.join("absent");
+    let result = guided(
+        &d.0,
+        &socket,
+        &["init", "--format", "json"],
+        concat!(
+            "0\n1\n4\n1\n\nlogs\nrelative\n/srv\n",
+            "add\n4\n2\n/srv/../logs\n/srv/logs\ny\n",
+            "remove 2\nremove 1\nyes\ncancel\n",
+        ),
+    );
+    let prompts = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(2), "{prompts}");
+    assert!(result.stdout.is_empty());
+    for hint in [
+        "Choose 1–3",
+        "Enter an absolute directory",
+        "Avoid .. and shell variables",
+        "R1 conflicts with R2",
+        "Add at least one rule.",
+    ] {
+        assert!(prompts.contains(hint), "{prompts}");
+    }
+    assert_eq!(
+        prompts.matches("Resolve the issues above first.").count(),
+        2
+    );
+}
+
+#[test]
+fn local_wizard_resolves_overlapping_output_without_changing_unrelated_choices() {
+    let d = common::Directory::new();
+    let socket = d.0.join("absent");
+    let args = ["init", "--format", "json"];
+    let moved = guided(
+        &d.0,
+        &socket,
+        &args,
+        "2\n/logs/\n/logs/report\n1\n/logs/still-inside\n/logs2/report\n2\n3\nyes\n",
+    );
+    let prompts = String::from_utf8_lossy(&moved.stderr);
+    let preview = output_json(&moved, 0);
+    assert!(prompts.contains("Input and output overlap") && prompts.contains("outside the input"));
+    let rules = &preview["requirements"]["rules"];
+    assert_eq!(rules[1]["path"], "/logs2/report");
+    assert_eq!(rules[2]["action"], "delete");
+    assert_eq!(rules.as_array().unwrap().len(), 3);
+    let kept = guided(
+        &d.0,
+        &socket,
+        &args,
+        "2\n/logs/**\n/logs/report\n2\n1\nremove 3\nyes\n",
+    );
+    assert_eq!(
+        output_json(&kept, 0)["requirements"]["rules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&kept.stderr)
+            .matches("Network access?")
+            .count(),
+        1
+    );
 }
