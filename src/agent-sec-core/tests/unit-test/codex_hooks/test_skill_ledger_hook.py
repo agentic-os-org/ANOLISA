@@ -604,6 +604,31 @@ class TestSkillCatalog:
         # Should NOT be found by directory name
         assert "dir-name" not in catalog
 
+    @pytest.mark.parametrize(
+        ("scalar", "expected"),
+        [
+            ('"quoted-name" # note', "quoted-name"),
+            ('"skill # inside" # note', "skill # inside"),
+            ('"say \\"hi\\"" # note', 'say "hi"'),
+            ("# only comment", "dir-name"),
+        ],
+    )
+    def test_catalog_resolves_commented_name(
+        self, tmp_path, monkeypatch, scalar, expected
+    ):
+        codex_home = tmp_path / ".codex"
+        skill_dir = codex_home / "skills" / "dir-name"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            f"---\nname: {scalar}\n---\n# Content", encoding="utf-8"
+        )
+        monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+        catalog = skill_ledger_hook._build_skill_catalog(str(tmp_path))
+        assert skill_ledger_hook._resolve_skill_dir(expected, catalog) == str(
+            skill_dir.resolve()
+        )
+
     def test_fallback_to_dir_name_when_no_frontmatter_name(self, tmp_path, monkeypatch):
         """When SKILL.md has no name field, directory name is used."""
         codex_home = tmp_path / ".codex"
