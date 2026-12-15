@@ -484,11 +484,30 @@ fn unregister_receipt_escapes_workspace_and_retained_paths() {
         }],
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let expected = format!(
-        "Registration removed: {}. The live subvolume was missing; no data was restored.\nRetained recovery locations (if present): {}\nRestore or create the workspace directory before running init again.\n",
-        escape_terminal_text(workspace),
-        escape_terminal_text(&retained),
+    let mut lines = stdout.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        format!(
+            "Registration removed: {}. The live subvolume was missing; no data was restored.",
+            escape_terminal_text(workspace)
+        )
     );
-    assert_eq!(stdout, expected);
+    assert_eq!(
+        lines.next().unwrap(),
+        format!(
+            "Retained recovery locations (if present): {}",
+            escape_terminal_text(&retained)
+        )
+    );
+    assert_eq!(
+        lines.next().unwrap(),
+        "Restore or create the workspace directory before running init again."
+    );
+    let timing = lines.next().unwrap();
+    assert!(
+        timing.starts_with("Completed in ") && timing.ends_with('s'),
+        "{timing}"
+    );
+    assert_eq!(lines.next(), None);
     assert!(!stdout.chars().any(|c| c.is_control() && c != '\n'));
 }
