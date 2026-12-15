@@ -69,7 +69,11 @@ def parse_function_calls(file_path):
                     continue
 
                 args = fc.get("args", {})
-                skill_name = args.get("skill") if isinstance(args, dict) else None
+                skill_name = None
+                if (tool_name == "skill" and isinstance(args, dict)
+                        and args.get("action", "invoke") == "invoke"):
+                    # Cosh SkillTool uses name. Older chat exports use skill.
+                    skill_name = args.get("name", args.get("skill"))
                 if not isinstance(skill_name, str) or not skill_name:
                     skill_name = None
                 yield tool_name, skill_name, ts
