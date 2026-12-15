@@ -147,6 +147,22 @@ def test_saved_update_activates_configuration_and_preserves_cron_warnings(
             assert cron.CrontabManager.list_installed(harness.old_workspace) == []
 
 
+def test_view_shows_the_active_workspace_after_switching_from_an_env_default(
+    config_harness: ConfigHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = config_harness
+    monkeypatch.setenv("WS_CKPT_WORKSPACE", harness.old_workspace)
+    update = {"action": "update", "key": "workspace", "value": harness.new_workspace}
+    assert json.loads(tools.handle_ws_ckpt_config(update))["success"]
+
+    view = json.loads(tools.handle_ws_ckpt_config({"action": "view"}))
+    assert view["success"]
+    assert harness.commands[-1][2:4] == ["-w", harness.new_workspace]
+    lines = view["output"].splitlines()
+    field = next(line for line in lines if line.strip().startswith("workspace:"))
+    assert field.split(":", 1)[1].strip() == harness.new_workspace
+
+
 def test_auto_checkpoint_persistence_failure_keeps_existing_setting(
     config_harness: ConfigHarness,
 ) -> None:
