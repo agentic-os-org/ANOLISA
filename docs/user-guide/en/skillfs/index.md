@@ -753,6 +753,16 @@ skill names and source paths. When security activation is enabled,
 each description from the approved version. Secondary-view `source_path`
 values point to the readable SkillFS view by default.
 
+In the Hermes layout, use the Skill directory name in each view. For
+`apple/notes/SKILL.md`, use `notes`. The category stays visible when
+a secondary view hides the Skill from directory listings. The virtual
+`skill-discover` keeps the category in the path under `--skill-discover-root`.
+Hermes reserves the top-level name `skill-discover` for the generated
+`SKILL.md`. If a physical category has this name, its contents are hidden
+from discovery and direct reads through the mount. Rename the category
+in the source and remount to expose its Skills.
+The reserved `.skill-meta` directory stays hidden.
+
 Skills not assigned to any view are included in the effective default view
 in memory. Mounting does not rewrite `skillfs-views.toml`; edit it explicitly
 to persist assignments and remount to apply changed view configuration.

@@ -5,6 +5,7 @@
 //! refactor contract, the trait impl is kept as one block and delegates
 //! to inherent methods on `SkillFs`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -72,6 +73,9 @@ pub struct SkillFs {
     max_skill_size: u64,
     /// View configuration loaded from skillfs-views.toml (if present).
     views_config: Option<ViewsConfig>,
+    /// Hermes enumerates physical directories. Only explicit secondary
+    /// assignments can hide a Skill, including Skills added after mount.
+    hermes_secondary_only: HashSet<String>,
     /// Optional reader-visible root for paths emitted by `skill-discover`.
     /// `None` keeps the physical source-path output used by local mounts.
     skill_discover_root: Option<PathBuf>,
@@ -276,6 +280,7 @@ impl SkillFs {
             transform_cache: transform_cache::TransformCache::default(),
             max_skill_size: skillfs_core::DEFAULT_MAX_SKILL_SIZE as u64,
             views_config,
+            hermes_secondary_only: HashSet::new(),
             skill_discover_root: None,
             source_dirfd,
             in_place,
@@ -542,6 +547,14 @@ impl SkillFs {
 
     pub fn with_skill_layout(mut self, layout: SkillLayout) -> Self {
         self.skill_layout = layout;
+        if let (SkillLayout::Hermes, Some(views)) = (layout, &self.views_config) {
+            self.hermes_secondary_only = views.all_assigned_skills();
+            if let Some(default) = views.default_view() {
+                for name in &default.skills {
+                    self.hermes_secondary_only.remove(name);
+                }
+            }
+        }
         self
     }
 

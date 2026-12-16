@@ -173,8 +173,11 @@ impl SkillFs {
                 skill_name,
                 relative_path,
             } => {
-                // A package-only mount has no legacy backing for virtual discovery.
-                if self.package_only {
+                // Hermes exposes only the generated SKILL.md under virtual discovery.
+                if self.package_only
+                    || (self.skill_layout == crate::SkillLayout::Hermes
+                        && is_skill_discover_path(&skill_name))
+                {
                     return reply.error(libc::ENOENT);
                 }
                 // S3: lifecycle namespaces are hidden — every descendant
