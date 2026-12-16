@@ -45,3 +45,37 @@ class SourceProfileTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual("ask" in declared[event], event == "tool.before")
                 with self.assertRaisesRegex(AwError, "admission_event_unavailable"):
                     narrow.session(events=["permission.request"])
+
+    def test_route_confirmation_checks_event_effects_and_failure_actions(self) -> None:
+        base = sources.source_capabilities()
+        interactive = sources.source_capabilities(
+            on_approval_requested=lambda *_: "cancelled", withhold_result=True
+        )
+
+        def confirm(caps: dict, event: str, **options: object) -> bool:
+            hook = {"event": event, "step": "check", **options}
+            return sources.confirm_source_routes(caps, {"hooks": [hook]})
+
+        for action in ("bogus", None, 0, [], {}):
+            with self.subTest(action=action):
+                self.assertFalse(confirm(base, "tool.before", on_error=action))
+        self.assertTrue(confirm(base, "tool.before", on_error="block"))
+        self.assertFalse(confirm(base, "tool.before", on_error="block", ask=True))
+        self.assertTrue(confirm(interactive, "tool.before", on_error="block", ask=True))
+        self.assertFalse(confirm(interactive, "tool.after", ask=True))
+        self.assertFalse(confirm(base, "tool.after", on_error="block"))
+        self.assertFalse(confirm(base, "tool.after", block=True))
+        self.assertFalse(confirm(base, "tool.after", on_error="withhold_result"))
+        self.assertTrue(confirm(interactive, "tool.after", on_error="withhold_result"))
+        self.assertTrue(confirm(base, "tool.after"))
+        self.assertTrue(
+            confirm(base, "tool.after", step="$aw.observe", on_error="report")
+        )
+        self.assertTrue(
+            confirm(
+                interactive,
+                "permission.request",
+                step="$aw.permission",
+                on_error="block",
+            )
+        )

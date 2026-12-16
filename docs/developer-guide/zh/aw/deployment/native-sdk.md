@@ -545,7 +545,9 @@ asyncio.run(main())
 
 - **开启选项**：在 `LanguageSource.create(...)` 中传入 `replaceInput: true`、`replaceResult: true`、
   `withholdResult: true`（Python 为 `replace_input=True`、`replace_result=True`、`withhold_result=True`）。
-  路由确认会拒绝未声明对应效果或故障动作的策略步骤。
+  路由确认会拒绝未声明对应效果或故障动作的策略步骤。审批步骤要求对应事件声明 `ask`，
+  `on_error: block` 要求对应事件声明 `block`。SDK 仅接受 `report`、`block` 和
+  `withhold_result` 三种 `on_error` 值。路由省略 `on_error` 时，SDK 按 `report` 处理。
 - **`replace_input`**：`tool.before` 返回获准修改后的参数时，`wrapTool`／`wrap_tool` 安全重建普通 JSON
   object/dict（或调用 `applyInput`／`apply_input`）并在执行前复核投影；不支持的形态以
   `source_input_replace_unsupported` 失败关闭。

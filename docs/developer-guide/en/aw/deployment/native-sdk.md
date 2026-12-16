@@ -712,7 +712,10 @@ Opt in per `LanguageSource` so existing observe/block callers stay unchanged:
   and/or `withholdResult: true` (TypeScript) or `replace_input=True`,
   `replace_result=True`, `withhold_result=True` (Python) to
   `LanguageSource.create(...)`. Route confirmation rejects any policy step that
-  requires an undeclared effect or failure action.
+  requires an undeclared effect or failure action. Each event must declare
+  `ask` for an approval step and `block` for `on_error: block`. The SDK
+  accepts only `report`, `block` and `withhold_result` for `on_error`.
+  If the route omits `on_error`, the SDK assumes `report`.
 - **`replace_input`**: When `tool.before` returns approved revised arguments,
   `wrapTool` / `wrap_tool` rebuilds plain JSON object/dict arguments (or calls
   `applyInput` / `apply_input` for custom shapes) and re-verifies the projection

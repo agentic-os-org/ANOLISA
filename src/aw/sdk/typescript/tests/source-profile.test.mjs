@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   DEFAULT_SOURCE_EVENTS,
   LanguageSource,
+  confirmSourceRoutes,
   sourceCapabilities,
 } from "../src/sources.mjs";
 
@@ -38,4 +39,30 @@ test("permission sessions respect the source event selection", async (t) => {
       code: "admission_event_unavailable",
     });
   }
+});
+
+test("route confirmation checks per-event effects and failure actions", () => {
+  const base = sourceCapabilities();
+  const interactive = sourceCapabilities(undefined, { ...presenter, withholdResult: true });
+  const confirm = (caps, event, options) =>
+    confirmSourceRoutes(caps, { hooks: [{ event, step: "check", ...options }] });
+
+  for (const on_error of ["bogus", null, undefined, 0, [], {}]) {
+    assert.equal(confirm(base, "tool.before", { on_error }), false);
+  }
+  const ask = { on_error: "block", ask: true };
+  assert.equal(confirm(base, "tool.before", { on_error: "block" }), true);
+  assert.equal(confirm(base, "tool.before", ask), false);
+  assert.equal(confirm(interactive, "tool.before", ask), true);
+  assert.equal(confirm(interactive, "tool.after", { ask: true }), false);
+  assert.equal(confirm(base, "tool.after", { on_error: "block" }), false);
+  assert.equal(confirm(base, "tool.after", { block: true }), false);
+  const withhold = { on_error: "withhold_result" };
+  assert.equal(confirm(base, "tool.after", withhold), false);
+  assert.equal(confirm(interactive, "tool.after", withhold), true);
+  assert.equal(confirm(base, "tool.after"), true);
+  assert.equal(confirm(base, "tool.after", { step: "$aw.observe", on_error: "report" }), true);
+  assert.equal(confirm(interactive, "permission.request", {
+    step: "$aw.permission", on_error: "block",
+  }), true);
 });
