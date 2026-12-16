@@ -350,6 +350,18 @@ pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<R
         ));
     }
 
+    // Migrating this directory would make each child anchor's parent resolve
+    // into backend storage, preventing the daemon from restoring its registry.
+    if state.has_registered_descendant(&abs_path) {
+        return Ok(error_resp(
+            ErrorCode::InvalidPath,
+            format!(
+                "cannot initialize {}: directory contains a registered workspace",
+                abs_path.display()
+            ),
+        ));
+    }
+
     let abs_path_str = abs_path.to_string_lossy().to_string();
 
     // Every backend's init moves the original directory aside as a backup, and
@@ -1191,6 +1203,68 @@ mod tests {
             Response::InitOk { ws_id } => assert_eq!(ws_id, "ws-exist"),
             _ => panic!("expected InitOk for already-initialized workspace"),
         }
+    }
+
+    #[tokio::test]
+    async fn init_rejects_ancestor_before_migrating_a_registered_child() {
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path().join("project");
+        let child = outer.join("nested/child");
+        let alias = temp.path().join("alias");
+        let backend = Arc::new(RecorderStubBackend {
+            data_root_path: temp.path().join("data"),
+            snapshots_root_path: temp.path().join("snapshots"),
+            ..RecorderStubBackend::new()
+        });
+        let live = backend.data_root().join("ws-child");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&live, &child).unwrap();
+        std::os::unix::fs::symlink(&outer, &alias).unwrap();
+        let state_dir = temp.path().join("state");
+        let state = Arc::new(DaemonState::new(
+            test_config(),
+            backend.clone(),
+            state_dir.clone(),
+        ));
+        state
+            .register_workspace(
+                "ws-child".into(),
+                child.clone(),
+                SnapshotIndex::new(child.clone()),
+            )
+            .unwrap();
+        state.save_manifest().await.unwrap();
+        let manifest = state_dir.join("state.json");
+        let before = std::fs::read(&manifest).unwrap();
+
+        for path in [&outer, &alias] {
+            let resp = init(&state, path.to_str().unwrap()).await.unwrap();
+            assert!(
+                matches!(
+                    resp,
+                    Response::Error {
+                        code: ErrorCode::InvalidPath,
+                        ..
+                    }
+                ),
+                "expected rejection before migration, got {resp:?}"
+            );
+        }
+        assert_eq!(
+            backend.init_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(std::fs::read(manifest).unwrap(), before);
+        assert_eq!(std::fs::read_link(&child).unwrap(), live);
+
+        // A shared filename prefix does not make one directory an ancestor.
+        let sibling = temp.path().join("proj");
+        std::fs::create_dir(&sibling).unwrap();
+        assert!(matches!(
+            init(&state, sibling.to_str().unwrap()).await.unwrap(),
+            Response::InitOk { .. }
+        ));
     }
 
     #[tokio::test]
