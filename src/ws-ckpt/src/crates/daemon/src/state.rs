@@ -730,6 +730,16 @@ impl DaemonState {
         registry.workspaces.get(ws_id).cloned()
     }
 
+    /// Check stored anchors, including detached ones, without following workspace links.
+    pub(crate) fn has_registered_descendant(&self, directory: &Path) -> bool {
+        self.registry
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .path_to_wsid
+            .keys()
+            .any(|path| path != directory && path.starts_with(directory))
+    }
+
     /// Returns the workspace ID for an exact normalized registration anchor.
     /// Guarded identity discovery deliberately does not resolve caller aliases.
     pub(crate) fn wsid_for_exact_registration_path(&self, path: &Path) -> Option<String> {
