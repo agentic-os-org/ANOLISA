@@ -145,24 +145,31 @@ def combine(rows):
             )
             if row.layer == "l4":
                 first, later = existing.task.get("resolved"), row.task.get("resolved")
+                first_scored = existing.task.get("status") == "scored"
+                later_scored = row.task.get("status") == "scored"
                 conflicting_ids = (
                     existing.resolved_set_hash is not None
                     and row.resolved_set_hash is not None
                     and existing.resolved_set_hash != row.resolved_set_hash
                 )
-                withheld_conflict = existing.evaluation_withheld != row.evaluation_withheld and (
-                    first is not None or later is not None
+                withheld_conflict = (existing.evaluation_withheld and later_scored) or (
+                    row.evaluation_withheld and first_scored
                 )
                 if (
                     first is not None and later is not None and (first != later or conflicting_ids)
                 ) or withheld_conflict:
                     raise ReportError("L4 同一输入窗口的评分证据不一致")
-                if later is not None and (first is None or row.task.get("status") == "scored"):
+                if row.evaluation_withheld and not existing.evaluation_withheld:
+                    existing.task = deepcopy(row.task)
+                    existing.resolved_set_hash = None
+                    existing.evaluation_withheld = True
+                elif (
+                    not existing.evaluation_withheld
+                    and later is not None
+                    and (first is None or later_scored)
+                ):
                     existing.task = deepcopy(row.task)
                     existing.resolved_set_hash = row.resolved_set_hash
-                existing.evaluation_withheld = (
-                    existing.evaluation_withheld or row.evaluation_withheld
-                )
                 if existing.task.get("status") != "unscored":
                     existing.notes = [
                         note

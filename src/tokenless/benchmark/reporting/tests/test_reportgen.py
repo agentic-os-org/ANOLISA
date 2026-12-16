@@ -1635,3 +1635,57 @@ def test_l4_withheld_and_scored_same_window_conflict_in_both_orders(tmp_path, un
         with pytest.raises(ReportError, match="评分.*不一致") as error:
             generate(options)
         assert all(task_id not in str(error.value) for task_id in ids)
+
+
+def test_l4_withheld_supersedes_ungraded_zero_prediction_duplicate_in_both_orders(tmp_path):
+    import shutil
+
+    from reportgen.l4 import load
+    from reportgen.model import combine
+
+    base = l4_snapshot(tmp_path / "base", run_id="shared-zero-pred-run")
+    arm = base / "out/repeat-1/arm-b"
+    save(arm / "selection.json", {"instance_ids": ["a"], "attempt_complete": True})
+    preds = save(arm / "run/preds.json", {})
+    preds_hash = digest(preds.read_text())
+
+    withheld = tmp_path / "withheld"
+    shutil.copytree(base, withheld)
+    w_eval = withheld / "eval/repeat-1-arm-b"
+    save(
+        w_eval / "evaluate/model.run1.json",
+        {
+            "resolved_ids": [],
+            "unresolved_ids": [],
+            "empty_patch_ids": [],
+            "error_ids": ["a"],
+        },
+    )
+    (w_eval / ".eval-complete").write_text(preds_hash + " run1\n", encoding="utf-8")
+
+    # Duplicate copy with no .eval-complete marker (inferred completed_no_predictions).
+    ungraded = tmp_path / "ungraded"
+    shutil.copytree(base, ungraded)
+
+    for order_idx, (left, right) in enumerate(((withheld, ungraded), (ungraded, withheld))):
+        merged = combine([*load(left), *load(right)])
+        assert len(merged) == 1
+        assert merged[0].observations == 2
+        assert merged[0].task["resolved"] is None
+        assert merged[0].task["status"] == "unscored"
+        assert merged[0].evaluation_withheld is True
+
+        options = parser().parse_args(
+            [
+                "--l4",
+                str(left),
+                "--l4",
+                str(right),
+                "--out",
+                str(tmp_path / f"out-{order_idx}"),
+            ]
+        )
+        text = generate(options)["tokenless-report_zh.md"]
+        assert "| 1 | 0 | 未评分 |" in text
+        assert "0.0%" not in text
+        assert "官方已评分" not in text
