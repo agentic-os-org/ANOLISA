@@ -304,7 +304,19 @@ async fn python_keyword_command_arguments_reuse_bash_findings() {
             "python",
         ),
         (
+            r#"subprocess.Popen(shell=True, args="rm -rf /tmp/test")"#,
+            "python",
+        ),
+        (
+            r#"subprocess.run(shell=True, args="rm -rf /tmp/test")"#,
+            "python",
+        ),
+        (
             r#"python3 -c 'subprocess.Popen(args="rm -rf /tmp/test", shell=True)'"#,
+            "bash",
+        ),
+        (
+            r#"python3 -c 'subprocess.run(shell=True, args="rm -rf /tmp/test")'"#,
             "bash",
         ),
     ] {
