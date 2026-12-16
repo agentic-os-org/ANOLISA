@@ -227,32 +227,44 @@ fn unresolved_auto_review_blocks_claim_and_late_completion_cannot_replace_fallba
             "fixture".into(),
             || 0,
         );
-        let review = Review {
-            session_id: "session".into(),
-            decision_id: decision.decision_id.clone(),
-            mode: Mode::Auto,
-        };
         let cancel = DecisionClaim {
             phase: ClaimPhase::ManualFallback,
             ..claim.clone()
         };
+        let (other, other_claim) = accept(&service, "pwd");
+        let run = |item: &Decision| {
+            let request = Review {
+                decision_id: item.decision_id.clone(),
+                session_id: "session".into(),
+                mode: Mode::Auto,
+            };
+            service.review(
+                peer(1),
+                &request,
+                &intent,
+                Instant::now() + Duration::from_secs(10),
+                || false,
+            )
+        };
         std::thread::scope(|scope| {
-            let worker = scope.spawn(|| {
-                service.review(
-                    peer(1),
-                    &review,
-                    &intent,
-                    Instant::now() + Duration::from_secs(10),
-                    || false,
-                )
-            });
+            let worker = scope.spawn(|| run(&decision));
             ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            // A second decision from the same UID must reach inference before the first returns.
+            let concurrent = scope.spawn(|| run(&other));
+            ready.recv_timeout(Duration::from_secs(2)).unwrap();
             assert!(service.claim(peer(1), &claim, 103).is_err());
             assert!(check(&service, 1, &decision, "").is_err());
             if fallback {
                 service.claim(peer(1), &cancel, 104).unwrap();
             }
             resume.send(()).unwrap();
+            resume.send(()).unwrap();
+            assert_eq!(
+                concurrent.join().unwrap().unwrap().outcome,
+                Outcome::ApproveOnce
+            );
+            service.claim(peer(1), &other_claim, 105).unwrap();
+            assert!(service.claim(peer(1), &other_claim, 105).is_err());
             let result = worker.join().unwrap();
             if fallback {
                 assert!(matches!(result, Err(AuthorizationError::Conflict)));

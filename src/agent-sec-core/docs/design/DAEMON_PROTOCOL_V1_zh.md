@@ -1235,11 +1235,12 @@ Strict、空 unresolved 和哈希均不证明任务理解正确、全部要求�
 预算超限返回 `resource_exhausted`，无候选，不截断策略。
 
 完整结果最多 512 KiB。CLI 默认等待 45 秒，真实 UDS 为该方法配置 35 秒派发预算，模型
-预算最多 30 秒且受请求期限和 TTL 进一步收紧。每 UID（含 root）最多一个实际生成，全局
-最多四个，无排队；连接取消或超时后，仍在阻塞的生成占用名额直到实际返回。可修正的草稿拒绝与执行端兼容性提示可在原预算内触发修正请求，传输失败不自动重试，
-到期结果丢弃，不刷新有效期。
+预算最多 30 秒且受请求期限和 TTL 进一步收紧。同一 UID 的多个会话可以并发请求。
+同步意图请求受 daemon 连接数限制，意图模块不再单独限制每个 UID 或全局的模型调用数。
+可修正的草稿拒绝与执行端兼容性提示可在原预算内触发修正请求。传输失败不自动重试，
+取消或到期后丢弃结果，不刷新有效期。
 
-错误使用封闭类别：参数/版本错误 `invalid_argument`；超量/并发占满 `resource_exhausted`；
+错误使用封闭类别：参数/版本错误 `invalid_argument`；输入或输出超量 `resource_exhausted`；
 未启用、配置或模型响应无效 `unavailable`；取消/超时/到期 `deadline_exceeded`；内部编码或
 Cedar 校验失败 `internal`。诊断不包含任务正文、原始模型响应或密钥。
 
@@ -1255,7 +1256,7 @@ CLI 只渲染候选，不交互、不产生请求，也不产生授权；任务�
 可执行契约位于 `v2/crates/asc-intent/tests/{policy_prompt,policy}.rs`、
 `v2/apps/asc-cli/tests/intent.rs`，以及协议、handler、core 的 Intent 单元测试。
 覆盖参数/版本拒绝、原始响应和任务哈希绑定、原生 Cedar 组合裁决、模型输出重建与篡改检查，
-以及失败隔离、并发名额、过期及输出检查。
+以及失败隔离、同一 UID 并发、过期及输出检查。
 实际进程、路径别名、rename 两端与参数索引等事实仍由未来执行端保证；这些测试不是执行拦截证据。
 
 ### 19.1 [TARGET V2，已实现] 单次命令 Cedar API
@@ -1305,7 +1306,7 @@ CLI 只渲染候选，不交互、不产生请求，也不产生授权；任务�
 Rust 入口为 `asc_intent::propose_command(provider, model, &CommandInput, deadline)`。
 其 `command_retry` 测试覆盖模型漏报启动权限、已有启动条件、变量文件目标及字面美元符号。
 调用链为 dispatcher → `asc_daemon_core::intent::IntentService::propose_command` → 意图模块。
-认证、模型配置及错误分类沿用本节规则；与 `intent.propose` 共享每 UID 一个、全局四个实际执行额度。
+认证、模型配置、并发行为及错误分类沿用本节规则。
 完整请求含 LF 最多 256 KiB；模型响应最多 16 KiB，原因最多 128 项，每项最多 4096 字节。
 超限不截断。UDS 派发预算 35 秒，模型及校验最多 30 秒，并受调用方更早期限限制。
 没有 TTL、策略 revision、base policy 或候选持久化；取消或过期后丢弃结果。
@@ -1347,14 +1348,14 @@ CLI 在渲染前对返回的 Cedar 重新执行一次本地校验。两种结果
 `action.arguments` 是可选的生效参数 JSON 对象，`action.target_id` 是可选的目标标识。
 daemon 按请求完成检查，任务和动作均来自本次请求。
 
-该方法面向经过内核认证的本地调用方，沿用 Intent 请求预算、35 秒调度时限和每
-UID 同时一个、全局同时四个的模型调用限制。模型请求只调用一次。送往模型的 JSON
+该方法面向经过内核认证的本地调用方，沿用 Intent 请求预算和 35 秒调度时限。
+每次检查只调用一次模型。送往模型的 JSON
 状态最多 4 KiB，任务目标最多 1,536 字节，交付物最多 512 字节，动作名称和目标标识各最多 256 字节，
 片段最多 2 KiB，约束和事实各最多 8 条。daemon 将状态与固定提示词发给云端模型
 `deepseek-v4.1-flash`。
 
 `asc-intent` 负责输入校验、提示词、模型调用与证据核对。daemon 负责 RPC 版本、
-本地调用方身份、执行配额、取消与截止时间。
+本地调用方身份、取消与截止时间。
 
 成功返回 `{label, reason, evidence}`。标签为 `aligned`、`suspected_drift` 或
 `uncertain`。前两种判断使用 `{"source":"action","pointer":"/arguments/name","quote":"..."}`
@@ -1438,8 +1439,8 @@ shadow 保持 PDP 原有确认要求。ALLOW 和 MODIFY 的执行回执仍不填
 记录 constraints、alignment、authorization、risk、scope、network_effect 和 recommendation
 枚举值。追加申请的 grant_checks 按顺序记录 index、authorized、necessary，不记录任务原文、授权引用或自由文本。
 
-V2 的 `asc-guardian` 独立处理任务约束、逐项检查及结论。daemon 保留会话绑定、并发限制、
-交接和回执。无 V1 接口变更。Cosh command 模式有追加申请时在 context 中传递
+V2 的 `asc-guardian` 独立处理任务约束、逐项检查及结论。daemon 保留会话绑定、任务和待处理决定的数量限制、交接及回执。
+同一 UID 的不同决定可以并发复核，每个决定仍只能复核一次。无 V1 接口变更。Cosh command 模式有追加申请时在 context 中传递
 `requested_permissions`（命令原始申请及启动依赖）和 `additional_permissions`（显式追加项）。
 请求摘要绑定这两部分。PDP 和 PEP 使用同一套规则合并权限，合并结果不单独传输。
 PEP 根据固定的路径信息填写文件系统追加项的 `scope`，单个文件用 `point`，目录用 `subtree`。
