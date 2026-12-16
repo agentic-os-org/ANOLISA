@@ -196,6 +196,7 @@ impl ExtensionManager {
             let Some(lock) = lock.or(owned_lock.as_ref()) else {
                 unreachable!("legacy state migration requires the store lock");
             };
+            let mut migrated_selection = false;
             for (name, group) in &candidates {
                 if has_source(group, ExtensionSourceKind::Legacy)
                     && has_source(group, ExtensionSourceKind::System)
@@ -212,6 +213,7 @@ impl ExtensionManager {
                             source_identity,
                         },
                     );
+                    migrated_selection = true;
                     self.catalog_diagnostics.push(ExtensionDiagnostic::new(
                         "legacy_source_selection_migrated",
                         format!(
@@ -223,10 +225,18 @@ impl ExtensionManager {
             if let Err(error) =
                 state::save(&persisted_state, self.state_dir_override.as_deref(), lock)
             {
-                self.catalog_diagnostics
-                    .push(ExtensionDiagnostic::new(error.code(), error.to_string()));
-                self.extensions = fail_closed_candidates(candidates, error.code());
-                return;
+                if loaded_state.origin == StateOrigin::Legacy || migrated_selection {
+                    self.catalog_diagnostics
+                        .push(ExtensionDiagnostic::new(error.code(), error.to_string()));
+                    self.extensions = fail_closed_candidates(candidates, error.code());
+                    return;
+                }
+                // Persisting the default document for a missing state file is
+                // best-effort: no selection needs migrating, so the write
+                // outcome must not change the read-only catalog projection.
+                tracing::warn!(
+                    "default extension state persistence skipped after write failure: {error:?}"
+                );
             }
         }
 
@@ -1457,6 +1467,96 @@ mod tests {
         manager.refresh();
         assert_eq!(manager.list()[0].health, ExtensionHealth::Broken);
         assert!(!manager.list()[0].is_active);
+    }
+
+    #[test]
+    fn missing_state_list_ignores_blocked_default_write() {
+        let (_temporary, user, system, states) = roots();
+        create_extension(
+            &system,
+            "example.ops",
+            r#"{"name":"example.ops","version":"1.0.0","skills":[]}"#,
+        );
+        fs::create_dir_all(&states).unwrap();
+        fs::create_dir(states.join(format!(".{}.tmp", crate::state::EXTENSIONS_STATE))).unwrap();
+        let mut manager = ExtensionManager::new_isolated_with_state(
+            PathBuf::from("/workspace"),
+            Some(user),
+            Some(system),
+            states,
+        );
+        manager.refresh();
+        let extension = &manager.list()[0];
+        assert_eq!(extension.desired_state, DesiredState::Enabled);
+        assert_eq!(extension.health, ExtensionHealth::Degraded);
+        assert!(extension.is_active);
+        assert!(!manager
+            .catalog_diagnostics()
+            .iter()
+            .any(|diagnostic| { diagnostic.code == "extension_state_write_failed" }));
+    }
+
+    #[test]
+    fn migrated_legacy_selection_write_failure_fails_closed() {
+        let (_temporary, user, system, states) = roots();
+        create_extension(
+            &user,
+            "shared",
+            r#"{"name":"shared","version":"2.0.0","skills":[]}"#,
+        );
+        create_extension(
+            &system,
+            "shared",
+            r#"{"name":"shared","version":"1.0.0","skills":[]}"#,
+        );
+        fs::create_dir_all(&states).unwrap();
+        fs::create_dir(states.join(format!(".{}.tmp", crate::state::EXTENSIONS_STATE))).unwrap();
+        let mut manager = ExtensionManager::new_isolated_with_state(
+            PathBuf::from("/workspace"),
+            Some(user),
+            Some(system),
+            states,
+        );
+        manager.refresh();
+        let extension = &manager.list()[0];
+        assert_eq!(extension.desired_state, DesiredState::Disabled);
+        assert_eq!(extension.health, ExtensionHealth::Broken);
+        assert!(!extension.is_active);
+        assert!(manager
+            .catalog_diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code == "extension_state_write_failed"));
+    }
+
+    #[test]
+    fn legacy_schema_migration_write_failure_fails_closed() {
+        let (_temporary, user, system, states) = roots();
+        create_extension(
+            &user,
+            "example.ops",
+            r#"{"name":"example.ops","version":"1.0.0","skills":[]}"#,
+        );
+        fs::create_dir_all(&states).unwrap();
+        fs::write(
+            states.join(crate::state::EXTENSIONS_STATE),
+            r#"{"disabled":["example.ops"]}"#,
+        )
+        .unwrap();
+        fs::create_dir(states.join(format!(".{}.tmp", crate::state::EXTENSIONS_STATE))).unwrap();
+        let mut manager = ExtensionManager::new_isolated_with_state(
+            PathBuf::from("/workspace"),
+            Some(user),
+            Some(system),
+            states,
+        );
+        manager.refresh();
+        let extension = &manager.list()[0];
+        assert_eq!(extension.desired_state, DesiredState::Disabled);
+        assert_eq!(extension.health, ExtensionHealth::Broken);
+        assert!(manager
+            .catalog_diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code == "extension_state_write_failed"));
     }
 
     #[cfg(unix)]
