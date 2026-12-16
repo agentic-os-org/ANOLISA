@@ -725,6 +725,8 @@ skill's `skill_usage_from_session_logs.py` report on OpenClaw logs. The script
 in this source tree counts both shell references such as
 `cat skills/triage/SKILL.md` and native `read` requests for
 `skills/<name>/SKILL.md`. It uses `path`, or `file_path` if `path` is absent.
+For native reads in exported Windows sessions, the report recognizes
+absolute drive-letter and UNC paths, including paths that mix `\` and `/`.
 Reading `docs/soft-skills/communication/SKILL.md` adds no calls. Counts
 estimate usage from requests, even if a read later fails. The script shipped
 with v0.6.1 only checks shell commands.

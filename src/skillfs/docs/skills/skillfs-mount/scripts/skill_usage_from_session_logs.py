@@ -20,7 +20,7 @@ import json
 import re
 from collections import defaultdict
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 
 def load_config_workspaces(config_file: Path) -> dict:
@@ -231,6 +231,9 @@ def _skill_from_tool_call(item: dict, skill_paths: dict | None) -> str | None:
         path = args.get("path", args.get("file_path"))
         if not isinstance(path, str) or "\0" in path:
             return None
+        # A backslash can be a literal filename character in a POSIX log.
+        if "\\" in path and PureWindowsPath(path).is_absolute():
+            path = path.replace("\\", "/")
         parts = path.rsplit("/", 3)
         if len(parts) < 3 or parts[-3] != "skills" or parts[-1] != "SKILL.md":
             return None
