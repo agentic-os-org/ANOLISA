@@ -85,15 +85,15 @@ Han/Hiragana/Katakana/Hangul Script_Extensions 表的交集。通用字段、上
 文件输入及脱敏审计。Python V1 继续作为未修改的历史 oracle，此变更仅适用于 Rust V2 scanner。
 
 2.2.0 实现[阿里云环境变量赋值约定](https://github.com/agentic-os-org/ANOLISA/issues/2146#issuecomment-6413346837)。
+21 个区分大小写的变量名替代原先的裸 AccessKey 前缀规则。成对引号包裹的赋值仅标记引号内的值。
+新规则替代同一赋值的旧匹配，独立 JWT finding 继续保留。审计仅在匹配类型和凭据种类组合获准时
+一并保留厂商与凭据种类。`tests/compatibility.rs` 显式迁移受影响的三条 V1 预期，并保留冻结语料。
 
 2.2.1 在 Python V1 与 Rust V2 中接受批准的银行卡识别契约调整。完整表达式校验失败时，
 按空白切分并独立校验片段，校验前去掉每个片段末尾的空格、连字符，仅脱敏通过受支持结构
 及 Luhn 校验的片段；连字符连接及其他不合法片段仍被拒绝。共享的
-`tests/fixtures/credit_cards.json` 更新仅以空格连接的卡号用例，并增加邻接和末尾连字符
-片段回归用例；历史 V1 oracle 不变。
-21 个区分大小写的变量名替代原先的裸 AccessKey 前缀规则。成对引号包裹的赋值仅标记引号内的值。
-新规则替代同一赋值的旧匹配，独立 JWT finding 继续保留。审计仅在匹配类型和凭据种类组合获准时
-一并保留厂商与凭据种类。`tests/compatibility.rs` 显式迁移受影响的三条 V1 预期，并保留冻结语料。
+`tests/fixtures/credit_cards.json` 更新仅以空格连接的卡号用例，并增加邻接、末尾连字符
+和边界回归用例（包括不重新拼装的空格分组卡号邻接其他数字字段）；历史 V1 oracle 不变。
 
 远程身份分类要求 URI 前缀之后紧接邮箱地址。V1 oracle 的 `_REMOTE_EMAIL_URI_RE` 以 `$` 锚定，
 而 Python 的 `$` 还匹配末尾单个换行之前的位置：`scheme://\nuser@host` 因此被归为远程身份，

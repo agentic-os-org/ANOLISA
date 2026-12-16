@@ -32,6 +32,8 @@ import pytest
             "adjacent-phone-hyphen-card",
             "adjacent-order-id",
             "adjacent-phone-trailing-hyphen",
+            "adjacent-space-grouped-order-id",
+            "prefix-label-number-adjacent-card",
         }
     ],
     ids=lambda case: case["id"],
@@ -58,6 +60,28 @@ def test_credit_card_tool_outputs_and_audit(case, pii_daemon, pii_environment):
     assert "raw_evidence" not in audit and "redacted_text" not in audit
     for card in case["cards"]:
         assert card not in audit
+
+
+def test_space_grouped_pan_adjacent_to_phone_is_not_reassembled(
+    pii_daemon, pii_environment
+):
+    text = "LEFT card 4111 1111 1111 1111 13812345678 RIGHT"
+    report = _scan(
+        pii_daemon,
+        "--stdin",
+        "--source",
+        "tool_output",
+        "--raw-evidence",
+        "--redact-output",
+        input_text=text,
+    )
+    cards = [f for f in report["findings"] if f["type"] == "credit_card"]
+    assert cards == []
+    assert report["verdict"] == "warn"
+    assert report["redacted_text"] == "LEFT card 4111 1111 1111 1111 138****5678 RIGHT"
+    [event] = _events(pii_environment)
+    audit = json.dumps(event)
+    assert "raw_evidence" not in audit and "redacted_text" not in audit
 
 
 def _events(environment):

@@ -111,8 +111,9 @@ and Rust V2. When the complete expression fails validation, whitespace-delimited
 are validated independently after trimming trailing spaces/hyphens from each fragment, and
 only fragments that pass the supported structure and Luhn checks are masked; hyphen-connected
 and other malformed fragments remain rejected. The shared
-`tests/fixtures/credit_cards.json` updates the space-joined card case and adds adjacency
-and trailing-hyphen fragment regressions; the historical V1 oracle is unchanged.
+`tests/fixtures/credit_cards.json` updates the space-joined card case and adds adjacency,
+trailing-hyphen and boundary regressions, including space-grouped PANs adjacent to other
+numeric fields that remain unreassembled; the historical V1 oracle is unchanged.
 
 Remote-identity classification requires the URI prefix to end immediately before the address.
 The V1 oracle anchored `_REMOTE_EMAIL_URI_RE` with `$`, which in Python also matches before
