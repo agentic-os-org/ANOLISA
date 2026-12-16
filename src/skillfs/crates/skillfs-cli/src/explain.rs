@@ -5,7 +5,10 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use serde::Serialize;
-use skillfs_core::{ParseConfig, ParseStatus, SkillEntry, store::SkillStore, views::ViewsConfig};
+use skillfs_core::{
+    ParseConfig, ParseStatus, SkillEntry, plugin::PackageStore, store::SkillStore,
+    views::ViewsConfig,
+};
 
 use super::mount_file::{self, Observer};
 use super::{OutputFormat, escape_for_diagnostics};
@@ -145,7 +148,12 @@ impl Diagnosis {
                 return;
             }
         };
-        if let Err(error) = mount_file::load_packages(&mount.packages, &mut store, self) {
+        if let Err(error) = mount_file::load_packages(
+            &mount.packages,
+            &mut store,
+            self,
+            &mut PackageStore::for_inspection(),
+        ) {
             self.fail("package_loading", error);
             return;
         }

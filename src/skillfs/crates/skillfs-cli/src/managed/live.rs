@@ -163,19 +163,21 @@ pub(crate) fn load_sources(
     config: &ParseConfig,
 ) -> Result<(SkillStore, PackageStore, Option<MountedListingObserver>)> {
     let roots = &file.sources;
+    let mut packages = PackageStore::new();
     let instance = instance_id_for(mountpoint);
     if roots.len() < 2 || std::env::var(INSTANCE_ENV).as_deref() != Ok(instance.as_str()) {
         let mut store = mount_file::load_sources(roots, config)?;
-        let packages = mount_file::load_packages(
+        mount_file::load_packages(
             &file.packages,
             &mut store,
             &mut mount_file::IgnoreObservations,
+            &mut packages,
         )?;
         return Ok((store, packages, None));
     }
     let mut skills = Selections::default();
     let mut store = mount_file::load_sources_observed(roots, config, &mut skills)?;
-    let packages = mount_file::load_packages(&file.packages, &mut store, &mut skills)?;
+    mount_file::load_packages(&file.packages, &mut store, &mut skills, &mut packages)?;
     let directory = match private_directory() {
         Ok(directory) => directory,
         Err(error) => {
