@@ -12,7 +12,7 @@ import type { SelectiveClawConfig } from "./types.js";
 import type { SummarizeFn } from "./summarize.js";
 import { runMigrations } from "./db/migration.js";
 import { MessageStore } from "./store/message-store.js";
-import type { MessageRecord } from "./store/message-store.js";
+import type { MessageRecord, RecallAlias } from "./store/message-store.js";
 import { Assembler } from "./assembler.js";
 import { TokenBudgetExceededError } from "./budget-error.js";
 import { estimateTokens } from "./estimate-tokens.js";
@@ -197,8 +197,7 @@ export class SelectiveContextEngine implements ContextEngine {
         : DEFAULT_TOKEN_BUDGET;
 
     const turns = this.deriveTurns(messages);
-    this.cacheTurnMessages(params.sessionId, turns);
-
+    const recallAliases = new Map<number, RecallAlias>();
     let result: ReturnType<Assembler["assemble"]>;
     try {
       const finish = this.assembler.prepare({
@@ -206,7 +205,9 @@ export class SelectiveContextEngine implements ContextEngine {
         tokenBudget,
         freshTailTurns: this.config.freshTailTurns,
       });
-      const bindings = this.bindSummaryTurns(params.sessionId, turns, records);
+      const bindings = this.bindSummaryTurns(
+        turns, records, this.store.getMessages(params.sessionId), recallAliases,
+      );
       const summaries = await this.generateMissingSummaries(params.sessionId, turns, bindings);
       result = finish(summaries);
     } catch (error) {
@@ -222,6 +223,8 @@ export class SelectiveContextEngine implements ContextEngine {
         `[selective-claw] omitted turns 1-${result.stats.omittedTurns} to fit token budget ${tokenBudget}; original messages remain archived`,
       );
     }
+
+    this.saveRecallWindow(params.sessionId, turns, recallAliases);
 
     return {
       messages: result.messages,
@@ -246,10 +249,8 @@ export class SelectiveContextEngine implements ContextEngine {
 
     const messages = stored.map((message) => this.restoreMessage(message));
     const turns = this.deriveTurns(messages);
-    this.cacheTurnMessages(params.sessionId, turns);
-
     if (turns.length > this.config.freshTailTurns && this.summarizeFn) {
-      const bindings = this.bindSummaryTurns(params.sessionId, turns, stored);
+      const bindings = this.bindSummaryTurns(turns, stored, stored);
       await this.generateMissingSummaries(params.sessionId, turns, bindings);
     }
   }
@@ -285,11 +286,37 @@ export class SelectiveContextEngine implements ContextEngine {
     }
 
     const missingTurns = requestedTurns.filter((seq) => !turnMap.has(seq));
-    const storeMessages = this.store.getMessagesByTurnSeqs(sessionId, missingTurns);
-    for (const m of storeMessages) {
-      const arr = turnMap.get(m.turnSeq) ?? [];
-      arr.push({ role: m.role, content: m.content });
-      turnMap.set(m.turnSeq, arr);
+    if (missingTurns.length > 0) {
+      const aliases = this.store.getRecallAliases(sessionId, missingTurns);
+      // Missing aliases are direct archive requests. A null alias is an
+      // unavailable live label and must never fall through to the archive ID.
+      const archiveIds = new Set<number>();
+      for (const seq of missingTurns) {
+        const alias = aliases.get(seq);
+        if (alias !== null) archiveIds.add(alias?.archiveTurn ?? seq);
+      }
+      const archived = new Map<number, MessageRecord[]>();
+      for (const message of this.store.getMessagesByTurnSeqs(sessionId, [...archiveIds])) {
+        const group = archived.get(message.turnSeq) ?? [];
+        group.push(message);
+        archived.set(message.turnSeq, group);
+      }
+      for (const seq of missingTurns) {
+        const alias = aliases.get(seq);
+        if (alias === null) continue;
+        const rows = archived.get(alias?.archiveTurn ?? seq);
+        if (!rows) continue;
+        if (alias === undefined) {
+          turnMap.set(seq, rows.map(({ role, content }) => ({ role, content })));
+          continue;
+        }
+        const bounded = rows.filter(({ seq }) => seq <= alias.endSeq);
+        if (bounded.length !== alias.messageCount || bounded.at(-1)?.seq !== alias.endSeq) continue;
+        turnMap.set(seq, bounded.map((row) => {
+          const message = this.restoreMessage(row);
+          return { role: message.role, content: this.extractContent(message) };
+        }));
+      }
     }
 
     const result = requestedTurns
@@ -378,12 +405,13 @@ export class SelectiveContextEngine implements ContextEngine {
   }
 
   private bindSummaryTurns(
-    sessionId: string,
     turns: Array<{ turnSeq: number; messages: AgentMessage[] }>,
     records: MessageRecord[],
+    archiveRecords: MessageRecord[],
+    recallAliases?: Map<number, RecallAlias>,
   ): Map<number, number> {
     const archived = new Map<number, MessageRecord[]>();
-    for (const record of this.store.getMessages(sessionId)) {
+    for (const record of archiveRecords) {
       const group = archived.get(record.turnSeq) ?? [];
       group.push(record);
       archived.set(record.turnSeq, group);
@@ -403,6 +431,20 @@ export class SelectiveContextEngine implements ContextEngine {
         group.every((record, index) => record.seq === complete[index].seq)
       ) {
         bindings.set(turn.turnSeq, archiveTurn);
+        // The summary can reuse normalized archive identity. A cold recall
+        // must also reproduce the exact tool response seen by the live window.
+        if (recallAliases && group.every((record, index) => {
+          const restored = this.restoreMessage(record);
+          const live = turn.messages[index];
+          return restored.role === live.role &&
+            this.extractContent(restored) === this.extractContent(live);
+        })) {
+          recallAliases.set(turn.turnSeq, {
+            archiveTurn,
+            endSeq: group[group.length - 1].seq,
+            messageCount: group.length,
+          });
+        }
       }
     }
     return bindings;
@@ -450,17 +492,21 @@ export class SelectiveContextEngine implements ContextEngine {
     return summaries;
   }
 
-  private cacheTurnMessages(
+  private saveRecallWindow(
     sessionId: string,
     turns: Array<{ turnSeq: number; messages: AgentMessage[] }>,
+    aliases: ReadonlyMap<number, RecallAlias>,
   ): void {
-    if (!this.turnMessagesCache.has(sessionId)) {
-      this.turnMessagesCache.set(sessionId, new Map());
-    }
-    const cache = this.turnMessagesCache.get(sessionId)!;
-    for (const turn of turns) {
-      cache.set(turn.turnSeq, turn.messages);
-    }
+    // Failure must abort assembly before publishing new labels or cache entries:
+    // continuing with the previous durable window would return unrelated turns.
+    this.store.replaceRecallAliases(sessionId, new Map(
+      turns.map((turn) => [turn.turnSeq, aliases.get(turn.turnSeq) ?? null]),
+    ));
+    // Summary generation awaited: re-track a session evicted before this publication.
+    this.touchSession(sessionId);
+    this.turnMessagesCache.set(sessionId, new Map(
+      turns.map((turn) => [turn.turnSeq, turn.messages]),
+    ));
   }
 
   private touchSession(sessionId: string): void {

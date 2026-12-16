@@ -610,6 +610,42 @@ boundary does not cover later summarization or
 assembly failures, other lifecycle calls, or earlier committed messages. No schema
 migration is required.
 
+#### selective-claw recall window
+
+`expand_turn` uses the turn numbers of the last successfully assembled context window.
+Each `assemble` replaces both the in-memory recall window and its SQLite mapping to the
+original archived turns. `afterTurn` continues archiving messages and generating summaries
+without changing that published window. A complete turn whose archived messages match its
+published roles and content can be recovered after cache eviction or a restart. Its saved
+message boundary excludes rows later appended to the same archive turn. If the boundary
+or published representation cannot be recovered, the turn is missing after cache loss.
+This includes partial or rewritten turns, mismatched tool role spellings, and older
+mappings saved without a message boundary. Numbers outside the window use the existing
+direct archive lookup and return the stored role and content. A label retained from an older
+window is resolved against the latest successful window: if that number now identifies a
+different turn, `expand_turn` returns that turn's content without indicating the remap,
+rather than reporting the stale label as missing. For example, label `1` can change from
+archive turn 3 to turn 6 after a later assembly. Calls in one session have no window or
+run identifier to distinguish those labels; concurrent runs share this same limitation.
+
+Each assembly reads the session's saved mapping. An exactly matching mapping is reused
+without an alias write transaction, so an already published window does not need a writer
+lock merely to republish unchanged aliases. First publication or any mapping change still
+requires a write. Earlier message imports and summary updates may also write; this does
+not make the whole assembly read-only or coordinate concurrent runs in one session.
+
+Saving a new or changed mapping is required: a SQLite write failure rejects `assemble` before new recall-cache
+entries or a context result are published, retaining the previous complete mapping. The host
+receives a context-assembly error; the plugin does not silently fall back or retry the write.
+An operator must repair the archive's write access, available space, or other reported SQLite
+problem before retrying the operation. Message imports that happened earlier in the call are
+not rolled back. If savepoint cleanup also fails, the plugin logs that secondary error
+while propagating the original alias-write error. A warning does not establish that the
+connection has recovered; reopen the plugin's database connection before reuse.
+`afterTurn` does not write recall aliases. The additive `recall_aliases` table
+does not rewrite archived messages; older versions ignore it and reverting restores the
+previous recall behavior.
+
 ### Hermes
 
 The plugin takes effect in a new Hermes session. Restart Hermes and run a JSON-returning or noisy
