@@ -1296,6 +1296,45 @@ fn record_deduplication_sees_through_numeric_spelling() {
     assert!(select_record_indices(items(&parsed(&distinct))).len() > expected.len());
 }
 
+#[test]
+fn number_scan_rejects_integer_literals_coerced_to_f64() {
+    for literal in [
+        "18446744073709551616",
+        "18446744073709552000",
+        "100000000000000000000",
+        "1000000000000000000000000000000000000000",
+        "-1000000000000000000000000000000000000000",
+        "-9223372036854775809",
+        "-9223372036854776000",
+        "1e-400",
+        "1.234567890123456789",
+    ] {
+        let input = format!(r#"{{"nested":[{{"n":{literal}}}],"text":"{literal}"}}"#);
+        assert!(
+            !numbers_are_exact(&input),
+            "{literal} must not be accepted after an f64 coercion or rounding"
+        );
+    }
+
+    for literal in [
+        "-9223372036854775808",
+        "0",
+        "9007199254740993",
+        "9223372036854775808",
+        "18446744073709551615",
+    ] {
+        let input = format!(r#"{{"nested":[{{"n":{literal}}}]}}"#);
+        assert!(
+            numbers_are_exact(&input),
+            "in-range integer {literal} must remain eligible"
+        );
+    }
+
+    assert!(numbers_are_exact(
+        r#"{"n":"1000000000000000000000000000000000000000"}"#
+    ));
+}
+
 fn toon_context<'a>(stash: Option<&'a dyn StashStore>) -> JsonCompressionContext<'a> {
     JsonCompressionContext {
         recovery: &tokenless_protocol::RecoveryMethod::Shell,
@@ -1321,8 +1360,13 @@ fn record_rows(literal: &str, count: usize) -> String {
 fn toon_is_rejected_when_it_cannot_retain_exact_numbers() {
     for literal in [
         "1.234567890123456789",
+        "18446744073709551616",
         "18446744073709551617",
+        "18446744073709552000",
+        "1000000000000000000000000000000000000000",
+        "-1000000000000000000000000000000000000000",
         "-9223372036854775809",
+        "-9223372036854776000",
         "1e-400",
         "1e3",
         "-0",
@@ -1347,7 +1391,13 @@ fn toon_is_rejected_when_it_cannot_retain_exact_numbers() {
 
 #[test]
 fn toon_still_wins_for_numbers_it_retains_exactly() {
-    for literal in ["1.25", "42", "18446744073709551615", "-9223372036854775808"] {
+    for literal in [
+        "1.25",
+        "42",
+        "9007199254740993",
+        "18446744073709551615",
+        "-9223372036854775808",
+    ] {
         let input = record_rows(literal, 40);
         let outcome = JsonCompressor::default()
             .compress(&input, &toon_context(None))
