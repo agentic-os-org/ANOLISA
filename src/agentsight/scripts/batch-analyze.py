@@ -199,7 +199,10 @@ def jsonl_to_atif(filepath: Path) -> Optional[dict]:
     """Convert a Claude/Qoder conversation JSONL to ATIF v1.7 dict."""
     entries = _read_entries(filepath)
     try:
-        return _entries_to_atif(entries, filepath)
+        # Backfill the working directory for simple relative paths only.
+        # Explicit parent traversal keeps the caller's existing source spelling.
+        source = filepath if ".." in filepath.parts else filepath.absolute()
+        return _entries_to_atif(entries, source)
     except OSError:
         # A late read error must not expose a partially converted trajectory.
         return None
