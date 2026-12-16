@@ -1021,7 +1021,9 @@ overlay, hot reload, per-rule identifier, or export command.
   matches the input, otherwise matching protection still preserves the span.
 - A many-to-one forward mapping must resolve reverse ambiguity explicitly: mark
   one pair `bidirectional` (canonical reverse) and the alternates
-  `ubuntu_to_alinux_only`. Colliding `bidirectional` reverses are rejected.
+  `ubuntu_to_alinux_only`. SkillFS checks active mappings in
+  both directions at startup, regardless of `target_os`. Each source can
+  have at most one active mapping per direction.
 
 When enabled, a missing/unreadable external `rules_path`, a blank `rules_path`,
 malformed YAML, a missing or invalid `direction`/`auto_apply` value, an invalid
