@@ -95,6 +95,37 @@ fn redact_home_path(value: &str) -> String {
     }
 }
 
+/// A redaction rule: whether it can apply, its pattern, and either a literal
+/// replacement or `None` for a value rule that stops at JSON structure.
+type RedactionRule = (bool, fn() -> &'static Regex, Option<&'static str>);
+
+/// Value grammar shared by the flag, assignment and cookie assignment
+/// patterns; it follows the `prefix` group.
+///
+/// A closing quote ends the value only where JSON structure follows:
+/// `,"key":`, or `}` closing its object(s) and then the end of the text,
+/// whitespace or `,"key":` (the `boundary` group). Sibling fields survive.
+/// Anything else after the quote, including `,part2`, `}tail`, `},p2` or
+/// `}}p2`, belongs to the same shell token and is still redacted.
+const SENSITIVE_VALUE_PATTERN: &str = r#"
+            (?:
+                (?:"(?:\\(?:\r?\n|[^\r\n])|[^"\\])*(?:"|$)|'[^']*(?:'|$))
+                (?:
+                    (?:"(?:\\(?:\r?\n|[^\r\n])|[^"\\])*(?:"|$)|'[^']*(?:'|$)|
+                       \\(?:\r?\n|[^\r\n])|[^\s;&|()<>"'\\])*?
+                    (?P<boundary>,\s*(?:"[^"\r\n]*"|'[^'\r\n]*')\s*:
+                        |\}+(?:\s*,\s*(?:"[^"\r\n]*"|'[^'\r\n]*')\s*:|$|\s))
+                    |
+                    (?:"(?:\\(?:\r?\n|[^\r\n])|[^"\\])*(?:"|$)|'[^']*(?:'|$)|
+                       \\(?:\r?\n|[^\r\n])|[^\s;&|()<>"'\\])*
+                )
+                |
+                (?:\\(?:\r?\n|[^\r\n])|[^\s;&|()<>"'\\])
+                (?:"(?:\\(?:\r?\n|[^\r\n])|[^"\\])*(?:"|$)|'[^']*(?:'|$)|
+                   \\(?:\r?\n|[^\r\n])|[^\s;&|()<>"'\\])*
+            )
+"#;
+
 pub(crate) fn redact_sensitive_text(text: &str) -> (String, bool) {
     let (mut redacted, mut changed) = if text.contains("-----") {
         redact_private_key_blocks(text)
@@ -122,67 +153,102 @@ pub(crate) fn redact_sensitive_text(text: &str) -> (String, bool) {
             .any(|word| may_contain_word(&redacted, word));
     // Use only necessary match conditions here. In particular, keep the
     // Unicode patterns for non-ASCII input and the shell-aware cookie scan above.
-    let rules: [(bool, fn() -> &'static Regex, &str); 11] = [
+    let rules: [RedactionRule; 11] = [
         (
             assignment && authorization,
             authorization_pattern,
-            "$prefix$scheme <redacted>",
+            Some("$prefix$scheme <redacted>"),
         ),
-        (bearer, bearer_pattern, "$prefix<redacted>"),
+        (bearer, bearer_pattern, Some("$prefix<redacted>")),
         (
             redacted.contains("://") && redacted.contains('@'),
             url_password_pattern,
-            "$prefix<redacted>@",
+            Some("$prefix<redacted>@"),
         ),
         (
             redacted.contains("--") && (secret_name || authorization || cookie),
             sensitive_flag_pattern,
-            "$prefix<redacted>",
+            None,
         ),
         (
             assignment && cookie,
             sensitive_cookie_assignment_pattern,
-            "$prefix<redacted>",
+            None,
         ),
         (
             assignment && secret_name,
             sensitive_assignment_pattern,
-            "$prefix<redacted>",
+            None,
         ),
-        (redacted.contains("gh"), github_token_pattern, "<redacted>"),
+        (
+            redacted.contains("gh"),
+            github_token_pattern,
+            Some("<redacted>"),
+        ),
         (
             ["sk-", "sk_", "glpat-", "npm_", "hf_", "AIza"]
                 .iter()
                 .any(|prefix| redacted.contains(*prefix))
                 || may_contain_word(&redacted, "xox"),
             opaque_token_pattern,
-            "<redacted>",
+            Some("<redacted>"),
         ),
         (
             redacted.contains("eyJ") && redacted.contains('.'),
             jwt_pattern,
-            "<redacted>",
+            Some("<redacted>"),
         ),
         (
             redacted.contains("AKIA") || redacted.contains("ASIA"),
             aws_access_key_pattern,
-            "$prefix<redacted>",
+            Some("$prefix<redacted>"),
         ),
         (
             redacted.contains("LTAI"),
             alibaba_access_key_pattern,
-            "<redacted>",
+            Some("<redacted>"),
         ),
     ];
     for (possible, pattern, replacement) in rules {
         if !possible {
             continue;
         }
-        let next = pattern().replace_all(&redacted, replacement).into_owned();
+        let next = match replacement {
+            Some(replacement) => pattern().replace_all(&redacted, replacement).into_owned(),
+            None => redact_value_boundaries(&redacted, pattern()),
+        };
         changed |= next != redacted;
         redacted = next;
     }
     (redacted, changed)
+}
+
+/// Replaces each matched value with `$prefix<redacted>`. A value that ended at
+/// JSON structure writes back only the first character of its boundary (`,` or
+/// `}`) and resumes right after it: the quoted key that proved the structure
+/// may name the next secret, so scanning has to resume in front of it.
+fn redact_value_boundaries(text: &str, pattern: &Regex) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut scanned = 0;
+    while let Some(caps) = pattern.captures_at(text, scanned) {
+        let Some(whole) = caps.get(0) else {
+            break;
+        };
+        out.push_str(&text[scanned..whole.start()]);
+        if let Some(prefix) = caps.name("prefix") {
+            out.push_str(prefix.as_str());
+        }
+        out.push_str("<redacted>");
+        scanned = match caps.name("boundary") {
+            Some(boundary) => {
+                out.push_str(&text[boundary.start()..boundary.start() + 1]);
+                boundary.start() + 1
+            }
+            None => whole.end(),
+        };
+    }
+    out.push_str(&text[scanned..]);
+    out
 }
 
 fn may_contain_word(text: &str, word: &str) -> bool {
@@ -276,7 +342,8 @@ fn sensitive_flag_pattern() -> &'static Regex {
     PATTERN.get_or_init(|| {
         // The pattern is a compile-time constant covered by the tests below.
         Regex::new(
-            r#"(?ix)
+            &[
+                r#"(?ix)
             (?P<prefix>
                 (?:^|\s)
                 --(?:password|passwd|passphrase|access[_-]?token|refresh[_-]?token|
@@ -288,13 +355,10 @@ fn sensitive_flag_pattern() -> &'static Regex {
                      cookie|set[_-]?cookie|token|secret)
                 (?:=|\s+)
             )
-            (?:
-                "(?:\\(?:\r?\n|[^\r\n])|[^"\\])*(?:"|$)|
-                '[^']*(?:'|$)|
-                \\(?:\r?\n|[^\r\n])|
-                [^\s;&|()<>"'\\]
-            )+
             "#,
+                SENSITIVE_VALUE_PATTERN,
+            ]
+            .concat(),
         )
         .unwrap_or_else(|_| unreachable!("static sensitive flag pattern must compile"))
     })
@@ -305,7 +369,8 @@ fn sensitive_assignment_pattern() -> &'static Regex {
     PATTERN.get_or_init(|| {
         // The pattern is a compile-time constant covered by the tests below.
         Regex::new(
-            r#"(?ix)
+            &[
+                r#"(?ix)
             (?P<prefix>
                 ["']?
                 (?:alibaba[_-]?cloud[_-]?access[_-]?key[_-]?id|
@@ -327,13 +392,10 @@ fn sensitive_assignment_pattern() -> &'static Regex {
                 ["']?
                 \s*(?:\+?=|:)\s*
             )
-            (?:
-                "(?:\\(?:\r?\n|[^\r\n])|[^"\\])*(?:"|$)|
-                '[^']*(?:'|$)|
-                \\(?:\r?\n|[^\r\n])|
-                [^\s;&|()<>"'\\]
-            )+
             "#,
+                SENSITIVE_VALUE_PATTERN,
+            ]
+            .concat(),
         )
         .unwrap_or_else(|_| unreachable!("static sensitive assignment pattern must compile"))
     })
@@ -344,18 +406,16 @@ fn sensitive_cookie_assignment_pattern() -> &'static Regex {
     PATTERN.get_or_init(|| {
         // Cookie colons are reserved for structured JSON or name=value headers.
         Regex::new(
-            r#"(?ix)
+            &[
+                r#"(?ix)
             (?P<prefix>
                 (?:^|[^A-Za-z0-9_-])["']?(?:cookie|set[_-]?cookie)["']?\s*=\s*|
                 ["'](?:cookie|set[_-]?cookie)["']\s*:\s*
             )
-            (?:
-                "(?:\\(?:\r?\n|[^\r\n])|[^"\\])*(?:"|$)|
-                '[^']*(?:'|$)|
-                \\(?:\r?\n|[^\r\n])|
-                [^\s;&|()<>"'\\]
-            )+
             "#,
+                SENSITIVE_VALUE_PATTERN,
+            ]
+            .concat(),
         )
         .unwrap_or_else(|_| unreachable!("static cookie assignment pattern must compile"))
     })
