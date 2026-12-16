@@ -67,6 +67,13 @@ fi
 
 # ── 步骤 2: 安装 QwenPaw ──────────────────────────────────
 echo "[2/6] 安装 QwenPaw..."
+# Non-login shells may not have read the PATH entry written by setup.
+if ! command -v qwenpaw &>/dev/null \
+  && [ -n "${QWENPAW_DIR:-}" ] \
+  && [ -f "${QWENPAW_DIR}/bin/qwenpaw" ] \
+  && [ -x "${QWENPAW_DIR}/bin/qwenpaw" ]; then
+  export PATH="$PATH:${QWENPAW_DIR}/bin"
+fi
 if command -v qwenpaw &>/dev/null; then
   echo "  qwenpaw 已安装: $(qwenpaw --version 2>/dev/null || echo '未知版本')"
 else
