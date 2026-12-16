@@ -29,6 +29,7 @@ from swe_runner.cli_commands import (
 )
 from swe_runner.evaluation import PredictionInputError
 from swe_runner.run.execution.orchestrator import DuplicateInstanceError
+from swe_runner.run.io.output_store import RunResumeError
 from swe_runner.trace_extraction import ExtractionError, SqliteUsageError, build_usage_report
 
 app = typer.Typer(
@@ -155,6 +156,9 @@ def run(
             retry_failed=retry_failed,
             verbose=verbose,
         )
+    except RunResumeError as e:
+        console.print(f"Error: {e}", markup=False, style="red")
+        raise typer.Exit(code=1) from None
     except (CommandUsageError, DuplicateInstanceError) as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(code=1) from None
