@@ -81,6 +81,10 @@ If OpenClaw blocks a restored workspace, follow
 
 ## Plugin Configuration
 
+When OpenClaw or Hermes uses the prompt to describe an automatic end-of-turn
+checkpoint, the plugin replaces each NUL (U+0000) in the description with
+U+FFFD so it can pass the text to the CLI. The original prompt is unchanged.
+
 ### OpenClaw Plugin Configuration
 
 ```json

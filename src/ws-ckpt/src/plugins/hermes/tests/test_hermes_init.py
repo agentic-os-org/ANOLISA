@@ -153,6 +153,14 @@ class TestOnSessionEnd:
         expected = "x" * min(length, 80) + ("..." if length > 80 else "")
         assert manager.create_checkpoint.call_args.kwargs["message"] == expected
 
+    def test_nul_in_turn_description(self, manager: MagicMock) -> None:
+        h._on_pre_llm_call(user_message="a\0b\0c\\0", session_id="a")
+        h._on_session_end(session_id="a")
+
+        manager.create_checkpoint.assert_called_once()
+        message = manager.create_checkpoint.call_args.kwargs["message"]
+        assert message == "a\ufffdb\ufffdc\\0"
+
     @pytest.mark.parametrize("message", ["", None, 123])
     def test_empty_message_fallback(
         self, manager: MagicMock, message: str | None | int

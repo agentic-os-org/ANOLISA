@@ -71,7 +71,9 @@ export function registerHooks(api: OpenClawPluginApi, config: PluginConfig): voi
       if (!oldest.done) pendingMessages.delete(oldest.value);
       console.warn("[ws-ckpt] Pending checkpoint description limit reached. Evicted the oldest description.");
     }
-    pendingMessages.set(runId, prompt.slice(0, 80) + (prompt.length > 80 ? "..." : ""));
+    // A NUL in the description would prevent launching ws-ckpt.
+    const prefix = prompt.slice(0, 80).replaceAll("\0", "\ufffd");
+    pendingMessages.set(runId, prefix + (prompt.length > 80 ? "..." : ""));
   }, { priority: 0 });
 
   // Hook: agent_end — create end-of-turn checkpoint

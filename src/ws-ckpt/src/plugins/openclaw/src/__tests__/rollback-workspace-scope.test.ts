@@ -674,6 +674,13 @@ describe("registered rollback and turn-end workspace scope", () => {
     expect(checkpointMessages()).toEqual([`${"x".repeat(80)}...`, "first run", "turn end"]);
   });
 
+  it("replaces each NUL in turn descriptions and preserves literal escapes", async () => {
+    const run = { ...sessionA, runId: "run-a" };
+    buildPrompt("a\0b\0c\\0", run);
+    await end(run);
+    expect(checkpointMessages()).toEqual(["a\ufffdb\ufffdc\\0"]);
+  });
+
   it("uses a neutral description when either hook omits the run ID", async () => {
     const run = { ...sessionA, runId: "run-a" };
     buildPrompt("missing run ID", sessionA);

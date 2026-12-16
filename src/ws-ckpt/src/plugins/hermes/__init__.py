@@ -212,7 +212,8 @@ def _on_session_end(
         return
 
     if isinstance(raw_message, str) and raw_message:
-        truncated_message = raw_message[:MSG_TRUNCATE_LEN]
+        # A NUL in the description would prevent launching ws-ckpt.
+        truncated_message = raw_message[:MSG_TRUNCATE_LEN].replace("\0", "\ufffd")
         if len(raw_message) > MSG_TRUNCATE_LEN:
             truncated_message += "..."
     else:
