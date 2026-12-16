@@ -494,7 +494,7 @@ async fn run(cli: Cli) -> Result<()> {
             ws_ckpt_daemon::run_daemon(config).await?;
         }
         Commands::Init { workspace } => {
-            let workspace = resolve_workspace_arg(&workspace);
+            let workspace = resolve_workspace_arg(&workspace)?;
             // Catch a plain missing path here so the caller gets that answer
             // instead of the daemon's namespace-scoped one, which has to hedge
             // about shared volumes. symlink_metadata, not exists(): a dangling
@@ -539,7 +539,7 @@ async fn run(cli: Cli) -> Result<()> {
                     .context("invalid JSON in --metadata")?;
             }
             let request = Request::Checkpoint {
-                workspace: resolve_workspace_arg(&workspace),
+                workspace: resolve_workspace_arg(&workspace)?,
                 id,
                 message,
                 metadata,
@@ -570,7 +570,7 @@ async fn run(cli: Cli) -> Result<()> {
                 };
                 emit_json(
                     rollback::run_json(
-                        resolve_workspace_arg(&workspace),
+                        resolve_workspace_arg(&workspace)?,
                         to,
                         num_ancestors,
                         guarded,
@@ -585,7 +585,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
             if preview {
                 let request = Request::RollbackPreview {
-                    workspace: resolve_workspace_arg(&workspace),
+                    workspace: resolve_workspace_arg(&workspace)?,
                     to,
                     num_ancestors,
                 };
@@ -593,7 +593,7 @@ async fn run(cli: Cli) -> Result<()> {
                 handle_rollback_preview_response(response)?;
             } else {
                 let request = Request::Rollback {
-                    workspace: resolve_workspace_arg(&workspace),
+                    workspace: resolve_workspace_arg(&workspace)?,
                     to,
                     num_ancestors,
                 };
@@ -607,7 +607,10 @@ async fn run(cli: Cli) -> Result<()> {
             force,
         } => {
             let request = Request::Delete {
-                workspace: workspace.as_deref().map(resolve_workspace_arg),
+                workspace: workspace
+                    .as_deref()
+                    .map(resolve_workspace_arg)
+                    .transpose()?,
                 snapshot,
                 force,
             };
@@ -622,7 +625,10 @@ async fn run(cli: Cli) -> Result<()> {
             cursor,
             reverse,
         } => {
-            let workspace = workspace.as_deref().map(resolve_workspace_arg);
+            let workspace = workspace
+                .as_deref()
+                .map(resolve_workspace_arg)
+                .transpose()?;
             let explicit_page = limit.is_some() || cursor.is_some();
             let page_limit = limit.unwrap_or(DEFAULT_LIST_PAGE_LIMIT);
             let request_page = |cursor| {
@@ -666,7 +672,7 @@ async fn run(cli: Cli) -> Result<()> {
             format,
         } => {
             let request = Request::Diff {
-                workspace: resolve_workspace_arg(&workspace),
+                workspace: resolve_workspace_arg(&workspace)?,
                 from,
                 to,
             };
@@ -676,7 +682,10 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Commands::Status { workspace, format } => {
             let request = Request::Status {
-                workspace: workspace.as_deref().map(resolve_workspace_arg),
+                workspace: workspace
+                    .as_deref()
+                    .map(resolve_workspace_arg)
+                    .transpose()?,
             };
             let response = send_request_to_daemon(&request).await?;
             // Watcher health rides a sidecar request so the bincode status
@@ -688,7 +697,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Commands::Cleanup { workspace, keep } => {
             let request = Request::Cleanup {
-                workspace: resolve_workspace_arg(&workspace),
+                workspace: resolve_workspace_arg(&workspace)?,
                 keep: Some(keep),
             };
             let response = send_request_to_daemon(&request).await?;
@@ -987,22 +996,42 @@ fn handle_plugin_with_adapter_roots(action: PluginAction, adapter_roots: &[PathB
 ///
 /// `workspace_value_parser` has already rejected blanks and expanded standalone
 /// `.` and `..` in the caller's directory.
-fn resolve_workspace_arg(workspace: &str) -> String {
+///
+/// A relative selector must be resolved here or not sent at all: the daemon
+/// canonicalizes a relative selector in its own working directory, so an
+/// unresolved name can select a different workspace than the caller meant.
+fn resolve_workspace_arg(workspace: &str) -> Result<String> {
+    resolve_workspace_arg_from(std::env::current_dir().ok().as_deref(), workspace)
+}
+
+/// [`resolve_workspace_arg`] against an explicit working directory, so the
+/// conversion is testable without depending on the test process's directory.
+fn resolve_workspace_arg_from(cwd: Option<&std::path::Path>, workspace: &str) -> Result<String> {
     let path = std::path::Path::new(workspace);
     // Generated workspace IDs are single `ws-...` components. Any other
     // separator-free argument is a bare relative path, such as `relws`.
     if !workspace.contains('/') && !workspace.contains('\\') && workspace.starts_with("ws-") {
-        return workspace.to_string();
+        return Ok(workspace.to_string());
     }
     // Convert to absolute path WITHOUT following symlinks
     if path.is_absolute() {
-        workspace.to_string()
-    } else {
-        match std::env::current_dir() {
-            Ok(cwd) => cwd.join(workspace).to_string_lossy().to_string(),
-            Err(_) => workspace.to_string(),
-        }
+        return Ok(workspace.to_string());
     }
+    let cwd = cwd.ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot resolve relative workspace {workspace:?}: the current directory is unavailable"
+        )
+    })?;
+    // A lossy conversion would replace unreadable bytes with U+FFFD and name a
+    // different, valid directory, so refuse the selector instead.
+    cwd.join(workspace)
+        .into_os_string()
+        .into_string()
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "cannot resolve relative workspace {workspace:?}: the current directory is not valid UTF-8; pass an absolute path or a workspace ID"
+            )
+        })
 }
 
 /// Send a request to the daemon via Unix Socket and receive a response
@@ -1112,10 +1141,11 @@ async fn exchange_frame(stream: &mut UnixStream, frame: &[u8]) -> Result<Respons
 async fn try_reload_daemon_for_view(workspace: Option<&str>) {
     silent_reload(&Request::ReloadGlobalConfig).await;
     if let Some(ws) = workspace {
-        silent_reload(&Request::ReloadWorkspacePolicy {
-            workspace: resolve_workspace_arg(ws),
-        })
-        .await;
+        // The view request below reports an unresolvable selector; the
+        // best-effort reload must not send it unresolved.
+        if let Ok(workspace) = resolve_workspace_arg(ws) {
+            silent_reload(&Request::ReloadWorkspacePolicy { workspace }).await;
+        }
     }
 }
 
@@ -1830,7 +1860,7 @@ async fn handle_workspace_config_view(workspace: &str, format: OutputFormat) -> 
     // Align daemon snapshot with on-disk config.toml + this ws's policy.toml.
     try_reload_daemon_for_view(Some(workspace)).await;
     let req = Request::GetWorkspacePolicy {
-        workspace: resolve_workspace_arg(workspace),
+        workspace: resolve_workspace_arg(workspace)?,
     };
     let resp = send_request_to_daemon(&req).await?;
     print_workspace_policy_response_formatted(resp, format)
@@ -1849,7 +1879,7 @@ async fn handle_workspace_config_update(
     let asked_enable = auto_cleanup == Some(true);
     let supplied_keep = auto_cleanup_keep.is_some();
     let req = Request::PatchWorkspacePolicy {
-        workspace: resolve_workspace_arg(workspace),
+        workspace: resolve_workspace_arg(workspace)?,
         auto_cleanup: match auto_cleanup {
             Some(v) => PolicyFieldOp::Set(v),
             None => PolicyFieldOp::Unchanged,
@@ -1922,7 +1952,7 @@ fn disabled_warning_for(
 /// Per-ws reset: delete `policy.toml` for this workspace.
 async fn handle_workspace_config_reset(workspace: &str, format: OutputFormat) -> Result<()> {
     let req = Request::ResetWorkspacePolicy {
-        workspace: resolve_workspace_arg(workspace),
+        workspace: resolve_workspace_arg(workspace)?,
     };
     let resp = send_request_to_daemon(&req).await?;
     print_workspace_policy_response_formatted(resp, format)
@@ -2469,7 +2499,7 @@ async fn handle_reload() -> Result<()> {
 }
 
 async fn handle_unregister(workspace: &str, force: bool) -> Result<()> {
-    let workspace = resolve_workspace_arg(workspace);
+    let workspace = resolve_workspace_arg(workspace)?;
     if !force {
         println!("Remove the registration for {} only if its live subvolume is missing. No data will be restored; snapshots, backups, and snapshot metadata are retained.", workspace);
         eprint!("Proceed? [y/N] ");
@@ -2622,7 +2652,7 @@ async fn handle_recover(workspace: Option<String>, all: bool, force: bool) -> Re
         }
     } else {
         // Single workspace mode
-        let ws_arg = resolve_workspace_arg(workspace.as_deref().unwrap());
+        let ws_arg = resolve_workspace_arg(workspace.as_deref().unwrap())?;
 
         let preview = preview_recovery(ws_arg).await?;
 
@@ -3167,22 +3197,68 @@ mod tests {
 
     #[test]
     fn resolve_workspace_arg_passes_through_non_empty() {
-        assert_eq!(resolve_workspace_arg("ws-abc123"), "ws-abc123");
-        assert_eq!(resolve_workspace_arg("/abs/path"), "/abs/path");
+        assert_eq!(resolve_workspace_arg("ws-abc123").unwrap(), "ws-abc123");
+        assert_eq!(resolve_workspace_arg("/abs/path").unwrap(), "/abs/path");
     }
 
     #[test]
     fn resolve_workspace_arg_resolves_bare_relative_path() {
         let cwd = std::env::current_dir().unwrap();
         assert_eq!(
-            resolve_workspace_arg("relws"),
+            resolve_workspace_arg("relws").unwrap(),
             cwd.join("relws").to_string_lossy()
         );
         assert_eq!(
-            resolve_workspace_arg("./relws"),
+            resolve_workspace_arg("./relws").unwrap(),
             cwd.join("./relws").to_string_lossy()
         );
-        assert_eq!(resolve_workspace_arg("ws-abc123"), "ws-abc123");
+        assert_eq!(resolve_workspace_arg("ws-abc123").unwrap(), "ws-abc123");
+    }
+
+    /// A working directory that is not valid UTF-8 cannot become a daemon
+    /// selector. A lossy conversion would replace each unreadable byte with
+    /// U+FFFD and name a different, valid directory, so the relative selector
+    /// is refused before any request is sent.
+    #[test]
+    fn resolve_workspace_arg_rejects_unrepresentable_directory() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let cwd = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/b\xffd"));
+        let error = resolve_workspace_arg_from(Some(&cwd), "relws").unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+        assert!(!error.to_string().contains('\u{fffd}'), "{error:#}");
+        let dotted = resolve_workspace_arg_from(Some(&cwd), "./relws")
+            .unwrap_err()
+            .to_string();
+        assert!(dotted.contains("not valid UTF-8"), "{dotted}");
+        // Selectors that never touch the working directory still resolve.
+        assert_eq!(
+            resolve_workspace_arg_from(Some(&cwd), "ws-abc123").unwrap(),
+            "ws-abc123"
+        );
+        assert_eq!(
+            resolve_workspace_arg_from(Some(&cwd), "/abs/path").unwrap(),
+            "/abs/path"
+        );
+    }
+
+    #[test]
+    fn resolve_workspace_arg_rejects_relative_selector_without_cwd() {
+        let error = resolve_workspace_arg_from(None, "relws").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the current directory is unavailable"),
+            "{error:#}"
+        );
+        assert_eq!(
+            resolve_workspace_arg_from(None, "/abs/path").unwrap(),
+            "/abs/path"
+        );
+        assert_eq!(
+            resolve_workspace_arg_from(None, "ws-abc123").unwrap(),
+            "ws-abc123"
+        );
     }
 
     #[test]
