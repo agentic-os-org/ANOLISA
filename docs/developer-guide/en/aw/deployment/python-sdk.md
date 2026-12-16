@@ -72,6 +72,11 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+If the Service rejects an SDK callback with `event_size_limit` or
+`native_input_limit`, the Python SDK raises `AwError` with `code` set to
+`input_limit`. For `tool.before`, the instrumented tool does not run.
+Reduce the input size before you try again.
+
 For resident Claude Agent SDK workers (`anolisa-aw-sdk-claude`,
 `ResidentClaude.from_config`, `--profile claude-resident-hooks`, and
 `aw connect --sdk-pid`), see the [Claude SDK guide](../agents/claude-sdk.md).
