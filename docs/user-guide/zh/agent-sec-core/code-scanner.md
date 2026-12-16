@@ -34,7 +34,8 @@ agent-sec-cli --socket /run/agent-sec-core/daemon.sock \
 ```
 
 V2 默认引擎使用内嵌 regex 规则。`--mode llm` 会将扫描发送到 daemon 的本地
-Ollama 兼容模型服务。V2 尚未支持 `--trace-context` 或写入 code-scan telemetry；依赖
+Ollama 兼容模型服务。`--mode` 只接受 `regex` 或 `llm`；其它值会在联系 daemon 前
+由 CLI 本地以用法错误拒绝。V2 尚未支持 `--trace-context` 或写入 code-scan telemetry；依赖
 这些能力的 Agent hook 会在完成迁移前保持延期状态。
 
 ### 输入来源通道

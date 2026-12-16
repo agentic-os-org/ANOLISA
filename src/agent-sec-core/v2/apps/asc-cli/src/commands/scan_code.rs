@@ -8,6 +8,11 @@ use clap::Args;
 
 use crate::InputError;
 
+/// Every engine mode the daemon serves; the CLI rejects anything else locally,
+/// so an unknown or empty `--mode` is a usage error rather than a silent run
+/// of the regex engine.
+const SUPPORTED_MODES: [&str; 2] = ["regex", "llm"];
+
 /// Scans one Bash or Python snippet through `asc-daemon`.
 ///
 /// `--code` is the V1 argv channel and inherits the platform's single-argument
@@ -43,6 +48,9 @@ impl ScanCodeCommand {
 
     /// Builds the request sent to the code-scan Action handler.
     pub(crate) fn request(&self) -> Result<DaemonRequest, InputError> {
+        if !SUPPORTED_MODES.contains(&self.mode.as_str()) {
+            return Err(InputError::InvalidCodeMode(self.mode.clone()));
+        }
         let code = self.source()?;
         if code.trim().is_empty() {
             return Err(InputError::EmptyCode);
