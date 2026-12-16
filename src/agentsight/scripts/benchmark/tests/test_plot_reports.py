@@ -6,6 +6,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pytest
 
@@ -76,6 +77,28 @@ def test_rss_trend_passes_through_post_warmup_centroid(budget: int) -> None:
 
     # Both post-warmup fits pass through (2, 20) with slope 10 MiB/s.
     assert trend([50, 0, 40, 20]) == trend([50, 10, 20, 30])
+
+
+def test_rss_trend_is_clipped_to_the_plot_area() -> None:
+    from plot_metrics import PlotSeries, build_chart
+
+    plot = PlotSeries("RSS", "MiB", "blue", "--series-1", [0, 0, 30])
+    svg, _ = build_chart("rss", "RSS", [0, 1, 2], [plot], None, True, 3)
+    chart = ElementTree.fromstring(svg)
+    trend = chart.find("line[@class='trend']")
+    hit_area = chart.find("rect[@class='hit']")
+    assert trend is not None and hit_area is not None
+    assert float(trend.attrib["y1"]) > float(hit_area.attrib["y"]) + float(
+        hit_area.attrib["height"]
+    )
+
+    # Clipping keeps the actual fit coordinates and uses the plot rectangle.
+    assert trend.attrib["clip-path"] == "url(#rss-trend-clip)"
+    clip = chart.find("defs/clipPath[@id='rss-trend-clip']/rect")
+    assert clip is not None
+    assert clip.attrib == {
+        key: hit_area.attrib[key] for key in ("x", "y", "width", "height")
+    }
 
 
 def test_align_series_handles_unequal_and_irregular_timelines() -> None:
