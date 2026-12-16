@@ -488,6 +488,25 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
                     }
                 },
             ),
+            (
+                "unrelated_outer_anchor_without_merge_key_in_plugins",
+                "defaults: &d {option: 1}\n"
+                "plugins:\n"
+                "  enabled: [ws-ckpt, keep]\n"
+                "  ws-ckpt: {workspace: /work}\n"
+                "  keep: *d\n",
+                {
+                    "defaults": {"option": 1},
+                    "plugins": {"enabled": ["keep"], "keep": {"option": 1}},
+                },
+            ),
+            (
+                "quoted_bang_item_in_flow_enabled_list",
+                "plugins:\n"
+                '  enabled: [ws-ckpt, "!quoted"]\n'
+                "  ws-ckpt: {}\n",
+                {"plugins": {"enabled": ["!quoted"]}},
+            ),
         ]
         for label, extra_env in [("with_pyyaml", None), ("without_pyyaml", no_yaml_env)]:
             for name, content, expected in cases:
@@ -703,6 +722,54 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
                 "plugins:\n"
                 "  ws-ckpt: fake\n",
                 False,
+            ),
+            (
+                "merge_key_under_plugins_reintroduces_ws_ckpt",
+                "defaults: &d {ws-ckpt: {workspace: /backup}}\n"
+                "plugins:\n"
+                "  <<: *d\n"
+                "  enabled: [ws-ckpt]\n"
+                "  ws-ckpt: {workspace: /work}\n",
+                True,
+            ),
+            (
+                "merge_key_sequence_under_plugins",
+                "defaults: &d {ws-ckpt: {workspace: /backup}}\n"
+                "plugins:\n"
+                "  <<: [*d]\n"
+                "  enabled: [ws-ckpt]\n",
+                True,
+            ),
+            (
+                "quoted_double_merge_key_under_plugins",
+                "defaults: &d {ws-ckpt: {workspace: /backup}}\n"
+                "plugins:\n"
+                '  "<<": *d\n'
+                "  enabled: [ws-ckpt]\n"
+                "  ws-ckpt: {workspace: /work}\n",
+                True,
+            ),
+            (
+                "quoted_single_merge_key_under_plugins",
+                "defaults: &d {ws-ckpt: {workspace: /backup}}\n"
+                "plugins:\n"
+                "  '<<': *d\n"
+                "  enabled: [ws-ckpt]\n"
+                "  ws-ckpt: {workspace: /work}\n",
+                True,
+            ),
+            (
+                "flow_plugins_mapping_with_merge_key",
+                "defaults: &d {ws-ckpt: {workspace: /backup}}\n"
+                "plugins: {<<: *d, keep: {option: 1}}\n",
+                True,
+            ),
+            (
+                "flow_enabled_list_with_tag_uri",
+                "plugins:\n"
+                "  enabled: [ws-ckpt, !<tag:yaml.org,2002:str> keep]\n"
+                "  ws-ckpt: {}\n",
+                True,
             ),
         ]
 
