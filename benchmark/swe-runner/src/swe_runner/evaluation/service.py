@@ -21,6 +21,7 @@ import inspect
 import json
 import logging
 import os
+import stat
 import tarfile
 import tempfile
 from collections.abc import Iterator
@@ -125,17 +126,35 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
     return normalized
 
 
+def _verified_snapshot_exists(snapshot: Path, digest: str) -> bool:
+    """Keep a conflicting snapshot for inspection instead of grading or replacing it."""
+    message = f"Cannot verify prediction snapshot {snapshot}. Use a fresh --output directory."
+    try:
+        if not stat.S_ISREG(snapshot.lstat().st_mode):
+            raise PredictionInputError(message)
+        # An edited snapshot can still contain a valid patch for the same ID.
+        with snapshot.open("rb") as saved:
+            if hashlib.file_digest(saved, "sha256").hexdigest() != digest:
+                raise PredictionInputError(message)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise PredictionInputError(f"{message} {exc}") from exc
+    return True
+
+
 def _save_normalized_predictions(output_dir: Path, predictions: dict[str, dict]) -> Path:
     """Keep the harness input stable while other runs publish their predictions."""
     payload = json.dumps(predictions, indent=2).encode("utf-8")
     snapshots = output_dir / "prediction-inputs"
     snapshots.mkdir(parents=True, exist_ok=True)
-    snapshot = snapshots / f"{hashlib.sha256(payload).hexdigest()}.json"
+    digest = hashlib.sha256(payload).hexdigest()
+    snapshot = snapshots / f"{digest}.json"
     # Stage on the same filesystem. Readers of either name must only see a
     # complete JSON document. The public latest copy can be edited independently.
     with tempfile.TemporaryDirectory(dir=snapshots) as staging:
         pending = Path(staging) / "predictions.json"
-        if not snapshot.exists():
+        if not _verified_snapshot_exists(snapshot, digest):
             pending.write_bytes(payload)
             pending.replace(snapshot)
         pending.write_bytes(payload)
