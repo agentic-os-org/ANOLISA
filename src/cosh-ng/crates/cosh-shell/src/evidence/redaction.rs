@@ -322,8 +322,10 @@ fn sensitive_assignment_pattern() -> &'static Regex {
                 # shapes (SECRET_KEY_BASE, API_KEY_V2) extend the keyword, so
                 # lowercase compound keys (token_type) keep their precision.
                 (?:[_-](?-i:[A-Z0-9]+))*
+                # `\+?` covers the append operator (KEY+=value), which carries
+                # the same secret payload as a plain assignment.
                 ["']?
-                \s*(?:=|:)\s*
+                \s*(?:\+?=|:)\s*
             )
             (?:
                 "(?:\\(?:\r?\n|[^\r\n])|[^"\\])*(?:"|$)|

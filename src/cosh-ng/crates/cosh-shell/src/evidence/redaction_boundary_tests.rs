@@ -39,6 +39,30 @@ fn redacts_suffixed_secret_key_assignments() {
 }
 
 #[test]
+fn redacts_append_assignments_like_plain_assignments() {
+    let input = concat!(
+        "MY_SECRET_KEY+=append-secret-value ",
+        "TOKEN+=appended-token /usr/bin/true ",
+        "token_type+=ordinary_value next=ok"
+    );
+
+    let (redacted, changed) = redact_sensitive_text(input);
+
+    assert!(changed);
+    for secret in ["append-secret-value", "appended-token"] {
+        assert!(!redacted.contains(secret), "{redacted}");
+    }
+    for expected in [
+        "MY_SECRET_KEY+=<redacted>",
+        "TOKEN+=<redacted>",
+        "token_type+=ordinary_value",
+        "next=ok",
+    ] {
+        assert!(redacted.contains(expected), "{redacted}");
+    }
+}
+
+#[test]
 fn redacts_sensitive_patterns_adjacent_to_cjk_text() {
     for secret in [
         "ghp_abcdefghijklmnopqrstuvwxyz123456",
