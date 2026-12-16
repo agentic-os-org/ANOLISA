@@ -892,7 +892,8 @@ cp src/skillfs/crates/skillfs-core/assets/ubuntu-alinux.yaml \
   只有 substitution 自身的 mode 命中当前输入时才优先，否则命中的 protection 仍会
   保留整个 span。
 - 多对一的正向映射必须显式解决反向歧义：将一条标为 `bidirectional`（规范反向），
-  其余标为 `ubuntu_to_alinux_only`。在反向目标上冲突的 `bidirectional` 会被拒绝。
+  其余标为 `ubuntu_to_alinux_only`。无论 `target_os` 取何值，SkillFS 都会在启动时
+  检查两个方向的有效映射。每个方向上，同一源模式只能有一条有效映射。
 
 启用后，缺失或不可读的外部 `rules_path`、留空的 `rules_path`、YAML 格式错误、缺失或
 非法的 `direction`/`auto_apply` 值、非法的 `match` 值、重复或冲突的模式，或
