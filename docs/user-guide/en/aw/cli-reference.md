@@ -236,7 +236,10 @@ Requires `--config FILE --state-dir ABS_DIR`. Runs the local AW service in the f
 
 ### `aw service status` and `aw service stop`
 
-Pass exactly one of `--config FILE` or `--socket ABS_PATH`. Neither command starts a service; both return JSON. Exit all sharing Agents before calling `aw service stop`. See [Routine operations](operations.md).
+Use `--config FILE` to locate the service. For a short policy, add `--binding FILE` to select a deployment binding. With `--binding` alone, AW reads `aw.yaml` in the current directory. AW rejects a binding with a full configuration or when the selected service differs from the recorded connection.
+To use a socket directly, pass `--socket ABS_PATH` without `--config` or `--binding`.
+
+Both commands return JSON without starting a service. Exit all sharing Agents before calling `aw service stop`. See [Routine operations](operations.md).
 
 ### `aw update`
 

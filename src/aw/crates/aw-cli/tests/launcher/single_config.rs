@@ -450,6 +450,75 @@ fn mutable_config_connection_rejects_stale_identity_and_unsafe_receipts() {
 }
 
 #[test]
+fn service_commands_resolve_an_explicit_short_policy_binding() {
+    let fixture = Fixture::new();
+    let deployment = json!({
+        "apiVersion": "aw-deployment/v1alpha1",
+        "configuration": fixture.document(),
+        "capabilities": {},
+    });
+    fs::create_dir(fixture.root.join("bindings")).unwrap();
+    let binding = fixture.root.join("bindings/custom.json");
+    fs::write(&binding, serde_json::to_vec(&deployment).unwrap()).unwrap();
+    for policy in ["policy.yaml", "aw.yaml"] {
+        fs::write(
+            fixture.root.join(policy),
+            "apiVersion: aw/v1alpha2\nproviders: {}\n",
+        )
+        .unwrap();
+        for action in ["status", "stop"] {
+            let mut command = fixture.command();
+            command.args(["service", action, "--binding"]).arg(&binding);
+            if policy != "aw.yaml" {
+                command.args(["--config", policy]);
+            }
+            let output = fixture.run(command);
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(1), "{error}");
+            assert!(error.contains("service_unavailable"), "{error}");
+            assert!(!fixture.root.join("state").exists());
+        }
+    }
+}
+
+#[test]
+fn service_binding_must_match_the_policy_and_recorded_service() {
+    let fixture = Fixture::new();
+    let mut other = fixture.document();
+    other["spec"]["daemon"]["state_dir"] = json!(fixture.root.join("other"));
+    let deployment = json!({
+        "apiVersion": "aw-deployment/v1alpha1",
+        "configuration": other,
+        "capabilities": {},
+    });
+    fs::write(fixture.root.join("other.json"), deployment.to_string()).unwrap();
+    let service = Service::start(&fixture, &fixture.document());
+    let reject = |config: &[&str], message: &str| {
+        for action in ["status", "stop"] {
+            let mut command = fixture.command();
+            command
+                .args(["service", action, "--binding", "other.json"])
+                .args(config);
+            let output = fixture.run(command);
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{error}");
+            assert!(error.contains(message), "{error}");
+        }
+    };
+    fs::copy(fixture.root.join("aw.json"), fixture.root.join("aw.yaml")).unwrap();
+    reject(&[], "--binding requires an aw/v1alpha2");
+    let (_native, pid) = native(&fixture);
+    success(install(&fixture, pid, false));
+    let config = ["--config", "aw.json"];
+    reject(&config, "--binding requires an aw/v1alpha2");
+    fixture.save(&json!({"apiVersion":"aw/v1alpha2","providers":{}}));
+    reject(&config, "does not match the recorded AW service");
+    assert_eq!(service.status()["bindings"], 1);
+    fixture.save(&fixture.document());
+    success(install(&fixture, pid, true));
+}
+
+#[test]
 fn offline_service_commands_report_stable_diagnostics_without_starting_a_service() {
     use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
