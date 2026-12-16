@@ -29,16 +29,20 @@ fail closed；没有 device/inode fallback。
 该 token 标识 writable-subvolume generation，不标识 subvolume 内每一次普通内容写入。
 
 登记路径可由 workspace owner 替换，因此它只是 daemon 保存的 user-facing representation。
-V2 在 identity 与 create 前执行 point-in-time symlink mapping check。空 workspace 判断与实际
-snapshot 一律使用内部 `data_root/ws_id`，不会通过可替换的登记路径读取另一个对象。
-generation check 与 backend create 在同一组 daemon lock 下作用于内部 live subvolume。
+V2 在 identity 与 create 前执行 point-in-time symlink mapping check。daemon 持有同一组锁，
+在内部 `data_root/ws_id` 指向的当前可写子卷上检查代次并创建快照。
 
 ## Guarded create 与 evidence
 
 Guarded create 在 backend 前完成格式、登记、generation、ID 冲突、peer credential、
 quiescence 与 metadata 检查。成功创建 snapshot 后，daemon 把 snapshot metadata 和 evidence
 克隆到下一版 `SnapshotIndex`，对文件内容、rename 和父目录分别执行严格持久化，再发布到
-内存。空 workspace 的 `Skipped` evidence 采用相同的 save-before-publish 顺序。
+内存。
+
+即使工作区为空，Guarded 创建请求也会生成快照。这样，托管任务写入第一批文件后，
+仍可回滚到最初的空目录。普通 `checkpoint` 会跳过空工作区。旧版 daemon 处理 Guarded
+请求时也可能返回 `Skipped`。需要恢复点的调用方必须确认 `evidence.outcome` 中包含
+`Created`。收到 `Skipped` 凭据表示本次操作没有创建快照。
 
 evidence 中的 `caller_uid` 来自 listener 读取的 `SO_PEERCRED`。它用于 receipt 归属，不是
 daemon UID allowlist；socket 保持既有 `0o666` authority model。

@@ -27,8 +27,9 @@
 | `ws-ckpt reload` | 重载 daemon 配置 |
 | `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | 启动 daemon 进程 |
 
-空工作区执行 `checkpoint` 会提示 `Empty workspace, no snapshot created.` 并跳过创建，
-但退出码仍为 0。退出码为 0 不代表一定生成了快照；继续回滚前应通过 `list` 确认目标 ID。
+不带 `--guarded` 时，`checkpoint` 遇到空工作区会跳过创建，提示
+`Empty workspace, no snapshot created.`，退出码仍为 0。
+回滚前请用 `list` 确认目标 ID，不能仅凭退出码判断快照是否已创建。
 
 在工作区根目录运行 `ws-ckpt diff -w . -f snap-001`，可以比较该快照与当前文件。
 在工作区的直接子目录中，使用 `-w ..` 可指定同一个工作区。两种写法都以 CLI 进程的
@@ -85,6 +86,10 @@ ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cl
 创建和 `--result` 回查时，向 `-w` 传入返回的工作区 ID，两次都从标准输入读取
 [同一份 JSON 请求](../../../../src/ws-ckpt/docs/design/guarded-checkpoint-v2_zh.md#guarded-checkpoint-cli-json-契约)。
 创建时子卷代次已变化，daemon 会拒绝请求。创建响应丢失时，先用 `--result` 回查凭据。
+
+使用 `--guarded` 时，任务可以为空工作区创建快照，以便日后回滚到空目录。
+请查看 `evidence.outcome.Created.snapshot_id` 确认快照 ID。旧版 daemon 即使返回
+`status` 为 `succeeded`，`evidence.outcome` 中也可能包含 `Skipped`，表示本次操作没有创建快照。
 
 每个工作区最多保留 1000 条 Guarded 快照凭据。全部名额被有效快照占用时，创建会返回
 `EvidenceCapacityReached`。清理前请先核对需要保留的快照。例如，

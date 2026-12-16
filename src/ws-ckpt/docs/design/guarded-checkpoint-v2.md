@@ -39,10 +39,9 @@ every ordinary content write inside that subvolume.
 
 The registered path is replaceable by the workspace owner, so it is only the
 daemon's saved user-facing representation. V2 performs a point-in-time symlink
-mapping check before identity resolution and creation. Empty-workspace checks
-and snapshot creation always use the internal `data_root/ws_id`, never the
-replaceable registered path. The generation check and backend creation operate
-on that internal live subvolume while holding the same daemon locks.
+mapping check before identity resolution and creation. The daemon holds the
+same locks while checking the generation and creating the snapshot. Both
+operations use the internal live subvolume at `data_root/ws_id`.
 
 ## Guarded creation and evidence
 
@@ -50,8 +49,14 @@ Before the backend runs, guarded creation validates syntax, registration,
 generation, ID conflicts, peer credentials, quiescence, and metadata. After a
 successful snapshot, the daemon clones the snapshot metadata and evidence into
 the next `SnapshotIndex`, strictly persists file contents, rename, and parent
-directory, and only then publishes the state in memory. An empty workspace's
-`Skipped` evidence follows the same save-before-publish order.
+directory, and only then publishes the state in memory.
+
+Guarded creation takes a snapshot even when the workspace is empty. A managed
+task can then roll back to the empty directory after writing its first files.
+Ordinary `checkpoint` skips an empty workspace. Older daemons may also return
+`Skipped` for a guarded request. Callers that require a recovery point must
+check for `Created` in `evidence.outcome`. A `Skipped` receipt records that
+the operation created no snapshot.
 
 Evidence records the `caller_uid` obtained from the listener's `SO_PEERCRED`.
 This is receipt attribution, not a daemon UID allowlist; the socket retains its
