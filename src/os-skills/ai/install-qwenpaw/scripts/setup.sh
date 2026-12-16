@@ -47,12 +47,16 @@ echo ""
 
 # ── 步骤 1: 检查并安装 uv ─────────────────────────────────
 echo "[1/6] 检查 uv..."
+uv_command=uv
 if command -v uv &>/dev/null; then
   echo "  uv 已安装: $(uv --version 2>/dev/null)"
 else
   echo "  uv 未安装，正在安装..."
   if pip install uv -i https://mirrors.aliyun.com/pypi/simple/ -q 2>/dev/null; then
-    echo "  uv 安装完成 (pip): $(uv --version 2>/dev/null)"
+    if ! command -v uv &>/dev/null && [ -x "$HOME/.local/bin/uv" ]; then
+      uv_command="$HOME/.local/bin/uv"
+    fi
+    echo "  uv 安装完成 (pip): $("$uv_command" --version 2>/dev/null)"
   else
     echo "  pip 安装失败，尝试官方脚本..."
     curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -66,7 +70,7 @@ echo "[2/6] 安装 QwenPaw..."
 if command -v qwenpaw &>/dev/null; then
   echo "  qwenpaw 已安装: $(qwenpaw --version 2>/dev/null || echo '未知版本')"
 else
-  if uv pip install qwenpaw --index-url https://mirrors.aliyun.com/pypi/simple/ 2>/dev/null; then
+  if "$uv_command" pip install qwenpaw --index-url https://mirrors.aliyun.com/pypi/simple/ 2>/dev/null; then
     echo "  安装完成 (阿里云镜像)"
   else
     echo "  阿里云镜像安装失败，尝试官方脚本..."
