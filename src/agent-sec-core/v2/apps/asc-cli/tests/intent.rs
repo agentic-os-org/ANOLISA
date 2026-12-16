@@ -1047,7 +1047,7 @@ impl ModelProvider for Blocking {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn uds_timeout_does_not_release_actual_execution_capacity() {
+async fn same_uid_can_propose_while_a_timed_out_call_is_still_running() {
     let directory = common::Directory::new();
     let socket = directory.0.join("daemon.sock");
     let (started, entered) = std::sync::mpsc::channel();
@@ -1061,50 +1061,21 @@ async fn uds_timeout_does_not_release_actual_execution_capacity() {
         Some(Duration::from_millis(200)),
     )
     .await;
-    fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o755)).unwrap();
-    common::executable(&directory.0);
-    let uid = rustix::process::geteuid().as_raw();
-    let owners = if uid == 0 {
-        vec![0, 65531, 65532, 65533]
-    } else {
-        vec![uid]
+    // The provider stays blocked after the first client's deadline.
+    let request = || {
+        cli(&socket, &directory.0, "Read report.csv")
+            .output()
+            .unwrap()
     };
-    for owner in &owners {
-        let first = cli(&socket, &directory.0, "Read report.csv")
-            .uid(*owner)
-            .gid(*owner)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
-        let output = first.wait_with_output().unwrap();
+    let first = request();
+    let second = request();
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+    for output in [first, second] {
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains("deadline_exceeded"));
-    }
-    let rejected = if uid == 0 { vec![0, 65534] } else { vec![uid] };
-    for owner in rejected {
-        let output = cli(&socket, &directory.0, "Read report.csv")
-            .uid(owner)
-            .gid(owner)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("resource_exhausted"));
-    }
-    *release.0.lock().unwrap() = true;
-    release.1.notify_all();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let output = cli(&socket, &directory.0, "Read report.csv")
-            .output()
-            .unwrap();
-        if String::from_utf8_lossy(&output.stderr).contains("unavailable") {
-            break;
-        }
-        assert!(Instant::now() < deadline);
+        entered.recv_timeout(Duration::from_secs(1)).unwrap();
     }
     server.stop().await;
 }

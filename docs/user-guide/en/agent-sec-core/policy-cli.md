@@ -213,6 +213,10 @@ historical name, `DASHSCOPE_API_KEY` must then contain that service's API key.
 The service must accept the JSON chat-completions request parameters and return a
 complete policy/unresolved response within the output and deadline limits.
 
+Sessions under the same UID can generate policies, check intent drift and
+request Guardian reviews for distinct decisions concurrently. Daemon connection
+limits and request deadlines still apply.
+
 `ASC_INTENT_THINKING` accepts `disabled` (default, sends the DashScope extension
 `enable_thinking: false`) or `provider` (omits that extension). Use `provider` for
 services that do not support the extension. For example, to select another model

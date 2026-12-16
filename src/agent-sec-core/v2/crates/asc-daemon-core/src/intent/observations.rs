@@ -246,7 +246,6 @@ impl Job {
             return failed(IntentServiceError::DeadlineExceeded);
         }
 
-        // A lossy observation never takes the per-peer permit needed by synchronous checks.
         let result = match &self.work {
             Work::Single(state) => state
                 .prepare()
@@ -334,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_background_work_preserves_the_foreground_permit_and_owner_isolation() {
+    fn bounded_background_work_preserves_foreground_access_and_owner_isolation() {
         let (entered, running) = channel();
         let (release, resumed) = channel();
         let service = IntentService::new(

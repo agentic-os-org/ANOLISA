@@ -161,6 +161,9 @@ Cedar 检查。默认 API base 为 `https://dashscope.aliyuncs.com/compatible-mo
 `DASHSCOPE_API_KEY` 此时应配置为所选服务的 API key。服务须接受 JSON chat-completions
 请求参数，并在输出预算和期限内返回完整 policy/unresolved 响应。
 
+同一 UID 的多个会话可以并发生成任务和命令策略、检查意图漂移，以及由 Guardian 复核不同的审批请求。
+daemon 的连接数限制和请求超时仍然生效。
+
 `ASC_INTENT_THINKING` 接受 `disabled`（默认，发送 DashScope 扩展
 `enable_thinking: false`）或 `provider`（省略该扩展）。服务不支持此扩展时应使用
 `provider`。例如，在 daemon 启动环境中选择其它模型：
