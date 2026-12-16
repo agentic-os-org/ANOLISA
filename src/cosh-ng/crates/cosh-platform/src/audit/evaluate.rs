@@ -61,13 +61,29 @@ fn rule_matches(action: &Action, m: &Match) -> bool {
 }
 
 fn arg_match_finds(action: &Action, am: &ArgMatch) -> bool {
-    action.args.iter().any(|(k, v)| {
+    let matches_pair = |k: &str, v: &str| {
         str_match_path_aware(&am.key, k)
             && am
                 .value
                 .as_ref()
                 .is_none_or(|vm| str_match_path_aware(vm, v))
-    })
+    };
+
+    if action.args.iter().any(|(k, v)| matches_pair(k, v)) {
+        return true;
+    }
+
+    // Raw shell strings and `shell_action_from_argv` duplicate the first
+    // positional argument (`target`) into `args` as `(target, "")`, whereas
+    // structured shell actions (for example `cosh-cli audit check --subsystem
+    // shell --operation cat --target /etc/passwd`) carry it only in `target`.
+    // Evaluate `target` with the same `(target, "")` semantics so
+    // position-independent `arg` rules cannot be bypassed via structured input.
+    subsystem_eq(&ActionSubsystem::Shell, &action.subsystem)
+        && action
+            .target
+            .as_deref()
+            .is_some_and(|target| matches_pair(target, ""))
 }
 
 fn subsystem_eq(a: &ActionSubsystem, b: &ActionSubsystem) -> bool {
@@ -691,5 +707,275 @@ mod tests {
         };
         let d = evaluate(&action, &balanced());
         assert_eq!(d.outcome, Outcome::Allow);
+    }
+
+    // ---- Structured shell target parity -------------------------------
+
+    fn structured_shell_action(
+        operation: &str,
+        target: Option<&str>,
+        args: &[(&str, &str)],
+    ) -> Action {
+        Action {
+            subsystem: ActionSubsystem::Shell,
+            operation: operation.to_string(),
+            target: target.map(str::to_string),
+            args: args
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            raw: None,
+        }
+    }
+
+    #[test]
+    fn structured_shell_target_triggers_sensitive_path_guards() {
+        let balanced = builtin::balanced();
+        let strict = builtin::strict();
+        let cases = [
+            ("cat", "/etc/passwd", "shell-sensitive-system-files"),
+            ("cat", "/etc/shadow", "shell-sensitive-system-files"),
+            ("head", "/etc/sudoers", "shell-sensitive-system-files"),
+            ("cat", "/etc/sudoers.d/admin", "shell-sensitive-sudoersd"),
+            ("cat", "/proc/self/environ", "shell-sensitive-proc-self"),
+            ("cat", "~/.ssh/id_rsa", "shell-sensitive-ssh-tilde"),
+            (
+                "cat",
+                "~/.bash_history",
+                "shell-sensitive-shell-history-tilde",
+            ),
+            (
+                "cat",
+                "~/.aws/credentials",
+                "shell-sensitive-aws-credentials",
+            ),
+            ("cat", "//etc/./passwd", "shell-sensitive-system-files"),
+            ("cat", "/etc/../etc/shadow", "shell-sensitive-system-files"),
+        ];
+
+        for (operation, target, expected_rule) in cases {
+            let structured = structured_shell_action(operation, Some(target), &[]);
+            let parsed = parse_action_string(&format!("{operation} {target}")).unwrap();
+
+            let d_bal = evaluate(&structured, &balanced);
+            let d_bal_raw = evaluate(&parsed, &balanced);
+            assert_eq!(
+                d_bal.outcome,
+                Outcome::RequireApproval,
+                "structured `{operation} {target}` under balanced: got {:?} (matched={:?})",
+                d_bal.outcome,
+                d_bal.matched_rule
+            );
+            assert_eq!(d_bal.matched_rule.as_deref(), Some(expected_rule));
+            assert_eq!(d_bal.outcome, d_bal_raw.outcome);
+            assert_eq!(d_bal.matched_rule, d_bal_raw.matched_rule);
+
+            let d_strict = evaluate(&structured, &strict);
+            let d_strict_raw = evaluate(&parsed, &strict);
+            assert_eq!(
+                d_strict.outcome,
+                Outcome::Deny,
+                "structured `{operation} {target}` under strict: got {:?} (matched={:?})",
+                d_strict.outcome,
+                d_strict.matched_rule
+            );
+            assert_eq!(d_strict.matched_rule.as_deref(), Some(expected_rule));
+            assert_eq!(d_strict.outcome, d_strict_raw.outcome);
+            assert_eq!(d_strict.matched_rule, d_strict_raw.matched_rule);
+        }
+    }
+
+    #[test]
+    fn structured_shell_target_allows_non_sensitive_readonly() {
+        let balanced = builtin::balanced();
+        let strict = builtin::strict();
+        for (operation, target) in [
+            ("cat", "/etc/hosts"),
+            ("cat", "/tmp/test.txt"),
+            ("head", "README.md"),
+        ] {
+            let action = structured_shell_action(operation, Some(target), &[]);
+            for policy in [&balanced, &strict] {
+                let d = evaluate(&action, policy);
+                assert_eq!(
+                    d.outcome,
+                    Outcome::Allow,
+                    "structured `{operation} {target}` under {:?}: got {:?} (matched={:?})",
+                    policy.source,
+                    d.outcome,
+                    d.matched_rule
+                );
+                assert_eq!(
+                    d.matched_rule.as_deref(),
+                    Some("shell-allow-readonly-singletons")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn structured_shell_target_matches_destructive_and_flag_arg_rules() {
+        let balanced = builtin::balanced();
+        for (operation, target, expected_rule) in [
+            ("find", "-delete", "shell-deny-find-destructive"),
+            ("sed", "-i", "shell-deny-sed-inplace-short"),
+            ("sed", "--in-place=.bak", "shell-deny-sed-inplace-glob-long"),
+            (
+                "git",
+                "--exec-path=/tmp/evil",
+                "shell-deny-git-dangerous-flags-eq",
+            ),
+            ("git", "--git-dir", "shell-deny-git-dangerous-flags"),
+        ] {
+            let action = structured_shell_action(operation, Some(target), &[]);
+            let d = evaluate(&action, &balanced);
+            assert_eq!(
+                d.outcome,
+                Outcome::Deny,
+                "structured `{operation} {target}`: got {:?} (matched={:?})",
+                d.outcome,
+                d.matched_rule
+            );
+            assert_eq!(d.matched_rule.as_deref(), Some(expected_rule));
+        }
+    }
+
+    #[test]
+    fn structured_shell_target_combines_with_explicit_args_and_value_match() {
+        let balanced = builtin::balanced();
+
+        // Sensitive path in target with extra flag in args.
+        let target_sensitive = structured_shell_action("cat", Some("/etc/passwd"), &[("-n", "")]);
+        let d = evaluate(&target_sensitive, &balanced);
+        assert_eq!(d.outcome, Outcome::RequireApproval);
+        assert_eq!(
+            d.matched_rule.as_deref(),
+            Some("shell-sensitive-system-files")
+        );
+
+        // Non-sensitive target with sensitive path in args.
+        let arg_sensitive = structured_shell_action("cat", Some("-n"), &[("/etc/passwd", "")]);
+        let d = evaluate(&arg_sensitive, &balanced);
+        assert_eq!(d.outcome, Outcome::RequireApproval);
+        assert_eq!(
+            d.matched_rule.as_deref(),
+            Some("shell-sensitive-system-files")
+        );
+
+        // Non-sensitive target with non-sensitive args remains Allow.
+        let safe = structured_shell_action("cat", Some("/etc/hosts"), &[("-n", "")]);
+        let d = evaluate(&safe, &balanced);
+        assert_eq!(d.outcome, Outcome::Allow);
+        assert_eq!(
+            d.matched_rule.as_deref(),
+            Some("shell-allow-readonly-singletons")
+        );
+
+        // Case-insensitive free-string "SHELL" subsystem matches shell rules consistently.
+        let other_shell = Action {
+            subsystem: ActionSubsystem::Other("SHELL".to_string()),
+            operation: "cat".to_string(),
+            target: Some("/etc/passwd".to_string()),
+            args: vec![],
+            raw: None,
+        };
+        let d = evaluate(&other_shell, &balanced);
+        assert_eq!(d.outcome, Outcome::RequireApproval);
+        assert_eq!(
+            d.matched_rule.as_deref(),
+            Some("shell-sensitive-system-files")
+        );
+
+        // Custom policy: multi-arg rule spanning target + args, plus value constraint.
+        let custom_policy = crate::audit::policy::validate_toml_bytes(
+            br#"
+                version = "v1-test"
+                default = "Allow"
+
+                [[rules]]
+                name = "deny-upload-passwd"
+                outcome = "Deny"
+                [rules.matches]
+                subsystem = "shell"
+                operation = "mytool"
+                arg = [{ key = "--upload" }, { key = "/etc/passwd" }]
+
+                [[rules]]
+                name = "deny-passwd-strict-value"
+                outcome = "Deny"
+                [rules.matches]
+                subsystem = "shell"
+                operation = "cat"
+                arg = [{ key = "/etc/passwd", value = "strict" }]
+            "#,
+        )
+        .unwrap();
+        let custom = LoadedPolicy {
+            policy: custom_policy,
+            source: crate::audit::policy::PolicySource::Builtin(builtin::BuiltinPreset::Balanced),
+            policy_version: "test".to_string(),
+        };
+
+        let multi = structured_shell_action("mytool", Some("--upload"), &[("/etc/passwd", "")]);
+        let d = evaluate(&multi, &custom);
+        assert_eq!(d.outcome, Outcome::Deny);
+        assert_eq!(d.matched_rule.as_deref(), Some("deny-upload-passwd"));
+
+        // Target carries an empty value, so it must not satisfy `value = "strict"`.
+        let no_val = structured_shell_action("cat", Some("/etc/passwd"), &[]);
+        assert_eq!(evaluate(&no_val, &custom).outcome, Outcome::Allow);
+
+        // Explicit arg pair with `value = "strict"` still satisfies the rule.
+        let with_val =
+            structured_shell_action("cat", Some("/etc/passwd"), &[("/etc/passwd", "strict")]);
+        let d = evaluate(&with_val, &custom);
+        assert_eq!(d.outcome, Outcome::Deny);
+        assert_eq!(d.matched_rule.as_deref(), Some("deny-passwd-strict-value"));
+    }
+
+    #[test]
+    fn non_shell_target_is_not_matched_by_arg_rules() {
+        let custom_policy = crate::audit::policy::validate_toml_bytes(
+            br#"
+                version = "v1-test"
+                default = "Allow"
+
+                [[rules]]
+                name = "deny-pkg-force-arg"
+                outcome = "Deny"
+                [rules.matches]
+                subsystem = "pkg"
+                operation = "install"
+                arg = [{ key = "--force" }]
+            "#,
+        )
+        .unwrap();
+        let custom = LoadedPolicy {
+            policy: custom_policy,
+            source: crate::audit::policy::PolicySource::Builtin(builtin::BuiltinPreset::Balanced),
+            policy_version: "test".to_string(),
+        };
+
+        // For non-shell subsystems, `target` is distinct from `args` (matching
+        // `parse_action_string("pkg install --force")`).
+        let pkg_target_only = Action {
+            subsystem: ActionSubsystem::Pkg,
+            operation: "install".to_string(),
+            target: Some("--force".to_string()),
+            args: vec![],
+            raw: None,
+        };
+        assert_eq!(evaluate(&pkg_target_only, &custom).outcome, Outcome::Allow);
+
+        let pkg_with_arg = Action {
+            subsystem: ActionSubsystem::Pkg,
+            operation: "install".to_string(),
+            target: Some("nginx".to_string()),
+            args: vec![("--force".to_string(), String::new())],
+            raw: None,
+        };
+        let d = evaluate(&pkg_with_arg, &custom);
+        assert_eq!(d.outcome, Outcome::Deny);
+        assert_eq!(d.matched_rule.as_deref(), Some("deny-pkg-force-arg"));
     }
 }
