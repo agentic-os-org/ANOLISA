@@ -3,7 +3,9 @@
 mod defaults;
 
 use asc_capability_skill_sec::scanner::{ScannerConfig, ScannerRegistry};
-use asc_capability_skill_sec::{ManagedSkillDir, SkillSecConfig, SkillSecError, SkillSecService};
+use asc_capability_skill_sec::{
+    CentralPublisher, ManagedSkillDir, SkillSecConfig, SkillSecError, SkillSecService,
+};
 use asc_daemon::skillfs::SkillFsConfig;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -31,6 +33,44 @@ struct Settings {
     /// isolation requirement.
     #[serde(default)]
     ownership_isolation: bool,
+    #[serde(default)]
+    ledger: LedgerSettings,
+}
+
+/// Central publication is opt-in; embedded `.skill-meta` stays authoritative.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LedgerSettings {
+    #[serde(default)]
+    mode: LedgerMode,
+    #[serde(default)]
+    store_dir: Option<PathBuf>,
+}
+
+#[derive(Deserialize, Default, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum LedgerMode {
+    #[default]
+    Embedded,
+    Central,
+}
+
+impl LedgerSettings {
+    fn publisher(&self, state_dir: &Path) -> Result<Option<CentralPublisher>, StartupError> {
+        let store = match self.mode {
+            LedgerMode::Embedded => {
+                if self.store_dir.is_some() {
+                    return Err(StartupError::UnsafePath);
+                }
+                return Ok(None);
+            }
+            LedgerMode::Central => self.store_dir.clone().ok_or(StartupError::UnsafePath)?,
+        };
+        if store.starts_with(state_dir) || state_dir.starts_with(&store) {
+            return Err(StartupError::UnsafePath);
+        }
+        Ok(Some(CentralPublisher::new(store)?))
+    }
 }
 
 fn default_state() -> PathBuf {
@@ -63,6 +103,7 @@ pub(super) fn start(
                     scanners: Vec::new(),
                     parsers: BTreeMap::new(),
                     skillfs: None,
+                    ledger: LedgerSettings::default(),
                     ownership_isolation: false,
                 }
             }
@@ -76,29 +117,31 @@ pub(super) fn start(
     {
         return Err(StartupError::UnsafePath);
     }
+    let central = settings.ledger.publisher(&settings.state_dir)?;
     asc_capability_skill_sec::config::prepare_private_state(&settings.state_dir)?;
     let default_skill_dirs = if settings.enable_default_skill_dirs {
         defaults::directories(Path::new("/etc/passwd"))?
     } else {
         Vec::new()
     };
-    let service = Arc::new(
-        SkillSecService::new(
-            SkillSecConfig {
-                state_dir: settings.state_dir,
-                managed_skill_dirs: settings.managed_skill_dirs,
-                default_skill_dirs,
-                ownership_isolation: settings.ownership_isolation,
-            },
-            ScannerRegistry::new(settings.scanners, settings.parsers)?,
-        )?
-        .with_config_path(
-            config
-                .unwrap_or_else(|| Path::new("/etc/agent-sec/skillsec.json"))
-                .to_path_buf(),
-        )?,
-    );
-    Ok((service, settings.skillfs))
+    let mut service = SkillSecService::new(
+        SkillSecConfig {
+            state_dir: settings.state_dir,
+            managed_skill_dirs: settings.managed_skill_dirs,
+            default_skill_dirs,
+            ownership_isolation: settings.ownership_isolation,
+        },
+        ScannerRegistry::new(settings.scanners, settings.parsers)?,
+    )?
+    .with_config_path(
+        config
+            .unwrap_or_else(|| Path::new("/etc/agent-sec/skillsec.json"))
+            .to_path_buf(),
+    )?;
+    if let Some(central) = central {
+        service = service.with_central_store(central);
+    }
+    Ok((Arc::new(service), settings.skillfs))
 }
 
 fn read_settings(path: &Path) -> Result<Settings, StartupError> {
@@ -130,6 +173,66 @@ impl From<asc_action_types::SkillSecInputError> for StartupError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn settings(value: serde_json::Value) -> Settings {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn ledger_defaults_to_embedded_publication() {
+        let parsed = settings(json!({"stateDir":"/var/lib/agent-sec/skillsec"}));
+        assert!(matches!(parsed.ledger.mode, LedgerMode::Embedded));
+        assert!(
+            parsed
+                .ledger
+                .publisher(Path::new("/var/lib/agent-sec/skillsec"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn central_requires_an_explicit_store_outside_state() {
+        let central = settings(json!({"stateDir":"/var/lib/agent-sec/skillsec",
+            "ledger":{"mode":"central","storeDir":"/var/lib/agent-sec/skill-ledger/store"}}));
+        let publisher = central
+            .ledger
+            .publisher(Path::new("/var/lib/agent-sec/skillsec"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            publisher.root(),
+            Path::new("/var/lib/agent-sec/skill-ledger/store")
+        );
+
+        let missing =
+            settings(json!({"stateDir":"/var/lib/agent-sec/skillsec","ledger":{"mode":"central"}}));
+        assert!(
+            missing
+                .ledger
+                .publisher(Path::new("/var/lib/agent-sec/skillsec"))
+                .is_err()
+        );
+
+        let inside = settings(json!({"stateDir":"/var/lib/agent-sec/skillsec",
+            "ledger":{"mode":"central","storeDir":"/var/lib/agent-sec/skillsec/store"}}));
+        assert!(
+            inside
+                .ledger
+                .publisher(Path::new("/var/lib/agent-sec/skillsec"))
+                .is_err()
+        );
+
+        let ignored = settings(json!({"stateDir":"/var/lib/agent-sec/skillsec",
+            "ledger":{"storeDir":"/var/lib/agent-sec/skill-ledger/store"}}));
+        assert!(
+            ignored
+                .ledger
+                .publisher(Path::new("/var/lib/agent-sec/skillsec"))
+                .is_err()
+        );
+    }
 
     /// Frozen copy of the pre-isolation configuration schema. A released old binary parses this
     /// shape strictly, so this fixture proves the downgrade refusal instead of inferring it from

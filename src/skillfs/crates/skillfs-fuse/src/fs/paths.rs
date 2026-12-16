@@ -71,9 +71,14 @@ impl SkillFs {
                 self.active_resolver
                     .as_ref()
                     .and_then(|r| {
-                        [r.target_root(), r.source_root()]
-                            .into_iter()
-                            .find(|root| path.starts_with(root))
+                        [
+                            Some(r.target_root()),
+                            Some(r.source_root()),
+                            r.central_backing_root(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .find(|root| path.starts_with(root))
                     })
                     .map(Path::to_owned)
             })

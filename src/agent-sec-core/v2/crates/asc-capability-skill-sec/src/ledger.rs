@@ -1,5 +1,6 @@
 //! Authenticated version artifacts and snapshots; all mutations require the Service's Skill lock.
 
+pub(crate) mod central;
 pub(crate) mod content;
 pub(crate) mod storage;
 

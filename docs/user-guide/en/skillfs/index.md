@@ -1095,6 +1095,42 @@ Avoid `/tmp` and `/var/tmp` for daemon integration paths when the daemon runs
 with `PrivateTmp=true`; those paths are invisible to the daemon and rejected by
 startup validation.
 
+### Activation Central Mode
+
+When the agent-sec-core V2 daemon is configured with `[ledger] mode = "central"`
+and publishes to the central store location configured as `ledger.storeDir`,
+mount with central activation mode and select the same trusted store root:
+
+```bash
+skillfs mount /path/to/skills /mnt/skillfs \
+  --foreground \
+  --security \
+  --activation-mode central \
+  --central-store-root /var/lib/agent-sec/skill-ledger/store \
+  --activation-events-log /var/log/skillfs/activation-events.jsonl \
+  --activation-reload-mode poll
+```
+
+`--central-store-root` must be an absolute path matching the daemon's
+`ledger.storeDir`. When it is omitted, SkillFS falls back to
+`$XDG_DATA_HOME/agent-sec/skill-ledger/store` and then
+`~/.local/share/agent-sec/skill-ledger/store`; missing both is a startup error
+rather than silently hiding every Skill.
+
+SkillFS reads the schema-v2 activation contract from
+`skills/<id>/generations/<g>/activation.json` and resolves
+`snapshots/<versionId>` beneath the trusted store root with no-follow semantics.
+Before activation it also verifies the physical installation marker
+(`.skill-meta/installation.json` device/inode and `installationId`), the store
+trust anchor (`trust.json`), and the signed version evidence
+(`versions/<versionId>.json`: `manifestHash`, Ed25519 signature, canonical
+skill identity, and snapshot file hashes including `SKILL.md`). A schema-v1
+contract, identity or installation mismatch, missing or corrupt identity,
+invalid evidence, path escape, or symlink fails safe to hidden; removal or
+corruption of central identity state advances the reload freshness token so a
+cached activation is not retained. The control socket remains
+`--activation-mode file` only because it writes per-Skill files.
+
 ### Control Socket
 
 The trusted control socket is the preferred production path for activation
@@ -1349,7 +1385,8 @@ shares the same file for compatibility.
 | `--security-mode` | Require source and mountpoint to be the same path |
 | `--skill-layout <MODE>` | `auto` (default, detect Hermes from source-root markers), `flat`, or `hermes`; `hermes` is incompatible with `--decision-command` |
 | `--security` | Enable security integration |
-| `--activation-mode file` | Consume activation JSON/xattr state |
+| `--activation-mode file\|central` | Consume activation state: `file` reads JSON/xattr, `central` reads the central store v2 contract |
+| `--central-store-root <PATH>` | Explicit trusted central store root for `--activation-mode central`; must match the daemon `ledger.storeDir` |
 | `--activation-reload-mode poll` | Poll activation after notify triggers |
 | `--notify-socket <PATH>` | Send mutation events to an external daemon |
 | `--notify-auth-key-file <PATH>` | Mutually authenticate notify connections with an owner-only shared key file |

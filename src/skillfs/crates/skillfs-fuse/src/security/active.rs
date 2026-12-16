@@ -244,6 +244,7 @@ impl From<ActiveMappingError> for ActiveResolverError {
 pub struct ActiveSkillResolver {
     source_root: PathBuf,
     target_root: PathBuf,
+    central_backing_root: Option<PathBuf>,
     store: Option<SharedSkillStore>,
     entries: RwLock<HashMap<String, ActiveTarget>>,
     /// Test-only counter of [`Self::get`] calls, used to assert the
@@ -299,6 +300,7 @@ impl ActiveSkillResolver {
         Self {
             target_root: source_root.clone(),
             source_root,
+            central_backing_root: None,
             store: None,
             entries: RwLock::new(HashMap::new()),
             #[cfg(test)]
@@ -323,6 +325,17 @@ impl ActiveSkillResolver {
     /// Root used by activation targets, which defaults to the source root.
     pub fn target_root(&self) -> &Path {
         &self.target_root
+    }
+
+    /// Admit an explicitly validated central store root as a backing root for
+    /// descriptor-based no-follow reads. Never inferred from arbitrary paths.
+    pub fn with_central_backing_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.central_backing_root = Some(root.into());
+        self
+    }
+
+    pub fn central_backing_root(&self) -> Option<&Path> {
+        self.central_backing_root.as_deref()
     }
 
     /// Use the flat view's store to locate skills that live under a category.
