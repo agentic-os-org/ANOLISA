@@ -104,6 +104,12 @@ agent-sec-cli landlock --check --policy 'permit(principal, action == SecCore::Ac
 所需的可执行文件，包括适用的解释器。规则覆盖目标及其子进程。具备读取权限时，已获授权的
 解释器可以把脚本当作输入读取。
 
+授权目录树时，在同一条规则中同时匹配目录本身和它的子路径，例如
+`resource.path == "/usr" || resource.path like "/usr/*"`。
+`agent-sec-cli policy default` 输出的策略对 `/bin`、`/usr`、`/lib` 和 `/lib64`
+使用这种写法，不授予 `/tmp` 下的程序执行权限。默认策略还包含 Landlock 无法完整实施的
+读取限制，例如匹配私钥路径的规则。使用 `--best-effort` 时，请先检查诊断信息再运行程序。
+
 参数和工作目录谓词需要运行时授权。严格模式会拒绝无法映射的适用执行规则。
 `--best-effort` 继续由 Landlock 管控执行，并撤去无法映射的执行授权。如果无法映射的是
 执行限制，则撤去全部执行授权。没有适用执行规则的策略保留工作负载原有的执行权限。
