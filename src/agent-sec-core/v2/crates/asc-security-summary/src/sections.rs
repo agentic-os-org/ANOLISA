@@ -34,11 +34,14 @@ fn succeeded(event: &SecurityEvent) -> bool {
 /// The skill-ledger command: legacy events record it in `details.result`, V2
 /// audit projections only in `details.request`.
 fn skill_ledger_command(event: &SecurityEvent) -> Option<&str> {
-    [result_of(event).get("command"), request_of(event).get("command")]
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .find(|command| !command.is_empty())
+    [
+        result_of(event).get("command"),
+        request_of(event).get("command"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .find(|command| !command.is_empty())
 }
 
 fn render_counts(counts: &Counts) -> String {
