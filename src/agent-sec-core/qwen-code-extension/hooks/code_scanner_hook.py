@@ -40,7 +40,7 @@ except (TypeError, ValueError):
 
 
 def _json_output(payload: dict[str, Any]) -> str:
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(payload, separators=(",", ":"))
 
 
 def _noop() -> str:
@@ -56,7 +56,7 @@ def _compact_text(value: str, limit: int = _MAX_TEXT_CHARS) -> str:
 
 def _load_input() -> dict[str, Any] | None:
     try:
-        input_data = json.load(sys.stdin)
+        input_data = json.load(sys.stdin.buffer)
     except (json.JSONDecodeError, EOFError, ValueError):
         return None
     return input_data if isinstance(input_data, dict) else None
@@ -99,10 +99,10 @@ def _scan_code(input_data: dict[str, Any], command: str) -> dict[str, Any] | Non
             ),
             capture_output=True,
             check=False,
-            text=True,
+            encoding="utf-8",
             timeout=_TIMEOUT,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
     if proc.returncode != 0:
         return None

@@ -338,6 +338,10 @@ scanner findings; `block` is rejected or treated as an unknown mode by those
 prompt hooks. See [Agent Hook Environment Variables](#agent-hook-environment-variables)
 for the full cross-host matrix.
 
+Qwen Code's prompt and code scanner hooks read UTF-8 scanner output regardless of the
+host locale. If the scanner output is invalid UTF-8 or a command contains a NUL byte,
+the hook returns `{}` and lets the operation continue.
+
 See the [Prompt Scanner User Guide](prompt-scanner.md) for full CLI options, verdict semantics, and
 Security Event details.
 
