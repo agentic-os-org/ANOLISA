@@ -118,6 +118,10 @@ OpenClaw 和 Hermes 同步 `cronSchedules` 时，会管理使用插件生成的�
 
 ### Hermes 插件配置
 
+在同一个 Hermes 进程内，并发的 `ws-ckpt-config` 更新会依次执行。
+同时向 `cronSchedules` 添加两条不同的计划时，两条都会保留。
+会话启动时的同步也按相同顺序执行，避免重新安装已成功删除的任务。
+
 Hermes 同步计划时，从 Agent 的 `PATH` 查找 `ws-ckpt`，并将可执行文件的绝对路径
 写入 crontab。使用自定义安装前缀时，先将其 `bin` 目录加入该 `PATH`。
 如果找不到 CLI，同步失败并保留现有 crontab；删除计划不要求程序仍已安装。

@@ -22,6 +22,7 @@ from .checkpoint_manager import (
     cwd_inside_workspace,
     cwd_inside_workspace_reason,
     get_manager,
+    plugin_config_lock,
     resolve_workspace_path,
     workspace_registration_path,
 )
@@ -86,12 +87,12 @@ def _on_session_start(session_id: str = "", model: str = "", **_: Any) -> None:
     """Handle on_session_start — init the workspace then create a baseline checkpoint."""
     manager = get_manager()
 
-    # Sync cron schedules — independent of autoCheckpoint
-    ws = manager.config.workspace
-    has_workspace = _has_configured_workspace(ws)
-    if has_workspace and "\x00" not in ws:
+    # Read and sync together so a session cannot reinstall a removed job.
+    with plugin_config_lock:
+        ws = manager.config.workspace
+        has_workspace = _has_configured_workspace(ws)
         schedules = manager.config.cron_schedules
-        if schedules:
+        if has_workspace and "\x00" not in ws and schedules:
             try:
                 CrontabManager.clear_last_lock_error()
                 if CrontabManager.sync_with_retry(ws, schedules):
@@ -110,8 +111,9 @@ def _on_session_start(session_id: str = "", model: str = "", **_: Any) -> None:
                         print("[ws-ckpt] Cron sync failed after 3 attempts", flush=True)
             except Exception as e:
                 print(f"[ws-ckpt] Cron sync error: {e}", flush=True)
+        auto_checkpoint = manager.config.auto_checkpoint
 
-    if not manager.config.auto_checkpoint:
+    if not auto_checkpoint:
         return
 
     if not has_workspace:
