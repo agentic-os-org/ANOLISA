@@ -729,6 +729,11 @@ fn pre_tool_reserves_supported_build_and_test_commands_for_post_tool() {
         "uv run python -m pytest -q",
         "npm test",
         "npm run --silent test:unit",
+        "npm t",
+        "npm tst -- --watch",
+        "npm rum build",
+        "npm urn test:unit",
+        "npm x --yes jest",
         "pnpm exec jest --runInBand",
         "npx jest",
         "go test ./... 2>&1 | tail -40",
@@ -746,6 +751,8 @@ fn pre_tool_reserves_supported_build_and_test_commands_for_post_tool() {
         "cargo fmt --all",
         "go env",
         "npm run lint",
+        "npm rum start",
+        "npm x --yes node script.js",
         "cat build.log",
         "echo 'cargo test'",
         "echo 'rg pytest README.md'",
@@ -2216,6 +2223,41 @@ fn pnpm_entry_preserves_host_guards_and_rtk_ownership() {
         assert!(result.response.stash_keys.is_empty());
     }
     assert!(!package_command_is_build_log_owned(&["install".into()]));
+}
+
+#[test]
+fn npm_script_aliases_and_flags_keep_build_log_ownership() {
+    let owned = |args: &[&str]| {
+        let arguments = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        package_command_is_build_log_owned(&arguments)
+    };
+    for args in [
+        ["test"].as_slice(),
+        ["t"].as_slice(),
+        ["tst"].as_slice(),
+        ["run", "build"].as_slice(),
+        ["run-script", "test:unit"].as_slice(),
+        ["rum", "build"].as_slice(),
+        ["urn", "test:unit"].as_slice(),
+        ["exec", "jest"].as_slice(),
+        ["exec", "--", "jest"].as_slice(),
+        ["x", "--yes", "jest"].as_slice(),
+        ["dlx", "-q", "jest"].as_slice(),
+    ] {
+        assert!(owned(args), "expected BuildLog ownership for {args:?}");
+    }
+    for args in [
+        [].as_slice(),
+        ["install"].as_slice(),
+        ["run", "start"].as_slice(),
+        ["rum", "start"].as_slice(),
+        ["urn", "watch"].as_slice(),
+        ["exec"].as_slice(),
+        ["x", "--yes"].as_slice(),
+        ["x", "--yes", "node", "script.js"].as_slice(),
+    ] {
+        assert!(!owned(args), "unexpected BuildLog ownership for {args:?}");
+    }
 }
 
 #[test]

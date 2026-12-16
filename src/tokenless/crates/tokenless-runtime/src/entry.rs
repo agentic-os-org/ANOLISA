@@ -1089,24 +1089,30 @@ fn package_command_is_build_log_owned(arguments: &[String]) -> bool {
     let Some(action) = arguments.first().map(String::as_str) else {
         return false;
     };
-    if action == "test" {
+    if matches!(action, "test" | "t" | "tst") {
         return true;
     }
     if matches!(action, "exec" | "x" | "dlx") {
-        return arguments.get(1).is_some_and(|runner| runner == "jest");
+        return first_package_positional(arguments).is_some_and(|runner| runner == "jest");
     }
-    if !matches!(action, "run" | "run-script") {
+    if !matches!(action, "run" | "run-script" | "rum" | "urn") {
         return false;
     }
+    first_package_positional(arguments).is_some_and(|script| {
+        matches!(script, "build" | "jest" | "test")
+            || script.starts_with("build:")
+            || script.starts_with("test:")
+    })
+}
+
+/// First argument after the package manager's action that is not an option:
+/// the runner of `npm exec` or the script of `npm run`.
+fn first_package_positional(arguments: &[String]) -> Option<&str> {
     arguments
         .iter()
         .skip(1)
         .find(|word| !word.starts_with('-'))
-        .is_some_and(|script| {
-            matches!(script.as_str(), "build" | "jest" | "test")
-                || script.starts_with("build:")
-                || script.starts_with("test:")
-        })
+        .map(String::as_str)
 }
 
 fn is_environment_assignment(word: &str) -> bool {
