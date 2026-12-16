@@ -268,16 +268,16 @@ def _redact_observability_record(record: dict[str, Any]) -> dict[str, Any]:
 def _build_user_prompt_submit(input_data: dict[str, Any]) -> dict[str, Any] | None:
     prompt = input_data.get("prompt")
     # Qwen serializes a function-response-only tool re-entry as an empty prompt.
-    if not isinstance(prompt, str) or not prompt.strip():
+    if not isinstance(prompt, str) or not (scan_input := prompt.strip()):
         return None
 
     metrics: dict[str, Any] = {
         "prompt": prompt,
         "user_input": prompt,
+        # scan-prompt trims stdin. scan-pii consumes the original text.
+        "prompt_scan_input_sha256": text_sha256(scan_input),
+        "pii_scan_input_sha256": text_sha256(prompt),
     }
-    pii_hash = _pii_scan_input_sha256(prompt)
-    if pii_hash is not None:
-        metrics["pii_scan_input_sha256"] = pii_hash
     return _base_record(input_data, hook="before_agent_run", metrics=metrics)
 
 

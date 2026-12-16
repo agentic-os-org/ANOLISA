@@ -158,9 +158,13 @@ Scanner verdict `deny` 描述扫描风险。对于 Qoder、Codex 和 Qwen Code p
 
 ## Security Event 与 Observability
 
-每次扫描都会进入现有 `prompt_scan` Security Event 链路。Event 包含 source、verdict、summary、threat type、
-confidence 以及经过清理的规则或 ML findings，不包含原始 prompt 文本。
+每次扫描都会进入现有 `prompt_scan` Security Event 链路。事件包含来源、判定、威胁类型、
+置信度和规则或 ML 命中项 ID，摘要记录判定和命中数量。事件使用 `details.request.text_sha256`
+进行关联，不记录提示词、对话历史、助手回复或命中片段。直接返回的扫描结果仍可能包含命中片段。
+此次变更不会改写历史事件。
 
 Scanner 出错时宿主 hook 保持 fail-open：`error` verdict 会被审计，但不会用于阻断底层操作。
 
-Observability 使用现有 trace context 和输入 hash 与 Security Event 建立关联，不重复存储 finding 明细。
+当 Qwen Code 的 run ID 全为零时，时间线通过时间窗口和 `metrics.prompt_scan_input_sha256`
+匹配扫描事件。hook 在脱敏前计算该摘要，与 `scan-prompt` 读取标准输入时一样去掉首尾空白，
+保留内部空白。PII 扫描仍使用原始输入的独立摘要。
