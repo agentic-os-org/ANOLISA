@@ -609,9 +609,16 @@ def build_chart(
                 start_x, end_x = x_of(first_time), x_of(last_time)
                 start_y = y_of(mean_value + fit * (first_time - mean_time) / 3600.0)
                 end_y = y_of(mean_value + fit * (last_time - mean_time) / 3600.0)
+                # The fitted endpoints can extend beyond the sampled y range.
+                clip_id = f"{chart_id}-trend-clip"
+                parts.append(
+                    f'<defs><clipPath id="{clip_id}">'
+                    f'<rect x="{left}" y="{top}" width="{plot_width}" '
+                    f'height="{plot_height}"/></clipPath></defs>'
+                )
                 parts.append(
                     f'<line class="trend" x1="{start_x:.1f}" y1="{start_y:.1f}" '
-                    f'x2="{end_x:.1f}" y2="{end_y:.1f}"/>'
+                    f'x2="{end_x:.1f}" y2="{end_y:.1f}" clip-path="url(#{clip_id})"/>'
                 )
 
     for index, plot in enumerate(reduced):
