@@ -254,6 +254,20 @@ pub(crate) fn unconfirmed(
     Ok(crate::cli::Exit::Code(exit))
 }
 
+fn kept_paths(outcome: &Outcome, stdout: &mut impl Write) -> std::io::Result<()> {
+    if let Outcome::Uninstalled { preserved } = outcome {
+        for file in preserved {
+            writeln!(
+                stdout,
+                "KEPT PATH {}: {}",
+                terminal::escape(&file.path),
+                terminal::escape(&file.reason)
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn human_with(outcome: &Outcome, options: &Options) -> std::io::Result<()> {
     if matches!(
         outcome,
@@ -267,10 +281,10 @@ fn human_with(outcome: &Outcome, options: &Options) -> std::io::Result<()> {
     ) {
         return queries::human(outcome, options);
     }
-    if options.quiet {
-        return Ok(());
-    }
     let mut stdout = std::io::stdout().lock();
+    if options.quiet {
+        return kept_paths(outcome, &mut stdout);
+    }
     let summary = match outcome {
         Outcome::Installed { prefix } => format!(
             "Installed verified packages in {}",
@@ -310,16 +324,7 @@ fn human_with(outcome: &Outcome, options: &Options) -> std::io::Result<()> {
     };
     let colored = terminal::use_color(options.color, stdout.is_terminal());
     writeln!(stdout, "{}", terminal::styled(&summary, colored, false))?;
-    if let Outcome::Uninstalled { preserved } = outcome {
-        for file in preserved {
-            writeln!(
-                stdout,
-                "KEPT PATH {}: {}",
-                terminal::escape(&file.path),
-                terminal::escape(&file.reason)
-            )?;
-        }
-    }
+    kept_paths(outcome, &mut stdout)?;
     if let Outcome::ConfigurationChecked {
         projected_out_steps,
         ..
