@@ -14,7 +14,8 @@ DINGTALK_CLIENT_ID="${2:-}"
 DINGTALK_CLIENT_SECRET="${3:-}"
 MODEL_NAME="${4:-qwen3-max}"
 
-if [ -z "$DASHSCOPE_API_KEY" ] || [ -z "$DINGTALK_CLIENT_ID" ] || [ -z "$DINGTALK_CLIENT_SECRET" ]; then
+if [ "$#" -gt 4 ] || [ -z "$DASHSCOPE_API_KEY" ] ||
+   [ -z "$DINGTALK_CLIENT_ID" ] || [ -z "$DINGTALK_CLIENT_SECRET" ]; then
   echo "用法: bash setup.sh <百炼API_KEY> <钉钉CLIENT_ID> <钉钉CLIENT_SECRET> [模型名称]"
   echo ""
   echo "必填参数:"
