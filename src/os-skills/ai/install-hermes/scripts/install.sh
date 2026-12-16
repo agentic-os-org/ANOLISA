@@ -805,6 +805,11 @@ clone_repo() {
             log_info "Existing installation found, updating..."
             cd "$INSTALL_DIR"
 
+            local previous_head=""
+            if [ -d venv ] && [ "$USE_VENV" = true ]; then
+                previous_head="$(git rev-parse HEAD)"
+            fi
+
             local autostash_ref=""
             if [ -n "$(git status --porcelain)" ]; then
                 local stash_name
@@ -819,7 +824,23 @@ clone_repo() {
 
             git fetch origin
             git checkout "$BRANCH"
-            git pull --ff-only origin "$BRANCH"
+            local pull_status=0
+            git pull --ff-only origin "$BRANCH" || pull_status=$?
+
+            # Checkout may already have changed the manifest even if pull
+            # failed. Record it before a conflicting stash can abort the update.
+            if [ -n "$previous_head" ]; then
+                local inputs=(pyproject.toml)
+                if [ "$DISTRO" = "termux" ]; then
+                    inputs+=(constraints-termux.txt)
+                fi
+                if ! git diff --quiet "$previous_head" HEAD -- "${inputs[@]}"; then
+                    mkdir -p venv/.hermes-deps-pending
+                fi
+            fi
+            if [ "$pull_status" -ne 0 ]; then
+                return "$pull_status"
+            fi
 
             if [ -n "$autostash_ref" ]; then
                 local restore_now="yes"
@@ -951,14 +972,22 @@ setup_venv() {
 }
 
 install_deps() {
-    # A healthy minimal venv passes pip check without the optional extras.
+    local pending="$INSTALL_DIR/venv/.hermes-deps-pending"
+    # pip check sees installed metadata, not new requirements or missing extras.
     # Termux uses its own dependency set regardless of --full.
-    if [ "$VENV_DEPS_OK" = true ] &&
+    if [ "$VENV_DEPS_OK" = true ] && [ ! -d "$pending" ] &&
         { [ "$INSTALL_MINIMAL" = true ] || [ "$DISTRO" = "termux" ]; }; then
         log_success "Dependencies already satisfied, skipping installation"
         return 0
     fi
 
+    install_python_packages
+    if [ "$USE_VENV" = true ] && [ -d "$pending" ]; then
+        rmdir "$pending"
+    fi
+}
+
+install_python_packages() {
     log_info "Installing dependencies..."
 
     if [ "$DISTRO" = "termux" ]; then
