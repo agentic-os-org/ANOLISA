@@ -21,7 +21,8 @@ from unittest.mock import patch
 import pytest
 
 from swe_runner.common.models import AgentResult, InstanceResult, Prediction, SWEInstance
-from swe_runner.run.io.output_store import RunOutputStore
+from swe_runner.run.io.output_store import RunOutputStore, load_run_metadata
+from swe_runner.run.io.run_metadata import RunMetadataSnapshot
 
 
 def test_read_error_preserves_existing_predictions_and_allows_retry(tmp_path: Path) -> None:
@@ -91,3 +92,49 @@ def test_invalid_utf8_retains_existing_recovery_behavior(tmp_path: Path) -> None
     store.write_prediction(prediction)
 
     assert list(json.loads(store.predictions_path.read_text(encoding="utf-8"))) == ["new"]
+
+
+def _metadata_snapshot(instance_id: str, started_at_ns: int) -> RunMetadataSnapshot:
+    return RunMetadataSnapshot(
+        started_at_ns=started_at_ns,
+        ended_at_ns=started_at_ns + 10,
+        agent_name="cosh",
+        workers=1,
+        instance_ids=[instance_id],
+        succeeded=1,
+    )
+
+
+def test_run_metadata_read_error_preserves_existing_and_allows_retry(tmp_path: Path) -> None:
+    store = RunOutputStore(tmp_path)
+    store.write_run_metadata(_metadata_snapshot("old", 10))
+    original = store.run_metadata_path.read_bytes()
+
+    with (
+        patch.object(Path, "read_text", side_effect=PermissionError("transient read failure")),
+        pytest.raises(PermissionError, match="transient read failure"),
+    ):
+        store.write_run_metadata(_metadata_snapshot("new", 30))
+
+    assert store.run_metadata_path.read_bytes() == original
+    store.write_run_metadata(_metadata_snapshot("new", 30))
+    payload = load_run_metadata(store.run_metadata_path)
+    assert payload["instance_ids"] == ["old", "new"]
+    assert payload["run_count"] == 2
+
+
+def test_inaccurate_run_metadata_existence_probe_does_not_hide_read_errors(
+    tmp_path: Path,
+) -> None:
+    store = RunOutputStore(tmp_path)
+    store.write_run_metadata(_metadata_snapshot("old", 10))
+    original = store.run_metadata_path.read_bytes()
+
+    with (
+        patch.object(Path, "exists", return_value=False),
+        patch.object(Path, "read_text", side_effect=PermissionError("cannot read run metadata")),
+        pytest.raises(PermissionError, match="cannot read run metadata"),
+    ):
+        store.write_run_metadata(_metadata_snapshot("new", 30))
+
+    assert store.run_metadata_path.read_bytes() == original
