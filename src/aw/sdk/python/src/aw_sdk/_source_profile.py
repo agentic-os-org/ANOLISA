@@ -121,11 +121,19 @@ def confirm_source_routes(capabilities: Mapping[str, Any], routes: Mapping[str, 
         if event not in events:
             return False
         allowed_effects = events.get(event) or ()
-        if hook.get("replace_input") and "replace_input" not in allowed_effects:
+        on_error = hook.get("on_error", "report")
+        if not isinstance(on_error, str) or on_error not in (
+            "report",
+            "block",
+            "withhold_result",
+        ):
             return False
-        if hook.get("replace_result") and "replace_result" not in allowed_effects:
+        for effect in ("ask", "block", "replace_input", "replace_result"):
+            if hook.get(effect) and effect not in allowed_effects:
+                return False
+        if on_error == "block" and "block" not in allowed_effects:
             return False
-        if hook.get("on_error") == "withhold_result" and "withhold_result" not in (
+        if on_error == "withhold_result" and "withhold_result" not in (
             failure_actions.get(event) or ()
         ):
             return False

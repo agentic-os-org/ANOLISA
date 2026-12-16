@@ -80,13 +80,13 @@ export function confirmSourceRoutes(capabilities, routes) {
     const allowedEffects = Array.isArray(events[hook.event])
       ? events[hook.event]
       : [];
-    if (hook.on_error === "block" && !allowedEffects.includes("block"))
-      return false;
-    if (hook.replace_input && !allowedEffects.includes("replace_input"))
-      return false;
-    if (hook.replace_result && !allowedEffects.includes("replace_result"))
-      return false;
-    if (hook.on_error === "withhold_result") {
+    const onError = Object.hasOwn(hook, "on_error") ? hook.on_error : "report";
+    if (!["report", "block", "withhold_result"].includes(onError)) return false;
+    for (const effect of ["ask", "block", "replace_input", "replace_result"]) {
+      if (hook[effect] && !allowedEffects.includes(effect)) return false;
+    }
+    if (onError === "block" && !allowedEffects.includes("block")) return false;
+    if (onError === "withhold_result") {
       const allowedActions = Array.isArray(failureActions[hook.event])
         ? failureActions[hook.event]
         : [];
