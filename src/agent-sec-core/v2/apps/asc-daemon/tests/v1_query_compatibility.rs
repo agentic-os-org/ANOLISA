@@ -227,6 +227,31 @@ async fn v1_envelope_preserves_obs_queries_and_caller_selection() {
     )
     .await;
     assert_eq!(rejected["error"]["code"], "bad_request");
+    for timeout_ms in [0, 300_001, 4_294_967_295] {
+        let response = support::request_json(
+            &socket,
+            &json!({"method":"daemon.health","params":{},"caller":"agentsight",
+                "timeout_ms":timeout_ms}),
+        )
+        .await;
+        assert_eq!(response["ok"], false, "timeout_ms {timeout_ms}: {response}");
+        assert_eq!(response["error"]["code"], "bad_request");
+        assert_eq!(
+            response["error"]["message"],
+            "timeout_ms must be between 1 and 300000"
+        );
+        assert_eq!(response["exit_code"], 1);
+    }
+    for timeout_ms in [1, 300_000] {
+        let response = support::request_json(
+            &socket,
+            &json!({"method":"daemon.health","params":{},"caller":"agentsight",
+                "timeout_ms":timeout_ms}),
+        )
+        .await;
+        assert_eq!(response["ok"], true, "timeout_ms {timeout_ms}: {response}");
+        assert_eq!(response["exit_code"], 0);
+    }
     shutdown.request();
     task.await.unwrap().unwrap();
 }

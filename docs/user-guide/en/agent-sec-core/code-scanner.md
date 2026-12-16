@@ -82,10 +82,13 @@ before connecting, and exits nonzero:
 The daemon reads `AGENT_SEC_OLLAMA_MODEL` (default `warden`) and the shared
 `AGENT_SEC_MODEL_SERVICE_BACKEND`, `AGENT_SEC_MODEL_SERVICE_BASE_URL`, and
 `AGENT_SEC_MODEL_SERVICE_TIMEOUT` settings. The base URL must resolve to a
-loopback host. The per-request timeout accepts 1–300 seconds; the daemon
+loopback host. The model per-request timeout accepts 1–300 seconds; the daemon
 reserves `3 * timeout + 1` seconds for model availability, chat, and one retry.
-The CLI waits for the maximum legal daemon budget by default, while an explicit
-`--timeout-ms` can intentionally shorten the client deadline.
+In LLM mode the CLI waits 901 seconds by default, covering the maximum daemon
+budget and margin. The global `--timeout-ms` is the CLI's local connect, write
+and read total wait and is not capped by the V1 request-envelope limit of
+300000 milliseconds. An explicit value can shorten or extend the local wait,
+but does not change the server's model or method execution budget.
 
 A missing model, inference failure, or unparsable output returns a parseable
 `error` result and nonzero CLI exit. A 200 response whose parsed JSON body is not

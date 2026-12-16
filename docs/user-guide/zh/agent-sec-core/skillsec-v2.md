@@ -344,8 +344,10 @@ CLI 向 stdout 输出业务 JSON。`check` 遇到 `deny`、`tampered` 或执行�
 analyze 覆盖不足返回 1，输入无效返回 2。传输失败写入 stderr 并返回 1。
 必须同时检查 verdict、activation 字段和进程退出码。
 
-用 `--socket` 或 `AGENT_SEC_DAEMON_SOCKET` 指定端点。SkillSec 默认超时 60 秒；
-`--timeout-ms` 在服务端最大为 120 秒。超时不能证明写入是否已提交，重试修改前先查询状态和历史。
+用 `--socket` 或 `AGENT_SEC_DAEMON_SOCKET` 指定端点。全局 `--timeout-ms` 控制 CLI 本机
+连接、写入和读取的总等待时间，SkillSec 默认为 60 秒，且不按 V1 请求信封的 300000 毫秒
+上限封顶。daemon 另行限制 SkillSec 执行预算：请求中的 `timeoutMs` 服务端上限为 120 秒
+（默认 60 秒），更长的本地等待不会延长该执行预算。超时不能证明写入是否已提交，重试修改前先查询状态和历史。
 响应过大时返回 `ResponseTooLarge` 和 `operationMayHaveCommitted=true`，不会截断业务数据。
 
 公共审计使用共享 Action Runtime 和私有 `/var/log/agent-sec` 事件存储。
