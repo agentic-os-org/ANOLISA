@@ -92,6 +92,17 @@ linux-sandbox 通过两种策略控制沙箱行为：
 | `"restricted"` | 禁止网络访问（seccomp 阻止 socket/connect） |
 | `"enabled"` | 允许网络访问 |
 
+## 退出状态与错误诊断
+
+`linux-sandbox` 在启动目标命令前校验命令行参数和策略。参数或策略无效时，它不会执行目标命令，而是向标准错误输出以 `linux-sandbox:` 开头的诊断信息并返回非零状态，不会以 Rust panic（退出状态 101）或内部源码位置作为错误输出。
+
+| 退出状态 | 场景 | 标准错误示例 |
+|----------|------|--------------|
+| `2` | 命令行用法错误，例如缺少要执行的命令 | `linux-sandbox: No command specified to execute.` |
+| `1` | 构造 bubblewrap 参数时发生策略错误，例如可写根目录路径不存在，或 `--sandbox-policy-cwd` 指向的目录不存在且策略将其作为可写条目（如 `current_working_directory`） | `linux-sandbox: cannot resolve writable root /nonexistent/root: ...` |
+
+正常启动后，目标命令的退出状态会原样返回。
+
 ## 配置示例
 
 ### 示例 1：只读模式
