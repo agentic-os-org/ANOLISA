@@ -957,6 +957,114 @@ fn registry_link_commit_installs_consent_matching_extension_in_untrusted_workspa
 }
 
 #[test]
+fn registry_extensions_cancel_rejects_committed_and_unknown_operations() {
+    let home = tempfile::tempdir().expect("temp home");
+    let source_root = tempfile::tempdir().expect("temp source");
+    std::fs::write(
+        source_root.path().join("cosh-extension.json"),
+        r#"{
+            "schemaVersion":1,
+            "name":"example.managed",
+            "version":"1.0.0",
+            "compatibility":{"cosh":">=0.12.0"}
+        }"#,
+    )
+    .unwrap();
+
+    let preflight = run_registry_request_with_context(
+        "extensions",
+        "install-preflight",
+        serde_json::json!({"source": source_root.path()}),
+        home.path(),
+        None,
+    );
+    assert_eq!(preflight["success"], true, "{preflight}");
+    let pending_id = preflight["data"]["operation_id"].as_str().unwrap();
+
+    let pending_cancel = run_registry_request_with_context(
+        "extensions",
+        "cancel",
+        serde_json::json!({"operation_id": pending_id}),
+        home.path(),
+        None,
+    );
+    assert_eq!(pending_cancel["success"], true, "{pending_cancel}");
+    assert_eq!(pending_cancel["data"]["cancelled"], true);
+    assert!(!home
+        .path()
+        .join(".copilot-shell/extensions/.managed/example.managed")
+        .exists());
+
+    let committed_preflight = run_registry_request_with_context(
+        "extensions",
+        "install-preflight",
+        serde_json::json!({"source": source_root.path()}),
+        home.path(),
+        None,
+    );
+    assert_eq!(
+        committed_preflight["success"], true,
+        "{committed_preflight}"
+    );
+    let committed_id = committed_preflight["data"]["operation_id"]
+        .as_str()
+        .unwrap();
+    let committed = run_registry_request_with_context(
+        "extensions",
+        "commit",
+        serde_json::json!({
+            "operation_id": committed_id,
+            "fingerprint": committed_preflight["data"]["capability_fingerprint"],
+        }),
+        home.path(),
+        None,
+    );
+    assert_eq!(committed["success"], true, "{committed}");
+
+    let committed_cancel = run_registry_request_with_context(
+        "extensions",
+        "cancel",
+        serde_json::json!({"operation_id": committed_id}),
+        home.path(),
+        None,
+    );
+    assert_eq!(committed_cancel["success"], false, "{committed_cancel}");
+    assert!(
+        committed_cancel["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("extension_operation_already_committed:"),
+        "{committed_cancel}"
+    );
+    let listed =
+        run_registry_request_with_context("extensions", "list", Value::Null, home.path(), None);
+    assert!(
+        listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|extension| extension["name"] == "example.managed"),
+        "committed installation must survive a rejected cancel: {listed}"
+    );
+
+    let unknown_cancel = run_registry_request_with_context(
+        "extensions",
+        "cancel",
+        serde_json::json!({"operation_id": "deadbeef-0000-4000-8000-000000000000"}),
+        home.path(),
+        None,
+    );
+    assert_eq!(unknown_cancel["success"], false, "{unknown_cancel}");
+    assert!(
+        unknown_cancel["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("extension_operation_not_found:"),
+        "{unknown_cancel}"
+    );
+}
+
+#[test]
 fn registry_commit_rolls_back_when_required_runtime_health_fails() {
     let home = tempfile::tempdir().expect("temp home");
     let source_root = tempfile::tempdir().expect("temp source");
