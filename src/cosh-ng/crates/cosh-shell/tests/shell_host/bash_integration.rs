@@ -91,10 +91,12 @@ fn run_fixture(case: &str, interactive: bool) -> String {
     // The production registration budget is 50 ms (with the per-entry cap at
     // 100 ms and the budget guard at 100), tuned for a real login shell. A
     // loaded CI runner can legitimately exceed it, so the fixture copy widens
-    // the registration budget and its guard by the same factor: hook-fixture
-    // cases then assert the semantic contract, not the runner's speed. The
-    // activation budget, the guarded ceiling and every deadline check remain
-    // byte-identical so the widened copy cannot mask contract regressions.
+    // the per-entry compat budget and the shared budget guard for every
+    // compat phase, not only registration: a compat activation call is
+    // widened as well, while the advise budget and final deadline keep their
+    // production values. The unchanged 500 ms session allowance still clamps
+    // every compat budget, and every structural deadline check stays
+    // byte-identical, so the widening cannot mask contract regressions.
     if widen_registration_budget {
         let module = assets.join("cosh-integration.bash");
         let body = fs::read_to_string(&module)
@@ -107,17 +109,23 @@ fn run_fixture(case: &str, interactive: bool) -> String {
                 "[[ $budget -gt 0 && $budget -le 100 ]]",
                 "[[ $budget -gt 0 && $budget -le 1000 ]]",
             );
-        assert!(
-            body.contains("250000") && body.contains("$budget -le 1000"),
+        assert_eq!(
+            (
+                body.matches("250000").count(),
+                body.matches("$budget -le 1000").count()
+            ),
+            (2, 1),
             "registration budget widening anchors drifted in cosh-integration.bash"
         );
         fs::write(module, body).unwrap();
     }
-    // Deterministic coverage of both registration deadline behaviors: the
-    // helper below delays only the registration exchange by 120 ms. On the
-    // unmodified module (hook_registration_timeout) the 50 ms production
-    // budget declines it quietly; on the widened fixture copy
-    // (hook_registration_widened_budget) the 250 ms budget completes it.
+    // The helper below delays only the registration exchange by 120 ms. On
+    // the unmodified module (hook_registration_timeout) the 50 ms production
+    // budget declines it quietly and deterministically: a slower runner can
+    // only decline harder. On the widened fixture copy
+    // (hook_registration_widened_budget) the 250 ms budget completes it with
+    // roughly 130 ms of slack, so extreme load can still miss the widened
+    // budget; only the decline half is load-independent.
     if late_registration {
         let helper = assets.join("tests/hook-registration-slow-helper.bash");
         fs::write(
@@ -909,15 +917,13 @@ fn late_registration_answer_drops_the_hook_without_user_visible_output() {
     // here delays only the registration answer past that bound, so the module
     // must clean up after itself and leave every user-owned artifact alone.
     // The semantic environment-conflict coverage runs against the widened
-    // fixture copy and stays deterministic regardless of runner load.
+    // fixture copy and no longer depends on the production 50 ms
+    // registration bound.
     let output = run_fixture("hook_registration_timeout", true);
-    assert!(
-        output.contains("HOOK_REGISTRATION_DECLINED"),
-        "a timed-out registration must decline quietly: {output}"
-    );
-    assert!(
-        !output.contains("fixture resource summary"),
-        "a dropped registration must not fall back to the banner: {output}"
+    assert_eq!(
+        output.trim(),
+        "HOOK_REGISTRATION_DECLINED",
+        "a timed-out registration must decline with no other user-visible output: {output}"
     );
 }
 
