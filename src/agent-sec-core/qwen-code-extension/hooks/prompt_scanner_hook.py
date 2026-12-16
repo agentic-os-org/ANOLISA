@@ -143,7 +143,7 @@ def main() -> None:
 
     # 2. Extract user prompt text
     prompt_text = input_data.get("prompt", "")
-    if not isinstance(prompt_text, str) or not prompt_text.strip():
+    if not isinstance(prompt_text, str) or not (scan_input := prompt_text.strip()):
         print(_noop())
         return
 
@@ -173,7 +173,7 @@ def main() -> None:
             cmd,
             capture_output=True,
             check=False,
-            input=prompt_text,
+            input=scan_input,
             encoding="utf-8",
             # The Python CLI decodes its stdin independently of the parent pipe.
             env={**os.environ, "PYTHONIOENCODING": "utf-8"},

@@ -79,10 +79,26 @@ def test_user_prompt_submit_maps_prompt_with_zero_run_id():
         "metrics": {
             "prompt": "Summarize this repository.",
             "user_input": "Summarize this repository.",
+            "prompt_scan_input_sha256": observability_hook.text_sha256(
+                "Summarize this repository."
+            ),
             "pii_scan_input_sha256": observability_hook.text_sha256(
                 "Summarize this repository."
             ),
         },
+    }
+
+
+def test_scanner_digests_survive_prompt_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompt = " \t联系  alice@example.com\r\n"
+    record = _record(_base("UserPromptSubmit", prompt=prompt))
+    monkeypatch.setattr(observability_hook, "_redact_text", lambda *_: None)
+    metrics = observability_hook._redact_observability_record(record)["metrics"]
+    assert metrics == {
+        "prompt_scan_input_sha256": observability_hook.text_sha256(prompt.strip()),
+        "pii_scan_input_sha256": observability_hook.text_sha256(prompt),
     }
 
 
