@@ -115,6 +115,62 @@ fn command_options_generate_policy_and_preserve_argument_boundaries() {
 }
 
 #[test]
+fn command_reason_codes_match_in_both_config_formats() -> Result<(), Box<dyn std::error::Error>> {
+    for short in [false, true] {
+        for (code, valid) in [
+            ("-x", true),
+            ("_x", true),
+            (".x", true),
+            ("", false),
+            (&"x".repeat(129), false),
+            ("a b", false),
+            ("a/b", false),
+            ("é", false),
+        ] {
+            let f = Fixture::new();
+            let mut init = f.command();
+            init.args([
+                "--provider",
+                "command",
+                "--check",
+                "/bin/true",
+                "--effect",
+                "block",
+            ])
+            .arg(format!("--reason-code={code}"))
+            .arg("--json");
+            if short {
+                init.arg("--short");
+            }
+            let output = init.output()?;
+            assert_eq!(output.status.success(), valid, "{init:?}: {output:?}");
+            let binding = f.config().with_extension("deployment.json");
+            if !valid {
+                assert!(!f.config().exists() && !binding.exists());
+                continue;
+            }
+            let config = aw_config::parse_value(&fs::read(f.config())?)?;
+            let step = if short {
+                &config["hooks"]["tool.before"][0]
+            } else {
+                &config["spec"]["events"]["tool.before"]["steps"][0]
+            };
+            assert_eq!(step["reason_code"], code);
+            let mut validate = Command::new(env!("CARGO_BIN_EXE_aw"));
+            validate
+                .args(["config", "validate", "--json", "--config"])
+                .arg(f.config());
+            if short {
+                validate.arg("--binding").arg(binding);
+            }
+            let checked = validate.output()?;
+            assert!(checked.status.success(), "{validate:?}: {checked:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn legacy_socket_and_mismatched_provider_options_never_silently_drop_security() {
     for args in [
         vec!["--socket", "/run/sec.sock"],

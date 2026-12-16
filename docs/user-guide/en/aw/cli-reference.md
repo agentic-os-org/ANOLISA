@@ -138,11 +138,11 @@ All `aw config` commands run offline without starting Providers, Agents, or serv
 | `--openclaw ABS_FILE` | Required unless `--qoder` | Readable OpenClaw entry script (requires `--node`) |
 | `--provider none\|command` | `none` | Empty policy or boolean command rule; conflicts with `--template` |
 | `--template ABS_FILE` | Optional | Explicit Provider/distribution template |
-| `--short` | Off | Write `aw/v1alpha2` short policy + sibling `aw.deployment.json` (command rules remain `v1alpha1`) |
+| `--short` | Off | Write an `aw/v1alpha2` policy and a sibling `<config-stem>.deployment.json` file. AW expands command rules to `aw/v1alpha1` during validation with the binding. |
 | `--template-var NAME=VALUE` | Repeatable with `--template` | Literal substitution (`NAME`: 1–128 ASCII uppercase/digits/`_`; `PREFIX` and `STATE` are reserved) |
 | `--check ABS_PROGRAM` | Required for `--provider command` | Boolean rule executable |
 | `--effect block\|observe` | Required for `--provider command` | Action when `--check` returns `true` |
-| `--reason-code CODE` | Required for `--provider command` | 1–128 chars of ASCII letters, digits, `_`, `.`, `-` |
+| `--reason-code CODE` | Required for `--provider command` | Use 1–128 ASCII letters, digits, `_`, `.`, or `-` in any order. For example, both formats accept `--reason-code=-x`. |
 | `-- CHECK_ARGS...` | Optional for `--provider command` | Literal args passed to `--check` |
 | Shared output options | Optional | See [Output options](#output-options) |
 
