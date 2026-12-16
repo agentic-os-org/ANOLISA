@@ -217,6 +217,7 @@ def load(path, input_index=1):
                 resolved_ids, evaluation_incomplete = _verified_evaluation(
                     root, repeat, arm, selected, predictions_hash, prediction_doc
                 )
+                evaluation_verified = resolved_ids is not None
                 resolved = len(resolved_ids) if resolved_ids is not None else None
                 submitted = len(prediction_doc) if preds.is_file() or finished else None
                 no_predictions = finished and submitted == 0 and not evaluation_incomplete
@@ -272,6 +273,7 @@ def load(path, input_index=1):
                 )
                 row.source_run = digest(run_id) if identified else window_hash
                 row.input_hash = window_hash
+                row.evaluation_verified = evaluation_verified
                 row.evaluation_withheld = evaluation_incomplete
                 if resolved_ids is not None:
                     row.resolved_set_hash = digest(json.dumps(resolved_ids))

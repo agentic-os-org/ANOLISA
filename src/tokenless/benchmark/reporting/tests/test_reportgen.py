@@ -1689,3 +1689,46 @@ def test_l4_withheld_supersedes_ungraded_zero_prediction_duplicate_in_both_order
         assert "| 1 | 0 | 未评分 |" in text
         assert "0.0%" not in text
         assert "官方已评分" not in text
+
+    # A bound clean zero-prediction report (resolved_ids=[], error_ids=[]) IS a
+    # verified evaluation and must conflict with the bound withheld report in
+    # both 2-input orders and across all 6 permutations with the ungraded copy.
+    clean_zero = tmp_path / "clean-zero"
+    shutil.copytree(base, clean_zero)
+    cz_eval = clean_zero / "eval/repeat-1-arm-b"
+    save(
+        cz_eval / "evaluate/model.run2.json",
+        {
+            "resolved_ids": [],
+            "unresolved_ids": [],
+            "empty_patch_ids": [],
+            "error_ids": [],
+            "incomplete_ids": ["a"],
+        },
+    )
+    (cz_eval / ".eval-complete").write_text(preds_hash + " run2\n", encoding="utf-8")
+
+    import itertools
+
+    for pair in ((withheld, clean_zero), (clean_zero, withheld)):
+        options = parser().parse_args(
+            ["--l4", str(pair[0]), "--l4", str(pair[1]), "--out", str(tmp_path / "out-conflict")]
+        )
+        with pytest.raises(ReportError, match="评分.*不一致"):
+            generate(options)
+
+    for perm in itertools.permutations((withheld, clean_zero, ungraded)):
+        options = parser().parse_args(
+            [
+                "--l4",
+                str(perm[0]),
+                "--l4",
+                str(perm[1]),
+                "--l4",
+                str(perm[2]),
+                "--out",
+                str(tmp_path / "out-perm"),
+            ]
+        )
+        with pytest.raises(ReportError, match="评分.*不一致"):
+            generate(options)
