@@ -21,6 +21,7 @@ use super::{
 pub struct ExtensionManager {
     extensions: Vec<Extension>,
     catalog_diagnostics: Vec<ExtensionDiagnostic>,
+    unloaded_packages: BTreeMap<String, Vec<ExtensionDiagnostic>>,
     workspace_dir: PathBuf,
     user_dir_override: Option<PathBuf>,
     system_dirs_override: Option<Vec<PathBuf>>,
@@ -34,6 +35,7 @@ impl ExtensionManager {
         Self {
             extensions: Vec::new(),
             catalog_diagnostics: Vec::new(),
+            unloaded_packages: BTreeMap::new(),
             workspace_dir,
             user_dir_override: None,
             system_dirs_override: None,
@@ -57,6 +59,7 @@ impl ExtensionManager {
         Self {
             extensions: Vec::new(),
             catalog_diagnostics: Vec::new(),
+            unloaded_packages: BTreeMap::new(),
             store_root_override: Some(
                 user_dir
                     .clone()
@@ -80,6 +83,7 @@ impl ExtensionManager {
         Self {
             extensions: Vec::new(),
             catalog_diagnostics: Vec::new(),
+            unloaded_packages: BTreeMap::new(),
             store_root_override: Some(
                 user_dir
                     .clone()
@@ -103,6 +107,7 @@ impl ExtensionManager {
         Self {
             extensions: Vec::new(),
             catalog_diagnostics: Vec::new(),
+            unloaded_packages: BTreeMap::new(),
             store_root_override: Some(
                 user_dir
                     .clone()
@@ -148,6 +153,7 @@ impl ExtensionManager {
     fn refresh_inner(&mut self, lock: Option<&StoreLock>) {
         let loaded_state = self.load_state_for_refresh(lock);
         self.catalog_diagnostics.clear();
+        self.unloaded_packages.clear();
         let mut candidates: BTreeMap<String, Vec<Extension>> = BTreeMap::new();
         let system_dirs = self
             .system_dirs_override
@@ -486,6 +492,15 @@ impl ExtensionManager {
         &self.catalog_diagnostics
     }
 
+    /// Returns the catalog diagnostics raised while loading the named package
+    /// directory, which is absent from [`Self::list`] when its manifest fails.
+    pub fn unloaded_package_diagnostics(&self, name: &str) -> &[ExtensionDiagnostic] {
+        self.unloaded_packages
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
     /// Persists desired enabled state and rebuilds the catalog projection.
     pub fn set_enabled(&mut self, name: &str, enabled: bool) -> Result<Extension, String> {
         let lock = self.lock_store().map_err(|error| error.to_string())?;
@@ -618,6 +633,19 @@ impl ExtensionManager {
         names
     }
 
+    /// Records a load failure against the scanned package directory name.
+    ///
+    /// A package whose manifest fails to load never reaches [`Self::list`], so the
+    /// directory name is the only identity a caller can resolve it by; the
+    /// diagnostic is still published through [`Self::catalog_diagnostics`].
+    fn push_unloaded_package_diagnostic(&mut self, package: &str, diagnostic: ExtensionDiagnostic) {
+        self.unloaded_packages
+            .entry(package.to_string())
+            .or_default()
+            .push(diagnostic.clone());
+        self.catalog_diagnostics.push(diagnostic);
+    }
+
     fn scan_directory(
         &mut self,
         directory: &Path,
@@ -646,10 +674,13 @@ impl ExtensionManager {
             let resolved_path = match entry_path.canonicalize() {
                 Ok(path) => path,
                 Err(error) => {
-                    self.catalog_diagnostics.push(ExtensionDiagnostic::new(
-                        "extension_path_unreadable",
-                        format!("failed to resolve {}: {error}", entry_path.display()),
-                    ));
+                    self.push_unloaded_package_diagnostic(
+                        &entry.file_name().to_string_lossy(),
+                        ExtensionDiagnostic::new(
+                            "extension_path_unreadable",
+                            format!("failed to resolve {}: {error}", entry_path.display()),
+                        ),
+                    );
                     continue;
                 }
             };
@@ -658,7 +689,10 @@ impl ExtensionManager {
             }
             match self.load_extension(&resolved_path, source) {
                 Ok(extension) => insert_candidate(candidates, extension),
-                Err(diagnostic) => self.catalog_diagnostics.push(diagnostic),
+                Err(diagnostic) => self.push_unloaded_package_diagnostic(
+                    &entry.file_name().to_string_lossy(),
+                    diagnostic,
+                ),
             }
         }
     }
@@ -692,7 +726,13 @@ impl ExtensionManager {
                     {
                         insert_candidate(candidates, extension);
                     }
-                    self.catalog_diagnostics.push(diagnostic);
+                    self.push_unloaded_package_diagnostic(
+                        &installation
+                            .file_name()
+                            .map(|name| name.to_string_lossy())
+                            .unwrap_or_default(),
+                        diagnostic,
+                    );
                 }
             }
         }
