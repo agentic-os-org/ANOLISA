@@ -116,9 +116,7 @@ async fn adopt_existing_subvol(
 
 // Resolve the parent only: an interrupted init may have removed the final
 // directory or left a dangling workspace symlink.
-pub(crate) async fn orphan_workspace_path(
-    workspace: &str,
-) -> anyhow::Result<Option<std::path::PathBuf>> {
+async fn orphan_workspace_path(workspace: &str) -> anyhow::Result<Option<std::path::PathBuf>> {
     let path = std::path::Path::new(strip_trailing_slashes(workspace));
     let original = match normalize_registration_path(path) {
         Ok(path) => path,
@@ -141,6 +139,68 @@ pub(crate) async fn orphan_workspace_path(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+pub(crate) struct OrphanRecoveryTarget {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) backup_dev: u64,
+    pub(crate) backup_ino: u64,
+}
+
+pub(crate) enum OrphanRecoveryLookup {
+    Found(OrphanRecoveryTarget),
+    NotFound,
+    Rejected(String),
+}
+
+// Validate every parent component of an unregistered orphan recovery path from `/`
+// via `PinnedParent::open_for_workspace` instead of canonicalizing symlinks away,
+// then inspect the sibling `.pre-init-bak` directly on the pinned parent descriptor.
+pub(crate) async fn orphan_recovery_path(workspace: &str) -> anyhow::Result<OrphanRecoveryLookup> {
+    let trimmed = strip_trailing_slashes(workspace);
+    if trimmed.trim().is_empty()
+        || (!std::path::Path::new(trimmed).is_absolute() && !trimmed.contains('/'))
+    {
+        return Ok(OrphanRecoveryLookup::NotFound);
+    }
+    if std::path::Path::new(trimmed).components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::RootDir | std::path::Component::CurDir
+        )
+    }) {
+        return Ok(OrphanRecoveryLookup::NotFound);
+    }
+    let owned = trimmed.to_string();
+
+    tokio::task::spawn_blocking(move || -> anyhow::Result<OrphanRecoveryLookup> {
+        let pinned = match crate::backends::btrfs_common::PinnedParent::open_for_workspace(&owned) {
+            Ok(pinned) => pinned,
+            Err(err) => {
+                if err.downcast_ref::<nix::errno::Errno>() == Some(&nix::errno::Errno::ENOENT) {
+                    return Ok(OrphanRecoveryLookup::NotFound);
+                }
+                if err.downcast_ref::<nix::errno::Errno>().is_some()
+                    || err.downcast_ref::<std::io::Error>().is_some()
+                {
+                    return Err(err);
+                }
+                return Ok(OrphanRecoveryLookup::Rejected(format!("{err:#}")));
+            }
+        };
+        match pinned.backup_entry_identity()? {
+            Some((backup_dev, backup_ino)) => {
+                Ok(OrphanRecoveryLookup::Found(OrphanRecoveryTarget {
+                    path: pinned.workspace_path(),
+                    backup_dev,
+                    backup_ino,
+                }))
+            }
+            None => Ok(OrphanRecoveryLookup::NotFound),
+        }
+    })
+    .await
+    .context("orphan recovery path check task failed")?
 }
 
 // A truncated path hash is not proof of ownership. Candidates block automatic
@@ -668,39 +728,44 @@ async fn recover_workspace_inner(
     // 1. resolve workspace (by ID, path, or relative)
     let mut resolved = state.resolve_workspace(workspace).await;
     if resolved.is_none() {
-        if let Some(original) = orphan_workspace_path(workspace).await? {
-            // Parent aliases can hide a registered workspace from full-path
-            // canonicalization, which follows the final managed symlink.
-            resolved = state.get_by_path(&original);
-            if resolved.is_none() {
-                let original_str = original
-                    .to_str()
-                    .context("workspace path is not valid UTF-8")?;
-                if state.registration_path_is_internal(&original)?
-                    || original == std::path::Path::new("/")
-                {
-                    return Ok(error_resp(
-                        ErrorCode::InvalidPath,
-                        "cannot restore an orphan inside managed storage",
-                    ));
-                }
-                if let Some(expected) = expected {
-                    let current = crate::recover_preview::orphan_preview(state, &original).await?;
-                    if &current != expected {
-                        return Ok(recovery_preview_changed());
+        match orphan_recovery_path(workspace).await? {
+            OrphanRecoveryLookup::Found(target) => {
+                resolved = state.get_by_path(&target.path);
+                if resolved.is_none() {
+                    let original_str = target
+                        .path
+                        .to_str()
+                        .context("workspace path is not valid UTF-8")?;
+                    if state.registration_path_is_internal(&target.path)?
+                        || target.path == std::path::Path::new("/")
+                    {
+                        return Ok(error_resp(
+                            ErrorCode::InvalidPath,
+                            "cannot restore an orphan inside managed storage",
+                        ));
                     }
+                    if let Some(expected) = expected {
+                        let current = crate::recover_preview::orphan_preview(&target)?;
+                        if &current != expected {
+                            return Ok(recovery_preview_changed());
+                        }
+                    }
+                    let retained = orphan_storage_paths(state, original_str).await?;
+                    crate::backends::btrfs_common::restore_orphan_backup(original_str).await?;
+                    return Ok(Response::RecoverWithWarning {
+                        workspace: original_str.to_string(),
+                        warning: format!(
+                            "\nRestored the pre-init backup. Potentially partial or newer storage remains at {:?}; \
+                             snapshots under {:?} are also retained. Inspect these before removing them. You can run init again.",
+                            retained, state.backend.snapshots_root()
+                        ),
+                    });
                 }
-                let retained = orphan_storage_paths(state, original_str).await?;
-                crate::backends::btrfs_common::restore_orphan_backup(original_str).await?;
-                return Ok(Response::RecoverWithWarning {
-                    workspace: original_str.to_string(),
-                    warning: format!(
-                        "\nRestored the pre-init backup. Potentially partial or newer storage remains at {:?}; \
-                         snapshots under {:?} are also retained. Inspect these before removing them. You can run init again.",
-                        retained, state.backend.snapshots_root()
-                    ),
-                });
             }
+            OrphanRecoveryLookup::Rejected(message) => {
+                return Ok(error_resp(ErrorCode::InvalidPath, message));
+            }
+            OrphanRecoveryLookup::NotFound => {}
         }
     }
     let Some(ws_lock) = resolved else {
@@ -2860,6 +2925,80 @@ mod tests {
             other => panic!("expected WorkspaceNotFound, got {:?}", other),
         }
         assert_eq!(backend.recover_call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn orphan_recovery_rejects_symlink_and_dotdot_paths_and_restores_plain_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let backend = Arc::new(RecorderStubBackend::new());
+        let state = Arc::new(DaemonState::new(test_config(), backend, root.join("state")));
+
+        let real = root.join("real");
+        let sub = real.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let backup = real.join("ws.pre-init-bak");
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::write(backup.join("data.txt"), "keep-me").unwrap();
+
+        let dangling = root.join("dangling");
+        std::os::unix::fs::symlink(root.join("does-not-exist"), &dangling).unwrap();
+
+        // Unknown bare ID and missing parent still report WorkspaceNotFound.
+        for missing in ["ws-does-not-exist", "/nonexistent/parent/ws"] {
+            let resp = recover_workspace(&state, missing).await.unwrap();
+            assert!(
+                matches!(
+                    resp,
+                    Response::Error {
+                        code: ErrorCode::WorkspaceNotFound,
+                        ..
+                    }
+                ),
+                "{missing}: {resp:?}"
+            );
+        }
+
+        // `..` segments, relative paths with `/`, and dangling symlink parents fail closed.
+        for (input, needle) in [
+            (format!("{}/../ws", sub.display()), ".."),
+            (dangling.join("ws").display().to_string(), "symlink"),
+            ("relative/ws".to_string(), "must be absolute"),
+        ] {
+            let resp = recover_workspace(&state, &input).await.unwrap();
+            match resp {
+                Response::Error { code, message } => {
+                    assert_eq!(code, ErrorCode::InvalidPath, "{input}: {message}");
+                    assert!(
+                        message.contains(needle),
+                        "{input}: expected {needle:?} in {message}"
+                    );
+                }
+                other => panic!("{input}: expected InvalidPath, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(backup.join("data.txt")).unwrap(),
+            "keep-me"
+        );
+        assert!(!real.join("ws").exists());
+
+        // Plain parent with `.` and trailing slash normalizes cleanly and recovers.
+        let clean_input = format!("{}/./ws/", real.display());
+        let resp = recover_workspace(&state, &clean_input).await.unwrap();
+        assert!(
+            matches!(
+                &resp,
+                Response::RecoverWithWarning { workspace, .. }
+                    if workspace.as_str() == real.join("ws").to_str().unwrap()
+            ),
+            "{resp:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(real.join("ws/data.txt")).unwrap(),
+            "keep-me"
+        );
+        assert!(!backup.exists());
     }
 
     // ── Stub backend: records recover_workspace calls; other methods panic ──

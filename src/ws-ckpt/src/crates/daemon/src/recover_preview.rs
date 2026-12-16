@@ -23,18 +23,24 @@ pub(crate) async fn preview(state: &Arc<DaemonState>, workspace: &str) -> anyhow
             preview: registered_preview(state, &ws).await?,
         });
     }
-    if let Some(original) = crate::workspace_mgr::orphan_workspace_path(workspace).await? {
-        if state.registration_path_is_internal(&original)? || original == Path::new("/") {
-            return Ok(Response::Error {
-                code: ErrorCode::InvalidPath,
-                message: "cannot restore an orphan inside managed storage".into(),
-            });
+    match crate::workspace_mgr::orphan_recovery_path(workspace).await? {
+        crate::workspace_mgr::OrphanRecoveryLookup::Found(target) => {
+            if state.registration_path_is_internal(&target.path)? || target.path == Path::new("/") {
+                return Ok(Response::Error {
+                    code: ErrorCode::InvalidPath,
+                    message: "cannot restore an orphan inside managed storage".into(),
+                });
+            }
+            Ok(Response::RecoverPreviewOk {
+                preview: orphan_preview(&target)?,
+            })
         }
-        return Ok(Response::RecoverPreviewOk {
-            preview: orphan_preview(state, &original).await?,
-        });
+        crate::workspace_mgr::OrphanRecoveryLookup::Rejected(message) => Ok(Response::Error {
+            code: ErrorCode::InvalidPath,
+            message,
+        }),
+        crate::workspace_mgr::OrphanRecoveryLookup::NotFound => Ok(not_found(workspace)),
     }
-    Ok(not_found(workspace))
 }
 
 fn not_found(workspace: &str) -> Response {
@@ -105,19 +111,20 @@ pub(crate) async fn registered_preview(
 }
 
 // Orphan recovery retains migrated storage and snapshots; only the backup is restored.
-pub(crate) async fn orphan_preview(
-    _state: &Arc<DaemonState>,
-    original: &Path,
+pub(crate) fn orphan_preview(
+    target: &crate::workspace_mgr::OrphanRecoveryTarget,
 ) -> anyhow::Result<RecoveryPreview> {
-    let registration_path = original
+    let registration_path = target
+        .path
         .to_str()
         .context("workspace path is not valid UTF-8")?
         .to_string();
-    let backup = crate::backends::btrfs_common::backup_path_for(&registration_path);
     let mut digest = Sha256::new();
     digest_field(&mut digest, b"orphan-recovery");
     digest_field(&mut digest, registration_path.as_bytes());
-    digest_entry(&mut digest, Path::new(&backup)).await?;
+    digest.update([1]);
+    digest.update(target.backup_dev.to_le_bytes());
+    digest.update(target.backup_ino.to_le_bytes());
     Ok(RecoveryPreview {
         ws_id: None,
         registration_path,

@@ -2438,16 +2438,15 @@ mod tests {
     #[tokio::test]
     async fn orphan_recovery_preview_refuses_replaced_backup_then_restores_confirmed_copy() {
         let (state, _, _, temp) = live_topology("ws-unrelated");
-        let original = temp.path().join("orphan");
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let original = root.join("orphan");
         let backup = PathBuf::from(crate::backends::btrfs_common::backup_path_for(
             original.to_str().unwrap(),
         ));
         std::fs::create_dir(&backup).unwrap();
         std::fs::write(backup.join("old-data"), "original").unwrap();
-        let parent_alias = temp.path().join("parent-alias");
-        std::os::unix::fs::symlink(temp.path(), &parent_alias).unwrap();
         let request = Request::RecoverPreview {
-            workspace: parent_alias.join("orphan").display().to_string(),
+            workspace: original.display().to_string(),
         };
         let response = dispatch(&state, request.clone()).await;
         let Response::RecoverPreviewOk { preview } = response else {
@@ -2457,7 +2456,7 @@ mod tests {
         assert_eq!(preview.registration_path, original.display().to_string());
         assert_eq!(preview.snapshot_count, 0);
         assert!(!original.exists());
-        let preserved = temp.path().join("preserved-backup");
+        let preserved = root.join("preserved-backup");
         std::fs::rename(&backup, &preserved).unwrap();
         std::fs::create_dir(&backup).unwrap();
         std::fs::write(backup.join("new-data"), "replacement").unwrap();
@@ -2490,6 +2489,209 @@ mod tests {
         assert!(preserved.join("old-data").is_file());
         assert!(!backup.exists());
         assert_eq!(state.all_workspaces().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn orphan_recovery_rejects_symlinked_parent_grandparent_and_same_dir_alias() {
+        let (state, _, _, temp) = live_topology("ws-unrelated");
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+
+        // 1. Outside-dir symlinked parent and symlinked grandparent.
+        let real_dir = root.join("real");
+        let nested_dir = real_dir.join("nested");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let real_ws = real_dir.join("ws");
+        let real_backup = real_dir.join("ws.pre-init-bak");
+        std::fs::create_dir(&real_backup).unwrap();
+        std::fs::write(real_backup.join("payload.txt"), "real-payload").unwrap();
+
+        let nested_ws = nested_dir.join("ws");
+        let nested_backup = nested_dir.join("ws.pre-init-bak");
+        std::fs::create_dir(&nested_backup).unwrap();
+        std::fs::write(nested_backup.join("payload.txt"), "nested-payload").unwrap();
+
+        let caller_dir = root.join("caller");
+        std::fs::create_dir(&caller_dir).unwrap();
+        let outside_link = caller_dir.join("link");
+        std::os::unix::fs::symlink(&real_dir, &outside_link).unwrap();
+
+        // 2. Same-directory sibling alias (`alias -> real_sub`) and self-alias (`self-alias -> .`).
+        let base_dir = root.join("base");
+        let sibling_real = base_dir.join("real_sub");
+        std::fs::create_dir_all(&sibling_real).unwrap();
+        let sibling_ws = sibling_real.join("ws");
+        let sibling_backup = sibling_real.join("ws.pre-init-bak");
+        std::fs::create_dir(&sibling_backup).unwrap();
+        std::fs::write(sibling_backup.join("payload.txt"), "sibling-payload").unwrap();
+        let sibling_alias = base_dir.join("alias");
+        std::os::unix::fs::symlink("real_sub", &sibling_alias).unwrap();
+
+        let self_alias = real_dir.join("self-alias");
+        std::os::unix::fs::symlink(".", &self_alias).unwrap();
+
+        let rejected_cases = [
+            (
+                "outside-dir symlinked parent",
+                outside_link.join("ws").display().to_string(),
+            ),
+            (
+                "outside-dir symlinked parent with trailing slash",
+                format!("{}/", outside_link.join("ws").display()),
+            ),
+            (
+                "symlinked grandparent",
+                outside_link.join("nested/ws").display().to_string(),
+            ),
+            (
+                "same-dir sibling alias",
+                sibling_alias.join("ws").display().to_string(),
+            ),
+            (
+                "same-dir self alias",
+                self_alias.join("ws").display().to_string(),
+            ),
+        ];
+
+        for (label, candidate) in rejected_cases {
+            for (op, request) in [
+                (
+                    "RecoverPreview",
+                    Request::RecoverPreview {
+                        workspace: candidate.clone(),
+                    },
+                ),
+                (
+                    "Recover",
+                    Request::Recover {
+                        workspace: candidate.clone(),
+                    },
+                ),
+                (
+                    "RecoverConfirmed",
+                    Request::RecoverConfirmed {
+                        preview: ws_ckpt_common::RecoveryPreview {
+                            ws_id: None,
+                            registration_path: candidate.clone(),
+                            snapshot_count: 0,
+                            confirmation_digest: [0; 32],
+                        },
+                    },
+                ),
+            ] {
+                let response = dispatch(&state, request).await;
+                match response {
+                    Response::Error { code, message } => {
+                        assert_eq!(code, ErrorCode::InvalidPath, "{label} ({op}): {message}");
+                        assert!(
+                            message.contains("symlink"),
+                            "{label} ({op}): expected symlink rejection, got {message}"
+                        );
+                    }
+                    other => panic!("{label} ({op}): expected InvalidPath error, got {other:?}"),
+                }
+            }
+        }
+
+        // Every backup and real destination must remain completely untouched after rejections.
+        assert_eq!(
+            std::fs::read_to_string(real_backup.join("payload.txt")).unwrap(),
+            "real-payload"
+        );
+        assert!(!real_ws.exists());
+        assert_eq!(
+            std::fs::read_to_string(nested_backup.join("payload.txt")).unwrap(),
+            "nested-payload"
+        );
+        assert!(!nested_ws.exists());
+        assert_eq!(
+            std::fs::read_to_string(sibling_backup.join("payload.txt")).unwrap(),
+            "sibling-payload"
+        );
+        assert!(!sibling_ws.exists());
+
+        // Plain-parent control still previews and restores normally.
+        let preview_resp = dispatch(
+            &state,
+            Request::RecoverPreview {
+                workspace: real_ws.display().to_string(),
+            },
+        )
+        .await;
+        let Response::RecoverPreviewOk { preview } = preview_resp else {
+            panic!("plain-parent preview failed: {preview_resp:?}");
+        };
+        assert_eq!(preview.ws_id, None);
+        assert_eq!(preview.registration_path, real_ws.display().to_string());
+        let recover_resp = dispatch(&state, Request::RecoverConfirmed { preview }).await;
+        assert!(
+            matches!(
+                &recover_resp,
+                Response::RecoverWithWarning { workspace, .. }
+                    if workspace.as_str() == real_ws.to_str().unwrap()
+            ),
+            "plain-parent recovery failed: {recover_resp:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(real_ws.join("payload.txt")).unwrap(),
+            "real-payload"
+        );
+        assert!(!real_backup.exists());
+    }
+
+    #[tokio::test]
+    async fn orphan_recovery_confirmed_rejects_parent_replaced_with_symlink_after_preview() {
+        let (state, _, _, temp) = live_topology("ws-unrelated");
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+
+        let parent = root.join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        let ws = parent.join("ws");
+        let backup = parent.join("ws.pre-init-bak");
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::write(backup.join("payload.txt"), "original").unwrap();
+
+        let victim = root.join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        let victim_backup = victim.join("ws.pre-init-bak");
+        std::fs::create_dir(&victim_backup).unwrap();
+        std::fs::write(victim_backup.join("payload.txt"), "victim-data").unwrap();
+
+        let preview_resp = dispatch(
+            &state,
+            Request::RecoverPreview {
+                workspace: ws.display().to_string(),
+            },
+        )
+        .await;
+        let Response::RecoverPreviewOk { preview } = preview_resp else {
+            panic!("expected preview ok, got {preview_resp:?}");
+        };
+
+        // Swap the validated parent with a symlink to `victim` before confirmation.
+        let moved_parent = root.join("parent-moved");
+        std::fs::rename(&parent, &moved_parent).unwrap();
+        std::os::unix::fs::symlink(&victim, &parent).unwrap();
+
+        let confirm_resp = dispatch(&state, Request::RecoverConfirmed { preview }).await;
+        match confirm_resp {
+            Response::Error { code, message } => {
+                assert_eq!(code, ErrorCode::InvalidPath, "{message}");
+                assert!(
+                    message.contains("symlink"),
+                    "expected symlink error, got {message}"
+                );
+            }
+            other => panic!("expected InvalidPath after parent swap, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(victim_backup.join("payload.txt")).unwrap(),
+            "victim-data"
+        );
+        assert!(!victim.join("ws").exists());
+        assert_eq!(
+            std::fs::read_to_string(moved_parent.join("ws.pre-init-bak/payload.txt")).unwrap(),
+            "original"
+        );
     }
 
     #[tokio::test]

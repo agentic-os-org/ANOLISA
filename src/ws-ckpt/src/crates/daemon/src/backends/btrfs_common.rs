@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,32 +61,71 @@ impl PinnedParent {
     pub(crate) fn open_for_workspace(original_path: &str) -> Result<Self> {
         let trimmed = original_path.trim_end_matches('/');
         let path = Path::new(trimmed);
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .with_context(|| format!("workspace path {original_path:?} has no parent directory"))?;
-        let ws_name = path
-            .file_name()
-            .with_context(|| format!("workspace path {original_path:?} has no file name"))?
-            .to_os_string();
+        if !path.is_absolute() {
+            bail!("workspace parent path for {original_path:?} must be absolute");
+        }
+        let mut segments: Vec<OsString> = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => {
+                    bail!("workspace path {original_path:?} must not contain '..'");
+                }
+                Component::Prefix(_) => {
+                    bail!("unsupported prefix in workspace path {original_path:?}");
+                }
+                Component::Normal(seg) => segments.push(seg.to_os_string()),
+            }
+        }
+        let ws_name = segments
+            .pop()
+            .with_context(|| format!("workspace path {original_path:?} has no file name"))?;
+        let mut parent = PathBuf::from("/");
+        for seg in segments {
+            parent.push(seg);
+        }
+        let clean = parent.join(&ws_name);
+        let clean_display = clean
+            .to_str()
+            .context("workspace path is not valid UTF-8")?
+            .to_string();
         let mut backup_name = ws_name.clone();
         backup_name.push(".pre-init-bak");
-        let fd = open_nofollow_dir(parent)?;
+        let fd = open_nofollow_dir(&parent)?;
         let parent_identity = dir_identity_from_fd(fd.as_fd())
             .with_context(|| format!("failed to inspect parent directory {parent:?}"))?;
         Ok(Self {
             fd,
-            parent_path: parent.to_path_buf(),
+            parent_path: parent,
             parent_identity,
             ws_name,
             backup_name,
-            backup_display: backup_path_for(original_path),
-            original_display: trimmed.to_string(),
+            backup_display: backup_path_for(&clean_display),
+            original_display: clean_display,
         })
+    }
+
+    pub(crate) fn workspace_path(&self) -> PathBuf {
+        PathBuf::from(&self.original_display)
     }
 
     pub(crate) fn backup_path(&self) -> &str {
         &self.backup_display
+    }
+
+    /// Inspect `.pre-init-bak` relative to the pinned parent fd with
+    /// `AT_SYMLINK_NOFOLLOW`, returning `Ok(Some((dev, ino)))` when present or
+    /// `Ok(None)` when absent (`ENOENT`).
+    pub(crate) fn backup_entry_identity(&self) -> Result<Option<(u64, u64)>> {
+        match fstatat(
+            Some(self.fd.as_raw_fd()),
+            self.backup_name.as_os_str(),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        ) {
+            Ok(st) => Ok(Some((st.st_dev, st.st_ino))),
+            Err(Errno::ENOENT) => Ok(None),
+            Err(e) => Err(std::io::Error::from(e).into()),
+        }
     }
 
     /// Re-walk `self.parent_path` from `/` with `O_DIRECTORY | O_NOFOLLOW` and
@@ -308,15 +347,7 @@ pub async fn recover_orphan_backup(original_path: &str, subvol_path: &Path) -> R
     let orig = original_path.to_string();
     let backup_exists = tokio::task::spawn_blocking(move || -> Result<bool> {
         let pinned = PinnedParent::open_for_workspace(&orig)?;
-        match fstatat(
-            Some(pinned.fd.as_raw_fd()),
-            pinned.backup_name.as_os_str(),
-            AtFlags::AT_SYMLINK_NOFOLLOW,
-        ) {
-            Ok(_) => Ok(true),
-            Err(Errno::ENOENT) => Ok(false),
-            Err(e) => Err(anyhow::Error::new(e)),
-        }
+        Ok(pinned.backup_entry_identity()?.is_some())
     })
     .await
     .context("orphan backup check task failed")??;
@@ -6179,5 +6210,31 @@ rootfs / rootfs rw 0 0
         assert!(err.to_string().contains("symlink"), "{err:#}");
         assert!(fake_bak.exists(), "outside backup must not be moved");
         assert!(!outside.join("ws").exists());
+    }
+
+    #[test]
+    fn pinned_parent_normalizes_clean_path_and_reads_backup_entry_identity() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws_clean = root.join("ws");
+        let messy = format!("{}/./ws/", root.display());
+
+        let pinned = PinnedParent::open_for_workspace(&messy).unwrap();
+        assert_eq!(pinned.workspace_path(), ws_clean);
+        assert_eq!(
+            pinned.backup_path(),
+            backup_path_for(ws_clean.to_str().unwrap())
+        );
+        assert_eq!(pinned.backup_entry_identity().unwrap(), None);
+
+        let backup = root.join("ws.pre-init-bak");
+        std::fs::create_dir(&backup).unwrap();
+        let meta = std::fs::symlink_metadata(&backup).unwrap();
+        assert_eq!(
+            pinned.backup_entry_identity().unwrap(),
+            Some((meta.dev(), meta.ino()))
+        );
     }
 }
