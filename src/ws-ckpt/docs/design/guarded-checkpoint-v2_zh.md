@@ -79,10 +79,15 @@ receipt：它与从未记录无法区分，也不能证明回滚没有执行。�
 二次回滚；这一拒绝同样不能说明原结果。淘汰会从 index 删除 receipt，换回旧版本
 daemon 也不会恢复。
 
-`GuardedCheckpointV2Rejected` 表示 backend 未运行，因此 checkpoint 确定没有副作用。
-backend 开始执行后发生的错误使用 legacy `Response::Error`，调用方必须视为 uncertain 并查询
-evidence。只有精确 evidence 存在，且 Created snapshot metadata 存在并满足
-`missing == false` 时，Created 才是确定结论；其他结果均为 Unknown。
+`GuardedCheckpointV2Rejected` 表示后端未执行，本次检查点操作没有副作用。
+如果后端开始执行后 daemon 返回旧版 `Response::Error`，调用方必须先查询原操作的凭据，
+再判断操作结果。
+
+- 查到与原操作匹配的 `Skipped` 凭据，即可确认本次操作没有创建快照。
+- 查到与原操作匹配的 `Created` 凭据，还需确认对应快照的元数据存在且
+  `missing == false`，才能确定快照已创建。
+- 如果查询无法确认上述任一结果，包括返回 `evidence: null` 的情况，应将结果视为
+  `Unknown`（结果不明）。
 
 C0 没有 prepared journal 或永久 receipt ledger，所以 backend 成功与 evidence 持久化之间
 的进程崩溃可能永久留下 Unknown。严格 parent-directory fsync 也可能在 rename 成功后报错，

@@ -108,12 +108,16 @@ rollback, so it can never roll back twice; this rejection does not reveal the
 original outcome either. Eviction deletes the receipt from the index, and
 running an older daemon does not restore it.
 
-`GuardedCheckpointV2Rejected` means the backend did not run and therefore the
-checkpoint had no side effect. An error after backend execution begins uses the
-legacy `Response::Error`; the caller must treat it as uncertain and query
-evidence. Created is conclusive only when exact evidence exists and the Created
-snapshot metadata exists with `missing == false`. Every other result is
-Unknown.
+`GuardedCheckpointV2Rejected` means the backend did not run and the checkpoint
+had no side effect. If the daemon returns the legacy `Response::Error` after
+the backend starts, the caller must query the original operation's receipt
+before drawing any conclusion about the outcome.
+
+- A matching `Skipped` receipt confirms that the operation created no snapshot.
+- A matching `Created` receipt confirms creation only if the corresponding
+  snapshot metadata exists and `missing == false`.
+- If the query cannot confirm either outcome, treat the result as `Unknown`.
+  This includes a response with `evidence: null`.
 
 C0 has no prepared journal or permanent receipt ledger, so a process crash
 between backend success and evidence persistence may leave a permanent Unknown.
