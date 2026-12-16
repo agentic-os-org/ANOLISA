@@ -1669,18 +1669,14 @@ impl StatsRecorder {
             match outcome.as_str() {
                 "hit" => {
                     totals.hits = totals.hits.saturating_add(1);
-                    hit_tokens += i128::from(tokens);
+                    hit_tokens = hit_tokens.saturating_add(i128::from(tokens));
                 }
                 "miss" => totals.misses = totals.misses.saturating_add(1),
                 "error" => totals.errors = totals.errors.saturating_add(1),
                 _ => {}
             }
         }
-        totals.retrieved_tokens = if hit_tokens <= 0 {
-            0
-        } else {
-            u64::try_from(hit_tokens).unwrap_or(u64::MAX)
-        };
+        totals.retrieved_tokens = u128::try_from(hit_tokens).unwrap_or(0);
         Ok(totals)
     }
 
@@ -1744,14 +1740,30 @@ impl StatsRecorder {
     }
 }
 
+fn serialize_clamped_u64<S: serde::Serializer>(
+    value: &u128,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(u64::try_from(*value).unwrap_or(u64::MAX))
+}
+
 /// Whole-table aggregates over `retrieve_events` (roadmap §4.6 report).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct RetrieveTotals {
     pub hits: u64,
     pub misses: u64,
     pub errors: u64,
-    /// Sum of `payload_tokens` over hits: tokens read back out of the stash.
-    pub retrieved_tokens: u64,
+    /// Exact non-negative sum of `payload_tokens` over hits: tokens read back
+    /// out of the stash. Serialized clamped to `u64::MAX`.
+    #[serde(serialize_with = "serialize_clamped_u64")]
+    pub retrieved_tokens: u128,
+}
+
+impl RetrieveTotals {
+    /// Retrieved token total clamped to `u64::MAX` for display and JSON output.
+    pub fn retrieved_tokens_clamped(&self) -> u64 {
+        u64::try_from(self.retrieved_tokens).unwrap_or(u64::MAX)
+    }
 }
 
 /// Summary statistics

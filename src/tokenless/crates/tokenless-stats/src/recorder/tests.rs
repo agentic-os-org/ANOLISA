@@ -2814,5 +2814,35 @@ fn retrieve_totals_aggregates_hits_past_i64_max() {
     }
     let totals = rec.retrieve_totals().unwrap();
     assert_eq!(totals.hits, 2);
-    assert_eq!(totals.retrieved_tokens, 9_223_372_036_854_775_808);
+    assert_eq!(totals.retrieved_tokens, 9_223_372_036_854_775_808u128);
+    assert_eq!(
+        totals.retrieved_tokens_clamped(),
+        9_223_372_036_854_775_808u64
+    );
+}
+
+#[test]
+fn retrieve_totals_keeps_exact_u128_when_u64_saturates() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = StatsRecorder::new(dir.path().join("stats.db")).unwrap();
+    for _ in 0..3 {
+        rec.record_retrieve_event(
+            "0123456789abcdef01234567",
+            "hit",
+            "cli",
+            Some(i64::MAX),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    let totals = rec.retrieve_totals().unwrap();
+    let exact = 3u128 * (i64::MAX as u128);
+    assert_eq!(totals.hits, 3);
+    assert_eq!(totals.retrieved_tokens, exact);
+    assert_eq!(totals.retrieved_tokens_clamped(), u64::MAX);
+    let serialized = serde_json::to_value(totals).unwrap();
+    assert_eq!(serialized["retrieved_tokens"], u64::MAX);
 }

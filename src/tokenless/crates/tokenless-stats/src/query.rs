@@ -103,10 +103,16 @@ impl ExactSummary {
 
 // Subtract before clamping so large counters can cancel. serde_json cannot represent
 // negative integers below i64::MIN, and text must report the same net value.
-fn net_savings_tokens(gross: u128, retrieved: u64) -> i64 {
-    let gross_i128 = i128::try_from(gross).unwrap_or(i128::MAX);
-    let net = gross_i128 - i128::from(retrieved);
-    net.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+fn net_savings_tokens(gross: u128, retrieved: u128) -> i64 {
+    if gross >= retrieved {
+        i64::try_from(gross - retrieved).unwrap_or(i64::MAX)
+    } else {
+        let deficit = retrieved - gross;
+        i64::try_from(deficit)
+            .ok()
+            .and_then(i64::checked_neg)
+            .unwrap_or(i64::MIN)
+    }
 }
 
 /// Format an unsigned count with thousands separators for readability.
@@ -239,7 +245,7 @@ pub fn format_summary(
         let net = net_savings_tokens(total.tokens_saved_u128(), retrieve.retrieved_tokens);
         output.push_str(&format!(
             "  Retrieved:      {} tokens\n",
-            format_num(retrieve.retrieved_tokens)
+            format_num(retrieve.retrieved_tokens_clamped())
         ));
         output.push_str(&format!(
             "  Net Savings:    {} tokens\n",
@@ -401,7 +407,7 @@ fn summary_json_value(
     {
         obj.insert(
             "retrieved_tokens".to_string(),
-            serde_json::json!(retrieve.retrieved_tokens),
+            serde_json::json!(retrieve.retrieved_tokens_clamped()),
         );
         obj.insert(
             "net_savings_tokens".to_string(),
