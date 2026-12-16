@@ -8,6 +8,8 @@ enum Context {
     DoubleQuote,
     Backtick,
     Parenthesis,
+    Substitution,
+    Case,
     Arithmetic,
 }
 
@@ -52,6 +54,31 @@ pub(super) struct MultilineGuard {
 }
 
 impl MultilineGuard {
+    /// Check nesting at the candidate position. Outside a fence, paired
+    /// backticks delimit Markdown inline code, which can be normalized.
+    pub(super) fn in_command_substitution(&self, prefix: &str) -> bool {
+        if !prefix.contains("$(") && (self.fence.is_none() || !prefix.contains('`')) {
+            return false;
+        }
+        let mut guard = Self {
+            fence: self.fence,
+            ..Self::default()
+        };
+        // A Markdown heading or issue number outside the code span can
+        // otherwise look like a shell comment and truncate the scan.
+        let code = if self.fence.is_none() {
+            super::inline_code_span(prefix).map_or(prefix, |(_, code)| code)
+        } else {
+            prefix
+        };
+        guard.scan(code);
+        // Bash can parse `$((cmd); ...)` as a subshell inside a substitution.
+        guard.contexts.iter().any(|context| {
+            matches!(context, Context::Substitution | Context::Arithmetic)
+                || (self.fence.is_some() && *context == Context::Backtick)
+        })
+    }
+
     /// Protect entire regions because partial arguments cannot be judged safely.
     pub(super) fn can_normalize(&mut self, line: &str) -> bool {
         let (indent, trimmed) = split_leading_indent(line);
@@ -330,7 +357,7 @@ impl MultilineGuard {
                     self.contexts.extend([Context::Arithmetic; 2]);
                     i += 1;
                 } else {
-                    self.contexts.push(Context::Parenthesis);
+                    self.contexts.push(Context::Substitution);
                 }
                 i += 1;
             } else if context != Some(Context::DoubleQuote) {
@@ -338,6 +365,25 @@ impl MultilineGuard {
                     b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => break,
                     b'\'' => self.contexts.push(Context::SingleQuote),
                     b'"' => self.contexts.push(Context::DoubleQuote),
+                    // A case pattern's closing parenthesis belongs to
+                    // the pattern, even when the opening one is omitted.
+                    b'c' if matches!(context, Some(Context::Substitution | Context::Case))
+                        && bytes[i..].starts_with(b"case")
+                        && bytes.get(i + 4).is_some_and(u8::is_ascii_whitespace)
+                        && super::is_command_position(line, i) =>
+                    {
+                        self.contexts.push(Context::Case);
+                    }
+                    b'e' if context == Some(Context::Case)
+                        && bytes[i..].starts_with(b"esac")
+                        && matches!(
+                            bytes.get(i + 4),
+                            None | Some(b' ' | b'\t' | b')' | b';' | b'|' | b'&')
+                        )
+                        && super::is_command_position(line, i) =>
+                    {
+                        self.contexts.pop();
+                    }
                     b'(' => {
                         if context == Some(Context::Arithmetic) {
                             self.contexts.push(Context::Arithmetic);
@@ -348,7 +394,11 @@ impl MultilineGuard {
                             self.contexts.push(Context::Parenthesis);
                         }
                     }
-                    b')' if matches!(context, Some(Context::Parenthesis | Context::Arithmetic)) => {
+                    b')' if matches!(
+                        context,
+                        Some(Context::Parenthesis | Context::Substitution | Context::Arithmetic)
+                    ) =>
+                    {
                         self.contexts.pop();
                     }
                     b'<' if context != Some(Context::Arithmetic)
