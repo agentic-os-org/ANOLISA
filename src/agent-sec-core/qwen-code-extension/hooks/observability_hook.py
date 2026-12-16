@@ -68,6 +68,7 @@ _SENSITIVE_METRIC_KEYS = {
     "parameters",
     "result",
     "error",
+    "stop_reason",
     "tool_calls",
 }
 _DROP = object()
