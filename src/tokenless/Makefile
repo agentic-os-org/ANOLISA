@@ -197,7 +197,7 @@ test-tokenless:
 # is a merge conflict waiting to happen.
 .PHONY: test-hook-scripts
 
-# The two suites below are the only members of `test-hooks` that CI can run:
+# The suites below are the members of `test-hooks` that CI can run:
 # tests/run-all-tests.sh drives the release binary installed on PATH on purpose
 # (see the note above its test 5.0b), so `test-hooks` as a whole needs an
 # installed tokenless and stays a developer-machine target. No workflow calls
@@ -206,15 +206,14 @@ test-tokenless:
 # must resolve a hook from its own adapter tree before the FHS and
 # home-directory fallbacks, and tool_ready_hook.sh must keep its hard bypass so
 # the dormant legacy four-phase flow (which runs any readable env-fix script)
-# stays unreachable. Both suites are plain bash over a mktemp sandbox with
-# generated fixtures -- no cargo build output, node, jq, rtk, python3 or
-# network, verified by running them under a PATH that holds only bash and
-# coreutils -- so they cost well under a second. They ride on
-# `test-integration` for the same reason test-claude-code-detect and
-# test-stale-helper-cleanup do: that is the hook-contract target the Test tokenless job
-# already calls, so the pair reaches CI with no workflow edit and no new setup.
+# stays unreachable. These suites run over a mktemp sandbox with generated
+# fixtures (test-env-fix-normalize.sh uses jq when installed) -- no cargo
+# build output, node, rtk, or network. They ride on `test-integration` for
+# the same reason test-claude-code-detect and test-stale-helper-cleanup do:
+# that is the hook-contract target the Test tokenless job already calls, so
+# these suites reach CI with no workflow edit and no new setup.
 test-hook-scripts:
-	@echo "==> Testing tokenless hook scripts (no external dependencies)..."
+	@echo "==> Testing tokenless hook scripts..."
 	bash tests/test-run-hook-install-scope.sh
 	bash tests/test-tool-ready-readable-fixer.sh
 	bash tests/test-codex-install-home-unset.sh
