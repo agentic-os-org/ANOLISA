@@ -135,6 +135,32 @@ class TestValidateMcpPrivateAtomicBackup(unittest.TestCase):
                 ["mcp.json", "mcp.json.bak"],
             )
 
+    def test_existing_regular_backup_is_preserved_and_aborts_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "mcp.json"
+            config.write_bytes(MALFORMED_SECRET_CONFIG)
+            backup = root / "mcp.json.bak"
+            backup.write_bytes(b"earlier valuable backup")
+
+            res = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT), VALID_MERGE_PAYLOAD, "--merge", str(config)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertIn("backup already exists", res.stderr)
+            self.assertIn("refusing to overwrite", res.stderr)
+            self.assertEqual(backup.read_bytes(), b"earlier valuable backup")
+            self.assertEqual(config.read_bytes(), MALFORMED_SECRET_CONFIG)
+            self.assertEqual(
+                sorted(p.name for p in root.iterdir()),
+                ["mcp.json", "mcp.json.bak"],
+            )
+
     @unittest.skipUnless(os.name == "posix", "POSIX file modes are required")
     def test_malformed_backup_stages_0600_before_writing_secrets(self) -> None:
         module = _load_module()
