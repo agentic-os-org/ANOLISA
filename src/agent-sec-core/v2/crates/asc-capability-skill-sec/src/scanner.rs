@@ -131,16 +131,47 @@ impl ScannerRegistry {
     /// Executes selected enabled built-ins without creating keys, manifests or snapshots.
     ///
     /// # Errors
-    /// Rejects invalid names, unreadable trees, expired deadlines and scanner initialization failures.
+    /// Rejects empty, retired or unregistered scanner names, unreadable trees, expired deadlines
+    /// and scanner initialization failures.
     pub fn scan(
         &self,
         root: &Path,
         names: Option<&[String]>,
         deadline: Instant,
     ) -> Result<Vec<ScanEntry>, SkillSecError> {
-        let requested = requested_names(names)?;
+        let requested = self.requested_names(names)?;
         let tree = ScanTree::open(root, deadline)?;
         self.scan_tree(&tree, &requested, deadline)
+    }
+
+    /// Validates that a scanner name is syntactically valid, not retired, and registered.
+    ///
+    /// # Errors
+    /// Rejects empty, retired, or unregistered scanner names.
+    pub fn validate_registered(&self, name: &str) -> Result<(), SkillSecError> {
+        validate_name(name)?;
+        if !self.scanners.iter().any(|s| s.name == name) {
+            let registered: Vec<_> = self.scanners.iter().map(|s| s.name.as_str()).collect();
+            return Err(SkillSecError::Invalid(format!(
+                "unknown scanner: {name}; registered scanners: {}",
+                registered.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn requested_names(
+        &self,
+        names: Option<&[String]>,
+    ) -> Result<Vec<String>, SkillSecError> {
+        let requested = names.filter(|n| !n.is_empty()).map_or_else(
+            || DEFAULT_SCANNERS.map(String::from).to_vec(),
+            <[String]>::to_vec,
+        );
+        for name in &requested {
+            self.validate_registered(name)?;
+        }
+        Ok(requested)
     }
 
     // Callers pass validated selections or built-in constants; raw input enters through scan().
@@ -188,13 +219,14 @@ impl ScannerRegistry {
     /// Normalizes an external report; no external program or service is invoked.
     ///
     /// # Errors
-    /// Rejects retired scanner names, invalid report shape and invalid typed evidence fields.
+    /// Rejects empty, retired or unregistered scanner names, invalid report shape and invalid
+    /// typed evidence fields.
     pub fn parse_external(
         &self,
         scanner: &str,
         value: &Value,
     ) -> Result<ParsedFindings, SkillSecError> {
-        validate_name(scanner)?;
+        self.validate_registered(scanner)?;
         let mut result = parse_findings(value)?;
         let parser = self
             .scanners
@@ -221,10 +253,10 @@ fn static_limit(scanner: &ScannerConfig) -> Result<u64, SkillSecError> {
         })
 }
 
-/// Validates current public scanner input, without historical-name aliases.
+/// Validates public scanner name syntax, rejecting empty or retired names.
 ///
 /// # Errors
-/// Rejects empty or retired names; custom scanner names remain supported.
+/// Rejects empty or retired names; used when validating configured scanner names.
 pub fn validate_name(name: &str) -> Result<(), SkillSecError> {
     let replacement = match name {
         "skill-code-scanner" => Some("code-scanner"),
@@ -240,17 +272,6 @@ pub fn validate_name(name: &str) -> Result<(), SkillSecError> {
         return Err(SkillSecError::Invalid("scanner name is empty".into()));
     }
     Ok(())
-}
-
-pub(crate) fn requested_names(names: Option<&[String]>) -> Result<Vec<String>, SkillSecError> {
-    let requested = names.filter(|n| !n.is_empty()).map_or_else(
-        || DEFAULT_SCANNERS.map(String::from).to_vec(),
-        <[String]>::to_vec,
-    );
-    for name in &requested {
-        validate_name(name)?;
-    }
-    Ok(requested)
 }
 
 pub(crate) fn scan_entry(scanner: String, version: String, findings: Vec<Finding>) -> ScanEntry {

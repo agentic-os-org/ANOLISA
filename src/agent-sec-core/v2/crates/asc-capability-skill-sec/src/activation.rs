@@ -330,7 +330,7 @@ mod tests {
         let (_temporary, service, root) = fixture();
         let deadline = Instant::now() + Duration::from_secs(120);
         service
-            .certify(&root, "fixture", None, &json!([]), deadline)
+            .certify(&root, "skill-vetter", None, &json!([]), deadline)
             .unwrap();
         let directory = Directory::open(&root.io_dir).unwrap();
         let ledger = Ledger::open(&directory, false).unwrap().unwrap();
@@ -391,7 +391,7 @@ mod tests {
     fn xattr_failure_preserves_committed_decision_and_reports_retry() {
         let (_temporary, service, root) = fixture();
         service
-            .certify(&root, "fixture", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
         let directory = Directory::open(&root.io_dir).unwrap();
         let ledger = Ledger::open(&directory, false).unwrap().unwrap();
@@ -424,13 +424,13 @@ mod tests {
         let (_temporary, service, root) = fixture();
         // v000001: older eligible Pass version before the Block boundary.
         service
-            .certify(&root, "fixture", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
 
         // v000002: newer Pass version, then explicitly blocked by the user.
         std::fs::write(root.io_dir.join("SKILL.md"), "# v2\n").unwrap();
         service
-            .certify(&root, "fixture", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
         service
             .decide(
@@ -447,7 +447,7 @@ mod tests {
         service
             .certify(
                 &root,
-                "fixture",
+                "skill-vetter",
                 None,
                 &json!([{"rule":"review","level":"deny","message":"malicious"}]),
                 deadline(),
@@ -484,7 +484,7 @@ mod tests {
         service
             .certify(
                 &root,
-                "fixture",
+                "skill-vetter",
                 None,
                 &json!([{"rule":"note","level":"warn","message":"minor"}]),
                 deadline(),
@@ -494,7 +494,7 @@ mod tests {
         service
             .certify(
                 &root,
-                "fixture",
+                "skill-vetter",
                 None,
                 &json!([{"rule":"review","level":"deny","message":"malicious"}]),
                 deadline(),

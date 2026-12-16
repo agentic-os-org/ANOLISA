@@ -31,7 +31,6 @@ from agent_sec_cli.skill_ledger.core.decision import (
 )
 from agent_sec_cli.skill_ledger.core.status import ledger_status
 from agent_sec_cli.skill_ledger.errors import ConfigError
-from agent_sec_cli.skill_ledger.scanner.names import validate_scanner_name
 from agent_sec_cli.skill_ledger.scanner.registry import ScannerRegistry
 from agent_sec_cli.skill_ledger.signing.ed25519 import NativeEd25519Backend
 from agent_sec_cli.skill_ledger.signing.key_manager import (
@@ -201,11 +200,12 @@ class SkillLedgerBackend(BaseBackend):
             )
         try:
             # Validate before handlers can initialize keys or mutate ledger state.
-            load_config()
+            config = load_config()
+            registry = ScannerRegistry.from_config(config)
             for name in kwargs.get("scanner_names") or []:
-                validate_scanner_name(name)
+                registry.require_scanner(name)
             if "scanner" in kwargs:
-                validate_scanner_name(kwargs["scanner"])
+                registry.require_scanner(kwargs["scanner"])
             if kwargs.get("policy") is not None:
                 validate_activation_policy(kwargs["policy"])
         except (ConfigError, ValueError) as exc:

@@ -4487,3 +4487,77 @@ def test_certify_custom_external_scanner(tmp_path):
         ["audit", str(skill), "--verify-snapshots"], env_extra=env
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_unregistered_scanners_fail_before_key_creation_and_preserve_ledger(tmp_path):
+    env = {
+        "XDG_DATA_HOME": str(tmp_path / "xdg_data"),
+        "XDG_CONFIG_HOME": str(tmp_path / "xdg_config"),
+    }
+    skill = make_skill(
+        tmp_path / "skills",
+        "demo",
+        {"SKILL.md": "---\nname: demo\ndescription: Safe demo\n---\nSafe\n"},
+    )
+    findings = write_findings_file(tmp_path, "findings.json", [])
+    key_dir = tmp_path / "xdg_data" / "agent-sec" / "skill-ledger"
+
+    # Before initialization: invalid scanner names fail without creating keys or ledger.
+    for args in (
+        ["scan", str(skill), "--scanners", "code-scanner,no-such-scanner"],
+        ["scan", str(skill), "--force", "--scanners", "no-such-scanner"],
+        [
+            "certify",
+            str(skill),
+            "--findings",
+            str(findings),
+            "--scanner",
+            "no-such-scanner",
+        ],
+    ):
+        result = run_skill_ledger(args, env_extra=env)
+        assert result.returncode != 0, (args, result.stdout, result.stderr)
+        assert "no-such-scanner" in result.stderr
+        assert not key_dir.exists()
+        assert not (skill / ".skill-meta").exists()
+
+    # Initialize ledger with default scan.
+    init_scan = run_skill_ledger(["scan", str(skill)], env_extra=env)
+    assert init_scan.returncode == 0, init_scan.stderr
+    latest_path = skill / ".skill-meta" / "latest.json"
+    before = latest_path.read_bytes()
+
+    # After initialization: unregistered scanners fail cleanly without noop or forged provenance.
+    for args in (
+        ["scan", str(skill), "--scanners", "code-scanner,no-such-scanner"],
+        ["scan", str(skill), "--force", "--scanners", "no-such-scanner"],
+        [
+            "certify",
+            str(skill),
+            "--findings",
+            str(findings),
+            "--scanner",
+            "no-such-scanner",
+        ],
+    ):
+        result = run_skill_ledger(args, env_extra=env)
+        assert result.returncode != 0, (args, result.stdout, result.stderr)
+        assert "no-such-scanner" in result.stderr
+        assert latest_path.read_bytes() == before
+
+    # Control: registered scanner succeeds on certify.
+    valid_certify = run_skill_ledger(
+        [
+            "certify",
+            str(skill),
+            "--findings",
+            str(findings),
+            "--scanner",
+            "skill-vetter",
+        ],
+        env_extra=env,
+    )
+    assert valid_certify.returncode == 0, valid_certify.stderr
+    out = parse_json_output(valid_certify.stdout)
+    assert out["status"] == "scanned"
+    assert out["scannersRun"] == ["skill-vetter"]

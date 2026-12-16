@@ -1002,7 +1002,7 @@ mod tests {
         let request = SkillSecRequest {
             command: SkillSecCommand::Certify {
                 skill_dir: identity.clone(),
-                scanner: "custom".into(),
+                scanner: "skill-vetter".into(),
                 scanner_version: None,
                 findings: json!([{"rule":"risk","level":"deny","message":"unsafe"}]),
             },
@@ -1108,7 +1108,7 @@ mod tests {
         let request = SkillSecRequest {
             command: SkillSecCommand::Certify {
                 skill_dir: root.identity.clone(),
-                scanner: "fixture".into(),
+                scanner: "skill-vetter".into(),
                 scanner_version: None,
                 findings: json!([{"rule":"private-rule","level":"deny","message":"PRIVATE_SOURCE_MARKER","file":"private.py"}]),
             },
@@ -1737,7 +1737,7 @@ mod tests {
             &request(
                 SkillSecCommand::Certify {
                     skill_dir: identity.clone(),
-                    scanner: "custom".into(),
+                    scanner: "skill-vetter".into(),
                     scanner_version: None,
                     findings: json!([]),
                 },

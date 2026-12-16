@@ -187,6 +187,14 @@ class TestScannerRegistry(unittest.TestCase):
         reg = self._make_registry()
         self.assertIsNone(reg.get_scanner("nonexistent"))
 
+    def test_require_scanner_accepts_registered_and_rejects_unknown_or_empty(self):
+        reg = self._make_registry()
+        self.assertEqual(reg.require_scanner("skill-vetter").name, "skill-vetter")
+        self.assertEqual(reg.require_scanner("pattern-scanner").name, "pattern-scanner")
+        for bad in ("no-such-scanner", "", "   ", "cisco-static-scanner"):
+            with self.assertRaises(ValueError):
+                reg.require_scanner(bad)
+
     def test_get_parser_for_scanner_chain(self):
         """scanner → parser name → parser info lookup chain must work."""
         reg = self._make_registry()

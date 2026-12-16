@@ -123,6 +123,20 @@ class ScannerRegistry:
         """Return the scanner with *name*, or ``None``."""
         return self._scanners.get(validate_scanner_name(name))
 
+    def require_scanner(self, name: str) -> ScannerInfo:
+        """Validate *name* and return its registered :class:`ScannerInfo`.
+
+        Raises ``ValueError`` if *name* is empty, retired, or not registered.
+        """
+        canonical = validate_scanner_name(name)
+        scanner = self._scanners.get(canonical)
+        if scanner is None:
+            registered = ", ".join(self._scanners.keys())
+            raise ValueError(
+                f"unknown scanner: {canonical}; registered scanners: {registered}"
+            )
+        return scanner
+
     def get_parser(self, name: str) -> Optional[ParserInfo]:
         """Return the parser with *name*, or ``None``."""
         return self._parsers.get(name)

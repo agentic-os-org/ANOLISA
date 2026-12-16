@@ -145,7 +145,7 @@ fn v1_scanner_and_analyze_fixtures_preserve_findings_and_coverage() {
 fn external_findings_preserve_v1_normalization_and_visible_warnings() {
     let fixture: Value = serde_json::from_str(include_str!("fixtures/scanners.json")).unwrap();
     let result = ScannerRegistry::default()
-        .parse_external("custom", &fixture["external"]["input"])
+        .parse_external("skill-vetter", &fixture["external"]["input"])
         .unwrap();
     assert_eq!(
         serde_json::to_value(result.findings).unwrap(),
@@ -161,7 +161,7 @@ fn external_findings_preserve_v1_normalization_and_visible_warnings() {
     ] {
         assert!(
             ScannerRegistry::default()
-                .parse_external("custom", &invalid)
+                .parse_external("skill-vetter", &invalid)
                 .is_err()
         );
     }
@@ -192,13 +192,29 @@ fn registry_selection_disabled_entries_and_parser_fallback_are_explicit() {
             .len(),
         1
     );
-    for alias in ["skill-code-scanner", "cisco-static-scanner", ""] {
-        assert!(
-            registry
-                .scan(&root, Some(&[alias.into()]), deadline())
-                .is_err()
-        );
-        assert!(registry.parse_external(alias, &json!([])).is_err());
+    for invalid_name in [
+        "skill-code-scanner",
+        "cisco-static-scanner",
+        "",
+        "   ",
+        "no-such-scanner",
+    ] {
+        assert!(matches!(
+            registry.scan(&root, Some(&[invalid_name.into()]), deadline()),
+            Err(SkillSecError::Invalid(_))
+        ));
+        assert!(matches!(
+            registry.scan(
+                &root,
+                Some(&["code-scanner".into(), invalid_name.into()]),
+                deadline()
+            ),
+            Err(SkillSecError::Invalid(_))
+        ));
+        assert!(matches!(
+            registry.parse_external(invalid_name, &json!([])),
+            Err(SkillSecError::Invalid(_))
+        ));
     }
     for limit in [json!(0), json!(-1), json!("100"), json!(false)] {
         let config =
