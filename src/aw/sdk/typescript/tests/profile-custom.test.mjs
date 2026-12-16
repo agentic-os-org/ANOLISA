@@ -436,6 +436,39 @@ test("a required session field binds an async call to its entry identity", async
   await source.teardown();
 });
 
+for (const requireSessionField of [false, true]) {
+  test(`first iterator read keeps the entry identity (required session: ${requireSessionField})`, async t => {
+    const { root, entry } = appFixture(t, {
+      "main.cjs": "exports.run = async function* (input, host, operation) { yield operation(); };",
+    });
+    const app = createRequire(entry)("profile-fixture");
+    const doc = pinnedTool(app.run);
+    doc.targets[0].call = "async_iter";
+    Object.assign(doc.targets[0].fields, {
+      session_id: field("arg.1.session"),
+      call_id: field("arg.1.call"),
+      tool_name: field("arg.1.name"),
+    });
+    const service = await policyFixture(t, root, [
+      { event: "tool.before", step: "gate", on_error: "block", budget_ms: 1000 },
+    ]);
+    const source = await installProfile(t, doc, { resolveFrom: entry, requireSessionField });
+    await source.activate({ endpoint: service.endpoint, target: "fixture" });
+    const original = { session: "a", call: "one", name: "run" };
+    for (const key of ["call", "name"]) {
+      const host = { ...original };
+      const pending = app.run({}, host, () => assert.fail("changed tool ran")).next();
+      host[key] = "changed";
+      await assert.rejects(pending, { code: "source_input_mutated" });
+    }
+    assert.deepEqual(service.events(), []);
+    const stream = app.run({}, original, currentExecutionContext);
+    assert.equal((await stream.next()).value.callId, "one");
+    await stream.return();
+    await source.teardown();
+  });
+}
+
 test("a lazy iterator binds the host session before its first next()", async t => {
   const { root, entry } = appFixture(t, {
     "main.cjs": `exports.entered = [];

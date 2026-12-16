@@ -7,9 +7,10 @@ from unittest.mock import AsyncMock
 
 from aw_sdk import AwError
 from aw_sdk._execution_context import tool_execution
+from aw_sdk._profile_process import ProcessProfile
 from aw_sdk.profile_source import function_code_sha256
 from aw_sdk.sources import ExecutionContext, SourceDenied, current_execution_context
-from test_profile_eval import capability, field
+from test_profile_eval import capability, document, field
 from test_profile_source import BLOCK, CONTINUE, ProfileFixture, tool_target
 from tid_carrier_fixture import CarrierCase
 
@@ -83,6 +84,143 @@ class ProfileExecutionTests(ProfileFixture):
         self.assertIsNone(current_execution_context())
         for copy in copies:
             self.assertIsNone(copy.run(current_execution_context))
+
+    async def test_identity_cannot_change_before_the_first_hook(self) -> None:
+        seen = []
+
+        def operation() -> None:
+            seen.append(current_execution_context().call_id)
+
+        async def run(payload: dict, host: dict) -> None:
+            operation()
+
+        async def chunks(payload: dict, host: dict) -> AsyncIterator[None]:
+            yield operation()
+
+        def items(payload: dict, host: dict) -> Iterator[None]:
+            yield operation()
+
+        specs = []
+        for fn, shape in ((run, "async"), (chunks, "async_iter"), (items, "sync_iter")):
+            setattr(self.module, fn.__name__, fn)
+            spec = tool_target(fn.__name__, call=shape)
+            del spec["hooks"]["tool.after"], spec["fields"]["result"]
+            spec["fields"].update(
+                session_id=field("arg.1.session"),
+                call_id=field("arg.1.call"),
+                tool_name=field("arg.1.name"),
+            )
+            specs.append(spec)
+
+        profile = ProcessProfile.probe(document(*specs))
+        profile.cooperative = True
+        self.addAsyncCleanup(profile.teardown)
+        profile.install()
+        profile.verify()
+        handler = AsyncMock(return_value=CONTINUE)
+        language = self.fake_language(profile, handler, None)
+        open_task = language.instance.task
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def wait_for_scope(**options):
+            entered.set()
+            await resume.wait()
+            return await open_task(**options)
+
+        language.instance.task = wait_for_scope
+        await profile.activate(language)
+        for name, first in (
+            ("run", lambda value: value),
+            ("chunks", anext),
+            ("items", lambda value: asyncio.to_thread(next, value)),
+        ):
+            for key in ("session", "call", "name"):
+                for implicit in (False, True):
+                    host = {"session": "a", "call": "one", "name": "run"}
+                    tool = getattr(self.module, name)
+                    if implicit:
+                        entered.clear()
+                        resume.clear()
+                        pending = asyncio.ensure_future(first(tool({}, host)))
+                        await asyncio.wait_for(entered.wait(), 2)
+                        host[key] = "changed"
+                        resume.set()
+                        with self.assertRaisesRegex(AwError, "source_input_mutated"):
+                            await pending
+                    else:
+                        resume.set()
+                        async with profile.request():
+                            pending = first(tool({}, host))
+                            host[key] = "changed"
+                            with self.assertRaisesRegex(
+                                AwError, "source_input_mutated"
+                            ):
+                                await pending
+        handler.assert_not_awaited()
+        self.assertEqual(seen, [])
+        await self.module.run({}, {"session": "a", "call": "one", "name": "run"})
+        self.assertEqual(seen, ["one"])
+        handler.assert_awaited_once()
+
+    async def test_draining_stream_keeps_nested_tool_entry_identity(self) -> None:
+        async def nested(payload: dict, host: dict) -> str:
+            self.fail("changed tool reached native execution")
+
+        async def stream(payload: dict) -> AsyncIterator[str]:
+            yield "first"
+            host = {"session": "a", "call": "one"}
+            pending = self.module.nested({}, host)
+            host.update(session="b", call="two")
+            yield await pending
+
+        self.module.stream, self.module.nested = stream, nested
+        outer = tool_target("stream", call="async_iter")
+        inner = tool_target("nested")
+        inner["fields"].update(
+            session_id=field("arg.1.session"), call_id=field("arg.1.call")
+        )
+        for spec in (outer, inner):
+            del spec["hooks"]["tool.after"], spec["fields"]["result"]
+        handler = AsyncMock(return_value=CONTINUE)
+        profile = await self.activate([outer, inner], handler)
+        async with profile.request():
+            it = self.module.stream({})
+            self.assertEqual(await anext(it), "first")
+            drain = asyncio.create_task(profile.teardown())
+            await asyncio.sleep(0)
+            self.assertEqual(profile._state, "draining")
+            with self.assertRaisesRegex(AwError, "source_input_mutated"):
+                await anext(it)
+            await it.aclose()
+        await asyncio.wait_for(drain, 2)
+        handler.assert_awaited_once()
+
+    async def test_implicit_fallback_skips_identity_validation(self) -> None:
+        async def run(payload: dict, host: dict) -> int:
+            self.assertIsNone(current_execution_context())
+            return host["call"]
+
+        self.module.run = run
+        spec = tool_target()
+        spec["fields"]["call_id"] = field("arg.1.call")
+        profile = ProcessProfile.probe(document(spec), availability="native_fallback")
+        profile.cooperative = True
+        self.addAsyncCleanup(profile.teardown)
+        profile.install()
+        profile.verify()
+        handler = AsyncMock(return_value=CONTINUE)
+        language = self.fake_language(profile, handler, None)
+        open_task = language.instance.task
+
+        async def fallback(**options):
+            task = await open_task(**options)
+            task.fallback = True
+            return task
+
+        language.instance.task = fallback
+        await profile.activate(language)
+        self.assertEqual(await self.module.run({}, {"call": 1}), 1)
+        handler.assert_not_awaited()
 
     async def test_call_id_is_fixed_before_session_start(self) -> None:
         metadata = {"call": "one"}

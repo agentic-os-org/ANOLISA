@@ -67,6 +67,8 @@ function* before(context) {
     hooks,
     target: { fields },
   } = context;
+  // A lazy iterator can suspend between next() and the first Hook.
+  context.verifyEntry?.();
   const options = { sessionId: context.sessionId };
   if (hooks.has("tool.before") || hooks.has("permission.request") || hooks.has("tool.after")) {
     context.name = validateIdentity(readField(fields.tool_name, context));
@@ -486,12 +488,18 @@ export function runProfileCall({
     const mappedSession = entry ? entry.sessionId : fieldValue(fields.session_id, context);
     // A required session on a lazy iterator already binds the first Hook to its
     // entry value. A newly acquired Scope must reject drift before any Hook.
-    if (entry && (
-      ((entry.cooperative || !options.requireSessionField) &&
-        fieldValue(fields.session_id, context) !== mappedSession) ||
-      fieldValue(fields.call_id, context) !== entry.callId ||
-      fieldValue(fields.tool_name, context) !== entry.toolName
-    )) throw new AwError("source_input_mutated");
+    if (entry) {
+      const verifyEntry = () => {
+        if (
+          ((entry.cooperative || !options.requireSessionField) &&
+            fieldValue(fields.session_id, context) !== mappedSession) ||
+          fieldValue(fields.call_id, context) !== entry.callId ||
+          fieldValue(fields.tool_name, context) !== entry.toolName
+        ) throw new AwError("source_input_mutated");
+      };
+      verifyEntry();
+      if (target.call === "async_iter") context.verifyEntry = verifyEntry;
+    }
     context.sessionId = options.requireSessionField
       ? validateIdentity(mappedSession)
       : sessionForCall(mappedSession, context, options, binding);
