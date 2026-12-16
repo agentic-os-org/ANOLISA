@@ -150,6 +150,13 @@ by OpenClaw. When that ID is known, the matching session JSONL must be present
 to include `session_tokens` in the trial metadata. If OpenClaw returns no ID,
 the runner uses the newest session JSONL in the trial profile.
 
+The runner skips malformed records without counting any of their tokens.
+Each round needs a positive whole number for `totalTokens`. When present,
+`input` and `output` must be non-negative whole numbers. Missing counts default
+to zero. Totals sum input and output across accepted rounds, and input deltas
+compare consecutive accepted rounds. If none qualify, the runner omits
+`session_tokens`.
+
 ### Installed mode (harbor built-in)
 
 In installed mode, harbor's built-in `openclaw` agent runs OpenClaw **inside** the

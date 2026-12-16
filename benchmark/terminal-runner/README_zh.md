@@ -147,6 +147,11 @@ External agent 按 OpenClaw 返回的会话 ID 统计每轮 token 用量。已�
 只有对应的会话 JSONL 存在才会在试验元数据中写入 `session_tokens`。
 OpenClaw 未返回 ID 时，运行器读取本次试验配置目录中最新的会话 JSONL。
 
+运行器会跳过损坏的记录，该记录中的 token 都不计入统计。每轮的
+`totalTokens` 须为正整数，`input` 和 `output` 须为非负整数，缺省按零计算。
+总量为所有有效轮次的输入和输出之和，输入增量按相邻有效轮次计算。
+没有有效轮次时，试验元数据中不写入 `session_tokens`。
+
 ### Installed mode（harbor 内置）
 
 Installed 模式下，harbor 内置的 `openclaw` agent 在**容器内**运行 OpenClaw（通过 nvm + npm 自动安装）。内置 agent 仅支持固定的一组 provider（`openai`、`anthropic`、`nvidia`）；对于任何 OpenAI 兼容端点（如 DashScope），请使用 `openai` provider 配合 `OPENAI_BASE_URL` / `OPENAI_API_KEY`。Qwen 模型不支持 thinking 模式，需传 `--agent-kwarg thinking=off`。
