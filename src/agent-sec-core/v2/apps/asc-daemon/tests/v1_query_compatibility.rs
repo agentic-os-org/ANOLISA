@@ -227,7 +227,7 @@ async fn v1_envelope_preserves_obs_queries_and_caller_selection() {
     )
     .await;
     assert_eq!(rejected["error"]["code"], "bad_request");
-    for timeout_ms in [0, 300_001, 4_294_967_295] {
+    for timeout_ms in [0_u64, 300_001, 4_294_967_295] {
         let response = support::request_json(
             &socket,
             &json!({"method":"daemon.health","params":{},"caller":"agentsight",
@@ -242,7 +242,7 @@ async fn v1_envelope_preserves_obs_queries_and_caller_selection() {
         );
         assert_eq!(response["exit_code"], 1);
     }
-    for timeout_ms in [1, 300_000] {
+    for timeout_ms in [1_u64, 300_000] {
         let response = support::request_json(
             &socket,
             &json!({"method":"daemon.health","params":{},"caller":"agentsight",
