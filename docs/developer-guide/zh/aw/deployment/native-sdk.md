@@ -507,8 +507,13 @@ asyncio.run(main())
   与 `instrument`，Python 提供 `wrap_input`、`wrap_tool` 与 `instrument`。被阻断的 `input.submit` 和
   `tool.before` 在原生执行前抛出 `SourceDenied`。包装器在准入前深拷贝普通 JSON 参数，供提取与原生执行
   （含流首次读取）共用。类实例等自定义参数须提供 `snapshotArg`（TypeScript）或 `snapshot_arg`（Python）
-  返回独立副本（例如 `snapshotArg: req => new RequestData(req.text)`）；缺少回调或返回原对象报
-  `source_input_snapshot_required`。可在 `toolMethods`／`tool_methods` 中逐方法设置（Python 也支持在
+  返回独立副本（例如 `snapshotArg: req => new RequestData(req.text)`）。
+  TypeScript 的 `Uint8Array` 和 Python 的 `bytes` 等二进制参数也需要快照
+  （Python 示例为 `lambda v: memoryview(v).tobytes()`）。
+  使用 `extractInput` 或 `extract_input` 生成无损 JSON 投影。
+  缺少快照回调或返回原对象会触发 `source_input_snapshot_required`。
+  仅当参数是 Python 内置 `bytes` 类型的空对象时，快照回调可以返回原对象。
+  可在 `toolMethods`／`tool_methods` 中逐方法设置快照回调（Python 也支持在
   `instrument` 上设置默认值）。自定义提取器须读取参数副本并覆盖所有策略检查字段，SDK 会在派发前复核投影。
 - **工具执行上下文**。要在嵌套操作中识别当前工具，Python 调用 `aw_sdk.sources` 的
   `current_execution_context()`，Node.js 调用 `@anolisa/aw-sdk/sources` 的
