@@ -164,7 +164,7 @@ fn scan_with_regex(
     }
     let mut findings = run_regex_rules(code, &rule_set, language)?;
     if language == Language::Python {
-        let commands = extract_python_shell_commands(code)?;
+        let commands = extract_python_shell_commands(code);
         if !commands.is_empty() {
             let mut shell_rules = load_rules(Language::Bash)?;
             if let Some(enabled) = rules {
@@ -520,5 +520,94 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn reordered_python_subprocess_keyword_arguments_match_first_position() {
+        for (first_pos, reordered, expected_rule) in [
+            (
+                "import subprocess\nsubprocess.run(args=\"rm -rf /\", shell=True)",
+                "import subprocess\nsubprocess.run(shell=True, args=\"rm -rf /\")",
+                "shell-recursive-delete",
+            ),
+            (
+                "import subprocess\nsubprocess.Popen(args=\"cat /etc/shadow\", shell=True)",
+                "import subprocess\nsubprocess.Popen(shell=True, args=\"cat /etc/shadow\")",
+                "shell-read-sensitive-file",
+            ),
+            (
+                r#"subprocess.call(args="rm -rf /", cwd="/tmp", shell=True)"#,
+                r#"subprocess.call(cwd="/tmp", shell=True, args="rm -rf /")"#,
+                "shell-recursive-delete",
+            ),
+            (
+                r#"subprocess.check_call(args="rm -rf /", env={"A": "1"}, shell=True)"#,
+                r#"subprocess.check_call(env={"A": "1"}, shell=True, args="rm -rf /")"#,
+                "shell-recursive-delete",
+            ),
+            (
+                r#"subprocess.check_output(args="cat /etc/shadow", shell=True)"#,
+                r#"subprocess.check_output(shell=True, args="cat /etc/shadow")"#,
+                "shell-read-sensitive-file",
+            ),
+            (
+                r#"os.popen(cmd="cat /etc/shadow", mode="r")"#,
+                r#"os.popen(mode="r", cmd="cat /etc/shadow")"#,
+                "shell-read-sensitive-file",
+            ),
+            (
+                r#"subprocess.getoutput(cmd="rm -rf /", encoding="utf-8")"#,
+                r#"subprocess.getoutput(encoding="utf-8", cmd="rm -rf /")"#,
+                "shell-recursive-delete",
+            ),
+            (
+                r#"subprocess.getstatusoutput(cmd="rm -rf /", encoding="utf-8")"#,
+                r#"subprocess.getstatusoutput(encoding="utf-8", cmd="rm -rf /")"#,
+                "shell-recursive-delete",
+            ),
+        ] {
+            let baseline = scan(first_pos, Language::Python, None, "regex");
+            let actual = scan(reordered, Language::Python, None, "regex");
+            assert!(actual.ok, "{reordered}: {}", actual.summary);
+            assert_eq!(actual.language, Language::Python, "{reordered}");
+            assert_eq!(actual.verdict, Verdict::Warn, "{reordered}");
+            assert_eq!(actual.verdict, baseline.verdict, "{reordered}");
+            assert_eq!(actual.findings, baseline.findings, "{reordered}");
+            assert_eq!(actual.summary, baseline.summary, "{reordered}");
+            assert!(
+                actual
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == expected_rule),
+                "{reordered}: missing {expected_rule} in {:?}",
+                actual.findings
+            );
+        }
+
+        let inline = scan(
+            r#"python3 -c 'import subprocess; subprocess.run(shell=True, args="rm -rf /")'"#,
+            Language::Bash,
+            None,
+            "regex",
+        );
+        assert!(inline.ok, "{}", inline.summary);
+        assert_eq!(inline.language, Language::Python);
+        assert_eq!(inline.verdict, Verdict::Warn);
+        assert!(
+            inline
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "shell-recursive-delete")
+        );
+
+        let non_matching = scan(
+            r#"subprocess.run(shell=True, my_args="rm -rf /")"#,
+            Language::Python,
+            None,
+            "regex",
+        );
+        assert!(non_matching.ok);
+        assert_eq!(non_matching.verdict, Verdict::Pass);
+        assert_eq!(non_matching.findings, []);
     }
 }
