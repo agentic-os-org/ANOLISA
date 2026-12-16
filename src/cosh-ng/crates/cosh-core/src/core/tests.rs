@@ -40,6 +40,7 @@ fn hook_failure_audit_is_distinct_from_real_allow() {
         notifications: Vec::new(),
         approval_reasons: Vec::new(),
         hook_failures: Vec::new(),
+        additional_context: None,
     };
     assert_eq!(
         pre_tool_hook_audit(&allow),
@@ -55,6 +56,7 @@ fn hook_failure_audit_is_distinct_from_real_allow() {
             hook_name: "probe".to_string(),
             kind: crate::hook::HookFailureKind::InvalidJson,
         }],
+        additional_context: None,
     };
     assert_eq!(
         pre_tool_hook_audit(&fail_open),

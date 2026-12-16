@@ -90,8 +90,8 @@ Hook 返回 `ask` 时，可以附带可选的 `approvalReason`：
 
 ## 添加上下文或子进程变量
 
-`hookSpecificOutput.additional_context` 会把文本加入 Agent 上下文：`PostToolUse`
-追加到工具结果，`PostToolUseFailure` 追加到失败的工具结果，
+`hookSpecificOutput.additional_context` 会把文本加入 Agent 上下文：`PreToolUse` 和
+`PostToolUse` 追加到工具结果，`PostToolUseFailure` 追加到失败的工具结果，
 `UserPromptSubmit` / `SessionStart` 以上下文消息加入。`env` 只注入 Hook 子进程：
 
 ```toml
