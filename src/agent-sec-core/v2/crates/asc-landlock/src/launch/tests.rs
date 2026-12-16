@@ -110,7 +110,8 @@ fn kernel_installation_honors_selected_abi_masks() {
                         access,
                     ),
                 ]),
-                &mut [],
+                &BTreeMap::new(),
+                &mut Report::new(Operation::Check, Mode::Strict),
             )
             .unwrap();
             assert!(fs::read(readonly.join("data")).is_ok());

@@ -36,6 +36,7 @@ fn remove_access() -> BitFlags<AccessFs> {
 
 pub(super) struct Plan {
     pub access: BTreeMap<Scope, BitFlags<AccessFs>>,
+    pub grant_ids: BTreeMap<Scope, BTreeSet<String>>,
     pub diagnostics: Vec<Diagnostic>,
     pub has_applicable_rules: bool,
     pub handles_execution: bool,
@@ -75,6 +76,22 @@ impl Plan {
                 *self.access.entry(grant.clone()).or_default() |= access;
             }
         }
+        // Several Cedar permits can contribute to one path rule. Preserve
+        // their IDs for diagnostics that can only be produced at pin time.
+        for permit in statements.iter().filter(|stmt| !stmt.restrict) {
+            for scope in &permit.rule.scopes {
+                if self
+                    .access
+                    .get(scope)
+                    .is_some_and(|rights| rights.intersects(permit.rule.access))
+                {
+                    self.grant_ids
+                        .entry(scope.clone())
+                        .or_default()
+                        .insert(permit.label.to_owned());
+                }
+            }
+        }
     }
 }
 
@@ -91,6 +108,7 @@ pub(super) fn compile(
         .any(|path| path == executable);
     let mut plan = Plan {
         access: BTreeMap::new(),
+        grant_ids: BTreeMap::new(),
         diagnostics: Vec::new(),
         has_applicable_rules: false,
         handles_execution: false,

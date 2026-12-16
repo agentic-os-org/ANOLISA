@@ -102,6 +102,15 @@ To run the target, omit `--check`. For supervised launch, `--status-fd FD`
 writes newline-delimited reports to an inherited pipe. Read through EOF to
 receive any later exec failure.
 
+If a grant path crosses a symbolic link such as `/bin` on some systems, strict
+mode rejects it. `--best-effort` skips that grant without following the link,
+records a `skipped_grant` diagnostic and installs the remaining rules. It also
+skips unsupported character devices such as `/dev/urandom`. The existing
+`/dev/null` grant remains supported. If no grants remain, handled rights
+stay denied. An installed ruleset can still
+prevent the target from running. Use the real directory path when you intend
+to grant access there.
+
 ### Execution rules
 
 Use static Cedar `file.exec` rules to authorize exact executable paths or
