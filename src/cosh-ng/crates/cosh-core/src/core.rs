@@ -1688,6 +1688,7 @@ impl CoshCore {
                     hook_decision,
                 );
                 let approval_reasons = hook_result.approval_reasons.clone();
+                let pre_hook_context = hook_result.additional_context.as_deref();
 
                 let (outcome, params) = match hook_result.decision {
                     HookDecision::Block(reason) | HookDecision::HookFailure(reason) => {
@@ -2073,21 +2074,26 @@ impl CoshCore {
                 );
 
                 // Precedence: block/deny > updated response > original,
-                // then append additional context.
+                // then append the PreToolUse context and the PostToolUse
+                // context in firing order. A deny drops both, matching the
+                // `PreToolUseResult::additional_context` contract.
                 let mut result = if let HookDecision::Block(reason) = &post_hook.decision {
                     ToolResult::error(format!("Post-tool hook denied: {reason}"))
                 } else if post_hook.updated_tool_response.is_some()
                     || post_hook.additional_context.is_some()
+                    || pre_hook_context.is_some()
                 {
-                    let base = post_hook
+                    let mut output = post_hook
                         .updated_tool_response
                         .as_deref()
-                        .unwrap_or(&result.output);
-                    let output = if let Some(ref extra) = post_hook.additional_context {
-                        format!("{base}\n[Hook context] {extra}")
-                    } else {
-                        base.to_string()
-                    };
+                        .unwrap_or(&result.output)
+                        .to_string();
+                    for extra in pre_hook_context
+                        .into_iter()
+                        .chain(post_hook.additional_context.as_deref())
+                    {
+                        output = format!("{output}\n[Hook context] {extra}");
+                    }
                     ToolResult {
                         output,
                         // Preserve the original is_error flag on normal replacement.
