@@ -14,7 +14,7 @@ import {
 } from "./state.js";
 import { parseWorkspaceCleanupJson } from "./config.js";
 import { persistConfig } from "./persist.js";
-import { CrontabManager, parseSchedulesUpdate } from "./cron.js";
+import { CrontabManager, parseSchedulesUpdate, type CronSyncDiagnostics } from "./cron.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -611,9 +611,15 @@ export async function handleConfig(
       if (persistErr) {
         warnings += `\n\nWARNING: Failed to persist config: ${persistErr}. Change is in-memory only.`;
       }
-      if (!(await CrontabManager.syncWithRetry(ws, parsed.schedules))) {
-        warnings += "\n\nWARNING: Failed to sync crontab after 3 attempts. " +
-          "Config saved but cron snapshots will not run until next session start or manual retry.";
+      const diagnostics: CronSyncDiagnostics = {};
+      if (!(await CrontabManager.syncWithRetry(ws, parsed.schedules, undefined, { diagnostics }))) {
+        if (diagnostics.lockError) {
+          warnings += `\n\nWARNING: Failed to sync crontab due to cron lock failure: ${diagnostics.lockError.message} ` +
+            "Config saved, but cron snapshots will not run until the lock issue is resolved.";
+        } else {
+          warnings += "\n\nWARNING: Failed to sync crontab after 3 attempts. " +
+            "Config saved but cron snapshots will not run until next session start or manual retry.";
+        }
       }
       return {
         text: `cronSchedules updated: ${parsed.schedules.length > 0 ? JSON.stringify(parsed.schedules) : "(disabled)"}` + warnings,

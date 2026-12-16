@@ -642,11 +642,19 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
             return _err(f"Failed to persist config: {err}")
         mgr.config.cron_schedules = new_schedules
         cron_note = ""
+        CrontabManager.clear_last_lock_error()
         if not CrontabManager.sync_with_retry(ws, new_schedules):
-            cron_note = (
-                "\n\nWARNING: Failed to sync crontab after 3 attempts. "
-                "Config saved but cron snapshots will not run until next session start or manual retry."
-            )
+            lock_err = CrontabManager.last_lock_error()
+            if lock_err is not None:
+                cron_note = (
+                    f"\n\nWARNING: Failed to sync crontab due to cron lock failure: {lock_err.message} "
+                    "Config saved, but cron snapshots will not run until the lock issue is resolved."
+                )
+            else:
+                cron_note = (
+                    "\n\nWARNING: Failed to sync crontab after 3 attempts. "
+                    "Config saved but cron snapshots will not run until next session start or manual retry."
+                )
         return _ok(
             f"cronSchedules updated: {new_schedules or '(disabled)'}"
             + cron_note

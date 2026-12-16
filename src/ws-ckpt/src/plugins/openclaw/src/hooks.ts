@@ -15,7 +15,7 @@ import {
   workspaceRegistrationPath, takeRollbackWorkspaces, beginWorkspaceSetup,
 } from "./state.js";
 import { mapErrorToLLMMessage } from "./btrfs-manager.js";
-import { CrontabManager } from "./cron.js";
+import { CrontabManager, type CronSyncDiagnostics } from "./cron.js";
 
 // ---------------------------------------------------------------------------
 // SnapshotTracker — tracks message / step counters for hooks
@@ -119,8 +119,16 @@ export function registerHooks(api: OpenClawPluginApi, config: PluginConfig): voi
       const schedules = config.cronSchedules ?? [];
       if (schedules.length > 0) {
         try {
-          if (await CrontabManager.syncWithRetry(cronWs, schedules)) {
+          const diagnostics: CronSyncDiagnostics = {};
+          if (await CrontabManager.syncWithRetry(cronWs, schedules, undefined, {
+            diagnostics,
+            suppressLockWarning: true,
+          })) {
             console.log(`[ws-ckpt] Cron synced: ${schedules.length} schedule(s)`);
+          } else if (diagnostics.lockError) {
+            console.warn(
+              `[ws-ckpt] Cron sync failed due to cron lock failure: ${diagnostics.lockError.message}`,
+            );
           } else {
             console.warn("[ws-ckpt] Cron sync failed after 3 attempts");
           }
