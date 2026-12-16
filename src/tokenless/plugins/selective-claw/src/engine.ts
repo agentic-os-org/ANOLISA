@@ -20,7 +20,34 @@ import { estimateTokens } from "./estimate-tokens.js";
 const MAX_CACHED_SESSIONS = 10;
 const DEFAULT_TOKEN_BUDGET = 128_000;
 
-type ReconcileMessage = { role: string; content: string; toolIdentity: string | null };
+type ReconcileMessage = {
+  role: string;
+  content: string;
+  toolIdentity: string | null;
+  compareTimestamp: boolean;
+  userTimestamp: number | null;
+};
+
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function userReplayTime(message: AgentMessage): {
+  compareTimestamp: boolean;
+  userTimestamp: number | null;
+} {
+  const compareTimestamp = message.role === "user" &&
+    !("synthetic" in message && message.synthetic === true);
+  const raw: unknown = message.timestamp;
+  const timestamp = typeof raw === "string" && ISO_TIMESTAMP.test(raw)
+    ? Date.parse(raw)
+    : raw;
+  return {
+    compareTimestamp,
+    userTimestamp: compareTimestamp &&
+      typeof timestamp === "number" && Number.isSafeInteger(timestamp)
+      ? timestamp
+      : null,
+  };
+}
 
 function toolIdentity(message: AgentMessage): string | null {
   if (!["tool", "toolResult", "tool_result"].includes(message.role)) return null;
@@ -33,30 +60,41 @@ function toolIdentity(message: AgentMessage): string | null {
   ]);
 }
 
-function messagesMatch(left: ReconcileMessage, right: ReconcileMessage): boolean {
-  return left.role === right.role && left.content === right.content && left.toolIdentity === right.toolIdentity;
+function messagesMatch(
+  left: ReconcileMessage,
+  right: ReconcileMessage,
+  compareTimes: boolean,
+): boolean {
+  return left.role === right.role &&
+    left.content === right.content &&
+    left.toolIdentity === right.toolIdentity &&
+    (!compareTimes || left.userTimestamp === right.userTimestamp);
 }
 
-function suffixOverlap(stored: ReconcileMessage[], incoming: ReconcileMessage[]): number {
+function suffixOverlap(
+  stored: ReconcileMessage[],
+  incoming: ReconcileMessage[],
+  compareTimes: boolean,
+): number {
   if (stored.length === 0 || incoming.length === 0) return 0;
 
   // Prefix fallback keeps matching linear even for repeated message patterns.
   const fallback = new Array<number>(incoming.length).fill(0);
   let matched = 0;
   for (let i = 1; i < incoming.length; i++) {
-    while (matched > 0 && !messagesMatch(incoming[i], incoming[matched])) {
+    while (matched > 0 && !messagesMatch(incoming[i], incoming[matched], compareTimes)) {
       matched = fallback[matched - 1];
     }
-    if (messagesMatch(incoming[i], incoming[matched])) matched++;
+    if (messagesMatch(incoming[i], incoming[matched], compareTimes)) matched++;
     fallback[i] = matched;
   }
 
   matched = 0;
   for (const message of stored) {
-    while (matched > 0 && (matched === incoming.length || !messagesMatch(message, incoming[matched]))) {
+    while (matched > 0 && (matched === incoming.length || !messagesMatch(message, incoming[matched], compareTimes))) {
       matched = fallback[matched - 1];
     }
-    if (messagesMatch(message, incoming[matched])) matched++;
+    if (messagesMatch(message, incoming[matched], compareTimes)) matched++;
   }
   return matched;
 }
@@ -301,28 +339,39 @@ export class SelectiveContextEngine implements ContextEngine {
 
   private reconcileMessages(sessionId: string, messages: AgentMessage[]): MessageRecord[] {
     const records = this.store.getMessages(sessionId);
-    const stored = records.map((message) => ({
-      role: message.role,
-      content: message.content,
-      toolIdentity: toolIdentity(this.restoreMessage(message)),
-    }));
+    const stored = records.map((message) => {
+      const original = this.restoreMessage(message);
+      return {
+        role: message.role,
+        content: message.content,
+        toolIdentity: toolIdentity(original),
+        ...userReplayTime(original),
+      };
+    });
     const incoming = messages.map((message) => ({
       role: this.normalizeRole(message.role),
       content: this.extractContent(message),
       toolIdentity: toolIdentity(message),
+      ...userReplayTime(message),
     }));
+    // A wildcard comparison for a single missing timestamp would not be
+    // transitive and would invalidate the prefix table. Preserve the legacy
+    // comparison for the entire window if either side lacks user timestamps.
+    const canCompareTime = (message: ReconcileMessage) =>
+      !message.compareTimestamp || message.userTimestamp !== null;
+    const compareTimes = stored.every(canCompareTime) && incoming.every(canCompareTime);
 
     let matchLen = 0;
     const minLen = Math.min(stored.length, messages.length);
     for (let i = 0; i < minLen; i++) {
-      if (messagesMatch(stored[i], incoming[i])) {
+      if (messagesMatch(stored[i], incoming[i], compareTimes)) {
         matchLen++;
       } else {
         break;
       }
     }
 
-    const overlap = suffixOverlap(stored.slice(matchLen), incoming.slice(matchLen));
+    const overlap = suffixOverlap(stored.slice(matchLen), incoming.slice(matchLen), compareTimes);
     const toImport = messages.slice(matchLen + overlap);
     this.importMessages(sessionId, toImport);
     const imported = this.store.getMessages(sessionId).slice(stored.length);
