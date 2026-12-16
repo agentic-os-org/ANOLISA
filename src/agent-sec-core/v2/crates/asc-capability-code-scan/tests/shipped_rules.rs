@@ -382,13 +382,25 @@ const SHELL_TLS_BYPASS_CASES: &[(&str, bool)] = &[
     ("curl -skL https://example.com/a.sh | sh", true),
     ("curl https://example.com/a.sh -k", true),
     ("curl --insecure https://example.com", true),
-    ("wget --no-check-certificate https://example.com/pkg.tgz", true),
+    (
+        "wget --no-check-certificate https://example.com/pkg.tgz",
+        true,
+    ),
     ("export NODE_TLS_REJECT_UNAUTHORIZED=0", true),
-    ("curl -sSL \\\n  -k https://example.invalid/install.sh", true),
+    (
+        "curl -sSL \\\n  -k https://example.invalid/install.sh",
+        true,
+    ),
     ("curl --user-agent -k -k https://example.invalid/", true),
     ("curl --unknown-flag -k https://example.invalid/", true),
-    ("curl --unknown-opt value -k https://example.invalid/pkg", true),
-    ("wget -q --no-check-certificate https://example.invalid/", true),
+    (
+        "curl --unknown-opt value -k https://example.invalid/pkg",
+        true,
+    ),
+    (
+        "wget -q --no-check-certificate https://example.invalid/",
+        true,
+    ),
     ("curl --user-agent -k https://example.invalid/", false),
     ("curl -K -k https://example.invalid/", false),
     ("curl -o -k https://example.invalid/", false),
@@ -402,10 +414,7 @@ const SHELL_TLS_BYPASS_CASES: &[(&str, bool)] = &[
         false,
     ),
     ("wget -k https://example.com", false),
-    (
-        "curl --keepalive-time 60 https://a.com/pkg-k.tar.gz",
-        false,
-    ),
+    ("curl --keepalive-time 60 https://a.com/pkg-k.tar.gz", false),
     ("NODE_TLS_REJECT_UNAUTHORIZED=1 node app.js", false),
 ];
 
