@@ -22,7 +22,7 @@ pub fn classify_conversation(blocks: &[ChatMLBlock]) -> Vec<ConversationTurn> {
     let mut turns: Vec<ConversationTurn> = Vec::new();
 
     for block in blocks {
-        if block.role == "system" {
+        if is_instruction_role(&block.role) {
             continue;
         }
 
@@ -74,7 +74,7 @@ pub fn classify_document(
     // into one word also changes the token count.
     let system_content = blocks
         .iter()
-        .filter(|b| b.role == "system")
+        .filter(|b| is_instruction_role(&b.role))
         .map(|b| b.raw_content.as_str())
         .fold(String::new(), |mut content, block| {
             if !content.is_empty() && !content.ends_with('\n') && !block.starts_with('\n') {
@@ -91,6 +91,13 @@ pub fn classify_document(
         messages,
         response,
     }
+}
+
+/// System and developer messages both supply instructions to the model.
+/// Keep them in the prompt total instead of misreporting a developer message
+/// as user input.
+fn is_instruction_role(role: &str) -> bool {
+    matches!(role, "system" | "developer")
 }
 
 #[cfg(test)]
@@ -198,6 +205,36 @@ mod tests {
         let blocks = vec![make_block("system", "sys prompt")];
         let turns = classify_conversation(&blocks);
         assert!(turns.is_empty());
+    }
+
+    #[test]
+    fn developer_blocks_are_prompt_content_not_user_turns() {
+        let blocks = vec![
+            make_block("system", "system instruction"),
+            make_block("developer", "developer instruction"),
+            make_block("user", "actual request"),
+        ];
+
+        let doc = classify_document(&blocks, None);
+
+        assert_eq!(
+            doc.system_content,
+            "system instruction\ndeveloper instruction"
+        );
+        assert_eq!(doc.messages.len(), 1);
+        assert_eq!(doc.messages[0].content, "actual request");
+        assert_eq!(doc.messages[0].turn_type, ConversationTurnType::UserMessage);
+        assert!(!doc.messages[0].is_history);
+    }
+
+    #[test]
+    fn developer_only_instruction_is_not_marked_as_current_user_input() {
+        let blocks = vec![make_block("developer", "follow this policy")];
+
+        let doc = classify_document(&blocks, None);
+
+        assert_eq!(doc.system_content, "follow this policy");
+        assert!(doc.messages.is_empty());
     }
 
     // === Full document classification ===
