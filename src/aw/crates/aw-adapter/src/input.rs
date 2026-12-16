@@ -1,7 +1,18 @@
 //! Adopt checked arguments using native envelopes without granting execution permission.
 
+pub use aw_provider::approval_input_matches;
+
 use crate::{HookOutput, NativeExit, Result};
 use serde_json::{json, Value};
+
+/// Select the presenter ID from a normalized event without changing ledger correlation.
+pub fn approval_call_id(event: &Value) -> &Value {
+    match event["agent"]["adapter"].as_str() {
+        // Hermes validates both IDs and scopes the ledger key to the API request.
+        Some("hermes") => &event["native"]["extra"]["tool_call_id"],
+        _ => &event["tool"]["call_id"],
+    }
+}
 
 /// Rebuild callback bytes with revised arguments and unchanged native identity.
 ///

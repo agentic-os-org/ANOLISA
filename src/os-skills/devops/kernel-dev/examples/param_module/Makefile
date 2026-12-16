@@ -34,7 +34,7 @@ unload:
 
 reload: unload install
 
-status:
+status status-after-unload:
 	@echo "=== Module Status ==="
 	@if lsmod | grep -q $(MODULE_NAME); then \
 		echo "Module is loaded"; \
@@ -57,10 +57,18 @@ log:
 	@echo "=== Kernel Logs ==="
 	@dmesg | tail -20 | grep -i $(MODULE_NAME) || echo "No logs found"
 
-test: all install status unload status
+test: all install status unload status-after-unload
+
+# Order this workflow under -j without changing standalone targets.
+ifneq ($(filter test,$(MAKECMDGOALS)),)
+install: all
+status: install
+unload: status
+status-after-unload: unload
+endif
 
 # Load with custom parameters
 load-custom:
 	sudo insmod $(MODULE_NAME).ko greeting="Welcome" repeat_count=3
 
-.PHONY: all check-deps modules clean rebuild install unload reload status info log test load-custom
+.PHONY: all check-deps modules clean rebuild install unload reload status status-after-unload info log test load-custom

@@ -49,13 +49,26 @@ def run(argv, cwd, environment, evidence, expected=0, timeout=40):
     return text
 
 
+def direct_catalog(home, slug="fixture-direct"):
+    """Provide pinned native ModelInfo with direct tools for the local model fixture."""
+    path = home / "models.json"
+    path.write_text(json.dumps({"models": [{
+        "slug": slug, "display_name": "Fixture", "tool_mode": "direct", "apply_patch_tool_type": "freeform",
+        "supported_reasoning_levels": [], "shell_type": "shell_command", "visibility": "list",
+        "supported_in_api": True, "priority": 1, "base_instructions": "Run the fixture tool.",
+        "support_verbosity": False, "truncation_policy": {"mode": "tokens", "limit": 10000},
+        "experimental_supported_tools": [],
+    }]}))
+    return f"model_catalog_json={json.dumps(str(path))}\n"
+
+
 def document(aw, codex, state, mode, evidence):
     policy = {"apiVersion": "aw/v1alpha1", "kind": "AWConfiguration", "metadata": {"name": "codex-native"},
         "spec": {"daemon": {"startup": "on_demand", "endpoint": "auto", "state_dir": str(state)},
             "execution": {"guarantee": "native_hook", "default_event_budget_ms": 5000},
             "audit": {"enabled": True, "payload": "metadata_only"},
             "agents": {"codex": {"adapter": "codex", "argv": [str(codex), "exec"]}},
-            "providers": {"policy": {"protocol": "aw-provider/v1alpha1", "transport": {
+            "providers": {"policy": {"protocol": "aw-provider/v1alpha2", "transport": {
                 "type": "stdio", "location": "agent", "argv": [sys.executable,
                 str(Path(__file__).with_name("codex_policy.py")), mode, str(evidence / "events.jsonl")]},
                 "config": {}, "timeout_ms": 1000, "max_output_bytes": 4096}},
@@ -68,9 +81,16 @@ def document(aw, codex, state, mode, evidence):
                     {"id": "retry", "provider": "policy", "operation": "retry", "effects": ["observe", "block"], "on_error": "report"}]},
                 "tool.after": {"enabled": True, "steps": [
                     {"id": "record", "provider": "policy", "operation": "record", "effects": ["observe"], "on_error": "report"}]}}}}
+    if mode in ("session-end", "session-end-persistent"):
+        policy["spec"]["events"]["session.end"] = {"enabled": True, "required": True,
+            "budget_ms": 1000, "steps": [{"id": "close", "provider": "policy",
+            "operation": "lifecycle", "effects": ["observe"], "on_error": "report"}]}
     if mode.startswith("replace"):
         policy["spec"]["events"]["tool.after"]["steps"][0]["effects"] = ["observe", "replace_result"]
         policy["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = "withhold_result"
+    if mode in ("replace-report-failure", "replace-mcp-unmatched"):
+        step = policy["spec"]["events"]["tool.after"]["steps"][0]
+        step.update(on_error="report", match={"tools": ["native:codex:Bash"]})
     return policy
 
 
@@ -96,18 +116,10 @@ def assert_after_audit(aw, state, mode, callbacks, workspace, environment, evide
             assert response["isError"] is False, response
         else:
             assert isinstance(response, str), response
-    prompts = before = after = gaps = 0
+    prompts = before = after = 0
     for key in inventory["keys"]:
         response = query({"type": "read", "chain_id": key, "cursor": None, "limit": 64}, expected=(0, 1))
         if response["error"] == "unsupported_history":
-            continue
-        if response["error"] == "projection_unavailable":
-            assert response["result"] is None, response
-            with (state / "journal" / f"{key}.jsonl").open() as chain:
-                plan = json.loads(chain.readline())["record"]["plan"]
-            assert plan["event"]["name"] == "tool.after", plan
-            assert plan["publicProjectionGap"] == "aw.native_metadata_unavailable", plan
-            gaps += 1
             continue
         assert response["error"] is None, response
         page = response["result"]
@@ -124,9 +136,9 @@ def assert_after_audit(aw, state, mode, callbacks, workspace, environment, evide
             details = page["event"]["data"]["details"]
             digest = details["resultDigest"]
             assert digest["algorithm"] == "sha256" and re.fullmatch(r"[0-9a-f]{64}", digest["value"]), digest
-            assert details["resultStatus"] == "success", details
+            assert details["resultStatus"] == ("success" if structured else "unknown"), details
     assert (prompts, before) == (1, calls), (prompts, before)
-    assert (after, gaps) == ((calls, 0) if structured else (0, calls)), (after, gaps)
+    assert after == calls, (after, calls)
 
 
 def case(args, mode):
@@ -137,7 +149,7 @@ def case(args, mode):
         home, workspace, state = root / "native", root / "work", root / "state"
         home.mkdir(mode=0o700)
         workspace.mkdir()
-        model = Model(evidence, mode)
+        model = Model(evidence, "replace-mcp-large" if mode == "replace-mcp-unmatched" else mode)
         port = model.server.server_port
         (evidence / "model.json").write_text(json.dumps({"pid": os.getpid(), "port": port,
             "deadline_seconds": 40, "stop": "owned server.shutdown/server_close in finally"}))
@@ -149,11 +161,11 @@ def case(args, mode):
                   '[model_providers.fixture]\nname="fixture"\nwire_api="responses"\n'
                   f'base_url="http://127.0.0.1:{port}/v1"\nrequires_openai_auth=false\nsupports_websockets=false\n'
                   f'[features]\ncode_mode={str(mode == "replace-code-mode").lower()}\n')
-        if mode in ("replace-mcp", "replace-mcp-default", "replace-mcp-large", "replace-media"):
+        if mode in ("replace-mcp", "replace-mcp-default", "replace-mcp-large", "replace-mcp-unmatched", "replace-media"):
             mcp_args = [str(Path(__file__).with_name("codex_mcp.py"))]
             if mode == "replace-media":
                 mcp_args.append("media")
-            if mode == "replace-mcp-large":
+            if mode in ("replace-mcp-large", "replace-mcp-unmatched"):
                 mcp_args.append("large")
             if mode == "replace-mcp-default":
                 mcp_args.append("default-success")
@@ -162,6 +174,8 @@ def case(args, mode):
                        f'args={json.dumps(mcp_args)}\n')
         if mode == "disabled":
             native += 'hooks=false\n'
+        if args.expected_version == "0.166.0" and mode.startswith("replace"):
+            native = direct_catalog(home, model_name) + native
         (home / "config.toml").write_text(native)
         config = root / "aw.json"
         policy = document(args.aw, args.codex, state, mode, evidence)
@@ -170,6 +184,8 @@ def case(args, mode):
         config.write_text(json.dumps(policy))
         base = [str(args.aw), "run", "--config", str(config), "--agent", "codex", "--",
                 "--ephemeral", "--json", "--skip-git-repo-check"]
+        if mode == "session-end-persistent":
+            base.remove("--ephemeral")
         try:
             run([str(args.aw), "connect", "--config", str(config), "--agent", "codex"], workspace, environment, evidence)
             hooks = home / "hooks.json"
@@ -204,17 +220,19 @@ def case(args, mode):
                 base.append("--dangerously-bypass-hook-trust")
             output = run(base + ["--", "Run the fixture tool exactly once."], workspace, environment, evidence,
                          expected=1 if mode in ("untrusted", "disabled", "native-rewrite-required",
-                                                "replace-peer", "replace-code-mode") else 0)
+                                                "replace-peer", "replace-code-mode", "session-end-persistent") else 0)
             assert hooks.read_bytes() == installed
             assert (home / "config.toml").read_text() == native
             assert not (workspace / "AW_MUST_NOT_EXIST").exists()
-            if mode in ("untrusted", "disabled", "native-rewrite-required", "replace-peer", "replace-code-mode"):
+            if mode in ("untrusted", "disabled", "native-rewrite-required", "replace-peer", "replace-code-mode", "session-end-persistent"):
                 assert not model.requests
                 assert not state.exists()
                 if mode == "untrusted":
                     assert "trust" in output
                 elif mode == "disabled":
                     assert "disabled" in output
+                elif mode == "session-end-persistent":
+                    assert "session.end" in output, output
                 elif mode == "native-rewrite-required":
                     assert "cannot share PreToolUse" in output
                 else:
@@ -227,6 +245,10 @@ def case(args, mode):
                     assert "AW_CODEX_DONE" in output
                 outputs = json.dumps(model.outputs)
                 events = [json.loads(line) for line in (evidence / "events.jsonl").read_text().splitlines()]
+                if mode == "session-end":
+                    close, = [r["event"] for r in events if r["operation"] == "lifecycle"]
+                    assert close["name"] == "session.end" and close["native"]["reason"] == "other", close
+                    assert {r["event"]["session_id"] for r in events} == {close["session_id"]}, events
                 after = [r for r in events if r["operation"] == "record"]
                 if mode in ("allow", "after-failure"):
                     assert "AW_NATIVE_OUTPUT" in outputs and "AW_NATIVE_ERROR" in outputs, outputs
@@ -247,6 +269,8 @@ def case(args, mode):
                 if mode in ("replace-mcp", "replace-mcp-default"):
                     assert after[0]["event"]["tool"]["name"] == "mcp__fixture__echo"
                     assert "AW_MCP_ORIGINAL" not in json.dumps(model.requests)
+                if mode == "replace-mcp-unmatched":
+                    assert "AW_MCP_ORIGINAL" in outputs and not after
                 if mode == "replace-mcp-large":
                     assert model.outputs == ["AW result withheld"], model.outputs
                     assert "AW_MCP_ORIGINAL" not in json.dumps(model.requests)
@@ -267,7 +291,7 @@ def case(args, mode):
                                  for event in after}
                     assert "AW_SECRET_A" in originals["call_1"] and "AW_SECRET_B" in originals["call_2"]
                     assert len(after) == 2
-                if mode == "replace-failure":
+                if mode in ("replace-failure", "replace-report-failure"):
                     assert model.outputs == ["AW result withheld"], model.outputs
                     assert [item["output"] for request in model.requests[1:]
                             for item in request["input"] if item.get("type") == "function_call_output"] == model.outputs
@@ -324,7 +348,7 @@ def main():
     version = subprocess.check_output([args.codex, "--version"], text=True, timeout=5).strip()
     assert version == f"codex-cli {args.expected_version}", version
     results = []
-    for mode in ("untrusted", "disabled", "prompt-deny", "allow", "deny", "offline", "retry", "native-deny", "native-rewrite", "native-rewrite-deny", "native-rewrite-required", "after-failure", "long", "replace", "replace-failure", "replace-peer", "replace-code-mode", "replace-apply", "replace-mcp", "replace-mcp-default", "replace-mcp-large", "replace-media", "replace-long", "replace-parallel"):
+    for mode in ("untrusted", "disabled", "prompt-deny", "allow", "session-end", "session-end-persistent", "deny", "offline", "retry", "native-deny", "native-rewrite", "native-rewrite-deny", "native-rewrite-required", "after-failure", "long", "replace", "replace-failure", "replace-report-failure", "replace-mcp-unmatched", "replace-peer", "replace-code-mode", "replace-apply", "replace-mcp", "replace-mcp-default", "replace-mcp-large", "replace-media", "replace-long", "replace-parallel"):
         results.append(case(args, mode))
         print(f"Codex native {mode}: passed", flush=True)
     (args.output / "result.json").write_text(json.dumps({"version": version, "results": results}, indent=2))

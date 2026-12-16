@@ -83,7 +83,7 @@ else:
     for name, values in {
         "agentscope.message": {"TextBlock": Text, "ToolResultState": SimpleNamespace(DENIED="denied")},
         "agentscope.middleware": {"MiddlewareBase": object},
-        "agentscope.tool": {"ToolResponse": Response, "ToolChunk": type("ToolChunk", (), {})},
+        "agentscope.tool": {"ToolResponse": Response, "ToolChunk": type("ToolChunk", (Response,), {})},
     }.items():
         module = ModuleType(name)
         module.__dict__.update(values)

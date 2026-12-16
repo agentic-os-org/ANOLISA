@@ -12,7 +12,7 @@ In the normal path, each toggle uses:
 Environment variable > ~/.tokenless/config.json > default
 ```
 
-An empty environment variable is treated as unset. For Boolean environment variables, `1`, `true`, and `yes` are true, case-insensitively; any other non-empty value is false. Prefer explicit `true` or `false` values for readability. For retention day environment variables (`TOKENLESS_STATS_RETENTION_DAYS`, `TOKENLESS_STATS_TEXT_RETENTION_DAYS`), a positive integer sets the retention window in days, `0` disables retention (overriding `config.json`), and empty or non-integer values fall back to `config.json` or the default.
+An empty environment variable is treated as unset. Tokenless trims surrounding whitespace from Boolean environment variables before parsing them. A blank result falls back to `config.json` or the default, as applicable. `1`, `true`, and `yes` are true regardless of case. Other non-empty values are false. Prefer explicit `true` or `false` values for readability. For retention day environment variables (`TOKENLESS_STATS_RETENTION_DAYS`, `TOKENLESS_STATS_TEXT_RETENTION_DAYS`), a positive integer sets the retention window in days, `0` disables retention (overriding `config.json`), and empty or non-integer values fall back to `config.json` or the default.
 
 There is one implementation exception: on non-lifecycle commands (`compress-schema`, `compress-toon`, `stats status`, `before_model`, `retrieve`, and `TokenlessRuntime::new`), when all five base settings (`TOKENLESS_STATS_ENABLED`, `TOKENLESS_SLS_ENABLED`, `TOKENLESS_COMPRESSION_ENABLED`, `TOKENLESS_STATS_RETENTION_DAYS`, and `TOKENLESS_STATS_TEXT_RETENTION_DAYS`) are supplied as valid non-empty environment overrides, the config file is skipped because every setting used by the operation is already determined. For `PreTool`, `tokenless` skips `~/.tokenless/config.json` only when all five base variables, a complete five-domain `TOKENLESS_RTK_ROLLOUT`, and a valid `TOKENLESS_EXCLUDE_COMMANDS` are supplied via environment variables; for `PostTool`, it skips `~/.tokenless/config.json` once the five base variables and a valid `TOKENLESS_EXCLUDE_COMMANDS` are supplied (without requiring `TOKENLESS_RTK_ROLLOUT`). Otherwise, Tokenless reads `~/.tokenless/config.json` to fill any unset option.
 
@@ -78,13 +78,13 @@ tokenless stats disable
 
 An environment override still wins after these commands. For example, `TOKENLESS_STATS_ENABLED=0 tokenless stats enable` saves `true` to the file, but recording remains disabled for processes that keep the environment override.
 
-## Optional Git Diff context cropping
+## Optional Git Diff compression
 
-Git Diff cropping is enabled by default. Set `TOKENLESS_DIFF_COMPRESSION_ENABLED=0`
+Git Diff compression is enabled by default. Set `TOKENLESS_DIFF_COMPRESSION_ENABLED=0`
 in the environment inherited by Tokenless or its host agent to disable it. Unset or empty
 values retain the enabled default; `1`, `true`, and `yes` enable it case-insensitively,
 and other non-empty values disable it. This option is independent of the general compression switch
-and is not a `config.json` field. With cropping enabled,
+and is not a `config.json` field. With diff compression enabled,
 `TOKENLESS_COMPRESSION_ENABLED=0` measures candidates but returns the original.
 
 Rust callers use `RuntimeConfig.diff_compression_enabled`; Python callers use
@@ -93,27 +93,90 @@ keyword of the same name to disable it. Both default to true. `TokenlessConfig` 
 the environment default, including in QwenPaw and AgentScope; explicit arguments take
 precedence. The direct native Runtime uses its explicit constructor configuration.
 
-The compressor handles complete ordinary Git diffs received as successful command
-output. It requires a text replacement slot, an available Stash, and a supported
-recovery method. All additions, deletions, metadata, and up to two available context
-lines around changes are retained. Within each hunk, it may retain extra context
-when splitting would add more header overhead. It only adopts output when both
-characters decrease and the heuristic token estimate saves at least 16 tokens,
-including the notice and recovery instruction. This estimate uses no runtime
-tokenizer and does not guarantee a reduction for every model tokenizer.
+The compressor handles complete Git diffs (including `git show`, `git log -p`, and
+standard inline `git format-patch` output with optional `To:`/`Cc:` headers and
+`--base` trailers) and bare unified `diff -u` / `diff -ru` output received as command
+output (including non-zero exit results such as `diff -u` exit code `1` when eligible
+for error-path compression) or shell file reads. It also accepts blank context lines
+produced under `diff.suppressBlankEmpty=true`. MIME-attached (`--attach`) or custom
+non-version `--signature` `format-patch` outputs pass through unchanged. It requires a
+text replacement slot. Stage 1 strips only producer-scoped, unambiguous outer presentation ANSI SGR
+framing sequences losslessly (`terminal_cleanup`, `lossless`) while preserving all
+literal escape sequences inside file content, with zero Stash writes and a 1-token
+minimum savings threshold, so unambiguous colored diffs (such as bare unified
+`diff -u --color=always`, delete-only colored Git diffs, or Git diffs emitted under
+`--ws-error-highlight=none`) still shrink even when recovery or Stash is unavailable.
+Colored Git diffs that retain any residual SGR sequence after outer framing
+cleanup (such as `+` sign-split, custom `color.diff.*`, trailing-whitespace
+highlights, or literal escapes inside a colored Git diff) pass through intact in
+Stage 1 instead of emitting half-stripped patches.
+Stage 2 runs when an available Stash and a supported recovery method are present: it
+cleans framing, colored `commit`/`tag` `--stat` bars, and uniform Git `+` sign-split
+framing (passing colored Git diffs through unchanged if unexplained residual SGR
+sequences remain on any non-folded section or on a folded section's header, such as custom
+`color.diff.*`, `--ws-error-highlight=all`, or trailing-whitespace/CRLF highlights), crops
+distant context in non-folded code files while retaining all additions, deletions, commit
+preambles, metadata, combined merge sections (`diff --cc` / `diff --combined`, including
+`--combined-all-paths`), submodules, and up to two available context lines around changes,
+and independently folds high-volume, low-signal `diff --git` sections behind per-file Stash
+keys (each storing that section's exact raw received bytes):
+- Tier-1 lockfiles (`Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`,
+  `poetry.lock`, `uv.lock`, `Gemfile.lock`, `composer.lock`, `Pipfile.lock`, `flake.lock`,
+  `go.sum`, `Podfile.lock`, `pubspec.lock`, `mix.lock`, `bun.lock`, `bun.lockb`),
+  protobuf/schema codegen (`*.pb.go`, `*_pb2.py`, `*.generated.*`), and minified bundles or
+  sourcemaps (`*.min.js`, `*.min.css`, `*.min.js.map`, `*.min.css.map`) with at least 30
+  body lines (covers modified, `new file mode`, and `deleted file mode`; explicitly excludes
+  `.snap`, `.svg`, and unmatched `vendor/` paths).
+- Validated `GIT binary patch` base85 streams (`literal`/`delta` blocks with valid base85
+  encoding and closing blank lines; folded to declared byte sizes in Stage 2 and preserved
+  verbatim in Stage 1 without poisoning surrounding files; malformed or truncated streams
+  still fail open).
+- Generated-comment header files (`new file mode` or first hunk starting at `+1,` whose
+  leading 12 comment lines contain explicit markers such as `Code generated`,
+  `automatically generated`, `auto-generated`, `Generated by` + `do not edit`, or
+  `@generated`) with at least 80 body lines.
+- Large whole-file deletions (`deleted file mode` with more than 150 deleted lines; `-`
+  lines inside modified files are never folded).
 
-The emitted operation is `diff_reduction` and recoverability is `retrievable`, not
-`lossless`: unmodified context is omitted from the visible output. Follow the
-emitted shell or tool instruction to retrieve the received original while it is in
-Stash. Recovery requires an additional tool call. File-content results and RTK-owned
-output bypass this compressor. Core releases RTK ownership only after complete receipts
-confirm unchanged bytes; fallback still requires the host's declared recovery capability.
+Text diffs from `git diff --no-prefix` or Git's `diff.noprefix=true` setting use the same
+context cropping and per-file folding when the headers identify the file.
+
+Each folded section must individually shrink bytes and characters and save at least 32
+estimated tokens after accounting for its replacement stub and recovery instruction. When
+Stage 2 also crops or Stage-2-cleans non-folded sections, the top shared Stash stores only
+those non-folded slices; if a diff only folds sections without modifying non-folded
+sections in Stage 2, no top shared Stash entry is written. Within each cropped hunk, it may
+retain extra context when splitting would add more header overhead. Stage 2 output is
+adopted only when bytes and characters decrease and the heuristic token estimate saves at
+least 16 tokens, including the notice and recovery instruction (and at least 16 tokens
+beyond Stage 1 cleanup when Stage 1 ran). This estimate uses no runtime tokenizer and does
+not guarantee a reduction for every model tokenizer.
+
+Stage 1 emits `terminal_cleanup` with `lossless` recoverability and never folds files;
+Stage 2 emits `terminal_cleanup` (when ANSI sequences were stripped) and `diff_reduction`
+(when unmodified context was omitted or eligible files were folded) with `retrievable`
+recoverability. Follow the emitted shell or tool instruction to retrieve the received
+original while it is in Stash; recovery requires an additional tool call. On error-status
+runs, if the fact-invariant guard rejects a Stage 2 candidate, all Stage 2 Stash writes
+are rolled back and the pipeline falls back to the Stage 1 lossless candidate when
+available. File-content results and RTK-owned output bypass this compressor. Core releases
+RTK ownership only after complete receipts confirm unchanged bytes; fallback still requires
+the host's declared recovery capability for Stage 2 context cropping and file folding.
 Common Hooks, Hermes and OpenClaw declare no recovery for RTK results, so their fallback
-cannot use Diff reduction. Enabling this option does not change RTK command rewriting.
-Unsupported or incomplete diffs pass through. Special file
-sections such as renames and binary summaries retain their received bytes; encoded
-binary patches pass through in full. Tokenless does not open host-persisted output
-files to complete truncated diffs or change the host's truncation limit.
+cannot use Stage 2 Diff reduction. Enabling this option does not change RTK command
+rewriting. Unsupported or incomplete diffs (including header, mid-hunk, or binary base85
+truncation) pass through unchanged (even if ANSI sequences are present). When only the
+final hunk content line lacks a trailing newline — for example when a host trims trailing
+newlines from `Bash` stdout — Stage 1 stays strict and passes through, while retrievable
+Stage 2 (with the untouched original slices in Stash) still compresses the diff, keeps the
+trailing suffix from the final change through EOF contiguously (or folds the final eligible
+file with its exact received bytes stashed), and omits the `[End diff]` footer; colored EOF
+lines must still close with an SGR reset, carry non-empty content on changed lines, and
+pass the Stage 2 residual-SGR check on non-folded sections. Special file sections such as
+renames, combined merge diffs, submodules, and binary summaries retain their received
+bytes; valid `GIT binary patch` sections are preserved verbatim in Stage 1 and folded in
+Stage 2 when profitable. Tokenless does not open host-persisted output files to complete
+truncated diffs or change the host's truncation limit.
 
 Local compression and original recovery have been verified on finite samples.
 Stable whole-Agent token savings have not been established, so this feature remains
@@ -325,6 +388,81 @@ original stays retrievable through Stash, so the pipeline is lossless. With the 
 disabled, snapshot content is labeled `plain_text` and passes through, so responses
 carry no new protocol values.
 
+## VCS status compression
+
+Lossless `git status` compression is enabled by default. Set
+`TOKENLESS_VCS_STATUS_ENABLED=0` in the environment inherited by Tokenless or its
+host agent to disable it. When unset or empty it stays enabled; `1`, `true`, and `yes`
+also enable it (case-insensitively), and any other value disables it. This option is
+independent of the general compression switch and is not a `config.json` field.
+
+The lifecycle `TokenlessConfig` inherits this environment default; an explicit
+`TokenlessConfig(vcs_status_enabled=False)` argument overrides it. The direct
+`TokenlessRuntime` API keeps its explicit constructor configuration: Rust callers set
+`RuntimeConfig.vcs_status_enabled` to `false`, and Python callers pass the native
+keyword of the same name.
+
+The compressor handles standard English `git status` listings received as successful
+command output when the host can replace output with text. Because Stage 1 compaction
+is purely lossless and writes no Stash entries, it also runs without recovery (such as
+on `lossless_only` hosts). File reads, API responses, error outputs, `--short` /
+`--porcelain`, non-English locales, `git status -v`, and outputs with unrecognized
+trailing lines pass through unchanged.
+
+Stage 1 strips ANSI SGR framing, Git CLI usage advice lines, and redundant trailing
+reminders while preserving branch, detached-HEAD, upstream tracking, rebase/merge/
+cherry-pick/revert/bisect, submodule annotations, stash counts, and full English
+`Unmerged paths` conflict descriptions verbatim. Section entries in `Staged:` and
+`Unstaged:` use single-letter status codes (`M`, `A`, `D`, `R`, `C`, `T`), and three
+or more plain paths sharing a directory and status code are grouped with shell brace
+syntax (`dir/{a,b,c}`) only when that strictly reduces bytes (quoted, renamed,
+submodule, conflict, and special-character paths stay ungrouped). With the switch
+disabled, status output is labeled `plain_text` and passes through, so responses carry
+no new protocol values.
+
+## VCS log compression
+
+Two-stage `git log` / `git show --stat` compression is enabled by default. Set
+`TOKENLESS_VCS_LOG_ENABLED=0` in the environment inherited by Tokenless or its host
+agent to disable it. When unset or empty it stays enabled; `1`, `true`, and `yes` also
+enable it (case-insensitively), and any other value disables it. This option is
+independent of the general compression switch and is not a `config.json` field.
+
+The lifecycle `TokenlessConfig` inherits this environment default; an explicit
+`TokenlessConfig(vcs_log_enabled=False)` argument overrides it. The direct
+`TokenlessRuntime` API keeps its explicit constructor configuration: Rust callers set
+`RuntimeConfig.vcs_log_enabled` to `false`, and Python callers pass the native keyword
+of the same name.
+
+The compressor handles standard `git log` (`medium`, `full`, `fuller`, `short`, with
+optional `--stat` / `--summary`, `--shortstat`, `--numstat`, or `--name-status`)
+received as successful command output when the host can replace output with text. File
+reads, API responses, error outputs, search-protected outputs, `--graph`, `--name-only`,
+`--raw`, `gpg:` signatures, `Notes:`, annotated `tag` outputs, `git log -p` patches
+(handled by Diff), and compound command tails pass through unchanged.
+
+Small and medium logs (`<= 10` commits, or `< 1,500` estimated tokens after lossless
+cleanup), as well as any log on hosts without Stash or recovery (`lossless_only`), stay
+in strictly lossless Stage 1 with zero Stash writes: full 40/64-character SHAs,
+decorations, `Merge:` parents, full author/email and date strings, complete commit
+messages and trailers, and full `--stat` bars are preserved verbatim while ANSI SGR
+framing, redundant header labels, 4-space body indentation, and `--stat` padding are
+stripped. Larger logs (`> 10` commits and `>= 1,500` Stage 1 estimated tokens) with
+Stash and recovery available enter Stage 2 only when previewing saves at least 500
+extra estimated tokens over Stage 1: prose bodies, boilerplate trailers
+(`Signed-off-by` / `Assisted-by` / `Co-Authored-By`), timestamp seconds, and (for
+`medium` / `short` logs) author emails are folded behind a single-key Stash of the
+byte-exact original log, while all commits, full 40/64-character SHAs, decorations,
+`Merge:` parents, full author/committer identities (`Name <email>`) and `CommitDate`
+for `full` / `fuller` logs, timestamps with minute precision and preserved UTC offsets
+(`YYYY-MM-DD HH:MM±HHMM` / `Z`, or `YYYY-MM-DD` for date-only inputs), complete
+subjects, unfolded key trailers (`Fixes` / `Closes` / `Resolves` / `Refs` /
+`Supplements` / `Revert` / `cherry picked from` / review trailers / `BREAKING CHANGE`),
+and all filenames in `--stat` / `--numstat` / `--name-status` sections are preserved.
+The top preservation banner explicitly lists the folded and preserved fields. With the
+switch disabled, log output is labeled `plain_text` and passes through, so responses
+carry no new protocol values.
+
 ## Optional mixed-content region compression
 
 Mixed-content region compression is disabled by default. Set
@@ -379,7 +517,9 @@ Local region compression and reconstruction have been verified on finite samples
 | `TOKENLESS_STATS_DB` | Override the statistics database | Must be under the real user home or selected data directory |
 | `TOKENLESS_STASH_DB` | Override the Stash database | Must be under the real user home or selected data directory |
 | `TOKENLESS_SLS_PATH` | Override the SLS JSONL path | Must be under `/var/log/` or `/tmp/` |
-| `TOKENLESS_DIFF_COMPRESSION_ENABLED` | Enable Git Diff context cropping | On by default; `0` disables; explicit SDK options take precedence |
+| `TOKENLESS_DIFF_COMPRESSION_ENABLED` | Enable Git Diff compression (Stage 1 lossless ANSI cleanup and Stage 2 context cropping / per-file folding) | On by default; `0` disables; explicit SDK options take precedence |
+| `TOKENLESS_VCS_STATUS_ENABLED` | Switch lossless English `git status` compression | On by default; `1`, `true`, or `yes` enables, any other non-empty value disables; does not override SDK options |
+| `TOKENLESS_VCS_LOG_ENABLED` | Switch two-stage `git log` / `git show --stat` compression | On by default; `1`, `true`, or `yes` enables, any other non-empty value disables; does not override SDK options |
 | `TOKENLESS_HTML_EXTRACTION_ENABLED` | Switch HTML page rendering, including HTML inside JSON values | On by default; `1`, `true`, or `yes` enables, any other non-empty value disables; does not override SDK options |
 | `TOKENLESS_BROWSER_SNAPSHOT_ENABLED` | Switch browser-snapshot re-encoding (Playwright MCP snapshots; chrome-devtools-mcp snapshots are recognized and passed through) | On by default; `1`, `true`, or `yes` enables, any other non-empty value disables; does not override SDK options |
 | `TOKENLESS_MIXED_CONTENT_ENABLED` | Enable mixed-content region compression | Off by default; `1`, `true`, or `yes` enables; does not override SDK options |

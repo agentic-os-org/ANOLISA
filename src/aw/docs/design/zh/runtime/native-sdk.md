@@ -5,6 +5,8 @@
 `aw-sdk/v1` 扩展让应用已安装的回调直接使用既有 Service 和 Adapter。应用拥有原生进程，
 安装回调并确认 Ready；Service 负责策略准备、Scope 隔离、Provider 执行和持久元数据。
 
+侧边挂载的权限和恢复要求见[生命周期归属](../architecture-boundaries.md#生命周期归属)。
+
 ## 协商与归属
 
 通过 `aw-service/v1alpha7` 读取 `status`，确认 `sdk_protocol: aw-sdk/v1` 后才发送
@@ -17,6 +19,11 @@
 回复内的失败终态。防重放容量、owner 退出清理和代际检查沿用
 [独立登记](local-service.md#independent-registration)。
 
+目标包含自定义插桩时，`register_sdk` 必须携带 `profile_digests`，列出部署绑定中所有
+已验证的 Profile ID 及 SHA-256 摘要，包括同时使用的内置 Profile。其他登记省略该字段。
+Service 在准备实例前与本次准入快照逐项比对。缺失、多余或不一致均报
+`source_profile_binding_mismatch`。仅凭相同的 Hook 能力无法确定应用实际包装了哪些函数。
+
 `native_fallback` 要求注册目标适用的已启用事件都设置 `required: false`。策略更新按同一目标校验
 候选配置；如有冲突，当前策略继续生效。Provider 仍可明确拒绝，`on_error: block` 保留在线
 行为。策略错误和 Provider 故障均不能作为传输不可用的依据。
@@ -24,7 +31,7 @@
 ## 通用语义入口
 
 应用已安装回调时，可声明 `adapter: sdk`、`version: aw-hook-source/v1`、
-`entrypoint: application`。当前支持 `input.submit` 的 observe/block、
+`entrypoint: application`。当前支持 `input.submit` 和 `model.before_request` 的 observe/block、
 `tool.before` 的 observe/block、`tool.after` 的 observe，可按实际安装范围选择子集。
 不支持的事件、效果、失败动作和协议版本会在准入时被拒绝。应用自行启动；该 profile
 没有托管启动器。
@@ -36,6 +43,7 @@
 | 事件 | 必填字段 |
 | --- | --- |
 | `input.submit` | `session_id`、`turn_id`、`text` |
+| `model.before_request` | `session_id` 和包含 `request_id`、`attempt`、`model`、`api`、`body_sha256` 的 `model_request`，可选 `turn_id`。 |
 | `tool.before` | `session_id`、`call_id`、`name`、对象类型的 `input` |
 | `tool.after` | before 字段与 JSON `result` |
 
@@ -45,7 +53,7 @@ instance 身份由 Service 填充。来源提供稳定的原生 session/call 身
 
 返回值为 `decision: continue | block` 和
 `coverage: checked | unavailable | not_configured`。`checked` 表示配置步骤或观察已完成，
-应用仍须在提交输入、执行工具前采用 `block`。仅观察不授予阻断或最终交付保证；
+应用仍须在提交输入、发送模型请求或执行工具前采用 `block`。仅观察不授予阻断或最终交付保证；
 未配置策略与传输降级分别报告。`install(routes)` 负责确认实际安装的边界，控制效果
 须经应用侧采用验证后才能声明。
 
@@ -69,7 +77,13 @@ resident 路由：Qoder SDK、QwenPaw、AgentScope、Pi、Claude SDK。Capabilit
 `SdkCallback` 对应 wire 方法 `sdk_callback`，字段为 `instance_id`、`event`、`step_id`、
 `native_input`（原生 JSON 对象）和 `close`（布尔值）。Service 从不可变 Scope 选择 Adapter
 及步骤错误策略，复用现有 CLI 路径的 Adapter 归一化和响应处理。返回 `{code, stdout, stderr}`，
-输出使用字节数组；code 2 保留原生拒绝。Provider 故障返回 `sdk_step_failed`，不得转为回退。
+输出使用字节数组，code 2 保留原生拒绝。挂接的 Claude 执行阻断式工具前置检查时，
+`sdk_provider_check_failed` 表示 Provider 执行失败且已完成审计。其他响应处理错误返回
+`sdk_step_failed`。这两类错误均禁止原生回退。
+Qoder SDK 在仅声明 `observe` 且配置 `on_error: report` 的 `tool.after` 步骤中遇到已审计的 Provider 执行故障时，记录诊断并继续后续步骤。
+命中的替换 Provider 已结束并发生可恢复故障时，`PostToolUse` 通过 `updatedToolOutput`
+返回固定提示，替换整份未经检查的结果，当前 Query 可以继续。受保护的 `PostToolUseFailure` 检查失败时，AW 返回原生阻断。
+Worker 1.1.78 会替换返回的错误结果，直接抛出的异常仍按原样传播，工具须在抛出前脱敏。
 回调沿既有 Hook 路径记录原生元数据，不将返回效果声明为应用已采用。
 
 按返回的原生 Hook 顺序调用；同事件跨调用共享原预算及单次步骤账本。`close: true` 等待该
@@ -80,10 +94,15 @@ SDK 控制消息与 `close: true` 的 `sdk_callback` 使用有界控制连接预
 
 ## 客户端可用性合同
 
-客户端为首次传输失效检测设置期限。回退任务失联后，后续回调立即返回原生中性结果，忽略迟到
+客户端为首次传输失效检测设置期限。回退任务失联后，底层回调立即返回中性结果。
+挂载适配器仍须执行当前任务的审批与输出保护。中性结果不能授权交付未经检查的正文。忽略迟到
 回复，保留已采用效果。单个有界后台流程重新发现代际、登记并确认真实 Ready；新登记只承接
 新任务。取消、明确拒绝、配置／协议错误和 Provider 故障继续分别处理。状态机由语言客户端
 实现，Service 记录选定模式并检查策略兼容性。
+
+TypeScript 协作挂接时，CLI 可能先看到 Service 确认，SDK 随后才保存连接。
+在这段间隔进入的新任务会等待本次确认结束，再选择可用性模式。调用方可以取消等待。
+其他时段的可选任务沿用原有回退行为。
 
 ## 协作式控制
 
@@ -152,8 +171,10 @@ SDK 确认及进程所有权仍由应用持有。后端启动沿外部部署，�
 配置式接入默认采用 `native_fallback`，在安装监听器前拒绝适用于该目标的已启用 required 事件。
 调用方可显式选择 `required`；Service 在登记和策略更新时继续执行可用性兼容校验。
 接入模块在创建 Query 前安装原生公开回调。未启用 input.submit 时，模型派发不创建
-Scope；首次工具前回调等待协作 Ready，并按该 Query 的目录和复制后的环境创建一个
+Scope；首次工具前回调尝试准入，并按该 Query 的目录和复制后的环境创建一个
 不可变 Task。有序回调复用 Adapter 的规范化和效果处理，后回调使用同一 Scope。
-required 模式在工具派发前等待 attach，超时拒绝；可选模式在尚未 Ready 时立即将该 Query 固定为原生回退。
+required 模式在派发前等待挂接。两种模式在策略未知时都拒绝本次工具调用。
+失联后，仅当前 Query 可按其固定选择器放行无关工具。已执行的受保护工具返回成功结果时，
+AW 替换整份未经检查的输出。重新挂接后新 Query 可准入。清理失败保留原生迭代结果和取消。
 输入策略在原生 UserPromptSubmit 处准入；初始化未安装输入来源时，新增输入路由会在
 登记时拒绝。原生 Query 关闭和回调取消先于 Scope 释放。该接线不安装运行时补丁。

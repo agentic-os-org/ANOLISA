@@ -8,7 +8,7 @@ Orchestrate [claw-eval](https://github.com/claw-eval/claw-eval) evaluation tasks
 
 ```bash
 # 1. Clone the anolisa monorepo and enter this runner
-git clone <anolisa-repo-url>
+git clone https://github.com/agentic-os-org/ANOLISA.git anolisa
 cd anolisa/benchmark/claweval-runner
 
 # 2. One-shot environment setup (see below for what it does).
@@ -56,6 +56,21 @@ These must be installed **before** running `setup_env.py`:
 
 After setup, prefix every command with `uv run` (e.g. `uv run ce-runner --help`, `uv run pytest`, `uv run python scripts/list_tasks.py`). `ce-runner` and `claw-eval` are exposed as console scripts inside the venv and resolved automatically by `uv run`.
 
+### Running a unit test without a gateway
+
+From `benchmark/claweval-runner`, this task-inventory test uses temporary task
+files and does not need Docker, a model, or an OpenClaw gateway:
+
+```bash
+uv run pytest --noconftest -q tests/test_task_metadata_comments.py
+```
+
+Selecting one test file without `--noconftest` still loads the runner's session
+fixture. On teardown it cleans up ClawEval services and configuration and
+attempts to restart the gateway. Use `--noconftest` only for tests that do not
+depend on those fixtures. Run integration tests with the fixtures enabled in a
+dedicated evaluation environment, not against a shared gateway.
+
 ## Model Configuration
 
 ```bash
@@ -75,6 +90,10 @@ The runner currently uses the MCP SDK 1.x FastMCP interfaces. Its dependency
 range excludes SDK 2.x until those server interfaces are migrated; fresh installs
 and lock updates therefore stay on the supported 1.x line.
 
+Task definitions and nonempty config YAML must contain a mapping at the root.
+Lists and scalars are rejected with the offending filename. An empty optional
+config still allows environment-based settings; an empty task definition is invalid.
+
 > **`--config` is required unless the model/judge env vars are exported.** `run`/`batch` do **not** auto-load `claw-eval/config.yaml`; pass `--config claw-eval/config.yaml` (written by `scripts/configure_model.py`), or export `MODEL_API_KEY`/`MODEL_BASE_URL`/`MODEL_ID` and `JUDGE_API_KEY`/`JUDGE_BASE_URL`/`JUDGE_MODEL_ID`.
 
 ```bash
@@ -90,6 +109,12 @@ uv run ce-runner batch --tasks-string T001zh_email_triage,T002zh_calendar --para
 uv run ce-runner batch --prefix M --range 1-10:2 --parallel 3 --config claw-eval/config.yaml   # every 2nd M task
 ```
 
+Preview batch selection before evaluation with `ce-runner batch --dry-run
+--prefix T --range 1-10 --trials 3`. It prints the selected task directory names
+and requested run count, using the same selectors as a normal batch. This mode
+needs no model/judge credentials or running gateway and creates no trace outputs.
+Selection errors still fail; runtime preflight and fixture checks run during evaluation.
+
 ### Task Types
 
 ce-runner supports three task prefixes with different execution modes:
@@ -99,6 +124,10 @@ ce-runner supports three task prefixes with different execution modes:
 | T | General | Mock services + sandbox container; standard tool-use evaluation |
 | M | Multimodal | HTTP API first turn (image/video attachments) + sandbox container |
 | C | User Agent | Multi-round agent ↔ UserAgent dialogue loop |
+
+Follow-up turns use the OpenClaw session returned by the preceding turn. This
+also applies when an image prompt opens an HTTP session with a gateway-generated
+ID. If the continuation transcript is missing, the runner reports that failure.
 
 ### Key Options
 
@@ -116,6 +145,7 @@ ce-runner supports three task prefixes with different execution modes:
 | `--chunk-size` | 4 | Tasks per chunk (controls peak memory; auto-raised to --parallel) |
 | `--trace-prefix` | `openclaw` | Prefix for trace directory name |
 | `--skip-preflight` | false | Skip openclaw plugins + docker pre-flight checks |
+| `--dry-run` | false | Preview selected batch tasks and requested trial count |
 
 ## Output
 
@@ -131,11 +161,58 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # Aggregate summary
 ```
 
+For each converted trial, `batch_results.json` retains the input and output token
+counts recorded in the trace, including measured zeros. A failed regrade does
+not erase those measurements. Older traces may omit them.
+
+For repeated trials, the batch summary records `mean_pass_at_1` as the mean
+single-attempt pass probability across tasks. The existing `pass_at_N` field
+counts tasks with at least one passing trial among N attempts. For example, if
+two tasks pass one and two of their two trials, respectively, the single-attempt
+estimate is 75% while both tasks pass at least once.
+
+When regrading with `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK`,
+the task YAML must match the `task_id` in the trace header. A mismatch reports
+both IDs and preserves the trace. If a regrade fails without replacing the trace,
+the runner reports the failure instead of using the previous score.
+
 Grading stages the complete UTF-8 trace beside the destination before replacing
 it. Serialization, write or replacement failures leave the previous trace intact
 and report an error so grading can be retried. Existing permissions and symlink
 targets are preserved. This provides atomic visibility on local filesystems;
 it does not guarantee power-loss durability or coordinate concurrent graders.
+
+### Compare recorded batches
+
+```bash
+python scripts/compare_batch_results.py \
+  --baseline claw-eval/traces/baseline/batch_results.json \
+  --candidate claw-eval/traces/candidate/batch_results.json \
+  --output batch-comparison.csv
+```
+
+The dependency-free command joins the union of exact `task_id` values in sorted
+order. CSV columns are `task_id`, `outcome_change`, `baseline_status`,
+`candidate_status`, `baseline_score`, `candidate_score`, `score_delta`,
+`baseline_trials`, `candidate_trials`, `baseline_error_trials` and
+`candidate_error_trials`. Scores use 12 significant digits; integer deltas retain
+their precision, and missing scores/trial counts are blank.
+
+Recorded `avg_passed` is authoritative, with a nonempty task `error` taking
+precedence; scores do not recompute pass status. Outcomes are `pass`, `fail`,
+`error`, `unknown` or `missing`. Changes are `improved`/`regressed` for transitions
+to/from pass, `changed` for other known status changes, `unchanged`, `unknown`,
+`added` or `removed`. Trial error counts use recorded truthy trial errors;
+individual errors do not override an otherwise completed task outcome.
+
+Both inputs are fully read and validated before output: duplicate/empty IDs,
+invalid containers/types and nonfinite/negative/out-of-range scores fail clearly.
+Omit `--output` for UTF-8 CSV on stdout. Optional files are published atomically
+through an owned temporary file, preserve prior output on publication failure,
+and cannot alias either input by path or file link. Input evidence is unchanged.
+Empty batches emit headers, and Unicode/multiline IDs retain CSV quoting. No
+agents, dataset downloads or judge calls run, and comparison does not establish
+identical task definitions or recompute recorded grading.
 
 ## Architecture: MCP Tool Injection & Anti-Cheat Isolation
 
@@ -177,6 +254,8 @@ Each task agent is configured with three tool policies working together:
 | `tools.deny` | Blocks all built-in gateway tools (host exec/read/write/browser/etc.), the agent-memory plugin's persistent-memory tools, and other MCP servers' tools. Prevents host filesystem access and stops the *model* from invoking any host memory tool. It does not reach the plugin's own host-side hooks — see [Host Memory Isolation](#host-memory-isolation). |
 | `tools.exec` | Sets MCP tool execution security policy (required for tool calls to succeed). |
 
+On POSIX systems, both launchers parse quoted arguments and escaped spaces in a service `command` string. They pass the arguments directly, without shell expansion or pipelines. An unmatched quote fails before launch. Use a YAML list to pass literal arguments.
+
 ### Two MCP Servers Per Task
 
 | Server | Purpose | Tool Examples |
@@ -184,7 +263,15 @@ Each task agent is configured with three tool policies working together:
 | `claw-eval-mock-<task_id>` | Mock services (email, calendar, etc.) running on host | `gmail_list_messages`, `calendar_create_event` |
 | `claw-eval-sandbox-<task_id>` | Sandbox bridge routing to Docker container | `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep` |
 
+Declared task services start even when `health_check` is omitted or empty.
+Without a health URL, readiness is not probed; include one when the evaluation
+must wait for service readiness. Services with a health URL retain health-based reuse.
+
 Both are registered via `openclaw mcp set` (persisted, stdio transport). The sandbox bridge routes all file/shell operations to an isolated Docker container — even when the agent calls `Bash`, it executes inside the container, not on the host.
+
+Parallel worker port offsets apply to service health, reset, and tool URLs using
+`localhost`, `127.0.0.1`, or `[::1]`. Only an explicit URL authority port is shifted;
+remote hosts and URL paths, queries, and fragments are preserved.
 
 ### Batch Cross-Task Isolation
 
@@ -224,6 +311,19 @@ Core logic: `src/ce_runner/tool_injector.py`
 
 ## Scripts
 
+Inspect tagged batch selections with the offline inventory:
+
+```bash
+python scripts/list_tasks.py --prefix T --difficulty hard --tag general
+```
+
+`--tag` matches exact case-sensitive string membership in the task's YAML `tags`
+list, including inline/block lists, and combines with prefix/difficulty filters.
+It does not match substrings or scalar tag fields. Empty selectors fail with a
+usage error; no matches use the existing empty-inventory message. Tag filtering
+uses the component's PyYAML dependency; default listing remains dependency-free
+and preserves its metadata/grouping/order.
+
 | Script | Description |
 |---|---|
 | `scripts/setup_env.py` | One-shot environment setup (see table above) |
@@ -233,18 +333,77 @@ Core logic: `src/ce_runner/tool_injector.py`
 | `scripts/run_task_compare.py` | Run a task in native + ce-runner modes for comparison |
 | `scripts/list_tasks.py` | List tasks grouped by prefix (T/M/C) and difficulty |
 | `scripts/debug_task.py` | Single-task interactive debug with verbose output |
-| `scripts/analyze.py` | Analyze batch trace artifacts |
-| `scripts/summarize_results.py` | Summarize batch results across runs |
-| `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals, streaming large JSONL logs without buffering whole files |
+| `scripts/analyze.py` | Analyze batch trace artifacts. With no raw JSONL traces, rebuild summaries from `batch_results.json` and any saved per-trial reports without judge credentials. |
+| `scripts/summarize_results.py` | Summarize batch results. With `--config`, a relative `defaults.trace_dir` (default: `traces`) is relative to the YAML file's directory. Use `--input` to select a specific results file instead. |
+| `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals; report missing archives as `missing_session` and missing traces as `missing_trace` while streaming JSONL records |
+| `scripts/compare_batch_results.py` | Compare recorded task outcomes as CSV |
 | `scripts/generate_trial_reports.py` | Generate per-trial detailed reports |
-| `scripts/prompt_task.py` | Display the system prompt for a given task |
+| `scripts/prompt_task.py` | Send a prompt to a task agent and print its reply |
 | `scripts/check_api_key.py` | Test API key connectivity |
 | `scripts/check_openclaw_env.py` | Inspect openclaw environment (`--fix` to cleanup) |
+
+For example, from `benchmark/claweval-runner`, the following runs a turn against
+the configured model. Use a dedicated evaluation gateway: the helper requires a
+running OpenClaw gateway, starts a Docker sandbox, configures task tools and
+mock services, and restarts the gateway before sending the prompt.
+
+```bash
+uv run python scripts/prompt_task.py T001zh_email_triage --prompt "List the available emails."
+```
+
+`prompt_task.py` returns only a newly created or changed regular session JSONL
+after a successful prompt, using before/after file identity, size and timestamp
+snapshots in the selected agent's directory. Unchanged historical files and
+trajectory files cannot become the response; absent/unreadable fresh evidence
+produces a clear diagnostic. The HTTP request still runs when observation is
+unavailable. This checks file freshness; concurrent writers sharing an agent
+directory cannot be uniquely correlated to a request by these snapshots.
+
+To inspect the task definition without starting services or calling a model,
+read `claw-eval/tasks/T001zh_email_triage/task.yaml` instead.
+
+Session conversion writes assistant `usage.input` and `usage.output` as
+integer token counts. For example, `"8"` and `8.0` both produce `8`. Missing
+counts still default to zero. An invalid count such as `true`, `-1` or `1.5`
+stops conversion before it writes a trace.
+
+The offline token comparison marks a trial `insufficient_evidence` when any
+supplied token count is not a non-negative integer. Other trials still appear
+in the summary and CSV. Integer strings and explicit zeros are accepted.
+Omitted session totals and cache counters default to zero; a trace-end record
+and its aggregate counters remain optional.
 
 Fixed-port per-trial sandboxes attempt stop and force removal when startup
 readiness fails or is interrupted, before any handle reaches the caller.
 Shutdown also attempts removal after a failed stop. Cleanup warnings expose
 unreleased resources, and the original startup failure remains visible.
+
+### Select tasks for trial reports
+
+Use repeatable `--task-id` to generate detailed reports for only the requested
+tasks, including every trial belonging to each task:
+
+```bash
+python scripts/generate_trial_reports.py \
+  --config claw-eval/config_general.yaml \
+  --trace-dir /path/to/traces --output-dir /path/to/selected-reports \
+  --task-id C01zh_mortgage_prepay --task-id C01en_mortgage_prepay
+```
+
+IDs match the existing trace filename convention: `TASK_ID_TRIAL_ID.jsonl`
+resolves to `TASK_ID` by removing its last underscore-separated suffix. Matching
+is exact, preserves sorted filename order, and repeated IDs do not duplicate
+trials. Surrounding selector whitespace is ignored. Empty or unknown IDs stop
+with a usage error before output creation or trial classification. Without
+`--task-id`, every discovered trace is processed as before. Only selected trials
+can trigger judge calls; existing report files for other tasks are left intact.
+
+To inspect existing trials without a second model request, run
+`python scripts/generate_trial_reports.py --no-llm --trace-dir /path/to/traces --tasks-dir /path/to/tasks --output-dir /path/to/reports`.
+This mode exports UTF-8 JSON with the recorded status, scores, task metadata,
+failure reasons, and execution timing. It omits `failure_classification` and
+requires neither judge credentials nor the OpenAI SDK. Classification remains
+enabled by default.
 
 ## Troubleshooting
 
@@ -260,6 +419,12 @@ python scripts/list_tasks.py --tasks-dir ./custom-tasks --prefix T --format json
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --difficulty hard --format names > selected-tasks.txt
 uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.txt --config claw-eval/config.yaml
 ```
+
+`scripts/analyze.py` and `scripts/summarize_results.py` select the latest directory containing
+`batch_results.json`, so a newer single-task run or unfinished batch does not hide completed
+batch results. A configured `defaults.trace_dir` can name a batch directory or its parent;
+relative paths are resolved from the configuration file's directory. `--input` remains an
+exact file selection for `summarize_results.py`.
 
 | Issue | Fix |
 |---|---|

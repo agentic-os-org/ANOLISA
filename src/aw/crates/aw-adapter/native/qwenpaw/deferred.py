@@ -21,19 +21,24 @@ class DeferredPlugin:
         reconnect_ms: int = 100,
         cwd: str | None = None,
         input_enabled: bool = False,
+        session_start_enabled: bool = False,
+        availability: str = "required",
+        tool_policy: dict | None = None,
     ) -> None:
         if type(attach_timeout_ms) is not int or not 100 <= attach_timeout_ms <= 60000:
             raise AwError("invalid_attach_timeout")
+        self.tool_policy = tool_policy
         self.input_enabled = input_enabled
         self.attach_timeout_ms = attach_timeout_ms
         self.registered = False
         self.instance = Instance(
             endpoint=endpoint,
             target=target,
-            availability="required",
+            availability=availability,
             capabilities={
                 **PROFILE,
                 "events": {
+                    **({"session.start": ["observe"]} if session_start_enabled else {}),
                     "turn.stop": ["observe"],
                     "tool.before": ["observe", "block"],
                     "tool.after": ["observe", "replace_result"],
@@ -60,15 +65,20 @@ class DeferredPlugin:
         from .plugin import AwToolMiddleware
 
         install_guard()
+        config = {"hooks": [], "deferred_plugin": self}
         api.register_middleware(
             lambda ctx, _config: DeferredResident(
-                {"hooks": [], "deferred_plugin": self}, AwToolMiddleware, ctx
+                config, AwToolMiddleware, ctx
             ),
             priority=0,
         )
         self.registered = True
         api.register_startup_hook("aw-sdk-listen", self.startup)
-        api.register_shutdown_hook("aw-sdk-close", self.instance.close)
+        api.register_shutdown_hook("aw-sdk-close", self.shutdown)
+
+    async def shutdown(self):
+        from .sdk import close_plugin
+        await close_plugin(self.instance)
 
     async def startup(self) -> None:
         # Listening does not connect, register or wait for either backend.

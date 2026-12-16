@@ -16,7 +16,7 @@ spec:
       argv: [qwenpaw, app]
   providers:
     security:
-      protocol: aw-provider/v1alpha1
+      protocol: aw-provider/v1alpha2
       transport:
         type: stdio
         location: agent

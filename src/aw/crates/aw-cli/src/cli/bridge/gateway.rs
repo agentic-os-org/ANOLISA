@@ -37,8 +37,58 @@ pub(super) fn scope(mut binding: HookBinding, action: &str) -> Result<Exit> {
             serde_json::to_writer(&mut stdout, &binding)?;
             stdout.flush()?;
         }
-        ("activate", false) => {
-            client.call(Operation::AcknowledgeScope { instance_id }, deadline)?;
+        ("activate" | "activate-lifecycle", false) => {
+            client.call(
+                Operation::AcknowledgeScope {
+                    instance_id: instance_id.clone(),
+                },
+                deadline,
+            )?;
+            if action == "activate" {
+                return Ok(Exit::Code(0));
+            }
+            // Lifecycle steps come from this workspace's immutable policy snapshot.
+
+            let events: Vec<String> =
+                serde_json::from_slice(&crate::cli::hook::read_input(deadline)?)?;
+            let mut hooks = Vec::new();
+            for event in events {
+                if !aw_adapter::callback::lifecycle(&event) || binding.events.contains_key(&event) {
+                    return Err("invalid Hermes workspace lifecycle event".into());
+                }
+                let reply = client.call(
+                    Operation::HookPlan {
+                        instance_id: instance_id.clone(),
+                        event: event.clone(),
+                    },
+                    deadline,
+                )?;
+                let plan: aw_adapter::reload::Plan = serde_json::from_value(reply["plan"].clone())?;
+                let mut steps = std::collections::BTreeMap::new();
+                for step in plan.groups.into_iter().flatten() {
+                    hooks.push(serde_json::json!({"event":event, "step":step.id,
+                        "on_error":step.on_error, "timeout":plan.budget_ms.div_ceil(1000) + 4}));
+                    steps.insert(step.id, step.on_error);
+                }
+                binding.events.insert(
+                    event,
+                    aw_adapter::HookEvent {
+                        budget_ms: plan.budget_ms,
+                        steps,
+                        replacement_step: None,
+                    },
+                );
+            }
+            let mut reply = tool_plans(&client, &instance_id, deadline)?;
+            reply["binding"] = serde_json::to_value(binding)?;
+            reply["hooks"] = serde_json::json!(hooks);
+            serde_json::to_writer(std::io::stdout().lock(), &reply)?;
+        }
+        ("tool-plans", _) => {
+            serde_json::to_writer(
+                std::io::stdout().lock(),
+                &tool_plans(&client, &instance_id, deadline)?,
+            )?;
         }
         ("close", false) => {
             match client.call(Operation::ReleaseInstance { instance_id }, deadline) {
@@ -51,4 +101,23 @@ pub(super) fn scope(mut binding: HookBinding, action: &str) -> Result<Exit> {
         _ => return Err("invalid Gateway workspace action or binding".into()),
     }
     Ok(Exit::Code(0))
+}
+
+/// Read both tool plans while the request or workspace holds its policy revision.
+pub(super) fn tool_plans(
+    client: &Client,
+    instance_id: &str,
+    deadline: Instant,
+) -> Result<serde_json::Value> {
+    let plan = |event: &str| -> Result<aw_adapter::reload::Plan> {
+        let reply = client.call(
+            Operation::HookPlan {
+                instance_id: instance_id.into(),
+                event: event.into(),
+            },
+            deadline,
+        )?;
+        Ok(serde_json::from_value(reply["plan"].clone())?)
+    };
+    Ok(serde_json::json!({"before_plan": plan("tool.before")?, "result_plan": plan("tool.after")?}))
 }

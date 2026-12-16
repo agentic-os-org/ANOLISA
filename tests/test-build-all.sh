@@ -185,10 +185,13 @@ test_aliases_are_normalized_and_deduplicated() {
 
 test_partial_backend_builds_its_provider() {
     local backend provider
-    for backend in tokenless sec-core; do
+    for backend in tokenless sec-core ws-ckpt; do
         setup_case "backend-$backend"
-        if [[ "$backend" == tokenless ]]; then provider=aw-provider-tokenless
-        else provider=aw-provider-sec-core; fi
+        provider="aw-provider-$backend"
+        if [[ "$backend" == ws-ckpt ]]; then
+            mkdir -p "$FIXTURE_ROOT/providers/ws-ckpt"
+            cp "$SOURCE_ROOT/providers/ws-ckpt/"{Makefile,Cargo.toml} "$FIXTURE_ROOT/providers/ws-ckpt/"
+        fi
         invoke --component "$backend" --no-install
         success
         [[ "$(grep -c '^make|' "$EVENT_LOG")" -eq 2 ]] || fail 'partial build omitted its provider or selected unrelated components'
@@ -417,6 +420,7 @@ setup_native_aw_case() {
         printf 'fixture documentation\n' > "$directory/README.md"
         printf 'fixture documentation\n' > "$directory/README_zh.md"
         if [[ "$relative" == providers/* ]]; then
+            cp "$SOURCE_ROOT/$relative/capabilities.json" "$directory/capabilities.json"
             mkdir -p "$directory/schemas" "$directory/examples"
             printf '{}\n' > "$directory/schemas/health-v1alpha1.schema.json"
             printf 'fixture\n' > "$directory/examples/aw.yaml"
@@ -448,8 +452,12 @@ SH
 }
 
 assert_native_aw_installation() {
-    local prefix="$1" backend binary installed
+    local prefix="$1" backend binary installed source
     for backend in sec-core tokenless; do
+        source="$backend"
+        if [[ "$backend" == sec-core ]]; then source=agent-sec-core; fi
+        cmp "$SOURCE_ROOT/providers/$source/capabilities.json" \
+            "$prefix/share/anolisa/aw/providers/$backend/capabilities.json" || fail "incorrect $backend capability manifest"
         binary="aw-provider-$backend"
         installed="$prefix/libexec/anolisa/aw/providers/$backend/$binary"
         [[ "$(cat "$installed")" == "fresh $binary" ]] || fail "$binary installed a stale binary"

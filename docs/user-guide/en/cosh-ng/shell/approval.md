@@ -58,6 +58,13 @@ automatically after confirmation, and `shell.readonly` overrides and
 `shell.readonly_disabled` continue to control read-only eligibility (see
 [Configuration](../configuration.md)).
 
+A read-only command that searches for a secret keyword (`grep`, `rg`,
+`find`, `head`, `tail`, or `cat` with an argument such as `password`,
+`token`, `secret`, `credential`, `apikey`, or `api_key`) requires an approval
+card in the default `auto` mode. This applies to the bare form, the
+`2>/dev/null` form, the RTK-wrapped form, and compounds such as
+`pwd && grep -rn password .`.
+
 ### Git commands in auto mode
 
 In the default `auto` mode, every git command requires an approval card;
@@ -76,6 +83,30 @@ automatically.
 Non-git read-only commands keep their existing auto-approval behavior.
 To run specific git commands without a card, use trust mode or explicit
 `shell.readonly` overrides; both are deliberate operator choices.
+
+### Cargo `metadata` and `tree` in auto mode
+
+In the default `auto` mode, `cargo metadata` and `cargo tree` also require an
+approval card rather than running automatically under the built-in read-only
+allowlist. Cargo reads `.cargo/config.toml` from the repository and ancestor
+directories, and those files can execute arbitrary programs via `[build]`
+`rustc`, `rustc-wrapper`, or `rustc-workspace-wrapper`, credential providers,
+or git fetchers when resolving dependencies. The read-only classifier cannot
+inspect repository-local Cargo configuration, so `cargo metadata` and
+`cargo tree` ask first instead of running automatically (while bare version
+queries such as `cargo --version` stay read-only). To run them without a card,
+use trust mode or explicit `shell.readonly` overrides; both are deliberate
+operator choices.
+
+### Kubernetes commands in auto mode
+
+No `kubectl` command is auto-approved by the built-in read-only allowlist.
+Cluster-facing commands such as `get`, `describe`, and `top` can load a
+kubeconfig whose `exec` credential plugin launches a local program. The
+allowlist also leaves `version --client` on the approval path so the rule does
+not depend on distinguishing client-only and cluster-connected forms. An
+operator can add a deliberate `shell.readonly` override for a trusted
+kubeconfig; that override also trusts its credential plugin.
 
 Enable trust mode with a second confirmation:
 

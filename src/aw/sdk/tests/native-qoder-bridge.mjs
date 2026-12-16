@@ -44,7 +44,7 @@ await writeFile(
       agents: { app: { adapter: "qoder-sdk", argv: ["/bin/true"] } },
       providers: {
         policy: {
-          protocol: "aw-provider/v1alpha1",
+          protocol: "aw-provider/v1alpha2",
           config: { deny_file: root + "/deny" },
           transport: {
             type: "stdio",
@@ -58,7 +58,7 @@ await writeFile(
           max_output_bytes: 4096,
         },
         scanner: {
-          protocol: "aw-provider/v1alpha1",
+          protocol: "aw-provider/v1alpha2",
           config: { record_file: root + "/post.log", fail_file: root + "/fail" },
           transport: {
             type: "stdio",
@@ -165,7 +165,9 @@ async function warmPost(fail) {
     await attach();
     if (fail) await writeFile(root + "/fail", "");
     session = integration.bind(warm.query(
-      `Use Bash exactly once to execute cat ${fixture}. Reply with the exact output of Bash. Do not retry.`,
+      `Use Bash exactly once to execute cat ${fixture}. Do not retry. ` +
+      "Copy the complete tool result verbatim into your answer, including any error message. " +
+      "Do not summarize or explain it.",
     ));
     const messages = [];
     for await (const message of session) messages.push(message);
@@ -174,15 +176,12 @@ async function warmPost(fail) {
     const delivered = JSON.stringify(blocks("user", "tool_result"));
     const assistant = JSON.stringify(blocks("assistant", "text"));
     assert(nativeSawOriginal, "native PostToolUse Hook did not receive the original tool output");
-    if (fail) {
-      assert.equal(integration.failure?.code, "sdk_step_failed");
-      return { original_in_tool_event: delivered.includes(rawResult), original_in_model_reply: assistant.includes(rawResult) };
-    }
+    const expected = fail ? "AW could not check the tool output" : reviewedResult;
     assert.equal(integration.failure, undefined);
     assert(messages.some((msg) => msg.type === "result" && !msg.is_error));
-    assert(delivered.includes(reviewedResult), "native tool event lacks reviewed output");
+    assert(delivered.includes(expected), "native tool event lacks reviewed output");
     assert(!delivered.includes(rawResult), "native tool event contains original output");
-    assert(assistant.includes(reviewedResult), "model did not quote reviewed output");
+    assert(assistant.includes(expected), "model did not quote reviewed output");
     assert(!assistant.includes(rawResult), "model echoed original output");
     return true;
   } finally {
@@ -280,7 +279,7 @@ try {
     await startService();
     evidence = {
       warm_query_replacement: await warmPost(false),
-      public_stop: await warmPost(true),
+      public_withheld_result: await warmPost(true),
     };
   } else {
     evidence = await checkBridge();

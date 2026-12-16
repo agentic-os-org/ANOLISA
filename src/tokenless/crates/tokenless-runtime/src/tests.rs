@@ -858,6 +858,8 @@ fn runtime_entry_options() -> EntryOptions {
         compression_enabled: config.compression_enabled,
         search_path_sharing_enabled: config.search_path_sharing_enabled,
         diff_compression_enabled: config.diff_compression_enabled,
+        vcs_status_enabled: config.vcs_status_enabled,
+        vcs_log_enabled: config.vcs_log_enabled,
         html_extraction_enabled: config.html_extraction_enabled,
         browser_snapshot_enabled: config.browser_snapshot_enabled,
         mixed_content_enabled: config.mixed_content_enabled,
@@ -874,6 +876,8 @@ fn html_rendering_and_diff_cropping_are_on_by_default() {
     let config = RuntimeConfig::default();
     assert!(config.html_extraction_enabled);
     assert!(config.diff_compression_enabled);
+    assert!(config.vcs_status_enabled);
+    assert!(config.vcs_log_enabled);
     assert!(config.browser_snapshot_enabled);
 }
 
@@ -1478,4 +1482,513 @@ fn runtime_post_tool_honors_exclude_commands() {
         .unwrap();
     assert_eq!(compressed.disposition, Disposition::Applied);
     assert!(compressed.output.len() < payload.len());
+}
+
+#[test]
+fn artifact_kind_maps_each_stash_producing_operation_and_skips_lossless_prefixes() {
+    let stash_ops = [
+        (AppliedOperation::SchemaCompression, "schema_compression"),
+        (AppliedOperation::BuildLogReduction, "build_log_reduction"),
+        (
+            AppliedOperation::TabularRowReduction,
+            "tabular_row_reduction",
+        ),
+        (AppliedOperation::DiffReduction, "diff_reduction"),
+        (AppliedOperation::HtmlExtraction, "html_extraction"),
+        (
+            AppliedOperation::BrowserSnapshotReduction,
+            "browser_snapshot_reduction",
+        ),
+        (
+            AppliedOperation::JsonRecordReduction,
+            "json_record_reduction",
+        ),
+        (AppliedOperation::JsonTruncation, "json_truncation"),
+    ];
+    for (operation, expected) in stash_ops {
+        assert_eq!(
+            artifact_kind_for_operations(&[operation]),
+            expected,
+            "single operation {operation:?}"
+        );
+    }
+
+    assert_eq!(
+        artifact_kind_for_operations(&[
+            AppliedOperation::TerminalCleanup,
+            AppliedOperation::BuildLogReduction,
+        ]),
+        "build_log_reduction"
+    );
+    assert_eq!(
+        artifact_kind_for_operations(&[
+            AppliedOperation::TabularCompaction,
+            AppliedOperation::JsonTruncation,
+        ]),
+        "json_truncation"
+    );
+    assert_eq!(
+        artifact_kind_for_operations(&[
+            AppliedOperation::JsonCleanup,
+            AppliedOperation::HtmlExtraction,
+        ]),
+        "html_extraction"
+    );
+    assert_eq!(
+        artifact_kind_for_operations(&[
+            AppliedOperation::JsonRecordReduction,
+            AppliedOperation::JsonTruncation,
+            AppliedOperation::Toon,
+        ]),
+        "json_record_reduction"
+    );
+    assert_eq!(
+        artifact_kind_for_operations(&[AppliedOperation::Toon]),
+        "toon"
+    );
+    assert!(!is_stash_producing_operation(
+        AppliedOperation::VcsStatusReduction
+    ));
+    assert_eq!(
+        artifact_kind_for_operations(&[AppliedOperation::VcsStatusReduction]),
+        "vcs_status_reduction"
+    );
+    assert_eq!(artifact_kind_for_operations(&[]), "unknown");
+}
+
+#[test]
+fn runtime_records_accurate_artifact_kind_for_each_stash_domain() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = TokenlessRuntime::new(RuntimeConfig {
+        data_dir: Some(directory.path().to_path_buf()),
+        stats_enabled: true,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+
+    let artifact_kinds_for_session = |session_id: &str| -> Vec<String> {
+        let connection = rusqlite::Connection::open(directory.path().join("stats.db")).unwrap();
+        let mut stmt = connection
+            .prepare(
+                "SELECT a.compressor_id
+                 FROM compression_artifacts a
+                 JOIN stats s ON s.id = a.stats_id
+                 WHERE s.session_id = ?1
+                 ORDER BY a.hash",
+            )
+            .unwrap();
+        stmt.query_map([session_id], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+
+    // 1. BeforeModel -> schema_compression
+    let schema_response = runtime
+        .before_model(
+            &long_tool_request(),
+            &ProtocolAttribution {
+                agent_id: "runtime-test".to_owned(),
+                session_id: Some("artifact-schema".to_owned()),
+                tool_use_id: None,
+            },
+        )
+        .unwrap();
+    assert!(!schema_response.visible_markers.is_empty());
+    let schema_kinds = artifact_kinds_for_session("artifact-schema");
+    assert!(!schema_kinds.is_empty());
+    assert!(schema_kinds.iter().all(|kind| kind == "schema_compression"));
+
+    // 2. BuildLog (with ANSI SGR prefix) -> build_log_reduction
+    let mut build_log = String::from("\x1b[32m$ cargo build\x1b[0m\n");
+    for index in 0..30 {
+        build_log.push_str(&format!(
+            "\x1b[32m   Compiling\x1b[0m package-{index:03} v0.1.{index} with extended progress output\n"
+        ));
+    }
+    build_log.push_str("    Finished `dev` profile [unoptimized] target(s) in 1.2s\n");
+
+    // 3. Diff -> diff_reduction
+    let mut diff = String::from(
+        "diff --git a/src/lib.rs b/src/lib.rs\n\
+         index 1111111..2222222 100644\n\
+         --- a/src/lib.rs\n\
+         +++ b/src/lib.rs\n\
+         @@ -1,41 +1,41 @@\n",
+    );
+    for index in 0..20 {
+        diff.push_str(&format!(
+            " unchanged_context_before_line_{index:02}(); // padding to exceed minimum token savings\n"
+        ));
+    }
+    diff.push_str("-let old_value = compute_before();\n+let new_value = compute_after();\n");
+    for index in 0..20 {
+        diff.push_str(&format!(
+            " unchanged_context_after_line_{index:02}(); // padding to exceed minimum token savings\n"
+        ));
+    }
+
+    // 4. Standalone HTML page -> html_extraction
+    let nav_links: String = (0..20)
+        .map(|i| format!("<a href=\"/section-{i}\">Navigation section item {i}</a>"))
+        .collect();
+    let html_page = format!(
+        "<!doctype html><html><head><title>Status Report</title>\
+         <style>body {{ color: #222; font-family: sans-serif; }}</style>\
+         <script>window.__BOOT__ = {{\"token\":\"ignored\"}};</script></head>\
+         <body><nav>{nav_links}</nav><main><h1>Deployment Status</h1>\
+         <p>All services are healthy and serving traffic normally.</p></main>\
+         <footer><p>Copyright 2026 Example Corporation. All rights reserved.</p></footer></body></html>"
+    );
+
+    // 5. Embedded HTML inside JSON -> html_extraction
+    let embedded_html = serde_json::to_string(&serde_json::json!({
+        "id": 1,
+        "body": "<div style=\"font-family: Arial, sans-serif; color: #333333\">\
+                 <p style=\"margin: 0 0 8px 0\"><span style=\"font-weight: normal\">\
+                 Approve the deployment before</span> <strong>2026-12-01</strong>.</p>\
+                 <ul style=\"padding-left: 16px; margin: 0\"><li style=\"margin: 0\">\
+                 <a href=\"https://example.com/deploy\" target=\"_blank\" \
+                 rel=\"noopener noreferrer\">Reference</a></li></ul></div>"
+    }))
+    .unwrap();
+
+    // 6. Browser snapshot -> browser_snapshot_reduction
+    let mut snapshot_tree = String::from("- navigation [ref=e1]:\n");
+    for i in 0..25 {
+        snapshot_tree.push_str(&format!(
+            "  - link \"Story number {i} with a reasonably long title\" [ref=e{}] [cursor=pointer]:\n    - /url: https://news.example.com/item?id={i}\n",
+            i + 2
+        ));
+    }
+    let browser_snapshot = format!(
+        "### Page\n- Page URL: https://news.example.com/\n- Page Title: News\n### Snapshot\n```yaml\n{snapshot_tree}\n```"
+    );
+
+    // 7. JSON record reduction -> json_record_reduction
+    let json_records = serde_json::to_string(
+        &(0..40)
+            .map(|index| {
+                serde_json::json!({
+                    "id": index,
+                    "message": format!("record-{index}-{}", "x".repeat(80))
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+
+    // 8. JSON string truncation -> json_truncation
+    let json_truncation = serde_json::to_string(&serde_json::json!({
+        "id": 1,
+        "blob": "a".repeat(80_000)
+    }))
+    .unwrap();
+
+    let cases = [
+        (
+            "artifact-build-log",
+            "Bash",
+            ContentOrigin::CommandOutput,
+            true,
+            build_log,
+            "build_log_reduction",
+        ),
+        (
+            "artifact-diff",
+            "Bash",
+            ContentOrigin::CommandOutput,
+            true,
+            diff,
+            "diff_reduction",
+        ),
+        (
+            "artifact-html",
+            "WebFetch",
+            ContentOrigin::ApiResponse,
+            true,
+            html_page,
+            "html_extraction",
+        ),
+        (
+            "artifact-embedded-html",
+            "fetch_record",
+            ContentOrigin::ApiResponse,
+            false,
+            embedded_html,
+            "html_extraction",
+        ),
+        (
+            "artifact-browser-snapshot",
+            "browser_snapshot",
+            ContentOrigin::ApiResponse,
+            true,
+            browser_snapshot,
+            "browser_snapshot_reduction",
+        ),
+        (
+            "artifact-json-records",
+            "api",
+            ContentOrigin::ApiResponse,
+            false,
+            json_records,
+            "json_record_reduction",
+        ),
+        (
+            "artifact-json-truncation",
+            "Bash",
+            ContentOrigin::CommandOutput,
+            true,
+            json_truncation,
+            "json_truncation",
+        ),
+    ];
+
+    for (session_id, tool_name, content_origin, replace_with_text, content, expected_kind) in cases
+    {
+        let response = runtime
+            .post_tool(
+                &PostToolRequest {
+                    result_kind: ResultKind::Tool,
+                    tool_name: tool_name.to_owned(),
+                    content,
+                    status: ToolResultStatus::Success,
+                    content_origin,
+                    command: None,
+                    output_optimization: OutputOptimization::None,
+                    capabilities: PostToolCapabilities {
+                        replace_output: true,
+                        recovery: tokenless_protocol::RecoveryMethod::Shell,
+                        replace_with_text,
+                    },
+                    exit_code: None,
+                    stderr: None,
+                    original_command: None,
+                    cwd: None,
+                },
+                &ProtocolAttribution {
+                    agent_id: "runtime-test".to_owned(),
+                    session_id: Some(session_id.to_owned()),
+                    tool_use_id: Some(format!("call-{session_id}")),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            response.disposition,
+            Disposition::Applied,
+            "session {session_id}"
+        );
+        assert!(
+            !response.stash_keys.is_empty(),
+            "session {session_id} should emit stash keys"
+        );
+        let kinds = artifact_kinds_for_session(session_id);
+        assert_eq!(
+            kinds.len(),
+            response.stash_keys.len(),
+            "session {session_id} artifact row count"
+        );
+        assert!(
+            kinds.iter().all(|kind| kind == expected_kind),
+            "session {session_id}: expected {expected_kind}, got {kinds:?}"
+        );
+    }
+}
+
+#[test]
+fn runtime_vcs_status_applies_losslessly_and_kill_switch_gates_wire_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let enabled = TokenlessRuntime::new(RuntimeConfig {
+        data_dir: Some(directory.path().to_path_buf()),
+        stats_enabled: true,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let disabled = TokenlessRuntime::new(RuntimeConfig {
+        data_dir: Some(directory.path().to_path_buf()),
+        stats_enabled: false,
+        vcs_status_enabled: false,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+
+    let status = "\
+On branch main
+Your branch is ahead of 'origin/main' by 1 commit.
+  (use \"git push\" to publish your local commits)
+
+Changes not staged for commit:
+  (use \"git add <file>...\" to update what will be committed)
+  (use \"git restore <file>...\" to discard changes in working directory)
+\tmodified:   crates/tokenless-runtime/src/entry.rs
+\tmodified:   crates/tokenless-runtime/src/lib.rs
+\tmodified:   crates/tokenless-runtime/src/tests.rs
+
+no changes added to commit (use \"git add\" and/or \"git commit -a\")
+";
+    let request = PostToolRequest {
+        result_kind: ResultKind::Tool,
+        tool_name: "Bash".to_owned(),
+        content: status.to_owned(),
+        status: ToolResultStatus::Success,
+        content_origin: ContentOrigin::CommandOutput,
+        command: Some("git status".to_owned()),
+        output_optimization: OutputOptimization::None,
+        capabilities: PostToolCapabilities {
+            replace_output: true,
+            recovery: tokenless_protocol::RecoveryMethod::None,
+            replace_with_text: true,
+        },
+        exit_code: None,
+        stderr: None,
+        original_command: None,
+        cwd: None,
+    };
+    let attribution = ProtocolAttribution {
+        agent_id: "runtime-test".to_owned(),
+        session_id: Some("vcs-status-runtime".to_owned()),
+        tool_use_id: Some("call-vcs-status".to_owned()),
+    };
+
+    let applied = enabled.post_tool(&request, &attribution).unwrap();
+    assert_eq!(applied.disposition, Disposition::Applied);
+    assert_eq!(
+        applied.content_type,
+        Some(tokenless_protocol::ContentType::VcsStatus)
+    );
+    assert_eq!(
+        applied.applied_operations,
+        [AppliedOperation::VcsStatusReduction]
+    );
+    assert_eq!(
+        applied.recoverability,
+        tokenless_protocol::Recoverability::Lossless
+    );
+    assert!(applied.stash_keys.is_empty());
+    assert!(
+        applied
+            .output
+            .contains("M crates/tokenless-runtime/src/{entry.rs,lib.rs,tests.rs}")
+    );
+
+    let gated = disabled.post_tool(&request, &attribution).unwrap();
+    assert_eq!(gated.disposition, Disposition::Passthrough);
+    assert_eq!(
+        gated.content_type,
+        Some(tokenless_protocol::ContentType::PlainText)
+    );
+    assert!(gated.applied_operations.is_empty());
+    assert_eq!(gated.output, status);
+}
+
+#[test]
+fn runtime_vcs_log_applies_stage2_with_artifact_attribution_and_kill_switch() {
+    let directory = tempfile::tempdir().unwrap();
+    let enabled = TokenlessRuntime::new(RuntimeConfig {
+        data_dir: Some(directory.path().to_path_buf()),
+        stats_enabled: true,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let disabled = TokenlessRuntime::new(RuntimeConfig {
+        data_dir: Some(directory.path().to_path_buf()),
+        stats_enabled: false,
+        vcs_log_enabled: false,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+
+    let log: String = (0..12)
+        .map(|i| {
+            format!(
+                concat!(
+                    "commit {i:040x}\n",
+                    "Author: Alice Developer <alice@example.com>\n",
+                    "Date:   Tue Dec {day} 14:51:40 2026 +0800\n",
+                    "\n",
+                    "    feat(tokenless): commit summary number {i}\n",
+                    "    \n",
+                    "    Long rationale paragraph explaining the invariants checked by this change\n",
+                    "    and why callers can rely on lossless fallback when recovery is unavailable.\n",
+                    "    \n",
+                    "    Additional verification context covering colored output, CRLF endings,\n",
+                    "    and byte-exact Stash recovery across all supported CLI and SDK adapters.\n",
+                    "    \n",
+                    "    Signed-off-by: Alice Developer <alice@example.com>\n",
+                    "\n",
+                    " crates/tokenless-compressors/src/vcs/log.rs | 40 +++++++++---\n",
+                    " 1 file changed, 30 insertions(+), 10 deletions(-)\n"
+                ),
+                i = i,
+                day = 1 + i,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let request = PostToolRequest {
+        result_kind: ResultKind::Tool,
+        tool_name: "Bash".to_owned(),
+        content: log.clone(),
+        status: ToolResultStatus::Success,
+        content_origin: ContentOrigin::CommandOutput,
+        command: Some("git log -n 12 --stat".to_owned()),
+        output_optimization: OutputOptimization::None,
+        capabilities: PostToolCapabilities {
+            replace_output: true,
+            recovery: tokenless_protocol::RecoveryMethod::Shell,
+            replace_with_text: true,
+        },
+        exit_code: None,
+        stderr: None,
+        original_command: None,
+        cwd: None,
+    };
+    let attribution = ProtocolAttribution {
+        agent_id: "runtime-test".to_owned(),
+        session_id: Some("vcs-log-runtime".to_owned()),
+        tool_use_id: Some("call-vcs-log".to_owned()),
+    };
+
+    let applied = enabled.post_tool(&request, &attribution).unwrap();
+    assert_eq!(applied.disposition, Disposition::Applied);
+    assert_eq!(
+        applied.content_type,
+        Some(tokenless_protocol::ContentType::VcsLog)
+    );
+    assert_eq!(
+        applied.applied_operations,
+        [AppliedOperation::VcsLogReduction]
+    );
+    assert_eq!(
+        applied.recoverability,
+        tokenless_protocol::Recoverability::Retrievable
+    );
+    assert_eq!(applied.stash_keys.len(), 1);
+    assert!(
+        applied
+            .output
+            .contains("crates/tokenless-compressors/src/vcs/log.rs (40)")
+    );
+    let retrieved = enabled.retrieve(&applied.stash_keys[0]).unwrap();
+    assert_eq!(retrieved, log);
+
+    let db = rusqlite::Connection::open(directory.path().join("stats.db")).unwrap();
+    let kind: String = db
+        .query_row(
+            "SELECT compressor_id FROM compression_artifacts WHERE hash = ?1",
+            [&applied.stash_keys[0]],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kind, "vcs_log_reduction");
+
+    let gated = disabled.post_tool(&request, &attribution).unwrap();
+    assert_eq!(gated.disposition, Disposition::Passthrough);
+    assert_eq!(
+        gated.content_type,
+        Some(tokenless_protocol::ContentType::PlainText)
+    );
+    assert!(gated.applied_operations.is_empty());
+    assert_eq!(gated.output, log);
 }

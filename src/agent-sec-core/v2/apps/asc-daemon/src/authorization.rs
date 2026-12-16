@@ -4,6 +4,7 @@ use asc_daemon_core::{AuthorizationError, AuthorizationEvaluator};
 use asc_daemon_protocol::authorization::{Decision, OsAuthorizationRequest};
 use asc_pap::{ConsumerPolicySet, PapRepository, PapService};
 use asc_pdp_runtime::{PdpRuntime, selection};
+use asc_policy_types::denial::Denial;
 use std::sync::{Arc, Mutex};
 
 /// The launch PDP compiled from the current Sandbox selection.
@@ -64,13 +65,13 @@ impl<R: PapRepository> AuthorizationEvaluator for PapAuthorizationPolicy<R> {
         &self,
         request: &OsAuthorizationRequest,
         now: u64,
-    ) -> Result<Decision, AuthorizationError> {
+    ) -> Result<(Decision, Option<Denial>), AuthorizationError> {
         let runtime = self.current_runtime().map_err(|error| {
             tracing::warn!(target: "asc_process_diagnostic", reason = %error,
                 "Current PAP authorization policy is unavailable");
             AuthorizationError::Unavailable
         })?;
-        runtime.evaluate(request, now).map_err(|error| {
+        runtime.evaluate_detailed(request, now).map_err(|error| {
             tracing::warn!(target: "asc_process_diagnostic", reason = %error, "Authorization evaluation failed");
             match error {
                 asc_pdp_runtime::PdpError::Validation(_) => AuthorizationError::InvalidArgument,
@@ -101,16 +102,10 @@ mod tests {
     use asc_policy_types::authoring::PolicySource;
 
     fn source(text: &str) -> PolicySource {
-        schema_source(1, text)
-    }
-
-    fn schema_source(revision: u32, text: &str) -> PolicySource {
-        PolicySource::Cedar(
-            serde_json::from_value(serde_json::json!({
-                "schema":{"schemaId":"seccore.system","revision":revision},"text":text
-            }))
-            .unwrap(),
-        )
+        PolicySource::Cedar(asc_policy_types::cedar::CedarPolicySource {
+            schema: asc_policy_cedar::schema::embedded_reference(),
+            text: text.into(),
+        })
     }
 
     fn fixture() -> (
@@ -143,12 +138,27 @@ mod tests {
                 &pap.list_policies(1, 0).unwrap().items[0].policy_id,
                 "baseline",
                 &source(
-                    "forbid(principal is SecCore::Subject, action == SecCore::Action::\"process.spawn\", resource);",
+                    r#"@id("blocked-launch") @message("This launch is restricted.")
+                       forbid(principal is SecCore::Subject, action == SecCore::Action::"process.spawn", resource);"#,
                 ),
             )
             .unwrap();
         let second = authorization.current_runtime().unwrap();
         assert_ne!(first.policy_version(), second.policy_version());
+        let (decision, denial) = authorization.evaluate(&request(), 100).unwrap();
+        assert_eq!(
+            decision.verdict,
+            asc_daemon_protocol::authorization::DecisionVerdict::Deny
+        );
+        assert!(decision.reason.contains("This launch is restricted."));
+        let Some(Denial::ExplicitForbid { matched_rules, .. }) = denial else {
+            panic!("expected evidence of the published forbid");
+        };
+        assert!(matched_rules.iter().any(|rule| {
+            rule.policy_id == updated.policy_id
+                && rule.revision == updated.revision
+                && rule.rule_id.as_deref() == Some("blocked-launch")
+        }));
         pap.delete_policy_revision(&updated.policy_id, updated.revision)
             .unwrap();
         let empty = authorization.current_runtime().unwrap();
@@ -193,7 +203,7 @@ mod tests {
         pap.update_policy(
             &added.policy_id,
             "deployment only",
-            &source("forbid(principal, action == SecCore::Action::\"process.spawn\", resource);"),
+            &source("forbid(principal, action == SecCore::Action::\"file.read\", resource);"),
         )
         .unwrap();
         assert_eq!(
@@ -272,7 +282,7 @@ mod tests {
             let current = authorization.current_runtime().unwrap();
             assert_ne!(current.policy_version(), old.policy_version());
             for request in requests {
-                let decision = request.join().unwrap();
+                let (decision, _) = request.join().unwrap();
                 assert_eq!(decision.verdict, DecisionVerdict::Deny);
                 assert_eq!(decision.policy_version, current.policy_version());
             }
@@ -280,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_v2_scope_update_preserves_sandbox_decision_and_receipt() {
+    fn manual_scope_update_preserves_sandbox_decision_and_receipt() {
         use asc_daemon_protocol::authorization::DecisionVerdict;
         use asc_pap::{PapError, ScopeDiscovery, ScopeDiscoverySeed};
         use asc_policy_types::identifiers::ResourceId;
@@ -300,15 +310,12 @@ mod tests {
         let pap = pap.with_scope_discovery(Arc::new(Discovery));
         let permit = r#"permit(principal is SecCore::Subject, action == SecCore::Action::"file.read", resource);"#;
         pap.create_policy("read", &source(permit)).unwrap();
-        let before = authorization.evaluate(&readable_request(), 100).unwrap();
+        let (before, _) = authorization.evaluate(&readable_request(), 100).unwrap();
         assert_eq!(before.verdict, DecisionVerdict::Allow);
         let manual = |path| {
-            schema_source(
-                2,
-                &format!(
-                    r#"forbid(principal, action == SecCore::Action::"file.read", resource) when {{resource.path == "{path}"}};"#
-                ),
-            )
+            source(&format!(
+                r#"forbid(principal, action == SecCore::Action::"file.read", resource) when {{resource.path == "{path}"}};"#
+            ))
         };
         let first = pap.create_policy("manual", &manual("/private")).unwrap();
         let scope = pap
@@ -327,7 +334,7 @@ mod tests {
             pap.get_scope(&scope.scope_id).unwrap().policy_snapshots,
             [first]
         );
-        let current = authorization.evaluate(&readable_request(), 101).unwrap();
+        let (current, _) = authorization.evaluate(&readable_request(), 101).unwrap();
         assert_eq!(current.verdict, before.verdict);
         assert_eq!(current.policy_version, before.policy_version);
     }
@@ -351,7 +358,7 @@ mod tests {
         ];
         for (agent_type, expected) in cases.iter().cycle().take(1_000) {
             input.context.agent.agent_type = agent_type.map(str::to_owned);
-            let decision = authorization.evaluate(&input, 100).unwrap();
+            let (decision, _) = authorization.evaluate(&input, 100).unwrap();
             assert_eq!(decision.verdict, *expected);
             assert_eq!(decision.policy_version, runtime.policy_version());
         }

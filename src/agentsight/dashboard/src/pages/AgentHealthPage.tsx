@@ -166,11 +166,15 @@ const AgentActivitySection: React.FC = () => {
   const [warnings, setWarnings] = useState<string[]>([]);
   const hasDataRef = useRef(false);
   const pollVersionRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const refresh = useCallback(async () => {
     const version = ++pollVersionRef.current;
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     try {
-      const data = await fetchAgentHealth();
+      const data = await fetchAgentHealth({ signal: controller.signal });
       if (version !== pollVersionRef.current) return;
       setAgents(Array.isArray(data?.agents) ? data.agents : []);
       setWarnings(Array.isArray(data?.warnings) ? data.warnings : []);
@@ -181,6 +185,9 @@ const AgentActivitySection: React.FC = () => {
         setError(requestError instanceof Error ? requestError.message : t('ah.requestFailed'));
       }
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       if (version === pollVersionRef.current) setLoading(false);
     }
   }, [t]);
@@ -191,6 +198,8 @@ const AgentActivitySection: React.FC = () => {
     return () => {
       clearInterval(timer);
       pollVersionRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
     };
   }, [refresh]);
 
@@ -381,9 +390,26 @@ const AgentCard: React.FC<{
   const [directory, setDirectory] = useState(() => defaultProtectionDir(agent.workspace_path));
   const [sources, setSources] = useState<string[]>([]);
   const [trustedTarget, setTrustedTarget] = useState('');
+  const previewEpoch = useRef(0);
+  useEffect(() => () => { previewEpoch.current += 1; }, []);
+
+  const closeProtectionDialog = () => {
+    previewEpoch.current += 1;
+    setShowProtection(false);
+  };
 
   const loadProtectionDefaults = async (customDirectory?: string) => {
-    const preview = await fetchAgentProtectionPreview(agent.pid, customDirectory);
+    const epoch = ++previewEpoch.current;
+    let preview;
+    try {
+      preview = await fetchAgentProtectionPreview(agent.pid, customDirectory);
+    } catch (error) {
+      if (epoch !== previewEpoch.current) return null;
+      throw error;
+    }
+    // Directory scans cannot replace a newer scan, an explicit edit, or a
+    // different dialog lifetime with paths the user no longer selected.
+    if (epoch !== previewEpoch.current) return null;
     // 后端保证 workspace_path 非根，但仍归一化兜底：无效时回退到 agent 真实工作目录，绝不落到 `/`。
     setDirectory(defaultProtectionDir(preview.workspace_path) || defaultProtectionDir(agent.workspace_path));
     setSources(preview.source_paths);
@@ -409,6 +435,7 @@ const AgentCard: React.FC<{
   // 统一的弹窗打开入口：每次打开都按 agent 真实工作目录重新播种「保护目录」，
   // 避免停用保护后重开时沿用脏值或退化为 `/`（与首次开启行为一致）。
   const openProtectionDialog = () => {
+    previewEpoch.current += 1;
     const seeded = defaultProtectionDir(agent.workspace_path);
     setDirectory(seeded);
     setShowProtection(true);
@@ -424,6 +451,7 @@ const AgentCard: React.FC<{
       addToast('未发现敏感文件，请在设置中选择包含 .env 或凭据文件的目录');
       return;
     }
+    previewEpoch.current += 1;
     setProtecting(true);
     try {
       // 原子替换（先建后删）：先创建新的凭据保护绑定，成功后再解绑旧绑定。
@@ -474,6 +502,7 @@ const AgentCard: React.FC<{
     setDirectory(defaultProtectionDir(agent.workspace_path));
     try {
       const preview = await loadProtectionDefaults();
+      if (!preview) return;
       // React state updates do not refresh this activation's closure. Use the
       // complete preview rather than a previous (possibly cancelled) draft.
       await applyProtection(preview.source_paths, preview.trusted_endpoints ?? []);
@@ -750,19 +779,19 @@ const AgentCard: React.FC<{
         </div>
       )}
       {showProtection && (
-        <div className="fixed inset-0 z-50 bg-black/30 flex items-center justify-center p-4" onClick={() => setShowProtection(false)}>
+        <div className="fixed inset-0 z-50 bg-black/30 flex items-center justify-center p-4" onClick={closeProtectionDialog}>
           <div className="w-full max-w-lg rounded-xl bg-white shadow-xl border border-gray-200 p-5" onClick={event => event.stopPropagation()}>
             <div className="flex items-start justify-between gap-4">
               <div><h3 className="text-base font-semibold text-gray-900">Agent 安全保护</h3><p className="mt-1 text-xs text-gray-500">默认使用审计模式，不阻断任务；不会读取文件内容。Agent 重启后需重新开启。</p></div>
-              <button onClick={() => setShowProtection(false)} className="text-gray-400 hover:text-gray-600">✕</button>
+              <button onClick={closeProtectionDialog} className="text-gray-400 hover:text-gray-600">✕</button>
             </div>
             <label className="block mt-4 text-xs font-medium text-gray-700">保护目录</label>
-            <div className="mt-1 flex gap-2"><input value={directory} onChange={event => setDirectory(event.target.value)} className="min-w-0 flex-1 rounded border border-gray-300 px-3 py-2 text-sm" placeholder="未获取到工作目录，请手动填写绝对路径后点扫描" /><button onClick={handleScan} className="rounded border border-gray-300 px-3 text-xs hover:bg-gray-50">扫描</button></div>
+            <div className="mt-1 flex gap-2"><input value={directory} onChange={event => { previewEpoch.current += 1; setDirectory(event.target.value); }} className="min-w-0 flex-1 rounded border border-gray-300 px-3 py-2 text-sm" placeholder="未获取到工作目录，请手动填写绝对路径后点扫描" /><button onClick={handleScan} className="rounded border border-gray-300 px-3 text-xs hover:bg-gray-50">扫描</button></div>
             <label className="block mt-4 text-xs font-medium text-gray-700">敏感文件（每行一个）</label>
-            <textarea value={sources.join('\n')} onChange={event => setSources(event.target.value.split('\n').map(value => value.trim()).filter(Boolean))} rows={4} className="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-xs font-mono" placeholder="扫描后自动填充 .env、credential、私钥等文件" />
+            <textarea value={sources.join('\n')} onChange={event => { previewEpoch.current += 1; setSources(event.target.value.split('\n').map(value => value.trim()).filter(Boolean)); }} rows={4} className="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-xs font-mono" placeholder="扫描后自动填充 .env、credential、私钥等文件" />
             <label className="block mt-4 text-xs font-medium text-gray-700">可信网络目标（可选）</label>
-            <input value={trustedTarget} onChange={event => setTrustedTarget(event.target.value)} className="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm" placeholder="例如 10.0.0.8:443；当前运行时最多 1 个" />
-            <div className="mt-5 flex justify-end gap-2"><button onClick={() => setShowProtection(false)} className="rounded border border-gray-300 px-4 py-2 text-sm">取消</button><button onClick={() => void applyProtection()} disabled={protecting || sources.length === 0} className="rounded bg-blue-600 px-4 py-2 text-sm text-white disabled:opacity-50">开启审计保护</button></div>
+            <input value={trustedTarget} onChange={event => { previewEpoch.current += 1; setTrustedTarget(event.target.value); }} className="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm" placeholder="例如 10.0.0.8:443；当前运行时最多 1 个" />
+            <div className="mt-5 flex justify-end gap-2"><button onClick={closeProtectionDialog} className="rounded border border-gray-300 px-4 py-2 text-sm">取消</button><button onClick={() => void applyProtection()} disabled={protecting || sources.length === 0} className="rounded bg-blue-600 px-4 py-2 text-sm text-white disabled:opacity-50">开启审计保护</button></div>
           </div>
         </div>
       )}
@@ -896,30 +925,39 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
   const [latencyLoading, setLatencyLoading] = useState(true);
   const [latencyError, setLatencyError] = useState<string | null>(null);
   const latencyRequestIdRef = useRef(0);
+  const latencyAbortRef = useRef<AbortController | null>(null);
   // refresh() runs on a 10 s poll and after protection toggles; its follow-up
   // fetches (bindings / pending cases) resolve even later. Without a version,
   // a slow older round can land after a newer one and resurrect a just
   // detached binding (the toggle flips back to "protected") or restore stale
   // case counts. Same pattern as latencyRequestIdRef above.
   const refreshVersionRef = useRef(0);
+  const refreshAbortRef = useRef<AbortController | null>(null);
 
   const loadLatency = useCallback(async () => {
     const requestId = ++latencyRequestIdRef.current;
+    latencyAbortRef.current?.abort();
+    const controller = new AbortController();
+    latencyAbortRef.current = controller;
     setLatencyLoading(true);
     setLatencyError(null);
     try {
       const endNs = Date.now() * 1_000_000;
       const startNs = endNs - rangeMs * 1_000_000;
-      const data = await fetchLatencyMetrics(startNs, endNs);
+      const data = await fetchLatencyMetrics(startNs, endNs, undefined, controller.signal);
       if (requestId === latencyRequestIdRef.current) {
         setLatencyMetrics(data);
         setLatencyError(null);
       }
-    } catch (e: any) {
+    } catch (e: unknown) {
       if (requestId === latencyRequestIdRef.current) {
-        setLatencyError(e.message || '');
+        setLatencyMetrics([]);
+        setLatencyError(e instanceof Error ? e.message : '');
       }
     } finally {
+      if (latencyAbortRef.current === controller) {
+        latencyAbortRef.current = null;
+      }
       if (requestId === latencyRequestIdRef.current) {
         setLatencyLoading(false);
       }
@@ -928,9 +966,15 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
 
   const refresh = useCallback(async () => {
     const version = ++refreshVersionRef.current;
+    refreshAbortRef.current?.abort();
+    const controller = new AbortController();
+    refreshAbortRef.current = controller;
     try {
       // Fetch all at once (including client/worker), then group by parent_pid under each main card
-      const data = await fetchAgentProcessHealth({ includeClients: true });
+      const data = await fetchAgentProcessHealth({
+        includeClients: true,
+        signal: controller.signal,
+      });
       if (version !== refreshVersionRef.current) return;
       const agentRows = Array.isArray(data?.agents) ? data.agents : [];
       setAgents(agentRows.filter(a => a.role === 'gateway'));
@@ -964,11 +1008,14 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
       }).catch(() => undefined);
       setError(null);
       hasDataRef.current = true;
-    } catch (e: any) {
+    } catch (e: unknown) {
       if (version === refreshVersionRef.current && !hasDataRef.current) {
-        setError(e.message || t('ah.requestFailed'));
+        setError(e instanceof Error && e.message ? e.message : t('ah.requestFailed'));
       }
     } finally {
+      if (refreshAbortRef.current === controller) {
+        refreshAbortRef.current = null;
+      }
       if (version === refreshVersionRef.current) {
         setLoading(false);
       }
@@ -978,6 +1025,10 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
   const handleDelete = async (pid: number) => {
     try {
       await deleteAgentHealth(pid);
+      // A poll started before this acknowledgement still contains the old PID.
+      refreshVersionRef.current += 1;
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
       setAgents(prev => prev.filter(a => a.pid !== pid));
     } catch (e: any) {
       addToast(t('ah.deleteFailed', { msg: e.message }));
@@ -988,6 +1039,9 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
     setRestartingPids(prev => new Set(prev).add(pid));
     try {
       const result = await restartAgentHealth(pid);
+      refreshVersionRef.current += 1;
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
       addToast(t('ah.restartSucceeded', { pid: result.new_pid }));
       // Remove the old entry from the local list immediately (the new PID appears within 30s)
       setAgents(prev => prev.filter(a => a.pid !== pid));
@@ -1028,11 +1082,21 @@ const AgentStatusSection: React.FC<{ addToast: (msg: string) => void }> = ({ add
   useEffect(() => {
     void refresh();
     const timer = setInterval(refresh, 10_000);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      refreshVersionRef.current += 1;
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
+    };
   }, [refresh]);
 
   useEffect(() => {
     void loadLatency();
+    return () => {
+      latencyRequestIdRef.current += 1;
+      latencyAbortRef.current?.abort();
+      latencyAbortRef.current = null;
+    };
   }, [loadLatency]);
 
   const groupedAgents = useMemo(
@@ -1427,9 +1491,13 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
   // "unresolved only", the previous time range, ...). Same pattern as
   // `latencyRequestIdRef` in AgentStatusSection below.
   const loadRequestIdRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (background = false) => {
     const requestId = ++loadRequestIdRef.current;
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
     try {
       const endNs = Date.now() * 1_000_000;
       const startNs = endNs - hours * 3600 * 1_000_000_000;
@@ -1440,28 +1508,44 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
         severity: severityFilter || undefined,
         resolved: unresolvedOnly ? false : undefined,
         limit: 200,
+        signal: controller.signal,
       });
       if (requestId !== loadRequestIdRef.current) return;
       setEvents(data);
       setError(null);
       hasDataRef.current = true;
-    } catch (e: any) {
-      if (requestId === loadRequestIdRef.current && !hasDataRef.current) {
-        setError(e.message ?? t('ah.failedToLoad'));
+    } catch (e: unknown) {
+      if (requestId === loadRequestIdRef.current && (!background || !hasDataRef.current)) {
+        setEvents([]);
+        setError(e instanceof Error && e.message ? e.message : t('ah.failedToLoad'));
       }
     } finally {
+      if (loadAbortRef.current === controller) {
+        loadAbortRef.current = null;
+      }
       if (requestId === loadRequestIdRef.current) {
         setLoading(false);
       }
     }
   }, [hours, typeFilter, severityFilter, unresolvedOnly, t]);
 
+  const latestLoadRef = useRef({ load, unresolvedOnly });
   useEffect(() => {
+    latestLoadRef.current = { load, unresolvedOnly };
+    hasDataRef.current = false;
     setLoading(true);
-    void load();
-    const timer = setInterval(load, 30_000);
-    return () => clearInterval(timer);
-  }, [load]);
+    setError(null);
+    void load(false);
+    const timer = setInterval(() => {
+      void load(true);
+    }, 30_000);
+    return () => {
+      clearInterval(timer);
+      loadRequestIdRef.current += 1;
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+    };
+  }, [load, unresolvedOnly]);
 
   // Reset to page 1 when filters change to avoid staying on an empty page
   useEffect(() => {
@@ -1469,7 +1553,10 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
   }, [hours, typeFilter, severityFilter, unresolvedOnly]);
 
   const handleResolved = (id: string) => {
-    if (unresolvedOnly) {
+    // Retire pre-resolve reads and refresh the current filters, even if this row's
+    // callback was captured before a filter change while the resolve was pending.
+    void latestLoadRef.current.load(hasDataRef.current);
+    if (latestLoadRef.current.unresolvedOnly) {
       setEvents(prev => prev.filter(e => e.interruption_id !== id));
     } else {
       setEvents(prev =>
@@ -1646,11 +1733,29 @@ const InterruptionSection: React.FC<{ addToast: (msg: string) => void }> = ({ ad
 export const AgentHealthPage: React.FC = () => {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastIdRef = useRef(0);
+  const toastTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const timer of timers) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
 
   const addToast = useCallback((message: string) => {
     const id = ++toastIdRef.current;
     setToasts(prev => [...prev, { id, message }]);
-    setTimeout(() => setToasts(prev => prev.filter(t => t.id !== id)), 5000);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    timer = setTimeout(() => {
+      if (timer !== undefined) {
+        toastTimersRef.current.delete(timer);
+      }
+      setToasts(prev => prev.filter(t => t.id !== id));
+    }, 5000);
+    toastTimersRef.current.add(timer);
   }, []);
 
   return (

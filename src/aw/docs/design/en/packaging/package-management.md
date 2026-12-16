@@ -12,7 +12,7 @@ distribution scripts. AW's Provider API does not build sources or install core/b
 Every AW bundle has one bounded `package.json` and a `payload/` tree. Descriptions
 record independent IDs, SemVer versions, Linux architecture, exact dependencies,
 file SHA-256 values and modes. Every package must declare
-`aw-provider/v1alpha1`; `manifest.json`, `aw-core` and ordinary tools are rejected.
+`aw-provider/v1alpha2`; `manifest.json`, `aw-core` and ordinary tools are rejected.
 Provider IDs and versions need not match AW core. Backends and their services
 remain separately installed components.
 

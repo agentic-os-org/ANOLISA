@@ -150,6 +150,8 @@ export function extractKeywords(text: string): string {
  * CJK text lacks word boundaries (spaces), so a long CJK sentence
  * cannot be meaningfully split into "keywords".  Instead, we extract
  * overlapping trigrams (3 consecutive CJK characters) from the text.
+ * Trigrams never cross non-CJK separators: each is a literal substring
+ * of the original prompt, rather than a term made by removing separators.
  * Each trigram is >= 3 characters, so the BM25 backend's trigram
  * tokenizer can match them directly without falling into the
  * `search_like()` AND path.
@@ -158,33 +160,19 @@ export function extractKeywords(text: string): string {
  * space-separated query candidates.
  */
 export function extractCjkTrigrams(text: string): string[] {
-  // Keep only CJK Unified Ideographs (U+4E00..U+9FFF, Extension A
-  // U+3400..U+4DBF), Hiragana (U+3040..U+309F), Katakana
-  // (U+30A0..U+30FF), CJK Compatibility (U+F900..U+FAFF), the
-  // supplementary ideograph planes (Extensions B..I, U+20000..U+2EE5F;
-  // Extensions G..H, U+30000..U+323AF), and CJK Compatibility
-  // Supplements (U+2F800..U+2FA1F).  The `u` flag is required so the
-  // supplementary ranges match whole code points instead of lone
-  // surrogates.
-  const cjkChars = Array.from(
-    text.replace(
-      /[^\u4e00-\u9fff\u3400-\u4dbf\u3040-\u309f\u30a0-\u30ff\uf900-\ufaff\u{20000}-\u{2ee5f}\u{2f800}-\u{2fa1f}\u{30000}-\u{323af}]/gu,
-      "",
-    ),
-  );
-  if (cjkChars.length < 3) return [];
+  // Match consecutive CJK code points without bridging punctuation or other scripts.
+  const runs = text.match(/[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u309f\u30a0-\u30ff\uf900-\ufaff\u{20000}-\u{2ee5f}\u{2f800}-\u{2fa1f}\u{30000}-\u{323af}]+/gu) ?? [];
 
-  // Extract overlapping trigrams from the CJK character sequence.
-  // cjkChars holds one code point per element, so supplementary
-  // ideographs such as 𠮷 (U+20BB7) count as a single character and
-  // never split into lone surrogates inside a trigram.
   const trigrams: string[] = [];
   const seen = new Set<string>();
-  for (let i = 0; i < cjkChars.length - 2; i++) {
-    const trigram = cjkChars[i] + cjkChars[i + 1] + cjkChars[i + 2];
-    if (!seen.has(trigram)) {
-      seen.add(trigram);
-      trigrams.push(trigram);
+  for (const run of runs) {
+    const cjkChars = Array.from(run);
+    for (let i = 0; i < cjkChars.length - 2; i++) {
+      const trigram = cjkChars[i] + cjkChars[i + 1] + cjkChars[i + 2];
+      if (!seen.has(trigram)) {
+        seen.add(trigram);
+        trigrams.push(trigram);
+      }
     }
   }
   return trigrams;
@@ -225,6 +213,36 @@ function truncateToByteLimit(text: string, maxBytes: number): string {
 }
 
 /**
+ * Fit space-separated keyword tokens within `maxBytes` UTF-8 bytes without
+ * letting a single oversized token (e.g. a pasted base64/JWT blob) cause the
+ * entire keyword candidate to be dropped by the byte-limit filter.
+ */
+function fitKeywordsToByteLimit(query: string, maxBytes: number): string {
+  if (!query) return "";
+  const encoder = new TextEncoder();
+  if (encoder.encode(query).byteLength <= maxBytes) return query;
+
+  const words = query.split(" ").filter(Boolean);
+  const kept: string[] = [];
+  let usedBytes = 0;
+
+  // Prefer normal-sized salient tokens first so one >1KB blob cannot evict
+  // real trailing keywords from the recall candidate.
+  for (const w of words) {
+    const wBytes = encoder.encode(w).byteLength;
+    if (wBytes > maxBytes) continue;
+    const sepBytes = kept.length > 0 ? 1 : 0;
+    if (usedBytes + sepBytes + wBytes <= maxBytes) {
+      kept.push(w);
+      usedBytes += sepBytes + wBytes;
+    }
+  }
+
+  if (kept.length > 0) return kept.join(" ");
+  return truncateToByteLimit(query, maxBytes);
+}
+
+/**
  * Build deduplicated query candidates for BM25 auto-recall.
  *
  * Candidates:
@@ -250,9 +268,12 @@ export function buildRecallQueries(text: string): string[] {
   const fullText = truncateToByteLimit(text, MAX_QUERY_BYTES);
 
   const candidates: string[] = [];
-  if (keywords) candidates.push(keywords);
+  const boundedKeywords = fitKeywordsToByteLimit(keywords, MAX_QUERY_BYTES);
+  if (boundedKeywords) candidates.push(boundedKeywords);
 
-  const top3 = keywords ? keywords.split(" ").slice(0, 3).join(" ") : "";
+  const top3 = boundedKeywords
+    ? fitKeywordsToByteLimit(boundedKeywords.split(" ").slice(0, 3).join(" "), MAX_QUERY_BYTES)
+    : "";
   if (top3) candidates.push(top3);
 
   // CJK trigram candidates: stride-sample up to MAX_KEYWORDS trigrams,

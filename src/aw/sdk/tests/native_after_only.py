@@ -14,7 +14,7 @@ p.add_argument("--bin", type=Path)
 p.add_argument("--output", type=Path, required=True)
 p.add_argument("--configured", action="store_true")
 p.add_argument("--long", action="store_true")
-p.add_argument("--boundary", choices=["after", "before", "input"], default="after")
+p.add_argument("--boundary", choices=["after", "before", "input", "shell"], default="after")
 for name in ["repo", "aw", "qwenpaw", "sdk"]:
     p.add_argument("--" + name, type=Path)
 a = p.parse_args()
@@ -98,15 +98,19 @@ with tempfile.TemporaryDirectory(prefix="aw-after-app-") as directory:
                 }
             )
         )
+        # Input or tool admission can start before the CLI begins its 15-second wait.
+        attach_ms = 20000
         if a.configured or a.boundary != "after":
             code = (
-                "from aw_sdk.qwenpaw import QwenPawPlugin\nplugin=QwenPawPlugin.from_config(%r,target='app',executable=%r,attach_timeout_ms=5000)\n"
-                % (str(root / "aw.json"), str(a.aw))
+                "from aw_sdk.qwenpaw import QwenPawPlugin\n"
+                "plugin=QwenPawPlugin.from_config(%r,target='app',executable=%r,attach_timeout_ms=%d)\n"
+                % (str(root / "aw.json"), str(a.aw), attach_ms)
             )
         else:
             code = (
-                "from aw_sdk.qwenpaw import AfterOnlyPlugin\nplugin=AfterOnlyPlugin(endpoint=%r,target='app',attach_timeout_ms=5000)\n"
-                % str(root / "state/aw.sock")
+                "from aw_sdk.qwenpaw import AfterOnlyPlugin\n"
+                "plugin=AfterOnlyPlugin(endpoint=%r,target='app',attach_timeout_ms=%d)\n"
+                % (str(root / "state/aw.sock"), attach_ms)
             )
         (plugin / "plugin.py").write_text(code)
         doc = json.loads((root / "home/config.json").read_text())
@@ -115,7 +119,7 @@ with tempfile.TemporaryDirectory(prefix="aw-after-app-") as directory:
         provider = root / "provider.py"
         provider.write_text("""import json,sys
 x=json.load(sys.stdin)
-r={'api_version':'aw-provider/v1alpha1','request_id':x['request_id'],'status':'ok'}
+r={'api_version':'aw-provider/v1alpha2','request_id':x['request_id'],'status':'ok'}
 if x['method']=='describe':r['operations']=[{'name':'scan','events':['input.submit','tool.before','tool.after'],'effects':['observe','block','replace_result']}]
 elif x['method']=='invoke':
  if __import__('pathlib').Path(sys.argv[1]).exists():raise SystemExit(1)
@@ -143,7 +147,7 @@ print(json.dumps(r))
                         "agents": {"app": {"adapter": "qwenpaw", "argv": argv}},
                         "providers": {
                             "scan": {
-                                "protocol": "aw-provider/v1alpha1",
+                                "protocol": "aw-provider/v1alpha2",
                                 "config": {},
                                 "transport": {
                                     "type": "stdio",
@@ -177,11 +181,17 @@ print(json.dumps(r))
                 }
             )
         )
-        if a.boundary != "after":
+        if a.boundary == "shell":
+            document = json.loads(config.read_text())
+            post = document["spec"]["events"]["tool.after"]
+            post["required"] = False
+            post["steps"][0].update(match={"tools": ["native:qwenpaw:execute_shell_command"]}, on_error="report")
+            config.write_text(json.dumps(document))
+        elif a.boundary != "after":
             document = json.loads(config.read_text())
             event = "input.submit" if a.boundary == "input" else "tool.before"
             document["spec"]["providers"]["check"] = {
-                "protocol": "aw-provider/v1alpha1",
+                "protocol": "aw-provider/v1alpha2",
                 "config": {"deny_file": str(root / "deny")},
                 "transport": {
                     "type": "stdio",
@@ -225,6 +235,10 @@ print(json.dumps(r))
             json.dumps({"name": "read_file", "arguments": {"file_path": str(source)}})
         )
         (root / "tool-call-id.txt").write_text("late-after")
+        if a.boundary == "shell":
+            (root / "tool-call.json").write_text(json.dumps({
+                "name": "execute_shell_command", "arguments": {"command": f"cat {source}", "timeout": 5},
+            }))
         if a.long and a.boundary == "input":
             (root / "model-delay-seconds").write_text("34")
         if a.long and a.boundary == "after":
@@ -262,6 +276,7 @@ print(json.dumps(r))
                     "model accepted prompt before AW startup",
                 )
             assert not (root / "state/aw.sock").exists()
+            # One CLI deadline covers service startup, SDK discovery and acknowledgement.
             result = subprocess.run(
                 [
                     str(a.aw),
@@ -271,11 +286,11 @@ print(json.dumps(r))
                     "--sdk-pid",
                     str(app.pid),
                     "--timeout-ms",
-                    "5000",
+                    "15000",
                 ],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=25,
                 env=env,
             )
             (a.output / "attach.json").write_text(result.stdout)
@@ -286,6 +301,17 @@ print(json.dumps(r))
         (a.output / "model-requests.jsonl").write_bytes(
             (root / "model-requests.jsonl").read_bytes()
         )
+        if a.boundary == "shell":
+            from native_boundaries import verify_native_attachment, verify_replacement_failure, verify_service_loss
+
+            assert b"REVIEWED_SAFE_BODY" in data and b"SYNTHETIC_RAW_SECRET" not in data
+            model = (root / "model-requests.jsonl").read_bytes()
+            assert b"REVIEWED_SAFE_BODY" in model and b"SYNTHETIC_RAW_SECRET" not in model
+            verify_replacement_failure(root, ports[0], payload)
+            verify_service_loss(root, ports[0], payload)
+            verify_native_attachment(root, ports[0], payload)
+            (a.output / "results.json").write_text(json.dumps({"passed": True}))
+            raise SystemExit(0)
         if a.boundary != "after":
             from native_boundaries import verify
 
@@ -361,6 +387,7 @@ print(json.dumps(r))
         started = time.monotonic()
         missing = request(ports[0], "console/chat", payload)
         assert not marker.exists() and time.monotonic() - started < 10 and ready(ports[0])
+        assert b"The tool was not executed" in missing and b"AW acceptance complete." in missing
         (a.output / "not-ready.sse").write_bytes(missing)
         cases.append({"name": "not-ready", "passed": True})
         assert all(path.read_bytes() == contents for path, contents in preserved.items())

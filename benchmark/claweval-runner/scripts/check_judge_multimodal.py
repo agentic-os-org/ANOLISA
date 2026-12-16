@@ -97,7 +97,7 @@ def _load_config_yaml(config_path: str) -> dict:
     except ImportError:
         print("[ERROR] pyyaml required; install with: pip install pyyaml")
         sys.exit(1)
-    with open(config_path) as f:
+    with open(config_path, encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
     judge = data.get("judge", {})
     return {

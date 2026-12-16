@@ -101,6 +101,8 @@ pub(super) struct Marker {
     pub(super) sensitive: Option<bool>,
     #[serde(rename = "unsafe")]
     pub(super) unsafe_input: Option<bool>,
+    #[serde(alias = "rl")]
+    pub(super) legacy_readline_available: Option<bool>,
     /// Handoff claim token echoed by the approved handoff marker pair.
     #[serde(alias = "x")]
     pub(super) handoff: Option<String>,

@@ -250,66 +250,252 @@ impl LlmClient {
     fn extract_json(raw: &str) -> String {
         let trimmed = raw.trim();
 
-        // Strip markdown code fences: ```json ... ``` or ``` ... ```
-        let stripped = if trimmed.starts_with("```") {
-            let without_fence = trimmed
-                .trim_start_matches("```json")
-                .trim_start_matches("```JSON")
-                .trim_start_matches("```");
-            without_fence.trim_end_matches("```").trim()
+        // Extract an explicit fenced ```json ... ``` block anywhere in the
+        // response (multi-line Markdown fences never occur inside valid JSON
+        // strings, where newlines must be escaped).
+        fn extract_json_fence(raw: &str) -> Option<&str> {
+            let mut line_start = 0;
+            while line_start < raw.len() {
+                let line_end = raw[line_start..]
+                    .find('\n')
+                    .map(|idx| line_start + idx)
+                    .unwrap_or(raw.len());
+                let trimmed_line = raw[line_start..line_end].trim();
+                if let Some(tag) = trimmed_line.strip_prefix("```") {
+                    if tag.trim().eq_ignore_ascii_case("json") && line_end < raw.len() {
+                        let body_start = line_end + 1;
+                        let mut cursor = body_start;
+                        while cursor <= raw.len() {
+                            let end = raw[cursor..]
+                                .find('\n')
+                                .map(|idx| cursor + idx)
+                                .unwrap_or(raw.len());
+                            if raw[cursor..end].trim() == "```" {
+                                return Some(raw[body_start..cursor].trim());
+                            }
+                            if end == raw.len() {
+                                break;
+                            }
+                            cursor = end + 1;
+                        }
+                    }
+                }
+                if line_end == raw.len() {
+                    break;
+                }
+                line_start = line_end + 1;
+            }
+            None
+        }
+
+        // Strip a leading markdown code fence (` ```json ... ``` ` or ` ``` ... ``` `).
+        let stripped = if let Some(rest) = trimmed.strip_prefix("```") {
+            let after_tag = if let Some((first_line, tail)) = rest.split_once('\n') {
+                if first_line
+                    .trim()
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+                {
+                    tail
+                } else {
+                    rest
+                }
+            } else {
+                rest.trim_start_matches("json").trim_start_matches("JSON")
+            };
+            after_tag.trim_end_matches("```").trim()
+        } else if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+            extract_json_fence(trimmed).unwrap_or(trimmed)
         } else {
             trimmed
         };
 
         // Stream decoding identifies the end of the first complete value,
         // respecting nesting and escaped delimiters inside JSON strings.
-        fn prefix(raw: &str) -> Option<&str> {
+        fn parse_prefix(raw: &str) -> Result<(&str, serde_json::Value), serde_json::Error> {
             let mut values =
                 serde_json::Deserializer::from_str(raw).into_iter::<serde_json::Value>();
-            values.next()?.ok()?;
-            Some(&raw[..values.byte_offset()])
+            match values.next() {
+                Some(Ok(value)) => Ok((&raw[..values.byte_offset()], value)),
+                Some(Err(err)) => Err(err),
+                None => Err(serde::de::Error::custom("empty input")),
+            }
+        }
+
+        fn contains_object(value: &serde_json::Value) -> bool {
+            match value {
+                serde_json::Value::Object(_) => true,
+                serde_json::Value::Array(items) => items.iter().any(contains_object),
+                _ => false,
+            }
+        }
+
+        fn looks_like_unquoted_object_key(inner: &str) -> bool {
+            let Some(&first) = inner.as_bytes().first() else {
+                return false;
+            };
+            if !(first.is_ascii_alphabetic() || first == b'_') {
+                return false;
+            }
+            let key_len = inner
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                .count();
+            inner[key_len..].trim_start().starts_with(':')
+        }
+
+        fn looks_like_json_container(tail: &str, err: &serde_json::Error) -> bool {
+            if err.is_eof() {
+                return true;
+            }
+            let first = tail.as_bytes()[0];
+            let inner = tail[1..].trim_start();
+            match first {
+                b'{' => {
+                    matches!(inner.as_bytes().first(), Some(b'"' | b'}'))
+                        || looks_like_unquoted_object_key(inner)
+                }
+                b'[' => {
+                    let mut cur = inner;
+                    while cur.starts_with('[') {
+                        match parse_prefix(cur) {
+                            Ok((elem, value)) => {
+                                if contains_object(&value) {
+                                    return true;
+                                }
+                                return matches!(
+                                    cur[elem.len()..].trim_start().as_bytes().first(),
+                                    Some(b',' | b']') | None
+                                );
+                            }
+                            Err(inner_err) if inner_err.is_eof() => return true,
+                            Err(_) => cur = cur[1..].trim_start(),
+                        }
+                    }
+                    if cur.starts_with('{') {
+                        return true;
+                    }
+                    if let Ok((elem, _)) = parse_prefix(cur) {
+                        return matches!(
+                            cur[elem.len()..].trim_start().as_bytes().first(),
+                            Some(b',' | b']') | None
+                        );
+                    }
+                    false
+                }
+                _ => false,
+            }
+        }
+
+        /// If `raw` begins with a balanced bracketed prose label such as
+        /// `[Analysis]` or `[See [1]]` (containing no `{` before the outermost
+        /// `]` closes), return the byte offset right after that closing `]`.
+        fn leading_prose_bracket_end(raw: &str) -> Option<usize> {
+            let mut depth = 0usize;
+            for (idx, ch) in raw.char_indices() {
+                match ch {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return Some(idx + 1);
+                        }
+                    }
+                    '{' => return None,
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        /// If `raw` begins with a complete single-line Markdown link such as
+        /// `[1, 2 and 3](#references)`, return the byte offset after `)`.
+        fn markdown_link_end(raw: &str) -> Option<usize> {
+            let label_end = leading_prose_bracket_end(raw)?;
+            let rest = raw[label_end..].strip_prefix('(')?;
+            let mut depth = 1usize;
+            for (idx, ch) in rest.char_indices() {
+                match ch {
+                    '\n' => return None,
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return (idx > 0).then_some(label_end + 1 + idx + 1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
         }
 
         if stripped.starts_with('{') {
             // An invalid root goes to the repair path; never silently promote
             // a valid nested object out of an incomplete outer document.
-            return prefix(stripped).unwrap_or(stripped).to_string();
+            return parse_prefix(stripped)
+                .map(|(slice, _)| slice)
+                .unwrap_or(stripped)
+                .to_string();
         }
+        let mut offset = 0;
         if stripped.starts_with('[') {
-            if let Some(value) = prefix(stripped) {
-                return value.to_string();
-            }
-            // A closed prose label can precede the actual object. An opening
-            // object inside the bracket instead belongs to the invalid root.
-            if stripped
-                .find(']')
-                .zip(stripped.find('{'))
-                .is_none_or(|(close, object)| close >= object)
-            {
-                return stripped.to_string();
+            match parse_prefix(stripped) {
+                Ok((slice, _)) => return slice.to_string(),
+                Err(err) => {
+                    // A closed prose label (e.g. `[Analysis] {...}` or
+                    // `[See [1]] {...}`) can precede the actual JSON payload,
+                    // while a malformed JSON array root goes to repair.
+                    if looks_like_json_container(stripped, &err) {
+                        return stripped.to_string();
+                    }
+                    let Some(label_end) = leading_prose_bracket_end(stripped) else {
+                        return stripped.to_string();
+                    };
+                    offset = label_end;
+                    if let Some(fenced) = extract_json_fence(stripped[offset..].trim_start()) {
+                        return parse_prefix(fenced)
+                            .map(|(slice, _)| slice)
+                            .unwrap_or(fenced)
+                            .to_string();
+                    }
+                }
             }
         }
 
-        let object = stripped.find('{');
-        let array = stripped
-            .find('[')
-            .and_then(|start| prefix(&stripped[start..]).map(|value| (start, value)));
-        if let Some((start, value)) = array {
-            // Preserve the established object preference for incidental
-            // prose such as "Result [1,2]: { ... }", but keep object arrays.
-            if object.is_some_and(|index| start < index && index < start + value.len()) {
-                return value.to_string();
+        let mut fallback_array: Option<&str> = None;
+        while let Some(rel) = stripped[offset..].find(['{', '[']) {
+            let start = offset + rel;
+            let tail = &stripped[start..];
+            if tail.starts_with('[') {
+                if let Some(link_len) = markdown_link_end(tail) {
+                    offset = start + link_len;
+                    continue;
+                }
+            }
+            match parse_prefix(tail) {
+                Ok((slice, value)) => {
+                    if value.is_object() || contains_object(&value) {
+                        return slice.to_string();
+                    }
+                    // Keep incidental primitive arrays (e.g. "Result [1,2]: {...}"
+                    // or "Analysis [1]: [{...}]") only as a fallback when no
+                    // object or object-array follows.
+                    fallback_array.get_or_insert(slice);
+                    offset = start + slice.len();
+                }
+                Err(err) => {
+                    if looks_like_json_container(tail, &err) {
+                        // Do not skip past an incomplete or malformed JSON
+                        // container and promote an inner value out of it.
+                        return tail.to_string();
+                    }
+                    offset = start + 1;
+                }
             }
         }
-        if let Some(start) = object {
-            return prefix(&stripped[start..])
-                .unwrap_or(&stripped[start..])
-                .to_string();
-        }
-        if let Some((_, value)) = array {
-            return value.to_string();
-        }
-        stripped.to_string()
+
+        fallback_array.unwrap_or(stripped).to_string()
     }
 
     /// Call the LLM with retry on empty/truncated responses.
@@ -619,6 +805,81 @@ mod tests {
             LlmClient::extract_json("no JSON response"),
             "no JSON response"
         );
+    }
+
+    #[test]
+    fn prose_citations_and_braces_before_arrays_or_objects_preserve_payload() {
+        for raw in [
+            r#"Analysis [1]: [{"a":1},{"b":2}]"#,
+            r#"Analysis [section]: [{"a":1},{"b":2}]"#,
+            r#"[Analysis] [{"a":1},{"b":2}]"#,
+            r#"[See [1]] [{"a":1},{"b":2}]"#,
+            r#"Note {v1}: [{"a":1},{"b":2}]"#,
+            "Schema {v1} [step 1]:\n```json\n[{\"a\":1},{\"b\":2}]\n```\nTrailing [3].",
+        ] {
+            let items: Vec<serde_json::Value> = serde_json::from_str(&LlmClient::extract_json(raw))
+                .unwrap_or_else(|e| panic!("failed for `{raw}`: {e}"));
+            assert_eq!(
+                items,
+                vec![serde_json::json!({"a": 1}), serde_json::json!({"b": 2})]
+            );
+        }
+
+        for raw in [
+            r#"Note {v1}: {"ok":true}"#,
+            r#"The schema uses {braces} and [[links]]: {"ok":true}"#,
+            r#"[See [1]] {"ok":true}"#,
+            r#"Note [1 step]: {"ok":true}"#,
+            "See [1, 2 and 3](#references).\n{\"ok\":true}",
+            "Schema {v1}:\n```Json\n{\"ok\":true}\n```",
+        ] {
+            let object: serde_json::Value = serde_json::from_str(&LlmClient::extract_json(raw))
+                .unwrap_or_else(|e| panic!("failed for `{raw}`: {e}"));
+            assert_eq!(object, serde_json::json!({"ok": true}));
+        }
+
+        // A valid leading JSON array (including `[]`) or explicit ```json```
+        // fenced empty array is the root document and must not be replaced by
+        // citations or trailing example objects.
+        for empty_array_raw in [
+            "[]\nExample: {\"results\":[{\"session_id\":\"a\",\"relevance\":\"high\"}]}",
+            "Result [See [1]]:\n```json\n[]\n```",
+            "Results:\n```json\n[]\n```\nExample: {\"results\":[{\"session_id\":\"a\"}]}",
+        ] {
+            assert_eq!(
+                LlmClient::extract_json(empty_array_raw),
+                "[]",
+                "failed for `{empty_array_raw}`"
+            );
+        }
+
+        // Prose labels before a primitive JSON array no longer hide the array.
+        assert_eq!(
+            LlmClient::extract_json("Summary [step 1]: [1, 2, 3]\nReferences: [4]."),
+            "[1, 2, 3]"
+        );
+
+        // Incomplete or malformed wrapped JSON documents must still fail
+        // parsing so the repair loop runs instead of promoting an inner value
+        // or an earlier incidental citation like `[1]`.
+        for malformed in [
+            r#"Result: {"items":[{"id":1}]"#,
+            r#"Result: [{"id":1}"#,
+            r#"Note [1]: {"items":[{"id":1}]"#,
+            r#"Result [1]: [{"id":1}, {"id":2}"#,
+            r#"Result: {"a": 1, "b": invalid, "c": {"d": 2}}"#,
+            r#"Result: {summary: {"goal":"Use the example"}, "outcome":"Done"}"#,
+            r#"Result: [[{"id":1}] {"id":2}]"#,
+            r#"Result: [[{"session_id":"a","relevance":"high"}], invalid]"#,
+            r#"Result: [[[{"id":1}], invalid], {"ok":true}]"#,
+            r#"[[1, 2], invalid] {"ok":true}"#,
+        ] {
+            let cleaned = LlmClient::extract_json(malformed);
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&cleaned).is_err(),
+                "malformed input `{malformed}` must not extract as valid JSON: `{cleaned}`"
+            );
+        }
     }
 
     #[test]

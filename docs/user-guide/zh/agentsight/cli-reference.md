@@ -742,11 +742,13 @@ Dashboard 的 Skill 指标页展示的是同一批数字，其热度图也支持
 
 ## 在本地批量导出 ATIF
 
-从源码仓库的 `src/agentsight` 目录运行：
+先用模拟会话试跑，无需提供自己的聊天记录。示例中的 `lookup_tile` 是记录里的工具调用，无需安装这个工具。从源码仓库的 `src/agentsight` 目录运行：
 
 ```bash
-python3 scripts/batch-analyze.py --file session.jsonl --export-atif ./atif-export --min-steps 1
+python3 scripts/batch-analyze.py --file examples/batch-export/session.jsonl --export-atif ./atif-export --min-steps 1
 ```
+
+打开标准输出中 `_atif_file` 指向的文件。在 `steps` 中，这次工具调用及其返回值 `blue` 位于同一步，下一步是助手的最终回复。要查看其他会话，将示例路径替换为自己的 JSONL 文件。
 
 `--export-atif DIRECTORY` 保存转换后的文档，不启动分析器，也不发起模型请求。
 它与 `--dim` 互斥，并拒绝 `--binary`。文件选择沿用分析模式：`--file`、可重复的
@@ -760,6 +762,11 @@ python3 scripts/batch-analyze.py --file session.jsonl --export-atif ./atif-expor
 不会混淆；再次导出同一路径会原子替换其旧产物。移动源文件后产物名会变化。
 源文件和目标目录中的其他文件保持不变，目标目录按需创建。标准输出按文件生成一行
 JSON 记录，包含 `_atif_file`、`_source_file`、`_session_id` 和 `_steps`。
+
+对于 Claude 会话，导出和成本分析按消息 ID 与请求 ID 的组合归集用量。
+每项计数分别取该组内最后一次有效测量值，因此仅更新输出时会保留先前的输入和缓存计数。
+两个请求即使使用相同的消息 ID，也分别计入用量。如果旧产物合并了这两个请求，
+请用原始 JSONL 重新导出，再进行成本分析。
 
 产物使用 UTF-8，沿用转换器已有的过滤和截断规则，不是原始日志的无损备份。
 产物包含会话内容，应放在适合保存这些数据的本地目录。写入失败会记入标准错误的

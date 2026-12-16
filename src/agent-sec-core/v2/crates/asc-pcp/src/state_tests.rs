@@ -68,6 +68,7 @@ fn claimed() -> (TestRepository, ReconcileRecord, PreparedAttempt) {
 
 fn outcome(record: &ReconcileRecord, observations: Vec<Observation>) -> AttemptOutcome {
     AttemptOutcome {
+        final_route: None,
         expected: ExpectedBinding::from_snapshot(record),
         observations,
         next_status: BindingStatus::Ready,

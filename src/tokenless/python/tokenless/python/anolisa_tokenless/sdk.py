@@ -191,6 +191,8 @@ class ContentType(StrEnum):
     BUILD_LOG = "build_log"
     STACK_TRACE = "stack_trace"
     DIFF = "diff"
+    VCS_STATUS = "vcs_status"
+    VCS_LOG = "vcs_log"
     HTML = "html"
     BROWSER_SNAPSHOT = "browser_snapshot"
     TABULAR = "tabular"
@@ -210,6 +212,8 @@ class AppliedOperation(StrEnum):
     TABULAR_ROW_REDUCTION = "tabular_row_reduction"
     SEARCH_PATH_SHARING = "search_path_sharing"
     DIFF_REDUCTION = "diff_reduction"
+    VCS_STATUS_REDUCTION = "vcs_status_reduction"
+    VCS_LOG_REDUCTION = "vcs_log_reduction"
     HTML_EXTRACTION = "html_extraction"
     BROWSER_SNAPSHOT_REDUCTION = "browser_snapshot_reduction"
     JSON_CLEANUP = "json_cleanup"
@@ -242,7 +246,7 @@ class Attribution:
 
 
 def _env_flag(name: str, default: bool) -> bool:
-    value = os.environ.get(name)
+    value = os.environ.get(name, "").strip()
     return default if not value else value.lower() in ("1", "true", "yes")
 
 
@@ -274,6 +278,12 @@ class TokenlessConfig:
     )
     rtk_rollout: RtkRolloutConfig = _UNSET
     exclude_commands: tuple[str, ...] = _UNSET
+    vcs_status_enabled: bool = field(
+        default_factory=lambda: _env_flag("TOKENLESS_VCS_STATUS_ENABLED", True)
+    )
+    vcs_log_enabled: bool = field(
+        default_factory=lambda: _env_flag("TOKENLESS_VCS_LOG_ENABLED", True)
+    )
 
     def __post_init__(self) -> None:
         try:
@@ -411,15 +421,16 @@ class PostToolRequest:
     #: Level E1/E2 error compression and requires a Core supporting Protocol v2
     #: optional error fields.
     exit_code: int | None = None
-    #: Separate diagnostic stream captured alongside ``content``, when the host
-    #: keeps ``stderr`` out of band. Used as fallback for ``ENV_*`` diagnosis;
-    #: omitted on the wire when ``None``.
+    #: Reserved Protocol v2 field for a separate ``stderr`` stream when a host
+    #: keeps ``stderr`` out of band. Currently unconsumed by Core; omitted on
+    #: the wire when ``None``.
     stderr: str | None = None
-    #: Unmodified user/agent shell command prior to PreTool rewriting, if tracked
-    #: by the host adapter; omitted on the wire when ``None``.
+    #: Unmodified user/agent shell command prior to PreTool rewriting, if
+    #: tracked by the host adapter. Checked alongside ``command`` against
+    #: ``exclude_commands``; omitted on the wire when ``None``.
     original_command: str | None = None
-    #: Working directory in which the command executed, if known by the host;
-    #: omitted on the wire when ``None``.
+    #: Reserved Protocol v2 field for the command working directory. Currently
+    #: unconsumed by Core; omitted on the wire when ``None``.
     cwd: str | None = None
 
     def __post_init__(self) -> None:
@@ -475,6 +486,8 @@ class TokenlessSdk:
             mixed_content_enabled=self.config.mixed_content_enabled,
             html_extraction_enabled=self.config.html_extraction_enabled,
             browser_snapshot_enabled=self.config.browser_snapshot_enabled,
+            vcs_status_enabled=self.config.vcs_status_enabled,
+            vcs_log_enabled=self.config.vcs_log_enabled,
             exclude_commands=list(self.config.exclude_commands),
         )
         self._rtk_launcher = self._resolve_launcher() if self.config.rtk_enabled else None

@@ -157,3 +157,30 @@ fn a_bound_socket_does_not_turn_a_failed_scan_into_success() {
         "cli_failed"
     );
 }
+
+#[test]
+fn advertised_output_mask_accepts_its_configuration() {
+    let manifest: Value = serde_json::from_str(include_str!("../../capabilities.json")).unwrap();
+    let mask = &manifest["capabilities"]["tool_output_mask"];
+    let mut config = manifest["config"].as_object().unwrap().clone();
+    config.extend(mask["config"].as_object().unwrap().clone());
+    let socket = Path::new("/nonexistent-aw-provider-test.sock");
+    let validated = run(
+        json!({"api_version":VERSION,"method":"validate_config","request_id":"v","config":config}),
+        socket,
+    );
+    assert_eq!(validated["status"], "ok");
+    let description = run(
+        json!({"api_version":VERSION,"method":"describe","request_id":"d"}),
+        socket,
+    );
+    let binding = &mask["bindings"][0];
+    let operation = description["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["name"] == binding["operation"])
+        .unwrap();
+    assert_eq!(operation["events"], json!([binding["event"]]));
+    assert_eq!(operation["effects"], binding["effects"]);
+}

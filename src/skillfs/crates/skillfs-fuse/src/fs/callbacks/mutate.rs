@@ -10,36 +10,14 @@ use tracing::{debug, info, warn};
 
 use super::super::SkillFs;
 use crate::path::{
-    PathType, hermes_nested_marker_is_regular, hermes_nested_sync_eligible,
+    PathType, SkillLayout, hermes_nested_marker_is_regular, hermes_nested_sync_eligible,
     is_hermes_management_path, is_skill_discover_path,
 };
 use crate::security::{MutationKind, SkillEvent, SkillEventAction, SkillEventKind};
 use crate::sync::SyncEvent;
 use crate::sys::{
-    errno, fstatat_leaf, mkdirat_leaf, open_dir_path, rename_noreplace, renameat2_leaf,
-    unlinkat_leaf,
+    errno, fstatat_leaf, mkdirat_leaf, rename_noreplace, renameat2_leaf, unlinkat_leaf,
 };
-
-/// Which source directory a skill-dir rename addresses, and therefore
-/// how strictly the backing store entry must be identified below the
-/// source root. See [`SkillFs::rename_source_backs_store_entry`].
-enum RenameSourceIdentity<'a> {
-    /// A flat `/skills/<name>` slot. The virtual path resolves THROUGH
-    /// the store entry (`skill_physical_dir` reads the recorded
-    /// `source_path`), so the entry itself defines the backing
-    /// directory: a categorized source viewed through a flat mount
-    /// records a deeper origin (`catalog/demo`), and renaming the slot
-    /// legitimately migrates that entry. Any depth below the source
-    /// root is accepted.
-    FlatSlot,
-    /// The exact component chain below the source root. An inbox
-    /// candidate is always `source/<name>` (bare leaf); a Hermes
-    /// nested skill is `<category>/<leaf>`. A same-leaf entry with a
-    /// different chain — a real `beta/docs` skill while a plain
-    /// `source/docs` candidate is renamed through the inbox — does not
-    /// back the renamed directory and must be left alone.
-    ExactChain(&'a [String]),
-}
 
 impl SkillFs {
     pub(in crate::fs) fn mkdir_impl(
@@ -160,29 +138,48 @@ impl SkillFs {
         // and then masked by the process file-mode creation mask. The FUSE
         // protocol delivers both, so we honor them explicitly instead of
         // inheriting the FUSE daemon's own umask.
-        let effective_mode = mode & !umask & 0o7777;
+        let effective_mode = super::write::sanitize_mode_for_caller(mode & !umask, req.uid());
         let mut builder = std::fs::DirBuilder::new();
         builder.mode(effective_mode);
+        let mut long_path = false;
         let mkdir_result = match builder.create(&physical) {
             Ok(()) => Ok(()),
             Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                // Long-path fallback: the absolute physical path exceeds
-                // PATH_MAX, but `mkdir -p`'s component-by-component walk
-                // through the kernel only required NAME_MAX per component.
-                // Open the parent dir and use `mkdirat` so the leaf name is
-                // the only string the syscall sees.
-                match self.open_parent_dir_for(&path_str) {
-                    Ok((parent_fd, leaf)) => mkdirat_leaf(&parent_fd, &leaf, effective_mode),
-                    Err(_) => Err(e),
-                }
+                long_path = true;
+                self.open_backing_parent(&physical)
+                    .and_then(|(parent, leaf)| mkdirat_leaf(&parent, &leaf, effective_mode))
             }
             Err(e) => Err(e),
         };
         match mkdir_result {
             Ok(()) => {
+                // When the daemon runs as root (e.g. `--allow-other`), assign
+                // newly created backing directories to the requesting caller
+                // so an unprivileged client never creates root-owned dirs.
+                if let Err(err) = self.chown_created_entry_to_caller(&physical, req) {
+                    if long_path {
+                        if let Ok((parent_fd, leaf)) = self.open_backing_parent(&physical) {
+                            let _ = unlinkat_leaf(&parent_fd, &leaf, libc::AT_REMOVEDIR);
+                        }
+                    } else {
+                        let _ = std::fs::remove_dir(&physical);
+                    }
+                    reply.error(err);
+                    return;
+                }
                 let ino = self.inodes.allocate(&path_str, FileType::Directory, parent);
                 self.inodes.remember(ino);
-                let mut attr = self.dir_attr();
+                let mut attr = if long_path {
+                    self.open_backing_parent(&physical)
+                        .ok()
+                        .and_then(|(parent_fd, leaf)| fstatat_leaf(&parent_fd, &leaf, false).ok())
+                        .map(|st| crate::attr::file_attr_from_stat(&st))
+                        .unwrap_or_else(|| self.dir_attr())
+                } else {
+                    self.backing_metadata(&physical)
+                        .map(|m| crate::attr::file_attr_from_metadata(&m))
+                        .unwrap_or_else(|_| self.dir_attr())
+                };
                 attr.ino = ino;
 
                 // If this is a skill-level directory, immediately add a placeholder
@@ -438,12 +435,9 @@ impl SkillFs {
 
         let unlink_result = match std::fs::remove_file(&physical) {
             Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                match self.open_parent_dir_for(&path_str) {
-                    Ok((parent_fd, leaf)) => unlinkat_leaf(&parent_fd, &leaf, 0),
-                    Err(_) => Err(e),
-                }
-            }
+            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => self
+                .open_backing_parent(&physical)
+                .and_then(|(parent, leaf)| unlinkat_leaf(&parent, &leaf, 0)),
             Err(e) => Err(e),
         };
         match unlink_result {
@@ -666,12 +660,9 @@ impl SkillFs {
 
         let rmdir_result = match std::fs::remove_dir(&physical) {
             Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                match self.open_parent_dir_for(&path_str) {
-                    Ok((parent_fd, leaf)) => unlinkat_leaf(&parent_fd, &leaf, libc::AT_REMOVEDIR),
-                    Err(_) => Err(e),
-                }
-            }
+            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => self
+                .open_backing_parent(&physical)
+                .and_then(|(parent, leaf)| unlinkat_leaf(&parent, &leaf, libc::AT_REMOVEDIR)),
             Err(e) => Err(e),
         };
         match rmdir_result {
@@ -961,6 +952,49 @@ impl SkillFs {
             return;
         }
 
+        // Refuse untrusted directory renames that shift a skill directory
+        // carrying `.skill-meta` across skill-slot <-> passthrough depth
+        // boundaries (preventing relocation into a wrapper subtree and back).
+        let is_skill_slot = |pt: &PathType| {
+            matches!(
+                pt,
+                PathType::SkillDir { .. }
+                    | PathType::InboxSkillDir { .. }
+                    | PathType::NestedSkillDir { .. }
+            )
+        };
+        let is_passthrough_slot = |pt: &PathType| {
+            matches!(
+                pt,
+                PathType::Passthrough { .. }
+                    | PathType::InboxPassthrough { .. }
+                    | PathType::NestedPassthrough { .. }
+            )
+        };
+        let crosses_skill_meta_depth = (is_skill_slot(&old_path_type)
+            && is_passthrough_slot(&new_path_type))
+            || (is_passthrough_slot(&old_path_type) && is_skill_slot(&new_path_type));
+        if crosses_skill_meta_depth
+            && self.resolve_physical_path(&old_path).is_some_and(|p| {
+                std::fs::symlink_metadata(p.join(crate::security::SKILL_META_DIR)).is_ok()
+            })
+            && !self.evaluate_trusted_writer(req).is_allowed()
+        {
+            self.emit_op_event_with_detail(
+                req,
+                &old_path_type,
+                SkillEventKind::Rename,
+                SkillEventAction::Rejected,
+                Some(libc::EACCES),
+                None,
+                Some(format!(
+                    "class=skill_meta_depth_shift old={old_path} new={new_path}"
+                )),
+            );
+            reply.error(libc::EACCES);
+            return;
+        }
+
         // Passthrough labels can denote real directories as well as files.
         // Preserve directory moves while refusing non-directories in virtual
         // directory slots, with the errno used by create at the same slot.
@@ -987,12 +1021,12 @@ impl SkillFs {
             // A cached entry's absolute physical path can exceed PATH_MAX.
             // Probe through its parent fd without following symlinks, and
             // propagate probe errors rather than allowing an untyped move.
-            match self
-                .open_parent_dir_for(&old_path)
-                .map_err(std::io::Error::from_raw_os_error)
-                .and_then(|(parent_fd, leaf)| fstatat_leaf(&parent_fd, &leaf, false))
-            {
-                Ok(meta) if meta.st_mode & libc::S_IFMT != libc::S_IFDIR => {
+            let Some(old_physical) = self.resolve_physical_path(&old_path) else {
+                reply.error(libc::EROFS);
+                return;
+            };
+            match self.backing_metadata(&old_physical) {
+                Ok(meta) if !meta.is_dir() => {
                     self.ro_warn("rename", &new_path);
                     self.emit_op_event_with_detail(
                         req,
@@ -1234,7 +1268,7 @@ impl SkillFs {
                         skill_name: new_name,
                         ..
                     },
-                ) if self.skill_layout == crate::path::SkillLayout::Hermes
+                ) if self.skill_layout == SkillLayout::Hermes
                     && matcher.is_staging_root(old_name) =>
                 {
                     if !crate::security::install::is_valid_staging_rename_target(new_name, matcher)
@@ -1307,7 +1341,8 @@ impl SkillFs {
                 PathType::SkillDir {
                     skill_name: new_name,
                 },
-            ) if self.skill_source_path(new_name).is_none()
+            ) if self.skill_layout == SkillLayout::Flat
+                && self.flat_skill_source_path(new_name).is_none()
                 && matches!(
                     std::fs::symlink_metadata(&resolved_new_physical),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound
@@ -1320,6 +1355,24 @@ impl SkillFs {
             }
             _ => resolved_new_physical,
         };
+
+        // A category promotion claims the destination leaf even though the
+        // inbox only treats the first component as a Skill name.
+        if newname
+            .to_str()
+            .and_then(|name| self.packages.projected_package(name))
+            .is_some()
+            && self.source_root_for(&new_physical).is_some_and(|source| {
+                skillfs_core::store::would_load_categorized_skill(
+                    &source,
+                    &old_physical,
+                    &new_physical,
+                )
+            })
+        {
+            reply.error(libc::EROFS);
+            return;
+        }
 
         debug!(
             old = %old_path, new = %new_path,
@@ -1335,8 +1388,8 @@ impl SkillFs {
         // surgery below would otherwise evict the replaced name's mapping
         // even though that path is still live.
         let hardlink_noop = match (
-            backing_object_identity(&old_physical),
-            backing_object_identity(&new_physical),
+            backing_object_identity(self, &old_physical),
+            backing_object_identity(self, &new_physical),
         ) {
             (Some(old_id), Some(new_id)) => old_id == new_id,
             _ => false,
@@ -1349,30 +1402,17 @@ impl SkillFs {
         };
         let rename_result = match rename_result {
             Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                // Long-path fallback: rename via two parent dir fds + leafs.
-                // Both sides may exceed PATH_MAX on the absolute physical
-                // path even when each parent dir individually fits.
-                let old_parent = old_physical
-                    .parent()
-                    .and_then(|parent| open_dir_path(parent).ok())
-                    .zip(old_physical.file_name().map(|leaf| leaf.to_os_string()));
-                let new_parent = new_physical
-                    .parent()
-                    .and_then(|parent| open_dir_path(parent).ok())
-                    .zip(new_physical.file_name().map(|leaf| leaf.to_os_string()));
-                match (old_parent, new_parent) {
-                    (Some((old_fd, old_leaf)), Some((new_fd, new_leaf))) => {
-                        let flags: u32 = if no_replace {
-                            SUPPORTED_RENAME_FLAGS
-                        } else {
-                            0
-                        };
-                        renameat2_leaf(&old_fd, &old_leaf, &new_fd, &new_leaf, flags)
-                    }
-                    _ => Err(e),
-                }
-            }
+            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => self
+                .open_backing_parent(&old_physical)
+                .and_then(|(old_parent, old_leaf)| {
+                    let (new_parent, new_leaf) = self.open_backing_parent(&new_physical)?;
+                    let flags = if no_replace {
+                        SUPPORTED_RENAME_FLAGS
+                    } else {
+                        0
+                    };
+                    renameat2_leaf(&old_parent, &old_leaf, &new_parent, &new_leaf, flags)
+                }),
             Err(e) => Err(e),
         };
 
@@ -1436,38 +1476,10 @@ impl SkillFs {
                             ..
                         },
                     ) => {
-                        // Identity migration needs proof that the source
-                        // directory actually backs the managed skill keyed
-                        // by `old_name`. Lexical path classification is not
-                        // identity: path.rs deliberately classifies a plain
-                        // category child with no SKILL.md (e.g. `apple/docs`)
-                        // as NestedSkillDir for traversal, and the store keys
-                        // skills by bare leaf name, so a different category
-                        // may already own a real skill with the same leaf —
-                        // and the inbox chain is a single component, so even
-                        // a plain `source/docs` candidate rename could
-                        // collide with a real `beta/docs` skill. An ungated
-                        // remove+upsert would delete that unrelated entry
-                        // and/or fabricate a placeholder for a plain
-                        // directory. A flat `/skills` slot resolves through
-                        // the store entry itself and accepts any depth
-                        // below the source root (categorized source behind
-                        // a flat mount); inbox and Hermes nested renames
-                        // must match the entry's FULL relative chain below
-                        // the source root (category component included for
-                        // nested skills).
-                        let exact_chain: Vec<String> = match &old_type {
-                            PathType::NestedSkillDir {
-                                category,
-                                skill_name,
-                            } => vec![category.clone(), skill_name.clone()],
-                            _ => vec![old_name.clone()],
-                        };
-                        let identity = match &old_type {
-                            PathType::SkillDir { .. } => RenameSourceIdentity::FlatSlot,
-                            _ => RenameSourceIdentity::ExactChain(&exact_chain),
-                        };
-                        if !self.rename_source_backs_store_entry(old_name, identity) {
+                        // A same-leaf skill in another directory keeps its store key.
+                        if !self
+                            .store_entry_backs_manifest(old_name, &old_physical.join("SKILL.md"))
+                        {
                             // Plain (never-activated) directory rename: the
                             // store holds no entry originating here, so
                             // leave it untouched — same stance as the
@@ -1501,10 +1513,12 @@ impl SkillFs {
                         {
                             // Discovery stops at a skill's own marker; a
                             // directory moved inside it leaves the loadable set.
-                            if skillfs_core::store::is_loadable_categorized_skill(
-                                &self.source_base(),
-                                &new_physical,
-                            ) {
+                            if self.source_root_for(&new_physical).is_some_and(|root| {
+                                skillfs_core::store::is_loadable_categorized_skill(
+                                    &root,
+                                    &new_physical,
+                                )
+                            }) {
                                 self.update_store_after_skill_rename(
                                     skill_name,
                                     newname.to_str().expect("validated destination name"),
@@ -1608,16 +1622,8 @@ impl SkillFs {
                                 );
                             }
                         }
-                        if let PathType::NestedSkillMd {
-                            category,
-                            skill_name,
-                        } = &old_type
-                        {
-                            let chain = vec![category.clone(), skill_name.clone()];
-                            if self.rename_source_backs_store_entry(
-                                skill_name,
-                                RenameSourceIdentity::ExactChain(&chain),
-                            ) {
+                        if let PathType::NestedSkillMd { skill_name, .. } = &old_type {
+                            if self.store_entry_backs_manifest(skill_name, &old_physical) {
                                 self.store.write().remove(skill_name);
                             }
                         }
@@ -1654,8 +1660,9 @@ impl SkillFs {
                         }
                         // I4: start post-publish grace session after staging rename.
                         if let Some(ref pp_ctrl) = self.post_publish_controller {
-                            pp_ctrl.start_session(
+                            pp_ctrl.start_session_for_dir(
                                 id,
+                                new_physical.clone(),
                                 crate::security::PostPublishSessionKind::StagingRename,
                             );
                         }
@@ -1919,13 +1926,14 @@ impl SkillFs {
         new_name: &str,
         new_physical: &Path,
     ) -> Option<skillfs_core::store::LoadError> {
-        self.store.write().remove(old_name);
         let md_path = new_physical.join("SKILL.md");
+        let root = self.source_root_for(&md_path)?;
+        self.store.write().remove(old_name);
         // The mount's ceiling, not the default: reads, listings and the
         // sync-worker reparses all refuse over-limit manifests, so the
         // rename refresh must refuse exactly the same files.
         let new_entry =
-            match parser::parse_skill_file_with_limit(&md_path, self.max_skill_size as usize) {
+            match parser::parse_managed_manifest(&root, &md_path, self.max_skill_size as usize) {
                 Ok(entry) => entry,
                 Err(_) => {
                     // SKILL.md not readable yet — insert a placeholder so the
@@ -1956,7 +1964,9 @@ impl SkillFs {
         let Some(new_name) = new_physical.file_name().and_then(|name| name.to_str()) else {
             return;
         };
-        let source = self.source_base();
+        let Some(source) = self.source_root_for(new_physical) else {
+            return;
+        };
         // Non-dot staging names retain their store identity for completion
         // renames, as in discovery. Listings keep those entries private.
         let loadable = if new_physical.parent() == Some(source.as_path()) {
@@ -1968,7 +1978,7 @@ impl SkillFs {
             return;
         }
         let md_path = new_physical.join("SKILL.md");
-        match parser::parse_skill_file_with_limit(&md_path, self.max_skill_size as usize) {
+        match parser::parse_managed_manifest(&source, &md_path, self.max_skill_size as usize) {
             Ok(entry) => {
                 self.insert_renamed_skill(entry, new_name);
             }
@@ -1983,6 +1993,10 @@ impl SkillFs {
         mut new_entry: skillfs_core::SkillEntry,
         new_name: &str,
     ) -> Option<skillfs_core::store::LoadError> {
+        // The backing layout can change between rename validation and refresh.
+        if self.packages.projected_package(new_name).is_some() {
+            return None;
+        }
         adopt_directory_name(&mut new_entry, new_name);
         // Rename parsing records the manifest under the write path's
         // physical spelling, which addresses the source through the
@@ -2012,17 +2026,7 @@ impl SkillFs {
     }
 
     /// Whether the store entry keyed by `skill_name` is backed by the
-    /// manifest at `manifest_physical` — the removal-side twin of
-    /// [`Self::rename_source_backs_store_entry`].
-    ///
-    /// The store keys skills by their directory leaf name, so a removal
-    /// through a slot the entry does not own (an inbox candidate, or a
-    /// flat in-place slot shadowed by a categorized same-leaf owner
-    /// retained by the duplicate-name rule) must not drop the entry: the
-    /// manifest backing the live entry is untouched, and a fresh scan
-    /// would re-discover it. Both spellings of the source root (the real
-    /// path and the in-place fd alias) are accepted, the same alias pair
-    /// `rename_source_backs_store_entry` reconciles.
+    /// manifest at `manifest_physical`, accounting for the in-place fd alias.
     fn store_entry_backs_manifest(&self, skill_name: &str, manifest_physical: &Path) -> bool {
         let store = self.store.read();
         let Some(entry) = store.get(skill_name) else {
@@ -2032,69 +2036,6 @@ impl SkillFs {
             == self.canonical_source_spelling(manifest_physical)
     }
 
-    /// Whether the store entry keyed by `skill_name` demonstrably
-    /// originates from the source directory addressed by `identity`.
-    ///
-    /// For [`RenameSourceIdentity::ExactChain`] the entry's recorded
-    /// source must be the `SKILL.md` living under exactly that chain
-    /// below the source root — the FULL relative path, never a
-    /// trailing-segment match. The store keys skills by bare leaf
-    /// name, so the entry held under the old name may belong to a
-    /// different directory that merely shares the leaf: a real
-    /// `beta/docs` skill owns the key "docs" while a plain `source/docs`
-    /// inbox candidate (no SKILL.md, one-component chain) is being
-    /// renamed — `beta/docs` does not strip to `docs`, so that pair is
-    /// rejected instead of the rename deleting the real skill's entry
-    /// and fabricating a placeholder. Hermes nested renames likewise
-    /// must match the whole category chain.
-    ///
-    /// For [`RenameSourceIdentity::FlatSlot`] any origin below the
-    /// source root is accepted, because the flat slot resolves through
-    /// the store entry itself (see the enum).
-    ///
-    /// In either mode an entry whose origin does not strip below this
-    /// source root at all (a different root entirely) never backs the
-    /// renamed directory. Whole-path equality is unusable verbatim —
-    /// in-place mounts address the source through `/proc/self/fd/<n>`
-    /// while an initial scan records the real source prefix (and the
-    /// mkdir placeholder / the rename re-parse record the fd alias) —
-    /// so both spellings of the source root are accepted when
-    /// stripping, the same alias pair `snapshot_read_dir` reconciles.
-    fn rename_source_backs_store_entry(
-        &self,
-        skill_name: &str,
-        identity: RenameSourceIdentity<'_>,
-    ) -> bool {
-        let store = self.store.read();
-        let Some(entry) = store.get(skill_name) else {
-            return false;
-        };
-        if entry.source_path.file_name() != Some(std::ffi::OsStr::new("SKILL.md")) {
-            return false;
-        }
-        let Some(origin) = entry.source_path.parent() else {
-            return false;
-        };
-        // Accept both spellings of the source root: the real source
-        // path (initial scan) and the in-place `/proc/self/fd/<n>`
-        // alias (mkdir placeholder / post-mount re-parse).
-        let mut source_roots = vec![self.source.clone()];
-        if let Some(fd) = &self.source_dirfd {
-            use std::os::unix::io::AsRawFd;
-            source_roots.push(PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd())));
-        }
-        source_roots.iter().any(|root| {
-            origin
-                .strip_prefix(root)
-                .map(|relative| match identity {
-                    RenameSourceIdentity::FlatSlot => !relative.as_os_str().is_empty(),
-                    RenameSourceIdentity::ExactChain(chain) => {
-                        !chain.is_empty() && relative == chain.iter().collect::<PathBuf>()
-                    }
-                })
-                .unwrap_or(false)
-        })
-    }
     /// `EROFS` gate for the always-read-only `skill-discover` virtual
     /// namespace on the namespace-mutation callbacks, mirroring the guard
     /// `write.rs` already applies to `write`/`create`/`setattr` and
@@ -2146,32 +2087,15 @@ impl SkillFs {
 /// *distinct* FUSE inodes CAN reach this daemon with a single backing
 /// object — the caller must recognize it by identity, and the old path is
 /// gone after the rename, so the probe runs before it.
-///
-/// When the leaf's absolute path exceeds `PATH_MAX`, the plain
-/// `symlink_metadata` fails with `ENAMETOOLONG` even though the parent
-/// directory still opens and `fstatat` with just the leaf component
-/// succeeds — the same shape the rename fallback in `rename_impl` relies
-/// on for the physical rename itself. The identity probe must take that
-/// same shape: without the fallback, a same-object rename whose paths
-/// exceed `PATH_MAX` was misclassified as a replace (the metadata error
-/// fell into "different objects"), the physical rename then succeeded
-/// through the dirfd fallback as a POSIX no-op, and the inode surgery
-/// evicted a still-live alias's mapping.
-fn backing_object_identity(physical: &Path) -> Option<(u64, u64)> {
-    match std::fs::symlink_metadata(physical) {
-        Ok(meta) => {
-            use std::os::unix::fs::MetadataExt;
-            Some((meta.dev(), meta.ino()))
-        }
-        Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-            let parent = physical.parent()?;
-            let leaf = physical.file_name()?;
-            let dir = open_dir_path(parent).ok()?;
-            let st = fstatat_leaf(&dir, leaf, false).ok()?;
-            Some((st.st_dev as u64, st.st_ino as u64))
-        }
-        Err(_) => None,
+fn backing_object_identity(fs: &SkillFs, physical: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = match std::fs::symlink_metadata(physical) {
+        Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => fs.backing_metadata(physical),
+        result => result,
     }
+    .ok()?;
+    Some((meta.dev(), meta.ino()))
 }
 
 #[cfg(test)]
@@ -2205,7 +2129,7 @@ mod tests {
         // Pins the refresh helper's own parse ceiling in isolation: whatever
         // triggers update_store_after_skill_rename, the refresh must refuse
         // exactly what the reads and the sync-worker reparses refuse. The
-        // full rename chain — rename_impl's rename_source_backs_store_entry
+        // full rename chain — rename_impl's store_entry_backs_manifest
         // guard included — is covered by the real-FUSE-mount tests in
         // tests/rename_ceiling_tests.rs; that guard means a manifest the
         // loader refused (no store entry) never reaches this refresh
@@ -2541,22 +2465,33 @@ mod tests {
         assert!(!fs.store_entry_backs_manifest("absent", &source.path().join("x/SKILL.md")));
     }
 
+    fn identity_fixture() -> (tempfile::TempDir, SkillFs) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs = SkillFs::new(
+            dir.path().join("mount"),
+            dir.path().to_path_buf(),
+            Arc::new(RwLock::new(SkillStore::new())),
+            false,
+        );
+        (dir, fs)
+    }
+
     #[test]
     fn same_backing_object_is_detected_for_hard_links() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let (dir, fs) = identity_fixture();
         let a = dir.path().join("a");
         let b = dir.path().join("b");
         std::fs::write(&a, b"x").expect("file a");
         std::fs::hard_link(&a, &b).expect("hard link a b");
 
-        let a_id = backing_object_identity(&a).expect("identity a");
-        let b_id = backing_object_identity(&b).expect("identity b");
+        let a_id = backing_object_identity(&fs, &a).expect("identity a");
+        let b_id = backing_object_identity(&fs, &b).expect("identity b");
         assert!(a_id == b_id, "two names for one object must be recognized");
     }
 
     #[test]
     fn distinct_objects_are_not_confused() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let (dir, fs) = identity_fixture();
         let a = dir.path().join("a");
         let b = dir.path().join("b");
         let d = dir.path().join("d");
@@ -2564,9 +2499,9 @@ mod tests {
         std::fs::write(&b, b"y").expect("file b");
         std::fs::create_dir(&d).expect("dir d");
 
-        let a_id = backing_object_identity(&a).expect("identity a");
-        let b_id = backing_object_identity(&b).expect("identity b");
-        let d_id = backing_object_identity(&d).expect("identity d");
+        let a_id = backing_object_identity(&fs, &a).expect("identity a");
+        let b_id = backing_object_identity(&fs, &b).expect("identity b");
+        let d_id = backing_object_identity(&fs, &d).expect("identity d");
         assert!(a_id != b_id);
         assert!(a_id != d_id);
     }
@@ -2575,13 +2510,13 @@ mod tests {
     fn a_replaced_file_is_not_the_same_object() {
         // The ordinary replacement case: rename over an unrelated file
         // must NOT be treated as a no-op.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let (dir, fs) = identity_fixture();
         let a = dir.path().join("a");
         let b = dir.path().join("b");
         std::fs::write(&a, b"x").expect("file a");
         std::fs::write(&b, b"y").expect("file b");
-        let a_id = backing_object_identity(&a).expect("identity a");
-        let b_id = backing_object_identity(&b).expect("identity b");
+        let a_id = backing_object_identity(&fs, &a).expect("identity a");
+        let b_id = backing_object_identity(&fs, &b).expect("identity b");
         assert!(a_id != b_id);
     }
 
@@ -2620,12 +2555,12 @@ mod tests {
         use std::io::Write;
         use std::os::unix::io::AsRawFd;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let (dir, fs) = identity_fixture();
         let (deep, leaf_a, leaf_b) = deep_dir_with_overlong_leaves(dir.path());
 
         // Create the file and its hard-link alias through the parent dir
         // fd: the absolute paths cannot be used for that (ENAMETOOLONG).
-        let parent = open_dir_path(&deep).expect("open deep parent");
+        let parent = std::fs::File::open(&deep).expect("open deep parent");
         {
             let mut f = crate::sys::openat_leaf(
                 &parent,
@@ -2655,9 +2590,9 @@ mod tests {
         assert!(std::fs::symlink_metadata(deep.join(&leaf_b)).is_err());
 
         // The dirfd fallback recognizes both names as one object.
-        let a_id = backing_object_identity(&deep.join(&leaf_a))
+        let a_id = backing_object_identity(&fs, &deep.join(&leaf_a))
             .expect("identity beyond PATH_MAX for leaf a");
-        let b_id = backing_object_identity(&deep.join(&leaf_b))
+        let b_id = backing_object_identity(&fs, &deep.join(&leaf_b))
             .expect("identity beyond PATH_MAX for leaf b");
         assert_eq!(a_id, b_id, "the alias pair must share one identity");
 
@@ -2673,7 +2608,7 @@ mod tests {
             .expect("create leaf c via dirfd");
             f.write_all(b"other").expect("write leaf c");
         }
-        let c_id = backing_object_identity(&deep.join(&leaf_c))
+        let c_id = backing_object_identity(&fs, &deep.join(&leaf_c))
             .expect("identity beyond PATH_MAX for leaf c");
         assert_ne!(a_id, c_id);
     }

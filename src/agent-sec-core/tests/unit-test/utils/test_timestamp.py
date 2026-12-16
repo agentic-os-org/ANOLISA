@@ -42,6 +42,52 @@ def test_normalize_iso_to_utc_iso_treats_naive_as_local(
         time.tzset()
 
 
+@pytest.mark.parametrize(
+    "value",
+    ["0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"],
+)
+def test_normalize_iso_to_utc_iso_rejects_unrepresentable_boundaries(
+    value: str,
+) -> None:
+    # Offset shifts across the datetime range must surface as ValueError so
+    # boundary callers answer with a client error rather than an internal one.
+    with pytest.raises(ValueError, match="out of range"):
+        normalize_iso_to_utc_iso(value)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("0001-01-01T01:00:00+01:00", "0001-01-01T00:00:00+00:00"),
+        ("9999-12-31T23:59:59+00:00", "9999-12-31T23:59:59+00:00"),
+    ],
+)
+def test_normalize_iso_to_utc_iso_accepts_representable_neighbors(
+    value: str, expected: str
+) -> None:
+    assert normalize_iso_to_utc_iso(value) == expected
+
+
+def test_normalize_iso_to_utc_iso_rejects_naive_local_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not hasattr(time, "tzset"):
+        pytest.skip("time.tzset is required to validate local timezone parsing")
+
+    old_tz = os.environ.get("TZ")
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    time.tzset()
+    try:
+        with pytest.raises(ValueError, match="out of range"):
+            normalize_iso_to_utc_iso("0001-01-01T00:00:00")
+    finally:
+        if old_tz is None:
+            monkeypatch.delenv("TZ", raising=False)
+        else:
+            monkeypatch.setenv("TZ", old_tz)
+        time.tzset()
+
+
 def test_utc_iso_to_epoch_requires_utc_aware_input() -> None:
     epoch = datetime(2026, 5, 20, 4, 0, tzinfo=timezone.utc).timestamp()
 

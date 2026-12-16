@@ -6,7 +6,7 @@ from aw_sdk.transport import AwError
 
 
 def listen(runner, *, config_file: str, descriptor_file: str, target: str | None = None,
-           attach_timeout_ms: int = 5000):
+           attach_timeout_ms: int = 5000, on_approval_requested=None):
     """Install first-tool admission on the running loop. Close after draining the Gateway."""
     from hermes_cli.plugins import discover_plugins, get_plugin_manager
     from hermes_constants import get_hermes_home
@@ -24,4 +24,7 @@ def listen(runner, *, config_file: str, descriptor_file: str, target: str | None
         start = getattr(plugins[0].module, "start_sdk", None)
         if not callable(start):
             raise AwError("hermes_plugin_unavailable")
+        if on_approval_requested is not None:
+            return start(runner, config_file, descriptor_file, target, attach_timeout_ms,
+                         on_approval_requested=on_approval_requested)
         return start(runner, config_file, descriptor_file, target, attach_timeout_ms)

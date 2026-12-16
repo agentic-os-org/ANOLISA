@@ -2,6 +2,45 @@
 
 [中文版](CHANGELOG_zh.md)
 
+## 0.7.6
+
+### Changed
+- Required OpenClaw >= 2026.4.24 for plugin installation; granted conversation hook access and verified the running gateway before restart (#11982)
+- Rejected workspace recovery through symlinked parents or when parent paths or staging directories change during recovery (#11599)
+- Reclaimed superseded successful guarded rollback receipts at capacity, protecting pending, unknown and current-generation receipts. Missing evidence does not prove a rollback never ran (#11839)
+
+### Fixed
+- Applied the daemon's seccomp restrictions to all existing daemon threads (#11280)
+- Resolved standalone `-w .` and `-w ..` relative to the CLI caller's physical working directory (#11316)
+- Included files overwritten by reflink copies in diff and rollback previews; guarded rollback rejects a changed diff when such a write occurs after preview (#11838)
+- Rejected OpenClaw default checkpoint, rollback, preview and deletion requests while the configured workspace is unready, and skipped automatic checkpoints. Workspace setup supports registered IDs; concurrent configuration updates report retryable errors instead of using a stale workspace (#10840)
+- Cleared the previous OpenClaw workspace binding and snapshot cache during a switch; list, diff and status report an unready default workspace when setup fails or is still running (#11888)
+- Preserved the active OpenClaw snapshot cache when deleting a snapshot in another workspace; a later cache lookup failure no longer turns a successful deletion into an error (#12033)
+- Preserved custom checkpoint cron jobs for the same workspace when synchronizing or removing OpenClaw and Hermes schedules (#11323)
+- Applied OpenClaw cron updates in request order so a workspace move cannot overwrite newer schedules or recreate disabled jobs (#11805)
+- Escaped `%` in scheduled workspace paths. Paths containing a backslash immediately before `%` reject new schedules but still allow removal; schedules containing line breaks or `%` are rejected. Previously installed unescaped `%` jobs remain for manual cleanup (#11837)
+- Preserved the existing OpenClaw configuration file on permission and I/O read errors (#11753)
+- Honored quoted Hermes `autoCheckpoint` opt-outs such as `"false"` (#11431)
+- Scoped Hermes turn-end checkpoint messages to their originating session; missing or consumed messages use the existing default turn note (#11778)
+
+## 0.7.5
+
+### Fixed
+- Auto cleanup no longer runs early when `auto_cleanup_interval_secs` is too large to schedule
+- `ws-ckpt init` and rollback now see processes running in a bind-mounted subdirectory of the workspace
+- `ws-ckpt rollback --preview` reports failure instead of success on an unexpected daemon reply (#10915)
+- `ws-ckpt recover` reports failure when it cannot record the unregister step (#10928)
+- The daemon refuses to start when a loop image resize fails, instead of writing snapshots to an unmounted directory
+- Copying a sparse disk image no longer fills the disk and fails with ENOSPC (#11071)
+- `ws-ckpt diff` no longer hangs when btrfs prints many diagnostics (#10547)
+- An interrupted `ws-ckpt recover` leaves the workspace link intact, so recovery can simply be retried (#10748)
+- A failed `ws-ckpt config` write no longer wipes the existing configuration file (#10837)
+- A failed checkpoint no longer leaves the workspace pointing at an unrecorded snapshot
+- Recovery guidance after an unmount cycle names the mount that is actually in use (#11186)
+- The daemon exits with the socket path in its error instead of staying alive without a working socket (#10911)
+- `ws-ckpt list --orphans` no longer lists a new snapshot that reuses a pruned ID
+- `ws-ckpt config -g` fails when the daemon does not confirm the new settings (#11319)
+
 ## 0.7.4
 
 ### Changed

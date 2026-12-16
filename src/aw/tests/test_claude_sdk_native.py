@@ -22,6 +22,7 @@ from claude_sdk_callbacks import (
     check_callback_timeouts,
     check_preserved_callbacks,
 )
+import claude_short_acceptance
 
 
 def document(
@@ -108,7 +109,7 @@ def document(
         if tokenless_provider is None:
             raise ValueError("Tokenless acceptance requires an explicit Provider executable")
         value["spec"]["providers"]["tokenless"] = {
-            "protocol": "aw-provider/v1alpha1",
+            "protocol": "aw-provider/v1alpha2",
             "transport": {
                 "type": "stdio",
                 "location": "agent",
@@ -162,6 +163,8 @@ def run_case(
     mode: str,
     tokenless: Path | None = None,
     tokenless_provider: Path | None = None,
+    sec_core_provider: Path | None = None,
+    short: bool = False,
 ) -> dict[str, Any]:
     state_parent = Path(tempfile.mkdtemp(prefix="s-", dir=output))
     state = state_parent / "s"
@@ -173,15 +176,23 @@ def run_case(
         )
     case = Path(tempfile.mkdtemp(prefix=mode + "-", dir=output))
     config = case / "aw.json"
-    config.write_text(
-        json.dumps(document(sys.executable, worker, state, mode, tokenless, tokenless_provider))
-    )
+    value = document(sys.executable, worker, state, mode, tokenless, tokenless_provider)
+    if short:
+        assert tokenless is not None and sec_core_provider is not None
+        if mode == "compression_recoverable_failure":
+            (case / "tokenless-fail").touch()
+        config = claude_short_acceptance.bind(
+            value, case, worker, tokenless, sec_core_provider
+        )
+    else:
+        config.write_text(json.dumps(value))
     if mode in {"bash-pretool", "bash-pretool-deny"}:
         subprocess.run(["git", "init", "-q", str(case)], check=True, timeout=10)
     env = {
         **os.environ,
         "CLAUDE_CONFIG_DIR": str(case / "claude-profile"),
         "CLAUDE_TEST_MODE": mode,
+        "CLAUDE_SHORT_ROOT": str(case),
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "TOKENLESS_STATS_ENABLED": "0",
         "TOKENLESS_SLS_ENABLED": "0",
@@ -258,6 +269,10 @@ def run_case(
             )
         )
         report = json.loads((case / "report.json").read_text())
+        if short:
+            return claude_short_acceptance.verify(
+                aw, config, case, state, mode, report, stderr
+            )
         if mode.startswith("bash-native-rewrite-"):
             denied = mode.endswith("-deny")
             policies = [json.loads(line) for line in (case / "policy-events.jsonl").read_text().splitlines()]
@@ -547,21 +562,26 @@ def main() -> None:
         help="Also verify Bash optimization using a built Protocol v2 CLI with its linked RTK",
     )
     parser.add_argument("--tokenless-provider", type=Path, help="Tokenless Provider executable")
+    parser.add_argument("--sec-core-provider", type=Path, help="sec-core Provider executable")
+    parser.add_argument("--short-policy", action="store_true")
     args = parser.parse_args()
     if (args.tokenless is None) != (args.tokenless_provider is None):
         parser.error("--tokenless and --tokenless-provider must be supplied together")
+    if args.short_policy and (
+        args.tokenless is None or args.tokenless_provider is None or args.sec_core_provider is None
+    ):
+        parser.error("--short-policy requires real Tokenless and sec-core Provider executables")
     args.output.mkdir(parents=True, exist_ok=True)
-    asyncio.run(check_callback_timeouts(args.output.resolve()))
-    asyncio.run(check_callback_payloads(args.output.resolve()))
-    asyncio.run(check_input_replacement(args.output.resolve()))
-    asyncio.run(check_preserved_callbacks())
+    if not args.short_policy:
+        asyncio.run(check_callback_timeouts(args.output.resolve()))
+        asyncio.run(check_callback_payloads(args.output.resolve()))
+        asyncio.run(check_input_replacement(args.output.resolve()))
+        asyncio.run(check_preserved_callbacks())
     worker = (
         Path(__file__).resolve().parents[1]
         / "crates/aw-cli/tests/fixtures/claude-sdk/native_worker.py"
     )
-    results = [
-        run_case(args.aw.resolve(), worker, args.output.resolve(), mode)
-        for mode in [
+    modes = claude_short_acceptance.SCENARIOS if args.short_policy else [
             "allow",
             "deny",
             "hook-failure",
@@ -601,8 +621,26 @@ def main() -> None:
             "bash-native-rewrite-plugin",
             "bash-native-rewrite-plugin-deny",
         ]
-    ]
-    if args.tokenless is not None:
+    if args.short_policy:
+        results = [
+            run_case(
+                args.aw.resolve(),
+                worker,
+                args.output.resolve(),
+                mode,
+                args.tokenless.resolve(),
+                args.tokenless_provider.resolve(),
+                sec_core_provider=args.sec_core_provider,
+                short=True,
+            )
+            for mode in modes
+        ]
+    else:
+        results = [
+            run_case(args.aw.resolve(), worker, args.output.resolve(), mode)
+            for mode in modes
+        ]
+    if args.tokenless is not None and not args.short_policy:
         for mode in (
             "bash-compress",
             "bash-compress-observer-failure",

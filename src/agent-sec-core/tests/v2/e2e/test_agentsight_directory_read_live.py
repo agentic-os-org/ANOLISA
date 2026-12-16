@@ -13,7 +13,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.request import Request, urlopen
@@ -33,6 +33,8 @@ _WORKER = """
 import json, mmap, os, sys
 from pathlib import Path
 
+if len(sys.argv) == 3:
+    Path("/proc/self/comm").write_text(sys.argv[2])
 fd = os.open(sys.argv[1], os.O_RDONLY)
 mapping = None
 print("ready", flush=True)
@@ -104,39 +106,118 @@ def _wait_for(probe: Callable[[], Any], ready: Callable[[Any], bool]) -> Any:
 
 
 @contextmanager
+def _matching_reader(path: Path) -> Iterator[tuple[int, Callable[[], int]]]:
+    name = os.environ.get("ASC_TEST_PROCESS_NAME", "cosh")
+    with subprocess.Popen(
+        [sys.executable, "-u", "-c", _WORKER, str(path), name],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as worker:
+        assert worker.stdin is not None and worker.stdout is not None
+        try:
+            assert worker.stdout.readline().strip() == "ready"
+            assert Path(f"/proc/{worker.pid}/comm").read_text().strip() == name
+
+            def read() -> int:
+                worker.stdin.write(json.dumps(["read", str(path)]) + "\n")
+                worker.stdin.flush()
+                return int(worker.stdout.readline())
+
+            yield worker.pid, read
+        finally:
+            worker.stdin.close()
+            worker.wait(timeout=5)
+
+
+@contextmanager
+def _automatic_file_policy(
+    daemon: "DaemonHandle", source: Path, cedar: str
+) -> Iterator[str]:
+    source.write_text(cedar)
+    policy = daemon.request(
+        "policy", "create", "--name", source.stem, "--file", str(source)
+    )
+    try:
+        yield policy["policyId"]
+    finally:
+        daemon.request(
+            "policy", "delete", "--policy-id", policy["policyId"], "--revision", "1"
+        )
+
+
+def test_failed_file_policy_does_not_block_sibling_withdrawal(
+    daemon: "DaemonHandle", tmp_path: Path
+) -> None:
+    assert not _sight("bindings")["bindings"], "use a dedicated enforcer"
+    file = tmp_path / "protected"
+    file.write_bytes(b"protected")
+    rule = (
+        'forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File) '
+        'when { principal has agentType && principal.agentType == "cosh" } '
+        f"when {{ resource.path == {json.dumps(str(file))} }};"
+    )
+    bad_rule = rule.replace(
+        "resource.path ==", 'context.input.program == "/bin/cat" && resource.path =='
+    )
+
+    def failed_diagnostic(policy_id: str) -> list[dict[str, Any]]:
+        policy = daemon.request(
+            "policy", "get", "--policy-id", policy_id, "--revision", "1"
+        )
+        return [
+            row
+            for row in policy.get("automaticDiagnostics", [])
+            if row["state"] == "failed"
+        ]
+
+    with _matching_reader(file) as (pid, read), ExitStack() as remaining:
+        assert read() == 0
+        with _automatic_file_policy(daemon, tmp_path / "a.cedar", rule) as a:
+            receipts = _wait_for(
+                lambda: _sight("bindings")["bindings"],
+                lambda items: any(item["state"] == "enforced" for item in items),
+            )
+            (receipt,) = receipts
+            assert receipt["request"]["root_pid"] == pid
+            assert receipt["request"]["policy_id"] == a
+            assert read() == errno.EPERM
+            b = remaining.enter_context(
+                _automatic_file_policy(daemon, tmp_path / "b.cedar", bad_rule)
+            )
+            (failure,) = _wait_for(lambda: failed_diagnostic(b), bool)
+            assert (
+                failure["policyId"] == b and "CEDAR_RULE_0" in failure["reason"]
+            ), failure
+            assert read() == errno.EPERM
+
+        _wait_for(lambda: _sight("bindings")["bindings"], lambda items: not items)
+        _wait_for(
+            lambda: daemon.request("scope", "list")["total"], lambda total: total == 0
+        )
+        _wait_for(
+            lambda: daemon.request("binding", "list")["total"], lambda total: total == 0
+        )
+        assert read() == 0
+        with _matching_reader(file) as (new_pid, new_read):
+            assert new_pid != pid and new_read() == 0
+            assert failed_diagnostic(b) == [failure]
+            assert daemon.request("binding", "list")["total"] == 0
+            assert _sight("bindings")["bindings"] == []
+
+
+@contextmanager
 def _assignment(
     daemon: "DaemonHandle", source: Path, pid: int, cedar: str
 ) -> Iterator[dict[str, Any]]:
-    source.write_text(
-        json.dumps(
-            {
-                "language": "cedar",
-                "content": {
-                    "schema": {"schemaId": "seccore.system", "revision": 1},
-                    "text": cedar,
-                },
-            }
-        )
+    targeted = cedar.replace(
+        ") when {",
+        ') when { principal has agentType && principal.agentType == "cosh" } when {',
     )
+    assert targeted != cedar
+    source.write_text(targeted)
     policy = daemon.request(
-        "policy",
-        "create",
-        "--name",
-        str(uuid.uuid4()),
-        "--language",
-        "json",
-        "--file",
-        str(source),
-    )
-    scope = daemon.request(
-        "scope",
-        "create",
-        "--pid",
-        str(pid),
-        "--policy-id",
-        policy["policyId"],
-        "--policy-revision",
-        "1",
+        "policy", "create", "--name", source.stem, "--file", str(source)
     )
     try:
         listing = _wait_for(
@@ -144,9 +225,13 @@ def _assignment(
             lambda value: value["total"] == 1
             and value["items"][0]["status"]["phase"] in {"READY", "APPLY_FAILED"},
         )
-        yield listing["items"][0]
+        (binding,) = listing["items"]
+        assert binding["spec"]["scope"]["process"]["pid"] == pid
+        yield binding
     finally:
-        daemon.request("scope", "delete", "--scope-id", scope["scopeId"])
+        daemon.request(
+            "policy", "delete", "--policy-id", policy["policyId"], "--revision", "1"
+        )
         _wait_for(
             lambda: daemon.request("binding", "list"), lambda value: value["total"] == 0
         )
@@ -163,6 +248,72 @@ def bind_alias(tmp_path: Path) -> Iterator[Path]:
         yield alias
     finally:
         subprocess.run(["umount", str(alias)], check=True)
+
+
+def test_mixed_permit_and_file_denials_on_a_live_kernel(
+    start_daemon: Callable[[], "DaemonHandle"], tmp_path: Path
+) -> None:
+    protected = tmp_path / "protected"
+    protected.write_text("before")
+    allowed = tmp_path / "allowed"
+    allowed.write_text("control")
+    read = (
+        'principal, action == SecCore::Action::"file.read", resource is SecCore::File'
+    )
+    write = (
+        'principal, action == SecCore::Action::"file.write", resource is SecCore::File'
+    )
+    cedar = (
+        f'permit({read}) when {{ resource.path == "{protected}" }};'
+        f'forbid({read}) when {{ resource.path == "{protected}" }};'
+        f'forbid({write}) when {{ resource.path == "{protected}" && '
+        'context.input.operation == SecCore::WriteOperation::"write" };'
+    )
+    daemon = start_daemon()
+    with subprocess.Popen(
+        [
+            sys.executable,
+            "-u",
+            "-c",
+            _WORKER,
+            str(protected),
+            os.environ.get("ASC_TEST_PROCESS_NAME", "cosh"),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as worker:
+        assert worker.stdout.readline().strip() == "ready"
+
+        def attempt(action: str, path: Path) -> int:
+            worker.stdin.write(json.dumps([action, str(path)]) + "\n")
+            worker.stdin.flush()
+            return int(worker.stdout.readline())
+
+        try:
+            assert attempt("read", protected) == 0
+            with _assignment(
+                daemon, tmp_path / "policy.json", worker.pid, cedar
+            ) as binding:
+                (route,) = binding["status"]["deployments"]
+                assert route == {
+                    "route": "agentsight",
+                    "translate": {
+                        "state": "PARTIAL",
+                        "skipped": [
+                            {"statementId": "policy0", "code": "UNSUPPORTED_EFFECT"}
+                        ],
+                    },
+                    "deploy": {"state": "SUCCEEDED"},
+                }, binding
+                assert binding["status"]["phase"] == "READY"
+                assert attempt("read", protected) == errno.EPERM
+                assert attempt("write", protected) == errno.EPERM
+                assert attempt("read", allowed) == 0
+            assert attempt("read", protected) == 0
+        finally:
+            worker.stdin.close()
+            worker.wait(timeout=5)
 
 
 def test_directory_read_policy_on_a_live_kernel(
@@ -199,7 +350,14 @@ def test_directory_read_policy_on_a_live_kernel(
     source = tmp_path / "policy.json"
     denied = errno.EPERM
     with subprocess.Popen(
-        [sys.executable, "-u", "-c", _WORKER, str(existing)],
+        [
+            sys.executable,
+            "-u",
+            "-c",
+            _WORKER,
+            str(existing),
+            os.environ.get("ASC_TEST_PROCESS_NAME", "cosh"),
+        ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -233,7 +391,7 @@ def test_directory_read_policy_on_a_live_kernel(
             hardlink.unlink()
 
             with _assignment(daemon, source, process.pid, cedar) as binding:
-                assert binding["status"] == {"phase": "READY"}, binding
+                assert binding["status"]["phase"] == "READY", binding
                 spec = binding["spec"]
                 binding_id = str(
                     uuid.uuid5(
@@ -325,7 +483,7 @@ def test_directory_read_policy_on_a_live_kernel(
                 process.pid,
                 f'{read} when {{ resource.path == "{existing}" }};',
             ) as binding:
-                assert binding["status"] == {"phase": "READY"}, binding
+                assert binding["status"]["phase"] == "READY", binding
                 check(denied, "readfd")
                 check(0, "read", deep)
             write = 'forbid(principal, action == SecCore::Action::"file.write", resource is SecCore::File)'
@@ -339,7 +497,7 @@ def test_directory_read_policy_on_a_live_kernel(
                 process.pid,
                 f"{write} when {{ {operations} && {tree_match} }};",
             ) as binding:
-                assert binding["status"] == {"phase": "READY"}, binding
+                assert binding["status"]["phase"] == "READY", binding
                 check(denied, "write", existing)
                 check(denied, "unlink", existing)
                 check(0, "read", existing)
@@ -360,25 +518,27 @@ children = []
 def spawn(role):
     children.append(subprocess.Popen([sys.executable, __file__, str(work), role]))
 if role == "root":
-    Path("/proc/self/comm").write_text(os.environ.get("ASC_TEST_PROCESS_NAME", "cosh-core"))
+    Path("/proc/self/comm").write_text(os.environ.get("ASC_TEST_PROCESS_NAME", "cosh"))
     spawn("early")
 (work / (role + ".ready")).touch()
+signal = work / "probe"
 for _ in range(900):
-    if (work / "probe").exists():
+    if signal.exists():
         break
     time.sleep(.1)
 else:
     sys.exit(1)
 if role == "root":
     spawn("late")
+protected, control = "secret", "unrestricted"
 try:
-    (work / "secret").read_bytes()
+    (work / protected).read_bytes()
 except OSError as error:
     result = error.errno
 else:
     result = 0
 (work / (role + ".result")).write_text(str(result))
-(work / (role + ".control")).write_bytes((work / "unrestricted").read_bytes())
+(work / (role + ".control")).write_bytes((work / control).read_bytes())
 for child in children:
     if child.wait(timeout=10):
         sys.exit(1)
@@ -401,13 +561,18 @@ def test_automatic_file_scope_covers_existing_and_future_children(
         'forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File) '
         'when { principal has agentType && principal.agentType == "cosh" '
         f"&& resource.path == {json.dumps(str(secret))} }};\n"
+        'forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File) '
+        f"when {{ resource.path == {json.dumps(str(tmp_path / 'unrestricted'))} }};\n"
         "forbid(principal, action, resource is SecCore::HttpEndpoint) "
         'when { principal has agentType && principal.agentType == "cosh" '
         '&& resource.host == "private.example" };\n'
         'forbid(principal, action, resource in SecCore::HttpEndpoint::"remote") '
         'when { principal has agentType && principal.agentType == "cosh" };'
     )
-    with subprocess.Popen([sys.executable, worker, tmp_path, "root"]) as process:
+    with (
+        subprocess.Popen([sys.executable, worker, tmp_path, "root"]) as process,
+        subprocess.Popen([sys.executable, worker, tmp_path, "outside"]) as outside,
+    ):
         policy = None
         try:
             _wait_for(lambda: (tmp_path / "early.ready").exists(), bool)
@@ -418,8 +583,6 @@ def test_automatic_file_scope_covers_existing_and_future_children(
                 "automatic-file",
                 "--language",
                 "cedar",
-                "--schema-revision",
-                "3",
                 "--file",
                 str(source),
             )
@@ -433,27 +596,37 @@ def test_automatic_file_scope_covers_existing_and_future_children(
             assert [b["status"]["phase"] for b in listing["items"]] == [
                 "READY"
             ], listing
+            assert listing["items"][0]["spec"]["scope"]["process"]["pid"] == process.pid
             (receipt,) = _sight("bindings")["bindings"]
             assert receipt["state"] == "enforced", receipt
+            assert receipt["request"]["root_pid"] == process.pid
             (tmp_path / "probe").touch()
             assert process.wait(timeout=15) == 0
+            # ActPlane accepts one active Binding per enforcer. Wait for actual detach.
+            _wait_for(lambda: _sight("bindings")["bindings"], lambda items: not items)
+            _wait_for(
+                lambda: daemon.request("binding", "list")["items"],
+                lambda items: not items,
+            )
+            assert outside.wait(timeout=15) == 0
             reads = {
                 role: {
                     "protected_errno": int((tmp_path / f"{role}.result").read_text()),
-                    "unrestricted": (tmp_path / f"{role}.control").read_text(),
+                    "control": (tmp_path / f"{role}.control").read_text(),
                 }
-                for role in ("root", "early", "late")
+                for role in ("root", "early", "late", "outside")
             }
             print(f"ActPlane {receipt['state']}, process reads: {json.dumps(reads)}")
-            for result in reads.values():
+            for role, result in reads.items():
                 assert result == {
-                    "protected_errno": errno.EPERM,
-                    "unrestricted": "ordinary",
+                    "protected_errno": 0 if role == "outside" else errno.EPERM,
+                    "control": "ordinary",
                 }
             assert secret.read_bytes() == b"test"
         finally:
             (tmp_path / "probe").touch()
             process.wait(timeout=15)
+            outside.wait(timeout=15)
             if policy is not None:
                 daemon.request(
                     "policy",

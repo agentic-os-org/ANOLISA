@@ -39,14 +39,18 @@ pub(super) fn apply_prompt_boundary_evidence(
 
 /// Terminal display columns of candidate echo bytes: ANSI escape sequences
 /// are zero-width; other content is measured per Unicode width (CJK = 2).
-/// Keeps native erase math correct for multi-byte drafts (#1721 G9).
+/// The single-row erase uses this total; wrapped erasure retains the glyph
+/// layout computed when the candidate was drawn.
 pub(super) fn candidate_display_columns(bytes: &[u8]) -> usize {
-    // Sums real display widths (east-asian wide chars count 2), so the
-    // erase loop backspaces once per terminal column. Any terminal-specific
-    // wide-char overwrite quirk is covered by the `\x1b[K` clear plus the
-    // full-line rewrite that always follow the erase.
-    let text = String::from_utf8_lossy(bytes);
     let mut columns = 0;
+    for_each_candidate_char(bytes, |ch| {
+        columns += ch.width().unwrap_or(0);
+    });
+    columns
+}
+
+fn for_each_candidate_char(bytes: &[u8], mut visit: impl FnMut(char)) {
+    let text = String::from_utf8_lossy(bytes);
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
@@ -71,14 +75,51 @@ pub(super) fn candidate_display_columns(bytes: &[u8]) -> usize {
             }
             continue;
         }
-        columns += ch.width().unwrap_or(0);
+        visit(ch);
     }
-    columns
 }
 
 fn erase_native_columns<W: Write>(output: &mut W, columns: usize) -> io::Result<()> {
     for _ in 0..columns {
         write!(output, "\x08 \x08")?;
+    }
+    Ok(())
+}
+
+/// Rows above the cursor occupied by an echo starting after `prompt_columns`.
+/// With an uncaptured prompt, only echo self-wrapping is provable; guessing a
+/// prompt width could clear unrelated shell output. An over-wide prompt also
+/// makes the echo's first row underivable, so both cases stay conservative.
+fn wrapped_echo_extra_rows(prompt_columns: usize, bytes: &[u8], terminal_columns: usize) -> usize {
+    if terminal_columns == 0 || prompt_columns >= terminal_columns {
+        return 0;
+    }
+    let mut cursor_column = prompt_columns;
+    let mut extra_rows = 0;
+    for_each_candidate_char(bytes, |ch| {
+        let width = ch.width().unwrap_or(0);
+        if width == 0 {
+            return;
+        }
+        // A wide glyph that does not fit wraps before drawing and leaves the
+        // last cell blank. Keeping a full cursor column defers an exact-fit
+        // wrap until the next visible glyph, matching terminal auto-wrap.
+        if cursor_column + width > terminal_columns {
+            extra_rows += 1;
+            cursor_column = 0;
+        }
+        cursor_column += width;
+    });
+    extra_rows
+}
+
+/// Backspace cannot cross rows and erase-to-EOL only clears the cursor's row,
+/// so a wrapped echo needs whole-row clears. Callers replay a captured prompt
+/// afterwards; an uncaptured prompt cannot be restored.
+fn erase_wrapped_echo<W: Write>(output: &mut W, extra_rows: usize) -> io::Result<()> {
+    write!(output, "\r\x1b[2K")?;
+    for _ in 0..extra_rows {
+        write!(output, "\x1b[A\r\x1b[2K")?;
     }
     Ok(())
 }
@@ -136,6 +177,13 @@ pub(super) fn drain_raw_input_events<W: Write>(
     prompt_presentation: &mut PromptPresentation,
 ) -> io::Result<bool> {
     let native_mode = prompt.is_empty();
+    let terminal_columns = prompt_presentation.terminal_columns();
+    let erase_prompt: Vec<u8> = if native_mode {
+        prompt_replay_bytes(parser.last_prompt_display()).to_vec()
+    } else {
+        prompt.as_bytes().to_vec()
+    };
+    let prompt_columns = candidate_display_columns(&erase_prompt);
     let mut eof_shutdown_requested = false;
     while let Ok(event) = input_events.try_recv() {
         match event {
@@ -220,38 +268,39 @@ pub(super) fn drain_raw_input_events<W: Write>(
                 parser.push_prompt_draft_event("cancel", Some(&payload));
             }
             RawInputEvent::CandidateRedraw { input, hint } => {
-                if native_mode {
-                    // Erase by display columns and rewrite the whole draft:
-                    // byte-offset math breaks on CJK and marker bytes (#1721).
-                    // Erase-to-EOL clears any stale inline hint residue.
-                    erase_native_columns(output, *native_candidate_echoed_len)?;
+                let echoed = *native_candidate_echoed_len;
+                let extra_rows = prompt_presentation.native_candidate_echoed_extra_rows();
+                if native_mode && extra_rows == 0 {
+                    // Byte-offset math breaks on CJK and marker bytes (#1721).
+                    erase_native_columns(output, echoed)?;
                     write!(output, "\x1b[K")?;
-                    output.write_all(&input)?;
-                    if let Some(hint) = hint {
-                        write_inline_hint(output, &hint)?;
-                    }
-                    *native_candidate_echoed_len = candidate_display_columns(&input);
                 } else {
-                    write!(output, "\r\x1b[2K")?;
-                    prompt_presentation.write_replayed_prompt(output, prompt.as_bytes())?;
-                    output.write_all(&input)?;
-                    if let Some(hint) = hint {
-                        write_inline_hint(output, &hint)?;
-                    }
+                    erase_wrapped_echo(output, extra_rows)?;
+                    prompt_presentation.write_replayed_prompt(output, &erase_prompt)?;
                 }
+                output.write_all(&input)?;
+                if let Some(hint) = hint {
+                    write_inline_hint(output, &hint)?;
+                }
+                *native_candidate_echoed_len = candidate_display_columns(&input);
+                prompt_presentation.set_native_candidate_echoed_extra_rows(
+                    wrapped_echo_extra_rows(prompt_columns, &input, terminal_columns),
+                );
                 output.flush()?;
             }
             RawInputEvent::CandidateCommit(input) => {
-                if native_mode {
-                    erase_native_columns(output, *native_candidate_echoed_len)?;
+                let echoed = *native_candidate_echoed_len;
+                let extra_rows = prompt_presentation.native_candidate_echoed_extra_rows();
+                if native_mode && extra_rows == 0 {
+                    erase_native_columns(output, echoed)?;
                     write!(output, "\x1b[K")?;
-                    output.write_all(&input)?;
-                    *native_candidate_echoed_len = 0;
                 } else {
-                    write!(output, "\r\x1b[2K")?;
-                    prompt_presentation.write_replayed_prompt(output, prompt.as_bytes())?;
-                    output.write_all(&input)?;
+                    erase_wrapped_echo(output, extra_rows)?;
+                    prompt_presentation.write_replayed_prompt(output, &erase_prompt)?;
                 }
+                output.write_all(&input)?;
+                *native_candidate_echoed_len = 0;
+                prompt_presentation.set_native_candidate_echoed_extra_rows(0);
                 output.write_all(b"\r\n")?;
                 output.flush()?;
             }
@@ -318,14 +367,17 @@ pub(super) fn drain_raw_input_events<W: Write>(
                 parser.push_intercept_event(&session_id, input, None, &component);
             }
             RawInputEvent::CandidateClearLine => {
-                if native_mode {
-                    erase_native_columns(output, *native_candidate_echoed_len)?;
+                let echoed = *native_candidate_echoed_len;
+                let extra_rows = prompt_presentation.native_candidate_echoed_extra_rows();
+                if native_mode && extra_rows == 0 {
+                    erase_native_columns(output, echoed)?;
                     write!(output, "\x1b[K")?;
-                    *native_candidate_echoed_len = 0;
                 } else {
-                    write!(output, "\r\x1b[2K")?;
-                    prompt_presentation.write_replayed_prompt(output, prompt.as_bytes())?;
+                    erase_wrapped_echo(output, extra_rows)?;
+                    prompt_presentation.write_replayed_prompt(output, &erase_prompt)?;
                 }
+                *native_candidate_echoed_len = 0;
+                prompt_presentation.set_native_candidate_echoed_extra_rows(0);
                 output.flush()?;
             }
             RawInputEvent::UserIntercept(input, reason) => {
@@ -353,17 +405,27 @@ pub(super) fn drain_raw_input_events<W: Write>(
                 input,
                 cwd,
                 sensitive,
+                hold_until_prompt_boundary,
             } => {
-                let session_id = parser.session_id.clone();
-                parser.push_intercept_event_with_routing(
-                    &session_id,
-                    input,
-                    Some(cwd),
-                    "path_prompt",
-                    None,
-                    false,
-                    sensitive,
-                )
+                if let Some(prompt_epoch) = hold_until_prompt_boundary {
+                    parser.push_path_prompt_intercept_at_prompt(
+                        input,
+                        cwd,
+                        sensitive,
+                        prompt_epoch,
+                    );
+                } else {
+                    let session_id = parser.session_id.clone();
+                    parser.push_intercept_event_with_routing(
+                        &session_id,
+                        input,
+                        Some(cwd),
+                        "path_prompt",
+                        None,
+                        false,
+                        sensitive,
+                    );
+                }
             }
             RawInputEvent::UserInterceptAtPrompt {
                 input,
@@ -541,7 +603,7 @@ fn clear_prompt_ghost_line<W: Write>(
     output: &mut W,
     fallback_prompt: &str,
     native_candidate_echoed_len: &mut usize,
-    prompt_presentation: &PromptPresentation,
+    prompt_presentation: &mut PromptPresentation,
 ) -> io::Result<()> {
     write!(output, "\r\x1b[2K")?;
     let replay = prompt_replay_bytes(parser.last_prompt_display());
@@ -551,5 +613,6 @@ fn clear_prompt_ghost_line<W: Write>(
         prompt_presentation.write_replayed_prompt(output, replay)?;
     }
     *native_candidate_echoed_len = 0;
+    prompt_presentation.set_native_candidate_echoed_extra_rows(0);
     output.flush()
 }

@@ -35,6 +35,7 @@ import logging
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import quote_from_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +118,11 @@ class SessionUsage:
         return self.input_tokens + self.cache_read_tokens
 
     @property
+    def billing_totals(self) -> dict[str, int]:
+        """The three required counters shared by both SQLite event formats."""
+        return {"input": self.input_tokens, "output": self.output_tokens, "cacheRead": self.cache_read_tokens}
+
+    @property
     def aggregate_agrees(self) -> bool | None:
         """Whether the per-turn sum matches the session aggregate event.
 
@@ -125,11 +131,7 @@ class SessionUsage:
         """
         if self.reported is None:
             return None
-        return (
-            self.reported.get("input") == self.input_tokens
-            and self.reported.get("output") == self.output_tokens
-            and self.reported.get("cacheRead") == self.cache_read_tokens
-        )
+        return all(self.reported.get(key) == value for key, value in self.billing_totals.items())
 
     def to_dict(self) -> dict[str, object]:
         """Return the JSON form used in run reports."""
@@ -159,8 +161,8 @@ class SessionUsage:
         }
 
 
-def _read_turns(connection: sqlite3.Connection) -> tuple[str, list[TurnUsage]]:
-    session_id = ""
+def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, list[TurnUsage]]:
+    session_id: object = None
     turns: list[TurnUsage] = []
     query = f"SELECT session_id, seq, event_json FROM {_TURN_TABLE} ORDER BY seq"  # noqa: S608
     for raw_session_id, seq, event_json in connection.execute(query):
@@ -172,8 +174,10 @@ def _read_turns(connection: sqlite3.Connection) -> tuple[str, list[TurnUsage]]:
         usage = message.get("usage") if isinstance(message, dict) else None
         if not isinstance(usage, dict):
             continue
-        if isinstance(raw_session_id, str) and raw_session_id:
+        if not turns:
             session_id = raw_session_id
+        elif session_id != raw_session_id:
+            raise SqliteUsageError(f"multiple billed sessions in OpenClaw agent store {store_path}")
         model = message.get("model")
         turns.append(
             TurnUsage(
@@ -185,10 +189,12 @@ def _read_turns(connection: sqlite3.Connection) -> tuple[str, list[TurnUsage]]:
                 cache_write_tokens=_as_int(usage.get("cacheWrite")),
             )
         )
-    return session_id, turns
+    return session_id if isinstance(session_id, str) else "", turns
 
 
-def _read_aggregate(connection: sqlite3.Connection) -> dict[str, int] | None:
+def _read_aggregate(connection: sqlite3.Connection, expected: dict[str, int]) -> dict[str, int] | None:
+    """Return a conflicting measurement if present, otherwise the first corroborating one."""
+    first = None
     query = f"SELECT event_json FROM {_AGGREGATE_TABLE} ORDER BY rowid"  # noqa: S608
     for (event_json,) in connection.execute(query):
         try:
@@ -203,13 +209,17 @@ def _read_aggregate(connection: sqlite3.Connection) -> dict[str, int] | None:
             continue
         # The aggregate event names the sum "total" while per-turn rows call it
         # "totalTokens"; keep the source spelling so a future rename is visible.
-        return {
+        reported = {
             "input": _billing_int(usage, "input"),
             "output": _billing_int(usage, "output"),
             "cacheRead": _billing_int(usage, "cacheRead"),
             "total": _as_int(usage.get("total")),
         }
-    return None
+        if any(reported[key] != value for key, value in expected.items()):
+            return reported
+        if first is None:
+            first = reported
+    return first
 
 
 def read_store_usage(store_path: Path) -> SessionUsage:
@@ -217,17 +227,18 @@ def read_store_usage(store_path: Path) -> SessionUsage:
 
     Raises:
         SqliteUsageError: The file is not readable as an OpenClaw agent store,
-            for instance because the transcript table is absent.
+            for instance because the transcript table is absent, or contains
+            billed turns from multiple sessions that cannot be attributed to one.
     """
-    uri = f"file:{store_path}?mode=ro"
+    uri = f"file:{quote_from_bytes(bytes(store_path))}?mode=ro"
     try:
         with sqlite3.connect(uri, uri=True) as connection:
-            session_id, turns = _read_turns(connection)
-            reported = _read_aggregate(connection)
+            session_id, turns = _read_turns(connection, store_path)
+            usage = SessionUsage(store_path=str(store_path), session_id=session_id, turns=turns)
+            usage.reported = _read_aggregate(connection, usage.billing_totals)
     except sqlite3.Error as exc:
         raise SqliteUsageError(f"cannot read OpenClaw agent store {store_path}: {exc}") from exc
 
-    usage = SessionUsage(store_path=str(store_path), session_id=session_id, turns=turns, reported=reported)
     if usage.aggregate_agrees is False:
         # Loud rather than fatal: the numbers are still reportable, but they can
         # no longer be presented as corroborated by two independent readings.
@@ -237,7 +248,7 @@ def read_store_usage(store_path: Path) -> SessionUsage:
             usage.input_tokens,
             usage.output_tokens,
             usage.cache_read_tokens,
-            reported,
+            usage.reported,
         )
     return usage
 
@@ -253,9 +264,8 @@ def read_profiles_usage(profiles_root: Path) -> dict[str, SessionUsage]:
     The profile directory name is the instance id, as written by the runner.
 
     Raises:
-        SqliteUsageError: ``profiles_root`` does not exist, or a profile that
-            exists holds no agent store. Both cases would otherwise produce an
-            empty report that reads like a run where no tokens were spent.
+        SqliteUsageError: The root is missing or contains no profiles, or a
+            profile does not contain exactly one agent store.
     """
     if not profiles_root.is_dir():
         raise SqliteUsageError(f"profiles root not found: {profiles_root}")
@@ -267,10 +277,11 @@ def read_profiles_usage(profiles_root: Path) -> dict[str, SessionUsage]:
             raise SqliteUsageError(f"no agent SQLite store under profile {profile_dir}")
         if len(stores) > 1:
             raise SqliteUsageError(
-                f"profile {profile_dir} holds {len(stores)} agent stores; per-instance "
-                "attribution needs exactly one"
+                f"profile {profile_dir} holds {len(stores)} agent stores; per-instance attribution needs exactly one"
             )
         usages[profile_dir.name] = read_store_usage(stores[0])
+    if not usages:
+        raise SqliteUsageError(f"no profiles under profiles root: {profiles_root}")
     return usages
 
 

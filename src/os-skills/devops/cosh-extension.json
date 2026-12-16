@@ -2,7 +2,10 @@
   "name": "anolisa-skills-devops",
   "version": "0.6.1",
   "skills": [
+    "docker-admin",
     "kernel-dev",
+    "mysql-admin",
+    "redis-admin",
     "sysom-agentsight",
     "sysom-diagnosis"
   ]

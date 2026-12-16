@@ -41,21 +41,7 @@ _QWENWORK_WORKSPACE_SHELLS = frozenset(
         "mcp__qw-builtin__mcp__workspace__bash",
     }
 )
-_SHELL_ENVELOPE_KEYS = frozenset(
-    {
-        "kind",
-        "stdout",
-        "stderr",
-        "exitCode",
-        "exit_code",
-        "interrupted",
-        "duration_ms",
-        "durationMs",
-        "isImage",
-        "error",
-        "isError",
-    }
-)
+_EXIT_CODE_KEYS = ("exit_code", "exitCode", "returncode", "return_code")
 _MULTIMODAL_BLOCK_TYPES = frozenset(
     {"image", "audio", "resource", "resource_link", "embedded_resource"}
 )
@@ -227,7 +213,7 @@ def recovery_available() -> bool:
 
 
 def post_tool_replacement_capability() -> str:
-    return "full_retrievable"
+    return "full_retrievable" if recovery_available() else "lossless_only"
 
 
 def prepare_input(data: dict) -> dict:
@@ -298,22 +284,42 @@ def _valid_exit_code(value: object) -> int | None:
     )
 
 
+def _is_unset_or_false(value: object) -> bool:
+    return value is None or value is False
+
+
 def _replaceable_shell_slot(envelope: dict, status: str) -> tuple[str, str] | None:
     """Return the replaceable shell text slot when replacement keeps execution facts."""
-    if status not in ("success", "error") or not envelope.keys() <= _SHELL_ENVELOPE_KEYS:
+    if status not in ("success", "error"):
         return None
     if envelope.get("kind") not in (None, "completed", "shell"):
         return None
-    if envelope.get("interrupted", False) is not False:
+    if not _is_unset_or_false(envelope.get("interrupted")):
         return None
-    if envelope.get("isImage", False) is not False:
+    if envelope.get("signal") is not None:
         return None
-    if envelope.get("error") is not None or envelope.get("isError", False) is not False:
+    if not _is_unset_or_false(envelope.get("isImage")):
         return None
-    for key in ("exitCode", "exit_code"):
-        raw_code = envelope.get(key)
-        if raw_code is not None and _valid_exit_code(raw_code) is None:
+    if envelope.get("error") is not None or not _is_unset_or_false(
+        envelope.get("isError")
+    ):
+        return None
+    if _contains_multimodal_blocks(envelope):
+        return None
+    for stream_key in ("stdout", "stderr"):
+        stream_val = envelope.get(stream_key)
+        if stream_val is not None and not isinstance(stream_val, str):
             return None
+    codes = set()
+    for key in _EXIT_CODE_KEYS:
+        raw_code = envelope.get(key)
+        if raw_code is not None:
+            if _valid_exit_code(raw_code) is None:
+                return None
+            codes.add(raw_code)
+    # The replacement text can represent only one exit code.
+    if len(codes) > 1:
+        return None
     stdout = envelope.get("stdout")
     if isinstance(stdout, str) and stdout.startswith("diff --git "):
         return ("stdout", stdout)
@@ -402,26 +408,33 @@ def response(data: dict) -> ToolResult:
     if isinstance(value, str) and is_skill_file(value):
         skip()
     envelope = value
+    is_shell = tool in SHELL_TOOLS
+    process = process_result(value) if is_shell else None
+    if not is_shell:
+        exit_code = None
+    elif isinstance(envelope, dict):
+        exit_code = extract_exit_code(envelope, data)
+    else:
+        exit_code = extract_exit_code(None, data)
+        if exit_code is None and process is not None:
+            exit_code = extract_exit_code(process, None)
     status = result_status(
         data.get("status", ""),
         data.get("is_error") is True
-        or (isinstance(raw, dict) and raw.get("isError") is True),
-        process_result(value) if tool in SHELL_TOOLS else None,
+        or (isinstance(raw, dict) and raw.get("isError") is True)
+        or (exit_code is not None and exit_code != 0),
+        process,
     )
     field = None
     can_replace = True
-    exit_code = None
-    if tool in SHELL_TOOLS:
+    if is_shell:
         if isinstance(envelope, dict):
             # QwenWork's updatedToolOutput replaces the native text slot directly
             # and JSON-stringifies returned objects; select the dominant shell
             # stream and compose any sibling stream / non-zero exit code below.
             field = _replaceable_shell_slot(envelope, status)
             can_replace = field is not None
-            exit_code = extract_exit_code(envelope, data)
-        elif isinstance(envelope, str):
-            exit_code = extract_exit_code(None, data)
-        else:
+        elif not isinstance(envelope, str):
             can_replace = False
     elif _contains_multimodal_blocks(value):
         can_replace = False

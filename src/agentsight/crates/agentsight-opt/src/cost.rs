@@ -436,9 +436,8 @@ struct CallBuilder {
     calls: Vec<LlmCall>,
     metas: Vec<TurnMeta>,
     origin: DateTime<Utc>,
-    /// Static region (system prompt + skill/tool definitions) in tokens.
-    /// Replayed every turn; drives Prefix-Caching candidate.
-    static_region: usize,
+    system_prompt: usize,
+    tool_definitions: usize,
     // history accumulated *before* the current step (the replayed context)
     hist_user: usize,
     hist_assistant: usize,
@@ -447,12 +446,13 @@ struct CallBuilder {
 }
 
 impl CallBuilder {
-    fn new(origin: DateTime<Utc>, static_region: usize) -> Self {
+    fn new(origin: DateTime<Utc>, tool_definitions: usize) -> Self {
         Self {
             calls: Vec::new(),
             metas: Vec::new(),
             origin,
-            static_region,
+            system_prompt: 0,
+            tool_definitions,
             hist_user: 0,
             hist_assistant: 0,
             hist_tool: 0,
@@ -472,9 +472,9 @@ impl CallBuilder {
         let step_id = self.calls.len();
 
         // Static region: system prompt + skill/tool definitions (injected by caller).
-        let system_prompt = self.static_region;
+        let system_prompt = self.system_prompt;
         let skill_definitions = 0;
-        let tool_definitions = 0;
+        let tool_definitions = self.tool_definitions;
         let static_region = system_prompt + skill_definitions + tool_definitions;
         let injected_context = 0;
 
@@ -532,12 +532,23 @@ impl CallBuilder {
     }
 }
 
+fn estimate_tool_definitions(traj: &AtifTrajectory) -> usize {
+    let defs = traj
+        .agent
+        .as_ref()
+        .and_then(|a| a.tool_definitions.as_deref());
+    match defs {
+        None | Some([]) => 0,
+        Some(defs) => serde_json::to_string(defs).map_or(0, |json| estimate_tokens(&json)),
+    }
+}
+
 /// Walk ATIF steps and compute the replay breakdown. Each non-copied agent
 /// step is one LLM call; its observation becomes replayed tool history for
 /// the following steps.
 fn compute_llm_calls(traj: &AtifTrajectory) -> Vec<LlmCall> {
     let origin = traj.origin_ts().unwrap_or_default();
-    let mut b = CallBuilder::new(origin, 0);
+    let mut b = CallBuilder::new(origin, estimate_tool_definitions(traj));
     let mut user_turn = 0usize;
     let mut system_chars = 0usize;
 
@@ -568,7 +579,7 @@ fn compute_llm_calls(traj: &AtifTrajectory) -> Vec<LlmCall> {
                     system_chars = 0;
                 }
                 system_chars += step.message.as_deref().unwrap_or("").chars().count();
-                b.static_region = estimate_tokens_from_chars(system_chars);
+                b.system_prompt = estimate_tokens_from_chars(system_chars);
             }
             "agent" => {
                 let mut turn_output = 0usize;
@@ -666,8 +677,8 @@ fn compute_llm_calls(traj: &AtifTrajectory) -> Vec<LlmCall> {
 /// Calibrate estimated context categories against real usage (真值定总量、估算定比例).
 ///
 /// 1. The minimum surplus of (real prompt − estimated context) across usage-carrying
-///    steps is constant per step → attributed to the unmeasured static region
-///    (system prompt / tool definitions).
+///    steps is constant per step → added to `system_prompt` as unmeasured static
+///    overhead (unrecorded system prompt, skill definitions, or injected context).
 /// 2. Each usage-carrying step's categories are then scaled so their sum equals
 ///    `real_prompt_tokens`; threshold-derived amounts are re-derived on calibrated
 ///    values. Steps without usage keep pure estimates.
@@ -713,12 +724,13 @@ fn calibrate_calls(calls: &mut [LlmCall]) {
                 *f = (*f as f64 * scale).round() as usize;
             }
             c.trimmable = (c.trimmable as f64 * scale).round() as usize;
-            // Absorb rounding drift into the largest dynamic category.
+            // Absorb rounding drift into the largest context category.
             let drift = rp as i64 - est_sum(c) as i64;
             let largest = [
                 &mut c.assistant_messages,
                 &mut c.tool_results,
                 &mut c.user_messages,
+                &mut c.tool_definitions,
                 &mut c.system_prompt,
             ]
             .into_iter()
@@ -953,7 +965,7 @@ fn is_backtrack_cmd(cmd: &str) -> bool {
 /// Tools whose target file identifies the artifact a turn produced.
 ///
 /// The single write-tool set for the crate: the turn ledger's rework targets
-/// (`write_target`) and the accuracy coverage evidence
+/// (`write_targets`) and the accuracy coverage evidence
 /// (`requirement_check::aggregate_files_touched`) must agree, or edits made with
 /// a name one of them misses vanish from that consumer.
 const WRITE_TOOLS: &[&str] = &[
@@ -980,15 +992,12 @@ pub(crate) fn is_write_tool(name: &str) -> bool {
     WRITE_TOOLS.contains(&name.to_lowercase().as_str())
 }
 
-/// The file a call writes to, if it is a write-like tool.
-fn write_target(call: &crate::atif::AtifToolCall) -> Option<String> {
-    if !is_write_tool(&call.function_name) {
-        return None;
+/// The files a call writes to, if it is a write-like tool.
+fn write_targets(call: &crate::atif::AtifToolCall) -> Vec<String> {
+    if !is_write_tool(&call.display_name()) {
+        return Vec::new();
     }
-    ["file_path", "path", "notebook_path", "filePath"]
-        .iter()
-        .find_map(|k| call.arguments.get(k).and_then(|v| v.as_str()))
-        .map(|p| p.to_string())
+    crate::trace::file_targets(call)
 }
 
 /// Collapse digit runs to `N` so that line numbers, ports, timestamps and
@@ -1123,7 +1132,7 @@ pub(crate) fn build_turn_ledger(
                     .results()
                     .iter()
                     .find(|r| observation_result_is_error(r));
-                let files: Vec<String> = step.calls().iter().filter_map(write_target).collect();
+                let files: Vec<String> = step.calls().iter().flat_map(write_targets).collect();
                 let backtrack = step.calls().iter().any(|c| {
                     crate::tool_command::from_arguments(&c.arguments)
                         .as_deref()
@@ -1348,13 +1357,15 @@ pub(crate) fn extract_waste_candidates_from(
                     // sent. turn_idx is -1 before the first agent step, hence
                     // the +1: a leading message is replayed by every turn.
                     let first_replay_turn = (turn_idx + 1) as usize;
-                    let replays = total_steps.saturating_sub(first_replay_turn);
-                    user_inputs.push((
-                        first_replay_turn,
-                        replays,
-                        toks,
-                        trunc(text, SNIPPET_CHARS),
-                    ));
+                    if first_replay_turn < total_steps {
+                        let replays = total_steps - first_replay_turn;
+                        user_inputs.push((
+                            first_replay_turn,
+                            replays,
+                            toks,
+                            trunc(text, SNIPPET_CHARS),
+                        ));
+                    }
                 }
             }
             _ => {}
@@ -2448,6 +2459,40 @@ mod tests {
         assert_eq!(up.potential_save_tokens, 10_800);
     }
 
+    #[test]
+    fn trailing_unreplayed_user_prompt_is_not_emitted_as_waste_candidate() {
+        let big = "x ".repeat(4000); // ~2k tokens, over USER_LARGE_MIN
+        let t = traj(&format!(
+            r#"[
+            {{"step_id":1,"source":"user","timestamp":"2026-07-02T06:30:00.000Z","message":"hi"}},
+            {{"step_id":2,"source":"agent","timestamp":"2026-07-02T06:30:01.000Z","message":"hello"}},
+            {{"step_id":3,"source":"user","timestamp":"2026-07-02T06:30:02.000Z","message":"{big}"}}
+        ]"#
+        ));
+        let set = extract_waste_candidates(&t).unwrap();
+        assert!(
+            set.candidates.iter().all(|c| c.id != "user_prompt"),
+            "trailing unreplayed user prompt must not emit a 0-token candidate: {:?}",
+            set.candidates
+        );
+
+        let mixed = traj(&format!(
+            r#"[
+            {{"step_id":1,"source":"user","timestamp":"2026-07-02T06:30:00.000Z","message":"{big}"}},
+            {{"step_id":2,"source":"agent","timestamp":"2026-07-02T06:30:01.000Z","message":"a1"}},
+            {{"step_id":3,"source":"user","timestamp":"2026-07-02T06:30:02.000Z","message":"{big}"}}
+        ]"#
+        ));
+        let mixed_set = extract_waste_candidates(&mixed).unwrap();
+        let up = mixed_set
+            .candidates
+            .iter()
+            .find(|c| c.id == "user_prompt")
+            .expect("earlier replayed user prompt should still emit candidate");
+        assert_eq!(up.steps, vec![0]);
+        assert!(up.facts.starts_with("1 段超长用户输入"), "{}", up.facts);
+    }
+
     /// `git checkout -b/-B` creates a branch: nothing is discarded, so it is
     /// forward progress, not a reversal. Flagging it BACKTRACK feeds a false
     /// 回退 count into the detour prompt and pads the prevention ceiling
@@ -2726,5 +2771,31 @@ mod tests {
         assert_eq!(cost.total_real_input_tok, 8_100);
         let m3 = compute_ratio_metrics(&cost).m3_cache_hit_rate.expect("m3");
         assert!(m3 <= 1.0, "m3_cache_hit_rate must stay in [0, 1], got {m3}");
+    }
+
+    #[test]
+    fn turn_ledger_records_multi_file_apply_patch_targets() {
+        let t = traj(
+            r#"[
+            {"step_id":1,"source":"user","timestamp":"2026-07-02T06:30:00.000Z","message":"patch"},
+            {"step_id":2,"source":"agent","timestamp":"2026-07-02T06:30:02.000Z",
+             "metrics":{"prompt_tokens":100,"completion_tokens":50},
+             "tool_calls":[
+               {"tool_call_id":"c1","function_name":"apply_patch","arguments":{"raw":"*** Begin Patch\n*** Update File: src/a.rs\n*** Move to: src/b.rs\n@@\n*** Add File: src/c.rs\n+fn c() {}\n*** Delete File: src/d.rs\n*** End Patch"}}
+             ],
+             "observation":{"results":[{"source_call_id":"c1","content":"ok"}]}}
+        ]"#,
+        );
+        let cost = compute_cost(&t).expect("compute_cost");
+        let ledger = build_turn_ledger(&cost, &t);
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(
+            ledger[0].files,
+            vec![
+                "src/b.rs".to_string(),
+                "src/c.rs".to_string(),
+                "src/d.rs".to_string(),
+            ]
+        );
     }
 }

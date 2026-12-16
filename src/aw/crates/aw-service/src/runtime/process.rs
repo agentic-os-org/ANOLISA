@@ -2,6 +2,7 @@
 
 use crate::{rejected, Result};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{fs, os::unix::fs::MetadataExt, sync::Arc};
 
 mod files;
@@ -81,6 +82,14 @@ impl Process {
         Ok(())
     }
 
+    pub(super) fn presenter(&self, peer: &Self) -> Result<()> {
+        if self.pid != peer.pid || self.start != peer.start || self.namespace != peer.namespace {
+            return Err(rejected("registration_peer_mismatch"));
+        }
+        self.check()?;
+        peer.check()
+    }
+
     /// Authenticate a direct caller or its immediately spawned CLI transport.
     pub(super) fn caller(&self, peer: &Self) -> Result<()> {
         self.check()?;
@@ -118,6 +127,12 @@ impl Process {
         Ok(())
     }
 
+    /// Require a live peer with the same pinned process identity.
+    pub(super) fn same_process(&self, peer: &Self) -> Result<()> {
+        peer.check()?;
+        self.matches(peer.pid)
+    }
+
     /// Require the exact worker identity recorded at task admission.
     pub(super) fn matches(&self, pid: u32) -> Result<()> {
         self.check()?;
@@ -149,9 +164,30 @@ impl Process {
         Err(rejected("bridge_process_mismatch"))
     }
 
+    /// Preserve the accepted peer's generation throughout the ancestry walk.
+    pub(super) fn corroborate_peer(&self, peer: &Self) -> Result<()> {
+        self.corroborate_peer_with(peer, || {})
+    }
+
+    fn corroborate_peer_with(&self, peer: &Self, after_walk: impl FnOnce()) -> Result<()> {
+        peer.check()?;
+        self.corroborate(peer.pid)?;
+        after_walk();
+        peer.check()
+    }
+
     /// Metadata suitable for audit; contains no process environment or arguments.
     pub fn metadata(&self) -> Value {
         json!({"pid":self.pid,"start_ticks":self.start,"uid":self.uid,"pid_namespace":self.namespace,"alive":self.check().is_ok()})
+    }
+
+    pub(super) fn generation(&self) -> String {
+        let key = json!([self.namespace, self.pid, self.start]);
+        format!("{:x}", Sha256::digest(key.to_string().as_bytes()))
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.pid
     }
 }
 

@@ -134,7 +134,7 @@ fn host_prepare_rejects_check_skill_when_daemon_transport_omits_cli() {
                 "agents": {"qoder-sdk": {"adapter": "qoder-sdk", "argv": ["/bin/true"]}},
                 "providers": {
                     "security": {
-                        "protocol": "aw-provider/v1alpha1",
+                        "protocol": "aw-provider/v1alpha2",
                         "transport": {"type": "stdio", "location": "agent", "argv": argv},
                         "timeout_ms": 1000,
                         "max_output_bytes": 4096,

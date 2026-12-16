@@ -51,6 +51,8 @@ struct SkillReport {
 #[derive(Serialize)]
 struct CopyReport {
     source: String,
+    #[serde(flatten)]
+    origin: Option<mount_file::PackageOrigin>,
     path: String,
     parse_status: &'static str,
     parse_message: Option<String>,
@@ -132,7 +134,7 @@ impl Diagnosis {
                 return;
             }
         };
-        let store = match mount_file::load_sources_observed(
+        let mut store = match mount_file::load_sources_observed(
             &mount.sources,
             &ParseConfig::default(),
             self,
@@ -143,11 +145,17 @@ impl Diagnosis {
                 return;
             }
         };
+        if let Err(error) = mount_file::load_packages(&mount.packages, &mut store, self) {
+            self.fail("package_loading", error);
+            return;
+        }
         self.scan_complete = true;
-        // Validation rejects empty source lists; the first normalized source
-        // alone owns views, just as it does for a configuration mount.
-        let source = &mount.sources[0];
-        match load_views(source) {
+        // Only a legacy source can supply the views configuration.
+        match mount
+            .sources
+            .first()
+            .map_or(Ok(None), |root| load_views(root))
+        {
             Ok(Some(views)) => {
                 self.report.views.status = "loaded";
                 self.apply_views(&views, &store);
@@ -252,13 +260,22 @@ impl Observer for Diagnosis {
             .push(path.to_string_lossy().into_owned());
     }
 
-    fn selected(&mut self, source: &Path, name: &str, entry: &SkillEntry) {
+    fn selected(
+        &mut self,
+        source: &Path,
+        entry: &SkillEntry,
+        origin: Option<mount_file::PackageOrigin>,
+    ) {
+        let name = &entry.metadata.name;
         self.discover(name);
         self.skills.insert(
             name.to_owned(),
             SkillReport {
                 name: name.to_owned(),
-                selected: CopyReport::from_entry(source, entry),
+                selected: CopyReport {
+                    origin,
+                    ..CopyReport::from_entry(source, entry)
+                },
                 shadowed: Vec::new(),
                 effective_default: Membership::Unknown("unknown"),
                 default_reason: "unknown",
@@ -283,6 +300,7 @@ impl Observer for Diagnosis {
         if let Some(skill) = self.skills.get_mut(name) {
             skill.shadowed.push(CopyReport {
                 source: source.to_string_lossy().into_owned(),
+                origin: None,
                 path: error.path.to_string_lossy().into_owned(),
                 parse_status: "unloadable",
                 parse_message: Some(error.error.clone()),
@@ -307,6 +325,7 @@ impl CopyReport {
         };
         Self {
             source: source.to_string_lossy().into_owned(),
+            origin: None,
             path: entry.source_path.to_string_lossy().into_owned(),
             parse_status,
             parse_message,
@@ -346,6 +365,16 @@ fn render_copy(output: &mut impl Write, label: &str, copy: &CopyReport) -> io::R
         "    source: {}",
         escape_for_diagnostics(&copy.source)
     )?;
+    if let Some(origin) = &copy.origin {
+        writeln!(
+            output,
+            "    package_id: {}",
+            escape_for_diagnostics(&origin.package_id)
+        )?;
+        if let Some(version) = &origin.version {
+            writeln!(output, "    version: {}", escape_for_diagnostics(version))?;
+        }
+    }
     writeln!(output, "    parse_status: {}", copy.parse_status)?;
     if let Some(message) = &copy.parse_message {
         writeln!(

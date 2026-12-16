@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -18,6 +17,11 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import package
 from common import Cancellation, Cancelled, digest
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+
+
+SKILL_FILES = ("SKILL.md", "scripts/auto-snapshot-aw.py", "scripts/auto-snapshot-route.sh")
 
 
 class Fixture(unittest.TestCase):
@@ -49,21 +53,26 @@ class Fixture(unittest.TestCase):
             self.binary("src/aw", "aw")
             self.file(
                 "src/aw/packaging/install.mk",
-                (Path(__file__).resolve().parents[4] / "src/aw/packaging/install.mk").read_bytes(),
+                (REPO_ROOT / "src/aw/packaging/install.mk").read_bytes(),
             )
         for name in ("LICENSE", "NOTICE"):
             self.file(name)
         for language in ("en", "zh"):
-            self.file(
-                f"docs/user-guide/{language}/aw/installation.md",
-                b"[guide](configuration.md) [build](../../../../contribute/en/aw/building.md)",
-            )
-        for role in ("sec-core", "tokenless"):
+            page = f"docs/user-guide/{language}/aw/installation.md"
+            self.file(page, (REPO_ROOT / page).read_bytes())
+        for role in ("sec-core", "tokenless", "ws-ckpt"):
             if role in selected:
                 source = "providers/" + ("agent-sec-core" if role == "sec-core" else role)
                 self.binary(source, f"aw-provider-{role}")
+                manifest = (REPO_ROOT / source / "capabilities.json").read_bytes()
+                self.file(f"{source}/capabilities.json", manifest)
                 self.file(f"{source}/examples/aw.yaml")
                 self.file(f"{source}/schemas/provider.json", b"{}")
+        if "ws-ckpt" in selected:
+            for filename in ("README.md", "README_zh.md"):
+                self.file(f"providers/ws-ckpt/{filename}", b"ws-ckpt Provider guide")
+            for filename in SKILL_FILES:
+                self.file(f"src/ws-ckpt/src/skills/ws-ckpt/{filename}", filename.encode())
 
     def assemble(self, selection: str) -> list[Path]:
         return package.assemble(
@@ -75,6 +84,28 @@ class Fixture(unittest.TestCase):
             "x86_64",
             self.cancel,
         )
+
+    def check_readmes(
+        self, archive: tarfile.TarFile, files: dict[str, tarfile.TarInfo]
+    ) -> None:
+        for name, translation, locale, anchor in (
+            ("README.md", "README_zh.md", "", "2-create-configuration"),
+            ("README_zh.md", "README.md", "/zh", "2-生成配置"),
+        ):
+            with self.subTest(readme=name):
+                readme = archive.extractfile(files[name]).read().decode()
+                local = re.findall(r"\]\((?!https?://|#)([^)\s]+)\)", readme)
+                self.assertEqual(local, [translation])
+                for route in (
+                    f"user-guide/aw/#{anchor}",
+                    "user-guide/aw/configuration/",
+                    "user-guide/aw/cli-reference/",
+                    "contribute/aw/building/",
+                    "developer-guide/aw/reference/packages/",
+                ):
+                    self.assertIn(
+                        f"](https://agentic-os.sh{locale}/docs/{route})", readme
+                    )
 
     def check_provider(
         self,
@@ -89,7 +120,9 @@ class Fixture(unittest.TestCase):
         self.assertEqual(description["source_commit"], self.commit)
         self.assertEqual(description["version"], self.version)
         self.assertEqual(description["dependencies"], [])
-        self.assertEqual(description["provider"], {"protocol": "aw-provider/v1alpha1"})
+        self.assertEqual(description["provider"], {"protocol": "aw-provider/v1alpha2"})
+        role = identity.removeprefix("aw-provider-")
+        self.assertIn(f"share/aw/providers/{role}/capabilities.json", description["files"])
         executables = []
         for name, metadata in description["files"].items():
             member = files[prefix + "payload/" + name]
@@ -104,7 +137,7 @@ class Fixture(unittest.TestCase):
 
 class ArchiveTests(Fixture):
     def test_explicit_selection_emits_only_independent_packages(self) -> None:
-        for selection in (*package.COMPONENTS, "core sec-core tokenless"):
+        for selection in (*package.COMPONENTS, "core sec-core tokenless ws-ckpt"):
             with self.subTest(selection=selection):
                 self.output = self.repo / selection.replace(" ", "-") / "output"
                 self.prepare(selection)
@@ -118,6 +151,8 @@ class ArchiveTests(Fixture):
                     with tarfile.open(path) as archive:
                         root = path.name.removesuffix(".tar.gz")
                         files = {m.name.removeprefix(root + "/"): m for m in archive if m.isfile()}
+                        if identity != package.COMPONENTS["ws-ckpt"]:
+                            self.check_readmes(archive, files)
                         self.assertNotIn("aw", files)
                         self.assertFalse(any(name.endswith("manifest.json") for name in files))
                         forbidden = {
@@ -126,7 +161,10 @@ class ArchiveTests(Fixture):
                             "agent-sec-cli",
                             "agent-sec-daemon",
                             "agent-sec-daemon-health",
+                            "ws-ckpt",
                         }
+                        if identity != package.COMPONENTS["ws-ckpt"]:
+                            forbidden.add("SKILL.md")
                         self.assertFalse(forbidden & {Path(name).name for name in files})
                         templates = {name for name in files if name.startswith("templates/")}
                         if identity == "aw-core":
@@ -144,17 +182,47 @@ class ArchiveTests(Fixture):
                             self.assertNotIn("bin/aw", files)
                             self.check_provider(archive, files, "", identity)
                             role = identity.removeprefix("aw-provider-")
-                            self.assertEqual(
-                                templates,
-                                {
-                                    f"templates/{role}.json",
+                            expected_templates = {f"templates/{role}.json"}
+                            if role in ("sec-core", "tokenless"):
+                                expected_templates.update({
                                     "templates/sec-core-tokenless.json",
                                     "templates/tokenless-openclaw.json",
                                     "templates/sec-core-tokenless-openclaw.json",
-                                },
-                            )
+                                })
+                            if role == "ws-ckpt":
+                                self.assertIn("payload/share/aw/providers/ws-ckpt/examples/aw.yaml", files)
+                                template = json.load(archive.extractfile(files["templates/ws-ckpt.json"]))
+                                manifest_path = "payload/share/aw/providers/ws-ckpt/capabilities.json"
+                                manifest = json.load(archive.extractfile(files[manifest_path]))
+                                selection = template["capabilities"]["ws-ckpt"]
+                                self.assertEqual(selection["provider"], "ws-ckpt")
+                                self.assertEqual(selection["select"], {"auto_snapshot": "best_effort"})
+                                capability = manifest["capabilities"]["auto_snapshot"]
+                                self.assertEqual(capability["modes"], ["best_effort"])
+                                self.assertEqual(capability["tool_class"], "all")
+                                self.assertEqual(capability["bindings"], [{
+                                    "id": "checkpoint", "event": "input.submit",
+                                    "operation": "checkpoint", "effects": ["observe"],
+                                }])
+                                skill = template["providers"]["ws-ckpt"]["config"]["skills"]["qoder"]
+                                self.assertEqual(skill["destination"], ".qoder/skills/ws-ckpt")
+                                source = skill["source"].replace("${PROVIDERS_DIR}", "libexec/aw/providers")
+                                description = json.load(archive.extractfile(files["package.json"]))
+                                self.assertEqual(
+                                    {name for name in description["files"] if "/skills/" in name},
+                                    {f"{source}/{filename}" for filename in SKILL_FILES},
+                                )
+                                for filename in SKILL_FILES:
+                                    member = files[f"payload/{source}/{filename}"]
+                                    self.assertEqual(archive.extractfile(member).read(), filename.encode())
+                                for filename in ("README.md", "README_zh.md"):
+                                    self.assertEqual(
+                                        archive.extractfile(files[filename]).read(), b"ws-ckpt Provider guide"
+                                    )
+                            self.assertEqual(templates, expected_templates)
                 self.assertFalse((self.repo / "src/tokenless").exists())
                 self.assertFalse((self.repo / "src/agent-sec-core").exists())
+                self.assertFalse((self.repo / "src/ws-ckpt/src/Cargo.toml").exists())
 
     def test_empty_duplicate_or_unknown_selection_is_rejected_before_publication(self) -> None:
         for selection in ("", "all", "core core", "unknown"):
@@ -207,6 +275,7 @@ class ArchiveTests(Fixture):
         expected = {
             "sec-core": {"PROVIDERS_DIR", "SEC_CORE_CLI", "SOCKET"},
             "tokenless": {"PROVIDERS_DIR", "TOKENLESS_CLI", "STATE"},
+            "ws-ckpt": {"PROVIDERS_DIR", "WS_CKPT_CLI"},
             "tokenless-openclaw": {"PROVIDERS_DIR", "TOKENLESS_CLI", "STATE"},
             "sec-core-tokenless": {
                 "PROVIDERS_DIR",

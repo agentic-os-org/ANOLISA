@@ -41,6 +41,20 @@ fn os_request() -> OsAuthorizationRequest {
 }
 
 #[test]
+fn shell_lifetime_is_bound_to_the_request_and_optional_for_existing_clients() {
+    let mut request = os_request();
+    let legacy = serde_json::to_value(&request).unwrap();
+    assert!(legacy["context"].get("shell_handoff").is_none());
+    let direct_digest = request.digest().unwrap();
+    request.context.shell_handoff = true;
+    assert_ne!(request.digest().unwrap(), direct_digest);
+    assert_eq!(
+        serde_json::to_value(&request).unwrap()["context"]["shell_handoff"],
+        true
+    );
+}
+
+#[test]
 fn cwd_entry_must_match_the_launch_at_both_protocol_boundaries() {
     use asc_daemon_protocol::authorization::ExecutionSpec;
 

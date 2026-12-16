@@ -6,7 +6,7 @@ import { Type } from 'typebox';
 import { evidence } from './submission.mjs';
 export { runWorker } from './submission.mjs';
 
-export async function createSession({ sdk, cwd, extensionEvent = null, directTransform = null, skillPaths = [] }) {
+export async function createSession({ sdk, cwd, extensionEvent = null, directTransform = null, skillPaths = [], toolName = 'test' }) {
   const agentDir = mkdtempSync(join(cwd, 'agent-'));
   const settingsManager = sdk.SettingsManager.inMemory({ defaultThinkingLevel: 'off',
     compaction: { enabled: false }, retry: { enabled: false } });
@@ -30,8 +30,8 @@ export async function createSession({ sdk, cwd, extensionEvent = null, directTra
     baseUrl: process.env.PI_MODEL_URL, reasoning: false, input: ['text'],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 };
   const result = await sdk.createAgentSession({ cwd, agentDir, settingsManager, resourceLoader,
-    modelRuntime, model, tools: ['test'],
-    customTools: [{ name: 'test', label: 'test', description: 'controlled tool',
+    modelRuntime, model, tools: [toolName],
+    customTools: [{ name: toolName, label: toolName, description: 'controlled tool',
       parameters: Type.Object({ command: Type.String() }),
       async execute() { return { content: [{ type: 'text', text: 'native tool output' }] }; } }],
     sessionManager: sdk.SessionManager.inMemory(cwd) });

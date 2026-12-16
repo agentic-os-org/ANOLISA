@@ -15,6 +15,9 @@ Skills 是可复用的操作指令，用于处理重复任务。添加 Skill 后
 
 名称冲突时使用 `detail` 查看最终采用的来源。被禁用的 Skill 不会提供给 Agent。
 
+脚本可以通过[公开 Headless 命令](headless-mode.md#使用-skills)的 `--skill NAME`
+显式选择 Skill，每个 Skill 传一次参数。
+
 ## Skill 的搜索位置
 
 同名 Skill 按下面的顺序查找，先找到的版本生效：

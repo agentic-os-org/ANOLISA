@@ -37,7 +37,14 @@ pub(crate) fn record_auth_required(
                 request_id: request_id.clone(),
                 phase: AuthPhase::SelectingProvider,
                 providers: auth_providers_for_display(providers),
-                selected_provider: 0,
+                selected_provider: if providers
+                    .first()
+                    .is_some_and(|provider| provider.id == "aliyun_oauth_browser")
+                {
+                    super::first_use::default_selection(state)
+                } else {
+                    0
+                },
                 current_field: 0,
                 collected_values: HashMap::new(),
                 field_input: String::new(),

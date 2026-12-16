@@ -123,7 +123,12 @@ fn classify(rows: &[CacheCallRow], options: &CacheDiagnosisOptions) -> Vec<Class
                 },
                 Some(prev) => follow_up(prev, row, ttl_ns, options),
             };
-            previous = Some(row);
+            // A failed call (HTTP >= 400 or interrupted) does not reliably
+            // warm or extend the provider's prompt cache, so keep the last
+            // successful call as the baseline for the following turn.
+            if !row.failed {
+                previous = Some(row);
+            }
         }
         mark_plateaus(rows, calls, &mut result);
     }
@@ -198,17 +203,23 @@ fn follow_up(
 }
 
 /// Narrows unexplained misses inside runs of three or more identical non-zero
-/// reads: the cache serves one fixed prefix while the history grows past it.
+/// reads on the same provider/model: the cache serves one fixed prefix while
+/// the history grows past it.
 fn mark_plateaus(rows: &[CacheCallRow], calls: &[usize], result: &mut [Classified]) {
-    let reads: Vec<(usize, i64)> = calls
+    let reads: Vec<(usize, i64, Option<String>, Option<String>)> = calls
         .iter()
-        .filter_map(|&index| Some((index, rows[index].cache_read_tokens.filter(|r| *r > 0)?)))
+        .filter(|&&index| !rows[index].failed)
+        .filter_map(|&index| {
+            let row = &rows[index];
+            let read = row.cache_read_tokens.filter(|r| *r > 0)?;
+            Some((index, read, lower(&row.provider), lower(&row.model)))
+        })
         .collect();
     for run in reads
-        .chunk_by(|a, b| a.1 == b.1)
+        .chunk_by(|a, b| a.1 == b.1 && a.2 == b.2 && a.3 == b.3)
         .filter(|run| run.len() >= 3)
     {
-        for &(index, _) in run {
+        for &(index, _, _, _) in run {
             if result[index].reason == Some(CacheReason::PrefixNotReused) {
                 result[index].reason = Some(CacheReason::FixedPrefixPlateau);
             }

@@ -753,8 +753,9 @@ def wait_for_streaming_report(
                     load_captured_incremental(
                         db_path,
                         prefix,
-                        # Run IDs are authoritative across capture clock domains.
-                        None,
+                        # Run IDs are authoritative across capture clock domains;
+                        # fall back to since_ns when no prefix isolates historical rows.
+                        None if prefix else since_ns,
                         genai_after_id,
                         token_after_rowid,
                         pending_genai_ids,
@@ -811,7 +812,7 @@ def main() -> int:
     parser.add_argument(
         "--since-ns",
         type=int,
-        help="ignore database records with an earlier Unix timestamp",
+        help="ignore older timestamped database records unless streaming with a prefix",
     )
     parser.add_argument("--expected-total-tokens", type=int)
     parser.add_argument("--metrics-file", type=Path)
@@ -845,6 +846,8 @@ def main() -> int:
         raise SystemExit("poll-interval must be finite and positive")
     if args.since_ns is not None and args.since_ns < 0:
         raise SystemExit("since-ns must be non-negative")
+    if args.since_ns is not None and args.since_ns >= 2**63:
+        raise SystemExit("since-ns must fit in a signed 64-bit SQLite integer")
     if args.completion_marker:
         report = wait_for_streaming_report(
             args.db,

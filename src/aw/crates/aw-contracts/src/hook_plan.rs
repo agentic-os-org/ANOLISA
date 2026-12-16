@@ -20,52 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Identifies the step that needs post-permission adoption, if one is configured.
-///
-/// A first logical rewrite may also observe. A step that can deny and replace,
-/// or a rewrite following other checks, requires a terminal handoff.
-///
-/// # Errors
-/// Rejects multiple rewrites, invalid positions and fail-open enforcing steps.
-pub fn input_handoff<'a, E>(
-    steps: impl Iterator<Item = (&'a str, E, bool)>,
-) -> Result<Option<&'a str>, &'static str>
-where
-    E: Iterator<Item = &'a str> + Clone,
-{
-    let mut seen_rewrite = false;
-    let mut handoff = None;
-    let mut closed = true;
-    for (index, (id, mut effects, block)) in steps.enumerate() {
-        closed &= block;
-        if handoff.is_some() {
-            return Err(INPUT_REPLACEMENT_ORDER);
-        }
-        if effects.clone().any(|effect| effect == "replace_input") {
-            if seen_rewrite
-                || !effects
-                    .clone()
-                    .all(|effect| matches!(effect, "observe" | "block" | "replace_input"))
-            {
-                return Err(INPUT_REPLACEMENT_ORDER);
-            }
-            seen_rewrite = true;
-            if index > 0 || effects.any(|effect| effect == "block") {
-                handoff = Some(id);
-            }
-        }
-    }
-    if seen_rewrite && !closed {
-        return Err(INPUT_REPLACEMENT_ORDER);
-    }
-    Ok(handoff)
-}
-
-const INPUT_REPLACEMENT_ORDER: &str =
-    "input replacement requires one initial logical rewrite or terminal handoff and fail-closed before steps";
-
-/// Admission diagnostic when an entrypoint cannot adopt arguments after native checks.
-pub const HANDOFF_UNSUPPORTED: &str = "entrypoint lacks post-permission input handoff";
+mod handoff;
+pub use handoff::{input_handoff, HANDOFF_UNSUPPORTED};
 
 /// Version of the resolved Hook plan contract understood by this build.
 pub const VERSION: &str = "aw-resolved-hook-plan/v1alpha1";
@@ -347,6 +303,9 @@ impl ResolvedHookPoint {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SatisfiedHookCoverage {
+    /// Optional steps omitted because the dispatch owner lacks their capabilities.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_optional_steps: Vec<String>,
     /// Canonical semantic Hook event name.
     pub event: String,
     /// Whether this Hook point was marked `required: true`.
@@ -486,6 +445,10 @@ impl Coverage {
     /// Returns whether every applicable enabled Hook requirement was satisfied without gaps.
     pub fn is_complete(&self) -> bool {
         self.gaps.is_empty()
+            && self
+                .satisfied
+                .iter()
+                .all(|hook| hook.unavailable_optional_steps.is_empty())
     }
 }
 
@@ -610,6 +573,14 @@ impl ResolvedHookPlan {
                         .as_ref()
                         .map(|owner| owner.source_id.as_str()),
                 "coverage control owner does not match resolved Hook point",
+            )?;
+            let mut names: BTreeSet<_> = point.steps.iter().map(|step| &step.step_id).collect();
+            require(
+                satisfied
+                    .unavailable_optional_steps
+                    .iter()
+                    .all(|step| names.insert(step)),
+                "an omitted optional step must be unique and unassigned",
             )?;
             let expected_observers: Vec<String> = point
                 .observation_sources

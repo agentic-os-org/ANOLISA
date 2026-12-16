@@ -33,6 +33,23 @@ fn events(fixture: &Fixture) -> Vec<Value> {
 }
 
 #[test]
+fn first_reply_observes_session_before_any_tool() {
+    let fixture = Fixture::new();
+    let mut document = resident(&fixture, "report");
+    document["spec"]["events"]["session.start"] = json!({"enabled":true, "required":true,
+        "steps":[{"id":"start","provider":"policy","operation":"record",
+                  "effects":["observe"],"on_error":"report"}]});
+    let service = Service::start(&fixture, &document);
+    fixture.successful(launch(&fixture));
+    let events = events(&fixture);
+    assert_eq!(events[0]["name"], "session.start");
+    assert_eq!(events[0]["session_id"], "resident-session");
+    assert_eq!(events[0]["native"]["seam"], "on_reply");
+    assert_eq!(events[1]["name"], "tool.before");
+    service.released(&fixture);
+}
+
+#[test]
 fn withhold_failure_blocks_result_and_next_dispatch_through_launcher() {
     check_withhold_failure(false);
 }

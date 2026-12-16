@@ -12,7 +12,8 @@ from threading import RLock
 from typing import Any, Callable
 
 from . import aw_result, aw_skill
-from .aw_gateway_lifecycle import admission_terminal, register_retirement
+from .aw_gateway_lifecycle import (GatewayLifecycle, LIFECYCLE_EVENTS, admission_terminal,
+                                   install_hook_identity, managed_tool_plans, observe_command, register_retirement)
 
 
 _bindings: dict[str, "Binding"] = {}
@@ -31,6 +32,11 @@ _deferred = {}
 _expected_input: ContextVar[str | None] = ContextVar("aw_hermes_expected_input", default=None)
 _bridge_call: ContextVar[tuple[str, str, str] | None] = ContextVar(
     "aw_hermes_bridge_call", default=None)
+
+
+def _unavailable(error):
+    print(f"AW Hermes tool check failed: {type(error).__name__}", file=sys.stderr)
+    return "AW Hermes tool check is unavailable"
 
 
 class _CheckedInputChanged(ValueError):
@@ -108,22 +114,24 @@ def _release(binding: "Binding") -> None:
 
 class Binding:
     def __init__(self, path: str, launch: dict[str, Any], ctx: Any, load: Any,
-                 *, workspace: Path | None = None, scope: str | None = None):
+                 *, workspace: Path | None = None, scope: str | None = None, lifecycle_hooks=(), before_plan=None, result_plan=None):
         from agent.shell_hooks import ShellHookSpec
 
         self.path, self.launch, self.ctx, self.load = path, launch, ctx, load
         self.final_result = launch.get("final_result", False)
+        self.before_plan, self.result_plan = before_plan, result_plan
         self.scope = scope or launch["binding"]
         self.identity = ""
         self.request_id = ""
         self.cwd = str(workspace) if workspace is not None else launch["cwd"]
         self.admission_id = ""
         self.before, self.after, self.replacement = [], [], None
+        self.observers = {}
         seen = set()
-        for hook in launch["hooks"]:
+        for hook in (*launch["hooks"], *lifecycle_hooks):
             event, step, action, timeout = (
                 hook.get("event"), hook.get("step"), hook.get("on_error"), hook.get("timeout"))
-            if (event not in ("tool.before", "tool.after") or not isinstance(step, str)
+            if (event not in (*LIFECYCLE_EVENTS, "compact.before", "tool.before", "tool.after") or not isinstance(step, str)
                     or not step or (action not in ("block", "report") and not (event == "tool.after" and action == "withhold_result" and launch.get("final_result")))
                     or isinstance(timeout, bool) or not isinstance(timeout, int)
                     or not 1 <= timeout <= 300 or (event, step) in seen):
@@ -131,25 +139,38 @@ class Binding:
             seen.add((event, step))
             if launch.get("final_result") and event == "tool.after":
                 continue
-            command = shlex.join([
+            args = [
                 launch["binary"], "hook", "--binding", scope or launch["binding"],
                 "--adapter", "hermes", "--event", event, "--step", step,
                 "--on-error", action,
-            ])
+            ]
+            if event in LIFECYCLE_EVENTS or event == "compact.before":
+                if action != "report" or hook.get("replace_result"):
+                    raise ValueError("Hermes lifecycle callbacks require observation")
+                self.observers.setdefault(event, []).append((args, timeout))
+                continue
             spec = ShellHookSpec(
                 event="pre_tool_call" if event == "tool.before" else "post_tool_call",
-                command=command, timeout=timeout, fail_closed=action == "block")
+                command=shlex.join(args), timeout=timeout, fail_closed=action == "block")
             if hook.get("replace_result"):
                 if event != "tool.after" or self.replacement is not None:
                     raise ValueError("Hermes allows one tool result replacement step")
                 self.replacement = (hook, spec)
             elif event == "tool.before":
+                if before_plan and before_plan.get("skill_check"):
+                    hook = {**hook, "skill_check": True, "on_error": before_plan["skill_check"]}
                 self.before.append((hook, spec))
             else:
                 self.after.append((hook, spec))
 
+    def observe(self, event, native):
+        if self.load(self.path) != self.launch:
+            raise ValueError("AW Hermes Gateway launch changed after binding")
+        for command, timeout in self.observers.get(event, ()):
+            observe_command(command, native, timeout)
+
     def evaluate(self, payload):
-        return aw_result.evaluate(self.launch, self.scope, payload)
+        return aw_result.evaluate(self.launch, self.scope, payload, self.result_plan, check=self.check)
 
     def check(self) -> None:
         current = self.load(self.path)
@@ -175,6 +196,7 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
     from hermes_constants import get_hermes_home
 
     _alive = True
+    lifecycle = GatewayLifecycle()
 
     def prime(params: dict, *, session_id: str | None = None) -> dict:
         if (not isinstance(params, dict)
@@ -200,16 +222,12 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
         with discovery if discovery is not None else nullcontext(), _lock:
             if not _alive:
                 raise ValueError("AW Hermes Gateway plugin was unloaded")
-            # Policy step count alone cannot prove these Gateway callbacks are live.
-            registered = getattr(manager, "_hooks", None)
-            if not isinstance(registered, dict) or any(
-                    not manager.has_hook(name)
-                    or not any(active is callback for active in registered.get(name, ()))
-                    for name, callback in bridge_hooks):
+            if not lifecycle.callbacks_active(manager, bridge_hooks):
                 raise ValueError("AW Hermes Gateway callbacks are not active in the native registry")
             known = _known.get(session_id)
             if known is not None and (known[0] != path or known[1] != launch):
                 raise ValueError("Hermes session already belongs to another AW launch")
+            lifecycle.install_compaction(binding)
             _guard_manager(ctx)
             _known[session_id] = path, launch, ctx, load
         return {"adapter": "hermes", "token": launch["token"],
@@ -226,6 +244,7 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
                 if new in _deferred and _deferred[new] is not deferred:
                     raise ValueError("Hermes compressed session belongs to another AW turn")
                 _deferred[new] = deferred
+            lifecycle.compact(old, new)
             binding = _bindings.get(old)
             if binding is None:
                 return
@@ -235,10 +254,10 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
 
     def pre(**values: Any) -> dict | None:
         try:
-            binding = _bound(values)
-            if binding is None or not binding.before:
+            binding = aw_result.before_binding(_bound, values)
+            if binding is None:
                 return None
-            binding.check()
+            name = values.get("tool_name")
             key = _identity(values, binding)
             effective = dict(values.get("args") or {})
             if not _json_native(values.get("args")):
@@ -247,22 +266,19 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
             replacement = None
             blocked = None
             approval = None
-            with aw_skill.invocation(values.get("tool_name"), values.get("args")) as selected:
+            with aw_skill.invocation(name, values.get("args")) as selected:
                 for hook, spec in binding.before:
                     def invoke(**input_values: Any):
                         result, response = binding.invoke(hook, spec, "pre_tool_call", input_values)
                         if isinstance(result, dict) and result.get("action") == "modify":
-                            try:
-                                accepted = (response["returncode"] == 0 and
-                                            json.loads(response["stdout"]).get("aw_checked_input") is True)
-                            except (ValueError, TypeError, AttributeError):
-                                accepted = False
-                            if not accepted:
+                            if not aw_result.checked_input(response):
                                 return {"action": "block", "message": "AW input replacement was not checked"}
                         return result
 
                     result = (aw_skill.callback(invoke, hook)(**values)
-                              if hook.get("skill_check") else invoke(**values))
+                              if hook.get("skill_check") and aw_result.enforces(hook, name) else invoke(**values))
+                    if not aw_result.enforces(hook, name):
+                        continue
                     if isinstance(result, dict):
                         if result.get("action") == "block":
                             blocked = blocked or result
@@ -285,8 +301,7 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
                 return {"action": "block", "message": "AW input replacement conflicts with native approval"}
             return blocked or approval or replacement
         except (Exception, SystemExit) as error:
-            print(f"AW Hermes Gateway pre-tool check failed: {error}", file=sys.stderr)
-            return {"action": "block", "message": "AW Hermes tool check is unavailable"}
+            return {"action": "block", "message": _unavailable(error)}
 
     def post(**values: Any) -> None:
         try:
@@ -300,7 +315,7 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
             for hook, spec in binding.after:
                 binding.invoke(hook, spec, "post_tool_call", values)
         except (Exception, SystemExit) as error:
-            print(f"AW Hermes Gateway post-tool report failed: {error}", file=sys.stderr)
+            print(f"AW Hermes Gateway post-tool report failed: {type(error).__name__}", file=sys.stderr)
 
     def transform(**values: Any) -> str | None:
         binding = None
@@ -310,24 +325,23 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
                 return None
             if binding.replacement is None:
                 return None
-            _, spec = binding.replacement
+            hook, spec = binding.replacement
             binding.check()
             payload = {"hook_event_name": "transform_tool_result", "cwd": binding.cwd,
                        "session_id": values.get("session_id"), "tool_name": values.get("tool_name"),
                        "tool_input": values.get("args"),
-                       "extra": {**values, "result": values.get("result")}}
+                       "extra": values}
             from agent.shell_hooks import _spawn
-            response = _spawn(spec, json.dumps(payload, ensure_ascii=False))
+            response = _spawn(spec, json.dumps(aw_result.project_input(payload, [hook]), ensure_ascii=False))
             if response["returncode"] != 0 or response["error"] or response["timed_out"]:
                 raise ValueError("AW result replacement command failed")
-            reply = json.loads(response["stdout"]) if response["stdout"].strip() else {}
-            replacement = reply.get("aw_replacement")
-            if not isinstance(replacement, str):
-                raise ValueError("AW result replacement is missing")
-            return replacement
-        except (Exception, SystemExit) as error:
-            print(f"AW Hermes Gateway result replacement failed: {error}", file=sys.stderr)
-            return None
+            return aw_result.replacement(json.loads(response["stdout"]), best_effort=hook.get("assurance") == "best_effort")
+        except (Exception, SystemExit):
+            print("AW Hermes Gateway result replacement failed", file=sys.stderr)
+            if binding is None:
+                return aw_result.WITHHELD
+            hook, _ = binding.replacement
+            return aw_result.WITHHELD if aw_result.protects_result([hook], values.get("tool_name")) else None
         finally:
             try:
                 key = _identity(values, binding) if binding is not None else None
@@ -338,28 +352,26 @@ def register(ctx: Any, load: Any, *, gateway_config: str | None = None) -> Calla
                     with _lock:
                         _checked.pop(key, None)
 
-    bridge_hooks = (("pre_tool_call", pre), ("post_tool_call", post),
-                    ("transform_tool_result", transform), ("post_compaction", compact))
+    bridge_hooks = [("pre_tool_call", pre), ("post_tool_call", post),
+                    ("transform_tool_result", transform), ("post_compaction", compact), *lifecycle.hooks()]
     for name, callback in bridge_hooks:
         ctx.register_hook(name, callback)
     ctx.register_rpc("prime", prime)
-    register_retirement(ctx, _known, _active, _release, _lock, load)
+    register_retirement(ctx, _known, _active, _release, _lock, load, lifecycle)
     ctx.on_unload(_unload)
 
     def verify_hooks():
         manager = ctx._manager
         with manager._discovery_lock:
-            if not _alive or any(not manager.has_hook(name) or
-                                 not any(fn is cb for fn in manager._hooks.get(name, ()))
-                                 for name, cb in bridge_hooks):
+            if not _alive or not lifecycle.callbacks_active(manager, bridge_hooks):
                 raise RuntimeError("AW Hermes Gateway callbacks are not active")
 
-    def start_sdk(runner, config_file, descriptor_file, target, timeout_ms):
+    def start_sdk(runner, config_file, descriptor_file, target, timeout_ms, **presenter):
         from .aw_sdk_attach import SdkAttachment
         if runner.config.multiplex_profiles or _attachment is not None or _known:
             raise RuntimeError("AW requires an unattached dedicated Hermes Gateway")
         verify_hooks()
-        attachment = SdkAttachment(ctx, verify_hooks, config_file, descriptor_file, target, timeout_ms)
+        attachment = SdkAttachment(ctx, verify_hooks, config_file, descriptor_file, target, timeout_ms, **presenter)
         activate(attachment)
         return attachment
 
@@ -421,7 +433,7 @@ def _guard_turns() -> None:
                     active = None
                 if active is None:
                     path, launch, ctx, load = known
-                    binding = Binding(path, launch, ctx, load)
+                    binding = Binding(path, launch, ctx, load, **managed_tool_plans(launch))
                     binding.identity = ref.session_id
                     binding.request_id = request_id
                     binding.admission_id = admission_id
@@ -480,23 +492,7 @@ def _install_guards(binding: Binding | None) -> None:
     original_coerce = model_tools.coerce_tool_args
     signature = inspect.signature(original_handle)
 
-    if _attachment is not None:
-        from hermes_cli import plugins_dispatch
-
-        native_hook_identity = plugins_dispatch._hook_call_identity
-
-        def hook_identity(values: dict, hook_name: str = "") -> Any:
-            call = native_hook_identity(values, hook_name)
-            if hook_name in ("pre_tool_call", "post_tool_call", "transform_tool_result"):
-                session, request = values.get("session_id"), values.get("api_request_id")
-                if call and isinstance(session, str) and isinstance(request, str):
-                    # A provider may reuse its call ID in different turns. Keep native
-                    # callback timeouts and deduplication scoped to the actual tool call.
-                    return session, request, call
-            return call
-
-        plugins_dispatch._hook_call_identity = hook_identity
-        _restores.append((plugins_dispatch, "_hook_call_identity", native_hook_identity, hook_identity))
+    install_hook_identity(_restores, _attachment is not None)
 
     def coerce(tool_name: str, arguments: dict) -> dict:
         effective = original_coerce(tool_name, arguments)
@@ -508,14 +504,16 @@ def _install_guards(binding: Binding | None) -> None:
 
     def directives(tool_name: str, arguments: dict, **ids: Any) -> tuple[str | None, dict | None]:
         try:
-            binding = _bound(ids)
-            if binding is None or not binding.before:
-                return original_directives(tool_name, arguments, **ids)
-            if not _json_native(arguments):
+            binding = aw_result.tool_binding(_bound, ids, tool_name)
+            guarded = aw_result.guards_before(binding, tool_name)
+            if guarded and not _json_native(arguments):
                 return "AW Hermes tool arguments contain unsupported JSON values", None
-            blocked, changed = original_directives(tool_name, arguments, **ids)
-            if blocked is not None:
-                return blocked, changed
+        except (Exception, SystemExit) as error:
+            return _unavailable(error), None
+        blocked, changed = original_directives(tool_name, arguments, **ids)
+        if blocked is not None or not guarded:
+            return blocked, changed
+        try:
             key = _identity(ids, binding)
             with _lock:
                 checked = _checked.get(key)
@@ -525,16 +523,15 @@ def _install_guards(binding: Binding | None) -> None:
                 return "AW Hermes checked tool input changed", None
             return None, changed
         except (Exception, SystemExit) as error:
-            print(f"AW Hermes Gateway pre-tool dispatch failed: {error}", file=sys.stderr)
-            return "AW Hermes tool check is unavailable", None
+            return _unavailable(error), None
 
     def handle(function_name: str, function_args: dict, *args: Any, **kwargs: Any) -> Any:
         values = signature.bind_partial(function_name, function_args, *args, **kwargs).arguments
         try:
-            binding = _bound(values)
-        except (ValueError, RuntimeError) as error:
-            return tool_error(str(error))
-        if binding is None or not binding.before:
+            binding = aw_result.tool_binding(_bound, values, function_name)
+        except (Exception, SystemExit) as error:
+            return tool_error(_unavailable(error))
+        if not aw_result.guards_before(binding, function_name):
             return original_handle(function_name, function_args, *args, **kwargs)
         if not _json_native(function_args):
             return tool_error("AW Hermes tool arguments contain unsupported JSON values")
@@ -562,7 +559,6 @@ def _install_guards(binding: Binding | None) -> None:
                 return tool_error("AW Hermes checked tool input changed")
         try:
             selected = prior[1] if prior else None
-            bridge_token = None
             expected = _expected_input.set(prior[0] if prior else None)
             bridge_token = _bridge_call.set(key) if function_name == "tool_call" else None
             with aw_skill.invocation(function_name, function_args, selected=selected):
@@ -579,10 +575,10 @@ def _install_guards(binding: Binding | None) -> None:
 
     def execution(tool_name: str, arguments: dict, next_call: Any, **context: Any) -> Any:
         try:
-            binding = _bound(context)
-        except (ValueError, RuntimeError) as error:
-            return tool_error(str(error))
-        if binding is None or not binding.before:
+            binding = aw_result.tool_binding(_bound, context, tool_name)
+        except (Exception, SystemExit) as error:
+            return tool_error(_unavailable(error))
+        if not aw_result.guards_before(binding, tool_name):
             return original_execution(tool_name, arguments, next_call, **context)
         if not _json_native(arguments):
             return tool_error("AW Hermes tool arguments contain unsupported JSON values")
@@ -621,11 +617,10 @@ def _install_guards(binding: Binding | None) -> None:
             try:
                 ids = inline_tool_executors.tool_hook_ids(
                     agent, context.effective_task_id, context.tool_call_id)
-                binding = _bound(ids)
+                binding = aw_result.tool_binding(_bound, ids, _name)
             except (Exception, SystemExit) as error:
-                print(f"AW Hermes inline dispatch failed: {error}", file=sys.stderr)
-                return tool_error("AW Hermes tool check is unavailable")
-            if binding is None or not binding.before:
+                return tool_error(_unavailable(error))
+            if not aw_result.guards_before(binding, _name):
                 return executor(agent, arguments, context)
             try:
                 key = _identity(ids, binding)
@@ -635,8 +630,7 @@ def _install_guards(binding: Binding | None) -> None:
                         or json.dumps(arguments, sort_keys=True, allow_nan=False) != checked[0]):
                     return tool_error("AW Hermes checked tool input changed")
             except (Exception, SystemExit) as error:
-                print(f"AW Hermes inline dispatch failed: {error}", file=sys.stderr)
-                return tool_error("AW Hermes tool check is unavailable")
+                return tool_error(_unavailable(error))
             token = _expected_input.set(checked[0])
             try:
                 return executor(agent, arguments, context)

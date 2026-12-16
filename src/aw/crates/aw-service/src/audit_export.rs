@@ -122,6 +122,7 @@ pub fn query(directory: &Path, bytes: &[u8], deadline: Instant, cancelled: &Atom
                                         reason.as_str(),
                                         "aw.native_metadata_unavailable"
                                             | "aw.observation_callback_limit"
+                                            | "aw.observation_input_limit"
                                     ) =>
                                 {
                                     "projection_unavailable"

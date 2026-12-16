@@ -16,11 +16,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import logging
 import os
 import tarfile
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from io import BytesIO, StringIO
@@ -30,7 +32,7 @@ from typing import Any
 from rich.console import Console
 from rich.table import Table
 
-from swe_runner.common.dataset_registry import get_dataset_name
+from swe_runner.common.dataset_registry import DATASET_MAPPING, get_dataset_name
 from swe_runner.evaluation.models import EvalReport
 
 logger = logging.getLogger(__name__)
@@ -48,32 +50,103 @@ def _pushd(path: Path) -> Iterator[None]:
 
 
 # ---------------------------------------------------------------------------
-# Instance-id helpers
+# Prediction loading
 # ---------------------------------------------------------------------------
 
-def _get_instance_ids(preds_path: Path) -> list[str]:
-    """Read a predictions JSON file and return instance IDs with non-empty patches."""
+
+class PredictionInputError(ValueError):
+    """The predictions file is unreadable or cannot be evaluated."""
+
+
+def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
+    """Load predictions and return the instance_id-keyed entries worth evaluating.
+
+    swebench's own parser accepts both an instance_id-keyed mapping and a
+    list of prediction records, and it validates every entry before the
+    instance_ids filter applies — so the wrapper must hand the harness the
+    same data it counted, or an entry the wrapper skipped (a null
+    prediction, an empty patch) still crashes the harness that just
+    reported a successful skip. Normalize the shapes, diagnose every
+    skipped entry once, and evaluate the survivors; the caller writes the
+    result out and keeps the user's file untouched.
+    """
     if not preds_path.exists():
         raise FileNotFoundError(f"Predictions file not found: {preds_path}")
 
-    with open(preds_path) as f:
-        data = json.load(f)
+    if preds_path.suffix == ".jsonl":
+        # swebench's parser accepts .jsonl records the same way; one
+        # JSON object per line.
+        with preds_path.open(encoding="utf-8-sig") as f:
+            data = [json.loads(line) for line in f if line.strip()]
+    else:
+        with preds_path.open(encoding="utf-8-sig") as f:
+            data = json.load(f)
 
     if not data:
-        return []
+        return {}
 
-    instance_ids: list[str] = []
+    if isinstance(data, list):
+        keyed: dict[str, dict] = {}
+        for pred in data:
+            if not isinstance(pred, dict):
+                logger.warning("EVAL_SKIP_MALFORMED_PREDICTION type=%s", type(pred).__name__)
+                continue
+            iid = pred.get("instance_id")
+            if not isinstance(iid, str) or not iid.strip():
+                logger.warning("EVAL_SKIP_PREDICTION_MISSING_ID keys=%s", sorted(pred))
+                continue
+            keyed[iid] = pred
+        data = keyed
+    elif not isinstance(data, dict):
+        raise ValueError(
+            "Predictions must be a JSON object keyed by instance_id or a "
+            f"list of prediction records, got {type(data).__name__}"
+        )
+
+    normalized: dict[str, dict] = {}
     for iid, pred in data.items():
-        if not pred.get("model_patch", ""):
+        if not iid.strip():
+            logger.warning("EVAL_SKIP_PREDICTION_MISSING_ID")
+            continue
+        # Keep the existing skip behavior for malformed or empty records.
+        if not isinstance(pred, dict):
             logger.warning("EVAL_SKIP_EMPTY_PATCH instance=%s", iid)
             continue
-        instance_ids.append(iid)
-    return instance_ids
+        patch = pred.get("model_patch")
+        if patch is None:
+            logger.warning("EVAL_SKIP_EMPTY_PATCH instance=%s", iid)
+            continue
+        if not isinstance(patch, str):
+            raise ValueError(f"Expected a string or null model_patch for {iid!r}")
+        if not patch.strip():
+            logger.warning("EVAL_SKIP_EMPTY_PATCH instance=%s", iid)
+            continue
+        normalized[iid] = pred
+    return normalized
+
+
+def _save_normalized_predictions(output_dir: Path, predictions: dict[str, dict]) -> Path:
+    """Keep the harness input stable while other runs publish their predictions."""
+    payload = json.dumps(predictions, indent=2).encode("utf-8")
+    snapshots = output_dir / "prediction-inputs"
+    snapshots.mkdir(parents=True, exist_ok=True)
+    snapshot = snapshots / f"{hashlib.sha256(payload).hexdigest()}.json"
+    # Stage on the same filesystem. Readers of either name must only see a
+    # complete JSON document. The public latest copy can be edited independently.
+    with tempfile.TemporaryDirectory(dir=snapshots) as staging:
+        pending = Path(staging) / "predictions.json"
+        if not snapshot.exists():
+            pending.write_bytes(payload)
+            pending.replace(snapshot)
+        pending.write_bytes(payload)
+        pending.replace(output_dir / "predictions.normalized.json")
+    return snapshot
 
 
 # ---------------------------------------------------------------------------
 # Evaluation runner
 # ---------------------------------------------------------------------------
+
 
 def _normalize_tar_owner(tar_info: tarfile.TarInfo) -> tarfile.TarInfo:
     tar_info.uid = 0
@@ -141,6 +214,7 @@ def _ensure_docker_host_for_rootless_context(
     os.environ["DOCKER_HOST"] = f"unix://{rootless_socket}"
     logger.info("EVAL_DOCKER_HOST_ROOTLESS docker_host=%s", os.environ["DOCKER_HOST"])
 
+
 def run_evaluation(
     preds_path: Path,
     output_dir: Path,
@@ -153,19 +227,46 @@ def run_evaluation(
     cache_level: str = "env",
     namespace: str | None = "swebench",
 ) -> None:
+    # Validate before importing the harness or probing Docker. The same
+    # normalized predictions must be passed to the harness after validation.
+    try:
+        predictions = _load_normalized_predictions(preds_path)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise PredictionInputError(f"Could not read predictions from {preds_path}: {exc}") from exc
+    except ValueError as exc:
+        raise PredictionInputError(f"Invalid predictions in {preds_path}: {exc}") from exc
+    if not predictions:
+        raise PredictionInputError(f"No usable model_patch in {preds_path}. Generate predictions before evaluating.")
+    instance_ids = list(predictions)
+
     from swebench import run_evaluation as swebench_run_evaluation
 
     _install_swebench_rootless_copy_patch()
     _ensure_docker_host_for_rootless_context()
 
-    instance_ids = _get_instance_ids(preds_path)
-    if not instance_ids:
-        logger.warning("EVAL_NO_VALID_PREDICTIONS preds_path=%s", preds_path)
-
-    dataset_name = get_dataset_name(subset)
-
     output_dir = output_dir.resolve()
-    preds_path = preds_path.resolve()
+    # Use the validated in-memory data once; the content-addressed snapshot
+    # keeps concurrent evaluations from changing the harness input.
+    normalized_path = _save_normalized_predictions(output_dir, predictions)
+    logger.info("EVAL_PREDICTIONS_SNAPSHOT run_id=%s path=%s", run_id, normalized_path)
+
+    # run/dataset.py passes custom subset paths straight through; the
+    # evaluator must resolve the same way so a dataset the run command
+    # accepts can also be evaluated.
+    if subset in DATASET_MAPPING:
+        dataset_name = get_dataset_name(subset)
+    else:
+        # The harness runs inside output_dir. Anchor local inputs before that
+        # directory change while leaving Hugging Face repository IDs intact.
+        source = Path(subset)
+        # SWE-bench also treats these file suffixes as local when the file is
+        # missing. Do not let an unrelated file in output_dir fulfill the request.
+        is_local = (
+            source.exists()
+            or source.suffix in {".json", ".jsonl", ".parquet"}
+            or subset.startswith(("./", "../", f".{os.sep}", f"..{os.sep}"))
+        )
+        dataset_name = str(source.resolve()) if is_local else subset
 
     # swebench's entry point is not a stable API: 5.x dropped cache_level,
     # force_rebuild, clean and namespace, and passing any of them raises TypeError
@@ -176,7 +277,7 @@ def run_evaluation(
         "dataset_name": dataset_name,
         "split": split,
         "instance_ids": instance_ids,
-        "predictions_path": str(preds_path),
+        "predictions_path": str(normalized_path),
         "max_workers": workers,
         "run_id": run_id,
         "timeout": timeout,
@@ -204,8 +305,7 @@ def run_evaluation(
         )
         if missing:
             raise RuntimeError(
-                "installed swebench requires arguments this runner does not supply: "
-                f"{', '.join(missing)}"
+                f"installed swebench requires arguments this runner does not supply: {', '.join(missing)}"
             )
         candidate_kwargs = {k: v for k, v in candidate_kwargs.items() if k in accepted}
 
@@ -216,6 +316,7 @@ def run_evaluation(
 # ---------------------------------------------------------------------------
 # Report generation
 # ---------------------------------------------------------------------------
+
 
 def generate_report_text(report: EvalReport) -> str:
     table = Table(title="SWE-bench Evaluation Results")

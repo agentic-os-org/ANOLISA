@@ -105,7 +105,8 @@ async def worker(aw):
                 if denied:
                     assert observation["callbacks"] > 0
                     assert observation["association"]["status"] == "unverified"
-                    assert "native_identity_unverified" in observation["gaps"]
+                    assert observation["query_state"] == "unavailable"
+                    assert "source_unavailable" in observation["source"]["gaps"]
                 observations.append({"callbacks": observation["callbacks"], "coverage": observation["coverage"],
                     "association": observation.get("association", {}).get("status", "absent")})
             finally:

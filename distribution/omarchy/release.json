@@ -35,16 +35,16 @@
       }
     },
     "tokenless": {
-      "version": "0.9.6",
-      "source_commit": "e64816096c51423e4e1404fdb97efddfd3e25c8e",
+      "version": "0.9.8",
+      "source_commit": "e2c97257bae74b538deb652f43674e680a8025b2",
       "assets": {
         "archive": {
-          "url": "https://github.com/agentic-os-org/ANOLISA/releases/download/tokenless/v0.9.6/tokenless-0.9.6-linux-x86_64.tar.gz",
-          "sha256": "57cf122d131cd8b83b8010afcc8adb535bb9cc27a997e41d50dfad2e1065d64a"
+          "url": "https://github.com/agentic-os-org/ANOLISA/releases/download/tokenless/v0.9.8/tokenless-0.9.8-linux-x86_64.tar.gz",
+          "sha256": "322cafecf5cc06075ad5abe1da827e176d85c9eb9ad8d8dddbc120533f623aae"
         },
         "sbom": {
-          "url": "https://github.com/agentic-os-org/ANOLISA/releases/download/tokenless/v0.9.6/tokenless-0.9.6-linux-x86_64.tar.gz.cdx.json",
-          "sha256": "03137952c3b3d1a625202fc6f64e2def3ca399ab7e148a1152c663720d513a0b"
+          "url": "https://github.com/agentic-os-org/ANOLISA/releases/download/tokenless/v0.9.8/tokenless-0.9.8-linux-x86_64.tar.gz.cdx.json",
+          "sha256": "3633f405d188e3197de907a72a984ba9f81b387cd8395fd1d7a28f611db221b7"
         }
       }
     }

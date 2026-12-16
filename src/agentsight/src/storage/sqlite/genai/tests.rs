@@ -1728,6 +1728,140 @@ fn test_update_session_id() {
 // ─── events.rs tests ──────────────────────────────────────────────────────────
 
 #[test]
+fn trace_event_detail_tokens_match_billed_usage() {
+    let path = std::env::temp_dir().join(format!(
+        "test_genai_trace_detail_tokens_{}.db",
+        std::process::id()
+    ));
+    cleanup_db(&path);
+    let store =
+        GenAISqliteStore::new_with_path(&path, crate::config::PeriodicStoragePolicy::default())
+            .unwrap();
+
+    // Every row has 2,000 cache creation and 50,000 cache read tokens.
+    // Only legacy Anthropic input excludes those counters.
+    for (id, provider, includes_cache, input, output, raw_total, expected) in [
+        (
+            "legacy",
+            "Anthropic",
+            0,
+            10,
+            Some(500),
+            Some(510),
+            (52_010, 500, 52_510),
+        ),
+        (
+            "modern",
+            "anthropic",
+            1,
+            52_010,
+            Some(500),
+            Some(52_510),
+            (52_010, 500, 52_510),
+        ),
+        (
+            "openai",
+            "openai",
+            0,
+            60_000,
+            Some(300),
+            Some(60_300),
+            (60_000, 300, 60_300),
+        ),
+        (
+            "partial-legacy",
+            "anthropic",
+            0,
+            100,
+            None,
+            None,
+            (52_100, 0, 52_100),
+        ),
+        (
+            "partial-openai",
+            "openai",
+            0,
+            100,
+            None,
+            None,
+            (100, 0, 100),
+        ),
+    ] {
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO genai_events (
+                event_type, event_json, status, trace_id, conversation_id, session_id, agent_name,
+                start_timestamp_ns, provider, input_tokens_includes_cache, input_tokens,
+                output_tokens, total_tokens, cache_creation_tokens, cache_read_tokens
+             ) VALUES ('llm_call', '{}', ?1, ?2, ?2, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 2000, 50000)",
+                params![
+                    if output.is_some() {
+                        "complete"
+                    } else {
+                        "interrupted"
+                    },
+                    id,
+                    BASE_NS,
+                    provider,
+                    includes_cache,
+                    input,
+                    output,
+                    raw_total
+                ],
+            )
+            .unwrap();
+
+        let stats = store
+            .get_token_timeseries(BASE_NS, BASE_NS, Some(id), 1)
+            .unwrap();
+        assert_eq!(stats.len(), 1, "{id}");
+        assert_eq!(
+            (
+                stats[0].input_tokens,
+                stats[0].output_tokens,
+                stats[0].total_tokens
+            ),
+            expected,
+            "{id} timeseries"
+        );
+        for (reader, rows) in [
+            ("trace", store.get_trace_events(id).unwrap()),
+            (
+                "conversation",
+                store.get_events_by_conversation(id).unwrap(),
+            ),
+            ("session", store.get_events_by_session(id).unwrap()),
+            (
+                "agent range",
+                store
+                    .get_events_in_time_range(BASE_NS, BASE_NS, Some(id))
+                    .unwrap(),
+            ),
+            (
+                "range",
+                store
+                    .get_events_in_time_range(BASE_NS, BASE_NS, None)
+                    .unwrap(),
+            ),
+        ] {
+            let event = rows
+                .iter()
+                .find(|row| row.trace_id.as_deref() == Some(id))
+                .unwrap();
+            assert_eq!(
+                (event.input_tokens, event.output_tokens, event.total_tokens),
+                expected,
+                "{id} via {reader}"
+            );
+        }
+    }
+    cleanup_db(&path);
+}
+
+#[test]
 fn test_get_trace_events() {
     let (store, path) = create_populated_store("trace_events");
     let r = store.get_trace_events("trace-1").unwrap();

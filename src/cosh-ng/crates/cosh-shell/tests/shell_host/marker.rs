@@ -438,6 +438,70 @@ fn throttled_boundary_marker_is_fork_free() {
 }
 
 #[test]
+fn missing_cgroup_membership_is_quiet() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing-cgroup");
+    for (shell, script) in [
+        ("bash", include_str!("../../src/shell_host/marker/bash.sh")),
+        (
+            "zsh",
+            include_str!("../../src/shell_host/marker/zsh_throttle.zsh"),
+        ),
+    ] {
+        if shell == "zsh" && Command::new(shell).arg("--version").output().is_err() {
+            continue;
+        }
+        let function = shell_function(script, "_cosh_memory_overage")
+            .replace("/proc/self/cgroup", missing.to_str().unwrap());
+        let command = format!(
+            "{function}\nunset _COSH_CGROUP_DIR\n_cosh_memory_overage && exit 1\n\
+             [[ -z ${{_COSH_CGROUP_DIR-}} ]] || exit 1\nexit 0"
+        );
+        let output = Command::new(shell).args(["-c", &command]).output().unwrap();
+        assert!(output.status.success(), "{shell}: {output:?}");
+        assert!(output.stderr.is_empty(), "{shell}: {output:?}");
+    }
+}
+
+#[test]
+fn cgroup_membership_is_reread_after_migration() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let membership = root.join("cgroup");
+    std::fs::create_dir_all(root.join("session.scope")).unwrap();
+    std::fs::create_dir_all(root.join("throttled")).unwrap();
+    std::fs::write(root.join("session.scope/memory.high"), "max\n").unwrap();
+    std::fs::write(root.join("session.scope/memory.current"), "10\n").unwrap();
+    std::fs::write(root.join("throttled/memory.high"), "100\n").unwrap();
+    std::fs::write(root.join("throttled/memory.current"), "200\n").unwrap();
+    for (shell, script) in [
+        ("bash", include_str!("../../src/shell_host/marker/bash.sh")),
+        (
+            "zsh",
+            include_str!("../../src/shell_host/marker/zsh_throttle.zsh"),
+        ),
+    ] {
+        if shell == "zsh" && Command::new(shell).arg("--version").output().is_err() {
+            continue;
+        }
+        std::fs::write(&membership, "0::/session.scope\n").unwrap();
+        let function = shell_function(script, "_cosh_memory_overage")
+            .replace("/proc/self/cgroup", membership.to_str().unwrap())
+            .replace("/sys/fs/cgroup", root.to_str().unwrap());
+        let command = format!(
+            "{function}\nunset _COSH_CGROUP_DIR\n\
+             _cosh_memory_overage && exit 1\n\
+             printf '0::/throttled\\n' > \"{}\"\n\
+             _cosh_memory_overage || exit 1\n\
+             exit 0",
+            membership.display()
+        );
+        let output = Command::new(shell).args(["-c", &command]).output().unwrap();
+        assert!(output.status.success(), "{shell}: {output:?}");
+    }
+}
+
+#[test]
 fn prompt_wrappers_capture_traps_without_command_substitution() {
     let script = include_str!("../../src/shell_host/marker/bash_prompt.sh");
     let wrappers: Vec<&str> = script

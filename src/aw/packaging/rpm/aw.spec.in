@@ -1,0 +1,317 @@
+%global debug_package %{nil}
+%global _lto_cflags %{nil}
+%global _build_id_links none
+%{!?anolis_release:%global anolis_release 1}
+%{!?spec_release_suffix:%global spec_release_suffix %{nil}}
+%{!?aw_url:%global aw_url https://github.com/agentic-os-org/ANOLISA}
+%{!?aw_prefix:%global aw_prefix %{_prefix}}
+%{!?_cargo_target_dir:%global _cargo_target_dir %{_builddir}/aw-target}
+%{!?aw_cargo:%global aw_cargo cargo}
+%{!?aw_cargo_jobs:%global aw_cargo_jobs %{?_smp_build_ncpus}%{!?_smp_build_ncpus:2}}
+%{!?aw_min_rust:%global aw_min_rust 1.97.1}
+%{!?aw_bundled_providers:%global aw_bundled_providers agent-sec-core:sec-core tokenless:tokenless}
+%{!?aw_sec_core_pkg:%global aw_sec_core_pkg agent-sec-core}
+%{!?aw_min_sec_core:%global aw_min_sec_core 1.2.0}
+%{!?aw_tokenless_core_pkg:%global aw_tokenless_core_pkg tokenless-core}
+%{!?aw_min_tokenless_core:%global aw_min_tokenless_core 0.9.4}
+%global aw_ns_path %{lua:local ns = rpm.expand("%{?aw_namespace}"); if ns ~= "" then print(ns .. "/") end}
+%global aw_bindir %{aw_prefix}/bin
+%global aw_libexecdir %{aw_prefix}/libexec/%{aw_ns_path}aw
+%global aw_datadir %{aw_prefix}/share/%{aw_ns_path}aw
+%global aw_docroot %{aw_prefix}/share/%{aw_ns_path}doc
+
+Name:           aw
+Version:        @VERSION@
+Release:        %{anolis_release}%{?spec_release_suffix}%{?dist}
+Summary:        Agent framework integration and policy runtime
+License:        Apache-2.0
+URL:            %{aw_url}
+Source0:        %{name}-%{version}.tar.gz
+Source1:        %{name}-%{version}-vendor.tar.gz
+BuildRequires:  gcc
+BuildRequires:  make
+BuildRequires:  cargo >= %{aw_min_rust}
+BuildRequires:  rust >= %{aw_min_rust}
+
+%description
+AW starts existing Agent applications and applies explicitly configured policies.
+The package ships optional Python and Node SDK archives for explicit installation
+by applications. The deployment owns application code, credentials, runtime
+configuration and activation.
+
+%package -n %{name}-provider-sec-core
+Summary:        sec-core security bridge for AW
+Requires:       %{name}%{?_isa} = %{version}-%{release}
+# sec-core 1.2.0 owns the CLI and includes compound-shell scanning fixes.
+Requires:       %{aw_sec_core_pkg} >= %{aw_min_sec_core}
+
+%description -n %{name}-provider-sec-core
+Bridge user submissions, tool inputs, tool outputs and Skill checks to the
+independently installed sec-core CLI and daemon. The backend RPM owns its service,
+socket, configuration and state. Enable checks through the AW configuration.
+
+%package -n %{name}-provider-tokenless
+Summary:        Tokenless optimization bridge for AW
+Requires:       %{name}%{?_isa} = %{version}-%{release}
+# The core package provides the CLI and integrated RTK without native plugins.
+Requires:       %{aw_tokenless_core_pkg} >= %{aw_min_tokenless_core}
+
+%description -n %{name}-provider-tokenless
+Bridge tool command suggestions and result compression to the independently
+installed Tokenless Protocol v2 CLI. The backend RPM owns Tokenless and RTK.
+Enable optimization through the AW configuration.
+
+%prep
+%setup -q -n %{name}-%{version} -a 1
+
+%build
+set -eu
+case "%{aw_cargo}" in
+    */*) export PATH="$(dirname "%{aw_cargo}"):$PATH" ;;
+esac
+export CARGO_TARGET_DIR="%{_cargo_target_dir}"
+export CARGO_INCREMENTAL=0
+export CARGO_PROFILE_RELEASE_DEBUG=0
+export CARGO_BUILD_JOBS="%{aw_cargo_jobs}"
+export CARGO_NET_OFFLINE=true
+export RUSTUP_OFFLINE=1
+
+check_min_semver() {
+    label="$1"
+    required="$2"
+    actual="$3"
+    printf '%s\n%s\n' "$required" "$actual" | awk '
+        NR == 1 { split($0, min, "."); next }
+        NR == 2 {
+            sub(/[-~+].*$/, "", $0)
+            split($0, cur, ".")
+            for (i = 1; i <= 3; i++) {
+                m = (min[i] == "" ? 0 : min[i] + 0)
+                c = (cur[i] == "" ? 0 : cur[i] + 0)
+                if (c > m) exit 0
+                if (c < m) exit 1
+            }
+        }
+    ' || {
+        echo "ERROR: $label ($actual) is older than required $required" >&2
+        exit 1
+    }
+}
+cargo_ver=$(cd src/aw && "%{aw_cargo}" --version | awk '{print $2}')
+rustc_ver=$(cd src/aw && "${RUSTC:-rustc}" --version | awk '{print $2}')
+check_min_semver cargo "%{aw_min_rust}" "$cargo_ver"
+check_min_semver rustc "%{aw_min_rust}" "$rustc_ver"
+
+make -C src/aw build CARGO="%{aw_cargo}"
+for entry in %{aw_bundled_providers}; do
+    provider_dir="providers/${entry%%:*}"
+    test -f "$provider_dir/Makefile"
+    make -C "$provider_dir" build CARGO="%{aw_cargo}"
+done
+
+%install
+set -eu
+export CARGO_TARGET_DIR="%{_cargo_target_dir}"
+make -C src/aw install \
+    PREFIX="%{aw_prefix}" \
+    AWPRJ="%{?aw_namespace}" \
+    DESTDIR="%{buildroot}"
+for entry in %{aw_bundled_providers}; do
+    provider_dir="providers/${entry%%:*}"
+    role="${entry#*:}"
+    test -f "$provider_dir/Makefile"
+    make -C "$provider_dir" install \
+        PREFIX="%{aw_prefix}" \
+        AWPRJ="%{?aw_namespace}" \
+        DESTDIR="%{buildroot}"
+    if [ -d "$provider_dir/examples" ]; then
+        install -d "%{buildroot}%{aw_datadir}/providers/$role/examples"
+        find "$provider_dir/examples" -maxdepth 1 -type f -name '*.yaml' \
+            -exec install -m 0644 {} "%{buildroot}%{aw_datadir}/providers/$role/examples/" \;
+    fi
+    if [ -d "$provider_dir/schemas" ]; then
+        install -d "%{buildroot}%{aw_datadir}/providers/$role/schemas"
+        find "$provider_dir/schemas" -maxdepth 1 -type f -name '*.json' \
+            -exec install -m 0644 {} "%{buildroot}%{aw_datadir}/providers/$role/schemas/" \;
+    fi
+done
+install -d "%{buildroot}%{aw_datadir}/sdk"
+find sdk -maxdepth 1 -type f -exec install -m 0644 {} "%{buildroot}%{aw_datadir}/sdk/" \;
+for doc in src/aw/CHANGELOG*.md; do
+    [ -f "$doc" ] || continue
+    install -m 0644 "$doc" "%{buildroot}%{aw_docroot}/%{name}/"
+done
+for doc_dir in "%{buildroot}%{aw_docroot}"/*; do
+    [ -d "$doc_dir" ] || continue
+    for meta in source.json NOTICE; do
+        [ -f "$meta" ] && install -m 0644 "$meta" "$doc_dir/"
+    done
+done
+
+: > aw-core-dirs.files
+collect_non_system_dirs() {
+    cur="$1"
+    stack=""
+    while [ -n "$cur" ] && [ "$cur" != "/" ]; do
+        case "$cur" in
+            /|/opt|/usr|/usr/bin|/usr/lib|/usr/lib64|/usr/libexec|/usr/share|/usr/share/doc|/usr/local|/usr/local/bin|/usr/local/lib|/usr/local/lib64|/usr/local/libexec|/usr/local/share|/usr/local/share/doc|%{_prefix}|%{_bindir}|%{_libexecdir}|%{_datadir}|%{_docdir})
+                ;;
+            *)
+                stack="$cur
+$stack"
+                ;;
+        esac
+        cur=$(dirname "$cur")
+    done
+    printf '%s' "$stack"
+}
+{
+    collect_non_system_dirs "%{aw_bindir}"
+    collect_non_system_dirs "$(dirname "%{aw_libexecdir}")"
+    collect_non_system_dirs "$(dirname "%{aw_datadir}")"
+    collect_non_system_dirs "%{aw_docroot}"
+} | awk 'NF && !seen[$0]++ { print }' | while IFS= read -r custom_dir; do
+    install -d "%{buildroot}${custom_dir}"
+    echo "%%dir $custom_dir" >> aw-core-dirs.files
+done
+echo "%%dir %{aw_datadir}" >> aw-core-dirs.files
+
+%check
+set -eu
+aw_bin="%{buildroot}%{aw_bindir}/%{name}"
+"$aw_bin" --version | grep -Eq '^%{name} [0-9]+\.[0-9]+\.[0-9]+'
+provider_count=0
+for entry in %{aw_bundled_providers}; do
+    role="${entry#*:}"
+    provider_bin="%{buildroot}%{aw_libexecdir}/providers/$role/%{name}-provider-$role"
+    test -x "$provider_bin"
+    "$provider_bin" --help >/dev/null
+    provider_count=$((provider_count + 1))
+done
+test "$provider_count" -ge 1
+
+installed_sdk="%{buildroot}%{aw_datadir}/sdk"
+receipt="$installed_sdk/sdk-candidate.json"
+test -s "$receipt"
+sums_file=$(mktemp)
+trap 'rm -f "$sums_file"' EXIT
+tr '\r\n{}' '  \n\n' < "$receipt" | awk '
+    /"file"[[:space:]]*:[[:space:]]*"[^"]+"/ && /"sha256"[[:space:]]*:[[:space:]]*"[0-9a-f]{64}"/ {
+        file = $0
+        sub(/^.*"file"[[:space:]]*:[[:space:]]*"/, "", file)
+        sub(/".*$/, "", file)
+        sha = $0
+        sub(/^.*"sha256"[[:space:]]*:[[:space:]]*"/, "", sha)
+        sub(/".*$/, "", sha)
+        if (file != "" && file !~ /\// && length(sha) == 64) {
+            printf "%s  %s\n", sha, file
+        }
+    }
+' > "$sums_file"
+expected_count=$(wc -l < "$sums_file" | tr -d ' ')
+test "$expected_count" -ge 1
+(cd sdk && sha256sum -c "$sums_file" >/dev/null)
+(cd "$installed_sdk" && sha256sum -c "$sums_file" >/dev/null)
+actual_files=$(find "$installed_sdk" -maxdepth 1 -type f | wc -l | tr -d ' ')
+test "$actual_files" -eq $((expected_count + 1))
+
+for doc_dir in "%{buildroot}%{aw_docroot}"/*; do
+    [ -d "$doc_dir" ] || continue
+    test -s "$doc_dir/source.json"
+    test -s "$doc_dir/LICENSE"
+    test -s "$doc_dir/NOTICE"
+done
+
+config_count=0
+for config in "%{buildroot}%{aw_datadir}/providers"/*/examples/*.yaml; do
+    [ -f "$config" ] || continue
+    "$aw_bin" config validate --config "$config" >/dev/null
+    config_count=$((config_count + 1))
+done
+test "$config_count" -ge 1
+
+%files -f aw-core-dirs.files
+%{aw_bindir}/%{name}
+%{aw_datadir}/sdk/
+%dir %{aw_docroot}/%{name}
+%license %{aw_docroot}/%{name}/LICENSE
+%license %{aw_docroot}/%{name}/NOTICE
+%{aw_docroot}/%{name}/*.md
+%{aw_docroot}/%{name}/source.json
+
+%files -n %{name}-provider-sec-core
+%dir %{aw_libexecdir}
+%dir %{aw_libexecdir}/providers
+%{aw_libexecdir}/providers/sec-core/
+%dir %{aw_datadir}/providers
+%{aw_datadir}/providers/sec-core/
+%dir %{aw_docroot}/%{name}-provider-sec-core
+%license %{aw_docroot}/%{name}-provider-sec-core/LICENSE
+%license %{aw_docroot}/%{name}-provider-sec-core/NOTICE
+%{aw_docroot}/%{name}-provider-sec-core/*.md
+%{aw_docroot}/%{name}-provider-sec-core/source.json
+
+%files -n %{name}-provider-tokenless
+%dir %{aw_libexecdir}
+%dir %{aw_libexecdir}/providers
+%{aw_libexecdir}/providers/tokenless/
+%dir %{aw_datadir}/providers
+%{aw_datadir}/providers/tokenless/
+%dir %{aw_docroot}/%{name}-provider-tokenless
+%license %{aw_docroot}/%{name}-provider-tokenless/LICENSE
+%license %{aw_docroot}/%{name}-provider-tokenless/NOTICE
+%{aw_docroot}/%{name}-provider-tokenless/*.md
+%{aw_docroot}/%{name}-provider-tokenless/source.json
+
+%changelog
+* Tue Dec 08 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.2.4-1
+- Package AW, both Provider bridges and matched SDK archives from aw/v0.2.4.
+- Isolate QwenPaw waiter cancellation, pre-match tool selectors before payload
+  limits, contain post-tool replacement faults across six frameworks, and
+  decouple SDK child-scope release retries (#11460, #11489, #11524, #11794).
+- Add single-use approval brokering across ten adapters (including
+  @anolisa/aw-sdk-openclaw), cooperative DeepSeek ACP turn attachment, Python
+  MCP 1.x release fingerprints, custom SDK tool attribution, and
+  config_revision validation output (#11184, #11225, #11159, #11210, #11294,
+  #11686).
+
+* Fri Dec 04 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.2.3-1
+- Package AW, both Provider bridges and matched SDK archives from aw/v0.2.3.
+- Add cooperative native attach Descriptors and SDK entrypoints for DeepSeek
+  Harness, Codex gateway workers and frozen Hermes Gateways (#10728, #11110,
+  #10730).
+- Add built-in Python and TypeScript MCP client profiles, per-PID policy
+  updates, PreTool working-directory handoff, and sec-core session slot
+  registration with QwenPaw thread attribution (#11079, #10813, #10782,
+  #11132, #11223).
+
+* Wed Nov 25 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.2.2-1
+- Package AW, both Provider bridges and matched SDK archives from aw/v0.2.2.
+- Record local instance observations, exits and source coverage transitions.
+  Show optional-source gaps in Hook plans and public execution audit (#10402).
+- Read Python preflight results through a private FIFO. Use a 15-second
+  version probe for Claude SDK and AgentScope, and disable OpenTelemetry
+  auto-instrumentation during temporary runtime discovery (#10641).
+- Restore Codex tool.after public audit projection for structured completions
+  and standard MCP CallToolResult. Plain Shell text without an exit code
+  stays projection_unavailable without an inferred success. Native Hooks
+  still intercept and can replace the result (#10610).
+
+* Tue Nov 24 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.2.1-1
+- Package AW, both Provider bridges and matched SDK archives from aw/v0.2.1.
+- Support per-agent policy matching and sensitive span masking in tool output.
+
+* Fri Nov 20 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.2.0-1
+- Package AW and both Provider bridges from the fixed aw/v0.2.0 tag.
+- Ship matched Python wheels, Node tarballs and the SDK receipt in aw.
+- Build RPMs offline from the source archive and vendored Rust dependencies.
+
+* Thu Nov 12 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.1.1-1
+- Package AW and both Provider bridges from the fixed aw/v0.1.1 tag.
+- Add native instance management, public audit export and checked input rewrites.
+- Preserve the backend requirements for sec-core and Tokenless core.
+
+* Sat Nov 07 2026 kongche-jbw <kongche.jbw@alibaba-inc.com> - 0.1.0-1
+- Release AW and both Provider bridges from the fixed aw/v0.1.0 tag.
+- Require sec-core 1.2.0 and Tokenless core 0.9.4 runtime packages.
+- Include unified submission/tool Hooks and resident instance management.

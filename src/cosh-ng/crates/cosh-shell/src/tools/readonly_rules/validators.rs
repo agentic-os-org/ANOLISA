@@ -1,3 +1,5 @@
+use super::evaluator::evaluate_generic;
+use super::specs::{GenericSpec, PathMode};
 use super::{is_bounded_positive_count, is_safe_readonly_path};
 
 pub(super) fn is_readonly_head(tokens: &[String]) -> bool {
@@ -271,7 +273,7 @@ pub(super) fn is_readonly_find(tokens: &[String]) -> bool {
     true
 }
 
-pub(super) fn is_readonly_ps(tokens: &[String]) -> bool {
+pub(crate) fn is_readonly_ps(tokens: &[String]) -> bool {
     let mut idx = 1;
     while idx < tokens.len() {
         let token = tokens[idx].as_str();
@@ -434,4 +436,48 @@ fn is_safe_top_field(value: &str) -> bool {
 
 pub(super) fn is_readonly_env(tokens: &[String]) -> bool {
     tokens.len() == 1
+}
+
+// The UNIQ flag shape as previously shipped in specs/basic.rs, kept
+// verbatim so the custom validator below changes only the operand
+// policy, never the flag or path semantics.
+const UNIQ_GENERIC: GenericSpec = GenericSpec {
+    short_flags: "cduifszw",
+    long_flags: &["--count", "--repeated", "--unique", "--ignore-case"],
+    value_flags: &[],
+    deny_flags: &[],
+    path_mode: PathMode::Optional,
+    bare_number_max: 0,
+};
+
+pub(super) fn is_readonly_uniq(tokens: &[String]) -> bool {
+    // GNU uniq's *second* file operand is the OUTPUT file — `uniq INPUT
+    // OUTPUT` rewrites OUTPUT wholesale — so a two-operand uniq is a
+    // write primitive that must never auto-execute under the readonly
+    // broker. Allow at most the single INPUT operand; flag and path
+    // validation delegate to the shared generic evaluator with the
+    // previously shipped shape. `-f N` and `-w N` carry their values as
+    // separate tokens, so those values are skipped before counting
+    // (value-cluster spellings like `-cf 5` stay conservative: the
+    // cluster does not mark its tail as a value, so a following operand
+    // is counted and the command fails closed). `-s N` (skip chars)
+    // carries its value the same way.
+    let args = &tokens[1..];
+    let mut operands = 0;
+    let mut only_operands = false;
+    let mut idx = 0;
+    while idx < args.len() {
+        let token = args[idx].as_str();
+        if only_operands {
+            operands += 1;
+        } else if token == "--" {
+            only_operands = true;
+        } else if token == "-f" || token == "-w" || token == "-s" {
+            idx += 1;
+        } else if !token.starts_with('-') {
+            operands += 1;
+        }
+        idx += 1;
+    }
+    operands <= 1 && evaluate_generic(args, &UNIQ_GENERIC)
 }

@@ -115,6 +115,7 @@ mod tests {
                 IntentInput {
                     task: "Write a poem".into(),
                     ttl: 1800,
+                    agent_type: None,
                 },
                 Instant::now() + Duration::from_secs(1),
                 || false,

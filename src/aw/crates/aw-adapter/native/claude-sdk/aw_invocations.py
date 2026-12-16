@@ -41,6 +41,8 @@ class Invocation:
     execution: int
     sequence: int = 0
     arguments: bytes | None = None
+    raw_input_json: str | None = None
+    session: str | None = None
     phase: str = "producing"
     callbacks: set[str] = field(default_factory=set)
     native_denied: bool = False
@@ -79,6 +81,7 @@ class Invocations:
         self.active: dict[str, Invocation] = {}
         self.pending: dict[str, Dispatch] = {}
         self.changed = asyncio.Event()
+        self.capture_approval_input = False
         self.direct = False
         self.native_ids: dict[str, str] = {}
         self.sequence = 0

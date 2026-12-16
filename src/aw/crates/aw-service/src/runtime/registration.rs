@@ -26,6 +26,7 @@ const MAX_REGISTRATIONS: usize = 4096;
 pub(super) struct Record {
     id: String,
     fingerprint: String,
+    scope_reload: bool,
     process: Process,
     cancellation: Arc<AtomicBool>,
     snapshot: Mutex<Value>,
@@ -60,13 +61,13 @@ impl Runtime {
                 policy_revision,
             } => {
                 let record = self.registration_handle(&handle, peer)?;
-                let instances = self
+                let mut instances = self
                     .instances
                     .lock()
                     .map_err(|_| rejected("state_poisoned"))?;
                 let instance = instances
-                    .get(&record.id)
-                    .and_then(Option::as_ref)
+                    .get_mut(&record.id)
+                    .and_then(Option::as_mut)
                     .filter(|instance| !instance.closing)
                     .ok_or_else(|| rejected("registration_unavailable"))?;
                 let mut owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
@@ -83,12 +84,19 @@ impl Runtime {
                     return Err(rejected("registration_policy_mismatch"));
                 }
                 if owner.acknowledge_by.is_some() {
+                    if record.scope_reload && instance.reload.is_some() {
+                        return Err(rejected("reload_already_enabled"));
+                    }
                     self.lifecycle_record(
                         "registration_ready",
                         &record.id,
                         json!({"policy_revision":policy_revision,"process":owner.process.metadata(),
                             "evidence":"adapter_acknowledgement"}),
                     )?;
+                    if record.scope_reload {
+                        instance.reload =
+                            Some(super::policy::Reload::for_sdk(owner.process.clone()));
+                    }
                     owner.acknowledge_by = None;
                     record
                         .snapshot
@@ -197,6 +205,16 @@ impl Runtime {
                 }
                 Some(Some(instance)) => {
                     if let Some(owner) = owners.get(&record.id) {
+                        if owner.sdk.is_some()
+                            && snapshot["policy_revision"] != instance.host.revision()
+                        {
+                            let routes = instance
+                                .routes
+                                .as_ref()
+                                .ok_or_else(|| rejected("native_policy_unsupported"))?;
+                            snapshot["routes"] = routes.to_policy_value();
+                            snapshot["policy_revision"] = json!(instance.host.revision());
+                        }
                         snapshot["confirmation_remaining_ms"] =
                             json!(owner.acknowledge_by.map(|at| at
                                 .saturating_duration_since(Instant::now())
@@ -218,7 +236,7 @@ impl Runtime {
 
     fn register(
         &self,
-        command: RegistrationCommand,
+        mut command: RegistrationCommand,
         peer: &Process,
         deadline: Instant,
         cancelled: &AtomicBool,
@@ -229,18 +247,32 @@ impl Runtime {
                 serde_json::to_vec(&command).map_err(|_| rejected("registration_encoding"))?
             )
         );
-        let sdk = match &command {
+        let (sdk, callback_windows, profile_digests, scope_reload) = match &mut command {
             RegistrationCommand::RegisterSdk {
                 sdk_version,
+                scope_reload,
+                capabilities,
+                profile_digests,
+                callback_windows,
                 availability,
                 ..
             } => {
                 if sdk_version != crate::SDK_VERSION {
                     return Err(rejected("sdk_protocol_version"));
                 }
-                Some(*availability)
+                if *scope_reload
+                    && !aw_adapter::reload::scope_reload_supported(&capabilities.adapter)
+                {
+                    return Err(rejected("registration_adapter_unsupported"));
+                }
+                (
+                    Some(*availability),
+                    std::mem::take(callback_windows),
+                    profile_digests.take(),
+                    *scope_reload,
+                )
             }
-            _ => None,
+            _ => (None, Default::default(), None, false),
         };
         let native = matches!(&command, RegistrationCommand::RegisterNative { .. });
         let (key, target, capabilities, cwd, environment, config) = match command {
@@ -302,6 +334,7 @@ impl Runtime {
             let record = Arc::new(Record {
                 id: self.identifier()?,
                 fingerprint,
+                scope_reload,
                 process,
                 cancellation: Arc::new(AtomicBool::new(false)),
                 snapshot: Mutex::new(json!({"state":"preparing","key":key})),
@@ -324,6 +357,9 @@ impl Runtime {
                 .admission
                 .preflight(bytes, &target, capabilities.clone().into())
                 .map_err(|_| rejected("binding_preflight"))?;
+            if candidate.profiles().registration_digests() != profile_digests.as_ref() {
+                return Err(rejected("source_profile_binding_mismatch"));
+            }
             super::sdk::validate_availability(&document, &target, sdk)?;
             // Use the ordinary factory's route projection, including native input,
             // Skill and result handling constraints; no restricted reload profile.
@@ -336,13 +372,15 @@ impl Runtime {
                 .map_err(|_| rejected("registration_adapter_unsupported"))?;
                 json!({"events": aw_adapter::reload::routes()})
             } else {
-                aw_adapter::reload::scope_policy(
+                let routes = aw_adapter::reload::scope_routes(
                     document.as_value(),
                     &target,
                     candidate.requirements(),
                     &capabilities.clone().into(),
                 )
-                .map_err(|_| rejected("registration_adapter_unsupported"))?
+                .map_err(|_| rejected("registration_adapter_unsupported"))?;
+                super::sdk::validate_callback_windows(&routes, &callback_windows)?;
+                routes.to_policy_value()
             };
             if !std::path::Path::new(&cwd).is_absolute() {
                 return Err(rejected("registration_cwd"));
@@ -356,6 +394,7 @@ impl Runtime {
                         process.clone(),
                         native,
                         sdk,
+                        callback_windows,
                         Arc::clone(&record.cancellation),
                         deadline,
                     ),

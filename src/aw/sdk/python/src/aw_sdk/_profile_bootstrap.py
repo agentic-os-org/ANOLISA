@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from aw_sdk.deployment import load_descriptor, read_file
+import stat
+
+from aw_sdk._profile_eval import MAX_PROFILE_BYTES
+from aw_sdk.deployment import SDK_PROFILE, _read_file, load_descriptor
 from aw_sdk.profile_source import ProfileSource, SessionIdentity
-from aw_sdk.sources import SOURCE_PROTOCOL
+from aw_sdk.transport import AwError
 
 
 async def bootstrap_profile(
@@ -23,22 +26,25 @@ async def bootstrap_profile(
     target. AW Service supplies the active policy. Wrap the business request
     in `async with profile.request()` or supply its SDK SourceSession to
     `profile.request(session)`. Await teardown before stopping the loop.
-    If required startup fails after installation, stop the application. Its
+    If required activation fails after verification, stop the application. Its
     installed entry points stay guarded until explicit teardown or process exit.
     """
     descriptor = load_descriptor(
         config_file,
         descriptor_file,
-        {"adapter": "sdk", "version": SOURCE_PROTOCOL, "entrypoint": "application"},
+        SDK_PROFILE,
         target,
     )
-    source = ProfileSource.probe(
-        read_file(profile_file),
+    document, mode = _read_file(profile_file, MAX_PROFILE_BYTES)
+    binding = descriptor.get("instrumentation_profiles")
+    if binding and stat.S_IMODE(mode) not in (0o400, 0o600):
+        raise AwError("source_profile_binding_mismatch")
+    source = ProfileSource.for_deployment(
+        document,
         availability=descriptor["availability"],
         session_id_context=session_id_context,
+        binding=binding,
     )
-    source.install()
-    source.verify()
     await source.activate(
         endpoint=descriptor["endpoint"],
         target=descriptor["target"],

@@ -87,10 +87,28 @@ The default timeout is 60 seconds; set a
 shorter `timeout` when a check must be quick. Use `sequential = true` when
 multiple Hooks for an event must run in order.
 
+When a Hook returns `ask`, it may include an optional `approvalReason`:
+
+```json
+{
+  "decision": "ask",
+  "approvalReason": "network access",
+  "systemMessage": "Review the full command before approving"
+}
+```
+
+`approvalReason` is the model-safe explanation returned in the tool error after
+the user denies the request. Core trims, redacts, bounds, and deduplicates these
+reasons for that tool call. Keep commands, permission previews, and secrets out
+of this field; `reason` and `systemMessage` remain UI-only and are not copied
+into the model-facing denial.
+
 ## Add context or child-process variables
 
-`hookSpecificOutput.additional_context` adds text to the Agent context. An
-`env` map is injected into the Hook child only:
+`hookSpecificOutput.additional_context` adds text to the Agent context.
+`PostToolUse` appends it to the tool result, `PostToolUseFailure` appends it
+to the failing tool result, and `UserPromptSubmit` / `SessionStart` add it as
+a context message. An `env` map is injected into the Hook child only:
 
 ```toml
 [[hooks.SessionStart]]

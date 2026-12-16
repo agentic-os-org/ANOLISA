@@ -1,5 +1,6 @@
 /** On-demand application-owned instrumentation over aw-hook-source/v1. */
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
 import {
   MessageChannel,
@@ -7,15 +8,18 @@ import {
   Worker,
 } from "node:worker_threads";
 import { loadDescriptor } from "./deployment.mjs";
-import { lazyAsyncIterator, runProfileCall } from "./profile-call.mjs";
+import { lazyAsyncIterator, runProfileCall, runProfileFallback } from "./profile-call.mjs";
 import {
+  fieldValue,
   intersectHooks,
   parseFieldPath,
   validateProfile,
 } from "./profile-eval.mjs";
-import { ProfilePatches } from "./profile-patch.mjs";
+import { ProfileSet } from "./profile-set.mjs";
 import {
   openProfileConnection,
+  packProfileError,
+  profileStatus,
   unpackProfileError,
 } from "./profile-connection.mjs";
 import { SOURCE_PROTOCOL, sourceCapabilities } from "./source-profile.mjs";
@@ -28,13 +32,19 @@ const unavailable = (cause) => new AwError("source_unavailable", { cause });
 const cleanupUnconfirmed = (cause) =>
   new AwError("source_cleanup_unconfirmed", { cause });
 
-function wireCapabilities(hooks, targets) {
+function wireCapabilities(hooks, targets, onApprovalRequested) {
+  // Method calls alone cannot prove a model send or compaction selection.
+  if (hooks["model.before_request"] || hooks["compact.before"])
+    throw new AwError("semantic_event_unavailable");
   const base = sourceCapabilities(Object.keys(hooks), {
+    onApprovalRequested,
     replaceInput: hooks["tool.before"]?.effects.includes("replace_input"),
     replaceResult: hooks["tool.after"]?.effects.includes("replace_result"),
     withholdResult:
       hooks["tool.after"]?.failure_actions.includes("withhold_result"),
   });
+  // A profile can present native prompts only at an installed permission hook.
+  if (!hooks["permission.request"]) delete base.events["permission.request"];
   for (const [event, hook] of Object.entries(hooks))
     base.events[event] = base.events[event].filter((effect) =>
       hook.effects.includes(effect),
@@ -70,12 +80,28 @@ function deadline(promise, timeoutMs) {
 }
 
 class WorkerConnection {
-  constructor(options) {
+  constructor(options, checkInstalled) {
+    const { port1, port2 } = new MessageChannel();
+    this.wake = new Int32Array(new SharedArrayBuffer(4));
+    this.checks = port1;
+    this.confirm = (reply) => {
+      try {
+        checkInstalled();
+        reply.postMessage(null);
+      } catch (error) {
+        reply.postMessage(packProfileError(error));
+      } finally {
+        reply.close();
+      }
+    };
+    port1.on("message", this.confirm);
+    port1.unref();
     const env = { ...process.env };
     delete env.AW_PROFILE_BOOTSTRAP;
     delete env.NODE_OPTIONS;
     this.worker = new Worker(new URL("./profile-worker.mjs", import.meta.url), {
-      workerData: options,
+      workerData: { options, checks: port2, wake: this.wake },
+      transferList: [port2],
       execArgv: [],
       env,
     });
@@ -89,28 +115,40 @@ class WorkerConnection {
     this.worker.unref();
   }
 
-  request(operation, args, signal, timeoutMs) {
+  request(operation, args, signal, timeoutMs, scope) {
     if (this.error) throw this.error;
     signal?.throwIfAborted();
     const { port1, port2 } = new MessageChannel();
-    const wait =
-      timeoutMs === undefined
-        ? undefined
-        : new Int32Array(new SharedArrayBuffer(4));
+    const wait = timeoutMs !== undefined;
     const unwrap = (reply) => {
+      // Revoke once, even if concurrent replies arrive out of order.
+      if (scope && reply.fallback !== undefined) {
+        scope.taskId = undefined;
+        scope.fallback = reply.fallback;
+      }
       if (reply.error) throw unpackProfileError(reply.error);
       return reply.value;
     };
     try {
       this.worker.postMessage({ operation, args, port: port2, wait }, [port2]);
       if (wait) {
-        if (Atomics.wait(wait, 0, 0, timeoutMs) === "timed-out") {
-          port1.postMessage("cancel");
-          throw unavailable();
+        // The worker can need a live export check while this thread waits for RPC.
+        // Sample before reading both queues so a concurrent post cannot lose its wakeup.
+        const deadline = performance.now() + timeoutMs;
+        for (;;) {
+          const seen = Atomics.load(this.wake, 0);
+          const check = receiveMessageOnPort(this.checks);
+          if (check) {
+            this.confirm(check.message);
+            continue;
+          }
+          const reply = receiveMessageOnPort(port1);
+          if (reply) return unwrap(reply.message);
+          if (Atomics.wait(this.wake, 0, seen, deadline - performance.now()) === "timed-out") {
+            port1.postMessage("cancel");
+            throw unavailable();
+          }
         }
-        const reply = receiveMessageOnPort(port1);
-        if (!reply) throw unavailable();
-        return unwrap(reply.message);
       }
     } catch (error) {
       port1.close();
@@ -144,6 +182,7 @@ class WorkerConnection {
     try {
       await this.request("close", [options]);
     } finally {
+      this.checks.close();
       await this.worker.terminate();
     }
   }
@@ -156,6 +195,7 @@ function needsWorker(targets) {
 export class ProfileSource {
   #patches;
   #availability;
+  #profileDigests;
   #ledger = new Set();
   #cleanupFailure;
   #phase = "probed";
@@ -167,20 +207,31 @@ export class ProfileSource {
   #closing;
   #failure;
 
-  constructor(token, profile, hooks, options, patches) {
+  constructor(token, profile, hooks, options, patches, digests) {
     if (token !== profileToken)
       throw new AwError("source_profile_probe_required");
     this.profile = profile;
     this.hooks = hooks;
     this.options = Object.freeze({ ...options });
     this.#availability = options.availability ?? "required";
+    this.#profileDigests = digests;
     this.packageVersion = patches.packageVersion;
     this.#patches = patches;
     Object.freeze(this);
   }
 
-  static async probe(profile, options = {}) {
-    const document = validateProfile(profile);
+  static probe(profile, options = {}) {
+    return ProfileSource.probeSet([profile], options);
+  }
+
+  static async probeSet(profiles, options = {}, binding) {
+    // Validate and hash the same snapshot even if a caller supplied a shared byte buffer.
+    const inputs = Object.values(profiles).map(input => input instanceof Uint8Array ? Buffer.from(input) : input);
+    const documents = inputs.map(validateProfile);
+    if (!Array.isArray(profiles) && Object.keys(profiles).some((id, i) => documents[i].id !== id))
+      throw new AwError("source_profile_binding_mismatch");
+    const targets = Object.freeze(documents.flatMap((profile) => profile.targets));
+    const document = Object.freeze({ ...documents[0], targets });
     if (
       document.targets.some(
         ({ hooks, fields }) => hooks["turn.stop"] && fields.output,
@@ -189,17 +240,26 @@ export class ProfileSource {
       throw new AwError("source_field_unavailable", {
         message: "turn.stop.output",
       });
+    if (targets.some(target => target.hooks["permission.request"] && !target.fields.input))
+      throw new AwError("source_field_unavailable", { message: "permission.request.input" });
+    if (options.requireSessionField !== undefined && typeof options.requireSessionField !== "boolean")
+      throw new AwError("source_profile_invalid", {
+        message: "requireSessionField must be boolean",
+      });
+    if (options.requireSessionField && targets.some(({ fields }) => fields.session_id?.codec !== "text"))
+      throw new AwError("source_field_unavailable", { message: "session_id" });
     const hooks = intersectHooks(document.targets);
-    wireCapabilities(hooks, document.targets);
+    const capabilities = wireCapabilities(hooks, document.targets);
     if (
       !["required", "native_fallback"].includes(
         options.availability ?? "required",
       )
     )
       throw new AwError("availability_required");
-    const patches = new ProfilePatches(document, options);
+    const patches = new ProfileSet(inputs, documents, targets, options);
+    const digests = patches.registrationDigests(binding, capabilities);
     await patches.probe();
-    return new ProfileSource(profileToken, document, hooks, options, patches);
+    return new ProfileSource(profileToken, document, hooks, options, patches, digests);
   }
 
   get state() {
@@ -252,11 +312,11 @@ export class ProfileSource {
     }
   }
 
-  activate(options = {}) {
+  activate(options = {}, { waitForAttach = true } = {}) {
     if (this.#phase !== "verified")
       throw new AwError("source_profile_invalid_state");
     this.#phase = "activating";
-    this.#activation = this.#open(options)
+    this.#activation = this.#open(options, waitForAttach)
       .then(() => {
         if (this.#phase !== "activating" || this.#failure)
           throw unavailable(this.#failure);
@@ -271,9 +331,13 @@ export class ProfileSource {
     return this.#activation;
   }
 
-  async #open(options) {
+  async #open(options, waitForAttach) {
     const availability = this.#availability;
-    const capabilities = wireCapabilities(this.hooks, this.profile.targets);
+    const capabilities = wireCapabilities(this.hooks, this.profile.targets, options.onApprovalRequested);
+    const interactive = Object.values(capabilities.events).some(effects => effects.includes("ask"));
+    if (interactive && needsWorker(this.profile.targets)) throw new AwError("approval_requires_async_profile");
+    if (this.hooks["permission.request"] && !capabilities.events["permission.request"].includes("ask"))
+      throw new AwError("approval_presenter_required");
     const {
       endpoint,
       target,
@@ -305,15 +369,25 @@ export class ProfileSource {
       typeof location.target !== "string"
     )
       throw new AwError("source_profile_connection_required");
-    this.#startup.signal.throwIfAborted();
+    if (location.instrumentationProfiles)
+      this.#profileDigests = this.#patches.registrationDigests(location.instrumentationProfiles, capabilities);
+    const checkInstalled = () => {
+      this.#startup.signal.throwIfAborted();
+      if (this.#failure) throw unavailable(this.#failure);
+      this.#patches.checkInstalled();
+    };
+    checkInstalled();
     this.#availability = location.availability;
     const request = {
       capabilities,
       cooperative,
+      waitForAttach,
       connection: {
+        ...(interactive && { onApprovalRequested: options.onApprovalRequested }),
         endpoint: location.endpoint,
         target: location.target,
         availability: location.availability,
+        profileDigests: this.#profileDigests,
         cwd,
         environment,
         timeoutMs,
@@ -322,54 +396,81 @@ export class ProfileSource {
       session: { sessionId, timeoutMs, cwd, environment },
     };
     if (needsWorker(this.profile.targets)) {
-      const worker = new WorkerConnection(request);
+      const worker = new WorkerConnection(request, checkInstalled);
       this.#binding = { close: (options) => worker.close(options) };
       const status = await worker.request("prepare", [], this.#startup.signal);
-      const budget = Math.max(
-        0,
-        ...(status.routes?.hooks ?? []).map((hook) => hook.budget_ms),
-      );
-      Object.assign(this.#binding, {
-        ...status,
-        dispatch: ([operation, ...args], { signal, sync }) =>
-          worker.request(
-            operation,
-            args,
-            signal,
-            sync
-              ? Math.min(
-                  2 ** 31 - 1,
-                  budget + Math.max(1000, timeoutMs) + timeoutMs,
-                )
-              : undefined,
-          ),
-      });
+      const bind = (status, key) => {
+        const budget = Math.max(0, ...(status.routes?.hooks ?? []).map((hook) => hook.budget_ms));
+        return {
+          ...status,
+          dispatch: ([operation, ...args], { signal, sync }) =>
+            worker.request(operation, key === undefined ? args : [key, ...args], signal,
+              sync ? Math.min(2 ** 31 - 1, budget + 2 * timeoutMs + 1000) : undefined, status.scope),
+        };
+      };
+      if (cooperative) {
+        Object.assign(this.#binding, {
+          acquire: (sync) => {
+            const key = randomUUID();
+            const budget = sync ? 3 * timeoutMs + 1000 : undefined;
+            const prepared = worker.request("acquire", [key], this.#startup.signal, budget);
+            const confirm = (status) => ({
+              ...bind(status, key),
+              release: () => worker.request("release", [key], undefined, budget),
+            });
+            return sync ? confirm(prepared) : prepared.then(confirm);
+          },
+        });
+      } else {
+        Object.assign(this.#binding, bind(status));
+      }
     } else {
-      const { source, session } = await openProfileConnection(
+      const { source, session, acquire } = await openProfileConnection(
         request,
         this.#startup.signal,
+        checkInstalled,
       );
-      this.#binding = {
-        sessionId: session.sessionId,
-        fallback: session.fallback,
-        routes: session.task?.routes,
+      const bind = (active) => ({
+        ...profileStatus(active),
         dispatch: ([operation, ...args], { signal }) => {
           const options = { ...args.at(-1), signal };
-          return session[operation](...args.slice(0, -1), options);
+          return active[operation](...args.slice(0, -1), options);
         },
-        close: (options) => source.close(options),
-      };
+      });
+      this.#binding = { close: (options) => source.close(options) };
+      if (acquire) {
+        this.#binding.acquire = async () => {
+          const active = await acquire(this.#startup.signal);
+          return { ...bind(active), release: () => active.close() };
+        };
+      } else {
+        Object.assign(this.#binding, bind(session));
+      }
     }
   }
 
   #invoke(target, original, receiver, args, getCurrent, newTarget) {
+    // Scope acquisition and the first iterator read can both run after the caller resumes.
+    const { fields } = target;
+    const cooperative = Boolean(this.#binding?.acquire);
+    const deferredTool = fields.tool_name && (cooperative || target.call === "async_iter");
+    let entry;
+    if (this.#phase === "active" && (this.options.requireSessionField || deferredTool)) {
+      const context = { receiver, args };
+      entry = {
+        cooperative,
+        sessionId: fieldValue(fields.session_id, context),
+        callId: fieldValue(fields.call_id, context),
+        toolName: fieldValue(fields.tool_name, context),
+      };
+    }
     const call = () =>
-      this.#call(target, original, receiver, args, getCurrent, newTarget);
+      this.#call(target, original, receiver, args, getCurrent, newTarget, entry);
     if (
       target.call === "async_iter" &&
       this.#phase === "active" &&
       !this.#failure &&
-      !this.#binding.fallback &&
+      !this.#binding.scope?.fallback &&
       !newTarget
     ) {
       return lazyAsyncIterator(AsyncLocalStorage.bind(call));
@@ -377,36 +478,74 @@ export class ProfileSource {
     return call();
   }
 
-  #call(target, original, receiver, args, getCurrent, newTarget) {
+  #call(target, original, receiver, args, getCurrent, newTarget, entry) {
     const ended = ["draining", "closed"].includes(this.#phase);
-    if (this.#failure || (ended && this.#availability !== "native_fallback"))
+    const pending = this.#profileDigests && !this.#epoch;
+    if (this.#failure || ((ended || pending) && this.#availability === "required"))
       throw unavailable(this.#failure);
     const fn = getCurrent();
     const callNative = (callArgs) =>
       newTarget
         ? Reflect.construct(fn, callArgs, newTarget)
         : Reflect.apply(fn, receiver, callArgs);
-    if (ended) return callNative(args);
+    const fallback = () => runProfileFallback(target, () => callNative(args));
+    if (ended) return fallback();
     this.#patches.verifyCurrent(target, original, fn);
-    if (!this.#epoch || this.#binding.fallback) return callNative(args);
+    if (!this.#epoch || this.#binding.scope?.fallback) return fallback();
     if (newTarget && target.call !== "sync")
       throw new AwError("source_verify_call_shape");
     const { promise, resolve } = Promise.withResolvers();
     this.#ledger.add(promise);
+    let binding, finishing;
     const release = (cleanupError) => {
       if (cleanupError) this.#cleanupFailure ??= cleanupError;
-      this.#ledger.delete(promise);
-      resolve();
+      if (finishing) return finishing;
+      const done = () => {
+        this.#ledger.delete(promise);
+        resolve();
+      };
+      const failed = (error) => {
+        this.#cleanupFailure ??= error;
+        throw cleanupUnconfirmed(error);
+      };
+      try {
+        const pending = binding?.release?.();
+        if (pending?.then) {
+          finishing = pending.catch(failed).finally(done);
+          finishing.catch(() => {});
+          return finishing;
+        }
+      } catch (error) {
+        failed(error);
+      } finally {
+        if (!finishing) {
+          finishing = Promise.resolve();
+          done();
+        }
+      }
     };
-    return runProfileCall({
-      target,
-      receiver,
-      args,
-      options: this.options,
-      binding: this.#binding,
-      callNative,
-      release,
-    });
+    const start = (active) => {
+      binding = active;
+      if (binding.scope.fallback) {
+        const pending = release();
+        return pending?.then ? pending.then(fallback) : fallback();
+      }
+      return runProfileCall({
+        target, receiver, args, options: this.options, binding, callNative, release, entry,
+      });
+    };
+    const sync = target.call === "sync" || target.call === "sync_iter";
+    try {
+      const active = this.#binding.acquire ? this.#binding.acquire(sync) : this.#binding;
+      if (active?.then) return active.then(start, (error) => {
+        release();
+        throw error;
+      });
+      return start(active);
+    } catch (error) {
+      release();
+      throw error;
+    }
   }
 
   async teardown(timeoutMs = 5000) {

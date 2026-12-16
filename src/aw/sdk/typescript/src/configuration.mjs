@@ -1,7 +1,7 @@
 /** Share AW's authoritative offline parser across optional framework bindings. */
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute } from "node:path";
 import { AwError } from "./transport.mjs";
 
 const execute = promisify(execFile);
@@ -48,22 +48,17 @@ export async function loadConfiguration({
       typeof document.observe_session_start !== "boolean")
   )
     throw new AwError("sdk_configuration_invalid");
-  const daemon = document.daemon;
-  const endpoint =
-    daemon.endpoint !== "auto"
-      ? daemon.endpoint
-      : daemon.state_dir !== "auto"
-        ? join(daemon.state_dir, "aw.sock")
-        : undefined;
-  if (!endpoint || !isAbsolute(endpoint))
+  const { endpoint } = document;
+  if (typeof endpoint !== "string" || !isAbsolute(endpoint))
     throw new AwError("sdk_explicit_service_path_required");
   return {
     target: document.target,
     endpoint,
     inputEnabled: document.input_enabled,
+    ...(document.tool_policy ? {toolPolicy: document.tool_policy} : {}),
     ...(document.observe_session_start ? { sessionStartEnabled: true } : {}),
     availability:
-      requiresService || document.target_requires_service
+      (requiresService && !document.tool_policy) || document.target_requires_service
         ? "required"
         : "native_fallback",
   };

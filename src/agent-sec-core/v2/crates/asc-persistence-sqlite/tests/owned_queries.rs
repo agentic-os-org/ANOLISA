@@ -189,6 +189,7 @@ fn totals_and_half_open_time_windows_precede_pagination() {
             QueryWindow {
                 since: Some(1_893_456_001.0),
                 until: Some(1_893_456_002.0),
+                ..QueryWindow::default()
             },
             page(0),
             false,
@@ -446,6 +447,7 @@ fn exact_session_filter_preserves_scope_totals_and_time_window() {
             QueryWindow {
                 since: Some(1_893_456_003.0),
                 until: None,
+                ..QueryWindow::default()
             },
         ),
     ] {
@@ -692,6 +694,393 @@ fn malformed_candidates_do_not_hide_valid_correlations_or_observations() {
         );
         assert!(items.iter().all(|item| item["uid"] == 1000));
     }
+}
+
+/// A shared leap bucket is an ordering key, not a duration: the timeline and the
+/// nearest-match reducer must use chronological instants, so an ordinary final
+/// microsecond still precedes `:60`, and `:60.5` beats `:60` on a `.5`
+/// observation instead of falling back to the event id.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn leap_bucket_order_and_correlation_use_chronological_instants() {
+    let directory = TempDir::new().unwrap();
+    let obs_path = directory.path().join("obs.db");
+    let sec_path = directory.path().join("sec.db");
+
+    let observations = ObservabilitySqliteWriter::new(&obs_path).unwrap();
+    observations
+        .write_or_raise(
+            &ObservabilityRecord::from_json_value(&json!({
+                "hook":"before_agent_run",
+                "observedAt":"2016-12-31T23:59:60.500000Z",
+                "metadata":{"sessionId":"leap-session","runId":"leap-run"},
+                "metrics":{"user_input":"x"}
+            }))
+            .unwrap(),
+            1000,
+        )
+        .unwrap();
+
+    let security = SqliteEventWriter::new(&sec_path).unwrap();
+    security.probe().unwrap();
+    security.prepare_query_indexes().unwrap();
+    let conn = Connection::open(&sec_path).unwrap();
+    for (event_id, category, timestamp, stored_epoch) in [
+        (
+            "a-prompt-whole",
+            "prompt_scan",
+            "2016-12-31T23:59:60Z",
+            1_483_228_800.0_f64,
+        ),
+        (
+            "b-prompt-half",
+            "prompt_scan",
+            "2016-12-31T23:59:60.500000Z",
+            1_483_228_800.5,
+        ),
+        (
+            "c-pii-last",
+            "pii_scan",
+            "2016-12-31T23:59:59.999999Z",
+            1_483_228_799.999_999,
+        ),
+    ] {
+        conn.execute(
+            "INSERT INTO security_events(event_id,event_type,category,result,timestamp,\
+             timestamp_epoch,trace_id,pid,uid,session_id,run_id,tool_call_id,details) \
+             VALUES (?1,'scan',?2,'succeeded',?3,?4,'',1,1000,'leap-session','leap-run',\
+             'shared-tool','{}')",
+            rusqlite::params![event_id, category, timestamp, stored_epoch],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let service = ObservabilityQueryService::new(
+        SqliteObservabilityQueries::new(obs_path),
+        SqliteSecurityQueries::new(sec_path),
+    );
+    let timeline = service
+        .timeline(
+            QueryScope::Own(1000),
+            "leap-session",
+            "leap-run",
+            QueryWindow::default(),
+            QueryPage {
+                limit: 10,
+                offset: 0,
+            },
+            true,
+            &control(),
+        )
+        .unwrap();
+    let items = timeline["items"].as_array().unwrap();
+    assert_eq!(
+        items.len(),
+        3,
+        "two categories plus the observation: {timeline}"
+    );
+    assert_eq!(
+        items[0]["timestamp"], "2016-12-31T23:59:59.999999Z",
+        "the ordinary final microsecond precedes every leap instant"
+    );
+    assert!(
+        items[1..]
+            .iter()
+            .all(|item| item["timestamp"] == "2016-12-31T23:59:60.500000Z"),
+        "the coincident leap fraction ties with the observation, not the whole second"
+    );
+
+    let correlated = |category: &str| {
+        items
+            .iter()
+            .find(|item| item["kind"] == "security" && item["event"]["category"] == category)
+            .unwrap_or_else(|| panic!("missing {category} correlation in {timeline}"))
+    };
+    let prompt = correlated("prompt_scan");
+    assert_eq!(
+        prompt["event"]["event_id"], "b-prompt-half",
+        "the coincident leap fraction must beat the whole second, not lose to id order"
+    );
+    assert_eq!(prompt["match"]["time_delta_seconds"], 0.0);
+
+    let pii = correlated("pii_scan");
+    assert_eq!(pii["event"]["event_id"], "c-pii-last");
+    let delta = pii["match"]["time_delta_seconds"].as_f64().unwrap();
+    assert!(
+        (delta - (-0.500_001)).abs() < 1e-9,
+        "the report must carry the real duration, got {delta}"
+    );
+}
+
+/// Runs one timed (field+time) correlation scenario against a fresh store.
+///
+/// The observation is a `before_tool_call` record with a real run but a blank
+/// tool call id, so retrieval takes the timed candidate-window branch instead
+/// of exact id matching. Returns the selected security event id and its
+/// reported duration.
+fn timed_correlation(
+    observed_at: &str,
+    session: &str,
+    event_at: &str,
+    event_epoch: f64,
+) -> Option<(String, f64)> {
+    let directory = TempDir::new().unwrap();
+    let obs_path = directory.path().join("obs.db");
+    let sec_path = directory.path().join("sec.db");
+    let observations = ObservabilitySqliteWriter::new(&obs_path).unwrap();
+    observations
+        .write_or_raise(
+            &ObservabilityRecord::from_json_value(&json!({
+                "hook":"before_tool_call",
+                "observedAt":observed_at,
+                "metadata":{"sessionId":session,"runId":"timed-run","toolCallId":""},
+                "metrics":{"tool_name":"exec","parameters":{"command":"echo x"}}
+            }))
+            .unwrap(),
+            1000,
+        )
+        .unwrap();
+    let security = SqliteEventWriter::new(&sec_path).unwrap();
+    security.probe().unwrap();
+    security.prepare_query_indexes().unwrap();
+    let conn = Connection::open(&sec_path).unwrap();
+    conn.execute(
+        "INSERT INTO security_events(event_id,event_type,category,result,timestamp,\
+         timestamp_epoch,trace_id,pid,uid,session_id,run_id,tool_call_id,details) \
+         VALUES ('candidate-inside','scan','code_scan','succeeded',?1,?2,'',1,1000,?3,\
+         'timed-run',NULL,?4)",
+        rusqlite::params![
+            event_at,
+            event_epoch,
+            session,
+            json!({"request":{"code":"echo x"},"result":{"verdict":"deny"}}).to_string()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    let service = ObservabilityQueryService::new(
+        SqliteObservabilityQueries::new(obs_path),
+        SqliteSecurityQueries::new(sec_path),
+    );
+    let timeline = service
+        .timeline(
+            QueryScope::Own(1000),
+            session,
+            "timed-run",
+            QueryWindow::default(),
+            QueryPage {
+                limit: 10,
+                offset: 0,
+            },
+            true,
+            &control(),
+        )
+        .unwrap();
+    timeline["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "security")
+        .map(|item| {
+            (
+                item["event"]["event_id"].as_str().unwrap().to_owned(),
+                item["match"]["time_delta_seconds"].as_f64().unwrap(),
+            )
+        })
+}
+
+/// Timed candidate retrieval and the reducer must share one POSIX projection:
+/// a leap-adjacent match 9.75 s away is reachable in both directions, the
+/// declared 10 s boundary is inclusive, and just outside it is not.
+#[test]
+fn timed_correlation_reaches_across_the_leap_in_both_directions() {
+    let leap_observation = "2016-12-31T23:59:60.500000Z";
+    let (id, delta) = timed_correlation(
+        leap_observation,
+        "timed-forward",
+        "2017-01-01T00:00:10.250000Z",
+        1_483_228_810.25,
+    )
+    .expect("the +9.75 s candidate is inside the window");
+    assert_eq!(id, "candidate-inside");
+    assert!((delta - 9.75).abs() < 1e-9, "forward duration, got {delta}");
+
+    let (_, delta) = timed_correlation(
+        leap_observation,
+        "timed-boundary",
+        "2017-01-01T00:00:10.500000Z",
+        1_483_228_810.5,
+    )
+    .expect("the declared 10 s boundary is inclusive");
+    assert!(
+        (delta - 10.0).abs() < 1e-9,
+        "boundary duration, got {delta}"
+    );
+
+    assert!(
+        timed_correlation(
+            leap_observation,
+            "timed-outside",
+            "2017-01-01T00:00:10.500001Z",
+            1_483_228_810.500_001,
+        )
+        .is_none(),
+        "a candidate just outside 10 s must not correlate"
+    );
+
+    let (id, delta) = timed_correlation(
+        "2017-01-01T00:00:10.250000Z",
+        "timed-reverse",
+        "2016-12-31T23:59:60.500000Z",
+        1_483_228_799.999_999,
+    )
+    .expect("the -9.75 s leap candidate is inside the window");
+    assert_eq!(id, "candidate-inside");
+    assert!((delta + 9.75).abs() < 1e-9, "reverse duration, got {delta}");
+}
+
+/// Runs one timed correlation where a dense band of same-session rows sits
+/// outside the exact window (10.5 s away) ahead of the valid candidate.
+///
+/// Every slack row carries `slack_details`; a 5 KB payload makes the band
+/// exceed the 4 MiB budget on its own, so a query that filters after the cap
+/// or the budget loses the valid row.
+fn timed_correlation_past_slack(
+    observed_at: &str,
+    session: &str,
+    slack_at: &str,
+    slack_count: usize,
+    slack_details: &str,
+) -> Option<(String, f64)> {
+    let epoch = |timestamp: &str| {
+        asc_security_events::timestamp::utc_iso_to_epoch(timestamp, "timestamp").expect("epoch")
+    };
+    let slack_epoch = epoch(slack_at);
+    let event_epoch = epoch(observed_at);
+    let directory = TempDir::new().unwrap();
+    let obs_path = directory.path().join("obs.db");
+    let sec_path = directory.path().join("sec.db");
+    let observations = ObservabilitySqliteWriter::new(&obs_path).unwrap();
+    observations
+        .write_or_raise(
+            &ObservabilityRecord::from_json_value(&json!({
+                "hook":"before_tool_call",
+                "observedAt":observed_at,
+                "metadata":{"sessionId":session,"runId":"timed-run","toolCallId":""},
+                "metrics":{"tool_name":"exec","parameters":{"command":"echo x"}}
+            }))
+            .unwrap(),
+            1000,
+        )
+        .unwrap();
+    let security = SqliteEventWriter::new(&sec_path).unwrap();
+    security.probe().unwrap();
+    security.prepare_query_indexes().unwrap();
+    let conn = Connection::open(&sec_path).unwrap();
+    {
+        let mut insert = conn
+            .prepare(
+                "INSERT INTO security_events(event_id,event_type,category,result,timestamp,\
+                 timestamp_epoch,trace_id,pid,uid,session_id,run_id,tool_call_id,details) \
+                 VALUES (?1,'scan','code_scan','succeeded',?2,?3,'',1,1000,?4,'timed-run',\
+                 NULL,?5)",
+            )
+            .unwrap();
+        for index in 0..slack_count {
+            insert
+                .execute(rusqlite::params![
+                    format!("slack-{index:04}"),
+                    slack_at,
+                    slack_epoch,
+                    session,
+                    slack_details,
+                ])
+                .unwrap();
+        }
+    }
+    conn.execute(
+        "INSERT INTO security_events(event_id,event_type,category,result,timestamp,\
+         timestamp_epoch,trace_id,pid,uid,session_id,run_id,tool_call_id,details) \
+         VALUES ('candidate-inside','scan','code_scan','succeeded',?1,?2,'',1,1000,?3,\
+         'timed-run',NULL,?4)",
+        rusqlite::params![
+            observed_at,
+            event_epoch,
+            session,
+            json!({"request":{"code":"echo x"},"result":{"verdict":"deny"}}).to_string()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    let service = ObservabilityQueryService::new(
+        SqliteObservabilityQueries::new(obs_path),
+        SqliteSecurityQueries::new(sec_path),
+    );
+    let timeline = service
+        .timeline(
+            QueryScope::Own(1000),
+            session,
+            "timed-run",
+            QueryWindow::default(),
+            QueryPage {
+                limit: 10,
+                offset: 0,
+            },
+            true,
+            &control(),
+        )
+        .unwrap();
+    timeline["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "security")
+        .map(|item| {
+            (
+                item["event"]["event_id"].as_str().unwrap().to_owned(),
+                item["match"]["time_delta_seconds"].as_f64().unwrap(),
+            )
+        })
+}
+
+/// A dense out-of-window band must be discarded before the candidate cap and
+/// the 4 MiB payload budget, so the timed match is still correlated. The band
+/// rows carry 5 KB each, exceeding the budget on their own.
+#[test]
+fn a_dense_out_of_window_band_does_not_hide_a_timed_match() {
+    let slack = json!({"padding": "x".repeat(5000)}).to_string();
+    let (id, delta) = timed_correlation_past_slack(
+        "2030-01-01T00:00:00Z",
+        "dense-service",
+        "2029-12-31T23:59:49.500000Z",
+        1000,
+        &slack,
+    )
+    .expect("the in-window candidate must survive the dense slack band");
+    assert_eq!(id, "candidate-inside");
+    assert!((delta).abs() < 1e-9, "coincident duration, got {delta}");
+}
+
+/// The same crowding hazard across a leap second: the band is 10.5 s before a
+/// leap observation and the valid row is a coincident leap instant.
+#[test]
+fn a_dense_band_beside_a_leap_does_not_hide_a_timed_match() {
+    let (id, delta) = timed_correlation_past_slack(
+        "2016-12-31T23:59:60.500000Z",
+        "dense-leap-service",
+        "2016-12-31T23:59:50.000000Z",
+        1000,
+        "{}",
+    )
+    .expect("the leap candidate must survive the dense slack band");
+    assert_eq!(id, "candidate-inside");
+    assert!(
+        (delta).abs() < 1e-9,
+        "coincident leap duration, got {delta}"
+    );
 }
 
 /// QRY-008/011: optional correlation storage faults preserve the observation page.

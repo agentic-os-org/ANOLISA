@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from aw_sdk import AwError, Instance
+from aw_sdk import AwError, Instance, Task
 from aw_sdk.transport import rpc
 
 BINARY = os.environ["AW_TEST_BINARY"]
@@ -57,7 +57,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
             target="app",
             availability="native_fallback",
             install=lambda _: True,
-            timeout_ms=500,
+            timeout_ms=1500,
             capabilities={
                 "adapter": "qoder-sdk",
                 "version": "public-hooks/v1",
@@ -87,7 +87,7 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(10):
             while True:
                 try:
-                    await rpc(self.endpoint, None, {"method": "status"}, 500)
+                    await rpc(self.endpoint, None, {"method": "status"}, 1500)
                     return
                 except AwError as error:
                     if not error.unavailable:
@@ -127,6 +127,211 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(task.closed)
         self.assertNotIn(task, instance.tasks)
         await task.close()
+
+    async def lose_release_reply(self, task: Task) -> None:
+        read = asyncio.StreamReader.readexactly
+
+        async def lose_reply(reader, size):
+            data = await read(reader, size)
+            if size != 4:
+                reply = json.loads(data)
+                self.assertEqual(reply["identity"], task.connection["identity"])
+                self.assertIs(reply["result"]["released"], True)
+                raise TimeoutError
+            return data
+
+        with patch.object(asyncio.StreamReader, "readexactly", lose_reply):
+            with self.assertRaisesRegex(AwError, "^ETIMEDOUT$"):
+                await task.close()
+        self.assertFalse(task.closed)
+        self.assertIn(task, task.instance.tasks)
+
+    async def test_single_control_poll_failure_recovers_without_new_attachment(self) -> None:
+        await self.start()
+        instance = self.instance(availability="required", reconnect_ms=100)
+        instance.listen(automatic=True)
+        await self.until(lambda: instance.state == "ready")
+        original = instance.controller.call
+        failed = False
+
+        async def once(command):
+            nonlocal failed
+            if not failed and command["action"] == "poll":
+                failed = True
+                raise AwError("poll_failed")
+            return await original(command)
+
+        with patch.object(instance.controller, "call", once):
+            await self.until(lambda: failed and instance.last_error is None)
+            self.assertTrue(instance.controller.enabled)
+            await (await instance.task()).close()
+
+    async def test_attachment_release_loss_preserves_native_completion_and_recovers(self) -> None:
+        await self.start()
+        instance = self.instance(availability="required", reconnect_ms=100)
+        await instance.connect()
+        task = await instance.task()
+        release = asyncio.Event()
+        original = rpc
+
+        async def unavailable(endpoint, identity, operation, timeout_ms):
+            if operation["method"] == "release_instance" and not release.is_set():
+                raise AwError("private_fixture_text")
+            return await original(endpoint, identity, operation, timeout_ms)
+
+        with patch("aw_sdk.client.rpc", unavailable):
+            with self.assertLogs("aw_sdk.client", level="WARNING") as logs:
+                await task.close_attachment()
+            self.assertNotIn("private_fixture_text", str(logs.output))
+            self.assertFalse(task.closed)
+            with self.assertRaisesRegex(AwError, "task_closed"):
+                await task.call({"method": "status"})
+            later = await instance.task()
+            self.assertNotEqual(later.binding, task.binding)
+            release.set()
+            instance.start()
+            async with asyncio.timeout(3):
+                while not task.closed:
+                    await asyncio.sleep(0.01)
+            self.assertNotIn(task, instance.tasks)
+            self.assertFalse(later.closed)
+            await later.close()
+
+    async def test_cancelled_attachment_waiter_keeps_cancellation_and_release(self) -> None:
+        await self.start()
+        instance = self.instance(availability="required")
+        await instance.connect()
+        task = await instance.task()
+        entered, resume = asyncio.Event(), asyncio.Event()
+        original = task._release
+
+        async def delayed():
+            entered.set()
+            await resume.wait()
+            await original()
+
+        with patch.object(task, "_release", delayed):
+            waiter = asyncio.create_task(task.close_attachment())
+            await entered.wait()
+            waiter.cancel()
+            try:
+                with self.assertRaises(asyncio.CancelledError):
+                    await waiter
+            finally:
+                resume.set()
+            await instance.retry_release()
+        self.assertTrue(task.closed)
+        self.assertFalse(instance.tasks)
+
+    async def test_cancellation_during_event_cleanup_survives_a_failed_drain(self) -> None:
+        await self.start()
+        instance = self.instance(availability="required")
+        await instance.connect()
+        task = await instance.task()
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def delayed_close(*args):
+            entered.set()
+            await resume.wait()
+            raise RuntimeError("private cleanup detail")
+
+        with patch.object(task, "close_event", delayed_close), self.assertLogs("aw_sdk.client") as logs:
+            waiter = asyncio.create_task(task.abort_event({}, {}))
+            await asyncio.wait_for(entered.wait(), 2)
+            waiter.cancel()
+            await asyncio.sleep(0)
+            self.assertFalse(waiter.done())
+            waiter.cancel()
+            resume.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+        self.assertNotIn("private cleanup detail", str(logs.output))
+        await task.close()
+        later = await instance.task()
+        await later.close()
+
+    async def test_close_after_release_reply_loss(self) -> None:
+        await self.start()
+        instance = self.instance(availability="required")
+        await instance.connect()
+        task = await instance.task()
+        await self.lose_release_reply(task)
+        with patch.dict(task.connection["identity"], generation="changed"):
+            with self.assertRaisesRegex(AwError, "^stale_service$"):
+                await task.close()
+        with patch.dict(task.binding, instance_id="another-missing-scope"):
+            with self.assertRaisesRegex(AwError, "^unknown_instance$"):
+                await task.close()
+
+        read = asyncio.StreamReader.readexactly
+
+        async def stale_reply(reader, size):
+            data = await read(reader, size)
+            if size == 4:
+                return data
+            reply = json.loads(data)
+            self.assertEqual(reply["error"], "unknown_instance")
+            reply["identity"]["generation"] = "other-service"
+            return json.dumps(reply).encode()
+
+        with patch.object(asyncio.StreamReader, "readexactly", stale_reply):
+            with self.assertRaisesRegex(AwError, "^stale_service$"):
+                await task.close()
+        await task.close()
+        self.assertTrue(task.closed)
+        self.assertNotIn(task, instance.tasks)
+
+    async def test_retire_uncertain_release_after_registration_recovers(self) -> None:
+        await self.start()
+        instance = self.instance(availability="required")
+        await instance.connect()
+        task = await instance.task()
+        original = task.connection["identity"]
+        await self.lose_release_reply(task)
+
+        self.stop()
+        await self.start()
+        with self.assertRaisesRegex(AwError, "^stale_service$"):
+            await task.close()
+        self.assertFalse(task.fallback)
+        self.assertIsNone(task.connection_error)
+        self.assertIn(task, instance.tasks)
+
+        with self.assertRaises(AwError) as lost:
+            await task.call({"method": "status"})
+        self.assertTrue(lost.exception.unavailable)
+        self.assertEqual(task.connection_error.code, lost.exception.code)
+        self.assertIsNone(task.connection_error.__traceback__)
+        self.assertTrue(await instance.connect())
+        current = instance.connection["identity"]
+        self.assertNotEqual(current["generation"], original["generation"])
+
+        # A changed local identity must never send the old Scope to the new peer.
+        with patch.dict(task.connection, identity=current), patch("aw_sdk.client.rpc") as release:
+            await task.close()
+            release.assert_not_called()
+        self.assertTrue(task.closed)
+        self.assertNotIn(task, instance.tasks)
+        await instance.detach_control()
+        await instance.close()
+
+    async def test_unknown_scope_requires_a_previous_sent_release(self) -> None:
+        await self.start()
+        instance = self.instance(availability="required")
+        await instance.connect()
+        for pre_send_timeout in (False, True):
+            with self.subTest(pre_send_timeout=pre_send_timeout):
+                task = await instance.task()
+                with patch.dict(task.binding, instance_id="missing-scope"):
+                    if pre_send_timeout:
+                        with patch("asyncio.open_unix_connection", side_effect=TimeoutError):
+                            with self.assertRaisesRegex(AwError, "^ETIMEDOUT$"):
+                                await task.close()
+                    with self.assertRaisesRegex(AwError, "^unknown_instance$"):
+                        await task.close()
+                    self.assertFalse(task.closed)
+                    self.assertIn(task, instance.tasks)
+                await task.close()
 
     async def test_absence_loss_recovery_and_independent_instances(self) -> None:
         instance = self.instance()

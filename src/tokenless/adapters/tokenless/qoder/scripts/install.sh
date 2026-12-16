@@ -113,19 +113,18 @@ if not isinstance(inventory, list):
 matches = [
     item
     for item in inventory
-    if isinstance(item, dict) and item.get("id") == expected_id
+    if isinstance(item, dict)
+    and item.get("id") == expected_id
+    and item.get("scope") == "user"
 ]
 if len(matches) != 1:
     print(
-        f"expected exactly one {expected_id} inventory entry, found {len(matches)}",
+        f"expected exactly one user-scoped {expected_id} inventory entry, found {len(matches)}",
         file=sys.stderr,
     )
     sys.exit(1)
 
 plugin = matches[0]
-if plugin.get("scope") != "user":
-    print(f"{expected_id} has unexpected scope: {plugin.get('scope')!r}", file=sys.stderr)
-    sys.exit(1)
 if plugin.get("enabled") is not True:
     print(f"{expected_id} is not enabled", file=sys.stderr)
     sys.exit(1)

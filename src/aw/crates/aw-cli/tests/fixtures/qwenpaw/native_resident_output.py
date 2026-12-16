@@ -1,6 +1,7 @@
 """Checked foreground output reaches native Agent events exactly once."""
 
 from native_resident_support import *
+from agentscope.message import ToolCallState
 from agentscope.permission import PermissionBehavior, PermissionDecision
 
 
@@ -12,6 +13,7 @@ class OutputResidentTests(NativeFixture):
             return PermissionDecision(behavior=PermissionBehavior.ALLOW, message="allowed")
         async def compress(result):
             return result, None
+        call.state = ToolCallState.ALLOWED
         agent.state.reply_id = "reply"
         agent.toolkit.check_tool_available = available
         agent._check_permission = allowed
@@ -34,13 +36,15 @@ class OutputResidentTests(NativeFixture):
         return [event["delta"] for event in events if "delta" in event]
 
     async def test_checked_output_reaches_native_events_and_context_once(self):
-        for sensitive in (False, True):
-            with self.subTest(sensitive=sensitive):
+        for sensitive, assurance in ((False, None), (True, None), (True, "best_effort")):
+            with self.subTest(sensitive=sensitive, assurance=assurance):
                 events, contexts, finalized = [], [], []
                 checking, release = asyncio.Event(), asyncio.Event()
                 raw = "synthetic-card-number" if sensitive else "ordinary tool output"
                 safe = "Sensitive data detected by AW; content withheld." if sensitive else raw
+                subscriber = asyncio.Queue()
                 async def tool(tool_call):
+                    coordinator.get(tool_call.id).stream.add_subscriber(subscriber)
                     try:
                         yield ToolChunk(content=[TextBlock(text=raw[:5])], is_last=False)
                         yield ToolChunk(content=[TextBlock(text=raw[5:])], is_last=False)
@@ -50,7 +54,10 @@ class OutputResidentTests(NativeFixture):
                         yield result
                     finally:
                         finalized.append(True)
-                mw, agent, coordinator = self.setup_agent(tool, hooks=[self.strict(replace_result=True)])
+                hook = self.strict(replace_result=True)
+                if assurance:
+                    hook.update(assurance=assurance, on_error="report")
+                mw, agent, coordinator = self.setup_agent(tool, hooks=[hook])
                 async def invoke(hook, payload):
                     self.assertEqual(finalized, [True])
                     self.assertEqual(self.deltas(events), [])
@@ -67,6 +74,7 @@ class OutputResidentTests(NativeFixture):
                     await asyncio.wait_for(checking.wait(), 2)
                     self.assertEqual(self.deltas(events), [])
                     self.assertEqual(contexts, [])
+                    self.assertTrue(subscriber.empty())
                     release.set()
                     await asyncio.wait_for(task, 2)
                     self.assertEqual(self.deltas(events), [safe])

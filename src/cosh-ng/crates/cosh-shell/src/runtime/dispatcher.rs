@@ -91,8 +91,10 @@ impl RuntimeDispatcher {
     ) -> std::io::Result<Vec<RuntimeAction>> {
         let batch = snapshot.batch_since(state.control.event_cursor());
         crate::runtime::login::invitation::observe_user_activity(state, batch.events);
+        crate::auth::redraw_first_use_if_size_changed(state, output)?;
         render_inline_guidance_from_batch(snapshot, &batch, adapter, shell_label, state, output)?;
         crate::auth::ecs_poll::poll(adapter, state, output)?;
+        crate::auth::oauth_task::poll(state, output)?;
         crate::auth::trial::poll(adapter, state, output)?;
         crate::runtime::login::invitation::render_at_idle(state, output)?;
         Ok(vec![RuntimeAction::AdvanceEventCursor(batch.to)])

@@ -43,7 +43,7 @@ fn host_cancellation_and_outer_deadlines_stop_nested_policy_descendants() {
         private["timeout_ms"] = json!(10000);
         let mut document = fixture.document();
         document["spec"]["providers"] = json!({"policy":{
-            "protocol":"aw-provider/v1alpha1",
+            "protocol":"aw-provider/v1alpha2",
             "transport":{"type":"stdio","location":"agent","argv":[env!("CARGO_BIN_EXE_aw"),"policy"]},
             "timeout_ms":provider_timeout,"max_output_bytes":4096,"config":private}});
         document["spec"]["events"] = json!({"tool.before":{"enabled":true,"required":true,

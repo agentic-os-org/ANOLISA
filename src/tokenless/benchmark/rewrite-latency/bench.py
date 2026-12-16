@@ -331,6 +331,13 @@ def benchmark(
     return report
 
 
+def resolve_argument_path(parser: argparse.ArgumentParser, path: Path, label: str) -> Path:
+    try:
+        return path.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        parser.error(f"{label} is not resolvable: {error}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -353,7 +360,9 @@ def main() -> None:
             or label in variants
         ):
             parser.error("variants require unique LABEL=PLUGIN_ROOT entries")
-        root = Path(directory).resolve(strict=True)
+        if not directory.strip():
+            parser.error(f"variant {label!r} requires a non-empty plugin root")
+        root = resolve_argument_path(parser, Path(directory), f"variant {label!r} plugin root")
         required = (
             "bin/tokenless",
             "hooks/run-hook.sh",
@@ -363,9 +372,8 @@ def main() -> None:
             if not (root / name).is_file():
                 parser.error(f"missing plugin resource: {root / name}")
         variants[label] = root
-    report = benchmark(
-        variants, args.cwd.resolve(strict=True), args.samples, args.warmup, args.seed
-    )
+    cwd = resolve_argument_path(parser, args.cwd, "--cwd")
+    report = benchmark(variants, cwd, args.samples, args.warmup, args.seed)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     print("variant\tcase/layer\tmedian_ms\tp90_ms")

@@ -413,8 +413,34 @@ impl Runtime {
         native: Vec<u8>,
         deadline: Instant,
     ) -> Result<Value> {
+        self.observe_callback(instance_id, event, native, deadline, false)
+    }
+
+    /// An oversized SDK callback may only lose its skipped-step receipts if
+    /// every admitted selector excludes the tool and no event already owns it.
+    pub(in crate::runtime) fn record_unselected_gap(
+        &self,
+        id: &str,
+        event: Value,
+        native: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.observe_callback(id, event, native, deadline, true)
+            .map(drop)
+    }
+
+    fn observe_callback(
+        &self,
+        instance_id: &str,
+        event: Value,
+        native: Vec<u8>,
+        deadline: Instant,
+        unmatched_overflow: bool,
+    ) -> Result<Value> {
+        use crate::runtime::hooks::{event_correlation, lock_until};
+
         self.check_scope_owner(instance_id)?;
-        let (observation, host, claims, invocations) = {
+        let (observation, host, claims, invocations, ownership) = {
             let instances = self
                 .instances
                 .lock()
@@ -430,20 +456,28 @@ impl Runtime {
                 Arc::clone(&instance.host),
                 Arc::clone(&instance.native_facts),
                 Arc::clone(&instance.invocations),
+                unmatched_overflow
+                    .then(|| (Arc::clone(&instance.hook_open), Arc::clone(&instance.hooks))),
             )
         };
         if !matches!(event["name"].as_str(), Some("tool.before" | "tool.after"))
             || event["agent"]["instance_id"] != instance_id
             || event["agent"]["binding_id"] != host.target()
             || event["agent"]["adapter"] != host.capabilities().adapter
-            || host.steps().iter().any(|step| event["name"] == step.event)
-            || native.len() > aw_provider::MAX_MESSAGE_BYTES
-            || serde_json::to_vec(&event)
-                .map_err(|_| rejected("observation_encoding"))?
-                .len()
-                > aw_provider::MAX_MESSAGE_BYTES
         {
             return Err(rejected("observation_callback_invalid"));
+        }
+        for step in host
+            .steps()
+            .iter()
+            .filter(|step| event["name"] == step.event)
+        {
+            if !unmatched_overflow {
+                return Err(rejected("observation_callback_invalid"));
+            }
+            if step.matches_tool(&event) {
+                return Err(rejected("event_size_limit"));
+            }
         }
         let association = association(&host.capabilities().adapter, &event, Some(&native));
         if association["status"] != "verified" {
@@ -468,9 +502,22 @@ impl Runtime {
         self.audit
             .observation_attempts
             .fetch_add(1, Ordering::Release);
+        let _opening = ownership
+            .as_ref()
+            .map(|(opening, _)| lock_until(opening, deadline, "event_open_timeout"))
+            .transpose()?;
         let mut invocations = invocations.lock().map_err(|_| rejected("state_poisoned"))?;
+        if let Some((_, hooks)) = &ownership {
+            if lock_until(hooks, deadline, "event_open_timeout")?
+                .contains_key(&event_correlation(&event)?)
+            {
+                return Err(rejected("event_size_limit"));
+            }
+        }
         if let Some(ledger) = &mut invocations.ledger {
             ledger.check(&event)?;
+        } else if unmatched_overflow {
+            invocations.legacy_used = true;
         }
         let mut claims = claims.lock().map_err(|_| rejected("observation_state"))?;
         if !self.audit.healthy() {
@@ -486,15 +533,30 @@ impl Runtime {
                 Err(rejected("native_correlation_mismatch"))
             };
         }
-        if claims.claims.len() >= MAX_CALLBACKS {
-            if !claims.overflowed {
-                self.fact_gap(instance_id, "aw.observation_callback_limit")?;
-                claims.overflowed = true;
+        // No configured check applies. Report bounded evidence loss after
+        // validating the callback and any active invocation.
+        let limit = if claims.claims.len() >= MAX_CALLBACKS {
+            Some(("observation_callback_limit", &mut claims.overflowed))
+        } else if unmatched_overflow
+            || native.len() > aw_provider::MAX_MESSAGE_BYTES
+            || serde_json::to_vec(&event)
+                .map_err(|_| rejected("observation_encoding"))?
+                .len()
+                > aw_provider::MAX_MESSAGE_BYTES
+        {
+            Some(("observation_input_limit", &mut claims.oversized))
+        } else {
+            None
+        };
+        if let Some((reason, recorded)) = limit {
+            if !*recorded {
+                self.fact_gap(instance_id, &format!("aw.{reason}"))?;
+                *recorded = true;
             }
-            if let Some(observation) = &observation {
-                observation.gap(self, "observation_callback_limit")?;
+            if let Some(observation) = observation {
+                observation.gap(self, reason)?;
             }
-            return Err(rejected("observation_callback_limit"));
+            return Ok(json!({"observed":false,"reason":reason}));
         }
         // Reserve before writing; failed durable metadata must never be retried as a new fact.
         claims.claims.insert(correlation.clone(), None);

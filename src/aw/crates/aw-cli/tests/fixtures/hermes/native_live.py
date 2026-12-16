@@ -112,7 +112,7 @@ def main() -> None:
                     "execution": {"guarantee": "native_hook", "default_event_budget_ms": 5000},
                     "audit": {"enabled": True, "payload": "metadata_only"},
                     "agents": {"hermes": {"adapter": "hermes", "argv": argv}},
-                    "providers": {"policy": {"protocol": "aw-provider/v1alpha1", "transport": {"type": "stdio", "location": "agent",
+                    "providers": {"policy": {"protocol": "aw-provider/v1alpha2", "transport": {"type": "stdio", "location": "agent",
                         "argv": ["/usr/bin/python3", str(action), "--root", str(root), "--label", "policy"]},
                         "timeout_ms": 2000, "max_output_bytes": 65536, "config": {}}},
                     "events": {name: {"enabled": True, "steps": [{"id": name, "provider": "policy",
@@ -128,7 +128,7 @@ def main() -> None:
                 restored = skill.with_name("unsigned-again")
                 restored.mkdir()
                 (restored / "SKILL.md").write_text("---\nname: unsigned-again\ndescription: fixture\n---\nPRIVATE_SKILL_BODY\n")
-                config["spec"]["providers"] = {"security": {"protocol": "aw-provider/v1alpha1",
+                config["spec"]["providers"] = {"security": {"protocol": "aw-provider/v1alpha2",
                     "transport": {"type": "stdio", "location": "agent", "argv": [str(args.skill_provider.resolve()),
                         "--cli", str(Path(__file__).with_name("skill_cli.py").resolve()), "--socket", str(root / "ledger.sock")]},
                     "timeout_ms": 800, "max_output_bytes": 4096, "config": {"version": 1, "mode": "block", "skill": True}}}

@@ -9,6 +9,7 @@ import { query, gate, gates, backgrounds } from "@qoder-ai/qoder-agent-sdk";
 const { createQuery, startDaemon } = await import(pathToFileURL(process.env.AW_QODER_SDK_BRIDGE));
 const config = JSON.parse(fs.readFileSync(process.env.AW_QODER_SDK_CONFIG));
 const binding = JSON.parse(fs.readFileSync(config.binding));
+const managementSocket = path.join(path.dirname(binding.socket), "aw.sock");
 const root = process.cwd();
 const aw = (args) => spawnSync(config.executable, args, { encoding: "utf8", timeout: 15000 });
 const singleConfig = process.env.QODER_SINGLE_CONFIG === "1";
@@ -16,7 +17,7 @@ const desired = path.join(root, "aw.json");
 const initialBytes = fs.readFileSync(desired);
 let serviceIdentity;
 const state = () => {
-  const endpoint = singleConfig ? ["--config", desired] : ["--socket", binding.socket];
+  const endpoint = singleConfig ? ["--config", desired] : ["--socket", managementSocket];
   const result = aw(["service", "status", ...endpoint]);
   assert.equal(result.status, 0, result.stderr);
   const status = JSON.parse(result.stdout);
@@ -26,7 +27,7 @@ const state = () => {
 };
 function update(file, busy = false) {
   const previous = singleConfig && busy ? state().policy_revision : undefined;
-  let args = ["update", "--socket", binding.socket, "--agent", "sdk", "--policy", path.join(root, file)];
+  let args = ["update", "--socket", managementSocket, "--agent", "sdk", "--policy", path.join(root, file)];
   let candidate;
   if (singleConfig) {
     candidate = file === "aw.json" ? initialBytes : fs.readFileSync(path.join(root, file));

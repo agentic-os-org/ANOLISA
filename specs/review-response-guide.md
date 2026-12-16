@@ -37,3 +37,27 @@ Never blindly accept and fix every AI finding. Some are false positives, and som
 - `"Missing error handling"` when the `?` operator already propagates.
 - `"Config field unused"` when it is reserved for a future phase.
 - `"Version mismatch"` referencing stale file contents from a previous push.
+
+## 5. When You Cannot Continue
+
+Review findings do not create an obligation to finish the PR. If you are
+unwilling or unable to continue:
+
+- A short comment saying the work is paused may restart the response window
+  at most twice without a new commit while review findings remain unresolved;
+  no explanation or new date is needed. Further status-only replies neither
+  restart the window nor end an ongoing takeover. Substantive review replies
+  are not subject to this limit; counting and reset rules are in the linked
+  lifecycle specification.
+- Converting the PR back to Draft pauses the response clock entirely.
+- Closing the PR yourself is an acceptable answer at any time; maintainers do
+  not treat it as a rejection of your work.
+
+If no activity restarts the window, maintainers may continue by pushing fix
+commits to your branch when **Allow edits from maintainers** is enabled, and
+you can withdraw that permission at any time. When the branch cannot accept
+maintainer edits, the remaining work may continue in a relay PR that keeps
+your commits and credits you. If you say you cannot continue and agree to hand
+over, the relay starts without waiting for the window. The full takeover rules
+are in
+[`issue-claim-and-pr-lifecycle.md` §6](issue-claim-and-pr-lifecycle.md#6-unaddressed-review-feedback-on-a-ready-pr).

@@ -51,6 +51,14 @@ Set `COSH_HOME` to use a different user extension and state root.
 The default is `~/.copilot-shell`; `COSH_STATES_DIR`, when set, overrides only
 the state directory. Keep the same values for adapter and cosh commands.
 
+Core startup, extension management, and runtime generation saves share the
+extension store lock, so concurrent commands preserve disabled packages and
+source selections. A writer waits up to five seconds for an active transaction
+and reports `extension_store_lock_timeout` if it cannot acquire the lock.
+Listing an existing versioned catalog remains available without a write lock.
+Restart existing Core sessions after updating so all writers participate in
+the shared lock.
+
 ## Extension settings
 
 ```text

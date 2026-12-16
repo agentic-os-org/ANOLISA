@@ -20,8 +20,12 @@ pub(crate) mod readonly_compound;
 mod readonly_compound_tests;
 pub(crate) mod readonly_interceptor;
 pub(crate) mod readonly_pipeline;
+#[cfg(test)]
+mod readonly_pipeline_tests;
 pub(crate) mod readonly_rules;
 mod temp_output;
+#[cfg(test)]
+mod test_support;
 
 pub(crate) fn strip_ansi(input: &str) -> String {
     let mut out = String::new();
@@ -54,6 +58,10 @@ pub(crate) fn is_sensitive_target(token: &str) -> bool {
         || basename.ends_with(".p12")
         || lower.contains(".ssh/")
         || lower.contains(".aws/credentials")
+        || lower.contains(".git-credentials")
+        || lower.contains(".docker/config.json")
+        || lower.contains(".config/gh/")
+        || lower.contains(".gnupg/")
         || lower.contains(".config/gcloud")
         || lower.contains(".azure")
         || lower.contains(".kube/config")

@@ -18,6 +18,27 @@ struct Prepared {
     final_profile: Option<Value>,
 }
 
+pub(super) fn validate_approvals(caps: &Capabilities) -> Result<()> {
+    if caps.post_permission
+        || caps.events.contains_key("permission.request")
+        || caps.events.values().flatten().any(|effect| effect == "ask")
+    {
+        let ceiling = crate::deployment::claude_approvals();
+        if caps.version != ceiling.version
+            || caps.post_permission
+            || caps.events.iter().any(|(event, effects)| {
+                ceiling
+                    .events
+                    .get(event)
+                    .is_none_or(|allowed| effects.iter().any(|effect| !allowed.contains(effect)))
+            })
+        {
+            return Err("unsupported Claude approval profile".into());
+        }
+    }
+    Ok(())
+}
+
 impl Adapter for ClaudeSdk {
     fn prepare(
         &self,
@@ -74,11 +95,11 @@ Path(sys.argv[1]).write_text(version('claude-agent-sdk') + ':' + cli, encoding='
         if event == "security.violation" {
             return super::claude_final::normalize(binding, native);
         }
-        if matches!(event, "session.start" | "session.end") {
-            let name = if event == "session.start" {
-                "AWSessionInit"
-            } else {
-                "AWSessionDisconnect"
+        if matches!(event, "session.start" | "session.end" | "compact.before") {
+            let name = match event {
+                "session.start" => "AWSessionInit",
+                "session.end" => "AWSessionDisconnect",
+                _ => "PreCompact",
             };
             if native["hook_event_name"] != name || native["cwd"].as_str() != binding.cwd.to_str() {
                 return Err("Claude lifecycle report differs from its SDK session or cwd".into());
@@ -250,6 +271,29 @@ mod tests {
         json!({"session_id":"native-session", "cwd":"/work", "tool_use_id":"native-call", "tool_name":"Bash", "tool_input":{"command":"exit 7"}, "hook_event_name":"PreToolUse"})
     }
     #[test]
+    fn approvals_require_the_pinned_resident_profile() {
+        let caps = crate::deployment::profile("claude-resident-approvals", false)
+            .unwrap()
+            .capabilities;
+        assert!(validate_approvals(&caps).is_ok());
+        for event in ["tool.before", "permission.request"] {
+            assert_eq!(caps.events[event], ["observe", "block", "ask"]);
+        }
+        assert!(!caps.post_permission);
+        let default = crate::deployment::profile("claude-resident-hooks", false)
+            .unwrap()
+            .capabilities;
+        assert!(!default.events.contains_key("permission.request"));
+        assert!(!default.events["tool.before"].contains(&"ask".into()));
+        let mut wrong = caps.clone();
+        wrong.version = default.version;
+        assert!(validate_approvals(&wrong).is_err());
+        wrong = caps;
+        wrong.post_permission = true;
+        assert!(validate_approvals(&wrong).is_err());
+    }
+
+    #[test]
     fn sdk_session_reports_require_initialized_session_and_disconnect_reason() {
         let start =
             json!({"hook_event_name":"AWSessionInit","session_id":"sdk-session","cwd":"/work"});
@@ -268,6 +312,27 @@ mod tests {
         );
         assert!(ClaudeSdk
             .normalize(&binding(), "session.end", &start)
+            .is_err());
+    }
+
+    #[test]
+    fn compact_projects_only_native_attempt_metadata() {
+        let mut native = json!({"hook_event_name":"PreCompact","session_id":"session","cwd":"/work",
+            "compaction":{"id":"attempt","trigger":"automatic"},"custom_instructions":"private"});
+        let event = ClaudeSdk
+            .normalize(&binding(), "compact.before", &native)
+            .unwrap();
+        assert_eq!(event["compaction"], native["compaction"]);
+        assert_eq!(event["native"], json!({}));
+        assert!(!event.to_string().contains("private"));
+        native["cwd"] = json!("/other");
+        assert!(ClaudeSdk
+            .normalize(&binding(), "compact.before", &native)
+            .is_err());
+        native["cwd"] = json!("/work");
+        native["hook_event_name"] = json!("PostCompact");
+        assert!(ClaudeSdk
+            .normalize(&binding(), "compact.before", &native)
             .is_err());
     }
 

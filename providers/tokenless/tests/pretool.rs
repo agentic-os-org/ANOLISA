@@ -1,5 +1,8 @@
 //! Retry suggestions and executed RTK ownership share the public lifecycle wire.
 
+#[path = "pretool/negotiation.rs"]
+mod negotiation;
+
 use aw_provider::{Protocol, VERSION};
 use serde_json::{json, Value};
 use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
@@ -10,12 +13,8 @@ struct Fixture {
 
 impl Fixture {
     fn new(mode: &str) -> Self {
-        let build =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tokenless-validation");
-        fs::create_dir_all(&build).unwrap();
-        let root = tempfile::tempdir_in(fs::canonicalize(build).unwrap()).unwrap();
-        let cli = root.path().join("tokenless");
-        fs::write(&cli, format!(r#"#!/usr/bin/python3
+        Self::with_script(&format!(
+            r#"#!/usr/bin/python3
 import json, os, pathlib, sys, time
 r = json.load(sys.stdin)
 pathlib.Path(__file__).with_suffix('.request').write_text(json.dumps(r))
@@ -44,7 +43,17 @@ else:
     result = {{'disposition':'passthrough','output':r['input']['content']}}
 if mode == 'wrong_identity': r['attribution']['agent_id'] = 'other'
 print(json.dumps({{'protocol_version':2,'operation':r['operation'], 'attribution':r['attribution'], 'result':result}}))
-"#)).unwrap();
+"#
+        ))
+    }
+
+    fn with_script(script: &str) -> Self {
+        let build =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tokenless-validation");
+        fs::create_dir_all(&build).unwrap();
+        let root = tempfile::tempdir_in(fs::canonicalize(build).unwrap()).unwrap();
+        let cli = root.path().join("tokenless");
+        fs::write(&cli, script).unwrap();
         fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
         Self { root }
     }
@@ -60,14 +69,18 @@ print(json.dumps({{'protocol_version':2,'operation':r['operation'], 'attribution
     }
 
     fn run(&self, value: Value) -> Value {
+        self.run_with(value, self.root.path(), Duration::from_millis(500))
+    }
+
+    fn run_with(&self, value: Value, data: &std::path::Path, timeout: Duration) -> Value {
         let request = Protocol::new().unwrap().bind_invocation(value).unwrap();
         let mut out = Vec::new();
         aw_provider_tokenless::run(
             &mut serde_json::to_vec(request.as_value()).unwrap().as_slice(),
             &mut out,
             &self.root.path().join("tokenless"),
-            self.root.path(),
-            Duration::from_millis(500),
+            data,
+            timeout,
         )
         .unwrap();
         serde_json::from_slice(&out).unwrap()

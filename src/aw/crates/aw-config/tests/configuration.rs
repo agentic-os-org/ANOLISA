@@ -111,7 +111,7 @@ fn optional_view_registration_is_separate_from_event_configuration_and_effects()
         "transport":{"type":"stdio","location":"agent","argv":["/view-only", "--literal"]}});
     assert_eq!(parse(&value).unwrap().as_value()["spec"]["events"], before);
     for (pointer, replacement) in [
-        ("/protocol", json!("aw-provider/v1alpha1")),
+        ("/protocol", json!("aw-provider/v1alpha2")),
         ("/transport/argv/0", json!("relative-view")),
         ("/transport/location", json!("daemon")),
         ("/implementation", json!("not/a/name")),
@@ -248,13 +248,13 @@ fn final_guard_may_be_independent_but_linked_guards_must_be_valid() {
 }
 
 #[test]
-fn actions_respect_event_timing_and_active_ask_is_rejected() {
+fn actions_respect_event_timing_and_approval_wait_bounds() {
     for (event, field, replacement) in [
         ("tool.before", "effects", json!(["replace_result"])),
         ("tool.after", "effects", json!(["block"])),
         ("tool.before", "on_error", json!("withhold_result")),
         ("tool.after", "on_error", json!("block")),
-        ("tool.before", "effects", json!(["ask"])),
+        ("tool.after", "effects", json!(["ask"])),
     ] {
         let mut value = example();
         value["spec"]["events"][event]["steps"][0][field] = replacement;
@@ -262,7 +262,11 @@ fn actions_respect_event_timing_and_active_ask_is_rejected() {
     }
     let mut value = example();
     value["spec"]["events"]["tool.before"]["steps"][0]["effects"] = json!(["ask"]);
-    value["spec"]["events"]["tool.before"]["steps"][0]["enabled"] = json!(false);
+    for timeout in [99, 100, 60_000, 300_000, 300_001] {
+        value["spec"]["events"]["tool.before"]["approval_timeout_ms"] = json!(timeout);
+        assert_eq!(parse(&value).is_ok(), (100..=300_000).contains(&timeout));
+    }
+    value["spec"]["events"]["tool.before"]["approval_timeout_ms"] = json!(100);
     assert!(parse(&value).is_ok());
     value = example();
     value["spec"]["events"]["session.start"]["steps"] = json!([{
@@ -422,7 +426,7 @@ fn native_hook_steps_are_explicit_and_cannot_claim_provider_effects() {
         ("/spec/providers/raw/config", json!({"ignored": true})),
         (
             "/spec/providers/raw/protocol",
-            json!("aw-provider/v1alpha1"),
+            json!("aw-provider/v1alpha2"),
         ),
         (
             "/spec/events/tool.before/steps/0/native",
@@ -471,7 +475,7 @@ fn boolean_hooks_default_to_invoke_without_inserting_defaults() {
     for (pointer, replacement) in [
         (
             "/spec/providers/boolean/protocol",
-            json!("aw-provider/v1alpha1"),
+            json!("aw-provider/v1alpha2"),
         ),
         ("/spec/providers/boolean/config", json!({"unused":true})),
         (
@@ -497,7 +501,7 @@ fn boolean_hooks_default_to_invoke_without_inserting_defaults() {
         .unwrap()
         .remove("operation");
     parse(&value).unwrap();
-    value["spec"]["providers"]["boolean"]["protocol"] = json!("aw-provider/v1alpha1");
+    value["spec"]["providers"]["boolean"]["protocol"] = json!("aw-provider/v1alpha2");
     value["spec"]["providers"]["boolean"]["config"] = json!({});
     assert!(parse(&value).is_err());
 }

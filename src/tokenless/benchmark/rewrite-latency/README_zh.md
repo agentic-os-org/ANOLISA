@@ -14,6 +14,10 @@ python3 benchmark/rewrite-latency/bench.py \
   --output benchmark/rewrite-latency/reports/installed.json
 ```
 
+每个 `--variant` 的等号后都必须提供路径。路径为空、仅含空白或无法解析时，脚本会在测量前报错。
+如需使用当前目录，请显式传入 `--variant before=.`。
+`--cwd` 的路径无法解析时，脚本也会在测量前报告参数错误。
+
 对比源码修改时，两个版本必须使用相同的 Rust 工具链、release profile 和目标平台。
 将每个二进制与对应版本的适配器资源暂存到独立目录；共享 Hook 必须复制，不能仍然
 链接到工作区：

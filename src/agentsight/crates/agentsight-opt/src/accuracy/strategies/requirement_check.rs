@@ -67,9 +67,10 @@ impl RequirementCheckStrategy {
         ctx.inv
             .tool_calls
             .iter()
-            .filter(|call| crate::cost::is_write_tool(&call.name))
-            .filter_map(|call| call.target.clone())
-            .filter(|path| seen.insert(path.clone()))
+            .filter(|call| !call.err && crate::cost::is_write_tool(&call.name))
+            .flat_map(|call| call.target.iter().chain(&call.extra_targets))
+            .filter(|path| seen.insert((*path).clone()))
+            .cloned()
             .collect()
     }
 
@@ -293,6 +294,52 @@ mod tests {
         assert_eq!(
             RequirementCheckStrategy::defect_type_for("约束"),
             DefectType::Context
+        );
+    }
+
+    #[test]
+    fn files_touched_excludes_failed_writes_and_extracts_codex_patches() {
+        let traj = crate::atif::AtifTrajectory::from_json(
+            r#"{"schema_version":"ATIF-v1.6","session_id":"s1","agent":{"name":"a","version":"1"},"steps":[
+              {"step_id":1,"source":"agent","timestamp":"2025-01-01T00:00:01Z",
+               "tool_calls":[
+                 {"tool_call_id":"c1","function_name":"Write","arguments":{"file_path":"src/denied.rs"}},
+                 {"tool_call_id":"c2","function_name":"Edit","arguments":{"file_path":"src/retried.rs"}},
+                 {"tool_call_id":"c3","function_name":"apply_patch","arguments":{"raw":"*** Begin Patch\n*** Update File: src/patched.rs\n@@\n-a\n+b\n*** Add File: src/added.rs\n+fn a() {}\n*** Update File: src/from.rs\n*** Move to: src/moved.rs\n@@\n*** Delete File: src/removed.rs\n*** End Patch"}},
+                 {"tool_call_id":"c4","function_name":"apply_patch","arguments":{"patch":"*** Begin Patch\n*** Add File: src/broken.rs\n*** End Patch"}}
+               ],
+               "observation":{"results":[
+                 {"source_call_id":"c1","content":"Permission denied","extra":{"is_error":true}},
+                 {"source_call_id":"c2","content":"old_string not found","extra":{"is_error":true}},
+                 {"source_call_id":"c3","content":"Success. Updated the following files:\nM src/patched.rs"},
+                 {"source_call_id":"c4","content":"Failed to apply patch","extra":{"is_error":true}}
+               ]}},
+              {"step_id":2,"source":"agent","timestamp":"2025-01-01T00:00:02Z",
+               "tool_calls":[{"tool_call_id":"c5","function_name":"Edit","arguments":{"file_path":"src/retried.rs"}}],
+               "observation":{"results":[{"source_call_id":"c5","content":"ok"}]}}
+            ]}"#,
+        )
+        .unwrap();
+        let inv = crate::trace::build_inventory(&traj);
+        let client = crate::llm::LlmClient::with_config("http://localhost", "key", "m");
+        let extraction = crate::accuracy::extract::SharedExtraction::default();
+        let judgments = JudgmentLog::default();
+        let ctx = AnalysisCtx {
+            inv: &inv,
+            client: &client,
+            repo_root: None,
+            extraction: &extraction,
+            judgments: &judgments,
+        };
+        assert_eq!(
+            RequirementCheckStrategy::aggregate_files_touched(&ctx),
+            vec![
+                "src/patched.rs".to_string(),
+                "src/added.rs".to_string(),
+                "src/moved.rs".to_string(),
+                "src/removed.rs".to_string(),
+                "src/retried.rs".to_string(),
+            ]
         );
     }
 }

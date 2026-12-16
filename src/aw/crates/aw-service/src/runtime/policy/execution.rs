@@ -11,8 +11,18 @@ pub(in crate::runtime) struct Execution {
 }
 
 impl Execution {
+    pub(in crate::runtime) fn session_worker(&self, instance: &Instance) -> Option<Arc<()>> {
+        let ExecutionClaim::SessionHook(key) = &self.claim else {
+            return None;
+        };
+        Some(Arc::clone(
+            &instance.reload.as_ref()?.session_hooks.get(key)?.workers,
+        ))
+    }
+
     pub(in crate::runtime) fn task_generation(&self) -> Option<u64> {
         match self.claim {
+            ExecutionClaim::SessionHook(_) => None,
             ExecutionClaim::Tool(_) => self.task.as_ref().map(|(_, generation)| *generation),
             _ => Some(self.generation),
         }
@@ -20,8 +30,20 @@ impl Execution {
 }
 
 impl Reload {
-    fn execution_generation(&self, claim: &ExecutionClaim) -> Result<u64> {
+    fn execution_generation(
+        &self,
+        claim: &ExecutionClaim,
+        check_owner: impl FnOnce(&Process) -> Result<()>,
+    ) -> Result<u64> {
         let generation = match claim {
+            ExecutionClaim::SessionHook(key) => {
+                let lease = self
+                    .session_hooks
+                    .get(key)
+                    .ok_or_else(|| rejected("request_not_admitted"))?;
+                check_owner(&lease.owner)?;
+                Some(&lease.generation)
+            }
             ExecutionClaim::Request(key) => self.requests.get(key),
             ExecutionClaim::Tool(key) => self.tools.get(key),
             ExecutionClaim::SerialRequest if self.requests.len() == 1 => {
@@ -41,8 +63,16 @@ impl Runtime {
         instance: &Instance,
         id: &str,
         value: &Value,
+        peer: Option<&Process>,
     ) -> Result<Option<Execution>> {
-        self.execution_admission(instance, id)?;
+        self.execution_admission(
+            instance,
+            id,
+            matches!(
+                value["name"].as_str(),
+                Some("session.start" | "session.end")
+            ),
+        )?;
         if value.get("cwd").is_some() {
             return Err(rejected("event_cwd_reserved"));
         }
@@ -60,7 +90,9 @@ impl Runtime {
             .reload
             .as_ref()
             .ok_or_else(|| rejected("request_not_admitted"))?;
-        let generation = reload.execution_generation(&claim)?;
+        let generation = reload.execution_generation(&claim, |owner| {
+            owner.same_process(peer.ok_or_else(|| rejected("registration_peer_mismatch"))?)
+        })?;
         // Qoder has separate tool reservations. Its authenticated session
         // selects the enclosing request that supplied the task version.
         let task = match claim {
@@ -110,13 +142,17 @@ impl Runtime {
             .and_then(Option::as_ref)
             .filter(|instance| !instance.closing)
             .ok_or_else(|| rejected("unknown_or_draining_instance"))?;
-        self.execution_admission(instance, id)?;
+        self.execution_admission(
+            instance,
+            id,
+            execution.is_some_and(|e| matches!(e.claim, ExecutionClaim::SessionHook(_))),
+        )?;
         if let Some(execution) = execution {
             let reload = instance
                 .reload
                 .as_ref()
                 .ok_or_else(|| rejected("request_not_admitted"))?;
-            let generation = reload.execution_generation(&execution.claim)?;
+            let generation = reload.execution_generation(&execution.claim, Process::check)?;
             if generation != execution.generation
                 || (check_task
                     && execution

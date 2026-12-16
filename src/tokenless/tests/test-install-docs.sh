@@ -170,35 +170,71 @@ has "$DOC_SKILL" 'Intel macOS (x86_64) uses the published' \
   "SKILL states the published Intel macOS npm route"
 
 # --- Skill bundle: the new Skill must be deployable through the managed path --
-# declared_skills <manifest> <framework> prints one declared skill name per line.
+# Use the release catalog's Skill table rules for both manifest formats.
 declared_skills() {
-  awk -v fw="$2" '
-    $0 == "[[adapters." fw ".skills]]" { want = 1; next }
-    want == 1 && /^name = "/ {
-      sub(/^name = "/, ""); sub(/".*$/, ""); print; want = 0
-    }
-  ' "$1"
+  PYTHONPATH="$(dirname "$BUNDLE_RELEASE_CATALOG")" python3 -B - "$1" "$2" <<'PY'
+from pathlib import Path
+import sys
+
+from release_catalog import ADAPTER_SKILL, ADAPTER_TABLE, ADAPTER_VALUE, NAME, SOURCE, TABLE
+
+manifest, framework = sys.argv[1:]
+text = Path(manifest).read_text(encoding="utf-8")
+starts = [match.start() for match in TABLE.finditer(text)]
+parent_framework = None
+for start, end in zip(starts, starts[1:] + [len(text)]):
+    header, _, contents = text[start:end].lstrip().partition("\n")
+    if ADAPTER_TABLE.fullmatch(header):
+        parent_framework = None
+        for line in contents.splitlines():
+            field = ADAPTER_VALUE.fullmatch(line.strip())
+            if field and field["key"] == "framework":
+                parent_framework = field["value"]
+                break
+        continue
+    table = ADAPTER_SKILL.fullmatch(header)
+    if not table:
+        continue
+    if table[1] != parent_framework:
+        sys.exit(
+            f"FAIL {manifest} has {header} under parent Adapter "
+            f"'{parent_framework}'"
+        )
+    if table[1] != framework:
+        continue
+    names = NAME.findall(contents)
+    if len(names) != 1:
+        sys.exit(f"FAIL {manifest} [{framework}] has an invalid Skill name in {header}")
+    if SOURCE.findall(contents) != names:
+        sys.exit(
+            f"FAIL {manifest} [{framework}] declares '{names[0]}' "
+            "without its flattened skill source path"
+        )
+    print(names[0])
+PY
 }
 
 check_bundle() {
-  local label="$1" bundle="$2" fw="$3" name found
-  declared_skills "$bundle" "$fw" | grep -qxF "$SKILL_NAME" \
-    || fail "$label [$fw] does not declare the $SKILL_NAME skill"
-  pass "$label [$fw] declares the $SKILL_NAME skill"
+  local label="$1" bundle="$2" fw="$3" name found declarations skill_md
+  declarations=$(declared_skills "$bundle" "$fw")
+  while IFS= read -r skill_md; do
+    name=$(basename "$(dirname "$skill_md")")
+    grep -qxF "$name" <<< "$declarations" \
+      || fail "$label [$fw] is missing the released skill '$name'"
+  done <<< "$released_skill_manifests"
+  pass "$label [$fw] declares every released OS Skill"
   # A declared skill that has no SKILL.md deploys nothing at all.
   while IFS= read -r name; do
     [ -n "$name" ] || continue
     found=$(find "$OS_SKILLS_ROOT" -mindepth 3 -maxdepth 3 -type f -name SKILL.md \
               -path "*/$name/SKILL.md" | head -1)
     [ -n "$found" ] || fail "$label [$fw] declares '$name', which has no SKILL.md under src/os-skills"
-  done < <(declared_skills "$bundle" "$fw")
-  pass "$label [$fw] declares only skills that exist on disk"
+  done <<< "$declarations"
+  pass "$label [$fw] declares existing skills with flattened source paths"
 }
 
-# The catalog version tracks the source component, while index.toml records
-# independently published artifacts and may lag behind it. A version sync alone
-# does not publish a new bundle, so install-tokenless belongs in the source
-# manifest until a release ships it through the managed distribution path.
+# The catalog version tracks the source component. The checked-in index.toml
+# is a local verification snapshot that may lag behind the live artifact index.
 INDEX_TOML="$REPO_ROOT/distribution/anolisa/manifests/components/index.toml"
 [ -f "$INDEX_TOML" ] || { echo "FAIL missing file: $INDEX_TOML" >&2; exit 1; }
 SOURCE_VERSION=$(awk -F'"' '/^version = /{ print $2; exit }' "$BUNDLE_COMPONENT")
@@ -216,45 +252,15 @@ PUBLISHED_VERSIONS=$(awk -F'"' '
 [ -n "$PUBLISHED_VERSIONS" ] || fail "index.toml has no published os-skills artifact"
 pass "index.toml records published os-skills versions independently of the catalog"
 
-for fw in openclaw hermes; do
-  check_bundle "src/os-skills/component.toml" "$BUNDLE_COMPONENT" "$fw"
-  # The catalog may not advertise the new skill before its bundle is published,
-  # and everything it already declares must still exist on disk.
-  if declared_skills "$BUNDLE_DISTRIBUTION" "$fw" | grep -qxF "$SKILL_NAME"; then
-    fail "manifests os-skills component.toml [$fw] declares $SKILL_NAME before a published bundle ships it"
-  fi
-  pass "manifests os-skills component.toml [$fw] does not declare $SKILL_NAME ahead of its artifact"
-  while IFS= read -r name; do
-    [ -n "$name" ] || continue
-    found=$(find "$OS_SKILLS_ROOT" -mindepth 3 -maxdepth 3 -type f -name SKILL.md \
-              -path "*/$name/SKILL.md" | head -1)
-    [ -n "$found" ] || fail "manifests os-skills component.toml [$fw] declares '$name', which has no SKILL.md under src/os-skills"
-  done < <(declared_skills "$BUNDLE_DISTRIBUTION" "$fw")
-  pass "manifests os-skills component.toml [$fw] declares only skills that exist on disk"
-done
-
-# Every released Skill must be reachable through both source adapters.
+# Every released Skill must be reachable through both adapters in each manifest.
 released_skill_manifests=$(python3 "$BUNDLE_RELEASE_CATALOG" paths "$OS_SKILLS_ROOT") \
   || fail "cannot read the os-skills release catalog"
 grep -qxF "./ai/$SKILL_NAME/SKILL.md" <<< "$released_skill_manifests" \
   || fail "the os-skills release catalog is missing $SKILL_NAME"
-missing_bundle_entries=0
-while IFS= read -r skill_md; do
-  name=$(basename "$(dirname "$skill_md")")
-  for fw in openclaw hermes; do
-    declared_skills "$BUNDLE_COMPONENT" "$fw" | grep -qxF "$name" || {
-      echo "FAIL src/os-skills/component.toml [$fw] is missing the released skill '$name'" >&2
-      missing_bundle_entries=1
-    }
-  done
-done <<< "$released_skill_manifests"
-[ "$missing_bundle_entries" = "0" ] || exit 1
-pass "every released OS Skill is declared in both bundle lists of the component manifest"
-
-has "$BUNDLE_COMPONENT" 'source = "{datadir}/skills/install-tokenless/"' \
-  "the component bundle points at the flattened RPM skill path"
-hasnt "$BUNDLE_DISTRIBUTION" 'source = "{datadir}/skills/install-tokenless/"' \
-  "the distribution bundle does not point at a skill its published artifacts lack"
+for fw in openclaw hermes; do
+  check_bundle "src/os-skills/component.toml" "$BUNDLE_COMPONENT" "$fw"
+  check_bundle "manifests os-skills component.toml" "$BUNDLE_DISTRIBUTION" "$fw"
+done
 has "$OS_SKILLS_INDEX_EN" "**install-tokenless**" "en OS Skills index lists the new skill"
 has "$OS_SKILLS_INDEX_ZH" "**install-tokenless**" "zh OS Skills index lists the new skill"
 
@@ -564,12 +570,20 @@ has "$DOC_ZH_TROUBLE" "都会保留**，脚本以非 0 退出" \
   "zh troubleshooting documents the retryable uninstall"
 has "$DOC_SKILL" "stops short" "SKILL documents the retryable uninstall"
 has "$DOC_SKILL" "fail-closed" "SKILL documents that staging is fail-closed"
-# The source-tree manifest can declare the Skill before a published bundle
-# provides it through the distribution catalog.
-has "$DOC_EN_QUICKSTART" "does not list it yet" \
-  "en QUICKSTART does not claim the published os-skills bundle already ships the Skill"
-has "$DOC_ZH_QUICKSTART" "还没有它" \
-  "zh QUICKSTART does not claim the published os-skills bundle already ships the Skill"
+has "$DOC_EN_QUICKSTART" 'The published `os-skills` 0.8.1 bundle includes this Skill' \
+  "en QUICKSTART documents the published Skill"
+has "$DOC_ZH_QUICKSTART" '已发布的 `os-skills` 0.8.1 产物包含此 Skill' \
+  "zh QUICKSTART documents the published Skill"
+for doc in "$DOC_EN_QUICKSTART" "$DOC_ZH_QUICKSTART"; do
+  has "$doc" 'anolisa install os-skills --backend raw' \
+    "$(basename "$doc") documents managed OS Skills installation"
+  has "$doc" 'sudo anolisa --install-mode system adopt os-skills' \
+    "$(basename "$doc") documents adoption of a directly installed RPM"
+  for fw in openclaw hermes; do
+    has "$doc" "anolisa adapter enable os-skills $fw" \
+      "$(basename "$doc") documents the managed Skill deployment for $fw"
+  done
+done
 
 # --- the Node floor is the one the postinstall script actually needs ---------
 NPM_PACKAGE_JSON="$TOKENLESS_ROOT/npm/package.json"

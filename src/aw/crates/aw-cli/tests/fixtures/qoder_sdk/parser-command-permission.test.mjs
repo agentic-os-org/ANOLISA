@@ -35,6 +35,35 @@ test("wrapper publication waits for explicit approval of the logical command", {
   await retire(f, "call");
 });
 
+test("wrapper rejects changed arguments across the native permission wait", { timeout: 5000 }, async t => {
+  for (const mutateArgument of [false, true]) {
+    const entered = deferred(), resume = deferred();
+    const logical = { command: "echo logical" };
+    const f = await setup(t, { canUseTool: async (_name, input) => {
+      entered.resolve();
+      await resume.promise;
+      if (mutateArgument) {
+        input.command = "echo changed";
+        return { behavior: "allow" };
+      }
+      return { behavior: "allow", updatedInput: { command: "echo changed" } };
+    } });
+    await preTool(f, "call", logical);
+    const entry = f.resident.identities.active.get("call");
+    const record = f.resident.nativeCommands.records.get(entry.id);
+    f.transport.emit({ type: "control_request", request_id: "permission", request: {
+      subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "call", input: logical } });
+    await entered.promise;
+    resume.resolve();
+    const permission = (await f.response("permission")).response;
+    assert.equal(permission.behavior, "deny");
+    assert.equal(permission.updatedInput, undefined);
+    assert.equal(record.published, undefined);
+    assert.deepEqual(f.state.released, [entry.id]);
+    await retire(f, "call");
+  }
+});
+
 test("native rejection before the permission callback releases an unconsumed ticket", { timeout: 5000 }, async t => {
   for (const permissionMode of ["default", "acceptEdits"]) {
     let approvals = 0, settlements = 0;

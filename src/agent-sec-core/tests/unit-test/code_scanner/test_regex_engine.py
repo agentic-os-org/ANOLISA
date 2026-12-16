@@ -157,6 +157,64 @@ class TestMatchWithTargets:
         evidence = _match_with_targets("cat /tmp/file.txt", rule, Language.BASH)
         assert evidence == []
 
+    def test_quoted_separators_do_not_split_bash_segment(self) -> None:
+        """Quoted |, ;, and && in arguments must not split a command from its target."""
+        sed_rule = _make_rule(r"\bsed\b", [r"/etc/shadow"])
+        assert _match_with_targets(
+            "sed -i 's|root|x|' /etc/shadow", sed_rule, Language.BASH
+        ) == ["sed -i 's|root|x|' /etc/shadow"]
+        assert _match_with_targets(
+            "sed -i 's;root;x;' /etc/shadow", sed_rule, Language.BASH
+        ) == ["sed -i 's;root;x;' /etc/shadow"]
+
+        tar_rule = _make_rule(r"\btar\b", [r"/etc/shadow"])
+        assert _match_with_targets(
+            'tar -czf "a|b.tgz" /etc/shadow', tar_rule, Language.BASH
+        ) == ['tar -czf "a|b.tgz" /etc/shadow']
+        assert _match_with_targets(
+            'tar -czf "a&&b.tgz" /etc/shadow', tar_rule, Language.BASH
+        ) == ['tar -czf "a&&b.tgz" /etc/shadow']
+
+        grep_rule = _make_rule(r"\bgrep\b", [r"/etc/shadow"])
+        assert _match_with_targets(
+            r'grep -E "root\"|admin" /etc/shadow', grep_rule, Language.BASH
+        ) == [r'grep -E "root\"|admin" /etc/shadow']
+
+    def test_quoted_separators_do_not_split_python_segment(self) -> None:
+        """Quoted separators in Python expressions must keep the call in one segment."""
+        rule = _make_rule(r"\bopen\b", [r"/etc/shadow"], rule_id="py-test")
+        code = 'open(("a|b") and "/etc/shadow")'
+        assert _match_with_targets(code, rule, Language.PYTHON) == [code]
+
+        escaped_single = r"open(('a\'|b') and '/etc/shadow')"
+        assert _match_with_targets(escaped_single, rule, Language.PYTHON) == [
+            escaped_single
+        ]
+
+    def test_escaped_double_quote_and_bash_single_quote_boundaries(self) -> None:
+        """Escaped backslash before closing quote and Bash single quotes still split after closing."""
+        rule = _make_rule(r"\bcat\b", [r"/etc/shadow"])
+        # Trailing \\ inside double quotes ends the string, so `;` splits.
+        assert (
+            _match_with_targets(r'cat "foo\\"; echo /etc/shadow', rule, Language.BASH)
+            == []
+        )
+        # In Bash, backslash is literal inside single quotes, so 'foo\' closes before `;`.
+        assert (
+            _match_with_targets(r"cat 'foo\'; echo /etc/shadow", rule, Language.BASH)
+            == []
+        )
+
+    def test_apostrophe_in_comment_does_not_merge_next_line(self) -> None:
+        """An apostrophe in a comment must not merge subsequent lines into one segment."""
+        rule = _make_rule(r"\bcat\b", [r"/etc/shadow"])
+        bash_code = "# don't run cat here\necho /etc/shadow"
+        assert _match_with_targets(bash_code, rule, Language.BASH) == []
+
+        py_rule = _make_rule(r"\bopen\b", [r"/etc/shadow"], rule_id="py-test")
+        py_code = "# don't open this\npath = '/etc/shadow'"
+        assert _match_with_targets(py_code, py_rule, Language.PYTHON) == []
+
 
 # ---------------------------------------------------------------------------
 # run_regex_rules — ErrRegexCompile path

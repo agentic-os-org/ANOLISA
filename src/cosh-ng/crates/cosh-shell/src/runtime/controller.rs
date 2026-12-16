@@ -85,6 +85,7 @@ fn render_raw_inline_event_view<W: Write>(
         }
         return Ok(RawObserverAction::EmitToPty(request));
     }
+    sync_pending_question_panel(inline_state, &mut terminal_output)?;
     if let Some(capture) = pending_card_capture(inline_state) {
         return Ok(RawObserverAction::CaptureInput(capture));
     }
@@ -333,11 +334,16 @@ pub(crate) fn pending_card_capture(state: &InlineState) -> Option<RawInputCaptur
         return Some(capture);
     }
 
-    if let Some(capture) = pending_question_capture(state) {
+    // #6717: an active auth flow owns the capture even when an agent question
+    // is pending. A question card renders free text in the clear and its
+    // Enter goes to the question answer path, so letting it preempt a masked
+    // secret field echoes the secret and leaks it to the agent. The question
+    // stays pending and takes the capture once auth ends.
+    if let Some(capture) = crate::auth::runtime::pending_auth_capture(state) {
         return Some(capture);
     }
 
-    if let Some(capture) = crate::auth::runtime::pending_auth_capture(state) {
+    if let Some(capture) = pending_question_capture(state) {
         return Some(capture);
     }
 
@@ -358,6 +364,33 @@ pub(crate) fn pending_card_capture(state: &InlineState) -> Option<RawInputCaptur
             ),
         })
         .or_else(|| crate::runtime::startup::session::initial_question_capture(state))
+}
+
+/// Shows the pending question when it owns the raw-input capture but its card
+/// is not on screen. A question recorded while an auth flow held the capture
+/// stays pending yet unpainted (see `pending_card_capture`); once any auth
+/// path releases the capture, this repaints the card so the visible panel
+/// matches where keystrokes actually go.
+fn sync_pending_question_panel<W: Write>(
+    state: &mut InlineState,
+    output: &mut W,
+) -> std::io::Result<()> {
+    let Some(RawInputCapture::Question { id, .. }) = pending_card_capture(state) else {
+        return Ok(());
+    };
+    if state.questions.active_panel_id.as_deref() == Some(id.as_str()) {
+        return Ok(());
+    }
+    let still_pending = state
+        .questions
+        .items
+        .iter()
+        .any(|question| question.id == id && question.answer.is_none());
+    if !still_pending {
+        return Ok(());
+    }
+    crate::runtime::question_terminal::clear_active_question_panel(state, output)?;
+    crate::question::runtime::render_user_questions(state, std::slice::from_ref(&id), output)
 }
 
 pub(crate) fn shell_has_active_foreground_command(events: &[ShellEvent]) -> bool {

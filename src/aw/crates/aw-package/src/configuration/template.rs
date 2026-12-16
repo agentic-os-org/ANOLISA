@@ -18,6 +18,7 @@ struct Template {
     file_hashes: BTreeMap<String, FileHash>,
     providers: Value,
     events: Value,
+    capabilities: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -45,8 +46,10 @@ fn parse(definition: &Value) -> Result<Template> {
         "unsupported configuration template format",
     )?;
     require(
-        template.providers.is_object() && template.events.is_object(),
-        "template providers and events must be objects",
+        template.providers.is_object()
+            && template.events.is_object()
+            && template.capabilities.as_ref().is_none_or(Value::is_object),
+        "template providers, events and capabilities must be objects",
     )?;
     let mut unique = std::collections::BTreeSet::new();
     for package in &template.packages {
@@ -203,7 +206,11 @@ pub(super) fn render(
             _ => return Err(Error::Invalid(format!("unknown template constraint: {}", constraint.kind))),
         }
     }
-    let mut value = serde_json::json!({"providers":template.providers,"events":template.events});
+    let mut value = serde_json::json!({
+        "providers":template.providers,
+        "events":template.events,
+        "capabilities":template.capabilities.unwrap_or_else(|| serde_json::json!({}))
+    });
     render_value(&mut value, &variables)?;
     Ok(value)
 }

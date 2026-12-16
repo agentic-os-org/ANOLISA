@@ -115,7 +115,7 @@ Assisted 和 Shell-only 均使用这套集成。
 
 - Bash 5.1 及以上版本使用数组，保留原有 export 属性，但 Bash 不会导出数组值。
   因此，原先导出的 scalar `PROMPT_COMMAND` 不再传入子进程，原值为空字符串时也如此。
-- Bash 4.3–5.0 使用不带 export 属性的组合 scalar，避免 Cosh 内部 Hook 文本
+- Bash 4.2–5.0 使用不带 export 属性的组合 scalar，避免 Cosh 内部 Hook 文本
   进入子进程；用户原有的 scalar 同样不会被导出。
 
 如果子 Shell 需要独立初始化 prompt Hook，请在各交互 Shell 的启动文件中配置。
@@ -127,6 +127,11 @@ Native 不加载 Cosh Hook、不观察也不提供洞察；将 Enhanced 切换�
 或 `shell.integration = "native"`。需要 Native 行为时，请勿使用 `--resume`。
 
 这些限制仅适用于 Bash 的 `PROMPT_COMMAND`，不涉及普通环境变量或交互续行提示符 `PS2`。
+
+Bash 4.2 和 4.3 支持 `/help`。这两个版本不提供 Cosh 命令记录和自动失败分析。
+Assisted 模式下，自然语言路由要求启用 Readline 编辑且未设置 `DEBUG` trap。
+关闭 Readline 编辑或设置 `DEBUG` trap 后，普通输入直接由 Bash 处理。
+请等下一个 Bash 提示符出现后再提问。前台命令执行期间提交的行由 Bash 处理。
 
 ## 会话与主动帮助
 

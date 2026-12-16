@@ -663,7 +663,7 @@ trace-ID 或第二套审计输出。worker 意外退出时关闭队列准入，`
   仍按原有读失败规则保留，PID pin 不清空。后端清理由既有 Reconciler 异步执行。
 - 删除 Scope 先关闭新子项准入，再取消/join worker，随后通知全部 Binding 清理。
   即使 Apply 已执行也保留其副作用记账；全部子项清理完成才回收 Scope。重复删除不重置
-  预算；终态失败由 `scope retry` 显式重试，不由周期扫描刷新。
+  预算。daemon 重新调度可恢复的自动 Binding 故障，保留永久错误供查询。
 - PAP clone 共享创建/删除互斥锁，避免删除后启动孤儿 worker；registry 容量仍为 32。
   start 失败保证没有遗留 worker，再补偿 Scope 删除；返回原始启动错误，补偿失败记录
   Scope ID 和两种错误供排查及显式删除，不构成跨进程事务保证。

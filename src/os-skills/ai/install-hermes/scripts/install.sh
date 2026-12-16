@@ -98,6 +98,14 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Later setup steps reuse both paths after entering the checkout.
+if [[ -n "$INSTALL_DIR" && "$INSTALL_DIR" != /* ]]; then
+    INSTALL_DIR="$PWD/$INSTALL_DIR"
+fi
+if [[ -n "$HERMES_HOME" && "$HERMES_HOME" != /* ]]; then
+    HERMES_HOME="$PWD/$HERMES_HOME"
+fi
+
 # ============================================================================
 # Helper functions
 # ============================================================================
@@ -129,6 +137,11 @@ log_error() {
     echo -e "${RED}✗${NC} $1"
 }
 
+can_use_tty() {
+    # /dev/tty can exist even when this process has no controlling terminal.
+    ( : < /dev/tty > /dev/tty ) 2>/dev/null
+}
+
 prompt_yes_no() {
     local question="$1"
     local default="${2:-yes}"
@@ -143,7 +156,7 @@ prompt_yes_no() {
 
     if [ "$IS_INTERACTIVE" = true ]; then
         read -r -p "$question $prompt_suffix " answer || answer=""
-    elif [ -r /dev/tty ] && [ -w /dev/tty ]; then
+    elif can_use_tty; then
         printf "%s %s " "$question" "$prompt_suffix" > /dev/tty
         IFS= read -r answer < /dev/tty || answer=""
     else
@@ -253,7 +266,7 @@ install_uv() {
     # Check common locations for uv
     if command -v uv &> /dev/null; then
         UV_CMD="uv"
-        UV_VERSION=$($UV_CMD --version 2>/dev/null)
+        UV_VERSION=$("$UV_CMD" --version 2>/dev/null)
         log_success "uv found ($UV_VERSION)"
         return 0
     fi
@@ -261,7 +274,7 @@ install_uv() {
     # Check ~/.local/bin (default uv install location) even if not on PATH yet
     if [ -x "$HOME/.local/bin/uv" ]; then
         UV_CMD="$HOME/.local/bin/uv"
-        UV_VERSION=$($UV_CMD --version 2>/dev/null)
+        UV_VERSION=$("$UV_CMD" --version 2>/dev/null)
         log_success "uv found at ~/.local/bin ($UV_VERSION)"
         return 0
     fi
@@ -269,7 +282,7 @@ install_uv() {
     # Check ~/.cargo/bin (alternative uv install location)
     if [ -x "$HOME/.cargo/bin/uv" ]; then
         UV_CMD="$HOME/.cargo/bin/uv"
-        UV_VERSION=$($UV_CMD --version 2>/dev/null)
+        UV_VERSION=$("$UV_CMD" --version 2>/dev/null)
         log_success "uv found at ~/.cargo/bin ($UV_VERSION)"
         return 0
     fi
@@ -289,7 +302,7 @@ install_uv() {
             log_info "Try adding ~/.local/bin to your PATH and re-running"
             exit 1
         fi
-        UV_VERSION=$($UV_CMD --version 2>/dev/null)
+        UV_VERSION=$("$UV_CMD" --version 2>/dev/null)
         log_success "uv installed ($UV_VERSION)"
     else
         log_error "Failed to install uv"
@@ -425,13 +438,24 @@ install_node() {
         log_info "Installing Node.js via pkg..."
         if pkg install -y nodejs >/dev/null; then
             local installed_ver
-            installed_ver=$(node --version 2>/dev/null)
-            log_success "Node.js $installed_ver installed via pkg"
-            HAS_NODE=true
+            if installed_ver=$(node --version 2>/dev/null); then
+                log_success "Node.js $installed_ver installed via pkg"
+                HAS_NODE=true
+            else
+                log_warn "Node.js could not run after pkg install; continuing without it"
+                HAS_NODE=false
+            fi
         else
             log_warn "Failed to install Node.js via pkg"
             HAS_NODE=false
         fi
+        return 0
+    fi
+
+    local node_dir="$HERMES_HOME/node"
+    if [ -e "$node_dir" ] || [ -L "$node_dir" ]; then
+        log_warn "Keeping existing path $node_dir. Skipping optional Node.js installation."
+        HAS_NODE=false
         return 0
     fi
 
@@ -494,10 +518,15 @@ install_node() {
     fi
 
     log_info "Extracting to ~/.hermes/node/..."
-    if [[ "$tarball_name" == *.tar.xz ]]; then
-        tar xf "$tmp_dir/$tarball_name" -C "$tmp_dir"
-    else
-        tar xzf "$tmp_dir/$tarball_name" -C "$tmp_dir"
+    local tar_flags=xf
+    if [[ "$tarball_name" != *.tar.xz ]]; then
+        tar_flags=xzf
+    fi
+    if ! tar "$tar_flags" "$tmp_dir/$tarball_name" -C "$tmp_dir"; then
+        log_warn "Extraction failed"
+        rm -rf "$tmp_dir"
+        HAS_NODE=false
+        return 0
     fi
 
     local extracted_dir
@@ -510,21 +539,32 @@ install_node() {
         return 0
     fi
 
-    # Place into ~/.hermes/node/ and symlink binaries to ~/.local/bin/
-    rm -rf "$HERMES_HOME/node"
-    mkdir -p "$HERMES_HOME"
-    mv "$extracted_dir" "$HERMES_HOME/node"
+    # Publish by basename so a directory created during the download cannot
+    # become a parent of the extracted tree. mv -n can skip a move and exit 0.
+    local staged_node="$tmp_dir/node"
+    if ! mkdir -p "$HERMES_HOME" ||
+       ! mv "$extracted_dir" "$staged_node" ||
+       ! mv -n "$staged_node" "$HERMES_HOME/" ||
+       [ -e "$staged_node" ]; then
+        log_warn "Could not install Node.js at $node_dir without replacing an existing path."
+        rm -rf "$tmp_dir"
+        HAS_NODE=false
+        return 0
+    fi
     rm -rf "$tmp_dir"
 
     mkdir -p "$HOME/.local/bin"
-    ln -sf "$HERMES_HOME/node/bin/node" "$HOME/.local/bin/node"
-    ln -sf "$HERMES_HOME/node/bin/npm"  "$HOME/.local/bin/npm"
-    ln -sf "$HERMES_HOME/node/bin/npx"  "$HOME/.local/bin/npx"
+    local tool
+    for tool in node npm npx; do
+        if ! ln -s "$node_dir/bin/$tool" "$HOME/.local/bin/" 2>/dev/null; then
+            log_warn "Could not link $HOME/.local/bin/$tool. Using the managed Node.js bin directory for setup."
+        fi
+    done
 
-    export PATH="$HERMES_HOME/node/bin:$PATH"
+    export PATH="$node_dir/bin:$PATH"
 
     local installed_ver
-    installed_ver=$("$HERMES_HOME/node/bin/node" --version 2>/dev/null)
+    installed_ver=$("$node_dir/bin/node" --version 2>/dev/null)
     log_success "Node.js $installed_ver installed to ~/.hermes/node/"
     HAS_NODE=true
 }
@@ -593,8 +633,12 @@ install_system_packages() {
         desc_parts+=("ffmpeg for TTS voice messages")
         pkgs+=("ffmpeg")
     fi
-    local description
-    description=$(IFS=" and "; echo "${desc_parts[*]}")
+    # "${arr[*]}" joins with only the first IFS character, so join by hand.
+    local description="${desc_parts[0]}"
+    local part
+    for part in "${desc_parts[@]:1}"; do
+        description+=" and $part"
+    done
 
     # ── macOS: brew ──
     if [ "$OS" = "macos" ]; then
@@ -760,7 +804,7 @@ check_venv_deps_satisfied() {
 clone_repo() {
     log_info "Installing to $INSTALL_DIR..."
 
-    if [ -d "$INSTALL_DIR" ]; then
+    if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
         if [ -d "$INSTALL_DIR/.git" ]; then
             log_info "Existing installation found, updating..."
             cd "$INSTALL_DIR"
@@ -768,10 +812,13 @@ clone_repo() {
             local autostash_ref=""
             if [ -n "$(git status --porcelain)" ]; then
                 local stash_name
-                stash_name="hermes-install-autostash-$(date -u +%Y%m%d-%H%M%S)"
+                stash_name="hermes-install-autostash-$(date -u +%Y%m%d-%H%M%S)-$$-$RANDOM"
                 log_info "Local changes detected, stashing before update..."
                 git stash push --include-untracked -m "$stash_name"
-                autostash_ref="$(git rev-parse --verify refs/stash)"
+                # A dirty submodule shows up in status, but stash push can
+                # succeed without saving anything in the parent. Only restore
+                # an entry bearing this invocation's marker.
+                autostash_ref="$(git stash list -1 --format=%H --grep-reflog="$stash_name$")"
             fi
 
             git fetch origin
@@ -802,7 +849,14 @@ clone_repo() {
                 if [ "$restore_now" = "yes" ]; then
                     log_info "Restoring local changes..."
                     if git stash apply "$autostash_ref"; then
-                        git stash drop "$autostash_ref" >/dev/null
+                        local autostash_selector
+                        autostash_selector="$(git stash list --format='%gd %H' |
+                            awk -v oid="$autostash_ref" '$2 == oid { print $1; exit }')"
+                        if [ -n "$autostash_selector" ]; then
+                            git stash drop "$autostash_selector" >/dev/null
+                        else
+                            log_warn "The restored autostash is no longer listed; other stashes were left unchanged."
+                        fi
                         log_warn "Local changes were restored on top of the updated codebase."
                         log_warn "Review git diff / git status if Hermes behaves unexpectedly."
                     else
@@ -817,8 +871,8 @@ clone_repo() {
                 fi
             fi
         else
-            log_error "Directory exists but is not a git repository: $INSTALL_DIR"
-            log_info "Remove it or choose a different directory with --dir"
+            log_error "Path exists but is not a git repository: $INSTALL_DIR"
+            log_info "Choose a different directory with --dir"
             exit 1
         fi
     else
@@ -830,7 +884,13 @@ clone_repo() {
            git clone --branch "$BRANCH" "$REPO_URL_SSH" "$INSTALL_DIR" 2>/dev/null; then
             log_success "Cloned via SSH"
         else
-            rm -rf "$INSTALL_DIR" 2>/dev/null  # Clean up partial SSH clone
+            # Git cleans up failed clones. A path left here may belong to
+            # another installer, so never remove it to make room for a retry.
+            if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
+                log_error "SSH clone failed and the destination exists: $INSTALL_DIR"
+                log_info "Check the path or choose a different directory with --dir"
+                exit 1
+            fi
             log_info "SSH failed, trying HTTPS..."
             if git clone --branch "$BRANCH" "$REPO_URL_HTTPS" "$INSTALL_DIR"; then
                 log_success "Cloned via HTTPS"
@@ -895,8 +955,10 @@ setup_venv() {
 }
 
 install_deps() {
-    # Skip if the venv was already verified as up-to-date by setup_venv
-    if [ "$VENV_DEPS_OK" = true ]; then
+    # A healthy minimal venv passes pip check without the optional extras.
+    # Termux uses its own dependency set regardless of --full.
+    if [ "$VENV_DEPS_OK" = true ] &&
+        { [ "$INSTALL_MINIMAL" = true ] || [ "$DISTRO" = "termux" ]; }; then
         log_success "Dependencies already satisfied, skipping installation"
         return 0
     fi
@@ -1059,8 +1121,12 @@ setup_path() {
 
     # Create a user-facing shim for the hermes command.
     mkdir -p "$command_link_dir"
-    ln -sf "$HERMES_BIN" "$command_link_dir/hermes"
-    log_success "Symlinked hermes → $command_link_display_dir/hermes"
+    if [ "$HERMES_BIN" -ef "$command_link_dir/hermes" ]; then
+        log_info "hermes is already available at $command_link_display_dir/hermes"
+    else
+        ln -sf "$HERMES_BIN" "$command_link_dir/hermes"
+        log_success "Symlinked hermes → $command_link_display_dir/hermes"
+    fi
 
     if [ "$DISTRO" = "termux" ]; then
         export PATH="$command_link_dir:$PATH"
@@ -1141,38 +1207,109 @@ setup_path() {
     log_success "hermes command ready"
 }
 
+_replace_env_file() {
+    local src="$1"
+    local dst="$2"
+    local py=""
+
+    if [ -x "$INSTALL_DIR/venv/bin/python" ]; then
+        py="$INSTALL_DIR/venv/bin/python"
+    elif [ -n "${PYTHON_PATH:-}" ] && [ -x "$PYTHON_PATH" ]; then
+        py="$PYTHON_PATH"
+    elif command -v python3 >/dev/null 2>&1; then
+        py="$(command -v python3)"
+    elif command -v python >/dev/null 2>&1; then
+        py="$(command -v python)"
+    fi
+
+    if [ -n "$py" ]; then
+        "$py" -I -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$src" "$dst"
+        return $?
+    fi
+
+    if mv --version 2>/dev/null | grep -qi 'GNU'; then
+        mv -f -T "$src" "$dst"
+    else
+        if [ -L "$dst" ]; then
+            rm -f "$dst" || return 1
+        fi
+        mv -f "$src" "$dst"
+    fi
+}
+
 copy_config_templates() {
     log_info "Setting up configuration files..."
 
     # Create ~/.hermes directory structure (config at top level, code in subdir)
     mkdir -p "$HERMES_HOME"/{cron,sessions,logs,pairing,hooks,image_cache,audio_cache,memories,skills}
 
-    # Create .env at ~/.hermes/.env (top level, easy to find)
-    if [ ! -f "$HERMES_HOME/.env" ]; then
-        if [ -f "$INSTALL_DIR/.env.example" ]; then
-            cp "$INSTALL_DIR/.env.example" "$HERMES_HOME/.env"
-            log_success "Created ~/.hermes/.env from template"
-        else
-            touch "$HERMES_HOME/.env"
-            log_success "Created ~/.hermes/.env"
+    local env_file="$HERMES_HOME/.env"
+    if [ -f "$env_file" ]; then
+        if [ ! -L "$env_file" ]; then
+            local env_mode
+            if ! env_mode="$(stat -c '%a' "$env_file" 2>/dev/null || stat -f '%OLp' "$env_file" 2>/dev/null)" \
+                || ! [[ "$env_mode" =~ ^[0-7]+$ ]]; then
+                log_error "Could not read permissions on $env_file"
+                return 1
+            fi
+            if (( 8#$env_mode & 077 )); then
+                if ! chmod go-rwx "$env_file"; then
+                    log_error "Could not restrict permissions on $env_file"
+                    return 1
+                fi
+                log_warn "Restricted permissions on $env_file by removing group and other access"
+            fi
         fi
-    else
         log_info "~/.hermes/.env already exists, keeping it"
+    elif [ ! -e "$env_file" ] || { [ -L "$env_file" ] && [ -d "$env_file" ]; }; then
+        local env_tmp created_message="Created ~/.hermes/.env"
+        if ! env_tmp="$(umask 077 && mktemp "$env_file.XXXXXX")"; then
+            log_error "Could not stage a private .env file in $HERMES_HOME"
+            return 1
+        fi
+        if [ -f "$INSTALL_DIR/.env.example" ]; then
+            if ! cat "$INSTALL_DIR/.env.example" > "$env_tmp"; then
+                rm -f "$env_tmp"
+                return 1
+            fi
+            created_message="Created ~/.hermes/.env from template"
+        fi
+        # Rename the directory entry itself on every platform, including when
+        # .env is a symlink to a directory that mv would treat as a destination.
+        if ! chmod 600 "$env_tmp" || ! _replace_env_file "$env_tmp" "$env_file"; then
+            rm -f "$env_tmp"
+            log_error "Could not install a private .env file at $env_file"
+            return 1
+        fi
+        log_success "$created_message"
+    else
+        log_error "Cannot set up $env_file: expected a regular file, found an unsupported path"
+        return 1
     fi
 
-    # Create config.yaml at ~/.hermes/config.yaml (top level, easy to find)
-    if [ ! -f "$HERMES_HOME/config.yaml" ]; then
+    # Create config.yaml at ~/.hermes/config.yaml privately (0600) via
+    # umask 077 + mktemp + mv -f so a dangling symlink cannot be followed.
+    if [ ! -e "$HERMES_HOME/config.yaml" ]; then
         if [ -f "$INSTALL_DIR/cli-config.yaml.example" ]; then
-            cp "$INSTALL_DIR/cli-config.yaml.example" "$HERMES_HOME/config.yaml"
+            local config_tmp
+            config_tmp="$(umask 077 && mktemp "$HERMES_HOME/.config.yaml.XXXXXX")"
+            cat "$INSTALL_DIR/cli-config.yaml.example" > "$config_tmp" || { rm -f "$config_tmp"; return 1; }
+            if ! chmod 600 "$config_tmp" || ! mv -f "$config_tmp" "$HERMES_HOME/config.yaml"; then
+                rm -f "$config_tmp"
+                return 1
+            fi
             log_success "Created ~/.hermes/config.yaml from template"
         fi
     else
         log_info "~/.hermes/config.yaml already exists, keeping it"
     fi
 
-    # Create SOUL.md if it doesn't exist (global persona file)
-    if [ ! -f "$HERMES_HOME/SOUL.md" ]; then
-        cat > "$HERMES_HOME/SOUL.md" << 'SOUL_EOF'
+    # Create SOUL.md privately (0600) via umask 077 + mktemp + mv -f so a
+    # dangling symlink at SOUL.md cannot be followed.
+    if [ ! -e "$HERMES_HOME/SOUL.md" ]; then
+        local soul_tmp
+        soul_tmp="$(umask 077 && mktemp "$HERMES_HOME/.SOUL.md.XXXXXX")"
+        cat > "$soul_tmp" << 'SOUL_EOF' || { rm -f "$soul_tmp"; return 1; }
 # Hermes Agent Persona
 
 <!--
@@ -1189,6 +1326,10 @@ This file is loaded fresh each message -- no restart needed.
 Delete the contents (or this file) to use the default personality.
 -->
 SOUL_EOF
+        if ! chmod 600 "$soul_tmp" || ! mv -f "$soul_tmp" "$HERMES_HOME/SOUL.md"; then
+            rm -f "$soul_tmp"
+            return 1
+        fi
         log_success "Created ~/.hermes/SOUL.md (edit to customize personality)"
     fi
 
@@ -1227,8 +1368,8 @@ install_node_deps() {
     fi
 
     if [ -f "$INSTALL_DIR/package.json" ]; then
-        log_info "Configuring npm registry to $NPM_REGISTRY ..."
-        npm config set registry "$NPM_REGISTRY" 2>/dev/null || true
+        # Let npx inherit the mirror without changing the user's npmrc.
+        local -x npm_config_registry="$NPM_REGISTRY"
 
         log_info "Installing Node.js dependencies (browser tools)..."
         cd "$INSTALL_DIR"
@@ -1341,7 +1482,7 @@ run_setup_wizard() {
     # The setup wizard reads from /dev/tty, so it works even when the
     # install script itself is piped (curl | bash). Only skip if no
     # terminal is available at all (e.g. Docker build, CI).
-    if ! [ -e /dev/tty ]; then
+    if ! can_use_tty; then
         log_info "Setup wizard skipped (no terminal available). Run 'hermes setup' after install."
         return 0
     fi
@@ -1403,7 +1544,7 @@ maybe_start_gateway() {
         fi
     fi
 
-    if ! [ -e /dev/tty ]; then
+    if ! can_use_tty; then
         log_info "Gateway setup skipped (no terminal available). Run 'hermes gateway install' later."
         return 0
     fi

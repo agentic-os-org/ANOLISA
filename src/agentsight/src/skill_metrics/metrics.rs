@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::storage::sqlite::genai::TraceEventDetail;
 
-use super::extractor::{extract_skill_downloads, extract_skill_loads};
+use super::extractor::{extract_skill_downloads_with_dirs, extract_skill_loads};
 use super::types::*;
 
 // --- Orchestrator ---
@@ -56,18 +56,6 @@ pub fn compute_skill_metrics(
         None
     };
 
-    let time_range = if events.is_empty() {
-        (0, 0)
-    } else {
-        // Min/max over the timestamps themselves: correct for any input
-        // ordering, unlike first()/last() which assumed pre-sorted events.
-        let timestamps = events.iter().map(|e| e.start_timestamp_ns);
-        (
-            timestamps.clone().min().unwrap_or(0),
-            timestamps.max().unwrap_or(0),
-        )
-    };
-
     SkillMetricsReport {
         downloads,
         loads,
@@ -75,8 +63,8 @@ pub fn compute_skill_metrics(
         distribution,
         hotness,
         computed_at: chrono::Utc::now().to_rfc3339(),
-        time_range_ns: time_range,
-        event_count: events.len() as u64,
+        time_range_ns: extracted.time_range.unwrap_or_default(),
+        event_count: extracted.event_count,
     }
 }
 
@@ -84,10 +72,63 @@ pub fn compute_skill_metrics(
 
 /// Pre-extracted skill data from all events.
 struct ExtractedData {
+    time_range: Option<(i64, i64)>,
+    event_count: u64,
     download_records: Vec<SkillDownloadRecord>,
     load_records: Vec<SkillLoadRecord>,
     /// Set of all session_ids seen.
     all_sessions: HashSet<String>,
+}
+
+fn lenient_field<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let raw = <Option<Box<serde_json::value::RawValue>> as serde::Deserialize>::deserialize(
+        deserializer,
+    )?;
+    Ok(raw.and_then(|r| serde_json::from_str(r.get()).ok()))
+}
+
+#[derive(serde::Deserialize)]
+struct CallKind {
+    #[serde(default, deserialize_with = "lenient_field")]
+    call_kind: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct CallMetadata {
+    #[serde(default, deserialize_with = "lenient_field")]
+    metadata: Option<CallKind>,
+}
+
+#[derive(serde::Deserialize)]
+struct EventCallKind {
+    #[serde(rename = "LLMCall", default, deserialize_with = "lenient_field")]
+    llm_call: Option<CallMetadata>,
+    #[serde(default, deserialize_with = "lenient_field")]
+    metadata: Option<CallKind>,
+    #[serde(default, deserialize_with = "lenient_field")]
+    call_kind: Option<String>,
+}
+
+impl EventCallKind {
+    fn has_auxiliary_kind(self) -> bool {
+        [
+            self.llm_call
+                .and_then(|call| call.metadata)
+                .and_then(|m| m.call_kind),
+            self.metadata.and_then(|m| m.call_kind),
+            self.call_kind,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|kind| {
+            let kind = kind.trim();
+            !kind.is_empty() && !kind.eq_ignore_ascii_case("main")
+        })
+    }
 }
 
 impl ExtractedData {
@@ -96,7 +137,28 @@ impl ExtractedData {
         let mut load_records = Vec::new();
         let mut all_sessions: HashSet<String> = HashSet::new();
 
+        let system_skills = std::cell::OnceCell::new();
+        let qwen_skills = std::cell::OnceCell::new();
+        let mut time_range: Option<(i64, i64)> = None;
+        let mut event_count = 0;
         for event in events {
+            if event
+                .status
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("pending"))
+                || event
+                    .event_json
+                    .as_deref()
+                    .and_then(|json| serde_json::from_str::<EventCallKind>(json).ok())
+                    .is_some_and(EventCallKind::has_auxiliary_kind)
+            {
+                continue;
+            }
+            event_count += 1;
+            let ts = event.start_timestamp_ns;
+            let (min, max) = time_range.unwrap_or((ts, ts));
+            time_range = Some((min.min(ts), max.max(ts)));
+
             // conversation_id groups every LLM call of one user query — the
             // task/session these metrics are documented over (call_builder
             // and the genai events writer agree). trace_id is the per-call
@@ -114,11 +176,17 @@ impl ExtractedData {
                 all_sessions.insert(session_id);
             }
 
-            download_records.extend(extract_skill_downloads(event));
+            download_records.extend(extract_skill_downloads_with_dirs(
+                event,
+                &system_skills,
+                &qwen_skills,
+            ));
             load_records.extend(extract_skill_loads(event));
         }
 
         Self {
+            event_count,
+            time_range,
             download_records,
             load_records,
             all_sessions,
@@ -333,12 +401,13 @@ fn compute_hotness(data: &ExtractedData, granularity: &HotnessGranularity) -> Sk
         .iter()
         .map(|(skill, &total)| {
             let weekly = weekly_rankings.remove(skill).unwrap_or_default();
-            let rank_delta = if weekly.len() >= 2 {
-                let last = weekly[weekly.len() - 1].rank as i32;
-                let prev = weekly[weekly.len() - 2].rank as i32;
-                Some(prev - last) // positive = improved
-            } else {
-                None
+            let rank_delta = match (buckets.as_slice(), weekly.as_slice()) {
+                ([.., prev_bucket, last_bucket], [.., prev, last])
+                    if &prev.iso_week == prev_bucket && &last.iso_week == last_bucket =>
+                {
+                    Some(prev.rank as i32 - last.rank as i32)
+                }
+                _ => None,
             };
             SkillRankEntry {
                 skill_name: skill.clone(),
@@ -406,6 +475,86 @@ fn percentile(sorted: &[u32], pct: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_and_auxiliary_events_do_not_contribute_to_metrics() {
+        let cases = [
+            (Some(" Pending "), "{}"),
+            (None, r#"{"LLMCall":{"metadata":{"call_kind":"recap"}}}"#),
+            (
+                None,
+                r#"{"LLMCall":{"metadata":{"call_kind":"web_search"}}}"#,
+            ),
+            (
+                None,
+                r#"{"LLMCall":{"metadata":{"call_kind":"re\u0063ap"}}}"#,
+            ),
+            (
+                None,
+                r#"{"LLMCall":{"metadata":{"call_kind":"re\u0063ap"}},"call_kind":42,"metadata":[]}"#,
+            ),
+            (
+                None,
+                r#"{"call_kind":"main","metadata":{"call_kind":"sub"}}"#,
+            ),
+            (None, r#"{"call_kind":"sub"}"#),
+            (None, r#"{"metadata":{"call_kind":" Main "}}"#),
+            (None, "{"),
+            (None, "{}"),
+        ];
+        let events: Vec<_> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (status, json))| {
+                let mut event = skill_event(i as i64, i as i64, &i.to_string());
+                event.output_messages = load_event(0, 0, "session", "pdf").output_messages;
+                event.status = status.map(str::to_string);
+                event.event_json = Some(json.to_string());
+                event
+            })
+            .collect();
+        let report = compute_skill_metrics(&events, &MetricOptions::all());
+        assert_eq!(report.event_count, 3);
+        assert_eq!(report.time_range_ns, (7, 9));
+        assert_eq!(
+            report.downloads.unwrap().downloads["test-skill"].total_sessions,
+            3
+        );
+        assert_eq!(report.loads.unwrap().total_loads, 3);
+        assert_eq!(report.usage_ratio.unwrap().total_sessions, 3);
+    }
+
+    #[test]
+    fn rank_delta_requires_both_final_buckets() {
+        let day = 86_400_000_000_000;
+        let loads = [
+            (0, "a"),
+            (0, "b"),
+            (1, "b"),
+            (1, "c"),
+            (2, "a"),
+            (2, "c"),
+            (2, "c"),
+        ];
+        let events: Vec<_> = loads
+            .iter()
+            .enumerate()
+            .map(|(i, (d, name))| load_event(i as i64, d * day, "session", name))
+            .collect();
+        let ranks = compute_hotness(
+            &ExtractedData::from_events(&events),
+            &HotnessGranularity::Day,
+        );
+        let deltas: BTreeMap<_, _> = ranks
+            .rankings
+            .iter()
+            .map(|r| (r.skill_name.as_str(), r.rank_delta))
+            .collect();
+        assert_eq!(
+            deltas,
+            BTreeMap::from([("a", None), ("b", None), ("c", Some(1))])
+        );
+    }
 
     #[test]
     fn test_ns_to_iso_week() {

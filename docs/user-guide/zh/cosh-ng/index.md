@@ -132,7 +132,7 @@ Enhanced Assisted 中的常用起始命令如下。
 | 选择模型并完成认证 | [模型提供商](core/providers.md) |
 | 接入其他服务提供的工具 | [接入 MCP 服务](mcp.md) |
 | 自动处理软件包、服务、快照或审计工作 | [结构化 OS CLI](cli/overview.md) |
-| 集成其他前端 | [无界面模式](core/headless-mode.md) |
+| 脚本自动化或集成其他前端 | [无界面模式](core/headless-mode.md) |
 
 ## 从这里开始
 
@@ -460,5 +460,5 @@ development integration，但保留持久 Task state，供后续 setup 复用。
   multi-user role 或 public listener。这些 route 只有通过启动准入后才可访问。
 - [结构化 OS CLI](cli/overview.md)：命令域和安全的自动化方式。
 - [输出格式](output-format.md)：`CoshResponse<T>` 成功和失败响应封装。
-- [无界面模式](core/headless-mode.md)：供其他前端使用的 JSONL 集成。
+- [无界面模式](core/headless-mode.md)：脚本使用单次任务，前端使用 JSONL 协议。
 - [Agent 工具](core/tools.md)：工具边界和审批行为。

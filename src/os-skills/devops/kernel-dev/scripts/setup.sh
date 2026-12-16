@@ -78,7 +78,8 @@ $SUDO_CMD yum install -y \
     pahole perl python3 python3-devel \
     git ccache dwarves wget curl kmod \
     > /dev/null 2>&1 || {
-    echo -e "  ${YELLOW}⚠${NC} Some packages may have failed to install"
+    echo -e "  ${RED}✗${NC} Failed to install common packages" >&2
+    exit 1
 }
 echo -e "  ${GREEN}✓${NC} Common packages installed"
 echo ""
@@ -97,16 +98,32 @@ echo ""
 # Verify installation
 echo -e "${BLUE}Step 5: Verification${NC}"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
-if [ -L "$BUILD_DIR" ] || [ -d "$BUILD_DIR" ]; then
+if [ -d "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ]; then
     REAL_PATH=$(readlink -f "$BUILD_DIR" 2>/dev/null || echo "$BUILD_DIR")
     echo -e "  ${GREEN}✓${NC} Kernel build directory: $REAL_PATH"
+elif [ -L "$BUILD_DIR" ] && [ ! -e "$BUILD_DIR" ]; then
+    echo -e "  ${RED}✗${NC} Kernel build directory symlink is broken: $BUILD_DIR" >&2
+    exit 1
+elif [ -d "$BUILD_DIR" ]; then
+    echo -e "  ${RED}✗${NC} Kernel build directory is incomplete (missing Makefile): $BUILD_DIR" >&2
+    exit 1
+elif [ -e "$BUILD_DIR" ]; then
+    echo -e "  ${RED}✗${NC} Kernel build directory is not a directory: $BUILD_DIR" >&2
+    exit 1
 else
-    echo -e "  ${RED}✗${NC} Kernel build directory not found"
+    echo -e "  ${RED}✗${NC} Kernel build directory not found: $BUILD_DIR" >&2
     exit 1
 fi
 
-GCC_VERSION=$(gcc --version | head -1)
-echo -e "  ${GREEN}✓${NC} Compiler: $GCC_VERSION"
+if command -v gcc &>/dev/null; then
+    GCC_VERSION=$(gcc --version | head -1)
+    echo -e "  ${GREEN}✓${NC} Compiler: $GCC_VERSION"
+else
+    echo -e "  ${RED}✗${NC} gcc not found"
+    echo "  The compiler packages above may have failed to install."
+    echo "  Install gcc manually (yum install -y gcc) and re-run this script."
+    exit 1
+fi
 echo ""
 
 # Summary

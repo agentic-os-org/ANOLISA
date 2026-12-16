@@ -104,6 +104,8 @@ pub struct CoreConfig {
 pub(crate) struct PublicHeadlessConfig {
     pub config: CoreConfig,
     pub allow_host_exec: bool,
+    pub mcp: McpConfig,
+    pub skill_system_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -631,21 +633,22 @@ struct PartialLoggingConfig {
     level: Option<String>,
 }
 
-fn expand_env_vars(s: &str) -> String {
+/// Single-pass `${VAR}` expansion: the scan cursor advances past every
+/// substitution, so replacement text is never re-scanned and expansion always
+/// terminates (self-referential values stay literal). Unset variables expand
+/// to the empty string.
+pub(crate) fn expand_env_vars(s: &str) -> String {
     let mut result = s.to_string();
-    while let Some(start) = result.find("${") {
-        if let Some(end) = result[start..].find('}') {
-            let var_name = &result[start + 2..start + end];
-            let replacement = std::env::var(var_name).unwrap_or_default();
-            result = format!(
-                "{}{}{}",
-                &result[..start],
-                replacement,
-                &result[start + end + 1..]
-            );
-        } else {
+    let mut search_from = 0;
+    while let Some(pos) = result[search_from..].find("${") {
+        let start = search_from + pos;
+        let Some(end_offset) = result[start..].find('}') else {
             break;
-        }
+        };
+        let end = start + end_offset;
+        let replacement = std::env::var(&result[start + 2..end]).unwrap_or_default();
+        result.replace_range(start..=end, &replacement);
+        search_from = start + replacement.len();
     }
     result
 }
@@ -989,7 +992,11 @@ impl CoreConfig {
         user_path: &Path,
         trusted_system_uid: u32,
     ) -> Result<PublicHeadlessConfig, String> {
-        let system = read_public_system_config(system_path, trusted_system_uid)?;
+        let system = read_public_config::<PublicSystemConfig>(
+            system_path,
+            "system config",
+            Some(trusted_system_uid),
+        )?;
         let allow_host_exec = system
             .as_ref()
             .and_then(|layer| layer.headless.as_ref())
@@ -1002,7 +1009,7 @@ impl CoreConfig {
             apply_user_layer(&mut system_snapshot, &system.config);
             config.system_ai = system_snapshot.ai;
         }
-        if let Some(user) = read_partial_config(user_path) {
+        if let Some(user) = read_public_config(user_path, "user config", None)? {
             apply_user_layer(&mut config, &user);
             let mut user_snapshot = CoreConfig::default();
             apply_user_layer(&mut user_snapshot, &user);
@@ -1011,12 +1018,15 @@ impl CoreConfig {
         }
         config.session.compaction.sanitize_ratios();
         config.apply_env_overrides();
+        let skill_system_paths = std::mem::take(&mut config.skills.system_paths);
         config.apply_bare_isolation();
-        config.mcp = McpConfig::default();
+        let mcp = std::mem::take(&mut config.mcp);
         config.agent.allowed_tools.clear();
         Ok(PublicHeadlessConfig {
             config,
             allow_host_exec,
+            mcp,
+            skill_system_paths,
         })
     }
 
@@ -1141,14 +1151,22 @@ impl CoreConfig {
             .or_else(|| std::env::var("OPENAI_API_KEY").ok())
             .unwrap_or_default();
 
+        let explicit_model = self
+            .ai
+            .active_model
+            .clone()
+            .or_else(|| provider_cfg.and_then(|p| p.model.clone()));
         let model = if provider_cfg.is_some_and(ProviderConfig::is_ecs_identity) {
             crate::auth::trial_policy::MODEL.to_string()
+        } else if explicit_model.is_none()
+            && !matches!(
+                crate::auth::oauth::effective(self),
+                crate::auth::oauth::SourceState::NotSelected
+            )
+        {
+            "auto".to_string()
         } else {
-            self.ai
-                .active_model
-                .clone()
-                .or_else(|| provider_cfg.and_then(|p| p.model.clone()))
-                .unwrap_or_else(|| "qwen-max".to_string())
+            explicit_model.unwrap_or_else(|| "qwen-max".to_string())
         };
 
         let provider_type = provider_cfg
@@ -1194,32 +1212,45 @@ impl CoreConfig {
     }
 }
 
-fn read_public_system_config(
+fn read_public_config<T: serde::de::DeserializeOwned>(
     path: &Path,
-    trusted_uid: u32,
-) -> Result<Option<PublicSystemConfig>, String> {
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("cannot inspect system config: {error}")),
+    label: &str,
+    trusted_uid: Option<u32>,
+) -> Result<Option<T>, String> {
+    const MAX_PUBLIC_CONFIG_BYTES: u64 = 1024 * 1024;
+    let cannot_read = |error| format!("cannot read {label}: {error}");
+    let Some(file) = crate::paths::open_optional_regular_file(path).map_err(cannot_read)? else {
+        return Ok(None);
     };
-    if !metadata.is_file() {
-        return Err("system config is not a regular file".to_string());
-    }
     #[cfg(unix)]
-    {
+    if let Some(trusted_uid) = trusted_uid {
         use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().map_err(cannot_read)?;
         if metadata.uid() != trusted_uid || metadata.mode() & 0o022 != 0 {
             return Err("system config ownership or permissions are unsafe".to_string());
         }
     }
     #[cfg(not(unix))]
     let _ = trusted_uid;
-    let content = std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot read system config: {error}"))?;
-    toml::from_str::<PublicSystemConfig>(&content)
-        .map(Some)
-        .map_err(|error| format!("invalid system config: {error}"))
+    let bytes =
+        crate::paths::read_bounded_file(file, MAX_PUBLIC_CONFIG_BYTES).map_err(cannot_read)?;
+    let content = std::str::from_utf8(&bytes).map_err(|_| format!("invalid UTF-8 in {label}"))?;
+    toml::from_str(content).map(Some).map_err(|error| {
+        // The formatted TOML error can include the offending configuration text.
+        let prefix = error.span().and_then(|span| content.get(..span.start));
+        let Some(prefix) = prefix else {
+            return format!("invalid {label}");
+        };
+        let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
+        let column = prefix
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .count()
+            + 1;
+        format!("invalid {label} at line {line}, column {column}")
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -1264,7 +1295,7 @@ pub fn persist_config(config: &CoreConfig) -> Result<(), String> {
     persist_config_to_dir(config, &dir)
 }
 
-mod guarded;
+pub(crate) mod guarded;
 pub(crate) use guarded::{lock as lock_user_config, replace as replace_user_config};
 
 mod auth_persistence;
@@ -1289,28 +1320,21 @@ pub fn persist_config_guarded_to_dir(
     persist_config_inner(config, dir, true)
 }
 
-/// Matches `[ai]` table and array-table headers and their dotted children,
-/// not lookalike sections such as `[aider]` or `[ai_drivers]`.
-/// Trailing whitespace or an inline comment after the closing bracket is accepted.
+/// Classifies complete table headers by their decoded root key.
+/// `None` is not a header; quoted dots remain part of a key rather than a path.
+fn ai_section_header(line: &str) -> Option<bool> {
+    let header = line.trim();
+    if !header.starts_with('[') {
+        return None;
+    }
+    let document: toml::Table =
+        toml::from_str(&format!("{header}\n__cosh_section_probe = 0\n")).ok()?;
+    Some(document.contains_key("ai"))
+}
+
+#[cfg(test)]
 fn is_ai_section_header(line: &str) -> bool {
-    let t = line.trim();
-    if let Some(array_header) = t.strip_prefix("[[") {
-        let Some((header, rest)) = array_header.split_once("]]") else {
-            return false;
-        };
-        let rest = rest.trim_start();
-        return (header == "ai" || header.starts_with("ai."))
-            && (rest.is_empty() || rest.starts_with('#'));
-    }
-    let Some(end) = t.find(']') else {
-        return false;
-    };
-    let rest = t[end + 1..].trim_start();
-    if !(rest.is_empty() || rest.starts_with('#')) {
-        return false;
-    }
-    let header = &t[..end + 1];
-    header == "[ai]" || header.starts_with("[ai.")
+    ai_section_header(line).unwrap_or(false)
 }
 
 fn persist_config_to_dir(config: &CoreConfig, dir: &std::path::Path) -> Result<(), String> {
@@ -1367,7 +1391,7 @@ fn persist_config_inner(
     preserved.push('\n');
 
     for (name, provider) in &config.user_ai.providers {
-        preserved.push_str(&format!("[ai.providers.{}]\n", name));
+        preserved.push_str(&format!("[ai.providers.{}]\n", render_toml_key(name)));
         if let Some(ref t) = provider.provider_type {
             preserved.push_str(&format!("type = \"{}\"\n", escape_toml_value(t)));
         }
@@ -1407,6 +1431,21 @@ fn persist_config_inner(
         if let Some(true) = provider.explicit_cache {
             preserved.push_str("explicit_cache = true\n");
         }
+        if let Some(ref extra_params) = provider.extra_params {
+            // Keep generated inline values on one line rather than letting
+            // `toml::Value`'s Display choose multi-line basic strings. JSON
+            // shapes TOML cannot express (null, integers above
+            // i64::MAX) fail conversion, so skip only this field instead of
+            // dropping the whole provider section.
+            match toml::Value::try_from(extra_params) {
+                Ok(value) => {
+                    preserved.push_str(&format!("extra_params = {}\n", render_toml_inline(&value)))
+                }
+                Err(error) => eprintln!(
+                    "[cosh-core] Warning: skipping extra_params for provider {name}: {error}"
+                ),
+            }
+        }
         preserved.push('\n');
     }
 
@@ -1414,28 +1453,63 @@ fn persist_config_inner(
 }
 
 fn replace_ai_section(existing: &str, ai: &str, dir: &Path, guard: bool) -> Result<(), String> {
+    let mut original: toml::Table = toml::from_str(existing).map_err(|_| {
+        "Existing configuration is not valid TOML; leaving it unchanged".to_string()
+    })?;
+    let intended: toml::Table = toml::from_str(ai)
+        .map_err(|_| "AI configuration could not be encoded safely".to_string())?;
+    if intended.len() != 1 || !intended.contains_key("ai") {
+        return Err("AI configuration could not be encoded safely".to_string());
+    }
+
     let mut content = String::new();
     let mut in_ai_section = false;
     let mut multiline_quote = None;
+    let mut array_depth = 0;
     for line in existing.lines() {
-        if multiline_quote.is_none() && is_ai_section_header(line) {
-            in_ai_section = true;
-            continue;
+        if multiline_quote.is_none() && array_depth == 0 {
+            if let Some(is_ai) = ai_section_header(line) {
+                in_ai_section = is_ai;
+            }
         }
-        if multiline_quote.is_none() && in_ai_section && line.trim().starts_with('[') {
-            in_ai_section = false;
-        }
-        if !in_ai_section {
+        let standalone_comment =
+            multiline_quote.is_none() && array_depth == 0 && line.trim_start().starts_with('#');
+        if !in_ai_section || standalone_comment {
             content.push_str(line);
             content.push('\n');
         }
-        scan_toml_multiline_string(line, &mut multiline_quote);
+        scan_toml_value(line, &mut multiline_quote, &mut array_depth);
     }
     content.push_str(ai);
+
+    let mut proposed: toml::Table = toml::from_str(&content).map_err(|_| {
+        "Cannot safely replace AI settings in this TOML layout; leaving it unchanged".to_string()
+    })?;
+    let proposed_ai = proposed
+        .remove("ai")
+        .ok_or("AI configuration was not preserved; leaving it unchanged")?;
+    original.remove("ai");
+    let proposed_ai = toml::Table::from_iter([("ai".to_string(), proposed_ai)]);
+    if !config_tables_match(&intended, &proposed_ai)? || !config_tables_match(&original, &proposed)?
+    {
+        return Err(
+            "Cannot replace AI settings without changing other configuration; leaving it unchanged"
+                .to_string(),
+        );
+    }
     guarded::replace(dir, &dir.join("config.toml"), &content, guard)
 }
 
-fn scan_toml_multiline_string(line: &str, multiline_quote: &mut Option<u8>) {
+fn config_tables_match(left: &toml::Table, right: &toml::Table) -> Result<bool, String> {
+    // TOML NaN values are not equal to themselves; compare canonical encodings.
+    let left = toml::to_string(left)
+        .map_err(|_| "Configuration could not be compared safely".to_string())?;
+    let right = toml::to_string(right)
+        .map_err(|_| "Configuration could not be compared safely".to_string())?;
+    Ok(left == right)
+}
+
+fn scan_toml_value(line: &str, multiline_quote: &mut Option<u8>, array_depth: &mut usize) {
     let bytes = line.as_bytes();
     let mut offset = 0;
     let mut inline_quote = None;
@@ -1475,21 +1549,172 @@ fn scan_toml_multiline_string(line: &str, multiline_quote: &mut Option<u8>) {
                 inline_quote = Some(current);
                 offset += 1;
             }
+        } else if current == b'[' {
+            *array_depth += 1;
+            offset += 1;
+        } else if current == b']' {
+            *array_depth = array_depth.saturating_sub(1);
+            offset += 1;
         } else {
             offset += 1;
         }
     }
 }
 
+/// Render a `toml::Value` as a single-line TOML value.
+///
+/// Only inline tables and arrays recurse; scalars reuse `Value`'s Display,
+/// which already emits valid single-line literals for every non-string scalar.
+/// Strings must be escaped by hand because Display picks a multi-line basic
+/// string whenever the content contains a newline.
+fn render_toml_inline(value: &toml::Value) -> String {
+    match value {
+        toml::Value::String(s) => format!("\"{}\"", escape_toml_value(s)),
+        toml::Value::Array(items) => {
+            let rendered: Vec<String> = items.iter().map(render_toml_inline).collect();
+            format!("[{}]", rendered.join(", "))
+        }
+        toml::Value::Table(table) => {
+            let rendered: Vec<String> = table
+                .iter()
+                .map(|(key, value)| {
+                    format!("{} = {}", render_toml_key(key), render_toml_inline(value))
+                })
+                .collect();
+            format!("{{ {} }}", rendered.join(", "))
+        }
+        scalar => scalar.to_string(),
+    }
+}
+
+fn render_toml_key(key: &str) -> String {
+    let bare = !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if bare {
+        key.to_string()
+    } else {
+        format!("\"{}\"", escape_toml_value(key))
+    }
+}
+
 fn escape_toml_value(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
+    let mut escaped = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            // Remaining control characters are not allowed literally in a TOML
+            // basic string.
+            ch if ch.is_control() => escaped.push_str(&format!("\\u{:04X}", ch as u32)),
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_header_recognition_uses_toml_key_boundaries() {
+        for header in [
+            "[ai]",
+            " [ ai . providers . example ] # comment",
+            "[\"ai\".providers.\"name]with.dot\"]",
+            "['ai'.providers.'name]]with.dot']",
+            "[[ ai . examples ]]",
+        ] {
+            assert!(is_ai_section_header(header), "{header}");
+        }
+        for header in [
+            "[aider]",
+            "[ai_drivers]",
+            "[\"ai.providers\"]",
+            "['ai.providers'.example]",
+            "value = '[ai]'",
+            "# [ai]",
+            "[ai] trailing",
+            "[ai",
+        ] {
+            assert!(!is_ai_section_header(header), "{header}");
+        }
+    }
+
+    #[test]
+    fn persist_replaces_quoted_and_spaced_ai_headers() {
+        for original in [
+            "[\"ai\"]\nactive_provider = 'old'\n[\"ai\" . providers . 'old]provider']\napi_key = 'old-key'\n",
+            "[ ai ]\nactive_provider = 'old'\n[[ ai . examples ]]\nname = 'old'\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let unrelated = "[\"ai.providers\"]\nkeep = 'literal dotted key'\n[agent]\nmax_turns = 9\n";
+            std::fs::write(&path, format!("{original}{unrelated}")).unwrap();
+            let mut config = CoreConfig::default();
+            config.user_ai.active_provider = Some("new".to_string());
+
+            for _ in 0..3 {
+                persist_config_to_dir(&config, dir.path()).unwrap();
+                let content = std::fs::read_to_string(&path).unwrap();
+                let parsed: toml::Table = toml::from_str(&content).unwrap();
+                assert_eq!(parsed["ai"]["active_provider"].as_str(), Some("new"));
+                assert!(parsed["ai"].get("providers").is_none());
+                assert!(parsed["ai"].get("examples").is_none());
+                assert_eq!(
+                    parsed["ai.providers"]["keep"].as_str(),
+                    Some("literal dotted key")
+                );
+                assert_eq!(parsed["agent"]["max_turns"].as_integer(), Some(9));
+            }
+        }
+    }
+
+    #[test]
+    fn persist_round_trips_quoted_provider_names() {
+        for name in [
+            "example.com",
+            "my provider",
+            "name]with]]brackets",
+            "quote\"and\\slash",
+            "line\n[agent]\nmax_turns = 0",
+            "提供商",
+            "",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, "[agent]\nmax_turns = 9\n").unwrap();
+            let mut config = CoreConfig::default();
+            config.user_ai.active_provider = Some(name.to_string());
+            config.user_ai.providers.insert(
+                name.to_string(),
+                ProviderConfig {
+                    api_key: Some("fixture-key".to_string()),
+                    ..Default::default()
+                },
+            );
+
+            for _ in 0..3 {
+                persist_config_to_dir(&config, dir.path()).unwrap();
+                let content = std::fs::read_to_string(&path).unwrap();
+                let parsed: CoreConfig = toml::from_str(&content).unwrap();
+                assert_eq!(parsed.ai.active_provider.as_deref(), Some(name));
+                assert_eq!(parsed.ai.providers.len(), 1, "{name:?}");
+                assert_eq!(
+                    parsed.ai.providers[name].api_key.as_deref(),
+                    Some("fixture-key"),
+                    "{name:?}"
+                );
+                assert_eq!(parsed.agent.max_turns, 9);
+                config = CoreConfig::load_from_paths(None, Some(&path), None, false);
+            }
+        }
+    }
 
     #[test]
     fn default_config() {
@@ -1501,6 +1726,16 @@ mod tests {
         assert!(config.session.auto_persist);
         assert!(config.hooks.enabled);
         assert_eq!(config.hooks.enabled_override, None);
+    }
+
+    #[test]
+    fn public_config_parse_error_reports_location_without_source_text() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("config.toml");
+        std::fs::write(&path, "[ai]\napi_key = 'fixture-value' trailing\n").unwrap();
+
+        let error = read_public_config::<CoreConfig>(&path, "user config", None).unwrap_err();
+        assert_eq!(error, "invalid user config at line 2, column 27");
     }
 
     #[test]
@@ -2452,6 +2687,164 @@ sysom_endpoint = "https://sysom.cn-shanghai.aliyuncs.com"
     }
 
     #[test]
+    fn persist_round_trips_provider_extra_params() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[ai]
+active_provider = "dashscope"
+[ai.providers.dashscope]
+type = "dashscope"
+api_key = "sk-user"
+extra_params = { enable_thinking = false, top_p = 0.5 }
+"#,
+        )
+        .unwrap();
+
+        let config = CoreConfig::load_from_paths(None, Some(&path), None, false);
+        persist_config_to_dir(&config, tmp.path()).unwrap();
+
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert!(persisted.contains("extra_params"), "{persisted}");
+        let reloaded =
+            CoreConfig::load_from_paths(None, Some(&path), None, false).resolve_provider();
+        assert_eq!(
+            reloaded.extra_params,
+            Some(serde_json::json!({"enable_thinking": false, "top_p": 0.5}))
+        );
+    }
+
+    #[test]
+    fn persist_repeated_saves_keep_extra_params_with_newlines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let extra_params = serde_json::json!({"stop": ["\n[END]\n"], "top_p": 0.5});
+        let mut config = CoreConfig::default();
+        config.user_ai.providers.insert(
+            "dashscope".to_string(),
+            ProviderConfig {
+                provider_type: Some("dashscope".to_string()),
+                api_key: Some("sk-user".to_string()),
+                extra_params: Some(extra_params.clone()),
+                ..Default::default()
+            },
+        );
+
+        // The first save writes the value; the second one rewrites the file it
+        // just produced. A newline in the value used to leak out of `[ai]` on
+        // that second pass and leave the file unparseable.
+        persist_config_to_dir(&config, tmp.path()).unwrap();
+        persist_config_to_dir(&config, tmp.path()).unwrap();
+
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            persisted.contains(r#"extra_params = { stop = ["\n[END]\n"], top_p = 0.5 }"#),
+            "{persisted}"
+        );
+
+        let reloaded = CoreConfig::load_from_paths(None, Some(&path), None, false);
+        let provider = &reloaded.ai.providers["dashscope"];
+        assert_eq!(provider.extra_params, Some(extra_params));
+        assert_eq!(provider.api_key.as_deref(), Some("sk-user"));
+        assert_eq!(provider.provider_type.as_deref(), Some("dashscope"));
+    }
+
+    #[test]
+    fn persist_escapes_carriage_return_and_control_characters_in_extra_params() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let extra_params = serde_json::json!({"stop": ["x\ry", "x\u{0007}y"]});
+        let mut config = CoreConfig::default();
+        config.user_ai.providers.insert(
+            "dashscope".to_string(),
+            ProviderConfig {
+                provider_type: Some("dashscope".to_string()),
+                api_key: Some("sk-user".to_string()),
+                extra_params: Some(extra_params.clone()),
+                ..Default::default()
+            },
+        );
+
+        // A carriage return and a control character are only legal in a TOML
+        // basic string when escaped; written raw they leave a config.toml the
+        // next load cannot parse and silently drops.
+        persist_config_to_dir(&config, tmp.path()).unwrap();
+        persist_config_to_dir(&config, tmp.path()).unwrap();
+
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            persisted.contains(r#"extra_params = { stop = ["x\ry", "x\u0007y"] }"#),
+            "{persisted}"
+        );
+        assert!(!persisted.contains('\r'), "{persisted}");
+
+        let reloaded = CoreConfig::load_from_paths(None, Some(&path), None, false);
+        let provider = &reloaded.ai.providers["dashscope"];
+        assert_eq!(provider.extra_params, Some(extra_params));
+        assert_eq!(provider.api_key.as_deref(), Some("sk-user"));
+    }
+
+    #[test]
+    fn persist_quotes_extra_params_keys_that_need_quoting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let extra_params = serde_json::json!({"a b": true, "plain": 1});
+        let mut config = CoreConfig::default();
+        config.user_ai.providers.insert(
+            "dashscope".to_string(),
+            ProviderConfig {
+                provider_type: Some("dashscope".to_string()),
+                api_key: Some("sk-user".to_string()),
+                extra_params: Some(extra_params.clone()),
+                ..Default::default()
+            },
+        );
+
+        // A key outside the bare-key character set is only legal in TOML when
+        // quoted; written bare it leaves a config.toml the next load drops.
+        persist_config_to_dir(&config, tmp.path()).unwrap();
+
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            persisted.contains(r#"extra_params = { "a b" = true, plain = 1 }"#),
+            "{persisted}"
+        );
+
+        let reloaded = CoreConfig::load_from_paths(None, Some(&path), None, false);
+        let provider = &reloaded.ai.providers["dashscope"];
+        assert_eq!(provider.extra_params, Some(extra_params));
+        assert_eq!(provider.api_key.as_deref(), Some("sk-user"));
+    }
+
+    #[test]
+    fn persist_skips_extra_params_toml_cannot_represent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = CoreConfig::default();
+        config.user_ai.providers.insert(
+            "dashscope".to_string(),
+            ProviderConfig {
+                provider_type: Some("dashscope".to_string()),
+                api_key: Some("sk-user".to_string()),
+                extra_params: Some(serde_json::json!({"stop": null})),
+                ..Default::default()
+            },
+        );
+
+        persist_config_to_dir(&config, tmp.path()).unwrap();
+
+        let path = tmp.path().join("config.toml");
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        // Only the unrepresentable extra_params is skipped; the rest of the
+        // provider section must still be written and remain loadable.
+        assert!(persisted.contains("api_key = \"sk-user\""), "{persisted}");
+        assert!(!persisted.contains("extra_params"), "{persisted}");
+        let reloaded = CoreConfig::load_from_paths(None, Some(&path), None, false);
+        assert!(reloaded.ai.providers["dashscope"].extra_params.is_none());
+    }
+
+    #[test]
     fn persist_user_config_refuses_to_save_without_shared_lock() {
         let dir = tempfile::tempdir().expect("config directory");
         let path = dir.path().join("config.toml");
@@ -2734,5 +3127,44 @@ approval_mode = "balanced"
         std::fs::write(&system, "[headless]\nallow_host_exec = true\n").unwrap();
         std::fs::set_permissions(&system, std::fs::Permissions::from_mode(0o666)).unwrap();
         assert!(CoreConfig::load_public_headless_from_paths(&system, &user, owner).is_err());
+    }
+
+    #[test]
+    fn expand_env_vars_terminates_on_self_referential_value() {
+        std::env::set_var("COSH_TEST_SELFREF", "${COSH_TEST_SELFREF}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(expand_env_vars("${COSH_TEST_SELFREF}"));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("expand_env_vars must terminate on a self-referential value");
+        assert_eq!(result, "${COSH_TEST_SELFREF}");
+        std::env::remove_var("COSH_TEST_SELFREF");
+    }
+
+    #[test]
+    fn expand_env_vars_expanding_value_does_not_grow() {
+        std::env::set_var("COSH_TEST_GROW", "${COSH_TEST_GROW}${COSH_TEST_GROW}");
+        let result = expand_env_vars("${COSH_TEST_GROW}");
+        assert_eq!(result, "${COSH_TEST_GROW}${COSH_TEST_GROW}");
+        std::env::remove_var("COSH_TEST_GROW");
+    }
+
+    #[test]
+    fn expand_env_vars_unset_variable_expands_to_empty() {
+        std::env::remove_var("COSH_TEST_UNSET_3839");
+        let result = expand_env_vars("a${COSH_TEST_UNSET_3839}b");
+        assert_eq!(result, "ab");
+    }
+
+    #[test]
+    fn expand_env_vars_multiple_variables() {
+        std::env::set_var("COSH_TEST_A", "x");
+        std::env::set_var("COSH_TEST_B", "y");
+        let result = expand_env_vars("${COSH_TEST_A}-${COSH_TEST_B}");
+        assert_eq!(result, "x-y");
+        std::env::remove_var("COSH_TEST_A");
+        std::env::remove_var("COSH_TEST_B");
     }
 }

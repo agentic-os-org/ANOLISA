@@ -1,6 +1,7 @@
 //! Static PEP selection over validated, revision-pinned Cedar statements.
 
 mod operations;
+pub(crate) use operations::{WriteProjection, project_write};
 
 use asc_policy_types::{
     cedar::{CedarPolicySource, CedarSchemaReference},
@@ -14,7 +15,7 @@ use crate::{CedarError, deployment::StatementTarget};
 pub struct ValidatedPolicy {
     /// Original statement identities are stable inside this source revision.
     pub statements: Vec<StatementTarget>,
-    /// Legacy request-header eligibility is separate from deployment eligibility.
+    /// Request selection is independent of process deployment eligibility.
     pub request_eligible: Result<bool, String>,
 }
 
@@ -25,10 +26,11 @@ impl ValidatedPolicy {
     /// Returns Cedar source validation and syntax representation errors.
     pub fn parse(source: &CedarPolicySource) -> Result<Self, CedarError> {
         let (policies, _) = crate::validation::parse_and_validate(source)?;
+        let statements = crate::deployment::statements_from_policies(&policies)?;
         Ok(Self {
-            request_eligible: crate::request_policy_headers_for_schema(&policies, &source.schema)
+            request_eligible: crate::sandbox_policy_headers(&statements)
                 .map_err(|error| error.diagnostic()),
-            statements: crate::deployment::statements_from_policies(&policies)?,
+            statements,
         })
     }
 }
@@ -52,14 +54,16 @@ pub struct StatementRef {
     pub statement_id: String,
 }
 
-/// Source location of an explicit equality on context.input.operation.
+/// Source location of an explicit file operation or HTTP method alternative.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationBranch {
     /// Zero-based position in the source statement's when/unless clauses.
     pub clause: usize,
     /// From the clause root, false takes the left operand and true takes the right.
     pub path: Vec<bool>,
-    /// Literal `SecCore::WriteOperation` identifier.
+    /// Index in the original literal set for a membership test.
+    pub set_index: Option<usize>,
+    /// Authored operation identifier or HTTP method.
     pub operation: String,
 }
 
@@ -77,6 +81,8 @@ pub enum SelectedStatement {
     },
     /// Statement outside the consumer's domain.
     Unrelated,
+    /// Omit the statement from this backend's plan and report the reason with its source ID.
+    Skipped(&'static str),
     /// Relevant statement the adapter cannot consume.
     Unsupported(String),
 }
@@ -135,10 +141,20 @@ impl ValidatedStatement<'_> {
     /// Select positive file-write alternatives without moving any other predicate.
     #[must_use]
     pub fn select_operations(&self, operations: &[&str]) -> SelectedStatement {
-        operations::project(&self.rule.syntax, operations)
+        if !operations::file_write(&self.rule.syntax) {
+            return SelectedStatement::Undetermined;
+        }
+        self.select_write_view(operations)
     }
 
-    /// Locate the original positive operation equalities for capability annotations.
+    /// Project operations after the consumer has established that only its file.write
+    /// requests can match this header, including a list containing other actions.
+    #[must_use]
+    pub fn select_write_view(&self, operations: &[&str]) -> SelectedStatement {
+        project_write(&self.rule.syntax, operations).into()
+    }
+
+    /// Locate the original positive file operation alternatives for capability annotations.
     #[must_use]
     pub fn operation_branches(&self) -> Vec<OperationBranch> {
         operations::branches(&self.rule.syntax)

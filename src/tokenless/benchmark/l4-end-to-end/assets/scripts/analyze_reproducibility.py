@@ -32,10 +32,27 @@ L4 = os.path.normpath(os.path.join(HERE, "..", ".."))
 
 def hosts(runs):
     out = {}
+    ignored = []
     for d in sorted(glob.glob(f"{glob.escape(runs)}/host*")):
-        out[os.path.basename(d).split("-", 1)[0]] = os.path.basename(d)
+        if not os.path.isdir(d):
+            continue
+        name = os.path.basename(d)
+        slot = name.split("-", 1)[0]
+        # Match the numbered slots used by the solve-rate report.
+        if not re.fullmatch(r"host[0-9]+", slot):
+            arms = glob.iglob(f"{glob.escape(d)}/out/repeat-*/arm-*")
+            if any(os.path.isdir(arm) for arm in arms):
+                raise SystemExit(f"run data in {name}: expected host<N>[-suffix] under {runs}")
+            ignored.append(name)
+            continue
+        if slot in out:
+            raise SystemExit(
+                f"ambiguous fleet slot {slot}: {out[slot]} and {name}; select a single fleet collection"
+            )
+        out[slot] = name
     if not out:
-        raise SystemExit(f"no host* run trees under {runs}")
+        found = f" (found: {', '.join(ignored)})" if ignored else ""
+        raise SystemExit(f"no numbered host<N>[-suffix] run trees under {runs}{found}")
     return out
 
 
@@ -145,7 +162,10 @@ def main():
     ap.add_argument("-o", "--out", default=f"{L4}/reports/reproducibility.json")
     args = ap.parse_args()
 
-    repeats = [int(x) for x in args.repeats.split(",") if x.strip()]
+    try:
+        repeats = [int(index) for index in args.repeats.split(",")]
+    except ValueError:
+        ap.error("--repeats must be a comma-separated list of integer repeat indices")
     hosts_map = hosts(args.runs)
     # Arms actually on disk across the requested repeats, not a hardcoded a-d, so
     # a wider sweep is compared rather than silently trimmed.
@@ -201,7 +221,7 @@ def main():
         "session aggregate (known upstream turn-row loss)",
         "by_arm": per_arm,
     }
-    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    os.makedirs(os.path.dirname(args.out) or os.curdir, exist_ok=True)
     with open(args.out, "w") as fh:
         fh.write(json.dumps(doc, indent=2) + "\n")
     print(f"wrote {args.out}")

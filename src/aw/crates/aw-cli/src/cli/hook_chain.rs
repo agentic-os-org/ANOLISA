@@ -1,5 +1,7 @@
 //! Own ordered callback execution, private bindings and event closure for native bridges.
 
+mod worker;
+
 use super::{adapter, hook, run, Arguments, Exit, Result};
 use aw_adapter::{Adapter, HookOutput, NativeExit};
 use aw_exec::{CommandSpec, Limits};
@@ -32,26 +34,58 @@ struct Chain {
 struct Step {
     id: String,
     on_error: String,
+    #[serde(default)]
+    result_policy: Option<aw_adapter::reload::ResultPolicy>,
+}
+
+impl Step {
+    fn selects(&self, adapter: &str, name: &str) -> bool {
+        self.result_policy
+            .as_ref()
+            .is_none_or(|policy| policy.selects(adapter, name))
+    }
+}
+
+// Tool frames may need the App Server limit to identify an unrelated call.
+// Selected checks still use the normal one MiB event budget.
+fn read_callback(identify_tool: bool, deadline: Instant) -> Result<Vec<u8>> {
+    if identify_tool {
+        hook::read_limited_input(deadline, 4 * aw_provider::MAX_MESSAGE_BYTES)
+    } else {
+        hook::read_input(deadline)
+    }
 }
 
 pub(super) fn callback(args: &Arguments, adapter_id: &str, config_env: &str) -> Result<Exit> {
     args.check(&["--event"], false)?;
     let event = args.required("--event")?;
-    if !matches!(event, "input.submit" | "tool.before" | "tool.after") {
+    let config = std::env::var_os(config_env);
+    let socket = config
+        .as_deref()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("unix:"));
+    if !(matches!(event, "input.submit" | "tool.before" | "tool.after")
+        || (socket.is_some() && matches!(event, "session.start" | "turn.stop")))
+    {
         return Err("unsupported hook chain event".into());
     }
     let native = aw_adapter::select(adapter_id)?;
-    let Some(config) = std::env::var_os(config_env) else {
+    let Some(ref config) = config else {
         // Installed hooks remain dormant for sessions launched without AW.
         return hook::emit(native.reply(false));
     };
     run::install_signals()?;
-    let output = match invoke(Path::new(&config), event, adapter_id, native) {
+    let result = if let Some(path) = socket {
+        worker::callback(path, event)
+    } else {
+        invoke(Path::new(config), event, adapter_id, native)
+    };
+    let output = match result {
         Ok(output) => output,
         Err(error) => {
             eprintln!("AW {adapter_id} hook failed: {error}");
             if event == "tool.after" {
-                withheld_result()
+                aw_adapter::callback::codex_withheld()
             } else {
                 native.reply(true)
             }
@@ -93,17 +127,58 @@ fn invoke(
         return Err("hook chain is incomplete".into());
     }
     let deadline = Instant::now() + Duration::from_millis(route.budget_ms + 2000);
-    let input = hook::read_input(deadline)?;
-    let (normalized, _, input) = aw_adapter::callback::normalize(
-        native,
-        adapter_id,
-        &binding.native_context(),
-        event,
-        input,
-        route.replacement_step.is_some(),
-    )?;
+    let input = (|| -> Result<_> {
+        let input = read_callback(event == "tool.after", deadline)?;
+        if input.len() > aw_provider::MAX_MESSAGE_BYTES {
+            #[derive(Deserialize)]
+            struct Identity {
+                tool_name: String,
+            }
+            let name = serde_json::from_slice::<Identity>(&input)?.tool_name;
+            if chain
+                .steps
+                .iter()
+                .any(|step| step.selects(adapter_id, &name))
+            {
+                return Err("selected Codex callback exceeds size limit".into());
+            }
+            return Ok(None);
+        }
+        let frame = aw_adapter::callback::normalize(
+            native,
+            adapter_id,
+            &binding.native_context(),
+            event,
+            input,
+            route.replacement_step.is_some(),
+        )?;
+        Ok(Some(frame))
+    })();
+    let (normalized, _, input) = match input {
+        Ok(Some(frame)) => frame,
+        Ok(None) => return Ok(native.reply(false)),
+        Err(error)
+            if event == "tool.after"
+                && chain.steps.iter().all(|step| {
+                    step.result_policy
+                        .as_ref()
+                        .is_some_and(|policy| policy.best_effort)
+                }) =>
+        {
+            eprintln!("AW optional Codex callback unavailable: {error}");
+            return Ok(native.reply(false));
+        }
+        Err(error) => return Err(error),
+    };
     let result = (|| {
         for step in &chain.steps {
+            let protects_result = event == "tool.after"
+                && (step.on_error == "withhold_result"
+                    || route.replacement_step.as_deref() == Some(step.id.as_str()))
+                && step.selects(
+                    adapter_id,
+                    normalized["tool"]["name"].as_str().unwrap_or_default(),
+                );
             let mut args: Vec<_> = ["hook", "--adapter", adapter_id, "--binding"]
                 .into_iter()
                 .map(Into::into)
@@ -158,21 +233,15 @@ fn invoke(
                         return Ok(reply);
                     }
                     std::io::stderr().write_all(&reply.stderr)?;
-                    if event == "tool.after"
-                        && step.on_error == "withhold_result"
-                        && route.replacement_step.as_deref() == Some(step.id.as_str())
-                        && normalized["tool"].get("result_projection").is_none()
-                    {
-                        return Ok(withheld_result());
-                    }
                     if output.status.success() {
-                        if event == "tool.after"
-                            && route.replacement_step.as_deref() == Some(step.id.as_str())
-                            && serde_json::from_slice::<serde_json::Value>(&reply.stdout).is_ok_and(
-                                |value| value["continue"] == false && value["reason"].is_string(),
-                            )
-                        {
-                            return Ok(reply);
+                        if protects_result {
+                            let value: serde_json::Value = serde_json::from_slice(&reply.stdout)?;
+                            if value["continue"] == false && value["reason"].is_string() {
+                                return Ok(reply);
+                            }
+                            if value != serde_json::json!({}) {
+                                return Err("unexpected Codex result reply".into());
+                            }
                         }
                         continue;
                     }
@@ -190,8 +259,8 @@ fn invoke(
                 aw_adapter::block_reason(adapter_id, &mut reply, "AW policy callback unavailable")?;
                 return Ok(reply);
             }
-            if event == "tool.after" && step.on_error == "withhold_result" {
-                return Ok(withheld_result());
+            if protects_result && step.result_policy.as_ref().is_none_or(|p| !p.best_effort) {
+                return Ok(aw_adapter::callback::codex_withheld());
             }
         }
         Ok(native.reply(false))
@@ -231,12 +300,4 @@ fn invoke(
         eprintln!("AW {adapter_id} event cleanup failed: {error}");
     }
     result
-}
-
-fn withheld_result() -> HookOutput {
-    HookOutput {
-        exit: NativeExit::Code(0),
-        stdout: br#"{"continue":false,"reason":"AW result withheld"}"#.to_vec(),
-        stderr: Vec::new(),
-    }
 }

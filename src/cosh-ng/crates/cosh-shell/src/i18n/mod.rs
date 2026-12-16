@@ -476,7 +476,11 @@ mod tests {
             MessageId::ApprovalHookNoticeCompact as usize
         );
         assert_eq!(
-            MessageId::ApprovalHookNoticeCompact as usize,
+            MessageId::ApprovalHookNoticeCompact as usize + 1,
+            MessageId::StartupLegacyBashNotice as usize
+        );
+        assert_eq!(
+            MessageId::StartupLegacyBashNotice as usize,
             MessageId::ALL.len() - 1
         );
     }

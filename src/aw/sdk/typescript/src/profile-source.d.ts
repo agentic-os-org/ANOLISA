@@ -1,9 +1,9 @@
-import type { Availability } from "./index.js";
+import type { ApprovalPresenter, Availability } from "./index.js";
 
 export type ProfileCallShape = "sync" | "async" | "sync_iter" | "async_iter";
 export type ProfileCodec = "text" | "json" | "json_string";
 export type ProfileFieldBinding =
-  | { from: string; codec: ProfileCodec }
+  | { from: string; codec: ProfileCodec; optional?: boolean }
   | { const: string };
 export type ProfileHook = {
   mode: "observe" | "control";
@@ -23,7 +23,7 @@ export interface ProfileTarget {
   call: ProfileCallShape;
   hooks: Readonly<Record<string, ProfileHook>>;
   fields: Readonly<Record<string, ProfileFieldBinding>>;
-  code_sha256?: string;
+  code_sha256?: string | Readonly<Record<string, string>>;
   stream?: { buffer: boolean; max_items: number; max_bytes: number };
 }
 export interface InstrumentationProfile {
@@ -43,12 +43,15 @@ export interface ProfileProbeOptions {
   /** Resolution starts at this directory, entry file, or file URL. */
   resolveFrom?: string | URL;
   availability?: Availability;
+  /** Require a text session_id field on every target and a stable string at native dispatch. */
+  requireSessionField?: boolean;
   resolveSessionId?: (context: ProfileInvocation) => string | null | undefined;
   /** An AsyncLocalStorage store may contain a session ID or an object with sessionId. */
   sessionStorage?: { getStore(): string | { sessionId?: string } | undefined };
   resolveSignal?: (context: ProfileInvocation) => AbortSignal | undefined;
 }
 export interface ProfileActivationOptions {
+  onApprovalRequested?: ApprovalPresenter;
   endpoint?: string;
   target?: string;
   /** The existing aw-deployment/v1alpha1 descriptor for the SDK adapter. */
@@ -82,6 +85,7 @@ export class ProfileSource {
     options?: ProfileProbeOptions,
   ): Promise<ProfileSource>;
   install(): this;
+  /** Load custom targets and verify their wrappers. Builtins may load later. */
   verify(): Promise<this>;
   activate(options: ProfileActivationOptions): Promise<this>;
   teardown(timeoutMs?: number): Promise<void>;

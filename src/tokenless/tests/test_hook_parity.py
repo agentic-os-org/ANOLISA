@@ -112,13 +112,39 @@ class HookParity(unittest.TestCase):
             "diff_reduction": "diff --git a/f b/f\nindex 123..456 100644\n--- a/f\n+++ b/f\n"
             + "@@ -1,12 +1,12 @@\n" + (" " + "unchanged context " * 20 + "\n") * 10
             + "-old\n+new\n tail\n",
+            "vcs_status_reduction": (
+                "On branch feat/vcs-status\n"
+                "Your branch is ahead of 'origin/main' by 2 commits.\n"
+                '  (use "git push" to publish your local commits)\n\n'
+                "Changes not staged for commit:\n"
+                '  (use "git add <file>..." to update what will be committed)\n'
+                '  (use "git restore <file>..." to discard changes in working directory)\n'
+                "\tmodified:   crates/tokenless-runtime/src/entry.rs\n"
+                "\tmodified:   crates/tokenless-runtime/src/lib.rs\n"
+                "\tmodified:   crates/tokenless-runtime/src/tests.rs\n\n"
+                'no changes added to commit (use "git add" and/or "git commit -a")\n'
+            ),
+            "vcs_log_reduction": "\n".join(
+                f"commit {i:040x}\n"
+                "Author: Alice Developer <alice@example.com>\n"
+                f"Date:   Tue Dec {1 + i} 14:51:40 2026 +0800\n\n"
+                f"    feat(tokenless): commit summary number {i}\n"
+                "    \n"
+                "    Detailed commit message rationale describing invariants and verification.\n"
+                "    Signed-off-by: Alice Developer <alice@example.com>\n\n"
+                " crates/tokenless-compressors/src/vcs/log.rs | 40 +++++++++---\n"
+                " 1 file changed, 30 insertions(+), 10 deletions(-)\n"
+                for i in range(6)
+            ),
         }
         agents = {**corpus.RESPONSE_AGENTS, "qwenwork": {"TOKENLESS_AGENT_ID": "qwenwork"},
                   "codex": {"TOKENLESS_AGENT_ID": "codex"}}
         with tempfile.TemporaryDirectory() as data:
             env = {**os.environ, "TOKENLESS_DATA_DIR": data, "TOKENLESS_COMPRESSION_ENABLED": "1",
                    "TOKENLESS_STATS_ENABLED": "0", "TOKENLESS_SLS_ENABLED": "0",
-                   "TOKENLESS_DIFF_COMPRESSION_ENABLED": "", "TOKENLESS_HTML_EXTRACTION_ENABLED": "1",
+                   "TOKENLESS_DIFF_COMPRESSION_ENABLED": "", "TOKENLESS_VCS_STATUS_ENABLED": "",
+                   "TOKENLESS_VCS_LOG_ENABLED": "",
+                   "TOKENLESS_HTML_EXTRACTION_ENABLED": "1",
                    "TOKENLESS_SEARCH_PATH_SHARING_ENABLED": "1"}
             env.pop("TOKENLESS_STASH_DB", None)
             env.pop("TOKENLESS_STATS_DB", None)
@@ -424,17 +450,30 @@ class PathListHooks(unittest.TestCase):
         self.assertEqual(self.restore(output["stdout"]), source["stdout"])
         self.assertEqual({**output, "stdout": source["stdout"]}, source)
 
-        self.assertEqual(self.run_response(source, agent="qwenwork"), {})
-        clean_shell = {
+        qwenwork_with_meta = self.replacement(self.run_response(source, agent="qwenwork"))
+        self.assertIsInstance(qwenwork_with_meta, str)
+        qwenwork_stdout, qwenwork_stderr = qwenwork_with_meta.split("\n[stderr]\n", 1)
+        self.assertEqual(self.restore(qwenwork_stdout), source["stdout"])
+        self.assertEqual(qwenwork_stderr, source["stderr"])
+
+        qwencode_shell = {
+            "kind": "completed",
             "stdout": self.paths(),
             "stderr": "",
-            "exit_code": 0,
+            "exitCode": 0,
+            "signal": None,
             "interrupted": False,
-            "duration_ms": 123,
+            "telemetryExecutionId": "exec-1",
+            "noOutputExpected": False,
         }
-        qwenwork_output = self.replacement(self.run_response(clean_shell, agent="qwenwork"))
+        qwenwork_output = self.replacement(self.run_response(qwencode_shell, agent="qwenwork"))
         self.assertIsInstance(qwenwork_output, str)
-        self.assertEqual(self.restore(qwenwork_output), clean_shell["stdout"])
+        self.assertEqual(self.restore(qwenwork_output), qwencode_shell["stdout"])
+
+        self.assertEqual(
+            self.run_response({**qwencode_shell, "signal": "SIGTERM"}, agent="qwenwork"),
+            {},
+        )
 
     def test_files_disabled_domain_and_mixed_results_are_not_replaced(self):
         source = self.paths()

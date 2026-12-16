@@ -4,6 +4,15 @@ use crate::Result;
 use serde_json::{json, Value};
 use std::path::Path;
 
+/// Prepare the Qoder process whose pre-installed hooks own both session boundaries.
+pub fn prepare(
+    input: crate::LaunchInput,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<Box<dyn crate::PreparedLaunch>> {
+    use crate::Adapter;
+    crate::qoder::Qoder { startup: true }.prepare(input, cancelled)
+}
+
 /// Generate exec-form startup callbacks without a pre-existing runtime binding.
 ///
 /// # Errors
@@ -19,10 +28,11 @@ pub fn groups(executable: &Path, descriptor: &Path, sequential: Option<bool>) ->
             for hook in group["hooks"].as_array_mut().ok_or("invalid Hooks")? {
                 hook["args"] = json!(["qoder-bootstrap", "--descriptor", descriptor]);
                 if event == "SessionStart" {
-                    hook["timeout"] = json!(45);
+                    // Allow binding preparation and the bounded session policy to finish.
+                    hook["timeout"] = json!(105);
                 }
                 if event == "SessionEnd" {
-                    hook["timeout"] = json!(15);
+                    hook["timeout"] = json!(75);
                 }
             }
         }

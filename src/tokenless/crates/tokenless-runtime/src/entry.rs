@@ -37,6 +37,10 @@ pub struct EntryOptions {
     pub search_path_sharing_enabled: bool,
     /// Whether command-output Git diffs may omit context with original recovery. Enabled by default.
     pub diff_compression_enabled: bool,
+    /// Whether command-output English `git status` listings are compacted losslessly. Enabled by default.
+    pub vcs_status_enabled: bool,
+    /// Whether command-output `git log` listings are compacted. Enabled by default.
+    pub vcs_log_enabled: bool,
     /// Whether complete HTML documents, and HTML inside JSON string values, are rendered as
     /// Markdown with original recovery. Enabled by default.
     pub html_extraction_enabled: bool,
@@ -70,6 +74,23 @@ pub struct EntryStats {
     pub(crate) applied_operations: Vec<AppliedOperation>,
     pub(crate) recoverability: Recoverability,
     pub(crate) unrecoverable_truncations: Option<usize>,
+}
+
+impl EntryStats {
+    /// Runtime's arbitration result, so measurement tools never infer it from input shape.
+    pub fn disposition(&self) -> Disposition {
+        self.disposition
+    }
+
+    /// Recovery constraint of this measurement, without exposing input or candidate text.
+    pub fn recoverability(&self) -> Recoverability {
+        self.recoverability
+    }
+
+    /// Operators applied in this measurement, in order.
+    pub fn applied_operations(&self) -> &[AppliedOperation] {
+        &self.applied_operations
+    }
 }
 
 /// One protocol response plus compression artifact facts.
@@ -220,7 +241,8 @@ pub(crate) fn before_model_with_store(
                 .collect(),
         );
         let candidate_text = serde_json::to_string(&candidate).map_err(RuntimeError::Serialize)?;
-        pending_keys = compressor.stash_keys();
+        // The finalizer clears the session on both acceptance and rollback.
+        pending_keys = compressor.referenced_stash_keys();
         finish_schema_compression(
             &input,
             candidate_text,
@@ -1535,6 +1557,8 @@ pub(crate) fn post_tool_with_store(
                 compression_enabled: options.compression_enabled,
                 search_path_sharing_enabled: options.search_path_sharing_enabled,
                 diff_compression_enabled: options.diff_compression_enabled,
+                vcs_status_enabled: options.vcs_status_enabled,
+                vcs_log_enabled: options.vcs_log_enabled,
                 html_extraction_enabled: options.html_extraction_enabled,
                 browser_snapshot_enabled: options.browser_snapshot_enabled,
                 mixed_content_enabled: options.mixed_content_enabled,

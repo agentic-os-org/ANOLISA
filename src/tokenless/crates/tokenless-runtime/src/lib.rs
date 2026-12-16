@@ -12,9 +12,9 @@ use thiserror::Error;
 use tokenless_ccr::{SqliteStore, StashStore, extract_hash, is_valid_hash};
 use tokenless_compressors::{JsonCompressionConfig, numbers_are_exact};
 use tokenless_protocol::{
-    Attribution as ProtocolAttribution, BeforeModelRequest, BeforeModelResponse, ContentOrigin,
-    OutputOptimization, PostToolCapabilities, PostToolRequest, PostToolResponse, ResultKind,
-    RetrieveRequest, RetrieveResponse, ToolResultStatus,
+    AppliedOperation, Attribution as ProtocolAttribution, BeforeModelRequest, BeforeModelResponse,
+    ContentOrigin, OutputOptimization, PostToolCapabilities, PostToolRequest, PostToolResponse,
+    ResultKind, RetrieveRequest, RetrieveResponse, ToolResultStatus,
 };
 use tokenless_schema::SchemaCompressor;
 use tokenless_stats::{
@@ -71,6 +71,10 @@ pub struct RuntimeConfig {
     pub search_path_sharing_enabled: bool,
     /// Whether command-output Git diffs may omit context with original recovery. Enabled by default.
     pub diff_compression_enabled: bool,
+    /// Whether command-output English `git status` listings are compacted losslessly. Enabled by default.
+    pub vcs_status_enabled: bool,
+    /// Whether command-output `git log` listings are compacted. Enabled by default.
+    pub vcs_log_enabled: bool,
     /// Whether complete HTML documents, and HTML inside JSON string values, are rendered as
     /// Markdown with original recovery. Enabled by default.
     pub html_extraction_enabled: bool,
@@ -94,6 +98,8 @@ impl Default for RuntimeConfig {
             compression_enabled: true,
             search_path_sharing_enabled: true,
             diff_compression_enabled: true,
+            vcs_status_enabled: true,
+            vcs_log_enabled: true,
             html_extraction_enabled: true,
             browser_snapshot_enabled: true,
             mixed_content_enabled: false,
@@ -410,6 +416,8 @@ impl TokenlessRuntime {
             compression_enabled: self.config.compression_enabled,
             search_path_sharing_enabled: self.config.search_path_sharing_enabled,
             diff_compression_enabled: self.config.diff_compression_enabled,
+            vcs_status_enabled: self.config.vcs_status_enabled,
+            vcs_log_enabled: self.config.vcs_log_enabled,
             html_extraction_enabled: self.config.html_extraction_enabled,
             browser_snapshot_enabled: self.config.browser_snapshot_enabled,
             mixed_content_enabled: self.config.mixed_content_enabled,
@@ -447,6 +455,8 @@ impl TokenlessRuntime {
             compression_enabled: self.config.compression_enabled,
             search_path_sharing_enabled: self.config.search_path_sharing_enabled,
             diff_compression_enabled: self.config.diff_compression_enabled,
+            vcs_status_enabled: self.config.vcs_status_enabled,
+            vcs_log_enabled: self.config.vcs_log_enabled,
             html_extraction_enabled: self.config.html_extraction_enabled,
             browser_snapshot_enabled: self.config.browser_snapshot_enabled,
             mixed_content_enabled: self.config.mixed_content_enabled,
@@ -876,6 +886,8 @@ pub fn compress_response_with_store(
             compression_enabled,
             search_path_sharing_enabled: false,
             diff_compression_enabled: false,
+            vcs_status_enabled: false,
+            vcs_log_enabled: false,
             html_extraction_enabled: false,
             browser_snapshot_enabled: false,
             stash_enabled: options.stash_enabled,
@@ -1098,19 +1110,7 @@ fn record_entry_stats(
         match recorder.record(&record) {
             Ok(stats_id) => {
                 if stats.disposition == Disposition::Applied && !stash_keys.is_empty() {
-                    let artifact_kind = if stats
-                        .applied_operations
-                        .contains(&tokenless_protocol::AppliedOperation::SchemaCompression)
-                    {
-                        "schema_compression"
-                    } else if stats
-                        .applied_operations
-                        .contains(&tokenless_protocol::AppliedOperation::JsonRecordReduction)
-                    {
-                        "json_record_reduction"
-                    } else {
-                        "json_truncation"
-                    };
+                    let artifact_kind = artifact_kind_for_operations(&stats.applied_operations);
                     if let Err(e) = recorder.record_artifacts(stats_id, artifact_kind, stash_keys) {
                         warn_soft(&format!(
                             "[tokenless-stats] WARNING: failed to record stash artifacts: {e}"
@@ -1128,6 +1128,46 @@ fn record_entry_stats(
     if sls_enabled {
         SlsWriter::new().write(&record);
     }
+}
+
+/// Classifies whether an applied operation can emit Stash entries.
+///
+/// Kept exhaustive so introducing a new [`AppliedOperation`] variant requires
+/// an explicit attribution decision at compile time.
+fn is_stash_producing_operation(operation: AppliedOperation) -> bool {
+    match operation {
+        AppliedOperation::SchemaCompression
+        | AppliedOperation::BuildLogReduction
+        | AppliedOperation::TabularRowReduction
+        | AppliedOperation::DiffReduction
+        | AppliedOperation::VcsLogReduction
+        | AppliedOperation::HtmlExtraction
+        | AppliedOperation::BrowserSnapshotReduction
+        | AppliedOperation::JsonRecordReduction
+        | AppliedOperation::JsonTruncation => true,
+        AppliedOperation::TerminalCleanup
+        | AppliedOperation::TabularCompaction
+        | AppliedOperation::SearchPathSharing
+        // Stage 1 vcs::status reduction is purely lossless with zero Stash writes;
+        // Stage 2 directory folding (PR-10c2) will flip this to true.
+        | AppliedOperation::VcsStatusReduction
+        | AppliedOperation::JsonCleanup
+        | AppliedOperation::Toon => false,
+    }
+}
+
+/// Selects the `compression_artifacts.compressor_id` value for an applied run.
+///
+/// Prefers the first operation that can write Stash entries so preceding
+/// lossless steps (such as ANSI cleanup or tabular compaction in mixed output)
+/// do not mask the operation that created the emitted markers.
+fn artifact_kind_for_operations(applied_operations: &[AppliedOperation]) -> &'static str {
+    applied_operations
+        .iter()
+        .copied()
+        .find(|&operation| is_stash_producing_operation(operation))
+        .or_else(|| applied_operations.first().copied())
+        .map_or("unknown", AppliedOperation::wire_str)
 }
 
 fn resolve_runtime_data_dir(explicit: Option<&Path>) -> Result<PathBuf, RuntimeError> {

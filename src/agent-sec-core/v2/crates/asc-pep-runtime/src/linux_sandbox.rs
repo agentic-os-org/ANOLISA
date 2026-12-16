@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 pub struct LinuxSandboxBackend {
     helper: PathBuf,
     options: LinuxSandboxOptions,
+    bridge_socket_stdio: bool,
 }
 
 impl LinuxSandboxBackend {
@@ -43,6 +44,7 @@ impl LinuxSandboxBackend {
         Self {
             helper,
             options: LinuxSandboxOptions::default(),
+            bridge_socket_stdio: false,
         }
     }
 
@@ -50,6 +52,15 @@ impl LinuxSandboxBackend {
     #[must_use]
     pub fn with_options(mut self, options: LinuxSandboxOptions) -> Self {
         self.options = options;
+        self
+    }
+
+    /// Keeps tool-host standard I/O Unix socket pairs outside the sandbox.
+    ///
+    /// Output is relayed through anonymous pipes. Socket stdin becomes EOF.
+    #[must_use]
+    pub fn with_socket_stdio_bridge(mut self) -> Self {
+        self.bridge_socket_stdio = true;
         self
     }
 
@@ -125,7 +136,12 @@ impl LinuxSandboxBackend {
                 .into());
             }
         }
-        crate::supervisor::run_with_options(&self.helper, spec, self.options)
+        crate::supervisor::run_with_options(
+            &self.helper,
+            spec,
+            self.options,
+            self.bridge_socket_stdio,
+        )
     }
 }
 

@@ -20,16 +20,10 @@ pub const POLICY_TEMPLATES_GET: &str = "policy.templates.get";
 pub const POLICY_TEMPLATES_LIST: &str = "policy.templates.list";
 /// Delete one exact current Policy revision.
 pub const POLICY_TEMPLATES_DELETE: &str = "policy.templates.delete";
-/// Create an immutable assignment with exact Policy snapshots.
-pub const POLICY_SCOPES_CREATE: &str = "policy.scopes.create";
-/// Retry failed work owned by one Scope.
-pub const POLICY_SCOPES_RETRY: &str = "policy.scopes.retry";
 /// Read an assignment and its lifecycle status.
 pub const POLICY_SCOPES_GET: &str = "policy.scopes.get";
 /// List current Scopes.
 pub const POLICY_SCOPES_LIST: &str = "policy.scopes.list";
-/// Stop discovery and request cleanup of all owned Bindings.
-pub const POLICY_SCOPES_DELETE: &str = "policy.scopes.delete";
 /// Read one current Binding spec and lifecycle status.
 pub const POLICY_BINDINGS_GET: &str = "policy.bindings.get";
 /// List current Bindings and lifecycle statuses.
@@ -70,6 +64,28 @@ pub const INTENT_PROPOSE: &str = "intent.propose";
 
 /// Generates unapproved Cedar from command/cwd without modifying existing policies.
 pub const INTENT_PROPOSE_COMMAND: &str = "intent.propose_command";
+
+/// Checks a proposed tool action against a caller-supplied task.
+pub const INTENT_DRIFT: &str = "intent.drift";
+/// Enqueues a background check of a proposed tool action.
+pub const INTENT_DRIFT_OBSERVE: &str = "intent.drift.observe";
+/// Records a Cosh trajectory event or returns its advisory shadow result.
+pub const INTENT_TRAJECTORY: &str = "intent.trajectory";
+/// Reads the authenticated local peer's recent drift observations.
+pub const INTENT_DRIFT_OBSERVATIONS: &str = "intent.drift.observations";
+
+/// Whether a method uses the shared intent request budget.
+pub fn is_intent_method(name: &str) -> bool {
+    matches!(
+        name,
+        INTENT_PROPOSE
+            | INTENT_PROPOSE_COMMAND
+            | INTENT_DRIFT
+            | INTENT_DRIFT_OBSERVE
+            | INTENT_DRIFT_OBSERVATIONS
+            | INTENT_TRAJECTORY
+    )
+}
 
 /// Scan one Bash or Python snippet for pre-execution security issues.
 pub const ACTION_CODE_SCAN: &str = "action.code_scan";
@@ -135,17 +151,14 @@ pub enum ObservabilityQueryMethod {
 }
 
 /// Complete PAP method inventory for this protocol version.
-pub const PAP_METHODS: [&str; 12] = [
+pub const PAP_METHODS: [&str; 9] = [
     POLICY_TEMPLATES_CREATE,
     POLICY_TEMPLATES_UPDATE,
     POLICY_TEMPLATES_GET,
     POLICY_TEMPLATES_LIST,
     POLICY_TEMPLATES_DELETE,
-    POLICY_SCOPES_CREATE,
-    POLICY_SCOPES_RETRY,
     POLICY_SCOPES_GET,
     POLICY_SCOPES_LIST,
-    POLICY_SCOPES_DELETE,
     POLICY_BINDINGS_GET,
     POLICY_BINDINGS_LIST,
 ];
@@ -190,16 +203,10 @@ pub enum PolicyMethod {
 /// One Scope operation resolved from its exact wire method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeMethod {
-    /// Create.
-    Create,
-    /// Retry failed owned work.
-    Retry,
     /// Get.
     Get,
     /// List.
     List,
-    /// Delete.
-    Delete,
 }
 
 /// One Binding operation resolved from its exact wire method.
@@ -274,6 +281,14 @@ pub enum MethodId {
     IntentPropose,
     /// Derives Cedar requirements for one command; no authorization or publication side effects.
     IntentProposeCommand,
+    /// Advisory intent drift check of a proposed tool action.
+    IntentDrift,
+    /// Background intent drift admission.
+    IntentDriftObserve,
+    /// Reads owner-scoped intent drift history.
+    IntentDriftObservations,
+    /// Native trajectory ingestion and shadow review.
+    IntentTrajectory,
     /// Runtime authorization and owner-bound execution reporting.
     Authorization(AuthorizationMethod),
     /// Process health for any authenticated local peer.
@@ -335,6 +350,10 @@ impl MethodId {
             Self::Health
             | Self::IntentPropose
             | Self::IntentProposeCommand
+            | Self::IntentDrift
+            | Self::IntentDriftObserve
+            | Self::IntentDriftObservations
+            | Self::IntentTrajectory
             | Self::Gateway(GatewayMethod::Status | GatewayMethod::Ca)
             | Self::Authorization(_)
             | Self::Action(_)
@@ -353,6 +372,10 @@ pub fn resolve(method: &str) -> Option<MethodId> {
         DAEMON_HEALTH => Some(MethodId::Health),
         INTENT_PROPOSE => Some(MethodId::IntentPropose),
         INTENT_PROPOSE_COMMAND => Some(MethodId::IntentProposeCommand),
+        INTENT_DRIFT => Some(MethodId::IntentDrift),
+        INTENT_DRIFT_OBSERVE => Some(MethodId::IntentDriftObserve),
+        INTENT_TRAJECTORY => Some(MethodId::IntentTrajectory),
+        INTENT_DRIFT_OBSERVATIONS => Some(MethodId::IntentDriftObservations),
         AUTHORIZATION_EVALUATE => Some(MethodId::Authorization(AuthorizationMethod::Evaluate)),
         AUTHORIZATION_REPORT => Some(MethodId::Authorization(AuthorizationMethod::Report)),
         AUTHORIZATION_CLAIM => Some(MethodId::Authorization(AuthorizationMethod::Claim)),
@@ -361,11 +384,8 @@ pub fn resolve(method: &str) -> Option<MethodId> {
         POLICY_TEMPLATES_GET => Some(MethodId::Pap(PapMethod::Policy(PolicyMethod::Get))),
         POLICY_TEMPLATES_LIST => Some(MethodId::Pap(PapMethod::Policy(PolicyMethod::List))),
         POLICY_TEMPLATES_DELETE => Some(MethodId::Pap(PapMethod::Policy(PolicyMethod::Delete))),
-        POLICY_SCOPES_CREATE => Some(MethodId::Pap(PapMethod::Scope(ScopeMethod::Create))),
-        POLICY_SCOPES_RETRY => Some(MethodId::Pap(PapMethod::Scope(ScopeMethod::Retry))),
         POLICY_SCOPES_GET => Some(MethodId::Pap(PapMethod::Scope(ScopeMethod::Get))),
         POLICY_SCOPES_LIST => Some(MethodId::Pap(PapMethod::Scope(ScopeMethod::List))),
-        POLICY_SCOPES_DELETE => Some(MethodId::Pap(PapMethod::Scope(ScopeMethod::Delete))),
         POLICY_BINDINGS_GET => Some(MethodId::Pap(PapMethod::Binding(BindingMethod::Get))),
         POLICY_BINDINGS_LIST => Some(MethodId::Pap(PapMethod::Binding(BindingMethod::List))),
         OBS_SESSIONS_LIST => Some(MethodId::ObservabilityQuery(

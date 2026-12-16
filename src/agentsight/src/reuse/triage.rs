@@ -40,7 +40,8 @@ pub const DEFAULT_MAX_AGENT_LEN: usize = 2_000;
 ///   review or a person. See `super::summarize`.
 /// - `triage-5` a single recorded step still counts its answer and tool work.
 /// - `triage-6` system-injected user steps no longer count as user turns.
-const TRIAGE_RULES_VERSION: &str = "triage-6";
+/// - `triage-7` system-injected user steps no longer split grounding rounds.
+const TRIAGE_RULES_VERSION: &str = "triage-7";
 
 /// Thresholds for [`classify`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,7 +97,7 @@ impl TriageMetrics {
         for step in &trajectory.steps {
             match step.source {
                 StepSource::User => {
-                    if agentsight_trajectory_collector::has_user_authored_text(&step.message) {
+                    if super::summarize::is_user_turn(step) {
                         metrics.n_user_turns += 1;
                     }
                 }
@@ -411,7 +412,7 @@ mod tests {
         let a = TriageConfig::default();
         let b = TriageConfig { max_agent_len: 900 };
         assert_ne!(a.version(), b.version());
-        assert!(a.version().starts_with("triage-6/"));
+        assert!(a.version().starts_with("triage-7/"));
     }
 
     #[test]
@@ -424,7 +425,8 @@ mod tests {
                 {"step_id": 2, "source": "agent", "message": "2"},
                 {"step_id": 3, "source": "user", "message": "<command-message>clear</command-message>"},
                 {"step_id": 4, "source": "user", "message": "<system-reminder>ctx</system-reminder>\n  "},
-                {"step_id": 5, "source": "user", "message": null}
+                {"step_id": 5, "source": "user", "message": null},
+                {"step_id": 6, "source": "user", "message": [{"type": "text", "text": "<system-reminder>structured</system-reminder>"}]}
             ]
         }"#;
         let trajectory: AtifTrajectory = serde_json::from_str(json).unwrap();

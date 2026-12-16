@@ -1,17 +1,33 @@
 import type {
   Admission,
+  ApprovalPresenter,
   Availability,
   Capabilities,
   Instance,
+  ModelApi,
   Routes,
   SemanticDecision,
   Task,
 } from "./index.js";
 import { AwError } from "./index.js";
 
+/** Read-only identifiers for the current tool call. */
+export interface ExecutionContext {
+  readonly taskId: string;
+  readonly sessionId: string;
+  readonly callId: string;
+  readonly toolName: string;
+}
+
+/** Return the identity during native tool execution, or undefined outside it. */
+export function currentExecutionContext(): ExecutionContext | undefined;
+
 export type SourceEvent =
+  | "compact.before"
   | "session.start"
+  | "model.before_request"
   | "input.submit"
+  | "permission.request"
   | "tool.before"
   | "tool.after"
   | "turn.stop"
@@ -55,6 +71,7 @@ export class SourceResultWithheld extends AwError {
 }
 
 export interface SourceCapabilityOptions {
+  onApprovalRequested?: ApprovalPresenter;
   replaceInput?: boolean;
   replaceResult?: boolean;
   withholdResult?: boolean;
@@ -350,7 +367,23 @@ export class SourceSession {
   /** Aborts on session close. Pass to cancellable native stream reads. */
   readonly signal: AbortSignal;
   prepare(signal?: AbortSignal): Promise<void>;
-  sessionStart(options?: { sessionId?: string; signal?: AbortSignal }): Promise<SemanticDecision>;
+  /** Notify observers once the application has selected a compaction attempt. */
+  compactBefore(trigger: "manual" | "automatic" | "unknown", options?: {
+    context?: { scope: "history" | "selected"; messages: Record<string, unknown>[] };
+    id?: string; contextRevision?: string; sessionId?: string; turnId?: string; signal?: AbortSignal;
+  }): Promise<void>;
+  sessionStart(options?: { sessionId?: string; sessionEpoch?: string; signal?: AbortSignal }): Promise<SemanticDecision>;
+  /** Check a send attempt using the exact serialized UTF-8 request body. */
+  beforeModelRequest(options: {
+    requestId: string;
+    attempt: number;
+    model: string;
+    api: ModelApi;
+    body: string;
+    turnId?: string;
+    sessionId?: string;
+    signal?: AbortSignal;
+  }): Promise<SemanticDecision>;
   /** Return the stop decision for adoption at the app's native boundary. */
   turnStop(
     turnId: string,
@@ -358,11 +391,12 @@ export class SourceSession {
     options?: { attemptId?: string; sessionId?: string; signal?: AbortSignal },
   ): Promise<SemanticDecision>;
   /** Report actual native termination before releasing the Scope. */
-  sessionEnd(reason: string, options?: { sessionId?: string; signal?: AbortSignal }): Promise<SemanticDecision>;
+  sessionEnd(reason: string, options?: { sessionId?: string; sessionEpoch?: string; signal?: AbortSignal }): Promise<SemanticDecision>;
   submit(
     text: string,
     options?: { turnId?: string; sessionId?: string; signal?: AbortSignal },
   ): Promise<SemanticDecision>;
+  permissionRequest: SourceSession["beforeTool"];
   beforeTool(
     name: string,
     input: Record<string, unknown>,
@@ -470,6 +504,8 @@ export class SourceSession {
 }
 
 export interface LanguageSourceCreateOptions extends SourceCapabilityOptions {
+  /** Accept policy updates between sdk/application sessions. */
+  reloadable?: boolean;
   endpoint: string;
   target: string;
   availability?: Availability;

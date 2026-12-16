@@ -154,7 +154,10 @@ class Transport(unittest.IsolatedAsyncioTestCase):
                     "policy_revision": "revision",
                     "routes": {"events": {}, "hooks": []},
                 }, None
-            return {"state": "ready" if action == "ready" else "released"}, None
+            return {
+                "state": "ready" if action == "ready" else "released",
+                "handle": operation["command"]["handle"],
+            }, None
 
         self.handler = handler
         instance = Instance(

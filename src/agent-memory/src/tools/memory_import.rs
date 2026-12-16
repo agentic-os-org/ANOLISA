@@ -417,7 +417,7 @@ fn import_single(
     // Reconstruct the markdown file
     let content = reconstruct_markdown(&mem.frontmatter, &mem.content);
 
-    // Use safe_fs::write for secure write with openat2 + RESOLVE_BENEATH
+    // Resolve the write within the mount.
     let rel_path = crate::ns::paths::relative_to_mount(&svc.mount, &target_path);
     let rel_path_path = Path::new(&rel_path);
 
@@ -431,13 +431,19 @@ fn import_single(
         std::fs::create_dir_all(parent)?;
     }
 
-    crate::safe_fs::write(svc.mount.root_fd.as_fd(), rel_path_path, content.as_bytes())?;
-
-    Ok(if exists {
-        ImportAction::Overwritten
-    } else {
-        ImportAction::Imported
-    })
+    let root_fd = svc.mount.root_fd.as_fd();
+    match crate::safe_fs::write_create_new(root_fd, rel_path_path, content.as_bytes()) {
+        Ok(_) => Ok(ImportAction::Imported),
+        Err(MemoryError::AlreadyExists(_)) if strategy == ImportStrategy::SkipExisting => {
+            Ok(ImportAction::Skipped)
+        }
+        Err(MemoryError::AlreadyExists(_)) => {
+            let staging_dir = Path::new(svc.mount.meta_dir_name());
+            crate::safe_fs::write_atomic(root_fd, staging_dir, rel_path_path, content.as_bytes())?;
+            Ok(ImportAction::Overwritten)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Remove all .md files under the mount root (for overwrite strategy).
@@ -578,6 +584,7 @@ mod tests {
             );
         }
         let (parsed, body) = crate::tools::memory_export::parse_frontmatter(&md);
+        let body = body.unwrap();
         assert!(
             parsed.get("tags").is_some_and(|v| v == "keepme"),
             "keys sorted after the malicious one must survive: {parsed:?}"
@@ -599,6 +606,7 @@ mod tests {
         let md = reconstruct_markdown(&fm, "real body");
 
         let (parsed, body) = crate::tools::memory_export::parse_frontmatter(&md);
+        let body = body.unwrap();
         assert!(
             parsed.get("tags").is_some_and(|v| v == "keepme"),
             "keys sorted after the malicious one must survive: {parsed:?}"
@@ -629,6 +637,7 @@ mod tests {
 
         let md1 = reconstruct_markdown(&fm, "body");
         let (parsed, body1) = crate::tools::memory_export::parse_frontmatter(&md1);
+        let body1 = body1.unwrap();
         assert_eq!(body1.trim(), "body");
         assert_eq!(parsed.get("id").map(String::as_str), Some("abc123"));
         assert_eq!(
@@ -643,6 +652,7 @@ mod tests {
         // reconstruct -> parse round trip is byte-stable.
         let md2 = reconstruct_markdown(&parsed, body1);
         let (parsed2, body2) = crate::tools::memory_export::parse_frontmatter(&md2);
+        let body2 = body2.unwrap();
         assert_eq!(
             parsed, parsed2,
             "parsed values must be stable across cycles"

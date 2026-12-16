@@ -21,8 +21,22 @@ fn registration_caller_rejects_a_reused_peer_identity() {
     let owner = Process::read(std::process::id()).unwrap();
     let mut peer = owner.clone();
     owner.caller(&peer).unwrap();
+    owner.corroborate_peer(&peer).unwrap();
     peer.start.push('0');
     assert!(owner.caller(&peer).is_err());
+    assert!(owner.corroborate_peer(&peer).is_err());
+}
+
+#[test]
+fn peer_exit_after_the_ancestry_walk_is_fenced() {
+    let owner = Process::read(std::process::id()).unwrap();
+    let mut child = ChildGuard(Command::new("sleep").arg("20").spawn().unwrap());
+    let peer = Process::read(child.0.id()).unwrap();
+    let result = owner.corroborate_peer_with(&peer, || {
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+    });
+    assert!(result.is_err());
 }
 
 #[test]

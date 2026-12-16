@@ -216,6 +216,21 @@ class TestVerifySkillsDir(unittest.TestCase):
             with self.assertRaisesRegex(PermissionError, "denied"):
                 verify_skills_dir(str(root), [])
 
+    def test_dangling_symlink_entry_is_skipped(self):
+        root = Path(self.tmpdir) / "skills"
+        (root / "real-skill").mkdir(parents=True)
+        os.symlink("/nonexistent/target", str(root / "broken-link"))
+
+        with patch(
+            "agent_sec_cli.asset_verify.verifier.verify_skill",
+            side_effect=ErrManifestMissing("real-skill"),
+        ):
+            results = verify_skills_dir(str(root), [])
+
+        self.assertEqual(results["checked"], 1)
+        self.assertEqual(results["passed"], [])
+        self.assertEqual([item["name"] for item in results["failed"]], ["real-skill"])
+
     def test_visible_entry_stat_io_error_is_an_operation_error(self):
         root = Path(self.tmpdir) / "skills"
         (root / "candidate").mkdir(parents=True)
@@ -273,6 +288,34 @@ class TestLoadConfig(unittest.TestCase):
 
         config = load_config(Path(config_path))
         self.assertEqual(config["skills_dirs"], ["/opt/skills1", "/opt/skills2"])
+
+    def test_list_skills_dir_with_comma_terminator(self):
+        config_path = os.path.join(self.tmpdir, "config.conf")
+        with open(config_path, "w") as f:
+            f.write("skills_dir = [\n")
+            f.write("    /opt/skills1,\n")
+            f.write("    /opt/skills2,\n")
+            f.write("],\n")
+
+        config = load_config(Path(config_path))
+        self.assertEqual(config["skills_dirs"], ["/opt/skills1", "/opt/skills2"])
+
+    def test_comma_style_lists_do_not_swallow_following_headers(self):
+        config_path = os.path.join(self.tmpdir, "config.conf")
+        with open(config_path, "w") as f:
+            f.write("skills_dir = [\n")
+            f.write("    /a,\n")
+            f.write("    /b,\n")
+            f.write("],\n")
+            f.write("skills_dir = [\n")
+            f.write("    /c,\n")
+            f.write("    /d,\n")
+            f.write("],\n")
+            f.write("trusted_keys_dir = /keys\n")
+
+        config = load_config(Path(config_path))
+        self.assertEqual(config["skills_dirs"], ["/a", "/b", "/c", "/d"])
+        self.assertEqual(config["trusted_keys_dir"], "/keys")
 
     def test_empty_list_is_valid(self):
         config_path = Path(self.tmpdir) / "config.conf"

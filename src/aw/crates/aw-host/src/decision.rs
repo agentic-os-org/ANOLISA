@@ -120,6 +120,7 @@ impl Event<'_> {
         configured: &Value,
         outcome: &mut Outcome,
         binding: &Value,
+        identity: &Value,
         trace: &mut StepTrace,
     ) -> Result<(), Failure> {
         let shadow = configured["mode"] == "shadow";
@@ -167,7 +168,8 @@ impl Event<'_> {
         });
         for (kind, route, obligation) in scheduled {
             self.check_binding()?;
-            let result = self.execute_obligation(step, (kind, route), obligation, binding)?;
+            let result =
+                self.execute_obligation(step, (kind, route), obligation, binding, identity)?;
             let status = obligation_status(&result.1);
             trace.actions.push(crate::ObligationRecord {
                 kind: kind.to_owned(),
@@ -177,7 +179,7 @@ impl Event<'_> {
             result.1?;
         }
         self.check_binding()?;
-        check(self.deadline, self.cancelled)?;
+        check(self.deadline(), self.cancelled)?;
         outcome.apply_decision();
         Ok(())
     }
@@ -188,6 +190,7 @@ impl Event<'_> {
         (kind, route): (&str, &Value),
         obligation: &Value,
         binding: &Value,
+        identity: &Value,
     ) -> Result<(CallRecord, Result<(), Failure>), Failure> {
         let (provider_id, operation) = route["provider"]
             .as_str()
@@ -210,8 +213,8 @@ impl Event<'_> {
         let candidate_id = binding["candidate_id"]
             .as_str()
             .ok_or(Failure::Decision("obligation_identity_unavailable"))?;
-        let identity = json!(["aw-obligation/v1", binding, step.step_id, kind]);
-        record.request_id = format!("{:x}", Sha256::digest(identity.to_string().as_bytes()));
+        let action = json!(["aw-obligation/v1", binding, step.step_id, kind]);
+        record.request_id = format!("{:x}", Sha256::digest(action.to_string().as_bytes()));
         let audit = self
             .obligation_audit
             .ok_or(Failure::Decision("obligation_audit_unavailable"))?;
@@ -232,14 +235,16 @@ impl Event<'_> {
             (record, Err(error))
         } else {
             let request_id = record.request_id.clone();
-            let transport = self.host.transport(provider, self.deadline, self.cancelled);
+            let transport = self
+                .host
+                .transport(provider, self.deadline(), self.cancelled);
             let exchange = transport.exchange(record, |budget_ms| {
                 self.host.protocol.bind_obligation(json!({
                     "api_version": VERSION, "method": "execute_obligation",
                     "request_id": request_id, "operation": operation,
                     "config_revision": self.host.revision(), "budget_ms": budget_ms,
                     "config": provider.config, "event_name": self.gate.event(),
-                    "binding": binding, "obligation": obligation,
+                    "binding": binding, "identity": identity, "obligation": obligation,
                 }))
             });
             let result = exchange.result.and_then(|reply| match reply {

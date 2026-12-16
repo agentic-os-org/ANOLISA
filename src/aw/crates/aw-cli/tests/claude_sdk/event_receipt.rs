@@ -22,7 +22,7 @@ fn typescript_receipts_close_real_service_events_once() {
         document["spec"]["agents"] =
             json!({"claude":{"adapter":"claude-sdk","argv":["node","worker.mjs"]}});
         document["spec"]["providers"] = json!({"policy":{
-            "protocol":"aw-provider/v1alpha1", "transport":{"type":"stdio","location":"agent",
+            "protocol":"aw-provider/v1alpha2", "transport":{"type":"stdio","location":"agent",
                 "argv":[fixture.python,script,"provider"]},
             "timeout_ms":500,"max_output_bytes":4096,"config":{}}});
         document["spec"]["events"] = json!({"tool.before":{"enabled":true,"steps":[

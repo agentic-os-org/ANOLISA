@@ -33,7 +33,10 @@ from swe_runner.run.prompting.prompt_resources import SKILL_NAME, load_custom_pr
 def private_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     home = tmp_path / "home"
     home.mkdir()
+    # expanduser() uses USERPROFILE on Windows and HOME on POSIX.
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("OPENCLAW_CONFIG_PATH", raising=False)
     monkeypatch.chdir(tmp_path)
     return home
 
@@ -47,12 +50,12 @@ def test_agent_settings_expand_home_before_resource_resolution(private_home: Pat
 def test_run_output_and_openclaw_profile_share_one_root(private_home: Path, tmp_path: Path) -> None:
     settings = Settings(output=OutputConfig(output_dir="~/outputs"))
     store = RunOutputStore(settings.output.output_dir)
+    assert store.output_dir.resolve() == private_home / "outputs"
     links = tmp_path / "links"
     links.mkdir()
     profiles = OpenClawCaseProfileManager(output_dir=settings.output.output_dir, profile_link_root=links)
     profile = profiles.prepare("private-case")
     try:
-        assert store.output_dir.resolve() == private_home / "outputs"
         assert profile.directory.parent.parent == store.output_dir.resolve()
         assert not (tmp_path / "~").exists()
     finally:

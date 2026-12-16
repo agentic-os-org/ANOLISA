@@ -171,8 +171,11 @@ export function normalizePositiveInt(
   cap: number = MAX_BYTES_HARD_CAP,
 ): number {
   let n: number | null = null;
-  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
-    n = Math.floor(value);
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const floored = Math.floor(value);
+    if (floored > 0) {
+      n = floored;
+    }
   } else if (typeof value === "string") {
     const parsed = Number.parseInt(value, 10);
     if (Number.isFinite(parsed) && parsed > 0) {

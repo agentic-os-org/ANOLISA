@@ -45,6 +45,7 @@ def run_command(
     check: bool = False,
     encoding: str = "utf-8",
     errors: str = "replace",
+    preserve_newlines: bool = False,
 ) -> CommandResult:
     """Run a text command and return a normalized result.
 
@@ -52,6 +53,18 @@ def run_command(
     them to their own domain errors.
     """
     normalized_args = tuple(args)
+    if preserve_newlines:
+        # Text mode translates CRLF and bare CR even on Linux. For data
+        # such as a diff, those bytes can be part of a hunk's context.
+        raw = subprocess.run(
+            list(normalized_args), cwd=cwd, capture_output=True, timeout=timeout, check=check
+        )
+        return CommandResult(
+            args=normalized_args,
+            returncode=raw.returncode,
+            stdout=raw.stdout.decode(encoding, errors),
+            stderr=raw.stderr.decode(encoding, errors),
+        )
     completed = subprocess.run(
         list(normalized_args),
         cwd=str(cwd) if cwd is not None else None,

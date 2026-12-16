@@ -381,11 +381,8 @@ impl GenAIBuilder {
         // 尝试从 request body 获取
         if let Some(body) = request_body {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
-                // 标准 OpenAI/Anthropic 格式
-                if let Some(model) = v.get("model").and_then(|m| m.as_str()) {
-                    if !model.is_empty() {
-                        return Some(model.to_string());
-                    }
+                if let Some(model) = crate::parser::llm::extract_request_model_from_json(&v) {
+                    return Some(model.to_owned());
                 }
                 // SysOM 格式：model 嵌套在 llmParamString 中
                 if let Some(lps) = v.get("llmParamString").and_then(|v| v.as_str()) {
@@ -399,28 +396,9 @@ impl GenAIBuilder {
                 }
             }
         }
-        // 尝试从 response body 获取（SSE 响应是 JSON 数组，取第一个 chunk）
-        if let Some(body) = response_body {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
-                // 非 SSE: 直接是 JSON 对象
-                if let Some(model) = v.get("model").and_then(|m| m.as_str()) {
-                    if !model.is_empty() {
-                        return Some(model.to_string());
-                    }
-                }
-                // SSE: JSON 数组，取第一个 chunk 的 model
-                if let Some(arr) = v.as_array() {
-                    for chunk in arr {
-                        if let Some(model) = chunk.get("model").and_then(|m| m.as_str()) {
-                            if !model.is_empty() {
-                                return Some(model.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
+        Self::parse_response_chunks(response_body.as_deref()?)
+            .iter()
+            .find_map(|chunk| Self::chunk_field(chunk, "model"))
     }
 
     /// Join the non-empty `Text` parts of a message, in wire order.

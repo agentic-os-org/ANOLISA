@@ -98,7 +98,8 @@ class MergeQueueWorkflowTests(unittest.TestCase):
         return output.read_text().strip()
 
     def run_components(
-        self, repo: Path, base: str, head: str, checkout: str | None = None
+        self, repo: Path, base: str, head: str, checkout: str | None = None,
+        *, event: str = "merge_group",
     ) -> str:
         workflow = COMPONENTS_WORKFLOW.read_text()
         script = extract_run(
@@ -111,7 +112,7 @@ class MergeQueueWorkflowTests(unittest.TestCase):
         summary = repo / "github-summary"
         environment = {
             **os.environ,
-            "EVENT_NAME": "merge_group",
+            "EVENT_NAME": event,
             "MERGE_GROUP_BASE_SHA": base,
             "MERGE_GROUP_HEAD_SHA": head,
             "CHECKOUT_SHA": checkout or head,
@@ -127,8 +128,50 @@ class MergeQueueWorkflowTests(unittest.TestCase):
                 self.assertRegex(workflow.read_text(), r"(?m)^  merge_group:\s*$")
         detection = COMPONENTS_WORKFLOW.read_text().split("  detect-changes:\n", 1)[1]
         self.assertIn(
-            "fetch-depth: 0", detection.split("  check-component-versions:\n", 1)[0]
+            "fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}",
+            detection.split("  check-component-versions:\n", 1)[0],
         )
+
+    def test_shallow_pr_checkout_preserves_component_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, shallow = root / "source", root / "shallow"
+            # Sight landed on main before the documentation-only PR.
+            base, head = self.make_merge_series(source)
+            git(root, "clone", "--depth=2", source.as_uri(), str(shallow))
+            self.assertEqual(git(shallow, "rev-parse", "--is-shallow-repository"), "true")
+            full = self.run_components(source, base, head, event="pull_request")
+            self.assertIn("run_resources=false", full.splitlines())
+            self.assertEqual(self.run_components(shallow, base, head, event="pull_request"), full)
+
+    def test_pr_routes_component_workflows_and_shared_dependencies(self) -> None:
+        workflows = COMPONENTS_WORKFLOW.parent
+        callers = COMPONENTS_WORKFLOW.read_text()
+        cache_users = set()
+        cases = {}
+        for workflow in sorted(workflows.glob("ci-*.yaml")):
+            component = workflow.stem.removeprefix("ci-")
+            key = "agent_sec_core" if component == "sec-core" else component.replace("-", "_")
+            path = workflow.relative_to(ROOT).as_posix()
+            self.assertIn(f"if: needs.detect-changes.outputs.{key} == 'true'\n    uses: ./{path}", callers)
+            cases[path] = {key, "run_resources"} if key == "agentsight" else {key}
+            if "uses: ./.github/actions/setup-sccache" in workflow.read_text():
+                cache_users.add(key)
+
+        cases.update({
+            ".github/workflows/ci.yaml": set(),
+            ".github/scripts/test_merge_queue_workflows.py": set(),
+            ".github/actions/setup-sccache/action.yml": cache_users,
+            ".github/runner-images/ubuntu22-ci/Dockerfile": cache_users | {"agentsight", "copilot_shell"},
+            ".github/actions/package-source/action.yaml": {"agentsight"},
+        })
+        for path, expected in cases.items():
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as temporary:
+                repo = Path(temporary)
+                base, head = self.make_merge(repo, path)
+                outputs = self.run_components(repo, base, head, event="pull_request")
+                selected = {line.split("=")[0] for line in outputs.splitlines() if line.endswith("=true")}
+                self.assertEqual(selected, expected)
 
     def test_runner_selects_only_agentsight_changes(self) -> None:
         for changed_path, expected in (

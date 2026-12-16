@@ -279,6 +279,81 @@ fn detects_diffs_over_their_own_error_lines() {
 }
 
 #[test]
+fn detects_ansi_colored_and_combined_diffs_including_snapshot_diffs() {
+    let colored_git = "\x1b[1mdiff --git a/src/lib.rs b/src/lib.rs\x1b[m\n\
+                       \x1b[1m--- a/src/lib.rs\x1b[m\n\
+                       \x1b[1m+++ b/src/lib.rs\x1b[m\n\
+                       \x1b[36m@@ -1,3 +1,3 @@\x1b[m\n\
+                       \x1b[31m-old\x1b[m\n\
+                       \x1b[32m+new\x1b[m\n";
+    assert_eq!(detect(colored_git), ContentType::Diff);
+
+    let colored_show = "\x1b[33mcommit 585fbdb9\x1b[m\n\
+                        Author: dev <d@example.com>\n\
+                        Date:   Thu Dec 3 14:00:00 2026 +0800\n\n\
+                            fix\n\n\
+                        \x1b[1mdiff --git a/f b/f\x1b[m\n";
+    assert_eq!(detect(colored_show), ContentType::Diff);
+
+    let colored_bare = "\x1b[1m--- before.txt\x1b[m\n\
+                        \x1b[1m+++ after.txt\x1b[m\n\
+                        \x1b[36m@@ -1,2 +1,2 @@\x1b[m\n\
+                        -old\n+new\n";
+    assert_eq!(detect(colored_bare), ContentType::Diff);
+
+    let combined = "diff --cc src/main.rs\nindex 111,222..333\n--- a/src/main.rs\n+++ b/src/main.rs\n@@@ -1,2 -1,2 +1,2 @@@\n";
+    assert_eq!(detect(combined), ContentType::Diff);
+    assert_eq!(
+        detect(&format!("\x1b[1m{combined}\x1b[m")),
+        ContentType::Diff
+    );
+
+    let colored_snapshot_diff = "\x1b[1mdiff --git a/snap.yml b/snap.yml\x1b[m\n\
+        \x1b[1m--- a/snap.yml\x1b[m\n\
+        \x1b[1m+++ b/snap.yml\x1b[m\n\
+        \x1b[36m@@ -1,3 +1,3 @@\x1b[m\n \
+        - link \"x\" [ref=e1]\n\
+        \x1b[32m+- link \"y\" [ref=e2]\x1b[m\n \
+        - link \"z\" [ref=e3]\n";
+    assert_eq!(detect(colored_snapshot_diff), ContentType::Diff);
+
+    // Recursive `diff -ru` with >200 leading `Only in` lines still routes to Diff
+    // within the 64 KiB scan prefix.
+    let mut recursive = String::new();
+    for i in 0..220 {
+        recursive.push_str(&format!("Only in dir_b: extra_{i}.txt\n"));
+    }
+    recursive.push_str(colored_bare);
+    assert_eq!(detect(&recursive), ContentType::Diff);
+
+    // A `git format-patch` message quoting a column-zero snapshot block stays Diff.
+    let format_patch_with_snapshot = concat!(
+        "From 96077b1b9ced27d540078e3467fc21b3b23968e8 Mon Sep 17 00:00:00 2001\n",
+        "From: Alice <alice@example.com>\n",
+        "Date: Thu, 3 Dec 2026 11:00:34 +0800\n",
+        "Subject: [PATCH] describe snapshot fixture\n",
+        "\n",
+        "### Snapshot\n",
+        "```yaml\n",
+        "- link \"x\" [ref=e1]\n",
+        "```\n",
+        "---\n",
+        "diff --git a/f b/f\n",
+        "--- a/f\n",
+        "+++ b/f\n",
+        "@@ -1 +1 @@\n",
+        "-old\n",
+        "+new\n",
+    );
+    assert_eq!(detect(format_patch_with_snapshot), ContentType::Diff);
+
+    // HTML quoting `diff --cc example.txt` without combined section metadata stays Html.
+    let html_quoting_cc =
+        "<!DOCTYPE html><html><body><pre>\ndiff --cc example.txt\n</pre></body></html>";
+    assert_eq!(detect(html_quoting_cc), ContentType::Html);
+}
+
+#[test]
 fn detects_html_documents_but_not_fragments() {
     assert_eq!(
         detect("<!DOCTYPE html>\n<html><body>hi</body></html>"),
@@ -415,6 +490,323 @@ fn detects_tabular_content() {
         detect("| col | n |\n|---|---:|\n| x | 1 |"),
         ContentType::Tabular
     );
+    assert_eq!(
+        detect("| col | n |  \r\n|---|---:|\r\n| a\\|b | 1 |  \r\n"),
+        ContentType::Tabular
+    );
+    // Horizontal rule below a single pipe row or mixed prose/fences must not become Tabular.
+    assert_eq!(detect("| a | b |\n---\nSome prose"), ContentType::PlainText);
+    assert_eq!(
+        detect("| a | b |\n|---|---|\n| 1 | 2 |\n\nFollow-up prose."),
+        ContentType::PlainText
+    );
+    let table_then_json = format!(
+        "| a | b |\n|---|---|\n| 1 | 2 |\n\n```json\n{}\n```",
+        r#"{"items": [1, 2, 3]}"#
+    );
+    assert_ne!(detect(&table_then_json), ContentType::Tabular);
+    let table_then_tilde = "| a | b |\n|---|---|\n| 1 | 2 |\n\n   ~~~rust\nfn f() {}\n   ~~~";
+    assert_ne!(detect(table_then_tilde), ContentType::Tabular);
+    // Standalone GFM table with multi-byte cells and escaped pipes stays Tabular.
+    assert_eq!(
+        detect("| label | value |\n|---|---|\n| café \\| 中 | 42 |\n"),
+        ContentType::Tabular
+    );
+    // Regression: exhausting MAX_SCAN_LINES must not pop a trailing prose line and
+    // misclassify a large table + prose document as a standalone table.
+    let mut overflow_then_prose = String::from("| a | b |\n|---|---|\n");
+    for i in 0..197 {
+        overflow_then_prose.push_str(&format!("| {i} | {i} |\n"));
+    }
+    overflow_then_prose.push_str("Notes:\ntrailing prose that must break the table");
+    assert_eq!(detect(&overflow_then_prose), ContentType::PlainText);
+    // Over-window table followed by fenced JSON must fall through cleanly rather
+    // than blocking mixed-content routing.
+    let mut big_table_then_json = String::from("| a | b |\n|---|---|\n");
+    for i in 0..250 {
+        big_table_then_json.push_str(&format!("| {i} | {i} |\n"));
+    }
+    big_table_then_json.push_str("\n```json\n{\"items\": [1, 2, 3]}\n```\n");
+    assert_ne!(detect(&big_table_then_json), ContentType::Tabular);
+
+    // GFM Example 199: optional edge pipes on data row.
+    assert_eq!(
+        detect("| baz | bar |\n| --- | --- |\nhello | world"),
+        ContentType::Tabular
+    );
+    // GFM Example 204: data rows with fewer or more cells than header.
+    assert_eq!(
+        detect("| foo | bar |\n| --- | --- |\n| baz |\n| boo | foo | goo |"),
+        ContentType::Tabular
+    );
+
+    // Block boundary checks: interior blank lines break table blocks.
+    assert_eq!(
+        detect("| a | b |\n\n|---|---|\n| 1 | 2 |"),
+        ContentType::PlainText
+    );
+    assert_eq!(
+        detect("| a | b |\n|---|---|\n| 1 | 2 |\n\n| c | d |\n|---|---|\n| 3 | 4 |"),
+        ContentType::PlainText
+    );
+    assert_eq!(
+        detect("| a | b |\n|---|---|\n| 1 | 2 |\n\npipe | in | prose"),
+        ContentType::PlainText
+    );
+    // GFM tab stop rule: space + tab evaluates to column 4, starting an indented code block.
+    assert_eq!(
+        detect(" \t| a | b |\n \t|---|---|\n \t| 1 | \"2\" |"),
+        ContentType::PlainText
+    );
+    // Block boundaries (GFM §4.6 & §4.12): blockquotes, headings, HTML blocks (types 1–6),
+    // fences, or lists after a table break Tabular; inline Type-7 HTML stays part of the row.
+    assert_eq!(
+        detect("| a | b |\n|---|---|\n| 1 | 2 |\n> follow-up | quoted"),
+        ContentType::PlainText
+    );
+    assert_eq!(
+        detect("| a | b |\n|---|---|\n| 1 | 2 |\n# result | notes"),
+        ContentType::PlainText
+    );
+    assert_eq!(
+        detect("| a | b |\n|---|---|\n| 1 | 2 |\n<div>follow-up | notes</div>"),
+        ContentType::PlainText
+    );
+    assert_eq!(
+        detect("| a | b |\n|---|---|\n| 1 | 2 |\n<!-- follow-up | notes -->"),
+        ContentType::PlainText
+    );
+    assert_eq!(
+        detect("| a | b |\n|---|---|\n| 1 | 2 |\n<span>inline | ok</span>"),
+        ContentType::Tabular
+    );
+    // Standalone TSV with pipe-bearing records (including a `---|---` row) stays Tabular.
+    let mut tsv_with_pipe_record = String::from("col1\tcol2\n---\t|---\n");
+    for i in 0..8 {
+        tsv_with_pipe_record.push_str(&format!("k{i}\tv{i}\n"));
+    }
+    assert_eq!(detect(&tsv_with_pipe_record), ContentType::Tabular);
+    assert_eq!(
+        detect("name\tnotes\r\nalice\t|short\r\n---\t|---\r\nbob\tshort\r\n"),
+        ContentType::Tabular
+    );
+
+    // 64 KiB byte budget: separator after a >64 KiB quoted CSV line must not alter classification.
+    let csv_byte_prefix = format!("name,notes\na,short\nb,short\nc,\"{}\n", "x".repeat(65_536));
+    let csv_with_sep_past_64k = format!("{csv_byte_prefix}|---|---|\nend\"\n");
+    let csv_with_word_past_64k = format!("{csv_byte_prefix}divider\nend\"\n");
+    assert_eq!(
+        detect(&csv_with_sep_past_64k),
+        detect(&csv_with_word_past_64k)
+    );
+    assert_eq!(detect(&csv_with_sep_past_64k), ContentType::Tabular);
+}
+
+#[test]
+fn detects_markdown_table_with_inline_backticks_in_first_cell() {
+    let table = "| a | b |\n|---|---|\n| 1 | 2 |\n";
+    assert_eq!(
+        detect(&format!("{table}```label``` | details\n")),
+        ContentType::Tabular
+    );
+}
+
+#[test]
+fn preserves_pipe_free_gfm_data_row_as_standalone_table() {
+    // GFM §4.12: a row without pipes renders as a data row with trailing empty
+    // cells. Without a blank line it stays part of the table.
+    let table = "| a | b |\n|---|---|\n| 1 | 2 |\n";
+    let array_row = format!("[{}1]\n", "                1,".repeat(20));
+    assert_eq!(detect(&format!("{table}{array_row}")), ContentType::Tabular);
+}
+
+#[test]
+fn blank_line_separated_array_after_table_is_not_standalone() {
+    // A blank line ends the table; the array becomes a separate paragraph that
+    // may be compressed, so the document is not a standalone table.
+    let table = "| a | b |\n|---|---|\n| 1 | 2 |\n";
+    let array_row = format!("[{}1]\n", "                1,".repeat(20));
+    assert_eq!(
+        detect(&format!("{table}\n{array_row}")),
+        ContentType::PlainText
+    );
+}
+
+#[test]
+fn zero_pipe_and_setext_heading_documents_are_not_standalone_tables() {
+    let padded = format!("[{}1]\n", "                1,".repeat(20));
+    for (name, doc) in [
+        ("setext_h2_padded", format!("Summary\n-------\n{padded}")),
+        (
+            "piped_header_setext_h2_padded",
+            format!("| a |\n---\n{padded}"),
+        ),
+        ("alpha_beta", "alpha\n---\nbeta\ngamma".to_owned()),
+        ("triple_dashes", "---\n---\n---".to_owned()),
+        ("summary_h2_alone", "Summary\n-------\n".to_owned()),
+        ("piped_header_alone", "| a |\n---\n".to_owned()),
+    ] {
+        assert_eq!(
+            detect(&doc),
+            ContentType::PlainText,
+            "failed zero-pipe/setext case {name}: {doc:?}"
+        );
+    }
+}
+
+#[test]
+fn thematic_breaks_and_block_interrupts_after_valid_table_break_tabular() {
+    let table = "| a | b |\n|---|---|\n| 1 | 2 |\n";
+    let padded = format!("[{}1]\n", "                1,".repeat(20));
+    for sep in ["---", "***", "___", "_ _ _"] {
+        assert_eq!(
+            detect(&format!("{table}{sep}\n{padded}")),
+            ContentType::PlainText,
+            "thematic break {sep} followed by array must route as plain text"
+        );
+        assert_eq!(
+            detect(&format!("{table}{sep}\n")),
+            ContentType::PlainText,
+            "thematic break {sep} after table must route as plain text"
+        );
+    }
+    // Lone pipe after table or alone
+    assert_eq!(
+        detect(&format!("{table}|\n{padded}")),
+        ContentType::PlainText
+    );
+    assert_eq!(detect(&format!("{table}|\n")), ContentType::PlainText);
+    assert_eq!(detect("|\n"), ContentType::PlainText);
+
+    // CommonMark ordered list item interrupts table
+    assert_eq!(
+        detect(&format!("{table}10. item\n")),
+        ContentType::PlainText
+    );
+}
+
+#[test]
+fn hyphen_controls_in_gfm_tables() {
+    let table = "| a | b |\n|---|---|\n| 1 | 2 |\n";
+    // Two-hyphen row is not a thematic break (CommonMark §4.9 requires 3+ markers)
+    // and stays a valid pipe-free data row inside the table.
+    assert_eq!(detect(&format!("{table}--\n")), ContentType::Tabular);
+    // Delimiter rows with pipes stay valid GFM tables.
+    assert_eq!(
+        detect("col1 | col2\n---|---\n1 | 2\n"),
+        ContentType::Tabular
+    );
+    assert_eq!(
+        detect("| col1 | col2 |\n|---|---|\n| 1 | 2 |\n"),
+        ContentType::Tabular
+    );
+}
+
+#[test]
+fn escaped_pipe_body_rows_and_single_col_tables_stay_tabular() {
+    let table = "| a | b |\n|---|---|\n| 1 | 2 |\n";
+    let padded = format!("[{}1]\n", "                1,".repeat(20));
+
+    // GFM example 200: body row containing only escaped pipes (`left \| right`).
+    assert_eq!(
+        detect(&format!("{table}left \\| right\n{padded}")),
+        ContentType::Tabular
+    );
+    assert_eq!(
+        detect(&format!("{table}| left \\| right |\n{padded}")),
+        ContentType::Tabular
+    );
+
+    // One-column tables (including pipe-free headers paired with a
+    // colon-containing alignment delimiter).
+    for one_col in [
+        format!("| a |\n:---:\n{padded}"),
+        format!("| a |\n:---\n{padded}"),
+        format!("| a |\n---:\n{padded}"),
+        format!("| a |\n|:---:|\n{padded}"),
+        format!("a\n|:---:|\n{padded}"),
+        format!("a\n|---|\n{padded}"),
+        format!("Summary\n:---:\n{padded}"),
+        format!("Summary\n:---\n{padded}"),
+        format!("Summary\n---:\n{padded}"),
+        format!("Summary\n:-:\n{padded}"),
+        format!("Summary\n:--\n{padded}"),
+        format!("Summary\n:-\n{padded}"),
+        format!("Total revenue\n:---:\n{padded}"),
+        format!("left \\| right\n:---:\n{padded}"),
+    ] {
+        assert_eq!(detect(&one_col), ContentType::Tabular, "{one_col:?}");
+    }
+
+    // Setext headings (no alignment colon) and mismatched column counts remain PlainText.
+    for non_table in [
+        format!("Summary\n---\n{padded}"),
+        format!("Summary\n-------\n{padded}"),
+        format!("Summary\n--\n{padded}"),
+        format!("Summary\n-\n{padded}"),
+        format!("| a |\n---\n{padded}"),
+        format!("| a |\n--\n{padded}"),
+        format!("| a | b |\n:---:\n{padded}"),
+    ] {
+        assert_eq!(detect(&non_table), ContentType::PlainText, "{non_table:?}");
+    }
+}
+
+#[test]
+fn fenced_code_with_pipes_interrupts_markdown_table() {
+    let table = "| a | b |\n|---|---|\n| 1 | 2 |\n";
+    for opener in ["```text | details", "~~~text | details"] {
+        // An unclosed fence extends to EOF, even when every line has pipes.
+        assert_eq!(
+            detect(&format!("{table}{opener}\n| code | body |\n")),
+            ContentType::PlainText
+        );
+    }
+}
+
+#[test]
+fn tab_padded_one_column_gfm_table_before_fence_exits_delimited_fallback() {
+    let fence = "\n```json\n{\"items\": [1, 2, 3]}\n```\n";
+    for (header, delim, row) in [
+        ("| a |\t\n", ":---:\t\n", "| x |\t\n"),
+        ("| a |\t\n", ":---\t\n", "| x |\t\n"),
+        ("| a |\t\n", "---:\t\n", "| x |\t\n"),
+        ("| a |\t\n", ":-\t\n", "| x |\t\n"),
+        ("a\t\n", "|:---:|\t\n", "| x |\t\n"),
+        ("a\t\n", "|---|\t\n", "| x |\t\n"),
+        ("Summary\t\n", ":---:\t\n", "x\t\n"),
+    ] {
+        // 10 leading tab-terminated records pass TabularCompressor::detect,
+        // but the trailing fence breaks rectangular TSV and the one-column
+        // GFM table evidence must route the document to PlainText.
+        let mut table = String::from(header);
+        table.push_str(delim);
+        for _ in 0..8 {
+            table.push_str(row);
+        }
+        assert_eq!(
+            detect(&format!("{table}{fence}")),
+            ContentType::PlainText,
+            "mixed one-column GFM + fence should route to PlainText: {header:?} / {delim:?}"
+        );
+        // Without the trailing fence, the standalone table stays Tabular.
+        assert_eq!(
+            detect(&table),
+            ContentType::Tabular,
+            "standalone tab-padded one-column table must stay Tabular: {header:?} / {delim:?}"
+        );
+    }
+
+    // Valid rectangular TSV containing one-column-like markers stays Tabular.
+    let mut rect_tsv = String::from("col\tmeta\n:---:\taligned\n");
+    for i in 0..8 {
+        rect_tsv.push_str(&format!("row{i}\tval{i}\n"));
+    }
+    assert_eq!(detect(&rect_tsv), ContentType::Tabular);
+
+    // Quoted multiline CSV containing a one-column GFM table stays Tabular.
+    let quoted_csv = "id,note\r\n1,\"| a |\r\n:---:\r\n| x |\"\r\n2,short\r\n3,short\r\n";
+    assert_eq!(detect(quoted_csv), ContentType::Tabular);
 }
 
 #[test]
@@ -895,6 +1287,79 @@ fn detects_pw_snapshots_after_action_preambles() {
 }
 
 #[test]
+fn wrapped_playwright_quoted_in_html_stays_html() {
+    let html = format!("<!DOCTYPE html>\n<html><body><pre>\n{PW_SNAPSHOT}\n</pre></body></html>");
+    assert_eq!(detect(&html), ContentType::Html);
+}
+
+#[test]
+fn wrapped_playwright_quoted_in_cargo_test_stays_build_log() {
+    let cargo_test = format!(
+        "running 1 test\ntest tests::snapshot ... FAILED\n\nfailures:\n\n\
+         ---- tests::snapshot stdout ----\n{PW_SNAPSHOT}\n\nfailures:\n    tests::snapshot\n\n\
+         test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n"
+    );
+    assert_eq!(detect(&cargo_test), ContentType::BuildLog);
+}
+
+#[test]
+fn wrapped_playwright_markers_in_markdown_stay_plain_text() {
+    let markdown = "### Notes\n```yaml\nsection: 2\n```\nSee [ref=section-2].\n### Snapshot\n";
+    assert_eq!(detect(markdown), ContentType::PlainText);
+    let indented_head = format!("  {PW_SNAPSHOT}");
+    assert_eq!(detect(&indented_head), ContentType::PlainText);
+}
+
+#[test]
+fn wrapped_playwright_requires_a_closed_snapshot_fence_with_an_element_ref() {
+    for input in [
+        "### Snapshot\nA description of the example.\n```yaml\n- button [ref=e1]\n```",
+        "### Snapshot\n\n### Example\n```yaml\n- button [ref=e1]\n```",
+        "### Snapshot\nSee the example:\n```yaml\n- button [ref=e1]\n```\n### Snapshot\n```yaml\n- button [ref=e2]\n```",
+        "### Page\n  ### Snapshot\n```yaml\n- button [ref=e1]\n```",
+        "### Snapshot\n```yaml\n- button [ref=section-2]\n```\n- button [ref=e1]",
+        "### Snapshot\n ```yaml\n- button [ref=e1]\n```",
+        "### Snapshot\n```yaml \n- button [ref=e1]\n```",
+        "### Snapshot\n```yaml\n- button [ref=e1]",
+        "### Snapshot\n```yaml\n- button [ref=e1]\n  ```",
+        "### Snapshot\r\n```yaml\r\n- button [ref=e1]\r\n```\r\n",
+        "### Snapshot\n```yaml\n- button [ref=e1]\n- button [ref=e2]\r\n```",
+    ] {
+        assert_eq!(detect(input), ContentType::PlainText, "{input:?}");
+    }
+}
+
+#[test]
+fn wrapped_playwright_allows_blank_lines_frame_refs_and_repeated_sections() {
+    let snapshot = "### Snapshot\n\n```yaml\n- button [ref=f2e3]\n```";
+    for input in [
+        snapshot.to_owned(),
+        format!("\n \t\n### Snapshot\n\n{snapshot}"),
+        format!("### Snapshot\nSnapshot description.\n{snapshot}"),
+        format!("### Page\r\n- Page Title: Example\r\n{snapshot}\r\n"),
+    ] {
+        assert_eq!(detect(&input), ContentType::BrowserSnapshot, "{input:?}");
+    }
+}
+
+#[test]
+fn wrapped_playwright_larger_than_scan_window_stays_browser_snapshot() {
+    let mut large = String::from(
+        "### Page\n- Page URL: https://example.com/\n### Snapshot\n```yaml\n- generic [ref=e1]:\n",
+    );
+    let mut i = 2;
+    while large.len() <= MAX_SCAN_BYTES + 4096 {
+        large.push_str(&format!(
+            "  - link \"Item {i} with a longer accessible name to exceed scan window\" [ref=e{i}]\n"
+        ));
+        i += 1;
+    }
+    large.push_str("```\n");
+    assert!(large.len() > MAX_SCAN_BYTES);
+    assert_eq!(detect(&large), ContentType::BrowserSnapshot);
+}
+
+#[test]
 fn snapshot_quoting_diff_text_stays_a_snapshot() {
     let input = PW_SNAPSHOT.replace(
         "- button \"Go\" [ref=e3]",
@@ -933,4 +1398,216 @@ fn ci_logs_and_prose_mentioning_refs_do_not_become_snapshots() {
     let prose =
         "See [ref=e1] and uid=1_2 in the documentation for details.\nThey are not snapshots.\n";
     assert_eq!(detect(prose), ContentType::PlainText);
+}
+
+#[test]
+fn detects_playwright_browser_find_results_and_guards_false_positives() {
+    let find_result = "### Result\n- link \"Story 1\" [ref=e10] [cursor=pointer]:\n  - /url: https://example.com/1\n----\n- link \"Story 2\" [ref=e11] [cursor=pointer]:\n  - /url: https://example.com/2\n----\n- link \"Story 3\" [ref=e12] [cursor=pointer]:\n  - /url: https://example.com/3";
+    assert_eq!(detect(find_result), ContentType::BrowserSnapshot);
+    let two_match_find =
+        "### Result\n- link \"Only one\" [ref=e1]\n----\n- link \"Only two\" [ref=e2]";
+    assert_eq!(detect(two_match_find), ContentType::BrowserSnapshot);
+    let with_preamble_and_bom = format!(
+        "\u{feff}### Page\n- Page URL: https://example.com/\n{find_result}\n### Events\n- ready"
+    );
+    assert_eq!(detect(&with_preamble_and_bom), ContentType::BrowserSnapshot);
+
+    let upstream_find = "### Result\nFound 2 matches for \"example\":\n\n- link \"Story 1\" [ref=e10]\n----\n- link \"Story 2\" [ref=e11]";
+    assert_eq!(detect(upstream_find), ContentType::BrowserSnapshot);
+
+    let gap_find = "### Result\nFound 2 matches for \"example\":\n\n- toolbar:\n  ...\n  - link \"Story 1\" [ref=e10]\n----\n- toolbar:\n  ...\n  - link \"Story 2\" [ref=e11]";
+    assert_eq!(detect(gap_find), ContentType::BrowserSnapshot);
+
+    let ref_in_name_find = "### Result\nFound 2 matches for \"ref\":\n\n- link \"Sample [ref=e999]\" [ref=e10]\n----\n- link \"Other [ref=e999]\" [ref=e11]";
+    assert_eq!(detect(ref_in_name_find), ContentType::BrowserSnapshot);
+
+    let only_literal_ref_in_name =
+        "### Result\n- link \"Doc [ref=e1]\"\n----\n- link \"Doc [ref=e2]\"";
+    assert_eq!(detect(only_literal_ref_in_name), ContentType::PlainText);
+
+    let folded_heading_in_name = "### Result\n- link \"Title\n  ### Not a real section\n  rest of text\" [ref=e10]\n----\n- link \"Story 2\" [ref=e11]";
+    assert_eq!(detect(folded_heading_in_name), ContentType::BrowserSnapshot);
+
+    let duplicate_ref_only = "### Result\n- link \"Same\" [ref=e1]\n----\n- link \"Same\" [ref=e1]";
+    assert_eq!(detect(duplicate_ref_only), ContentType::PlainText);
+
+    let crlf_find =
+        "### Result\r\n- link \"Story 1\" [ref=e10]\r\n----\r\n- link \"Story 2\" [ref=e11]";
+    assert_eq!(detect(crlf_find), ContentType::PlainText);
+
+    let prose_result = "### Result\nMatching [ref=e1] [ref=e2] [ref=e3] failed.\n----\nSee docs.";
+    assert_eq!(detect(prose_result), ContentType::PlainText);
+
+    let json_result = "### Result\n[\"alpha\", \"beta\"]";
+    assert_eq!(detect(json_result), ContentType::PlainText);
+
+    let diff_result = "$ git diff result.md\ndiff --git a/result.md b/result.md\n--- a/result.md\n+++ b/result.md\n@@ -1,5 +1,5 @@\n ### Result\n - link \"A\" [ref=e1]\n ----\n+- link \"B\" [ref=e2]\n - link \"C\" [ref=e3]\n";
+    assert_eq!(detect(diff_result), ContentType::Diff);
+
+    let html_quoting_find =
+        format!("<!DOCTYPE html><html><body><pre>\n{find_result}\n</pre></body></html>");
+    assert_eq!(detect(&html_quoting_find), ContentType::Html);
+
+    let log_quoting_find = format!(
+        "$ cargo test\nrunning 2 tests\ntest case_a ... FAILED\n\nfailures:\n---- case_a stdout ----\n{find_result}\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored\n"
+    );
+    assert_eq!(detect(&log_quoting_find), ContentType::BuildLog);
+}
+
+#[test]
+fn detects_english_git_status_and_preserves_precedence_and_false_positive_guards() {
+    let standard = "On branch main\nYour branch is up to date with 'origin/main'.\n\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n\tmodified:   src/lib.rs\n";
+    assert_eq!(detect(standard), ContentType::VcsStatus);
+
+    let trimmed = standard.trim_end();
+    assert_eq!(detect(trimmed), ContentType::VcsStatus);
+
+    let colored = "\x1b[31mHEAD detached at \x1b[mb1cc644\nnothing to commit, working tree clean";
+    assert_eq!(detect(colored), ContentType::VcsStatus);
+
+    let detached_from =
+        "HEAD detached from b1cc644\nChanges to be committed:\n\tmodified:   a.rs\n";
+    assert_eq!(detect(detached_from), ContentType::VcsStatus);
+
+    let no_branch = "Not currently on any branch.\nnothing to commit, working tree clean\n";
+    assert_eq!(detect(no_branch), ContentType::VcsStatus);
+
+    let interactive_rebase = "\x1b[31minteractive rebase in progress; onto \x1b[m97a2b9c\nLast command done (1 command done):\n   pick b1cc644 # feat\n";
+    assert_eq!(detect(interactive_rebase), ContentType::VcsStatus);
+
+    let apply_rebase =
+        "rebase in progress; onto 53f1ed0\nYou are currently rebasing branch 'rb2' on '53f1ed0'.\n";
+    assert_eq!(detect(apply_rebase), ContentType::VcsStatus);
+
+    // Diff precedence: `git status -v` and diffs quoting `On branch main` stay Diff.
+    let status_verbose = "On branch main\nChanges to be committed:\n\tmodified:   a.rs\n\ndiff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+    assert_eq!(detect(status_verbose), ContentType::Diff);
+
+    // BrowserSnapshot precedence: snapshots showing terminal output stay BrowserSnapshot.
+    let snapshot_with_status = "### Page\n- Page URL: https://example.com/\n### Snapshot\n```yaml\n- code [ref=e1]: \"On branch main\"\n- code [ref=e2]: \"Changes to be committed:\"\n- code [ref=e3]: \"modified: a.rs\"\n```";
+    assert_eq!(detect(snapshot_with_status), ContentType::BrowserSnapshot);
+
+    // Reject single-line prose, `--short`/`--porcelain`, and non-English locales.
+    assert_eq!(
+        detect("On branch main, we decided to deploy after lunch.\nChanges to be committed:\n"),
+        ContentType::PlainText
+    );
+    assert_eq!(detect("On branch main\n"), ContentType::PlainText);
+    assert_eq!(
+        detect("## main...origin/main\n M src/lib.rs\n?? untracked.txt\n"),
+        ContentType::PlainText
+    );
+    assert_eq!(
+        detect("位于分支 main\n您的分支与上游分支 'origin/main' 一致。\n"),
+        ContentType::PlainText
+    );
+
+    // Compound `git status && cargo check` (even with >200 status lines) must
+    // not be preempted as VcsStatus so BuildLog still claims it.
+    let mut compound_build = String::from(
+        "On branch main\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n",
+    );
+    for i in 0..220 {
+        compound_build.push_str(&format!("\tmodified:   src/mod_{i:03}.rs\n"));
+    }
+    compound_build.push_str(
+        "\n   Compiling demo v0.1.0 (/work/demo)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s\n",
+    );
+    assert_eq!(detect(&compound_build), ContentType::BuildLog);
+
+    // Pure `git status` exceeding the 64 KiB scan prefix still detects as VcsStatus.
+    let mut huge_status = String::from(
+        "On branch main\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n",
+    );
+    for i in 0..1600 {
+        huge_status.push_str(&format!(
+            "\tmodified:   packages/service_alpha/src/components/module_{i:04}.rs\n"
+        ));
+    }
+    assert!(huge_status.len() > MAX_SCAN_BYTES);
+    assert_eq!(detect(&huge_status), ContentType::VcsStatus);
+
+    // >64 KiB status prefix followed by build output must fall through to BuildLog.
+    let huge_compound = format!(
+        "{huge_status}\n   Compiling demo v0.1.0 (/work/demo)\nerror[E0308]: mismatched types\n  --> src/main.rs:12:5\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s\n"
+    );
+    assert_eq!(detect(&huge_compound), ContentType::BuildLog);
+
+    // >64 KiB staged status followed by tab-indented build lines must not be
+    // accepted as raw status entries; BuildLog retains ownership.
+    let mut huge_tab_compound = String::from(
+        "On branch main\nChanges to be committed:\n  (use \"git restore --staged <file>...\" to unstage)\n",
+    );
+    for i in 0..1700 {
+        huge_tab_compound.push_str(&format!(
+            "\tmodified:   packages/service_alpha/src/components/module_{i:04}.rs\n"
+        ));
+    }
+    for i in 0..200 {
+        huge_tab_compound.push_str(&format!(
+            "\tCompiling dep_{i:04} v0.1.0 (/work/dep_{i:04})\n"
+        ));
+    }
+    assert_eq!(detect(&huge_tab_compound), ContentType::BuildLog);
+
+    // >64 KiB status + non-status middle + >64 KiB status tail must never be
+    // claimed as VcsStatus.
+    let huge_middle_compound = format!(
+        "{huge_status}\n   Compiling demo v0.1.0 (/work/demo)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s\n\n{huge_status}"
+    );
+    assert_eq!(detect(&huge_middle_compound), ContentType::PlainText);
+
+    // >1 MiB pure git status stays bounded and falls through to PlainText.
+    let mut over_1mib = String::from(
+        "On branch main\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n",
+    );
+    for i in 0..17_000 {
+        over_1mib.push_str(&format!(
+            "\tmodified:   packages/service_alpha/src/components/module_{i:05}.rs\n"
+        ));
+    }
+    assert!(over_1mib.len() > 1024 * 1024);
+    assert_eq!(detect(&over_1mib), ContentType::PlainText);
+}
+
+#[test]
+fn detects_vcs_log_and_defers_diffs_and_compound_outputs() {
+    let log = concat!(
+        "commit 640d226c932ccd7921788bfa59a698e9b1687a22 (HEAD -> main)\n",
+        "Author: Alice <alice@example.com>\n",
+        "Date:   Tue Dec 8 14:51:40 2026 +0800\n",
+        "\n",
+        "    fix(tokenless): compact git log cleanly\n",
+        "\n",
+        " src/lib.rs | 12 ++++++------\n",
+        " 1 file changed, 6 insertions(+), 6 deletions(-)\n"
+    );
+    assert_eq!(detect(log), ContentType::VcsLog);
+    assert_eq!(detect(&format!("\u{feff}{log}")), ContentType::VcsLog);
+
+    // `git log -p` / `git show` with a patch must remain Diff.
+    let log_with_patch = format!(
+        "{log}\ndiff --git a/src/lib.rs b/src/lib.rs\nindex 111..222 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"
+    );
+    assert_eq!(detect(&log_with_patch), ContentType::Diff);
+
+    // Compound `git log && cargo build` falls through to BuildLog.
+    let compound = format!(
+        "{log}\n   Compiling demo v0.1.0 (/work/demo)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s\n"
+    );
+    assert_eq!(detect(&compound), ContentType::BuildLog);
+
+    // `--graph` and `--name-only` stay PlainText.
+    assert_eq!(
+        detect(
+            "* commit 640d226c932ccd7921788bfa59a698e9b1687a22\n| Author: Alice <a@b.c>\n| Date:   Tue Dec 8 14:51:40 2026 +0800\n|\n|     subject\n"
+        ),
+        ContentType::PlainText
+    );
+    assert_eq!(
+        detect(
+            "commit 640d226c932ccd7921788bfa59a698e9b1687a22\nAuthor: Alice <a@b.c>\nDate:   Tue Dec 8 14:51:40 2026 +0800\n\n    subject\n\nsrc/lib.rs\n"
+        ),
+        ContentType::PlainText
+    );
 }

@@ -78,12 +78,31 @@ def phase_convert(session_file: str, task_yaml: str, output: str,
         cmd.extend(["--mock-port-offset", str(mock_port_offset)])
     if audit_data_path:
         cmd.extend(["--audit-data", audit_data_path])
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    return r.returncode == 0 and os.path.exists(output)
+    r = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
+    if r.returncode != 0:
+        stderr = r.stderr.strip() if isinstance(r.stderr, str) else ""
+        stdout = r.stdout.strip() if isinstance(r.stdout, str) else ""
+        detail = (stderr or stdout)[:300]
+        if detail:
+            log(f"  [ERROR] trace converter failed (rc={r.returncode}): {detail}")
+        else:
+            log(f"  [ERROR] trace converter failed (rc={r.returncode})")
+        return False
+    return os.path.exists(output)
 
 
-def _read_grading_scores(trace_file: str) -> tuple[dict, bool]:
-    """Read scores from a trace file's grading_result event.
+def _trace_identity(trace_file: str) -> tuple[int, int] | None:
+    try:
+        info = os.stat(trace_file)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _read_grading_scores(trace_file: str | None, *, use_grade: bool = True) -> tuple[dict, bool]:
+    """Read terminal token counts and the current grading result.
 
     The trace JSONL is written by ``ce_runner.session_trace_converter`` as
     UTF-8, so it is decoded explicitly; the process default would otherwise
@@ -94,26 +113,50 @@ def _read_grading_scores(trace_file: str) -> tuple[dict, bool]:
         "completion": 0.0, "robustness": 0.0, "communication": 0.0,
         "safety": 0.0, "task_score": 0.0, "passed": False,
     }
+    if trace_file is None:
+        return scores, False
+
     grading_result_seen = False
     try:
         with open(trace_file, encoding="utf-8") as f:
             for line in f:
-                event = json.loads(line)
-                if event.get("type") == "grading_result":
-                    s = event.get("scores", {})
-                    scores["completion"] = s.get("completion", 0.0)
-                    scores["robustness"] = s.get("robustness", 0.0)
-                    scores["communication"] = s.get("communication", 0.0)
-                    scores["safety"] = s.get("safety", 0.0)
-                    scores["task_score"] = event.get("task_score", 0.0)
-                    scores["passed"] = event.get("passed", False)
+                if not line.strip():
+                    continue
+                try:
+                    event = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if event.get("type") == "trace_end":
+                    for field in ("input_tokens", "output_tokens"):
+                        count = event.get(field)
+                        if type(count) is int and count >= 0:
+                            scores[field] = count
+                elif use_grade and event.get("type") == "grading_result":
+                    raw_s = event.get("scores")
+                    s = raw_s if isinstance(raw_s, dict) else {}
+                    for key in ("completion", "robustness", "communication", "safety"):
+                        v = s.get(key, 0.0)
+                        scores[key] = (
+                            float(v)
+                            if isinstance(v, (int, float)) and not isinstance(v, bool)
+                            else 0.0
+                        )
+                    ts = event.get("task_score", 0.0)
+                    scores["task_score"] = (
+                        float(ts)
+                        if isinstance(ts, (int, float)) and not isinstance(ts, bool)
+                        else 0.0
+                    )
+                    scores["passed"] = bool(event.get("passed", False))
                     grading_result_seen = True
     except Exception:
         pass
     return scores, grading_result_seen
 
 
-def phase_grade(trace_file: str, task_yaml: str, judge_config: dict,
+def phase_grade(trace_file: str, task_yaml: str, judge_config: dict | None,
                 env_snapshot_path: str = None) -> dict:
     """Grade the converted trace. Returns scores from the trace's grading_result event.
 
@@ -124,13 +167,17 @@ def phase_grade(trace_file: str, task_yaml: str, judge_config: dict,
     file is removed when the subprocess succeeds with empty stderr to avoid
     cluttering the trace directory.
     """
+    cfg = judge_config if isinstance(judge_config, dict) else {}
+    judge_model = str(cfg.get("model") or cfg.get("model_id") or "")
+    judge_base_url = str(cfg.get("base_url") or "")
+    judge_api_key = str(cfg.get("api_key") or "")
     cmd = [
         _PYTHON, "-m", "ce_runner.grader_runner",
         "--trace", trace_file,
         "--task-yaml", task_yaml,
-        "--judge-model", judge_config["model"],
-        "--judge-base-url", judge_config["base_url"],
-        "--judge-api-key", judge_config["api_key"],
+        "--judge-model", judge_model,
+        "--judge-base-url", judge_base_url,
+        "--judge-api-key", judge_api_key,
     ]
     if env_snapshot_path:
         cmd.extend(["--env-snapshot", env_snapshot_path])
@@ -139,6 +186,7 @@ def phase_grade(trace_file: str, task_yaml: str, judge_config: dict,
         os.path.dirname(trace_file),
         f"grader_{Path(trace_file).stem}.err.log",
     )
+    trace_before = _trace_identity(trace_file)
     with open(err_log, "wb") as ef:
         rc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=ef).returncode
 
@@ -170,10 +218,12 @@ def phase_grade(trace_file: str, task_yaml: str, judge_config: dict,
     except OSError:
         pass
 
-    # Read scores from trace file's grading_result event (authoritative source)
-    scores, grading_result_seen = _read_grading_scores(trace_file)
-    # Distinguish a crash that never graded from a genuine zero score; a
-    # teardown failure after the result was written must not override it.
+    # The grader publishes by replacing the file. A failed regrade may leave
+    # an older result in place, even if the original file's timestamp changed.
+    previous_result = rc != 0 and _trace_identity(trace_file) == trace_before
+    scores, grading_result_seen = _read_grading_scores(
+        trace_file, use_grade=not previous_result
+    )
     if rc != 0 and not grading_result_seen:
         scores["error"] = f"grader_rc_{rc}"
     return scores

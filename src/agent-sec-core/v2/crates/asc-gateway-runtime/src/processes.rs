@@ -33,6 +33,10 @@ pub struct ProcessIdentity {
 
 impl ProcessIdentity {
     pub(crate) fn verify(&self) -> Result<(), GatewayError> {
+        self.verified_parent().map(drop)
+    }
+
+    fn verified_parent(&self) -> Result<u32, GatewayError> {
         self.check_live()?;
         let current = read_identity(self.pid)?;
         if current.start_time != self.start_time
@@ -48,7 +52,8 @@ impl ProcessIdentity {
             ));
         }
         // Numeric procfs reads can race exit/reuse, even when start times match.
-        self.check_live()
+        self.check_live()?;
+        Ok(current.parent_pid)
     }
 
     fn check_live(&self) -> Result<(), GatewayError> {
@@ -75,6 +80,34 @@ impl ProcessIdentity {
         }
         Ok(())
     }
+}
+
+/// Checks ancestry independently of the non-atomic per-thread children lists.
+pub(crate) fn has_ancestor(
+    member: &ProcessIdentity,
+    root: &ProcessIdentity,
+) -> Result<bool, GatewayError> {
+    let mut parent = member.verified_parent()?;
+    let mut chain = Vec::new();
+    while parent != 0 && parent != root.pid {
+        if chain.len() == MAX_PROCESS_TREE {
+            return Err(capacity());
+        }
+        let pinned = capture(parent)?;
+        parent = pinned.parent_pid;
+        chain.push(pinned);
+    }
+
+    let expected = chain.iter().map(|pin| pin.pid).chain([parent]);
+    for (child, parent) in std::iter::once(member).chain(&chain).zip(expected) {
+        if child.verified_parent()? != parent {
+            return Err(GatewayError::unavailable(
+                "process ancestry changed during verification",
+            ));
+        }
+    }
+    root.verify()?;
+    Ok(parent == root.pid)
 }
 
 /// Snapshots `root` and its live descendants; only the root must survive the snapshot.
@@ -379,6 +412,13 @@ mod tests {
         let pid = root.id();
         root.wait().unwrap();
         assert!(super::snapshot(pid).unwrap_err().is_process_exited());
+    }
+    #[test]
+    fn verifies_ancestry_from_pinned_parent_links() {
+        let current = super::capture(std::process::id()).unwrap();
+        let parent = super::capture(current.parent_pid).unwrap();
+        assert!(super::has_ancestor(&current, &parent).unwrap());
+        assert!(!super::has_ancestor(&parent, &current).unwrap());
     }
     #[test]
     fn scope_snapshot_survives_members_exiting_mid_enumeration() {

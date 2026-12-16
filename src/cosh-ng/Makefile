@@ -23,5 +23,10 @@ test-packaging:
 	@bash "$(DELIVERY_COMPONENT_ROOT)/tests/test-system-install.sh"
 	@python3 "$(DELIVERY_COMPONENT_ROOT)/tests/test_rpm_split.py"
 
+RPM_OUT ?= $(DELIVERY_COMPONENT_ROOT)/target/portable-rpm
+.PHONY: rpm-portable
+rpm-portable:
+	@bash "$(DELIVERY_COMPONENT_ROOT)/packaging/rpm/build-portable.sh" $(call delivery_quote,$(RPM_OUT))
+
 help:
-	@printf '%s\n' 'Targets: build install layout test-packaging' 'install copies prebuilt files; UID selects defaults; override PREFIX AWPRJ DESTDIR'
+	@printf '%s\n' 'Targets: build install layout test-packaging rpm-portable' 'install copies prebuilt files; UID selects defaults; override PREFIX AWPRJ DESTDIR' 'rpm-portable builds on native x86_64 or aarch64 Linux with glibc 2.17, GCC, RPM build tools, GNU tar, and Rust/Cargo; override RPM_OUT'

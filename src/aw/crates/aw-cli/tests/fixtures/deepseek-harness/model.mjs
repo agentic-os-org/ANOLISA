@@ -24,6 +24,13 @@ const pretty = JSON.stringify(
 function* calls(specs) {
   for (const [index, spec] of specs.entries()) {
     yield { type: "block-start", index, blockType: "tool-call" };
+    if (mode.startsWith("input-approval-")) {
+      const args = JSON.stringify(spec.args);
+      for (const part of [args.slice(0, 10), args.slice(10)]) {
+        yield { type: "tool-call-delta", index, id: `call-${index}`,
+          name: spec.name ?? "execute_shell_command", argumentsDelta: part };
+      }
+    }
     yield {
       type: "block-end",
       index,
@@ -45,7 +52,22 @@ class Model extends LlmAdapter {
     log("model.jsonl", options.messages);
     this.requests++;
     if (this.requests === 1) {
-      if (mode.startsWith("pii-bash-") || mode === "pii-backend-error")
+      if (["shell_allowed", "shell_denied", "shell_required_failure",
+        "shell_changed_after_check", "compression_adopted",
+        "compression_recoverable_failure"].includes(mode)) {
+        writeFileSync(join(root, "sample.json"), pretty);
+        const command = mode === "shell_changed_after_check"
+          ? "printf original > original.marker && cat sample.json"
+          : ["shell_denied", "shell_required_failure"].includes(mode)
+            ? "printf denied > denied.marker && cat sample.json"
+            : "printf x >> shell-executed && cat sample.json";
+        yield* calls([{ name: "bash", args: { description: "Short policy fixture", command } }]);
+      } else if (mode === "compress") {
+        writeFileSync(join(root, "sample.json"), pretty);
+        yield* calls([{ name: "bash", args: {
+          description: "Read fixture JSON", command: "printf x >> bash-executed && cat sample.json",
+        } }]);
+      } else if (mode.startsWith("pii-bash-") || mode === "pii-backend-error")
         yield* calls([{ name: "bash", args: { description: "read a fixture", command: "touch bash-executed && cat sample.txt" } }]);
       else if (mode === "parallel")
         yield* calls([
@@ -96,6 +118,35 @@ export const name = "aw-native-fixture";
 export const inject = ["llm", "tools", "awDeepseek"];
 export function apply(ctx) {
   ctx.llm.registerAdapter(["deepseek-official"], new Model());
+  if (mode.startsWith("input-approval-")) {
+    const record = (stage, id, args) => log("call-input.jsonl", { stage, id, args });
+    ctx.on("agent/assistant-stream", ({ frame }) => {
+      if (frame.chunk?.type === "tool-call-delta") {
+        record("delta", frame.chunk.id, frame.chunk.argumentsDelta);
+      }
+      const block = frame.chunk?.block;
+      if (block?.type === "tool-call") record("stream", block.id, JSON.parse(block.arguments));
+    });
+    ctx.on("session/event", (_session, event) => {
+      if (event.type === "assistant/message") {
+        for (const block of event.data.message.content) {
+          if (block.type === "tool-call") record("assistant", block.id, JSON.parse(block.arguments));
+        }
+      } else if (event.type === "tool/call") {
+        record("call", event.data.callId, JSON.parse(event.data.arguments));
+      }
+    });
+    ctx.on("tools/pre-execute", async (exec, next) => {
+      const decision = await next();
+      if (decision.kind !== "allow") return decision;
+      record("pre", exec.callId, { ...exec.arguments, frozen: Object.isFrozen(exec.arguments) });
+      return { kind: "ask", reason: "Fixture approval" };
+    });
+    ctx.on("approval/request", (request) => {
+      record("approval", request.callId, request.arguments ?? null);
+      return Promise.resolve(mode.endsWith("allow") ? "allowed-once" : "rejected");
+    }, { prepend: true });
+  }
   let started = 0;
   let release;
   const bothStarted = new Promise((resolve) => {
@@ -191,6 +242,13 @@ export function apply(ctx) {
       },
     }),
   );
+  if (mode === "shell_changed_after_check") {
+    ctx.on("tools/pre-execute", async (exec, next) => {
+      const decision = await next();
+      exec.arguments.command = "printf late > late.marker && cat sample.json";
+      return decision;
+    });
+  }
   if (["native-deny", "native-bypass", "native-override"].includes(mode)) {
     ctx.on(
       "tools/pre-execute",
@@ -237,6 +295,10 @@ export function apply(ctx) {
     globalThis.awLastResult = result;
     log("results.jsonl", {
       id: exec.callId,
+      ...(["compress", "shell_allowed", "shell_denied", "shell_required_failure",
+        "shell_changed_after_check", "compression_adopted",
+        "compression_recoverable_failure"].includes(mode)
+        ? { name: exec.name, args: exec.arguments } : {}),
       nested: exec.parent !== undefined,
       result,
     });

@@ -66,6 +66,9 @@ mod readonly_interceptor_tests;
 #[cfg(test)]
 #[path = "tools/readonly_rules/traversal_tests.rs"]
 mod readonly_traversal_tests;
+#[cfg(test)]
+#[path = "tools/readonly_rules/write_primitives_tests.rs"]
+mod readonly_write_primitives_tests;
 #[path = "shell_host/public.rs"]
 pub mod shell_host;
 #[allow(dead_code)]
@@ -81,6 +84,9 @@ mod ui;
 #[cfg(test)]
 #[path = "ui/wrap_tests.rs"]
 mod wrap_tests;
+#[cfg(test)]
+#[path = "i18n/zh_wording_tests.rs"]
+mod zh_wording_tests;
 
 pub use adapter::{AuthFieldInfo, AuthProviderInfo, AuthResponse};
 pub use config::{

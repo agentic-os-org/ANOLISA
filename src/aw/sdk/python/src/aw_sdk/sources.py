@@ -12,18 +12,22 @@ from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Iterable, Mapping
 from uuid import uuid4
 
+from aw_sdk._execution_context import ExecutionContext, current_execution_context
 from aw_sdk._source_helpers import (
     ActiveStream,
+    compaction_fields,
     Instrumentation,
     default_extract_text,
+    instrumentation_specs,
     isolate_call_args,
+    model_request_fields,
     normalize_json,
     patch_method,
     snapshot_tool_input,
     tool_executed,
     validate_identity,
 )
-from aw_sdk._source_mutation import build_tool_wrapper
+from aw_sdk._source_mutation import build_tool_wrapper, emit_tool_gate
 from aw_sdk._source_profile import (
     DEFAULT_EVENTS,
     DEFAULT_MAX_STREAM_BYTES,
@@ -46,6 +50,7 @@ __all__ = [
     "DEFAULT_EVENTS",
     "DEFAULT_MAX_STREAM_BYTES",
     "DEFAULT_MAX_STREAM_ITEMS",
+    "ExecutionContext",
     "Instrumentation",
     "LanguageSource",
     "SOURCE_PROTOCOL",
@@ -53,6 +58,7 @@ __all__ = [
     "SourceResultWithheld",
     "SourceSession",
     "confirm_source_routes",
+    "current_execution_context",
     "source_capabilities",
 ]
 
@@ -175,9 +181,11 @@ class SourceSession:
         return self.session_id if session_id is None else validate_identity(session_id)
 
     async def _lifecycle(
-        self, event: str, *, session_id: str | None = None, **fields: str
+        self, event: str, *, session_id: str | None = None, session_epoch: str | None = None, **fields: Any
     ) -> dict[str, str]:
         resolved_session = self._session_identity(session_id)
+        if session_epoch is not None:
+            fields["session_epoch"] = validate_identity(session_epoch)
         if event not in self.events:
             raise AwError("semantic_event_unavailable")
         await self.prepare()
@@ -194,14 +202,35 @@ class SourceSession:
         return await self._run_admitted_call(emit)
 
     async def _emit_admitted_lifecycle(
-        self, event: str, session_id: str, **fields: str
+        self, event: str, session_id: str, **fields: Any
     ) -> dict[str, str]:
         assert self.task is not None
         return await self.task.emit(event, {"session_id": session_id, **fields})
 
-    async def session_start(self, *, session_id: str | None = None) -> dict[str, str]:
+    async def compact_before(
+        self, trigger: str, *, operation_id: str | None = None,
+        context_revision: str | None = None, session_id: str | None = None,
+        turn_id: str | None = None, context: dict[str, Any] | None = None,
+    ) -> None:
+        """Notify observers once the application has selected a compaction attempt."""
+        fields = compaction_fields(trigger, operation_id, context_revision, turn_id)
+        if context is not None:
+            fields["compaction_context"] = context
+        await self._lifecycle("compact.before", session_id=session_id, **fields)
+
+    async def session_start(
+        self, *, session_id: str | None = None, session_epoch: str | None = None
+    ) -> dict[str, str]:
         """Observe native session admission before processing its first turn."""
-        return await self._lifecycle("session.start", session_id=session_id)
+        return await self._lifecycle("session.start", session_id=session_id, session_epoch=session_epoch)
+
+    async def before_model_request(
+        self, *, request_id: str, attempt: int, model: str, api: str, body: bytes,
+        turn_id: str | None = None, session_id: str | None = None,
+    ) -> dict[str, str]:
+        """Check one attempt. The caller sends the same bytes only on approval."""
+        fields = model_request_fields(request_id, attempt, model, api, body, turn_id)
+        return await self._lifecycle("model.before_request", session_id=session_id, **fields)
 
     async def turn_stop(
         self, turn_id: str, reason: str, *, attempt_id: str | None = None,
@@ -213,10 +242,12 @@ class SourceSession:
             fields["attempt_id"] = validate_identity(attempt_id)
         return await self._lifecycle("turn.stop", session_id=session_id, **fields)
 
-    async def session_end(self, reason: str, *, session_id: str | None = None) -> dict[str, str]:
+    async def session_end(
+        self, reason: str, *, session_id: str | None = None, session_epoch: str | None = None
+    ) -> dict[str, str]:
         """Observe actual native session termination before releasing the Scope."""
         return await self._lifecycle(
-            "session.end", session_id=session_id, reason=validate_identity(reason)
+            "session.end", session_id=session_id, session_epoch=session_epoch, reason=validate_identity(reason)
         )
 
     async def submit(
@@ -230,62 +261,48 @@ class SourceSession:
             raise AwError("source_input_text_required")
         resolved_session = self._session_identity(session_id)
         resolved_turn = validate_identity(str(uuid4()) if turn_id is None else turn_id)
-        await self.prepare()
-
-        async def emit() -> dict[str, str]:
-            assert self.task is not None
-            decision = await self.task.emit(
-                "input.submit",
-                {"session_id": resolved_session, "turn_id": resolved_turn, "text": text},
-            )
-            if decision["decision"] == "block":
-                raise SourceDenied("input.submit", session_id=resolved_session, turn_id=resolved_turn)
-            self._require_open()
-            return decision
-
-        return await self._run_admitted_call(emit)
+        decision = await self._lifecycle(
+            "input.submit", session_id=resolved_session, turn_id=resolved_turn, text=text
+        )
+        if decision["decision"] == "block":
+            raise SourceDenied("input.submit", session_id=resolved_session, turn_id=resolved_turn)
+        return decision
 
     async def before_tool(
-        self, name: str, tool_input: Mapping[str, Any], *, call_id: str | None = None,
+        self,
+        name: str,
+        tool_input: Mapping[str, Any],
+        *,
+        call_id: str | None = None,
         session_id: str | None = None,
+        raw_input_json: str | None = None,
+        verify_native: Callable | None = None,
     ) -> tuple[str, dict[str, Any], dict[str, Any]]:
-        """Emit tool.before and raise SourceDenied before native tool execution."""
-        self._require_open()
-        resolved_session = self._session_identity(session_id)
-        tool_name = validate_identity(name)
-        resolved_call = validate_identity(str(uuid4()) if call_id is None else call_id)
-        snapshot = snapshot_tool_input(tool_input)
-        await self.prepare()
-        if "tool.before" in self.events:
+        return await emit_tool_gate(
+            self,
+            "tool.before", name, tool_input, call_id=call_id, session_id=session_id,
+            raw_input_json=raw_input_json, verify_native=verify_native,
+        )
 
-            async def emit() -> tuple[str, dict[str, Any], dict[str, Any]]:
-                assert self.task is not None
-                decision = await self.task.emit(
-                    "tool.before",
-                    {
-                        "session_id": resolved_session,
-                        "call_id": resolved_call,
-                        "name": tool_name,
-                        "input": snapshot,
-                    },
-                )
-                if decision["decision"] == "block":
-                    raise SourceDenied(
-                        "tool.before",
-                        session_id=resolved_session,
-                        call_id=resolved_call,
-                        tool_name=tool_name,
-                    )
-                self._require_open()
-                effective = snapshot
-                if "updated_input" in decision:
-                    effective = snapshot_tool_input(decision["updated_input"])
-                    decision = {**decision, "updated_input": effective}
-                return resolved_call, effective, decision
-
-            return await self._run_admitted_call(emit)
-        self._require_open()
-        return resolved_call, snapshot, {"decision": "continue", "coverage": "not_configured"}
+    async def permission_request(
+        self,
+        name: str,
+        tool_input: Mapping[str, Any],
+        *,
+        call_id: str | None = None,
+        session_id: str | None = None,
+        raw_input_json: str | None = None,
+        verify_native: Callable | None = None,
+    ) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        return await emit_tool_gate(
+            self,
+            "permission.request",
+            name,
+            tool_input,
+            call_id=call_id,
+            session_id=session_id,
+            raw_input_json=raw_input_json, verify_native=verify_native,
+        )
 
     async def after_tool(
         self, name: str, tool_input: Mapping[str, Any], result: Any, *, call_id: str,
@@ -456,21 +473,7 @@ class SourceSession:
     ) -> Instrumentation:
         """Patch methods until restored, with a default snapshot callback for their arguments."""
         self._require_open()
-        input_spec = (
-            dict(input_methods)
-            if isinstance(input_methods, Mapping)
-            else {name: {} for name in input_methods}
-        )
-        tool_spec: dict[str, dict[str, Any]] = {}
-        if isinstance(tool_methods, Mapping):
-            for attr, spec in tool_methods.items():
-                tool_spec[attr] = {"name": spec} if isinstance(spec, str) else dict(spec)
-        else:
-            for attr in tool_methods:
-                tool_spec[attr] = {}
-        if set(input_spec) & set(tool_spec):
-            raise AwError("source_method_conflict")
-
+        input_spec, tool_spec = instrumentation_specs(input_methods, tool_methods)
         patched: list[tuple[Any, str, str, Any, Any]] = []
         try:
             for attr, opts in input_spec.items():
@@ -544,6 +547,13 @@ class SourceSession:
         return errors[0] if errors else None
 
     async def __aenter__(self) -> "SourceSession":
+        if self._source.instance.reloadable:
+            try:
+                await self.prepare()
+            except BaseException:
+                # Python skips __aexit__ when entry fails or is cancelled.
+                await self.close()
+                raise
         return self
 
     async def __aexit__(self, *_: Any) -> None:
@@ -570,7 +580,9 @@ class LanguageSource:
         endpoint: str,
         target: str,
         availability: str = "required",
-        events: Iterable[str] = DEFAULT_EVENTS,
+        on_approval_requested: Callable | None = None,
+        reloadable: bool = False,
+        events: Iterable[str] | None = None,
         replace_input: bool = False,
         replace_result: bool = False,
         withhold_result: bool = False,
@@ -582,12 +594,20 @@ class LanguageSource:
     ) -> "LanguageSource":
         """Create an owned sdk/application Instance with canonical route confirmation."""
         capabilities = source_capabilities(
-            events,
+            DEFAULT_EVENTS if events is None else events,
+            on_approval_requested=on_approval_requested,
             replace_input=replace_input,
             replace_result=replace_result,
             withhold_result=withhold_result,
         )
+        # Instance infers approval events when a presenter has no declared ask.
+        if callable(on_approval_requested) and not any(
+            "ask" in effects for effects in capabilities["events"].values()
+        ):
+            on_approval_requested = None
         instance = Instance(
+            reloadable=reloadable,
+            on_approval_requested=on_approval_requested,
             endpoint=endpoint,
             target=target,
             capabilities=capabilities,

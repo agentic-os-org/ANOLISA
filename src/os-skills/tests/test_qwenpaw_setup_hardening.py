@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Regression tests for install-qwenpaw/scripts/setup.sh credential hardening.
+
+Covers:
+1. Special characters (`&`, `|`, `"`, `\\`, `$`, newlines) in credentials and
+   model name are serialized as valid JSON verbatim instead of being corrupted
+   or breaking `sed` delimiters.
+2. `config.json`, `dashscope.json`, and `active_model.json` are staged
+   atomically and published with owner-only `0600` permissions (including
+   tightening a pre-existing world-readable `0644` `config.json`).
+3. Existing config files are preserved untouched if template rendering fails
+   (no `>` pre-truncation to 0 bytes).
+4. `$HOME` paths containing single quotes or spaces pass step 5 JSON
+   validation without syntax errors or code injection.
+5. Temporary `QP_*` environment variables do not leak into the launched
+   `qwenpaw app` process.
+"""
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+SKILL_DIR = Path(__file__).resolve().parents[1] / "ai" / "install-qwenpaw"
+SETUP_SCRIPT = SKILL_DIR / "scripts" / "setup.sh"
+
+
+def _mode_of(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def _create_stubs(stub_dir: Path, env_dump_path: Path | None = None) -> None:
+    stub_dir.mkdir(parents=True, exist_ok=True)
+    stubs = {
+        "uv": "#!/usr/bin/env bash\necho 'uv 0.6.0-stub'\n",
+        "pgrep": "#!/usr/bin/env bash\nexit 1\n",
+        "sleep": "#!/usr/bin/env bash\nexit 0\n",
+        "curl": "#!/usr/bin/env bash\nprintf '200'\n",
+    }
+    if env_dump_path is not None:
+        stubs["qwenpaw"] = (
+            "#!/usr/bin/env bash\n"
+            "if [ \"${1:-}\" = \"--version\" ]; then echo 'qwenpaw 0.1.0-stub'; exit 0; fi\n"
+            f"env > '{env_dump_path}'\n"
+            "exit 0\n"
+        )
+    else:
+        stubs["qwenpaw"] = (
+            "#!/usr/bin/env bash\n"
+            "if [ \"${1:-}\" = \"--version\" ]; then echo 'qwenpaw 0.1.0-stub'; exit 0; fi\n"
+            "exit 0\n"
+        )
+    for name, content in stubs.items():
+        path = stub_dir / name
+        path.write_text(content, encoding="utf-8")
+        path.chmod(0o755)
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX bash and file modes are required")
+class QwenPawSetupHardeningTestCase(unittest.TestCase):
+    def _run_setup(
+        self,
+        home_dir: Path,
+        stub_dir: Path,
+        api_key: str,
+        client_id: str,
+        client_secret: str,
+        model: str = "qwen3-max",
+        script: Path = SETUP_SCRIPT,
+    ) -> subprocess.CompletedProcess[str]:
+        env = {
+            "HOME": str(home_dir),
+            "PATH": f"{stub_dir}:/usr/local/bin:/usr/bin:/bin",
+            "LANG": "C.UTF-8",
+        }
+        return subprocess.run(
+            ["bash", str(script), api_key, client_id, client_secret, model],
+            env=env,
+            capture_output=True,
+            text=True,
+            preexec_fn=lambda: os.umask(0o022),
+            timeout=30,
+        )
+
+    def test_special_characters_in_credentials_and_model_are_preserved(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            home.mkdir()
+            stubs = tmp / "stubs"
+            env_dump = tmp / "qwenpaw.env"
+            _create_stubs(stubs, env_dump_path=env_dump)
+
+            api_key = r'sk-a&b|c"d\e$f'
+            client_id = r'ding&id|1"2\3'
+            client_secret = r'sec&ret|with"quotes\and\nbackslash'
+            model = r'qwen3-max&v1|custom"tag\x'
+
+            res = self._run_setup(home, stubs, api_key, client_id, client_secret, model)
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+
+            config_path = home / ".qwenpaw" / "config.json"
+            dashscope_path = home / ".qwenpaw.secret" / "providers" / "builtin" / "dashscope.json"
+            active_model_path = home / ".qwenpaw.secret" / "providers" / "active_model.json"
+
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            dashscope = json.loads(dashscope_path.read_text(encoding="utf-8"))
+            active_model = json.loads(active_model_path.read_text(encoding="utf-8"))
+
+            self.assertEqual(config["channels"]["dingtalk"]["client_id"], client_id)
+            self.assertEqual(config["channels"]["dingtalk"]["client_secret"], client_secret)
+            self.assertEqual(dashscope["api_key"], api_key)
+            self.assertEqual(active_model["model"], model)
+
+            # All credential/config files must be owner-only 0600 under umask 022.
+            self.assertEqual(_mode_of(config_path), 0o600)
+            self.assertEqual(_mode_of(dashscope_path), 0o600)
+            self.assertEqual(_mode_of(active_model_path), 0o600)
+
+            # No leftover staging temp files.
+            self.assertEqual(list(config_path.parent.glob(".config.json.*")), [])
+            self.assertEqual(list(dashscope_path.parent.glob(".dashscope.json.*")), [])
+            self.assertEqual(list(active_model_path.parent.glob(".active_model.json.*")), [])
+
+            # Temporary QP_* env vars must not leak to the launched qwenpaw process.
+            for _ in range(50):
+                if env_dump.exists() and env_dump.stat().st_size > 0:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(env_dump.exists(), "stub qwenpaw should record its environment")
+            leaked = env_dump.read_text(encoding="utf-8")
+            self.assertNotIn("QP_DINGTALK_CLIENT_SECRET=", leaked)
+            self.assertNotIn("QP_DASHSCOPE_API_KEY=", leaked)
+
+    def test_rerun_tightens_existing_world_readable_config_permissions(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            qwenpaw_dir = home / ".qwenpaw"
+            qwenpaw_dir.mkdir(parents=True)
+            config_path = qwenpaw_dir / "config.json"
+            config_path.write_text('{"old": true}\n', encoding="utf-8")
+            config_path.chmod(0o644)
+
+            stubs = tmp / "stubs"
+            _create_stubs(stubs)
+
+            res = self._run_setup(home, stubs, "sk-rotated", "ding-new", "sec-new")
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            self.assertEqual(_mode_of(config_path), 0o600)
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            self.assertEqual(config["channels"]["dingtalk"]["client_secret"], "sec-new")
+
+    def test_failed_template_render_does_not_truncate_existing_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            skill_copy = tmp / "install-qwenpaw"
+            shutil.copytree(SKILL_DIR, skill_copy)
+            # Corrupt the template so rendering fails; prior config must remain intact.
+            (skill_copy / "reference" / "config.json.example").write_text(
+                "{not valid json", encoding="utf-8"
+            )
+
+            home = tmp / "home"
+            qwenpaw_dir = home / ".qwenpaw"
+            qwenpaw_dir.mkdir(parents=True)
+            config_path = qwenpaw_dir / "config.json"
+            original = '{"existing": "keep-me"}\n'
+            config_path.write_text(original, encoding="utf-8")
+
+            stubs = tmp / "stubs"
+            _create_stubs(stubs)
+
+            res = self._run_setup(
+                home,
+                stubs,
+                "sk-testkey",
+                "ding123",
+                "sec|ret",
+                script=skill_copy / "scripts" / "setup.sh",
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(config_path.read_text(encoding="utf-8"), original)
+            self.assertEqual(list(qwenpaw_dir.glob(".config.json.*")), [])
+
+    def test_home_with_single_quote_and_space_passes_json_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "o'brien home"
+            home.mkdir()
+            stubs = tmp / "stubs"
+            _create_stubs(stubs)
+
+            res = self._run_setup(home, stubs, "sk-testkey", "ding123", "clean&secret|ok")
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            self.assertIn("JSON OK:", res.stdout)
+            self.assertNotIn("JSON ERROR:", res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

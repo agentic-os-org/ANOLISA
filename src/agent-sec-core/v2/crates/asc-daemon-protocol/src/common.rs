@@ -75,4 +75,32 @@ pub struct ListResult<T> {
     pub items: Vec<T>,
     /// Total matching records before pagination.
     pub total: u64,
+    /// Zero-based offset (`offset + items.len()`) for resuming when unread
+    /// records remain beyond this page.
+    ///
+    /// Repository queries enforce a per-page byte budget that can truncate a
+    /// page short of `limit` even when more matching records exist, so
+    /// `items.len() < limit` does not prove end-of-list. Callers should pass
+    /// `nextOffset` rather than `offset + limit` on the next request. Typed as
+    /// `u64` (matching `total`) to prevent overflow near `u32::MAX`, while
+    /// [`ListParams::offset`] remains `u32` for wire compatibility; callers
+    /// should decode into `u64` or fail deserialization rather than truncating.
+    /// Omitted on the wire when empty or exhausted so final pages remain
+    /// byte-identical to pre-cursor payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
+}
+
+/// Computes the next zero-based list offset from the requested `offset`,
+/// `returned` item count, and pre-pagination `total`.
+///
+/// Uses `offset + returned` (mirroring the daemon's observability query
+/// pagination) with saturating addition so byte-budget truncation never skips
+/// unseen records. Returns `None` when the current page is empty or all
+/// records up to `total` have already been covered.
+#[must_use]
+pub fn next_list_offset(offset: u32, returned: usize, total: u64) -> Option<u64> {
+    let returned = u64::try_from(returned).unwrap_or(u64::MAX);
+    let next = u64::from(offset).saturating_add(returned);
+    (returned > 0 && next < total).then_some(next)
 }

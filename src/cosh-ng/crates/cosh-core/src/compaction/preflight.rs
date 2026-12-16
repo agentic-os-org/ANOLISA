@@ -201,9 +201,28 @@ pub(crate) async fn run_context_preflight<W: Write>(
     if !policy.enabled {
         return Ok(());
     }
-    let capability = ModelCapability::resolve(policy, config.agent.session_token_limit, model);
+    let capability = ModelCapability::resolve(
+        policy,
+        config.agent.session_token_limit,
+        model,
+        Some(provider),
+    );
     let budget = ContextBudget::compute(capability, prefix_tokens, policy);
-    if !budget.over_emergency(runtime.effective_history_tokens(messages, prefix_tokens)) {
+    let history_tokens = runtime.effective_history_tokens(messages, prefix_tokens);
+    let changed = if runtime.task_results_enabled()
+        && (budget.over_emergency(history_tokens)
+            || (policy.auto && budget.over_trigger(history_tokens)))
+    {
+        runtime.shrink_task_results(messages, history_tokens, budget.target_tokens)
+    } else {
+        false
+    };
+    let history_tokens = if changed {
+        runtime.effective_history_tokens(messages, prefix_tokens)
+    } else {
+        history_tokens
+    };
+    if !budget.over_emergency(history_tokens) {
         return Ok(());
     }
     emit_status(writer, "compaction_emergency_started");

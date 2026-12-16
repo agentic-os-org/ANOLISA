@@ -55,6 +55,11 @@ The builder checks input hashes, native versions, complete payload hashes and
 the shared CycloneDX graph rules before exposing the output directory. Failure
 leaves no publishable output. Build inputs may use a verified local cache.
 
+Before writing the archive, the builder also sends a sample pre-tool request
+through the packaged Tokenless Provider to its CLI. It checks that they can
+communicate, using a temporary data directory; the tool command is not executed.
+A failed check stops the build before the release output directory is created.
+
 Four binary artifacts are produced:
 
 ```text
@@ -77,6 +82,18 @@ hashes. An input inventory can contain dependencies used by adapters omitted fro
 this payload. Review `bundle.json` for the exact installed files.
 
 ## Preview, acceptance and publication
+
+Each Omarchy integration release ships AW, both Providers, cosh-ng, sec-core and
+Tokenless as one tested set. The launcher uses these bundled programs, not
+separate copies installed elsewhere on the system.
+
+If a bundled program changes, rebuild the whole package, rerun the Omarchy
+acceptance checks, and release a new integration version. Never replace files attached
+to an existing published version.
+
+The `omarchy-pkgs` recipe must use the official versioned Omarchy archive and its
+checksum. Qoder is installed separately; validate the selected Qoder build with
+each new integration release.
 
 1. Submit the source and CI changes for review. Merging the PR does not publish a Release.
 2. A maintainer runs **Release Preview** with component `omarchy` and version `0.1.3`.

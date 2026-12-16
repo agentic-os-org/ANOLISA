@@ -34,6 +34,7 @@ class FakeClient:
         steps_null: bool = False,
         head_repository: str = "agentic-os-org/ANOLISA",
         scheduling_checks: list[dict[str, Any]] | None = None,
+        job_name: str = JOB_NAME,
         base_pulls: list[dict[str, Any]] | None = None,
         fork_pulls: list[dict[str, Any]] | None = None,
     ) -> None:
@@ -47,7 +48,7 @@ class FakeClient:
                 "jobs": [
                     {
                         "id": JOB_ID,
-                        "name": JOB_NAME,
+                        "name": job_name,
                         "conclusion": conclusion,
                         "run_attempt": attempt,
                         "head_sha": HEAD,
@@ -58,7 +59,7 @@ class FakeClient:
             f"/check-runs/{JOB_ID}/annotations": [{"message": annotation}],
             f"/commits/{HEAD}/check-runs?per_page=100": {
                 "check_runs": [
-                    {"id": latest_id, "name": JOB_NAME, "conclusion": conclusion},
+                    {"id": latest_id, "name": job_name, "conclusion": conclusion},
                     *(scheduling_checks or []),
                 ]
             },
@@ -115,6 +116,12 @@ class ResourceRetryTests(unittest.TestCase):
         self.assertTrue(
             any("before any test steps ran" in message for message in messages)
         )
+
+    def test_reusable_workflow_job_is_retried(self) -> None:
+        client = FakeClient(job_name=f"AgentSight / {JOB_NAME}")
+        sleeps, _ = self.run_retry(client)
+        self.assertEqual(sleeps, [60])
+        self.assertEqual(client.posts, [(f"/actions/jobs/{JOB_ID}/rerun", None)])
 
     def test_backoff_escalates_across_attempts(self) -> None:
         for attempt, expected in ((2, 300), (3, 900)):

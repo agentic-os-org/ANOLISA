@@ -22,7 +22,7 @@ pub(super) struct Instance {
 
 #[derive(Subcommand, Debug, PartialEq)]
 enum Action {
-    /// Install one-time native startup wiring in an explicit private directory
+    /// Install native startup wiring or configured SDK profile bootstrap files
     Setup(Setup),
     /// Prepare bridge assets for the calling application's native factory
     Prepare(PrepareCommand),
@@ -52,6 +52,9 @@ struct Prepare {
     /// Target declared in the configuration
     #[arg(long, value_name = "TARGET")]
     agent: String,
+    /// Generated target and Provider binding for an aw/v1alpha2 policy
+    #[arg(long, value_name = "FILE")]
+    binding: Option<String>,
     /// Existing native settings file
     #[arg(long)]
     native_settings: Option<String>,
@@ -90,6 +93,9 @@ struct SdkList {
     /// Existing private service socket
     #[arg(long)]
     socket: Option<String>,
+    /// Generated target and Provider binding for an aw/v1alpha2 policy
+    #[arg(long, value_name = "FILE")]
+    binding: Option<String>,
 }
 
 pub(super) fn run(value: Instance) -> Result<Exit> {
@@ -99,6 +105,7 @@ pub(super) fn run(value: Instance) -> Result<Exit> {
             &options([
                 ("config", Some(value.prepare.config)),
                 ("agent", Some(value.prepare.agent)),
+                ("binding", value.prepare.binding),
                 ("directory", Some(value.directory)),
                 ("remove", value.remove.then(|| "true".into())),
                 ("native-settings", value.prepare.native_settings),
@@ -111,6 +118,7 @@ pub(super) fn run(value: Instance) -> Result<Exit> {
             &options([
                 ("config", Some(value.native.config)),
                 ("agent", Some(value.native.agent)),
+                ("binding", value.native.binding),
                 ("native-settings", value.native.native_settings),
                 ("native-profile", value.native.native_profile),
                 ("native-state-dir", value.native.native_state_dir),
@@ -128,6 +136,7 @@ pub(super) fn run(value: Instance) -> Result<Exit> {
                 ("action", Some("list".into())),
                 ("config", value.socket.is_none().then_some(value.config)),
                 ("socket", value.socket),
+                ("binding", value.binding),
             ]),
         ),
         None => crate::cli::instance::run(
@@ -158,6 +167,7 @@ mod tests {
         assert!(legacy.action.is_none() && legacy.connect);
         assert_eq!(legacy.timeout_ms, 30000);
         assert!(parse(&["aw", "instance", "update", "--instance", "one"]).is_err());
+        assert!(parse(&["aw", "instance", "update", "--pid", "123"]).is_err());
         let value = parse(&[
             "aw",
             "instance",

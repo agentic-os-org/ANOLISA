@@ -1,5 +1,5 @@
 /** Framework-free language-level Hook Source runtime over aw-hook-source/v1. */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Admission } from "./admission.mjs";
 import { Instance } from "./client.mjs";
 import {
@@ -22,8 +22,9 @@ import {
 } from "./source-mutation.mjs";
 import { AwError } from "./transport.mjs";
 
-import { SOURCE_PROTOCOL, DEFAULT_SOURCE_EVENTS, sourceCapabilities, confirmSourceRoutes } from "./source-profile.mjs";
+import { SOURCE_PROTOCOL, sourceCapabilities, confirmSourceRoutes } from "./source-profile.mjs";
 export { SOURCE_PROTOCOL, DEFAULT_SOURCE_EVENTS, sourceCapabilities, confirmSourceRoutes } from "./source-profile.mjs";
+export { currentExecutionContext } from "./execution-context.mjs";
 export { DEFAULT_MAX_STREAM_BYTES, SourceResultWithheld };
 
 export const DEFAULT_MAX_STREAM_ITEMS = 1024;
@@ -138,8 +139,9 @@ export class SourceSession {
     signal?.throwIfAborted();
   }
 
-  async _lifecycle(event, fields, { sessionId = this.sessionId, signal }) {
+  async _lifecycle(event, fields, { sessionId = this.sessionId, sessionEpoch, signal }) {
     validateIdentity(sessionId);
+    if (sessionEpoch !== undefined) fields.session_epoch = validateIdentity(sessionEpoch);
     if (!this.events.includes(event))
       throw new AwError("semantic_event_unavailable");
     const combined = this._combineSignal(signal);
@@ -157,8 +159,37 @@ export class SourceSession {
     });
   }
 
+  async compactBefore(trigger, { id = randomUUID(), context, contextRevision, sessionId, turnId, signal } = {}) {
+    if (!["manual", "automatic", "unknown"].includes(trigger))
+      throw new AwError("invalid_compaction_trigger");
+    const compaction = { id: validateIdentity(id), trigger };
+    if (contextRevision !== undefined) compaction.context_revision = validateIdentity(contextRevision);
+    const fields = { compaction };
+    if (context !== undefined) fields.compaction_context = context;
+    if (turnId !== undefined) fields.turn_id = validateIdentity(turnId);
+    await this._lifecycle("compact.before", fields, { sessionId, signal });
+  }
+
   async sessionStart(options = {}) {
     return this._lifecycle("session.start", {}, options);
+  }
+
+  async beforeModelRequest({ requestId, attempt, model, api, body, turnId, sessionId, signal }) {
+    // Strings are immutable across the await. The sender must reuse the same UTF-8 body.
+    if (typeof body !== "string" || !Number.isSafeInteger(attempt) || attempt < 1 ||
+        !["responses", "chat-completions", "anthropic-messages"].includes(api))
+      throw new AwError("invalid_model_request");
+    const fields = {
+      model_request: {
+        request_id: validateIdentity(requestId),
+        attempt,
+        model: validateIdentity(model),
+        api,
+        body_sha256: createHash("sha256").update(body).digest("hex"),
+      },
+    };
+    if (turnId !== undefined) fields.turn_id = validateIdentity(turnId);
+    return this._lifecycle("model.before_request", fields, { sessionId, signal });
   }
 
   async turnStop(turnId, reason, { attemptId, sessionId, signal } = {}) {
@@ -199,7 +230,15 @@ export class SourceSession {
     });
   }
 
-  async beforeTool(name, input, { callId, sessionId = this.sessionId, signal } = {}) {
+  async beforeTool(name, input, options = {}) {
+    return this._toolGate("tool.before", name, input, options);
+  }
+
+  async permissionRequest(name, input, options = {}) {
+    return this._toolGate("permission.request", name, input, options);
+  }
+
+  async _toolGate(event, name, input, { callId, sessionId = this.sessionId, signal, rawInputJson, verifyNative, stringBinding = false } = {}) {
     validateIdentity(sessionId);
     this._requireOpen();
     signal?.throwIfAborted();
@@ -208,20 +247,23 @@ export class SourceSession {
     const snapshot = snapshotToolInput(input);
     const combined = this._combineSignal(signal);
     await this.prepare(combined);
-    if (this.events.includes("tool.before")) {
+    if (this.events.includes(event)) {
       return this._runAdmittedCall(async () => {
         const decision = await this.task.emit(
-          "tool.before",
+          event,
           {
             session_id: sessionId,
             call_id: resolvedCall,
             name: toolName,
             input: snapshot,
+            ...(rawInputJson === undefined ? {} : { raw_input_json: rawInputJson }),
           },
           combined,
+          verifyNative,
+          stringBinding,
         );
         if (decision.decision === "block")
-          throw new SourceDenied("tool.before", {
+          throw new SourceDenied(event, {
             sessionId,
             callId: resolvedCall,
             toolName,
@@ -239,6 +281,7 @@ export class SourceSession {
     }
     this._requireOpen();
     signal?.throwIfAborted();
+    if (event === "permission.request") throw new AwError("approval_unavailable");
     return {
       callId: resolvedCall,
       input: snapshot,
@@ -522,7 +565,9 @@ export class LanguageSource {
     endpoint,
     target,
     availability = "required",
-    events = DEFAULT_SOURCE_EVENTS,
+    onApprovalRequested,
+    reloadable = false,
+    events,
     replaceInput = false,
     replaceResult = false,
     withholdResult = false,
@@ -533,11 +578,20 @@ export class LanguageSource {
     reconnectMs,
   }) {
     const capabilities = sourceCapabilities(events, {
+      onApprovalRequested,
       replaceInput,
       replaceResult,
       withholdResult,
     });
+    // Instance infers approval events when a presenter has no declared ask.
+    if (
+      typeof onApprovalRequested === "function" &&
+      !Object.values(capabilities.events).some((effects) => effects.includes("ask"))
+    )
+      onApprovalRequested = undefined;
     const instance = new Instance({
+      reloadable,
+      onApprovalRequested,
       endpoint,
       target,
       capabilities,
@@ -575,6 +629,7 @@ export class LanguageSource {
   async withSession(options, callback) {
     const session = this.session(options);
     try {
+      if (this.instance.options.reloadable) await session.prepare();
       return await callback(session);
     } finally {
       await session.close();

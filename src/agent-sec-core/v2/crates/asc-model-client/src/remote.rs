@@ -1,5 +1,7 @@
 //! Shared, explicitly selected Anthropic access; the local scanner factory remains unchanged.
 
+mod stream;
+
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read as _};
 use std::num::NonZeroU32;
@@ -393,6 +395,33 @@ impl RemoteModel {
         high_effort: bool,
         timeout: Duration,
     ) -> Result<Value, RemoteError> {
+        self.request_messages(system, user, max_tokens, high_effort, timeout, false)
+    }
+
+    /// Request incremental delivery and return the completed Messages result.
+    ///
+    /// # Errors
+    /// Returns sanitized transport, provider, and incomplete-stream failures.
+    pub fn streaming_messages(
+        &self,
+        system: &str,
+        user: &str,
+        max_tokens: u32,
+        high_effort: bool,
+        timeout: Duration,
+    ) -> Result<Value, RemoteError> {
+        self.request_messages(system, user, max_tokens, high_effort, timeout, true)
+    }
+
+    fn request_messages(
+        &self,
+        system: &str,
+        user: &str,
+        max_tokens: u32,
+        high_effort: bool,
+        timeout: Duration,
+        stream: bool,
+    ) -> Result<Value, RemoteError> {
         if max_tokens == 0
             || timeout.is_zero()
             || user.trim().is_empty()
@@ -418,6 +447,9 @@ impl RemoteModel {
             .map_or(max_tokens, |cap| max_tokens.min(cap.get()));
         let mut body = json!({"model": self.model, "max_tokens": max_tokens,
             "messages": [{"role":"user", "content": user}], "system": system});
+        if stream {
+            body["stream"] = json!(true);
+        }
         if self.provider != Provider::AnthropicCompatible {
             body["temperature"] = json!(0);
             body["thinking"] = json!({"type": "enabled"});
@@ -431,7 +463,7 @@ impl RemoteModel {
             .json(&body)
             .send()
             .map_err(|e| transport_failure(&e, e.is_connect()))?;
-        self.read_response(response)
+        self.read_response(response, stream)
     }
 
     fn status_error(&self, response: &Response) -> RemoteError {
@@ -467,7 +499,7 @@ impl RemoteModel {
         }
     }
 
-    fn read_response(&self, response: Response) -> Result<Value, RemoteError> {
+    fn read_response(&self, response: Response, stream: bool) -> Result<Value, RemoteError> {
         if response.status().as_u16() >= 400 {
             return Err(self.status_error(&response));
         }
@@ -482,41 +514,57 @@ impl RemoteModel {
         } else {
             None
         };
-        let mut bytes = Vec::new();
-        let read = response.take(4_194_305).read_to_end(&mut bytes);
-        let failure = |reason, stop_reason| RemoteError::Provider {
+        let failure = |reason, stop_reason, received| RemoteError::Provider {
             code: if reason == "body_timeout" {
                 "timeout"
+            } else if reason == "stream_overloaded" {
+                "server_error"
+            } else if reason == "stream_error" {
+                "request_rejected"
             } else {
                 "invalid_response"
             },
-            retryable: matches!(reason, "body_truncated" | "body_timeout"),
+            retryable: matches!(
+                reason,
+                "body_truncated" | "body_timeout" | "stream_overloaded"
+            ),
             retry_after: None,
             diagnostic: Box::new(ResponseDiagnostic {
-                reason,
+                // An SSE error arrives in a successful HTTP body. Keep the existing
+                // diagnostic vocabulary understood by downstream trace consumers.
+                reason: match reason {
+                    "stream_error" | "stream_overloaded" => "invalid_content",
+                    other => other,
+                },
                 http_status: Some(status),
                 declared_bytes: declared,
-                received_bytes: Some(bytes.len()),
+                received_bytes: Some(received),
                 request_id: request_id.clone(),
                 stop_reason,
             }),
         };
-        if bytes.len() > 4_194_304 {
-            return Err(failure("body_too_large", None));
-        }
-        if let Err(error) = read {
-            let reason = match io_error_kind(&error) {
-                Some(ErrorKind::TimedOut) => "body_timeout",
-                Some(ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => "body_truncated",
-                _ => "body_read_failed",
-            };
-            return Err(failure(reason, None));
-        }
-        if declared.is_some_and(|length| length > bytes.len() as u64) {
-            return Err(failure("body_truncated", None));
-        }
-        let value: Value =
-            serde_json::from_slice(&bytes).map_err(|_| failure("invalid_json", None))?;
+        let mut received = 0;
+        let streaming = stream
+            && header(&response, "Content-Type")
+                .and_then(|v| v.split(';').next())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"));
+        let value: Value = if streaming {
+            stream::read(std::io::BufReader::new(response), &mut received)
+                .map_err(|reason| failure(reason, None, received))?
+        } else {
+            let mut bytes = Vec::new();
+            let read = response.take(4_194_305).read_to_end(&mut bytes);
+            received = bytes.len();
+            if received > 4_194_304 {
+                return Err(failure("body_too_large", None, received));
+            }
+            read.map_err(|error| failure(read_failure(&error), None, received))?;
+            if declared.is_some_and(|length| length > received as u64) {
+                return Err(failure("body_truncated", None, received));
+            }
+            serde_json::from_slice(&bytes).map_err(|_| failure("invalid_json", None, received))?
+        };
+        let failure = |reason, stop| failure(reason, stop, received);
         // Only known labels may leave the provider boundary.
         let stop = match value["stop_reason"].as_str() {
             Some("end_turn") => Some("end_turn"),
@@ -550,6 +598,14 @@ impl RemoteModel {
             return Err(failure("invalid_usage", stop));
         }
         Ok(json!({"text": self.redact(&text), "usage": usage, "stop_reason": value["stop_reason"]}))
+    }
+}
+
+fn read_failure(error: &std::io::Error) -> &'static str {
+    match io_error_kind(error) {
+        Some(ErrorKind::TimedOut) => "body_timeout",
+        Some(ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => "body_truncated",
+        _ => "body_read_failed",
     }
 }
 
@@ -637,10 +693,19 @@ mod tests {
         body: &str,
         headers: &str,
     ) -> (String, std::thread::JoinHandle<(String, Value)>) {
+        mock_typed_response(status, body, headers, "application/json")
+    }
+
+    fn mock_typed_response(
+        status: &str,
+        body: &str,
+        headers: &str,
+        content_type: &str,
+    ) -> (String, std::thread::JoinHandle<(String, Value)>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy fixture");
         let address = listener.local_addr().expect("fixture address");
         let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
             body.len()
         );
         let server = std::thread::spawn(move || {
@@ -681,6 +746,25 @@ mod tests {
             )
         });
         (format!("http://{address}"), server)
+    }
+
+    #[test]
+    fn streamed_provider_error_keeps_retry_and_trace_contracts() {
+        let (base, server) = mock_typed_response(
+            "200 OK",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n",
+            "",
+            "text/event-stream; charset=utf-8",
+        );
+        let error = configured_model("anthropic-compatible", &base)
+            .unwrap()
+            .streaming_messages("system", "user", 123, true, Duration::from_secs(2))
+            .unwrap_err();
+        assert_eq!(server.join().unwrap().1["stream"], true);
+        assert!(
+            matches!(error, RemoteError::Provider { code: "server_error", retryable: true, diagnostic, .. }
+            if diagnostic.reason == "invalid_content" && diagnostic.http_status == Some(200))
+        );
     }
 
     #[test]

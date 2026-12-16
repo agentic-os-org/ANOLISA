@@ -24,5 +24,8 @@ if mode == 'invalid':
 if mode in ['timeout', 'cancel']:
     (root / 'scanner-entered').touch()
     time.sleep(30)
-print(json.dumps({'ok': True, 'verdict': 'deny' if 'PRIVATE_OUTPUT_SECRET' in text else 'pass',
-    'summary': {'source': 'tool_output', 'truncated': False, 'bytes_scanned': len(text.encode())}}))
+redaction = {}
+if '--redact-output' in sys.argv:
+    redaction['redacted_text'] = text.replace('PRIVATE_OUTPUT_SECRET', '[MASKED]')
+print(json.dumps({**redaction, 'ok': True, 'verdict': 'deny' if 'PRIVATE_OUTPUT_SECRET' in text else 'pass',
+    'summary': {'source': 'tool_output', 'ruleset_id': 'fixture', 'truncated': False, 'bytes_scanned': len(text.encode())}}))

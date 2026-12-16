@@ -7,7 +7,7 @@
 `aw_core::admission` owns Hook policy admission rules, admitted plan types and
 target-specific requirements supplied by `aw_config::requirements`. It binds configuration parsing, the exact-byte
 SHA-256 revision, the target Agent, trusted Adapter capabilities and admitted
-Hook steps into immutable Core types while exposing pure rule helpers for
+Hook steps into immutable Core types while exposing rule helpers for
 callers that already hold a validated `aw_config::Configuration`.
 
 Production Hook preparation in `crates/aw-service/src/runtime.rs` and
@@ -18,8 +18,7 @@ native Hook event execution continues along `Adapter → Service → Host → aw
 
 ## Admission stages and types
 
-`AdmissionEngine` compiles the bundled `aw-config` schema once and exposes two
-pure transitions alongside direct `Configuration` helpers:
+`AdmissionEngine` compiles the bundled `aw-config` schema once and exposes preflight and evidence admission alongside direct `Configuration` helpers.
 
 | Stage | Entry | Input | Output |
 | --- | --- | --- | --- |
@@ -182,6 +181,14 @@ offline resolver can reason about candidate language-instrumentation Sources:
   or ESM bindings, and admits its supported Hooks through the existing SDK Scope.
   Service and Provider execution use the same routes as an application-owned
   SDK integration. See the [TypeScript SDK guide](../../../sdk/typescript/README.md).
+- A Node deployment may set `requireSessionField: true` on its probe or private
+  preload bootstrap. Each target then needs a text `session_id` from a trusted
+  application argument or receiver. An active source binds the value at entry
+  and checks it at native dispatch. Required availability and a pinned descriptor
+  protect the selected entry point. Consumers receive the existing Hook event.
+  For `readArtifact(input, sessionId, callId)`, the packaged [deployment example](../../../sdk/typescript/README.md#bind-a-tool-to-its-host-session)
+  takes `app-tools#readArtifact` and `arg.1`. It prepares metadata auditing by default
+  and compiles a short policy when a consumer is selected.
 - **Conservative multi-target merge**: when multiple targets in one profile
   declare the same semantic Hook event, `source_capability` intersects their
   `effects` and `failure_actions` and retains `HookAuthority::Control` only if
@@ -189,9 +196,14 @@ offline resolver can reason about candidate language-instrumentation Sources:
   downgrades to `HookAuthority::Observe` and drops control effects and control
   failure actions. A Source claims an effect only when every wrapped path for
   that event can enforce it.
-- **Custom seam fingerprint requirement**: builtin profiles may omit
-  `code_sha256`, whereas `origin: "custom"` profiles must carry a 64-character
-  lowercase SHA-256 `code_sha256` fingerprint on every target.
+- Custom profiles require `code_sha256` on every target. Builtin targets can omit it.
+  Supply one lowercase
+  64-character SHA-256 digest for the package range, or an object mapping 1–32
+  exact package versions to digests. Each key has one to four dot-separated
+  numeric segments and at most 128 characters. Every target must match both
+  `package.versions` and its own table by exact installed version string.
+  An unlisted version fails with `source_probe_package_mismatch`. A different
+  method digest fails with `source_probe_fingerprint_mismatch`.
 - **Versioned JS package binding**: a JS target's `module` must equal the
   declared `package.name` or a subpath within that package, so the version range
   describes the target's package.
@@ -204,6 +216,40 @@ offline resolver can reason about candidate language-instrumentation Sources:
   `security.violation` control gate whose `output` reads `result` or a result
   subpath, must declare a bounded `stream` configuration with `buffer: true`.
 
+For an `adapter: sdk` target, `sdk.profiles` selects builtin IDs and
+`sdk.profile_files` declares private, digest-pinned files. Configuration
+validation checks the declarations and tool ownership without filesystem access.
+Offline planning, descriptor compilation and Service preflight load the selected
+target's assets. Each file must have custom provenance and a distinct,
+non-builtin ID. The combined set must use one runtime and distinct seams.
+The descriptor binds the common SDK capability ceiling to each profile ID.
+Builtin digests cover canonical JSON. Custom digests cover the original file
+bytes. Each SDK verifies that binding before activation, and Service rejects
+registration claims above the ceiling.
+
+Managed startup and cooperative setup use the public SDK admission and Scope
+protocol. The language adapters support `session.start`, `session.end`,
+`input.submit`, `turn.stop`, `tool.before`, and `tool.after`. The production catalogue ships
+`mcp.client.python` and `mcp.client.ts`. Only the generic SDK application target
+installs these wrappers. The adapter catalog declares the owner of each target's tool boundary and the
+client profiles that cover it. Binding selection and offline candidate assembly
+read that declaration. Native owners skip the corresponding wrappers and explicit
+language candidates before descriptor compilation, launch or resolution.
+Admission uses the native entrypoint's actual effects and failure actions, so a
+missing native capability remains a coverage gap.
+
+The MCP profiles declare `optional: true` on the JSON input binding. It maps a
+Python keyword parameter (also callable positionally) or an own data property of
+a Node request object. Omission projects to `{}` for policy checks. Only an input
+rewrite materializes the argument.
+
+Both profiles also mark their first-item result text binding as optional. Missing
+text produces a null observation. The SDK evaluates the event and step tool
+selectors in its Scope to determine whether the current call requires filtering
+or withholding. Profiles without an optional result retain their field semantics.
+Python rebuilds each container and declared Pydantic v2 field along the replacement path, retaining the native
+result type and the original object. Additional instrumentable events remain planned. See [SDK deployment](../../../../../docs/developer-guide/en/aw/deployment/native-sdk.md#builtin-instrumentation-profiles).
+
 ## Immutable Scope route compilation
 
 `aw_core::routes` compiles `AdmittedStep` slices and exact `u64` millisecond
@@ -213,6 +259,12 @@ Each compiled `EventRoute` retains the whole-event budget, optional final result
 replacement step ID, and step failure actions (`on_error`), while `HookRoute`
 entries preserve per-step registration order, synthetic `$aw.observe`
 observation routes and `SkillCheck` annotations.
+
+The short-policy compiler sets `spec.execution.explicit_hooks`. Route compilation
+carries this choice into the snapshot and skips default observation callbacks,
+including when projection or admission leaves no steps. At startup an empty
+`tool_policy` object means no tool selectors apply. An absent field retains
+the existing handling for an unknown startup policy.
 
 Framework dialects in `aw-adapter` supply declarative `RouteOptions` and map
 `RouteError` variants into their dialect-specific diagnostics. Standard resident

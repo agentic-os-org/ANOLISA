@@ -4,6 +4,7 @@ import { lstat, readFile, readdir, mkdir, writeFile, mkdtemp, rm, open } from "n
 import { openSync, fstatSync, readSync, closeSync, realpathSync, constants } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { verifyHookSettings } from "./callback.mjs";
 import { nativeConfiguration } from "./native-configuration.mjs";
 
 const admitted = new WeakSet();
@@ -228,10 +229,7 @@ export async function verifyNativeSettings(config, query, wait) {
   if (nativeConfiguration(config)) {
     if (typeof query.request !== "function") throw unsupported();
     const settings = await wait(query.request({ type: "get_settings" }));
-    if (!settings?.effective || typeof settings.effective !== "object" || Array.isArray(settings.effective) ||
-        settings.effective.disableAllHooks === true || settings.effective.hooksConfig?.enabled === false ||
-        settings.effective.hooksConfig?.headlessFastMode === true)
-      throw new Error("AW requires native Hooks enabled for the Query lifetime");
+    verifyHookSettings(settings?.effective);
     return;
   }
   if (!config.native_policy?.declarative_plugins) return;

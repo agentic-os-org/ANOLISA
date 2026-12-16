@@ -71,6 +71,7 @@ impl ActionFacts {
 pub(crate) struct TaskOutcome {
     pub(crate) reason: EndReason,
     pub(crate) error: Option<String>,
+    pub(crate) oauth_pending_commit: crate::auth::oauth_task::PendingCommit,
     actions: BTreeMap<ActionKind, ActionFacts>,
     failures: BTreeMap<ActionKind, String>,
     unconfirmed: Vec<ActionKind>,
@@ -81,6 +82,7 @@ impl Default for TaskOutcome {
         Self {
             reason: EndReason::Done,
             error: None,
+            oauth_pending_commit: Default::default(),
             actions: BTreeMap::new(),
             failures: BTreeMap::new(),
             unconfirmed: Vec::new(),
@@ -93,6 +95,7 @@ impl TaskOutcome {
         self.reason == EndReason::Done
             && self.error.is_none()
             && self.failures.is_empty()
+            && !self.oauth_pending_commit.is_pending()
             && !self
                 .actions
                 .values()
@@ -178,7 +181,9 @@ impl TaskOutcome {
     }
 
     pub(crate) fn unconfirmed_any(&self) -> bool {
-        !self.unconfirmed.is_empty() || self.actions.values().any(|facts| facts.unknown)
+        self.oauth_pending_commit.is_pending()
+            || !self.unconfirmed.is_empty()
+            || self.actions.values().any(|facts| facts.unknown)
     }
 
     fn kinds(&self, select: impl Fn(&ActionFacts) -> bool) -> Vec<ActionKind> {
@@ -237,6 +242,16 @@ impl TaskOutcome {
                 MessageId::GuideWizardResultUnconfirmed,
                 &[("actions", &Self::joined(i18n, &unknown))],
             ));
+        }
+        if self.oauth_pending_commit.is_pending() {
+            parts.push(
+                crate::auth::oauth_task::commit_result_message(
+                    false,
+                    false,
+                    i18n.language() == crate::config::Language::ZhCn,
+                )
+                .into(),
+            );
         }
         let cancelled_without_change = self.reason == EndReason::Cancelled && parts.is_empty();
         if parts.is_empty()
@@ -434,6 +449,25 @@ mod tests {
                     "{text}"
                 );
             }
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+fn unknown_oauth_commit_never_claims_no_configuration_changed() {
+    for language in [crate::config::Language::EnUs, crate::config::Language::ZhCn] {
+        for reason in [EndReason::Done, EndReason::Cancelled, EndReason::Failed] {
+            let outcome = TaskOutcome {
+                reason,
+                oauth_pending_commit: crate::auth::oauth_task::PendingCommit::Unknown(None),
+                ..Default::default()
+            };
+            assert!(!outcome.is_quiet());
+            let text = outcome.message(I18n::new(language));
+            assert!(
+                !text.contains("No configuration changed") && !text.contains("未更改配置"),
+                "{text}"
+            );
         }
     }
 }

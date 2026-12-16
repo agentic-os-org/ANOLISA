@@ -3,6 +3,7 @@
 import asyncio
 import json
 import unittest
+from types import SimpleNamespace
 
 from aw_sdk import Admission, AwError
 import test_client
@@ -43,6 +44,22 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         gate = Admission(self.client, events=events, **options)
         self.gates.append(gate)
         return gate
+
+    async def test_attachment_waits_once_and_recovers_on_a_new_task(self) -> None:
+        self.client = self.fixture.instance(availability="required", capabilities=self.client.capabilities)
+        with self.assertRaises(TimeoutError):
+            await self.gate(["input.submit"], timeout_ms=100).prepare_attached()
+        offline = self.gate(["input.submit"])
+        with self.assertRaisesRegex(AwError, "attachment_pending"):
+            await asyncio.wait_for(offline.prepare_attached(), 1)
+        self.assertIsNone(offline.task)
+        await self.fixture.start()
+        await self.client.connect()
+        with self.assertRaisesRegex(AwError, "admission_closed"):
+            await offline.prepare_attached()
+        fresh = self.gate(["input.submit"])
+        await fresh.prepare_attached()
+        self.assertFalse(fresh.fallback)
 
     async def test_input_waits_for_ready_and_freezes_one_shared_task(self) -> None:
         gate = self.gate(["input.submit", "tool.before", "tool.after"])
@@ -159,3 +176,69 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(AwError, "ready_not_confirmed"):
             await gate.prepare()
         self.assertFalse(self.client.tasks)
+
+
+class AdmissionUnitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_permanent_error_precedes_pending_attachment(self) -> None:
+        error = AwError("sdk_protocol_version")
+        instance = SimpleNamespace(
+            capabilities={"events": {"tool.before": []}},
+            wait_for_attach=False,
+            state="unavailable",
+            closed=False,
+            last_error=error,
+        )
+        gate = Admission(instance, events=["tool.before"])
+        # Callers refuse the unchecked operation; the cause is diagnosed once by code.
+        with self.assertLogs("aw_sdk.admission", level="WARNING") as logs:
+            for _ in range(2):
+                with self.assertRaises(AwError) as raised:
+                    await gate.prepare_attached()
+                self.assertEqual(raised.exception.code, "sdk_protocol_version")
+                self.assertIsNot(raised.exception, error)
+        self.assertIsNone(error.__traceback__)
+        self.assertEqual(instance._reported_fault, "sdk_protocol_version")
+        self.assertEqual(logs.output, ["WARNING:aw_sdk.admission:AW attachment degraded cause=sdk_protocol_version"])
+        self.assertTrue(gate.cancelled)
+
+    async def test_repeated_admission_failures_release_admissions_and_keep_traceback_empty(self) -> None:
+        import gc
+        import weakref
+        from aw_sdk import Instance
+
+        instance = Instance(
+            endpoint="/tmp/aw-unused.sock",
+            target="app",
+            capabilities={"events": {"tool.before": ["observe"]}},
+            availability="native_fallback",
+            install=lambda _: True,
+        )
+        try:
+            raise AwError("sdk_protocol_version")
+        except AwError as caught:
+            instance.last_error = caught
+        instance.wait_for_attach = False
+        instance.state = "unavailable"
+        self.assertIsNone(instance.last_error.__traceback__)
+
+        refs = []
+        with self.assertLogs("aw_sdk.admission", level="WARNING") as logs:
+            for index in range(100):
+                gate = Admission(
+                    instance,
+                    events=["tool.before"],
+                    environment={"REQUEST_TOKEN": f"secret-{index}"},
+                )
+                refs.append(weakref.ref(gate))
+                with self.assertRaisesRegex(AwError, "^sdk_protocol_version$"):
+                    await gate.prepare_attached()
+                await gate.close()
+                del gate
+        gc.collect()
+        self.assertEqual([ref() for ref in refs if ref() is not None], [])
+        self.assertIsNone(instance.last_error.__traceback__)
+        self.assertEqual(instance._reported_fault, "sdk_protocol_version")
+        self.assertEqual(
+            logs.output,
+            ["WARNING:aw_sdk.admission:AW attachment degraded cause=sdk_protocol_version"],
+        )

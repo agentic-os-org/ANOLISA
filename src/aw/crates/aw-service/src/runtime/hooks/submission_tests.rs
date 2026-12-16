@@ -69,6 +69,7 @@ fn submission_correlates_turns_without_registering_tools_and_cancels_replays() {
     let first = fixture
         .runtime
         .open_hook(
+            None,
             fixture.id.clone(),
             value.clone(),
             b"first".to_vec(),
@@ -78,6 +79,7 @@ fn submission_correlates_turns_without_registering_tools_and_cancels_replays() {
     let duplicate = fixture
         .runtime
         .open_hook(
+            None,
             fixture.id.clone(),
             value.clone(),
             b"first".to_vec(),
@@ -89,11 +91,18 @@ fn submission_correlates_turns_without_registering_tools_and_cancels_replays() {
     changed["input"]["text"] = json!("changed");
     assert!(fixture
         .runtime
-        .open_hook(fixture.id.clone(), changed, b"first".to_vec(), deadline())
+        .open_hook(
+            None,
+            fixture.id.clone(),
+            changed,
+            b"first".to_vec(),
+            deadline()
+        )
         .is_err());
     let other = fixture
         .runtime
         .open_hook(
+            None,
             fixture.id.clone(),
             event(&fixture, "session", "turn-2"),
             b"second".to_vec(),
@@ -115,7 +124,13 @@ fn submission_correlates_turns_without_registering_tools_and_cancels_replays() {
         .unwrap();
     assert!(fixture
         .runtime
-        .open_hook(fixture.id.clone(), value, b"first".to_vec(), deadline())
+        .open_hook(
+            None,
+            fixture.id.clone(),
+            value,
+            b"first".to_vec(),
+            deadline()
+        )
         .is_err());
     // Closing a turn in another session does not cancel the active session's turn.
     fixture
@@ -195,6 +210,7 @@ fn sequenced_submissions_retire_more_than_the_legacy_lifetime_limit() {
         let opened = fixture
             .runtime
             .open_hook(
+                None,
                 fixture.id.clone(),
                 value.clone(),
                 b"input".to_vec(),
@@ -205,6 +221,7 @@ fn sequenced_submissions_retire_more_than_the_legacy_lifetime_limit() {
             fixture
                 .runtime
                 .open_hook(
+                    None,
                     fixture.id.clone(),
                     value.clone(),
                     b"input".to_vec(),
@@ -220,7 +237,13 @@ fn sequenced_submissions_retire_more_than_the_legacy_lifetime_limit() {
         assert!(hooks.lock().unwrap().is_empty());
         assert!(fixture
             .runtime
-            .open_hook(fixture.id.clone(), value, b"input".to_vec(), deadline())
+            .open_hook(
+                None,
+                fixture.id.clone(),
+                value,
+                b"input".to_vec(),
+                deadline()
+            )
             .is_err());
     }
     assert!(fixture
@@ -240,6 +263,7 @@ fn sequenced_submission_close_before_open_fences_late_callbacks() {
     assert!(fixture
         .runtime
         .open_hook(
+            None,
             fixture.id.clone(),
             event(&fixture, "session", "1"),
             vec![],
@@ -255,6 +279,7 @@ fn sequenced_submission_close_before_open_fences_late_callbacks() {
     let active = fixture
         .runtime
         .open_hook(
+            None,
             fixture.id.clone(),
             event(&fixture, "session", "2"),
             vec![],
@@ -293,11 +318,12 @@ fn failed_submission_open_is_retired_without_renewing_its_budget() {
     invalid["agent"]["instance_id"] = json!("wrong");
     assert!(fixture
         .runtime
-        .open_hook(fixture.id.clone(), invalid, vec![], deadline())
+        .open_hook(None, fixture.id.clone(), invalid, vec![], deadline())
         .is_err());
     assert!(fixture
         .runtime
         .open_hook(
+            None,
             fixture.id.clone(),
             event(&fixture, "session", "1"),
             vec![],
@@ -311,6 +337,7 @@ fn failed_submission_open_is_retired_without_renewing_its_budget() {
     fixture
         .runtime
         .open_hook(
+            None,
             fixture.id.clone(),
             event(&fixture, "session", "2"),
             vec![],

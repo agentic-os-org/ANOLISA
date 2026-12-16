@@ -20,6 +20,18 @@ import os
 from typing import Any
 
 
+def classification_error(report: dict[str, Any]) -> str | None:
+    classification = report.get("failure_classification") or {}
+    reason = classification.get("key_reason_zh")
+    if (
+        classification.get("category") == "other"
+        and isinstance(reason, str)
+        and reason.startswith("LLM error:")
+    ):
+        return reason
+    return None
+
+
 def extract_failure_info(report: dict[str, Any] | None) -> str:
     """Extract failure reason from a trial report.
 
@@ -30,6 +42,9 @@ def extract_failure_info(report: dict[str, Any] | None) -> str:
         return "N/A"
     if report.get("status") == "succ":
         return "-"
+    error = classification_error(report)
+    if error:
+        return f"Classification unavailable | {error}"
     fc = report.get("failure_classification", {})
     category = fc.get("category", "")
     reason = fc.get("key_reason_zh", "")
@@ -51,8 +66,8 @@ def extract_failure_info(report: dict[str, Any] | None) -> str:
             result = "; ".join(snippets[:2]) if snippets else "unknown"
         else:
             return "unknown"
-    # Replace commas with semicolons to avoid CSV parsing issues
-    return result.replace(",", ";").replace("，", "；")
+    # csv.writer quotes delimiters without changing the diagnostic text.
+    return result
 
 
 def extract_trial_hash(trace_field: str) -> str:
@@ -85,7 +100,7 @@ def build_table(
     # Sort tasks alphabetically by task_id
     sorted_data = sorted(data, key=lambda t: t["task_id"])
 
-    has_reports = bool(reports)
+    has_reports = bool(reports) or any(task.get("error") and not task.get("trials") for task in data)
 
     # Column headers
     trial_cols = [
@@ -116,14 +131,22 @@ def build_table(
 
     for task in sorted_data:
         task_id = task["task_id"]
-        task_name = task["task_name"]
-        difficulty = task["difficulty"]
+        task_name = task.get("task_name", "")
+        difficulty = task.get("difficulty", "")
         avg_score = task.get("avg_score")
         pass_at_1 = task.get("pass_at_1")
         pass_hat_k = task.get("pass_hat_k")
         avg_passed = task.get("avg_passed")
 
         trials = task.get("trials", [])
+        if not trials and task.get("error"):
+            # Native worker failures have no trial record. Retain the task
+            # and diagnostic without inventing a trial ID, score or usage.
+            row = [""] * len(header)
+            row[:3] = [task_id, task_name, difficulty]
+            row[header.index("Overall")] = "ERROR"
+            row[header.index("Failure Reason")] = str(task["error"])
+            rows.append(row)
         for i, trial in enumerate(trials, 1):
             trace_field = trial.get("trace", "")
             trace_basename = os.path.basename(trace_field) if trace_field else ""

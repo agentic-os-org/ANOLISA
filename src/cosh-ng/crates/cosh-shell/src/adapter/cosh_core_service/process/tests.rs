@@ -424,3 +424,45 @@ printf '%s\n' '{{"type":"registry_response","request_id":"partial-save","success
         );
     }
 }
+
+library_tests! {
+#[test]
+fn live_oauth_logout_preserves_a_delayed_remote_report() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let script = directory.path().join("logout.sh");
+    std::fs::write(&script, r#"#!/bin/sh
+read -r request
+sleep 6
+printf '%s\n' '{"type":"registry_response","request_id":"delayed-logout","success":true,"data":{"removed_generation":1,"remote_revoked":false,"remote_error_code":"Cosh.OAuth.Timeout"}}'
+"#).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let prepared = super::super::super::PreparedInvocation {
+        program: script.to_string_lossy().into(),
+        args: vec![],
+        prompt: String::new(),
+    };
+    let mut process = super::spawn_process(
+        &prepared,
+        CoshApprovalMode::Recommend,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let (sender, _) = mpsc::channel();
+    let command = RegistryCommand {
+        request_id: "delayed-logout".into(),
+        domain: "auth".into(),
+        action: "oauth_logout".into(),
+        params: serde_json::Value::Null,
+        response_tx: sender,
+    };
+    let result = super::execute_registry(&mut process, &command);
+    super::stop_process(&mut process.child, Duration::from_millis(20));
+    assert_eq!(
+        result.unwrap(),
+        serde_json::json!({
+            "removed_generation":1,"remote_revoked":false,"remote_error_code":"Cosh.OAuth.Timeout"
+        })
+    );
+}
+}

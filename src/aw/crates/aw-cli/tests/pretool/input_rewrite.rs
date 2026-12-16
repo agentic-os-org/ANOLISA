@@ -36,7 +36,7 @@ print(json.dumps(reply))
 "#).unwrap();
             let mut document = f.document();
             document["spec"]["agents"] = json!({"agent":{"adapter":adapter,"argv":["/bin/true"]}});
-            document["spec"]["providers"] = json!({"policy":{"protocol":"aw-provider/v1alpha1","transport":{"type":"stdio","location":"agent","argv":[f.python,provider]},"timeout_ms":2000,"max_output_bytes":4096,"config":{"verdict":verdict}}});
+            document["spec"]["providers"] = json!({"policy":{"protocol":"aw-provider/v1alpha2","transport":{"type":"stdio","location":"agent","argv":[f.python,provider]},"timeout_ms":2000,"max_output_bytes":4096,"config":{"verdict":verdict}}});
             document["spec"]["events"] = json!({"tool.before":{"enabled":true,"steps":[
                 {"id":"rewrite","provider":"policy","operation":"rewrite","effects":["replace_input"],"on_error":"block"},
                 {"id":"security","provider":"policy","operation":"scan","effects":["observe","block"],"on_error":"block"}]}});
@@ -126,6 +126,12 @@ print(json.dumps(reply))
                         blocked(&adapter, &output),
                         "{adapter}/{verdict}/{step}: {output:?}"
                     );
+                    if matches!(adapter.as_str(), "pi" | "deepseek-harness") && verdict == "deny" {
+                        assert!(
+                            output.status.success(),
+                            "an explicit denial must retain its directive"
+                        );
+                    }
                     assert!(!text.contains("rewritten"));
                     break;
                 } else if verdict == "allow" {
@@ -198,7 +204,7 @@ print(json.dumps(reply))
 "#).unwrap();
         let mut document = f.document();
         document["spec"]["agents"] = json!({"agent":{"adapter":adapter,"argv":["/bin/true"]}});
-        document["spec"]["providers"] = json!({"policy":{"protocol":"aw-provider/v1alpha1","transport":{"type":"stdio","location":"agent","argv":[f.python,provider]},"timeout_ms":2000,"max_output_bytes":4096,"config":{}}});
+        document["spec"]["providers"] = json!({"policy":{"protocol":"aw-provider/v1alpha2","transport":{"type":"stdio","location":"agent","argv":[f.python,provider]},"timeout_ms":2000,"max_output_bytes":4096,"config":{}}});
         document["spec"]["events"] = json!({"tool.before":{"enabled":true,"steps":[
             {"id":"scan","provider":"policy","operation":"scan_code","effects":["observe","block"],"on_error":"block"},
             {"id":"sandbox","provider":"policy","operation":"sandbox_wrap","effects":["observe","block","replace_input"],"on_error":"block"}]}});

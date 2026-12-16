@@ -41,10 +41,13 @@ the affected Rust component's gate. `ktuner tune`,
 FUSE mounts, eBPF tracing, and system daemons need host privileges or kernel
 features beyond a normal unit-test run.
 
-The [CI workflow](https://github.com/agentic-os-org/ANOLISA/blob/main/.github/workflows/ci.yaml) adds coverage, packaging,
-frontend, adapter, and integration checks for selected components. Those jobs
-are stricter than the smallest local commands in the matrix, so consult the
-workflow when a change touches a generated package or a framework adapter.
+The [Components workflow](https://github.com/agentic-os-org/ANOLISA/blob/main/.github/workflows/ci.yaml)
+selects tests for each PR. To find the commands for a selected component,
+follow its `uses` entry to `ci-<component>.yaml`. Editing the Tokenless
+workflow runs the Tokenless checks. Editing only the dispatcher exercises
+the routing and repository checks without starting component suites.
+Shared build inputs can select multiple components. AgentSight resource
+measurements have their own selection rule in the dispatcher.
 
 ## 2. Aggregate tests and pull-request gates
 
@@ -59,15 +62,16 @@ cosh-ng, os-skills, ws-ckpt, anolisa, SkillFS, or ktuner.
 ./tests/run-all-tests.sh --filter memory
 ```
 
-The script currently skips work when prerequisites are missing. It skips
-agent-sec-core Python tests without `uv`, skips its sandbox e2e test when
-`/usr/local/bin/linux-sandbox` is absent, skips AgentSight without `cargo`,
-and skips tokenless only when neither `make` nor `cargo` is available. It also
-skips agent-memory outside Linux or when `cargo` is unavailable. It still
-prints a success line after these skips,
-so a zero exit status does not prove that every test ran. The agent-sec-core
-e2e invocation also depends on its current working-directory layout. Use the
-component Makefiles for a reliable local gate.
+With `--filter sec`, the runner checks two prerequisites independently. Without
+`uv`, it skips the agent-sec-core Python suite. It still runs the sandbox e2e
+script if it finds `linux-sandbox` in `/usr/bin`, on `PATH`, or in the legacy
+`/usr/local/bin` location. The runner locates the e2e script relative to the
+repository, not the directory you invoke it from.
+
+AgentSight is skipped without `cargo`, tokenless when neither `make` nor
+`cargo` is available, and agent-memory outside Linux or without `cargo`.
+Check the skip messages: the runner prints a success line even when both
+`sec` checks were skipped. Use the component Makefiles for a reliable local gate.
 
 For a pull request, select the rows in the component matrix that correspond to
 the changed files and run their build, lint, and test commands. Add platform,

@@ -20,6 +20,7 @@ import { useI18n, useLocaleTag } from '../i18n';
 import type { MessageKey } from '../i18n';
 import type { Round } from '../utils/roundModel';
 import { groupIntoRounds, initialRound, roundStats } from '../utils/roundModel';
+import { formatStepMessage } from '../utils/roundModel';
 import { compoundedSavingsRate } from '../utils/savings';
 import { OPTIMIZATION_STRATEGIES } from '../utils/optimizationStrategies';
 import { downloadBlob } from '../utils/download';
@@ -247,11 +248,14 @@ const StepCard: React.FC<StepCardProps> = ({ step, expandedSections, onToggleSec
         {/* Body */}
         <div className="px-5 pb-4">
           {/* Message */}
-          {step.message ? (
-            <ExpandableText text={step.message} className="text-gray-700 bg-gray-50" />
-          ) : (
-            <span className="text-xs text-gray-400 italic">{t('atif.noMessageContent')}</span>
-          )}
+          {(() => {
+            const messageText = formatStepMessage(step.message);
+            return messageText ? (
+              <ExpandableText text={messageText} className="text-gray-700 bg-gray-50" />
+            ) : (
+              <span className="text-xs text-gray-400 italic">{t('atif.noMessageContent')}</span>
+            );
+          })()}
 
           {/* Agent-only sections */}
           {step.source === 'agent' && (
@@ -630,7 +634,7 @@ const MetricCard: React.FC<{ label: string; value: string; color: string; sub?: 
 // A session lives in either store: eBPF-captured genai events (genai_events.db)
 // or a collector-ingested log trajectory (trajectories.db). Both now serve the
 // same ATIF schema, so only the lookup differs — try the export first, since it
-// carries token metrics, then fall back for sessions never seen on the wire.
+// carries token metrics, then fall back when captured data is missing or unavailable.
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -650,10 +654,16 @@ function optionalArray(value: unknown, accepts: (item: unknown) => boolean): boo
   return value == null || (Array.isArray(value) && value.every(accepts));
 }
 
+function isAtifContentPart(value: unknown): boolean {
+  return isRecord(value) && typeof value.type === 'string';
+}
+
 function isAtifStep(value: unknown): boolean {
   if (!isRecord(value) || !Number.isSafeInteger(value.step_id) || (value.step_id as number) < 0
     || typeof value.source !== 'string'
-    || !optionalStrings(value, ['message', 'timestamp', 'model_name', 'reasoning_content'])) return false;
+    || !(value.message == null || typeof value.message === 'string'
+      || (Array.isArray(value.message) && value.message.every(isAtifContentPart)))
+    || !optionalStrings(value, ['timestamp', 'model_name', 'reasoning_content'])) return false;
   if (!optionalArray(value.tool_calls, call => isRecord(call)
     && typeof call.tool_call_id === 'string' && typeof call.function_name === 'string')) return false;
   if (value.metrics != null && (!isRecord(value.metrics)
@@ -691,11 +701,15 @@ async function loadSessionDoc(
   sessionId: string,
   t: (key: MessageKey, params?: Record<string, string | number>) => string,
 ): Promise<AtifDocument> {
+  let exportError: unknown;
   try {
     const exported = await fetchAtifBySession(sessionId);
     if (isAtifDocument(exported)) return exported;
   } catch (e: any) {
-    if (e?.status !== 404) throw e;
+    if (e?.status !== 404) {
+      if (typeof e?.status !== 'number' || e.status < 500 || e.status >= 600) throw e;
+      exportError = e;
+    }
   }
 
   try {
@@ -703,6 +717,7 @@ async function loadSessionDoc(
     if (isAtifDocument(collected)) return collected;
     throw new Error(t('atif.malformedCollected', { id: sessionId }));
   } catch (fallbackErr: any) {
+    if (exportError) throw exportError;
     if (fallbackErr?.status === 404) {
       throw new Error(t('atif.sessionNotFound', { id: sessionId }));
     }

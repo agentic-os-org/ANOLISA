@@ -335,23 +335,42 @@ enum PlanReply {
     Chunked(&'static [u8]),
     MissingText,
     MissingUsage,
+    Sse { complete: bool, metered: bool },
 }
 
-fn respond_to_plan(
-    mut stream: std::net::TcpStream,
-    variant: PlanReply,
-    scratch: Option<&Path>,
-) -> bool {
+fn write_sse_plan(stream: &mut std::net::TcpStream, audit: &Value, complete: bool, metered: bool) {
+    stream
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    for event in [
+        json!({"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":audit.to_string()}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":metered.then(|| json!({"output_tokens":1}))}),
+    ] {
+        write!(stream, "data: {event}\r\n\r\n").unwrap();
+    }
+    if complete {
+        stream
+            .write_all(b"data: {\"type\":\"message_stop\"}\n\n")
+            .unwrap();
+    }
+}
+
+fn read_plan_request(stream: &std::net::TcpStream) -> Option<Value> {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let mut reader = BufReader::new(&stream);
+    let mut reader = BufReader::new(stream);
     let mut length = 0;
     let mut header = String::new();
     loop {
         header.clear();
         if reader.read_line(&mut header).unwrap() == 0 {
-            return false;
+            return None;
         }
         if header == "\r\n" {
             break;
@@ -365,7 +384,18 @@ fn respond_to_plan(
     assert!((1..=2_000_000).contains(&length));
     let mut bytes = vec![0; length];
     reader.read_exact(&mut bytes).unwrap();
-    let request: Value = serde_json::from_slice(&bytes).unwrap();
+    Some(serde_json::from_slice(&bytes).unwrap())
+}
+
+fn respond_to_plan(
+    mut stream: std::net::TcpStream,
+    variant: PlanReply,
+    scratch: Option<&Path>,
+) -> bool {
+    let Some(request) = read_plan_request(&stream) else {
+        return false;
+    };
+    assert_eq!(request["stream"], true);
     if let PlanReply::GatewayLimit(limit) = variant {
         assert_eq!(request["model"], "deepseek-v4.1-flash-1017");
         if request["max_tokens"].as_u64().unwrap() > u64::from(limit) {
@@ -408,6 +438,10 @@ fn respond_to_plan(
     let mut envelope = json!({"content":[{"type":"text","text":audit.to_string()}],
         "usage":{"input_tokens":1,"output_tokens":1},"stop_reason":"end_turn"});
     match variant {
+        PlanReply::Sse { complete, metered } => {
+            write_sse_plan(&mut stream, &audit, complete, metered);
+            return true;
+        }
         PlanReply::Chunked(wire) => {
             stream
                 .write_all(
@@ -521,11 +555,31 @@ fn plan_honors_a_compatible_gateways_judge_output_cap() {
 fn plan_distinguishes_unusable_responses_and_recovers_an_interrupted_body_once() {
     use PlanReply::{Chunked, MissingText, MissingUsage, Truncated, Valid};
 
+    const INTERRUPTED_SSE: PlanReply = PlanReply::Sse {
+        complete: false,
+        metered: true,
+    };
+    const COMPLETE_SSE: PlanReply = PlanReply::Sse {
+        complete: true,
+        metered: true,
+    };
+    const UNMETERED_SSE: PlanReply = PlanReply::Sse {
+        complete: true,
+        metered: false,
+    };
     const MISSING_TERMINATOR: PlanReply = Chunked(b"2\r\n{}\r\n");
     const PARTIAL_CHUNK: PlanReply = Chunked(b"2\r\n{");
     const COMPLETE_BAD_JSON: PlanReply = Chunked(b"1\r\n{\r\n0\r\n\r\n");
 
     for (replies, expected, calls, success) in [
+        (
+            &[INTERRUPTED_SSE, COMPLETE_SSE][..],
+            "body_truncated",
+            2,
+            true,
+        ),
+        (&[INTERRUPTED_SSE][..], "body_truncated", 2, false),
+        (&[UNMETERED_SSE][..], "missing_usage", 1, true),
         (&[Truncated, Valid][..], "body_truncated", 2, true),
         (&[Truncated][..], "body_truncated", 2, false),
         (&[MISSING_TERMINATOR, Valid][..], "body_truncated", 2, true),
@@ -581,7 +635,7 @@ fn plan_distinguishes_unusable_responses_and_recovers_an_interrupted_body_once()
             assert_eq!(diagnostic["reason"], expected, "{stderr}");
             assert_eq!(diagnostic["http_status"], 200, "{stderr}");
             let received = diagnostic["received_bytes"].as_u64().unwrap();
-            if matches!(replies[0], Chunked(_)) {
+            if matches!(replies[0], Chunked(_) | PlanReply::Sse { .. }) {
                 assert!(diagnostic.get("declared_bytes").is_none(), "{stderr}");
             } else {
                 let declared = diagnostic["declared_bytes"].as_u64().unwrap();

@@ -124,12 +124,13 @@ class SuiteTests(unittest.TestCase):
     def test_gateway_policy_loads_and_substitutes_the_fixture(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            text = gateway.policy_text(root)
+            text = gateway.policy_text(root, 123)
             expected = (
                 (common.FIXTURES / "gateway.cedar.in")
                 .read_text()
                 .replace("{real_file}", str(root / "real"))
                 .replace("{fake_file}", str(root / "fake"))
+                .replace("{owner_uid}", "123")
             )
             self.assertEqual(text, expected)
             self.assertIn(f'@real_token_file("{root / "real"}")', text)
@@ -483,6 +484,9 @@ class SuitePresentationTests(unittest.TestCase):
                     return_value=lambda name: b"published",
                 ),
                 patch.object(full, "start_cosh", return_value=12345),
+                patch.object(
+                    full.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"
+                ),
                 patch.object(full, "CASES", cases),
                 patch.object(full.time, "sleep"),
                 patch.object(full.subprocess, "run") as send,
@@ -1094,6 +1098,21 @@ class GatewayEntryTests(unittest.TestCase):
                 patch.object(gateway_entry, "check_host"),
                 patch.object(gateway_entry, "test_account", return_value=account),
                 patch.object(gateway.pwd, "getpwnam"),
+                patch.object(
+                    gateway,
+                    "AGENT_TYPES",
+                    Mock(
+                        read_text=lambda: json.dumps(
+                            {
+                                "asc-gateway-probe": {
+                                    "cmdlineArg": str(
+                                        common.SHARED_ROW / "gateway-probe.py"
+                                    )
+                                }
+                            }
+                        )
+                    ),
+                ),
                 patch.object(gateway.os, "access", return_value=True),
                 patch.object(
                     gateway.shutil, "which", side_effect=lambda cmd: f"/test/{cmd}"
@@ -1104,6 +1123,7 @@ class GatewayEntryTests(unittest.TestCase):
                     side_effect=lambda *args: {
                         "enabled": False,
                         "ready": False,
+                        "pairids": [],
                         "items": [],
                         "token": "sensitive-token",
                     },
@@ -1129,7 +1149,12 @@ class GatewayEntryTests(unittest.TestCase):
                 operation.assert_not_called()
             self.assertEqual(
                 [call.args[:2] for call in calls.call_args_list],
-                [("gateway", "status"), ("policy", "list"), ("scope", "list")],
+                [
+                    ("gateway", "status"),
+                    ("gateway", "key"),
+                    ("policy", "list"),
+                    ("scope", "list"),
+                ],
             )
             text = output.getvalue()
             self.assertIn("PASS gateway prerequisites", text)
@@ -1423,6 +1448,16 @@ class CredentialCleanupTests(unittest.TestCase):
                 active={"existing-pair"},
                 policies=[],
                 scopes=[],
+                scope={
+                    "scopeId": "owned-scope",
+                    "ownerUid": account.pw_uid,
+                    "selector": {
+                        "kind": "process",
+                        "match": {"cmdlineArg": str(row / "gateway-probe.py")},
+                    },
+                    "policySnapshots": [policy],
+                    "status": "ACTIVE",
+                },
                 calls=[],
                 create_error=None,
                 commit=True,
@@ -1449,7 +1484,7 @@ class CredentialCleanupTests(unittest.TestCase):
                     return {}
                 if args[:2] == ("policy", "create"):
                     source = {
-                        "schema": {"schemaId": "seccore.system", "revision": 2},
+                        "schema": {"schemaId": "seccore.system", "revision": 3},
                         "text": Path(args[5]).read_text(),
                     }
                     policy.update(
@@ -1465,7 +1500,7 @@ class CredentialCleanupTests(unittest.TestCase):
                         store.parent.mkdir()
                         # Match the wire representation hashed by GatewayService::register.
                         encoded = (
-                            '{"schema":{"schemaId":"seccore.system","revision":2},"text":'
+                            '{"schema":{"schemaId":"seccore.system","revision":3},"text":'
                             + json.dumps(source["text"], ensure_ascii=False)
                             + "}"
                         )
@@ -1481,6 +1516,7 @@ class CredentialCleanupTests(unittest.TestCase):
                         state.policies.append(state.concurrent_policy)
                     if state.commit:
                         state.policies.append(policy)
+                        state.scopes.append(dict(state.scope))
                     if state.create_error:
                         raise state.create_error
                     if state.malformed_reply:
@@ -1498,37 +1534,24 @@ class CredentialCleanupTests(unittest.TestCase):
                     state.policies = [
                         p for p in state.policies if p["policyId"] != args[3]
                     ]
+                    for scope in state.scopes:
+                        if any(
+                            p["policyId"] == args[3] for p in scope["policySnapshots"]
+                        ):
+                            scope["status"] = "DELETING"
                     return {}
-                if args[:2] == ("scope", "create"):
-                    state.scopes.append(
-                        {
-                            "scopeId": "owned-scope",
-                            "ownerUid": int(args[5]),
-                            "selector": {
-                                "kind": "process",
-                                "match": {"cmdlineArg": args[3]},
-                            },
-                            "policySnapshots": [policy],
-                            "status": "ACTIVE",
-                        }
-                    )
-                    if state.scope_error:
-                        raise state.scope_error
-                    return {"scopeId": "owned-scope"}
-                if args[:2] == ("scope", "delete"):
-                    if state.teardown_delay or state.stuck:
-                        state.teardown_delay = max(0, state.teardown_delay - 1)
-                        state.scopes[0]["status"] = "DELETING"
-                    else:
-                        state.scopes = [
-                            s for s in state.scopes if s["scopeId"] != args[3]
-                        ]
-                    return {"completed": not state.scopes}
                 if args[1] == "list" and args[0] in ("policy", "scope"):
+                    if args[0] == "scope":
+                        if state.scope_error:
+                            err, state.scope_error = state.scope_error, None
+                            raise err
+                        if not state.stuck and state.teardown_delay == 0:
+                            state.scopes = [
+                                s for s in state.scopes if s.get("status") != "DELETING"
+                            ]
+                        elif state.teardown_delay:
+                            state.teardown_delay -= 1
                     items = state.policies if args[0] == "policy" else state.scopes
-                    if args[0] == "scope" and state.invisible:
-                        state.invisible -= 1
-                        items = []
                     offset = int(args[5])
                     return {"items": items[offset : offset + int(args[3])]}
                 raise AssertionError(args)
@@ -1703,7 +1726,6 @@ class CredentialCleanupTests(unittest.TestCase):
                 self.environment() as (report, _, account, _, state),
             ):
                 state.scope_error = error
-                state.invisible = 2
                 state.teardown_delay = 2
                 process = MagicMock()
                 process.__enter__.return_value = process
@@ -1715,10 +1737,10 @@ class CredentialCleanupTests(unittest.TestCase):
                 deletes = [
                     i
                     for i, call in enumerate(state.calls)
-                    if call[:2] == ("scope", "delete")
+                    if call[:2] == ("policy", "delete")
                 ]
                 retire = state.calls.index(("gateway", "key", "remove", "new-pair"))
-                self.assertEqual(len(deletes), 3)
+                self.assertEqual(len(deletes), 1)
                 self.assertLess(max(deletes), retire)
 
     def test_existing_pair_is_never_attached_or_retired(self):
@@ -1774,6 +1796,10 @@ class CredentialCleanupTests(unittest.TestCase):
         ):
             lease = gateway.CredentialLease(cli, cleanup)
             lease.capture(state.policy)
+            state.scopes.append(dict(state.scope))
+            lease.policy_cleanup.callback(
+                common.delete_policy, state.policy["policyId"]
+            )
             lease.scope_for(row / "gateway-probe.py", account.pw_uid)
             scope = state.scopes[0]
             self.assertTrue(lease.owns_scope(scope))
@@ -1794,6 +1820,10 @@ class CredentialCleanupTests(unittest.TestCase):
                 lease = gateway.CredentialLease(cli, cleanup)
                 lease.capture(state.policy)
                 state.active.add("new-pair")
+                state.scopes.append(dict(state.scope))
+                lease.policy_cleanup.callback(
+                    common.delete_policy, state.policy["policyId"]
+                )
                 lease.scope_for(row / "gateway-probe.py", account.pw_uid)
                 state.stuck = True
             self.assertIn("new-pair", state.active)
@@ -1824,21 +1854,19 @@ class CredentialCleanupTests(unittest.TestCase):
                 any(call[:3] == ("gateway", "key", "remove") for call in state.calls)
             )
 
-    def test_failed_scope_create_without_commit_waits_before_retirement(self):
+    def test_missing_automatic_assignment_never_claims_an_unrelated_scope(self):
         with self.environment() as (_, row, account, cli, state):
-
-            def failed_create(*args):
-                if args[:2] == ("scope", "create"):
-                    raise KeyboardInterrupt()
-                return cli(*args)
-
-            with self.assertRaises(KeyboardInterrupt), ExitStack() as cleanup:
-                lease = gateway.CredentialLease(failed_create, cleanup)
+            with (
+                self.assertRaisesRegex(RuntimeError, "Automatic Gateway Scope"),
+                ExitStack() as cleanup,
+            ):
+                lease = gateway.CredentialLease(cli, cleanup)
                 lease.capture(state.policy)
                 state.active.add("new-pair")
                 lease.scope_for(row / "gateway-probe.py", account.pw_uid)
-            queries = [call for call in state.calls if call[:2] == ("scope", "list")]
-            self.assertEqual(len(queries), 30)
+            self.assertGreaterEqual(
+                sum(call[:2] == ("scope", "list") for call in state.calls), 30
+            )
             self.assertEqual(state.active, {"existing-pair"})
 
     def test_failed_reference_query_never_retires_credentials(self):

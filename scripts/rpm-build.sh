@@ -5,7 +5,7 @@
 #   ./scripts/rpm-build.sh <package>        Build a single package
 #   ./scripts/rpm-build.sh all              Build all packages
 #
-# Packages: copilot-shell, agent-sec-core, os-skills, agentsight, tokenless, agent-memory, skillfs, ktuner, anolisa, cosh-ng
+# Packages: copilot-shell, agent-sec-core, os-skills, agentsight, tokenless, agent-memory, skillfs, ktuner, anolisa, cosh-ng, aw
 #
 # Environment variables:
 #   VERSION    Override version for .spec.in templates (default: auto-detect)
@@ -33,6 +33,8 @@ MEM_DIR="${ROOT_DIR}/src/agent-memory"
 SKILLFS_DIR="${ROOT_DIR}/src/skillfs"
 KTUNER_DIR="${ROOT_DIR}/src/ktuner"
 COSH_DIR="${ROOT_DIR}/src/cosh-ng"
+AW_DIR="${ROOT_DIR}/src/aw"
+AW_PKG_DIR="${ROOT_DIR}/distribution/packaging/aw"
 SANDBOX_PKG_DIR="${ROOT_DIR}/distribution/anolisa/packaging/sandbox"
 
 # gVisor upstream release (overridable via env). Format: YYYYMMDD
@@ -1072,6 +1074,76 @@ build_cosh_ng() {
 }
 
 # =============================================================================
+# aw (core + Provider bridges + matched SDK archives)
+# =============================================================================
+build_aw() {
+    log "=========================================="
+    log "Building RPM: aw"
+    log "=========================================="
+
+    local staging_tool="${AW_PKG_DIR}/rpm_source.py"
+    if [ ! -f "$staging_tool" ]; then
+        err "AW RPM source staging tool not found: $staging_tool"
+        return 1
+    fi
+
+    local python_bin="${PYTHON:-python3}"
+    local cargo_bin="${CARGO:-cargo}"
+
+    local stage_args=(
+        --repo "$ROOT_DIR"
+        --sources-dir "${BUILD_DIR}/SOURCES"
+        --spec-dir "${BUILD_DIR}/SPECS"
+        --python "$python_bin"
+        --cargo "$cargo_bin"
+        --overwrite
+    )
+    # Use the candidate commit's spec template unless AW_SPEC_IN explicitly overrides it.
+    if [ -n "${AW_SPEC_IN:-}" ]; then
+        if [ ! -f "$AW_SPEC_IN" ]; then
+            err "Spec template override not found: $AW_SPEC_IN"
+            return 1
+        fi
+        stage_args+=( --spec-template "$AW_SPEC_IN" )
+    fi
+    [ -n "${VERSION:-}" ] && stage_args+=( --version "$VERSION" )
+    [ -n "${AW_CANDIDATE:-}" ] && stage_args+=( --candidate "$AW_CANDIDATE" )
+    [ -n "${AW_PACKAGE_NAME:-}" ] && stage_args+=( --package-name "$AW_PACKAGE_NAME" )
+    [ -n "${AW_REPOSITORY_URL:-}" ] && stage_args+=( --repository-url "$AW_REPOSITORY_URL" )
+    if [ "${AW_TAG_PREFIX+x}" = "x" ]; then
+        stage_args+=( --tag-prefix "$AW_TAG_PREFIX" )
+    fi
+    case "${AW_REQUIRE_TAG:-0}" in
+        1|true|TRUE|yes|YES) stage_args+=( --require-tag ) ;;
+    esac
+    case "${AW_ALLOW_DIRTY:-0}" in
+        1|true|TRUE|yes|YES) stage_args+=( --allow-dirty ) ;;
+    esac
+
+    log "Step 1/2: Staging AW source, matched SDK receipts, vendored crates, and spec..."
+    local stage_json
+    stage_json=$("$python_bin" -B "$staging_tool" "${stage_args[@]}")
+    printf '%s\n' "$stage_json"
+    local spec_file
+    spec_file=$(printf '%s' "$stage_json" | "$python_bin" -c 'import json, sys; print(json.load(sys.stdin)["spec_file"])')
+    if [ -z "$spec_file" ] || [ ! -f "$spec_file" ]; then
+        err "Rendered spec file not found: ${spec_file:-<empty>}"
+        return 1
+    fi
+
+    local aw_defines=()
+    [ -n "${AW_PREFIX:-}" ] && aw_defines+=( --define "aw_prefix ${AW_PREFIX}" )
+    [ -n "${AW_NAMESPACE:-}" ] && aw_defines+=( --define "aw_namespace ${AW_NAMESPACE}" )
+    [ -n "${CARGO:-}" ] && aw_defines+=( --define "aw_cargo ${CARGO}" )
+    [ -n "${AW_CARGO_JOBS:-}" ] && aw_defines+=( --define "aw_cargo_jobs ${AW_CARGO_JOBS}" )
+
+    log "Step 2/2: Running rpmbuild..."
+    rpmbuild_with_dist "$spec_file" "${aw_defines[@]}"
+
+    ok "aw RPMs built successfully"
+}
+
+# =============================================================================
 # sandbox: shared helpers
 # =============================================================================
 
@@ -1087,10 +1159,14 @@ gvisor_arch() {
 # Run rpmbuild with optional --define dist override (alinux4/alinux3 etc.)
 rpmbuild_with_dist() {
     local spec_file="$1"
-    local extra_defines=()
+    shift
+    local extra_defines=( "$@" )
     # Pass spec_release_suffix through if set (used by cmdoutput-fix.patch path).
     if [ -n "${SPEC_RELEASE_SUFFIX:-}" ]; then
         extra_defines+=( --define "spec_release_suffix ${SPEC_RELEASE_SUFFIX}" )
+    fi
+    if [ -n "${ANOLIS_RELEASE:-}" ]; then
+        extra_defines+=( --define "anolis_release ${ANOLIS_RELEASE}" )
     fi
     if [ -n "$DIST_TAG" ]; then
         "$RPMBUILD" -ba --nodeps \
@@ -1349,6 +1425,7 @@ usage() {
     echo "  ktuner                    Build ktuner RPM"
     echo "  anolisa                   Build anolisa RPM"
     echo "  cosh-ng                   Build cosh-ng RPM"
+    echo "  aw                        Build aw and Provider bridge RPMs with matched SDKs"
     echo "  gvisor-runsc              Build gvisor-runsc RPM (sandbox)"
     echo "  containerd-shim-runsc-v1  Build containerd-shim-runsc-v1 RPM (sandbox)"
     echo "  atelet                    Build atelet RPM (sandbox, placeholder)"
@@ -1420,6 +1497,9 @@ case "$TARGET" in
     cosh-ng)
         build_cosh_ng
         ;;
+    aw)
+        build_aw
+        ;;
     gvisor-runsc)
         build_gvisor_runsc
         ;;
@@ -1449,6 +1529,7 @@ case "$TARGET" in
         build_ktuner
         build_anolisa
         build_cosh_ng
+        build_aw
         ;;
     *)
         err "Unknown package: $TARGET"

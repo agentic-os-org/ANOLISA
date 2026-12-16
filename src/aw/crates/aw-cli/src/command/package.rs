@@ -1,6 +1,7 @@
 //! Typed Provider-extension and offline-edit options, independent of runtime state.
 
 use clap::Args;
+use std::path::Path;
 
 #[derive(Args, Debug, PartialEq)]
 pub(super) struct Install {
@@ -80,6 +81,9 @@ pub(super) struct Configure {
     /// Explicit distributor or Provider configuration template
     #[arg(long, value_name = "ABS_FILE")]
     pub template: Option<String>,
+    /// Write a short capability policy and a separate generated deployment binding
+    #[arg(long)]
+    pub short: bool,
     /// Literal template variable NAME=VALUE; PREFIX and STATE are supplied by AW
     #[arg(long, value_name = "NAME=VALUE", requires = "template")]
     pub template_var: Vec<String>,
@@ -108,6 +112,12 @@ pub(super) struct Configuration {
 pub(super) struct Show {
     #[command(flatten)]
     pub configuration: Configuration,
+    /// Show the effective Hook requirements for one bound target
+    #[arg(long, value_name = "TARGET", conflicts_with_all = ["sdk_target", "event", "provider", "id"])]
+    pub agent: Option<String>,
+    /// Generated target and Provider binding for an aw/v1alpha2 policy
+    #[arg(long, value_name = "FILE")]
+    pub binding: Option<String>,
     /// Show SDK settings for the Adapter's unique or named target
     #[arg(long, value_name = "ADAPTER[/TARGET]", conflicts_with_all = ["event", "provider", "id"])]
     pub sdk_target: Option<String>,
@@ -208,13 +218,21 @@ pub(super) struct RemoveNativeSource {
     pub output: crate::output::Options,
 }
 
-pub(super) fn show_target(path: &str, selection: &str) -> crate::cli::Result<crate::cli::Exit> {
+pub(super) fn show_target(
+    path: &str,
+    selection: &str,
+    binding: Option<String>,
+) -> crate::cli::Result<crate::cli::Exit> {
     let (adapter, target) = selection
         .split_once('/')
         .map_or((selection, None), |(adapter, target)| {
             (adapter, Some(target))
         });
-    let config = aw_package::config_edit::read_configuration(std::path::Path::new(path))?;
+    let path = Path::new(path);
+    let bytes = aw_package::config_edit::read_configuration_bytes(path)?;
+    let bytes =
+        crate::configuration::from_bytes(path, bytes, binding.as_deref().map(Path::new))?.bytes;
+    let config = aw_config::Validator::new()?.parse(&bytes)?;
     let spec = &config.as_value()["spec"];
     let agents = spec["agents"]
         .as_object()
@@ -225,12 +243,33 @@ pub(super) fn show_target(path: &str, selection: &str) -> crate::cli::Result<cra
     let view = match (matches.next(), matches.next()) {
         (Some((name, agent)), None) => {
             let requirements = aw_config::requirements::project(&config, name)?;
+            let daemon = &spec["daemon"];
+            let path = |key: &str| {
+                daemon[key]
+                    .as_str()
+                    .map(Path::new)
+                    .ok_or(aw_config::Error::InvalidSchema)
+            };
+            let endpoint = match aw_config::service_paths::resolve_semantic(
+                path("state_dir")?,
+                path("endpoint")?,
+                None,
+            ) {
+                Ok(endpoint) => Some(endpoint),
+                Err(aw_config::service_paths::Error::Unresolved) => None,
+                Err(error) => return Err(error.into()),
+            };
             let mut view = serde_json::json!({
                 "target": name,
-                "daemon": {"endpoint": spec["daemon"]["endpoint"], "state_dir": spec["daemon"]["state_dir"]},
+                "endpoint": endpoint,
                 "input_enabled": requirements.iter().any(|event| event.event == "input.submit"),
                 "target_requires_service": requirements.iter().any(|event| event.required),
             });
+            if let Some(policy) =
+                aw_config::requirements::startup_tool_policy(config.as_value(), &requirements)
+            {
+                view["tool_policy"] = policy;
+            }
             if aw_config::direct_model_transport(agent) {
                 view["model_transport"] = serde_json::json!("direct");
             }

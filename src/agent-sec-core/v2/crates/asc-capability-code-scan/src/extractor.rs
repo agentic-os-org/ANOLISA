@@ -8,7 +8,7 @@
 
 use std::sync::OnceLock;
 
-use fancy_regex::Regex;
+use fancy_regex::{Regex, RegexBuilder};
 
 use crate::errors::CodeScanError;
 use crate::rules::Language;
@@ -26,9 +26,35 @@ const PYTHON_SHELL_COMMAND_ARGUMENTS: &[(&str, &str)] = &[
 ];
 
 pub(crate) fn extract_python_shell_commands(code: &str) -> Result<Vec<&str>, CodeScanError> {
-    static COMMANDS: OnceLock<Regex> = OnceLock::new();
-    // Consume literals in atomic runs to avoid false call sites and per-character backtracking.
-    let pattern = COMMANDS.get_or_init(|| {
+    let mut commands = Vec::new();
+    for captures in python_shell_command_regex(code.len()).captures_iter(code) {
+        let captures = captures.map_err(|_| CodeScanError::EngineResource)?;
+        if let Some(command) = captures.name("double").or_else(|| captures.name("single")) {
+            commands.push(command.as_str());
+        }
+    }
+    Ok(commands)
+}
+
+/// Backtracking allowance for inline Python command extraction, in steps.
+///
+/// `fancy-regex`'s default budget exhausted at roughly 104 KiB of input, which
+/// failed the whole scan and dropped every finding (the 1.4.0 regression in
+/// #11853). The extraction pattern is heavier than any single scan rule and,
+/// unlike the rule matcher, has no linear candidate prefilter, so its allowance
+/// must grow with the input. Measured on the #11853 padding, the benign cost
+/// stays under 8M steps through ~600 KiB and under 64M steps at the 4 MiB RPC
+/// body bound, so a two-tier budget bounds work on the common (small, untrusted)
+/// snippet while still clearing the largest accepted request. Compiled regexes
+/// are cached per tier because building this pattern costs tens of milliseconds
+/// and a scan must not recompile it.
+const SMALL_INPUT_MAX_BYTES: usize = 512 * 1024;
+const SMALL_INPUT_BACKTRACK_LIMIT: usize = 16_000_000;
+const LARGE_INPUT_BACKTRACK_LIMIT: usize = 128_000_000;
+
+fn python_shell_command_regex(input_len: usize) -> &'static Regex {
+    fn compile(limit: usize) -> Regex {
+        // Consume literals in atomic runs to avoid false call sites and per-character backtracking.
         let trivia = r"(?:\s|\#[^\n]*)*";
         let calls = PYTHON_SHELL_COMMAND_ARGUMENTS
             .iter()
@@ -51,16 +77,19 @@ pub(crate) fn extract_python_shell_commands(code: &str) -> Result<Vec<&str>, Cod
             calls = calls,
             trivia = trivia,
         );
-        Regex::new(&pattern).expect("Python command extraction pattern is a valid regex")
-    });
-    let mut commands = Vec::new();
-    for captures in pattern.captures_iter(code) {
-        let captures = captures.map_err(|_| CodeScanError::EngineResource)?;
-        if let Some(command) = captures.name("double").or_else(|| captures.name("single")) {
-            commands.push(command.as_str());
-        }
+        RegexBuilder::new(&pattern)
+            .backtrack_limit(limit)
+            .build()
+            .expect("Python command extraction pattern is a valid regex")
     }
-    Ok(commands)
+
+    static SMALL: OnceLock<Regex> = OnceLock::new();
+    static LARGE: OnceLock<Regex> = OnceLock::new();
+    if input_len <= SMALL_INPUT_MAX_BYTES {
+        SMALL.get_or_init(|| compile(SMALL_INPUT_BACKTRACK_LIMIT))
+    } else {
+        LARGE.get_or_init(|| compile(LARGE_INPUT_BACKTRACK_LIMIT))
+    }
 }
 
 /// Interpreters whose inline code is Bash.
@@ -256,5 +285,42 @@ mod tests {
         // The leading `(?:^|\s)` anchor keeps `notpython` from matching as
         // `python`, so a longer command name is not mistaken for an interpreter.
         assert_eq!(extract_inline_code(r#"notpython -c "x""#), None);
+    }
+
+    #[test]
+    fn large_padded_input_keeps_head_shell_call() {
+        // Regression for #11853: benign padding past the old ~104 KiB cliff must
+        // not exhaust the extractor or drop a shell call at the head. Sizes span
+        // both budget tiers.
+        let filler = "value = evaluate(expression)\nprint(result)\ntotal = sum(items)\n";
+        let head = "subprocess.check_output(args=\"id\")\n";
+        for reps in [1674, 1675, 3000, 10000] {
+            let code = format!("{head}{}", filler.repeat(reps));
+            assert!(code.len() >= 100_000, "len={}", code.len());
+            assert_eq!(
+                extract_python_shell_commands(&code).unwrap(),
+                vec!["id"],
+                "reps={reps} len={}",
+                code.len()
+            );
+        }
+    }
+
+    #[test]
+    fn large_benign_input_without_shell_calls_is_not_an_error() {
+        // #11853 goes through the extractor path even when the input has no
+        // shell calls; padding it past ~104 KiB used to fail with
+        // EngineResource and drop every finding, so this must stay `Ok`.
+        let filler = "value = evaluate(expression)\nprint(result)\ntotal = sum(items)\n";
+        let hit = "pickle.loads(blob)\n";
+        for reps in [1674, 1675, 3000, 10000] {
+            let code = format!("{hit}{}", filler.repeat(reps));
+            assert_eq!(
+                extract_python_shell_commands(&code).unwrap(),
+                Vec::<&str>::new(),
+                "len={}",
+                code.len()
+            );
+        }
     }
 }

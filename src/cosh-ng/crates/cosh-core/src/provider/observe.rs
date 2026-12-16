@@ -57,7 +57,7 @@ pub const TAP_DIR_RESPONSE: u32 = 0;
 /// `buf` must point to at least `len` readable bytes. Passing a dangling
 /// pointer is unsound even though this function never dereferences it, because
 /// an attached observer will.
-#[no_mangle]
+#[cfg_attr(not(test), no_mangle)]
 #[inline(never)]
 pub extern "C" fn cosh_llm_plaintext_tap(dir: u32, buf: *const u8, len: usize) {
     std::hint::black_box((dir, buf, len));
@@ -125,6 +125,7 @@ fn split_url(url: &str) -> (&str, &str) {
 }
 
 #[cfg(test)]
+library_tests! {
 mod tests {
     use super::*;
 
@@ -151,7 +152,10 @@ mod tests {
         assert_eq!(split_url("/v1/chat"), ("", "/v1/chat"));
     }
 }
+}
 
+#[cfg(test)]
+library_tests! {
 /// Guards the build configuration the tap depends on.
 ///
 /// These assertions cannot run against the release binary from a unit test, so
@@ -159,7 +163,6 @@ mod tests {
 /// and the fact that a build script must export it. The end-to-end guarantee —
 /// that the symbol reaches `.dynsym` — is asserted by CI against the built
 /// binary, because only the linker can prove that.
-#[cfg(test)]
 mod build_contract {
     /// The build script must emit the export flag; without it `strip = true`
     /// removes the symbol and capture silently stops.
@@ -252,4 +255,5 @@ mod build_contract {
             "MockProvider must not tap: its bytes never came from a network"
         );
     }
+}
 }

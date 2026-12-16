@@ -134,6 +134,170 @@ def test_source_literal_and_exact_configured_secret_are_still_removed(
     assert redact_text('token = "literal-secret-value"') == 'token = "[REDACTED]"'
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ('password = "my secret passphrase"', 'password = "[REDACTED]"'),
+        ('password = "abc secretpass"', 'password = "[REDACTED]"'),
+        ("api_" + 'key = "part1;part2,part3}"', "api_" + 'key = "[REDACTED]"'),
+        (r'password = "foo\"barsecret"', 'password = "[REDACTED]"'),
+        (r"token = 'a\'b; c'  # keep", "token = '[REDACTED]'  # keep"),
+        ('token = "[REDACTED] more-secret"', 'token = "[REDACTED]"'),
+        ('password = "demo Cookie: value"  # keep', 'password = "[REDACTED]"  # keep'),
+    ],
+)
+def test_quoted_assignment_is_redacted_in_full(source: str, expected: str) -> None:
+    assert "credential_assignment" in find_secret_markers(source)
+    with pytest.raises(ContractError, match="credential_assignment"):
+        assert_redacted(source)
+    assert redact_text(source) == expected
+    assert redact_text(expected) == expected
+    assert_redacted(expected)
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+@pytest.mark.parametrize("value", ["", "x", "abc", "[REDACTED]"])
+def test_quoted_assignment_preserves_short_values_and_placeholders(
+    quote: str, value: str
+) -> None:
+    source = f"token = {quote}{value}{quote}"
+    assert redact_text(source) == source
+    assert find_secret_markers(source) == []
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+@pytest.mark.parametrize(
+    "raw_value",
+    [
+        "s3cr3t-value",
+        "my unclosed passphrase",
+        r"escaped\"quote-secret",
+        "ab",
+    ],
+)
+def test_unterminated_quoted_assignment_fails_closed(
+    quote: str, raw_value: str
+) -> None:
+    source = f"password = {quote}{raw_value}"
+    expected = f"password = {quote}[REDACTED]{quote}"
+    assert "credential_assignment" in find_secret_markers(source)
+    with pytest.raises(ContractError, match="credential_assignment"):
+        assert_redacted(source)
+    assert redact_text(source) == expected
+    assert redact_text(expected) == expected
+    assert_redacted(expected)
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+@pytest.mark.parametrize("line_break", ["\n", "\r", "\r\n"])
+def test_multiline_quoted_assignment_fails_closed_without_crossing_lines(
+    quote: str, line_break: str
+) -> None:
+    source = f"password = {quote}line1-secret{line_break}line2{quote}"
+    expected = f"password = {quote}[REDACTED]{quote}{line_break}line2{quote}"
+    assert "credential_assignment" in find_secret_markers(source)
+    with pytest.raises(ContractError, match="credential_assignment"):
+        assert_redacted(source)
+    assert redact_text(source) == expected
+    assert redact_text(expected) == expected
+    assert_redacted(expected)
+
+    escaped_source = f"token = {quote}unfinished\\{line_break}continued{quote}"
+    escaped_expected = f"token = {quote}[REDACTED]{quote}{line_break}continued{quote}"
+    assert "credential_assignment" in find_secret_markers(escaped_source)
+    assert redact_text(escaped_source) == escaped_expected
+    assert redact_text(escaped_expected) == escaped_expected
+    assert_redacted(escaped_expected)
+
+
+@pytest.mark.parametrize("backslash_count", [5000, 5001])
+def test_unclosed_assignment_with_many_backslashes_fails_closed_linearly(
+    backslash_count: int,
+) -> None:
+    source = 'password = "' + "\\" * backslash_count
+    expected = 'password = "[REDACTED]"'
+    assert "credential_assignment" in find_secret_markers(source)
+    assert redact_text(source) == expected
+    assert redact_text(expected) == expected
+    assert_redacted(expected)
+
+
+def test_redacted_assignment_key_collision_is_idempotent() -> None:
+    value = {
+        "token=synthetic-key-alpha": 1,
+        "token=synthetic-key-beta": 2,
+        'token="[REDACTED]"': 3,
+    }
+    expected = {
+        'token="[REDACTED]"#2': 1,
+        'token="[REDACTED]"#3': 2,
+        'token="[REDACTED]"': 3,
+    }
+    cleaned = redact_value(value)
+    assert cleaned == expected
+    assert redact_value(cleaned) == cleaned
+    assert_redacted(cleaned)
+
+
+def test_overlapping_environment_secrets_are_removed_in_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    short = "sk-ant-prefix"
+    long = f"{short}-real-secret-9999"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", short)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", long)
+
+    assert redact_text(f"worker saw {long} and {short}") == (
+        "worker saw [REDACTED] and [REDACTED]"
+    )
+
+
+def test_secret_object_keys_are_redacted_without_overwriting_entries() -> None:
+    key_prefix = "sk-" + "ant-"
+    synthetic_key_a = f"{key_prefix}synthetic-key-12345"
+    synthetic_key_b = f"{key_prefix}synthetic-key-67890"
+    api_field = "Api-" + "Key"
+    value = {
+        "items": [
+            {
+                synthetic_key_a: 1,
+                "https://alice:synthetic-secret@example.com/api": "ok",
+                synthetic_key_b: {api_field: "synthetic-credential"},
+                "[REDACTED]": 2,
+                "[REDACTED]#2": 3,
+            }
+        ]
+    }
+    expected = {
+        "items": [
+            {
+                "[REDACTED]#3": 1,
+                "[REDACTED]example.com/api": "ok",
+                "[REDACTED]#4": {api_field: "[REDACTED]"},
+                "[REDACTED]": 2,
+                "[REDACTED]#2": 3,
+            }
+        ]
+    }
+
+    cleaned = redact_value(value)
+    assert cleaned == expected
+    assert redact_value(cleaned) == cleaned
+    assert_redacted(cleaned)
+    assert json.loads(redact_value(json.dumps(value))) == expected
+
+
+def test_sensitive_field_is_identified_by_its_original_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    field_name = "api_" + "key"
+    monkeypatch.setenv("AGENT_SEC_MODEL_API_KEY", field_name)
+
+    assert redact_value({field_name: "synthetic-credential"}) == {
+        "[REDACTED]": "[REDACTED]"
+    }
+
+
 @pytest.mark.parametrize("encodings", [0, 1, 2, 3])
 def test_serialized_tool_metadata_has_the_same_sanitized_view(encodings: int) -> None:
     secret = "NEW_PRIVATE_LITERAL_7eQ8"

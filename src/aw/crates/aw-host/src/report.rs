@@ -60,6 +60,8 @@ pub struct CallRecord {
     pub step_id: Option<String>,
     /// Time spent encoding, executing, cleaning up and validating this attempt.
     pub elapsed: Duration,
+    /// The structured or boolean Provider exchange failed after its process was spawned.
+    pub provider_execution_failed: bool,
     /// Absent when transport failed or no command was started.
     pub process: Option<ProcessOutput>,
 }
@@ -76,8 +78,8 @@ pub enum Failure {
     /// A native nonzero or signal exit, checked before parsing stdout.
     #[error("Provider process did not exit successfully")]
     Exit,
-    /// The process closed stdin before the entire message was written.
-    #[error("Provider request was not completely written")]
+    /// The native result was truncated or the process closed stdin early.
+    #[error("incomplete Provider input")]
     IncompleteInput,
     /// A correlated, structured Provider error response.
     #[error("Provider returned an error response")]
@@ -174,6 +176,8 @@ pub struct StepTrace {
 
 /// Result of one claimed event step; the embedding Adapter owns effect adoption.
 pub struct Invocation {
+    /// Whether the admitted step may degrade to native delivery.
+    pub best_effort: bool,
     /// Correlated execution metadata, including the native process status when available.
     pub record: CallRecord,
     /// A neutral skip, typed Provider/native output or the original execution failure.

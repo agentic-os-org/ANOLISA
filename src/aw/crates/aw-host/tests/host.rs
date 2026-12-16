@@ -101,6 +101,43 @@ fn preparation_deduplicates_enabled_providers_and_skips_disabled_references() {
 }
 
 #[test]
+fn failed_optional_discovery_keeps_the_mandatory_provider() {
+    let fixture = Fixture::new();
+    let mut document = fixture.document();
+    document["spec"]["providers"]["optional"] = document["spec"]["providers"]["policy"].clone();
+    let after = &mut document["spec"]["events"]["tool.after"]["steps"][0];
+    after["provider"] = json!("optional");
+    after["assurance"] = json!("best_effort");
+    after["on_error"] = json!("report");
+    for command in [
+        "/missing-compression-provider",
+        "missing-compression-provider",
+    ] {
+        document["spec"]["providers"]["optional"]["transport"]["argv"] = json!([command]);
+        let mut context = fixture.context();
+        context
+            .environment
+            .insert("PATH".into(), context.cwd.clone().into());
+        let host = Host::prepare(
+            &serde_json::to_vec(&document).unwrap(),
+            "target",
+            capabilities(),
+            context,
+            Instant::now() + TIMEOUT,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(host.steps().len(), 1);
+        assert_eq!(host.steps()[0].provider, "policy");
+        assert_eq!(host.degraded_preparation().len(), 1);
+        let failed = &host.degraded_preparation()[0];
+        assert_eq!(failed.record.provider, "optional");
+        assert_eq!(failed.record.method, Method::Describe);
+        assert!(matches!(failed.failure, Failure::Transport(_)));
+    }
+}
+
+#[test]
 fn foreign_target_requirements_never_prepare_a_provider() {
     let fixture = Fixture::new();
     let mut document = fixture.document();
@@ -279,6 +316,50 @@ fn tool_payloads_and_private_json_preserve_unicode_decimals_and_native_types() {
         );
         fixture.assert_reaped();
     }
+}
+
+#[test]
+fn large_input_omission_requires_all_consumers_to_opt_in() {
+    let fixture = Fixture::new();
+    let mut value = event("tool.after", "observe");
+    value["tool"]["input"] = json!({"text": "界".repeat(90_000)});
+    let cancelled = AtomicBool::new(false);
+    let check =
+        |document: &serde_json::Value, value: &serde_json::Value, expected: &serde_json::Value| {
+            let host = fixture.prepare(document);
+            let selected = host
+                .event(value.clone(), Instant::now() + TIMEOUT, &cancelled)
+                .unwrap();
+            let invocation = selected.invoke("record").unwrap();
+            assert!(invocation.result.is_ok());
+            let observed = fixture.call(&invocation.record.request_id);
+            assert_eq!(
+                observed["request"]["event"],
+                fixture.provider_event(expected)
+            );
+        };
+
+    let mut document = fixture.document();
+    document["spec"]["events"]["tool.after"]["steps"][0]["optional_tool_input"] = json!(true);
+    check(&document, &value, &value);
+
+    document["spec"]["events"]["tool.before"]["enabled"] = json!(false);
+    let mut omitted = value.clone();
+    omitted["tool"]["input"] = json!({"aw_input_omitted":true});
+    check(&document, &value, &omitted);
+
+    let mut exact = value.clone();
+    exact["tool"]["raw_input_json"] = json!(exact["tool"]["input"].to_string());
+    check(&document, &exact, &exact);
+
+    document["spec"]["events"]["tool.after"]["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id":"required", "operation":"second", "provider":"policy",
+            "effects":["observe"], "on_error":"report"
+        }));
+    check(&document, &value, &value);
 }
 
 #[test]

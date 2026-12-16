@@ -80,7 +80,27 @@ fn metadata_and_human_inventory_describe_public_syntax_only() {
         })
         .map(|entry| entry["command"].as_str().unwrap())
         .collect();
-    assert_eq!(binding_commands, vec!["aw instance release"]);
+    assert_eq!(
+        binding_commands,
+        vec![
+            "aw run",
+            "aw plan",
+            "aw connect",
+            "aw disconnect",
+            "aw config descriptor",
+            "aw config show",
+            "aw config validate",
+            "aw service serve",
+            "aw service status",
+            "aw service stop",
+            "aw update",
+            "aw inspect",
+            "aw instance setup",
+            "aw instance prepare",
+            "aw instance release",
+            "aw instance list",
+        ]
+    );
     let install = commands
         .iter()
         .find(|entry| entry["command"] == "aw install")

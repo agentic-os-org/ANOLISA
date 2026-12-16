@@ -8,18 +8,25 @@ and starts the local gateway service.
 """
 
 import argparse
+import http.client
 import json
 import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 
-DEFAULT_CONFIG_PATH = Path("~/.openclaw/openclaw.json").expanduser()
+DEFAULT_CONFIG_PATH = Path("~/.openclaw/openclaw.json")
+
+# OpenClaw reads its configuration override from this variable; the installer
+# stamps it into every child command so the children use the selected config.
+CONFIG_ENV_VAR = "OPENCLAW_CONFIG_PATH"
 
 BILLING_ALIASES = {
     "payg": "payg",
@@ -158,6 +165,9 @@ OPENAI_THINKING_FORMAT_MODELS = {
 DINGTALK_PLUGIN_PACKAGE = "@soimy/dingtalk"
 DINGTALK_CHANNEL_ID = "dingtalk"
 
+EXISTING_CONFIG_SOURCE = "the existing OpenClaw config"
+GENERATED_CONFIG_SOURCE = "the generated OpenClaw config"
+
 
 def deep_merge(base, override):
     result = dict(base)
@@ -177,14 +187,133 @@ def ordered_unique(items):
     return result
 
 
+def extra_skill_dirs(config: dict) -> list:
+    skills = config.get("skills")
+    load = skills.get("load") if isinstance(skills, dict) else None
+    directories = load.get("extraDirs") if isinstance(load, dict) else None
+    if isinstance(directories, list) and all(
+        isinstance(directory, str) for directory in directories
+    ):
+        return directories
+    return []
+
+
+def find_dropped_provider_model_refs(existing, config, merged):
+    """Return agent model refs whose provider definition this run dropped.
+
+    A ref is reported only when its provider is configured in this run, the
+    model was listed under that provider in the existing config, it is no
+    longer listed in the merged config, and the ref is still present in
+    ``agents.defaults.models``. Malformed nested values are ignored.
+    """
+
+    def providers(value):
+        if not isinstance(value, dict):
+            return {}
+        models = value.get("models")
+        if not isinstance(models, dict):
+            return {}
+        result = models.get("providers")
+        return result if isinstance(result, dict) else {}
+
+    def model_ids(provider_config):
+        if not isinstance(provider_config, dict):
+            return set()
+        models = provider_config.get("models")
+        if not isinstance(models, list):
+            return set()
+        result = set()
+        for entry in models:
+            model_id = entry.get("id") if isinstance(entry, dict) else entry
+            if isinstance(model_id, str) and model_id:
+                result.add(model_id)
+        return result
+
+    agent_models = {}
+    if isinstance(merged, dict):
+        agents = merged.get("agents")
+        defaults = agents.get("defaults") if isinstance(agents, dict) else None
+        models = defaults.get("models") if isinstance(defaults, dict) else None
+        if isinstance(models, dict):
+            agent_models = models
+
+    existing_providers = providers(existing)
+    merged_providers = providers(merged)
+    dropped = []
+    for provider in providers(config):
+        if not isinstance(provider, str) or provider not in existing_providers:
+            continue
+        merged_ids = model_ids(merged_providers.get(provider))
+        for model_id in model_ids(existing_providers[provider]) - merged_ids:
+            ref = f"{provider}/{model_id}"
+            if ref in agent_models:
+                dropped.append(ref)
+    return sorted(dropped)
+
+
+def describe_json_shape(value):
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "a boolean"
+    if isinstance(value, dict):
+        return "an object"
+    if isinstance(value, list):
+        return "an array"
+    if isinstance(value, str):
+        return "a string"
+    if isinstance(value, (int, float)):
+        return "a number"
+    return f"a {type(value).__name__}"
+
+
+def validate_plugin_allow(config, source):
+    """Return ``plugins.allow`` of a config, rejecting malformed shapes.
+
+    Returns None when the config carries no plugin allowlist. A non-object
+    ``plugins`` value and any ``plugins.allow`` value that is not a list of
+    plugin name strings raise a configuration error instead of being
+    dereferenced or unpacked character by character.
+    """
+    if not isinstance(config, dict) or "plugins" not in config:
+        return None
+
+    plugins = config["plugins"]
+    if not isinstance(plugins, dict):
+        raise SystemExit(
+            f'Invalid OpenClaw config in {source}: "plugins" must be a JSON '
+            f"object, found {describe_json_shape(plugins)}. Fix or remove the "
+            "value, then rerun the installer."
+        )
+    if "allow" not in plugins:
+        return None
+
+    allow = plugins["allow"]
+    if not isinstance(allow, list):
+        raise SystemExit(
+            f'Invalid OpenClaw config in {source}: "plugins.allow" must be a '
+            f"JSON array of plugin names, found {describe_json_shape(allow)}. "
+            "Fix or remove the value, then rerun the installer."
+        )
+    for entry in allow:
+        if not isinstance(entry, str):
+            raise SystemExit(
+                f'Invalid OpenClaw config in {source}: every "plugins.allow" '
+                "entry must be a plugin name string, found "
+                f"{describe_json_shape(entry)}. Fix or remove the value, then "
+                "rerun the installer."
+            )
+    return allow
+
+
 def merge_plugin_allow(existing, merged):
-    existing_allow = existing.get("plugins", {}).get("allow", [])
-    merged_allow = merged.get("plugins", {}).get("allow")
+    existing_allow = validate_plugin_allow(existing, EXISTING_CONFIG_SOURCE)
+    merged_allow = validate_plugin_allow(merged, GENERATED_CONFIG_SOURCE)
     if merged_allow is None:
         return merged
 
     merged.setdefault("plugins", {})["allow"] = ordered_unique(
-        [*existing_allow, *merged_allow]
+        [*(existing_allow or []), *merged_allow]
     )
     return merged
 
@@ -476,26 +605,33 @@ def preflight_model_call(args, metadata):
         "messages": [{"role": "user", "content": "ping"}],
     }
     body = json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "User-Agent": "install-openclaw-preflight/1.0",
-            "anthropic-version": "2023-06-01",
-            "x-api-key": metadata["api_key"],
-        },
-    )
-
     print(f"  endpoint={url}")
     print(f"  model={metadata['model_id']}")
     try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            raise ValueError(
+                f"endpoint URL must use http:// or https:// with a host: {url}"
+            )
+        request = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "User-Agent": "install-openclaw-preflight/1.0",
+                "anthropic-version": "2023-06-01",
+                "x-api-key": metadata["api_key"],
+            },
+        )
         with urllib.request.urlopen(request, timeout=args.preflight_timeout) as response:
             response.read(1024)
     except urllib.error.HTTPError as exc:
-        error_body = exc.read().decode("utf-8", errors="replace")
+        try:
+            error_body = exc.read().decode("utf-8", errors="replace")
+        except (OSError, http.client.HTTPException):
+            error_body = ""
         message = extract_error_message(error_body)
         hint = preflight_hint(exc.code, metadata)
         detail = f"\n  provider message: {message}" if message else ""
@@ -506,7 +642,12 @@ def preflight_model_call(args, metadata):
             "Fix the values or rerun with --skip-preflight only if you want "
             "to defer validation to OpenClaw Gateway startup."
         ) from exc
-    except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        # urlopen reports failures before the status line as URLError (an
+        # OSError). A connection that closes or sends a non-HTTP reply while
+        # the response is read raises HTTPException, and a --base-url without
+        # a scheme or with a non-numeric port is rejected with ValueError or
+        # InvalidURL. None of them reached this message before.
         reason = getattr(exc, "reason", exc)
         raise SystemExit(
             "Model pre-flight check failed before writing OpenClaw config.\n"
@@ -522,17 +663,67 @@ def preflight_model_call(args, metadata):
 def restrict_to_owner(path):
     """Best-effort owner-only mode for a credential file.
 
-    Everything this installer writes under the OpenClaw state directory can hold
-    a cleartext API key or an operator token. A plain open()/write_bytes()
-    inherits the caller's umask (0644 under the default 022), and os.replace()
-    publishes the temp inode's mode, so the mode has to be pinned on the temp
-    file before the replace. Filesystems without POSIX modes must not fail the
-    install, hence the swallowed OSError.
+    Filesystems without POSIX modes must not fail the install, hence the
+    swallowed OSError.
     """
     try:
         os.chmod(path, 0o600)
     except OSError:
         pass
+
+
+def _write_private_file(target_path, mode, writer):
+    """Atomically publish a private (0600-from-creation) file via mkstemp + replace.
+
+    Everything this installer writes under the OpenClaw state directory can hold
+    a cleartext API key or an operator token. Creating the staging inode via
+    ``tempfile.mkstemp`` (``O_CREAT | O_EXCL | 0600``) avoids both a pre-chmod
+    world-readable window and following/clobbering a predictable ``<name>.tmp``
+    file or symlink, and ``os.replace`` atomically swaps the target (or replaces
+    a symlinked backup path instead of writing secrets through it).
+    """
+    target = Path(target_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd = None
+    staging = None
+    try:
+        fd, staging = tempfile.mkstemp(
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+        )
+        open_kwargs = {"encoding": "utf-8"} if "b" not in mode else {}
+        with os.fdopen(fd, mode, **open_kwargs) as fh:
+            fd = None
+            writer(fh)
+        os.replace(staging, target)
+        staging = None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if staging is not None:
+            try:
+                os.unlink(staging)
+            except OSError:
+                pass
+
+
+def write_private_bytes(target_path, payload):
+    """Atomically write ``payload`` bytes to ``target_path`` with mode 0600."""
+    _write_private_file(target_path, "wb", lambda fh: fh.write(payload))
+
+
+def write_private_json(target_path, data):
+    """Atomically serialize ``data`` as UTF-8 JSON to ``target_path`` with mode 0600."""
+
+    def _dump(fh):
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+
+    _write_private_file(target_path, "w", _dump)
 
 
 def apply_config(config, config_path, *, dry_run=False):
@@ -544,31 +735,53 @@ def apply_config(config, config_path, *, dry_run=False):
         return
 
     existing = {}
+    raw_existing = None
     if config_path.exists():
         try:
-            with config_path.open("r", encoding="utf-8") as fh:
-                existing = json.load(fh)
+            raw_existing = config_path.read_bytes()
+            existing = json.loads(raw_existing.decode("utf-8-sig"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise SystemExit(f"Invalid JSON in {config_path}: {exc}") from exc
+        if not isinstance(existing, dict):
+            raise SystemExit(
+                f"Invalid OpenClaw config in {config_path}: top-level JSON "
+                f"value must be an object, found {describe_json_shape(existing)}. "
+                "Fix or remove the file, then rerun the installer."
+            )
+        # Reject malformed plugins / plugins.allow shapes up front, so the
+        # installer never backs up or overwrites the file with a config it
+        # could not merge.
+        validate_plugin_allow(existing, str(config_path))
 
     merged = deep_merge(existing, config)
     merged = merge_plugin_allow(existing, merged)
 
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    if config_path.exists():
-        backup_path = config_path.with_name(config_path.name + ".bak")
-        backup_path.write_bytes(config_path.read_bytes())
-        # The backup keeps the previous API key in cleartext.
-        restrict_to_owner(backup_path)
+    previous_dirs = extra_skill_dirs(existing)
+    added_dirs = extra_skill_dirs(config)
+    if previous_dirs and added_dirs:
+        directories = list(previous_dirs)
+        for directory in added_dirs:
+            if directory not in directories:
+                directories.append(directory)
+        merged["skills"]["load"]["extraDirs"] = directories
 
-    tmp_path = config_path.with_name(config_path.name + ".tmp")
-    with tmp_path.open("w", encoding="utf-8") as fh:
-        # Pin the mode before the first secret byte lands; os.replace() then
-        # publishes this inode, so a re-run cannot downgrade a hardened config.
-        restrict_to_owner(tmp_path)
-        json.dump(merged, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
-    os.replace(tmp_path, config_path)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    if raw_existing is not None:
+        backup_path = config_path.with_name(config_path.name + ".bak")
+        # The backup keeps the previous API key in cleartext.
+        write_private_bytes(backup_path, raw_existing)
+
+    write_private_json(config_path, merged)
+
+    dropped_refs = find_dropped_provider_model_refs(existing, config, merged)
+    if dropped_refs:
+        print(
+            "  [WARN] Provider model definitions not listed in this run: "
+            + ", ".join(dropped_refs)
+            + ". Their agents.defaults.models entries were left unchanged; "
+            "re-run with --extra-model <model-id> to list them again if "
+            "still desired."
+        )
 
     for key in config:
         print(f"  [OK] {key}")
@@ -576,13 +789,104 @@ def apply_config(config, config_path, *, dry_run=False):
     print(f"\nConfig written: {config_path}")
 
 
+def resolved_config_path(args):
+    """Return the config path selected by --config.
+
+    ``~`` is expanded but the spelling is otherwise kept as given, so a symlinked
+    config path stays the path the user selected and matches what apply_config writes.
+    """
+    return expand_config_path(args.config)
+
+
+def expand_config_path(value):
+    """Expand a current-user ``~`` path, preferring an absolute ``HOME``.
+
+    Since Python 3.8, ``os.path.expanduser`` on Windows does not consult
+    ``HOME``. It uses ``USERPROFILE``, then ``HOMEDRIVE`` + ``HOMEPATH``.
+    An isolated absolute ``HOME`` would otherwise be ignored, and this
+    installer would write OpenClaw files into the interactive profile.
+    A missing or relative ``HOME``, and any ``~other`` path, keep that
+    platform result.
+    """
+    text = os.fspath(value)
+    home = os.environ.get("HOME", "")
+    home_path = Path(home)
+    if home and home_path.is_absolute() and _is_current_user_tilde(text):
+        relative = text[2:].replace("\\", "/").lstrip("/")
+        if not relative:
+            return home_path
+        return home_path.joinpath(*relative.split("/"))
+    return Path(os.path.expanduser(text))
+
+
+def _is_current_user_tilde(text):
+    return text == "~" or (len(text) > 1 and text[0] == "~" and text[1] in "/\\")
+
+
+def openclaw_env(args, *, base=None):
+    """Return the environment for an OpenClaw child command.
+
+    The resolved ``--config`` path is stamped into ``OPENCLAW_CONFIG_PATH`` so every
+    gateway/plugin/agent command this installer launches reads the configuration it
+    just wrote, instead of the default config or an unrelated inherited override.
+    """
+    env = dict(os.environ if base is None else base)
+    # A gateway service can start outside the installer's working directory.
+    # OpenClaw collapses ".." lexically, which can skip a directory symlink
+    # traversed by Python. Resolve through the last ".." and keep later links.
+    selected = resolved_config_path(args).absolute()
+    for parent in selected.parents:
+        if parent.name == os.pardir:
+            selected = parent.resolve() / selected.relative_to(parent)
+            break
+    env[CONFIG_ENV_VAR] = str(selected)
+    return env
+
+
+def _has_path_sep(value):
+    return bool(value) and (os.sep in value or bool(os.altsep and os.altsep in value))
+
+
+def _augment_path(base_path, extra_dirs):
+    entries = [entry for entry in (base_path or "").split(os.pathsep) if entry]
+    added = [d for d in extra_dirs if d and d not in entries]
+    if not added:
+        return os.pathsep.join(entries), False
+    return os.pathsep.join([*entries, *dict.fromkeys(added)]), True
+
+
+def _command_env(cmd, resolved_cmd, env=None):
+    if not cmd or not resolved_cmd:
+        return env
+    base_path = os.environ.get("PATH", "") if env is None else env.get("PATH", "")
+    base_entries = set(filter(None, base_path.split(os.pathsep)))
+    extra_dirs = []
+    resolved_exe = str(resolved_cmd[0])
+    if resolved_exe != str(cmd[0]) and _has_path_sep(resolved_exe):
+        resolved_dir = str(Path(resolved_exe).parent)
+        if resolved_dir not in base_entries:
+            extra_dirs.append(resolved_dir)
+    if extra_dirs or Path(str(cmd[0])).name in ("npm", "openclaw", "node"):
+        node_bin = find_command("node", path_env=base_path)
+        if _has_path_sep(node_bin):
+            extra_dirs.append(str(Path(node_bin).parent))
+    augmented_path, changed = _augment_path(base_path, extra_dirs)
+    if not changed:
+        return env
+    updated = dict(os.environ if env is None else env)
+    updated["PATH"] = augmented_path
+    return updated
+
+
 def run_command(cmd, *, env=None, dry_run=False, check=True, timeout=None, capture_output=False):
-    print("  $ " + " ".join(cmd), flush=True)
+    resolved_cmd = resolve_command(cmd, env=env)
+    run_env = _command_env(cmd, resolved_cmd, env=env)
+    print("  $ " + " ".join(resolved_cmd), flush=True)
     if dry_run:
-        return subprocess.CompletedProcess(cmd, 0)
+        return subprocess.CompletedProcess(resolved_cmd, 0)
     return subprocess.run(
-        cmd,
-        env=env,
+        resolved_cmd,
+        env=run_env,
         check=check,
         timeout=timeout,
         capture_output=capture_output,
@@ -590,8 +894,9 @@ def run_command(cmd, *, env=None, dry_run=False, check=True, timeout=None, captu
     )
 
 
-def find_command(name):
-    search_dirs = os.environ.get("PATH", "").split(os.pathsep)
+def find_command(name, *, path_env=None):
+    raw_path = os.environ.get("PATH", "") if path_env is None else path_env
+    search_dirs = raw_path.split(os.pathsep)
     search_dirs.extend(["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
     for directory in search_dirs:
         if not directory:
@@ -602,14 +907,25 @@ def find_command(name):
     return ""
 
 
+def resolve_command(cmd, *, env=None):
+    if not cmd or _has_path_sep(str(cmd[0])):
+        return cmd
+    path_env = env.get("PATH", "") if env is not None else None
+    resolved = find_command(str(cmd[0]), path_env=path_env)
+    return [resolved, *cmd[1:]] if resolved else cmd
+
+
 def command_exists(name):
     return bool(find_command(name))
 
 
 def command_output(cmd):
+    resolved_cmd = resolve_command(cmd)
+    run_env = _command_env(cmd, resolved_cmd)
     try:
         result = subprocess.run(
-            cmd,
+            resolved_cmd,
+            env=run_env,
             check=False,
             capture_output=True,
             text=True,
@@ -629,11 +945,13 @@ def node_major():
 
 
 def sudo_command(cmd):
+    resolved_cmd = resolve_command(cmd)
     if os.geteuid() == 0:
-        return cmd
-    if not command_exists("sudo"):
+        return resolved_cmd
+    sudo_bin = find_command("sudo")
+    if not sudo_bin:
         raise SystemExit("sudo is required for package installation.")
-    return ["sudo", *cmd]
+    return [sudo_bin, *resolved_cmd]
 
 
 def has_package_manager():
@@ -672,6 +990,15 @@ def dependency_precheck(args):
 
     if args.skip_install_openclaw:
         print("  install_openclaw=skipped")
+        if (
+            not args.dry_run
+            and (not args.skip_gateway or args.install_dingtalk_plugin)
+            and not command_exists("openclaw")
+        ):
+            issues.append(
+                "OpenClaw is required for Gateway or DingTalk plugin setup, "
+                "but --skip-install-openclaw was passed and no CLI was found."
+            )
     else:
         if node_ok and npm_ok:
             print("  node_npm=ok")
@@ -787,10 +1114,17 @@ def npm_install_openclaw(args):
         )
         return
 
-    if not command_exists("sudo"):
+    sudo_bin = find_command("sudo")
+    if not sudo_bin:
         raise SystemExit("sudo is required for global npm install.")
 
-    sudo_env = []
+    env_bin = find_command("env") or "env"
+    npm_bin = find_command("npm") or "npm"
+    node_bin = find_command("node")
+    extra_dirs = [str(Path(p).parent) for p in (npm_bin, node_bin) if _has_path_sep(p)]
+    sudo_path, _ = _augment_path(os.environ.get("PATH", ""), extra_dirs)
+
+    sudo_env = [f"PATH={sudo_path}"] if extra_dirs and sudo_path else []
     if args.npm_registry:
         sudo_env.append(f"NPM_CONFIG_REGISTRY={args.npm_registry}")
     for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]:
@@ -799,7 +1133,7 @@ def npm_install_openclaw(args):
             sudo_env.append(f"{name}={value}")
 
     run_command(
-        ["sudo", "env", *sudo_env, "npm", "install", "-g", args.openclaw_package],
+        [sudo_bin, env_bin, *sudo_env, npm_bin, "install", "-g", args.openclaw_package],
         dry_run=args.dry_run,
     )
 
@@ -841,12 +1175,23 @@ def tail_file(path, max_bytes=4000):
 
 
 def gateway_port_listeners(args):
-    pids = []
+    current_pid = os.getpid()
+
+    def _parse_pids(stdout):
+        parsed = []
+        for token in (stdout or "").split():
+            if not (token.isascii() and token.isdigit()):
+                continue
+            pid_num = int(token)
+            if pid_num <= 0 or pid_num == current_pid:
+                continue
+            pid = str(pid_num)
+            if pid not in parsed:
+                parsed.append(pid)
+        return parsed
+
     fuser = find_command("fuser")
-    if fuser:
-        fuser_cmd = [fuser, "-v", "-n", "tcp", str(args.gateway_port)]
-    else:
-        fuser_cmd = []
+    fuser_cmd = [fuser, "-n", "tcp", str(args.gateway_port)] if fuser else []
     try:
         result = (
             run_command(
@@ -858,17 +1203,13 @@ def gateway_port_listeners(args):
             if fuser_cmd
             else None
         )
-    except FileNotFoundError:
+    except (FileNotFoundError, subprocess.TimeoutExpired):
         result = None
 
-    output = ""
     if result is not None:
-        output = (result.stdout or "") + (result.stderr or "")
-    for token in output.split():
-        if token.isdigit() and token not in pids:
-            pids.append(token)
-    if pids:
-        return pids
+        pids = _parse_pids(result.stdout)
+        if pids:
+            return pids
 
     lsof = find_command("lsof")
     if not lsof:
@@ -886,16 +1227,13 @@ def gateway_port_listeners(args):
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return []
-    for token in ((result.stdout or "") + (result.stderr or "")).split():
-        if token.isdigit() and token not in pids:
-            pids.append(token)
-    return pids
+    return _parse_pids(result.stdout)
 
 
 def process_command(pid):
     try:
         result = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command="],
+            resolve_command(["ps", "-p", str(pid), "-o", "command="]),
             check=False,
             capture_output=True,
             text=True,
@@ -914,11 +1252,24 @@ def clear_openclaw_gateway_port(args):
     if not pids:
         return
 
+    openclaw_listeners = []
     non_openclaw = []
     for pid in pids:
         command = process_command(pid)
+        if not command:
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError as exc:
+                raise SystemExit(
+                    f"Cannot inspect or stop listener pid {pid} on port {args.gateway_port}: {exc}. "
+                    "Stop that process with sufficient privileges or rerun with --gateway-port to choose another port."
+                ) from exc
         if "openclaw" not in command.lower():
             non_openclaw.append((pid, command or "unknown"))
+        else:
+            openclaw_listeners.append((pid, command))
 
     if non_openclaw:
         print(f"Port {args.gateway_port} is already in use by a non-OpenClaw process:")
@@ -928,14 +1279,25 @@ def clear_openclaw_gateway_port(args):
             "Stop that process or rerun with --gateway-port to choose another port."
         )
 
-    for pid in pids:
-        command = process_command(pid)
+    if not openclaw_listeners:
+        return
+
+    stopped_any = False
+    for pid, command in openclaw_listeners:
         print(f"  # stopping stale OpenClaw listener pid {pid}: {command}")
         try:
             os.kill(int(pid), 15)
         except ProcessLookupError:
             pass
-    time.sleep(1)
+        except PermissionError as exc:
+            raise SystemExit(
+                f"Cannot stop stale OpenClaw listener pid {pid} on port {args.gateway_port}: {exc}. "
+                "Stop that process with sufficient privileges or rerun with --gateway-port to choose another port."
+            ) from exc
+        else:
+            stopped_any = True
+    if stopped_any:
+        time.sleep(1)
 
 
 def print_gateway_logs(args):
@@ -953,9 +1315,19 @@ def print_gateway_logs(args):
     except (FileNotFoundError, subprocess.TimeoutExpired):
         pass
 
-    log_path = Path(args.gateway_log).expanduser()
+    log_path = expand_config_path(args.gateway_log)
     if log_path.exists():
         print(tail_file(log_path))
+
+
+def gateway_check_env(args):
+    """Check the same local gateway as the service install and TCP probe."""
+    env = openclaw_env(args)
+    # An explicit URL takes precedence over the port. Let OpenClaw build
+    # the loopback URL so it still honors TLS in the selected config.
+    env.pop("OPENCLAW_GATEWAY_URL", None)
+    env["OPENCLAW_GATEWAY_PORT"] = str(args.gateway_port)
+    return env
 
 
 def wait_gateway_ready(args):
@@ -982,6 +1354,7 @@ def wait_gateway_ready(args):
     try:
         result = run_command(
             ["openclaw", "gateway", "status", "--deep"],
+            env=gateway_check_env(args),
             check=False,
             timeout=args.gateway_status_timeout,
             capture_output=True,
@@ -1025,11 +1398,11 @@ def gateway_scope_blocked(result):
 
 
 def device_auth_path(args):
-    return Path(args.config).expanduser().parent / "identity" / "device-auth.json"
+    return resolved_config_path(args).parent / "identity" / "device-auth.json"
 
 
 def paired_devices_path(args):
-    return Path(args.config).expanduser().parent / "devices" / "paired.json"
+    return resolved_config_path(args).parent / "devices" / "paired.json"
 
 
 def has_write_scope(scopes):
@@ -1055,7 +1428,7 @@ def clear_read_only_operator_pairings(args):
     if not path.exists():
         return
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return
     if not isinstance(data, dict):
@@ -1072,14 +1445,9 @@ def clear_read_only_operator_pairings(args):
             changed = True
 
     if changed:
-        tmp_path = path.with_name(path.name + ".tmp")
-        with tmp_path.open("w", encoding="utf-8") as fh:
-            # A retained pairing entry carries its operator token: pin the mode
-            # before writing, exactly like the device-auth rewrite below.
-            restrict_to_owner(tmp_path)
-            json.dump(data, fh, indent=2, ensure_ascii=False)
-            fh.write("\n")
-        os.replace(tmp_path, path)
+        # A retained pairing entry carries its operator token: stage private
+        # from creation and publish atomically.
+        write_private_json(path, data)
         print(f"  cleared read-only operator pairing: {path}")
 
 
@@ -1088,7 +1456,7 @@ def cached_operator_has_write_scope(args):
     if not path.exists():
         return False
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
 
@@ -1107,12 +1475,15 @@ def clear_cached_operator_device_auth(args):
     if not path.exists():
         return
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raw = path.read_bytes()
+    except OSError:
+        return
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
         backup = path.with_name(path.name + ".bak")
-        backup.write_bytes(path.read_bytes())
         # The unreadable-but-retained bytes still carry the operator tokens.
-        restrict_to_owner(backup)
+        write_private_bytes(backup, raw)
         path.unlink()
         print(f"  cleared unreadable cached device auth: {path}")
         return
@@ -1127,13 +1498,8 @@ def clear_cached_operator_device_auth(args):
         return
 
     if changed:
-        tmp_path = path.with_name(path.name + ".tmp")
-        with tmp_path.open("w", encoding="utf-8") as fh:
-            # Device auth holds operator tokens: pin the mode before writing.
-            restrict_to_owner(tmp_path)
-            json.dump(data, fh, indent=2, ensure_ascii=False)
-            fh.write("\n")
-        os.replace(tmp_path, path)
+        # Device auth holds operator tokens: stage private from creation.
+        write_private_json(path, data)
         print(f"  cleared cached operator device auth: {path}")
 
 
@@ -1142,6 +1508,7 @@ def run_gateway_write_smoke(args, timeout):
     try:
         return run_command(
             cmd,
+            env=gateway_check_env(args),
             check=False,
             timeout=timeout,
             capture_output=True,
@@ -1214,7 +1581,7 @@ def find_tokenless_adapter_dir():
     candidates = [
         os.environ.get("ANOLISA_TOKENLESS_ADAPTER_DIR", ""),
         "/usr/share/anolisa/adapters/tokenless",
-        os.path.expanduser("~/.local/share/anolisa/adapters/tokenless"),
+        str(expand_config_path("~/.local/share/anolisa/adapters/tokenless")),
     ]
     # Also try relative to the script's own location (source tree layout)
     script_dir = Path(__file__).resolve().parent
@@ -1251,7 +1618,7 @@ def install_tokenless_plugin(args):
         return
 
     print(f"  tokenless adapter: {adapter_dir}")
-    env = os.environ.copy()
+    env = openclaw_env(args)
     env["ANOLISA_ADAPTER_DIR"] = str(adapter_dir)
     env["ANOLISA_COMPONENT"] = "tokenless"
     env["ANOLISA_TARGET"] = "openclaw"
@@ -1268,7 +1635,7 @@ def install_tokenless_plugin(args):
 
 
 def install_dingtalk_plugin(args):
-    env = os.environ.copy()
+    env = openclaw_env(args)
     if args.npm_registry:
         env["NPM_CONFIG_REGISTRY"] = args.npm_registry
     run_command(
@@ -1278,33 +1645,35 @@ def install_dingtalk_plugin(args):
     )
 
 
-def start_gateway(args):
-    if args.doctor_fix:
-        run_command(
-            ["openclaw", "doctor", "--fix"],
+def _run_gateway_step(cmd, env, args):
+    try:
+        return run_command(
+            cmd,
+            env=env,
             dry_run=args.dry_run,
             check=False,
             timeout=args.gateway_command_timeout,
         )
-    run_command(
-        ["openclaw", "gateway", "stop"],
-        dry_run=args.dry_run,
-        check=False,
-        timeout=args.gateway_command_timeout,
-    )
+    except subprocess.TimeoutExpired:
+        print(
+            f"Warning: {' '.join(cmd)} timed out after {args.gateway_command_timeout}s; continuing",
+            file=sys.stderr,
+        )
+        return None
+
+
+def start_gateway(args):
+    env = openclaw_env(args)
+    if args.doctor_fix:
+        _run_gateway_step(["openclaw", "doctor", "--fix"], env, args)
+    _run_gateway_step(["openclaw", "gateway", "stop"], env, args)
     clear_openclaw_gateway_port(args)
-    run_command(
+    _run_gateway_step(
         ["openclaw", "gateway", "install", "--port", str(args.gateway_port)],
-        dry_run=args.dry_run,
-        check=False,
-        timeout=args.gateway_command_timeout,
+        env,
+        args,
     )
-    run_command(
-        ["openclaw", "gateway", "restart"],
-        dry_run=args.dry_run,
-        check=False,
-        timeout=args.gateway_command_timeout,
-    )
+    _run_gateway_step(["openclaw", "gateway", "restart"], env, args)
     wait_gateway_ready(args)
     ensure_gateway_write_scope(args)
 
@@ -1381,7 +1750,12 @@ def parse_args():
         choices=["none", "token", "keep"],
         help="Use none for local single-machine setup; use keep to preserve existing gateway.auth.",
     )
-    parser.add_argument("--skills-extra-dir", action="append", default=[])
+    parser.add_argument(
+        "--skills-extra-dir",
+        action="append",
+        default=[],
+        help="Append a directory to the configured skill directories (repeatable).",
+    )
 
     parser.add_argument("--skip-install-openclaw", action="store_true")
     parser.add_argument("--force-install-openclaw", action="store_true")
@@ -1405,7 +1779,7 @@ def parse_args():
     )
     parser.add_argument(
         "--gateway-log",
-        default=str(Path("~/.openclaw/setup-gateway-start.log").expanduser()),
+        default=str(Path("~/.openclaw/setup-gateway-start.log")),
     )
     parser.add_argument("--doctor-fix", action="store_true")
     parser.add_argument(
@@ -1463,7 +1837,7 @@ def main():
         install_openclaw(args)
         install_tokenless_plugin(args)
 
-    apply_config(config, Path(args.config).expanduser(), dry_run=args.dry_run)
+    apply_config(config, resolved_config_path(args), dry_run=args.dry_run)
 
     if args.install_dingtalk_plugin:
         install_dingtalk_plugin(args)

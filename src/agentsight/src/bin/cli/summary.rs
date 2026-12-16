@@ -674,6 +674,67 @@ mod tests {
     }
 
     #[test]
+    fn summary_reads_pre_v10_genai_copy() {
+        for includes_cache in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("genai_events.db");
+            drop(GenAISqliteStore::new_with_path(&path, Default::default()).unwrap());
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            // v10 added just this flag; v11 only reclassified existing rows.
+            if !includes_cache {
+                conn.execute_batch(
+                    "ALTER TABLE genai_events DROP COLUMN input_tokens_includes_cache",
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO genai_events(event_type, session_id, start_timestamp_ns, provider,
+                    input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens, event_json)
+                 VALUES ('llm_call', 'sess', 10, 'Anthropic', ?1, 2, 11, 3, '{}')",
+                [if includes_cache { 20 } else { 7 }],
+            ).unwrap();
+            if includes_cache {
+                conn.execute(
+                    "UPDATE genai_events SET input_tokens_includes_cache = 1",
+                    [],
+                )
+                .unwrap();
+            }
+            let columns = || {
+                let ro = rusqlite::Connection::open_with_flags(
+                    &path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                ro.prepare("PRAGMA table_info(genai_events)")
+                    .unwrap()
+                    .query_map([], |row| row.get::<_, String>(1))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+            };
+            drop(conn);
+            let before = columns();
+            let sessions = gather_sessions(&path, 0, 20, None);
+            let json = build_json(
+                1,
+                None,
+                &sessions,
+                &Default::default(),
+                &Default::default(),
+                false,
+            );
+            assert_eq!(
+                json["sessions"],
+                serde_json::json!({
+                    "count": 1, "input_tokens": 20, "output_tokens": 3, "total_tokens": 23
+                })
+            );
+            assert_eq!(before, columns());
+        }
+    }
+
+    #[test]
     fn gather_sessions_degrades_to_zero() {
         let missing = unique_tmp("sess_missing");
         let s = gather_sessions(&missing, 0, i64::MAX, None);

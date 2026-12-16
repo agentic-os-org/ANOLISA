@@ -58,7 +58,7 @@ When consensus cannot be reached at L1 or L2, the issue may be escalated to Core
 
 ANOLISA separates **in-repo core components** (registered in [`.github/components.json`](.github/components.json)) from **independent ecosystem extensions** (such as out-of-tree AW Providers, external Agent Adapters, and community image catalog entries):
 
-- **Independent extensions**: Developers can build and distribute AW Providers (`aw-provider/v1alpha1`) or external adapters independently in their own repositories. Submissions to [`providers/`](providers/README.md) or the [images catalog](docs/user-guide/en/getting-started/images.md) are reviewed by the relevant maintainers against contract tests and documentation checks.
+- **Independent extensions**: Developers can build and distribute AW Providers (`aw-provider/v1alpha2`) or external adapters independently in their own repositories. Submissions to [`providers/`](providers/README.md) or the [images catalog](docs/user-guide/en/getting-started/images.md) are reviewed by the relevant maintainers against contract tests and documentation checks.
 - **In-repo component lifecycle** (aligned with `status` in `.github/components.json`):
   1. **`incubating`**: Approved via L3 discussion and satisfies [Component Onboarding Standard](specs/component-onboarding.md) (compilable skeleton, baseline tests, CI registration, clear positioning, and at least one owner).
   2. **`active`**: Provides bilingual user/developer documentation, verified release or Preview artifacts, automated test coverage, and an active maintainer roster; promoted by Core Maintainers review.

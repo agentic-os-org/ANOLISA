@@ -85,7 +85,7 @@ export const SecurityObservabilityPage: React.FC = () => {
   const [securityRuns, setSecurityRuns] = useState<SecurityApiResponse<SecurityPaginated<SecurityRunSummary>> | null>(null);
   const [runsLoading, setRunsLoading] = useState(false);
   const [runsError, setRunsError] = useState<string | null>(null);
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [selectedRunSelection, setSelectedRunSelection] = useState<{ sessionId: string; runId: string } | null>(null);
   const [timeline, setTimeline] = useState<SecurityApiResponse<SecurityTimelineResponse> | null>(null);
   const [timelineLoading, setTimelineLoading] = useState(false);
   const [timelineError, setTimelineError] = useState<string | null>(null);
@@ -120,6 +120,9 @@ export const SecurityObservabilityPage: React.FC = () => {
   const sessionsLoadingRequestIdRef = useRef(0);
 
   const isAvailable = isSecurityAvailableState(status?.state);
+  const selectedRunId = selectedRunSelection?.sessionId === selectedSessionId
+    ? selectedRunSelection.runId
+    : null;
   const rangeParams: SecurityTimeRangeParams = useMemo(() => ({
     start_ns: msToNs(startMs),
     end_ns: msToNs(endMs),
@@ -341,6 +344,8 @@ export const SecurityObservabilityPage: React.FC = () => {
   useEffect(() => {
     if (!isAvailable || activeTab !== 'timeline' || !selectedSessionId) {
       setSessionEvents(null);
+      setSessionEventsError(null);
+      setSessionEventsLoading(false);
       return;
     }
 
@@ -372,28 +377,40 @@ export const SecurityObservabilityPage: React.FC = () => {
 
   useEffect(() => {
     if (!isAvailable || activeTab !== 'timeline' || !selectedSessionId) {
+      setSecurityRuns(null);
+      setRunsError(null);
+      setRunsLoading(false);
+      setSelectedRunSelection(null);
       return;
     }
 
+    setSelectedRunSelection((current) => (
+      current?.sessionId === selectedSessionId ? current : null
+    ));
     let cancelled = false;
     setRunsLoading(true);
     setRunsError(null);
     setSecurityRuns(null);
     setTimeline(null);
+    setTimelineError(null);
     fetchSecurityRuns(selectedSessionId, { ...rangeParams, limit: 100, offset: 0 })
       .then((response) => {
         if (!cancelled) {
           setSecurityRuns(response);
           const ids = new Set(response.data.items.map((run) => run.run_id));
-          setSelectedRunId((current) => current && ids.has(current)
-            ? current
-            : response.data.items[0]?.run_id ?? null);
+          setSelectedRunSelection((current) => {
+            if (current?.sessionId === selectedSessionId && ids.has(current.runId)) {
+              return current;
+            }
+            const nextRunId = response.data.items[0]?.run_id ?? null;
+            return nextRunId ? { sessionId: selectedSessionId, runId: nextRunId } : null;
+          });
         }
       })
       .catch((error) => {
         if (!cancelled) {
           setRunsError(errorMessage(error, t));
-          setSelectedRunId(null);
+          setSelectedRunSelection(null);
         }
       })
       .finally(() => {
@@ -407,12 +424,16 @@ export const SecurityObservabilityPage: React.FC = () => {
 
   useEffect(() => {
     if (!isAvailable || activeTab !== 'timeline' || !selectedSessionId || !selectedRunId) {
+      setTimeline(null);
+      setTimelineError(null);
+      setTimelineLoading(false);
       return;
     }
 
     let cancelled = false;
     setTimelineLoading(true);
     setTimelineError(null);
+    setTimeline(null);
     fetchSecurityTimeline({
       ...rangeParams,
       session_id: selectedSessionId,
@@ -572,7 +593,7 @@ export const SecurityObservabilityPage: React.FC = () => {
               onSelectEvent={setSelectedEventId}
               onViewTimeline={(sessionId, runId) => {
                 setSelectedSessionId(sessionId);
-                setSelectedRunId(runId);
+                setSelectedRunSelection(runId ? { sessionId, runId } : null);
                 setActiveTab('timeline');
               }}
             />
@@ -583,7 +604,9 @@ export const SecurityObservabilityPage: React.FC = () => {
               selectedSessionId={selectedSessionId}
               setSelectedSessionId={setSelectedSessionId}
               selectedRunId={selectedRunId}
-              setSelectedRunId={setSelectedRunId}
+              setSelectedRunId={(runId) => {
+                setSelectedRunSelection(selectedSessionId && runId ? { sessionId: selectedSessionId, runId } : null);
+              }}
               securitySessions={securitySessions}
               sessionsLoading={sessionsLoading}
               sessionsError={sessionsError}

@@ -8,7 +8,7 @@ fn add_scoped_policy_step(fixture: &Fixture, document: &mut Value, id: &str, too
     let policy_script =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tool_scope/policy.py");
     document["spec"]["providers"][id] = json!({
-        "protocol": "aw-provider/v1alpha1",
+        "protocol": "aw-provider/v1alpha2",
         "transport": {
             "type": "stdio",
             "location": "agent",

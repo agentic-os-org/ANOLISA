@@ -87,6 +87,27 @@ run_shell_integrations() {
   cargo test --locked -p cosh-shell --test shell_host -- --test-threads=1
 }
 
+
+run_legacy_bash() {
+  if [[ -z "${COSH_TEST_BASH:-}" ]] || ! "$COSH_TEST_BASH" --noprofile --norc -c \
+      '(( BASH_VERSINFO[0] == 4 && (BASH_VERSINFO[1] == 2 || BASH_VERSINFO[1] == 3) ))'; then
+    echo "COSH_TEST_BASH must select Bash 4.2 or 4.3 for legacy tests" >&2
+    return 1
+  fi
+
+  local target report
+  cargo build --locked -p cosh-core --bin cosh-core
+  for target in shell_host raw_cli; do
+    report="$(cargo test --locked -p cosh-shell --test "$target" bash_legacy:: \
+      -- --test-threads=1)" || { printf '%s\n' "$report"; return 1; }
+    printf '%s\n' "$report"
+    if ! grep -Eq '^test result: ok\. [1-9][0-9]* passed;' <<<"$report"; then
+      echo "$target: no legacy Bash tests executed" >&2
+      return 1
+    fi
+  done
+}
+
 run_heavy() {
   local core_test="recommendation::personal_analysis_runtime::tests::gate4_real_core_uses_one_bare_toolless_request_without_touching_foreground_state"
   local host_test="heavy::raw_relay_host_runs_fullscreen_programs_and_keeps_shell_usable"
@@ -162,6 +183,9 @@ case "${1:-all}" in
     cargo build --locked -p cosh-core --bin cosh-core
     cargo test --locked -p cosh-shell --test shell_host -- --test-threads=1
     ;;
+  integration-legacy-bash)
+    run_legacy_bash
+    ;;
   heavy)
     run_heavy
     ;;
@@ -178,7 +202,7 @@ case "${1:-all}" in
     run_shell_integrations
     ;;
   *)
-    echo "usage: $0 [fast|integration|integration-process|integration-raw-cli|integration-shell-host|heavy|all]" >&2
+    echo "usage: $0 [fast|integration|integration-process|integration-raw-cli|integration-shell-host|integration-legacy-bash|heavy|all]" >&2
     exit 2
     ;;
 esac

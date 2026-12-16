@@ -26,7 +26,6 @@ class Build(build_py):
             "aw_paths.py",
             "configured.py",
             "deferred.py",
-            "plugin.py",
             "aw_skill.py",
             "aw_submission.py",
             "after_only.py",
@@ -37,6 +36,7 @@ class Build(build_py):
             "aw_mcp.py",
         ):
             shutil.copyfile(NATIVE / name, native / name)
+        shutil.copyfile(NATIVE / "plugin.py", native / "_framework_plugin.py")
         shutil.copyfile(NATIVE / "../claude-sdk/aw_scope.py", native / "aw_scope.py")
         shutil.copyfile(ROOT / "../../../../../LICENSE", package / "LICENSE")
 

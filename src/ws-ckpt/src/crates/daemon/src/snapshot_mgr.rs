@@ -321,18 +321,32 @@ pub async fn checkpoint(
         child_ids: vec![ws_ckpt_common::LIVE_CHILD.to_string()],
     };
 
-    // 10. Update index (maintain DAG bidirectional pointers)
-    if let Some(old_head) = ws.index.head.clone() {
-        if let Some(hm) = ws.index.snapshots.get_mut(&old_head) {
+    // 10. Stage index update (maintain DAG bidirectional pointers)
+    let mut next_index = ws.index.clone();
+    if let Some(old_head) = next_index.head.clone() {
+        if let Some(hm) = next_index.snapshots.get_mut(&old_head) {
             hm.child_ids.retain(|c| c != ws_ckpt_common::LIVE_CHILD);
             hm.child_ids.push(snapshot_id.clone());
         }
     }
-    ws.insert_snapshot(snapshot_id.clone(), meta);
-    ws.index.head = Some(snapshot_id.clone());
+    next_index.snapshots.insert(snapshot_id.clone(), meta);
+    next_index.head = Some(snapshot_id.clone());
 
-    // 11. Persist index
-    index_store::save(&snap_dir, &ws.index).await?;
+    // 11. Persist index before mutating live in-memory state so a save
+    //     failure never leaves a phantom head or drops LIVE_CHILD.
+    if let Err(save_error) = index_store::save(&snap_dir, &next_index).await {
+        // This writer only returns an error before publishing the index.
+        // Release the backend name while the workspace mutation is locked
+        // so a retry can use the same snapshot ID.
+        if let Err(cleanup_error) = state.backend.delete_snapshot(&ws.ws_id, &snapshot_id).await {
+            return Err(save_error.context(format!(
+                "could not remove unindexed snapshot {snapshot_id:?} after the index write failed: \
+                 {cleanup_error:#}; reconcile the workspace before retrying"
+            )));
+        }
+        return Err(save_error);
+    }
+    ws.replace_index(next_index);
 
     // 11a. Release write lock before save_manifest (try_read inside
     //      collect_workspace_entries would fail while write lock is held)
@@ -603,6 +617,7 @@ pub async fn list_all_snapshots(
 }
 
 const LIST_CURSOR_VERSION: u8 = 1;
+const REVERSE_LIST_CURSOR_VERSION: u8 = 2;
 const MAX_CURSOR_LEN: usize = 16 * 1024;
 const TARGET_LIST_PAGE_SIZE: u64 = 1024 * 1024;
 
@@ -623,22 +638,41 @@ struct ListCursor {
     scope: Option<String>,
     orphans_only: bool,
     after: ListKey,
-    upper: ListKey,
+    // Preserve the original cursor field name. Reverse pages use a lower bound.
+    #[serde(rename = "upper")]
+    boundary: ListKey,
+}
+
+fn cursor_version(reverse: bool) -> u8 {
+    if reverse {
+        REVERSE_LIST_CURSOR_VERSION
+    } else {
+        LIST_CURSOR_VERSION
+    }
+}
+
+fn list_precedes(left: &ListKey, right: &ListKey, reverse: bool) -> bool {
+    if reverse {
+        left > right
+    } else {
+        left < right
+    }
 }
 
 fn encode_list_cursor(
     scope: Option<String>,
     after: ListKey,
-    upper: ListKey,
+    boundary: ListKey,
     orphans_only: bool,
+    reverse: bool,
 ) -> String {
     hex::encode(
         serde_json::to_vec(&ListCursor {
-            version: LIST_CURSOR_VERSION,
+            version: cursor_version(reverse),
             scope,
             orphans_only,
             after,
-            upper,
+            boundary,
         })
         .expect("list cursor fields are serializable"),
     )
@@ -648,6 +682,7 @@ fn decode_list_cursor(
     raw: &str,
     scope: &Option<String>,
     orphans_only: bool,
+    reverse: bool,
 ) -> Result<ListCursor, String> {
     if raw.len() > MAX_CURSOR_LEN {
         return Err("list cursor is too long".to_string());
@@ -655,13 +690,13 @@ fn decode_list_cursor(
     let bytes = hex::decode(raw).map_err(|_| "list cursor is not valid".to_string())?;
     let cursor: ListCursor =
         serde_json::from_slice(&bytes).map_err(|_| "list cursor is not valid".to_string())?;
-    if cursor.version != LIST_CURSOR_VERSION {
-        return Err("list cursor version is not supported".to_string());
+    if cursor.version != cursor_version(reverse) {
+        return Err("list cursor version or sort direction does not match the request".to_string());
     }
     if &cursor.scope != scope || cursor.orphans_only != orphans_only {
         return Err("list cursor does not match the requested workspace scope".to_string());
     }
-    if cursor.after > cursor.upper {
+    if list_precedes(&cursor.boundary, &cursor.after, reverse) {
         return Err("list cursor bounds are invalid".to_string());
     }
     Ok(cursor)
@@ -685,6 +720,7 @@ pub async fn list_snapshot_page(
     limit: usize,
     raw_cursor: Option<&str>,
     orphans_only: bool,
+    reverse: bool,
 ) -> anyhow::Result<Response> {
     let arcs = if let Some(workspace) = workspace {
         let Some(arc) = state.resolve_workspace(workspace).await else {
@@ -705,19 +741,30 @@ pub async fn list_snapshot_page(
         None
     };
     let decoded = match raw_cursor {
-        Some(raw) => match decode_list_cursor(raw, &scope, orphans_only) {
+        Some(raw) => match decode_list_cursor(raw, &scope, orphans_only, reverse) {
             Ok(cursor) => Some(cursor),
             Err(message) => return Ok(page_error(message)),
         },
         None => None,
     };
     let after = decoded.as_ref().map(|cursor| &cursor.after);
-    let cursor_upper = decoded.as_ref().map(|cursor| &cursor.upper);
+    let cursor_boundary = decoded.as_ref().map(|cursor| &cursor.boundary);
+    let bounds = if reverse {
+        (
+            cursor_boundary.map_or(Unbounded, Included),
+            after.map_or(Unbounded, Excluded),
+        )
+    } else {
+        (
+            after.map_or(Unbounded, Excluded),
+            cursor_boundary.map_or(Unbounded, Included),
+        )
+    };
     // Seek directly past the cursor in each workspace's runtime order. Keep
     // only limit + 1 identities globally; metadata is cloned during assembly.
     let candidate_cap = limit.saturating_add(1);
     let mut candidates: BTreeMap<ListKey, Arc<RwLock<WorkspaceState>>> = BTreeMap::new();
-    let mut observed_upper: Option<ListKey> = None;
+    let mut observed_boundary: Option<ListKey> = None;
     for arc in arcs {
         let ws = arc.read().await;
         if orphans_only && ws.index.recovered_orphans.is_empty() {
@@ -725,64 +772,88 @@ pub async fn list_snapshot_page(
         }
         let eligible =
             |key: &&ListKey| !orphans_only || ws.index.recovered_orphans.contains(&key.snapshot_id);
-        // Existing timestamps may lie ahead of the wall clock after a clock
-        // correction. Preserve the first page's maximum observed key.
-        if cursor_upper.is_none() {
-            if let Some(key) = ws.snapshot_keys().iter().rev().find(eligible) {
-                if observed_upper.as_ref().is_none_or(|current| key > current) {
-                    observed_upper = Some(key.clone());
+        // Record the last key in this direction from the actual index. Wall
+        // clock time cannot bound existing snapshots after a clock correction.
+        if cursor_boundary.is_none() {
+            let mut keys = ws.snapshot_keys().iter();
+            let boundary = if reverse {
+                keys.find(eligible)
+            } else {
+                keys.rev().find(eligible)
+            };
+            if let Some(key) = boundary {
+                if observed_boundary
+                    .as_ref()
+                    .is_none_or(|current| list_precedes(current, key, reverse))
+                {
+                    observed_boundary = Some(key.clone());
                 }
             }
         }
-        let bounds = (
-            after.map_or(Unbounded, Excluded),
-            cursor_upper.map_or(Unbounded, Included),
-        );
-        for key in ws.snapshot_keys().range(bounds) {
-            if candidates.len() == candidate_cap
-                && candidates
-                    .last_key_value()
-                    .is_some_and(|(last, _)| key >= last)
-            {
-                // The remaining keys from this workspace are later still.
-                break;
+        let mut range = ws.snapshot_keys().range(bounds);
+        for key in std::iter::from_fn(|| {
+            if reverse {
+                range.next_back()
+            } else {
+                range.next()
+            }
+        }) {
+            if candidates.len() == candidate_cap {
+                let last = if reverse {
+                    candidates.first_key_value()
+                } else {
+                    candidates.last_key_value()
+                };
+                if last.is_some_and(|(last, _)| !list_precedes(key, last, reverse)) {
+                    break;
+                }
             }
             if orphans_only && !ws.index.recovered_orphans.contains(&key.snapshot_id) {
                 continue;
             }
             candidates.insert(key.clone(), Arc::clone(&arc));
             if candidates.len() > candidate_cap {
-                candidates.pop_last();
+                if reverse {
+                    candidates.pop_first();
+                } else {
+                    candidates.pop_last();
+                }
             }
         }
     }
 
-    let Some(upper) = cursor_upper.cloned().or(observed_upper) else {
+    let Some(boundary) = cursor_boundary.cloned().or(observed_boundary) else {
         return Ok(Response::ListPageOk {
             snapshots: vec![],
             next_cursor: None,
         });
     };
 
-    build_list_page(scope, upper, limit, candidates, orphans_only).await
+    build_list_page(scope, boundary, limit, candidates, orphans_only, reverse).await
 }
 
 async fn build_list_page(
     scope: Option<String>,
-    upper: ListKey,
+    boundary: ListKey,
     limit: usize,
     candidates: BTreeMap<ListKey, Arc<RwLock<WorkspaceState>>>,
     orphans_only: bool,
+    reverse: bool,
 ) -> anyhow::Result<Response> {
     let candidate_count = candidates.len();
     let mut snapshots = Vec::new();
     let mut serialized_items_size = 0_u64;
     let mut last_examined = None;
     let mut stopped_for_budget = false;
-    for (index, (key, arc)) in candidates.into_iter().enumerate() {
-        if index >= limit {
-            break;
+    let mut candidates = candidates.into_iter();
+    let entries = std::iter::from_fn(|| {
+        if reverse {
+            candidates.next_back()
+        } else {
+            candidates.next()
         }
+    });
+    for (key, arc) in entries.take(limit) {
         let ws = arc.read().await;
         let meta = ws
             .index
@@ -803,8 +874,13 @@ async fn build_list_page(
             workspace: workspace.clone(),
             meta: meta.clone(),
         });
-        let continuation =
-            encode_list_cursor(scope.clone(), key.clone(), upper.clone(), orphans_only);
+        let continuation = encode_list_cursor(
+            scope.clone(),
+            key.clone(),
+            boundary.clone(),
+            orphans_only,
+            reverse,
+        );
         let base_size = encoded_size(&Response::ListPageOk {
             snapshots: vec![],
             next_cursor: Some(continuation),
@@ -856,7 +932,7 @@ async fn build_list_page(
 
     let has_more = stopped_for_budget || candidate_count > limit;
     let next_cursor = if has_more {
-        last_examined.map(|after| encode_list_cursor(scope, after, upper, orphans_only))
+        last_examined.map(|after| encode_list_cursor(scope, after, boundary, orphans_only, reverse))
     } else {
         None
     };
@@ -1097,7 +1173,7 @@ mod tests {
                 }
                 ws.index.recovered_orphans.extend(["a".into(), "c".into()]);
             }
-            let first = list_snapshot_page(&fx.state, workspace, 1, None, true)
+            let first = list_snapshot_page(&fx.state, workspace, 1, None, true, false)
                 .await
                 .unwrap();
             let Response::ListPageOk {
@@ -1110,20 +1186,20 @@ mod tests {
             assert!(
                 matches!(snapshots.as_slice(), [SnapshotListItem::Full(entry)] if entry.id == "a")
             );
-            let mismatch = list_snapshot_page(&fx.state, workspace, 1, Some(&cursor), false)
+            let mismatch = list_snapshot_page(&fx.state, workspace, 1, Some(&cursor), false, false)
                 .await
                 .unwrap();
             assert!(
                 matches!(mismatch, Response::Error { message, .. } if message.contains("scope"))
             );
-            let second = list_snapshot_page(&fx.state, workspace, 10, Some(&cursor), true)
+            let second = list_snapshot_page(&fx.state, workspace, 10, Some(&cursor), true, false)
                 .await
                 .unwrap();
             assert!(
                 matches!(second, Response::ListPageOk { snapshots, next_cursor: None }
                 if matches!(snapshots.as_slice(), [SnapshotListItem::Full(entry)] if entry.id == "c"))
             );
-            let all = list_snapshot_page(&fx.state, workspace, 10, None, false)
+            let all = list_snapshot_page(&fx.state, workspace, 10, None, false, false)
                 .await
                 .unwrap();
             assert!(
@@ -1156,7 +1232,7 @@ mod tests {
                     );
                 }
             }
-            let first = list_snapshot_page(&fx.state, workspace, 1, None, false)
+            let first = list_snapshot_page(&fx.state, workspace, 1, None, false, false)
                 .await
                 .unwrap();
             let Response::ListPageOk {
@@ -1173,9 +1249,9 @@ mod tests {
             );
             let scope = workspace.map(str::to_string);
             assert_eq!(
-                decode_list_cursor(&cursor, &scope, false)
+                decode_list_cursor(&cursor, &scope, false, false)
                     .unwrap()
-                    .upper
+                    .boundary
                     .snapshot_id,
                 "b"
             );
@@ -1183,7 +1259,7 @@ mod tests {
                 "c".into(),
                 make_snapshot_meta_at(false, future + Duration::seconds(2)),
             );
-            let second = list_snapshot_page(&fx.state, workspace, 10, Some(&cursor), false)
+            let second = list_snapshot_page(&fx.state, workspace, 10, Some(&cursor), false, false)
                 .await
                 .unwrap();
             assert!(
@@ -1208,7 +1284,8 @@ mod tests {
             let skipped = key(format!("b{}", "x".repeat(100)));
             let upper = key("c".into());
             let scope = None;
-            let cursor = encode_list_cursor(scope.clone(), first.clone(), upper.clone(), false);
+            let cursor =
+                encode_list_cursor(scope.clone(), first.clone(), upper.clone(), false, false);
             let mut entry = SnapshotEntry {
                 id: first.snapshot_id.clone(),
                 workspace: fx.ws_link.to_string_lossy().into_owned(),
@@ -1241,7 +1318,7 @@ mod tests {
                 .into_iter()
                 .map(|key| (key, arc.clone()))
                 .collect();
-            let response = build_list_page(scope.clone(), upper, 2, candidates, false)
+            let response = build_list_page(scope.clone(), upper, 2, candidates, false, false)
                 .await
                 .unwrap();
             assert!(
@@ -1259,10 +1336,12 @@ mod tests {
                 matches!(snapshots.as_slice(), [SnapshotListItem::Full(entry)] if entry.id == "a")
             );
             assert_eq!(
-                decode_list_cursor(&cursor, &scope, false).unwrap().after,
+                decode_list_cursor(&cursor, &scope, false, false)
+                    .unwrap()
+                    .after,
                 first
             );
-            let next = list_snapshot_page(&fx.state, None, 2, Some(&cursor), false)
+            let next = list_snapshot_page(&fx.state, None, 2, Some(&cursor), false, false)
                 .await
                 .unwrap();
             assert!(
@@ -1877,7 +1956,7 @@ mod tests {
             "the corrected retry must reach the backend exactly once"
         );
         assert!(matches!(
-            list_snapshot_page(&state, Some(ws_id), 10, None, false).await.unwrap(),
+            list_snapshot_page(&state, Some(ws_id), 10, None, false, false).await.unwrap(),
             Response::ListPageOk { snapshots, next_cursor: None }
                 if matches!(snapshots.as_slice(), [SnapshotListItem::Full(entry)] if entry.id == "snap-1")
         ));
@@ -2513,9 +2592,12 @@ mod tests {
         ) -> anyhow::Result<ws_ckpt_common::WorkspaceInfo> {
             unimplemented!()
         }
-        async fn create_snapshot(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        async fn create_snapshot(&self, ws_id: &str, snapshot_id: &str) -> anyhow::Result<()> {
             self.create_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let snapshots = self.snapshots_root.join(ws_id);
+            std::fs::create_dir_all(&snapshots)?;
+            std::fs::create_dir(snapshots.join(snapshot_id))?;
             Ok(())
         }
         async fn rollback(&self, ws_id: &str, _: &str) -> anyhow::Result<PathBuf> {
@@ -2523,8 +2605,12 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.data_root.join(ws_id))
         }
-        async fn delete_snapshot(&self, _: &str, _: &str) -> anyhow::Result<()> {
-            unimplemented!()
+        async fn delete_snapshot(&self, ws_id: &str, snapshot_id: &str) -> anyhow::Result<()> {
+            if self.fail_ids.contains(snapshot_id) {
+                anyhow::bail!("simulated backend failure for {snapshot_id}");
+            }
+            std::fs::remove_dir(self.snapshots_root.join(ws_id).join(snapshot_id))?;
+            Ok(())
         }
         async fn recover_workspace(&self, _: &str, _: &str) -> anyhow::Result<Vec<String>> {
             unimplemented!()
@@ -2773,7 +2859,7 @@ mod tests {
         assert!(on_disk.governed_evidence.contains_key("snap-3"));
         drop(ws);
         assert!(matches!(
-            list_snapshot_page(&state, Some("ws-partial"), 10, None, false).await.unwrap(),
+            list_snapshot_page(&state, Some("ws-partial"), 10, None, false, false).await.unwrap(),
             Response::ListPageOk { snapshots, next_cursor: None }
                 if matches!(snapshots.as_slice(), [SnapshotListItem::Full(entry)] if entry.id == "snap-3")
         ));
@@ -2957,7 +3043,7 @@ mod tests {
             for orphans_only in [false, true] {
                 let expected_count = if orphans_only { 3 } else { 6 };
                 assert!(matches!(
-                    list_snapshot_page(&restarted, Some(&fx.ws_id), 10, None, orphans_only).await.unwrap(),
+                    list_snapshot_page(&restarted, Some(&fx.ws_id), 10, None, orphans_only, false).await.unwrap(),
                     Response::ListPageOk { snapshots, next_cursor: None } if snapshots.len() == expected_count
                 ));
             }
@@ -3094,6 +3180,145 @@ mod tests {
             backend.call_count(),
             1,
             "missing entries must not be re-cleaned on every pass"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_index_save_failure_preserves_live_index_and_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_root = tmp.path().join("ckpt-save-fail-data");
+        let backend = Arc::new(PartialFailBackend::new(
+            data_root.clone(),
+            ["snap-3".to_string()],
+        ));
+        let state = Arc::new(DaemonState::new(
+            test_config(),
+            backend as Arc<dyn StorageBackend>,
+            tmp.path().join("state"),
+        ));
+
+        let ws_id = "ws-save-fail";
+        let subvol = data_root.join(ws_id);
+        std::fs::create_dir_all(&subvol).unwrap();
+        std::fs::write(subvol.join("file.txt"), b"content").unwrap();
+        let ws_path = tmp.path().join("ws-link");
+        std::os::unix::fs::symlink(&subvol, &ws_path).unwrap();
+
+        let initial_index = chain_index(&ws_path, ws_id, 1);
+        let snap_dir = state.index_dir(ws_id);
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        index_store::save(&snap_dir, &initial_index).await.unwrap();
+        state
+            .register_workspace(ws_id.to_string(), ws_path.clone(), initial_index)
+            .unwrap();
+
+        // Inject a rename failure after the new index is synced, preserving the
+        // existing on-disk index while backend.create_snapshot succeeds.
+        let index_path = snap_dir.join(ws_ckpt_common::INDEX_FILE);
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(&index_path);
+
+        let err = checkpoint(&state, ws_id, "snap-2", Some("blocked".into()), None, false)
+            .await
+            .expect_err("checkpoint must return Err when index_store::save fails");
+        assert!(
+            format!("{err:#}").contains("index.json"),
+            "unexpected save error: {err:#}"
+        );
+        let snapshot_path = state.backend.snapshots_root().join(ws_id).join("snap-2");
+        assert!(!snapshot_path.exists());
+
+        let arc = state.get_by_wsid(ws_id).expect("workspace registered");
+        {
+            let ws = arc.read().await;
+            assert_eq!(
+                ws.index.head.as_deref(),
+                Some("snap-1"),
+                "failed save must not advance live head"
+            );
+            assert_eq!(
+                ws.index.snapshots.len(),
+                1,
+                "failed save must not insert phantom snapshot into live index"
+            );
+            assert!(!ws.index.snapshots.contains_key("snap-2"));
+            assert_eq!(
+                ws.index.snapshots["snap-1"].child_ids,
+                vec![ws_ckpt_common::LIVE_CHILD.to_string()],
+                "failed save must preserve LIVE_CHILD on old head"
+            );
+            assert_eq!(
+                ws.snapshot_keys().len(),
+                1,
+                "failed save must not insert phantom key into snapshot_order"
+            );
+        }
+
+        let on_disk = index_store::load(&snap_dir).await.unwrap();
+        assert_eq!(on_disk.head.as_deref(), Some("snap-1"));
+        assert_eq!(on_disk.snapshots.len(), 1);
+        assert_eq!(
+            on_disk.snapshots["snap-1"].child_ids,
+            vec![ws_ckpt_common::LIVE_CHILD.to_string()]
+        );
+
+        // The failed save must leave the same ID available for a retry.
+        let resp = checkpoint(&state, ws_id, "snap-2", Some("ok".into()), None, false)
+            .await
+            .unwrap();
+        assert!(
+            matches!(resp, Response::CheckpointOk { ref snapshot_id } if snapshot_id == "snap-2"),
+            "expected CheckpointOk(snap-2), got {resp:?}"
+        );
+
+        assert!(snapshot_path.is_dir());
+        let ws = arc.read().await;
+        assert_eq!(ws.index.head.as_deref(), Some("snap-2"));
+        assert_eq!(ws.index.snapshots.len(), 2);
+        assert_eq!(
+            ws.index.snapshots["snap-1"].child_ids,
+            vec!["snap-2".to_string()]
+        );
+        assert_eq!(
+            ws.index.snapshots["snap-2"].parent_id.as_deref(),
+            Some("snap-1")
+        );
+        assert_eq!(
+            ws.index.snapshots["snap-2"].child_ids,
+            vec![ws_ckpt_common::LIVE_CHILD.to_string()]
+        );
+        assert_eq!(ws.snapshot_keys().len(), 2);
+        drop(ws);
+
+        let on_disk = index_store::load(&snap_dir).await.unwrap();
+        assert_eq!(on_disk.head.as_deref(), Some("snap-2"));
+        assert_eq!(on_disk.snapshots.len(), 2);
+
+        // A failed cleanup must keep the old index and report both failures.
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(index_path);
+        let err = checkpoint(&state, ws_id, "snap-3", None, None, false)
+            .await
+            .expect_err("a failed save and cleanup must return Err");
+        let message = format!("{err:#}");
+        assert!(message.contains("index.json"), "{message}");
+        assert!(
+            message.contains("injected atomic rename failure"),
+            "{message}"
+        );
+        assert!(message.contains("simulated backend failure"), "{message}");
+        assert!(message.contains("reconcile the workspace"), "{message}");
+        assert!(state
+            .backend
+            .snapshots_root()
+            .join(ws_id)
+            .join("snap-3")
+            .is_dir());
+        let ws = arc.read().await;
+        assert_eq!(ws.index.head.as_deref(), Some("snap-2"));
+        assert!(!ws.index.snapshots.contains_key("snap-3"));
+        assert_eq!(ws.snapshot_keys().len(), 2);
+        assert_eq!(
+            index_store::load(&snap_dir).await.unwrap().head.as_deref(),
+            Some("snap-2")
         );
     }
 }

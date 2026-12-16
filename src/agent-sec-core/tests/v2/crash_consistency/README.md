@@ -14,7 +14,7 @@ product builds exclude the fail-rs dependency and instrumentation.
 | Goal | Why it matters | Evidence |
 | --- | --- | --- |
 | Recover accepted assignments without another user request | An in-memory notification or discovery worker disappears on crash; committed Scope state must remain authoritative. | Discovery recovery and `scope_saved`/`binding_saved` windows |
-| Preserve assignment identity and policy snapshots | Updating the current PolicyTemplate must not change an existing Scope's selected revision. | Black-box two-crash Scope scenario; repository reopen contracts |
+| Preserve assignment identity and policy snapshots | An automatic Scope keeps its ID when it advances to a newly admitted policy revision. Each revision's snapshot is immutable. Restart preserves a Ready Binding for the admitted revision. | Black-box two-crash Scope scenario; repository reopen contracts |
 | Record cleanup responsibility before remote I/O | A remote Apply may succeed while its response or the local result is lost. `UNKNOWN` means cleanup may still be necessary. | `unknown_saved`, `applied_before_result`, and Apply/delete compound windows |
 | Preserve irreversible deletion despite an older Apply result | A stale result changes neither status nor deployments; previously registered UNKNOWN responsibility remains. | Three compound windows; CAS contracts |
 | Retain Scope until discovery stops and its last Binding is removed | Early parent deletion can lose cleanup responsibility; an Active Scope with no matches must remain available for discovery. | Partial cleanup across two crashes; repository lifecycle contracts |
@@ -42,12 +42,12 @@ selects an exact instruction inside the daemon.
 
 | Test | Confirmed setup and crash window | Expected recovery | Current outcome |
 | --- | --- | --- | --- |
-| [`test_scope_recovers_discovery_and_preserves_binding_across_two_crashes`](test_scope_recovery.py) | Scope references policy revision 1, no matching process exists, and current policy is updated to revision 2. Kill; start a matching process; recover to `Ready`; kill again. | Discovery creates one Binding using the original policy snapshot. Second restart preserves the same Binding view and sends no additional POST. Explicit final deletion removes local and remote state. | Pass |
-| [`test_process_exit_during_crash_cleans_binding_without_repinning_scope`](test_scope_recovery.py) | PID pin and `Applying` Binding are committed; mock health response is held before Apply POST. Kill daemon, then terminate target process while daemon is down. | Retire the vanished instance without sending POST; retain the Active Scope and its original PID pin. Final explicit Scope deletion succeeds. | Pass |
-| [`test_delete_then_crash_cleans_apply_committed_before_its_reply`](test_binding_recovery.py) | Remote Apply has committed but its HTTP response is held. Scope deletion commits `Deleting`/`PendingDelete`, with Deployment still `UNKNOWN`; kill daemon. | Recover deletion, clean the recorded target, remove Binding and Scope, and send no additional POST. | Pass |
-| [`test_delete_during_apply_then_crash_cleans_committed_target`](test_binding_recovery.py) | Hold Apply before coordinator execution. Accept Scope deletion, then release Apply into an `after_apply` gate before killing the daemon. Its HTTP reply remains blocked. | Recovery deletes the committed target with HTTP 204, removes Binding and Scope, and sends no additional POST. No pre-crash DELETE or recovery 404 is allowed. | Pass |
+| [`test_scope_recovers_discovery_and_preserves_binding_across_two_crashes`](test_scope_recovery.py) | The current targeted Policy advances to revision 2 before a matching process starts. Restart before discovery, then restart after `Ready`. | Discovery serves revision 2. The second restart preserves the Binding and issues no duplicate POST. Withdrawing the Policy cleans up both stores. | Automatic path requires Linux verification |
+| [`test_process_exit_during_crash_cleans_binding_and_rematches_only_new_instances`](test_scope_recovery.py) | Hold the health response before Apply, kill the daemon and terminate the matched process during downtime. | Discard the exited instance without POST. Preserve the automatic assignment, discover the replacement, then withdraw the Policy. | Automatic path requires Linux verification |
+| [`test_delete_then_crash_cleans_apply_committed_before_its_reply`](test_binding_recovery.py) | Remote Apply has committed but its HTTP response is held. Withdrawing the source Policy commits `Deleting`/`PendingDelete`, with Deployment still `UNKNOWN`; kill daemon. | Recover deletion, clean the recorded target, remove Binding and Scope, and send no additional POST. | Automatic path requires Linux verification |
+| [`test_delete_during_apply_then_crash_cleans_committed_target`](test_binding_recovery.py) | Hold Apply before coordinator execution. Withdraw the source Policy, then release Apply into an `after_apply` gate before killing the daemon. Its HTTP reply remains blocked. | Recovery deletes the committed target with HTTP 204, removes Binding and Scope, and sends no additional POST. No pre-crash DELETE or recovery 404 is allowed. | Automatic path requires Linux verification |
 | [`test_late_apply_cannot_outlive_confirmed_scope_cleanup`](test_binding_recovery.py) | Received Apply is held before coordinator execution. Accept deletion, kill and restart daemon. Recovery DELETE gets `binding_not_found`; local cleanup finishes; release the old Apply. | An old Apply must not leave a remote target after confirmed local cleanup. | **Opt-in known failure: deferred AgentSecCore/AgentSight protocol gap** |
-| [`test_partial_scope_cleanup_survives_two_crashes_without_reapplying`](test_binding_recovery.py) | Two Bindings are `Ready`. Hold both committed DELETE responses, kill daemon; restart and release one target's replies. Observe one remaining Binding and `Deleting` Scope, then kill again. | Second recovery cleans the remaining target and removes Scope. Exactly two original POSTs; no Apply during cleanup recovery. | Pass |
+| [`test_partial_scope_cleanup_survives_two_crashes_without_reapplying`](test_binding_recovery.py) | Two Bindings are `Ready`. Hold both committed DELETE responses, kill daemon; restart and release one target's replies. Observe one remaining Binding and `Deleting` Scope, then kill again. | Second recovery cleans the remaining target and removes Scope. Exactly two original POSTs; no Apply during cleanup recovery. | Automatic path requires Linux verification |
 
 ### Storage admission and retry recovery
 
@@ -58,7 +58,8 @@ selects an exact instruction inside the daemon.
 | `test_unusable_policy_database_rejects_startup_without_losing_responsibility` | Unknown schema, malformed Binding JSON, unsafe permissions and a real SQLite writer lock reject startup before UDS or remote I/O. Preserve all SQL data, schema version and file identity; ordinary WAL checkpointing may change main-file bytes. |
 | `test_shared_sqlite_write_lock_retains_both_results_and_recovers_without_http_replay` | Hold an external `BEGIN IMMEDIATE` after two remote Applies commit. Reject new PAP writes, retain both UNKNOWN results, then reach Ready without repeating HTTP after releasing the lock. Reads return committed data or explicit unavailable, never a false empty list. |
 | `test_pending_retry_budget_resets_in_a_new_daemon_process` | After two failed attempts and SIGKILL, the same DB/Binding can use a fresh five-attempt budget: four failures followed by success. |
-| `test_failed_binding_survives_restart_until_explicit_scope_retry` | Independent work completes after restart while the original Failed Binding stays terminal; explicit Scope retry resumes it. |
+| `test_exhausted_transient_apply_recovers_from_discovery` | After five transient HTTP failures, discovery automatically retries the same live process and source revision. |
+| `test_rejected_binding_survives_restart_and_recovers_with_new_policy_revision` | A permanent rejection persists across restart. An independent instance reaches Ready. Revising the source Policy delivers the new revision to both instances. |
 
 BUSY is exercised through real SQLite locking. Real READONLY/FULL classification
 and Runtime fault injection remain separate component checks, not filesystem
@@ -78,8 +79,8 @@ mapping only UID 0 cannot run those cases.
 | `after_apply` | Remote Apply committed and coordinator lock was released; response is delayed. |
 | `after_delete` | Remote deletion committed and coordinator lock was released; response is delayed. |
 
-The delete-during-Apply case arms both Apply gates before creating the Scope.
-It accepts deletion before remote Apply commits, then confirms the commit before
+The delete-during-Apply case arms both Apply gates before creating the source Policy.
+It withdraws that Policy before remote Apply commits, then confirms the commit before
 killing the daemon. This controls ordering without sleeps and does not claim to
 cover an Apply that arrives after recovery cleanup.
 

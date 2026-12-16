@@ -35,7 +35,7 @@ unload:
 
 reload: unload install
 
-status:
+status status-after-unload:
 	@echo "=== Module Status ==="
 	@if lsmod | grep -q $(MODULE_NAME); then \
 		echo "Module is loaded"; \
@@ -74,6 +74,12 @@ test: all install status
 	@echo ""
 	@make status
 
-unload-test: status unload status
+unload-test: status unload status-after-unload
 
-.PHONY: all check-deps modules clean rebuild install unload reload status info log test unload-test
+# Order this workflow under -j without changing standalone targets.
+ifneq ($(filter unload-test,$(MAKECMDGOALS)),)
+unload: status
+status-after-unload: unload
+endif
+
+.PHONY: all check-deps modules clean rebuild install unload reload status status-after-unload info log test unload-test

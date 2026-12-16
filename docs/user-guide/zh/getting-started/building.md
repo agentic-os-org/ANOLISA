@@ -233,7 +233,7 @@ Hook 设置。
    Extension 来源。使用 [Cosh 沙箱授权](../agent-sec-core/sandbox.md#在-cosh-ng-中启用授权)
    前，如果 Tokenless 已启用，先运行 `/extensions disable tokenless`。
    依赖 OpenClaw 或 Hermes 的自动快照或原生工具时，保留
-   [ws-ckpt 插件](../ws-ckpt/index.md#插件安装)。卸载脚本也会删除框架目录里的 Skill 副本。
+   [ws-ckpt 插件](../ws-ckpt/framework-integration.md#插件安装)。卸载脚本也会删除框架目录里的 Skill 副本。
    如仍需使用该 Skill，请将它恢复到框架的 Skill 目录。
 2. 停止原 Agent 进程或 Gateway，关闭重叠的原生注册，再用 AW 启动。例如，在
    [AW 使用的 OpenClaw profile](../aw/configuration.md#openclaw) 中，用

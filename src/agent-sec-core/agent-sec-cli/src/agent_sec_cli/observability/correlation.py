@@ -53,9 +53,9 @@ Matching modes (highest priority first)
       ``pii_scan``          Hash-only — ``sha256(obs prompt text)`` or
                             ``obs.metrics.pii_scan_input_sha256`` equals
                             ``event.request.text_sha256``.
-      ``prompt_scan``       String similarity between obs
-                            ``metrics.{prompt,user_input,text,input}`` and event
-                            ``request.{text,prompt,user_input,input}``.
+      ``prompt_scan``       Use the prompt scanner digest or hash trimmed
+                            observation text for older records. Compare strings
+                            for historical events that only stored raw text.
       ``code_scan``         String similarity between obs
                             ``metrics.parameters.{command,cmd,code,script,input}``
                             and event ``request.{code,command,cmd,script}``.
@@ -85,6 +85,11 @@ selection logic:
   only overlapping windows whose total span stays within
   ``MAX_FALLBACK_BATCH_WINDOW_SECONDS`` so long runs are not prefetched as one
   large time range.
+
+A shared read returns at most ``CORRELATION_CANDIDATE_LIMIT`` rows. When a
+shared read fills that raw page it may have cut off matches for the records
+at the tail, so the affected records are re-queried through
+``find_correlated()`` to keep the "same as ``find_correlated``" contract.
 
 Per-category selection
 ----------------------
@@ -160,6 +165,19 @@ class _CorrelationReader(Protocol):
         since_epoch: float | None = None,
         until_epoch: float | None = None,
     ) -> list[_SecurityEventCandidate]:
+        pass
+
+    def query_correlation_candidates_page(
+        self,
+        *,
+        session_id: str,
+        categories: tuple[str, ...],
+        run_id: str | None,
+        tool_call_id: str | None,
+        tool_call_ids: Sequence[str] | None = None,
+        since_epoch: float | None = None,
+        until_epoch: float | None = None,
+    ) -> tuple[list[_SecurityEventCandidate], bool]:
         pass
 
 
@@ -288,7 +306,7 @@ class SecurityCorrelationService:
             )
             if not tool_call_ids:
                 continue
-            candidates = self._reader.query_correlation_candidates(
+            candidates, saturated = self._reader.query_correlation_candidates_page(
                 session_id=session_id,
                 categories=categories,
                 run_id=run_id,
@@ -297,6 +315,13 @@ class SecurityCorrelationService:
                 since_epoch=None,
                 until_epoch=None,
             )
+            if len(items) > 1 and saturated:
+                # A full candidate page may have cut off the tail of the
+                # group's tool_call_ids, which would silently drop matches
+                # that find_correlated() returns for those records.
+                for index, record in items:
+                    results[index] = self.find_correlated(record)
+                continue
             for index, record in items:
                 results[index] = self._select_by_category(
                     record,
@@ -326,10 +351,11 @@ class SecurityCorrelationService:
             candidates_by_index: dict[int, list[_SecurityEventCandidate]] = {
                 item.index: [] for item in items
             }
+            saturated_indexes: set[int] = set()
             for window_items in _merge_fallback_batch_items(items):
                 since_epoch = min(item.since_epoch for item in window_items)
                 until_epoch = max(item.until_epoch for item in window_items)
-                candidates = self._reader.query_correlation_candidates(
+                candidates, saturated = self._reader.query_correlation_candidates_page(
                     session_id=session_id,
                     categories=categories,
                     run_id=run_id,
@@ -339,8 +365,16 @@ class SecurityCorrelationService:
                 )
                 for item in window_items:
                     candidates_by_index[item.index].extend(candidates)
+                if saturated:
+                    saturated_indexes.update(item.index for item in window_items)
 
+            # Only records whose merged window filled the page can lose tail
+            # matches; complete windows keep the shared read.
+            retry_batch = len(items) > 1
             for item in items:
+                if retry_batch and item.index in saturated_indexes:
+                    results[item.index] = self.find_correlated(item.record)
+                    continue
                 results[item.index] = self._select_by_category(
                     item.record,
                     candidates_by_index[item.index],
@@ -444,7 +478,7 @@ def _pii_exact_match_rank(
         return 0 if source == expected_source else None
 
     record_values = _observability_match_values(record, event.category)
-    return _pii_hash_match_rank(record_values, event)
+    return _input_hash_match_rank(record_values, event)
 
 
 def _has_tool_call_correlation(record: ObservabilityRecordFields) -> bool:
@@ -513,8 +547,25 @@ def _field_match_rank(
         return None
 
     record_values = _observability_match_values(record, event.category)
+    request = event.details.get("request")
     if event.category == "pii_scan":
-        return _pii_hash_match_rank(record_values, event)
+        return _input_hash_match_rank(record_values, event)
+    if (
+        event.category == "prompt_scan"
+        and isinstance(request, Mapping)
+        and "text_sha256" in request
+    ):
+        expected = request["text_sha256"]
+        metrics = record.metrics
+        if isinstance(metrics, Mapping):
+            digest = metrics.get("prompt_scan_input_sha256")
+            if isinstance(digest, str):
+                return 0 if digest == expected else None
+        # Older observations may still carry the original stdin whitespace.
+        for value in record_values:
+            if hashlib.sha256(value.strip().encode()).hexdigest() == expected:
+                return 0
+        return None
 
     event_values = _security_event_match_values(event)
     ranks = [
@@ -538,6 +589,10 @@ def _observability_match_values(
         return []
 
     if record.hook == "before_agent_run":
+        if category == "prompt_scan":
+            return _strings_from_mapping(
+                metrics, ("prompt", "user_input", "text", "input")
+            )
         return _strings_from_mapping(
             metrics,
             ("pii_scan_input_sha256", "prompt", "user_input", "text", "input"),
@@ -624,7 +679,9 @@ def _normalize_match_text(value: str) -> str:
     return " ".join(value.split())
 
 
-def _pii_hash_match_rank(record_values: list[str], event: SecurityEvent) -> int | None:
+def _input_hash_match_rank(
+    record_values: list[str], event: SecurityEvent
+) -> int | None:
     request = event.details.get("request")
     if not isinstance(request, Mapping):
         return None

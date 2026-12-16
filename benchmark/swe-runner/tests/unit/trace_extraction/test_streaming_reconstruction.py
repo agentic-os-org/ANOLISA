@@ -166,3 +166,23 @@ def test_source_handle_closes_on_processing_error(tmp_path, monkeypatch):
     with pytest.raises(ExtractionError):
         reconstruct_openclaw_jsonl_session(path)
     assert handle.closed
+
+
+@pytest.mark.parametrize("separator", ["\u0085", "\u2028", "\u2029"])
+@pytest.mark.parametrize("legacy_boundary", [False, True])
+def test_unicode_content_survives_full_transcript_reconstruction(tmp_path, separator, legacy_boundary):
+    rows = events("first")
+    rows[2]["message"]["content"][0]["text"] = f"before{separator}after"
+    rows[2]["message"]["content"][1]["arguments"]["path"] = f"part{separator}two"
+    rows[3]["message"]["content"] = [{"type": "text", "text": f"tool{separator}result"}]
+    path = tmp_path / "transcript.jsonl"
+    # JSON encoders may emit the very same string with or without escaping it.
+    serialized = [json.dumps(event, ensure_ascii=True) for event in rows]
+    path.write_text("\n".join(serialized) + "\n", encoding="utf-8")
+    expected = reconstruct_openclaw_jsonl_session(path)
+    assert expected is not None and expected["total_steps"] == 2
+    records = [json.dumps(event, ensure_ascii=False) for event in rows]
+    if legacy_boundary:
+        records[1:3] = ["\u2028".join(records[1:3])]
+    path.write_text("\r\n".join(records) + "\r\n", encoding="utf-8")
+    assert reconstruct_openclaw_jsonl_session(path) == expected

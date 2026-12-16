@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
+import sys
 import unittest
 from copy import deepcopy
+from dataclasses import dataclass, replace
 from pathlib import Path
+from types import ModuleType
 from typing import Any
+from unittest.mock import patch
 
 from aw_sdk import AwError
 from aw_sdk._profile_eval import (
     CallFields,
     compile_hooks,
     parse_profile,
+    parse_profiles,
     version_matches,
 )
 
@@ -64,6 +70,22 @@ def field(path: str, codec: str = "text") -> dict[str, str]:
 
 
 class ProfileContractTests(unittest.TestCase):
+    def test_deployment_digests_follow_profile_origin(self) -> None:
+        for origin in ("builtin", "custom"):
+            doc = document(target(code_sha256="0" * 64), origin=origin)
+            compact = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+            pretty = json.dumps(doc, indent=2).encode()
+            raw = compact if origin == "builtin" else pretty
+            binding = {
+                "runtime": "python",
+                "profiles": {doc["id"]: hashlib.sha256(raw).hexdigest()},
+            }
+            self.assertEqual(parse_profiles(pretty, binding), [doc])
+            self.assertEqual(parse_profiles({doc["id"]: pretty.decode()}, binding), [doc])
+            if origin == "custom":
+                with self.assertRaisesRegex(AwError, "source_profile_binding_mismatch"):
+                    parse_profiles(compact, binding)
+
     def test_shared_contract_vectors(self) -> None:
         vectors = (
             Path(__file__).resolve().parents[3]
@@ -85,6 +107,21 @@ class ProfileContractTests(unittest.TestCase):
                 self.assertRaisesRegex(AwError, "source_profile_invalid"),
             ):
                 parse_profile(vector["document"])
+
+    def test_invalid_release_fingerprints(self) -> None:
+        digest = "a" * 64
+        for pins in (
+            {},
+            {"1.*": digest},
+            {"1.0": "short"},
+            {"1.0\n": digest},
+            {"1" * 129: digest},
+            {str(i): digest for i in range(33)},
+        ):
+            with self.subTest(pins=pins), self.assertRaisesRegex(
+                AwError, "source_profile_invalid"
+            ):
+                parse_profile(document(target(code_sha256=pins)))
 
     def test_json_limits_and_unknown_fields(self) -> None:
         data = document(target())
@@ -210,6 +247,64 @@ class ProfileFieldsTests(unittest.TestCase):
             call.isolate_input(binding)
         self.assertFalse(hasattr(envelope, "fail_copy"))
         self.assertIs(call.args[0], envelope)
+
+    def test_immutable_model_result_writeback(self) -> None:
+        class BaseModel:
+            def __copy__(self):
+                return replace(self)
+
+            def model_copy(self, *, update):
+                return replace(self, **update)
+
+        @dataclass(frozen=True)
+        class TextContent(BaseModel):
+            __pydantic_fields__ = {"text": None}
+            text: str
+
+        @dataclass(frozen=True)
+        class CallToolResult(BaseModel):
+            __pydantic_fields__ = {"content": None}
+            content: list
+
+        module = ModuleType("pydantic.main")
+        module.BaseModel = BaseModel
+        with patch.dict(sys.modules, {"pydantic.main": module}):
+            call = CallFields(None, False, (), {})
+            slot = field("result.content.0.text")
+            original = CallToolResult([TextContent("sensitive"), TextContent("tail")])
+            updated = call.write_result(slot, original, "masked")
+            self.assertEqual(
+                updated.content, [TextContent("masked"), TextContent("tail")]
+            )
+            self.assertEqual(original.content[0].text, "sensitive")
+            self.assertIsNot(updated.content, original.content)
+            with self.assertRaisesRegex(AwError, "source_profile_field_missing"):
+                call.write_result(field("result.content.2.text"), original, "masked")
+
+            class NonCloneable(TextContent):
+                def __copy__(self):
+                    raise AssertionError("custom copy hook must never run")
+
+            with self.assertRaisesRegex(
+                AwError, "source_profile_field_write_unsupported"
+            ):
+                call.write_result(
+                    slot, CallToolResult([NonCloneable("secret")]), "masked"
+                )
+
+            @dataclass(frozen=True)
+            class Unsupported:
+                text: str
+
+                def model_copy(self, *, update):
+                    raise AssertionError("an unrelated model_copy must never run")
+
+            with self.assertRaisesRegex(
+                AwError, "source_profile_field_write_unsupported"
+            ):
+                call.write_result(
+                    slot, CallToolResult([Unsupported("secret")]), "masked"
+                )
 
     def test_signature_and_raw_argument_forms(self) -> None:
         def invoke(payload: str, *, turn: str | None = None) -> None:

@@ -75,6 +75,10 @@ unset _cosh_user_handler_definition _cosh_user_handler_xtrace_prefix \
 _cosh_command_not_found_handle() {
   local command="$1"
   shift || true
+  if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 && "${BASH_SUBSHELL:-0}" != 0 ]]; then
+    _cosh_delegate_bash_command_not_found "$command" "$@"
+    return $?
+  fi
   local _cosh_route_chars=${#command}
   local _cosh_route_arg
   for _cosh_route_arg in "$@"; do
@@ -86,7 +90,22 @@ _cosh_command_not_found_handle() {
   fi
   if [[ "${_COSH_ATTEMPT_ACTIVE:-0}" != 1 ]]; then
     local history_entry history_no history_command classification_command first_word
-    if [[ -n "${_COSH_PENDING_RECOVERY_INPUT+x}" ]]; then
+    if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 ]]; then
+      if [[ -z "${_COSH_SUBMITTED_LINE+x}" ]] \
+         || (( ${#_COSH_SUBMITTED_LINE} > _COSH_MAX_ROUTE_LINE_CHARS )); then
+        unset _COSH_SUBMITTED_LINE _COSH_PENDING_RECOVERY_INPUT _COSH_PENDING_RECOVERY_CLASSIFICATION
+        _cosh_delegate_bash_command_not_found "$command" "$@"
+        return $?
+      fi
+      history_command="${_COSH_PENDING_RECOVERY_INPUT:-$_COSH_SUBMITTED_LINE}"
+      classification_command="${_COSH_PENDING_RECOVERY_CLASSIFICATION:-$history_command}"
+      while [[ "$classification_command" == ' '* || "$classification_command" == $'\t'* ]]; do
+        classification_command="${classification_command#?}"
+      done
+      _COSH_ATTEMPT_GENERATION=$((_COSH_ATTEMPT_GENERATION + 1))
+      history_no="$_COSH_ATTEMPT_GENERATION"
+      unset _COSH_SUBMITTED_LINE _COSH_PENDING_RECOVERY_INPUT _COSH_PENDING_RECOVERY_CLASSIFICATION
+    elif [[ -n "${_COSH_PENDING_RECOVERY_INPUT+x}" ]]; then
       history_command="$_COSH_PENDING_RECOVERY_INPUT"
       classification_command="${_COSH_PENDING_RECOVERY_CLASSIFICATION:-$history_command}"
       unset _COSH_PENDING_RECOVERY_INPUT _COSH_PENDING_RECOVERY_CLASSIFICATION \
@@ -382,15 +401,29 @@ _cosh_report_startup_environment_once() {
     "$(_cosh_json_escape "$startup_path")" > /dev/tty 2>/dev/null || true
 }
 _cosh_bounded_prompt_marker() {
+  local readline_fragment=""
+  if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 ]]; then
+    readline_fragment=',"rl":false'
+    # The saved trap list ends with DEBUG when set. Bash runs that trap
+    # before a bind-x callback, where extdebug can also veto the callback.
+    if [[ ( -o emacs || -o vi ) && "${_COSH_PROMPT_TRAPS-}" != *' DEBUG'
+       && -z "${_COSH_PROMPT_DEBUG_TRAP-}" ]]; then
+      readline_fragment=',"rl":true'
+    fi
+  fi
   _cosh_refresh_ps0_for_memory_pressure
-  _cosh_precmd_marker "${1:-$?}"
+  _cosh_precmd_marker "${1:-$?}" "$readline_fragment"
   return 0
 }
 _cosh_precmd_marker() {
   local status="${1:-$?}"
+  if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 ]]; then
+    unset _COSH_PENDING_RECOVERY_INPUT _COSH_PENDING_RECOVERY_CLASSIFICATION _COSH_SUBMITTED_LINE
+    _COSH_ATTEMPT_ACTIVE=0
+  fi
   if _cosh_memory_overage; then
     _cosh_scrub_sensitive_native_history
-    _cosh_emit_throttled_precmd "$status"
+    _cosh_emit_throttled_precmd "$status" "${2-}"
     _COSH_AT_PROMPT=1
     return 0
   fi
@@ -413,7 +446,7 @@ _cosh_precmd_marker() {
   # The precmd marker still carries the handoff token (#2142): it closes the
   # same command the preexec claimed. Cleared right after so the following
   # prompt_ready and ordinary markers stay token-free.
-  _cosh_emit_boundary_marker "$status"
+  _cosh_emit_boundary_marker "$status" "${2-}"
   unset _COSH_HANDOFF_TOKEN 2>/dev/null || true
   _COSH_AT_PROMPT=1
 }
@@ -493,11 +526,21 @@ _cosh_refresh_ps0_for_memory_pressure() {
   # accept boundary. The widget inspects and clears Readline's unexpanded
   # buffer so guarded slash controls never reach Bash parsing.
   for _cosh_keymap in emacs-standard emacs-meta vi-insert vi-command; do
-    bind -m "$_cosh_keymap" -x '"\e[99~":_cosh_guard_slash_submission' 2>/dev/null || true
-    bind -m "$_cosh_keymap" -x '"\e[100~":_cosh_guard_private_slash_submission' 2>/dev/null || true
-    bind -m "$_cosh_keymap" -x '"\e[101~":_cosh_guard_recoverable_history_submission' 2>/dev/null || true
+    if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 ]]; then
+      bind -m "$_cosh_keymap" -x '"\C-x\C-]":_cosh_guard_slash_submission' 2>/dev/null || true
+      bind -m "$_cosh_keymap" -x '"\C-x\C-^":_cosh_guard_private_slash_submission' 2>/dev/null || true
+      bind -m "$_cosh_keymap" -x '"\C-x\C-_":_cosh_guard_recoverable_history_submission' 2>/dev/null || true
+    else
+      bind -m "$_cosh_keymap" -x '"\e[99~":_cosh_guard_slash_submission' 2>/dev/null || true
+      bind -m "$_cosh_keymap" -x '"\e[100~":_cosh_guard_private_slash_submission' 2>/dev/null || true
+      bind -m "$_cosh_keymap" -x '"\e[101~":_cosh_guard_recoverable_history_submission' 2>/dev/null || true
+    fi
   done
   unset _cosh_keymap
+  if [[ "$_COSH_LEGACY_BASH_READLINE" == 1 && -n "${_COSH_LEGACY_BASH_NOTICE:-}" ]]; then
+    printf 'cosh: %s\n' "$_COSH_LEGACY_BASH_NOTICE" >&2
+  fi
+  unset _COSH_LEGACY_BASH_NOTICE
   _COSH_USER_DEBUG_TRAP=
   if [[ -f "${COSH_RECOVERY_REQUEST_FILE:-/tmp/cosh-recovery}.user-debug-trap" ]]; then
     _COSH_USER_DEBUG_TRAP="$(<"${COSH_RECOVERY_REQUEST_FILE:-/tmp/cosh-recovery}.user-debug-trap")"

@@ -78,6 +78,63 @@ class SessionLogsTestCase(unittest.TestCase):
         )
 
 
+class TestNativeSkillReads(SessionLogsTestCase):
+    @staticmethod
+    def event(*calls):
+        content = [
+            {"type": "toolCall", "name": name, "arguments": args}
+            for name, args in calls
+        ]
+        message = {"role": "assistant", "content": content}
+        return json.dumps({"timestamp": TS, "message": message})
+
+    def test_read_and_shell_requests_share_the_same_totals(self):
+        self.write_log([
+            self.event(
+                ("read", {"path": "/work space/skills/web-search/SKILL.md"}),
+                ("read", {"path": "skills/笔记 1/SKILL.md"}),
+            ),
+            tool_call("cat skills/web-search/SKILL.md"),
+        ])
+        output = self.logs_dir / "usage.json"
+        proc = self.run_cli("--mode", "all", "--output", str(output))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Total skill calls: 3", proc.stdout)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        expected = {"web-search": 2, "笔记 1": 1}
+        self.assertEqual(report["by_agent"], {"agent-1": expected})
+        self.assertEqual(report["by_date"], {"2026-01-01": expected})
+        session, = report["by_session"]
+        self.assertEqual(session["skills"], expected)
+        self.assertEqual(session["dates"], report["by_date"])
+        self.assertEqual(session["calls"], 3)
+
+    def test_only_read_requests_for_skill_entries_count(self):
+        path = "skills/web/SKILL.md"
+        invalid = [
+            None, 5, {}, [], "", "docs/soft-skills/web/SKILL.md", "docs/SKILL.md",
+            "skills/web/README.md", "skills/web/docs/SKILL.md", "skills//SKILL.md",
+            "skills/../SKILL.md", "skills/./SKILL.md", "skills/*/SKILL.md",
+            "skills/web/SKILL.md.bak", "skills/w\0eb/SKILL.md",
+        ]
+        self.write_log([
+            self.event(*[("read", {"path": value}) for value in invalid]),
+            self.event(
+                ("write", {"path": path}), ("edit", {"path": path}),
+                ("read", {"command": "cat skills/other/SKILL.md"}),
+            ),
+            self.event(
+                ("read", {"file_path": path}),
+                ("read", {"path": path, "file_path": "skills/other/SKILL.md"}),
+            ),
+        ])
+        output = self.logs_dir / "usage.json"
+        proc = self.run_cli("--mode", "all", "--output", str(output))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["by_agent"], {"agent-1": {"web": 2}})
+
+
 class TestSessionLogDiscovery(SessionLogsTestCase):
     def test_non_regular_entries_are_skipped(self):
         self.write_log([tool_call("cat /skills/web/SKILL.md")])
@@ -153,8 +210,65 @@ class TestDateBuckets(SessionLogsTestCase):
                     list(zip((3, 1), expected_by_session)),
                 )
 
+    def test_boolean_timestamps_are_rejected_and_ignored(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("skill_usage_session", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.parse_timestamp(True), "unknown")
+        self.assertEqual(mod.parse_timestamp(False), "unknown")
+        self.assertEqual(mod.parse_timestamp(0), "1970-01-01")
+        self.assertEqual(mod.parse_timestamp(0.0), "1970-01-01")
+
+        command = "cat /skills/web/SKILL.md"
+        output = self.logs_dir / "usage.json"
+        midnight = 1767225600000
+        cli_cases = (
+            ("boolean true standalone", (True,), "unknown"),
+            ("boolean false standalone", (False,), "unknown"),
+            ("boolean timestamps after valid date", (midnight, True, False), "2026-01-01"),
+        )
+        for label, timestamps, expected_date in cli_cases:
+            with self.subTest(case=label), mock.patch.dict("os.environ", {"TZ": "UTC0"}):
+                self.write_log([tool_call(command, ts) for ts in timestamps])
+                proc = self.run_cli("--mode", "date", "--output", str(output))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, "")
+                report = json.loads(output.read_text(encoding="utf-8"))
+                expected = {expected_date: {"web": len(timestamps)}}
+                self.assertEqual(report["by_date"], expected)
+                self.assertEqual(report["by_session"][0]["dates"], expected)
+
 
 class TestLogDecoding(SessionLogsTestCase):
+    @mock.patch.dict("os.environ", PYTHONINTMAXSTRDIGITS="4300")
+    def test_json_decoder_limits_do_not_hide_valid_calls(self) -> None:
+        cases = {
+            "integer": '{"n":' + "9" * 4301 + "}",
+            "nesting": "[" * 2000 + "]" * 2000,
+        }
+        for case, line in cases.items():
+            with self.subTest(case=case):
+                output = self.logs_dir / f"usage-{case}.json"
+                self.write_log(
+                    [
+                        tool_call("cat /skills/alpha/SKILL.md"),
+                        line,
+                        tool_call("cat /skills/beta/SKILL.md"),
+                    ]
+                )
+                proc = self.run_cli("--mode", "all", "--output", str(output))
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, "")
+                self.assertIn("Total skill calls: 2", proc.stdout)
+                report = json.loads(output.read_text(encoding="utf-8"))
+                counts = {"alpha": 1, "beta": 1}
+                self.assertEqual(report["by_agent"], {"agent-1": counts})
+                self.assertEqual(report["by_date"], {"2026-01-01": counts})
+                self.assertEqual(len(report["by_session"]), 1)
+                self.assertEqual(report["by_session"][0]["skills"], counts)
+
     def test_non_utf8_records_are_skipped(self):
         workspace = self.logs_dir / "workspace-é"
         (workspace / "skills" / "web").mkdir(parents=True)
@@ -710,6 +824,30 @@ class TestPrefixedSkillAttribution(SessionLogsTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr[-400:])
         self.assertIn("Total skill calls: 0", proc.stdout)
         self.assertNotIn("web:", proc.stdout)
+
+
+class TestConfigWorkspaces(SessionLogsTestCase):
+    def test_invalid_agent_records_do_not_hide_valid_workspaces(self):
+        config = self.logs_dir / "openclaw.json"
+        output = self.logs_dir / "usage.json"
+        agents = [
+            {"id": "first", "workspace": "/work/first"},
+            {"id": "agent-1", "workspace": ["not a path"]},
+            None,
+            {"id": ["not an id"], "workspace": "/ignored"},
+            {"id": "last", "workspace": "/work/last"},
+        ]
+        config.write_text(json.dumps({"agents": {"list": agents}}), encoding="utf-8")
+        self.write_log([json.dumps({"cwd": "/from-session"})])
+
+        proc = self.run_cli("--output", str(output))
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(
+            report["workspaces"],
+            {"first": "/work/first", "agent-1": "/from-session", "last": "/work/last"},
+        )
 
 
 class TestUtf8JsonBoundaries(SessionLogsTestCase):

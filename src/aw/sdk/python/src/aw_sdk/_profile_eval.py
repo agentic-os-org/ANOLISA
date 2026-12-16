@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import operator
 import re
+import sys
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -51,6 +53,7 @@ EFFECTS = {
     "security.violation": ("block",),
 }
 TOOL_FIELDS = {"tool_name", "call_id", "input"}
+INPUT_ISOLATION_EVENTS = frozenset({"tool.before", "permission.request"})
 EVENT_FIELDS = {
     "tool.before": TOOL_FIELDS,
     "tool.after": TOOL_FIELDS | {"result"},
@@ -159,11 +162,25 @@ def _validate_field(name: str, binding: Any) -> None:
             "invalid const field",
         )
     else:
-        _object(binding, {"from", "codec"})
+        _object(binding, {"from", "codec"}, ("optional",))
         require(
             binding["codec"] in ("text", "json", "json_string"), "invalid field codec"
         )
-        root, _ = parse_path(binding["from"])
+        root, parts = parse_path(binding["from"])
+        require(type(binding.get("optional", False)) is bool, "invalid optional flag")
+        if binding.get("optional"):
+            require(
+                (
+                    name == "input"
+                    and binding["codec"] == "json"
+                    and root.startswith("kwarg.")
+                    and not parts
+                )
+                or (
+                    name == "result" and binding["codec"] == "text" and root == "result"
+                ),
+                "optional binding requires a JSON keyword parameter or result text",
+            )
         require(root != "result" or name in ("result", "output"), "invalid result root")
 
 
@@ -241,8 +258,21 @@ def _validate_target(target: Any, custom: bool) -> None:
             "stream requires buffering",
         )
     if custom or "code_sha256" in target:
+        fingerprint = target.get("code_sha256")
+        if isinstance(fingerprint, dict):
+            require(1 <= len(fingerprint) <= 32, "invalid release fingerprint count")
+            require(
+                all(
+                    _matches(key, r"[0-9]+(?:\.[0-9]+){0,3}", 128)
+                    for key in fingerprint
+                ),
+                "invalid fingerprint release",
+            )
+            digests = fingerprint.values()
+        else:
+            digests = [fingerprint]
         require(
-            _matches(target.get("code_sha256"), r"[0-9a-f]{64}", 64),
+            all(_matches(digest, r"[0-9a-f]{64}", 64) for digest in digests),
             "invalid code fingerprint",
         )
 
@@ -267,6 +297,37 @@ def _validate_json_tree(value: Any, depth: int = 0) -> None:
             raise ValueError("unsafe metadata integer")
     elif value is not None and type(value) not in (str, bool):
         raise ValueError("unsupported metadata value")
+
+
+def parse_profiles(payload: bytes | str | dict, binding: dict | None) -> list[dict]:
+    """Check deployment identity before resolving release pins or importing targets."""
+    if binding is None:
+        return [parse_profile(payload)]
+    expected = binding["profiles"]
+    if isinstance(payload, bytes) and len(expected) == 1:
+        payload = {next(iter(expected)): payload}
+    if (
+        binding["runtime"] != "python"
+        or not isinstance(payload, dict)
+        or payload.keys() != expected.keys()
+    ):
+        raise AwError("source_profile_binding_mismatch")
+    documents = []
+    for name in sorted(expected):
+        raw = payload[name]
+        if isinstance(raw, str):
+            raw = raw.encode()
+        if not isinstance(raw, bytes):
+            raise AwError("source_profile_binding_mismatch")
+        document = parse_profile(raw)
+        if document["origin"] == "builtin":
+            raw = json.dumps(
+                document, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+            ).encode()
+        if document["id"] != name or hashlib.sha256(raw).hexdigest() != expected[name]:
+            raise AwError("source_profile_binding_mismatch")
+        documents.append(document)
+    return documents
 
 
 def parse_profile(document: bytes | str | dict[str, Any]) -> dict[str, Any]:
@@ -389,6 +450,18 @@ def version_matches(installed: str, versions: str) -> bool:
     return True
 
 
+def bind_release(document: dict, installed: str) -> None:
+    """Resolve the private parsed targets before probing loaded or deferred seams."""
+    if not version_matches(installed, document["package"]["versions"]):
+        raise AwError("source_probe_package_mismatch")
+    for target in document["targets"]:
+        pins = target.get("code_sha256")
+        if isinstance(pins, dict):
+            if installed not in pins:
+                raise AwError("source_probe_package_mismatch")
+            target["code_sha256"] = pins[installed]
+
+
 def _read(value: Any, segment: str) -> Any:
     if type(value) is dict:
         return value.get(segment, MISSING)
@@ -409,7 +482,7 @@ def _read(value: Any, segment: str) -> Any:
 
 
 def _write(value: Any, parts: tuple[str, ...], replacement: Any) -> Any:
-    """Rebuild the path from plain containers without invoking application copy hooks."""
+    """Rebuild stored fields from the leaf up, preserving the original path."""
     if not parts:
         return replacement
     first, *rest = parts
@@ -423,6 +496,32 @@ def _write(value: Any, parts: tuple[str, ...], replacement: Any) -> Any:
         items = list(value)
         items[int(first)] = updated
         return tuple(items) if type(value) is tuple else items
+    # A real model has already loaded pydantic.main. Use its v2 copy contract
+    # only for declared fields; arbitrary application copy hooks are unsupported.
+    base = getattr_static(sys.modules.get("pydantic.main"), "BaseModel", None)
+    if base in type(value).__mro__:
+        cls = type(value)
+        fields = getattr_static(cls, "__pydantic_fields__", None)
+        copy_model = getattr_static(base, "model_copy", None)
+        if (
+            type(fields) is dict
+            and first in fields
+            and callable(copy_model)
+            and getattr_static(value, "model_copy", None) is copy_model
+            and getattr_static(value, "__copy__", None)
+            is getattr_static(base, "__copy__")
+            and getattr_static(cls, "__new__") is getattr_static(base, "__new__")
+        ):
+            try:
+                copied = copy_model(value, update={first: updated})
+            except Exception as error:
+                raise AwError("source_profile_field_write_unsupported") from error
+            if (
+                type(copied) is cls
+                and copied is not value
+                and _read(copied, first) is updated
+            ):
+                return copied
     raise AwError("source_profile_field_write_unsupported")
 
 
@@ -469,6 +568,25 @@ class CallFields:
     receiver: bool
     args: tuple[Any, ...]
     kwargs: dict[str, Any]
+    entry_identity: tuple | None = None
+
+    def capture_identity(self, bindings: dict[str, Any]) -> None:
+        try:
+            self.entry_identity = self.mapped_identity(bindings)
+        except (AwError, TypeError):
+            # Defer field errors until the Scope selects policy execution.
+            # An invalid entry cannot match a later valid identity.
+            self.entry_identity = ()
+
+    def mapped_identity(self, bindings: dict[str, Any]) -> tuple:
+        return tuple(
+            (
+                self.read(bindings[key], nullable=key != "tool_name")
+                if key in bindings
+                else None
+            )
+            for key in ("session_id", "call_id", "tool_name", "turn_id")
+        )
 
     def _positional(self, index: int) -> tuple[Any, Callable[[Any], None]]:
         def replace(value: Any) -> None:
@@ -533,7 +651,7 @@ class CallFields:
         return bound.arguments[key], replace_default
 
     def read(
-        self, binding: dict[str, str], result: Any = MISSING, *, nullable: bool = False
+        self, binding: dict[str, str], result: Any = MISSING, *, nullable: bool = False, raw: bool = False
     ) -> Any:
         if "const" in binding:
             return binding["const"]
@@ -541,11 +659,17 @@ class CallFields:
         value = result if root == "result" else self._slot(root)[0]
         for part in parts:
             value = _read(value, part)
+        if (
+            root != "result"
+            and binding.get("optional")
+            and (value is None or value is MISSING)
+        ):
+            return {}
         if nullable and (value is None or value is MISSING):
             return None
         if value is MISSING:
             raise AwError("source_profile_field_missing")
-        return decode(value, binding["codec"])
+        return value if raw else decode(value, binding["codec"])
 
     def isolate_input(self, binding: dict[str, str]) -> None:
         root, parts = parse_path(binding["from"])
@@ -553,14 +677,17 @@ class CallFields:
         leaf = value
         for part in parts:
             leaf = _read(leaf, part)
+        if binding.get("optional") and (leaf is None or leaf is MISSING):
+            return
         if leaf is MISSING:
             raise AwError("source_profile_field_missing")
         store(_write(value, parts, snapshot_input_arg(leaf, None)))
 
-    def write_input(self, binding: dict[str, str], replacement: Any) -> None:
+    def write_input(self, binding: dict[str, str], replacement: Any, raw_json: str | None = None) -> None:
         root, parts = parse_path(binding["from"])
         value, store = self._slot(root)
-        store(_write(value, parts, encode(replacement, binding["codec"])))
+        encoded = raw_json if raw_json is not None and binding["codec"] == "json_string" else encode(replacement, binding["codec"])
+        store(_write(value, parts, encoded))
 
     def write_result(
         self, binding: dict[str, str], result: Any, replacement: Any

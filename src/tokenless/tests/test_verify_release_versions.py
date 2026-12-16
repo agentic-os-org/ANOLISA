@@ -54,6 +54,7 @@ _spec.loader.exec_module(_module)
 
 _referenced_wheel_versions = _module._referenced_wheel_versions
 _normalize_pep440 = _module._normalize_pep440
+_strip_comments = _module._strip_comments
 _verify_requirements_references = _module._verify_requirements_references
 
 
@@ -97,6 +98,36 @@ class TestReferencedWheelVersions(unittest.TestCase):
     def test_no_wheel_reference(self):
         self.assertEqual(_referenced_wheel_versions("some other content\n"), set())
 
+    def test_commented_wheel_reference_ignored(self):
+        text = (
+            "# anolisa-tokenless @ https://github.com/alibaba/anolisa/"
+            "releases/download/tokenless/v0.9.0-rc.1/"
+            "anolisa_tokenless-0.9.0rc1-cp311-abi3-manylinux_2_17_x86_64.whl\n"
+            "other-pkg==1.0 # anolisa_tokenless-0.9.0-cp311-abi3-win_amd64.whl\n"
+        )
+        self.assertEqual(_referenced_wheel_versions(text), set())
+
+    def test_wheel_pattern_does_not_cross_whitespace_or_slashes(self):
+        text = (
+            "anolisa_tokenless-broken other-pkg-1.0-cp311-abi3-win_amd64.whl\n"
+            "https://example.com/anolisa_tokenless-dir/other-1.0-cp311-abi3.whl\n"
+        )
+        self.assertEqual(_referenced_wheel_versions(text), set())
+
+    def test_url_fragment_preserved_by_strip_comments_and_ignored_for_matching(self):
+        url = (
+            "anolisa-tokenless @ https://github.com/alibaba/anolisa/releases/download/"
+            "tokenless/v0.9.0-rc.1/anolisa_tokenless-0.9.0rc1-cp311-abi3-"
+            "manylinux_2_17_x86_64.whl#sha256=deadbeef"
+        )
+        self.assertEqual(_strip_comments(f"{url} # trailing comment\n"), url)
+        self.assertEqual(_referenced_wheel_versions(f"{url}\n"), {"0.9.0rc1"})
+        smuggled = (
+            "https://example.com/other.whl#"
+            "anolisa_tokenless-0.9.0rc1-cp311-abi3-win_amd64.whl\n"
+        )
+        self.assertEqual(_referenced_wheel_versions(smuggled), set())
+
 
 class TestNormalizePep440(unittest.TestCase):
     def test_prerelease_separators_fold(self):
@@ -122,6 +153,20 @@ class TestNormalizePep440(unittest.TestCase):
 
     def test_local_version_separators(self):
         self.assertEqual(_normalize_pep440("1.0.0+Ubuntu_1"), "1.0.0+ubuntu.1")
+
+    def test_zero_epoch_omitted_and_nonzero_epoch_normalized(self):
+        self.assertEqual(_normalize_pep440("0!1.0.0"), "1.0.0")
+        self.assertEqual(_normalize_pep440("00!1.0.0"), "1.0.0")
+        self.assertEqual(_normalize_pep440("01!1.0.0"), "1!1.0.0")
+        self.assertEqual(_normalize_pep440("1!1.0.0"), "1!1.0.0")
+
+    def test_numeric_local_segments_drop_leading_zeros_only(self):
+        self.assertEqual(_normalize_pep440("1.0.0+01"), "1.0.0+1")
+        self.assertEqual(_normalize_pep440("1.0.0+00"), "1.0.0+0")
+        self.assertEqual(_normalize_pep440("1.0.0+01a"), "1.0.0+01a")
+        self.assertEqual(
+            _normalize_pep440("1.0.0+Ubuntu_01-01A"), "1.0.0+ubuntu.1.01a"
+        )
 
     def test_unparseable_version_returned_unchanged(self):
         """Exotic Cargo tags fall back to exact-string comparison."""
@@ -192,6 +237,118 @@ class TestRequirementsReferenceContract(unittest.TestCase):
     def test_no_wheel_url_rejected(self):
         self.assert_rejects("0.9.0-rc.1", "some other content\n", "no wheel URL")
 
+    def test_tag_only_without_wheel_url_rejected(self):
+        """A matching release tag path alone must not satisfy the wheel pin."""
+        text = (
+            "anolisa-tokenless @ https://github.com/alibaba/anolisa/"
+            "releases/download/tokenless/v0.9.0-rc.1/not-a-wheel.tar.gz\n"
+        )
+        self.assert_rejects("0.9.0-rc.1", text, "no wheel URL")
+
+    def test_wheel_only_without_release_tag_path_rejected(self):
+        """A matching wheel filename alone must not bypass the tag path check."""
+        text = (
+            "anolisa-tokenless @ https://example.com/downloads/"
+            "anolisa_tokenless-0.9.0rc1-cp311-abi3-"
+            "manylinux_2_17_x86_64.manylinux2014_x86_64.whl\n"
+        )
+        self.assert_rejects("0.9.0-rc.1", text, "/tokenless/v0.9.0-rc.1/")
+
+    def test_commented_out_requirements_rejected(self):
+        """Commented-out wheel lines must not pass the release gate."""
+        lines = _requirements_text("0.9.0-rc.1", "0.9.0rc1").splitlines()
+        commented = "\n".join(
+            f"# {line}" if line and not line.startswith("#") else line
+            for line in lines
+        )
+        self.assert_rejects("0.9.0-rc.1", commented + "\n", "no wheel URL")
+        inline = f"other-pkg==1.0 # {lines[1]}\n"
+        self.assert_rejects("0.9.0-rc.1", inline, "no wheel URL")
+
+    def test_commented_placeholder_still_rejected(self):
+        """Placeholder scanning still inspects raw comment lines."""
+        text = "# unstamped @VERSION@\n" + _requirements_text("0.9.0-rc.1", "0.9.0rc1")
+        self.assert_rejects("0.9.0-rc.1", text, "@VERSION@")
+
+    def test_tag_path_does_not_cross_whitespace_or_newlines(self):
+        """A truncated tag path must not match across newlines into another URL."""
+        text = (
+            "anolisa-tokenless @ https://github.com/alibaba/anolisa/"
+            "releases/download/tokenless/v0.9.0-rc.1\n"
+            "anolisa-tokenless @ https://example.com/downloads/"
+            "anolisa_tokenless-0.9.0rc1-cp311-abi3-"
+            "manylinux_2_17_x86_64.manylinux2014_x86_64.whl\n"
+        )
+        self.assert_rejects("0.9.0-rc.1", text, "/tokenless/v0.9.0-rc.1/")
+
+    def test_wheel_url_does_not_cross_whitespace(self):
+        """A broken wheel prefix must not match across whitespace into a tag."""
+        text = (
+            "anolisa-tokenless @ https://github.com/alibaba/anolisa/"
+            "releases/download/tokenless/v0.9.0-rc.1/"
+            "anolisa_tokenless-0.9.0rc1 extra-cp311-abi3.whl\n"
+        )
+        self.assert_rejects("0.9.0-rc.1", text, "no wheel URL")
+
+    def test_split_tag_and_wheel_across_lines_or_tokens_rejected(self):
+        """Each wheel URL must carry its own release tag path on the same URL."""
+        split_other_pkg = (
+            "other-pkg @ https://github.com/alibaba/anolisa/releases/download/"
+            "tokenless/v0.9.0-rc.1/other-1.0-py3-none-any.whl\n"
+            "anolisa-tokenless @ https://mirror.example/dl/"
+            "anolisa_tokenless-0.9.0rc1-cp311-abi3-manylinux_2_17_x86_64.whl\n"
+        )
+        self.assert_rejects("0.9.0-rc.1", split_other_pkg, "/tokenless/v0.9.0-rc.1/")
+
+        split_tarball = (
+            "anolisa-tokenless @ https://github.com/alibaba/anolisa/releases/download/"
+            "tokenless/v0.9.0-rc.1/not-a-wheel.tar.gz\n"
+            "anolisa-tokenless @ https://mirror.example/dl/"
+            "anolisa_tokenless-0.9.0rc1-cp311-abi3-manylinux_2_17_x86_64.whl\n"
+        )
+        self.assert_rejects("0.9.0-rc.1", split_tarball, "/tokenless/v0.9.0-rc.1/")
+
+        same_line_marker = (
+            "anolisa-tokenless @ https://mirror.example/dl/"
+            "anolisa_tokenless-0.9.0rc1-cp311-abi3-manylinux_2_17_x86_64.whl ; "
+            'extra == "/tokenless/v0.9.0-rc.1/"\n'
+        )
+        self.assert_rejects("0.9.0-rc.1", same_line_marker, "/tokenless/v0.9.0-rc.1/")
+
+        mixed_valid_and_mirror = (
+            _requirements_text("0.9.0-rc.1", "0.9.0rc1")
+            + "anolisa-tokenless @ https://mirror.example/dl/"
+            "anolisa_tokenless-0.9.0rc1-cp311-abi3-macosx_11_0_arm64.whl\n"
+        )
+        self.assert_rejects(
+            "0.9.0-rc.1", mixed_valid_and_mirror, "/tokenless/v0.9.0-rc.1/"
+        )
+
+    def test_url_hash_fragment_accepted_and_fragment_smuggling_rejected(self):
+        """Pip `#sha256=...` URL fragments are valid; URLs hidden in fragments are not."""
+        hashed = (
+            "anolisa-tokenless @ https://github.com/alibaba/anolisa/releases/download/"
+            "tokenless/v0.9.0-rc.1/anolisa_tokenless-0.9.0rc1-cp311-abi3-"
+            "manylinux_2_17_x86_64.whl#sha256=deadbeef ; "
+            'sys_platform == "linux" # inline comment\n'
+        )
+        self.assert_accepts("0.9.0-rc.1", hashed)
+        smuggled = (
+            "anolisa-tokenless @ https://mirror.example/other.whl#"
+            "https://github.com/alibaba/anolisa/releases/download/"
+            "tokenless/v0.9.0-rc.1/anolisa_tokenless-0.9.0rc1-cp311-abi3-"
+            "manylinux_2_17_x86_64.whl\n"
+        )
+        self.assert_rejects("0.9.0-rc.1", smuggled, "no wheel URL")
+
+    def test_numeric_local_build_metadata_pin_contract(self):
+        """SemVer build metadata follows PEP 440 local-segment canonicalization."""
+        self.assert_accepts("1.0.0+01", _requirements_text("1.0.0+01", "1.0.0+1"))
+        self.assert_rejects(
+            "1.0.0+01", _requirements_text("1.0.0+01", "1.0.0+01"), "pip rejects"
+        )
+        self.assert_accepts("1.0.0+01a", _requirements_text("1.0.0+01a", "1.0.0+01a"))
+
 
 class TestWheelVersionHelper(unittest.TestCase):
     """packaging/raw/wheel-version.py is what the Makefile rule asks."""
@@ -210,6 +367,9 @@ class TestWheelVersionHelper(unittest.TestCase):
             ("1.0.0-alpha.3", "1.0.0a3"),
             ("1.0.0-beta.2", "1.0.0b2"),
             ("1.0.0-dev.3", "1.0.0.dev3"),
+            ("0!1.0.0", "1.0.0"),
+            ("1.0.0+01", "1.0.0+1"),
+            ("1.0.0+01a", "1.0.0+01a"),
         ):
             with self.subTest(cargo=cargo):
                 result = self.helper(cargo)
@@ -476,6 +636,75 @@ class TestDecodeGuard(unittest.TestCase):
         message = str(raised.exception)
         self.assertIn("cannot read", message)
         self.assertIn("component.toml", message)
+
+
+class TestWorkspacePackageVersion(unittest.TestCase):
+    """Cargo.toml version lookup must stay inside [workspace.package]."""
+
+    def _make_root(
+        self, cargo_toml: str, contract_version: str = "9.8.7"
+    ) -> tuple[Path, Path]:
+        root = Path(tempfile.mkdtemp(prefix="tokenless-workspace-version-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "Cargo.toml").write_text(cargo_toml, encoding="utf-8")
+        contract = root / "component.toml"
+        contract.write_text(
+            f'[component]\nname = "tokenless"\nversion = "{contract_version}"\n',
+            encoding="utf-8",
+        )
+        return root, contract
+
+    def test_package_table_version_does_not_bleed_into_workspace_package(
+        self,
+    ) -> None:
+        root, contract = self._make_root(
+            "[workspace]\nmembers = []\n\n"
+            '[workspace.package]\nedition = "2024"\n\n'
+            '[package]\nname = "helper"\nversion = "9.8.7"\n'
+        )
+        with self.assertRaises(SystemExit) as raised:
+            _module.verify_versions(root, contract)
+        self.assertIn("has no workspace package version", str(raised.exception))
+
+    def test_missing_workspace_package_table_rejected(self) -> None:
+        root, contract = self._make_root(
+            '[package]\nname = "helper"\nversion = "9.8.7"\n'
+        )
+        with self.assertRaises(SystemExit) as raised:
+            _module.verify_versions(root, contract)
+        self.assertIn("has no workspace package version", str(raised.exception))
+
+    def test_workspace_package_version_used_before_following_package_table(
+        self,
+    ) -> None:
+        root, contract = self._make_root(
+            "[workspace]\nmembers = []\n\n"
+            '[workspace.package]\nversion = "1.2.3"\nedition = "2024"\n\n'
+            '[package]\nname = "helper"\nversion = "9.8.7"\n',
+            contract_version="9.8.7",
+        )
+        with self.assertRaises(SystemExit) as raised:
+            _module.verify_versions(root, contract)
+        self.assertIn(
+            "version 9.8.7 does not match Cargo.toml version 1.2.3",
+            str(raised.exception),
+        )
+
+    def test_workspace_package_valid_toml_syntax_variants(self) -> None:
+        """Table comments, multiline strings containing `[...]`, literal strings, and indentation."""
+        root, contract = self._make_root(
+            "[workspace]\nmembers = []\n\n"
+            "[workspace.package] # shared metadata\n"
+            'description = """\n[not-a-header]\n"""\n'
+            "  version = '1.2.3'\n",
+            contract_version="9.8.7",
+        )
+        with self.assertRaises(SystemExit) as raised:
+            _module.verify_versions(root, contract)
+        self.assertIn(
+            "version 9.8.7 does not match Cargo.toml version 1.2.3",
+            str(raised.exception),
+        )
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ use crate::config::{
     CompactionConfig, DEFAULT_EMERGENCY_RATIO, DEFAULT_TARGET_RATIO, DEFAULT_TRIGGER_RATIO,
 };
 use crate::provider::token_limits::model_max_output_tokens;
-use crate::provider::Message;
+use crate::provider::{ContentGenerator, Message};
 
 use super::projection::{TokenMeasurement, TokenMeasurementSource};
 
@@ -90,9 +90,14 @@ impl ModelCapability {
     /// Resolves capability using the documented precedence: explicit user
     /// override, provider profile safety value, explicitly configured session
     /// token limit, then a conservative fallback marked as estimated.
-    pub fn resolve(compaction: &CompactionConfig, session_token_limit: u64, model: &str) -> Self {
+    pub fn resolve(
+        compaction: &CompactionConfig,
+        session_token_limit: u64,
+        model: &str,
+        provider: Option<&dyn ContentGenerator>,
+    ) -> Self {
         let (context_window, source) =
-            resolve_context_window(compaction, session_token_limit, model);
+            resolve_context_window(compaction, session_token_limit, model, provider);
         Self {
             context_window,
             output_capability_tokens: profile_output_capability(model),
@@ -117,11 +122,15 @@ fn resolve_context_window(
     compaction: &CompactionConfig,
     session_token_limit: u64,
     model: &str,
+    provider: Option<&dyn ContentGenerator>,
 ) -> (u64, CapabilitySource) {
     if let Some(window) = compaction.model_context_window.filter(|value| *value > 0) {
         return (window, CapabilitySource::UserOverride);
     }
-    if let Some(window) = profile_context_window(model) {
+    if let Some(window) = provider
+        .and_then(|provider| provider.model_context_window(model))
+        .or_else(|| profile_context_window(model))
+    {
         return (window, CapabilitySource::ProviderProfile);
     }
     if session_token_limit != DEFAULT_SESSION_TOKEN_LIMIT && session_token_limit > 0 {
@@ -385,7 +394,8 @@ mod tests {
     fn capability_prefers_user_override() {
         let mut cfg = config();
         cfg.model_context_window = Some(200_000);
-        let capability = ModelCapability::resolve(&cfg, DEFAULT_SESSION_TOKEN_LIMIT, "qwen-max");
+        let capability =
+            ModelCapability::resolve(&cfg, DEFAULT_SESSION_TOKEN_LIMIT, "qwen-max", None);
         assert_eq!(capability.context_window, 200_000);
         assert_eq!(capability.source, CapabilitySource::UserOverride);
         assert!(!capability.source.is_estimated());
@@ -393,23 +403,31 @@ mod tests {
 
     #[test]
     fn capability_uses_profile_for_known_models() {
-        let capability =
-            ModelCapability::resolve(&config(), DEFAULT_SESSION_TOKEN_LIMIT, "qwen-max-latest");
+        let capability = ModelCapability::resolve(
+            &config(),
+            DEFAULT_SESSION_TOKEN_LIMIT,
+            "qwen-max-latest",
+            None,
+        );
         assert_eq!(capability.context_window, 32_768);
         assert_eq!(capability.source, CapabilitySource::ProviderProfile);
     }
 
     #[test]
     fn capability_uses_explicit_session_limit_for_unknown_models() {
-        let capability = ModelCapability::resolve(&config(), 60_000, "totally-unknown-model");
+        let capability = ModelCapability::resolve(&config(), 60_000, "totally-unknown-model", None);
         assert_eq!(capability.context_window, 60_000);
         assert_eq!(capability.source, CapabilitySource::SessionTokenLimit);
     }
 
     #[test]
     fn capability_falls_back_conservatively_and_marks_estimated() {
-        let capability =
-            ModelCapability::resolve(&config(), DEFAULT_SESSION_TOKEN_LIMIT, "unknown-model");
+        let capability = ModelCapability::resolve(
+            &config(),
+            DEFAULT_SESSION_TOKEN_LIMIT,
+            "unknown-model",
+            None,
+        );
         assert_eq!(capability.context_window, FALLBACK_CONTEXT_WINDOW);
         assert!(capability.source.is_estimated());
     }
@@ -420,7 +438,7 @@ mod tests {
         // request cap and the reserve, leaving a 131 072-token window with only
         // ~52K of usable history.
         let capability =
-            ModelCapability::resolve(&config(), DEFAULT_SESSION_TOKEN_LIMIT, "qwen3.7-max");
+            ModelCapability::resolve(&config(), DEFAULT_SESSION_TOKEN_LIMIT, "qwen3.7-max", None);
         assert_eq!(capability.context_window, 131_072);
         assert_eq!(capability.output_capability_tokens, Some(65_536));
         assert_eq!(capability.output_budget_tokens, DEFAULT_OUTPUT_BUDGET);
@@ -450,7 +468,7 @@ mod tests {
             (&explicit_output, DEFAULT_SESSION_TOKEN_LIMIT, "qwen3.7-max"),
         ];
         for (cfg, session_limit, model) in cases {
-            let capability = ModelCapability::resolve(cfg, session_limit, model);
+            let capability = ModelCapability::resolve(cfg, session_limit, model, None);
             let budget = ContextBudget::compute(capability, 1_000, cfg);
             assert_eq!(
                 u64::from(capability.request_max_tokens()),
@@ -466,7 +484,7 @@ mod tests {
         // model that documents a smaller output limit.
         for (model, expected) in [("gpt-4o", 8_192), ("deepseek-chat", 8_192)] {
             let capability =
-                ModelCapability::resolve(&config(), DEFAULT_SESSION_TOKEN_LIMIT, model);
+                ModelCapability::resolve(&config(), DEFAULT_SESSION_TOKEN_LIMIT, model, None);
             assert_eq!(
                 capability.output_budget_tokens, expected,
                 "model {model} output budget"
@@ -477,13 +495,17 @@ mod tests {
 
     #[test]
     fn unknown_models_share_one_safe_output_default() {
-        let capability =
-            ModelCapability::resolve(&config(), DEFAULT_SESSION_TOKEN_LIMIT, "brand-new-model");
+        let capability = ModelCapability::resolve(
+            &config(),
+            DEFAULT_SESSION_TOKEN_LIMIT,
+            "brand-new-model",
+            None,
+        );
         assert_eq!(capability.output_capability_tokens, None);
         assert_eq!(capability.output_budget_tokens, UNKNOWN_MODEL_OUTPUT_BUDGET);
         assert_eq!(capability.request_max_tokens(), 4_096);
         // The explicit-session-limit branch resolves the same default.
-        let sized = ModelCapability::resolve(&config(), 60_000, "brand-new-model");
+        let sized = ModelCapability::resolve(&config(), 60_000, "brand-new-model", None);
         assert_eq!(sized.output_budget_tokens, UNKNOWN_MODEL_OUTPUT_BUDGET);
     }
 
@@ -491,7 +513,8 @@ mod tests {
     fn explicit_output_override_drives_both_reserve_and_request() {
         let mut cfg = config();
         cfg.model_max_output_tokens = Some(48_000);
-        let capability = ModelCapability::resolve(&cfg, DEFAULT_SESSION_TOKEN_LIMIT, "qwen3.7-max");
+        let capability =
+            ModelCapability::resolve(&cfg, DEFAULT_SESSION_TOKEN_LIMIT, "qwen3.7-max", None);
         assert_eq!(capability.output_budget_tokens, 48_000);
         assert_eq!(capability.request_max_tokens(), 48_000);
         let budget = ContextBudget::compute(capability, 6_251, &cfg);
@@ -505,7 +528,8 @@ mod tests {
         let mut cfg = config();
         cfg.model_max_output_tokens = Some(u64::MAX);
         cfg.model_context_window = Some(u64::MAX);
-        let capability = ModelCapability::resolve(&cfg, DEFAULT_SESSION_TOKEN_LIMIT, "qwen3.7-max");
+        let capability =
+            ModelCapability::resolve(&cfg, DEFAULT_SESSION_TOKEN_LIMIT, "qwen3.7-max", None);
         assert_eq!(capability.output_budget_tokens, u64::from(u32::MAX));
         assert_eq!(capability.request_max_tokens(), u32::MAX);
 
@@ -513,7 +537,7 @@ mod tests {
         // sides, so no request can be larger than the window allows.
         cfg.model_max_output_tokens = Some(u64::MAX);
         cfg.model_context_window = Some(2_000);
-        let tiny = ModelCapability::resolve(&cfg, DEFAULT_SESSION_TOKEN_LIMIT, "qwen3.7-max");
+        let tiny = ModelCapability::resolve(&cfg, DEFAULT_SESSION_TOKEN_LIMIT, "qwen3.7-max", None);
         assert_eq!(tiny.output_budget_tokens, 1_000);
         assert_eq!(tiny.request_max_tokens(), 1_000);
         let budget = ContextBudget::compute(tiny, 200, &cfg);
@@ -524,7 +548,8 @@ mod tests {
         // A zero or absent override falls back instead of reserving nothing.
         cfg.model_max_output_tokens = Some(0);
         cfg.model_context_window = None;
-        let zeroed = ModelCapability::resolve(&cfg, DEFAULT_SESSION_TOKEN_LIMIT, "qwen3.7-max");
+        let zeroed =
+            ModelCapability::resolve(&cfg, DEFAULT_SESSION_TOKEN_LIMIT, "qwen3.7-max", None);
         assert_eq!(zeroed.output_budget_tokens, DEFAULT_OUTPUT_BUDGET);
     }
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -14,8 +15,9 @@ def duration_ms(value: str) -> float | None:
     match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)(us|ms|s)", value)
     if not match:
         return None
-    number = float(match.group(1))
-    return number * {"us": 0.001, "ms": 1.0, "s": 1000.0}[match.group(2)]
+    unit_scale = {"us": 0.001, "ms": 1.0, "s": 1000.0}[match.group(2)]
+    milliseconds = float(match.group(1)) * unit_scale
+    return milliseconds if math.isfinite(milliseconds) else None
 
 
 def summarize_h2load(path: Path | None) -> dict[str, Any]:
@@ -30,15 +32,20 @@ def summarize_h2load(path: Path | None) -> dict[str, Any]:
         "latency_metric": "h2load_request_time",
         "latency_label": "h2load request time (ms)",
     }
-    if path is None or not path.exists():
+    if path is None:
         return result
-    text = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        if not path.is_file():
+            return result
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return result
     requests = re.search(
         r"requests:\s+(\d+) total,\s+\d+ started,\s+\d+ done,\s+"
         r"(\d+) succeeded,\s+\d+ failed,\s+\d+ errored,\s+(\d+) timeout",
         text,
     )
-    finished = re.search(r"finished in\s+\S+,\s+([0-9.]+) req/s", text)
+    finished = re.search(r"finished in\s+\S+,\s+([0-9]+(?:\.[0-9]+)?) req/s", text)
     timing = re.search(r"(?m)^[ \t]*(time for request|request)[ \t]*:[ \t]*([^\r\n]*)", text)
     if requests:
         result["available"] = True
@@ -46,7 +53,9 @@ def summarize_h2load(path: Path | None) -> dict[str, Any]:
         result["http_success"] = int(requests.group(2))
         result["timeouts"] = int(requests.group(3))
     if finished:
-        result["throughput"] = float(finished.group(1))
+        throughput = float(finished.group(1))
+        if math.isfinite(throughput):
+            result["throughput"] = throughput
     if timing:
         # Newer h2load puts median/p95/p99 before mean; legacy output has no percentiles.
         fields = (

@@ -14,9 +14,7 @@ use asc_policy_runtime::reconciliation::{
 use asc_policy_translator_agentsight::AgentSightTranslator;
 use asc_policy_translator_lua_lsm::LuaLsmTranslator;
 use asc_policy_types::binding::PreparedBinding;
-use asc_policy_types::target::{
-    AdapterFault, Failure, FailureKind, TargetBindingPlan, TranslationOutcome,
-};
+use asc_policy_types::target::{Failure, FailureKind, TargetBindingPlan};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, TryLockError};
 
@@ -53,6 +51,20 @@ impl FilePolicyBackend {
             return Err(StoreError::Invalid);
         }
         Ok(self)
+    }
+    /// Automatic PAP admission must use the compiler that will build new file Bindings.
+    #[must_use]
+    pub fn deployment_selectors(
+        self,
+    ) -> &'static [asc_policy_cedar::deployment::DeploymentSelector] {
+        use asc_gateway_plan::selection::SELECTOR as GATEWAY;
+        match self {
+            Self::AgentSight => &[
+                asc_policy_translator_agentsight::selection::SELECTOR,
+                GATEWAY,
+            ],
+            Self::LuaLsm => &[asc_policy_translator_lua_lsm::SELECTOR, GATEWAY],
+        }
     }
     fn route(self) -> &'static str {
         match self {
@@ -213,7 +225,7 @@ fn build_reconciler<R: BindingStateRepository + BindingReconcileCatalog + 'stati
         factories.insert("gateway".into(), factory);
     }
     Ok(BindingReconciler::new(
-        repository,
+        repository.clone(),
         Arc::new(|binding: &PreparedBinding| AgentSightTranslator.translate(binding)),
         factories,
         "agentsight".into(),
@@ -224,7 +236,7 @@ fn build_reconciler<R: BindingStateRepository + BindingReconcileCatalog + 'stati
             max_delay_ms: 30_000,
         },
     )?
-    .with_plan_builder(move |binding| {
+    .with_route_planner(move |binding| {
         let backend = routes.get(&binding.binding_id).map_or(backend, |route| {
             if route == LUA_LSM_ROUTE {
                 FilePolicyBackend::LuaLsm
@@ -232,33 +244,62 @@ fn build_reconciler<R: BindingStateRepository + BindingReconcileCatalog + 'stati
                 FilePolicyBackend::AgentSight
             }
         });
-        target_plans(binding, backend)
+        let plans = route_plans(binding, backend)?;
+        Ok(plans
+            .into_iter()
+            .map(|(route, result)| {
+                let result = result.map_err(|failure| {
+                    manual_source_failure(repository.as_ref(), binding, failure)
+                });
+                (route, result)
+            })
+            .collect())
     }))
 }
 
-fn translated_plan(
-    outcome: Result<TranslationOutcome, AdapterFault>,
-) -> Result<TargetBindingPlan, Failure> {
-    match outcome {
-        Ok(TranslationOutcome::Translated(plan)) => Ok(plan),
-        Ok(TranslationOutcome::Rejected(rejection)) => {
-            Err(Failure::new(FailureKind::Rejected, &rejection.code))
-        }
-        Err(fault) => Err(Failure::new(FailureKind::Retryable, &fault.code)),
+fn manual_source_failure(
+    repository: &impl BindingStateRepository,
+    binding: &PreparedBinding,
+    failure: Failure,
+) -> Failure {
+    use asc_policy_types::authoring::PolicySource;
+    let (None, PolicySource::Cedar(pinned)) =
+        (&binding.policy.deployment, &binding.policy.template)
+    else {
+        return failure;
+    };
+    let Some((index, reason)) = failure
+        .code
+        .strip_prefix("CEDAR_RULE_")
+        .and_then(|code| code.split_once('_'))
+        .and_then(|(index, reason)| Some((index.parse::<usize>().ok()?, reason)))
+    else {
+        return failure;
+    };
+    let policy = &binding.policy;
+    match repository.archived_cedar_source(&policy.policy_id, policy.revision) {
+        Ok(Some(source)) => match asc_pap::manual_source_index(&source, pinned, index) {
+            Some(original) => {
+                Failure::new(failure.kind, &format!("CEDAR_RULE_{original}_{reason}"))
+            }
+            None => failure,
+        },
+        Ok(None) => failure,
+        Err(_) => Failure::new(FailureKind::Retryable, "POLICY_SOURCE_HISTORY_UNAVAILABLE"),
     }
 }
 
-fn target_plans(
+fn route_plans(
     binding: &PreparedBinding,
     backend: FilePolicyBackend,
-) -> Result<Vec<(String, TargetBindingPlan)>, Failure> {
+) -> Result<Vec<asc_pcp::RoutePlan>, Failure> {
     let asc_policy_types::authoring::PolicySource::Cedar(source) = &binding.policy.template else {
         return Ok(vec![(
             backend.route().into(),
-            translated_plan(match backend {
+            asc_pcp::route_translation(match backend {
                 FilePolicyBackend::AgentSight => AgentSightTranslator.translate(binding),
                 FilePolicyBackend::LuaLsm => LuaLsmTranslator::default().translate(binding),
-            })?,
+            }),
         )]);
     };
     let invalid_source = |_| Failure::new(FailureKind::Rejected, "INVALID_CEDAR_POLICY");
@@ -271,42 +312,44 @@ fn target_plans(
         }
     } else {
         let syntax = asc_policy_cedar::pst(source).map_err(invalid_source)?;
-        (
-            asc_policy_cedar::project_pst(&syntax, asc_policy_cedar::PolicyDomain::File),
-            asc_policy_cedar::project_pst(&syntax, asc_policy_cedar::PolicyDomain::Network),
-        )
+        asc_policy_cedar::manual_binding_views(&syntax, binding.policy.uses_credentials())
     };
     let mut plans = Vec::new();
     if let Some(files) = files {
         plans.push((
             backend.route().into(),
-            translated_plan(match backend {
+            asc_pcp::route_translation(match backend {
                 FilePolicyBackend::AgentSight => {
                     AgentSightTranslator.translate_cedar_pst(binding, &files)
                 }
                 FilePolicyBackend::LuaLsm => {
                     LuaLsmTranslator::default().translate_cedar_pst(binding, &files)
                 }
-            })?,
+            }),
         ));
     }
     if let Some(network) = network {
-        let plan = asc_gateway_plan::compile_binding(asc_gateway_plan::GatewayBindingView {
-            source: asc_gateway_plan::GatewayBindingSource::from_binding(binding),
-            schema: &source.schema,
-            credential_bindings: &binding.policy.credential_bindings,
-            network: &network,
-        })
-        .map_err(|_| Failure::new(FailureKind::Rejected, "GATEWAY_UNSUPPORTED_NETWORK_POLICY"))?;
-        let content = serde_json::to_vec(&plan)
-            .map_err(|_| Failure::new(FailureKind::Retryable, "GATEWAY_ENCODING_FAILED"))?;
-        plans.push((
-            "gateway".into(),
-            TargetBindingPlan {
-                format: asc_gateway_plan::GATEWAY_BINDING_FORMAT.into(),
-                content,
-            },
-        ));
+        let compile = || {
+            let plan = asc_gateway_plan::compile_binding(asc_gateway_plan::GatewayBindingView {
+                source: asc_gateway_plan::GatewayBindingSource::from_binding(binding),
+                schema: &source.schema,
+                credential_bindings: &binding.policy.credential_bindings,
+                network: &network,
+            })
+            .map_err(|_| {
+                Failure::new(FailureKind::Rejected, "GATEWAY_UNSUPPORTED_NETWORK_POLICY")
+            })?;
+            let content = serde_json::to_vec(&plan)
+                .map_err(|_| Failure::new(FailureKind::Retryable, "GATEWAY_ENCODING_FAILED"))?;
+            Ok((
+                TargetBindingPlan {
+                    format: asc_gateway_plan::GATEWAY_BINDING_FORMAT.into(),
+                    content,
+                },
+                Vec::new(),
+            ))
+        };
+        plans.push(("gateway".into(), compile()));
     }
     Ok(plans)
 }
@@ -521,7 +564,7 @@ mod tests {
             spec.policy.template = serde_json::from_value(serde_json::json!({
                 "language": "cedar",
                 "content": {
-                    "schema": {"schemaId": "seccore.system", "revision": 2},
+                    "schema": {"schemaId": "seccore.system", "revision": 3},
                     "text": r#"@id("reconciliation-credential")
 @modify("inject_credential")
 @real_token_file("/secure/github-real")
@@ -663,10 +706,12 @@ when {
             BindingReconciler::new(
                 repository.clone(),
                 Arc::new(|binding: &PreparedBinding| {
-                    Ok(TranslationOutcome::Translated(TargetBindingPlan {
-                        format: "test-binding/v1".into(),
-                        content: serde_json::to_vec(binding).unwrap(),
-                    }))
+                    Ok(asc_policy_types::target::TranslationOutcome::Translated(
+                        TargetBindingPlan {
+                            format: "test-binding/v1".into(),
+                            content: serde_json::to_vec(binding).unwrap(),
+                        },
+                    ))
                 }),
                 factories,
                 "agentsight".into(),

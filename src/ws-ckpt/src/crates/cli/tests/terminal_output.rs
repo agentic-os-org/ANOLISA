@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -7,9 +8,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use ws_ckpt_common::{
-    decode_payload, encode_frame, ErrorCode, GuardedRollbackRejectionCodeV2, RecoveryPreview,
-    Request, Response, StatusReport, WorkspaceGenerationTokenV2, WorkspaceInfo,
-    GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2,
+    decode_payload, encode_frame, ErrorCode, GuardedRollbackEvidenceV2, GuardedRollbackOutcomeV2,
+    GuardedRollbackRejectionCodeV2, RecoveryPreview, Request, Response, StatusReport,
+    WorkspaceGenerationTokenV2, WorkspaceInfo, GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2,
 };
 
 struct SocketDir(PathBuf);
@@ -163,6 +164,7 @@ fn rollback_json_reports_plain_success_preview_and_rejection() {
     for (code, expected) in [
         (ErrorCode::CwdOccupied, "known_no_effect"),
         (ErrorCode::DiskSpaceInsufficient, "known_no_effect"),
+        (ErrorCode::InvalidPath, "known_no_effect"),
         (ErrorCode::InternalError, "unknown"),
     ] {
         let code_name = format!("{code:?}");
@@ -180,6 +182,32 @@ fn rollback_json_reports_plain_success_preview_and_rejection() {
         assert_eq!(body["status"], expected);
         assert_eq!(body["code"], code_name);
     }
+}
+
+#[test]
+fn rollback_preview_requires_a_preview_reply() {
+    let socket_dir = SocketDir::new();
+    let args = ["rollback", "--preview", "-w", "ws-abc123", "-s", "s1"];
+    let preview = run_cli(
+        &socket_dir,
+        &args,
+        vec![Response::RollbackPreviewOk {
+            to: "s1".into(),
+            changes: vec![],
+        }],
+    );
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("No differences found."));
+
+    let output = run_cli_with_input(
+        &socket_dir,
+        &args,
+        vec![Response::DiffOk { changes: vec![] }],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("unexpected response type while reading rollback preview"));
 }
 
 #[test]
@@ -249,6 +277,95 @@ fn rollback_guarded_checks_protocol_and_uses_operation_evidence() {
     assert!(!output.status.success());
     assert_eq!(body["status"], "known_no_effect");
     assert_eq!(body["code"], "DiffMismatch");
+
+    let uid = std::fs::metadata(&socket_dir.0).unwrap().uid();
+    let sample_evidence = |outcome: GuardedRollbackOutcomeV2| GuardedRollbackEvidenceV2 {
+        ws_id: "ws-abc123".into(),
+        registered_path: "/workspace".into(),
+        expected_generation: WorkspaceGenerationTokenV2::from_bytes([7; 32]),
+        target_snapshot_id: "s1".into(),
+        expected_diff_digest: [8; 32],
+        operation_id: "op-123".into(),
+        operation_digest: [9; 32],
+        caller_uid: uid,
+        outcome,
+    };
+
+    let mut wrong_op = sample_evidence(GuardedRollbackOutcomeV2::Unknown {
+        reason: "unverified peer diagnostic".into(),
+    });
+    wrong_op.operation_id = "op-other".into();
+
+    let mut wrong_path = sample_evidence(GuardedRollbackOutcomeV2::Unknown {
+        reason: "wrong path diagnostic".into(),
+    });
+    wrong_path.registered_path = "/other-workspace".into();
+
+    let mut wrong_snapshot = sample_evidence(GuardedRollbackOutcomeV2::Unknown {
+        reason: "wrong snapshot diagnostic".into(),
+    });
+    wrong_snapshot.target_snapshot_id = "s2".into();
+
+    let contradictory_outcome = sample_evidence(GuardedRollbackOutcomeV2::Succeeded {
+        resulting_generation: WorkspaceGenerationTokenV2::from_bytes([10; 32]),
+    });
+
+    let guarded_exec = [
+        "rollback",
+        "--guarded",
+        "--json",
+        "-w",
+        "/workspace",
+        "-s",
+        "s1",
+    ];
+    for invalid_uncertain in [wrong_op, wrong_path, wrong_snapshot, contradictory_outcome] {
+        let output = run_cli_with_input(
+            &socket_dir,
+            &guarded_exec,
+            vec![
+                identity(GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2),
+                Response::GuardedRollbackV2Uncertain {
+                    evidence: invalid_uncertain,
+                },
+            ],
+            Some(&confirmation),
+        );
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(!output.status.success());
+        assert_eq!(body["status"], "unknown");
+        assert_eq!(body["code"], "UnexpectedResponse");
+    }
+
+    for (outcome, expected_msg) in [
+        (
+            GuardedRollbackOutcomeV2::Started,
+            "daemon could not confirm the rollback outcome",
+        ),
+        (
+            GuardedRollbackOutcomeV2::Unknown {
+                reason: "durable index save failed after switch".into(),
+            },
+            "durable index save failed after switch",
+        ),
+    ] {
+        let output = run_cli_with_input(
+            &socket_dir,
+            &guarded_exec,
+            vec![
+                identity(GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2),
+                Response::GuardedRollbackV2Uncertain {
+                    evidence: sample_evidence(outcome),
+                },
+            ],
+            Some(&confirmation),
+        );
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(!output.status.success());
+        assert_eq!(body["status"], "unknown");
+        assert_eq!(body["code"], "UncertainOutcome");
+        assert_eq!(body["message"], expected_msg);
+    }
 
     let output = run_cli_with_input(
         &socket_dir,
@@ -368,4 +485,78 @@ fn status_and_snapshot_receipts_escape_controls() {
         vec![preview, legacy_warning],
     );
     assert_eq!(output.stderr, b"WARNING: Leftover path: first\\npath\n");
+}
+
+#[test]
+fn partial_recovery_returns_failure_for_a_workspace_and_a_batch() {
+    let socket_dir = SocketDir::new();
+    let preview = Response::RecoverPreviewOk {
+        preview: RecoveryPreview {
+            ws_id: Some("ws-test".into()),
+            registration_path: "/workspace".into(),
+            snapshot_count: 1,
+            confirmation_digest: [0; 32],
+        },
+    };
+    let failure = Response::Error {
+        code: ErrorCode::InternalError,
+        message: "Workspace files were restored. Run `ws-ckpt unregister -w ws-test` to finish."
+            .into(),
+    };
+    let status = Response::StatusOk {
+        report: StatusReport {
+            uptime_secs: 1,
+            workspaces: vec![
+                WorkspaceInfo {
+                    ws_id: "ws-test".into(),
+                    path: "/workspace".into(),
+                    snapshot_count: 1,
+                },
+                WorkspaceInfo {
+                    ws_id: "ws-ok".into(),
+                    path: "/other".into(),
+                    snapshot_count: 0,
+                },
+            ],
+            fs_total_bytes: 0,
+            fs_used_bytes: 0,
+        },
+    };
+    for (args, responses) in [
+        (
+            ["recover", "--force", "-w", "ws-test"].as_slice(),
+            vec![preview.clone(), failure.clone()],
+        ),
+        (
+            ["recover", "--force", "--all"].as_slice(),
+            vec![
+                status,
+                preview,
+                Response::RecoverPreviewOk {
+                    preview: RecoveryPreview {
+                        ws_id: Some("ws-ok".into()),
+                        registration_path: "/other".into(),
+                        snapshot_count: 0,
+                        confirmation_digest: [0; 32],
+                    },
+                },
+                failure,
+                Response::RecoverOk {
+                    workspace: "/other".into(),
+                },
+            ],
+        ),
+    ] {
+        let output = run_cli_with_input(&socket_dir, args, responses, None);
+        assert_eq!(output.status.code(), Some(1));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("ws-ckpt unregister -w ws-test"), "{stderr}");
+        if args.contains(&"--all") {
+            assert!(stderr.contains("Recover failed for 1/2"), "{stderr}");
+            assert_eq!(stdout, "Workspace recovered: /other\n");
+        } else {
+            assert!(stdout.is_empty(), "{stdout}");
+        }
+    }
 }

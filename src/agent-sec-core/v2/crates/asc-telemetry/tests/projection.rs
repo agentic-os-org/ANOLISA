@@ -70,6 +70,30 @@ fn scalar_error_grammar_and_optional_exit_code_match_v1() {
 }
 
 #[test]
+fn qwen_code_hook_alias_projects_to_canonical_agent_name() {
+    for (agent_name, expected) in [
+        ("qwen-code", "qwencode"),
+        (" qwen-code ", "qwencode"),
+        ("qwencode", "qwencode"),
+        ("qwen-code-community", ""),
+    ] {
+        let result = json!({"verdict":"pass", "elapsed_ms":1});
+        let value: Value = serde_json::to_value(TelemetryRecord::for_scan(&ScanTelemetryInput {
+            event_type: "code_scan",
+            category: "code_scan",
+            succeeded: true,
+            timestamp: "2026-09-16T00:00:00+00:00",
+            result: result.as_object().unwrap(),
+            error_type: "",
+            exit_code: None,
+            agent_name: Some(agent_name),
+        }))
+        .unwrap();
+        assert_eq!(value["component.agent_name"], expected);
+    }
+}
+
+#[test]
 fn pii_scan_projects_only_safe_verdict_duration_and_agent_scalars() {
     for verdict in ["pass", "warn", "deny", "error"] {
         let result = json!({

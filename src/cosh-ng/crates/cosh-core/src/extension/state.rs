@@ -1,4 +1,7 @@
 //! Versioned extension desired state and explicit source selection persistence.
+//!
+//! Mutations borrow the extension store lock, which callers hold from the
+//! initial state read through publication or transaction rollback.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -8,6 +11,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::state::EXTENSIONS_STATE;
+
+use super::source::{SourceError, StoreLock};
 
 /// Current extension state schema version.
 pub const EXTENSION_STATE_SCHEMA_VERSION: u32 = 1;
@@ -101,6 +106,12 @@ impl ExtensionStateError {
     }
 }
 
+impl From<SourceError> for ExtensionStateError {
+    fn from(error: SourceError) -> Self {
+        Self::new(error.code(), error.to_string())
+    }
+}
+
 impl fmt::Display for ExtensionStateError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.message)
@@ -186,6 +197,7 @@ pub fn load(
 pub fn save(
     state: &ExtensionState,
     state_dir_override: Option<&Path>,
+    _lock: &StoreLock,
 ) -> Result<(), ExtensionStateError> {
     let target = state_path(state_dir_override)?;
     let directory = target.parent().ok_or_else(|| {
@@ -231,6 +243,7 @@ pub fn set_enabled(
     name: &str,
     enabled: bool,
     state_dir_override: Option<&Path>,
+    lock: &StoreLock,
 ) -> Result<ExtensionState, ExtensionStateError> {
     let mut loaded = load(state_dir_override)?.state;
     if enabled {
@@ -238,7 +251,7 @@ pub fn set_enabled(
     } else {
         loaded.disabled.insert(name.to_string());
     }
-    save(&loaded, state_dir_override)?;
+    save(&loaded, state_dir_override, lock)?;
     Ok(loaded)
 }
 
@@ -248,6 +261,7 @@ pub fn select_source(
     source: SourceSelection,
     source_identity: &str,
     state_dir_override: Option<&Path>,
+    lock: &StoreLock,
 ) -> Result<ExtensionState, ExtensionStateError> {
     let mut loaded = load(state_dir_override)?.state;
     loaded.source_selections.insert(
@@ -257,7 +271,7 @@ pub fn select_source(
             source_identity: source_identity.to_string(),
         },
     );
-    save(&loaded, state_dir_override)?;
+    save(&loaded, state_dir_override, lock)?;
     Ok(loaded)
 }
 
@@ -266,13 +280,14 @@ pub fn clear_user_source(
     name: &str,
     source_identity: &str,
     state_dir_override: Option<&Path>,
+    lock: &StoreLock,
 ) -> Result<(), ExtensionStateError> {
     let mut loaded = load(state_dir_override)?.state;
     if loaded.source_selections.get(name).is_some_and(|selection| {
         selection.source == SourceSelection::User && selection.source_identity == source_identity
     }) {
         loaded.source_selections.remove(name);
-        save(&loaded, state_dir_override)?;
+        save(&loaded, state_dir_override, lock)?;
     }
     Ok(())
 }
@@ -280,10 +295,11 @@ pub fn clear_user_source(
 /// Persists the next successfully constructed runtime generation.
 pub fn publish_next_generation(
     state_dir_override: Option<&Path>,
+    lock: &StoreLock,
 ) -> Result<u64, ExtensionStateError> {
     let mut loaded = load(state_dir_override)?.state;
     loaded.active_generation = loaded.active_generation.saturating_add(1).max(1);
-    save(&loaded, state_dir_override)?;
+    save(&loaded, state_dir_override, lock)?;
     Ok(loaded.active_generation)
 }
 
@@ -291,6 +307,7 @@ pub fn publish_next_generation(
 pub fn persist_active_generation(
     generation: u64,
     state_dir_override: Option<&Path>,
+    lock: &StoreLock,
 ) -> Result<u64, ExtensionStateError> {
     let mut loaded = load(state_dir_override)?.state;
     if generation < loaded.active_generation {
@@ -303,7 +320,7 @@ pub fn persist_active_generation(
         ));
     }
     loaded.active_generation = generation.max(1);
-    save(&loaded, state_dir_override)?;
+    save(&loaded, state_dir_override, lock)?;
     Ok(loaded.active_generation)
 }
 
@@ -322,13 +339,26 @@ fn state_path(state_dir_override: Option<&Path>) -> Result<PathBuf, ExtensionSta
 
 #[cfg(test)]
 mod tests {
+    use super::super::source::StorePaths;
     use super::*;
+
+    fn store_lock(directory: &Path) -> StoreLock {
+        StorePaths::new(directory.join("store"))
+            .lock(std::time::Duration::from_secs(5))
+            .unwrap()
+    }
 
     #[test]
     fn published_generation_is_monotonic() {
         let temporary = tempfile::tempdir().unwrap();
-        assert_eq!(publish_next_generation(Some(temporary.path())).unwrap(), 1);
-        assert_eq!(publish_next_generation(Some(temporary.path())).unwrap(), 2);
+        assert_eq!(
+            publish_next_generation(Some(temporary.path()), &store_lock(temporary.path())).unwrap(),
+            1
+        );
+        assert_eq!(
+            publish_next_generation(Some(temporary.path()), &store_lock(temporary.path())).unwrap(),
+            2
+        );
         assert_eq!(
             load(Some(temporary.path()))
                 .unwrap()
@@ -341,8 +371,11 @@ mod tests {
     #[test]
     fn active_generation_rejects_regression() {
         let temporary = tempfile::tempdir().unwrap();
-        persist_active_generation(4, Some(temporary.path())).unwrap();
-        let error = persist_active_generation(3, Some(temporary.path())).unwrap_err();
+        persist_active_generation(4, Some(temporary.path()), &store_lock(temporary.path()))
+            .unwrap();
+        let error =
+            persist_active_generation(3, Some(temporary.path()), &store_lock(temporary.path()))
+                .unwrap_err();
         assert_eq!(error.code(), "extension_generation_regression");
         assert_eq!(
             load(Some(temporary.path()))
@@ -365,7 +398,12 @@ mod tests {
         assert_eq!(loaded.origin, StateOrigin::Legacy);
         assert!(loaded.state.disabled.contains("example.ops"));
 
-        save(&loaded.state, Some(directory.path())).unwrap();
+        save(
+            &loaded.state,
+            Some(directory.path()),
+            &store_lock(directory.path()),
+        )
+        .unwrap();
         let migrated = load(Some(directory.path())).unwrap();
         assert_eq!(migrated.origin, StateOrigin::Versioned);
         assert!(migrated.state.disabled.contains("example.ops"));
@@ -387,9 +425,16 @@ mod tests {
             SourceSelection::System,
             "/usr/share/anolisa/extensions/example.ops",
             Some(directory.path()),
+            &store_lock(directory.path()),
         )
         .unwrap();
-        let state = set_enabled("example.ops", false, Some(directory.path())).unwrap();
+        let state = set_enabled(
+            "example.ops",
+            false,
+            Some(directory.path()),
+            &store_lock(directory.path()),
+        )
+        .unwrap();
         assert!(state.disabled.contains("example.ops"));
         assert_eq!(
             state.source_selections.get("example.ops"),

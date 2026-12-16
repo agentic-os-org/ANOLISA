@@ -253,7 +253,15 @@ PR title 使用 `type(scope): description`。prelint workflow 会把标题、分
 - 认领 Issue 后如需更多时间，请在 Issue 中简短回复进展；无法继续时请及时评论 `/unclaim`。连续 7 天无可见进展时维护者可能礼貌跟进，满 14 天无进展（仅静置 Draft PR 不计为正式提交）时维护者可评论 `/unclaim` 释放认领。
 - 当关联 Issue 已由其他正式 PR 合入解决或关闭时，未合入的正式撞车 PR 会由维护者致谢、说明结论并关闭；尚未转为 Ready for review 的 Draft PR 不阻塞原 Issue 结案。
 
-完整的生命周期矩阵与自动化规则见 [`specs/issue-claim-and-pr-lifecycle.md`](specs/issue-claim-and-pr-lifecycle.md)（[中文评审参考](specs/issue-claim-and-pr-lifecycle_zh.md)）。
+### 评审意见无人处理
+
+作者未处理评审意见时，PR 不会被当作放弃，按以下节奏推进：
+
+- **提醒**：满 7 个自然日，维护者或协作 Agent 可发一条提醒，列出未完成项，说明纯口头保活上限，并预告仍无使窗口重新起算的作者活动时，分支可写时从第 14 个自然日起可接管，分支不可写时从第 28 个自然日起可转入接力 PR。
+- **接管**：满 14 个自然日且分支可写时，维护者可在你的分支上追加一个修复 commit，不在你的分支上改写、squash 或 force-push 已有 commit，不改变实现方案；接管后由维护者保证 CI。
+- **你的选择**：你的评论、新提交或 Draft 切换按下述生命周期规则使窗口重新起算并解除接管。评审意见仍未解决且没有新提交时，纯口头保活最多 2 次重置窗口并解除接管，第 3 次起两者均不触发；实质回应评审意见不受该次数限制。已推送的修复 commit 保留在分支上；随时可以自己关闭 PR，不需要解释。分支不接受维护者编辑时（组织拥有的 fork 无法开启该选项），请自行推送修复；自沉默基准起满 28 个自然日仍无使窗口重新起算的作者活动时，剩余工作可能在接力 PR 中继续，优先保留你的 commit，确需在接力分支上重写时以 `Co-authored-by` 注明署名；明确表示无法继续并同意交接时，接力直接开始，无需等待。
+
+完整规则（何时算沉默、接管边界、生命周期矩阵与自动化规则）见 [`specs/issue-claim-and-pr-lifecycle.md`](specs/issue-claim-and-pr-lifecycle.md#6-unaddressed-review-feedback-on-a-ready-pr)。
 
 ### 维护者协助处理
 
@@ -293,7 +301,8 @@ git -c rebase.updateRefs=false rebase --onto <新 head> <旧 head>
 `rebase.updateRefs=false` 保证备份分支仍指向原提交。
 
 维护者会在 PR 中说明处理内容。CI 重跑后仍失败、冲突涉及实现选择，或无法修改 PR
-分支时，由作者处理。
+分支时，由作者处理。作者长期不响应时适用另一条授权：维护者可推送针对未处理意见的
+修复 commit；窗口、边界与作者的退出方式见上文「评审意见无人处理」。
 
 ## 文档同步
 

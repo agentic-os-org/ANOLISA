@@ -6,24 +6,25 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import tomllib
 from pathlib import Path
 
 
-WORKSPACE_VERSION = re.compile(
-    r"(?ms)^\[workspace\.package\]\s*$.*?^version\s*=\s*\"([^\"]+)\""
+_PIP_COMMENT = re.compile(r"(?:^|\s+)#.*$")
+_TAG_PATH_RE = re.compile(r"/tokenless/v([^/\s#]+)/")
+_WHEEL_VERSION_RE = re.compile(r"anolisa_tokenless-([^\s/#]+?)-(?:cp|py)\d")
+_PAIRED_WHEEL_URL_RE = re.compile(
+    r"/tokenless/v([^/\s#]+)/anolisa_tokenless-([^\s/#]+?)-(?:cp|py)\d"
 )
-COMPONENT = re.compile(r"(?ms)^\[component\]\s*$.*?(?=^\[|\Z)")
-ADAPTER_BLOCK = re.compile(r"(?ms)^\[\[adapters\]\]\s*$.*?(?=^\[|\Z)")
-FRAMEWORK = re.compile(r'(?m)^framework\s*=\s*"([^"]+)"')
-FIELD = r"(?m)^{}\s*=\s*\"([^\"]+)\""
 
 
-def match_field(text: str, name: str, path: Path) -> str:
-    """Read one string field from a scoped TOML table."""
-    match = re.search(FIELD.format(re.escape(name)), text)
-    if match is None:
-        raise SystemExit(f"ERROR: {path} has no {name} field")
-    return match.group(1)
+def read_toml(path: Path) -> dict[str, object]:
+    """Read one TOML document with path-aware errors."""
+    try:
+        with path.open("rb") as stream:
+            return tomllib.load(stream)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise SystemExit(f"ERROR: cannot read {path}: {error}") from error
 
 
 def read_json_version(path: Path) -> str:
@@ -66,28 +67,48 @@ def read_manifest_targets(path: Path) -> set[str]:
 
 def read_contract_frameworks(contract: Path) -> set[str]:
     """Return every framework named by an [[adapters]] block in the contract."""
-    try:
-        text = contract.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as error:
-        raise SystemExit(f"ERROR: cannot read {contract}: {error}") from error
-    frameworks = set()
-    for block in ADAPTER_BLOCK.finditer(text):
-        match = FRAMEWORK.search(block.group(0))
-        if match is None:
-            raise SystemExit(f"ERROR: {contract} has an [[adapters]] block without framework")
-        frameworks.add(match.group(1))
+    document = read_toml(contract)
+    adapters = document.get("adapters")
+    if adapters is None:
+        return set()
+    if not isinstance(adapters, list):
+        raise SystemExit(f"ERROR: {contract} has a non-array [[adapters]] table")
+    frameworks: set[str] = set()
+    for entry in adapters:
+        framework = entry.get("framework") if isinstance(entry, dict) else None
+        if not isinstance(framework, str) or not framework:
+            raise SystemExit(
+                f"ERROR: {contract} has an [[adapters]] block without framework"
+            )
+        frameworks.add(framework)
     return frameworks
 
 
-def _referenced_wheel_versions(text: str) -> set:
-    """Return the tokenless wheel versions referenced as wheel URLs.
+def _strip_comments(text: str) -> str:
+    """Drop pip comments (`#` at start of line or after whitespace).
 
-    Anchored on the wheel tag (cp/py) so pre-release versions such as
-    0.9.0-rc.1 are captured whole; the previous pattern stopped at the
-    first dash and truncated them, making the gate reject every
-    pre-release with a false drift.
+    Matches pip's Requirements File Format so URL fragments such as
+    `...whl#sha256=<hash>` (where `#` is not preceded by whitespace) are
+    preserved rather than truncated.
     """
-    return set(re.findall(r"anolisa_tokenless-(.+?)-(?:cp|py)\d", text))
+    return "\n".join(_PIP_COMMENT.sub("", line) for line in text.splitlines())
+
+
+def _referenced_wheel_versions(text: str) -> set[str]:
+    """Return the tokenless wheel versions referenced as active wheel URLs.
+
+    Strips pip-style comments (`#` at start of line or preceded by whitespace)
+    and ignores URL `#fragments` before matching. Anchored on the wheel tag
+    (cp/py) so pre-release versions such as 0.9.0-rc.1 are captured whole; the
+    previous pattern stopped at the first dash and truncated them, making the
+    gate reject every pre-release with a false drift.
+    """
+    versions: set[str] = set()
+    for line in _strip_comments(text).splitlines():
+        for token in line.split():
+            base = token.split("#", 1)[0]
+            versions.update(_WHEEL_VERSION_RE.findall(base))
+    return versions
 
 
 # PEP 440 version grammar, from the appendix of the spec. Wheel filenames
@@ -117,11 +138,12 @@ _PRE_ALIASES = {"alpha": "a", "beta": "b", "c": "rc", "pre": "rc", "preview": "r
 def _normalize_pep440(version: str) -> str:
     """Return the PEP 440 normalized spelling of a version string.
 
-    Normalization drops the separators around pre/post/dev segments, folds
-    the long pre-release spellings (alpha/beta/preview/pre/c) into their
-    single letters, lowercases the remainder and canonicalizes local-version
-    separators to dots -- exactly what str(packaging.version.Version) does,
-    reproduced here for a stdlib-only environment. A version the grammar
+    Normalization drops zero epochs and separators around pre/post/dev
+    segments, folds the long pre-release spellings (alpha/beta/preview/pre/c)
+    into their single letters, lowercases the remainder, canonicalizes
+    local-version separators to dots, and strips leading zeros from purely
+    numeric local segments -- exactly what str(packaging.version.Version)
+    does, reproduced here for a stdlib-only environment. A version the grammar
     cannot parse is returned unchanged, so the caller falls back to exact
     string comparison, which is the only contract such a spelling ever had.
     """
@@ -129,8 +151,9 @@ def _normalize_pep440(version: str) -> str:
     if match is None:
         return version
     parts = []
-    if match.group("epoch") is not None:
-        parts.append(f"{int(match.group('epoch'))}!")
+    epoch = int(match.group("epoch") or 0)
+    if epoch:
+        parts.append(f"{epoch}!")
     parts.append(
         ".".join(str(int(piece)) for piece in match.group("release").split("."))
     )
@@ -146,7 +169,10 @@ def _normalize_pep440(version: str) -> str:
     if match.group("dev") is not None:
         parts.append(f".dev{int(match.group('dev_n') or 0)}")
     if match.group("local") is not None:
-        local = ".".join(re.split(r"[-_.]", match.group("local").lower()))
+        local = ".".join(
+            str(int(seg)) if seg.isdigit() else seg
+            for seg in re.split(r"[-_.]", match.group("local").lower())
+        )
         parts.append(f"+{local}")
     return "".join(parts)
 
@@ -173,8 +199,21 @@ def _verify_requirements_references(relative: str, expected: str, text: str) -> 
         raise SystemExit(
             f"ERROR: {relative} is not stamped: {', '.join(placeholders)} remains"
         )
-    path_versions = set(re.findall(r"/tokenless/v([^/]+)/", text))
-    wheel_versions = _referenced_wheel_versions(text)
+    active_text = _strip_comments(text)
+    path_versions: set[str] = set()
+    wheel_versions: set[str] = set()
+    has_unpaired_wheel = False
+    for line in active_text.splitlines():
+        for token in line.split():
+            base = token.split("#", 1)[0]
+            path_versions.update(_TAG_PATH_RE.findall(base))
+            token_wheels = _WHEEL_VERSION_RE.findall(base)
+            wheel_versions.update(token_wheels)
+            paired = _PAIRED_WHEEL_URL_RE.findall(base)
+            if (token_wheels and len(paired) < len(token_wheels)) or (
+                "anolisa_tokenless-" in base and not paired
+            ):
+                has_unpaired_wheel = True
     normalized = _normalize_pep440(expected)
     unnormalized = sorted(v for v in wheel_versions if _normalize_pep440(v) != v)
     if unnormalized:
@@ -200,39 +239,40 @@ def _verify_requirements_references(relative: str, expected: str, text: str) -> 
             f"ERROR: {relative} does not reference tokenless {expected}: "
             f"{wrong_wheels}"
         )
-    if not path_versions and not wheel_versions:
+    if not wheel_versions:
         raise SystemExit(
             f"ERROR: {relative} does not reference tokenless {expected}: "
             "no wheel URL"
+        )
+    if not path_versions or has_unpaired_wheel:
+        raise SystemExit(
+            f"ERROR: {relative} does not reference tokenless {expected}: "
+            f"missing /tokenless/v{expected}/ release tag path on wheel URL"
         )
 
 
 def verify_versions(root: Path, contract: Path) -> str:
     """Return the source version after checking packaged release metadata."""
     cargo_path = root / "Cargo.toml"
-    # Separate handlers so the message names the file: str(UnicodeDecodeError)
-    # carries only a byte position, not the path an OSError would have held.
-    try:
-        cargo_text = cargo_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as error:
-        raise SystemExit(f"ERROR: cannot read {cargo_path}: {error}") from error
-    try:
-        contract_text = contract.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as error:
-        raise SystemExit(f"ERROR: cannot read {contract}: {error}") from error
-
-    cargo_match = WORKSPACE_VERSION.search(cargo_text)
-    if cargo_match is None:
+    cargo = read_toml(cargo_path)
+    workspace = cargo.get("workspace")
+    package = workspace.get("package") if isinstance(workspace, dict) else None
+    expected = package.get("version") if isinstance(package, dict) else None
+    if not isinstance(expected, str) or not expected:
         raise SystemExit(f"ERROR: {cargo_path} has no workspace package version")
-    expected = cargo_match.group(1)
 
-    component_match = COMPONENT.search(contract_text)
-    if component_match is None:
+    contract_doc = read_toml(contract)
+    component = contract_doc.get("component")
+    if not isinstance(component, dict):
         raise SystemExit(f"ERROR: {contract} has no [component] table")
-    component_text = component_match.group(0)
-    if match_field(component_text, "name", contract) != "tokenless":
+    name = component.get("name")
+    if not isinstance(name, str) or not name:
+        raise SystemExit(f"ERROR: {contract} has no name field")
+    if name != "tokenless":
         raise SystemExit(f"ERROR: {contract} is not a tokenless contract")
-    contract_version = match_field(component_text, "version", contract)
+    contract_version = component.get("version")
+    if not isinstance(contract_version, str) or not contract_version:
+        raise SystemExit(f"ERROR: {contract} has no version field")
     if contract_version != expected:
         raise SystemExit(
             f"ERROR: {contract} version {contract_version} does not match "

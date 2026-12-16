@@ -149,7 +149,9 @@
             "$ref": "#/$defs/hookEffect"
           }
         },
-        "post_permission": { "type": "boolean" },
+        "post_permission": {
+          "type": "boolean"
+        },
         "failure_actions": {
           "type": "array",
           "minItems": 0,
@@ -330,6 +332,14 @@
           "items": {
             "$ref": "#/$defs/failureAction"
           }
+        },
+        "unavailable_optional_steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/identifier"
+          },
+          "uniqueItems": true,
+          "maxItems": 128
         }
       }
     },
