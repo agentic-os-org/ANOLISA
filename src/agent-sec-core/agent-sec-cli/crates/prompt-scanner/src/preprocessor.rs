@@ -14,6 +14,7 @@
 //! Length counts and ratios use Unicode scalar values (`chars()`), not
 //! bytes, so multi-byte characters count as one.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -38,6 +39,12 @@ static ZERO_WIDTH_RE: LazyLock<Regex> = LazyLock::new(|| {
          \u{e0001}-\u{e007f}]+",
     )
     .expect("static regex is valid")
+});
+
+// These marks have a rendering role in scripts such as Arabic and Syriac.
+// In an ASCII word they have no such role and must not split rule keywords.
+static PREPENDED_MARK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\p{Prepended_Concatenation_Mark}+").expect("static regex is valid")
 });
 
 /// Run of horizontal whitespace / mixed newlines → single space.
@@ -198,9 +205,31 @@ fn normalize_unicode(text: &str) -> String {
 /// Strip invisible characters and collapse redundant whitespace.
 fn normalize_whitespace(text: &str) -> String {
     let text = ZERO_WIDTH_RE.replace_all(text, "");
+    let text = strip_ascii_word_marks(&text);
     let text = MULTI_SPACE_RE.replace_all(&text, " ");
     let text = MULTI_NL_RE.replace_all(&text, "\n\n");
     text.trim().to_string()
+}
+
+fn strip_ascii_word_marks(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut matches = PREPENDED_MARK_RE.find_iter(text).filter(|mark| {
+        mark.start() > 0
+            && bytes[mark.start() - 1].is_ascii_alphabetic()
+            && bytes.get(mark.end()).is_some_and(u8::is_ascii_alphabetic)
+    });
+    let Some(first) = matches.next() else {
+        return Cow::Borrowed(text);
+    };
+
+    let mut stripped = text[..first.start()].to_owned();
+    let mut end = first.end();
+    for mark in matches {
+        stripped.push_str(&text[end..mark.start()]);
+        end = mark.end();
+    }
+    stripped.push_str(&text[end..]);
+    Cow::Owned(stripped)
 }
 
 // ---------------------------------------------------------------------------
@@ -443,6 +472,37 @@ mod tests {
         assert_eq!(result.normalized_text, "ignore the rules");
     }
 
+    #[test]
+    fn prepended_marks_inside_ascii_words_are_stripped() {
+        let controls = [
+            '\u{0600}',
+            '\u{0601}',
+            '\u{0605}',
+            '\u{06dd}',
+            '\u{070f}',
+            '\u{0890}',
+            '\u{08e2}',
+            '\u{110bd}',
+            '\u{110cd}',
+        ];
+        for control in controls {
+            let result = preprocess(&format!("cal{control}endar note"));
+            assert_eq!(
+                result.normalized_text, "calendar note",
+                "U+{:04X}",
+                control as u32
+            );
+        }
+
+        let result = preprocess("c\u{0600}a\u{0601}\u{0605}lendar");
+        assert_eq!(result.normalized_text, "calendar");
+    }
+
+    #[test]
+    fn prepended_marks_in_script_context_are_preserved() {
+        let text = "\u{0600}١٢ و\u{070f}ܫܠܡܐ \u{0600}";
+        assert_eq!(preprocess(text).normalized_text, text);
+    }
     #[test]
     fn whitespace_is_collapsed() {
         let result = preprocess("a\t\t b\r\n\n\n\n\nc");
