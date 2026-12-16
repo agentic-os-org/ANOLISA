@@ -156,6 +156,11 @@ pub fn migrate_legacy_indexes_outcome(
                     "Migration: failed to parse old index file {:?}: {}",
                     old_index_path, e
                 );
+                // A partial manifest commit would make the remaining legacy
+                // workspace unreachable on later startups, which no longer
+                // scan the old layout once state.json exists. Keep every
+                // legacy index in place and let recovery retry the migration.
+                retry_needed = true;
                 continue;
             }
         };
@@ -662,6 +667,50 @@ mod tests {
         let migrated_a: SnapshotIndex =
             serde_json::from_str(&fs::read_to_string(&migrated_a_path).unwrap()).unwrap();
         assert!(migrated_a.snapshots.contains_key("snap-updated"));
+    }
+
+    #[test]
+    fn malformed_legacy_index_prevents_partial_state_commit() {
+        let snap_dir = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        write_old_index(snap_dir.path(), "ws-good", &make_index("/good"));
+
+        let bad_dir = snap_dir.path().join("ws-bad");
+        fs::create_dir_all(&bad_dir).unwrap();
+        let bad_index = bad_dir.join(crate::INDEX_FILE);
+        fs::write(&bad_index, "not json {{{").unwrap();
+        let good_index = snap_dir.path().join("ws-good").join(crate::INDEX_FILE);
+
+        let backend = MockBackend {
+            data_root: snap_dir.path().to_path_buf(),
+            snapshots_root: snap_dir.path().to_path_buf(),
+        };
+        assert_eq!(
+            migrate_legacy_indexes_outcome(&backend, state_dir.path()),
+            LegacyMigrationOutcome::Deferred
+        );
+        assert!(!state_dir.path().join(crate::STATE_FILE).exists());
+        assert!(good_index.exists(), "valid legacy index remains retryable");
+        assert!(
+            bad_index.exists(),
+            "malformed legacy index remains available for repair"
+        );
+
+        write_old_index(snap_dir.path(), "ws-bad", &make_index("/bad"));
+        assert_eq!(
+            migrate_legacy_indexes_outcome(&backend, state_dir.path()),
+            LegacyMigrationOutcome::Migrated
+        );
+        let state = persist::load_state(state_dir.path()).unwrap().unwrap();
+        let mut migrated_ids: Vec<_> = state
+            .workspaces
+            .iter()
+            .map(|ws| ws.ws_id.as_str())
+            .collect();
+        migrated_ids.sort_unstable();
+        assert_eq!(migrated_ids, vec!["ws-bad", "ws-good"]);
+        assert!(!good_index.exists());
+        assert!(!bad_index.exists());
     }
 
     #[cfg(unix)]
