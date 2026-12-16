@@ -746,6 +746,10 @@ uv 可用时，启发式归一化保留 `pip install --user` 和 `pip3 install -
 `--option=value` 写法。例如，`pip install --root=/tmp/rootz requests` 保持不变。
 这些选项按每次调用的参数范围检查，相邻命令中的普通安装仍可使用 uv。
 
+Python 可以一次创建多个环境。由于 `uv venv` 只接受一个目标目录，SkillFS 会保留
+`python3 -m venv build test`。每条命令单独判断。例如
+`python -m venv --prompt 'CI job' .venv` 只有一个目录，仍可使用 uv。
+
 启发式归一化选择 Yarn 时，仅把不带参数的 `npm install` 改写成 `yarn install`。
 带包名、选项或重定向的安装命令保持原样：Yarn 使用 `add` 添加依赖，并不支持所有 npm
 选项。例如，`npm install lodash` 保持不变；如果技能要求使用 Yarn，请直接写出对应命令。

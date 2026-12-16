@@ -823,7 +823,7 @@ fn pip_install_can_use_uv(prefix: &str, tail: &str) -> bool {
     {
         return false;
     }
-    invocation_can_use_uv(prefix, tail, pip_option_requires_pip)
+    invocation_can_use_uv(prefix, tail, |word, _| pip_option_requires_pip(word))
 }
 
 // Inspect only this invocation's arguments. An unfinished token can continue
@@ -831,11 +831,13 @@ fn pip_install_can_use_uv(prefix: &str, tail: &str) -> bool {
 fn invocation_can_use_uv(
     prefix: &str,
     tail: &str,
-    requires_original: impl Fn(&str) -> bool,
+    mut requires_original: impl FnMut(&str, bool) -> bool,
 ) -> bool {
     let mut word = String::new();
     let mut quote = None;
     let mut escaped = false;
+    let mut quoted = false;
+    let mut redirect_target = false;
     let mut chars = tail.chars().peekable();
     let inline_delimiter = inline_code_delimiter(prefix);
     while let Some(ch) = chars.next() {
@@ -844,6 +846,7 @@ fn invocation_can_use_uv(
             escaped = false;
         } else if ch == '\\' && quote != Some('\'') {
             escaped = true;
+            quoted = true;
         } else if let Some(delimiter) = quote {
             if ch == delimiter {
                 quote = None;
@@ -854,10 +857,13 @@ fn invocation_can_use_uv(
             }
         } else {
             match ch {
-                '\'' | '"' => quote = Some(ch),
-                ';' | '|' | ')' => return !requires_original(&word),
-                '&' if chars.peek() != Some(&'>') => return !requires_original(&word),
-                '#' if word.is_empty() => return true,
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    quoted = true;
+                }
+                ';' | '|' | ')' => break,
+                '&' if chars.peek() != Some(&'>') => break,
+                '#' if word.is_empty() && !quoted => break,
                 '`' => {
                     let mut length = 1;
                     while chars.peek() == Some(&'`') {
@@ -865,41 +871,90 @@ fn invocation_can_use_uv(
                         length += 1;
                     }
                     // Stop at this span, not at a later span or trailing prose.
-                    return !requires_original(&word) && inline_delimiter == Some(length);
+                    if inline_delimiter != Some(length) {
+                        return false;
+                    }
+                    break;
                 }
                 // Bare parentheses delimit prose; substitutions can supply
                 // unknown arguments and must retain the original command.
                 '$' if chars.peek() == Some(&'(') => return false,
-                '(' => return !requires_original(&word),
+                '(' => break,
                 '<' | '>' => {
-                    if requires_original(&word) || chars.peek() == Some(&'(') {
+                    // In `2>log`, neither the descriptor nor the target is a
+                    // positional argument. A quoted digit is a real argument.
+                    let descriptor = !quoted && word.bytes().all(|b| b.is_ascii_digit());
+                    if chars.peek() == Some(&'(')
+                        || (!descriptor && requires_original(&word, redirect_target))
+                    {
                         return false;
                     }
                     word.clear();
-                    // The ampersand in >& / <& duplicates a descriptor; it
-                    // does not end this invocation like a background operator.
-                    if chars.peek() == Some(&'&') {
+                    quoted = false;
+                    redirect_target = true;
+                    // In >&, <& and >| the second character belongs to the
+                    // redirection. Arguments can still follow its target.
+                    if chars.peek() == Some(&'&') || (ch == '>' && chars.peek() == Some(&'|')) {
                         chars.next();
                     }
                 }
                 ch if ch.is_whitespace() || ch == '&' => {
-                    if requires_original(&word) {
-                        return false;
+                    // An empty quoted word can still supply a --prompt value.
+                    if quoted || !word.is_empty() {
+                        if requires_original(&word, redirect_target) {
+                            return false;
+                        }
+                        word.clear();
+                        quoted = false;
+                        redirect_target = false;
                     }
-                    word.clear();
                 }
                 _ => word.push(ch),
             }
         }
     }
-    !escaped && quote.is_none() && !requires_original(&word)
+    !escaped
+        && quote.is_none()
+        && ((!quoted && word.is_empty()) || !requires_original(&word, redirect_target))
+}
+
+// Python accepts ENV_DIR [ENV_DIR ...], whereas uv accepts just one path.
+// Count operands per invocation, excluding the value consumed by --prompt.
+fn venv_can_use_uv(prefix: &str, tail: &str) -> bool {
+    let mut prompt_value = false;
+    let mut options = true;
+    let mut directories = 0;
+    invocation_can_use_uv(prefix, tail, |word, redirect_target| {
+        if prompt_value && !redirect_target {
+            prompt_value = false;
+            return false;
+        }
+        if options && word.starts_with("--") {
+            match word {
+                "--" if !redirect_target => options = false,
+                "--prompt" if !redirect_target => prompt_value = true,
+                "--clear" | "--system-site-packages" => {}
+                _ if word.starts_with("--prompt=") => {}
+                // Keep Python-only options such as --copies and --upgrade.
+                _ => return true,
+            }
+            return false;
+        }
+        // A placeholder like <env-dir> can make the next option look like a
+        // redirect target. Check options above, but never count a target.
+        if redirect_target {
+            return false;
+        }
+        directories += 1;
+        directories > 1
+    })
 }
 
 /// Normalize `python -m venv` / `python3 -m venv` without changing prose or
 /// argument positions: `echo python -m venv`, a prose mention, and the module
 /// name inside another command's arguments are not invocations. `venv` must be
 /// the whole module name, so `python -m venvwrapper` keeps its text. Both
-/// spellings keep Python when an option requires its venv module. The `Run: `
+/// spellings keep Python for multiple directories or Python-only options. The `Run: `
 /// documentation label is transparent, as for the pip form.
 fn rewrite_python_venv_invocations(line: &str) -> String {
     rewrite_after_doc_label(line, |commands| {
@@ -910,19 +965,7 @@ fn rewrite_python_venv_invocations(line: &str) -> String {
                 ("python3 -m venv", "uv venv"),
                 ("python -m venv", "uv venv"),
             ],
-            |prefix, _, tail| {
-                invocation_can_use_uv(prefix, tail, |word| {
-                    matches!(
-                        word,
-                        "--copies"
-                            | "--symlinks"
-                            | "--upgrade"
-                            | "--upgrade-deps"
-                            | "--without-pip"
-                            | "--without-scm-ignore-files"
-                    )
-                })
-            },
+            |prefix, _, tail| venv_can_use_uv(prefix, tail),
         )
     })
 }
@@ -2035,6 +2078,16 @@ Run: pip install requests
     fn test_heuristic_pip_preserves_pip_only_options() {
         let env = env_darwin_uv();
         let pipeline = crate::transform::TransformPipeline::directive_only(env.clone());
+        for input in [
+            "pip install <package> --user",
+            "pip3 install <package> --root /tmp/rootz",
+            "pip install <package>==<version> --user",
+            "pip install <package> --root=/tmp/rootz",
+            "pip install requests > --user",
+        ] {
+            assert_eq!(compile(input, &env), input, "{input}");
+            assert_eq!(pipeline.run(input), input, "read-time pipeline: {input}");
+        }
         for option in [
             "--root",
             "--report",
@@ -2676,6 +2729,8 @@ Run: pip install requests
     fn test_heuristic_venv_preserves_python_options() {
         let env = env_darwin_uv();
         for input in [
+            "python -m venv <env-dir> --copies",
+            "python -m venv <env-dir> --upgrade-deps",
             "python3 -m venv --copies .venv",
             "python -m venv .venv --copies",
             "python3 -m venv '.venv;a' '--copies'\r\n",
@@ -2705,6 +2760,57 @@ Run: pip install requests
                 let input = format!("{interpreter} -m venv {tail}");
                 assert_eq!(compile(&input, &env), format!("uv venv {tail}"), "{input}");
             }
+        }
+    }
+
+    #[test]
+    fn test_heuristic_venv_keeps_multiple_directories() {
+        let env = env_darwin_uv();
+        for line in [
+            "python3 -m venv build test",
+            "python -m venv 'red team' blue",
+            "python -m venv --prompt 'CI env' build qa",
+            "python3 -m venv --prompt='' build qa",
+            "python3 -m venv --prompt \"\" build qa",
+            "python -m venv --system-site-packages docs\\ env test",
+            "python3 -m venv -- -build -test",
+            "python3 -m venv first >out second",
+            "python3 -m venv > --prompt first second",
+            "python3 -m venv first >|log second",
+            "python -m venv 2>| log first second",
+            "python -m venv '2'>out second",
+            "python3 -m venv first 2>&1 second",
+            "Run: python -m venv 'one;two' three # both",
+            "Use `python3 -m venv first second` for two environments.",
+        ] {
+            assert_eq!(compile(line, &env), line, "{line}");
+        }
+    }
+
+    #[test]
+    fn test_heuristic_venv_scopes_directories_to_invocation() {
+        let env = env_darwin_uv();
+        for tail in [
+            "'red team'",
+            "docs\\ env",
+            "--prompt 'CI env' .venv",
+            "--prompt=\"CI env\" .venv",
+            "--system-site-packages --clear .venv",
+            "-- -name",
+            ".venv 2>&1",
+            ".venv >build.log",
+            ".venv >| build.log",
+            ".venv | cat > log",
+            "> 'build log' .venv",
+            "--prompt 'CI' .venv 2>>log",
+            "--prompt >log CI .venv",
+            ".venv # extra words",
+        ] {
+            let input = format!("python -m venv build test && python3 -m venv {tail}");
+            let expected = format!("python -m venv build test && uv venv {tail}");
+            assert_eq!(compile(&input, &env), expected, "{input}");
+            assert_eq!(compile(&expected, &env), expected);
+            assert_eq!(compile(&input, &env_linux_no_uv()), input);
         }
     }
 

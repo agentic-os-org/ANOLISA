@@ -848,6 +848,11 @@ and `--option=value` spellings. For example, `pip install --root=/tmp/rootz requ
 stays unchanged. These options are checked within each invocation's arguments;
 ordinary installs in neighboring commands can still use uv.
 
+Python can create several environments in one invocation. SkillFS keeps
+`python3 -m venv build test` unchanged because `uv venv` accepts one target
+directory. Each invocation is checked separately. For example,
+`python -m venv --prompt 'CI job' .venv` has one directory and can still use uv.
+
 When heuristic normalization selects Yarn, only a bare `npm install` is rewritten
 to `yarn install`. Install commands with package names, flags, or redirections
 remain unchanged: Yarn uses `add` for new dependencies and does not share all npm
