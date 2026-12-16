@@ -7,6 +7,34 @@ use crate::DiagnosticKind;
 use crate::launch::file_access_for_abi;
 
 #[test]
+fn default_policy_projects_execution_only_on_system_trees() {
+    let source = asc_policy_cedar::default_policy::default_policy_source();
+    let plan = compile(
+        &source,
+        Path::new("/usr/bin/true"),
+        1000,
+        file_access_for_abi(3),
+    )
+    .unwrap();
+    assert!(plan.handles_execution);
+    let executable: Vec<_> = plan
+        .access
+        .iter()
+        .filter(|(_, rights)| rights.contains(AccessFs::Execute))
+        .map(|(scope, _)| (scope.path.as_str(), scope.tree))
+        .collect();
+    assert_eq!(
+        executable,
+        [
+            ("/bin", true),
+            ("/lib", true),
+            ("/lib64", true),
+            ("/usr", true)
+        ]
+    );
+}
+
+#[test]
 fn projects_only_the_requested_filesystem_permissions_available_in_each_abi() {
     let source = CedarPolicySource {
         schema: asc_policy_cedar::schema::embedded_reference(),
