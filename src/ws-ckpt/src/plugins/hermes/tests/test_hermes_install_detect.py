@@ -495,6 +495,88 @@ class TestHermesInstallAndDetect(unittest.TestCase):
             )
             self.assertEqual(detect.returncode, 0, detect.stdout + detect.stderr)
 
+    def test_install_preserves_logical_symlink_alias_across_release_switch(self):
+        for mode in ("absolute", "relative_with_cdpath"):
+            with self.subTest(mode=mode):
+                if self.plugin_dst.is_symlink() or self.plugin_dst.is_file():
+                    self.plugin_dst.unlink()
+                releases = self.root / f"releases-{mode}"
+                v1_root = releases / "v1"
+                v2_root = releases / "v2"
+                for root_dir, ver in ((v1_root, "1.0.0"), (v2_root, "2.0.0")):
+                    p = root_dir / "share/anolisa/plugins/ws-ckpt/hermes"
+                    p.mkdir(parents=True)
+                    (p / "plugin.yaml").write_text(
+                        f"name: ws-ckpt\nversion: {ver}\n", encoding="utf-8"
+                    )
+                    (p / "__init__.py").write_text(f"# v{ver}\n", encoding="utf-8")
+
+                current = releases / "current"
+                current.symlink_to(v1_root, target_is_directory=True)
+                expected_link = current / "share/anolisa/plugins/ws-ckpt/hermes"
+
+                decoy_root = self.root / f"cdpath-decoy-{mode}"
+                decoy_plugin = decoy_root / "current/share/anolisa/plugins/ws-ckpt/hermes"
+                decoy_plugin.mkdir(parents=True)
+                (decoy_plugin / "plugin.yaml").write_text(
+                    "name: ws-ckpt\nversion: decoy\n", encoding="utf-8"
+                )
+                (decoy_plugin / "__init__.py").write_text("# decoy\n", encoding="utf-8")
+
+                if mode == "absolute":
+                    install_kwargs = {
+                        "extra_env": {
+                            "ANOLISA_TARGET_DIR": str(current),
+                            "ANOLISA_PROJECT_ROOT": "",
+                            "CDPATH": str(decoy_root),
+                        }
+                    }
+                else:
+                    install_kwargs = {
+                        "cwd": releases,
+                        "extra_env": {
+                            "ANOLISA_TARGET_DIR": "current",
+                            "ANOLISA_PROJECT_ROOT": "",
+                            "CDPATH": str(decoy_root),
+                        },
+                    }
+
+                dry = self.run_install(dry_run=True, **install_kwargs)
+                self.assertEqual(dry.returncode, 0, dry.stderr)
+                self.assertIn(
+                    f"DRY-RUN: ln -sfn {expected_link} {self.plugin_dst}",
+                    dry.stdout,
+                )
+
+                proc = self.run_install(**install_kwargs)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertTrue(self.plugin_dst.is_symlink())
+                self.assertEqual(Path(os.readlink(self.plugin_dst)), expected_link)
+                self.assertIn(
+                    "version: 1.0.0",
+                    (self.plugin_dst / "plugin.yaml").read_text(encoding="utf-8"),
+                )
+
+                # Flip `current` from v1 to v2 and delete v1: plugin must follow v2 and stay ready.
+                current.unlink()
+                current.symlink_to(v2_root, target_is_directory=True)
+                shutil.rmtree(v1_root)
+                self.assertIn(
+                    "version: 2.0.0",
+                    (self.plugin_dst / "plugin.yaml").read_text(encoding="utf-8"),
+                )
+                detect = self.run_detect(
+                    extra_env={"ANOLISA_TARGET_DIR": str(current), "ANOLISA_PROJECT_ROOT": ""}
+                )
+                self.assertEqual(detect.returncode, 0, detect.stdout + detect.stderr)
+                self.assertIn("hermes: ready", detect.stdout)
+
+                # Re-installing via `current` reuses the symlink cleanly without creating a backup.
+                reinstall = self.run_install(**install_kwargs)
+                self.assertEqual(reinstall.returncode, 0, reinstall.stderr)
+                self.assertIn("already in place", reinstall.stdout)
+                self.assertFalse(self.backup_root.exists())
+
     def test_install_dry_run_reports_backup_plan_without_mutating(self):
         self.plugin_dst.mkdir(parents=True)
         settings_file = self.plugin_dst / "local-settings.json"
@@ -684,17 +766,35 @@ class TestHermesInstallAndDetect(unittest.TestCase):
         self.assertEqual(install_live.returncode, 0, install_live.stderr)
         self.assertIn("hermes CLI not found", install_live.stdout)
 
-        # 2. Executable directory named `hermes` on PATH with HERMES_BIN unset
-        fake_path_bin = self.root / "dir-on-path-bin"
-        (fake_path_bin / "hermes").mkdir(parents=True)
-        (fake_path_bin / "hermes").chmod(0o755)
-        detect_path = self.run_detect(include_hermes_bin=False, prepend_bin=fake_path_bin)
-        self.assertEqual(detect_path.returncode, 2, detect_path.stdout + detect_path.stderr)
-        self.assertIn("missing", detect_path.stdout)
+        # 2. Directory named `hermes` in a higher-priority PATH entry must be skipped
+        #    in favor of a controlled lower-priority executable stub (both ahead of
+        #    /usr/local/bin so host-installed CLIs cannot affect this test).
+        home_local_dir = self.root / "empty-user-home/.local/bin/hermes"
+        home_local_dir.mkdir(parents=True)
+        home_local_dir.chmod(0o755)
+        hermes_home_bin = self.home / "bin/hermes"
+        hermes_home_bin.parent.mkdir(parents=True, exist_ok=True)
+        hermes_home_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        hermes_home_bin.chmod(0o755)
 
-        install_path = self.run_install(prepend_bin=fake_path_bin)
+        detect_path = self.run_detect(include_hermes_bin=False)
+        self.assertNotEqual(detect_path.returncode, 2, detect_path.stdout + detect_path.stderr)
+        self.assertIn(f"present ({hermes_home_bin})", detect_path.stdout)
+        self.assertNotIn(f"present ({home_local_dir})", detect_path.stdout)
+
+        fake_path_dir = self.root / "dir-on-path-bin"
+        (fake_path_dir / "hermes").mkdir(parents=True)
+        (fake_path_dir / "hermes").chmod(0o755)
+        controlled_path = os.pathsep.join(
+            [str(fake_path_dir), str(hermes_home_bin.parent), "/usr/bin", "/bin"]
+        )
+        install_path = self.run_install(
+            dry_run=True,
+            extra_env={"HERMES_BIN": "", "PATH": controlled_path},
+        )
         self.assertEqual(install_path.returncode, 0, install_path.stderr)
-        self.assertIn("hermes CLI not found", install_path.stdout)
+        self.assertIn(f"{hermes_home_bin} plugins enable ws-ckpt", install_path.stdout)
+        self.assertNotIn(f"{fake_path_dir / 'hermes'} plugins enable", install_path.stdout)
 
     def test_detect_requires_plugin_despite_skill_fallback_when_plugin_resource_present(self):
         self.skill_dst.mkdir(parents=True)

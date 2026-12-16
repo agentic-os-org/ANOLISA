@@ -54,14 +54,20 @@ fi
 
 # 1. Try plugin install (preferred)
 if PLUGIN_SRC=$(find_plugin_src hermes); then
-    PLUGIN_SRC="$(cd "$PLUGIN_SRC" && pwd -P)"
+    src_real="$(CDPATH="" cd -P -- "$PLUGIN_SRC" && pwd -P)"
+    if src_logical="$(CDPATH="" cd -L -- "$PLUGIN_SRC" 2>/dev/null && pwd -L)" \
+        && [ "$(CDPATH="" cd -P -- "$src_logical" 2>/dev/null && pwd -P)" = "$src_real" ]; then
+        PLUGIN_SRC="$src_logical"
+    else
+        PLUGIN_SRC="$src_real"
+    fi
     backup_existing_dst=0
     same_plugin_dir=0
     if [ -d "$PLUGIN_DST" ]; then
-        dst_real="$(cd "$PLUGIN_DST" && pwd -P)"
-        if [ "$PLUGIN_SRC" = "$dst_real" ]; then
+        dst_real="$(CDPATH="" cd -P -- "$PLUGIN_DST" && pwd -P)"
+        if [ "$src_real" = "$dst_real" ]; then
             same_plugin_dir=1
-        elif [ ! -L "$PLUGIN_DST" ] && [[ "$PLUGIN_SRC" == "${dst_real%/}"/* ]]; then
+        elif [ ! -L "$PLUGIN_DST" ] && [[ "$src_real" == "${dst_real%/}"/* ]]; then
             echo "ERROR: plugin source '$PLUGIN_SRC' is inside destination directory '$PLUGIN_DST'; refusing to replace destination." >&2
             exit 1
         else
