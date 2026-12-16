@@ -693,6 +693,92 @@ fn registry_extensions_path_copy_requires_preflight_commit() {
 }
 
 #[test]
+fn registry_link_commit_installs_consent_matching_extension_in_untrusted_workspace() {
+    let home = tempfile::tempdir().expect("temp home");
+    let project = tempfile::tempdir().expect("temp project");
+    let source = project.path().join("lk");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(
+        source.join("cosh-extension.json"),
+        r#"{
+            "schemaVersion":1,
+            "name":"example.dev",
+            "version":"1.0.0",
+            "compatibility":{"cosh":">=0.12.0"},
+            "contextFiles":[{"id":"runbook","path":"context.md","required":true}]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(source.join("context.md"), "LINKED CONTEXT").unwrap();
+
+    let preflight = run_registry_request_with_context(
+        "extensions",
+        "link-preflight",
+        serde_json::json!({"source": source}),
+        home.path(),
+        Some(project.path()),
+    );
+    assert_eq!(preflight["success"], true, "{preflight}");
+    assert_eq!(preflight["data"]["consent_required"], true, "{preflight}");
+    let operation_id = preflight["data"]["operation_id"].as_str().unwrap();
+
+    let committed = run_registry_request_with_context(
+        "extensions",
+        "commit",
+        serde_json::json!({
+            "operation_id": operation_id,
+            "fingerprint": preflight["data"]["capability_fingerprint"],
+        }),
+        home.path(),
+        Some(project.path()),
+    );
+    assert_eq!(committed["success"], true, "{committed}");
+    assert_eq!(committed["data"]["action"], "link", "{committed}");
+
+    let listed = run_registry_request_with_context(
+        "extensions",
+        "list",
+        Value::Null,
+        home.path(),
+        Some(project.path()),
+    );
+    assert_eq!(listed["success"], true, "{listed}");
+    let items = listed["data"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 1, "{listed}");
+    assert_eq!(items[0]["name"], "example.dev", "{listed}");
+    assert_eq!(items[0]["source"], "link", "{listed}");
+    assert_eq!(items[0]["desired_state"], "enabled", "{listed}");
+
+    let store = home.path().join(".copilot-shell/extensions");
+    let installation = store.join(".managed/example.dev");
+    assert!(installation.join("payload").is_dir());
+    assert!(std::fs::symlink_metadata(installation.join("payload"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let staging_entries = std::fs::read_dir(store.join(".staging"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(staging_entries, 0);
+    assert!(!store
+        .join(format!(".operations/{operation_id}.json"))
+        .exists());
+    assert!(store
+        .join(format!(".operations/{operation_id}.result.json"))
+        .exists());
+
+    let result = run_registry_request_with_context(
+        "extensions",
+        "result",
+        serde_json::json!({"operation_id": operation_id}),
+        home.path(),
+        Some(project.path()),
+    );
+    assert_eq!(result["success"], true, "{result}");
+    assert_eq!(result["data"]["name"], "example.dev", "{result}");
+}
+
+#[test]
 fn registry_commit_rolls_back_when_required_runtime_health_fails() {
     let home = tempfile::tempdir().expect("temp home");
     let source_root = tempfile::tempdir().expect("temp source");
