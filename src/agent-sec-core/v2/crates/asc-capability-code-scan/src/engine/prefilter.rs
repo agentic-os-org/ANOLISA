@@ -9,6 +9,7 @@ const VERIFY_STEPS: usize = 262_144;
 pub(super) struct Prefilter {
     candidates: regex::Regex,
     exact: Regex,
+    has_evidence_group: bool,
 }
 
 impl Prefilter {
@@ -30,7 +31,14 @@ impl Prefilter {
             .backtrack_limit(VERIFY_STEPS)
             .build()
             .ok()?;
-        Some(Self { candidates, exact })
+        let has_evidence_group = exact
+            .capture_names()
+            .any(|name| name == Some("evidence"));
+        Some(Self {
+            candidates,
+            exact,
+            has_evidence_group,
+        })
     }
 
     pub(super) fn find_all(&self, code: &str) -> Option<Vec<String>> {
@@ -49,7 +57,12 @@ impl Prefilter {
                 if found.start() != start || found.end() == start {
                     return None;
                 }
-                evidence.push(found.as_str().to_owned());
+                let evidence_match = if self.has_evidence_group {
+                    captures.name("evidence").unwrap_or(found)
+                } else {
+                    found
+                };
+                evidence.push(evidence_match.as_str().to_owned());
                 pos = found.end();
             } else {
                 // Drop just the first character, not the entire relaxed match:
@@ -162,6 +175,31 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
+    fn expected_matches(pattern: &Regex, code: &str) -> Vec<String> {
+        if pattern
+            .capture_names()
+            .any(|name| name == Some("evidence"))
+        {
+            pattern
+                .captures_iter(code)
+                .map(|captures| {
+                    let captures = captures.unwrap();
+                    captures
+                        .name("evidence")
+                        .or_else(|| captures.get(0))
+                        .unwrap()
+                        .as_str()
+                        .to_owned()
+                })
+                .collect()
+        } else {
+            pattern
+                .find_iter(code)
+                .map(|found| found.unwrap().as_str().to_owned())
+                .collect()
+        }
+    }
+
     #[test]
     fn supported_shipped_rules_match_the_original_with_large_mixed_input() {
         let rules = crate::rules::load_rules(crate::rules::Language::Bash).unwrap();
@@ -185,13 +223,9 @@ mod tests {
                 .backtrack_limit(256_000_000)
                 .build()
                 .unwrap();
-            let expected: Vec<String> = original
-                .find_iter(&code)
-                .map(|found| found.unwrap().as_str().to_owned())
-                .collect();
             assert_eq!(
                 prefilter.find_all(&code),
-                Some(expected),
+                Some(expected_matches(&original, &code)),
                 "{}",
                 rule.rule_id
             );
@@ -223,19 +257,25 @@ mod tests {
                 .backtrack_limit(256_000_000)
                 .build()
                 .unwrap();
-            let expected: Vec<String> = original
-                .find_iter(&code)
-                .map(|found| found.unwrap().as_str().to_owned())
-                .collect();
             assert_eq!(
                 prefilter.find_all(&code),
-                Some(expected),
+                Some(expected_matches(&original, &code)),
                 "{}",
                 rule.rule_id
             );
             verified += 1;
         }
         assert!(verified > 0);
+    }
+
+    #[test]
+    fn prefilter_returns_named_evidence_group() {
+        let pattern = r"(?m:^(?:sudo )?(?P<evidence>rm -rf))";
+        let prefilter = Prefilter::new(pattern).unwrap();
+        assert_eq!(
+            prefilter.find_all("rm -rf /tmp\nsudo rm -rf /var/cache").unwrap(),
+            ["rm -rf", "rm -rf"]
+        );
     }
 
     #[test]

@@ -218,6 +218,120 @@ fn normalize_bash_lexical(code: &str) -> String {
     out
 }
 
+fn find_closing_quote(
+    chars: &[char],
+    start: usize,
+    quote: char,
+    allow_escape: bool,
+    triple: bool,
+) -> Option<usize> {
+    let delim_len = if triple { 3 } else { 1 };
+    let mut i = start + delim_len;
+    while i < chars.len() {
+        let ch = chars[i];
+        if allow_escape && ch == '\\' && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        if triple {
+            if i + 2 < chars.len()
+                && chars[i] == quote
+                && chars[i + 1] == quote
+                && chars[i + 2] == quote
+            {
+                return Some(i + 3);
+            }
+        } else if ch == quote {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Splits shell code on unquoted command boundaries for named evidence rules.
+///
+/// Mirrors V1's quote-aware segment walker while also splitting on single `&`,
+/// command substitutions, backticks, and group openers so every command on a
+/// line is matched at its own command position.
+fn split_command_segments(code: &str, language: Language) -> Vec<String> {
+    let normalized;
+    let code = if language == Language::Python {
+        normalized = normalize_python_parens(code);
+        normalized.as_str()
+    } else {
+        code
+    };
+    let chars: Vec<char> = code.chars().collect();
+    let escape_in_single = language == Language::Python;
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() && chars[i + 1] != '\n' {
+            i += 2;
+            continue;
+        }
+        if ch == '#'
+            && (language == Language::Python
+                || i == 0
+                || matches!(chars[i - 1], ' ' | '\t' | '\n' | ';' | '|' | '&' | '('))
+        {
+            let mut nl = i + 1;
+            while nl < chars.len() && chars[nl] != '\n' {
+                nl += 1;
+            }
+            if nl == chars.len() {
+                break;
+            }
+            segments.push(chars[start..nl].iter().copied().collect());
+            i = nl + 1;
+            start = i;
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            let triple = language == Language::Python
+                && i + 2 < chars.len()
+                && chars[i + 1] == ch
+                && chars[i + 2] == ch;
+            let allow_escape = ch == '"' || escape_in_single;
+            if let Some(end_quote) = find_closing_quote(&chars, i, ch, allow_escape, triple) {
+                i = end_quote;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(ch, ';' | '\n' | '|' | '`' | '(' | '{') {
+            segments.push(chars[start..i].iter().copied().collect());
+            i += 1;
+            start = i;
+            continue;
+        }
+        if ch == '&' {
+            let step = if i + 1 < chars.len() && chars[i + 1] == '&' {
+                2
+            } else {
+                1
+            };
+            segments.push(chars[start..i].iter().copied().collect());
+            i += step;
+            start = i;
+            continue;
+        }
+        if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
+            segments.push(chars[start..i].iter().copied().collect());
+            i += 2;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    segments.push(chars[start..].iter().copied().collect());
+    segments
+}
+
 /// Splits `code` on command separators, reproducing Python's `re.split`.
 ///
 /// The separator has no capture groups, so separators are dropped and empty
@@ -382,8 +496,13 @@ pub(crate) fn run_regex_rules_for_inputs(
         // did. The linear candidate search keeps any language's large plain
         // rules within budget; segment and target rules stay on the original
         // matcher because their work is already bounded per segment.
-        let large_plain_rule =
-            targets.is_empty() && input_len >= MAX_BACKTRACK_LIMIT / BACKTRACK_STEPS_PER_BYTE;
+        let evidence_rule = targets.is_empty()
+            && pattern
+                .capture_names()
+                .any(|name| name == Some("evidence"));
+        let large_plain_rule = targets.is_empty()
+            && !evidence_rule
+            && input_len >= MAX_BACKTRACK_LIMIT / BACKTRACK_STEPS_PER_BYTE;
         let prefilter = if large_plain_rule {
             prefilter::Prefilter::new(&rule.regex)
         } else {
@@ -433,9 +552,25 @@ fn match_single_input(
             return Ok(matches);
         }
         let mut out = Vec::new();
-        for found in pattern.find_iter(code) {
-            let text = found.map_err(|_| CodeScanError::EngineResource)?;
-            out.push(text.as_str().to_owned());
+        let has_evidence_group = pattern
+            .capture_names()
+            .any(|name| name == Some("evidence"));
+        if has_evidence_group {
+            for segment in split_command_segments(code, language) {
+                for found in pattern.captures_iter(&segment) {
+                    let captures = found.map_err(|_| CodeScanError::EngineResource)?;
+                    let text = captures
+                        .name("evidence")
+                        .or_else(|| captures.get(0))
+                        .ok_or(CodeScanError::EngineResource)?;
+                    out.push(text.as_str().to_owned());
+                }
+            }
+        } else {
+            for found in pattern.find_iter(code) {
+                let text = found.map_err(|_| CodeScanError::EngineResource)?;
+                out.push(text.as_str().to_owned());
+            }
         }
         return Ok(out);
     }
@@ -465,6 +600,23 @@ mod tests {
         let findings = run_regex_rules("a1 b22 c333", &rules, Language::Bash).unwrap();
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].evidence, ["1", "22", "333"]);
+    }
+
+    #[test]
+    fn plain_rule_uses_named_evidence_group_when_present() {
+        let rules = [plain_rule(
+            "named",
+            r"(?m:^[ \t]*(?:sudo )?(?P<evidence>rm -rf))",
+            Severity::Warn,
+        )];
+        let findings = run_regex_rules(
+            "rm -rf /a\nsudo rm -rf /b; rm -rf /c\nprintf 'rm -rf /d'",
+            &rules,
+            Language::Bash,
+        )
+        .unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].evidence, ["rm -rf", "rm -rf", "rm -rf"]);
     }
 
     #[test]

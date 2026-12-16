@@ -88,6 +88,39 @@ def test_python_commands_reuse_native_shell_findings(daemon, code, language, com
 
 
 @pytest.mark.parametrize(
+    "command, expected_evidence",
+    [
+        ("rm -f -r /home/user", ["rm -f -r"]),
+        (
+            "rm --interactive=never --force --recursive /home/user",
+            ["rm --interactive=never --force --recursive"],
+        ),
+        ("sudo rm --force -r /tmp/build", ["rm --force -r"]),
+        ("rm -rf /a; rm -r /b", ["rm -rf", "rm -r"]),
+        ("printf %s 'rm -f -r example-directory'", []),
+        ("printf '%s' \"rm --force --recursive example-directory\"", []),
+        ("printf '%s\\n' 'ls && rm -rf /tmp'", []),
+        ("rm -- -r file.txt", []),
+    ],
+)
+def test_recursive_delete_matches_command_invocations_only(
+    daemon, command, expected_evidence
+):
+    result = daemon.request("scan-code", "--code", command, "--language", "bash")
+    assert result["ok"] is True
+    findings = [
+        finding
+        for finding in result["findings"]
+        if finding["rule_id"] == "shell-recursive-delete"
+    ]
+    if expected_evidence:
+        assert len(findings) == 1
+        assert findings[0]["evidence"] == expected_evidence
+    else:
+        assert findings == []
+
+
+@pytest.mark.parametrize(
     "code",
     [
         'os.system("echo hello")',

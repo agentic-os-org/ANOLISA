@@ -658,6 +658,59 @@ def test_qwen_skill_ledger_hook_uses_qwen_home_and_blocks_managed_drift(
     assert correlated[1]["details"]["result"]["latest_status"] == "drifted"
 
 
+def test_qwen_code_scanner_hook_blocks_recursive_delete_invocations(
+    tmp_path,
+) -> None:
+    extension_dir = _extension_dir()
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env.update(
+        {
+            "AGENT_SEC_DATA_DIR": str(tmp_path / "agent-sec-data"),
+            "CODE_SCANNER_MODE": "block",
+        }
+    )
+    _ensure_agent_sec_cli(env, tmp_path)
+
+    def run_code_scan(command: str) -> dict:
+        payload = _payload(
+            "PreToolUse",
+            "2026-07-14T10:02:00Z",
+            permission_mode="default",
+            tool_name="run_shell_command",
+            tool_input={"command": command},
+            tool_call_id="call-code-scan",
+            tool_use_id="call-code-scan",
+        )
+        proc = _run_hook(
+            extension_dir,
+            payload,
+            env=env,
+            cwd=tmp_path,
+            hook_name="agent-sec-code-scan-shell-command",
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    for command in (
+        "rm -f -r /home/user",
+        "rm --interactive=never --force --recursive /home/user",
+        "sudo rm --force -r /tmp/build",
+    ):
+        output = run_code_scan(command)
+        decision = output["hookSpecificOutput"]
+        assert decision["hookEventName"] == "PreToolUse"
+        assert decision["permissionDecision"] == "deny"
+        assert "shell-recursive-delete" in decision["permissionDecisionReason"]
+
+    for command in (
+        "printf %s 'rm -f -r example-directory'",
+        "printf '%s' \"rm --force --recursive example-directory\"",
+        "echo 'rm -rf /tmp/build'",
+    ):
+        assert run_code_scan(command) == {}
+
+
 def test_qwen_disabled_skill_skips_ledger_show_under_block_policy(tmp_path) -> None:
     extension_dir = _extension_dir()
     project_dir = tmp_path / "project"
